@@ -412,9 +412,18 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
   })
   expect(io.create).toHaveBeenCalledTimes(1)
   expect(io.start).toHaveBeenCalledTimes(2)
-  context.onRunTerminated?.({ outcome: "success", code: "normal" })
+  context.onRunTerminated?.({
+    outcome: "error",
+    code: "provider_error",
+    message: "upstream request failed",
+    error: Object.assign(new Error("upstream request failed"), { status: 429 }),
+    errorDetail: { status: 429, statusLabel: "请求速率限制", reason: "模型请求速率超限" }
+  })
   resolveTurn()
   await vi.waitFor(() => expect(notice).toHaveBeenCalledTimes(2))
+  expect(notice.mock.calls[1][0]).toBe(task)
+  expect(notice.mock.calls[1][2]).toContain("429 请求速率限制")
+  expect(notice.mock.calls[1][2]).toContain("错误原因：模型请求速率超限")
 })
 
 it("follows without configuring a workspace and checks current access before a remote history read", async () => {
