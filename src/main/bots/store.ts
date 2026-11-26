@@ -5,6 +5,8 @@ import { pageBotWorkInputs, type BotWorkInput, WORK_ASSIGNMENT_PREFIX, WORK_ASSI
 import { parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillUseBlockMetadata } from "../../shared/skill-use-block"
 import type { AgentRunTerminal } from "../agent/agent-run-service"
+import { extractErrorDetail, isRetryableApiError } from "../agent/failover"
+import { formatImExecutionFailure } from "../services/im/execution-failure-reply"
 import type { BotConversationToolSource, BotThreadRenameInput, BotThreadSummary } from "../../shared/bots/thread-history"
 import type { BotWorkDeletionIdentity, BotWorkDeletionRecord } from "./work-deletion"
 import type { BotInputHistoryResolver } from "./attachment-storage"
@@ -6797,12 +6799,25 @@ export class BotStore {
           AND json_extract(origin_json,'$.observationCommandOutcome') IS NULL`, [task.id]).length > 0
       if (!alreadySettled && silentCompletion && task.workId && (task.origin.kind === "schedule" || quietRoutineCommand))
         this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.workResultSilent',json('true')) WHERE id=?", [id])
+      let imReplyText = visibleResult || error || botTaskStateLabel(state)
+      // A later delivery check can return an intentionally public partial result.
+      if (
+        !alreadySettled && !reviewExecution && state === "failed" && !inputRejected &&
+        (!task.mockSource || task.mockSource.transport === "im") &&
+        (terminal?.outcome !== "success" || !visibleResult)
+      ) {
+        const cause = terminal?.error ?? error
+        imReplyText = formatImExecutionFailure(
+          terminal?.errorDetail ?? extractErrorDetail(cause),
+          isRetryableApiError(cause) ? "可以稍后重试，详情请在 App 查看。" : undefined
+        )
+      }
       if (task.mockSource && !reviewExecution && !alreadySettled && !silentCompletion) {
         const held = task.origin.kind === "work" && Boolean(task.origin.delivery)
-        if (!held || ["failed", "interrupted", "outcome_unknown"].includes(state))
-          this.external(task.mockSource).settle(task, state,
-            held ? `任务${botTaskStateLabel(state)}，请在原任务查看详情。` : visibleResult || error || botTaskStateLabel(state),
-            held ? undefined : files, dispatchAcknowledged)
+        if (!held || ["failed", "interrupted", "outcome_unknown"].includes(state)) {
+          const reply = held ? `任务${botTaskStateLabel(state)}，请在原任务查看详情。` : imReplyText
+          this.external(task.mockSource).settle(task, state, reply, held ? undefined : files, dispatchAcknowledged)
+        }
       }
       const silentDiscussion =
         task.origin.kind === "discussion" &&
@@ -6890,7 +6905,7 @@ export class BotStore {
         !silentCompletion && !reviewExecution &&
         ["completed", "failed", "cancelled", "interrupted", "outcome_unknown"].includes(state)
       )
-        this.mirrorPersonalResult(task, visibleResult || error || botTaskStateLabel(state), files)
+        this.mirrorPersonalResult(task, imReplyText, files)
       let replyOrigin = task.origin.kind === "bot" ? task.origin : this.workflowHandoffSource(task, state === "interrupted" || state === "cancelled")?.origin
       if (replyOrigin?.kind !== "bot") return
       // A delivered physical turn owns its receipt ID permanently. Later branch

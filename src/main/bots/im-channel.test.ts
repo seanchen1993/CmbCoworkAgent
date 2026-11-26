@@ -2119,6 +2119,55 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.errors).toEqual([])
   })
 
+  it("keeps App Bot failures in the owner's DM even with an active group binding", async () => {
+    const failureText = "模型请求失败"
+    const f = fixture(async () => ({ state: "failed", error: failureText }))
+    const group = await f.binding()
+    const before = f.host.send({ botId: f.bot.id, requestId: "before-dm", message: "Private request" })
+    await eventually(() => f.store.getTask(before.id).state === "failed")
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+
+    const dm = await f.binding("dm")
+    f.host.send({ botId: f.bot.id, requestId: "after-dm", message: "Another private request" })
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    expect(f.client.submitReply.mock.calls[0][0]).toMatchObject({
+      conversationKey: dm.conversationKey,
+      message: { content: expect.stringContaining(`错误原因：${failureText}`) }
+    })
+    expect(f.service.history(f.bot.id, group.id).items).toEqual([])
+    expect(f.errors).toEqual([])
+  })
+
+  it("delivers a sanitized terminal error only to the originating group", async () => {
+    const f = fixture(undefined, undefined, () => false)
+    const group = await f.binding("group")
+    const other = await f.binding("group")
+    const dm = await f.binding("dm")
+    await f.service.receive(f.event(group, "group-provider-error"))
+    const task = f.store.recentTasks().find((item) => item.origin.kind === "mock")!
+    f.store.transition(task.id, "running")
+    f.store.settle(task.id, "failed", "raw SDK error", "unfinished draft", undefined, false, {
+      outcome: "error",
+      code: "provider_error",
+      error: Object.assign(new Error("raw SDK error"), { status: 504 }),
+      errorDetail: {
+        status: 504,
+        statusLabel: "访问超时",
+        reason: "模型请求超时，api_key=test-only-secret\n    at private-stack"
+      }
+    })
+
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    const reply = f.client.submitReply.mock.calls[0][0]
+    expect(reply.conversationKey).toBe(group.conversationKey)
+    expect(reply.message.content).toContain("本轮处理失败（504 访问超时）")
+    expect(reply.message.content).toContain("错误原因：模型请求超时")
+    expect(reply.message.content).not.toMatch(/test-only-secret|private-stack|raw SDK error|unfinished draft/)
+    expect(f.service.history(f.bot.id, other.id).items).toEqual([])
+    expect(f.service.history(f.bot.id, dm.id).items).toEqual([])
+    expect(f.errors).toEqual([])
+  })
+
   it.each((["direct", "nested", "workflow"] as const).flatMap(mode =>
     (["completed", "restart"] as const).map(ending => ({ mode, ending }))
   ))("keeps $mode retained internal results out of the executing Bot's personal IM ($ending)", async ({ mode, ending }) => {

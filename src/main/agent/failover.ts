@@ -403,6 +403,8 @@ export interface ApiErrorDetail {
   rawBody?: string
 }
 
+export type ApiErrorSummary = Pick<ApiErrorDetail, "status" | "statusLabel" | "reason">
+
 const ERROR_DETAIL_MAX_BODY = 800
 /** Body keys commonly used by gateways/relays to carry the human reason. */
 const BODY_REASON_KEYS = [
