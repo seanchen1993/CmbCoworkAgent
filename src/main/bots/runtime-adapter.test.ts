@@ -5814,6 +5814,53 @@ describe("Bot steering uses the original runtime", () => {
       )
     }
   )
+  it.each(["before", "after", "withdrawn", "answered"] as const)(
+    "only skips the first welcome question for a still-queued message (%s)",
+    async (timing) => {
+      const intro: BotTask = { ...task, origin: { kind: "introduction" } }
+      const lease = port().acquire(bot, intro)!
+      let pending = true
+      const interrupt = vi.fn(() => true)
+      fixture.start.mockImplementationOnce(async (_request, _delivery, context) => {
+        const publish = fixture.subscribeQuestion.mock.calls[0][0]
+        const wait = { id: "welcome-wait", kind: "user_input" as const, threadId: task.threadId }
+        await context.interactionWaitHooks!.onWaitStart(wait)
+        if (timing === "before" || timing === "withdrawn") {
+          expect(lease.skipIntroductionQuestion!(() => pending)).toBe(true)
+          expect(fixture.answerQuestion).not.toHaveBeenCalled()
+        }
+        if (timing === "withdrawn") pending = false
+
+        fixture.pendingQuestion.mockReturnValue(question)
+        publish(question)
+        if (timing === "after") expect(lease.skipIntroductionQuestion!(() => pending)).toBe(true)
+        await context.interactionWaitHooks!.onWaitEnd(wait)
+        const skipped = timing === "before" || timing === "after"
+        if (skipped) {
+          expect(fixture.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+            { requestId: question.requestId, answers: {}, ignored: true },
+            { notifyRenderer: true, reason: "已发送消息，跳过开始引导。" }
+          )
+        } else {
+          const nextQuestion = { ...question, requestId: "follow-up" }
+          fixture.pendingQuestion.mockReturnValue(nextQuestion)
+          publish(nextQuestion)
+          expect(lease.skipIntroductionQuestion!(() => true)).toBe(false)
+          expect(fixture.answerQuestion).not.toHaveBeenCalled()
+        }
+        context.onModelRequestState!(interrupt)
+        expect(interrupt).toHaveBeenCalledTimes(skipped ? 1 : 0)
+        context.onRunTerminated?.({ outcome: "success", code: "normal" })
+        return { completion: Promise.resolve() }
+      })
+
+      expect((await lease.execute(new AbortController().signal, vi.fn())).state).toBe(
+        timing === "before" || timing === "after" ? "superseded" : "completed"
+      )
+      lease.release()
+      expect(fixture.unsubscribeQuestion).toHaveBeenCalledOnce()
+    }
+  )
   it("keeps forwarded work context queued until the existing question is answered", async () => {
     const source: BotTask = { ...task, workId: "work", origin: { kind: "work", sourceTaskId: "main" } }
     const forwarded = { ...source, id: "forwarded", requestId: "forwarded", message: "Additional context" }

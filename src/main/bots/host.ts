@@ -110,6 +110,8 @@ export interface BotRunLease {
   steer?(task: BotTask, beforeInject: () => boolean, stillAllowed?: () => boolean): Promise<boolean | { rejected: true }>
   /** Move past an obsolete group question without answering it or cancelling detached work. */
   dismissQuestion?(): void
+  /** End the welcome question so a newly accepted private message can run on its own. */
+  skipIntroductionQuestion?(stillPending: () => boolean): boolean
   /** Yield at a model boundary; keep background-task ownership separate from private input. */
   yieldToUser?(stillPending: () => boolean): void
   execute(
@@ -2641,6 +2643,22 @@ export class LocalBotHost {
     // Automatic results wait for the conversation lease. Never inject or yield
     // the active user turn, even when its runtime is ready to accept steer.
     if (task.origin.kind === "work_result") return
+    if (task.state === "queued" && task.origin.kind === "user" && !task.workId && !task.mockSource) {
+      const introduction = [...this.active.values()].find(({ task: activeTask }) =>
+        activeTask.origin.kind === "introduction" &&
+        activeTask.botId === task.botId && activeTask.threadId === task.threadId
+      )
+      // A first message (including /skill) stays in the inbox until the welcome
+      // run releases it. A withdrawn message cannot skip a question shown later.
+      if (introduction?.lease.skipIntroductionQuestion?.(() =>
+        !this.stopping && !this.faulted && !introduction.controller.signal.aborted &&
+        this.active.get(introduction.task.id) === introduction &&
+        this.store.pendingTasksForThread(task.threadId).some(pending =>
+          pending.botId === task.botId && pending.state === "queued" &&
+          pending.origin.kind === "user" && !pending.workId && !pending.mockSource
+        )
+      )) return
+    }
     if (task.origin.kind === "user" && task.origin.explicitSkill) return
     const controlToken = task.workId ? this.store.workDispatchToken(task.id) : "bot"
     if (controlToken === null) return

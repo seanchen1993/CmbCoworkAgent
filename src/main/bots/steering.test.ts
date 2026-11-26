@@ -32,6 +32,7 @@ function fixture() {
   let waiting!: (value: boolean) => void
   const yieldToUser = vi.fn()
   const dismissQuestion = vi.fn()
+  const skipIntroductionQuestion = vi.fn<NonNullable<BotRunLease["skipIntroductionQuestion"]>>(() => false)
   const acquire = vi.fn<BotRunPort["acquire"]>(() => {
     if (!first) return null
     first = false
@@ -43,6 +44,7 @@ function fixture() {
       steer,
       yieldToUser,
       dismissQuestion,
+      skipIntroductionQuestion,
       release: vi.fn()
     }
   })
@@ -65,6 +67,7 @@ function fixture() {
     onSettled,
     yieldToUser,
     dismissQuestion,
+    skipIntroductionQuestion,
     wait: (value: boolean) => waiting(value)
   }
 }
@@ -453,6 +456,37 @@ describe("Bot messages during a user run", () => {
     f.finish({ state: "completed", result: "Actual result" })
     await vi.waitFor(() => expect(f.store.getTask(child.id).state).toBe("completed"))
     expect(f.acquire).toHaveBeenCalledOnce()
+  })
+  it.each([false, true])("starts the first message as its own turn after skipping the welcome (skill=%s)", async (withSkill) => {
+    const f = fixture()
+    f.host.introduce(f.bot.id)
+    await vi.waitFor(() => expect(f.acquire).toHaveBeenCalledOnce())
+    const intro = f.acquire.mock.calls[0][1]
+    f.host.onSteeringReady(intro.id)
+    f.wait(true)
+    f.skipIntroductionQuestion.mockImplementation((stillPending) => {
+      expect(stillPending()).toBe(true)
+      f.wait(false)
+      f.finish({ state: "superseded", result: "" })
+      return true
+    })
+    const execute = vi.fn(async () => ({ state: "completed" as const, result: "实际消息已处理" }))
+    f.acquire.mockReturnValue({ execute, release: vi.fn() })
+    const explicitSkill = withSkill ? { name: "review", path: "/registered/review/SKILL.md" } : undefined
+    const input = await f.host.sendDesktopMessage({
+      botId: f.bot.id,
+      requestId: "first-user",
+      message: "帮我检查这份报告",
+      explicitSkill
+    })
+
+    await vi.waitFor(() => expect(f.store.getTask(input.id).state).toBe("completed"))
+    expect(f.store.getTask(intro.id).state).toBe("superseded")
+    expect(f.store.getTask(input.id).injectedInto).toBeUndefined()
+    expect(f.store.getTask(input.id).origin).toEqual({ kind: "user", ...(explicitSkill ? { explicitSkill } : {}) })
+    expect(f.skipIntroductionQuestion).toHaveBeenCalledOnce()
+    expect(f.steer).not.toHaveBeenCalled()
+    expect(execute).toHaveBeenCalledOnce()
   })
   it("offers early arrivals when the original runtime is ready without polling", async () => {
     const f = fixture()

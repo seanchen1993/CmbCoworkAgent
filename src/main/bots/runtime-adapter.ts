@@ -679,6 +679,20 @@ export function createLocalBotRunPort(
       let transferredCommand = false
       let stopQuestionCapture = (): void => {}
       const approvalRequestIds = new Set<string>()
+      const isIntroduction = task.origin.kind === "introduction" && !task.mockSource && !task.workId
+      let introductionQuestionId: string | undefined
+      let introductionInputPending: (() => boolean) | undefined
+      const dismissIntroductionQuestion = (): void => {
+        if (dismissedQuestion || !introductionQuestionId || !introductionInputPending?.()) return
+        const lease = getLocalThreadRunLease(task.threadId)
+        const question = getPendingUserInputForThread(task.threadId)
+        if (lease?.owner !== "bot" || lease.runId !== task.id ||
+            question?.requestId !== introductionQuestionId) return
+        dismissedQuestion = submitUserInputResponse(
+          { requestId: introductionQuestionId, answers: {}, ignored: true },
+          { notifyRenderer: true, reason: "已发送消息，跳过开始引导。" }
+        )
+      }
       const tryYield = (): void => {
         if (
           !canDeferBotTask(task) ||
@@ -693,6 +707,15 @@ export function createLocalBotRunPort(
       return {
         approvalRequestIds,
         notificationTerminal: () => runtimeCancelled ? { outcome: "error", code: "cancelled" } : terminal,
+        skipIntroductionQuestion(stillPending) {
+          if (!isIntroduction || supplementalMessages.size || !stillPending()) return false
+          if (dismissedQuestion) return true
+          if (introductionQuestionId &&
+              getPendingUserInputForThread(task.threadId)?.requestId !== introductionQuestionId) return false
+          introductionInputPending = stillPending
+          dismissIntroductionQuestion()
+          return true
+        },
         dismissQuestion() {
           if (
             !botTaskGroupId(task) ||
@@ -880,6 +903,7 @@ export function createLocalBotRunPort(
                   signal.aborted ||
                   superseded ||
                   yielded ||
+                  introductionInputPending?.() ||
                   supplementalMessages.size > 0
                 )
                   return false
@@ -1123,6 +1147,13 @@ export function createLocalBotRunPort(
             stopQuestionCapture = subscribePendingUserInput((request) => {
               if (request.threadId === task.threadId)
                 getHost().recordGroupQuestion(task.id, request)
+            })
+          else if (isIntroduction)
+            stopQuestionCapture = subscribePendingUserInput((request) => {
+              if (request.threadId !== task.threadId || request.kind || introductionQuestionId ||
+                  supplementalMessages.size || signal.aborted) return
+              introductionQuestionId = request.requestId
+              dismissIntroductionQuestion()
             })
           const toolConcurrencyQueueId = groupId
             ? `bot-group:${JSON.stringify([groupId, bot.id])}`
