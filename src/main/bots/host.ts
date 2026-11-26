@@ -1533,7 +1533,8 @@ export class LocalBotHost {
     this.requireRunning()
     const task = this.store.getTask(taskId)
     if (task.state !== "running") throw new BotError("CONFLICT", "执行已结束，不能继续交付附件")
-    if (task.workId && this.store.workResultReviewActiveForExecution(task.id)) return
+    // Independent tasks retain candidates. Only the result settlement may enqueue their attachments.
+    if (task.workId) return
     this.updateImState(() => this.store.im.publishFiles(task, callId, files))
   }
   browserHelpNotice(taskId: string, help: import("./browser").BotBrowserHelp, active: boolean): void {

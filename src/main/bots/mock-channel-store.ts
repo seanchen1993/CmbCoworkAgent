@@ -1,5 +1,5 @@
 import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
-import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
+import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createHash, randomUUID } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type { BotStore } from "./store"
@@ -931,14 +931,14 @@ export class BotMockChannelStore {
     // An unknown receipt must retain its original delivery identity, not be resent.
     const pendingFiles = files?.map((file, index) => ({ file, callId: review?.callIds[index] }))
       .filter(({ file }) => !review?.previousFiles.some(previous => {
-        if (JSON.stringify(previous.file) !== JSON.stringify(file)) return false
+        if (!sameBotDeliveredFile(previous.file, file)) return false
         const row = this.rows(`SELECT files_json FROM bot_mock_outbox WHERE id=? AND bot_id=?
           AND binding_id=? AND grant_version=? AND conversation_id=?
           AND state IN ('pending','sending','accepted','sent','unknown')
           AND file_delivery_id IS NOT NULL`,
           [previous.outboxId, task.botId, binding.id, binding.grantVersion, String(convo.id)])[0]
         const delivered = row && parseBotFileDelivery(row.files_json)
-        return delivered?.length === 1 && JSON.stringify(delivered[0]) === JSON.stringify(file)
+        return delivered?.length === 1 && sameBotDeliveredFile(delivered[0], file)
       }))
     if (review) {
       // The publication is already acknowledged in the caller's transaction.
@@ -1090,15 +1090,17 @@ ${help.instruction.slice(0, 500)}
     )
     // A resumed review can retry a known failed delivery. The original card
     // must show that latest attempt, not offer a retry for its superseded one.
-    const latest = new Map<string, Record<string, unknown>>()
-    for (const row of rows) {
-      if (!String(row.delivery_kind).startsWith("file:legacy:")) continue
-      const key = String(row.files_json)
-      if (Number(latest.get(key)?.insertion_order ?? -1) < Number(row.insertion_order)) latest.set(key, row)
-    }
-    return rows.filter(row => !String(row.delivery_kind).startsWith("file:legacy:") || latest.get(String(row.files_json)) === row)
-      .map((row) => this.fileStatus(row))
-      .filter((row): row is BotFileDeliveryStatus => Boolean(row))
+    const latest = new Map<string, number>()
+    const attempts = rows.flatMap(row => {
+      const status = this.fileStatus(row)
+      if (!status) return []
+      // fileStatus parses legacy and current JSON into the same field order.
+      const key = String(row.delivery_kind).startsWith("file:legacy:") ? JSON.stringify(status.file) : status.id
+      const order = Number(row.insertion_order)
+      latest.set(key, Math.max(latest.get(key) ?? -1, order))
+      return [{ key, order, status }]
+    })
+    return attempts.filter(item => latest.get(item.key) === item.order).map(item => item.status)
   }
   private retrying(row: Record<string, unknown>): boolean {
     return (row.state === "pending" || row.state === "sending") &&

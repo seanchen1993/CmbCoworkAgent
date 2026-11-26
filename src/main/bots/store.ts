@@ -121,7 +121,7 @@ import {
   BOT_WORK_RESULT_REPAIR_LIMIT,
   BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT,
   BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT,
-  BOT_WORK_RESULT_INTERRUPTED_ATTACHMENT_LIMIT,
+  requestedWorkFiles,
   BOT_WORK_RESULT_SERVICE_LIMIT,
   BOT_WORK_RESULT_COMMAND_EVIDENCE_BASE,
   BOT_WORK_RESULT_COMMAND_EVIDENCE_EXTRA,
@@ -151,6 +151,7 @@ import {
   parseBotOutputFiles,
   parseBotFileDelivery,
   mergeBotDeliveryFiles,
+  sameBotDeliveredFile,
   type BotDeliveredFile
 } from "../../shared/bots/file-delivery"
 import {
@@ -6928,8 +6929,19 @@ export class BotStore {
       }
       const body = result ? splitBotInlineReasoning(result).body : undefined
       const silentFinal = isBotRoutineSilent(body)
+      // Legacy terminals share the same release boundary as a reviewed result. Retaining a
+      // worker's file, including a skill's intermediate output, never grants permission to send it.
+      const origin = priorTask.origin
+      const delivery = origin.kind === "work" && origin.dispatch !== "repair" ? origin.delivery
+        : origin.kind === "schedule" && origin.explicitSkill ? origin.delivery : undefined
+      const held = Boolean(priorTask.workId && (delivery?.confirmBeforeSending || delivery?.review || (origin.kind === "work" && origin.dispatch === "repair")))
+      const publicFiles = !priorTask.workId ? files
+        : !held && state === "completed" && !inputRejected && !priorTask.injectedInto &&
+          files?.length && delivery?.requiredFiles?.length &&
+          !this.rows("SELECT 1 FROM bot_tasks WHERE injected_into=? LIMIT 1", [id]).length
+          ? requestedWorkFiles(files, delivery.requiredFiles, file => file) : undefined
       const visibleResult =
-        files?.length && silentFinal ? files.map((file) => file.name).join("、") : body
+        publicFiles?.length && silentFinal ? publicFiles.map(file => file.name).join("、") : body
       const task = this.transition(id, state, error)
       if (!alreadySettled) this.recordWorkResultCallbackSource(task)
       if (STOPPED_REPLY_SOURCES.includes(state)) this.cancelQueuedReplyTurns(task)
@@ -6974,11 +6986,11 @@ export class BotStore {
           isRetryableApiError(cause) ? "可以稍后重试，详情请在 App 查看。" : undefined
         )
       }
-      if (task.mockSource && !reviewExecution && !alreadySettled && !silentCompletion) {
-        const held = task.origin.kind === "work" && Boolean(task.origin.delivery)
+      const quietDelivery = silentCompletion || (state === "completed" && silentFinal && !publicFiles?.length)
+      if (task.mockSource && !reviewExecution && !alreadySettled && !quietDelivery) {
         if (!held || ["failed", "interrupted", "outcome_unknown"].includes(state)) {
           const reply = held ? `任务${botTaskStateLabel(state)}，请在原任务查看详情。` : imReplyText
-          this.external(task.mockSource).settle(task, state, reply, held ? undefined : files, dispatchAcknowledged)
+          this.external(task.mockSource).settle(task, state, reply, held ? undefined : publicFiles, dispatchAcknowledged)
         }
       }
       const silentDiscussion =
@@ -7069,10 +7081,10 @@ export class BotStore {
         this.recordWorkResult(task, visibleResult, files, !inputRejected && !(priorTask.state === "queued" && state === "failed"))
       if (
         !alreadySettled &&
-        !silentCompletion && !reviewExecution &&
+        !quietDelivery && !reviewExecution &&
         ["completed", "failed", "cancelled", "interrupted", "outcome_unknown"].includes(state)
       )
-        this.mirrorPersonalResult(task, imReplyText, files)
+        this.mirrorPersonalResult(task, imReplyText, publicFiles)
       let replyOrigin = task.origin.kind === "bot" ? task.origin : this.workflowHandoffSource(task, state === "interrupted" || state === "cancelled")?.origin
       if (replyOrigin?.kind !== "bot") return
       // A delivered physical turn owns its receipt ID permanently. Later branch
@@ -7542,7 +7554,7 @@ export class BotStore {
         if (!files) throw new BotError("INVALID_INPUT", "本轮正式交付的快照引用无效")
         const incoming = files.map((file, fileIndex) => ({ sourceTaskId: taskId, callId: input.callId!, fileIndex, file }))
         const previous = old.deliveries.filter(item => item.callId === input.callId)
-        if (previous.length && JSON.stringify(previous.map(item => item.file)) !== JSON.stringify(files))
+        if (previous.length && (previous.length !== files.length || previous.some((item, index) => !sameBotDeliveredFile(item.file, files[index]))))
           throw new BotError("CONFLICT", "工具调用已记录不同交付版本")
         if (!previous.length) old.deliveries.push(...incoming)
       }
@@ -7928,11 +7940,17 @@ export class BotStore {
       }))
     const retained = [...this.retainedWorkReviewAttachments(work, review, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT + 1)]
     const preview = retained.slice(0, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT)
+    const combined = this.combinedEvidence(work, review)
+    const combinedFiles = combined.flatMap(member => {
+      const owner = { workId: member.work.id, threadId: member.work.threadId, incarnation: member.review.incarnation }
+      return [...this.retainedWorkReviewAttachments(member.work, member.review)].map(item => ({ ...item, owner }))
+    })
     return {
-      work, delivery: review.delivery, selectionReason: review.selectionReason,
+      work, delivery: review.delivery && { ...review.delivery, requiredFiles: this.reviewRequiredFiles(review) }, selectionReason: review.selectionReason,
       retainedFiles: { names: preview.map(item => item.file.name), hasMore: retained.length > preview.length },
       missingFiles: review.delivery?.requiredFiles?.length ? this.missingWorkResultFiles(work, review) : undefined,
-      combinedResults: this.combinedEvidence(work, review).map(member => ({ title: member.work.title,
+      combinedFiles,
+      combinedResults: combined.map(member => ({ workId: member.work.id, title: member.work.title,
         state: member.outcome.state, selectionReason: member.review.selectionReason,
         missingFiles: member.review.delivery?.requiredFiles?.length ? this.missingWorkResultFiles(member.work, member.review) : undefined,
         text: member.outcome.text.slice(0, 4000),
@@ -8114,14 +8132,6 @@ export class BotStore {
       const delivered = new Set(review.interimFiles)
       publication.attachments = publication.attachments.filter(item => !delivered.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
     }
-    if (review.combined?.length && result.kind !== "blocked" && result.kind !== "interrupted") {
-      for (const member of this.combinedEvidence(work, review)) {
-        if (member.review.selectionReason) continue
-        for (const item of this.retainedWorkReviewAttachments(member.work, member.review))
-          publication.attachments.push({ ...item, owner: { workId: member.work.id, threadId: member.work.threadId,
-            incarnation: member.review.incarnation } })
-      }
-    }
     const origin: BotWorkResultOrigin = {
       kind: "work_result", workId: work.id, workThreadId: work.threadId, workTitle: "原任务",
       executionTaskId: review.executionTaskId, executionState: review.outcome?.state ?? "interrupted",
@@ -8177,35 +8187,28 @@ export class BotStore {
     responseMessageId?: string,
     serviceIds?: string[]
   ) {
-    // The parent supplies the wording. A normal handoff still carries every
-    // current formal file, even when the bounded model input only names a subset.
-    if (responseMessageId && review.delivery) {
-      const attachments = [...this.retainedWorkReviewAttachments(work, review)].reverse()
-      return this.queueWorkReviewPublication(work, review, { kind, summary, attachments }, undefined, responseMessageId, serviceIds)
-    }
-    const attachments: BotWorkResultAttachment[] = []
-    const moreAttachments = this.collectWorkReviewPublicationAttachments(
-      work, review, attachments, responseMessageId ? BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT : BOT_WORK_RESULT_INTERRUPTED_ATTACHMENT_LIMIT)
-    return this.queueWorkReviewPublication(work, review, { kind, summary, attachments, ...(moreAttachments ? { moreAttachments } : {}) }, undefined, responseMessageId, serviceIds)
+    return this.queueWorkReviewPublication(work, review, { kind, summary, attachments: [] }, undefined, responseMessageId, serviceIds)
   }
 
-  /** The original task retains any files beyond the publication's own limit. */
-  private collectWorkReviewPublicationAttachments(
-    work: BotWorkItem, review: BotWorkResultReviewRecord, attachments: BotWorkResultAttachment[], limit: number
-  ): BotWorkResultPublication["moreAttachments"] {
-    const selectedPaths = new Set(attachments.map(item => item.file.filePath))
-    let more: BotWorkResultPublication["moreAttachments"]
-    for (const item of this.retainedWorkReviewAttachments(work, review)) {
-      if (selectedPaths.has(item.file.filePath)) continue
-      if (attachments.length < limit) {
-        attachments.push(item)
-      } else {
-        more ??= { count: 0 }
-        more.count++
-        if (item.assistantMessageId) more.messageId ??= item.assistantMessageId
-      }
+  /** A later user instruction supersedes the earlier dispatch's file requirements. */
+  private reviewRequiredFiles(review: BotWorkResultReviewRecord): string[] | undefined {
+    if (!review.commandScopeId || !review.delivery?.requiredFiles?.length) return review.delivery?.requiredFiles
+    const current = this.getTask(review.commandScopeId).origin
+    return current.kind === "work" && current.dispatch === "follow_up" ? current.delivery?.requiredFiles : undefined
+  }
+
+  private dispatchSelectedFiles(work: BotWorkItem, review: BotWorkResultReviewRecord): BotWorkResultAttachment[] {
+    if (review.selectionReason) return []
+    return requestedWorkFiles(this.retainedWorkReviewAttachments(work, review), this.reviewRequiredFiles(review), item => item.file)
+  }
+
+  private defaultWorkResultFiles(work: BotWorkItem, review: StoredWorkResultReview): BotWorkResultAttachment[] {
+    const files = this.dispatchSelectedFiles(work, review)
+    for (const member of this.combinedEvidence(work, review)) {
+      const owner = { workId: member.work.id, threadId: member.work.threadId, incarnation: member.review.incarnation }
+      for (const item of this.dispatchSelectedFiles(member.work, member.review)) files.push({ ...item, owner })
     }
-    return more
+    return files
   }
 
   /** An inspected receipt may justify one service independently of the report. */
@@ -8286,6 +8289,7 @@ export class BotStore {
     const attachments = selected.map(ref => {
       const execution = context.evidence.find(item => item.taskId === ref.sourceTaskId)
       const attachment = execution?.deliveries.find(item => item.callId === ref.callId && item.fileIndex === ref.fileIndex)
+        ?? context.combinedFiles.find(item => item.sourceTaskId === ref.sourceTaskId && item.callId === ref.callId && item.fileIndex === ref.fileIndex)
       if (!attachment?.file.attachmentPath)
         throw new BotError("CONFLICT", "成果附件版本已失效或不属于当前核查")
       return { ...attachment, ...(execution?.finalMessageId ? { finalMessageId: execution.finalMessageId } : {}) }
@@ -8381,13 +8385,10 @@ export class BotStore {
               ? ["完整结果请查看原任务。"] : [])
           ].join("\n\n")
           const kind = context.outcome.state === "completed" ? "reported" : "blocked"
-          const attachments = response?.filesSelected ? this.selectedWorkResultAttachments(context, selected) : review.selectionReason ? [] : undefined
-          const moreAttachments = attachments?.length === BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT
-            ? this.collectWorkReviewPublicationAttachments(work, review, attachments, BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT) : undefined
-          const publication = attachments
-            ? this.queueWorkReviewPublication(work, review, { kind, summary, attachments,
-                ...(moreAttachments ? { moreAttachments } : {}) }, undefined, response?.messageId, response?.serviceIds)
-            : this.queueUnverifiedWorkReviewPublication(work, review, kind, summary, response?.messageId, response?.serviceIds)
+          const attachments = response?.filesSelected ? this.selectedWorkResultAttachments(context, selected)
+            : response && kind === "reported" ? this.defaultWorkResultFiles(work, review) : []
+          const publication = this.queueWorkReviewPublication(work, review, { kind, summary, attachments }, undefined,
+            response?.messageId, response?.serviceIds)
           this.saveWorkResultReview(work.id, { ...review, phase: "settled" })
           return { state: "publish", publication }
         }
@@ -8426,17 +8427,11 @@ export class BotStore {
           servicesValid: boolean): BotWorkResultPublicationChoice => {
           if (selected.length !== (decision.attachments?.length ?? 0))
             throw new BotError("INVALID_INPUT", "成果附件选择无效")
-          const attachments = this.selectedWorkResultAttachments(context, selected)
-          // An explicit smaller selection can intentionally exclude files. Show
-          // the historical remainder when either publication limit was reached.
-          const moreAttachments = decision.attachments === undefined || attachments.length === BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT
-            ? this.collectWorkReviewPublicationAttachments(work, review, attachments, decision.attachments === undefined
-              ? BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT : BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT)
-            : undefined
+          const attachments = decision.attachments === undefined && decision.kind === "ready"
+            ? this.defaultWorkResultFiles(work, review) : this.selectedWorkResultAttachments(context, selected)
           const canPublish = servicesValid || decision.kind !== "ready"
           const stoppedDependency = !canPublish && !this.workResultServicesAvailable(work, decision, false)
           return { kind: canPublish ? decision.kind : "blocked", attachments,
-            ...(moreAttachments ? { moreAttachments } : {}),
             summary: !canPublish ? "本轮所需服务已结束、尚无有效就绪证据或未明确选择，已保留的成果请在原任务查看。"
               : servicesValid ? decision.summary : `${decision.summary}\n\n部分原服务仍待核验。`,
             ...(decision.serviceIds ? { serviceIds: decision.serviceIds } : {}),
@@ -8516,8 +8511,8 @@ export class BotStore {
           review.delivery.review || review.selectionReason)
         throw new BotError("CONFLICT", "本次请求需要保留成果，稍后随最终结果交付。")
       const seen = new Set(review.interimFiles)
-      const attachments = this.workResultExecutionEvidence(task).deliveries.filter(item => item.callId === callId &&
-        item.file.attachmentPath && !seen.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
+      const attachments = this.dispatchSelectedFiles(work, review).filter(item => item.sourceTaskId === task.id &&
+        item.callId === callId && !seen.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
       if (!attachments.length) return
       this.queueWorkReviewPublication(work, review, { kind: "reported", summary: "初稿已准备好，供你先看。", attachments },
         undefined, undefined, undefined, callId)
@@ -8623,7 +8618,8 @@ export class BotStore {
   }
 
   private missingWorkResultFiles(work: BotWorkItem, review: BotWorkResultReviewRecord): string[] {
-    const required = new Set(review.delivery?.requiredFiles)
+    const required = new Set(this.reviewRequiredFiles(review))
+    if (!required.size) return []
     for (const item of this.retainedWorkReviewAttachments(work, review)) {
       required.delete(item.file.name)
       if (!required.size) break
@@ -8671,7 +8667,7 @@ export class BotStore {
           if (source) for (const attachment of publication.attachments) {
             const index = prior.attachments.findIndex(item => item.sourceTaskId === attachment.sourceTaskId &&
               item.callId === attachment.callId && item.fileIndex === attachment.fileIndex &&
-              JSON.stringify(item.file) === JSON.stringify(attachment.file))
+              sameBotDeliveredFile(item.file, attachment.file))
             if (index >= 0) previousFiles.push({ file: attachment.file, outboxId: `im-personal-${source.id}:file:${index}` })
           }
         }
@@ -8738,7 +8734,7 @@ export class BotStore {
       return true
     }
     if (task.origin.kind === "schedule" && silentFinal && task.state === "completed" &&
-        !review.delivery?.requiredFiles?.length && !this.workResultExecutionEvidence(task).deliveries.length) {
+        !this.reviewRequiredFiles(review)?.length && !this.workResultExecutionEvidence(task).deliveries.length) {
       this.retireWorkResultReview(work.id)
       return false
     }

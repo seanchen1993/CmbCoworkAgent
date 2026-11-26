@@ -1,4 +1,5 @@
 import { tool } from "langchain"
+import { BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT } from "./work-result-settlement"
 import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
@@ -47,8 +48,8 @@ export function createBotWorkTools(
   const delivery = z.object({
     review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or one synthesis across sibling tasks in this dispatch."),
     confirmBeforeSending: z.boolean().optional().describe("The requester wants to approve the output before publication."),
-    requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Explicitly required attachment filenames, without directories."),
-    allowInterim: z.boolean().optional().describe("The user explicitly asked for a draft delivery before the final version.")
+    requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Filenames the requester actually needs as deliverables, without directories. Omit for a diagnosis, advice, or a skill's working files."),
+    allowInterim: z.boolean().optional().describe("The user explicitly asked for an early draft. Include the authorized draft filename in requiredFiles.")
   }).strict().optional().describe("Original user's delivery requirements. Ordinary worker self-checks do not need independent review.")
   const remainingRequest = z.string().trim().optional().describe("Only if the user also asked for another immediate answer or destination, copy that separate instruction verbatim from their message. A paraphrase is ignored. Returning the assigned result or attachment to this chat is already included; omit this field.")
   const confirmation = z.object({
@@ -657,7 +658,7 @@ export function createBotWorkResultTools(
       tool(async (input, config) => invoke("bot_work_result_select_files", config, () => {
         const access = evidence()
         access.current()
-        const references = input.evidenceIds.map(id => access.reader.reference(id))
+        const references = access.reader.references(input.evidenceIds)
         if (references.some(item => item.kind !== "snapshot") ||
             new Set(references.map(item => item.fileId)).size !== references.length)
           throw new Error("请选择同一成果的一个正式版本。")
@@ -666,8 +667,8 @@ export function createBotWorkResultTools(
         return { selected: references.map(item => ({ id: item.id, name: item.label })) }
       }), {
         name: "bot_work_result_select_files", metadata,
-        description: "Only when the latest admitted request needs a particular retained version or a different file selection: select exact snapshot IDs from this result's catalogue for the normal final report. [] explicitly sends no files. Otherwise the Host forwards current formal attachments automatically. Selection neither rereads nor regenerates files, and does not claim their contents were verified.",
-        schema: z.object({ evidenceIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(8) }).strict()
+        description: "Choose the final attachments the latest user request calls for, by evidenceId from the returned file choices or the catalogue. A selection replaces the previous one. Use [] to explicitly send only the answer. With no selection, only unambiguous final filenames already chosen by the parent at dispatch may be sent. Keep skill working files in the task. Selecting a snapshot does not reread or regenerate it.",
+        schema: z.object({ evidenceIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT) }).strict()
       }),
       tool(async (input, config) => invoke("bot_work_result_keep_service", config, () => {
         const access = evidence()

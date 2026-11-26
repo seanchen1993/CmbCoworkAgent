@@ -480,7 +480,7 @@ it.each(["ordinary", "other-output", "large", "missing", "available"] as const)(
     const host = { workResultReview: () => ({ ...context(), services: { items: [] },
       delivery: { review: condition === "ordinary" ? undefined : "independent",
         requiredFiles: [condition === "other-output" ? "requested.md" : file.name] },
-      defaultAttachments: [ref], evidence: [{ taskId: "exec", threadId: work.threadId, deliveries: [{ ...ref, file }] }] })
+      retainedFiles: { names: [file.name], hasMore: false }, defaultAttachments: [ref], evidence: [{ taskId: "exec", threadId: work.threadId, deliveries: [{ ...ref, file }] }] })
     } as unknown as LocalBotHost
     claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
     const access = createWorkResultEvidenceAccess(host, bot, task, new AbortController().signal)

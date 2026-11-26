@@ -97,8 +97,8 @@ describe("private work result settlement", () => {
     expect(f.store.getWorkResultPublication(packets[0].id)).toMatchObject({ summary: "全天共 11 件。", responseMessageId: "parent-final" })
   })
 
-  it("bounds the parent's receipt preview while delivering every current file with its reply", () => {
-    const f = dispatched({})
+  it("bounds the parent's receipt preview while delivering all twenty explicitly requested files", () => {
+    const f = dispatched({ requiredFiles: Array.from({ length: 20 }, (_, i) => `part-${i}.md`) })
     const files = Array.from({ length: 20 }, (_, i) => ({
       name: `part-${i}.md`, filePath: `/work/part-${i}.md`, attachmentPath: `/saved/part-${i}.md`, size: 8
     }))
@@ -115,6 +115,27 @@ describe("private work result settlement", () => {
     expect(result.state).toBe("publish")
     if (result.state === "publish") expect(result.publication.attachments.map(a => a.file)).toEqual(files)
   })
+
+  it.each(["advice", "ambiguous name", "decline", "select version"] as const)(
+    "keeps skill working files private and respects the parent's final choice (%s)", scenario => {
+      const f = dispatched(scenario === "advice" ? {} : { requiredFiles: ["report.md"] })
+      const notes = { name: "notes.md", filePath: "/work/notes.md", attachmentPath: "/saved/notes.md", size: 3 }
+      const final = { name: "report.md", filePath: "/work/final/report.md", attachmentPath: "/saved/approved/report.md", size: 4 }
+      const draft = { ...final, filePath: "/work/draft/report.md", attachmentPath: "/saved/draft/report.md" }
+      const candidates = scenario === "advice" ? [notes] : scenario === "decline" ? [notes, final] : [notes, draft, final]
+      f.store.recordWorkResultEvidence(f.task.id, { callId: "files", assistantMessageId: "card", files: candidates })
+      f.store.settle(f.task.id, "completed", null, "The caller submitted an empty batch.")
+      const report = privateReview(f.store)
+      expect(f.store.getWorkResultReview(report.id)?.evidence[0].deliveries.map(d => d.file)).toEqual(candidates)
+      const selected = scenario === "select version" ? [{ sourceTaskId: f.task.id, callId: "files", fileIndex: 2 }] : []
+      const receipt = f.store.commitWorkResultReview(report.id, null, selected, [], undefined, {
+        messageId: "answer", finalText: "调用方传入空批次。", ...(scenario === "decline" || selected.length ? { filesSelected: true } : {})
+      })
+      expect(receipt).toMatchObject({ state: "publish", publication: {
+        summary: "调用方传入空批次。", attachments: scenario === "select version" ? [{ file: final }] : []
+      } })
+    }
+  )
 
   it("respects a declined confirmation after restart and never queues the frozen file", () => {
     const f = dispatched({ confirmBeforeSending: true })
@@ -159,9 +180,9 @@ describe("private work result settlement", () => {
   })
 
   it.each([false, true])("sends an authorized draft once and only attaches a changed final version (changed=%s)", changed => {
-    const f = dispatched({ allowInterim: true })
+    const f = dispatched({ allowInterim: true, requiredFiles: ["report.md"] })
     const draft = { name: "report.md", filePath: "/work/report.md", attachmentPath: "/saved/v1/report.md", size: 8 }
-    f.store.recordWorkResultEvidence(f.task.id, { callId: "draft", files: [draft], assistantMessageId: "draft-message" })
+    f.store.recordWorkResultEvidence(f.task.id, { callId: "draft", files: [draft, { ...draft, name: "scratch.md", filePath: "/work/scratch.md" }], assistantMessageId: "draft-message" })
     f.store.markWorkDelivery(f.task.id, "draft", { interim: true })
     f.store.markWorkDelivery(f.task.id, "draft", { interim: true })
     f.store.flushReplies()
@@ -183,7 +204,7 @@ describe("private work result settlement", () => {
     expect(notices(f.store).filter(item => item.origin.kind === "work_result" && item.origin.review?.phase === "publish")).toHaveLength(2)
   })
 
-  it("combines only sibling tasks from the same request in one reviewed result", () => {
+  it.each(["both", "sibling only", "none"] as const)("combines sibling results with the parent selection %s", mode => {
     const f = fixture()
     const parent = f.store.enqueue({ botId: f.bot.id, requestId: "combine", message: "Give me one combined result" })
     f.store.transition(parent.id, "running")
@@ -204,9 +225,11 @@ describe("private work result settlement", () => {
     }
     const review = privateReview(f.store)
     expect(f.store.getWorkResultReview(review.id)?.combinedResults).toMatchObject([{ text: "Conclusion 1" }])
-    const result = f.store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "summary", finalText: "Both conclusions" })
+    const candidates = children.map((child, i) => ({ sourceTaskId: child.task.id, callId: `result-${i}.md`, fileIndex: 0 }))
+    const selection = mode === "both" ? candidates : mode === "sibling only" ? candidates.slice(1) : []
+    const result = f.store.commitWorkResultReview(review.id, null, selection, [], undefined, { messageId: "summary", finalText: "Both conclusions", filesSelected: true })
     expect(result.state).toBe("publish")
-    if (result.state === "publish") expect(result.publication.attachments.map(item => item.file.name).sort()).toEqual(["result-0.md", "result-1.md"])
+    if (result.state === "publish") expect(result.publication.attachments.map(item => item.file.name)).toEqual(selection.map(ref => ref.callId))
     f.store.flushReplies()
     expect(notices(f.store).filter(item => item.origin.kind === "work_result" && item.origin.review?.phase === "publish")).toHaveLength(1)
   })
@@ -352,7 +375,8 @@ describe("private work result settlement", () => {
     const review = f.store.getWorkResultReview(reviewTask.id)!
     expect(review.evidence[0].foregroundCommands).toEqual([{ ...foregroundCommand, observedAt: expect.any(Number) }])
     expect(review.evidence[0].deliveries).toMatchObject([{ file, assistantMessageId: "delivery-card" }])
-    expect(f.store.commitWorkResultReview(reviewTask.id, ready)).toMatchObject({ state: "publish", publication: {
+    expect(f.store.commitWorkResultReview(reviewTask.id, { ...ready, attachments: ["a".repeat(64)] },
+      [{ sourceTaskId: f.task.id, callId: "deliver-during-question", fileIndex: 0 }])).toMatchObject({ state: "publish", publication: {
       attachmentLinkVersion: 1, attachments: [{ file, assistantMessageId: "delivery-card" }]
     } })
   })
@@ -638,7 +662,7 @@ describe("private work result settlement", () => {
         executionTaskId: task.id, outcome: { state: "failed" }, evidence: [{ deliveries: [delivery] }]
       })
       const summary = "已核查正式报告，确认活动时间和地点齐全。"
-      expect(store.commitWorkResultReview(review.id, { ...ready, summary })).toMatchObject({
+      expect(store.commitWorkResultReview(review.id, { ...ready, summary, attachments: ["a".repeat(64)] }, [delivery])).toMatchObject({
         state: "publish", publication: { kind: "ready", summary, attachments: [delivery] }
       })
       store.settle(review.id, "completed", null)
@@ -857,7 +881,7 @@ describe("private work result settlement", () => {
     { kind: "blocked", omit: true },
     { kind: "needs_user", omit: true },
     { kind: "ready", omit: false }
-  ] as const)("settles $kind with formal snapshots only if the attachment selection is omitted ($omit)", ({ kind, omit }) => {
+  ] as const)("keeps unselected formal snapshots private for $kind (omitted=$omit)", ({ kind, omit }) => {
     const f = fixture()
     beginVerifiedWork(f)
     const file = { filePath: "/source/report.zip", attachmentPath: "/retained/report.zip", name: "report.zip", size: 8 }
@@ -871,7 +895,7 @@ describe("private work result settlement", () => {
     const committed = f.store.commitWorkResultReview(review.id, decision)
     expect(committed).toMatchObject({ state: "publish", publication: {
       kind,
-      attachments: omit ? [{ ...reference, file, assistantMessageId: "original-file-card" }] : []
+      attachments: []
     } })
   })
 
@@ -916,11 +940,13 @@ describe("private work result settlement", () => {
     f.store.recordWorkResultEvidence(other.task.id, {
       callId: "other-file", files: [{ ...old, attachmentPath: "/retained/other/report.zip" }]
     })
-    const committed = f.store.commitWorkResultReview(review.id, ready)
+    const decision = { ...ready, attachments: ["a".repeat(64)] }
+    const selection = [{ sourceTaskId: repair.task.id, callId: "updated-file", fileIndex: 0 }]
+    const committed = f.store.commitWorkResultReview(review.id, decision, selection)
     expect(committed).toMatchObject({ state: "publish", publication: { attachments: [{
       sourceTaskId: repair.task.id, callId: "updated-file", fileIndex: 0, assistantMessageId: "updated-file-card", file: next
     }] } })
-    expect(f.store.commitWorkResultReview(review.id, ready)).toEqual(committed)
+    expect(f.store.commitWorkResultReview(review.id, decision, selection)).toEqual(committed)
     f.store.settle(review.id, "completed", null)
     f.store.flushReplies()
     const [publication] = notices(f.store).filter(item => item.state === "queued")
@@ -1328,7 +1354,7 @@ describe("private work result settlement", () => {
     expect(f.store.getWorkResultPublication(publication.id)).toMatchObject({
       executionTaskId: receipt.id, kind: "reported",
       summary: expect.stringMatching(/原任务返回的结果[\s\S]*Original completed work/),
-      attachments: [{ sourceTaskId: f.task.id, finalMessageId: "final", file }]
+      attachments: []
     })
     expect(f.store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
     expect(f.store.acknowledgeWorkResultPublication(publication.id)).toBe(false)
@@ -1574,7 +1600,7 @@ describe("private work result settlement", () => {
     expect(reopened.getWorkResultPublication(publication.id)).toMatchObject({
       kind: "interrupted", executionTaskId: f.task.id,
       summary: "结果回传中断，已有执行记录和附件仍保留在原任务中。可以查看原任务，或在本对话说「继续处理结果」。",
-      attachments: [{ sourceTaskId: f.task.id, callId: "retained-file", file }]
+      attachments: []
     })
     // Without the Host final callback receipt, do not guess a transcript final
     // or turn a partially persisted report into a successful completion.
@@ -1756,7 +1782,7 @@ describe("private work result settlement", () => {
     const interruption = notices(store).find(item => item.state === "queued")!
     store.transition(interruption.id, "running")
     expect(store.getWorkResultPublication(interruption.id)).toMatchObject({
-      executionTaskId: task.id, kind: "interrupted", attachments: [{ file }]
+      executionTaskId: task.id, kind: "interrupted", attachments: []
     })
     expect(store.acknowledgeWorkResultPublication(interruption.id)).toBe(true)
     store.settle(interruption.id, "completed", null)
@@ -1781,7 +1807,8 @@ describe("private work result settlement", () => {
     expect(() => store.commitWorkResultReview(review.id, {
       kind: "repair", gap: "Verify report", instruction: "Run the original task again", evidenceIds: []
     })).toThrow("本次结果不能继续自动补修")
-    expect(store.commitWorkResultReview(review.id, ready).state).toBe("publish")
+    expect(store.commitWorkResultReview(review.id, { ...ready, attachments: ["a".repeat(64)] },
+      [{ sourceTaskId: task.id, callId: "deliver", fileIndex: 0 }]).state).toBe("publish")
     store.settle(review.id, "completed", null)
     store.flushReplies()
     const publication = notices(store).find(item => item.state === "queued")!
@@ -1876,8 +1903,7 @@ describe("private work result settlement", () => {
     f.store.transition(publicationTask.id, "running")
     const publication = f.store.getWorkResultPublication(publicationTask.id)!
     expect(publication.kind).toBe("blocked")
-    expect(publication.attachments).toHaveLength(1)
-    expect(publication.attachments[0]).toMatchObject({ sourceTaskId: f.task.id, file })
+    expect(publication.attachments).toEqual([])
     expect(JSON.stringify(publication)).not.toContain("PRIVATE_HOOK_DIAGNOSTIC")
     expect(f.store.acknowledgeWorkResultPublication(publicationTask.id)).toBe(true)
     f.store.settle(publicationTask.id, "completed", null)
@@ -2220,8 +2246,7 @@ describe("private work result settlement", () => {
   })
 
   function serviceResult(verified = false, amendment?: string, beforeSettle?: (f: ReturnType<typeof fixture>) => void) {
-    const f = fixture()
-    beginVerifiedWork(f)
+    const f = dispatched({ review: "independent", requiredFiles: ["report.txt"] })
     const { store, task, work, bot } = f
     store.acceptCommand(task.id, { id: "preview", threadId: work.threadId, command: "serve", cwd: "/tmp",
       startedAt: 1, notifyOnComplete: false })
@@ -2265,7 +2290,7 @@ describe("private work result settlement", () => {
     const f = serviceResult(false, "Only deliver the offline report; the preview is no longer required")
     expect(f.store.getWorkResultReview(f.review.id)?.services).toMatchObject({ items: [{ id: "preview", state: "accepted" }], truncated: false })
     expect(f.store.commitWorkResultReview(f.review.id, { ...ready, serviceIds: [] })).toMatchObject({
-      state: "publish", publication: { kind: "ready", attachments: [{ file: f.file }], serviceIds: [] }
+      state: "publish", publication: { kind: "ready", attachments: [], serviceIds: [] }
     })
     expect(f.store.getWork(f.bot.id, f.work.id).backgroundBusy).toBe(true)
     expect(f.store.getWork(f.bot.id, f.work.id).resultConclusion).toBeUndefined()
@@ -2323,7 +2348,7 @@ describe("private work result settlement", () => {
   it("blocks an amended result that still selects the unverified old service", () => {
     const f = serviceResult(false, "Keep the same preview server running")
     expect(f.store.commitWorkResultReview(f.review.id, { ...ready, serviceIds: ["preview"] })).toMatchObject({
-      state: "publish", publication: { kind: "blocked", summary: expect.stringContaining("服务"), attachments: [{ file: f.file }] }
+      state: "publish", publication: { kind: "blocked", summary: expect.stringContaining("服务"), attachments: [] }
     })
   })
 
@@ -2542,7 +2567,8 @@ describe("private work result settlement", () => {
     expect(f.store.getWorkResultReview(f.review.id)?.services?.items).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: "preview", state: "completed", ready: false })
     ]))
-    expect(f.store.commitWorkResultReview(f.review.id, { ...ready, serviceIds: ["preview"] })).toMatchObject({
+    expect(f.store.commitWorkResultReview(f.review.id, { ...ready, serviceIds: ["preview"], attachments: ["a".repeat(64)] },
+      [{ sourceTaskId: f.task.id, callId: "report", fileIndex: 0 }])).toMatchObject({
       state: "publish", publication: { kind: "blocked", attachments: [{ file: f.file }] }
     })
   })

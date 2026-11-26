@@ -787,7 +787,7 @@ describe("Bot Runtime integration", () => {
         deliveryScope: { kind: "task", threadId: source.threadId, onwardPublication: "pending_review" },
         deliveryNote: expect.stringContaining("confirms local retention")
       })
-      else expect(receipt).toBeUndefined()
+      else expect(receipt).toMatchObject({ deliveryScope: { kind: "task", threadId: source.threadId, onwardPublication: "retained" } })
       context.onFinalAssistant?.({ messageId: "real-final", finalText: "Report exists" })
       expect(context.shouldRaiseCompletionAttention?.()).toBe(!reviewExpected)
       context.onRunTerminated?.({ outcome: "success", code: "done" })
@@ -803,7 +803,7 @@ describe("Bot Runtime integration", () => {
       if (!reviewExpected) {
         expect(fixture.armResultReview).not.toHaveBeenCalled()
         expect(fixture.recordResultEvidence).not.toHaveBeenCalled()
-        expect(fixture.publishImFiles).toHaveBeenCalledWith(source.id, "delivery", [file])
+        expect(fixture.publishImFiles).not.toHaveBeenCalled()
       } else {
         expect(fixture.armResultReview).toHaveBeenCalledWith(source.id, expect.stringMatching(/^[a-f0-9]{64}$/), true)
         expect(fixture.recordResultEvidence).toHaveBeenCalledWith(source.id, { callId: "delivery", files: [file] })

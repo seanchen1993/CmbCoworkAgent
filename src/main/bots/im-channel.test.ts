@@ -630,23 +630,27 @@ describe("Bot conversation foundation", () => {
 })
 
 describe("authenticated IM on the existing Bot host", () => {
-  it.each((["dm", "group"] as const).flatMap(kind => [false, true].map(confirm => ({ kind, confirm }))))(
-    "delivers the parent summary and staged file exactly once to the originating $kind (approval=$confirm)", async ({ kind, confirm }) => {
+  it.each((["dm", "group"] as const).flatMap(kind => (["diagnosis", "report", "confirmed report"] as const).map(mode => ({ kind, mode }))))(
+    "delivers only the parent-selected result to the originating $kind ($mode)", async ({ kind, mode }) => {
+    const confirm = mode === "confirmed report"
+    const needsReport = mode !== "diagnosis"
     const f = fixture(undefined, undefined, () => false)
     const binding = await f.binding(kind), foreign = await f.binding("group")
-    await f.service.receive(f.event(binding, "source", confirm ? "Send report.md after I approve" : "Send report.md"))
+    await f.service.receive(f.event(binding, "source", confirm ? "Send report.md after I approve" : needsReport ? "Send the final report" : "排查日志，告诉我原因和建议"))
     const parent = f.store.recentTasks().find(t => t.origin.kind === "mock" && !!t.mockSource)!
     f.store.transition(parent.id, "running")
     f.store.recordPreparedInput(parent.id, parent.message)
     const { work, task } = f.store.createWork({ botId: f.bot.id, operationId: "report", title: "Report", goal: "Write report" },
-      { taskId: parent.id, key: "report", callId: "report", delivery: { confirmBeforeSending: confirm, requiredFiles: ["report.md"] } })
+      { taskId: parent.id, key: "report", callId: "report", delivery: { confirmBeforeSending: confirm, requiredFiles: confirm ? ["report.md"] : undefined } })
     f.store.transition(parent.id, "completed")
     f.store.transition(task.id, "running")
     f.store.recordPreparedInput(task.id, task.message)
     expect(f.store.armWorkResultReview(task.id, "original-incarnation", false, true)).toBe(true)
     const file = { name: "report.md", filePath: "/work/report.md", size: 8, attachmentPath: "/saved/report.md" }
-    f.store.recordWorkResultEvidence(task.id, { callId: "formal", files: [file], assistantMessageId: "card" })
-    f.store.settle(task.id, "completed", null, "Final report", [file])
+    const note = { name: "skill-notes.md", filePath: "/work/skill-notes.md", size: 4, attachmentPath: "/saved/skill-notes.md" }
+    const staged = needsReport ? [note, file] : [note]
+    f.store.recordWorkResultEvidence(task.id, { callId: "formal", files: staged, assistantMessageId: "card" })
+    f.store.settle(task.id, "completed", null, "Final report", staged)
     f.store.flushReplies()
     const publications = () => f.store.recentTasks().filter(t => t.origin.kind === "work_result")
     const report = publications().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "review")!
@@ -654,9 +658,12 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.store.im.fileStatuses(f.bot.id, work.threadId, "formal")).toEqual([])
     expect(f.service.history(f.bot.id, binding.id).items.some(i => i.text === "Final report")).toBe(false)
     f.store.transition(report.id, "running")
-    expect(f.store.getWorkResultReview(report.id)).toMatchObject({ outcome: { text: "Final report" }, retainedFiles: { names: ["report.md"] } })
-    const finalText = "本周报告已整理好，详见附件。"
-    f.store.commitWorkResultReview(report.id, null, [], [], undefined, { messageId: "parent-reply", finalText })
+    expect(f.store.getWorkResultReview(report.id)).toMatchObject({ outcome: { text: "Final report" }, retainedFiles: { names: staged.map(f => f.name).reverse() } })
+    const finalText = needsReport ? "日志报告已整理好，详见附件。" : "调用方传入空批次，建议在提交前校验。"
+    const selected = mode === "report" ? [{ sourceTaskId: task.id, callId: "formal", fileIndex: 1 }] : []
+    f.store.commitWorkResultReview(report.id, null, selected, [], undefined, {
+      messageId: "parent-reply", finalText, ...(selected.length ? { filesSelected: true } : {})
+    })
     f.store.settle(report.id, "completed", null, finalText)
     f.store.flushReplies()
     if (confirm) {
@@ -675,9 +682,9 @@ describe("authenticated IM on the existing Bot host", () => {
     f.store.transition(delivery.id, "running")
     expect(f.store.acknowledgeWorkResultPublication(delivery.id)).toBe(true)
     expect(f.store.acknowledgeWorkResultPublication(delivery.id)).toBe(false)
-    expect(f.store.im.fileStatuses(f.bot.id, work.threadId, "formal")).toHaveLength(1)
+    expect(f.store.im.fileStatuses(f.bot.id, work.threadId, "formal").map(s => s.file.name)).toEqual(needsReport ? ["report.md"] : [])
     expect(f.store.publishedWorkDelivery(f.store.getWork(f.bot.id, work.id))).toMatchObject({
-      files: [{ name: "report.md", imState: "pending" }], fileCount: 1
+      files: needsReport ? [{ name: "report.md", imState: "pending" }] : [], fileCount: needsReport ? 1 : 0
     })
     const messages = f.service.history(f.bot.id, binding.id).items.map(i => i.text)
     expect(messages).not.toContain("Final report")
@@ -4178,18 +4185,26 @@ it("rechecks saved unrelated results when IM revocation releases queued capacity
   expect(f.errors).toEqual([])
 })
 
-it.each(["dm", "group"] as const)("delivers independent-work attachments only to their original %s", async (kind) => {
+it.each((["dm", "group"] as const).flatMap(kind => [false, true].map(report => ({ kind, report }))))(
+  "filters legacy direct delivery to its original $kind (report=$report)", async ({ kind, report }) => {
   const root = await mkdtemp(join(tmpdir(), "im-work-file-"))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   const filePath = join(root, "任务成果.xlsx")
   await writeFile(filePath, "verified task bytes")
   const { snapshotBotDeliveryFile } = await import("./file-copy")
   const file = { name: "任务成果.xlsx", filePath, ...await snapshotBotDeliveryFile(root, filePath, new AbortController().signal) }
+  const notePath = join(root, "notes.md")
+  await writeFile(notePath, "skill work in progress")
+  const note = { name: "notes.md", filePath: notePath, ...await snapshotBotDeliveryFile(root, notePath, new AbortController().signal) }
   const f = fixture(async (task, host) => {
-    if (task.workId) return { state: "completed", result: `任务文件已生成：${file.filePath}`, files: [file] }
+    if (task.workId) {
+      host.publishImFiles(task.id, "premature", [note])
+      return { state: "completed", result: "异常由空批次触发，建议提交前校验。", files: report ? [note, file] : [note] }
+    }
     if (task.origin.kind === "work_result") return { state: "completed", result: `任务已返回结果：${file.filePath}` }
+    host.recordPreparedInput(task.id, task.id, task.message)
     await host.createWork({ botId: task.botId, operationId: task.id, title: "文件任务", goal: "生成表格" },
-      { taskId: task.id, callId: "create", key: "create" })
+      { taskId: task.id, callId: "create", key: "create", delivery: report ? { requiredFiles: [file.name] } : {} })
     return { state: "completed", result: "已创建任务" }
   })
   const finished: string[] = [], routes: string[] = []
@@ -4206,19 +4221,20 @@ it.each(["dm", "group"] as const)("delivers independent-work attachments only to
     }
   })
   const binding = await f.binding(kind)
-  await f.service.receive(f.event(binding, "file-work", "请生成文件"))
-  await eventually(() => finished.length === 1)
-  expect(routes).toEqual([binding.conversationKey])
+  await f.service.receive(f.event(binding, "file-work", report ? "请生成表格" : "请解释异常原因"))
+  await eventually(() => f.calls.some(task => task.workId && f.store.getTask(task.id).state === "completed"))
+  if (report) await eventually(() => finished.length === 1)
+  expect(routes).toEqual(report ? [binding.conversationKey] : [])
   expect(f.errors).toEqual([])
   expect(f.calls.some(task => task.workId)).toBe(true)
   // A result-summary round must not resend the original attachment.
   await new Promise(resolve => setTimeout(resolve, 1100))
-  expect(finished).toHaveLength(1)
+  expect(finished).toHaveLength(report ? 1 : 0)
   await (f.service as unknown as {checkFileReceipts():Promise<void>}).checkFileReceipts()
   const attachmentEvents = f.store.telemetry.due(Number.MAX_SAFE_INTEGER)
     .filter(row => row.event.eventName === BOT_EVENTS.attachmentSent)
-  expect(attachmentEvents).toHaveLength(1)
-  expect(attachmentEvents[0].event.properties).toMatchObject({
+  expect(attachmentEvents).toHaveLength(report ? 1 : 0)
+  if (report) expect(attachmentEvents[0].event.properties).toMatchObject({
     botId: f.bot.id,
     botWorkId: f.calls.find(task => task.workId)!.workId,
     botChannel: kind === "group" ? "zhaohu_group" : "zhaohu_private"

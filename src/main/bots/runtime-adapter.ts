@@ -1399,9 +1399,6 @@ export function createLocalBotRunPort(
           }
           const captureDeliveredFiles = (files: BotDeliveredFile[], callId: string, _content?: string, selectedPaths?: readonly BotSelectedLocalFile[], selectedPeers?: readonly BotSelectedPeerFile[], disposition?: { interim?: boolean; selectionReason?: string }): BotFileCaptureReceipt | void => {
             if (scheduledDelivery) armParentDelivery()
-            if (!reviewOwned && (scheduledDelivery || (task.origin.kind === "work" && task.origin.delivery)))
-              throw new BotError("CONFLICT", "原会话的交付条件已变化，附件保留在任务中。")
-            const heldForReview = reviewOwned
             if (reviewOwned) {
               const assistantMessageId = reviewDeliveryCalls.get(callId)
               getHost().recordWorkResultEvidence(task.id, {
@@ -1411,14 +1408,14 @@ export function createLocalBotRunPort(
               if (assistantMessageId) reviewDeliveryCalls.delete(callId)
               else reviewDeliveryCalls.set(callId, null)
             }
-            else if (!peerResultOwner) getHost().publishImFiles(task.id, callId, files)
+            else if (!work && !peerResultOwner) getHost().publishImFiles(task.id, callId, files)
             captureReplyFiles(files, true, selectedPaths, selectedPeers)
             if (ownWorkDelivery)
               for (const file of files)
                 if (file.attachmentPath) currentDeliverySnapshots.set(file.attachmentPath, file)
-            if (heldForReview) return {
-              deliveryScope: { kind: "task", threadId: task.threadId, onwardPublication: "pending_review" },
-              deliveryNote: "Files are retained in this task. Publication to the main conversation and any linked IM route is managed by the host; the receipt confirms local retention."
+            if (work) return {
+              deliveryScope: { kind: "task", threadId: task.threadId, onwardPublication: reviewOwned ? "pending_review" : "retained" },
+              deliveryNote: "Files are retained in this task. Only the parent Bot's selected deliverables can be published to the original audience. This receipt confirms local retention."
             }
           }
           const captureReturnedFiles = (files: BotDeliveredFile[], selectedPaths?: readonly BotSelectedLocalFile[], selectedPeers?: readonly BotSelectedPeerFile[]): void => {
@@ -1605,10 +1602,11 @@ export function createLocalBotRunPort(
                   kind: "host_work_result",
                   delivery: resultContext.delivery,
                   retainedFiles: resultContext.retainedFiles,
+                  ...(resultAccess?.fileChoices?.length ? { fileChoices: resultAccess.fileChoices } : {}),
                   independentFile: resultContext.delivery?.review === "independent" ? await resultAccess?.readIndependentFile() : undefined,
                   missingRequestedFiles: resultContext.missingFiles,
                   selectionReason: resultContext.selectionReason,
-                  combinedResults: resultContext.combinedResults,
+                  combinedResults: resultContext.combinedResults?.map(({ workId: _workId, ...member }) => member),
                   requests: resultContext.requests,
                   requestsOmitted: resultContext.requestsOmitted,
                   outcome: resultContext.outcome,
