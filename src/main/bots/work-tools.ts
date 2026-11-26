@@ -20,7 +20,7 @@ const workQueries = new Set([
 
 /** Extends the ordinary beta Runtime. Final assistant replies remain normal chat. */
 export function createBotWorkTools(
-  task: Pick<BotTask, "id" | "workId" | "mockSource"> & Partial<Pick<BotTask, "origin">>,
+  task: Pick<BotTask, "id" | "workId" | "mockSource" | "threadContext"> & Partial<Pick<BotTask, "origin">>,
   getHost: () => LocalBotHost,
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void
@@ -29,9 +29,10 @@ export function createBotWorkTools(
   const retries = new BotToolRetries()
   // An introduction can receive a live user submission through steering. The
   // Host still checks that authority on invocation, including for introductions.
-  const ordinaryConversationTools = !task.workId && !task.mockSource &&
+  const desktopConversation = !task.workId && !task.mockSource &&
     (task.origin?.kind === "user" || task.origin?.kind === "introduction" || task.origin?.kind === "work_result")
-  const workManagement = ordinaryConversationTools || (!task.workId && task.mockSource?.transport === "im" &&
+  const ordinaryConversationTools = desktopConversation && !task.threadContext?.groupScopeId
+  const workManagement = desktopConversation || (!task.workId && task.mockSource?.transport === "im" &&
     (task.origin?.kind === "mock" || task.origin?.kind === "user" || task.origin?.kind === "work_result"))
   const key = z.string().trim().min(1).max(160)
   const id = z.string().trim().min(1).max(160)
@@ -274,9 +275,9 @@ export function createBotWorkTools(
         name: "bot_work_projects",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'List existing local projects, or filter by the name the user mentioned. Omit query to browse from the desktop main chat; IM must provide a project name. For more results, pass nextCursor as cursor and keep the same query (continue omitting it for unfiltered browsing). For a selected project, create with workspace={kind:"project",projectId:<returned ID>}. The returned path is display-only: do not convert this into a directory target. If multiple projects match, ask which one; never infer a filesystem path from a project name. This only selects a local directory, not a project-mode pipeline or cloud session. Available to authenticated IM conversations; unavailable to local simulations.',
+          'List existing local projects, or filter by the name the user mentioned. Omit query to use the linked conversation project. With no linked project, a private desktop chat may browse; IM and shared conversations require a project name. For another page pass nextCursor and the same query. For a selected project, create with workspace={kind:"project",projectId:<returned ID>}. The returned path is display-only: do not convert this into a directory target. If multiple projects match, ask which one; never infer a filesystem path from a project name. This only selects a local directory, not a project-mode pipeline or cloud session. Available to authenticated IM conversations; unavailable to local simulations.',
         schema: z.object({
-          query: task.mockSource
+          query: (task.mockSource || task.threadContext?.groupScopeId) && !task.threadContext?.projectId
             ? z.string().trim().min(1).max(160)
             : z.string().trim().max(160).optional(),
           cursor: z.number().int().nonnegative().optional()

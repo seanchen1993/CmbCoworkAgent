@@ -144,7 +144,7 @@ const fixture = vi.hoisted(() => ({
   workInputContext: vi.fn(() => ({ messages: [{ index: 0, id: "original", role: "user", text: "Only inspect; never modify files.", offset: 0, length: 33 }], totalMessages: 1 })),
   stoppedTasks: vi.fn<() => BotStoppedTaskContext[]>(() => []),
   checkpointTuple: vi.fn(),
-  workTools: vi.fn<(...args: unknown[]) => string[]>(() => ["works"]),
+  workTools: vi.fn<(...args: unknown[]) => Array<string | {name: string}>>(() => ["works"]),
   profileTools: vi.fn<(...args: unknown[]) => string[]>(() => ["own-profile"]),
   cancelWorkers: vi.fn(),
   waitWorkers: vi.fn(),
@@ -573,6 +573,42 @@ beforeEach(() => {
   )
 })
 describe("Bot Runtime integration", () => {
+  it("retains the shared main workspace and scopes the owner's runtime to group memory and task tools", async () => {
+    const scope = {
+      threadId: bot.threadId,
+      projectId: null,
+      revision: 1,
+      groupScopeId: "im-original",
+      nativeConversationId: "native-group",
+      mode: "reuse_bot_thread" as const
+    }
+    const { createBotWorkTools } =
+      await vi.importActual<typeof import("./work-tools")>("./work-tools")
+    fixture.workTools.mockImplementationOnce((...args) =>
+      createBotWorkTools(...(args as Parameters<typeof createBotWorkTools>))
+    )
+    const current = { ...task, threadContext: scope }
+    expect(prepareBotThread(bot, current)).toBe(metadata().workspacePath)
+    const lease = port().acquire(bot, current)!
+    try {
+      await lease.execute(new AbortController().signal, vi.fn())
+      const options = fixture.start.mock.calls[0][2]
+      expect(options.remotePolicy).toMatchObject({
+        sharedTaskContext: true,
+        disableMemoryInjection: true
+      })
+      expect(options.remotePolicy?.allowedToolNames).toContain("bot_work_create")
+      expect(options.remotePolicy?.allowedToolNames).not.toContain("bot_thread_read")
+      expect(options.remotePolicy?.allowedToolNames).not.toContain("read_file")
+      expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: "im-original" })
+    } finally {
+      lease.release()
+    }
+    fixture.thread.mockReturnValue({
+      metadata: JSON.stringify({ ...metadata(), workspacePath: "/unrelated" })
+    })
+    expect(() => prepareBotThread(bot, current)).toThrow(/目录/)
+  })
   it("activates only the host-resolved work skill in the worker's own runtime", async () => {
     const skill = { name: "review", path: "/synthetic/skills/review/SKILL.md" }
     fixture.workInputContext.mockReturnValueOnce({ messages: [], totalMessages: 1, explicitSkill: skill } as any)

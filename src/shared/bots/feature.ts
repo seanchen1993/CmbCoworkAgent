@@ -86,7 +86,7 @@ export interface BotFeaturePage {
 export interface BotFeaturePageInput { cursor?: string; query?: string; refreshIds?: string[] }
 export interface BotFeatureClient {
   targets(feature?: Pick<BotFeatureFollow, "projectId" | "slug">): Promise<BotFeatureTarget[]>
-  projects(botId: string, groupId?: string): Promise<{ id: string; name: string }[]>
+  projects(botId: string, groupId?: string, forGroupSetup?: boolean): Promise<{ id: string; name: string }[]>
   catalog(
     botId: string,
     projectId: string,

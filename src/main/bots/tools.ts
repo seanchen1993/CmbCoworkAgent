@@ -1,3 +1,4 @@
+import { botTaskAudience } from "../../shared/bots/contracts"
 import type { BotMemoryContext } from "../../shared/bots/memory-scope"
 import { tool } from "langchain"
 import { z } from "zod"
@@ -931,7 +932,7 @@ export function createBotScheduleTools(
                   (!(item.desktopWork || item.workMonitor || item.fixedReminder) || (task.workId && item.workId === task.workId) ||
                     (scheduleMain &&
                       (imMain || task.origin.kind === "user" || host.hasDirectUserRequest(task.id)))) &&
-                  (item.audienceKey ?? "desktop") === (task.mockSource?.audienceKey ?? "desktop")
+                  (item.audienceKey ?? "desktop") === (botTaskAudience(task))
               ) : []
           if (input.action === "list") return JSON.stringify(schedules.map(receipt))
           if (

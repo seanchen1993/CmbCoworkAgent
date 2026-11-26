@@ -17,14 +17,20 @@ async function main() {
         loader: "tsx",
         contents: `
 import React from 'react';import {createRoot} from 'react-dom/client';import {BotImChannelDialog} from './src/renderer/src/components/bots/BotImChannelDialog';
+import {BotContextProject,BotContextBanner} from './src/renderer/src/components/bots/BotContextProject';
 import {applyThemePreference} from './src/renderer/src/lib/theme-preference';
 window.setFixtureTheme=applyThemePreference;applyThemePreference('cmbdevclaw-white');
-const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],bindings:[],opened:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
+const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],projectUpdates:[],bindings:[],opened:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
 const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),list:async()=>({items:state.bindings,before:null}),
-create:async(botId,kind,operationId,replace)=>{state.attempts.push(operationId);state.replacements.push(replace);if(state.lost){state.lost=false;throw new Error('回包丢失，请重试')}const target=replace??(kind==='dm'?state.targets.find(t=>t.kind==='dm'):undefined);const b={id:'binding-one',botId,kind,label:'测试 Bot',state:'pending',version:1,conversationKey:null,createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+600000).toISOString(),instruction:'/绑定Bot abcdefghijklmnopqrstuvwx',...(target?{replacedBindingId:target.bindingId??target.id}:{})};state.bindings=[b];if(target)state.targets=state.targets.filter(t=>t.id!==b.replacedBindingId);return b},
+create:async(botId,kind,operationId,replace,selection)=>{state.selections.push(selection);state.attempts.push(operationId);state.replacements.push(replace);if(state.lost){state.lost=false;throw new Error('回包丢失，请重试')}const target=replace??(kind==='dm'?state.targets.find(t=>t.kind==='dm'):undefined);const b={id:'binding-one',botId,kind,label:'测试 Bot',state:'pending',version:1,conversationKey:null,createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+600000).toISOString(),instruction:'/绑定Bot abcdefghijklmnopqrstuvwx',...(target?{replacedBindingId:target.bindingId??target.id}:{})};state.bindings=[b];if(target)state.targets=state.targets.filter(t=>t.id!==b.replacedBindingId);return b},
 revoke:async()=>{state.bindings=[{...state.bindings[0],state:'revoked',version:2,instruction:undefined}];return state.bindings[0]},
 history:async()=>({items:state.bindings[0]?.state==='active'?[{id:'reply',kind:'bot',text:'这是群内通知的回复',senderId:'Bot',state:'accepted',replyToMessageId:null,createdAt:1,workId:'work-one'}]:[],before:null})};
-createRoot(document.getElementById('root')).render(<BotImChannelDialog client={{hostId:'local',im:api}} bot={{id:'bot',name:'测试 Bot',archived:false}} onOpenSettings={()=>state.settingsOpened++} onClose={()=>state.close++} onOpenWork={id=>state.opened.push(id)} onOpenMain={()=>state.mainOpened++}/>);`
+const bot={id:'bot',version:3,name:'测试 Bot',archived:false,defaultProjectId:'pay',threadContext:{revision:1,threadId:'native-original',projectId:'pay'}};
+const client={hostId:'local',im:api,features:{projects:async()=>[{id:'pay',name:'支付项目'}]},changeThreadProject:async(id,version,projectId)=>{state.projectUpdates.push({id,version,projectId});bot.threadContext={...bot.threadContext,projectId}}};
+const root=createRoot(document.getElementById('root'));
+window.showDetails=()=>root.render(<><BotContextBanner bot={bot} client={client}/><BotContextProject bot={bot} client={client}/></>);
+window.showShared=()=>{bot.threadContext={...bot.threadContext,mode:'reuse_bot_thread',groupLabel:'支付研发群',connected:true};window.showDetails()};
+root.render(<BotImChannelDialog client={client} bot={bot} onOpenSettings={()=>state.settingsOpened++} onClose={()=>state.close++} onOpenWork={id=>state.opened.push(id)} onOpenMain={()=>state.mainOpened++}/>);`
       },
       bundle: true,
       format: "iife",
@@ -72,9 +78,9 @@ createRoot(document.getElementById('root')).render(<BotImChannelDialog client={{
       errors: string[] = []
     page.setDefaultTimeout(15000)
     page.on("pageerror", (error) => errors.push(error.message))
-    const screenshot = async (name: string) => {
+    const screenshot = async (name: string, selector?: string) => {
       if (process.env.BOT_TEST_APP_OUT)
-        await page.screenshot({
+        await (selector ? page.locator(selector) : page).screenshot({
           path: join(process.env.BOT_TEST_APP_OUT, "artifacts", name),
           animations: "disabled"
         })
@@ -101,6 +107,11 @@ createRoot(document.getElementById('root')).render(<BotImChannelDialog client={{
     await page
       .getByText("用本人账号，在目标招乎群 @CMBDevClaw Bot 并发送指令。", { exact: true })
       .waitFor()
+    const project = page.getByRole("combobox",{name:"关联项目",exact:true})
+    const mode = page.getByRole("combobox",{name:"群聊上下文"})
+    assert.equal(await mode.inputValue(),"independent")
+    assert.equal(await project.inputValue(),"pay")
+    await project.selectOption("")
     await screenshot("bot-im-connect-ready.png")
     await page.getByRole("button", { name: "生成绑定指令" }).click()
     await page.getByRole("alert").getByText("回包丢失，请重试").waitFor()
@@ -110,6 +121,8 @@ createRoot(document.getElementById('root')).render(<BotImChannelDialog client={{
       .getByText("在目标招乎群 @CMBDevClaw Bot，粘贴并发送这条指令。", { exact: true })
       .waitFor()
     assert.equal(await page.evaluate(() => new Set((window as any).fixture.attempts).size), 1)
+    assert.deepEqual(await page.evaluate(()=>(window as any).fixture.selections.slice(0,2)),[
+      {mode:"independent",projectId:null},{mode:"independent",projectId:null}])
     await page.getByRole("button", { name: "复制绑定指令", exact: true }).click()
     await page.getByRole("button", { name: "已复制", exact: true }).waitFor()
     await screenshot("bot-im-connect-pending.png")
@@ -269,6 +282,24 @@ createRoot(document.getElementById('root')).render(<BotImChannelDialog client={{
     await page.getByRole("button", { name: "生成绑定指令", exact: true }).click()
     assert.equal(await page.evaluate(() => (window as any).fixture.replacements.at(-1)), undefined)
     await page.getByText("/绑定Bot abcdefghijklmnopqrstuvwx", { exact: true }).waitFor()
+    await mode.selectOption("reuse_bot_thread")
+    await page.getByText(/群成员可通过 Bot 使用当前对话已有和今后的讨论/).waitFor()
+    assert.equal(await project.count(),0)
+    await screenshot("bot-context-sharing-consent.png")
+    await page.getByRole("button",{name:"确认共享并生成指令"}).click()
+    assert.deepEqual(await page.evaluate(()=>(window as any).fixture.selections.at(-1)),{mode:"reuse_bot_thread"})
+    await page.evaluate(()=>(window as any).showShared())
+    await page.getByText("与「支付研发群」共用上下文",{exact:true}).waitFor()
+    await screenshot("bot-context-sharing-active.png", ".bot-context-banner")
+    await page.getByRole("button",{name:"关联项目",exact:true}).click()
+    await project.selectOption("")
+    await page.getByRole("button",{name:"保存",exact:true}).click()
+    assert.deepEqual(await page.evaluate(()=>(window as any).fixture.projectUpdates),[{id:"bot",version:3,projectId:null}])
+    await page.getByRole("button",{name:"关联项目",exact:true}).click()
+    await project.selectOption("pay")
+    await page.getByRole("button",{name:"保存",exact:true}).click()
+    assert.equal(await page.evaluate(()=>(window as any).fixture.projectUpdates.at(-1).projectId),"pay")
+    console.log("PASS: default independent group, explicit no project, retry preserves selection, shared group consent, original chat sharing badge, project detach and attach")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"

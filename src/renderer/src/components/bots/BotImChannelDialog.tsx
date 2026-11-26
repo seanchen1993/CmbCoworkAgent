@@ -11,7 +11,8 @@ import {
 } from "lucide-react"
 import "./bot-im-channel-dialog.css"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import type { BotImBinding, BotImReplacement } from "../../../../shared/bots/im-channel"
+import { BotProjectName, BotProjectSelect } from "./BotContextProject"
+import type { BotGroupContextSelection, BotImBinding, BotImReplacement } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { botErrorMessage } from "@/lib/bot-error-message"
@@ -75,12 +76,15 @@ export function BotImChannelDialog({
   const [retryOperation, setRetryOperation] = useState<{
     operationId: string
     replace?: BotImReplacement
+    selection?: BotGroupContextSelection
     label?: string
   } | null>(null)
   const [switchNotice, setSwitchNotice] = useState<string | null>(null)
   const [bindings, setBindings] = useState<BotImBinding[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [kind, setKind] = useState<"dm" | "group">("dm")
+  const [mode,setMode] = useState<"independent"|"reuse_bot_thread">("independent")
+  const [projectId,setProjectId] = useState<string|null>(bot.defaultProjectId ?? null)
   const [selected, setSelected] = useState<string | null>(initialBindingId ?? null)
   const [entries, setEntries] = useState<BotMockFeedEntry[]>([])
   const [historyCursor, setHistoryCursor] = useState<string | null>(null)
@@ -233,20 +237,29 @@ export function BotImChannelDialog({
     const saved = localStorage.getItem(createKey)
     if (saved) {
       try {
-        setRetryOperation(JSON.parse(saved))
+        const operation = JSON.parse(saved) as NonNullable<typeof retryOperation>
+        setRetryOperation(operation)
+        if (operation.selection?.mode === "independent") {
+          setMode("independent")
+          setProjectId(operation.selection.projectId === undefined ? bot.defaultProjectId ?? null : operation.selection.projectId)
+        } else if (operation.selection?.mode === "reuse_bot_thread") setMode(operation.selection.mode)
       } catch {
         localStorage.removeItem(createKey)
       }
     }
     void loadTargets()
-  }, [createKey, loadTargets])
-  const create = () =>
+  }, [createKey, loadTargets, bot.defaultProjectId])
+  const create = (restore?: string) =>
     action(async () => {
       // The main process resolves private replacement, including old retry records
       // that have no target. Only groups require an explicit audience selection.
-      const replacement = kind === "group" ? target : undefined
+      const operationKind = restore ? "group" : kind
+      const operationKey = restore ? `bot-im-create:${client.hostId}:${status?.scope ?? "default"}:${bot.id}:group` : createKey
+      const replacement = operationKind === "group" && !restore ? target : undefined
+      if (restore) setKind("group")
       const operation = retryOperation ?? {
         operationId: crypto.randomUUID(),
+        ...(operationKind === "group" ? {selection: restore ? {mode:"reconnect" as const,previousBindingId:restore} : mode === "independent" ? {mode,projectId} : {mode}} : {}),
         ...(replacement
           ? {
               replace: {
@@ -259,10 +272,10 @@ export function BotImChannelDialog({
           : {})
       }
       // Keep the exact replacement across a lost response or dialog reopen.
-      localStorage.setItem(createKey, JSON.stringify(operation))
+      localStorage.setItem(operationKey, JSON.stringify(operation))
       setRetryOperation(operation)
-      const binding = await api.create(bot.id, kind, operation.operationId, operation.replace)
-      localStorage.removeItem(createKey)
+      const binding = await api.create(bot.id, operationKind, operation.operationId, operation.replace, operation.selection)
+      localStorage.removeItem(operationKey)
       if (live.current) {
         setRetryOperation(null)
         setTargets((items) =>
@@ -381,7 +394,7 @@ export function BotImChannelDialog({
                   <span>
                     {value === "dm"
                       ? "与 App 主对话共用消息和任务"
-                      : "每个群独立交流，回复留在原群"}
+                      : "在群里 @Bot，回复留在原群"}
                   </span>
                 </label>
               ))}
@@ -418,6 +431,16 @@ export function BotImChannelDialog({
                 )}
               </div>
             )}
+            {kind === "group" && <div className="bot-context-editor">
+              <label className="bot-context-project">群聊上下文<select aria-label="群聊上下文" value={mode} disabled={busy || !!retryOperation}
+                onChange={e=>setMode(e.target.value as typeof mode)}>
+                <option value="independent">独立上下文</option><option value="reuse_bot_thread">与当前 Bot 对话共用上下文</option>
+              </select></label>
+              {mode === "independent" ? <><BotProjectSelect group client={client} bot={bot} value={projectId} change={setProjectId} disabled={busy || !!retryOperation}/>
+                <p>为这个群新开对话，保留原 Bot 的聊天记录。</p></> : <>
+                <p>群成员可通过 Bot 使用当前对话已有和今后的讨论。App 与已关联的本人招乎私聊也会继续使用这条对话。</p>
+                <p>沿用当前项目 · {bot.threadContext?.projectId ? <BotProjectName client={client} botId={bot.id} id={bot.threadContext.projectId}/> : "暂未关联"}</p></>}
+            </div>}
             {retryOperation?.replace && (
               <p className="bot-im-connect-hint">上次操作尚未完成，重试会继续处理。</p>
             )}
@@ -456,7 +479,7 @@ export function BotImChannelDialog({
                     ? "重试换绑"
                     : target
                       ? "换绑并生成指令"
-                      : "生成绑定指令"}{" "}
+                      : mode === "reuse_bot_thread" ? "确认共享并生成指令" : "生成绑定指令"}{" "}
                 <ArrowRight size={15} aria-hidden="true" />
               </button>
             </div>
@@ -616,7 +639,7 @@ export function BotImChannelDialog({
                           binding.state === "active" &&
                           !binding.localError && (
                             <div className="bot-im-connect-binding-action">
-                              <p>已关联个人主对话 · 回复同步到招乎</p>
+                              <p>{bot.threadContext?.mode === "reuse_bot_thread" ? "已关联共享主对话 · 本人回复同步到招乎" : "已关联个人主对话 · 回复同步到招乎"}</p>
                               {onOpenMain && (
                                 <button
                                   className="bot-im-connect-link"
@@ -631,7 +654,7 @@ export function BotImChannelDialog({
                             </div>
                           )}
                         {binding.kind === "group" &&
-                          ["active", "revoked"].includes(binding.state) &&
+                          ["active", "revoked"].includes(binding.state) && !binding.localError &&
                           onOpenConversation && (
                             <button
                               className="bot-im-connect-link"
@@ -643,6 +666,10 @@ export function BotImChannelDialog({
                               打开群会话 <ArrowUpRight size={14} aria-hidden="true" />
                             </button>
                           )}
+                        {binding.kind === "group" && !binding.localError && <p>{binding.state === "pending" ? "待接入 · " : ""}{binding.contextMode === "reuse_bot_thread" ? "与 Bot 主对话共用上下文" : "独立上下文"}</p>}
+                        {binding.kind === "group" && binding.state === "revoked" && <button type="button"
+                          className="bot-im-connect-link" disabled={busy || !status?.available || !!retryOperation}
+                          onClick={()=>void create(binding.id)}>重新接入此群并继续原会话</button>}
                         {binding.state === "expired" && <p>这条指令已过期，可以重新生成。</p>}
                         {binding.state === "revoked" && <p>已停止接收新消息，已有记录仍可查看。</p>}
                       </div>
@@ -751,7 +778,7 @@ export function BotImChannelDialog({
             </summary>
             <div>
               <p>每个私聊或群聊可绑定一个 Bot，更换时先撤销原绑定。</p>
-              <p>本人私聊与 App 主对话共用历史和任务，绑定后开始同步新消息。</p>
+              <p>本人私聊与 App 主对话共用历史。{bot.threadContext?.mode === "reuse_bot_thread" ? `当前对话也与「${bot.threadContext.groupLabel}」共用上下文。` : "绑定后开始同步新消息。"}</p>
               <p>私聊和群聊可使用 Bot 的本机执行能力；群聊使用 Bot 共享与本群记忆。</p>
             </div>
           </details>

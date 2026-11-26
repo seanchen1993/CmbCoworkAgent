@@ -36,6 +36,8 @@ import { BotWorkQuestions } from "./BotWorkQuestions"
 import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
+import { BotContextBanner } from "./BotContextProject"
+
 export function BotConversation({
   bot,
   work,
@@ -554,6 +556,7 @@ export function BotConversation({
     )
   return (
     <>
+      {!work && <BotContextBanner client={client} bot={bot}/>}
       {workQuestionTasks && (
         <BotWorkQuestions client={client} botId={bot.id} tasks={workQuestionTasks} onOpenApproval={onOpenWorkApproval} />
       )}
@@ -622,8 +625,9 @@ export function BotConversation({
             threadId={threadId}
             surface="bot"
             managedTurn={managedTurn}
-            composerNotice={
-              queued.length > 0 && (
+            composerNotice={<>
+              {!work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">这里的讨论也会用于回答群成员，本次回复在 App 查看。</div>}
+              {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">
                   <span>
                     {queued.length} 条{running ? "补充待接收" : "待办"}
@@ -642,8 +646,8 @@ export function BotConversation({
                     撤回
                   </button>
                 </div>
-              )
-            }
+              )}
+            </>}
             readOnlyReason={
               bot.archived
                 ? "Bot 已归档，恢复后可以继续对话。"

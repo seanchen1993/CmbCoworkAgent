@@ -39,6 +39,7 @@ import { BotWorkAttention } from "./BotWorkAttention"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
 import { BotSchedulePanel } from "./BotSchedulePanel"
 import { BotDetailCard, BotDetailRow, BotDetailTabs } from "./BotDetailsPane"
+import { BotContextProject } from "./BotContextProject"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { BotMemoryPanel } from "./BotMemoryPanel"
 import { ChatContainer } from "@/components/chat/ChatContainer"
@@ -161,7 +162,7 @@ export function BotImConversation({
     if (!source || !client.works?.resolveSource) return
     try {
       const work = await client.works.get(bot.id, source.workId)
-      if (work.source?.bindingId !== conversation.id) throw new Error("此来源不属于当前群聊")
+      if ((work.threadContext?.groupScopeId ?? work.source?.bindingId) !== (conversation.groupScopeId ?? conversation.id)) throw new Error("此来源不属于当前群聊")
       const target = await client.works.resolveSource(bot.id, source)
       if (!mounted.current || currentEpoch !== epoch.current) return
       useChatSourceNavigation.getState().request(target)
@@ -581,7 +582,7 @@ export function BotImConversationDetails({
     setView("details")
     requestAnimationFrame(() => memoryTriggerRef.current?.focus())
   }
-  const mainLabel = workOpen ? "返回群主对话" : "前往私人主对话"
+  const mainLabel = workOpen ? "返回群主对话" : bot.threadContext?.mode === "reuse_bot_thread" ? "前往 Bot 主对话" : "前往私人主对话"
   return (
     <>
       <div className="bot-detail-actions">
@@ -592,7 +593,7 @@ export function BotImConversationDetails({
       <div className="bot-profile bot-im-profile">
         <GroupAvatar />
         <h2 title={conversation.title}>{conversation.title}</h2>
-        <span className="bot-im-type-label">招乎群聊</span>
+        <span className="bot-im-type-label">招乎群聊 · {conversation.contextMode === "reuse_bot_thread" ? "与 Bot 主对话共用上下文" : "独立上下文"}</span>
       </div>
       <Tabs value={view === "memory" ? "details" : view} onValueChange={tab => {
         if (tab === "computer" || tab === "details") setView(tab)
@@ -601,7 +602,7 @@ export function BotImConversationDetails({
           onDetails={view === "memory" ? returnToDetails : undefined} />
         <TabsContent value="details" className="mt-0">
           {view === "memory" ? (
-            <BotMemoryPanel bot={bot} client={client} peers={[]} groupId={conversation.id}
+            <BotMemoryPanel bot={bot} client={client} peers={[]} groupId={conversation.groupScopeId ?? conversation.id}
               groupLabels={memoryGroupLabels} onBack={returnToDetails} />
           ) : (
             <div className="bot-detail-cards">
@@ -611,6 +612,7 @@ export function BotImConversationDetails({
                   icon={<BotAvatar color={bot.color} shape={bot.shape} size={30} />}
                   trailing={workOpen ? <ArrowLeft size={15} aria-hidden="true" /> : <ArrowUpRight size={15} aria-hidden="true" />}
                   onClick={workOpen ? onBack : onMain} />
+                {conversation.threadId && <BotContextProject bot={bot} client={client} conversation={conversation}/>}
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
                 <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
@@ -640,7 +642,7 @@ export function BotImConversationDetails({
                 emptyMessage={conversation.state === "active" && !bot.archived && !bot.deleting
                   ? "在群里安排一项定期工作，或点击 + 创建。" : "暂无历史例行任务"}
                 schedules={schedules.filter(
-                  (item) => item.botId === bot.id && item.audienceKey === `im:${conversation.id}`
+                  (item) => item.botId === bot.id && item.audienceKey === `im:${conversation.groupScopeId ?? conversation.id}`
                 )}
               />
             </div>

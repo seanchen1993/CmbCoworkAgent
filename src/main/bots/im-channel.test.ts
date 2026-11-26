@@ -66,7 +66,8 @@ function fixture(
   workHistory?: BotWorkHistoryPort,
   concurrency = 2,
   workRuntimeStatus?: BotRunPort["workRuntimeStatus"],
-  routinePublisher?: BotRunPort["scheduleObservationPublication"]
+  routinePublisher?: BotRunPort["scheduleObservationPublication"],
+  contexts?: Pick<BotRunPort,"withContextTransition" | "validateContextProject" | "allowedGroupProjects">
 ) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:")),
     store = new BotStore(db)
@@ -86,6 +87,7 @@ function fixture(
   const host: LocalBotHost = new LocalBotHost(
     store,
     {
+      ...contexts,
       workspaces,
       workHistory,
       workRuntimeStatus,
@@ -228,6 +230,404 @@ function fixture(
     cancelWorkflowInstances
   }
 }
+
+describe("Bot conversation foundation", () => {
+  function setup(enabled = true, execute?: Parameters<typeof fixture>[0]) {
+    let history = 1
+    const f = fixture(
+      execute,
+      undefined,
+      () => enabled,
+      undefined,
+      undefined,
+      2,
+      undefined,
+      undefined,
+      {
+        withContextTransition: async (_bot, _thread, apply) => apply("native/" + history),
+        validateContextProject: async (id) => {
+          if (id === "archived") throw new Error("项目已归档")
+        }
+      }
+    )
+    const active = async (pending: BotImBinding, group: string) => {
+      const binding = {
+        ...pending,
+        state: "active" as const,
+        conversationKey: group,
+        peerLabel: group
+      }
+      delete binding.instruction
+      f.remote.set(binding.id, binding)
+      return (await f.service.list(f.bot.id)).items.find((b) => b.id === pending.id)!
+    }
+    return {
+      ...f,
+      active,
+      advance: () => {
+        history++
+      }
+    }
+  }
+  it("upgrades the pre-context schema twice without rewriting private history or a pre-existing group grant", async () => {
+    const f = setup(false),
+      bot = f.bot
+    const group: BotImBinding = {
+      id: "pre-upgrade",
+      botId: bot.id,
+      kind: "group",
+      label: "旧群",
+      version: 1,
+      state: "active",
+      conversationKey: "old-group",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 600000).toISOString()
+    }
+    f.remote.set(group.id, group)
+    await f.service.list(bot.id)
+    const before = f.host.snapshot().imConversations![0]
+    const old = f.store.enqueue({ botId: bot.id, requestId: "old-message", message: "旧私聊记录" })
+    const schedule = f.store.saveSchedule(
+      bot.id,
+      { name: "旧例行", message: "旧任务", frequency: "daily", runAtTime: "12:00", enabled: false },
+      null
+    )
+    // Simulate exactly the prior schema in this disposable, in-memory control database.
+    f.db
+      .run(`DROP VIEW bot_im_context_conversations; DROP TABLE bot_group_context_intents; DROP TABLE bot_thread_contexts;
+      ALTER TABLE bots DROP COLUMN default_project_id; ALTER TABLE bot_tasks DROP COLUMN thread_context_json;
+      ALTER TABLE bot_tasks DROP COLUMN context_project_json; ALTER TABLE bot_work_items DROP COLUMN thread_context_json;`)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const store = new BotStore(f.db)
+      expect(store.getBot(bot.id)).toMatchObject({ threadId: bot.threadId, defaultProjectId: null })
+      expect(store.getTask(old.id)).toMatchObject({ threadId: bot.threadId, message: "旧私聊记录" })
+      expect(store.getTask(old.id).threadContext).toBeUndefined()
+      expect(store.getWork(bot.id, schedule.workId!).audienceKey).toBe("desktop")
+      expect(store.contexts.get(bot.id, before.threadId!)).toBeUndefined()
+      expect(store.imGateway.groupConversations().find((g) => g.id === before.id)?.threadId).toBe(
+        before.threadId
+      )
+    }
+  })
+  it("rolls back a partially imported group and retries activation with the original Thread", async () => {
+    const f = setup(),
+      pending = await f.service.create(f.bot.id, "group", "atomic", undefined, {
+        mode: "reuse_bot_thread"
+      })
+    f.db.run(
+      `CREATE TRIGGER fail_local_activation BEFORE UPDATE OF ready ON bot_group_context_intents WHEN NEW.ready=1 BEGIN SELECT RAISE(ABORT,'activation write failed'); END`
+    )
+    const failed = await f.active(pending, "pay-atomic"),
+      localId = botImScopeId("realm", "owner", pending.id)
+    expect(failed.localError).toBeTruthy()
+    expect(f.store.contexts.intent(localId)?.ready).toBe(false)
+    expect(f.store.getBot(f.bot.id).threadContext).toBeUndefined()
+    expect(f.host.snapshot().imConversations).toHaveLength(0)
+    const delivery = f.event(failed, "first-atomic")
+    await f.service.receive(delivery)
+    expect(f.client.sendAcknowledgement.mock.calls.some(([ack]) => ack.type === "busy")).toBe(true)
+    expect(f.calls).toHaveLength(0)
+    expect(f.client.acquireBotPermit).not.toHaveBeenCalled()
+    f.db.run("DROP TRIGGER fail_local_activation")
+    const ready = await f.active(pending, "pay-atomic")
+    expect(ready.localError).toBeUndefined()
+    await f.service.receive({ ...delivery, event: { ...delivery.event, redelivered: true } })
+    await eventually(() => f.calls.length === 1)
+    expect(f.calls[0].threadId).toBe(f.bot.threadId)
+    expect(f.host.snapshot().imConversations![0].threadId).toBe(f.bot.threadId)
+  })
+  it("pins the actual project on each thread, keeping old-client edits, explicit null and legacy IDs", async () => {
+    const f = setup()
+    await f.host.changeThreadProject(f.bot.id, f.bot.version, "pay")
+    const bot = f.host.getBot(f.bot.id)
+    const group = await f.service.create(bot.id, "group", "with-default")
+    await f.active(group, "team-a")
+    const independent = f.host.snapshot().imConversations!.find((g) => g.bindingId === group.id)!
+    expect(independent.threadId).not.toBe(bot.threadId)
+    expect(independent.projectId).toBe("pay")
+    const { defaultProjectId: _old, ...oldClient } = bot
+    f.store.update({ ...oldClient, name: "changed", expectedVersion: bot.version })
+    expect(f.host.getBot(bot.id).defaultProjectId).toBe("pay")
+    f.store.update({
+      ...oldClient,
+      defaultProjectId: "marketing",
+      expectedVersion: bot.version + 1
+    })
+    const none = await f.service.create(bot.id, "group", "explicit-none", undefined, {
+      mode: "independent",
+      projectId: null
+    })
+    await f.active(none, "team-b")
+    const reopened = new BotStore(f.db)
+    expect(reopened.getBot(bot.id).threadId).toBe(bot.threadId)
+    expect(reopened.getBot(bot.id).threadContext?.projectId).toBe("pay")
+    expect(reopened.contexts.get(bot.id, independent.threadId!)?.projectId).toBe("pay")
+    expect(
+      reopened.contexts.forBinding(bot.id, botImScopeId("realm", "owner", none.id))?.projectId
+    ).toBeNull()
+    expect(reopened.getBot(bot.id).defaultProjectId).toBe("marketing")
+    expect(f.calls).toEqual([])
+    await expect(f.host.changeThreadProject(bot.id, bot.version + 2, "archived")).rejects.toThrow(
+      "归档"
+    )
+    const updated = await f.host.changeThreadProject(
+      bot.id,
+      bot.version + 2,
+      null,
+      independent.threadId
+    )
+    expect(updated.defaultProjectId).toBe("marketing")
+    expect(updated.threadContext?.projectId).toBe("pay")
+    expect(f.store.contexts.get(bot.id, independent.threadId!)?.projectId).toBeNull()
+    await expect(
+      f.host.changeThreadProject(bot.id, updated.version, "pay", "other-bots-thread")
+    ).rejects.toThrow("找不到")
+  })
+  it("uses the linked project for an unqualified group project query and only searches authorized projects", async () => {
+    const results: string[][] = []
+    const directory = {resolve:vi.fn(),projects:vi.fn()}
+    const f = fixture(async (task,host) => {
+      for (const query of [undefined,"营销","私人"]) {
+        const page = await host.workProjects(task.id,query)
+        results.push(page.items.map(p => p.projectId))
+      }
+      return {state:"completed",result:"项目查询完成"}
+    },undefined,()=>true,directory,undefined,2,undefined,undefined,{
+      allowedGroupProjects:async()=>[{id:"pay",name:"支付"},{id:"marketing",name:"营销"}],
+      validateContextProject:async id=>{if(id!=="pay") throw new Error("无权访问")}
+    })
+    const pending=await f.service.create(f.bot.id,"group","pick-project",undefined,{mode:"independent",projectId:"pay"})
+    const binding={...pending,state:"active" as const,conversationKey:"linked-group",peerLabel:"支付群"}
+    delete binding.instruction
+    f.remote.set(binding.id,binding)
+    await f.service.list(f.bot.id)
+    await f.service.receive(f.event(binding,"list-projects","查一下项目"))
+    await eventually(()=>results.length===3)
+    expect(results).toEqual([["pay"],["marketing"],[]])
+    expect(directory.projects).not.toHaveBeenCalled()
+  })
+  it("shares the original identity, serializes App/DM/group inputs and keeps replies on their grants", async () => {
+    let running = 0, peak = 0
+    let release!: () => void
+    const hold = new Promise<void>(resolve => {release = resolve})
+    const f = setup(true, async task => {
+      peak = Math.max(peak, ++running)
+      await hold
+      running--
+      return {state:"completed",result:"reply:" + task.message}
+    })
+    const bot = f.bot
+    const dm = await f.binding("dm")
+    const pending = await f.service.create(bot.id, "group", "share", undefined, {
+      mode: "reuse_bot_thread"
+    })
+    expect(f.store.getBot(bot.id).threadContext).toBeUndefined()
+    const group = await f.active(pending, "pay-group")
+    expect(group.localError).toBeUndefined()
+    const scope = f.store.getBot(bot.id).threadContext!
+    expect(scope).toMatchObject({
+      threadId: bot.threadId,
+      mode: "reuse_bot_thread",
+      connected: true
+    })
+    const ingress = f.event(group, "from-group", "群里的标记")
+    await Promise.all([
+      f.service.receive(ingress),
+      f.service.receive(f.event(dm, "from-dm", "本人私聊标记"))
+    ])
+    f.host.send({ botId: bot.id, requestId: "owner-input", message: "App 标记" })
+    try {
+      await eventually(() => running >= 1)
+      expect(f.store.recentTasks().filter(t=>t.threadId === bot.threadId && ["queued","running"].includes(t.state))).toHaveLength(3)
+    } finally { release() }
+    await eventually(
+      () =>
+        f.calls.length === 3 && f.calls.every((t) => f.store.getTask(t.id).state === "completed")
+    )
+    for (const t of f.calls) {
+      expect(t.threadId).toBe(bot.threadId)
+      expect(botMemoryContext(t)).toEqual({ groupId: scope.groupScopeId })
+    }
+    await eventually(() =>
+      f.client.submitReply.mock.calls.some(([r]) => r.conversationKey === group.conversationKey)
+    )
+    expect(
+      f.client.submitReply.mock.calls
+        .filter(([r]) => r.conversationKey === group.conversationKey)
+        .every(([r]) => r.message.content === "reply:群里的标记")
+    ).toBe(true)
+    expect(peak).toBe(1)
+    await f.service.receive({...ingress,event:{...ingress.event,redelivered:true}})
+    expect(f.calls).toHaveLength(3)
+    await f.service.revoke(bot.id, group.id, group.version)
+    f.host.send({ botId: bot.id, requestId: "after-revoke", message: "继续" })
+    await eventually(() => f.calls.length === 4)
+    expect(botMemoryContext(f.calls[3])).toEqual({ groupId: scope.groupScopeId })
+    expect(f.store.getBot(bot.id).threadContext?.connected).toBe(false)
+    const next = await f.service.create(bot.id, "group", "wrong-group", undefined, {
+      mode: "reuse_bot_thread"
+    })
+    expect((await f.active(next, "marketing-group")).localError).toMatch(/其他群/)
+  })
+  it("holds the first event when confirmed history changes and never creates a substitute thread", async () => {
+    const f = setup()
+    const pending = await f.service.create(f.bot.id, "group", "stale", undefined, {
+      mode: "reuse_bot_thread"
+    })
+    await expect(
+      f.service.create(f.bot.id, "group", "stale", undefined, { mode: "independent" })
+    ).rejects.toThrow("选择")
+    f.advance()
+    const group = await f.active(pending, "group-one")
+    expect(group.localError).toMatch(/重新确认/)
+    await f.service.receive(f.event(group))
+    expect(f.client.sendAcknowledgement.mock.calls.some(([ack]) => ack.type === "busy")).toBe(true)
+    expect(f.calls).toHaveLength(0)
+    expect(f.store.getBot(f.bot.id).threadContext).toBeUndefined()
+    expect(f.host.snapshot().imConversations).toHaveLength(0)
+    expect(
+      new BotStore(f.db).contexts.intent(botImScopeId("realm", "owner", pending.id))?.ready
+    ).toBe(false)
+  })
+  it("blocks live turns, follows and routines before consent and fences a paused private routine", async () => {
+    const f = setup(false),
+      id = f.bot.id
+    const ask = () =>
+      f.service.create(id, "group", "guard", undefined, { mode: "reuse_bot_thread" })
+    const running = f.store.enqueue({ botId: id, requestId: "first", message: "旧对话" })
+    await expect(ask()).rejects.toThrow(/任务|待办/)
+    f.store.transition(running.id, "running")
+    f.store.settle(running.id, "completed", null)
+    const routineInput = {
+      name: "午报",
+      message: "准备午报",
+      frequency: "daily" as const,
+      runAtTime: "12:00",
+      enabled: true
+    }
+    const routine = f.store.saveSchedule(id, routineInput, "2099-02-20T04:00:00Z")
+    await expect(ask()).rejects.toThrow(/例行任务/)
+    const paused = f.store.saveSchedule(id, { ...routineInput, enabled: false }, null, {
+      id: routine.id,
+      version: routine.version
+    })
+    const privateWork = f.store.getWork(id, routine.workId!)
+    const follow = f.store.features.follow(
+      { botId: id, audience: "desktop" },
+      { projectId: "p", projectName: "支付", slug: "f", title: "原 Feature" }
+    )
+    const connection = await ask()
+    await f.active(connection, "A")
+    expect(() =>
+      f.store.saveSchedule(id, routineInput, "2099-02-20T04:00:00Z", {
+        id: paused.id,
+        version: paused.version
+      })
+    ).toThrow(/范围已变化/)
+    expect(f.store.getWork(id, privateWork.id)).toMatchObject({
+      threadId: privateWork.threadId,
+      audienceKey: "desktop"
+    })
+    expect(f.store.features.owner(follow.id, { botId: id, audience: "desktop" }).id).toBe(follow.id)
+    expect(() => f.store.features.owner(follow.id, f.host.featureScope(id))).toThrow()
+  })
+  it("continues shared work across entrances without transferring an old private work or grant", async () => {
+    const f = setup(false),
+      id = f.bot.id
+    const paused = f.store.saveSchedule(
+      id,
+      {
+        name: "同名任务",
+        message: "旧私聊任务",
+        frequency: "daily",
+        runAtTime: "12:00",
+        enabled: false
+      },
+      null
+    )
+    const legacy = f.store.getWork(id, paused.workId!)
+    const group = await f.active(
+      await f.service.create(id, "group", "new-shared", undefined, { mode: "reuse_bot_thread" }),
+      "支付研发群"
+    )
+    await f.service.receive(f.event(group, "group-work", "生成群报告"))
+    const request = f.store.recentTasks().find((t) => t.message === "生成群报告")!
+    f.store.transition(request.id, "running")
+    f.store.recordPreparedInput(request.id, request.message)
+    expect(() => f.store.assertWorkAudience(request, legacy.id)).toThrow()
+    const created = f.store.createWork(
+      { botId: id, operationId: "group-work", title: "同名任务", goal: "本群报告" },
+      { taskId: request.id, key: "create", callId: "create" }
+    )
+    f.store.transition(request.id, "completed")
+    f.store.transition(created.task.id, "running")
+    f.store.settle(created.task.id, "completed", null)
+    const owner = f.store.enqueue({
+      botId: id,
+      requestId: "private-continuation",
+      message: "从 App 继续",
+      workId: created.work.id
+    })
+    expect(owner.threadId).toBe(created.work.threadId)
+    expect(owner.mockSource).toBeUndefined()
+    expect(owner.threadContext?.groupScopeId).toBe(request.mockSource!.bindingId)
+    expect(f.store.assertWorkAudience(owner, created.work.id).id).toBe(created.work.id)
+    const app = f.store.enqueue({ botId: id, requestId: "owner-main", message: "App 指令" })
+    expect(f.store.assertWorkAudience(app, created.work.id).id).toBe(created.work.id)
+    expect(f.host.listWorks(id).items.map((w) => w.id)).toContain(created.work.id)
+    expect(f.host.listWorks(id).items.map((w) => w.id)).not.toContain(legacy.id)
+  })
+  it("recovers a lost creation receipt with the original operation before admitting the first group event", async () => {
+    const f = setup(),
+      original = f.client.botBindingCommand.getMockImplementation()!
+    f.client.botBindingCommand.mockImplementationOnce(async (c, op) => {
+      await original(c, op)
+      throw new Error("连接中断")
+    })
+    await expect(
+      f.service.create(f.bot.id, "group", "lost-receipt", undefined, { mode: "reuse_bot_thread" })
+    ).rejects.toThrow("连接中断")
+    const [pending] = f.remote.values()
+    const active = {
+      ...pending,
+      state: "active" as const,
+      conversationKey: "sales",
+      peerLabel: "营销群"
+    }
+    delete active.instruction
+    f.remote.set(active.id, active)
+    await f.service.receive(f.event(active, "race"))
+    expect(f.client.sendAcknowledgement.mock.calls.some(([a]) => a.type === "busy")).toBe(true)
+    await f.service.list(f.bot.id)
+    expect(f.store.getBot(f.bot.id).threadContext?.mode).toBe("reuse_bot_thread")
+    await f.service.receive(f.event(active, "race"))
+    await eventually(() => f.calls.length === 1)
+    expect(f.calls[0].threadId).toBe(f.bot.threadId)
+    expect(f.remote.size).toBe(1)
+  })
+  it("reconnects only the original group, using its old thread and memory but a new grant", async () => {
+    const f = setup(),
+      group = await f.binding()
+    await f.service.receive(f.event(group, "first"))
+    await eventually(
+      () => f.calls.length === 1 && f.store.getTask(f.calls[0].id).state === "completed"
+    )
+    const original = f.calls[0]
+    await f.service.revoke(f.bot.id, group.id, group.version)
+    const reconnect = await f.service.create(f.bot.id, "group", "restore", undefined, {
+      mode: "reconnect",
+      previousBindingId: group.id
+    })
+    expect((await f.active(reconnect, group.conversationKey!)).localError).toBeUndefined()
+    const current = f.remote.get(reconnect.id)!
+    await f.service.receive(f.event(current, "second"))
+    await eventually(() => f.calls.length === 2)
+    expect(f.calls[1].threadId).toBe(original.threadId)
+    expect(botMemoryContext(f.calls[1])).toEqual(botMemoryContext(original))
+    expect(f.calls[1].mockSource?.bindingId).not.toBe(original.mockSource?.bindingId)
+    expect(f.store.getTask(original.id).mockSource).toEqual(original.mockSource)
+  })
+})
 
 describe("authenticated IM on the existing Bot host", () => {
   it.each((["dm", "group"] as const).flatMap(kind => [false, true].map(confirm => ({ kind, confirm }))))(

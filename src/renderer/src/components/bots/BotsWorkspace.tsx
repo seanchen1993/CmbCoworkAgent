@@ -97,6 +97,7 @@ import { BotGroupEditor } from "./BotGroupEditor"
 import { BotNameInput } from "./BotNameInput"
 import { BotGroupMembers } from "./BotGroupMembers"
 import { BotGroupConversation } from "./BotGroupConversation"
+import { BotContextProject } from "./BotContextProject"
 import { BotDetailCard, BotDetailRow, BotDetailsPane, BotDetailTabs } from "./BotDetailsPane"
 import { BotNewChat } from "./BotNewChat"
 import { BotSectionEditor } from "./BotSectionEditor"
@@ -798,17 +799,17 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   )
   const loadedWork = activeWorkId && works.selected?.id === activeWorkId ? works.selected : null
   const workDeletionPending = isWorkDeletionPending(loadedWork)
+  const groupScopeId = selectedIm ? selectedIm.groupScopeId ?? selectedIm.id : selected?.threadContext?.groupScopeId
+  const conversationAudience = groupScopeId ? `im:${groupScopeId}` : "desktop"
   const previewDetail = works.preview ?? works.selected
   const previewWork = preview && previewDetail?.id === preview.workId &&
-    previewDetail.audienceKey === (selectedIm ? `im:${selectedIm.id}` : "desktop") ? previewDetail : null
+    previewDetail.audienceKey === conversationAudience ? previewDetail : null
   const selectedWork =
     loadedWork &&
     !loadedWork.deletionCommitted &&
     !loadedWork.deletionPending &&
     loadedWork.conversation?.state !== "detached" &&
-    (selectedIm
-      ? loadedWork.source?.transport === "im" && loadedWork.source.bindingId === selectedIm.id
-      : loadedWork.source?.transport !== "im")
+    loadedWork.audienceKey === conversationAudience
       ? loadedWork
       : null
   const activeWorkTitle = (workDeletionPending ? loadedWork : selectedWork)?.title
@@ -816,8 +817,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const desktopScheduleWork =
     client.hostId === "local" &&
     !selectedIm &&
-    selectedWork?.audienceKey === "desktop" &&
-    !selectedWork.source
+    selectedWork?.audienceKey === conversationAudience &&
+    (!selectedWork.source || selectedWork.threadContext?.mode === "reuse_bot_thread")
       ? selectedWork
       : undefined
   useEffect(() => {
@@ -2817,7 +2818,8 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                       key={`${client.hostId}:${selected.id}`}
                       bot={selected}
                       client={client}
-                      peers={snapshot?.bots ?? []}
+                      peers={selected.threadContext?.groupScopeId ? [] : snapshot?.bots ?? []}
+                      groupId={selected.threadContext?.groupScopeId}
                       groupLabels={memoryGroupLabels}
                       onBack={() => {
                         setDetailTab("details")
@@ -2829,6 +2831,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                       <BotDetailCard label="Bot 设置">
                         <BotDetailRow label="职责与设置" icon={<Settings2 size={16} aria-hidden="true" />}
                           description={selected.instructions?.trim()} onClick={event => openBotEditor(selected, event.currentTarget)} />
+                        <BotContextProject key={selected.id} bot={selected} client={client}/>
                         <BotDetailRow ref={memoryTriggerRef} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}
                           onClick={() => setDetailTab("memory")} />
                         {client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
@@ -2867,7 +2870,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                           (item) =>
                             item.botId === selected.id &&
                             (item.audienceKey ?? "desktop") ===
-                              (selectedWork?.audienceKey ?? "desktop") &&
+                              (selectedWork?.audienceKey ?? conversationAudience) &&
                             (!desktopScheduleWork ||
                               item.workId === desktopScheduleWork.id ||
                               item.workMonitor?.workId === desktopScheduleWork.id)

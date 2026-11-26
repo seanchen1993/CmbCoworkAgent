@@ -1,5 +1,23 @@
 import { assertRemoteImEventV1, type RemoteImEventV1 } from "../im-gateway-contract"
 
+/** Persisted in the Bot control database. A channel grant identifies a request, not this scope. */
+export interface BotThreadContext {
+  threadId: string
+  projectId: string | null
+  revision: number
+  /** Stable memory/work scope. Remains after disconnecting or replacing a grant. */
+  groupScopeId?: string
+  groupLabel?: string
+  connected?: boolean
+  nativeConversationId?: string
+  incarnation?: string
+  mode?: "independent" | "reuse_bot_thread"
+}
+export type BotGroupContextSelection =
+  | { mode: "independent"; projectId?: string | null }
+  | { mode: "reuse_bot_thread" }
+  | { mode: "reconnect"; previousBindingId: string }
+
 /** Negotiated separately from the existing personal IM/project protocol. */
 export const BOT_IM_EXTENSION = "bot-channel-v1"
 export interface BotImRoute {
@@ -28,6 +46,8 @@ export interface BotImBinding {
   peerLabel?: string
   /** App-only import failure; never part of the gateway protocol. */
   localError?: string
+  contextMode?: "independent" | "reuse_bot_thread"
+  projectId?: string | null
   /** App-only receipt of automatic replacement, not a gateway protocol field. */
   replacedBindingId?: string
 }
@@ -53,8 +73,12 @@ export interface BotImConversation {
   id: string
   botId: string
   bindingId: string
-  /** Native execution thread, present after the first admitted group message. */
+  /** Local stable scope. The visible binding id still identifies this entrance. */
+  groupScopeId?: string
+  /** Native execution thread after the local route becomes ready. */
   threadId?: string
+  contextMode?: "independent" | "reuse_bot_thread"
+  projectId?: string | null
   title: string
   state: "active" | "revoked"
   connected: boolean
@@ -201,7 +225,8 @@ export interface BotImClient {
     botId: string,
     kind: "dm" | "group",
     operationId: string,
-    replace?: BotImReplacement
+    replace?: BotImReplacement,
+    selection?: BotGroupContextSelection
   ): Promise<BotImBinding>
   revoke(botId: string, bindingId: string, version: number): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */

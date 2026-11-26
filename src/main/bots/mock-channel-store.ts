@@ -170,7 +170,8 @@ export class BotMockChannelStore {
     return (source.transport ?? "mock") === this.transport
   }
   private rows(sql: string, args: readonly unknown[] = []): Record<string, unknown>[] {
-    const q = this.db.prepare(this.sql(sql), args),
+    const readSql = this.sql(sql)
+    const q = this.db.prepare(this.transport === "im" && /^\s*SELECT/i.test(sql) ? readSql.replaceAll("bot_im_conversations", "bot_im_context_conversations") : readSql, args),
       rows: Record<string, unknown>[] = []
     try {
       while (q.step()) rows.push(q.getAsObject())
@@ -463,9 +464,10 @@ export class BotMockChannelStore {
       return source
     }
     if (source.desktopWorkId !== undefined) {
+      const scope = this.owner.contexts.forBinding(botId,source.bindingId)?.groupScopeId
       const receipt = this.rows(
         `SELECT source_json FROM bot_work_items WHERE id=? AND bot_id=? AND parent_thread_id=? AND audience_key=?`,
-        [source.desktopWorkId, botId, convo.thread_id, source.audienceKey]
+        [source.desktopWorkId, botId, convo.thread_id, scope ? `im:${scope}` : source.audienceKey]
       )[0]
       const saved = receipt?.source_json && parseBotMockSource(JSON.parse(String(receipt.source_json)))
       if (binding.kind !== "group" || !saved || JSON.stringify(saved) !== JSON.stringify(source))
@@ -495,7 +497,7 @@ export class BotMockChannelStore {
     if (!task.mockSource) {
       if (
         task.origin.kind === "mock" ||
-        (task.workId && this.owner.getWork(task.botId, task.workId).source)
+        (task.workId && this.owner.getWork(task.botId, task.workId).source && !task.threadContext?.groupScopeId)
       )
         throw new BotError("CONFLICT", "模拟来源证明缺失")
       return undefined
@@ -517,7 +519,7 @@ export class BotMockChannelStore {
     if (this.isContinuation(task)) {
       if (task.workId) {
         const work = this.owner.getWork(task.botId, task.workId)
-        if (work.threadId !== task.threadId || work.audienceKey !== source.audienceKey)
+        if (work.threadId !== task.threadId || work.audienceKey !== (task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : source.audienceKey))
           throw new BotError("CONFLICT", "后台任务与原受众不一致")
       }
       const threadInitialized = task.workId
@@ -538,8 +540,10 @@ export class BotMockChannelStore {
           task.origin.kind !== "mock" &&
           task.origin.kind !== "work" && !(task.origin.kind === "schedule" && !task.origin.sourceTaskId &&
             this.rows("SELECT 1 FROM bot_im_local_execution WHERE task_id=?", [task.id]).length)) ||
-        work.audienceKey !== source.audienceKey ||
-        (source.personal
+        work.audienceKey !== (task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : source.audienceKey) ||
+        (work.threadContext?.groupScopeId
+          ? this.owner.contexts.get(work.botId,this.thread(source))?.groupScopeId !== work.threadContext.groupScopeId
+          : source.personal
           ? Boolean(work.source)
           : !work.source ||
             work.source.bindingId !== source.bindingId ||

@@ -1783,8 +1783,8 @@ function getOrRepairThreadMessageBucket(
   }
 }
 
-/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
-export function getThreadMessageCount(threadId: string): number {
+/** Persist the initial bucket so repeated reads of an empty transcript have the same watermark. */
+export function getThreadTranscriptWatermark(threadId: string): Readonly<ThreadMessageBucketRow> {
   const database = getDb()
   const repaired = getOrRepairThreadMessageBucket(database, threadId)
   if (repaired.create) {
@@ -1800,7 +1800,12 @@ export function getThreadMessageCount(threadId: string): number {
       ]
     )
   }
-  return repaired.bucket.message_count
+  return repaired.bucket
+}
+
+/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
+export function getThreadMessageCount(threadId: string): number {
+  return getThreadTranscriptWatermark(threadId).message_count
 }
 
 export function hasThreadMessages(threadId: string): boolean {

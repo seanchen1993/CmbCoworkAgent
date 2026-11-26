@@ -24,6 +24,7 @@ export interface BotWorkWorkspacePort {
 
 /** A durable conversation for a continuing piece of work; not an execution. */
 export interface BotWorkSummary {
+  threadContext?: import("./im-channel").BotThreadContext
   id: string
   botId: string
   threadId: string
@@ -74,7 +75,8 @@ export interface BotWorkItem extends BotWorkSummary {
   threadInitialized: boolean
 }
 /** Both desktop and authenticated IM work run locally; simulated channels do not. */
-export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey">): boolean {
+export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "threadContext">): boolean {
+  if (work.threadContext?.groupScopeId && work.audienceKey === `im:${work.threadContext.groupScopeId}`) return true
   return work.source
     ? work.source.transport === "im" && work.source.audienceKey === work.audienceKey
     : work.audienceKey === "desktop"
@@ -87,7 +89,9 @@ export interface BotResultDelivery {
   allowInterim?: boolean
 }
 /** A later message in the same IM group can have a different event and sender. */
-export function matchesBotWorkAudience(work: Pick<BotWorkItem, "source" | "audienceKey">, source?: BotWorkItem["source"]): boolean {
+export function matchesBotWorkAudience(work: Pick<BotWorkItem, "source" | "audienceKey" | "threadContext">, source?: BotWorkItem["source"], context?: BotWorkItem["threadContext"]): boolean {
+  if (context?.groupScopeId) return work.threadContext?.groupScopeId === context.groupScopeId && work.audienceKey === `im:${context.groupScopeId}`
+  if (work.threadContext?.groupScopeId && !source) return false
   if (!work.source) return work.audienceKey === "desktop" && (!source || (source.transport === "im" && source.personal === true && source.audienceKey === "desktop"))
   return source?.transport === "im" && work.source.transport === "im" &&
     source.audienceKey === work.audienceKey && source.bindingId === work.source.bindingId &&

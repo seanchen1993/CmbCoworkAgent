@@ -160,6 +160,7 @@ export function parseCreateBot(input: unknown): CreateBotInput {
   if (memoryMode !== undefined && !BOT_MEMORY_MODES.includes(memoryMode as BotMemoryMode))
     throw new BotError("INVALID_INPUT", "长期记忆设置无效")
   return {
+    ...(item.defaultProjectId !== undefined ? { defaultProjectId: item.defaultProjectId === null ? null : botProjectId(item.defaultProjectId) } : {}),
     name: boundedString(item.name, "名称", 80),
     instructions: boundedString(item.instructions, "职责", 8_000, true),
     modelRef: item.modelRef == null ? null : boundedString(item.modelRef, "模型", 256),
@@ -407,6 +408,10 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
     ...(item.workspace === undefined ? {} : { workspace: parseBotWorkWorkspace(item.workspace) })
   }
 }
+export function botProjectId(value: unknown): string {
+  return boundedString(value, "项目标识", 512)
+}
+
 export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkWorkspaceRequest {
   const item = record(input)
   if (item.kind === "directory" && Object.keys(item).every((k) => ["kind", "path"].includes(k))) {
@@ -415,7 +420,7 @@ export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkW
     return { kind: "directory", path }
   }
   if (item.kind === "project" && Object.keys(item).every((k) => ["kind", "projectId"].includes(k)))
-    return { kind: "project", projectId: boundedString(item.projectId, "项目标识", 512) }
+    return { kind: "project", projectId: botProjectId(item.projectId) }
   throw new BotError("INVALID_INPUT", "请选择目录或已有项目作为工作区")
 }
 export function parseBotSkillWorkspaceTarget(input: unknown): import("./work").BotSkillWorkspaceTarget {

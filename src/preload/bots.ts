@@ -6,8 +6,8 @@ import type { BotConversationTransitionRequest } from "../shared/bots/conversati
 export const localBotsApi: BotClient = {
   features: {
     targets: (feature) => ipcRenderer.invoke("bots:feature:targets", LOCAL_BOT_HOST_ID, feature),
-    projects: (botId, groupId) =>
-      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId),
+    projects: (botId, groupId, forGroupSetup) =>
+      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId, forGroupSetup),
     catalog: (botId, projectId, groupId) =>
       ipcRenderer.invoke("bots:feature:catalog", LOCAL_BOT_HOST_ID, botId, projectId, groupId),
     follow: (botId, projectId, slug, groupId) =>
@@ -30,6 +30,7 @@ export const localBotsApi: BotClient = {
     link: (botId, id, threadId, groupId) =>
       ipcRenderer.invoke("bots:feature:link", LOCAL_BOT_HOST_ID, botId, id, threadId, groupId)
   },
+  changeThreadProject: (botId,version,projectId,threadId) => ipcRenderer.invoke("bots:thread:project", LOCAL_BOT_HOST_ID,botId,version,projectId,threadId),
   hostId: LOCAL_BOT_HOST_ID,
   conversations: {
     onTransition(listener) {
@@ -84,8 +85,8 @@ export const localBotsApi: BotClient = {
     list: (botId, before) => ipcRenderer.invoke("bots:im:list", LOCAL_BOT_HOST_ID, botId, before),
     replacementTargets: (kind) =>
       ipcRenderer.invoke("bots:im:replacement-targets", LOCAL_BOT_HOST_ID, kind),
-    create: (botId, kind, operationId, replace) =>
-      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace),
+    create: (botId, kind, operationId, replace, selection) =>
+      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection),
     remove: (botId, bindingId) =>
       ipcRenderer.invoke("bots:im:remove", LOCAL_BOT_HOST_ID, botId, bindingId),
     revoke: (botId, bindingId, version) =>

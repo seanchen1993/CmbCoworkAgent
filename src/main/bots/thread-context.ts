@@ -1,0 +1,384 @@
+import { randomUUID } from "node:crypto"
+import { BotError, type BotDefinition } from "../../shared/bots/contracts"
+import type { BotGroupContextSelection, BotThreadContext } from "../../shared/bots/im-channel"
+import type { BotContextProject } from "./context-project"
+import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+
+type Row = Record<string, unknown>
+type Rows = (sql: string, args?: readonly unknown[]) => Row[]
+type Mode = NonNullable<BotThreadContext["mode"]>
+export interface GroupIntent {
+  mode: Mode
+  threadId: string
+  projectId: string | null
+  revision: number
+  watermark?: string
+  expectedGroup?: string
+  command?: { operationId: string; label: string }
+}
+function conflict(message: string): never {
+  throw new BotError("CONFLICT", message)
+}
+export function readBotThreadContext(
+  json: unknown,
+  threadId: string
+): BotThreadContext | undefined {
+  if (json === null || json === undefined) return undefined
+  const item = JSON.parse(String(json)) as BotThreadContext
+  if (
+    !item ||
+    item.threadId !== threadId ||
+    !Number.isSafeInteger(item.revision) ||
+    item.revision < 0 ||
+    (item.projectId !== null && typeof item.projectId !== "string") ||
+    !!item.groupScopeId !== !!item.mode ||
+    (item.mode && (!item.nativeConversationId || !mode(item.mode)))
+  )
+    conflict("已保存的会话范围无效，请检查会话接入。")
+  return item
+}
+function mode(value: unknown): Mode {
+  if (value !== "independent" && value !== "reuse_bot_thread")
+    conflict("无法识别已保存的群上下文，请检查接入设置。")
+  return value
+}
+
+/** The control DB commits scope and grant-to-thread mapping together. Native history stays in place. */
+export class BotThreadContexts {
+  constructor(
+    private db: NativeSqliteAdapter,
+    private rows: Rows,
+    private atomic: <T>(body: () => T) => T
+  ) {
+    db.run(`CREATE TABLE IF NOT EXISTS bot_thread_contexts (
+      thread_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, project_id TEXT, revision INTEGER NOT NULL DEFAULT 1,
+      mode TEXT, scope_id TEXT, group_key TEXT, group_label TEXT, incarnation TEXT);
+      CREATE TABLE IF NOT EXISTS bot_group_context_intents (
+      operation_key TEXT PRIMARY KEY, bot_id TEXT NOT NULL, selection TEXT NOT NULL, target TEXT NOT NULL,
+      binding_id TEXT UNIQUE, ready INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX IF NOT EXISTS bot_context_thread_routes ON bot_group_context_intents(json_extract(target,'$.threadId')) WHERE ready=1;
+      CREATE INDEX IF NOT EXISTS bot_context_unassigned ON bot_group_context_intents(bot_id) WHERE binding_id IS NULL;
+      CREATE VIEW IF NOT EXISTS bot_im_context_conversations AS SELECT c.id,c.binding_id,c.bot_id,
+        COALESCE(json_extract(i.target,'$.threadId'),c.thread_id) AS thread_id,c.initialized
+        FROM bot_im_conversations c LEFT JOIN bot_group_context_intents i ON i.binding_id=c.binding_id AND i.ready=1;`)
+    for (const [table, column] of [
+      ["bots", "default_project_id"],
+      ["bot_tasks", "thread_context_json"],
+      ["bot_tasks", "context_project_json"],
+      ["bot_work_items", "thread_context_json"]
+    ]) {
+      if (!rows("PRAGMA table_info(" + table + ")").some((r) => r.name === column))
+        db.run("ALTER TABLE " + table + " ADD COLUMN " + column + " TEXT")
+    }
+  }
+
+  get(botId: string, threadId: string): BotThreadContext | undefined {
+    const row = this.rows(
+      `SELECT ctx.*, c.id AS native_id, (EXISTS(SELECT 1 FROM bot_im_bindings original WHERE original.id=ctx.scope_id AND original.revoked=0)
+      OR EXISTS(SELECT 1 FROM bot_group_context_intents i JOIN bot_im_bindings b ON b.id=i.binding_id
+        WHERE i.ready=1 AND json_extract(i.target,'$.threadId')=ctx.thread_id AND b.revoked=0)) AS connected
+      FROM bot_thread_contexts ctx LEFT JOIN bot_im_conversations c ON c.binding_id=ctx.scope_id WHERE ctx.thread_id=?`,
+      [threadId]
+    )[0]
+    if (!row) return undefined
+    if (
+      row.bot_id !== botId ||
+      !!row.mode !== !!row.scope_id ||
+      !!row.mode !== !!row.group_key ||
+      (row.mode && !row.native_id)
+    )
+      conflict("会话范围与 Bot 身份不匹配，请检查接入设置。")
+    return {
+      threadId,
+      projectId: row.project_id == null ? null : String(row.project_id),
+      revision: Number(row.revision),
+      ...(row.mode
+        ? {
+            mode: mode(row.mode),
+            groupScopeId: String(row.scope_id),
+            groupLabel: String(row.group_label || "招乎群聊"),
+            connected: !!row.connected,
+            ...(row.native_id ? { nativeConversationId: String(row.native_id) } : {}),
+            ...(row.incarnation ? { incarnation: String(row.incarnation) } : {})
+          }
+        : {})
+    }
+  }
+  pinTaskProject(taskId: string, current: BotContextProject): BotContextProject {
+    this.db.run(
+      "UPDATE bot_tasks SET context_project_json=? WHERE id=? AND context_project_json IS NULL",
+      [JSON.stringify(current), taskId]
+    )
+    const row = this.rows("SELECT context_project_json FROM bot_tasks WHERE id=?", [taskId])[0]
+    if (!row) conflict("任务来源已失效。")
+    const frozen = JSON.parse(String(row.context_project_json)) as BotContextProject
+    if (frozen.projectId !== current.projectId) conflict("任务原项目已变化，请重新确认。")
+    return {
+      ...frozen,
+      knowledgeBases: frozen.knowledgeBases.filter((resource) =>
+        current.knowledgeBases.some((item) => item.id === resource.id)
+      )
+    }
+  }
+  private targetAudience(botId: string, threadId: string) {
+    const id = this.get(botId, threadId)?.groupScopeId ?? this.groupRoute(botId, threadId)?.id
+    return id ? "im:" + id : "desktop"
+  }
+  groupRoute(botId: string, threadId: string) {
+    return this.rows(
+      `SELECT b.id,b.channel_key,b.label FROM bot_im_context_conversations c JOIN bot_im_bindings b ON b.id=c.binding_id
+      WHERE c.thread_id=? AND b.bot_id=? AND b.kind='group' ORDER BY b.ordinal LIMIT 1`,
+      [threadId, botId]
+    )[0]
+  }
+  workThreads(botId: string, threadId: string) {
+    return this.rows(
+      "SELECT thread_id FROM bot_work_items WHERE bot_id=? AND parent_thread_id=? AND detached=0",
+      [botId, threadId]
+    ).map((row) => String(row.thread_id))
+  }
+  uninitialized(botId: string, threadId: string) {
+    return !!this.rows(
+      `SELECT 1 FROM bot_im_context_conversations c WHERE bot_id=? AND thread_id=?
+      AND NOT EXISTS(SELECT 1 FROM bot_im_context_conversations WHERE thread_id=c.thread_id AND initialized=1)
+      AND NOT EXISTS(SELECT 1 FROM bot_tasks WHERE thread_id=c.thread_id) LIMIT 1`,
+      [botId, threadId]
+    ).length
+  }
+  removeBot(botId: string) {
+    this.db.run("DELETE FROM bot_group_context_intents WHERE bot_id=?", [botId])
+    this.db.run("DELETE FROM bot_thread_contexts WHERE bot_id=?", [botId])
+  }
+  setProject(botId: string, threadId: string, projectId: string | null) {
+    const group = this.groupRoute(botId, threadId)
+    this.db.run(
+      `INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,mode,scope_id,group_key,group_label) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(thread_id) DO UPDATE SET project_id=excluded.project_id,revision=revision+1 WHERE bot_id=excluded.bot_id`,
+      [
+        threadId,
+        botId,
+        projectId,
+        group ? "independent" : null,
+        group?.id ?? null,
+        group?.channel_key ?? null,
+        group?.label ?? null
+      ]
+    )
+  }
+  /** Keep the revision even when a previously paused routine is enabled from a legacy client. */
+  assertIdle(botId: string, threadId: string, sharing: boolean) {
+    if (
+      this.rows(
+        `SELECT 1 FROM bot_tasks t LEFT JOIN bot_work_items w ON w.id=t.work_id
+      WHERE (t.thread_id=? OR w.parent_thread_id=?) AND t.state IN ('queued','running','waiting_user') LIMIT 1`,
+        [threadId, threadId]
+      ).length
+    )
+      conflict("请先等待当前会话的任务、待办、审批和结果回传结束。")
+    if (
+      this.rows(
+        `SELECT 1 FROM bot_commands c JOIN bot_tasks t ON t.id=c.source_task_id LEFT JOIN bot_work_items w ON w.id=t.work_id
+      WHERE (t.thread_id=? OR w.parent_thread_id=?) AND (c.state='accepted' OR c.pending_notification IS NOT NULL AND c.suppressed=0) LIMIT 1`,
+        [threadId, threadId]
+      ).length
+    )
+      conflict("会话仍有后台命令或未送达的结果，请稍后再试。")
+    if (
+      this.rows(
+        `SELECT 1 FROM bot_work_items WHERE parent_thread_id=? AND detached=0 AND
+      json_extract(work_review_json,'$.phase') IN ('executing','waiting','checking') LIMIT 1`,
+        [threadId]
+      ).length ||
+      this.rows(
+        `SELECT 1 FROM bot_feature_ops o JOIN bot_feature_follows f ON f.id=o.follow_id WHERE f.bot_id=? AND f.audience=? AND o.state IN ('starting','active') LIMIT 1`,
+        [botId, this.targetAudience(botId, threadId)]
+      ).length
+    )
+      conflict("原会话还有待结算的任务结果或 Feature 操作，请先完成处理。")
+    if (
+      this.rows(
+        `SELECT 1 FROM bot_reply_outbox o JOIN bot_work_items w ON w.id=json_extract(o.origin_json,'$.workId')
+      WHERE w.parent_thread_id=? AND o.blocked=0 LIMIT 1`,
+        [threadId]
+      ).length
+    )
+      conflict("还有任务结果等待返回原会话，请在送达后重试。")
+    if (
+      sharing &&
+      this.rows(
+        `SELECT 1 FROM bot_schedules WHERE bot_id=? AND json_extract(payload,'$.enabled')=1
+      AND COALESCE(json_extract(payload,'$.audienceKey'),'desktop')=? LIMIT 1`,
+        [botId, this.targetAudience(botId, threadId)]
+      ).length
+    )
+      conflict("请先暂停原会话的例行任务并等待本次执行结束，再调整会话范围。")
+  }
+  forBinding(botId: string, bindingId: string) {
+    const row = this.rows(
+      "SELECT thread_id FROM bot_im_context_conversations WHERE bot_id=? AND binding_id=?",
+      [botId, bindingId]
+    )[0]
+    return row && this.get(botId, String(row.thread_id))
+  }
+  prior(botId: string, previousId: string) {
+    const row = this.rows(
+      `SELECT c.thread_id,b.channel_key,b.revoked FROM bot_im_context_conversations c
+      JOIN bot_im_bindings b ON b.id=c.binding_id WHERE c.binding_id=? AND c.bot_id=? AND b.kind='group'`,
+      [previousId, botId]
+    )[0]
+    if (!row || !row.revoked) conflict("只能从此 Bot 已解除的原群接入记录恢复。")
+    return {
+      threadId: String(row.thread_id),
+      groupKey: String(row.channel_key),
+      scopeId: previousId
+    }
+  }
+  saved(key: string, botId: string, selection: BotGroupContextSelection): GroupIntent | undefined {
+    const row = this.rows("SELECT * FROM bot_group_context_intents WHERE operation_key=?", [key])[0]
+    if (!row) return undefined
+    if (row.bot_id !== botId || row.selection !== JSON.stringify(selection))
+      conflict("此绑定指令已有不同的选择，请重新生成。")
+    return JSON.parse(String(row.target))
+  }
+  reserve(
+    key: string,
+    bot: BotDefinition,
+    selection: BotGroupContextSelection,
+    watermark?: string,
+    previousId?: string,
+    command?: GroupIntent["command"]
+  ): GroupIntent {
+    return this.atomic(() => {
+      const existing = this.saved(key, bot.id, selection)
+      if (existing) return existing
+      const prior = previousId ? this.prior(bot.id, previousId) : undefined
+      const threadId =
+        prior?.threadId ??
+        (selection.mode === "independent" ? "bot-im-" + randomUUID() : bot.threadId)
+      const current = this.get(bot.id, threadId)
+      const target: GroupIntent = {
+        threadId,
+        mode: prior
+          ? (current?.mode ?? "independent")
+          : selection.mode === "reuse_bot_thread"
+            ? selection.mode
+            : "independent",
+        projectId:
+          selection.mode === "independent"
+            ? selection.projectId === undefined
+              ? (bot.defaultProjectId ?? null)
+              : selection.projectId
+            : (current?.projectId ?? null),
+        revision: current?.revision ?? 0,
+        ...(command ? { command } : {}),
+        ...(watermark !== undefined ? { watermark } : {}),
+        ...(prior ? { expectedGroup: prior.groupKey } : {})
+      }
+      this.db.run(
+        "INSERT INTO bot_group_context_intents(operation_key,bot_id,selection,target) VALUES(?,?,?,?)",
+        [key, bot.id, JSON.stringify(selection), JSON.stringify(target)]
+      )
+      return target
+    })
+  }
+  attach(key: string, id: string) {
+    this.db.run(
+      "UPDATE bot_group_context_intents SET binding_id=? WHERE operation_key=? AND (binding_id IS NULL OR binding_id=?)",
+      [id, key, id]
+    )
+    if (
+      !this.rows("SELECT 1 FROM bot_group_context_intents WHERE operation_key=? AND binding_id=?", [
+        key,
+        id
+      ]).length
+    )
+      conflict("绑定指令与原操作不一致，请刷新。")
+  }
+  intent(id: string): { target: GroupIntent; ready: boolean; botId: string } | undefined {
+    const row = this.rows(
+      "SELECT target,ready,bot_id FROM bot_group_context_intents WHERE binding_id=?",
+      [id]
+    )[0]
+    return (
+      row && {
+        target: JSON.parse(String(row.target)),
+        ready: !!row.ready,
+        botId: String(row.bot_id)
+      }
+    )
+  }
+  unassigned(botId: string) {
+    return this.rows(
+      "SELECT operation_key,target FROM bot_group_context_intents WHERE bot_id=? AND binding_id IS NULL",
+      [botId]
+    ).flatMap((row) => {
+      const target = JSON.parse(String(row.target)) as GroupIntent
+      return target.command ? [{ key: String(row.operation_key), command: target.command }] : []
+    })
+  }
+  activate(
+    bot: BotDefinition,
+    bindingId: string,
+    groupKey: string,
+    label: string,
+    watermark: string | undefined,
+    importRoute: () => void
+  ) {
+    this.atomic(() => {
+      const intent = this.intent(bindingId)
+      if (!intent || intent.botId !== bot.id) conflict("未找到原群接入意图，请重新接入。")
+      const t = intent.target
+      const ctx = this.get(bot.id, t.threadId)
+      if (intent.ready) {
+        importRoute()
+        return
+      }
+      if ((ctx?.revision ?? 0) !== t.revision || t.watermark !== watermark)
+        conflict("确认后会话内容或项目已变化，请解除此接入并重新确认。")
+      if (t.mode === "reuse_bot_thread" && (bot.threadId !== t.threadId || !watermark))
+        conflict("原 Bot 对话身份已变化，请重新确认。")
+      const prior = this.rows("SELECT group_key FROM bot_thread_contexts WHERE thread_id=?", [
+        t.threadId
+      ])[0]
+      if (
+        (prior?.group_key && prior.group_key !== groupKey) ||
+        (t.expectedGroup && t.expectedGroup !== groupKey)
+      )
+        conflict("此对话已有其他群的历史，请为新群使用独立上下文。")
+      if (
+        this.rows(
+          `SELECT 1 FROM bot_im_context_conversations c JOIN bot_im_bindings b ON c.binding_id=b.id
+          WHERE c.thread_id=? AND b.revoked=0 AND b.kind='group' AND b.id<>? LIMIT 1`,
+          [t.threadId, bindingId]
+        ).length
+      )
+        conflict("原对话已有有效群接入，请先解除原接入。")
+      if (t.mode === "reuse_bot_thread" || t.expectedGroup)
+        this.assertIdle(bot.id, t.threadId, true)
+      importRoute()
+      const legacy = t.expectedGroup
+        ? this.rows(
+            `SELECT b.id FROM bot_im_bindings b JOIN bot_im_context_conversations c ON c.binding_id=b.id
+        WHERE c.thread_id=? AND b.bot_id=? AND b.channel_key=? ORDER BY b.ordinal LIMIT 1`,
+            [t.threadId, bot.id, groupKey]
+          )[0]
+        : undefined
+      const scope = ctx?.groupScopeId ?? String(legacy?.id ?? bindingId)
+      this.db.run(
+        `INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,mode,scope_id,group_key,group_label,incarnation) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(thread_id) DO UPDATE SET revision=revision+1,mode=excluded.mode,scope_id=excluded.scope_id,group_key=excluded.group_key,group_label=excluded.group_label,incarnation=excluded.incarnation`,
+        [
+          t.threadId,
+          bot.id,
+          t.projectId,
+          t.mode,
+          scope,
+          groupKey,
+          label,
+          watermark?.startsWith("uninitialized/") ? null : (watermark?.split("/")[0] ?? null)
+        ]
+      )
+      this.db.run("UPDATE bot_group_context_intents SET ready=1 WHERE binding_id=?", [bindingId])
+    })
+  }
+}
