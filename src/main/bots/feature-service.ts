@@ -54,6 +54,8 @@ import { notifyRemoteThreadChanged } from "../agent/renderer-stream-mirror"
 import { createBotDeliveryTools } from "./tools"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { botImReplyText } from "../services/im/bot-reply-text"
+import { formatImExecutionFailure } from "../services/im/execution-failure-reply"
+import { extractErrorDetail, isRetryableApiError } from "../agent/failover"
 import { botDirectory } from "./paths"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import {
@@ -797,12 +799,23 @@ export async function startFeatureTurn(
           : terminal?.outcome !== "success"
             ? terminal?.message || "本轮未正常结束"
             : undefined
+      let reply = error || finalText || "本轮会话已结束。"
+      if (!cancelled && terminal?.code === "prompt_blocked") {
+        reply = "输入检查未通过，本轮未执行。"
+      } else if (error && !cancelled) {
+        const cause = terminal?.error ?? failure ?? error
+        reply = formatImExecutionFailure(
+          terminal?.errorDetail ?? extractErrorDetail(cause),
+          isRetryableApiError(cause) ? "可以稍后重试，详情请在 App 查看。" : undefined,
+          thread.workspace
+        )
+      }
       notice(
         host,
         owner,
         task,
         `${op.id}/${request.userMessageId}/result`,
-        error || finalText || "本轮会话已结束。",
+        reply,
         thread.workspace
       )
       if (!op.runId) store.finish(op.id, error, cancelled ? "stopped" : undefined)
