@@ -28,14 +28,14 @@ export function useFloatingChatLayout(rootRef: RefObject<HTMLDivElement | null>,
         const value = `${Math.ceil(headerRect.height)}px`
         if (owner.style.getPropertyValue("--chat-floating-header-height") !== value) {
           owner.style.setProperty("--chat-floating-header-height", value)
+          flowChanged = true
         }
       }
-      // Measure flow height, not scrollHeight: upward-opening menus are not
-      // part of the dock and must neither expand nor be clipped by it.
-      const height = dock.getBoundingClientRect().height
-      const expanded = height > chat.clientHeight * 0.65
-      if (expanded) chat.dataset.chatDockExpanded = "true"
-      else delete chat.dataset.chatDockExpanded
+      if (expanded !== (chat.dataset.chatDockExpanded === "true")) {
+        if (expanded) chat.dataset.chatDockExpanded = "true"
+        else delete chat.dataset.chatDockExpanded
+        flowChanged = true
+      }
       setInset("--chat-composer-inset", expanded ? 0 : height)
       setInset("--chat-header-inset", headerInset)
       if (lastWidth !== undefined && width > 0 && width !== lastWidth) resizeInput()
@@ -50,6 +50,7 @@ export function useFloatingChatLayout(rootRef: RefObject<HTMLDivElement | null>,
     observer.observe(viewport)
     if (header) observer.observe(header)
     return () => {
+      cancelAnimationFrame(followUp)
       observer.disconnect()
       delete chat.dataset.floatingChat
       delete chat.dataset.chatDockExpanded
