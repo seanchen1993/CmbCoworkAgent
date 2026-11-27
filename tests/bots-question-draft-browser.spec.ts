@@ -37,7 +37,13 @@ state.patch=(id,patch)=>{state.states[id]={...state.states[id],...patch};state.p
 state.context={getThreadState:id=>state.states[id],subscribeToThreadState:(id,listener)=>{state.listeners.add(listener);return()=>state.listeners.delete(listener)},getThreadActions:id=>({
 setUserInputDraft:(requestId,update)=>state.patch(id,userInputDraftPatch(state.states[id],requestId,update)),
 setPendingUserInput:value=>state.patch(id,pendingUserInputPatch(state.states[id],value))})};
-window.api={userInput:{sendResponse:response=>state.submissions.push(response)}};
+window.api={userInput:{sendResponse:async response=>{
+  const entry=Object.entries(state.states).find(([,item])=>item.pendingUserInput?.requestId===response.requestId);
+  if(!entry)return false;
+  state.submissions.push(response);
+  state.context.getThreadActions(entry[0]).setPendingUserInput(null);
+  return true;
+}}};
 function BotDialog({threadId,inspect=false}){
 const {pendingUserInput,userInputDraft}=useSyncExternalStore(listener=>state.context.subscribeToThreadState(threadId,listener),()=>state.states[threadId]);
 const allowUserInputInReadOnly=inspect,botQuestionUsesComposer=false,surface='bot',threadContext=state.context;

@@ -605,14 +605,14 @@ export function registerBotHandlers(
   ipcMain.handle("bots:work:associations", (event, hostId, botId) =>
     desktopHost(event, hostId).associatedWorks(botIdentifier(botId))
   )
-  ipcMain.handle("bots:work:pending-questions", (event, hostId, botId) =>
-    desktopHost(event, hostId).pendingWorkQuestions(botIdentifier(botId))
+  ipcMain.handle("bots:work:pending-questions", (event, hostId, botId, groupId) =>
+    desktopHost(event, hostId).pendingWorkQuestions(botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId))
   )
-  ipcMain.handle("bots:work:answer-question", (event, hostId, botId, taskId, response: unknown) => {
+  ipcMain.handle("bots:work:answer-question", (event, hostId, botId, taskId, response: unknown, groupId) => {
     const host = desktopHost(event, hostId)
     if (!isUserInputResponse(response)) throw new BotError("INVALID_INPUT", "问题答复无效")
     botIdentifier(response.requestId)
-    return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), response)
+    return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), response, groupId === undefined ? undefined : botIdentifier(groupId))
   })
   ipcMain.handle("bots:work:source", (event, hostId, botId, source) => {
     if (

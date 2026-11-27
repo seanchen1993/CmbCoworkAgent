@@ -47,24 +47,24 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
     }
   })
 
-  ipcMain.on("userInput:response", (event, response: unknown) => {
+  ipcMain.handle("userInput:response", (event, response: unknown) => {
     const senderWindow = BrowserWindow.getAllWindows().find(
       (win) => win.webContents.id === event.sender.id
     )
     if (!senderWindow) {
       console.warn("[UserInput] Rejected response from unknown sender:", event.sender.id)
-      return
+      return false
     }
 
     if (!isUserInputResponse(response)) {
       console.warn("[UserInput] Rejected malformed response")
-      return
+      return false
     }
 
-    if (!submitUserInputResponse(response, {
-      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame)
-    })) {
-      console.warn("[UserInput] Received response for unknown request:", response.requestId)
-    }
+    return submitUserInputResponse(response, {
+      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
+      notifyRenderer: true,
+      reason: "问题已处理。"
+    })
   })
 }

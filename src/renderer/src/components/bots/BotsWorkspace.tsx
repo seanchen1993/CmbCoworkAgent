@@ -121,7 +121,7 @@ import { useBotWorks } from "./use-bot-works"
 import { BotWorkPanel } from "./BotWorkPanel"
 import { BotWorkHeader } from "./BotWorkHeader"
 import { BotTaskBrowser } from "./BotTaskBrowser"
-import { BotWorkAttention } from "./BotWorkAttention"
+import { BotWorkQuestions } from "./BotWorkQuestions"
 import {
   BOT_WORK_DELETION_PENDING_MESSAGE,
   BotWorkPreview,
@@ -2457,7 +2457,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                   </span>
                 </div>
               )}
-              {!activeWorkId && <BotWorkAttention client={client} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]} onWork={id => selectWork(id)} />}
+              {!activeWorkId && <BotWorkQuestions key={selected.id} client={client} botId={selected.id}
+                tasks={snapshot?.tasks ?? []} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
+                onWork={id => selectWork(id)} onOpenApproval={openWorkApproval} />}
               {activeWorkId && !selectedWork ? (
                 <div className="bot-empty" role="status">
                   {workDeletionPending ? (
@@ -2475,8 +2477,6 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                   bot={selected}
                   work={selectedWork}
                   workDirectory={works}
-                  workQuestionTasks={client.hostId === "local" && !activeWorkId && !selectedIm ? snapshot?.tasks : undefined}
-                  onOpenWorkApproval={openWorkApproval}
                   workRevision={snapshot?.revision ?? 0}
                   onConfigureModel={() => openBotEditor(selected)}
                   onOpenWork={openWork}
@@ -2537,6 +2537,9 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                   foreground={foreground}
                   key={JSON.stringify([preview.hostId, preview.botId, preview.audience, preview.workId])}
                   title={preview.title}
+                  pendingQuestion={previewWork && !previewWork.deletionPending && !previewWork.deletionCommitted &&
+                    selectedIm?.state !== "revoked" && <BotWorkQuestions client={client} botId={selected.id}
+                      tasks={snapshot?.tasks ?? []} groupId={selectedIm?.id} workId={preview.workId} />}
                   work={previewWork?.deletionCommitted ? null : previewWork}
                   activeTask={previewWork ? tasksByThread.get(previewWork.threadId)?.findLast((task) =>
                     !task.injectedInto && (task.state === "running" || task.state === "waiting_user")) : undefined}

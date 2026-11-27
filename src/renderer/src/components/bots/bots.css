@@ -15,7 +15,8 @@
 }
 /* Scoped to the Bots workspace; the existing workbench keeps its theme and layout. */
 /* Surface and base colors follow Grok's sand-light / sand-dark theme tokens. */
-.bots-workspace {
+.bots-workspace,
+.bot-work-question-dialog {
   --bot-panel: #f5f5f5;
   --bot-canvas: #fcfcfc;
   --bot-elevated: #fff;
@@ -28,6 +29,8 @@
   --bot-user-text: var(--bot-user-text-light, var(--bot-text));
   --bot-online: #37b897;
   --bot-unread: #168bea;
+}
+.bots-workspace {
   display: flex;
   flex: 1;
   position: relative;
@@ -36,7 +39,8 @@
   background: var(--bot-canvas);
   color: var(--bot-text);
 }
-.dark .bots-workspace {
+.dark .bots-workspace,
+.dark .bot-work-question-dialog {
   --bot-panel: #0e0e0e;
   --bot-canvas: #121212;
   --bot-elevated: #1f1f1f;
@@ -3889,6 +3893,12 @@ button.bot-inline-mention:focus-visible {
 .bot-work-preview-footer button:hover:not(:disabled) { opacity: .88; }
 .bot-work-preview-footer button:disabled { opacity: .45; }
 .bot-work-preview :is(button, summary):focus-visible { outline: 2px solid var(--bot-unread); outline-offset: 3px; }
+.bot-im-question {
+  width: min(680px, calc(100% - 32px));
+  max-height: 45vh;
+  margin: 8px auto;
+  overflow-y: auto;
+}
 .bot-work-attention {
   flex: none;
   align-self: center;

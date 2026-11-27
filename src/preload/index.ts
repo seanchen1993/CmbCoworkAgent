@@ -3438,9 +3438,8 @@ const api = {
     }
   },
   userInput: {
-    sendResponse: (response: UserInputResponse): void => {
-      ipcRenderer.send("userInput:response", response)
-    },
+    sendResponse: (response: UserInputResponse): Promise<boolean> =>
+      ipcRenderer.invoke("userInput:response", response),
     getPending: (threadId: string): Promise<UserInputRequest | null> =>
       ipcRenderer.invoke("userInput:getPending", threadId) as Promise<UserInputRequest | null>,
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void): (() => void) => {

@@ -1,3 +1,4 @@
+import { toast } from "sonner"
 import { useThreadContext, useThreadStateSelector, type ThreadState } from "@/lib/thread-context"
 import { UserInputRequestDialog } from "@/components/chat/UserInputRequestDialog"
 import type { BotDefinition, BotTask } from "../../../../shared/bots/contracts"
@@ -41,10 +42,12 @@ export function BotGroupQuestion({
 
 export function BotGroupQuestionBody({
   task,
-  request
+  request,
+  useComposerForSingleAnswer = true
 }: {
   task: BotTask
   request: UserInputRequest
+  useComposerForSingleAnswer?: boolean
 }) {
   const context = useThreadContext()
   const draft = useThreadStateSelector(task.threadId, selectQuestionDraft)
@@ -57,7 +60,7 @@ export function BotGroupQuestionBody({
       onDraftChange={(update) =>
         context.getThreadActions(task.threadId).setUserInputDraft(request.requestId, update)
       }
-      useComposerForSingleAnswer
+      useComposerForSingleAnswer={useComposerForSingleAnswer}
       onSubmit={(response) => {
         // A late click must never answer a replacement request or clear its card.
         if (
@@ -65,8 +68,10 @@ export function BotGroupQuestionBody({
           context.getThreadState(task.threadId).pendingUserInput?.requestId !== request.requestId
         )
           return
-        window.api.userInput.sendResponse(response)
-        context.getThreadActions(task.threadId).setPendingUserInput(null)
+        void window.api.userInput.sendResponse(response).then(accepted => {
+          if (!accepted && context.getThreadState(task.threadId).pendingUserInput?.requestId === response.requestId)
+            toast.error("未能提交回答，请重试。")
+        }).catch(() => toast.error("未能提交回答，请重试。"))
       }}
     />
   )

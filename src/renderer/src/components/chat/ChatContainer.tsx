@@ -2442,7 +2442,6 @@ export function ChatContainer({
     clearPendingApprovals,
     removePendingApproval,
     setPendingApproval,
-    setPendingUserInput,
     setUserInputDraft,
     setActiveTurnStartTime,
     clearFinishedWorkflowRun,
@@ -3543,11 +3542,13 @@ export function ChatContainer({
         threadContext.getThreadState(threadId).pendingUserInput?.requestId !== response.requestId
       )
         return
-      window.api.userInput.sendResponse(response)
-      setPendingUserInput(null)
-      setUserInputDialogLayout(null)
+      // A successful submission broadcasts the matching cancellation to every open view.
+      void window.api.userInput.sendResponse(response).then(accepted => {
+        if (!accepted && threadContext.getThreadState(threadId).pendingUserInput?.requestId === response.requestId)
+          toast.error("未能提交回答，请重试。")
+      }).catch(() => toast.error("未能提交回答，请重试。"))
     },
-    [setPendingUserInput, surface, threadContext, threadId]
+    [surface, threadContext, threadId]
   )
 
   const agentValues = stream?.values as AgentStreamValues | undefined

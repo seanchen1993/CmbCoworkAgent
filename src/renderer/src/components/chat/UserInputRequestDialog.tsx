@@ -172,6 +172,11 @@ export function UserInputRequestDialog({
   }, [draftAnswers, request, presentation])
 
   if (!request) return null
+  if (request.originalGroupSenderOnly) return (
+    <p role="status" className="p-3 text-sm text-muted-foreground">
+      {request.questions[0]?.question || "请发起人在原招乎群确认是否发送。"}
+    </p>
+  )
   const activeQuestion = request.questions[Math.min(activeIndex, request.questions.length - 1)]
   if (!activeQuestion) return null
 

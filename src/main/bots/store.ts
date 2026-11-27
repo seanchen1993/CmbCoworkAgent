@@ -918,7 +918,7 @@ export class BotStore {
     return route.binding
   }
 
-  private desktopWorkGroup(botId: string, bindingId: string) {
+  desktopWorkGroup(botId: string, bindingId: string) {
     const binding = this.requireImGroup(botId, bindingId)
     const group = this.rows(
       `SELECT c.id, c.thread_id, b.grant_version FROM bot_im_context_conversations c

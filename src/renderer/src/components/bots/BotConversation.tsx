@@ -23,7 +23,7 @@ import {
   type BotTask
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import type { BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botTaskPreview } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
@@ -32,7 +32,6 @@ import { BotMessageFilePreview } from "./BotMessageFilePreview"
 import { BotMessageReactionsProvider } from "./BotMessageReactions"
 import { BotWorkControl, botWorkControlColor } from "./BotWorkControl"
 import { BotSkillTargetDialog } from "./BotSkillTargetDialog"
-import { BotWorkQuestions } from "./BotWorkQuestions"
 import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
@@ -51,9 +50,7 @@ export function BotConversation({
   collaborationPending = false,
   client,
   workDirectory,
-  workQuestionTasks,
   onReadyChange,
-  onOpenWorkApproval,
   onConfigureModel,
   onOpenWork,
   onOpenWorkConversation,
@@ -75,9 +72,7 @@ export function BotConversation({
   collaborationPending?: boolean
   client: BotClient
   workDirectory?: ReturnType<typeof useBotWorks>
-  workQuestionTasks?: readonly BotTask[]
   onReadyChange?(ready: boolean): void
-  onOpenWorkApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
   onConfigureModel?(): void
   onOpenWork(workId: string): void
   onOpenWorkConversation?(workId: string): void
@@ -558,9 +553,6 @@ export function BotConversation({
   return (
     <>
       {!work && <BotContextBanner client={client} bot={bot}/>}
-      {workQuestionTasks && (
-        <BotWorkQuestions client={client} botId={bot.id} tasks={workQuestionTasks} onOpenApproval={onOpenWorkApproval} />
-      )}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
         <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}

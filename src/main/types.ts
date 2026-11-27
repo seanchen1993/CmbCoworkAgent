@@ -1224,6 +1224,10 @@ export interface UserInputQuestion {
 }
 
 export interface UserInputRequest {
+  /** Physical Bot run that owned this thread when the request was registered. */
+  botTaskId?: string
+  /** This decision must be confirmed by its requester in the original IM group. */
+  originalGroupSenderOnly?: true
   requestId: string
   threadId: string
   /** A host-created, desktop-only choice bound to one Bot conversation operation. */

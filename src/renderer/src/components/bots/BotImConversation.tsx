@@ -39,6 +39,8 @@ import type { BotWorkItem } from "../../../../shared/bots/work"
 import { BotWorkPanel } from "./BotWorkPanel"
 import { BotTaskBrowser } from "./BotTaskBrowser"
 import { BotWorkAttention } from "./BotWorkAttention"
+import { BotGroupQuestionBody } from "./BotGroupQuestion"
+import { BotWorkQuestions } from "./BotWorkQuestions"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
 import { BotSchedulePanel } from "./BotSchedulePanel"
 import { BotDetailCard, BotDetailRow, BotDetailTabs } from "./BotDetailsPane"
@@ -50,7 +52,7 @@ import { BotConversationTools } from "./BotConversationTools"
 import { BotMessageFilePreview } from "./BotMessageFilePreview"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
 import { useBotViewStore } from "./view-store"
-import { useThreadStateSelector } from "@/lib/thread-context"
+import { useThreadContext, useThreadStateSelector } from "@/lib/thread-context"
 import "./bot-im-conversation.css"
 
 const stateLabels: Record<string, string> = {
@@ -104,6 +106,15 @@ function ImGroupComposer({ client, conversation }: { client: BotClient; conversa
       {!conversation.connected && <p role="status">连接招乎后即可发送。</p>}
     </form>
   )
+}
+
+/** The IM composer sends group messages; free-text answers use the original question's own field. */
+function ImGroupQuestion({ task }: { task: BotTask }) {
+  const context = useThreadContext()
+  useEffect(() => { context.initializeThread(task.threadId) }, [context, task.threadId])
+  const request = useThreadStateSelector(task.threadId, state => state.pendingUserInput)
+  if (!request || request.botTaskId !== task.id || request.threadId !== task.threadId || request.kind === "bot_conversation_action") return null
+  return <div className="bot-im-question"><BotGroupQuestionBody task={task} request={request} useComposerForSingleAnswer={false} /></div>
 }
 
 export function BotImConversation({
@@ -163,6 +174,8 @@ export function BotImConversation({
     collaborationPending ||
     (conversation.threadId && backgroundThreads.includes(conversation.threadId))
   )
+  const pendingGroupTask = !executionThreadId && conversation.state === "active"
+    ? activeTasks.find(task => task.state === "waiting_user" && task.threadId === conversation.threadId) : undefined
   const stop = async () => {
     if (stopping) return
     setStopping(true)
@@ -357,7 +370,9 @@ export function BotImConversation({
           {controlError}
         </div>
       )}
-      <BotWorkAttention client={client} works={works} onWork={onWork} />
+      {conversation.state === "revoked" ? <BotWorkAttention client={client} works={works} onWork={onWork} /> :
+        <BotWorkQuestions client={client} botId={bot.id} groupId={conversation.id}
+          tasks={tasks} works={works} onWork={onWork} />}
       {executionThreadId && (
         <div className="bot-conversation-content">
           <BotMessageFilePreview
@@ -538,6 +553,7 @@ export function BotImConversation({
           )
         })}
       </div>
+      {pendingGroupTask && <ImGroupQuestion key={pendingGroupTask.id} task={pendingGroupTask} />}
       {!executionThreadId && !latestVisible && conversation.activity.unread && (
         <button
           className="bot-im-new-messages"

@@ -148,6 +148,8 @@ async function main() {
                     "./BotEditor",
                     "./BotWorkHeader",
                     "./BotWorkAttention",
+                    "./BotWorkQuestions",
+                    "./BotGroupQuestion",
                     "./BotTaskBrowser",
                     "./BotBrowserHelpCard",
                     "./BotFeaturePanel",

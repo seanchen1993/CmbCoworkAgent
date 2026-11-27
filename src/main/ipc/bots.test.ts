@@ -356,8 +356,11 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.answerWorkQuestion).not.toHaveBeenCalled()
     call("bots:work:pending-questions", "local", "bot")
     call("bots:work:answer-question", "local", "bot", "task", response)
-    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot")
-    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response)
+    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot", undefined)
+    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response, undefined)
+    call("bots:work:answer-question", "local", "bot", "task", response, "group")
+    expect(fixture.answerWorkQuestion).toHaveBeenLastCalledWith("bot", "task", response, "group")
+    expect(() => call("bots:work:pending-questions", "local", "bot", "../group")).toThrow("标识")
   })
   it("accepts typed Bot skill selection only from the desktop frame", () => {
     const frame = {}

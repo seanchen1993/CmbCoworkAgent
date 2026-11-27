@@ -2395,7 +2395,7 @@ interface CustomAPI {
     onChanged: (callback: () => void) => () => void
   }
   userInput: {
-    sendResponse: (response: UserInputResponse) => void
+    sendResponse: (response: UserInputResponse) => Promise<boolean>
     getPending: (threadId: string) => Promise<UserInputRequest | null>
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void) => () => void
     onCancel: (

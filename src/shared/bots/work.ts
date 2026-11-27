@@ -182,8 +182,8 @@ export interface BotWorkApproval extends BotWorkInteractionSource {
 export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 
 export interface BotWorkClient {
-  pendingQuestions?(botId: string): Promise<BotWorkInteraction[]>
-  answerQuestion?(botId: string, taskId: string, response: UserInputResponse): Promise<void>
+  pendingQuestions?(botId: string, groupId?: string): Promise<BotWorkInteraction[]>
+  answerQuestion?(botId: string, taskId: string, response: UserInputResponse, groupId?: string): Promise<void>
   control?(input: BotWorkControlInput): Promise<BotWorkItem>
   controlPending?(botId: string, workId: string, taskId?: string): Promise<BotWorkControlPending>
   associations?(botId: string): Promise<{ items: import("./work-history").BotWorkAssociation[]; hasMore: boolean }>

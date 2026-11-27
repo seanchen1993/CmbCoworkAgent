@@ -104,6 +104,11 @@ import { BOT_WORK_RESULT_PUBLICATION_RETRY_LIMIT, RetryableBotWorkPublicationErr
 import type { BotFixedReminderInput, BotScheduledWorkPublication, BotWorkScheduleMonitorInput } from "../../shared/bots/schedule-observation"
 import { scheduledDesktopMessage } from "../../shared/bots/schedule-observation"
 
+function canAnswerWorkRequest(request: UserInputRequest | null | undefined, task: BotTask, groupId?: string): request is UserInputRequest {
+  return !!request && request.threadId === task.threadId && request.botTaskId === task.id &&
+    !request.originalGroupSenderOnly && !(groupId && request.kind === "bot_conversation_action")
+}
+
 export interface BotRunLease {
   notificationTerminal?(): AgentRunTerminal | undefined
   /** Approval IDs produced by this physical run's existing wait hook. */
@@ -174,6 +179,7 @@ export interface BotRunPort {
   pendingUserInput?(task: BotTask): UserInputRequest | null
   answerUserInput?(response: UserInputResponse): boolean
   pendingApproval?(task: BotTask, requestIds: ReadonlySet<string>): string | undefined
+  subscribeWorkQuestionChanges?(listener: (threadId: string) => void): () => void
   subscribeApprovalChanges?(listener: (registeredId?: string) => void): () => void
   scheduleObservationPublication?: {
     persist(bot: BotDefinition, publication: BotScheduledWorkPublication): string | null | void
@@ -297,6 +303,15 @@ export class LocalBotHost {
     store.recover()
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
     const unsubscribeAvailable = runtime.onAvailable(() => { this.admissionExcluded = undefined; this.wake() })
+    const unsubscribeQuestions = runtime.subscribeWorkQuestionChanges?.(threadId => {
+      if (this.stopping) return
+      for (const { task } of this.active.values()) {
+        if (task.threadId === threadId && botTaskWorkFamily(task)) {
+          this.changed()
+          break
+        }
+      }
+    })
     const unsubscribeApprovals = runtime.subscribeApprovalChanges?.(registeredId => {
       if (this.stopping) return
       for (const { task, lease } of this.active.values()) {
@@ -308,6 +323,7 @@ export class LocalBotHost {
     })
     this.unsubscribe = () => {
       unsubscribeAvailable()
+      unsubscribeQuestions?.()
       unsubscribeApprovals?.()
     }
     this.wake()
@@ -998,69 +1014,91 @@ export class LocalBotHost {
     this.getBot(botId)
     return this.store.workSummaries(botId, workIds, allowMissing).map(work => ({ ...work, execution: this.workExecutionStatus(work) }))
   }
-  /** Only live requests from the work itself or its exact local return chain. */
-  private workInteraction(bot: BotDefinition, taskId: string) {
+  private workQuestionScope(bot: BotDefinition, groupId?: string) {
+    const threadId = groupId ? this.store.desktopWorkGroup(bot.id, groupId).threadId : bot.threadId
+    const context = groupId ? this.store.contexts.get(bot.id, threadId) : bot.threadContext
+    const scopeId = context?.groupScopeId ?? groupId
+    return { threadId, audience: scopeId ? `im:${scopeId}` : "desktop" }
+  }
+
+  /** The presenting conversation owns the work; an answer belongs to its exact physical run. */
+  private workInteraction(bot: BotDefinition, taskId: string, scope: { threadId: string; audience: string }) {
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted || bot.archived || !botTaskWorkFamily(run.task)) return
     const task = this.store.getTask(taskId)
-    if (task.state !== "waiting_user" || task.mockSource || botTaskGroupId(task)) return
+    if (task.state !== "waiting_user" || botTaskGroupId(task) || botTaskAudience(task) !== scope.audience) return
+    if (task.mockSource && task.mockSource.transport !== "im") return
     let root = task
     if (!task.workId) {
       if (task.origin.kind !== "bot") return
       // A downstream receipt can resume the intermediate peer's original handoff.
       // Use that handoff only for routing, and the current physical run for the request.
       const handoff = task.origin.expectsReply ? task : this.store.peerHandoffSource(task)
-      if (!handoff || handoff.threadId !== task.threadId || handoff.mockSource) return
+      if (!handoff || handoff.threadId !== task.threadId || botTaskAudience(handoff) !== scope.audience) return
       const origin = handoff.origin
       if (origin.kind !== "bot" || !origin.rootWorkId ||
           origin.feedbackForTaskId || this.store.taskRootCancelled(handoff)) return
       root = this.store.getTask(origin.rootTaskId)
-      if (root.workId !== origin.rootWorkId || root.mockSource || botTaskGroupId(root)) return
+      if (root.workId !== origin.rootWorkId || botTaskAudience(root) !== scope.audience || botTaskGroupId(root)) return
       const parent = origin.upstreamTaskId ? this.store.getTask(origin.upstreamTaskId) : root
-      if (parent.botId !== origin.fromBotId || parent.mockSource || botTaskGroupId(parent) ||
+      if (parent.botId !== origin.fromBotId || botTaskAudience(parent) !== scope.audience || botTaskGroupId(parent) ||
           botTaskWorkFamily(parent) !== root.workId || origin.returnWorkId !== parent.workId) return
     }
     if (root.botId !== bot.id || !root.workId) return
     const work = this.store.conversations.forThread(root.threadId)
-    if (!work || work.id !== root.workId || work.botId !== bot.id || work.parentThreadId !== bot.threadId ||
-        work.audienceKey !== "desktop" || work.source || work.state !== "active" || work.deletionPending ||
+    if (!work || work.id !== root.workId || work.botId !== bot.id || work.parentThreadId !== scope.threadId ||
+        work.audienceKey !== scope.audience || work.state !== "active" || work.deletionPending ||
         (work.conversation && work.conversation.state !== "bound")) return
+    if (task.mockSource) {
+      try {
+        this.store.im.execution(task)
+      } catch (error) {
+        if (error instanceof BotError) return
+        throw error
+      }
+    }
     const asker = this.store.getBot(task.botId)
     if (asker.archived || asker.deleting) return
     return {
-      task, run, asker,
+      task, asker,
+      desktopApproval: !task.mockSource && !work.source && work.audienceKey === "desktop",
       source: {
         taskId: task.id, workId: work.id, workTitle: work.title, askedBy: asker.name,
         ...(work.workspace?.kind === "project" ? { projectName: work.workspace.projectName } : {})
       }
     }
   }
-  pendingWorkQuestions(botId: string): BotWorkInteraction[] {
+  pendingWorkQuestions(botId: string, groupId?: string): BotWorkInteraction[] {
     const bot = this.getBot(botId)
+    const scope = this.workQuestionScope(bot, groupId)
     const interactions: BotWorkInteraction[] = []
-    for (const taskId of this.active.keys()) {
-      const context = this.workInteraction(bot, taskId)
+    for (const { task: activeTask, lease } of this.active.values()) {
+      if (!botTaskWorkFamily(activeTask) || botTaskAudience(activeTask) !== scope.audience ||
+          (activeTask.workId && activeTask.botId !== bot.id)) continue
+      const request = this.runtime.pendingUserInput?.(activeTask)
+      const requestIds = lease.approvalRequestIds
+      if (!request && !requestIds?.size) continue
+      const context = this.workInteraction(bot, activeTask.id, scope)
       if (!context) continue
-      const { task, run, asker, source } = context
-      const request = this.runtime.pendingUserInput?.(task)
-      if (request?.threadId === task.threadId) interactions.push({ ...source, kind: "question", request })
-      if (interactions.length === 12) break
-      const requestIds = run.lease.approvalRequestIds
-      const requestId = requestIds?.size ? this.runtime.pendingApproval?.(task, requestIds) : undefined
+      const { task, asker, source } = context
+      if (canAnswerWorkRequest(request, task, groupId))
+        interactions.push({ ...source, kind: "question", request })
+      const requestId = !groupId && context.desktopApproval && requestIds?.size
+        ? this.runtime.pendingApproval?.(task, requestIds) : undefined
       if (requestId && (task.workId || task.threadId === asker.threadId)) {
         interactions.push({
           ...source, kind: "approval", requestId,
           target: { botId: asker.id, threadId: task.threadId, ...(task.workId ? { workId: task.workId } : {}) }
         })
       }
-      if (interactions.length === 12) break
     }
     return interactions
   }
-  answerWorkQuestion(botId: string, taskId: string, response: UserInputResponse): void {
-    const context = this.workInteraction(this.getBot(botId), taskId)
+  answerWorkQuestion(botId: string, taskId: string, response: UserInputResponse, groupId?: string): void {
+    const bot = this.getBot(botId)
+    const context = this.workInteraction(bot, taskId, this.workQuestionScope(bot, groupId))
     const request = context && this.runtime.pendingUserInput?.(context.task)
-    if (!request || request.threadId !== context?.task.threadId || request.requestId !== response.requestId ||
+    if (!context || !canAnswerWorkRequest(request, context.task, groupId) || request.requestId !== response.requestId ||
         !this.runtime.answerUserInput?.(response))
       throw new BotError("CONFLICT", "问题已处理或已失效，请核对原任务。")
   }

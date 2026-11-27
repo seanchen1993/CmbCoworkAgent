@@ -289,6 +289,7 @@ export function BotWorkPreview({
   directoryError,
   activeTask,
   backLabel,
+  pendingQuestion,
   onBack,
   onOpen,
   onOpenMain,
@@ -301,6 +302,7 @@ export function BotWorkPreview({
   directoryError: string | null
   activeTask?: ActivePreviewTask
   backLabel: string
+  pendingQuestion?: React.ReactNode
   onBack(): void
   onOpen(): void
   onOpenMain?(): void
@@ -458,6 +460,7 @@ export function BotWorkPreview({
             {work.readyServiceState && <small> · 服务运行中</small>}
           </span>
         )}
+        {pendingQuestion}
         {work?.resultNeedsUser && onOpenMain && (
           <p className="bot-work-preview-note">
             <span className="min-w-0 break-words">{work.resultNeedsUser}</span>

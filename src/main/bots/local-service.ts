@@ -28,7 +28,7 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
   setBotHistoryInputSource } from "./history-input-projection"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
-import { getPendingUserInputForThread, submitUserInputResponse } from "../services/user-input"
+import { getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
@@ -335,6 +335,7 @@ export function getLocalBotHost(): LocalBotHost {
           const error = await validateExplicitSkillReference(selection, undefined, undefined, true)
           if (error) throw new BotError("CONFLICT", error)
         },
+        subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
         pendingUserInput: (task) => {
           const lease = getLocalThreadRunLease(task.threadId)
           return lease?.owner === "bot" && lease.runId === task.id
@@ -343,6 +344,7 @@ export function getLocalBotHost(): LocalBotHost {
         },
         answerUserInput: (response) => submitUserInputResponse(response, {
           notifyRenderer: true,
+          desktopMainFrame: true,
           reason: "已在原交办对话处理此问题。"
         }),
         scheduleObservationPublication: {
