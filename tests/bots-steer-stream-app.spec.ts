@@ -203,7 +203,7 @@ async function main() {
         assert.equal(await task.getByRole("button", { name: "停止并接管" }).count(), 0)
         await task.getByRole("button", { name: "归还控制权", exact: true }).click()
         await assertReadOnly()
-        await page.getByRole("button", { name: "返回 Bot 任务", exact: true }).click()
+        await page.getByRole("button", { name: `返回「${bot.name}」的任务`, exact: true }).click()
         await page.locator("[data-linked-bot-thread]").waitFor({ state: "detached" })
         await assertReadOnly()
         await task.getByRole("button", { name: "获取控制权", exact: true }).click()

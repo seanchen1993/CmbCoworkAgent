@@ -1,0 +1,112 @@
+{
+  "builtAt": "2026-11-27T08:57:23.296Z",
+  "commit": "7e2c3eff21d4fe9790e233f7456e981c360ba7e9",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "sourceSha256": {
+    "src/renderer/src/components/tabs/TabbedPanel.tsx": "18f781e0a128409454d35720439beb98a127e729edf962f1a2d1af0e5d38aa13",
+    "src/renderer/src/components/chat/chat-floating.css": "e10521827aaa8643ecf0a0b2654ae37b1082f5d2f9f0a3a3f2ab6999ad5743e2",
+    "src/renderer/src/components/bots/ConversationTaskControls.tsx": "0e95d8fb3a39bcd267a87780ca30b1613655118a281df9ffd307bd936ab785a6",
+    "src/renderer/src/components/bots/bots.css": "31ccecddf6e887733223b382b359c8cdbbaaef76b5473f441a222b310d19c9d8",
+    "src/renderer/src/components/sidebar/ThreadSidebar.tsx": "1aff4159a6c378a81648b2d22ea26000b539e07be0fe657e7a4e78e4133a1b09",
+    "tests/bots-work-attention-layout-app.spec.ts": "d36b557b7dd1c434eb984399d2a2c16e1800d035dc3c8f372ed3e5fa9013c9e0",
+    "tests/bots-im-conversation-browser.spec.ts": "9514f9c885686e3f6dcf7774b58adba7d4f3504eaaf251790c350fdf8399fb95"
+  },
+  "measurement": "gap = round(scroll viewport top - task header bottom), CSS pixels, after scrolling at least 150 pixels",
+  "baseline": {
+    "commit": "ef91557e1961",
+    "exitCode": 1,
+    "geometry": [
+      {
+        "theme": "dracula-dark",
+        "width": 1468,
+        "pane": 1182,
+        "headerHeight": 53.6640625,
+        "gap": -54
+      }
+    ],
+    "failedCheck": "transcript overlaps the header"
+  },
+  "firstRevision": {
+    "exitCode": 1,
+    "geometry": [
+      {
+        "theme": "dracula-dark",
+        "width": 1468,
+        "pane": 876,
+        "headerHeight": 49,
+        "gap": 0
+      },
+      {
+        "theme": "codex-light",
+        "width": 1200,
+        "pane": 608,
+        "headerHeight": 49,
+        "gap": 0
+      },
+      {
+        "theme": "dracula-dark",
+        "width": 680,
+        "pane": 88,
+        "headerHeight": 49,
+        "gap": 0
+      }
+    ],
+    "failedCheck": "header overflow in 88px pane"
+  },
+  "groupFixtureBeforeUpdate": {
+    "exitCode": 1,
+    "failedCheck": "expected the retired secondary line containing the Bot name and group name"
+  },
+  "final": {
+    "desktopExitCode": 0,
+    "geometry": [
+      {
+        "theme": "dracula-dark",
+        "width": 1468,
+        "pane": 1182,
+        "headerHeight": 49,
+        "gap": 0
+      },
+      {
+        "theme": "codex-light",
+        "width": 1200,
+        "pane": 608,
+        "headerHeight": 49,
+        "gap": 0
+      },
+      {
+        "theme": "dracula-dark",
+        "width": 980,
+        "pane": 388,
+        "headerHeight": 49,
+        "gap": 0
+      },
+      {
+        "theme": "dracula-dark",
+        "width": 680,
+        "pane": 88,
+        "headerHeight": 61,
+        "gap": 0
+      }
+    ],
+    "desktop": [
+      "{\"width\":1280,\"headerHeight\":68,\"gap\":6}",
+      "{\"width\":1000,\"headerHeight\":68,\"gap\":6}",
+      "PASS: interrupted task layout, task navigation and floating header recovery"
+    ],
+    "groupFixtureExitCode": 0,
+    "groupFixture": [
+      "PASS: Bot editor X, Cancel and Escape dismiss without saving; modal excludes native drag regions",
+      "PASS: revoked-only group deletion, cancellation, state-change guard, no undo, persistence and retained task return without restoring the list entry",
+      "PASS: pinned and unpinned Bot overview read cursors and personal connection status",
+      "PASS: IM group workspace routing, private/work return links, scoped read state, paging, late responses, offline/revoked history, management, retry and light/dark/compact layout"
+    ],
+    "vitestExitCode": 0,
+    "vitest": [
+      "Test Files  6 passed (6)",
+      "Tests  108 passed (108)",
+      "Duration  2.28s (transform 769ms, setup 0ms, collect 1.67s, tests 1.24s, environment 1ms, prepare 424ms)"
+    ],
+    "webTypecheckExitCode": 0
+  }
+}

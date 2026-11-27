@@ -341,6 +341,11 @@ function ThreadListItemImpl({
 
   const displayTitle = getDisplayThreadTitle(thread)
   const managedWork = isLocalWorkConversation(thread)
+  const showTaskAvatar = !isEditing && (managedWork || Boolean(botOwner))
+  const ownerHint = botOwner?.userControlled ? `你已接管 · ${botOwner.bot.name}`
+    : botOwner ? `由 ${botOwner.bot.name} 管理` : botOwnerLabel || "独立任务"
+  const avatarStatus = hasPendingApproval ? "等待审批" : !hasPendingUserInput && (botWorking || isRunning) ? "正在工作" : null
+  const avatarLabel = ownerHint + (botOwner?.bot.archived ? "（已归档）" : "") + (avatarStatus ? `，${avatarStatus}` : "")
   const remoteThreadKind = getRemoteThreadKind(thread)
   const remoteThreadHistorical = remoteThreadKind && thread.metadata?.remoteState === "historical"
   const pendingUserInputBadge = hasPendingUserInput ? (
@@ -367,9 +372,19 @@ function ThreadListItemImpl({
             }
           }}
         >
-          {botWorking ? (
-            <span className="grid size-4 shrink-0 place-items-center" role="img" aria-label="正在工作">
-              <span className="size-1.5 rounded-full bg-status-info" />
+          {showTaskAvatar ? (
+            <span className="relative grid size-5 shrink-0 place-items-center" role="img"
+              aria-label={avatarLabel} title={avatarLabel}>
+              {botOwner ? (
+                <Suspense fallback={<BotIcon className="size-4 text-muted-foreground" />}>
+                  <BotWorkspaceAvatar color={botOwner.bot.color} shape={botOwner.bot.shape} size={20}
+                    busy={botWorking} animated={botWorking} />
+                </Suspense>
+              ) : <BotIcon className="size-4 text-muted-foreground" />}
+              {avatarStatus && <span aria-hidden="true" className={cn(
+                "absolute bottom-0 right-0 size-2 rounded-full ring-1 ring-sidebar",
+                hasPendingApproval ? "bg-status-warning" : "bg-status-info"
+              )} />}
             </span>
           ) : (
             <ThreadStatusIcon
@@ -396,7 +411,7 @@ function ThreadListItemImpl({
             ) : (
               <div
                 className="flex min-w-0 items-center text-sm"
-                title={hoverTitle ?? thread.title ?? thread.thread_id}
+                title={hoverTitle ?? (managedWork && botOwnerLabel ? `${displayTitle}\n${botOwnerLabel}` : thread.title ?? thread.thread_id)}
               >
                 {remoteThreadKind ? (
                   <>
@@ -425,21 +440,20 @@ function ThreadListItemImpl({
                     <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
                     {pendingUserInputBadge}
                   </>
+                ) : managedWork ? (
+                  <>
+                    <button type="button" aria-description={botOwnerLabel}
+                      className="min-w-0 flex-1 truncate rounded-sm text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+                      {displayTitle}
+                    </button>
+                    {pendingUserInputBadge}
+                  </>
                 ) : (
                   <>
                     <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
                     {pendingUserInputBadge}
                   </>
                 )}
-              </div>
-            )}
-            {!isEditing && isLocalWorkConversation(thread) && (
-              <div
-                className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground"
-                title={botOwnerLabel}
-              >
-                <BotIcon className="size-3 shrink-0" aria-hidden="true" />
-                <span className="truncate">{botOwnerLabel || "Bot · 独立任务"}</span>
               </div>
             )}
           </div>
@@ -452,20 +466,6 @@ function ThreadListItemImpl({
               <ManagedRunIcon />
             </span>
           )}
-          {botOwner && !isEditing ? (
-            <span
-              className="flex size-5 shrink-0 items-center justify-center rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              role="img"
-              tabIndex={0}
-              aria-label={`${botOwner.userControlled ? "用户接管，关联 Bot：" : "由 "}${botOwner.bot.name}${botOwner.userControlled ? "" : " 管理"}${botOwner.bot.archived ? "（已归档）" : ""}`}
-              title={`${botOwner.userControlled ? "用户接管，关联 Bot：" : "由 "}${botOwner.bot.name}${botOwner.userControlled ? "" : " 管理"}${botOwner.bot.archived ? "（已归档）" : ""}`}
-            >
-              <Suspense fallback={null}>
-                <BotWorkspaceAvatar color={botOwner.bot.color} shape={botOwner.bot.shape} size={20}
-                  busy={botWorking} animated={botWorking} />
-              </Suspense>
-            </span>
-          ) : null}
           {hasContextReminder && !isRunning ? (
             <span className="size-2 rounded-full bg-status-warning-foreground shrink-0" />
           ) : (
@@ -474,10 +474,15 @@ function ThreadListItemImpl({
           )}
           <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end overflow-hidden">
             <span className={cn("text-[10px] text-muted-foreground",
-              !readOnly && "group-hover:hidden group-focus-within:hidden")}>
+              !readOnly && "group-hover:hidden",
+              !readOnly && (managedWork ? "group-has-[:focus-visible]:hidden" : "group-focus-within:hidden"))}>
               {formatCompactTime(thread.updated_at)}
             </span>
-            {!readOnly && <span className="pointer-events-none absolute right-0 flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:static group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:static group-focus-within:opacity-100">
+            {!readOnly && <span className={cn(
+              "pointer-events-none absolute right-0 flex items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:static group-hover:opacity-100",
+              managedWork ? "group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:static group-has-[:focus-visible]:opacity-100"
+                : "group-focus-within:pointer-events-auto group-focus-within:static group-focus-within:opacity-100"
+            )}>
               <IconPopoverButton
                 icon={<Pencil className="size-3" />}
                 popoverContent="重命名会话"

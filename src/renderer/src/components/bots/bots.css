@@ -1,5 +1,6 @@
 /* Shared Bot tokens also reach dialogs and tooltips portaled outside the workspace. */
 :root {
+  --bot-chat-column: 960px;
   --bot-popup-canvas: #fafafa;
   --bot-tooltip-canvas: #fafafa;
   --bot-preview-canvas: #fff;
@@ -25,7 +26,6 @@
   --bot-agent-bubble: #efefef;
   --bot-user-bubble: var(--bot-user-bubble-light, #e2e2e2);
   --bot-user-text: var(--bot-user-text-light, var(--bot-text));
-  --bot-chat-column: 960px;
   --bot-online: #37b897;
   --bot-unread: #168bea;
   display: flex;
@@ -47,6 +47,27 @@
   --bot-agent-bubble: #1f1f1f;
   --bot-user-bubble: var(--bot-user-bubble-dark, #4b4b4b);
   --bot-user-text: var(--bot-user-text-dark, var(--bot-text));
+}
+.workbench-task-trail {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 48px;
+  max-width: calc(var(--bot-chat-column) + 32px);
+  margin-inline: auto;
+  padding-inline: 16px;
+}
+@container (width < 17rem) {
+  .workbench-task-trail {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 0 2px;
+    padding: 4px 6px;
+  }
+  .workbench-task-trail > h2 {
+    grid-row: 1;
+    grid-column: 1 / -1;
+  }
 }
 /* A managed original thread stays in the workbench's chosen theme. The
    transparent canvas preserves its existing grid/background across linking. */

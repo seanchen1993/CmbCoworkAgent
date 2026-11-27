@@ -61,6 +61,6 @@
 
 /* Reserve the header once when a real notice sits outside the transcript.
    This also covers notices above ChatContainer (e.g. draft recovery). */
-[data-thread-floating-chat="true"] > [data-thread-chat-content]:has([data-chat-notice], .bot-notice, .bot-queue, .bot-empty) {
+[data-thread-floating-chat="true"] > [data-thread-floating-header] + [data-thread-chat-content]:has([data-chat-notice], .bot-notice, .bot-queue, .bot-empty) {
   padding-top: var(--chat-floating-header-height, 0px);
 }

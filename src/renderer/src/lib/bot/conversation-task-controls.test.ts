@@ -157,6 +157,22 @@ const boundTask = {
   workspacePath: "/project"
 } as BotWorkConversationResolution
 
+it.each([
+  { executionState: "running", label: "正在处理" },
+  { executionState: "waiting_user", label: "等待你处理" },
+  { executionState: "failed", label: "执行失败" },
+  { executionState: "completed", label: "本轮已结束" }
+] as const)("shows $label for a still-open task with execution state $executionState", ({ executionState, label }) => {
+  vi.stubGlobal("window", { api: { bots: {} } })
+  const html = renderToStaticMarkup(createElement(ConversationTaskControls, {
+    threadId: boundTask.work.threadId,
+    link: { ...boundTask, work: { ...boundTask.work, executionState } },
+    refresh: vi.fn()
+  }))
+  expect(html).toContain(`>${label}</span>`)
+  expect(html).toContain('aria-label="返回「Bot A」的任务"')
+})
+
 it("opens the linked task's original computer directly from the workbench menu", () => {
   const stop = vi.fn()
   vi.stubGlobal("window", { api: { bots: { works: { stop } } } })
