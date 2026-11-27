@@ -1,5 +1,6 @@
 {
   "name": "cmbdevclaw",
+  "cmbStorageLocationVersion": 1,
   "version": "1.6.1",
   "description": "CMBDevClaw description",
   "author": {

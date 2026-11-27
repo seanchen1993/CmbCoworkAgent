@@ -7,6 +7,7 @@ import { getUpdatesDir } from "./downloader"
 import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
 import { canCompleteWithAsar } from "./update-marker"
 import { bashLoggingHeader, powerShellLoggingLauncher, withPowerShellLogging } from "./script-logging"
+import { assertUpdateTarget } from "./storage-compatibility"
 
 const isWindows = process.platform === "win32"
 const isLinux = process.platform === "linux"
@@ -779,7 +780,8 @@ Write-UpdateStage ("Restart spawned: pid={0}; startup self-check pending" -f $re
  * Execute ASAR replacement update.
  * Generates a platform-specific script, spawns it detached, and quits the app.
  */
-export function installAsarUpdate(newAsarPath: string, toVersion: string): void {
+export async function installAsarUpdate(newAsarPath: string, toVersion: string): Promise<void> {
+  await assertUpdateTarget(newAsarPath)
   const fromVersion = app.getVersion()
   updaterLog.log(`[Updater] Installing ASAR update: ${fromVersion} → ${toVersion}`)
   updaterLog.log("[Updater] New ASAR source:", newAsarPath)
@@ -812,13 +814,14 @@ export function installAsarUpdate(newAsarPath: string, toVersion: string): void 
  * - If the file is a .exe (Windows only): launches the NSIS setup installer directly.
  * - If the file is a .deb (Linux only): launches dpkg to install.
  */
-export function installFullUpdate(
+export async function installFullUpdate(
   filePath: string,
   toVersion: string,
   releaseVersion: string = toVersion,
   channel: "stable" | "staging" = "stable",
   minVersion: string = toVersion
-): void {
+): Promise<void> {
+  await assertUpdateTarget(filePath, true)
   const ext = filePath.toLowerCase().split(".").pop()
 
   if (canCompleteWithAsar(toVersion, releaseVersion, minVersion)) {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { homedir } from "node:os"
+import { getHistoricallyHomeStore } from "../../../storage-management/historical-stores"
 import { join, resolve } from "node:path"
 import { extractScriptRecordingVariables } from "../../../../shared/browser-script-recording"
 import { MAX_BROWSER_SCRIPT_LIBRARY_ENTRIES } from "../../../../shared/browser-types"
@@ -30,7 +30,7 @@ let browserScriptLibraryRootOverride: string | null = null
 let browserScriptLibraryMutationQueue: Promise<void> = Promise.resolve()
 
 function getBrowserScriptLibraryRoot(): string {
-  return browserScriptLibraryRootOverride ?? join(homedir(), ".cmbcoworkagent", BROWSER_LIBRARY_DIR)
+  return browserScriptLibraryRootOverride ?? getHistoricallyHomeStore(BROWSER_LIBRARY_DIR)
 }
 
 function getBrowserScriptLibraryIndexPath(): string {

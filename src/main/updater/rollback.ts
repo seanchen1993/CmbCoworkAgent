@@ -23,6 +23,7 @@ import {
   type UpdateMarker
 } from "./update-marker"
 import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
+import { assertLocatorCompatiblePackage, assertUpdateTarget } from "./storage-compatibility"
 
 const ROLLBACK_ATTEMPT_MARKER_TTL_MS = 30 * 60 * 1000
 const FULL_BACKUP_CLEANUP_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -52,6 +53,19 @@ function hasFullBackup(): boolean {
   const appDir = getCurrentAppDir()
   const fullBackupDir = `${appDir}.bak`
   return isExpectedFullBackupDir(appDir, fullBackupDir) && existsSync(fullBackupDir)
+}
+
+/** An automatic rollback may use either backup, depending on the update marker type. */
+export async function assertRollbackAllowsMigration(): Promise<void> {
+  if (process.platform !== "win32") return
+  if (existsSync(getMarkerPath()) || existsSync(getRollbackAttemptMarkerPath()) ||
+      existsSync(join(getUpdatesDir(), "pending-update-chain.json"))) {
+    throw new Error("有尚未完成的更新或回滚，请先完成更新再迁移数据")
+  }
+  if (existsSync(getBackupPath())) await assertLocatorCompatiblePackage(getBackupPath())
+  if (hasFullBackup()) {
+    await assertLocatorCompatiblePackage(join(getFullBackupDir(), "resources", "app.asar"))
+  }
 }
 
 function fullBackupBelongsToCurrentVersionOrUnknown(): boolean {
@@ -251,6 +265,12 @@ export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
       return {}
     }
 
+    try {
+      await assertUpdateTarget(join(fullBackupDir, "resources", "app.asar"))
+    } catch (error) {
+      updaterLog.warn("[Updater] Automatic rollback deferred:", error)
+      return { retainedFullBackup: true }
+    }
     clearPendingUpdateChain()
     markFullRollbackAttempting(markerPath)
     executeFullRollback(fullBackupDir)
@@ -264,6 +284,12 @@ export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
     return {}
   }
 
+  try {
+    await assertUpdateTarget(backupPath)
+  } catch (error) {
+    updaterLog.warn("[Updater] Automatic rollback deferred:", error)
+    return {}
+  }
   clearPendingUpdateChain()
   executeRollback(backupPath)
   return {}
@@ -1089,23 +1115,28 @@ function executeRollback(backupAsarPath: string): void {
  * Tries local backup first, then downloads from server if needed.
  */
 export async function rollbackToPrevious(baseUrl: string): Promise<void> {
-  clearPendingUpdateChain()
   const backupPath = getBackupPath()
   const fullBackupDir = getFullBackupDir()
 
   if (hasFullBackup() && fullBackupBelongsToCurrentVersionOrUnknown()) {
+    await assertUpdateTarget(join(fullBackupDir, "resources", "app.asar"))
+    clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
     executeFullRollback(fullBackupDir)
     return
   }
 
   if (existsSync(backupPath)) {
+    await assertUpdateTarget(backupPath)
+    clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local backup:", backupPath)
     executeRollback(backupPath)
     return
   }
 
   if (hasFullBackup()) {
+    await assertUpdateTarget(join(fullBackupDir, "resources", "app.asar"))
+    clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
     executeFullRollback(fullBackupDir)
     return
@@ -1127,6 +1158,8 @@ export async function rollbackToPrevious(baseUrl: string): Promise<void> {
     0
   )
 
+  await assertUpdateTarget(downloadedPath)
+  clearPendingUpdateChain()
   executeRollback(downloadedPath)
 }
 

@@ -1,0 +1,531 @@
+import { createHash, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { link, lstat, readFile, readdir, rename, rm, rmdir, statfs, unlink } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative } from "node:path"
+import {
+  commitStorageRoot,
+  ensureStorageDataset,
+  getActiveRootForMigration,
+  getStorageControlDir,
+  getStorageLocation
+} from "../storage-management/location"
+import { beginStorageGitBarrier, finishStorageGitBarrier } from "../storage-git-barrier"
+import {
+  assertSeparateStorageRoots,
+  copyManifest,
+  createPrivateDataDirectory,
+  directoryIdentity,
+  exists,
+  hashStableFile,
+  isWithin,
+  reserveSpace,
+  scanStorageTree,
+  type FileEntry,
+  type TreeManifest,
+  validateLocalStorageParent,
+  writeJsonAtomic
+} from "./filesystem"
+import { assertReadableActiveHistory, checkWorktrees } from "./validate"
+import { validateCopiedDataset } from "./validation-runner"
+import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
+
+type Phase =
+  | "idle"
+  | "prepared"
+  | "copying"
+  | "validating"
+  | "committing"
+  | "completed"
+  | "released"
+  | "cancelled"
+interface Journal {
+  version: 1
+  id: string
+  datasetId: string
+  generation: number
+  source: string
+  target: string
+  parentId: string
+  sourceId: string
+  stageId: string
+  payloadId?: string
+  publishedHash?: string
+  phase: Exclude<Phase, "idle">
+  error?: string
+  remainingFiles?: number
+}
+export interface StorageMigrationStatus {
+  phase: Phase
+  source?: string
+  target?: string
+  error?: string
+  remainingFiles?: number
+}
+const journalPath = () => join(getStorageControlDir(), "migration.json")
+const receiptPath = (j: Journal) =>
+  join(getStorageControlDir(), "migration-" + j.id + ".manifest.json")
+const stagePath = (j: Journal) => join(dirname(j.target), ".cmb-migration-" + j.id)
+const payloadPath = (j: Journal) => join(stagePath(j), "payload")
+const openPhases = new Set<Phase>(["prepared", "copying", "validating", "committing"])
+const phases = new Set<Phase>([...openPhases, "completed", "released", "cancelled"])
+let busy = false
+
+// The bootstrap lease excludes other processes. This guard serializes renderer IPC calls that
+// can otherwise interleave at the first await in the same process.
+async function exclusive<T>(action: () => Promise<T>): Promise<T> {
+  if (busy) throw new Error("已有存储操作正在进行")
+  busy = true
+  try {
+    return await action()
+  } finally {
+    busy = false
+  }
+}
+
+function readJournal(path = journalPath()): Journal | undefined {
+  let raw: string
+  try {
+    raw = readFileSync(path, "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+    throw error
+  }
+  const j = JSON.parse(raw) as Journal
+  if (
+    j.version !== 1 ||
+    !phases.has(j.phase) ||
+    !/^[0-9a-f-]{36}$/i.test(j.id) ||
+    typeof j.datasetId !== "string" ||
+    !Number.isInteger(j.generation) ||
+    !isAbsolute(j.source) ||
+    !isAbsolute(j.target) ||
+    basename(j.target) !== "CmbCoworkAgentData" ||
+    !j.stageId ||
+    !j.sourceId ||
+    !j.parentId
+  )
+    throw new Error("迁移记录无效，请恢复原数据位置")
+  assertSeparateStorageRoots(j.source, j.target, getStorageControlDir())
+  return j
+}
+
+function save(j: Journal) {
+  return writeJsonAtomic(journalPath(), j)
+}
+
+export function hasPendingStorageMigration(): boolean {
+  const j = readJournal()
+  return !!j && openPhases.has(j.phase)
+}
+
+export function getStorageMigrationStatus(): StorageMigrationStatus {
+  const j = readJournal()
+  if (!j) return { phase: "idle" }
+  return {
+    phase: j.phase,
+    source: j.source,
+    target: j.target,
+    error: j.error,
+    remainingFiles: j.remainingFiles
+  }
+}
+
+async function assertStage(j: Journal): Promise<void> {
+  if (
+    (await directoryIdentity(dirname(j.target))) !== j.parentId ||
+    (await directoryIdentity(stagePath(j))) !== j.stageId
+  ) {
+    throw new Error("目标卷或迁移暂存目录发生变化")
+  }
+}
+
+async function assertSource(j: Journal): Promise<void> {
+  const loc = getStorageLocation()
+  if (
+    relative(loc.root, j.source) ||
+    loc.datasetId !== j.datasetId ||
+    loc.generation !== j.generation ||
+    (await directoryIdentity(j.source)) !== j.sourceId
+  )
+    throw new Error("源数据集或代次发生变化")
+}
+
+export async function prepareStorageMigration(
+  targetParent: string
+): Promise<StorageMigrationStatus> {
+  return exclusive(async () => {
+    if (process.env.CMB_COWORK_AGENT_HOME?.trim()) throw new Error("当前数据位置由部署环境管理")
+    if (hasPendingStorageMigration()) throw new Error("请先完成或取消当前迁移")
+    const source = await validateLocalStorageParent(getActiveRootForMigration())
+    const parent = await validateLocalStorageParent(targetParent)
+    const target = join(parent, "CmbCoworkAgentData")
+    assertSeparateStorageRoots(source, target, getStorageControlDir())
+    if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
+    const old = readJournal()
+    if (old?.phase === "completed" || (old?.phase === "released" && old.remainingFiles)) {
+      // Preserve the old receipt for interrupted cleanup and support investigations after D→E.
+      await writeJsonAtomic(join(getStorageControlDir(), "migration-" + old.id + ".json"), old)
+    }
+    const registered = ensureStorageDataset()
+    if (relative(registered.root, source)) throw new Error("源数据位置已改变")
+    const id = randomUUID()
+    const stage = join(parent, ".cmb-migration-" + id)
+    await createPrivateDataDirectory(stage)
+    const j: Journal = {
+      version: 1,
+      id,
+      source,
+      target,
+      phase: "prepared",
+      datasetId: registered.datasetId,
+      generation: registered.generation,
+      parentId: await directoryIdentity(parent),
+      sourceId: await directoryIdentity(source),
+      stageId: await directoryIdentity(stage)
+    }
+    await save(j)
+    return getStorageMigrationStatus()
+  })
+}
+
+async function assertCopied(tree: TreeManifest, dest: string, signal?: AbortSignal): Promise<void> {
+  const copy = await scanStorageTree(dest, signal)
+  if (
+    JSON.stringify(tree.directories) !== JSON.stringify(copy.directories) ||
+    tree.files.length !== copy.files.length ||
+    tree.files.some(
+      (file, i) => file.name !== copy.files[i].name || file.hash !== copy.files[i].hash
+    )
+  ) {
+    throw new Error("源与目标的文件清单或内容校验不一致")
+  }
+}
+
+function contentSignature(tree: TreeManifest): string {
+  // The only post-verification writer is the Git event replay. Exclude its directory
+  // and ancestor from the signature, leaving the helper, every DB and all other bytes covered.
+  const protectedPath = (name: string) =>
+    !/^git-hooks(?:$|\/events(?:$|\/))/.test(name.replace(/\\/g, "/"))
+  const hash = createHash("sha256").update(JSON.stringify(tree.directories.filter(protectedPath)))
+  for (const file of tree.files)
+    if (protectedPath(file.name)) hash.update(JSON.stringify([file.name, file.hash]))
+  return hash.digest("hex")
+}
+
+async function readReceipt(j: Journal): Promise<TreeManifest> {
+  const data = JSON.parse(await readFile(receiptPath(j), "utf8"))
+  if (
+    data.id !== j.id ||
+    data.datasetId !== j.datasetId ||
+    !Array.isArray(data.tree?.files) ||
+    !Array.isArray(data.tree?.directories)
+  )
+    throw new Error("迁移校验清单缺失或损坏")
+  return data.tree as TreeManifest
+}
+
+async function resetPayload(j: Journal): Promise<void> {
+  await assertStage(j)
+  const path = payloadPath(j)
+  if (await exists(path)) {
+    if (!j.payloadId && (await readdir(path)).length === 0) await rmdir(path)
+    else if (!j.payloadId || (await directoryIdentity(path)) !== j.payloadId)
+      throw new Error("暂存副本身份不符")
+    // Private transaction-owned generated bytes. Source is authoritative until commit.
+    else await rm(path, { recursive: true })
+  }
+  // The payload itself must retain a protected descriptor after its same-volume rename
+  // out of staging into a potentially shared destination parent.
+  await createPrivateDataDirectory(path)
+  j.payloadId = await directoryIdentity(path)
+  j.phase = "copying"
+  await save(j)
+}
+
+async function copyAndValidate(
+  j: Journal,
+  signal?: AbortSignal,
+  progress?: (message: string) => void
+): Promise<void> {
+  await assertSource(j)
+  await assertStage(j)
+  if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
+  await beginStorageGitBarrier(j.source, j.target)
+  progress?.("正在核对源文件和可用空间")
+  const current = await scanStorageTree(j.source, signal)
+  checkWorktrees(current)
+  let resume = j.phase === "copying" && !!j.payloadId && (await exists(payloadPath(j)))
+  if (resume) {
+    if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
+      throw new Error("暂存副本已被替换")
+    resume =
+      (await exists(receiptPath(j))) &&
+      JSON.stringify(current) === JSON.stringify(await readReceipt(j))
+  }
+  const total = current.files.reduce((sum, file) => sum + file.size, 0)
+  const largest = current.files.reduce((max, file) => Math.max(max, file.size), 0)
+  if (!resume) {
+    await resetPayload(j)
+    await writeJsonAtomic(receiptPath(j), { id: j.id, datasetId: j.datasetId, tree: current })
+    await reserveSpace(stagePath(j), total + largest + 32 * 1024 * 1024)
+  }
+  progress?.("正在复制并校验 " + current.files.length + " 个文件")
+  await copyManifest(j.source, payloadPath(j), current, signal)
+  await assertCopied(current, payloadPath(j), signal)
+  j.phase = "validating"
+  await save(j)
+  progress?.("正在验证数据库、历史附件和工作区")
+  await validateCopiedDataset(j.source, payloadPath(j), j.target, current, signal)
+  if (JSON.stringify(current) !== JSON.stringify(await scanStorageTree(j.source, signal))) {
+    throw new Error("校验期间源数据发生变化，请关闭外部写入后重试")
+  }
+  await assertSource(j)
+  await assertStage(j)
+  j.publishedHash = contentSignature(await scanStorageTree(payloadPath(j), signal))
+  signal?.throwIfAborted()
+  j.phase = "committing"
+  j.remainingFiles = current.files.filter((file) => safeToRelease(file.name, file.hash)).length
+  await save(j)
+}
+
+async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
+  if (!j.payloadId) throw new Error("目标数据集身份缺失")
+  await assertStage(j)
+  if (!(await exists(j.target))) {
+    await assertSource(j)
+    if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
+      throw new Error("暂存副本已被替换")
+    await rename(payloadPath(j), j.target)
+  }
+  if ((await directoryIdentity(j.target)) !== j.payloadId) throw new Error("目标目录已被替换")
+  if (!relative(getActiveRootForMigration(), j.source)) {
+    await assertSource(j)
+    if (
+      recovering &&
+      JSON.stringify(await readReceipt(j)) !== JSON.stringify(await scanStorageTree(j.source))
+    ) {
+      throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
+    }
+  }
+  if (recovering && j.publishedHash !== contentSignature(await scanStorageTree(j.target))) {
+    throw new Error("恢复校验发现目标数据缺失或改变；未放行业务写入")
+  }
+  await finishStorageGitBarrier(j.target, () => commitStorageRoot(j.source, j.target, j.id))
+  j.phase = "completed"
+  delete j.error
+  await save(j)
+  // A hard kill during a file copy can leave private intermediate files. Never recurse into
+  // unknown stage contents during post-commit cleanup.
+  await cleanStagingFiles(j)
+}
+
+async function cleanStagingFiles(j: Journal): Promise<void> {
+  try {
+    await assertStage(j)
+    for (const name of await readdir(stagePath(j))) {
+      if (/^[0-9a-f-]{36}\.partial$/i.test(name)) await unlink(join(stagePath(j), name))
+    }
+    await rmdir(stagePath(j))
+  } catch {
+    /* The completed journal remains authoritative if cleanup was interrupted. */
+  }
+}
+
+export async function runPendingStorageMigration(
+  signal?: AbortSignal,
+  progress?: (message: string) => void
+): Promise<void> {
+  await exclusive(async () => {
+    const j = readJournal()
+    if (!j || !openPhases.has(j.phase)) return
+    try {
+      delete j.error
+      const recovering = j.phase === "committing"
+      if (!recovering) await copyAndValidate(j, signal, progress)
+      progress?.("正在提交已校验的数据位置并恢复 Git 写入")
+      await finishCommit(j, recovering)
+    } catch (error) {
+      // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
+      const failure = error instanceof SyntaxError
+        ? new Error("历史数据中有无法解析的 JSON，已保留原始文件")
+        : error instanceof Error ? error : new Error("迁移未完成")
+      j.error = failure.message
+      await save(j)
+      throw failure
+    }
+  })
+}
+
+export async function cancelStorageMigration(): Promise<StorageMigrationStatus> {
+  return exclusive(async () => {
+    const j = readJournal()
+    if (!j || !openPhases.has(j.phase)) return getStorageMigrationStatus()
+    if (j.phase === "committing" && relative(getActiveRootForMigration(), j.source)) {
+      throw new Error("已进入发布阶段，请恢复完成此次迁移")
+    }
+    await assertSource(j)
+    await finishStorageGitBarrier(j.source)
+    j.phase = "cancelled"
+    delete j.error
+    await save(j)
+    if (await exists(stagePath(j))) {
+      await assertStage(j)
+      if (
+        j.payloadId &&
+        (await exists(j.target)) &&
+        (await directoryIdentity(j.target)) === j.payloadId
+      ) {
+        if (await exists(payloadPath(j))) throw new Error("暂存位置冲突，已保留目标副本")
+        await rename(j.target, payloadPath(j))
+      }
+      const payload = payloadPath(j)
+      if (
+        j.payloadId &&
+        (await exists(payload)) &&
+        (await directoryIdentity(payload)) === j.payloadId
+      ) {
+        await rm(payload, { recursive: true })
+      }
+      await cleanStagingFiles(j)
+    }
+    return getStorageMigrationStatus()
+  })
+}
+
+// This is narrower than the copy set. Arbitrary workspace files, user plugins,
+// external hook shims and opaque artifacts never qualify for a source-side unlink.
+function safeToRelease(name: string, hash: string): boolean {
+  const path = name.replace(/\\/g, "/")
+  const family = sqliteDurableVariantBase(basename(name))
+  if (
+    family &&
+    ((dirname(name) === "." && ["cmbcoworkagent", "langgraph"].includes(family)) ||
+      /^threads\/[A-Za-z0-9_-]+\.sqlite(?:$|[.-])/.test(path))
+  )
+    return true
+  if (
+    /^git-hooks\/events\/[0-9a-f]{40}\/(?:pending|ready|processed|skipped)\/\d+-\d+-[0-9a-f]{8}(?:-\d+)?\/(?:meta\.json|files\/\d{4,}\.blob)$/.test(
+      path
+    )
+  )
+    return true
+  if (/^git-hooks\/events\/[0-9a-f]{40}\/(?:processed-)?push-intents\/[0-9a-f-]+\.json$/.test(path))
+    return true
+  if (/^traces\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\.jsonl$/.test(path)) return true
+  if (path === "traces/.trace-key-v1.json") return false // Preserve the key for retained/late traces.
+  if (path === "subagent-transcript-content/" + hash.slice(0, 2) + "/" + hash + ".json") return true
+  if (
+    path.includes("/.bot-deliveries/" + hash + "/") &&
+    /^(?:projects\/[^/]+\/[^/]+\/attachments\/(?:thread-[a-f0-9]{64}|work-[\w-]+)|bots\/workspaces\/[\w-]+)\/\.bot-deliveries\/[a-f0-9]{64}\/[^/]+$/.test(
+      path
+    )
+  )
+    return true
+  return /^logs\/(?:main|renderer)\.log(?:\.\d+)?$/.test(path)
+}
+
+export async function getReleasableStorageCopies(): Promise<
+  Array<{ id: string; source: string; target: string; remainingFiles?: number }>
+> {
+  const current = readJournal()
+  if (!current) return []
+  const candidates: Journal[] = [current]
+  for (const name of await readdir(getStorageControlDir())) {
+    if (!/^migration-[a-f0-9-]{36}\.json$/.test(name)) continue
+    const j = readJournal(join(getStorageControlDir(), name))
+    if (j && j.id !== current.id && j.datasetId === current.datasetId) candidates.push(j)
+  }
+  return candidates
+    .filter((j) => j.phase === "completed" || (j.phase === "released" && j.remainingFiles))
+    .map(({ id, source, target, remainingFiles }) => ({ id, source, target, remainingFiles }))
+}
+
+async function releaseVerifiedFile(
+  j: Journal,
+  file: FileEntry
+): Promise<"removed" | "absent" | "kept"> {
+  const original = join(j.source, file.name)
+  const token = createHash("sha256").update(file.name).digest("hex").slice(0, 24)
+  const tokenName = join(dirname(file.name), ".cmb-release-" + j.id + "-" + token)
+  const staged = join(j.source, tokenName)
+  if (!(await exists(staged))) {
+    if (!(await exists(original))) return "absent"
+    const before = await hashStableFile(j.source, file.name)
+    if (before.id !== file.id || before.hash !== file.hash || before.changed !== file.changed)
+      return "kept"
+    await rename(original, staged)
+  }
+  // A concurrent replacement between hashing and rename must never turn into an unlink
+  // of that replacement. A deterministic token also recovers a kill just after rename.
+  const moved = await hashStableFile(j.source, tokenName)
+  if (moved.id !== file.id || moved.hash !== file.hash) {
+    try {
+      await link(staged, original) // Exclusive publication: never overwrite a newly created file.
+      await unlink(staged)
+    } catch {
+      /* Preserve both entries if the original name is already taken. */
+    }
+    return "kept"
+  }
+  const final = await lstat(staged, { bigint: true })
+  if ([final.dev, final.ino].join(":") !== moved.id || String(final.ctimeNs) !== moved.changed)
+    return "kept"
+  await unlink(staged)
+  return "removed"
+}
+
+export async function releasePreviousStorage(
+  id?: string
+): Promise<{ removedFiles: number; releasedBytes: number; preservedFiles: number }> {
+  return exclusive(async () => {
+    if (id && !/^[a-f0-9-]{36}$/.test(id)) throw new Error("请选择已登记的迁移记录")
+    const current = readJournal()
+    if (current && openPhases.has(current.phase)) throw new Error("请先完成当前迁移")
+    const path =
+      id && id !== current?.id
+        ? join(getStorageControlDir(), "migration-" + id + ".json")
+        : journalPath()
+    const j = readJournal(path)
+    if (!j || !["completed", "released"].includes(j.phase)) throw new Error("尚无已完成的迁移")
+    const loc = getStorageLocation()
+    if (
+      !relative(loc.root, j.source) ||
+      loc.datasetId !== j.datasetId ||
+      loc.generation <= j.generation ||
+      (!relative(loc.root, j.target) && (await directoryIdentity(j.target)) !== j.payloadId) ||
+      (await directoryIdentity(j.source)) !== j.sourceId
+    ) {
+      throw new Error("活动目录或旧副本身份已改变")
+    }
+    assertReadableActiveHistory(loc.root)
+    const tree = await readReceipt(j)
+    const before = await statfs(j.source, { bigint: true })
+    let removedFiles = 0,
+      preservedFiles = 0,
+      retryableFiles = 0
+    for (const file of tree.files) {
+      if (!safeToRelease(file.name, file.hash) || !isWithin(j.source, join(j.source, file.name))) {
+        preservedFiles++
+        continue
+      }
+      try {
+        if ((await directoryIdentity(j.source)) !== j.sourceId) throw new Error("旧副本已改变")
+        const result = await releaseVerifiedFile(j, file)
+        if (result === "removed") removedFiles++
+        if (result === "kept") preservedFiles++
+      } catch {
+        preservedFiles++
+        retryableFiles++
+      }
+    }
+    j.phase = "released"
+    j.remainingFiles = retryableFiles
+    await writeJsonAtomic(path, j)
+    const after = await statfs(j.source, { bigint: true })
+    const releasedBytes = Math.max(
+      0,
+      Number(after.bavail * after.bsize - before.bavail * before.bsize)
+    )
+    return { removedFiles, releasedBytes, preservedFiles }
+  })
+}

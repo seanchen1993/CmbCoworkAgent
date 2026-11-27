@@ -1,0 +1,62 @@
+// npm run build, then run with Node. All business, browser and OS profile paths are synthetic.
+import assert from "node:assert/strict"
+import { access, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { _electron } from "playwright"
+
+if (process.platform !== "win32") process.exit(0)
+const project = dirname(dirname(fileURLToPath(import.meta.url)))
+const fixture = await mkdtemp(join(tmpdir(), "cmb-storage-ui-"))
+const profile = join(fixture, "应用数据")
+const screenshot = process.env.CMB_STORAGE_SCREENSHOT
+const executable = createRequire(import.meta.url)("electron")
+let app
+try {
+  const env = {}
+  for (const key of ["PATH", "Path", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"]) {
+    if (process.env[key]) env[key] = process.env[key]
+  }
+  for (const key of ["USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]) {
+    env[key] = join(fixture, key)
+    await mkdir(env[key], { recursive: true })
+  }
+  env.CMB_COWORK_AGENT_HOME = profile
+  env.CMB_TASK_CARDS_MOCK = "1"
+  const snapshot = join(profile, "git-hooks", "events", "a".repeat(40), "skipped", "1-2-12345678")
+  await mkdir(snapshot, { recursive: true })
+  const meta = join(snapshot, "meta.json")
+  await writeFile(meta, "{}")
+  const old = new Date(Date.now() - 45 * 86400000)
+  await utimes(meta, old, old)
+  await utimes(snapshot, old, old)
+  app = await _electron.launch({
+    executablePath: executable,
+    args: [
+      join(project, "out", "main", "index.js"),
+      `--user-data-dir=${join(fixture, "electron")}`
+    ],
+    cwd: project,
+    env,
+    timeout: 90000
+  })
+  const page = await app.firstWindow({ timeout: 90000 })
+  page.setDefaultTimeout(45000)
+  await page.getByRole("button", { name: "自定义设置", exact: true }).click()
+  await page.getByRole("button", { name: "存储管理", exact: true }).click()
+  await page.getByText("由部署环境变量 CMB_COWORK_AGENT_HOME 管理。", { exact: true }).waitFor()
+  assert.equal(await page.getByRole("button", { name: "更改位置并迁移" }).count(), 0)
+  await page.getByText(profile, { exact: true }).waitFor()
+  await page.getByRole("button", { name: "统计用量" }).click()
+  await page.getByText("Git 事件", { exact: true }).waitFor()
+  await page.getByRole("button", { name: "预览可清理归档" }).click()
+  await page.getByText(/本批可清理 1 项/).waitFor()
+  await access(meta)
+  if (screenshot) await page.screenshot({ path: screenshot, animations: "disabled" })
+  console.log("PASS real Windows settings → storage, deployed root, usage and Git archive preview")
+} finally {
+  if (app) await app.close()
+  await rm(fixture, { force: true, recursive: true, maxRetries: 6, retryDelay: 150 })
+}

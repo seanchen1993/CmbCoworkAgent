@@ -112,6 +112,8 @@ export default defineConfig({
         entry: {
           index: "src/main/bootstrap.ts",
           application: "src/main/index.ts",
+          "storage-maintenance": "src/main/storage-migration/index.ts",
+          "windows-storage-startup": "src/main/storage-management/startup.ts",
           "bot-browser-host": "src/main/bots/browser-host-entry.ts",
           "bot-browser-toolbar-preload": "src/main/bots/browser-toolbar-preload.ts",
           "browser-native-host": "src/main/browser/chrome/browser-native-host-entry.ts",

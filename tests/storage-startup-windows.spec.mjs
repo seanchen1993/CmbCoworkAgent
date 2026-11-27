@@ -1,0 +1,102 @@
+// Run after npm run build. Exercise the shipped synchronous bootstrap in real Electron processes.
+// Intercept the business entry after admission so this test cannot start agents, hooks or services.
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { access, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+
+if (process.platform !== "win32") process.exit(0)
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const bundled = join(root, "out", "main", "index.js")
+await access(bundled)
+const electron = createRequire(import.meta.url)("electron")
+const execute = promisify(execFile)
+const fixture = await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-"))
+try {
+  const home = join(fixture, "user")
+  const parent = join(fixture, "工作 数据")
+  const control = join(fixture, "local")
+  const electronProfile = join(fixture, "electron")
+  await Promise.all(
+    [home, parent, control, electronProfile].map((dir) => mkdir(dir, { recursive: true }))
+  )
+  const harness = join(fixture, "main.cjs")
+  const report = join(fixture, "observed.json")
+  await writeFile(
+    harness,
+    `
+const { app, dialog } = require("electron")
+const { writeFileSync } = require("node:fs")
+const Module = require("node:module")
+const messages = []
+const save = () => writeFileSync(process.env.STORAGE_TEST_REPORT, JSON.stringify(messages))
+save()
+const remember = value => { messages.push(value); save() }
+const load = Module._load
+Module._load = function (id) {
+  if (id === "./application.js") {
+    remember("business")
+    app.whenReady().then(() => app.exit(0))
+    return {}
+  }
+  return load.apply(this, arguments)
+}
+app.setPath("userData", process.env.STORAGE_TEST_ELECTRON_PROFILE)
+app.setPath("sessionData", process.env.STORAGE_TEST_ELECTRON_PROFILE)
+dialog.showMessageBox = async opts => {
+  remember(opts.title)
+  const repair = process.env.STORAGE_TEST_REPAIR && opts.title === "数据存储恢复"
+  return {response: opts.title === "应用数据位置" ? 1 : repair ? opts.buttons.indexOf("定位原数据目录") : opts.cancelId}
+}
+dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [process.env.STORAGE_TEST_REPAIR || process.env.STORAGE_TEST_PARENT] })
+app.relaunch = () => remember("relaunch")
+require(process.env.STORAGE_TEST_ENTRY)
+`
+  )
+  const env = {
+    ...process.env,
+    USERPROFILE: home,
+    HOME: home,
+    LOCALAPPDATA: control,
+    APPDATA: join(fixture, "roaming"),
+    CMB_COWORK_AGENT_HOME: "",
+    STORAGE_TEST_ENTRY: bundled,
+    STORAGE_TEST_REPORT: report,
+    STORAGE_TEST_PARENT: parent,
+    STORAGE_TEST_ELECTRON_PROFILE: electronProfile
+  }
+  delete env.ELECTRON_RUN_AS_NODE
+  const run = async (extra = {}) => {
+    await execute(electron, [`--user-data-dir=${electronProfile}`, harness], {
+      env: { ...env, ...extra },
+      windowsHide: true,
+      timeout: 120000
+    })
+    return JSON.parse(await readFile(report, "utf8"))
+  }
+  assert.deepEqual(await run(), ["应用数据位置", "relaunch"])
+  const selected = join(parent, "CmbCoworkAgentData")
+  const locator = JSON.parse(
+    await readFile(join(control, "CmbCoworkAgent", "storage", "location.json"), "utf8")
+  )
+  assert.equal(locator.root, selected)
+  assert.deepEqual(await run(), ["business"])
+  const pointer = join(control, "CmbCoworkAgent", "storage", "location.json")
+  await writeFile(pointer, "{")
+  assert.deepEqual(await run({ STORAGE_TEST_REPAIR: selected }), ["数据存储恢复", "relaunch"])
+  assert.equal(JSON.parse(await readFile(pointer, "utf8")).datasetId, locator.datasetId)
+  assert.deepEqual(await run(), ["business"])
+  await rename(selected, selected + "-offline")
+  assert.deepEqual(await run(), ["数据存储恢复"])
+  await assert.rejects(access(selected), { code: "ENOENT" })
+  assert.deepEqual(await run({ CMB_COWORK_AGENT_HOME: join(fixture, "independent") }), ["business"])
+  console.log(
+    "PASS Windows Electron startup: first selection, relaunch, offline recovery, isolated deployment"
+  )
+} finally {
+  await rm(fixture, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 })
+}

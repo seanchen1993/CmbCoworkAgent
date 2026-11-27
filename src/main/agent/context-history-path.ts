@@ -4,6 +4,7 @@ import { cp, mkdir, realpath, rename, rm, stat, unlink, writeFile } from "fs/pro
 import { homedir } from "os"
 import { basename, dirname, join, resolve } from "path"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
+import { mayUseLegacyDataRoot } from "../storage-management/runtime-location"
 import {
   openStableFileHandle,
   readStableFileHandleBounded
@@ -158,6 +159,7 @@ export function getProjectThreadDataDirectoryReadCandidatesSync(
     sanitizeHistoryPathComponent(threadId)
   )
   const primary = join(getCmbCoworkAgentDataRoot(), suffix)
+  if (!mayUseLegacyDataRoot()) return [primary]
   const legacyDefault = join(homedir(), ".cmbcoworkagent", suffix)
   return dedupePathsByRealLocationSync([primary, legacyDefault])
 }
@@ -179,8 +181,10 @@ export async function getProjectThreadDataDirectoryReadCandidates(
     sanitizeHistoryPathComponent(canonicalWorkspacePath),
     sanitizeHistoryPathComponent(threadId)
   )
+  const primary = join(getCmbCoworkAgentDataRoot(), suffix)
+  if (!mayUseLegacyDataRoot()) return [primary]
   return dedupePathsByRealLocation([
-    join(getCmbCoworkAgentDataRoot(), suffix),
+    primary,
     join(homedir(), ".cmbcoworkagent", suffix)
   ])
 }
@@ -620,7 +624,7 @@ export async function getProjectThreadDataDirectory(
   )
   // An explicit userHome is a deterministic/testable path request, not a
   // portable-root migration. The default root also needs no compatibility work.
-  if (userHome !== undefined) return targetDirectory
+  if (userHome !== undefined || !mayUseLegacyDataRoot()) return targetDirectory
 
   const legacyDirectory = join(
     homedir(),

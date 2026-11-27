@@ -1,0 +1,531 @@
+import { createHash } from "node:crypto"
+import { createReadStream } from "node:fs"
+import { readFile, rename, utimes } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { createInterface } from "node:readline"
+import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
+import { TraceLocalStorage } from "../agent/trace/local-storage"
+import { findNativeSqliteRecoverySource } from "../db/native-sqlite-adapter"
+import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
+import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
+import { migrateOperationalConfigs } from "./configuration"
+import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
+import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
+
+const slash = (path: string) => path.replace(/\\/g, "/")
+const folded = (path: string) => (process.platform === "win32" ? slash(path).toLowerCase() : path)
+
+// These are schema fields, never arbitrary prose, serialized commands, receipts or messages.
+const simplePathFields = new Set([
+  "workspacePath",
+  "filePath",
+  "workingDirectory",
+  "cwd",
+  "workspace_path"
+])
+const sqlPlainFields = new Set([
+  "workspace_path",
+  "file_path",
+  "file_path_key",
+  "workspace_key",
+  "cwd"
+])
+const sqlJsonFields = new Set(["threads.metadata"])
+const skipArchiveFields = new Set([
+  "message",
+  "content_json",
+  "reasoning",
+  "tool_calls_json",
+  "title",
+  "command",
+  "text"
+])
+
+function projectKey(path: string): string {
+  const identity = process.platform === "win32" ? path.toLowerCase() : path
+  return createHash("sha256").update(identity).digest("hex").slice(0, 12)
+}
+
+interface ReferenceMap {
+  path(input: string, key: string): string
+  hasOldRoot(text: string): boolean
+  renames: Map<string, string>
+  verifySnapshot(path: string, size: number, owner?: string): void
+  memories: Map<string, { gitRoot: string; id: string; newId: string }>
+}
+
+function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
+  const oldRoot = folded(source)
+  const names = new Set([...tree.directories, ...tree.files.map((entry) => entry.name)])
+  const identities = new Set([...names].map(folded))
+  const files = new Map(tree.files.map((entry) => [folded(entry.name), entry]))
+  const renames = new Map<string, string>()
+  const memories: ReferenceMap["memories"] = new Map()
+  for (const name of tree.directories) {
+    // Only these application-owned workspace families may change project identity.
+    if (!/^(?:bots\/workspaces|project-workspaces)\//.test(slash(name))) continue
+    const oldPath = join(source, name)
+    const newPath = join(target, name)
+    const oldProject = join("projects", sanitizeHistoryPathComponent(oldPath))
+    if (names.has(oldProject)) {
+      const newProject = join("projects", sanitizeHistoryPathComponent(newPath))
+      if (renames.has(oldProject) && renames.get(oldProject) !== newProject) {
+        throw new Error("托管工作区的历史目录键发生冲突")
+      }
+      renames.set(oldProject, newProject)
+    }
+    const oldId = projectKey(oldPath),
+      newId = projectKey(newPath)
+    const memory = join("memory", "projects", oldId)
+    if (names.has(memory)) {
+      renames.set(memory, join("memory", "projects", newId))
+      memories.set(memory, { gitRoot: oldPath, id: oldId, newId })
+    }
+  }
+  // Memory index rows and metadata contain this ID. Moving just its directory loses associations.
+  for (const [oldKey, newKey] of renames) {
+    if (
+      newKey !== oldKey &&
+      (names.has(newKey) || [...renames.values()].filter((item) => item === newKey).length > 1)
+    ) {
+      throw new Error("目标工作区历史目录键已存在，无法确定归属")
+    }
+  }
+  return {
+    renames,
+    memories,
+    hasOldRoot(text) {
+      const normalized = folded(text.replace(/\\+/g, "\\"))
+      return normalized.includes(oldRoot)
+    },
+    verifySnapshot(path, size, owner) {
+      if (!isWithin(source, path)) return
+      const name = relative(source, path)
+      const file = files.get(folded(name))
+      const digest = basename(dirname(path)),
+        workspace = dirname(dirname(dirname(path)))
+      const legacy = /^bots\/workspaces\/[^/]+$/.test(slash(relative(source, workspace)))
+      const pinned =
+        /^projects\/[^/]+\/[^/]+\/attachments\/(?:thread-[a-f0-9]{64}|work-[a-zA-Z0-9_-]+)$/.test(
+          slash(relative(source, workspace))
+        )
+      if (
+        !file ||
+        file.hash !== digest ||
+        file.size !== size ||
+        basename(dirname(dirname(path))) !== ".bot-deliveries" ||
+        !(legacy || pinned) ||
+        (owner && relative(workspace, owner))
+      ) {
+        throw new Error("托管附件的回执、归属或内容摘要不匹配")
+      }
+    },
+    path(value, key) {
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const oldName = relative(source, value)
+      const workspace = /workspace|^cwd$|^workDir$|^workingDirectory$|^gitRoot$/i.test(key)
+      const owned = /^(?:bots\/workspaces(?:\/|$)|project-workspaces(?:\/|$))/.test(slash(oldName))
+      if (
+        !owned &&
+        key !== "installedPluginPath" && (workspace ||
+          !/^(?:projects|memory|subagent-transcript-content|traces)(?:\/|$)/.test(slash(oldName)))
+      ) {
+        // Users can place their own checkout inside the old home. Its name and files remain
+        // external to application ownership even though the storage tree contains a copy.
+        return value
+      }
+      if (!identities.has(folded(oldName))) {
+        throw new Error("历史托管路径缺少可验证的文件或目录（" + key + "）")
+      }
+      let name = oldName
+      for (const [oldKey, newKey] of renames) {
+        if (name === oldKey || name.startsWith(oldKey + sep)) {
+          name = join(newKey, relative(oldKey, name))
+          break
+        }
+      }
+      const newPath = join(target, name)
+      return key.endsWith("_key") ? normalizeWorkspacePathKey(newPath) : newPath
+    }
+  }
+}
+
+function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
+  if (!refs.hasOldRoot(raw)) return raw
+  const record = JSON.parse(raw) as Record<string, unknown>
+  let modified = false
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string" && simplePathFields.has(key)) {
+      const updated = refs.path(value, key)
+      if (updated !== value) {
+        record[key] = updated
+        modified = true
+      }
+    } else if (value !== null && refs.hasOldRoot(JSON.stringify(value))) {
+      throw new Error("会话元数据含尚未识别的托管路径字段：" + key)
+    }
+  }
+  return modified ? JSON.stringify(record) : raw
+}
+
+function quoteIdentifier(name: string): string {
+  return '"' + name.replace(/"/g, '""') + '"'
+}
+
+function convertDeliveryFiles(files: BotDeliveredFile[], refs: ReferenceMap): BotDeliveredFile[] {
+  return files.map((file) => {
+    if (file.attachmentPath)
+      refs.verifySnapshot(file.attachmentPath, file.size, file.attachmentRoot)
+    return {
+      ...file,
+      filePath: refs.path(file.filePath, "filePath"),
+      ...(file.attachmentPath
+        ? { attachmentPath: refs.path(file.attachmentPath, "attachmentPath") }
+        : {}),
+      ...(file.attachmentRoot
+        ? { attachmentRoot: refs.path(file.attachmentRoot, "attachmentRoot") }
+        : {})
+    }
+  })
+}
+
+function convertBotField(field: string, raw: string, refs: ReferenceMap): string {
+  if (field === "bot_input_files.payload") {
+    const input = JSON.parse(raw)
+    if (
+      !input.file ||
+      typeof input.file.filePath !== "string" ||
+      !Number.isSafeInteger(input.file.size) ||
+      (input.attachment && refs.hasOldRoot(JSON.stringify(input.attachment)))
+    ) {
+      throw new Error("历史输入凭证绑定的原始附件文本不能安全转换")
+    }
+    refs.verifySnapshot(input.file.filePath, input.file.size)
+    input.file.filePath = refs.path(input.file.filePath, "filePath")
+    return JSON.stringify(input)
+  }
+  if (field === "bot_tasks.delivered_files_json") {
+    const files = JSON.parse(raw)
+    if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
+      throw new Error("交付列表无效")
+    return JSON.stringify(convertDeliveryFiles(files, refs))
+  }
+  throw new Error("Bot 历史引用需要专用转换：" + field)
+}
+
+function convertToolReceipts(db: DatabaseSync, refs: ReferenceMap): void {
+  const columns = db
+    .prepare("PRAGMA table_info(thread_messages)")
+    .all()
+    .map((record) => String(record.name))
+  if (!["name", "role", "content_json"].every((key) => columns.includes(key))) return
+  const read = db.prepare(
+    "SELECT rowid AS rid,content_json FROM thread_messages WHERE role='tool' AND name='bot_deliver_files'"
+  )
+  const update = db.prepare("UPDATE thread_messages SET content_json=? WHERE rowid=?")
+  for (const row of read.iterate()) {
+    const raw = String(row.content_json)
+    if (!refs.hasOldRoot(raw)) continue
+    const inner = JSON.parse(raw)
+    if (typeof inner !== "string" || !parseBotFileDelivery(inner))
+      throw new Error("历史 Bot 交付回执格式无法确认")
+    const receipt = JSON.parse(inner)
+    const files = receipt.files as BotDeliveredFile[]
+    delete receipt.files
+    if (refs.hasOldRoot(JSON.stringify(receipt))) throw new Error("历史 Bot 交付别名需要专用转换")
+    receipt.files = convertDeliveryFiles(files, refs)
+    update.run(JSON.stringify(JSON.stringify(receipt)), row.rid)
+  }
+}
+
+function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
+  const health = new DatabaseSync(path, { readOnly: true })
+  try {
+    if (health.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") {
+      throw new Error("数据库完整性检查失败：" + file)
+    }
+  } finally {
+    health.close()
+  }
+  const name = slash(file)
+  const main = /^cmbcoworkagent\.sqlite(?:\.|$)/.test(name)
+  const bot = /^bots\/control\.sqlite(?:\.|$)/.test(name)
+  const adoption = /^adoption-index\.sqlite(?:\.|$)/.test(name)
+  const memory = /^memory\/(?:index|global\/index|projects\/[^/]+\/index)\.sqlite(?:\.|$)/.test(name)
+  if (!main && !bot && !memory && !adoption) return
+  const db = new DatabaseSync(path)
+  try {
+    db.exec("PRAGMA trusted_schema=OFF")
+    const tables = db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all()
+    if (main && !tables.some((row) => row.name === "threads")) throw new Error("主数据库缺少会话表")
+    db.exec("BEGIN IMMEDIATE")
+    if (main) convertToolReceipts(db, refs)
+    for (const table of tables) {
+      const tableName = String(table.name)
+      if (tableName.startsWith("sqlite_") || /VIRTUAL TABLE|WITHOUT ROWID/i.test(String(table.sql)))
+        continue
+      const columns = db.prepare("PRAGMA table_info(" + quoteIdentifier(tableName) + ")").all()
+      for (const column of columns) {
+        const key = String(column.name)
+        if (skipArchiveFields.has(key) || !/TEXT|CHAR|CLOB/i.test(String(column.type))) continue
+        const typed =
+          sqlPlainFields.has(key) ||
+          (adoption && key === "repo_path") ||
+          (tableName === "task_commit_edits" && key === "path") ||
+          (memory && ["chunks", "file_hashes"].includes(tableName) && key === "path")
+        const json = sqlJsonFields.has(tableName + "." + key)
+        // Block unversioned bot receipts instead of guessing a new hash or changing the
+        // request/attachment the historical permission authorizes.
+        const pendingCommit = tableName.startsWith("task_commit_") && /worktree|candidate|recovery|result/i.test(key)
+        if (!typed && !json && !pendingCommit && !(bot && /json|payload|receipt|prepared_input/i.test(key))) continue
+        const t = quoteIdentifier(tableName),
+          c = quoteIdentifier(key)
+        const update = db.prepare("UPDATE " + t + " SET " + c + "=? WHERE rowid=?")
+        for (const row of db
+          .prepare(
+            "SELECT rowid AS rid," + c + " AS v FROM " + t + " WHERE typeof(" + c + ")='text'"
+          )
+          .iterate()) {
+          const raw = String(row.v)
+          if (!refs.hasOldRoot(raw)) continue
+          if (pendingCommit) throw new Error("存在仍绑定旧目录的提交记录，请先在原工作区完成或保全相关任务")
+          const value = json
+            ? convertThreadMetadata(raw, refs)
+            : typed
+              ? refs.path(raw, key)
+              : convertBotField(tableName + "." + key, raw, refs)
+          if (value !== raw) update.run(value, row.rid)
+        }
+      }
+    }
+    db.exec("COMMIT")
+    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+      throw new Error("转换后数据库校验失败")
+  } finally {
+    db.close()
+  }
+}
+
+function managedDatabase(name: string): boolean {
+  return /^(?:cmbcoworkagent|langgraph|adoption-index)\.sqlite$|^threads\/[A-Za-z0-9_-]+\.sqlite$|^bots\/control\.sqlite$|^memory\/(?:index|global\/index|projects\/[^/]+\/index)\.sqlite$/.test(
+    slash(name)
+  )
+}
+
+export function assertReadableActiveHistory(root: string): void {
+  const selected = findNativeSqliteRecoverySource(join(root, "cmbcoworkagent.sqlite"), Number.MAX_SAFE_INTEGER)
+  if (!selected) throw new Error("活动主数据库及恢复候选均不可读，已保留旧副本")
+  const db = new DatabaseSync(selected, { readOnly: true })
+  try {
+    if (!db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='threads'").get()) {
+      throw new Error("活动主数据库缺少会话表，已保留旧副本")
+    }
+    db.prepare("SELECT thread_id FROM threads LIMIT 1").get()
+  } finally { db.close() }
+}
+
+export async function verifyHistoricalTrace(
+  root: string,
+  files: TreeManifest["files"]
+): Promise<void> {
+  const key = files.find((entry) => slash(entry.name) === "traces/.trace-key-v1.json")
+  if (!key) return
+  const { safeStorage } = await import("electron")
+  const wrapped = JSON.parse(await readFile(join(root, key.name), "utf8"))
+  if (
+    typeof wrapped.wrappedKey !== "string" ||
+    !safeStorage.isEncryptionAvailable() ||
+    Buffer.from(safeStorage.decryptString(Buffer.from(wrapped.wrappedKey, "base64")), "base64")
+      .length !== 32
+  ) {
+    throw new Error("当前账户无法验证历史 trace 密钥")
+  }
+  const store = new TraceLocalStorage(join(root, "traces"), { protector: safeStorage })
+  for (const file of files) {
+    if (!/^traces\/[^/]+\/[^/]+\.jsonl$/i.test(slash(file.name))) continue
+    const stream = createReadStream(join(root, file.name))
+    const reader = createInterface({ input: stream, crlfDelay: Infinity })
+    try {
+      for await (const line of reader) {
+        if (!line.includes('"cmbcowork.trace"')) break
+        store.decodeStoredLine(line)
+        return
+      }
+    } finally {
+      reader.close()
+      stream.destroy()
+    }
+  }
+}
+
+export function checkWorktrees(tree: TreeManifest): void {
+  const record = tree.files.find((file) => {
+    const path = slash(file.name)
+    return (
+      path.startsWith("worktrees/") ||
+      path.endsWith("/.git") ||
+      (path.includes("/.git/worktrees/") && path.endsWith("/gitdir"))
+    )
+  })
+  if (record)
+    throw new Error("存在仍需核对的 Git 工作树，请先完成或保全工作树后再迁移：" + record.name)
+}
+
+export async function validateDataFiles(
+  source: string,
+  payload: string,
+  target: string,
+  tree: TreeManifest
+): Promise<void> {
+  checkWorktrees(tree)
+  const refs = referenceMap(source, target, tree)
+  const managedGitRoot = (value: unknown) =>
+    typeof value === "string" &&
+    isAbsolute(value) &&
+    [join(source, "bots", "workspaces"), join(source, "project-workspaces")].some((root) =>
+      isWithin(root, value)
+    )
+  const registry = join(payload, "git-hooks", "repos.json")
+  if (await exists(registry)) {
+    const repos = JSON.parse(await readFile(registry, "utf8"))
+    if (!Array.isArray(repos)) throw new Error("Git hook 仓库登记表无法验证")
+    if (repos.some((repo) => managedGitRoot(repo?.gitRoot))) {
+      throw new Error("托管工作区有 Git hook 仓库登记，请先解除对应登记并处理待消费事件")
+    }
+  }
+  const managedBuckets = new Set(
+    tree.directories
+      .filter((name) => managedGitRoot(join(source, name)))
+      .map((name) =>
+        createHash("sha1")
+          .update(slash(join(source, name)).trim().toLowerCase())
+          .digest("hex")
+      )
+  )
+  for (const file of tree.files) {
+    const path = slash(file.name)
+    const pendingBucket =
+      /^git-hooks\/events\/([0-9a-f]{40})\/(?:ready|pending|push-intents)\//.exec(path)
+    if (pendingBucket && managedBuckets.has(pendingBucket[1]))
+      throw new Error("托管 Git 仓库的旧事件桶尚未排空")
+    const match =
+      /^git-hooks\/events\/([0-9a-f]{40})\/(?:(?:ready|pending)\/[^/]+\/meta\.json|push-intents\/[^/]+\.json)$/.exec(
+        path
+      )
+    if (!match) continue
+    const event = JSON.parse(await readFile(join(payload, file.name), "utf8"))
+    if (
+      managedBuckets.has(match[1]) ||
+      managedGitRoot(event?.gitRoot) ||
+      managedGitRoot(event?.gitCommonDir)
+    ) {
+      throw new Error("托管 Git 仓库仍有待处理快照或推送事件，请先处理后再迁移")
+    }
+  }
+  const families = new Set<string>()
+  for (const file of tree.files) {
+    const base = sqliteDurableVariantBase(basename(file.name))
+    if (base) {
+      const family = join(dirname(file.name), base + ".sqlite")
+      if (managedDatabase(family)) families.add(family)
+    }
+  }
+  if (!families.has("cmbcoworkagent.sqlite")) throw new Error("源目录缺少可识别的主数据库")
+  for (const family of families) {
+    const dbPath = join(payload, family)
+    const winner = findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER)
+    if (!winner) throw new Error("未找到完整的数据库恢复候选：" + family)
+    verifyDatabase(winner, family, refs)
+    // Preserve relative mtimes used to choose a newer .tmp/.flush.tmp over the live DB.
+    const file = tree.files.find((entry) => entry.name === relative(payload, winner))
+    if (file) await utimes(winner, file.modified, file.modified)
+    // A second readable backup can be elected by a later recovery. If it carries old paths,
+    // do not leave it silently pointing into the retired data set.
+    for (const suffix of ["", ".bak", ".tmp", ".flush.tmp", ".bak.tmp"]) {
+      const candidate = dbPath + suffix
+      if (winner === candidate || !(await exists(candidate))) continue
+      const isValid =
+        findNativeSqliteRecoverySource(candidate, Number.MAX_SAFE_INTEGER) === candidate
+      if (isValid) {
+        verifyDatabase(candidate, family + suffix, refs)
+        const entry = tree.files.find((item) => item.name === relative(payload, candidate))
+        if (entry) await utimes(candidate, entry.modified, entry.modified)
+      }
+    }
+    if (
+      relative(winner, findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER) || payload)
+    ) {
+      throw new Error("转换前后的数据库恢复候选不同：" + family)
+    }
+  }
+  await migrateOperationalConfigs(source, payload, tree.files.map(file => file.name), refs)
+  const harness = join(payload, "harness-board-projects.json")
+  if (await exists(harness)) {
+    const raw = await readFile(harness, "utf8")
+    if (refs.hasOldRoot(raw)) {
+      const board = JSON.parse(raw)
+      if (board.version !== 1 || !Array.isArray(board.projects))
+        throw new Error("不支持此版本的项目工作区登记")
+      for (const project of board.projects) {
+        if (!project || typeof project.workspacePath !== "string")
+          throw new Error("项目工作区记录不完整")
+        if (
+          isWithin(source, project.workspacePath) &&
+          !isWithin(join(source, "project-workspaces"), project.workspacePath)
+        ) {
+          throw new Error("项目引用的源目录不是应用托管的项目工作区")
+        }
+        project.workspacePath = refs.path(project.workspacePath, "workspacePath")
+        // Legacy sessionWorkspacePath is opaque in the current reader; preserve its existing
+        // scalar path where it is verifiable and reject unknown nested references.
+        if (typeof project.sessionWorkspacePath === "string")
+          project.sessionWorkspacePath = refs.path(
+            project.sessionWorkspacePath,
+            "sessionWorkspacePath"
+          )
+        if (refs.hasOldRoot(JSON.stringify(project)))
+          throw new Error("项目登记仍包含未识别的旧工作区引用")
+      }
+      await writeJsonAtomic(harness, board)
+    }
+  }
+  for (const file of tree.files) {
+    const name = slash(file.name)
+    if (/^memory\/projects\/[0-9a-f]{12}\/\.project\.json$/.test(name)) {
+      const path = join(payload, file.name)
+      const record = JSON.parse(await readFile(path, "utf8"))
+      const meta = refs.memories.get(dirname(file.name))
+      if (meta) {
+        if (
+          record.projectId !== meta.id ||
+          typeof record.gitRoot !== "string" ||
+          relative(record.gitRoot, meta.gitRoot)
+        ) {
+          throw new Error("项目记忆所有权与索引不一致")
+        }
+        record.projectId = meta.newId
+        record.gitRoot = refs.path(meta.gitRoot, "gitRoot")
+        await writeJsonAtomic(path, record)
+      } else if (
+        typeof record.gitRoot === "string" &&
+        refs.path(record.gitRoot, "gitRoot") !== record.gitRoot
+      ) {
+        throw new Error("托管项目记忆没有可验证的 Git 工作区归属")
+      }
+    }
+    if (
+      /^projects\/.*\/(?:workflow|workflows)\/.*\.json$/.test(name) &&
+      refs.hasOldRoot(await readFile(join(payload, file.name), "utf8"))
+    ) {
+      throw new Error("已有工作流状态引用旧数据目录，需要先完成或保全该工作流")
+    }
+  }
+  for (const dir of refs.memories.keys()) {
+    if (!(await exists(join(payload, dir, ".project.json"))))
+      throw new Error("缺少项目记忆归属记录")
+  }
+  for (const [oldKey, newKey] of refs.renames) {
+    if (oldKey !== newKey) await rename(join(payload, oldKey), join(payload, newKey))
+  }
+}

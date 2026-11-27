@@ -29,7 +29,7 @@ import {
 } from "./stage-usage-registry"
 import type { TraceCallStage } from "../../../shared/trace-stage-usage"
 import { join } from "path"
-import { homedir } from "os"
+import { getCmbCoworkAgentDataRoot } from "../../app-data-root"
 import { lstat, opendir, readFile, rename, rmdir, unlink, writeFile } from "fs/promises"
 import { v4 as uuid } from "uuid"
 import type {
@@ -179,7 +179,7 @@ export async function flushPendingTraceReports(timeoutMs = 5_000): Promise<boole
 // ─────────────────────────────────────────────────────────
 
 function getOpenworkDir(): string {
-  return process.env.CMB_COWORK_AGENT_HOME || join(homedir(), ".cmbcoworkagent")
+  return getCmbCoworkAgentDataRoot()
 }
 
 function getTracesRootDir(): string {

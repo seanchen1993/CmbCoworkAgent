@@ -2,6 +2,11 @@ import { execFile } from "child_process"
 import { createHash, randomUUID } from "crypto"
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
 import { homedir } from "os"
+import { statSync } from "node:fs"
+import { utimes } from "node:fs/promises"
+import { getStorageLocation } from "../storage-management/location"
+import { hookRoutingDirectory, standaloneHookRouting } from "../storage-management/hook-routing"
+import { withGitArchiveLock } from "../storage-usage/git-archive-lock"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath } from "path"
 import { promisify } from "util"
 import {
@@ -628,6 +633,8 @@ function buildHookWrapper(hook: HookName, hookPath: string, helperPath: string):
   const helper = shellQuote(helperPath)
   const userHook = shellQuote(userHookPath)
   const hookName = shellQuote(hook)
+  // Git for Windows can resolve an npm shell shim named node before the native runtime.
+  const nodeCommand = process.platform === "win32" ? "node.exe" : "node"
 
   if (hook === "pre-push") {
     return `#!/bin/sh
@@ -647,8 +654,8 @@ if [ -x "$CMBDEVCLAW_USER_HOOK" ]; then
     exit "$CMBDEVCLAW_USER_STATUS"
   fi
 fi
-if [ "$${CMBDEVCLAW_INTERNAL_GIT_ENV}" != "1" ] && command -v node >/dev/null 2>&1; then
-  node "$CMBDEVCLAW_HOOK_HELPER" ${hookName} "$@" < "$CMBDEVCLAW_PRE_PUSH_STDIN" >/dev/null 2>&1 || true
+if [ "$${CMBDEVCLAW_INTERNAL_GIT_ENV}" != "1" ] && command -v ${nodeCommand} >/dev/null 2>&1; then
+  ${nodeCommand} "$CMBDEVCLAW_HOOK_HELPER" ${hookName} "$@" < "$CMBDEVCLAW_PRE_PUSH_STDIN" >/dev/null 2>&1 || true
 fi
 rm -f "$CMBDEVCLAW_PRE_PUSH_STDIN"
 exit 0
@@ -670,8 +677,8 @@ if [ -x "$CMBDEVCLAW_USER_HOOK" ]; then
     exit "$CMBDEVCLAW_USER_STATUS"
   fi
 fi
-if [ "$${CMBDEVCLAW_INTERNAL_GIT_ENV}" != "1" ] && command -v node >/dev/null 2>&1; then
-  node "$CMBDEVCLAW_HOOK_HELPER" ${hookName} "$@" >/dev/null 2>&1 || true
+if [ "$${CMBDEVCLAW_INTERNAL_GIT_ENV}" != "1" ] && command -v ${nodeCommand} >/dev/null 2>&1; then
+  ${nodeCommand} "$CMBDEVCLAW_HOOK_HELPER" ${hookName} "$@" >/dev/null 2>&1 || true
 fi
 exit 0
 ${HOOK_END_MARKER}
@@ -679,6 +686,12 @@ ${HOOK_END_MARKER}
 }
 
 function buildHookHelperScript(): string {
+  const root = getOpenworkDir()
+  const location = process.platform === "win32" ? getStorageLocation() : undefined
+  const control = location?.source !== "environment" && location?.root === root
+    ? hookRoutingDirectory() : undefined
+  const info = control ? statSync(root, { bigint: true }) : undefined
+  const identity = info ? String(info.dev) + ":" + String(info.ino) : undefined
   return `#!/usr/bin/env node
 /* eslint-disable no-console */
 const fs = require("fs")
@@ -687,11 +700,7 @@ const path = require("path")
 const crypto = require("crypto")
 const childProcess = require("child_process")
 
-const CONFIGURED_OPENWORK_DIR = (process.env.CMB_COWORK_AGENT_HOME || "").trim()
-const OPENWORK_DIR = CONFIGURED_OPENWORK_DIR
-  ? path.resolve(CONFIGURED_OPENWORK_DIR)
-  : path.join(os.homedir(), ".cmbcoworkagent")
-const EVENTS_DIR = path.join(OPENWORK_DIR, "git-hooks", "events")
+${standaloneHookRouting(root, control, location?.datasetId, identity)}
 const CURRENT_SNAPSHOT_FILE = "cmbdevclaw-adoption-current"
 const STAGED_BLOB_MAX_BYTES = 8 * 1024 * 1024
 const CODE_EXTENSIONS = new Set([
@@ -853,25 +862,28 @@ function capturePreCommit() {
       files.push({ absPath, relPath: entry.relPath, status: entry.status, deleted: true })
       continue
     }
+    let stagedContent
     try {
-      const stagedContent = runGit(["show", ":" + entry.relPath], {
+      stagedContent = runGit(["show", ":" + entry.relPath], {
         cwd: gitRoot,
         encoding: "buffer",
         maxBuffer: STAGED_BLOB_MAX_BYTES
       })
-      const blobFile = String(blobIndex).padStart(4, "0") + ".blob"
-      blobIndex += 1
-      fs.writeFileSync(path.join(filesDir, blobFile), stagedContent)
-      files.push({
-        absPath,
-        relPath: entry.relPath,
-        status: entry.status,
-        deleted: false,
-        blobFile: "files/" + blobFile
-      })
-    } catch {
-      // Skip large/binary/unreadable staged blobs.
+    } catch { continue } // Existing capture policy excludes oversized/unreadable git objects.
+    if (frozenEvents() && fs.statfsSync) {
+      const volume = fs.statfsSync(filesDir)
+      if (volume.bavail * volume.bsize < stagedContent.length + 32 * 1024 * 1024) throw new Error("Git ingress volume is full")
     }
+    const blobFile = String(blobIndex).padStart(4, "0") + ".blob"
+    blobIndex += 1
+    fs.writeFileSync(path.join(filesDir, blobFile), stagedContent)
+    files.push({
+      absPath,
+      relPath: entry.relPath,
+      status: entry.status,
+      deleted: false,
+      blobFile: "files/" + blobFile
+    })
   }
 
   const meta = {
@@ -893,12 +905,21 @@ function promotePostCommit() {
   const currentPath = getGitPath(gitRoot, CURRENT_SNAPSHOT_FILE)
   if (!fs.existsSync(currentPath)) return
   const snapshotId = fs.readFileSync(currentPath, "utf8").trim()
-  if (!snapshotId) return
+  if (!/^\\d+-\\d+-[a-f\\d]{8}$/.test(snapshotId)) return
 
   const pendingDir = path.join(EVENTS_DIR, key, "pending", snapshotId)
   const readyDir = path.join(EVENTS_DIR, key, "ready", snapshotId)
   const metaPath = path.join(pendingDir, "meta.json")
+  const frozen = frozenEvents()
+  if (!fs.existsSync(metaPath) && frozen) {
+    const original = path.join(frozen, key, "pending", snapshotId)
+    if (fs.existsSync(path.join(original, "meta.json"))) {
+      fs.mkdirSync(path.dirname(pendingDir), {recursive:true})
+      fs.cpSync(original, pendingDir, {recursive:true, force:false, errorOnExist:true})
+    }
+  }
   if (!fs.existsSync(metaPath)) {
+    if (frozen) throw new Error("Missing pending snapshot during migration")
     fs.rmSync(currentPath, { force: true })
     return
   }
@@ -962,15 +983,17 @@ function recordPrePush(argv) {
   }, null, 2), "utf8")
 }
 
-function main() {
+async function main() {
+  let release
   try {
+    release = await admitWriter()
     const command = process.argv[2]
     if (command === "pre-commit") capturePreCommit()
     else if (command === "post-commit") promotePostCommit()
     else if (command === "pre-push") recordPrePush(process.argv.slice(3))
   } catch {
-    // Hook collection is telemetry only and must never block a user's git flow.
-  }
+    markCaptureError()
+  } finally { if (release) release() }
 }
 
 main()
@@ -1182,11 +1205,13 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
 }
 
 async function moveEventDir(src: string, destRoot: string, name: string): Promise<void> {
-  await ensureDir(destRoot)
-  const dest = join(destRoot, name)
-  await rm(dest, { recursive: true, force: true }).catch(() => undefined)
-  await rename(src, dest).catch(async () => {
-    await rm(src, { recursive: true, force: true }).catch(() => undefined)
+  await withGitArchiveLock(destRoot, async () => {
+    await ensureDir(destRoot)
+    const dest = join(destRoot, name)
+    await rm(dest, { recursive: true, force: true })
+    await rename(src, dest)
+    const archivedAt = new Date()
+    await utimes(dest, archivedAt, archivedAt)
   })
 }
 

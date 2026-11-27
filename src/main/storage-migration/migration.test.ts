@@ -1,0 +1,548 @@
+import { DatabaseSync } from "node:sqlite"
+import { createHash } from "node:crypto"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
+import { monitorEventLoopDelay, performance } from "node:perf_hooks"
+import { parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
+import {
+  copyFile,
+  mkdtemp,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  utimes,
+  writeFile
+} from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
+
+const state = vi.hoisted(() => ({
+  control: "",
+  active: "",
+  source: "",
+  generation: 1,
+  flushHook: undefined as undefined | (() => Promise<void>)
+}))
+vi.mock("../storage-management/location", () => ({
+  ensureStorageDataset: () => ({
+    root: state.active,
+    datasetId: "data-set",
+    generation: state.generation
+  }),
+  getStorageLocation: () => ({
+    root: state.active,
+    datasetId: "data-set",
+    generation: state.generation
+  }),
+  getStorageControlDir: () => state.control,
+  getActiveRootForMigration: () => state.active,
+  allowLegacyStorageRead: () => false,
+  commitStorageRoot: (source: string, target: string) => {
+    if (state.active === target) return
+    if (state.active !== source) throw new Error("wrong source")
+    state.active = target
+    state.generation++
+  }
+}))
+vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => state.active }))
+vi.mock("electron", () => ({ app: {} }))
+vi.mock("../storage-git-barrier", () => ({
+  beginStorageGitBarrier: vi.fn(async () => {}),
+  finishStorageGitBarrier: vi.fn(async (_root: string, commit?: () => void) => {
+    commit?.()
+    await state.flushHook?.()
+  })
+}))
+import {
+  cancelStorageMigration,
+  getReleasableStorageCopies,
+  getStorageMigrationStatus,
+  hasPendingStorageMigration,
+  prepareStorageMigration,
+  releasePreviousStorage,
+  runPendingStorageMigration
+} from "./index"
+
+let temp: string
+let parent: string
+const previousOverride = process.env.CMB_COWORK_AGENT_HOME
+async function populate() {
+  const db = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"))
+  try {
+    db.exec(
+      "CREATE TABLE threads(thread_id TEXT PRIMARY KEY,metadata TEXT); CREATE TABLE thread_messages(id TEXT,content_json TEXT)"
+    )
+    db.prepare("INSERT INTO threads VALUES(?,?)").run(
+      "old-1",
+      JSON.stringify({ workspacePath: temp })
+    )
+    db.prepare("INSERT INTO thread_messages VALUES(?,?)").run(
+      "m1",
+      JSON.stringify("Message mentioning " + state.active)
+    )
+  } finally {
+    db.close()
+  }
+  await mkdir(join(state.active, "logs"))
+  await writeFile(join(state.active, "logs", "main.log"), "old log")
+  await writeFile(join(state.active, "private-note.txt"), "user content")
+}
+beforeEach(async () => {
+  delete process.env.CMB_COWORK_AGENT_HOME
+  temp = await realpath(await mkdtemp(join(tmpdir(), "cmb-move-test-")))
+  state.source = join(temp, "source")
+  state.active = state.source
+  state.control = join(temp, "control")
+  state.generation = 1
+  state.flushHook = undefined
+  parent = join(temp, "new")
+  await Promise.all([state.source, state.control, parent].map((path) => mkdir(path)))
+  await populate()
+})
+afterEach(async () => {
+  if (previousOverride === undefined) delete process.env.CMB_COWORK_AGENT_HOME
+  else process.env.CMB_COWORK_AGENT_HOME = previousOverride
+  await rm(temp, { recursive: true, force: true })
+})
+
+describe("offline storage migration", () => {
+  it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1")(
+    "measures an isolated multi-file migration",
+    async () => {
+      const files = 1024,
+        bytes = 32768
+      const bag = join(state.source, "synthetic-content")
+      await mkdir(bag)
+      const buffer = Buffer.alloc(bytes, 0x2e)
+      for (let index = 0; index < files; index++)
+        await writeFile(join(bag, String(index) + ".bin"), buffer)
+      const loop = monitorEventLoopDelay({ resolution: 20 })
+      loop.enable()
+      const begin = performance.now()
+      await prepareStorageMigration(parent)
+      await runPendingStorageMigration()
+      const seconds = (performance.now() - begin) / 1000
+      loop.disable()
+      expect(await readFile(join(state.active, "synthetic-content", "1023.bin"))).toEqual(buffer)
+      console.log(
+        "Storage migration synthetic benchmark",
+        JSON.stringify({
+          files,
+          payloadMiB: (bytes * files) / 1048576,
+          seconds,
+          payloadMiBPerSecond: (bytes * files) / 1048576 / seconds,
+          sameVolume:
+            (await stat(state.source, { bigint: true })).dev ===
+            (await stat(state.active, { bigint: true })).dev,
+          eventLoopP95Ms: loop.percentile(95) / 1e6,
+          eventLoopP99Ms: loop.percentile(99) / 1e6,
+          eventLoopMaxMs: loop.max / 1e6
+        })
+      )
+    },
+    300000
+  )
+  it("copies and verifies private and ordinary files, switches once, and releases only unchanged managed files", async () => {
+    const prep = await prepareStorageMigration(parent)
+    expect(prep.phase).toBe("prepared")
+    expect(state.active).toBe(state.source)
+    await runPendingStorageMigration()
+    expect(hasPendingStorageMigration()).toBe(false)
+    expect(getStorageMigrationStatus().phase).toBe("completed")
+    expect(await readFile(join(state.active, "private-note.txt"), "utf8")).toBe("user content")
+    const db = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), { readOnly: true })
+    try {
+      expect(db.prepare("SELECT * FROM threads").get()?.thread_id).toBe("old-1")
+      expect(db.prepare("SELECT content_json FROM thread_messages").get()?.content_json).toContain(
+        JSON.stringify(state.source).slice(1, -1)
+      )
+    } finally {
+      db.close()
+    }
+    await writeFile(join(state.source, "logs", "main.log"), "new content")
+    expect((await releasePreviousStorage()).removedFiles).toBe(1)
+    expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("new content")
+    expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("user content")
+    expect((await releasePreviousStorage()).removedFiles).toBe(0)
+    expect(await getReleasableStorageCopies()).toEqual([])
+  }, 30000)
+
+  it("remaps a managed thread workspace and its history key while preserving incarnation", async () => {
+    const ws = join(state.source, "bots", "workspaces", "b")
+    await mkdir(ws, { recursive: true })
+    const oldKey = sanitizeHistoryPathComponent(ws)
+    await mkdir(join(state.source, "projects", oldKey, "old-1"), { recursive: true })
+    await writeFile(join(state.source, "projects", oldKey, "old-1", "data"), "history")
+    const db = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    db.prepare("UPDATE threads SET metadata=?").run(
+      JSON.stringify({ workspacePath: ws, threadIncarnation: "abc" })
+    )
+    const personal = join(state.source, "personal-repository")
+    await mkdir(personal)
+    await writeFile(join(personal, "user-note"), "private project")
+    db.prepare("INSERT INTO threads VALUES(?,?)").run(
+      "personal",
+      JSON.stringify({ workspacePath: personal })
+    )
+    db.close()
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const newWs = join(state.active, "bots", "workspaces", "b")
+    expect(
+      await readFile(
+        join(state.active, "projects", sanitizeHistoryPathComponent(newWs), "old-1", "data"),
+        "utf8"
+      )
+    ).toBe("history")
+    const active = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), { readOnly: true })
+    expect(
+      JSON.parse(String(active.prepare("SELECT metadata FROM threads").get()?.metadata))
+    ).toEqual({
+      workspacePath: newWs,
+      threadIncarnation: "abc"
+    })
+    expect(
+      JSON.parse(
+        String(
+          active.prepare("SELECT metadata FROM threads WHERE thread_id='personal'").get()?.metadata
+        )
+      ).workspacePath
+    ).toBe(personal)
+    active.close()
+  }, 30000)
+
+  it("loads the relocated scheduled task, heartbeat, workspace card and installed MCP plugin through production readers", async () => {
+    const ws = join(state.source, "project-workspaces", "p1")
+    await mkdir(ws, { recursive: true })
+    const prompt = "User prose refers to " + state.source
+    await writeFile(join(state.source, "scheduled-tasks.json"), JSON.stringify([{id:"job", name:"job", prompt, workDir:ws}]))
+    await writeFile(join(state.source, "heartbeat-config.json"), JSON.stringify({enabled:true, workDir:ws, prompt}))
+    await writeFile(join(state.source, "agent-auto-commit-workspace-cards.json"), JSON.stringify({
+      [ws.replace(/\\/g,"/").toLowerCase()]: { workspacePath:ws, cardNumber:"T1" }
+    }))
+    const plugin = join(state.source, "plugins", "sample")
+    await mkdir(plugin, { recursive: true })
+    await writeFile(join(plugin,".mcp.json"), JSON.stringify({mcpServers:{demo:{url:"http://localhost:3000"}}}))
+    await writeFile(join(state.source, "plugins.json"), JSON.stringify([{id:"pid", name:"demo", enabled:true, path:plugin}]))
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    vi.resetModules()
+    const storage = await import("../storage")
+    const moved = join(state.active, "project-workspaces", "p1")
+    expect(storage.getScheduledTasks()[0]).toMatchObject({ prompt, workDir:moved })
+    expect(storage.getHeartbeatConfig()).toMatchObject({ enabled:true, prompt, workDir:moved })
+    expect(storage.getAgentAutoCommitWorkspaceCard(moved)).toMatchObject({workspacePath:moved,cardNumber:"T1"})
+    expect(storage.getPlugins()[0].path).toBe(join(state.active,"plugins","sample"))
+    expect(storage.getEnabledPluginMcpConfigs()["plugin:pid/demo"]).toMatchObject({url:"http://localhost:3000"})
+    const history = join(state.active, "cmbcoworkagent.sqlite")
+    await rm(history)
+    await expect(releasePreviousStorage()).rejects.toThrow("活动主数据库")
+    expect(await readFile(join(state.source, "cmbcoworkagent.sqlite"))).not.toHaveLength(0)
+  }, 60000)
+
+  it("retains source authority, reports unsupported worktrees and allows a safe cancellation", async () => {
+    await mkdir(join(state.source, "worktrees", "repo"), { recursive: true })
+    await writeFile(join(state.source, "worktrees", "repo", ".git"), "gitdir: outside")
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration()).rejects.toThrow("Git 工作树")
+    expect(state.active).toBe(state.source)
+    await cancelStorageMigration()
+    expect(hasPendingStorageMigration()).toBe(false)
+    expect(await readdir(parent)).toEqual([])
+  }, 30000)
+
+  it("preserves Bot picker grants and tool receipts, and remaps project-memory IDs and searchable paths", async () => {
+    const bot = "demo",
+      ws = join(state.source, "bots", "workspaces", bot)
+    await mkdir(join(ws, ".git"), { recursive: true })
+    await writeFile(join(ws, ".git", "HEAD"), "ref: refs/heads/main")
+    const harness = join(state.source, "project-workspaces")
+    await mkdir(join(harness, "test-project"), { recursive: true })
+    await writeFile(
+      join(state.source, "harness-board-projects.json"),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          { id: "p1", workspacePath: harness, projectDir: "test-project" },
+          { id: "p2", workspacePath: temp, projectDir: "external" }
+        ]
+      })
+    )
+    const digest = createHash("sha256").update("report").digest("hex")
+    const receiptThread = "thread-" + "1".repeat(64)
+    const store = join(
+      state.source,
+      "projects",
+      sanitizeHistoryPathComponent(ws),
+      "old-1",
+      "attachments",
+      receiptThread
+    )
+    const pinned = join(store, ".bot-deliveries", digest, "report.txt")
+    await mkdir(join(store, ".bot-deliveries", digest), { recursive: true })
+    await writeFile(pinned, "report")
+    const control = new DatabaseSync(join(state.source, "bots", "control.sqlite"))
+    control.exec(
+      "CREATE TABLE bot_input_files(id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, payload TEXT NOT NULL)"
+    )
+    const file = { filename: "report.txt", filePath: pinned, mimeType: "text/plain", size: 6 }
+    control
+      .prepare("INSERT INTO bot_input_files VALUES(?,?,?)")
+      .run("input-1", bot, JSON.stringify({ id: "input-1", botId: bot, file }))
+    control.close()
+    const main = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    main.exec(
+      "ALTER TABLE thread_messages ADD COLUMN name TEXT; ALTER TABLE thread_messages ADD COLUMN role TEXT"
+    )
+    const receipt = {
+      kind: "bot-file-delivery",
+      receiptThread,
+      receiptWorkId: "work1",
+      files: [
+        {
+          name: "report.txt",
+          size: 6,
+          filePath: join(temp, "external.txt"),
+          attachmentPath: pinned,
+          attachmentRoot: store
+        }
+      ]
+    }
+    main
+      .prepare("INSERT INTO thread_messages(id,content_json,name,role) VALUES(?,?,?,?)")
+      .run("delivery", JSON.stringify(JSON.stringify(receipt)), "bot_deliver_files", "tool")
+    main.close()
+    const idFor = (value: string) =>
+      createHash("sha256")
+        .update(process.platform === "win32" ? value.toLowerCase() : value)
+        .digest("hex")
+        .slice(0, 12)
+    const oldId = idFor(ws),
+      memory = join(state.source, "memory", "projects", oldId)
+    await mkdir(memory, { recursive: true })
+    await writeFile(
+      join(memory, ".project.json"),
+      JSON.stringify({ projectId: oldId, gitRoot: ws, updatedAt: 7 })
+    )
+    await writeFile(join(memory, "note.md"), "sample memory")
+    const index = new DatabaseSync(join(memory, "index.sqlite"))
+    index.exec("CREATE TABLE file_hashes(path TEXT PRIMARY KEY, hash TEXT)")
+    index.prepare("INSERT INTO file_hashes VALUES(?,?)").run(join(memory, "note.md"), digest)
+    index.close()
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const newWs = join(state.active, "bots", "workspaces", bot),
+      newId = idFor(newWs)
+    const projects = JSON.parse(
+      await readFile(join(state.active, "harness-board-projects.json"), "utf8")
+    ).projects
+    expect(projects.map((p: { workspacePath: string }) => p.workspacePath)).toEqual([
+      join(state.active, "project-workspaces"),
+      temp
+    ])
+    const newMem = join(state.active, "memory", "projects", newId)
+    expect(JSON.parse(await readFile(join(newMem, ".project.json"), "utf8"))).toEqual({
+      projectId: newId,
+      gitRoot: newWs,
+      updatedAt: 7
+    })
+    const newIndex = new DatabaseSync(join(newMem, "index.sqlite"), { readOnly: true })
+    expect(newIndex.prepare("SELECT path FROM file_hashes").get()?.path).toBe(
+      join(newMem, "note.md")
+    )
+    newIndex.close()
+    const newMain = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), {
+      readOnly: true
+    })
+    const inner = JSON.parse(
+      String(
+        newMain.prepare("SELECT content_json FROM thread_messages WHERE id='delivery'").get()
+          ?.content_json
+      )
+    )
+    const parsed = parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["work1"] })
+    expect(parsed?.[0].attachmentRoot).toContain(sanitizeHistoryPathComponent(newWs))
+    expect(await readFile(parsed![0].attachmentPath!, "utf8")).toBe("report")
+    expect(
+      parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["different-work"] })
+    ).toBeNull()
+    newMain.close()
+    const newBot = new DatabaseSync(join(state.active, "bots", "control.sqlite"), {
+      readOnly: true
+    })
+    expect(
+      JSON.parse(String(newBot.prepare("SELECT payload FROM bot_input_files").get()?.payload)).file
+        .filePath
+    ).toBe(parsed![0].attachmentPath)
+    newBot.close()
+  }, 60000)
+
+  it("replays a committed transaction without reviving the old data after hook replay fails", async () => {
+    await prepareStorageMigration(parent)
+    state.flushHook = async () => {
+      throw new Error("simulated replay failure")
+    }
+    await expect(runPendingStorageMigration()).rejects.toThrow("simulated replay")
+    expect(state.active).not.toBe(state.source)
+    expect(getStorageMigrationStatus().phase).toBe("committing")
+    await expect(cancelStorageMigration()).rejects.toThrow("发布")
+    state.flushHook = undefined
+    const git = join(state.active, "git-hooks", "events", "abc")
+    await mkdir(git, { recursive: true })
+    await writeFile(join(git, "replayed"), "recognised post-verify Git writer")
+    const mainPath = join(state.active, "cmbcoworkagent.sqlite"),
+      bytes = await readFile(mainPath)
+    await rm(mainPath)
+    await expect(runPendingStorageMigration()).rejects.toThrow("缺失")
+    expect(getStorageMigrationStatus().phase).toBe("committing")
+    await writeFile(mainPath, bytes)
+    await runPendingStorageMigration()
+    expect(state.generation).toBe(2)
+    expect(getStorageMigrationStatus().phase).toBe("completed")
+  }, 30000)
+
+  it("retains archive dates and can reclaim the copied Git event files while the wrapper stays usable", async () => {
+    const archive = join("git-hooks", "events", "a".repeat(40), "skipped", "123-456-1234abcd")
+    const old = join(state.source, archive)
+    await mkdir(join(old, "files"), { recursive: true })
+    await writeFile(join(old, "meta.json"), '{"snapshotId":"123-456-1234abcd"}')
+    await writeFile(join(old, "files", "0000.blob"), "old blob")
+    await writeFile(join(state.source, "git-hooks", "cmbdevclaw-git-hook.cjs"), "shim")
+    await utimes(old, new Date("2025-01-01"), new Date("2025-01-01"))
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(Math.trunc((await stat(join(state.active, archive))).mtimeMs)).toBe(
+      Date.parse("2025-01-01")
+    )
+    await releasePreviousStorage()
+    expect(await readdir(join(old, "files"))).toEqual([])
+    expect(await readFile(join(state.source, "git-hooks", "cmbdevclaw-git-hook.cjs"), "utf8")).toBe(
+      "shim"
+    )
+  }, 30000)
+
+  it.runIf(process.platform === "win32")(
+    "only keeps genuinely locked source files in the cleanup retry list",
+    async () => {
+      await prepareStorageMigration(parent)
+      await runPendingStorageMigration()
+      const script =
+        "$f=[IO.File]::Open($env:CMB_TEST_LOCK,'Open','Read','None');try {[Console]::WriteLine('locked');[Console]::ReadLine()|Out-Null}finally{$f.Dispose()}"
+      const processHandle = spawn(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          Buffer.from(script, "utf16le").toString("base64")
+        ],
+        {
+          env: { ...process.env, CMB_TEST_LOCK: join(state.source, "logs", "main.log") },
+          windowsHide: true
+        }
+      )
+      const finished = once(processHandle, "exit")
+      try {
+        await Promise.race([
+          once(processHandle.stdout, "data"),
+          finished.then(() => {
+            throw new Error("test file lock unavailable")
+          })
+        ])
+        expect((await releasePreviousStorage()).removedFiles).toBe(1)
+        expect((await getReleasableStorageCopies())[0].remainingFiles).toBe(1)
+      } finally {
+        processHandle.stdin.end("\n")
+        await finished
+      }
+      expect((await releasePreviousStorage()).removedFiles).toBe(1)
+      expect(await getReleasableStorageCopies()).toEqual([])
+    },
+    60000
+  )
+
+  it("blocks a managed hook registry and unregistered queued events from an old workspace", async () => {
+    const ws = join(state.source, "project-workspaces", "repo")
+    await mkdir(ws, { recursive: true })
+    const hooks = join(state.source, "git-hooks"),
+      registry = join(hooks, "repos.json")
+    await mkdir(hooks)
+    await writeFile(registry, JSON.stringify([{ enabled: true, gitRoot: ws }]))
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration()).rejects.toThrow("Git hook 仓库登记")
+    await cancelStorageMigration()
+    await rm(registry)
+    const ready = join(hooks, "events", "f".repeat(40), "ready", "123-1-aaaaaaaa")
+    await mkdir(ready, { recursive: true })
+    await writeFile(join(ready, "meta.json"), JSON.stringify({ gitRoot: ws, files: [] }))
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration()).rejects.toThrow("待处理快照")
+    expect(state.active).toBe(state.source)
+  }, 60000)
+
+  it("refuses overlapping roots, existing destinations, and deployment overrides", async () => {
+    await expect(prepareStorageMigration(state.source)).rejects.toThrow("独立")
+    await mkdir(join(parent, "CmbCoworkAgentData"))
+    await expect(prepareStorageMigration(parent)).rejects.toThrow("已存在")
+    process.env.CMB_COWORK_AGENT_HOME = state.source
+    await expect(prepareStorageMigration(parent)).rejects.toThrow("部署")
+    expect(hasPendingStorageMigration()).toBe(false)
+  }, 30000)
+
+  it("preserves WAL-only commits and the election of a newer valid tmp candidate", async () => {
+    const files = join(state.source, "threads")
+    await mkdir(files)
+    const scratch = join(temp, "live.sqlite")
+    const writer = new DatabaseSync(scratch)
+    writer.exec(
+      "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE checkpoints(id INTEGER PRIMARY KEY); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO checkpoints VALUES(7)"
+    )
+    const live = join(files, "wal.sqlite")
+    try {
+      for (const suffix of ["", "-wal", "-shm"]) await copyFile(scratch + suffix, live + suffix)
+    } finally {
+      writer.close()
+    }
+    const branch = join(files, "branch.sqlite")
+    for (const suffix of ["", ".tmp"]) {
+      const candidate = new DatabaseSync(branch + suffix)
+      candidate.exec("CREATE TABLE checkpoints(id INTEGER PRIMARY KEY)")
+      candidate.prepare("INSERT INTO checkpoints VALUES(?)").run(suffix ? 2 : 1)
+      candidate.close()
+      const date = new Date(suffix ? "2025-01-02" : "2025-01-01")
+      await utimes(branch + suffix, date, date)
+    }
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const restored = new DatabaseSync(join(state.active, "threads", "wal.sqlite"), {
+      readOnly: true
+    })
+    expect(restored.prepare("SELECT id FROM checkpoints").get()?.id).toBe(7)
+    restored.close()
+    const { findNativeSqliteRecoverySource } = await import("../db/native-sqlite-adapter")
+    const newBranch = join(state.active, "threads", "branch.sqlite")
+    expect(findNativeSqliteRecoverySource(newBranch, 1e8)).toBe(newBranch + ".tmp")
+  }, 60000)
+
+  it("keeps previous cleanup receipts after two moves and resumes after a cancelled scan", async () => {
+    await prepareStorageMigration(parent)
+    const abort = new AbortController()
+    abort.abort()
+    await expect(runPendingStorageMigration(abort.signal)).rejects.toThrow()
+    expect(state.active).toBe(state.source)
+    await runPendingStorageMigration()
+    const first = (await getReleasableStorageCopies())[0]
+    const second = join(temp, "third")
+    await mkdir(second)
+    await prepareStorageMigration(second)
+    await runPendingStorageMigration()
+    expect((await getReleasableStorageCopies()).map((copy) => copy.id)).toContain(first.id)
+    expect((await releasePreviousStorage(first.id)).removedFiles).toBe(2)
+    expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("user content")
+  }, 60000)
+})

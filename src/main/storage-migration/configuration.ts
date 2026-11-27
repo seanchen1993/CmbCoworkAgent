@@ -1,0 +1,83 @@
+import { readFile } from "node:fs/promises"
+import { dirname, isAbsolute, join, relative } from "node:path"
+import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
+import { isWithin, writeJsonAtomic } from "./filesystem"
+
+interface Paths { path(value: string, key: string): string; hasOldRoot(value: string): boolean }
+
+// App-owned persisted configurations with an executable consumer, as opposed to arbitrary
+// JSON documents users create in their projects. Unknown operational references block release.
+const configurations = new Set([
+  "agent-auto-commit-settings.json", "agent-auto-commit-workspace-cards.json", "approval-rules.json",
+  "browser-cdp-config.json", "builtin-robot-settings.json", "chatx-config.json", "code-exec-settings.json",
+  "code-exec-tools.json", "custom-model.json", "custom-models.json", "disabled-skills.json",
+  "goal-settings.json", "harness-deployUnitId-mapping.json", "harness-deployUnitId-mapping.v2.json",
+  "harness-board-features.json", "harness-board-features.v2.json", "heartbeat-config.json", "hooks.json",
+  "ide-settings.json", "keep-awake.json", "lsp-config.json", "mcp-connectors.json", "memory-settings.json",
+  "optimizer-candidates.json", "pet-settings.json", "plugins.json", "routing-settings.json",
+  "sandbox-settings.json", "scheduled-tasks.json", "settings.json", "skill-evolution-settings.json",
+  "trusted-workspace-hooks.json"
+])
+
+const literalFields = new Set(["prompt", "description", "title", "name", "notes", "useScenario",
+  "lastError", "lastRunError", "template", "displayName"])
+
+function isConfig(name: string): boolean {
+  const path = name.replace(/\\/g, "/")
+  return configurations.has(path) ||
+    /^(?:plugins|skills)\/.+\/(?:\.mcp\.json|plugin\.json|hooks\.json)$/.test(path)
+}
+
+export async function migrateOperationalConfigs(
+  source: string, payload: string, names: string[], refs: Paths
+): Promise<void> {
+  for (const name of names.filter(isConfig)) {
+    const path = join(payload, name)
+    const raw = await readFile(path, "utf8")
+    if (!refs.hasOldRoot(raw)) continue
+    const config: unknown = JSON.parse(raw)
+    const cards = name === "agent-auto-commit-workspace-cards.json"
+    if (name === "plugins.json" && !Array.isArray(config)) throw new Error("插件登记列表格式异常")
+    let changed = false
+    const map = (value: unknown, key: string, depth: number): unknown => {
+      if (typeof value === "string") {
+        if (!refs.hasOldRoot(value) || literalFields.has(key)) return value
+        let next = value
+        if ((["scheduled-tasks.json", "heartbeat-config.json"].includes(name) && key === "workDir") ||
+            (cards && key === "workspacePath") ||
+            (name === "settings.json" && ["workDir", "workspacePath", "workingDirectory", "cwd", "filePath"].includes(key))) {
+          next = refs.path(value, key)
+        } else if (name === "plugins.json" && key === "path" && depth === 2) {
+          if (!isAbsolute(value) || relative(dirname(value), join(source, "plugins"))) {
+            throw new Error("插件登记的安装目录不是应用托管插件，无法确认卸载边界")
+          }
+          next = refs.path(value, "installedPluginPath")
+        } else if (isAbsolute(value) && !isWithin(source, value)) {
+          return value
+        } else {
+          throw new Error("配置 " + name + " 的 " + key + " 仍引用旧数据目录，请先更新对应配置")
+        }
+        changed ||= value !== next
+        return next
+      }
+      if (Array.isArray(value)) return value.map(item => map(item, key, depth + 1))
+      if (!value || typeof value !== "object") return value
+      const out: Record<string, unknown> = Object.create(null)
+      for (const [field, fieldValue] of Object.entries(value)) {
+        let dest = field
+        if (refs.hasOldRoot(field)) {
+          if (!cards || depth !== 0 || !isAbsolute(field)) {
+            throw new Error("配置 " + name + " 有尚未迁移的路径键，已保全原始配置")
+          }
+          dest = normalizeWorkspacePathKey(refs.path(field, "workspace_key"))
+          changed ||= dest !== field
+        }
+        if (Object.prototype.hasOwnProperty.call(out, dest)) throw new Error("配置迁移产生同名路径键：" + name)
+        out[dest] = map(fieldValue, field, depth + 1)
+      }
+      return out
+    }
+    const converted = map(config, "", 0)
+    if (changed) await writeJsonAtomic(path, converted)
+  }
+}
