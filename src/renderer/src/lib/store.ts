@@ -38,6 +38,7 @@ import {
 import { queueStorageKey } from "./queued-message-content"
 import { botConversationDraftKey, botThreadDraftKey } from "./bot-draft-storage"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
+import { isBtwThreadId } from "../../../shared/btw-chat"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
 import {
   buildAvailableProviderOccurrenceId,
@@ -68,7 +69,20 @@ export function isThreadDeletionPending(threadId: string): boolean {
 
 /** A successful backend delete permanently retires this renderer incarnation. */
 export function isThreadRetired(threadId: string): boolean {
+  if (isBtwThreadId(threadId)) return !useAppStore.getState().sideThreads.has(threadId)
   return rendererRetiredThreadIds.has(threadId)
+}
+
+/** Release a side-thread from renderer state once its native lifetime ends. */
+export function retireRendererThread(threadId: string): void {
+  rendererDeletingThreadIds.delete(threadId)
+  if (!isBtwThreadId(threadId)) rendererRetiredThreadIds.add(threadId)
+  useAppStore.setState((state) => {
+    if (!state.sideThreads.has(threadId)) return state
+    const sideThreads = new Map(state.sideThreads)
+    sideThreads.delete(threadId)
+    return { sideThreads }
+  })
 }
 
 /** The native thread and the Bot work acknowledge deletion separately. */
@@ -1024,6 +1038,7 @@ interface AppState {
 
   // Threads
   threads: Thread[]
+  sideThreads: ReadonlyMap<string, Thread>
   currentThreadId: string | null
   threadDirectoryHasMore: boolean
   threadDirectoryLoadingMore: boolean
@@ -1249,6 +1264,7 @@ interface AppState {
 export const useAppStore = create<AppState>((set, get) => ({
   // Initial state
   threads: [],
+  sideThreads: new Map(),
   currentThreadId: null,
   threadDirectoryHasMore: false,
   threadDirectoryLoadingMore: false,
@@ -1439,6 +1455,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   addThreadSummary: (thread) => {
+    if (isBtwThreadId(thread.thread_id)) {
+      if (!isThreadDeletionPending(thread.thread_id)) registerSideThreadSummary(thread)
+      return
+    }
     markThreadDirectoryMutation(thread.thread_id)
     set((state) => ({
       threads: adoptThreadDirectorySnapshot([
@@ -1574,6 +1594,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => {
       const threads = state.threads.filter((thread) => !deletedIds.has(thread.thread_id))
       const directoryChanged = threads.length !== state.threads.length
+      let sideThreads: Map<string, Thread> | undefined
+      for (const id of deletedIds) {
+        if (!state.sideThreads.has(id)) continue
+        sideThreads ??= new Map(state.sideThreads)
+        sideThreads.delete(id)
+      }
       const currentThreadDeleted =
         state.currentThreadId !== null && deletedIds.has(state.currentThreadId)
       const previousThreadDeleted =
@@ -1589,6 +1615,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       )
       if (
         !directoryChanged &&
+        !sideThreads &&
         !currentThreadDeleted &&
         !previousThreadDeleted &&
         !workerFocusDeleted &&
@@ -1602,6 +1629,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       return {
         ...(directoryChanged ? { threads: adoptThreadDirectorySnapshot(threads) } : {}),
+        ...(sideThreads ? { sideThreads } : {}),
         currentThreadId: currentThreadDeleted
           ? state.mainView === "harness"
             ? null
@@ -2771,6 +2799,22 @@ export function selectSkillRetryContext(
 ): { context: unknown; intentMode: string } | null {
   if (!threadId) return null
   return state.skillRetryContextByThread.get(threadId) ?? null
+}
+
+/** Side threads stay addressable without appearing in the ordinary task directory. */
+export function registerSideThreadSummary(thread: Thread): void {
+  useAppStore.setState((state) => ({
+    sideThreads: new Map(state.sideThreads).set(thread.thread_id, thread)
+  }))
+}
+
+export function selectThreadSummary(
+  state: Pick<AppState, "threads" | "sideThreads">,
+  threadId: string
+): Thread | undefined {
+  if (isBtwThreadId(threadId)) return state.sideThreads.get(threadId)
+  const index = getThreadDirectoryIndex(state.threads).get(threadId)
+  return index === undefined ? undefined : state.threads[index]
 }
 
 export function adoptThreadSearchSummary(thread: Thread, identity: ThreadIncarnationSnapshot): boolean {
