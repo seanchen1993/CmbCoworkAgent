@@ -226,7 +226,13 @@ async function main() {
         else if (sinceUser.some(m => m.role === "tool" && content(m).includes(successMarker))) reply = successMarker
         else reply = "未在该任务读到草稿。"
       }
+      let recallIds
+      if (last.includes("继续「归档核对清单」")) {
+        recallIds = [...new Set((last.match(/recall-fixture-(?:owner|alpha|beta)/g) ?? []))]
+        reply = "匹配结果 " + recallIds.join("、")
+      }
       modelCalls.push({
+        ...(recallIds && { recallIds }),
         question: last.includes(question),
         prior,
         later,
@@ -785,6 +791,34 @@ async function main() {
   assert.equal(privateState.threadId, originalWork.threadId)
   assert.deepEqual(privateState.scheduleWorkIds, [originalWork.id])
   assert.deepEqual(privateState.enabled, [false])
+  if (process.env.BOT_GROUP_RECALL_CASE === "1") {
+    const names = ["owner","alpha","beta"]
+    const scopes = [{ audience: "desktop", threadId: bot.threadId },
+      ...nativeGroups.map(row => ({ audience: "im:" + row.groupScopeId, threadId: row.threadId }))]
+    await app.evaluate((_electron, { scopes, names, id }) => {
+      const db = globalThis.__groupDemo.host.store.db
+      for (const [i, scope] of scopes.entries()) {
+        db.run(`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<200)
+          INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,state,created_at,updated_at)
+          SELECT CASE n WHEN 0 THEN 'recall-fixture-'||? ELSE 'filler-'||?||n END,?,
+            'recall-thread-'||?||n,?,CASE n WHEN 0 THEN '归档核对清单' ELSE '目录样本 '||n END,
+            '',?,'completed',n,n FROM seq`, [names[i], names[i], id, names[i], scope.threadId, scope.audience])
+      }
+    }, { scopes, names, id: bot.id })
+    const message = "继续「归档核对清单」之前，先告诉我它是哪项。"
+    await page.evaluate(args => window.api.bots.send(args), { botId: bot.id, requestId: "recall-owner", message })
+    for (const [i, name] of names.entries()) {
+      if (i > 0) {
+        const b = bindings.get("demo-bind-" + i)
+        askGroup(b, "recall-" + name, 2, message)
+        await until(() => replies.some(r => r.conversationKey === b.conversationKey && r.message.content.includes("匹配结果")), "本群收到召回结果")
+      }
+      await until(() => modelCalls.filter(call => call.recallIds).length > i, "本轮模型收到候选")
+      await idle()
+      assert.deepEqual(modelCalls.filter(call => call.recallIds)[i].recallIds, ["recall-fixture-" + name])
+    }
+    console.log("SCOPED RECALL PASS private / group alpha / group beta")
+  }
   const hostErrors = await app.evaluate(() => globalThis.__groupDemo.failures)
   assert.deepEqual(hostErrors, [])
   assert.deepEqual(errors, [])
@@ -800,6 +834,7 @@ async function main() {
         laterPrivateMessageInModelRequest: modelCalls.filter((x) => x.question).map((x) => x.later),
         chatDeliveries,
         groupDeliveries: replies.length,
+        ...(process.env.BOT_GROUP_RECALL_CASE === "1" && { scopedRecall: modelCalls.filter(call => call.recallIds).map(call => call.recallIds) }),
         originalTaskKept: true,
         privateSchedules: privateState.scheduleWorkIds.length,
         groupSchedules: 0,

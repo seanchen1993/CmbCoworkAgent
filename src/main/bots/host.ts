@@ -96,6 +96,7 @@ import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bot
 import type { BotImBinding } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
+import { workTitleCandidates } from "./work-recall"
 import type { BotWorkDeletionIdentity, BotWorkDeletionReceipt } from "./work-deletion"
 import type { BotWorkResultDecision, BotWorkResultReviewAlternative } from "./work-result-review"
 import { BOT_WORK_RESULT_PUBLICATION_RETRY_LIMIT, RetryableBotWorkPublicationError,
@@ -1207,11 +1208,11 @@ export class LocalBotHost {
   /** A bounded, same-audience snapshot for each main Bot turn, including automatic reports. */
   workStatusContext(taskId: string) {
     const task = this.workToolSource(taskId)
-    const page = this.store.listWorks(task.botId, undefined, "", botTaskAudience(task), 8)
+    const page = this.store.recentWorksForModel(task.botId, botTaskAudience(task))
     const works = new Map<string, BotWorkSummary>()
     if (task.origin.kind === "work_result") {
       const work = this.historyTarget(taskId, task.origin.workId)
-      works.set(work.id, work)
+      works.set(work.id, this.store.projectWorkForModel(work))
     }
     for (const work of [...page.priority, ...page.items]) works.set(work.id, work)
     const projects =
@@ -1235,8 +1236,12 @@ export class LocalBotHost {
             }))
           }
         : {}),
-      hasMore: works.size > 8 || page.nextCursor !== null || projects.length > 4
+      hasMore: works.size > 8 || page.hasMore || projects.length > 4
     }
+  }
+  workRecall(taskId: string, text: string) {
+    const source = this.workToolSource(taskId)
+    return this.store.namedWorksForModel(source.botId, botTaskAudience(source), workTitleCandidates(text))
   }
   projectWorkForModel<T extends Pick<BotWorkItem, "id" | "botId" | "title"> & Partial<Pick<BotWorkItem, "goal" | "activity">>>(work: T): T {
     return this.store.projectWorkForModel(work)

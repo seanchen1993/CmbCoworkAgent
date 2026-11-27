@@ -96,6 +96,8 @@ const fixture = vi.hoisted(() => ({
   release: vi.fn(),
   summary: vi.fn(),
   preparedInput: vi.fn(),
+  workStatusContext: vi.fn(() => ({ items: [], hasMore: false })),
+  workRecall: vi.fn(),
   beginInputPreparation: vi.fn(),
   armResultReview: vi.fn(() => true),
   resultReviewActive: vi.fn(() => false),
@@ -441,7 +443,8 @@ function port(
         continuationCommandIds: fixture.commandIds,
         stoppedTaskContext: fixture.stoppedTasks,
         associatedWorks: () => ({ items: [], hasMore: false }),
-        workStatusContext: () => ({ items: [], hasMore: false }),
+        workStatusContext: fixture.workStatusContext,
+        workRecall: fixture.workRecall,
         workInputContext: fixture.workInputContext,
         publishImFiles: fixture.publishImFiles,
         publishGroupFiles: fixture.publishFiles,
@@ -471,6 +474,8 @@ function metadata(groupId?: string) {
 beforeEach(() => {
   fixture.resultContext.mockReset()
   fixture.commitResult.mockReset()
+  fixture.workStatusContext.mockReset().mockReturnValue({ items: [], hasMore: false })
+  fixture.workRecall.mockReset()
   vi.clearAllMocks()
   fixture.browserInputPath.mockReset().mockResolvedValue(undefined)
   fixture.publishFiles.mockReset().mockImplementation((taskId, _callId, _files, _content, prepare) => {
@@ -5103,6 +5108,31 @@ describe("Bot Runtime integration", () => {
     )
     lease.release()
     expect(fixture.release).toHaveBeenCalledWith("t", "bot", "task")
+  })
+  it("passes named matches in the current Bot turn only after input admission", async () => {
+    const { formatBotMessageReply } = await import("../../shared/bots/message-reply")
+    const reply = { id: "earlier-result", ordinal: 1, role: "assistant" as const, text: "旧的采购任务" }
+    const authored = "继续支付对账"
+    const message = formatBotMessageReply(authored, reply)
+    fixture.workStatusContext.mockReturnValue({ items: [], hasMore: true })
+    fixture.workRecall.mockReturnValue({ items: [{ workId: "old-only", title: "支付对账" }], hasMore: false })
+    fixture.start.mockImplementation(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      expect(fixture.workRecall).not.toHaveBeenCalled()
+      expect(context.extraSystemPrompt).not.toContain("old-only")
+      const dynamic = context.onUserPromptPrepared!(message)
+      expect(dynamic?.extraSystemPrompt).toContain("old-only")
+      expect(fixture.workRecall).toHaveBeenLastCalledWith(task.id, authored)
+      context.onUserPromptPrepared!("改完的新请求")
+      expect(fixture.workRecall).toHaveBeenLastCalledWith(task.id, "改完的新请求")
+      context.onUserPromptPrepared!("自动续跑", { internalGoalInput: true })
+      expect(fixture.workRecall).toHaveBeenCalledTimes(2)
+      context.onFinalAssistant?.({ messageId: "reply", finalText: "已找到。" })
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, { ...task, message, origin: { kind: "user", replyTo: reply } })!
+    await lease.execute(new AbortController().signal, vi.fn())
+    lease.release()
   })
   it.each([false, true])(
     "keeps host-verified quoted history out of user evidence: %s",

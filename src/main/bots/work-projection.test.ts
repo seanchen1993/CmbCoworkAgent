@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import { workTitleCandidates } from "./work-recall"
 
 const databases: NativeSqliteAdapter[] = []
 afterEach(() => databases.splice(0).forEach((database) => database.close()))
@@ -231,4 +232,71 @@ describe("work activity projection query boundaries", () => {
     expect(current.lastExecution?.error).toHaveLength(1000)
     expect(JSON.stringify(current.lastExecution)).not.toContain("Large output")
   })
+})
+
+
+it("recalls old titles by scoped index, bounds duplicate names, and keeps directory cursors stable", () => {
+  const { db, store, owner, other, works } = fixture()
+  db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+    INSERT INTO bot_work_items (id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,state,created_at,updated_at)
+    SELECT 'bulk-'||i,?, 'bulk-thread-'||i,?, '归档任务 '||i, '', 'desktop','completed',i+2000,i+2000 FROM n`, [owner.id, owner.threadId])
+  const setup = (n: number, title: string, audience = "desktop", botId = owner.id) =>
+    db.run("UPDATE bot_work_items SET title=?,audience_key=?,bot_id=? WHERE id=?", [title, audience, botId, "bulk-" + n])
+  setup(1, "支付对账")
+  setup(2, "支付对账", "im:group-a")
+  setup(3, "支付对账", "im:group-b")
+  setup(4, "支付对账", "desktop", other.id)
+  setup(5, "支付对账")
+  setup(6, "支付对账")
+  setup(7, "支付对账")
+  db.run("UPDATE bot_work_items SET detached=1 WHERE id='bulk-5'")
+  db.run("UPDATE bot_work_items SET omit_result_title=1 WHERE id='bulk-6'")
+  db.run("INSERT INTO bot_work_commands(command_id,fingerprint,receipt) VALUES('work-delete:bulk-7','f','{\"phase\":\"prepared\"}')")
+  for (let i = 10; i < 110; i++) setup(i, "结算网关回归")
+  const run = (input: string, audience = "desktop") => store.namedWorksForModel(owner.id, audience, workTitleCandidates(input))
+  const queries: Array<Parameters<NativeSqliteAdapter["prepare"]>> = []
+  const prepare = db.prepare.bind(db)
+  const observe = vi.spyOn(db, "prepare").mockImplementation((sql, args) => {
+    queries.push([sql, args])
+    return prepare(sql, args)
+  })
+  const samples: number[] = []
+  try {
+    expect(run("接着做支付对账，检查昨天的差异")).toMatchObject({
+      items: [{ workId: "bulk-1", title: "支付对账", businessState: "completed" }], hasMore: false
+    })
+    expect(run("继续「支付对账」","im:group-a").items.map(item => item.workId)).toEqual(["bulk-2"])
+    expect(run("继续《支付对账》","im:group-b").items.map(item => item.workId)).toEqual(["bulk-3"])
+    expect(run("给我写一封欢迎邮件").items).toEqual([])
+    const duplicates = run("继续结算网关回归")
+    expect(duplicates.items).toHaveLength(4)
+    expect(duplicates.hasMore).toBe(true)
+    expect(run("继续 Work 36").items.map(item => item.workId)).toEqual([works[36].work.id])
+    expect(workTitleCandidates("非常长的需求说明".repeat(300) + "继续「支付对账」")).toContain("支付对账")
+    expect(workTitleCandidates("测试工作 ".repeat(500)).length).toBeLessThanOrEqual(192)
+
+    const first = store.listWorks(owner.id, undefined, "", "desktop")
+    db.run("UPDATE bot_work_items SET updated_at=999999 WHERE id='bulk-1'")
+    expect(store.recentWorksForModel(owner.id, "desktop").items[0].id).toBe("bulk-1")
+    expect(store.listWorks(owner.id, first.nextCursor!, "", "desktop").items.some(w => first.items.some(v => v.id === w.id))).toBe(false)
+    expect(store.listWorks(owner.id, undefined, "回归 网关", "desktop", "model").items).toHaveLength(40)
+    const exact = queries.find(([sql]) => sql.includes("FROM json_each(?) term"))!
+    const recent = queries.find(([sql]) => sql.includes("ORDER BY w.updated_at DESC,w.ordinal DESC LIMIT"))!
+    for (const [query, index] of [[exact, "bot_work_named"], [recent, "bot_work_recent"]] as const) {
+      const details = db.exec("EXPLAIN QUERY PLAN " + query[0], query[1])[0].values.map(row => String(row[3]))
+      expect(details.filter(detail => detail.includes(index)), index + " | " + details.filter(detail => /^(?:SEARCH|SCAN) [wx] /u.test(detail)).join(", ")).not.toHaveLength(0)
+      if (index === "bot_work_named") {
+        expect(details.some(detail => /^SCAN (x|w)( |$)/u.test(detail))).toBe(false)
+        expect(details.some(detail => detail.includes("title=?"))).toBe(true)
+      }
+    }
+  } finally { observe.mockRestore() }
+  for (let i = 0; i < 120; i++) {
+    const started = performance.now()
+    run(i % 2 ? "继续处理支付对账，把昨天的差异分开列" : "继续「结算网关回归」，整理回归结果")
+    samples.push(performance.now() - started)
+  }
+  samples.sort((a, b) => a-b)
+  console.info("Scoped title recall | 10,000 historical tasks + 45 existing | 120 warm samples | p50 "+
+    samples[60].toFixed(2)+" ms | p95 "+samples[114].toFixed(2)+" ms")
 })

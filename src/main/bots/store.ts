@@ -696,6 +696,8 @@ export class BotStore {
       upgradeWorkConversationSchema(db)
       db.run(`CREATE INDEX IF NOT EXISTS bot_tasks_admission ON bot_tasks(${queuedTaskOrder()}) WHERE state='queued'`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_work_directory ON bot_work_items(bot_id,ordinal) WHERE detached=0;
+        CREATE INDEX IF NOT EXISTS bot_work_recent ON bot_work_items(bot_id,audience_key,updated_at DESC,ordinal DESC) WHERE detached=0;
+        CREATE INDEX IF NOT EXISTS bot_work_named ON bot_work_items(bot_id,audience_key,title COLLATE NOCASE,updated_at DESC,ordinal DESC) WHERE detached=0;
         CREATE INDEX IF NOT EXISTS bot_tasks_work_active ON bot_tasks(work_id,state) WHERE state IN ('queued','running','waiting_user');
         CREATE INDEX IF NOT EXISTS bot_tasks_work_order ON bot_tasks(work_id,created_at) WHERE work_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS bot_tasks_work_outcome ON bot_tasks(work_id,created_at) WHERE work_id IS NOT NULL AND injected_into IS NULL;
@@ -1623,7 +1625,7 @@ export class BotStore {
       items: rows.slice(0, 8).map((r) => ({
         workId: String(r.id),
         title: view === "model" ? projectedWorkTitle(String(r.title), Number(r.omit_result_title)) : String(r.title),
-        goal: String(r.goal),
+        goal: view === "model" && (Number(r.omit_result_title) & OMIT_ORIGINAL_WORK_GOAL) !== 0 ? "" : String(r.goal),
         createdAt: Number(r.created_at)
       })),
       hasMore: rows.length > 8
@@ -1656,12 +1658,27 @@ export class BotStore {
         throw new BotError("INVALID_INPUT", "工作分页游标无效")
       }
     }
+    const { items, priority, lastOrdinal } = this.workDirectoryRows(botId, audience, query, before, pageSize, view, false)
+    return { items, priority, nextCursor: lastOrdinal === null ? null :
+      Buffer.from(JSON.stringify([botId, query, audience ?? null, lastOrdinal])).toString("base64url") }
+  }
+
+  recentWorksForModel(botId: string, audience: string) {
+    const { items, priority, lastOrdinal } = this.workDirectoryRows(botId, audience, "", Number.MAX_SAFE_INTEGER, 8, "model", true)
+    return { items, priority, hasMore: lastOrdinal !== null }
+  }
+
+  private workDirectoryRows(botId: string, audience: string | undefined, query: string, before: number,
+    pageSize: number, view: "display" | "model", recent: boolean) {
     const title = view === "model" ? `CASE WHEN (w.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})!=0 AND (w.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})=0 THEN '原任务' ELSE w.title END` : "w.title"
+    const words = [...new Set(query.trim().split(/\s+/u).filter(Boolean))]
+    const filter = words.map(() => `AND instr(lower(${title}),lower(?))>0`).join(" ")
+    const order = recent ? "w.updated_at DESC,w.ordinal DESC" : "w.ordinal DESC"
     const rows = this.rows(
       `SELECT w.ordinal,w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
       ${this.workActivityProjection(view)}
-      FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.ordinal<? AND (?='' OR instr(lower(${title}),lower(?))>0) ORDER BY w.ordinal DESC LIMIT ?`,
-      [botId, ...(audience === undefined ? [] : [audience]), before, query, query, pageSize + 1]
+      FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} ${recent ? "" : "AND w.ordinal<?"} ${filter} ORDER BY ${order} LIMIT ?`,
+      [botId, ...(audience === undefined ? [] : [audience]), ...(recent ? [] : [before]), ...words, pageSize + 1]
     )
     // Command-first CROSS JOINs below prevent SQLite from scanning all task/work
     // history to enumerate command owners. Keep every active/pending receipt;
@@ -1671,23 +1688,43 @@ export class BotStore {
       priority: this.rows(
         `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
         ${this.workActivityProjection(view)} FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? AND 1=1 ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.state='active'
-        AND (?='' OR instr(lower(${title}),lower(?))>0) AND w.id IN (
+        ${filter} AND w.id IN (
           SELECT work_id FROM bot_tasks WHERE work_id IS NOT NULL AND state IN ('queued','running','waiting_user')
           UNION SELECT json_extract(origin_json,'$.rootWorkId') FROM bot_tasks WHERE state IN ('queued','running','waiting_user') AND json_extract(origin_json,'$.rootWorkId') IS NOT NULL
           UNION SELECT a.id FROM bot_activity a WHERE a.kind='work' AND a.attention_version>a.seen_version
           UNION SELECT x.id FROM bot_commands c CROSS JOIN bot_work_items x ON x.thread_id=c.thread_id WHERE ${PENDING_WORK_COMMAND}
           UNION SELECT json_extract(t.origin_json,'$.rootWorkId') FROM bot_commands c CROSS JOIN bot_tasks t ON t.id=c.source_task_id WHERE ${PENDING_WORK_COMMAND})
         ORDER BY CASE execution_state WHEN 'waiting_user' THEN 0 WHEN 'running' THEN 1 ELSE 2 END,w.updated_at DESC,w.ordinal DESC LIMIT 6`,
-        [botId, ...(audience === undefined ? [] : [audience]), query, query]
+        [botId, ...(audience === undefined ? [] : [audience]), ...words]
       ).map((row) => this.workSummary(row)),
-      nextCursor:
-        rows.length > pageSize
-          ? Buffer.from(
-              JSON.stringify([botId, query, audience ?? null, Number(rows[pageSize - 1].ordinal)])
-            ).toString("base64url")
-          : null
+      lastOrdinal: rows.length > pageSize ? Number(rows[pageSize - 1].ordinal) : null
     }
   }
+  /** Bound each name separately, including names reused by many tasks. */
+  namedWorksForModel(botId: string, audience: string, names: string[]) {
+    if (!names.length) return { items: [], hasMore: false }
+    const rows = this.rows(
+      `SELECT w.id,w.title,w.state,w.version,w.updated_at
+       FROM json_each(?) term CROSS JOIN bot_work_items w
+       WHERE w.ordinal IN (
+         SELECT x.ordinal FROM bot_work_items x
+         WHERE x.bot_id=? AND x.audience_key=? AND x.detached=0 AND x.title COLLATE NOCASE=term.value
+           AND ((x.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})=0 OR (x.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})!=0)
+           AND NOT EXISTS (SELECT 1 FROM bot_work_commands c WHERE c.command_id='work-delete:'||x.id
+             AND json_extract(c.receipt,'$.phase') IS NOT NULL)
+         ORDER BY x.updated_at DESC,x.ordinal DESC LIMIT 5)
+       ORDER BY CAST(term.key AS INTEGER),w.updated_at DESC,w.ordinal DESC LIMIT 5`,
+      [JSON.stringify(names), botId, audience]
+    )
+    return {
+      items: rows.slice(0, 4).map(row => ({
+        workId: String(row.id), title: String(row.title), businessState: String(row.state),
+        version: Number(row.version), updatedAt: Number(row.updated_at)
+      })),
+      hasMore: rows.length > 4
+    }
+  }
+
   /** Older model tool receipts may still contain the original title and goal. */
   projectWorkForModel<T extends Pick<BotWorkItem, "id" | "botId" | "title"> & Partial<Pick<BotWorkItem, "goal" | "activity">>>(work: T): T {
     const row = this.rows("SELECT title,omit_result_title FROM bot_work_items WHERE id=? AND bot_id=?", [work.id, work.botId])[0]

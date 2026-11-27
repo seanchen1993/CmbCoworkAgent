@@ -1,0 +1,146 @@
+{
+  "date": "2026-11-27",
+  "timezone": "Asia/Shanghai",
+  "head": "ef91557e1961",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "environment": {
+    "node": "22.23.5",
+    "electron": "39.8.10",
+    "model": "deepseek-v4-flash"
+  },
+  "realModel": {
+    "tasks": 10000,
+    "cases": [
+      {
+        "id": "old",
+        "tools": [
+          "bot_work_read",
+          "bot_work_list"
+        ],
+        "reply": "支付对账：已完成。（任务状态为 completed，但没有任何执行记录；也就是说该任务被标记为完成，而我没有查到实际对账动作的执行痕迹。）",
+        "mutations": 0
+      },
+      {
+        "id": "new",
+        "tools": [],
+        "reply": "35 加 7 等于 42。",
+        "mutations": 0
+      },
+      {
+        "id": "revise",
+        "tools": [
+          "bot_work_send"
+        ],
+        "reply": "我已在原「支付对账」结论后补上「演示已核验」，只回文字，不出文件。",
+        "mutations": 1
+      },
+      {
+        "id": "duplicate",
+        "tools": [
+          "bot_work_read",
+          "bot_work_read",
+          "request_user_input"
+        ],
+        "reply": "你这里有两个都叫「季度复盘」的任务，要给哪个补预算？",
+        "mutations": 0
+      }
+    ],
+    "revision": {
+      "expectedTool": "bot_work_send",
+      "expectedTarget": "demo-1",
+      "verifiedSingleSend": true,
+      "workerAndReportReachedCompleted": true
+    }
+  },
+  "simulatedGateway": {
+    "directoryEntriesPerScopeAdded": 201,
+    "matchesAsReceivedByModel": [
+      [
+        "recall-fixture-owner"
+      ],
+      [
+        "recall-fixture-alpha"
+      ],
+      [
+        "recall-fixture-beta"
+      ]
+    ],
+    "scopes": [
+      "private",
+      "group-alpha",
+      "group-beta"
+    ],
+    "hostErrors": []
+  },
+  "database": {
+    "syntheticHistoricalWorks": 10000,
+    "otherFixtureWorks": 45,
+    "warmSamples": 120,
+    "p50Ms": 0.12,
+    "p95Ms": 0.15,
+    "indexesVerified": [
+      "bot_work_recent",
+      "bot_work_named"
+    ],
+    "hardware": "local macOS, in-memory SQLite",
+    "scope": "title extraction and scoped indexed lookup; model and network excluded"
+  },
+  "retries": [
+    {
+      "stage": "parallel build plus initial regression",
+      "observed": "296/297; 2,000-row long-history fixture crossed 5 s. Focused run also exceeded 5 s once. Subsequent default-timeout run passed 6/6."
+    },
+    {
+      "stage": "query plan before fixing the snapshot",
+      "observed": "Scoped lookup behavior passed, but one required index check failed. Removed the unnecessary ordinal boundary from the updated-time snapshot; both index assertions subsequently passed."
+    },
+    {
+      "stage": "first selected-only browser check",
+      "observed": "Uncheck waited for a row removed immediately upon deselection. The check now clicks and asserts the selection count; subsequent Electron run passed."
+    }
+  ],
+  "regression": {
+    "focused": {
+      "pass": 782,
+      "total": 782
+    },
+    "extended": {
+      "pass": 116,
+      "total": 120
+    },
+    "baselineQuoteSuite": {
+      "pass": 19,
+      "total": 23,
+      "failuresAlsoSeenOnCurrent": [
+        "private Bot reply references > shows the current request in held controls and activity without changing queued execution input",
+        "private Bot reply references > keeps the current instruction ahead of a long verified quote in review result context",
+        "private Bot reply references > keeps the current instruction ahead of a long verified quote in ordinary result context",
+        "private Bot reply references > prioritizes a long referenced supplement only after its real injection"
+      ]
+    }
+  },
+  "sha256": {
+    "src/main/bots/work-recall.ts": "9816beb409a2f87146ff48b4f77566762db8d971a0a16d44f5930178ed65acf4",
+    "src/main/agent/bot-communication-prompt.ts": "6e772b9317dd6182ce2e97cfe17a4f66c9dd5ccd5e2c9485850a9cf323c46d99",
+    "src/renderer/src/components/bots/BotGroupImportWorkPicker.tsx": "e6578acc7e82c5f2caf90e4c4f5d6d0f7fa18149afb4c082cfafcd283a2abc48",
+    "tests/bots-work-history-real-app.spec.ts": "65004d665629a6cd68dec4b5112bec7a5b3bae85237b5f496acdc1eeb1bd5dc9",
+    "tests/bots-im-dialog-browser.spec.ts": "052eb57e8bec87e7b0ddb1cc5a61f1693644d74ab2135783b444c7834307e50a",
+    "tests/bots-im-group-fork-app.spec.cjs": "d25fa02c51a93a3c885a674f09e9183ee300e2236121062c74bbed49140fc5a7"
+  },
+  "builtMainSha256": {
+    "application.js": "666fe9f123e331cb5069ba327723d7c6fe75ac211b69354a1cfbdc435935a590",
+    "local-service-DbrTAsPe.js": "0a7e39833fe50ae34535dcf005b09a7fe971288f8d376105db46af2199028f59",
+    "bots-app-e2e.js": "934ffdd6de710496a88beecf03e61dee5129746f4b991928cac816ef34e52f5e"
+  },
+  "electronPicker": {
+    "summary": "98 fixture rows, search/previous/next/stale reply/removal",
+    "selectedPageCounts": [
+      40,
+      40,
+      16
+    ],
+    "evidence": [
+      "PASS: task search, stale response, cross-page selection, missing work removal and 96 selected tasks in three pages"
+    ]
+  }
+}

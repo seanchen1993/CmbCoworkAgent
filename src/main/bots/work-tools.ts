@@ -306,7 +306,7 @@ export function createBotWorkTools(
             : ""),
         schema: z.object({
           cursor: z.string().max(1024).optional(),
-          query: z.string().max(160).optional(),
+          query: z.string().max(160).optional().describe("Search task titles across this conversation, including older and completed work. For independent tasks all space-separated words must match."),
           ...(workManagement ? { priorOperation: botWorkOperationQuery.optional() } : {})
         })
       }
