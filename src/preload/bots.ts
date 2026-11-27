@@ -74,6 +74,8 @@ export const localBotsApi: BotClient = {
     retryFile: (botId, id) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id),
     exportFile: (botId, id, fileId, workId, suggestedName) =>
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
+    sendConversation: (botId, id, requestId, text) =>
+      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text),
     stopConversation: (botId, id) => ipcRenderer.invoke("bots:im:conversation-stop", LOCAL_BOT_HOST_ID, botId, id),
     conversationWorks: (botId, id, cursor, query) =>
       ipcRenderer.invoke("bots:im:conversation-works", LOCAL_BOT_HOST_ID, botId, id, cursor, query),
@@ -87,6 +89,7 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:replacement-targets", LOCAL_BOT_HOST_ID, kind),
     create: (botId, kind, operationId, replace, selection) =>
       ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection),
+    separateShared: (botId, bindingId) => ipcRenderer.invoke("bots:im:separate-shared", LOCAL_BOT_HOST_ID, botId, bindingId),
     remove: (botId, bindingId) =>
       ipcRenderer.invoke("bots:im:remove", LOCAL_BOT_HOST_ID, botId, bindingId),
     revoke: (botId, bindingId, version) =>

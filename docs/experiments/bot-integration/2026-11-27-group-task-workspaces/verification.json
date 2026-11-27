@@ -1,0 +1,111 @@
+{
+  "date": "2026-11-27",
+  "timezone": "Asia/Shanghai",
+  "os": "macOS arm64",
+  "node": "22.23.5",
+  "electron": "39.8.10",
+  "vitest": "3.2.4",
+  "provider": "Local deterministic test replies",
+  "gateway": "Loopback WebSocket fixture",
+  "sampleData": "Synthetic",
+  "builds": {
+    "initial": {
+      "builtAt": "2026-11-27T04:00:52.218Z",
+      "commit": "ef91557e19617374a7f676da50acdcbe5409b76a",
+      "branch": "codex/merge-uat-into-bot-beta",
+      "dirty": true,
+      "appBundleSha256": "6e8f6991e1ca0d498f7a8f0107dd2082661ab9999525a4721023ff86111ceece"
+    },
+    "final": {
+      "builtAt": "2026-11-27T04:04:53.811Z",
+      "commit": "ef91557e19617374a7f676da50acdcbe5409b76a",
+      "branch": "codex/merge-uat-into-bot-beta",
+      "dirty": true,
+      "appBundleSha256": "502a9cada17f982bbeaaebc6c6a5a9bdf16c3f253523f2bb41470209f9e17b51"
+    }
+  },
+  "rounds": [
+    {
+      "round": "initial",
+      "check": "isolated Electron build and TypeScript (main and renderer)",
+      "exitCodes": [
+        0,
+        0
+      ]
+    },
+    {
+      "round": "initial",
+      "check": "Electron group resume, advanced off for selected tasks",
+      "exitCode": 0,
+      "evidence": "initial-tasks-only.json"
+    },
+    {
+      "round": "initial",
+      "check": "Electron connection dialog",
+      "exitCode": 0
+    },
+    {
+      "round": "initial",
+      "check": "7-file Vitest regression",
+      "exitCode": 1,
+      "summary": [
+        "FAIL src/main/bots/im-channel.test.ts > authenticated IM on the existing Bot host > keeps a named skill and its schedule in the originating IM dm",
+        "FAIL src/main/bots/im-channel.test.ts > authenticated IM on the existing Bot host > keeps a named skill and its schedule in the originating IM group",
+        "Error: Test timed out in 5000ms.",
+        "Test Files 1 failed | 6 passed (7)",
+        "Tests 2 failed | 296 passed (298)",
+        "Duration 77.53s (transform 13.00s, setup 0ms, collect 14.28s, tests 82.82s, environment 1ms, prepare 808ms)"
+      ]
+    },
+    {
+      "round": "final",
+      "check": "isolated Electron build and TypeScript (main and renderer)",
+      "exitCodes": [
+        0,
+        0
+      ]
+    },
+    {
+      "round": "final",
+      "check": "Electron group resume, task selection without private workspace",
+      "exitCode": 0,
+      "evidence": "tasks-only.json"
+    },
+    {
+      "round": "final",
+      "check": "Electron group resume, task selection with private workspace",
+      "exitCode": 0,
+      "evidence": "tasks-and-private.json"
+    },
+    {
+      "round": "final",
+      "check": "Electron connection dialog including a previously saved task-only binding retry",
+      "exitCode": 0,
+      "output": [
+        "PASS: binding never reads or edits projects, new group carries only conversation mode, legacy retry preserved, one-time private chat copy, optional scoped tasks, separate project editor",
+        "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"
+      ]
+    },
+    {
+      "round": "final",
+      "check": "8-file Vitest regression",
+      "testFiles": [
+        "src/main/bots/group-workspace-copy.test.ts",
+        "src/main/bots/im-channel.test.ts",
+        "src/main/bots/group-chat-copy.test.ts",
+        "src/main/ipc/bot-files.test.ts",
+        "src/main/ipc/bot-im-file-export.test.ts",
+        "src/main/ipc/bots.test.ts",
+        "src/main/bots/im-wire.test.ts",
+        "src/main/bots/workspace.test.ts"
+      ],
+      "maxWorkers": 3,
+      "exitCode": 0,
+      "summary": [
+        "Test Files 8 passed (8)",
+        "Tests 307 passed (307)",
+        "Duration 38.69s (transform 2.83s, setup 0ms, collect 5.07s, tests 45.42s, environment 1ms, prepare 312ms)"
+      ]
+    }
+  ]
+}

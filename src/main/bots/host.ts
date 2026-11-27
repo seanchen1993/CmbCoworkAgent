@@ -143,6 +143,19 @@ export interface BotRunLease {
 }
 
 export interface BotRunPort {
+  releaseUnboundGroupFiles?(workId: string): Promise<void>
+  groupWorkspaceCopy?: {
+    prepare(botId: string, threadId: string, works: import("./thread-context").BotGroupCopiedWork[], includePrivateWorkspace: boolean): Promise<{
+      count: number
+      works: import("./thread-context").BotGroupCopiedWork[]
+    }>
+    install(botId: string, threadId: string, scopeId: string, fileCount: number): string
+    discard(botId: string, threadId: string): Promise<void>
+  }
+  prepareGroupFiles?(botId: string, work: import("./thread-context").BotGroupCopiedWork): Promise<import("./thread-context").BotGroupCopiedWork>
+  privateChatBoundary?(bot: BotDefinition): number
+  preparePrivateHistory?(bot: BotDefinition): Promise<void>
+  privateChatHistory?(bot: BotDefinition, append: (line: import("./thread-context").BotGroupChatLine) => void): void
   withContextTransition?<T>(
     bot: BotDefinition,
     threadId: string,
@@ -417,6 +430,12 @@ export class LocalBotHost {
     return this.store.hasUnread()
   }
 
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string) {
+    this.requireRunning()
+    this.store.sendImConversation(botId, bindingId, requestId, text)
+    this.changed()
+    this.wake()
+  }
   imConversationHistory(botId: string, id: string, before?: string) {
     return this.store.imConversationHistory(botId, id, before)
   }
@@ -1432,6 +1451,72 @@ export class LocalBotHost {
     return this.store.desktopDeliveryWorks(threadId)
   }
   /** Main-process authenticated IM adapter only; not exposed as a renderer injection API. */
+  private readonly preparingGroupCopies = new Map<string, Promise<void>>()
+  async prepareGroupCopy(botId: string, key: string) {
+    const existing = this.preparingGroupCopies.get(key)
+    if (existing) return existing
+    const copy = this.threadContexts.pendingCopy(key)
+    if (!copy) return
+    const prepare = this.runtime.prepareGroupFiles
+    const workspace = this.runtime.groupWorkspaceCopy
+    const job = (async () => {
+      if (copy.includePrivateWorkspace || copy.includeTaskWorkspaces) {
+        if (!workspace) throw new BotError("CONFLICT", "当前设备不能复制工作空间文件。")
+        const captured = await workspace.prepare(botId, copy.threadId, copy.works, copy.includePrivateWorkspace)
+        this.threadContexts.savePreparedCopy(copy.threadId, captured.works, captured.count)
+        return
+      }
+      const works: typeof copy.works = []
+      for (let work of copy.works) {
+        if (work.retained?.length) {
+          if (!prepare) throw new BotError("CONFLICT", "当前设备不能复制所选任务的交付物。")
+          work = await prepare(botId, work)
+        }
+        works.push(work)
+      }
+      this.threadContexts.savePreparedCopy(copy.threadId, works)
+    })().finally(() => this.preparingGroupCopies.delete(key))
+    this.preparingGroupCopies.set(key, job)
+    return job
+  }
+  async discardPendingGroupCopy(bindingId: string) {
+    const files = this.threadContexts.discardPending(bindingId)
+    if (!files) return
+    await Promise.all([
+      ...files.workIds.map(id => this.runtime.releaseUnboundGroupFiles?.(id).catch(this.reportError)),
+      files.workspace && this.runtime.groupWorkspaceCopy?.discard(files.botId, files.threadId).catch(this.reportError)
+    ])
+  }
+  installGroupWorkspace(botId: string, threadId: string, scopeId: string, count: number) {
+    if (!this.runtime.groupWorkspaceCopy) throw new BotError("CONFLICT", "当前设备不能安装群工作空间文件副本。")
+    return this.runtime.groupWorkspaceCopy.install(botId, threadId, scopeId, count)
+  }
+  async preparePrivateHistory(bot: BotDefinition) {
+    await this.runtime.preparePrivateHistory?.(bot)
+  }
+  groupChatCopy(bot: BotDefinition, workIds: string[], captureDirectories = false) {
+    return {
+      works: workIds.map(id => this.store.captureGroupWork(bot, id, captureDirectories)),
+      history: (append: (line: import("./thread-context").BotGroupChatLine) => void) => {
+        if (!this.runtime.privateChatHistory) throw new BotError("CONFLICT", "当前设备不能读取私聊记录。")
+        if (this.store.contexts.wasShared(bot.id, bot.threadId))
+          throw new BotError("CONFLICT", "这段旧对话含有其他群的聊天，请取消带入私聊记录。")
+        this.runtime.privateChatHistory(bot, append)
+      }
+    }
+  }
+  async separateSharedGroup(botId: string, bindingId: string) {
+    const bot = this.getBot(botId)
+    if (this.threadContexts.forBinding(botId, bindingId)?.mode === "independent") return
+    await this.preparePrivateHistory(bot)
+    await this.withContextTransition(bot, bot.threadId, () => {
+      const current = this.getBot(botId)
+      if (current.archived || current.deleting || current.threadContext?.groupScopeId !== bindingId || !this.runtime.privateChatBoundary)
+        throw new BotError("CONFLICT", "接入已变化，请刷新后再试。")
+      this.threadContexts.separateShared(bot, bindingId, this.runtime.privateChatBoundary(bot))
+      this.changed()
+    }, true)
+  }
   get threadContexts() {
     return this.store.contexts
   }
@@ -2360,6 +2445,11 @@ export class LocalBotHost {
     const deletion = Promise.resolve()
       .then(() => cleanup(threads))
       .then(async () => {
+        // Unredeemed instructions have no group to own their staged private files.
+        for (const copy of this.threadContexts.pendingWorkspaceCopies(id)) {
+          await this.preparingGroupCopies.get(copy.key)?.catch(() => {})
+          await this.runtime.groupWorkspaceCopy?.discard(id, copy.threadId)
+        }
         // Whole-Bot deletion skips missing native threads and preserves user
         // conversations. Only those uninitialized native works need this sweep.
         for (const work of this.store.uninitializedDesktopWorks(id)) {

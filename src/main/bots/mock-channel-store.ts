@@ -1,3 +1,4 @@
+import { APP_GROUP_MESSAGE_PREFIX } from "../../shared/bots/im-channel"
 import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
 import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createHash, randomUUID } from "node:crypto"
@@ -766,7 +767,7 @@ export class BotMockChannelStore {
       return receipt
     })
   }
-  publishHandoff(task: BotTask, text: string): void {
+  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "handoff"): void {
     const source = task.mockSource
     if (this.transport !== "im" || !source?.desktopMessageId)
       throw new BotError("CONFLICT", "群交办来源缺失")
@@ -781,10 +782,10 @@ export class BotMockChannelStore {
         source.conversationId,
         `app-${task.id}`,
         task.id,
-        text,
+        kind === "app_message" ? APP_GROUP_MESSAGE_PREFIX + text : text,
         "pending",
         this.now(),
-        "handoff"
+        kind
       ]
     )
     this.changed()
@@ -1233,6 +1234,7 @@ ${help.instruction.slice(0, 500)}
       conversationId: String(row.conversation_id),
       replyToMessageId: String(row.reply_to_message_id),
       sourceTaskId: String(row.source_task_id),
+      ...(row.delivery_kind === "app_message" ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
       ...(row.file_delivery_id
         ? {
@@ -1398,13 +1400,14 @@ ${help.instruction.slice(0, 500)}
       `SELECT * FROM (
         SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
-        UNION ALL SELECT * FROM (SELECT id,'bot',text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
+        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind='app_message' THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
       ) ORDER BY created_at DESC,id DESC LIMIT 41`,
       [bindingId, time, time, key, bindingId, time, time, key]
     )
     const items: BotMockFeedEntry[] = rows.slice(0, 40).map((row) => ({
       id: String(row.id),
-      kind: row.kind as "user" | "bot",
+      kind: row.kind === "app" ? "user" : row.kind as "user" | "bot",
+      ...(row.kind === "app" ? { fromApp: true as const } : {}),
       ...(row.files_json
         ? {
             files: parseBotFileDelivery(row.files_json) ?? [],
@@ -1412,8 +1415,8 @@ ${help.instruction.slice(0, 500)}
             delivery: this.fileStatus(row)
           }
         : {}),
-      text: String(row.text),
-      senderId: String(row.sender),
+      text: row.kind === "app" ? String(row.text).slice(APP_GROUP_MESSAGE_PREFIX.length) : String(row.text),
+      senderId: row.kind === "app" ? "App" : String(row.sender),
       replyToMessageId: row.reply == null ? null : String(row.reply),
       state: row.state as BotMockFeedEntry["state"],
       ...(this.retrying(row) ? { retrying: true } : {}),

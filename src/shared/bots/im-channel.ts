@@ -11,14 +11,27 @@ export interface BotThreadContext {
   connected?: boolean
   nativeConversationId?: string
   incarnation?: string
+  /** Earlier legacy history contains both private and group messages. */
+  privateHistoryAfter?: number
   mode?: "independent" | "reuse_bot_thread"
 }
 export type BotGroupContextSelection =
-  | { mode: "independent"; projectId?: string | null }
+  // projectId is retained only to recognize a retry of an older binding command.
+  | { mode: "independent"; projectId?: string | null; includeWorkspaceFiles?: true }
+  | {
+      mode: "copy_private_history" | "copy_tasks"
+      workIds: string[]
+      /** Set when tasks are selected in the new picker. Older saved commands retain their original file scope. */
+      includeTaskWorkspaces?: true
+      /** An independent opt-in to the private Bot's full workspace. */
+      includeWorkspaceFiles?: true
+    }
+  /** Read compatibility for binding commands issued before groups got their own chats. */
   | { mode: "reuse_bot_thread" }
   | { mode: "reconnect"; previousBindingId: string }
 
 /** Negotiated separately from the existing personal IM/project protocol. */
+export const APP_GROUP_MESSAGE_PREFIX = "来自 App 的消息\n\n"
 export const BOT_IM_EXTENSION = "bot-channel-v1"
 export interface BotImRoute {
   bindingId: string
@@ -48,6 +61,11 @@ export interface BotImBinding {
   localError?: string
   contextMode?: "independent" | "reuse_bot_thread"
   projectId?: string | null
+  /** Older imports with a work count always included private history. */
+  copiedPrivateHistory?: boolean
+  copiedWorkCount?: number
+  /** Local receipt for the one-time workspace copy. Counts visible working files from the selected directories, excluding retained deliveries. */
+  copiedWorkspaceFileCount?: number
   /** App-only receipt of automatic replacement, not a gateway protocol field. */
   replacedBindingId?: string
 }
@@ -200,6 +218,7 @@ export interface BotImClient {
   retryFile?(botId: string, id: string): Promise<void>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string): Promise<void>
   stopConversation(botId: string, conversationId: string): Promise<void>
   conversationWorks?(
     botId: string,
@@ -228,6 +247,7 @@ export interface BotImClient {
     replace?: BotImReplacement,
     selection?: BotGroupContextSelection
   ): Promise<BotImBinding>
+  separateShared?(botId: string, bindingId: string): Promise<void>
   revoke(botId: string, bindingId: string, version: number): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */
   remove(botId: string, bindingId: string): Promise<void>

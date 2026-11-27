@@ -141,6 +141,7 @@ async function main() {
                     "./BotStorefrontIcon",
                     "./BotGroupAvatar",
                     "./BotDetailsPane",
+                    "./BotContextProject",
                     "./BotConversationList",
                     "./BotPanelDivider",
                     "./BotWorkPanel",
@@ -153,6 +154,7 @@ async function main() {
                     "./BotMemoryPanel",
                     "./BotExecutionDetailsToggle",
                     "./BotImChannelDialog",
+                    "./BotGroupImportWorkPicker",
                     "./BotTaskWorkspaceButton"
                   ].includes(a.path)
                 )
@@ -261,7 +263,22 @@ async function main() {
         (args: any[]) => args[0] === "bot"
       )
     )
-    assert.equal(await page.locator(".bots-conversation textarea").count(), 0)
+    const compose = page.getByRole("textbox", {name:"发到「产品协作群」", exact:true})
+    await compose.fill("产品群的补充")
+    await compose.dispatchEvent("keydown", {key:"Enter", isComposing:true})
+    assert.equal(await page.evaluate(() => (window as any).fixture.groupPosts.length), 0)
+    await compose.press("Shift+Enter")
+    assert((await compose.inputValue()).includes("\n"))
+    await compose.press("Enter")
+    await page.getByRole("alert").getByText("发送回执未收到").waitFor()
+    assert.equal((await compose.inputValue()).trim(), "产品群的补充")
+    await page.getByRole("button",{name:"发送到产品协作群"}).click()
+    await page.waitForFunction(() => (window as any).fixture.groupPosts.length === 2)
+    const [firstPost, secondPost] = await page.evaluate(() => (window as any).fixture.groupPosts)
+    assert.deepEqual(firstPost, secondPost)
+    assert.equal(firstPost.id, "group-a")
+    assert.equal(firstPost.text, "产品群的补充")
+    assert.equal(await compose.inputValue(), "")
     const unread = (id: string) => page.locator(`[data-bot-row-key="im:${id}"] .bot-unread-dot`)
     await unread("group-a").waitFor({ state: "detached" })
     assert.equal(await unread("group-b").count(), 1)
@@ -278,6 +295,7 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "执行详情", exact: true }).count(), 0)
     await page.getByRole("button", { name: "查看执行过程", exact: true }).click()
     assert.equal(await page.getByTestId("native-execution").getAttribute("data-thread"), "im-a")
+    assert.equal(await compose.count(),1)
     assert.equal(await page.getByTestId("execution-tools").getAttribute("data-details"), "true")
     assert.equal(
       await page
@@ -528,6 +546,17 @@ async function main() {
     await taskHeader.getByRole("button", { name: "返回群聊「产品协作群」", exact: true }).click()
     await page.getByLabel("产品协作群消息记录").waitFor()
     await unread("group-a").waitFor({ state: "detached" })
+    const groupSettings = details.getByRole("region", { name: "群聊设置", exact: true })
+    const linkProject = groupSettings.getByRole("button", { name: "关联项目", exact: true })
+    await linkProject.getByText("未关联", { exact: false }).waitFor()
+    await linkProject.click()
+    await groupSettings.getByRole("combobox", { name: "关联项目" }).selectOption("qa")
+    await groupSettings.getByRole("button", { name: "保存", exact: true }).click()
+    await linkProject.getByText("质量项目", { exact: false }).waitFor()
+    assert.deepEqual(await page.evaluate(() => (window as any).fixture.calls.filter((c: any[]) => c[0] === "changeThreadProject")), [
+      ["changeThreadProject", "im-a", "qa"]
+    ])
+    await groupSettings.screenshot({ path: join(artifacts, "bot-group-project-settings.png"), animations: "disabled" })
     await page.evaluate(() => {
       ;(window as any).fixture.holdWork = true
     })
@@ -685,7 +714,7 @@ async function main() {
       path: join(artifacts, "bot-im-menu.png")
     })
     await imMenuEntry.click()
-    await page.getByRole("heading", { name: "招乎接入 · 招乎T", exact: true }).waitFor()
+    await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     const dialog = page.getByRole("dialog")
     await dialog.getByRole("button", { name: "删除已撤销测试群接入记录", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: "撤销", exact: true }).count(), 1)
@@ -703,7 +732,7 @@ async function main() {
       .getByRole("region", { name: "Bot 设置", exact: true })
       .getByRole("button", { name: "招乎接入", exact: true })
       .click()
-    await page.getByRole("heading", { name: "招乎接入 · 招乎T", exact: true }).waitFor()
+    await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     await dialog.getByRole("button", { name: "撤销", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 0)
     await page.keyboard.press("Escape")
@@ -730,12 +759,15 @@ async function main() {
     await details.getByText("体验组约定", { exact: true }).waitFor()
     assert.equal(await details.getByText("私人偏好", { exact: true }).count(), 0)
     await page.getByText("离线 · 保留本地记录", { exact: true }).first().waitFor()
+    await page.getByRole("textbox", {name:"发到「体验优化小组」"}).fill("离线草稿")
+    assert(await page.getByRole("button", {name:"发送到体验优化小组"}).isDisabled())
     await page.evaluate(() => {
       const f = (window as any).fixture
       f.groups[1].state = "revoked"
       f.bump()
     })
     await page.getByText("接入已解除，历史消息仍可查看", { exact: true }).waitFor()
+    assert.equal(await page.getByRole("textbox", {name:"发到「体验优化小组」"}).count(), 0)
     await details.getByRole("button", { name: "返回详情", exact: true }).click()
     const historicRoutines = details.getByRole("region", { name: "例行任务" })
     await historicRoutines.getByText("暂无历史例行任务", { exact: true }).waitFor()
@@ -760,8 +792,8 @@ async function main() {
     })
     await page.getByRole("button", { name: "招乎群聊：产品协作群", exact: true }).click()
     await page.getByRole("button", { name: "管理群接入", exact: true }).click()
-    await page.getByRole("button", { name: "打开群会话", exact: true }).waitFor()
-    await page.getByRole("button", { name: "打开群会话", exact: true }).click()
+    await page.getByRole("button", { name: "打开群对话", exact: true }).waitFor()
+    await page.getByRole("button", { name: "打开群对话", exact: true }).click()
     await page.getByLabel("产品协作群消息记录").waitFor()
     // Recoverable local read failure and retry, without falling back to private chat.
     await page.evaluate(() => {

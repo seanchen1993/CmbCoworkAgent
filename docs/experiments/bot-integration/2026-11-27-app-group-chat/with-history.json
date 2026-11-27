@@ -1,0 +1,63 @@
+{
+  "name": "小Z · 群聊演示",
+  "seed": "这次彩排定在周五下午三点，地点是海棠会议室。",
+  "question": "这次彩排定在什么时候、在哪里？",
+  "groups": [
+    {
+      "group": "彩排一群 · 专属",
+      "mode": "independent",
+      "sharesAppThread": false,
+      "project": null,
+      "copiedTasks": [],
+      "unselectedTaskFilesCopied": false,
+      "privateWorkspaceSelected": false,
+      "workspaceFiles": [],
+      "selectedTaskWorkspaceFiles": [],
+      "appQuestionSentOnce": true,
+      "checkedRunningWorkspace": true,
+      "answer": "这个群里还没约定彩排的时间和地点。你想安排在什么时候？",
+      "crossChannelAnswer": "青竹二号。"
+    },
+    {
+      "group": "彩排二群 · 带入私聊",
+      "mode": "copy_private_history",
+      "sharesAppThread": false,
+      "project": null,
+      "copiedTasks": [
+        "排期脚本",
+        "彩排材料核对"
+      ],
+      "unselectedTaskFilesCopied": false,
+      "privateWorkspaceSelected": true,
+      "workspaceFiles": [
+        "资料/彩排清单.md",
+        "附件.bin"
+      ],
+      "selectedTaskWorkspaceFiles": [
+        "src/check.cjs",
+        "notes/draft.txt"
+      ],
+      "appQuestionSentOnce": true,
+      "checkedRunningWorkspace": true,
+      "answer": "周五下午三点，在海棠会议室。",
+      "crossChannelAnswer": "本群还没有该编号。",
+      "approvedFixtureCommandOnce": true,
+      "continuedInCopiedWorkspace": true,
+      "groupResult": "副本已执行：周五三点"
+    }
+  ],
+  "priorMessageInModelRequest": [
+    false,
+    true
+  ],
+  "laterPrivateMessageInModelRequest": [
+    false,
+    false
+  ],
+  "chatDeliveries": 9,
+  "groupDeliveries": 11,
+  "originalTaskKept": true,
+  "privateSchedules": 1,
+  "groupSchedules": 0,
+  "hostErrors": []
+}

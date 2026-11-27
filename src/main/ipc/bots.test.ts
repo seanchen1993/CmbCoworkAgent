@@ -722,6 +722,9 @@ describe("Bot IPC boundaries", () => {
           "不存在"
         )
         expect(() => call("bots:im:conversation-works", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "remote", bot.id, localId, "post", "hello")).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "local", other.id, localId, "post", "hello")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad:id", "hello")).toThrow("标识")
         expect(() => call("bots:im:conversation-stop", "remote", bot.id, localId)).toThrow("本机")
         expect(() => call("bots:im:conversation-stop", "local", other.id, localId)).toThrow(
           "不存在"
@@ -753,6 +756,19 @@ describe("Bot IPC boundaries", () => {
         expect(() => call("bots:im:create", "local", bot.id, "group", "operation:invalid")).toThrow(
           "标识"
         )
+        for (const invalid of [
+          { mode: "independent", includeWorkspaceFiles: "/arbitrary" },
+          { mode: "copy_private_history", workIds: [], includeWorkspaceFiles: null },
+          { mode: "copy_private_history", workIds: [], includeTaskWorkspaces: true },
+          { mode: "copy_private_history", workIds: ["work"], includeTaskWorkspaces: "/arbitrary" },
+          { mode: "independent", includeTaskWorkspaces: true },
+          { mode: "independent", includeWorkspaceFiles: true, sourcePath: "/arbitrary" },
+          { mode: "reconnect", previousBindingId: bindingId, includeWorkspaceFiles: true }
+        ]) {
+          expect(() => call("bots:im:create", "local", bot.id, "group", "files", undefined, invalid)).toThrow(/选项无效|选择无效/)
+        }
+        expect(() => call("bots:im:create", "local", bot.id, "dm", "files", undefined,
+          { mode: "independent", includeWorkspaceFiles: true })).toThrow(/选择无效/)
         for (const replace of [
           null,
           {},

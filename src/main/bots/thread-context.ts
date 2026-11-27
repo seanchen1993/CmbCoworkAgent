@@ -1,9 +1,32 @@
 import { randomUUID } from "node:crypto"
+import { join } from "node:path"
 import { BotError, type BotDefinition } from "../../shared/bots/contracts"
 import type { BotGroupContextSelection, BotThreadContext } from "../../shared/bots/im-channel"
 import type { BotContextProject } from "./context-project"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 
+/** A group owns these copies. Neither the native source thread nor its grants are used on read. */
+export interface BotGroupCopiedWork {
+  id: string
+  title: string
+  goal: string
+  completed: boolean
+  progress?: string
+  files?: string[]
+  workspace?: string
+  /** Relative to the new group’s file copy, resolved only when the group is activated. */
+  workspaceFolder?: string
+  /** Host-only, immutable publication receipts; discarded as soon as the private copies are ready. */
+  retained?: import("../../shared/bots/file-delivery").BotDeliveredFile[]
+  sourceWorkspace?: string
+  /** Verification root for a default task's retained files, never a directory to enumerate. */
+  retainedWorkspace?: string
+}
+export interface BotGroupChatLine { role: "user" | "assistant"; text: string }
+export interface BotGroupCopy {
+  history: (append: (message: BotGroupChatLine) => void) => void
+  works: BotGroupCopiedWork[]
+}
 type Row = Record<string, unknown>
 type Rows = (sql: string, args?: readonly unknown[]) => Row[]
 type Mode = NonNullable<BotThreadContext["mode"]>
@@ -13,6 +36,10 @@ export interface GroupIntent {
   projectId: string | null
   revision: number
   watermark?: string
+  copiedPrivateHistory?: boolean
+  copiedWorkCount?: number
+  copiedWorkspaceFileCount?: number
+  preparingFiles?: boolean
   expectedGroup?: string
   command?: { operationId: string; label: string }
 }
@@ -48,7 +75,8 @@ export class BotThreadContexts {
   constructor(
     private db: NativeSqliteAdapter,
     private rows: Rows,
-    private atomic: <T>(body: () => T) => T
+    private atomic: <T>(body: () => T) => T,
+    private installCopy: (botId: string, bindingId: string, work: BotGroupCopiedWork) => void
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS bot_thread_contexts (
       thread_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, project_id TEXT, revision INTEGER NOT NULL DEFAULT 1,
@@ -56,11 +84,18 @@ export class BotThreadContexts {
       CREATE TABLE IF NOT EXISTS bot_group_context_intents (
       operation_key TEXT PRIMARY KEY, bot_id TEXT NOT NULL, selection TEXT NOT NULL, target TEXT NOT NULL,
       binding_id TEXT UNIQUE, ready INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS bot_group_chat_history (
+        thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(thread_id,ordinal)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS bot_group_pending_works (
+        thread_id TEXT PRIMARY KEY, works TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS bot_context_thread_routes ON bot_group_context_intents(json_extract(target,'$.threadId')) WHERE ready=1;
       CREATE INDEX IF NOT EXISTS bot_context_unassigned ON bot_group_context_intents(bot_id) WHERE binding_id IS NULL;
       CREATE VIEW IF NOT EXISTS bot_im_context_conversations AS SELECT c.id,c.binding_id,c.bot_id,
         COALESCE(json_extract(i.target,'$.threadId'),c.thread_id) AS thread_id,c.initialized
         FROM bot_im_conversations c LEFT JOIN bot_group_context_intents i ON i.binding_id=c.binding_id AND i.ready=1;`)
+    if (!rows("PRAGMA table_info(bot_thread_contexts)").some(r => r.name === "private_history_after"))
+      db.run("ALTER TABLE bot_thread_contexts ADD COLUMN private_history_after INTEGER")
     for (const [table, column] of [
       ["bots", "default_project_id"],
       ["bot_tasks", "thread_context_json"],
@@ -72,6 +107,39 @@ export class BotThreadContexts {
     }
   }
 
+  separateShared(bot: BotDefinition, bindingId: string, lastMixedOrdinal: number) {
+    this.atomic(() => {
+      const old = this.forBinding(bot.id, bindingId)
+      if (old?.mode === "independent") return
+      if (old?.mode !== "reuse_bot_thread" || old.threadId !== bot.threadId || !old.groupScopeId)
+        conflict("找不到这个 Bot 的旧版共享群。")
+      this.assertIdle(bot.id, bot.threadId, true)
+      const newThread = "bot-im-" + randomUUID()
+      // Preserve the old group's stable audience and distributed grants. Historical native
+      // chat stays in place; only already group-owned work changes its parent routing address.
+      this.db.run(`INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,revision,mode,scope_id,group_key,group_label)
+        SELECT ?,bot_id,project_id,revision+1,'independent',scope_id,group_key,group_label
+        FROM bot_thread_contexts WHERE thread_id=?`, [newThread, bot.threadId])
+      this.db.run(`UPDATE bot_im_conversations SET initialized=0 WHERE binding_id IN
+        (SELECT binding_id FROM bot_group_context_intents WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?)`,
+        [bot.id, bot.threadId])
+      this.db.run(`UPDATE bot_group_context_intents SET target=json_set(json_remove(target,'$.watermark'),
+        '$.threadId',?,'$.mode','independent') WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?`,
+        [newThread, bot.id, bot.threadId])
+      this.db.run(`UPDATE bot_work_items SET parent_thread_id=?,
+        thread_context_json=json_set(thread_context_json,'$.mode','independent')
+        WHERE bot_id=? AND parent_thread_id=? AND audience_key=?`,
+        [newThread, bot.id, bot.threadId, "im:" + old.groupScopeId])
+      this.db.run("UPDATE bot_meta SET revision=revision+1 WHERE id=1")
+      this.db.run(`UPDATE bot_thread_contexts SET revision=revision+1,mode=NULL,scope_id=NULL,group_key=NULL,
+        group_label=NULL,incarnation=NULL,private_history_after=? WHERE thread_id=?`, [lastMixedOrdinal, bot.threadId])
+    })
+  }
+  wasShared(botId: string, threadId: string) {
+    return !!this.rows(`SELECT 1 FROM bot_group_context_intents WHERE ready=1 AND bot_id=?
+      AND json_extract(target,'$.threadId')=? AND json_extract(target,'$.mode')='reuse_bot_thread' LIMIT 1`,
+      [botId, threadId]).length
+  }
   get(botId: string, threadId: string): BotThreadContext | undefined {
     const row = this.rows(
       `SELECT ctx.*, c.id AS native_id, (EXISTS(SELECT 1 FROM bot_im_bindings original WHERE original.id=ctx.scope_id AND original.revoked=0)
@@ -92,6 +160,7 @@ export class BotThreadContexts {
       threadId,
       projectId: row.project_id == null ? null : String(row.project_id),
       revision: Number(row.revision),
+      ...(row.private_history_after != null ? { privateHistoryAfter: Number(row.private_history_after) } : {}),
       ...(row.mode
         ? {
             mode: mode(row.mode),
@@ -146,6 +215,9 @@ export class BotThreadContexts {
     ).length
   }
   removeBot(botId: string) {
+    for (const table of ["bot_group_chat_history", "bot_group_pending_works"])
+      this.db.run(`DELETE FROM ${table} WHERE thread_id IN
+        (SELECT json_extract(target,'$.threadId') FROM bot_group_context_intents WHERE bot_id=?)`, [botId])
     this.db.run("DELETE FROM bot_group_context_intents WHERE bot_id=?", [botId])
     this.db.run("DELETE FROM bot_thread_contexts WHERE bot_id=?", [botId])
   }
@@ -246,16 +318,39 @@ export class BotThreadContexts {
     selection: BotGroupContextSelection,
     watermark?: string,
     previousId?: string,
-    command?: GroupIntent["command"]
+    command?: GroupIntent["command"],
+    capture?: () => BotGroupCopy
   ): GroupIntent {
     return this.atomic(() => {
       const existing = this.saved(key, bot.id, selection)
       if (existing) return existing
       const prior = previousId ? this.prior(bot.id, previousId) : undefined
-      const threadId =
-        prior?.threadId ??
-        (selection.mode === "independent" ? "bot-im-" + randomUUID() : bot.threadId)
+      if (prior && prior.threadId === bot.threadId) conflict("请先将旧版共享群切换为独立群聊，再重新接入。")
+      const threadId = prior?.threadId ??
+        (selection.mode === "reuse_bot_thread" ? bot.threadId : "bot-im-" + randomUUID())
       const current = this.get(bot.id, threadId)
+      const includeWorkspace = "includeWorkspaceFiles" in selection && selection.includeWorkspaceFiles === true
+      if (includeWorkspace && (bot.threadContext?.mode === "reuse_bot_thread" || bot.threadContext?.privateHistoryAfter !== undefined || this.wasShared(bot.id, bot.threadId)))
+        conflict("这个工作空间曾与旧群共用，请在群里单独添加需要的文件。")
+      let preparingFiles = includeWorkspace
+      if (selection.mode === "copy_private_history" || selection.mode === "copy_tasks") {
+        if (!capture) conflict("当前设备无法准备群聊副本。")
+        const copy = capture()
+        preparingFiles ||= selection.includeTaskWorkspaces === true || copy.works.some(work => work.retained?.length)
+        if (selection.mode === "copy_private_history") {
+          let ordinal = 0
+          const insert = this.db.prepare("INSERT INTO bot_group_chat_history VALUES(?,?,?,?)")
+          try {
+            copy.history(message => {
+              insert.bind([threadId, ++ordinal, message.role, message.text])
+              insert.step()
+            })
+          } finally { insert.free() }
+        }
+        this.db.run("INSERT INTO bot_group_pending_works VALUES(?,?)", [threadId, JSON.stringify(copy.works)])
+      } else if (includeWorkspace) {
+        this.db.run("INSERT INTO bot_group_pending_works VALUES(?,?)", [threadId, "[]"])
+      }
       const target: GroupIntent = {
         threadId,
         mode: prior
@@ -263,13 +358,13 @@ export class BotThreadContexts {
           : selection.mode === "reuse_bot_thread"
             ? selection.mode
             : "independent",
-        projectId:
-          selection.mode === "independent"
-            ? selection.projectId === undefined
-              ? (bot.defaultProjectId ?? null)
-              : selection.projectId
-            : (current?.projectId ?? null),
+        projectId: current?.projectId ?? null,
         revision: current?.revision ?? 0,
+        ...("workIds" in selection ? {
+          copiedWorkCount: selection.workIds.length,
+          copiedPrivateHistory: selection.mode === "copy_private_history"
+        } : {}),
+        ...(preparingFiles ? { preparingFiles: true } : {}),
         ...(command ? { command } : {}),
         ...(watermark !== undefined ? { watermark } : {}),
         ...(prior ? { expectedGroup: prior.groupKey } : {})
@@ -307,13 +402,73 @@ export class BotThreadContexts {
       }
     )
   }
+  /** Only an activated, group-owned thread can read its archive. Cursors page newest first. */
+  copiedHistory(botId: string, threadId: string, after = 0, offset = 0, query = "") {
+    const rows = this.rows(`SELECT h.ordinal,h.role,substr(h.body,?,8000) AS text,length(h.body) AS size
+      FROM bot_group_chat_history h WHERE h.thread_id=? AND h.ordinal>=? AND
+      EXISTS(SELECT 1 FROM bot_thread_contexts c WHERE c.thread_id=h.thread_id AND c.bot_id=? AND c.mode='independent')
+      AND (?='' OR instr(lower(h.body),lower(?))>0) ORDER BY h.ordinal LIMIT 7`,
+      [offset + 1, threadId, after || 1, botId, query, query])
+    const messages: BotGroupChatLine[] = []
+    let size = 0
+    for (const row of rows) {
+      const ordinal = Number(row.ordinal)
+      const start = ordinal === after ? offset : 0
+      if (messages.length && (offset || messages.length >= 6 || size + String(row.text).length > 8000))
+        return { messages, next: { ordinal, offset: 0 } }
+      const text = String(row.text)
+      messages.push({ role: row.role as BotGroupChatLine["role"], text })
+      size += text.length
+      if (Number(row.size) > start + 8000) return { messages, next: { ordinal, offset: start + 8000 } }
+      if (offset) return { messages, next: rows.length > 1 ? { ordinal: ordinal + 1, offset: 0 } : null }
+    }
+    return { messages, next: null }
+  }
+  pendingCopy(key: string) {
+    const row = this.rows(`SELECT p.thread_id,p.works,
+      json_extract(i.selection,'$.includeWorkspaceFiles') AS private_workspace,
+      json_extract(i.selection,'$.includeTaskWorkspaces') AS task_workspaces FROM bot_group_pending_works p
+      JOIN bot_group_context_intents i ON p.thread_id=json_extract(i.target,'$.threadId')
+      WHERE i.operation_key=? AND i.ready=0 AND json_extract(i.target,'$.preparingFiles')=1`, [key])[0]
+    return row && {
+      threadId: String(row.thread_id), includePrivateWorkspace: !!row.private_workspace,
+      includeTaskWorkspaces: !!row.task_workspaces, works: JSON.parse(String(row.works)) as BotGroupCopiedWork[]
+    }
+  }
+  savePreparedCopy(threadId: string, works: BotGroupCopiedWork[], workspaceFileCount?: number) {
+    this.atomic(() => {
+      this.db.run("UPDATE bot_group_pending_works SET works=? WHERE thread_id=?", [JSON.stringify(works), threadId])
+      this.db.run(`UPDATE bot_group_context_intents SET target=json_patch(json_remove(target,'$.preparingFiles'),?)
+        WHERE json_extract(target,'$.threadId')=? AND ready=0`, [JSON.stringify({ copiedWorkspaceFileCount: workspaceFileCount }), threadId])
+    })
+  }
+  pendingWorkspaceCopies(botId: string) {
+    return this.rows(`SELECT operation_key,json_extract(target,'$.threadId') AS thread_id
+      FROM bot_group_context_intents WHERE bot_id=? AND ready=0 AND
+        (json_extract(selection,'$.includeWorkspaceFiles')=1 OR json_extract(selection,'$.includeTaskWorkspaces')=1)`, [botId])
+      .map(row => ({ key: String(row.operation_key), threadId: String(row.thread_id) }))
+  }
+  discardPending(bindingId: string) {
+    const intent = this.intent(bindingId)
+    if (!intent || intent.ready || (intent.target.copiedWorkCount === undefined && intent.target.copiedWorkspaceFileCount === undefined)) return
+    return this.atomic(() => {
+      const { threadId } = intent.target
+      const row = this.rows("SELECT works FROM bot_group_pending_works WHERE thread_id=?", [threadId])[0]
+      if (!row) return
+      const works: BotGroupCopiedWork[] = JSON.parse(String(row.works))
+      this.db.run("DELETE FROM bot_group_chat_history WHERE thread_id=?", [threadId])
+      this.db.run("DELETE FROM bot_group_pending_works WHERE thread_id=?", [threadId])
+      return { botId: intent.botId, threadId, workspace: intent.target.copiedWorkspaceFileCount !== undefined,
+        workIds: works.filter(work => work.workspace || work.retained?.length).map(work => work.id) }
+    })
+  }
   unassigned(botId: string) {
     return this.rows(
       "SELECT operation_key,target FROM bot_group_context_intents WHERE bot_id=? AND binding_id IS NULL",
       [botId]
     ).flatMap((row) => {
       const target = JSON.parse(String(row.target)) as GroupIntent
-      return target.command ? [{ key: String(row.operation_key), command: target.command }] : []
+      return target.command && !target.preparingFiles ? [{ key: String(row.operation_key), command: target.command }] : []
     })
   }
   activate(
@@ -322,7 +477,8 @@ export class BotThreadContexts {
     groupKey: string,
     label: string,
     watermark: string | undefined,
-    importRoute: () => void
+    importRoute: () => void,
+    installWorkspace?: (threadId: string, scopeId: string, fileCount: number) => string
   ) {
     this.atomic(() => {
       const intent = this.intent(bindingId)
@@ -333,6 +489,7 @@ export class BotThreadContexts {
         importRoute()
         return
       }
+      if (t.preparingFiles) conflict("文件副本还在准备，请稍后重试。")
       if ((ctx?.revision ?? 0) !== t.revision || t.watermark !== watermark)
         conflict("确认后会话内容或项目已变化，请解除此接入并重新确认。")
       if (t.mode === "reuse_bot_thread" && (bot.threadId !== t.threadId || !watermark))
@@ -379,6 +536,24 @@ export class BotThreadContexts {
         ]
       )
       this.db.run("UPDATE bot_group_context_intents SET ready=1 WHERE binding_id=?", [bindingId])
+      if (t.copiedWorkCount !== undefined || t.copiedWorkspaceFileCount !== undefined) {
+        const row = this.rows("SELECT works FROM bot_group_pending_works WHERE thread_id=?", [t.threadId])[0]
+        if (!row) conflict("此指令的私聊副本已过期，请生成新指令。")
+        const works = JSON.parse(String(row.works)) as BotGroupCopiedWork[]
+        let importRoot: string | undefined
+        if (t.copiedWorkspaceFileCount !== undefined) {
+          if (!installWorkspace) conflict("当前设备无法安装群工作空间文件副本。")
+          importRoot = installWorkspace(t.threadId, scope, t.copiedWorkspaceFileCount)
+        }
+        for (const work of works) {
+          if (work.retained?.length || (work.workspaceFolder && !importRoot))
+            conflict("任务文件尚未复制完成，请稍后再试。")
+          this.installCopy(bot.id, bindingId, work.workspaceFolder
+            ? { ...work, workspace: join(importRoot!, work.workspaceFolder) }
+            : work)
+        }
+        this.db.run("DELETE FROM bot_group_pending_works WHERE thread_id=?", [t.threadId])
+      }
     })
   }
 }

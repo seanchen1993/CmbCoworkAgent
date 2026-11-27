@@ -1,0 +1,838 @@
+// Launch the real desktop app against a local, deterministic model and IM WebSocket.
+const assert = require("node:assert/strict")
+const { createRequire } = require("node:module")
+const { createServer } = require("node:http")
+const { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, symlink, writeFile } = require("node:fs/promises")
+const { tmpdir } = require("node:os")
+const { join } = require("node:path")
+const { randomUUID } = require("node:crypto")
+const { once } = require("node:events")
+const repo = process.cwd()
+const local = createRequire(join(repo, "package.json"))
+const { _electron } = local("playwright")
+const { WebSocketServer } = local("ws")
+const name = "小Z · 群聊演示"
+const seed = "这次彩排定在周五下午三点，地点是海棠会议室。"
+const question = "这次彩排定在什么时候、在哪里？"
+const groupMarker = "本群的校验编号是青竹二号。"
+const groupFollowUp = "群友刚才留的校验编号是什么？"
+const missingGroupMarker = "本群还没有该编号。"
+const timed = "周五下午三点，在海棠会议室。"
+const unknown = "这个群里还没约定彩排的时间和地点。你想安排在什么时候？"
+const delay = (ms) => new Promise((done) => setTimeout(done, ms))
+async function until(check, label, timeout = 40000) {
+  const start = Date.now()
+  while (!(await check())) {
+    if (Date.now() - start > timeout) throw Error("等待超时：" + label)
+    await delay(120)
+  }
+}
+let app, page, peer, gateway, provider, run, copiedCodeTask
+const continueRequest = "请续办排期脚本，沿用草稿生成群内校验结果。"
+const workerRequest = "在任务副本里运行 node src/check.cjs 并报告校验结果。"
+const successMarker = "副本已执行：周五三点"
+const modelCalls = [],
+  replies = [],
+  bindings = new Map(),
+  creations = new Map(),
+  errors = []
+const withHistory = process.env.BOT_GROUP_HISTORY_CASE !== "tasks-only"
+const modes = [
+  { group: "彩排一群 · 专属", mode: "independent" },
+  { group: withHistory ? "彩排二群 · 带入私聊" : "彩排二群 · 仅带任务", mode: withHistory ? "copy_private_history" : "copy_tasks" }
+]
+const sendFrame = (ws, type, payload, commandId) =>
+  ws.send(
+    JSON.stringify({
+      schemaVersion: 1,
+      type,
+      sentAt: new Date().toISOString(),
+      payload,
+      commandId,
+      ...(type === "BOT_EVENT" ? { messageId: randomUUID() } : {})
+    })
+  )
+async function main() {
+  const out = process.env.BOT_TEST_APP_OUT
+  assert(out, "Set BOT_TEST_APP_OUT to an isolated --handoff build")
+  const evidenceRoot = process.env.BOT_GROUP_COPY_ARTIFACTS || tmpdir()
+  await mkdir(evidenceRoot, { recursive: true })
+  run = await mkdtemp(join(evidenceRoot, "group-fork-"))
+  const profile = join(run, "agent")
+  const proj = randomUUID(),
+    projectName = "发布演示",
+    adapter = "demo-board"
+  const plugin = join(profile, "plugins", adapter)
+  await mkdir(join(plugin, "board_core"), { recursive: true })
+  await mkdir(join(profile, "project-workspaces", proj), { recursive: true })
+  await writeFile(
+    join(plugin, "board_core", "board_config.json"),
+    JSON.stringify({ apiVersion: 1 })
+  )
+  const adapterRow = {
+    id: adapter,
+    name: "本地演示适配器",
+    version: "1.0.0",
+    enabled: true,
+    author: "demo",
+    skillCount: 0,
+    mcpServerCount: 0,
+    createdAt: "",
+    updatedAt: "",
+    path: plugin
+  }
+  await writeFile(join(profile, "plugins.json"), JSON.stringify([adapterRow]))
+  await writeFile(
+    join(profile, "harness-board-projects.json"),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        {
+          projectId: proj,
+          name: projectName,
+          description: "演示彩排安排",
+          projectCode: "REHEARSAL",
+          projectDir: proj,
+          projectFromLean: false,
+          isTestProject: true,
+          workspacePath: join(profile, "project-workspaces"),
+          systemId: "demo",
+          systemName: "演示",
+          knowledgeBaseIds: [],
+          "harness-adapter": {
+            id: adapter,
+            name: adapterRow.name,
+            version: "1.0.0",
+            type: "plugin"
+          },
+          lifecycle: { status: "active", createAt: new Date().toISOString() }
+        }
+      ]
+    })
+  )
+  await writeFile(
+    join(profile, "builtin-robot-settings.json"),
+    JSON.stringify({ enabled: true, gatewayUrl: null, remoteAccess: "inbox-and-features" })
+  )
+  gateway = new WebSocketServer({ port: 0, host: "127.0.0.1" })
+  await once(gateway, "listening")
+  const principal = "local-demo-owner"
+  gateway.on("connection", (ws) => {
+    peer = ws
+    ws.on("message", (data) => {
+      const f = JSON.parse(String(data)),
+        b = f.payload,
+        reply = (type, payload) => sendFrame(ws, type, payload, f.commandId)
+      if (f.type === "HELLO")
+        reply("WELCOME", {
+          sessionId: "rehearsal",
+          principalId: principal,
+          serverTime: new Date().toISOString(),
+          heartbeatIntervalSeconds: 60,
+          protocolExtensions: ["bot-channel-v1"]
+        })
+      if (f.type === "SYNC_REQUEST")
+        reply("SYNC_STATE", {
+          defaultConversationKey: "demo-dm",
+          routes: [{ principalId: principal, conversationKey: "demo-dm", state: "active" }]
+        })
+      if (f.type === "BOT_BINDING_COMMAND") {
+        if (b.action === "create")
+          assert.deepEqual(Object.keys(b).sort(), ["action", "botId", "kind", "label"].sort())
+        if (b.action === "create" && !creations.has(f.commandId)) {
+          const id = "demo-bind-" + (bindings.size + 1)
+          bindings.set(id, {
+            id,
+            botId: b.botId,
+            kind: b.kind,
+            label: b.label,
+            conversationKey: null,
+            version: 1,
+            state: "pending",
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 900000).toISOString(),
+            instruction: "/绑定Bot " + randomUUID().replaceAll("-", "").slice(0, 24)
+          })
+          creations.set(f.commandId, id)
+        }
+        if (b.action === "revoke" && bindings.has(b.bindingId)) {
+          const record = bindings.get(b.bindingId)
+          record.state = "revoked"
+          record.version++
+          delete record.instruction
+        }
+        reply(
+          "BOT_BINDING_RESULT",
+          b.action === "list"
+            ? { items: [...bindings.values()].filter((x) => x.botId === b.botId), before: null }
+            : bindings.get(b.action === "create" ? creations.get(f.commandId) : b.bindingId)
+        )
+      }
+      if (f.type === "EXECUTION_PERMIT_ACQUIRE" || f.type === "EXECUTION_PERMIT_RENEW")
+        reply("PERMIT_RESULT", {
+          eventId: b.eventId,
+          leaseId: b.lastLeaseId,
+          status: "GRANTED",
+          expiresAt: new Date(Date.now() + 90000).toISOString()
+        })
+      if (f.type === "REMOTE_REPLY") {
+        if (!replies.some((x) => x.idempotencyKey === b.idempotencyKey)) replies.push(b)
+        reply("REPLY_ACCEPTED", {
+          deliveryId: b.deliveryId,
+          idempotencyKey: b.idempotencyKey,
+          segmentIndex: b.segment.index,
+          state: "ACCEPTED"
+        })
+      }
+    })
+  })
+  provider = createServer(async (req, res) => {
+    try {
+      let raw = ""
+      for await (const chunk of req) raw += chunk
+      const body = JSON.parse(raw),
+        messages = body.messages || []
+      const content = (m) =>
+        typeof m.content === "string"
+          ? m.content
+          : Array.isArray(m.content)
+            ? m.content.map((c) => c.text || "").join("")
+            : ""
+      const users = messages.filter(
+        (m) =>
+          m.role === "user" &&
+          !/^(<bot_reply_reminder>|\[\[CMB_TURN_COMPLETION_GATE_V1:)/.test(content(m).trimStart())
+      )
+      const last = content(users.at(-1) || {}),
+        prior = messages.some((m) => content(m).includes(seed)),
+        later = messages.some((m) => content(m).includes("海桐十七号"))
+      let reply = "你好，我是小Z。"
+      if (last.includes(groupFollowUp)) reply = messages.some(m => content(m).includes(groupMarker)) ? "青竹二号。" : missingGroupMarker
+      else if (last.includes(groupMarker)) reply = "已记下群里的校验编号。"
+      else if (last.includes(question)) reply = prior ? timed : unknown
+      else if (last.includes(seed)) reply = "好，彩排安排记下了。"
+      else if (last.length < 100 && last.includes("彩排") && /几点|哪里|什么/.test(last))
+        reply = prior ? timed : unknown
+      const toolNames = (body.tools || []).map(t => t.function.name)
+      const sinceUser = messages.slice(messages.lastIndexOf(users.at(-1)) + 1)
+      const alreadyCalled = sinceUser.some(m => m.tool_calls?.length)
+      const resultTurn = /<bot_runtime_context event="task_result/.test(last)
+      let call
+      if (resultTurn && last.includes(successMarker)) reply = successMarker
+      else if (copiedCodeTask && last.includes(continueRequest) && toolNames.includes("bot_work_send") && !alreadyCalled)
+        call = { name: "bot_work_send", args: { requestKey: "resume-copy", workId: copiedCodeTask.id, message: workerRequest, finishTurn: true } }
+      else if (last.includes(workerRequest) && !toolNames.includes("bot_work_create") && toolNames.includes("execute")) {
+        if (!alreadyCalled) call = { name: "execute", args: { command: "node src/check.cjs" } }
+        else if (sinceUser.some(m => m.role === "tool" && content(m).includes(successMarker))) reply = successMarker
+        else reply = "未在该任务读到草稿。"
+      }
+      modelCalls.push({
+        question: last.includes(question),
+        prior,
+        later,
+        seed: last.includes(seed),
+        ...(call && { tool: call.name }),
+        reply
+      })
+      const id = "local-" + modelCalls.length
+      const tool = call && { id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } }
+      const finish = tool ? "tool_calls" : "stop"
+      if (body.stream) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" })
+        for (const [delta, finish_reason] of [
+          [tool ? { tool_calls: [{ index: 0, ...tool }] } : { role: "assistant", content: reply }, null],
+          [{}, finish]
+        ])
+          res.write(
+            "data: " +
+              JSON.stringify({
+                id,
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta, finish_reason }]
+              }) +
+              "\n\n"
+          )
+        res.end("data: [DONE]\n\n")
+      } else
+        res
+          .writeHead(200, { "Content-Type": "application/json" })
+          .end(
+            JSON.stringify({
+              id,
+              choices: [
+                { index: 0, message: tool ? { role: "assistant", tool_calls: [tool] } : { role: "assistant", content: reply }, finish_reason: finish }
+              ]
+            })
+          )
+    } catch (e) {
+      errors.push(String(e))
+      res.writeHead(500).end("demo")
+    }
+  })
+  provider.listen(0, "127.0.0.1")
+  await once(provider, "listening")
+  const env = Object.fromEntries(
+    ["PATH", "Path", "HOME", "SystemRoot", "TMPDIR", "USER", "LANG"]
+      .filter((key) => process.env[key])
+      .map((key) => [key, process.env[key]])
+  )
+  Object.assign(env, {
+    CMB_COWORK_AGENT_HOME: profile,
+    CMB_TASK_CARDS_MOCK: "1",
+    CMB_E2E_DISABLE_GPU: "1",
+    CMB_COWORK_TRACE_STORAGE_MODE: "plaintext",
+    HTTP_PROXY: "http://127.0.0.1:9",
+    HTTPS_PROXY: "http://127.0.0.1:9",
+    ALL_PROXY: "http://127.0.0.1:9",
+    NO_PROXY: "127.0.0.1,localhost",
+    NODE_USE_ENV_PROXY: "1"
+  })
+  console.log("打开独立演示窗口", run)
+  app = await _electron.launch({
+    executablePath: local("electron"),
+    args: [join(out, "main/index.js"), "--user-data-dir=" + join(run, "electron")],
+    cwd: repo,
+    env,
+    timeout: 60000
+  })
+  await app
+    .context()
+    .route(/^https?:/, (route) =>
+      new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort()
+    )
+  page = await app.firstWindow()
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
+    value: { writeText: async value => { window.__groupClipboard = value } } }))
+  page.setDefaultTimeout(12000)
+  page.on("pageerror", (e) => errors.push(e.message))
+  await app.evaluate(({ BrowserWindow }) => {
+    const w = BrowserWindow.getAllWindows()[0]
+    w.setContentSize(1340, 850)
+    w.center()
+    w.show()
+    w.focus()
+  })
+  await page.getByText("新任务", { exact: true }).first().waitFor({ timeout: 50000 })
+  await app.evaluate(
+    async ({ ipcMain, BrowserWindow }, { entry, url }) => {
+      const load = process.getBuiltinModule("module").createRequire(entry)
+      const { getLocalBotHost, BotImChannelService, ImGatewayWsClient } = load(entry)
+      const host = getLocalBotHost()
+      const failures = []
+      const client = new ImGatewayWsClient({
+        url: () => url,
+        token: () => "offline-demo",
+        appVersion: "demo",
+        onRemoteEvent: () => {},
+        onBotEvent: (event) => service.receive(event),
+        isProactiveRouteConfirmed: (k, p) => service.isRouteConfirmed(k, p)
+      })
+      const service = new BotImChannelService(
+        client,
+        "two-groups-demo",
+        () => host,
+        (e) => failures.push(String(e))
+      )
+      service.start()
+      client.start()
+      for (let i = 0; !client.supportsBotChannel(); i++) {
+        if (i > 300) throw Error("本地网关连接失败")
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      const methods = {
+        status: () => ({ available: true, connected: true, scope: "two-groups-demo" }),
+        list: (...a) => service.list(...a),
+        "replacement-targets": (kind) => service.replacementTargets(kind),
+        create: (...a) => service.create(...a),
+        history: (...a) => service.history(...a),
+        revoke: (...a) => service.revoke(...a),
+        remove: (...a) => service.remove(...a)
+      }
+      for (const [suffix, fn] of Object.entries(methods)) {
+        const key = "bots:im:" + suffix
+        ipcMain.removeHandler(key)
+        ipcMain.handle(key, (_e, hostId, ...args) => {
+          if (hostId !== "local") throw Error("演示仅支持本地 Bot")
+          return fn(...args)
+        })
+      }
+      globalThis.__groupDemo = { host, service, client, failures }
+      for (const w of BrowserWindow.getAllWindows()) w.webContents.setBackgroundThrottling(false)
+    },
+    { entry: join(out, "main/bots-app-e2e.js"), url: "ws://127.0.0.1:" + gateway.address().port }
+  )
+  console.log("本地网关已就绪")
+  const bot = await page.evaluate(
+    async ({ name, proj, baseUrl }) => {
+      const api = window.api
+      await api.models.setCustomConfig({
+        id: "demo-model",
+        name: "彩排演示",
+        baseUrl,
+        model: "demo-chat",
+        apiKey: "local-demo",
+        maxTokens: 64000,
+        maxOutputTokens: 1024
+      })
+      await api.models.setDefault("custom:demo-model")
+      const result = await api.bots.create({
+        name,
+        color: "#168e87",
+        shape: "hexagon",
+        modelRef: "custom:demo-model",
+        instructions: "用中文简短回答。",
+        memoryMode: "disabled",
+        allowedSkillNames: []
+      })
+      const projects = await api.bots.features.projects(result.id, undefined, true)
+      if (!projects.some((p) => p.id === proj))
+        throw Error("演示项目未就绪：" + JSON.stringify(projects))
+      await api.bots.changeThreadProject(result.id, result.version, proj)
+      return result
+    },
+    { name, proj, baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1" }
+  )
+  await page.getByText("Bots", { exact: true }).first().click()
+  const sidebar = page.locator(".bots-sidebar"),
+    privateRow = sidebar.locator('[data-bot-row-key="bot:' + bot.id + '"]').first()
+  await privateRow.click()
+  const appDetails = page.getByRole("complementary", { name: "Bot 详情", exact: true })
+  const groupDetails = page.getByRole("complementary", { name: "招乎群详情", exact: true })
+  const idle = async () =>
+    until(
+      async () =>
+        !(await page.evaluate(async () =>
+          (await window.api.bots.snapshot()).tasks.some((t) =>
+            ["queued", "running", "waiting_user"].includes(t.state)
+          )
+        )),
+      "等待对话结束"
+    )
+  await idle()
+  const composer = page
+    .locator(".bots-conversation")
+    .locator('textarea,[role="textbox"][contenteditable="true"]')
+    .last()
+  await composer.click()
+  await page.keyboard.insertText(seed)
+  await delay(100)
+  await page.keyboard.press("Enter")
+  await page
+    .locator(".bots-conversation")
+    .getByText("好，彩排安排记下了。", { exact: true })
+    .waitFor({ timeout: 40000 })
+  await idle()
+  assert.equal(replies.length, 0)
+  console.log("主对话收到彩排约定")
+  if (!(await appDetails.isVisible()))
+    await page.getByRole("button", { name: "打开详情", exact: true }).click()
+  const originalWork = await page.evaluate(async (id) => {
+    const routine = await window.api.bots.saveSchedule(
+      id,
+      {
+        name: "彩排材料核对",
+        message: "核对彩排的材料",
+        frequency: "daily",
+        runAtTime: "12:00",
+        enabled: false
+      },
+      null
+    )
+    return window.api.bots.works.get(id, routine.workId)
+  }, bot.id)
+  const privateWorkspace = join(profile, "bots", "workspaces", bot.id)
+  const projectFile = join(profile, "project-workspaces", proj, "项目原件.txt")
+  const filename = "彩排清单.md"
+  const sourceFile = join(privateWorkspace, "资料", filename)
+  await mkdir(join(privateWorkspace, "资料"), { recursive: true })
+  await mkdir(join(privateWorkspace, "node_modules", "fixture"), { recursive: true })
+  await mkdir(join(privateWorkspace, "忽略的目录"), { recursive: true })
+  await writeFile(sourceFile, "生成指令时的清单")
+  await writeFile(join(privateWorkspace, "附件.bin"), Buffer.from([0, 127, 255, 17]))
+  await writeFile(join(privateWorkspace, ".私聊隐藏"), "仅私聊")
+  await writeFile(join(privateWorkspace, "node_modules", "fixture", "内容"), "依赖")
+  await writeFile(join(privateWorkspace, ".gitignore"), "忽略的目录/\n")
+  await writeFile(join(privateWorkspace, "忽略的目录", "忽略.md"), "忽略")
+  await writeFile(projectFile, "关联项目的文件")
+  if (process.platform !== "win32") await symlink(projectFile, join(privateWorkspace, "链接文件"))
+  const codeWorkspace = join(run, "排期工作区")
+  for (const folder of ["src", "notes", "out"]) await mkdir(join(codeWorkspace, folder), { recursive: true })
+  const script = join(codeWorkspace, "src/check.cjs"), draft = join(codeWorkspace, "notes/draft.txt")
+  await writeFile(script, [
+    'const fs = require("node:fs")',
+    'const result = "副本已执行：" + fs.readFileSync("notes/draft.txt", "utf8")',
+    'fs.writeFileSync("out/check.txt", result)',
+    'fs.writeFileSync("notes/draft.txt", result)',
+    'console.log(result)'
+  ].join("\n"))
+  if (process.platform !== "win32") await chmod(script, 0o700)
+  await writeFile(draft, "周五三点")
+  const otherDirectory = join(run, "个人备忘目录"), otherFilename = "未选任务的备忘.txt"
+  await mkdir(otherDirectory)
+  await writeFile(join(otherDirectory, otherFilename), "个人备忘")
+  async function privateTask(operationId, title, goal, path) {
+    const work = await page.evaluate(async (input) => (await window.api.bots.works.create(input)).work,
+      {botId: bot.id, operationId, title, goal, workspace: {kind: "directory", path}})
+    await idle()
+    return work
+  }
+  const privateCodeTask = await privateTask("create-private-script", "排期脚本", "整理排期脚本与草稿", codeWorkspace)
+  const unselected = await privateTask("create-private-note", "个人备忘", "整理个人备忘", otherDirectory)
+  const filesOnly = process.env.BOT_GROUP_WORKSPACE_CASE === "files-only"
+  const receiptRows = [], nativeGroups = []
+  for (const [i, mode] of modes.entries()) {
+    await privateRow.click()
+    await appDetails.getByRole("button", { name: "招乎接入", exact: true }).click()
+    const dialog = page.getByRole("dialog")
+    await dialog.getByRole("radio", { name: "招乎群聊", exact: true }).check()
+    const historyChoice = dialog.getByRole("checkbox", { name: "带入之前的私聊记录", exact: true })
+    assert.equal(await historyChoice.isChecked(), false)
+    if (i && withHistory) await historyChoice.check()
+    const advanced = dialog.getByRole("button", { name: "高级选项", exact: true })
+    assert.equal(await advanced.getAttribute("aria-expanded"), "false")
+    assert.equal(await dialog.getByRole("checkbox", { name: "带入私聊工作空间" }).count(), 0)
+    const copyPrivate = filesOnly ? i === 0 : i === 1
+    const copyTasks = i === 1
+    if (copyPrivate) {
+      await advanced.click()
+      const checkbox = dialog.getByRole("checkbox", { name: "带入私聊工作空间", exact: true })
+      assert.equal(await checkbox.isChecked(), false)
+      await checkbox.check()
+    }
+    if (i === 1) {
+      await dialog.getByRole("button", { name: /选择独立任务/ }).click()
+      await dialog.getByRole("checkbox", { name: originalWork.title, exact: true }).check()
+      await dialog.getByRole("checkbox", { name: privateCodeTask.title, exact: true }).check()
+      assert.equal(await dialog.getByRole("checkbox", { name: unselected.title, exact: true }).isChecked(), false)
+      await dialog.getByText("任务和它的专用工作目录会一起复制到群里，之后可以接着做。", { exact: true }).waitFor()
+      if (copyPrivate) await dialog.getByText("复制私聊工作空间里的可见文件，供群里的 Bot 和任务使用。", { exact: true }).waitFor()
+      else {
+        assert.equal(await advanced.getAttribute("aria-expanded"), "false")
+        await dialog.getByText("有任务共用私聊工作空间。已交付附件会带入，其他文件可在「高级选项」中选择带入。", { exact: true }).waitFor()
+      }
+      await page.screenshot({ path: join(run, "group-choice.png"), animations: "disabled" })
+    }
+    await dialog.getByRole("button", { name: "复制接入指令", exact: true }).click()
+    await dialog.getByText("等待你在目标群发送", { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.__groupClipboard), bindings.get("demo-bind-" + (i + 1)).instruction)
+    const id = "demo-bind-" + (i + 1),
+      record = bindings.get(id)
+    assert(record && record.state === "pending")
+    const expectedFileCount = (copyTasks ? 2 : 0) + (copyPrivate ? 2 : 0)
+    if (expectedFileCount) await dialog.getByText("已准备 " + expectedFileCount + " 个工作空间文件，接入后可在群里使用。", { exact: true }).waitFor()
+    const codeText = (await dialog.innerText()).includes(record.instruction)
+    assert.ok(codeText)
+    if (copyPrivate) {
+      await writeFile(sourceFile, "指令生成后才改的原件")
+      await writeFile(join(privateWorkspace, "稍后新增.md"), "新文件")
+    }
+    if (copyTasks) {
+      await writeFile(draft, "私聊后来改成周六")
+      await page.evaluate(
+        async (id) =>
+          window.api.bots.send({
+            botId: id,
+            requestId: "private-after-code",
+            message: "生成指令后的私聊标记是海桐十七号。"
+          }),
+        bot.id
+      )
+      await idle()
+    }
+    record.state = "active"
+    record.conversationKey = "rehearsal-group-" + (i + 1)
+    record.peerLabel = mode.group
+    delete record.instruction
+    const active = await page.evaluate(
+      async (b) => (await window.api.bots.im.list(b)).items,
+      bot.id
+    )
+    const localBinding = active.find((x) => x.id === id)
+    assert.ok(localBinding && !localBinding.localError, JSON.stringify(localBinding))
+    assert.equal(localBinding.contextMode, "independent")
+    await dialog.getByText("已接入" + mode.group, { exact: true }).waitFor()
+    await dialog.getByRole("button", { name: "打开群对话", exact: true }).click()
+    await dialog.waitFor({ state: "hidden" })
+    const row = await page.evaluate(
+      async (id) =>
+        (await window.api.bots.snapshot()).imConversations.find((r) => r.bindingId === id),
+      id
+    )
+    assert.ok(row?.threadId)
+    nativeGroups.push(row)
+    assert.notEqual(row.threadId, bot.threadId)
+    assert.equal(row.projectId, null)
+    receiptRows.push({
+      group: mode.group,
+      mode: mode.mode,
+      sharesAppThread: row.threadId === bot.threadId,
+      project: row.projectId ? projectName : null
+    })
+    const works = await app.evaluate(
+      (_electron, args) => globalThis.__groupDemo.host.imConversationWorks(...args).items,
+      [bot.id, row.id]
+    )
+    assert.deepEqual(
+      works.map((w) => w.title).sort(),
+      i ? [originalWork.title, privateCodeTask.title].sort() : []
+    )
+    if (i) {
+      for (const original of [originalWork, privateCodeTask]) {
+        const copy = works.find(w => w.title === original.title)
+        assert.notEqual(copy.id, original.id)
+        assert.notEqual(copy.threadId, original.threadId)
+        assert.equal(copy.executionState, null)
+      }
+      copiedCodeTask = await page.evaluate(({ botId, workId }) => window.api.bots.works.get(botId, workId),
+        {botId: bot.id, workId: works.find(w => w.title === privateCodeTask.title).id})
+
+    }
+    receiptRows[i].copiedTasks = works.map((w) => w.title)
+    const packageRoot = join(profile, "bots", "workspaces", "mock-" + row.groupScopeId, "带入的文件")
+    const imported = join(packageRoot, "私聊工作空间")
+    assert.equal(localBinding.copiedWorkspaceFileCount, expectedFileCount || undefined)
+    if (copyPrivate) {
+      assert.deepEqual((await readdir(imported)).filter((n) => !n.startsWith(".")).sort(), ["资料", "附件.bin"].sort())
+      assert.deepEqual(await readdir(join(imported, "资料")), [filename])
+      assert.equal(await readFile(join(imported, "资料", filename), "utf8"), "生成指令时的清单")
+      assert.deepEqual(await readFile(join(imported, "附件.bin")), Buffer.from([0, 127, 255, 17]))
+      await writeFile(join(imported, "资料", filename), "群内的新版本")
+      await page.evaluate((b) => window.api.bots.im.list(b), bot.id)
+      assert.equal(await readFile(join(imported, "资料", filename), "utf8"), "群内的新版本")
+      assert.equal(await readFile(sourceFile, "utf8"), "指令生成后才改的原件")
+      await assert.rejects(lstat(join(imported, ".私聊隐藏")), { code: "ENOENT" })
+    } else {
+      await assert.rejects(lstat(imported), { code: "ENOENT" })
+    }
+    if (copyTasks) {
+      const codeRoot = copiedCodeTask.workspace.path
+      assert.equal(await realpath(join(codeRoot, "..")), await realpath(join(packageRoot, "任务工作空间")))
+      assert.equal(await readFile(join(codeRoot, "notes/draft.txt"), "utf8"), "周五三点")
+      assert.deepEqual(await readdir(join(codeRoot, "out")), [])
+      if (process.platform !== "win32") assert.ok((await lstat(join(codeRoot, "src/check.cjs"))).mode & 0o100)
+      const defaultWorkspace = works.find(w => w.title === originalWork.title).workspace.path
+      if (copyPrivate) assert.equal(await realpath(defaultWorkspace), await realpath(imported))
+      else {
+        assert.deepEqual(await readdir(defaultWorkspace), [])
+        const entries = await readdir(packageRoot, { recursive: true })
+        assert.ok(entries.every(entry => ![filename, "附件.bin", "稍后新增.md"].some(name => entry.endsWith(name))))
+      }
+    } else await assert.rejects(lstat(join(packageRoot, "任务工作空间")), {code:"ENOENT"})
+    if (!copyTasks && !copyPrivate) await assert.rejects(lstat(packageRoot), {code:"ENOENT"})
+    else assert.ok((await readdir(packageRoot, {recursive: true})).every(entry => !entry.endsWith(otherFilename)))
+    receiptRows[i].unselectedTaskFilesCopied = false
+    receiptRows[i].privateWorkspaceSelected = copyPrivate
+    receiptRows[i].workspaceFiles = copyPrivate ? ["资料/" + filename, "附件.bin"] : []
+    receiptRows[i].selectedTaskWorkspaceFiles = copyTasks ? ["src/check.cjs", "notes/draft.txt"] : []
+    console.log("群接入完成", mode.group, mode.mode, "任务数", works.length)
+  }
+  const askGroup = (b, eventId, seq, text) => {
+    sendFrame(peer, "BOT_EVENT", {
+      event: {
+        schemaVersion: 1,
+        eventId,
+        platformMessageId: "demo-msg-" + eventId,
+        principalId: principal,
+        conversationKey: b.conversationKey,
+        conversationSeq: seq,
+        message: { type: "text", text },
+        occurredAt: new Date().toISOString(),
+        lease: { id: "lease-" + eventId, expiresAt: new Date(Date.now() + 90000).toISOString() },
+        redelivered: false
+      },
+      route: {
+        bindingId: b.id,
+        botId: bot.id,
+        kind: "group",
+        label: b.label,
+        version: b.version,
+        senderId: "demo-member"
+      }
+    })
+  }
+  for (const [i, mode] of modes.entries()) {
+    const b = bindings.get("demo-bind-" + (i + 1))
+    await sidebar.getByRole("button", { name: "招乎群聊：" + mode.group, exact: true }).click()
+    const input = page.getByRole("textbox", { name: "发到「" + mode.group + "」", exact: true })
+    await input.fill(question)
+    await input.press("Enter")
+    const answer = i && withHistory ? timed : unknown
+    await until(
+      () =>
+        replies.some(
+          (r) => r.conversationKey === b.conversationKey && r.message.content === answer
+        ),
+      mode.group + " 收到彩排回答"
+    )
+    await idle()
+    const reply = replies.filter((r) => r.conversationKey === b.conversationKey)
+    assert.deepEqual(reply.map(r => r.message.content), ["来自 App 的消息\n\n" + question, answer])
+    const transcript = page.getByLabel(mode.group + "消息记录", { exact: true })
+    await transcript.getByText("我 · App", { exact: true }).waitFor()
+    assert.equal(await transcript.getByText(question, { exact: true }).count(), 1)
+    receiptRows[i].appQuestionSentOnce = true
+    const native = nativeGroups[i]
+    const workspace = await page.evaluate(async id => (await window.api.threads.get(id)).metadata.workspacePath, native.threadId)
+    assert.equal(await realpath(workspace), await realpath(join(profile, "bots", "workspaces", "mock-" + native.groupScopeId)))
+    receiptRows[i].checkedRunningWorkspace = true
+    receiptRows[i].answer = answer
+    console.log("收到原群回执", mode.group, answer)
+  }
+  assert.deepEqual(
+    modelCalls.filter((x) => x.question).map((x) => x.prior),
+    [false, withHistory]
+  )
+  assert.deepEqual(
+    modelCalls.filter((x) => x.question).map((x) => x.later),
+    [false, false]
+  )
+  assert.equal(replies.length, 4)
+  for (const [i, mode] of modes.entries()) {
+    await sidebar.getByRole("button", { name: "招乎群聊：" + mode.group, exact: true }).click()
+    const history = page.getByLabel(mode.group + "消息记录", { exact: true })
+    await history.getByText(question, { exact: true }).waitFor()
+    await history.getByText(receiptRows[i].answer, { exact: true }).waitFor()
+    const groupText = await history.innerText()
+    assert.ok(!groupText.includes(seed))
+    if (!(await groupDetails.isVisible()))
+      await page.getByRole("button", { name: "查看招乎群详情", exact: true }).click()
+    await groupDetails.getByText("招乎群聊 · 群专属对话", { exact: true }).waitFor()
+    await groupDetails
+      .getByRole("button", { name: "关联项目", exact: true })
+      .getByText("未关联", { exact: false })
+      .waitFor()
+    await page.screenshot({
+      path: join(run, i ? "copied.png" : "independent.png"),
+      animations: "disabled"
+    })
+  }
+  const firstGroup = bindings.get("demo-bind-1")
+  askGroup(firstGroup, "member-note", 1, groupMarker)
+  await until(() => replies.some(r => r.conversationKey === firstGroup.conversationKey &&
+    r.message.content === "已记下群里的校验编号。"), "招乎群成员的消息获得回复")
+  await idle()
+  for (const [i, mode] of modes.entries()) {
+    const binding = bindings.get("demo-bind-" + (i + 1))
+    await sidebar.getByRole("button", {name:"招乎群聊：" + mode.group, exact:true}).click()
+    const input = page.getByRole("textbox", {name:"发到「" + mode.group + "」", exact:true})
+    await input.fill(groupFollowUp)
+    await input.press("Enter")
+    const expected = i ? missingGroupMarker : "青竹二号。"
+    await until(() => replies.some(r => r.conversationKey === binding.conversationKey &&
+      r.message.content === expected), "在 App 追问当前群内的编号")
+    await idle()
+    assert.equal(replies.filter(r => r.conversationKey === binding.conversationKey &&
+      r.message.content === "来自 App 的消息\n\n" + groupFollowUp).length, 1)
+    receiptRows[i].crossChannelAnswer = expected
+    if (i === 0) {
+      const transcript = page.getByLabel(mode.group + "消息记录", {exact:true})
+      await transcript.getByText(expected, {exact:true}).waitFor()
+      await page.screenshot({path:join(run,"app-group-chat.png"),animations:"disabled"})
+    }
+  }
+  await privateRow.click()
+  assert.equal(await page.locator(".bots-conversation").getByText(groupMarker, {exact:true}).count(), 0)
+  assert.equal(
+    await page.locator(".bots-conversation").getByText(question, { exact: true }).count(),
+    0
+  )
+  await page.locator(".bots-conversation").getByText(seed, { exact: true }).waitFor()
+  await page.screenshot({ path: join(run, "app-main.png"), animations: "disabled" })
+  await sidebar.getByRole("button", { name: "招乎群聊：" + modes[1].group, exact: true }).click()
+
+  const chatDeliveries = replies.length
+  const group = bindings.get("demo-bind-2")
+  askGroup(group, "continue-script", 1, continueRequest)
+  const root = copiedCodeTask.workspace.path
+  let approval
+  await until(async () => {
+    approval = await page.evaluate(async id => (await window.api.sandbox.getPendingApprovals(id))
+      .find(a => a.operation === "execute" && a.command === "node src/check.cjs"), copiedCodeTask.threadId)
+    return approval
+  }, "群任务请求执行测试脚本")
+  assert.equal(await realpath(approval.cwd), await realpath(root))
+  await page.evaluate(a => window.api.sandbox.sendApprovalDecision({
+    requestId: a.id, type: "approve", tool_call_id: a.tool_call.id
+  }), approval)
+  await until(async () => (await readFile(join(root, "out/check.txt"), "utf8").catch(() => "")) === successMarker, "群内续办执行排期脚本")
+  await idle()
+  const native = await page.evaluate(async id => (await window.api.threads.get(id)).metadata.workspacePath, copiedCodeTask.threadId)
+  assert.equal(await realpath(native), await realpath(root))
+  assert.equal(await readFile(join(root, "notes/draft.txt"), "utf8"), successMarker)
+  assert.equal(await readFile(draft, "utf8"), "私聊后来改成周六")
+  await assert.rejects(lstat(join(codeWorkspace, "out/check.txt")), {code: "ENOENT"})
+  assert.equal(modelCalls.filter(row => row.tool === "execute").length, 1)
+  assert.ok(modelCalls.some(row => row.reply === successMarker), "模型未收到脚本的真实结果")
+  await until(() => replies.some(r => r.conversationKey === group.conversationKey && r.message.content.includes(successMarker)), "原群收到续办结果")
+  assert.ok(!replies.some(r => r.conversationKey !== group.conversationKey && r.message.content.includes(successMarker)))
+  receiptRows[1].approvedFixtureCommandOnce = true
+  receiptRows[1].continuedInCopiedWorkspace = true
+  receiptRows[1].groupResult = successMarker
+  const privateState = await page.evaluate(
+    async ({ botId, workId }) => {
+      const original = await window.api.bots.works.get(botId, workId)
+      const schedules = (await window.api.bots.snapshot()).schedules.filter(
+        (s) => s.botId === botId
+      )
+      return {
+        threadId: original.threadId,
+        scheduleWorkIds: schedules.map((s) => s.workId),
+        enabled: schedules.map((s) => s.enabled)
+      }
+    },
+    { botId: bot.id, workId: originalWork.id }
+  )
+  assert.equal(privateState.threadId, originalWork.threadId)
+  assert.deepEqual(privateState.scheduleWorkIds, [originalWork.id])
+  assert.deepEqual(privateState.enabled, [false])
+  const hostErrors = await app.evaluate(() => globalThis.__groupDemo.failures)
+  assert.deepEqual(hostErrors, [])
+  assert.deepEqual(errors, [])
+  await writeFile(
+    join(run, "result.json"),
+    JSON.stringify(
+      {
+        name,
+        seed,
+        question,
+        groups: receiptRows,
+        priorMessageInModelRequest: modelCalls.filter((x) => x.question).map((x) => x.prior),
+        laterPrivateMessageInModelRequest: modelCalls.filter((x) => x.question).map((x) => x.later),
+        chatDeliveries,
+        groupDeliveries: replies.length,
+        originalTaskKept: true,
+        privateSchedules: privateState.scheduleWorkIds.length,
+        groupSchedules: 0,
+        hostErrors
+      },
+      null,
+      2
+    )
+  )
+  console.log("演示完成")
+  await app.close()
+}
+main()
+  .catch(async (e) => {
+    console.error(e.stack)
+    if (page && !page.isClosed()) {
+      console.error("可见界面：", (await page.locator("body").innerText()).slice(-4400))
+      await page.screenshot({ path: join(run, "last-screen.png") }).catch(() => {})
+    }
+    console.error(
+      "模拟服务摘要",
+      JSON.stringify({
+        bindings: [...bindings.values()].map(({ instruction, ...b }) => b),
+        modelCalls,
+        replies: replies.map((r) => ({ key: r.conversationKey, text: r.message?.content })),
+        errors
+      })
+    )
+    if (app) await app.close().catch(() => {})
+    process.exitCode = 1
+  })
+  .finally(() => {
+    for (const s of gateway?.clients || []) s.terminate()
+    gateway?.close()
+    provider?.close()
+  })

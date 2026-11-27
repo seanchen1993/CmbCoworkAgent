@@ -49,14 +49,26 @@ export function BotProjectName({
 }
 export function BotContextBanner({ client, bot }: { client: BotClient; bot: BotDefinition }) {
   const context = bot.threadContext
+  const [separating, setSeparating] = useState(false)
+  const [error, setError] = useState("")
   if (!context || (!context.projectId && context.mode !== "reuse_bot_thread")) return null
   return (
     <div className="bot-context-banner">
       {context.mode === "reuse_bot_thread" && (
         <span>
-          与「{context.groupLabel}」共用上下文{context.connected ? "" : " · 群连接已断开"}
+          主对话与「{context.groupLabel}」共享{context.connected ? "" : " · 群连接已断开"}
         </span>
       )}
+      {context.mode === "reuse_bot_thread" && context.groupScopeId && client.im?.separateShared && (
+        <button className="bot-im-connect-link" disabled={separating} onClick={async () => {
+          setSeparating(true)
+          setError("")
+          try { await client.im!.separateShared!(bot.id, context.groupScopeId!) }
+          catch (cause) { setError(cause instanceof Error ? cause.message : "请稍后重试。") }
+          finally { setSeparating(false) }
+        }}>切换为独立群聊</button>
+      )}
+      {error && <span role="alert">{error}</span>}
       {context.projectId && (
         <span className="bot-context-tag">
           <Folder size={12} aria-hidden="true" />
@@ -183,8 +195,11 @@ export function BotContextProject({
       />
       <p>
         {independent
-          ? "应用到本群的后续对话。已有任务保留原项目。"
-          : "应用到当前对话，并作为新会话的默认项目。已有群会话和任务保留原项目。"}
+          ? "本群接下来的聊天和新任务会使用这个项目。"
+          : bot.threadContext?.mode === "reuse_bot_thread"
+            ? "主对话和共享这段对话的群会一起使用这个项目。"
+            : "主对话接下来的聊天和新任务会使用这个项目。"}
+        已有任务保留原项目。
       </p>
       {error && <p role="alert">{error}</p>}
       <div className="bot-context-actions">

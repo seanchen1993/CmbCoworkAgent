@@ -1,7 +1,7 @@
 import { insertGroupMention } from "./bot-group-mentions"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotClient, BotGroup } from "../../../shared/bots/contracts"
-import { groupDraftKey, sendGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
+import { groupDraftKey, sendGroupDraft, sendImGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
 
@@ -26,6 +26,23 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("durable group drafts", () => {
+  it("retries the same App post after a lost receipt without changing the other group's draft", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("回执未收到")).mockResolvedValue(undefined)
+    const client = {hostId:"local", im:{sendConversation:send}} as unknown as BotClient
+    const a = groupDraftKey("local","group-a"), b = groupDraftKey("local","group-b")
+    useBotGroupDrafts.getState().edit(a, { text:"群 A 的补充" })
+    useBotGroupDrafts.getState().edit(b, { text:"群 B 的草稿" })
+    await sendImGroupDraft(client, "bot", "group-a")
+    const first = send.mock.calls[0]
+    expect(useBotGroupDrafts.getState().drafts[a].text).toBe(first[3])
+    useBotGroupDrafts.setState({ drafts:{} })
+    for (const key of [a,b]) useBotGroupDrafts.getState().restore(key)
+    await sendImGroupDraft(client, "bot", "group-a")
+    expect(send.mock.calls[1]).toEqual(first)
+    expect(useBotGroupDrafts.getState().drafts[a].text).toBe("")
+    expect(useBotGroupDrafts.getState().drafts[b].text).toBe("群 B 的草稿")
+  })
+
   const file: FileAttachment = {
     filename: "source.csv",
     filePath: "/group/shared/source.csv",

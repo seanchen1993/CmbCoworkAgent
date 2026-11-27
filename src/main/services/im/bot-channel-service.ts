@@ -133,6 +133,13 @@ export class BotImChannelService {
     if (current) return current
     const epoch = this.epoch
     const run = (async () => {
+      const host = this.getHost()
+      const before = host.getBot(botId)
+      if (before.archived || before.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
+      await host.prepareGroupCopy(botId, key)
+      const current = host.getBot(botId)
+      if (current.archived || current.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
+      if (epoch !== this.epoch || principal !== this.identity()) throw new Error("连接已变化，请刷新绑定")
       const receipt = await this.client.botBindingCommand(
         { action: "create", kind: "group", botId, label: command.label },
         command.operationId
@@ -193,7 +200,8 @@ export class BotImChannelService {
             channelKey,
             binding.peerLabel || "招乎群聊",
             watermark,
-            install
+            install,
+            (threadId, scopeId, count) => host.installGroupWorkspace(bot.id, threadId, scopeId, count)
           )
         }
         if (target.watermark !== undefined)
@@ -213,8 +221,12 @@ export class BotImChannelService {
       for (const event of host.imGateway.active())
         if (event.bindingId === route.id) this.cancel(event)
     }
+    if (binding.state === "revoked" || binding.state === "expired") await host.discardPendingGroupCopy(route.id)
     return intention
-      ? { ...binding, contextMode: intention.target.mode, projectId: intention.target.projectId }
+      ? { ...binding, contextMode: intention.target.mode, projectId: intention.target.projectId,
+          ...(intention.target.copiedPrivateHistory !== undefined ? { copiedPrivateHistory: intention.target.copiedPrivateHistory } : {}),
+          ...(intention.target.copiedWorkCount !== undefined ? { copiedWorkCount: intention.target.copiedWorkCount } : {}),
+          ...(intention.target.copiedWorkspaceFileCount !== undefined ? { copiedWorkspaceFileCount: intention.target.copiedWorkspaceFileCount } : {}) }
       : binding
   }
   async replacementTargets(kind: "dm" | "group"): Promise<BotImBinding[]> {
@@ -273,6 +285,9 @@ export class BotImChannelService {
       const saved = host.threadContexts.saved(key, bot.id, choice)
       if (saved?.command) commandLabel = saved.command.label
       if (!saved) {
+        if (choice.mode === "copy_private_history") await host.preparePrivateHistory(bot)
+        if (choice.mode === "reuse_bot_thread")
+          throw new BotError("INVALID_INPUT", "新版接群使用独立对话，请重新选择群聊的开始方式。")
         const prev =
           choice.mode === "reconnect"
             ? botImScopeId(this.realm, principal, choice.previousBindingId)
@@ -281,19 +296,22 @@ export class BotImChannelService {
         const capture = (watermark?: string) => {
           if (epoch !== this.epoch || principal !== this.identity())
             throw new BotError("CONFLICT", "登录身份已变化，请重试。")
-          if (choice.mode !== "independent") host.threadContexts.assertIdle(bot.id, threadId, true)
-          return host.threadContexts.reserve(key, host.getBot(bot.id), choice, watermark, prev, {
+          if (choice.mode === "reconnect") host.threadContexts.assertIdle(bot.id, threadId, true)
+          const current = host.getBot(bot.id)
+          if (current.archived || current.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
+          return host.threadContexts.reserve(key, current, choice, watermark, prev, {
             operationId,
             label: bot.name.slice(0, 100)
-          })
+          }, "workIds" in choice ? () => host.groupChatCopy(current, choice.workIds, choice.includeTaskWorkspaces || choice.includeWorkspaceFiles) : undefined)
         }
-        if (choice.mode === "independent") {
-          await host.validateContextProject(
-            choice.projectId === undefined ? (bot.defaultProjectId ?? null) : choice.projectId,
-            true
-          )
-          capture()
-        } else await host.withContextTransition(bot, threadId, capture, true)
+        if (choice.mode !== "reconnect") capture()
+        else await host.withContextTransition(bot, threadId, capture, true)
+      }
+      if ("workIds" in choice || (choice.mode === "independent" && choice.includeWorkspaceFiles)) {
+        await host.prepareGroupCopy(bot.id, key)
+        const current = host.getBot(bot.id)
+        if (current.archived || current.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
+        if (epoch !== this.epoch || principal !== this.identity()) throw new Error("连接已变化，请刷新绑定")
       }
     }
     const value = await this.client.botBindingCommand(
@@ -528,6 +546,15 @@ export class BotImChannelService {
         return
       }
     }
+    const interactionReply = /^\/(?:回答|批准|拒绝|门禁批准|门禁拒绝|文字模式|停止托管运行|在当前会话继续托管|开启新会话继续托管)(?:\s|$)/u.test(wire.message.text.trim())
+    if (!receipt.taskId && receipt.state === "received" && !interactionReply) {
+      const main = host.getBot(payload.route.botId).threadContext
+      if (main?.mode === "reuse_bot_thread" && (payload.route.kind === "dm" ||
+          host.threadContexts.forBinding(payload.route.botId, receipt.bindingId)?.threadId === main.threadId)) {
+        await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
+        return
+      }
+    }
     try {
       await this.client.sendAcknowledgement({
         type: "received",
@@ -572,7 +599,7 @@ export class BotImChannelService {
       host.imGateway.settle(receipt.id, "active", undefined, expiry)
       if (
         !receipt.taskId &&
-        /^\/(?:回答|批准|拒绝|门禁批准|门禁拒绝|文字模式|停止托管运行|在当前会话继续托管|开启新会话继续托管)(?:\s|$)/u.test(wire.message.text.trim())
+        interactionReply
       ) {
         const { handleBotImInteractionCommand } = await import("./bot-interaction-command")
         await this.client.sendAcknowledgement({
@@ -803,7 +830,8 @@ export class BotImChannelService {
       const workspace = reply.workId
         ? host.getWork(reply.botId, reply.workId).workspace?.path
         : undefined
-      const text = botImReplyText(reply.text, reply.files, workspace ? [workspace] : [])
+      // An explicit desktop post is the user’s own text, including any paths they chose to send.
+      const text = reply.fromApp ? reply.text : botImReplyText(reply.text, reply.files, workspace ? [workspace] : [])
       const messages = text.trim()
         ? buildImProactiveReplies({
             // A retained pre-upgrade reply may already have an unredacted text receipt.
@@ -811,14 +839,14 @@ export class BotImChannelService {
             deliveryId: text === reply.text ? reply.id : `${reply.id}:public-text-v1`,
             conversationKey: registered.binding.conversationKey,
             text,
-            format: "markdown"
+            format: reply.fromApp ? "text" : "markdown"
           })
         : []
       for (const message of messages) {
         if (this.stopped || epoch !== this.epoch) throw new Error("IM 连接已变化")
         if (!host.mayDeliverImReply(reply.id)) return
         const markdown =
-          this.client.supportsMarkdownReplies?.() === true &&
+          !reply.fromApp && this.client.supportsMarkdownReplies?.() === true &&
           !this.usesTextReplies(registered.binding.conversationKey)
         const result = await submitFormattedImReply(this.client, {
           ...message,

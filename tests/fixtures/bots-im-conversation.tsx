@@ -36,6 +36,7 @@ const groups = [
     botId: bot.id,
     bindingId: "binding-a",
     threadId: "im-a",
+    projectId: null as string | null,
     title: "产品协作群",
     state: "active",
     connected: true,
@@ -100,6 +101,8 @@ const f = ((window as any).fixture = {
   schedules: [] as import("../../src/shared/bots/contracts").BotSchedule[],
   backgroundThreads: [] as string[],
   stoppedBackgroundThreads: [] as string[],
+  groupPosts: [] as {botId: string; id: string; requestId: string; text: string}[],
+  losePostReceipt: true,
   cancelled: [] as string[],
   hold: false,
   holdWork: false,
@@ -181,6 +184,17 @@ const memories: any[] = [
   }
 ]
 const client = {
+  features: {
+    projects: async () => [{ id: "qa", name: "质量项目" }],
+    list: async () => []
+  },
+  changeThreadProject: async (botId: string, _version: number, projectId: string | null, threadId: string) => {
+    const group = groups.find(item => item.botId === botId && item.threadId === threadId)
+    if (!group) throw new Error("找不到群对话")
+    group.projectId = projectId
+    f.calls.push(["changeThreadProject", threadId, projectId])
+    f.bump()
+  },
   browserPreview: async (scope: string) => {
     f.calls.push(["browser", scope])
     return { pages: [], pageId: null, image: null, generation: 1, control: "bot" }
@@ -280,6 +294,13 @@ const client = {
       if (!row || row.delivery.state !== "failed") throw Error("not retryable")
       row.delivery.state = "pending"
       f.bump()
+    },
+    sendConversation: async (botId: string, id: string, requestId: string, text: string) => {
+      f.groupPosts.push({botId, id, requestId, text})
+      if (f.losePostReceipt) {
+        f.losePostReceipt = false
+        throw new Error("发送回执未收到")
+      }
     },
     stopConversation: async (_bot: string, id: string) => {
       for (const task of f.tasks.filter(

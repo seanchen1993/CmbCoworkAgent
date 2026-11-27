@@ -22,6 +22,7 @@ import {
   projectWorkInputAttachment
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
+import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
 import { BotFeatureStore } from "./feature-store"
 import { BotWorkConversationJournal, OMIT_DERIVED_WORK_TITLE } from "./conversation-link-store"
@@ -44,7 +45,7 @@ import type {
 import type { BotMockSource } from "../../shared/bots/mock-channel"
 import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
-import { BotThreadContexts, readBotThreadContext } from "./thread-context"
+import { BotThreadContexts, readBotThreadContext, type BotGroupCopiedWork } from "./thread-context"
 import { BotMockChannelStore } from "./mock-channel-store"
 import { assertBotMockText, parseBotChannelSource } from "./mock-channel-validation"
 import { cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
@@ -838,7 +839,8 @@ export class BotStore {
         new BotThreadContexts(
           db,
           (sql, args) => this.rows(sql, args),
-          (body) => this.transaction(body)
+          (body) => this.transaction(body),
+          (botId, bindingId, work) => this.installCopiedGroupWork(botId, bindingId, work)
         )
     )
     this.features = new BotFeatureStore(
@@ -2042,7 +2044,7 @@ export class BotStore {
     return { bot, sourceThread, mockSource, desktopGroup, ids, mentions, fingerprint, commandId }
   }
   /** Only acknowledged packets for an already audience-authorized work can be described as published. */
-  publishedWorkDelivery(work: BotWorkSummary) {
+  private acknowledgedWorkPacket(work: BotWorkSummary) {
     if (!work.resultPublicationId || work.deletionPending || work.deletionCommitted) return undefined
     const review = this.workResultReview(work.id)
     if (!review) return undefined
@@ -2052,6 +2054,11 @@ export class BotStore {
       this.workCommandReceipt<BotWorkResultPublication>(`publication:${id}`, id)
     if (!packet || packet.botId !== work.botId || packet.workThreadId !== work.threadId ||
         (packet.responseMessageId ?? packet.id) !== work.resultPublicationId) return undefined
+    return packet
+  }
+  publishedWorkDelivery(work: BotWorkSummary) {
+    const packet = this.acknowledgedWorkPacket(work)
+    if (!packet) return undefined
     const batches = new Map<string, ReturnType<typeof this.im.fileStatuses>>()
     const files = packet.attachments.slice(0, 8).map(item => {
       const thread = item.owner?.threadId ?? work.threadId
@@ -2065,6 +2072,46 @@ export class BotStore {
         ...(status ? { imState: status.state } : {}) }
     })
     return { summary: (work.resultConclusion?.summary ?? packet.summary).slice(0, 400), files, fileCount: packet.attachments.length }
+  }
+  /** Resolve only live private tasks. A copied task receives fresh control, schedule and delivery ownership. */
+  privateWorkForGroup(bot: BotDefinition, id: string) {
+    const work = this.getWork(bot.id, id)
+    if (work.parentThreadId !== bot.threadId || work.audienceKey !== "desktop" ||
+        work.threadContext?.groupScopeId || work.deletionPending || work.deletionCommitted ||
+        !this.rows("SELECT 1 FROM bot_work_items WHERE id=? AND detached=0", [id]).length)
+      throw new BotError("CONFLICT", "只能带入这个 Bot 私聊里现有的任务。")
+    return work
+  }
+  captureGroupWork(bot: BotDefinition, id: string, captureDirectory = false): BotGroupCopiedWork {
+    const work = this.privateWorkForGroup(bot, id)
+    const packet = this.acknowledgedWorkPacket(work)
+    const start = "work-start-" + id
+    const admitted = this.inputProjections(bot.id, work.threadId, [start], [id], "reply").get(start)
+    const goal = typeof admitted === "string" ? cleanUserAttachmentContentForDisplay(admitted) :
+      admitted === null ? undefined : this.workPromptGoal(bot.id, id)
+    // Combined reviews may mention another task. Only this task's selected formal files travel.
+    const retained = packet?.attachments.filter(item => !item.owner || item.owner.workId === work.id).map(item => item.file)
+    const sourceWorkspace = captureDirectory && work.conversation
+      ? verifiedWorkResultThread(work).workspacePath
+      : work.workspace?.path
+    // A saved default is still the Bot's private workspace if the App data directory was moved.
+    const usesDefault = work.workspace?.kind === "default" && sourceWorkspace === work.workspace.path
+    return {
+      id: randomUUID(), title: work.title, goal: goal || work.title,
+      completed: work.state === "completed",
+      ...(packet ? { progress: work.resultConclusion?.unavailableDependency ? work.resultConclusion.summary : packet.summary } : {}),
+      ...(retained?.length ? { retained, retainedWorkspace: sourceWorkspace } : {}),
+      ...(captureDirectory && sourceWorkspace && !usesDefault ? { sourceWorkspace } : {})
+    }
+  }
+  private installCopiedGroupWork(botId: string, bindingId: string, work: BotGroupCopiedWork) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const id = work.id
+    const goal = [work.goal, work.progress && "此前已确认的进展：" + work.progress,
+      work.files?.length && "已带入的交付物：" + work.files.join("、")].filter(Boolean).join("\n\n")
+    this.insertWorkItem(id, botId, group.threadId, work.title, goal, { ...group.scope, desktopWorkId: id },
+      work.workspace ? { kind: "directory", path: work.workspace } : undefined)
+    if (work.completed) this.db.run("UPDATE bot_work_items SET state='completed' WHERE id=?", [id])
   }
   workCreationReceipt(
     input: CreateBotWorkInput,
@@ -4495,6 +4542,8 @@ export class BotStore {
       const context = work
         ? work.threadContext
         : this.contexts.get(bot.id, String(createdThread.thread_id))
+      if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
+        throw new BotError("CONFLICT", "请先在 Bot 主对话点击「切换为独立群聊」，再继续聊天。")
       if (
         context?.groupScopeId &&
         !work &&
@@ -10531,74 +10580,90 @@ export class BotStore {
         (!this.hasDirectUserRequest(taskId) && !this.profileContinuationRequest(taskId))
       )
         throw new BotError("CONFLICT", "请从私人主对话交办群消息")
-      const fingerprint = createHash("sha256")
-        .update(JSON.stringify([groupId, text]))
-        .digest("hex")
-      const previous = this.rows(
-        "SELECT * FROM bot_im_handoffs WHERE source_task_id=? AND call_id=?",
-        [taskId, callId]
-      )[0]
-      if (previous) {
-        if (previous.fingerprint !== fingerprint)
-          throw new BotError("CONFLICT", "此交办标识已用于另一条消息或群聊")
-        return JSON.parse(String(previous.receipt_json)) as {
-          groupId: string
-          groupSource: "zhaohu"
-          messageId: string
-          targetTaskId: string
-          botId: string
-          groupName: string
-          state: "queued"
-        }
-      }
-      const route = this.imGateway.binding(groupId)
-      if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
-        throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
-      const sender = this.getBot(parent.botId),
-        target = this.getBot(route.binding.botId)
-      if (
-        sender.archived ||
-        sender.deleting ||
-        target.archived ||
-        target.deleting ||
-        sender.hostId !== target.hostId
-      )
-        throw new BotError("CONFLICT", "群服务 Bot 已不可用")
-      if (!this.im.get(target.id, groupId).online)
-        throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
-      const group = this.desktopWorkGroup(target.id, groupId)
-      const id = randomUUID()
-      const source = parseBotChannelSource({
-        ...group.scope,
-        desktopMessageId: id
-      })
-      this.db.run(
-        "INSERT INTO bot_im_handoffs(id,source_task_id,call_id,fingerprint,source_json) VALUES(?,?,?,?,?)",
-        [id, taskId, callId, fingerprint, JSON.stringify(source)]
-      )
-      const message = `来自「${sender.name}」的交办：\n${text.trim()}`
-      const task = this.enqueue(
-        { botId: target.id, requestId: `im-handoff-${id}`, message },
-        { kind: "user" },
-        source
-      )
-      const receipt = {
-        groupId,
-        groupSource: "zhaohu" as const,
-        messageId: id,
-        targetTaskId: task.id,
-        botId: target.id,
-        groupName: route.binding.peerLabel || "招乎群聊",
-        state: "queued" as const
-      }
-      this.db.run("UPDATE bot_im_handoffs SET target_task_id=?,receipt_json=? WHERE id=?", [
-        task.id,
-        JSON.stringify(receipt),
-        id
-      ])
-      this.im.publishHandoff(task, message)
-      return receipt
+      return this.queueDesktopGroupMessage(this.getBot(parent.botId), taskId, callId, groupId, text, false)
     })
+  }
+
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string) {
+    if (typeof text !== "string" || !text.trim() || text.length > 30_000)
+      throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
+    return this.transaction(() => {
+      this.requireImGroup(botId, bindingId)
+      return this.queueDesktopGroupMessage(
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true
+      )
+    })
+  }
+
+  /** Freeze one destination and persist both the public post and the group's turn atomically. */
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean) {
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify([groupId, text]))
+      .digest("hex")
+    const previous = this.rows(
+      "SELECT * FROM bot_im_handoffs WHERE source_task_id=? AND call_id=?",
+      [taskId, callId]
+    )[0]
+    if (previous) {
+      if (previous.fingerprint !== fingerprint)
+        throw new BotError("CONFLICT", "此交办标识已用于另一条消息或群聊")
+      return JSON.parse(String(previous.receipt_json)) as {
+        groupId: string
+        groupSource: "zhaohu"
+        messageId: string
+        targetTaskId: string
+        botId: string
+        groupName: string
+        state: "queued"
+      }
+    }
+    const route = this.imGateway.binding(groupId)
+    if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
+      throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
+    const target = this.getBot(route.binding.botId)
+    if (
+      sender.archived || sender.deleting ||
+      target.archived ||
+      target.deleting ||
+      sender.hostId !== target.hostId
+    )
+      throw new BotError("CONFLICT", "群服务 Bot 已不可用")
+    if (!this.im.get(target.id, groupId).online)
+      throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
+    const group = this.desktopWorkGroup(target.id, groupId)
+    if (direct && group.threadId === target.threadId)
+      throw new BotError("CONFLICT", "请先在群接入设置里切换为独立群聊。")
+    const id = randomUUID()
+    const source = parseBotChannelSource({
+      ...group.scope,
+      desktopMessageId: id
+    })
+    this.db.run(
+      "INSERT INTO bot_im_handoffs(id,source_task_id,call_id,fingerprint,source_json) VALUES(?,?,?,?,?)",
+      [id, taskId, callId, fingerprint, JSON.stringify(source)]
+    )
+    const message = direct ? text.trim() : `来自「${sender.name}」的交办：\n${text.trim()}`
+    const task = this.enqueue(
+      { botId: target.id, requestId: `im-handoff-${id}`, message },
+      { kind: "user" },
+      source
+    )
+    const receipt = {
+      groupId,
+      groupSource: "zhaohu" as const,
+      messageId: id,
+      targetTaskId: task.id,
+      botId: target.id,
+      groupName: route.binding.peerLabel || "招乎群聊",
+      state: "queued" as const
+    }
+    this.db.run("UPDATE bot_im_handoffs SET target_task_id=?,receipt_json=? WHERE id=?", [
+      task.id,
+      JSON.stringify(receipt),
+      id
+    ])
+    this.im.publishDesktopMessage(task, message, direct ? "app_message" : "handoff")
+    return receipt
   }
 
   publishGroupMessage(

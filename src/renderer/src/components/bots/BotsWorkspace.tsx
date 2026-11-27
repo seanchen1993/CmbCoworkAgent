@@ -354,7 +354,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     if (snapshot) {
       useBotGroupDrafts.getState().prune(
         client.hostId,
-        snapshot.groups.map((group) => group.id)
+        [...snapshot.groups, ...(snapshot.imConversations ?? [])].map((group) => group.id)
       )
       try {
         pruneBotConversationDrafts(
@@ -365,7 +365,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
         // A future authoritative snapshot retries cleanup; editing remains available.
       }
     }
-  }, [client.hostId, snapshot?.groups, snapshot?.bots])
+  }, [client.hostId, snapshot?.groups, snapshot?.imConversations, snapshot?.bots])
   const view = useBotViewStore((state) => state.hosts[client.hostId] ?? DEFAULT_BOT_VIEW)
   const updateView = useCallback((patch: Partial<typeof view>) =>
     useBotViewStore.getState().update(client.hostId, patch), [client.hostId])
@@ -3022,11 +3022,13 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             bot={imBot}
             initialBindingId={imBindingId}
             onOpenSettings={() => useAppStore.getState().setShowCustomizeView(true, "robot")}
-            onOpenConversation={(bindingId) => {
-              const group = snapshot?.imConversations?.find(
-                (item) => item.botId === imBot.id && item.bindingId === bindingId
-              )
-              if (group) openImConversation(group.id)
+            onOpenConversation={async (bindingId) => {
+              const matches = (item: { botId: string; bindingId: string }) =>
+                item.botId === imBot.id && item.bindingId === bindingId
+              const group = snapshot?.imConversations?.find(matches) ??
+                (await client.snapshot()).imConversations?.find(matches)
+              if (!group) throw new Error("群对话正在同步，请稍后再打开。")
+              openImConversation(group.id)
             }}
             onClose={() => setImBot(null)}
             onOpenMain={() =>

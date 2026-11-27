@@ -1,8 +1,10 @@
 import { BotDeliveredFile } from "./BotDeliveredFile"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
+  UserRound,
   ArrowLeft,
   ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   Brain,
   MessageCircle,
@@ -28,6 +30,7 @@ import type {
 import type { BotImConversation as Conversation } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { EMPTY_GROUP_DRAFT, groupDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
 import { BotAvatar } from "./BotAvatar"
 import { useBotReadState } from "./use-bot-read-state"
@@ -74,6 +77,35 @@ function GroupAvatar({ small = false }: { small?: boolean }) {
   )
 }
 
+function ImGroupComposer({ client, conversation }: { client: BotClient; conversation: Conversation }) {
+  const key = groupDraftKey(client.hostId, conversation.id)
+  const draft = useBotGroupDrafts(state => state.drafts[key] ?? EMPTY_GROUP_DRAFT)
+  useEffect(() => useBotGroupDrafts.getState().restore(key), [key])
+  const label = `发到「${conversation.title}」`
+  const canSend = conversation.connected && !draft.sending && !!draft.text.trim()
+  const send = () => {
+    if (canSend) void sendImGroupDraft(client, conversation.botId, conversation.id)
+  }
+  return (
+    <form className="bot-group-composer bot-im-compose" aria-label={label}
+      onSubmit={event => { event.preventDefault(); send() }}>
+      <textarea rows={1} maxLength={30000} aria-label={label} placeholder={label}
+        value={draft.text} onChange={event => useBotGroupDrafts.getState().edit(key, { text: event.target.value })}
+        onKeyDown={event => {
+          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+            event.preventDefault()
+            send()
+          }
+        }} />
+      <button className="bot-group-send" type="submit" aria-label={`发送到${conversation.title}`} disabled={!canSend}>
+        {draft.sending ? <Loader2 size={17} className="animate-spin" /> : <ArrowUp size={18} />}
+      </button>
+      {(draft.error || draft.storageError) && <p role="alert">{draft.error || draft.storageError}</p>}
+      {!conversation.connected && <p role="status">连接招乎后即可发送。</p>}
+    </form>
+  )
+}
+
 export function BotImConversation({
   conversation,
   bot,
@@ -106,6 +138,8 @@ export function BotImConversation({
   const showExecutionDetails = useBotViewStore((state) =>
     Boolean(state.hosts[client.hostId]?.showExecutionDetails)
   )
+  const writableGroup = !!client.im?.sendConversation && conversation.state === "active" &&
+    !bot.archived && !bot.deleting && conversation.contextMode !== "reuse_bot_thread" && conversation.threadId !== bot.threadId
   const executionThreadId = showExecutionDetails ? conversation.threadId : undefined
   const executionReady = useThreadStateSelector(
     executionThreadId ?? null,
@@ -347,16 +381,17 @@ export function BotImConversation({
               key={executionThreadId}
               threadId={executionThreadId}
               surface="bot"
-              readOnlyReason="请在招乎群中继续交流；当前审批可在此处理。"
+              readOnlyReason="请使用群消息输入框。当前审批可在这里处理。"
               allowUserInputInReadOnly
               managedTurn={{
                 busy:
                   backgroundBusy || activeTasks.some((task) => task.threadId === executionThreadId),
                 cancel: stop,
+                composerReadOnlyReason: "群消息通过群输入框发送",
                 submit: async () => {
-                  throw new Error("请在招乎群中发送消息")
+                  throw new Error("请使用群消息输入框")
                 },
-                placeholder: "请在招乎群中发送消息"
+                placeholder: `发到「${conversation.title}」`
               }}
             />
           </BotConversationTools>
@@ -404,32 +439,34 @@ export function BotImConversation({
             <p>{loading ? "正在读取群消息…" : "群里的交流，会显示在这里"}</p>
             {!loading && (
               <span className="bot-im-empty-hint">
-                在招乎群中 @机器人发送消息后，记录会自动同步。
+                {writableGroup ? "在这里发消息，或在招乎群里 @Bot。" : "在招乎群中 @机器人发送消息后，记录会自动同步。"}
               </span>
             )}
           </div>
         )}
         {ordered.map((entry, i) => {
           let stateLabel = stateLabels[entry.state]
+          if (entry.fromApp && entry.state === "pending") stateLabel = "等待发送"
+          if (entry.fromApp && entry.state === "sending") stateLabel = "正在发送"
           if (entry.retrying) stateLabel = "正在重试发送"
-          else if (entry.kind === "bot" && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
+          else if ((entry.fromApp || entry.kind === "bot") && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
           const date = new Date(entry.createdAt).toLocaleDateString()
           const newDate =
             i === 0 || new Date(ordered[i - 1].createdAt).toLocaleDateString() !== date
           return (
             <div key={entry.id} data-im-message={entry.id}>
               {newDate && <div className="bot-message-date">{date}</div>}
-              <article className="bot-im-message" data-author={entry.kind}>
+              <article className="bot-im-message" data-author={entry.kind} data-from-app={entry.fromApp || undefined}>
                 <div className="bot-im-message-avatar">
                   {entry.kind === "bot" ? (
                     <BotAvatar color={bot.color} shape={bot.shape} size={26} />
-                  ) : (
+                  ) : entry.fromApp ? <UserRound size={19} strokeWidth={1.6} /> : (
                     <UsersRound size={19} strokeWidth={1.6} />
                   )}
                 </div>
                 <div className="bot-im-message-content">
                   <div className="bot-group-author">
-                    <span>{entry.kind === "bot" ? bot.name : "群成员"}</span>
+                    <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "群成员"}</span>
                     <time dateTime={new Date(entry.createdAt).toISOString()}>
                       {new Date(entry.createdAt).toLocaleTimeString([], {
                         hour: "2-digit",
@@ -439,7 +476,7 @@ export function BotImConversation({
                   </div>
                   {entry.text && (
                     <div className="bot-group-bubble bot-im-bubble">
-                      <ReactMarkdown
+                      {entry.fromApp ? <span className="bot-im-app-text">{entry.text}</span> : <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
                         components={{
                           a: ({ href, children }) =>
@@ -462,7 +499,7 @@ export function BotImConversation({
                         }}
                       >
                         {entry.text}
-                      </ReactMarkdown>
+                      </ReactMarkdown>}
                     </div>
                   )}
                   {entry.files?.length && entry.threadId ? (
@@ -530,14 +567,16 @@ export function BotImConversation({
           </button>
         </div>
       )}
+      {writableGroup ? <ImGroupComposer client={client} conversation={conversation} /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />
         <span>
           {conversation.state === "revoked"
             ? "接入已解除，历史消息仍可查看"
-            : "请在招乎群内 @机器人继续交流"}
+            : conversation.contextMode === "reuse_bot_thread" ? "切换为独立群聊后，即可在这里发送消息"
+            : bot.archived || bot.deleting ? "此 Bot 已停用，历史消息仍可查看" : "请在招乎群内 @机器人继续交流"}
         </span>
-      </footer>
+      </footer>)}
     </>
   )
 }
@@ -593,7 +632,7 @@ export function BotImConversationDetails({
       <div className="bot-profile bot-im-profile">
         <GroupAvatar />
         <h2 title={conversation.title}>{conversation.title}</h2>
-        <span className="bot-im-type-label">招乎群聊 · {conversation.contextMode === "reuse_bot_thread" ? "与 Bot 主对话共用上下文" : "独立上下文"}</span>
+        <span className="bot-im-type-label">招乎群聊 · {conversation.contextMode === "reuse_bot_thread" ? "与 App 主对话共享" : "群专属对话"}</span>
       </div>
       <Tabs value={view === "memory" ? "details" : view} onValueChange={tab => {
         if (tab === "computer" || tab === "details") setView(tab)
