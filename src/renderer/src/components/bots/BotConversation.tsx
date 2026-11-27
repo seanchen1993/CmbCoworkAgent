@@ -456,6 +456,7 @@ export function BotConversation({
   }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
+      independentWork: Boolean(work),
       allowedSkillNames: bot.allowedSkillNames,
       ...(work?.source && work.source.transport !== "im"
         ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }

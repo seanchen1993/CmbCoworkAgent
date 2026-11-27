@@ -47,6 +47,7 @@ interface RemoteApprovalRoute {
   principalId: string
   conversationKey: string
   threadId: string
+  workId?: string
   workspacePath: string
   prefix: string
   botEventId?: string
@@ -619,7 +620,16 @@ export class ImRemoteApprovalService {
             ? "处理后会同步更新 App 中的审批状态。"
             : "短码单次有效，在本轮等待期间一直可用。"
         ].join("\n")
-      : [`${route.prefix}需要在桌面确认`, presentation.detail, DESKTOP_ONLY_WAIT_NOTICE].join("\n")
+      : route.workId && presentation.operation === "git_commit" &&
+          registration.runtimeThreadId === route.threadId && registration.threadId === route.threadId
+        ? [
+            `${route.prefix}等待确认 Git 提交`,
+            "在 App 打开这项任务，可查看改动并确认提交。",
+            route.kind === "group"
+              ? "要跳过本次提交，请在群里 @Bot，说明这项任务接下来怎么做。"
+              : "要跳过本次提交，请告诉 Bot 这项任务接下来怎么做。"
+          ].join("\n")
+        : [`${route.prefix}需要在桌面确认`, presentation.detail, DESKTOP_ONLY_WAIT_NOTICE].join("\n")
     const replies = buildImProactiveReplies({
       deliveryId: `approval-request:${registration.request.id}`,
       conversationKey: route.conversationKey,

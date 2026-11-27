@@ -1,5 +1,6 @@
 import { tmpdir } from "node:os"
 import { afterEach, expect, it, vi } from "vitest"
+import type { RemoteImReplyV1 } from "../../../shared/im-gateway-contract"
 import type { ApprovalRequest } from "../../types"
 import { ApprovalDecisionBroker } from "../../agent/approval-decision-broker"
 import { botInteractionRoutes } from "./bot-interaction-route"
@@ -18,13 +19,13 @@ afterEach(() =>
     .forEach((cleanup) => cleanup())
 )
 
-function setup(cardAccepted = true, enabled = true, desktop = false) {
+function setup(cardAccepted = true, enabled = true, desktop = false, workId?: string) {
   const broker = new ApprovalDecisionBroker()
   let current = true
   const resolve = vi.fn()
   const record = vi.fn(async (input) => input)
   const remove = vi.fn(async () => {})
-  const enqueue = vi.fn(async () => [])
+  const enqueue = vi.fn(async (_replies: readonly RemoteImReplyV1[]) => [])
   const cards = {
     publish: vi.fn(async (_input: unknown) => (cardAccepted ? { interactionId: "card" } : null)),
     interactions: { findByRequestRef: () => ({ interactionId: "card", targetLabel: "Feature" }) },
@@ -45,6 +46,7 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
   const releaseTransport = botInteractionRoutes.setTransport(() => true)
   const releaseRoute = botInteractionRoutes.register({
     threadId: "stage",
+    workId,
     realm: "realm",
     principalId: "owner",
     conversationKey: "group",
@@ -86,6 +88,7 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
   return {
     service,
     broker,
+    request,
     register,
     resolve,
     record,
@@ -98,6 +101,24 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
     }
   }
 }
+
+it("tells the original group how to review or skip a task commit without issuing a remote approval code", async () => {
+  const ctx = setup(true, true, false, "work")
+  ctx.broker.register({
+    request: { ...ctx.request, operation: "git_commit" },
+    threadId: "stage",
+    runtimeThreadId: "stage",
+    resolve: ctx.resolve
+  })
+  await vi.waitFor(() => expect(ctx.enqueue).toHaveBeenCalledOnce())
+  const notice = JSON.stringify(ctx.enqueue.mock.calls[0])
+  expect(ctx.enqueue.mock.calls[0][0]).toEqual([expect.objectContaining({ conversationKey: "group" })])
+  expect(notice).toContain("在 App 打开这项任务")
+  expect(notice).toContain("@Bot")
+  expect(notice).not.toContain("/批准")
+  expect(ctx.cards.publish).not.toHaveBeenCalled()
+  expect(ctx.resolve).not.toHaveBeenCalled()
+})
 
 it("routes a project child approval to its group and applies one owner-checked card receipt", async () => {
   const ctx = setup()

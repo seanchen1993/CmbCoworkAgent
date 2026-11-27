@@ -655,7 +655,7 @@ export class ToolOrchestrator {
 
     if (decision.type !== "approve") {
       return {
-        output: "用户取消了本次提交（未选择任务卡片或已取消提交对话框）。",
+        output: decision.commitResult?.error ?? "用户取消了本次提交（未选择任务卡片或已取消提交对话框）。",
         exitCode: 1,
         truncated: false
       }

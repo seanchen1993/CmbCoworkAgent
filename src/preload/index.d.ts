@@ -1789,7 +1789,7 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: { worktreePath?: string; agentInitiated?: boolean }
+      options?: { worktreePath?: string; agentInitiated?: boolean; approvalRequestId?: string }
     ) => Promise<{
       success: boolean
       error?: string

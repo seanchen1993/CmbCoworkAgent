@@ -5082,6 +5082,8 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** The request is registered and visible to the UI. */
+  onApprovalPending?(request: ApprovalRequest): void
   onWaitStart(event: RuntimeInteractionWaitEvent): void | Promise<void>
   onWaitEnd(event: RuntimeInteractionWaitEvent): void | Promise<void>
 }
@@ -5600,7 +5602,17 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         request: req,
         threadId: approvalThreadId,
         runtimeThreadId: threadId,
-        resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
+        resolve: (decision) => {
+          resolveOnce(decision)
+          if (req.operation === "git_commit") {
+            for (const win of BrowserWindow.getAllWindows()) {
+              if (!win.isDestroyed() && !win.webContents.isDestroyed())
+                win.webContents.send(`approval:resolved:${approvalThreadId}`, {
+                  requestId: req.id, decision: decision.type === "approve" ? "approve" : "reject"
+                })
+            }
+          }
+        }
       })
       signal?.addEventListener("abort", onAbort, { once: true })
       if (signal?.aborted) {
@@ -5655,6 +5667,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       for (const win of BrowserWindow.getAllWindows()) {
         win.webContents.send(`approval:request:${approvalThreadId}`, req)
       }
+      options.interactionWaitHooks?.onApprovalPending?.(req)
     })
     if (!options.abortSignal?.aborted) {
       await options.interactionWaitHooks?.onWaitEnd(waitEvent)

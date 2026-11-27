@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CheckCircle2, GitCommitHorizontal, Loader2 } from "lucide-react"
-import { Dialog, DialogContent } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import {
   Select,
@@ -146,12 +146,6 @@ function UnifiedDiffView({ diff }: { diff: string }): React.JSX.Element {
   )
 }
 
-export interface AgentCommitOutcome {
-  success: boolean
-  commitMessage?: string
-  error?: string
-}
-
 export interface AgentGitRepositoryOption {
   path: string
   displayPath: string
@@ -159,8 +153,9 @@ export interface AgentGitRepositoryOption {
 }
 
 interface AgentGitCommitDialogProps {
-  /** The git_commit approval request, or null when no commit is pending. */
   open: boolean
+  requestId: string
+  independentWork?: boolean
   threadId: string
   workspacePath?: string | null
   /** Message the agent passed to `git commit -m`, used as the initial message. */
@@ -175,10 +170,7 @@ interface AgentGitCommitDialogProps {
   suggestedGitRepositories?: AgentGitRepositoryOption[]
   /** Where suggestedFilePaths came from. */
   suggestedFileSelectionSource?: "pathspec" | "staged"
-  /** Called after the commit succeeds; the parent resolves the approval with the result. */
-  onCommitted: (outcome: AgentCommitOutcome) => void
-  /** Called when the user cancels; the parent rejects the approval. */
-  onCancel: () => void
+  onDismiss: (emptySelectionError?: string) => void
 }
 
 /**
@@ -189,6 +181,8 @@ interface AgentGitCommitDialogProps {
  */
 export function AgentGitCommitDialog({
   open,
+  requestId,
+  independentWork = false,
   threadId,
   workspacePath,
   suggestedMessage,
@@ -197,8 +191,7 @@ export function AgentGitCommitDialog({
   suggestedGitWorktreePath,
   suggestedGitRepositories = [],
   suggestedFileSelectionSource,
-  onCommitted,
-  onCancel
+  onDismiss
 }: AgentGitCommitDialogProps): React.JSX.Element {
   const activeThreadIdRef = useRef(threadId)
   const diffListRequestIdRef = useRef(0)
@@ -470,13 +463,13 @@ export function AgentGitCommitDialog({
       return
     }
     emptySelectionResolvedRef.current = true
-    onCommitted({ success: false, error: AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE })
+    onDismiss(AGENT_COMMIT_NO_ELIGIBLE_FILES_MESSAGE)
   }, [
     diff,
     fileSelectionFailed,
     fileSelectionPending,
     initialFileSelectionSource,
-    onCommitted,
+    onDismiss,
     repositoryMissing,
     repositorySelectionRequired,
     selectedCommitFilePaths.length,
@@ -497,7 +490,7 @@ export function AgentGitCommitDialog({
         threadId,
         finalMessage,
         selectedCommitFilePaths,
-        { worktreePath: commitWorktreePath, agentInitiated: true }
+        { worktreePath: commitWorktreePath, agentInitiated: true, approvalRequestId: requestId }
       )
       if (!result.success) {
         setError(result.error || "提交失败")
@@ -506,7 +499,6 @@ export function AgentGitCommitDialog({
       }
       // Remember the card actually committed with for this workspace.
       persistNow(cardValue)
-      onCommitted({ success: true, commitMessage: finalMessage })
     } catch (e) {
       setError(e instanceof Error ? e.message : "提交失败")
       setRunning(false)
@@ -541,24 +533,31 @@ export function AgentGitCommitDialog({
   return (
     <Dialog
       open={open}
+      modal={!independentWork}
       onOpenChange={(next) => {
-        if (!next && !running) onCancel()
+        if (!next && !running) onDismiss()
       }}
     >
       <DialogContent
         ref={setDialogContent}
-        className="sm:max-w-2xl rounded-2xl border border-border bg-background p-0 shadow-xl flex max-h-[85vh] flex-col overflow-visible"
+        onInteractOutside={independentWork ? event => event.preventDefault() : undefined}
+        onOpenAutoFocus={event => {
+          if (independentWork && document.activeElement?.closest("textarea, [contenteditable=true]"))
+            event.preventDefault()
+        }}
+        className={cn("sm:max-w-2xl rounded-2xl border border-border bg-background p-0 shadow-xl flex max-h-[85vh] flex-col overflow-visible",
+          independentWork && "max-h-[70vh] top-[43%]")}
       >
         <div className="flex shrink-0 items-center gap-2 px-5 py-4 border-b border-border/70">
           <GitCommitHorizontal className="size-4 text-status-info" />
-          <div className="text-[16px] font-semibold">Agent 请求提交</div>
+          <DialogTitle className="text-[16px] font-semibold">Agent 请求提交</DialogTitle>
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto">
         <div className="rounded-xl border border-border/70 bg-muted/25 p-3 mx-4 mt-4 space-y-2">
-          <div className="text-xs text-muted-foreground">
-            Agent 想要提交当前工作区改动。请选择任务卡片并确认，将按 CMB 规范生成 commit message。
-          </div>
+          <DialogDescription className="text-xs text-muted-foreground">
+            请选择任务卡片并确认本次提交。{independentWork && "给这项任务发送新要求，会跳过尚未确认的提交。"}
+          </DialogDescription>
           {repositorySelectionRequired && (
             <div className="space-y-1.5 border-t border-border/60 pt-2">
               <div className="flex items-center justify-between text-xs">
@@ -869,7 +868,7 @@ export function AgentGitCommitDialog({
             variant="ghost"
             className="w-full h-9"
             disabled={running}
-            onClick={onCancel}
+            onClick={() => onDismiss()}
           >
             取消提交
           </Button>

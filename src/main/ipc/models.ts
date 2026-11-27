@@ -16,6 +16,7 @@ import { execFile, spawn } from "child_process"
 import { promisify } from "util"
 import { getWindowsSandboxMode } from "../storage"
 import { workflowRunManager } from "../agent/workflow/run-manager"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ModelConfig, Provider, WorkspaceSetParams, WorkspaceLoadParams } from "../types"
 import { isModelAvailable, isModelSelectable } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
@@ -5593,9 +5594,13 @@ export function registerModelHandlers(ipcMain: IpcMain): void {
         threadId: string
         message: string
         filePaths?: string[]
-        options?: { worktreePath?: string; agentInitiated?: boolean }
+        options?: { worktreePath?: string; agentInitiated?: boolean; approvalRequestId?: string }
       }
     ) => {
+      const claim = options?.agentInitiated
+        ? approvalDecisionBroker.claimGitCommit(threadId, options.approvalRequestId ?? "")
+        : null
+      if (options?.agentInitiated && !claim) return { success: false, error: "这次提交请求已关闭或正在处理。" }
       const preparation = prepareGitPanelWrite()
       let releaseWrite: (() => void) | undefined
       try {
@@ -5649,6 +5654,7 @@ export function registerModelHandlers(ipcMain: IpcMain): void {
         // - 存在路径：git add -- <path>
         // - 删除路径：git update-index --remove -- <path>
         // 详见 stageFilesForCommit 上方注释中的 Windows 兼容说明和完整命令案例。
+        if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
         const stagedPaths = await stageFilesForCommit(worktreePath, filesToCommit)
         logGitStep(
           threadId,
@@ -5666,6 +5672,7 @@ export function registerModelHandlers(ipcMain: IpcMain): void {
         } else {
           await runGit(worktreePath, ["commit", "-m", message])
         }
+        claim?.complete(message)
         let commitSha: string | undefined
         try {
           commitSha =
@@ -5769,6 +5776,7 @@ export function registerModelHandlers(ipcMain: IpcMain): void {
         )
         return { success: false, error: e instanceof Error ? e.message : "提交失败" }
       } finally {
+        claim?.release()
         releaseWrite?.()
         preparation.dispose()
       }

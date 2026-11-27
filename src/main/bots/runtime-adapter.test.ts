@@ -34,9 +34,10 @@ import type { BotMockExecution } from "../../shared/bots/mock-channel"
 import type { BotImBinding } from "../../shared/bots/im-channel"
 import type { BotImGatewayClient } from "../services/im/bot-channel-service"
 import type { BotFileCaptureReceipt, BotPeerDeliveryFiles, BotSelectedLocalFile } from "./tools"
-import type { UserInputRequest } from "../types"
+import type { ApprovalRequest, UserInputRequest } from "../types"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { LocalThreadRunLease } from "../agent/thread-run-lease"
-import { botContinuationMessageId, type BotStoppedTaskContext } from "./continuation"
+import { botContinuationMessageId, canSteerBotTask, type BotStoppedTaskContext } from "./continuation"
 import { inputAttachmentHash } from "./input-files"
 import { botAttachmentReceiptKey } from "./attachment-storage"
 import type { BotHistoricalDeliveryReference } from "./delivery-receipt"
@@ -5941,6 +5942,150 @@ describe("Bot steering uses the original runtime", () => {
     expect(fixture.steer).toHaveBeenCalledOnce()
     expect(fixture.answerQuestion).not.toHaveBeenCalled()
   })
+  it("keeps separate IM event receipts within the same bound work and audience", () => {
+    const group = {
+      transport: "im" as const,
+      bindingId: "binding",
+      conversationId: "room",
+      grantVersion: 2,
+      audienceKey: "im:room",
+      eventId: "first",
+      messageId: "m1",
+      senderId: "member"
+    }
+    const source: BotTask = {
+      ...task,
+      workId: "work",
+      mockSource: group,
+      origin: { kind: "work", sourceTaskId: "main" }
+    }
+    const next: BotTask = {
+      ...source,
+      id: "next",
+      origin: { kind: "work", sourceTaskId: "main", dispatch: "follow_up" },
+      mockSource: { ...group, eventId: "second", messageId: "m2" }
+    }
+    expect(canSteerBotTask(source, next)).toBe(true)
+    for (const change of [
+      { bindingId: "other" },
+      { grantVersion: 3 },
+      { conversationId: "other" },
+      { audienceKey: "im:other" },
+      { personal: true as const },
+      { transport: undefined }
+    ]) {
+      expect(canSteerBotTask(source, { ...next, mockSource: { ...group, ...change } })).toBe(false)
+    }
+    expect(canSteerBotTask(source, { ...next, mockSource: undefined })).toBe(false)
+    expect(canSteerBotTask(source, { ...next, workId: "other" })).toBe(false)
+  })
+  it.each([
+    "before",
+    "after",
+    "withdrawn",
+    "blocked",
+    "other-work",
+    "repair",
+    "selected-skill"
+  ] as const)(
+    "skips only this run's commit for a still-admitted work instruction (%s)",
+    async (timing) => {
+      const work: BotTask = {
+        ...task,
+        workId: "original",
+        origin: { kind: "work", sourceTaskId: "parent" }
+      }
+      fixture.activeLease.mockReturnValue({
+        threadId: task.threadId,
+        owner: "bot",
+        runId: task.id,
+        acquiredAt: "now"
+      })
+      let context!: AgentRunExecutionContext, finish!: () => void
+      fixture.start.mockImplementationOnce(async (_req, _delivery, ctx) => {
+        context = ctx
+        return {
+          completion: new Promise<void>((done) => {
+            finish = done
+          })
+        }
+      })
+      const lease = port().acquire(bot, work)!
+      const running = lease.execute(new AbortController().signal, vi.fn())
+      const resolve = vi.fn(),
+        other = vi.fn()
+      const commit: ApprovalRequest = {
+        id: "commit",
+        operation: "git_commit",
+        tool_call: { id: "tool", name: "execute", args: {} },
+        allowed_approval_types: ["approve", "reject"],
+        allowed_decisions: ["approve", "reject"],
+        cwd: "work",
+        safety_level: "needs_approval"
+      }
+      try {
+        await vi.waitFor(() => expect(context).toBeDefined())
+        const request = async (req: ApprovalRequest, settle: typeof resolve) => {
+          await context.interactionWaitHooks!.onWaitStart({
+            kind: "approval",
+            threadId: task.threadId,
+            id: req.id
+          })
+          approvalDecisionBroker.register({
+            request: req,
+            runtimeThreadId: task.threadId,
+            threadId: task.threadId,
+            resolve: settle
+          })
+          context.interactionWaitHooks!.onApprovalPending!(req)
+        }
+        const revision: BotTask = {
+          ...work,
+          id: "revision",
+          requestId: "new-input",
+          ...(timing === "other-work" ? { workId: "other" } : {}),
+          origin:
+            timing === "selected-skill"
+              ? {
+                  kind: "user",
+                  explicitSkill: { name: "review", path: "/catalog/review/SKILL.md" }
+                }
+              : {
+                  kind: "work",
+                  sourceTaskId: "parent",
+                  dispatch: timing === "repair" ? "repair" : "follow_up"
+                }
+        }
+        if (timing !== "before" && timing !== "withdrawn") await request(commit, resolve)
+        let allowed = true
+        fixture.steer.mockResolvedValue(
+          timing === "blocked" ? { queued: false, reason: "hook_blocked" } : { queued: true }
+        )
+        await lease.steer!(
+          revision,
+          () => true,
+          () => allowed
+        )
+        if (timing === "withdrawn") allowed = false
+        if (timing === "before" || timing === "withdrawn") await request(commit, resolve)
+        await request({ ...commit, id: "push", operation: "git_push" }, other)
+        if (["before", "after", "selected-skill"].includes(timing)) {
+          expect(resolve).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ type: "reject" })
+          )
+        } else expect(resolve).not.toHaveBeenCalled()
+        expect(other).not.toHaveBeenCalled()
+        if (timing === "selected-skill")
+          expect(fixture.steer.mock.calls[0][0].message.trustedExplicitSkill?.name).toBe("review")
+      } finally {
+        for (const id of ["commit", "push"]) approvalDecisionBroker.unregister(id)
+        context.onRunTerminated?.({ outcome: "success", code: "done" })
+        finish()
+        await running
+        lease.release()
+      }
+    }
+  )
   it("does not dismiss a question opened while a forwarded work input was being prepared", async () => {
     const source: BotTask = { ...task, workId: "work", origin: { kind: "work", sourceTaskId: "main" } }
     fixture.steer.mockImplementationOnce(async () => {
@@ -6714,6 +6859,7 @@ describe("Bot steering uses the original runtime", () => {
         content: addition.message,
         allowTrustedTransportSkillMarker: false,
         botCanDispatch: expect.any(Function),
+        onDiscarded: expect.any(Function),
         beforeInject: expect.any(Function)
       }
     })

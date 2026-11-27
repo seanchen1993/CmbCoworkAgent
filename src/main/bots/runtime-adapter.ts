@@ -21,6 +21,7 @@ import { lstatSync, realpathSync } from "node:fs"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { createThread, getThreadCore, updateThread } from "../db"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import {
   createManagedTransportAgentRunDelivery,
   announceManagedTurnUserMessage
@@ -101,7 +102,7 @@ import { isBotMemoryEnabled } from "./memory-policy"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isBotGroupPass } from "../../shared/bots/group-discussion"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
-import { botContinuationMessageId, canDeferBotTask, canSteerBotTask, canDeliverBotFeedback } from "./continuation"
+import { botContinuationMessageId, canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isWorkUserRevision, isImWorkReply, needsPendingCommitToSteer } from "./continuation"
 import { mergeBotDeliveryFiles, parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createBotGroupDeliveryCheck, createBotGroupMessageTool, createBotGroupListTool } from "./group-delivery"
 import { createBotIntroductionDeliveryCheck } from "./introduction-delivery"
@@ -729,6 +730,24 @@ export function createLocalBotRunPort(
       let transferredCommand = false
       let stopQuestionCapture = (): void => {}
       const approvalRequestIds = new Set<string>()
+      const pendingCommitInputs = new Map<string, () => boolean>()
+      const hasPendingWorkCommit = () => Boolean(task.workId && [...approvalRequestIds].some(id => {
+        const entry = approvalDecisionBroker.get(id)
+        return entry?.runtimeThreadId === task.threadId && entry.request.operation === "git_commit"
+      }))
+      const hasAcceptedWorkInput = () => {
+        if (!pendingCommitInputs.size) return false
+        const lease = getLocalThreadRunLease(task.threadId)
+        if (lease?.owner !== "bot" || lease.runId !== task.id) return false
+        if (task.mockSource?.transport === "im") {
+          try { getHost().mockExecution(task) } catch { return false }
+        }
+        for (const [id, allowed] of pendingCommitInputs) {
+          if (allowed()) return true
+          pendingCommitInputs.delete(id)
+        }
+        return false
+      }
       const isIntroduction = task.origin.kind === "introduction" && !task.mockSource && !task.workId
       let introductionQuestionId: string | undefined
       let introductionInputPending: (() => boolean) | undefined
@@ -756,6 +775,7 @@ export function createLocalBotRunPort(
       let releaseImInteraction: (() => void) | undefined
       return {
         approvalRequestIds,
+        hasPendingWorkCommit,
         notificationTerminal: () => runtimeCancelled ? { outcome: "error", code: "cancelled" } : terminal,
         skipIntroductionQuestion(stillPending) {
           if (!isIntroduction || supplementalMessages.size || !stillPending()) return false
@@ -802,7 +822,7 @@ export function createLocalBotRunPort(
         },
         async steer(message, beforeInject, stillAllowed = () => true) {
           if (superseded || dismissedQuestion || !stillAllowed()) return false
-          if (message.origin.kind === "user" && message.origin.explicitSkill) return false
+          if (needsPendingCommitToSteer(task, message) && !hasPendingWorkCommit()) return false
           if (canDeliverBotFeedback(task, message) && message.origin.kind === "bot") {
             // Peer data bypasses user prompt hooks, user-memory collection and
             // foreground-command yield. The original task remains the sole owner.
@@ -825,10 +845,10 @@ export function createLocalBotRunPort(
             JSON.parse(getThreadCore(task.threadId)?.metadata || "{}")).enabled) return false
           // The same audience can steer at a graph boundary. An unrelated peer or routine cannot.
           if (!canSteerBotTask(task, message)) return false
-          // Forwarding context is not an answer or a request to abandon the current turn.
-          // Keep it in the existing inbox until the original interaction is resolved.
-          if (message.origin.kind === "work" &&
-              (interactionWaits > 0 || getPendingUserInputForThread(task.threadId))) return false
+          const revision = isWorkUserRevision(message)
+          if ((message.origin.kind === "work" || isImWorkReply(message)) &&
+              (interactionWaits > 0 || getPendingUserInputForThread(task.threadId)) &&
+              !(revision && hasPendingWorkCommit())) return false
           if ((message.origin.kind === "user" || message.origin.kind === "work") && message.origin.inputFileIds?.length) {
             try {
               await getHost().verifyInputFilesForRun(task.id, message.id)
@@ -847,6 +867,8 @@ export function createLocalBotRunPort(
           const sourceInputs = message.origin.kind === "work" && message.origin.sourceContext
             ? getHost().workInputContext(message.id) : undefined
           const inputContext = sourceInputs ? botWorkInputPrompt(sourceInputs) : ""
+          const skill = sourceInputs?.explicitSkill ??
+            (message.origin.kind === "user" ? message.origin.explicitSkill : undefined)
           const literalMessage = literalBotSkillMarker(sourceInputs && message.origin.kind === "work"
             ? workRoutingMessage(message.message, message.origin.sourceContext?.routingNoteLength) : message.message)
           const browserPrefix = literalMessage.startsWith(BOT_BROWSER_PROMPT_PREFIX)
@@ -876,12 +898,14 @@ export function createLocalBotRunPort(
                   literalMessage.slice(browserPrefix.length)
                 : literalMessage) + inputContext,
               ...(mentionContext || inputContext ? { displayContent: literalMessage } : {}),
-              ...(sourceInputs?.explicitSkill ? { trustedExplicitSkill: sourceInputs.explicitSkill } : {}),
+              ...(skill ? { trustedExplicitSkill: skill } : {}),
               allowTrustedTransportSkillMarker: false,
+              ...(revision ? { onDiscarded: () => pendingCommitInputs.delete(message.id) } : {}),
               beforeInject: () => {
+                pendingCommitInputs.delete(message.id)
                 if (!beforeInject()) return false
                 injected = true
-                if (message.origin.kind === "user" || message.origin.kind === "work") reviewInputVersion++
+                if (message.origin.kind === "user" || message.origin.kind === "work" || isImWorkReply(message)) reviewInputVersion++
                 if (reviewOwned && getHost().workResultReviewActiveForExecution?.(task.id) === false)
                   reviewOwned = false
                 supplementalMessages.set(message.id, {
@@ -894,9 +918,14 @@ export function createLocalBotRunPort(
               }
             }
           })
+          if (revision && result.queued && !injected && stillAllowed()) {
+            pendingCommitInputs.set(message.id, stillAllowed)
+            for (const id of approvalRequestIds)
+              approvalDecisionBroker.skipGitCommitForInput(task.threadId, id, hasAcceptedWorkInput)
+          }
           // A waiting question blocks the graph from consuming its queued message.
           // Reuse the original empty/ignored answer only for this still-owned run.
-          if (message.origin.kind !== "work" && result.queued && !injected && stillAllowed()) {
+          if (message.origin.kind !== "work" && !isImWorkReply(message) && result.queued && !injected && stillAllowed()) {
             const lease = getLocalThreadRunLease(task.threadId)
             if (lease?.owner === "bot" && lease.runId === task.id) {
               const question = getPendingUserInputForThread(task.threadId)
@@ -914,6 +943,7 @@ export function createLocalBotRunPort(
           return result.queued
         },
         release() {
+          pendingCommitInputs.clear()
           approvalRequestIds.clear()
           releaseImInteraction?.()
           stopQuestionCapture()
@@ -1066,6 +1096,7 @@ export function createLocalBotRunPort(
               conversationKey: imBinding.binding.conversationKey,
               threadId: task.threadId,
               kind: imBinding.binding.kind,
+              ...(task.workId && (botTaskAcceptsUserInput(task) || isImWorkReply(task)) ? { workId: task.workId } : {}),
               prefix: `【${work?.title || bot.name}】`,
               ...botImCardRoute(imBinding.binding, imEvent?.payload.event.eventId),
               senderId:
@@ -1969,6 +2000,11 @@ export function createLocalBotRunPort(
                 },
                 allowDeferredUserInputRenderer: true,
                 interactionWaitHooks: {
+                  onApprovalPending: (request) => {
+                    if (!task.workId || request.operation !== "git_commit" || !approvalRequestIds.has(request.id)) return
+                    approvalDecisionBroker.skipGitCommitForInput(task.threadId, request.id, hasAcceptedWorkInput)
+                    if (approvalDecisionBroker.get(request.id)) getHost().onSteeringReady(task.id)
+                  },
                   onWaitStart: (event) => {
                     if (event.kind === "approval" && event.threadId === task.threadId) approvalRequestIds.add(event.id)
                     waiting(true)

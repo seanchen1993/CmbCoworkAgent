@@ -8023,9 +8023,15 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         )
         if (!isCurrentListenerEpoch()) return
         cancelledApprovalRequestIds.add(data.requestId)
-        updateThreadState(threadId, (state) => ({
-          ...removePendingApprovalByRequestId(state, data.requestId)
-        }))
+        updateThreadState(threadId, (state) => {
+          const commit = state.pendingApprovals.find(request =>
+            request.operation === "git_commit" && getPendingApprovalId(request) === data.requestId)
+          return {
+            ...removePendingApprovalByRequestId(state, data.requestId),
+            ...(commit?.tool_call.id ? { toolCallStates: upsertToolCallState(state.toolCallStates,
+              commit.tool_call.id, { status: data.decision === "approve" ? "completed" : "rejected" }) } : {})
+          }
+        })
       })
       const cleanupTimeout = window.api.sandbox.onApprovalTimeout(threadId, (data) => {
         console.warn(

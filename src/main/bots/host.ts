@@ -86,7 +86,7 @@ import { BotFeatureTurns } from "./feature-turns"
 import type { FeatureScope, FeatureTaskQuery } from "./feature-store"
 import type { BotFeatureTask } from "../../shared/bots/feature"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
-import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isRetryableNotificationTerminal } from "./continuation"
+import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { BackgroundCommandLifecycle } from "../agent/background-command-lifecycle"
@@ -108,6 +108,7 @@ export interface BotRunLease {
   notificationTerminal?(): AgentRunTerminal | undefined
   /** Approval IDs produced by this physical run's existing wait hook. */
   approvalRequestIds?: ReadonlySet<string>
+  hasPendingWorkCommit?(): boolean
   /** Reuse the active runtime's user-prompt pipeline; inbox remains queued until injection. */
   steer?(task: BotTask, beforeInject: () => boolean, stillAllowed?: () => boolean): Promise<boolean | { rejected: true }>
   /** Move past an obsolete group question without answering it or cancelling detached work. */
@@ -1611,6 +1612,10 @@ export class LocalBotHost {
   acceptImEvent(input: Omit<BotMockEvent, "simulation">) {
     this.requireRunning()
     const result = this.updateImState(() => this.store.im.inject({ ...input, simulation: true }))
+    if (result.taskId) {
+      const inputTask = this.store.getTask(result.taskId)
+      if (isImWorkReply(inputTask)) this.steerUserMessage(inputTask)
+    }
     this.wake()
     return result
   }
@@ -2872,21 +2877,29 @@ export class LocalBotHost {
         )
       )) return
     }
-    if (task.origin.kind === "user" && task.origin.explicitSkill) return
+    if (task.origin.kind === "user" && task.origin.explicitSkill && !task.workId) return
     const controlToken = task.workId ? this.store.workDispatchToken(task.id) : "bot"
     if (controlToken === null) return
-    const stillAllowed = () => !task.workId || this.store.workDispatchToken(task.id) === controlToken
+    const stillAllowed = () => {
+      if (!task.workId) return true
+      if (this.store.workDispatchToken(task.id) !== controlToken) return false
+      // Each IM event has its own permit. A follow-up cannot borrow the first event's lease.
+      if (task.mockSource?.transport === "im") {
+        try { this.mockExecution(task) } catch { return false }
+      }
+      return true
+    }
     const peerFeedback = task.origin.kind === "bot" && Boolean(task.origin.feedbackForTaskId)
     if (
       task.state !== "queued" ||
       (!peerFeedback && !["user", "group"].includes(task.origin.kind) &&
-        !(task.origin.kind === "work" && botTaskAcceptsUserInput(task)))
+        !(task.origin.kind === "work" && botTaskAcceptsUserInput(task)) && !isImWorkReply(task))
     )
       return
     const groupId = task.origin.kind === "group" ? task.origin.groupId : undefined
     // Forwarded context must not dismiss a background receipt's question or
     // preempt its model turn. It stays in the existing queue until lease release.
-    const backgroundRun = peerFeedback || task.origin.kind === "work" ? undefined : [...this.active.values()].find(
+    const backgroundRun = peerFeedback || task.origin.kind === "work" || isImWorkReply(task) ? undefined : [...this.active.values()].find(
       (candidate) =>
         candidate.botId === task.botId &&
         candidate.task.threadId === task.threadId &&
@@ -2914,6 +2927,8 @@ export class LocalBotHost {
       return
     }
     const run = [...this.active.values()].find((candidate) => canSteerBotTask(candidate.task, task) || canDeliverBotFeedback(candidate.task, task))
+    // Separate IM events and local skills join this run only to revise an open commit.
+    if (run && needsPendingCommitToSteer(run.task, task) && !run.lease.hasPendingWorkCommit?.()) return
     if (
       !run?.lease.steer ||
       !run.steeringReady ||
@@ -2979,7 +2994,7 @@ export class LocalBotHost {
     const run = this.active.get(taskId)
     if (
       !run ||
-      (!canDeferBotTask(run.task) && !botTaskAcceptsUserInput(run.task)) ||
+      (!canDeferBotTask(run.task) && !botTaskAcceptsUserInput(run.task) && !isImWorkReply(run.task)) ||
       run.controller.signal.aborted
     )
       return
