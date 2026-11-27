@@ -14,7 +14,8 @@ interface GitPushDialogProps {
   branch: string
   pendingCommits?: Array<{ hash: string; message: string; date: string }>
   onOpenChange: (open: boolean) => void
-  onSubmit: () => void
+  onCancelPush: () => void
+  onSubmit: (mode?: "terminal") => void
 }
 
 export function GitPushDialog({
@@ -25,6 +26,7 @@ export function GitPushDialog({
   branch,
   pendingCommits,
   onOpenChange,
+  onCancelPush,
   onSubmit
 }: GitPushDialogProps): React.JSX.Element | null {
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -220,7 +222,7 @@ export function GitPushDialog({
                 type="button"
                 className="w-full h-9"
                 disabled={running || submitDisabled || loading || noPushableCommits}
-                onClick={onSubmit}
+                onClick={() => onSubmit()}
               >
                 {running ? (
                   <>
@@ -242,8 +244,20 @@ export function GitPushDialog({
                 className="w-full h-9"
                 onClick={() => onOpenChange(false)}
               >
-                取消
+                {running ? "收起" : "取消"}
               </Button>
+              {running ? (
+                <Button type="button" variant="outline" onClick={onCancelPush}>取消推送</Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={submitDisabled || loading || noPushableCommits}
+                  onClick={() => onSubmit("terminal")}
+                >
+                  在交互终端推送
+                </Button>
+              )}
             </div>
           </div>
           <button

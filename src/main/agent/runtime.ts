@@ -594,8 +594,25 @@ export const pendingApprovals = new Map<
      * which workflow run is blocked on an approval — see hasPendingWorkflowApproval. */
     runtimeThreadId: string
     targetWebContentsIds: number[]
+    settlementSignal?: AbortSignal
+    pushRejectionSignal?: AbortSignal
   }
 >()
+
+export function createApprovalSettlement(operation: ApprovalRequest["operation"]) {
+  const settlement = new AbortController()
+  const rejection = operation === "git_push" ? new AbortController() : undefined
+  return {
+    settlementSignal: settlement.signal,
+    pushRejectionSignal: rejection?.signal,
+    settle(decision: ApprovalDecision) {
+      // Reporting a background authentication failure completes the chat approval.
+      // Only a rejection withdraws the user's right to recover that push later.
+      if (decision.type === "reject") rejection?.abort()
+      settlement.abort()
+    }
+  }
+}
 
 /**
  * True when any workflow subagent of `parentThreadId` is currently blocked on a
@@ -5701,6 +5718,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     await options.interactionWaitHooks?.onWaitStart(waitEvent)
     const decision = await new Promise<ApprovalDecision>((resolve) => {
       let settled = false
+      const settlement = createApprovalSettlement(req.operation)
       let attentionRaised = false
       let timeoutId: ReturnType<typeof setTimeout> | undefined
       const rejectDecision = (): ApprovalDecision => ({
@@ -5716,6 +5734,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         settled = true
         cleanup()
         pendingApprovals.delete(req.id)
+        settlement.settle(decision)
         approvalDecisionBroker.unregister(req.id)
         if (attentionRaised) {
           attentionRaised = false
@@ -5731,14 +5750,18 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       const rejectPending = (reason: "timeout" | "abort"): void => {
         if (pendingApprovals.has(req.id)) {
           console.warn(`[Orchestrator] approval request ${reason}: reqId=${req.id}`)
+          resolveOnce(rejectDecision())
           const channel =
             reason === "timeout"
               ? `approval:timeout:${approvalThreadId}`
               : `approval:cancel:${approvalThreadId}`
           for (const win of BrowserWindow.getAllWindows()) {
-            win.webContents.send(channel, { requestId: req.id, reason })
+            try {
+              win.webContents.send(channel, { requestId: req.id, reason })
+            } catch (error) {
+              console.warn("[Orchestrator] Could not notify window of approval cancellation", error)
+            }
           }
-          resolveOnce(rejectDecision())
         }
       }
 
@@ -5760,6 +5783,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
           resolveOnce(decision)
         },
         request: req,
+        settlementSignal: settlement.settlementSignal,
+        pushRejectionSignal: settlement.pushRejectionSignal,
         threadId: approvalThreadId,
         // The runtime's own thread (subagent `__wf_…` for a workflow leaf), so
         // hasPendingWorkflowApproval can tell which workflow run is blocked.

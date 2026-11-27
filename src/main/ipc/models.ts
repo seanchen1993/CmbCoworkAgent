@@ -40,7 +40,7 @@ import {
 import { forgetCoordinatorThreadState, getActiveAgentRunSettlement, hasActiveAgentRun } from "./agent"
 import { canRunSideThread, getSideThreadTeardown, hasRegisteredSideThread } from "./btw-chat"
 import { nowIsoLocal } from "../util/local-time"
-import { parseGitRemoteInfo } from "../utils/git-remote"
+import { gitRemoteUrlForTelemetry, parseGitRemoteInfo } from "../utils/git-remote"
 import {
   collectSkippedUntrackedGitPanelDirs,
   assertExactPanelFiles,
@@ -67,6 +67,15 @@ import {
   readWorkspaceFileScanPage
 } from "../workspace-file-scan/manager"
 import { currentGitReadSignal, throwIfGitReadCancelled } from "../services/git-read-context"
+import { redactPossiblyTruncatedSensitiveText } from "../log-redaction"
+import {
+  type PreparedGitPublication,
+  cancelRecoverableGitPush,
+  getGitPushRetryArgs,
+  runRecoverableGitPush
+} from "../services/git-push-recovery"
+import { backgroundGitPushOwner } from "../services/background-git-push"
+import type { GitPushRequest } from "../../shared/git-push-recovery"
 import { withoutGitRepositoryOverrides } from "../services/git-environment"
 import { prepareGitPanelWrite, type GitPanelWritePreparation } from "../services/git-worktree-write-gate"
 import { gitReadRequestCoordinator, type GitReadFamily } from "./git-read-request-coordinator"
@@ -96,7 +105,7 @@ import {
   executeTaskBoundGitCommit
 } from "../services/task-bound-git-commit"
 import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex } from "../services/task-commit-recovery"
-import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
 import { readCurrentTaskCommitBinding, readTaskCommitBinding } from "../services/task-commit-binding"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
@@ -1615,11 +1624,6 @@ const GIT_BASE_ENV: NodeJS.ProcessEnv = {
 // git 命令，于是表现为“后台不停弹出 Git for Windows 窗口”。统一隐藏子进程窗口。
 const GIT_SPAWN_OPTIONS = { windowsHide: true } as const
 
-function isGitLfsVersionHookError(error: unknown): boolean {
-  const text = getExecErrorText(error).toLowerCase()
-  return text.includes("git version >= 1.8.2 is required for git lfs")
-}
-
 async function addSafeDirectory(worktreePath: string): Promise<void> {
   const signal = currentGitReadSignal()
   throwIfGitReadCancelled(signal)
@@ -1695,38 +1699,6 @@ function reserveGitPanelWrite(
       timeoutMs: GIT_CONTEXT_QUERY_TIMEOUT_MS
     })
   )
-}
-
-async function runGitPushWithLfsCompat(
-  threadId: string,
-  worktreePath: string,
-  args: string[],
-  beforePush?: () => Promise<void>
-): Promise<string> {
-  try {
-    if (beforePush) await beforePush()
-    return await runGit(worktreePath, args)
-  } catch (error) {
-    if (!isGitLfsVersionHookError(error)) {
-      throw error
-    }
-
-    logGitStep(
-      threadId,
-      "push",
-      "检测到 Git LFS pre-push 版本误报，跳过 LFS pre-push hook 后重试一次"
-    )
-    if (beforePush) await beforePush()
-    return runGit(worktreePath, args, {
-      env: {
-        // Enterprise Windows Git setups can occasionally make the Git LFS hook
-        // fail to read `git --version` and report an empty version string. The
-        // normal push already failed before updating refs, so retry once without
-        // the LFS pre-push hook to keep non-LFS pushes from being blocked.
-        GIT_LFS_SKIP_PUSH: "1"
-      }
-    })
-  }
 }
 
 async function runGitWithLiteralPathspecs(
@@ -2112,61 +2084,28 @@ async function getPushabilitySnapshot(
   }
 }
 
-/**
- * Commit SHAs a push of `branch` will publish, computed BEFORE the push runs.
- *
- * Robust against the two ways the upstream-based snapshot misses commits for
- * adoption "pushed" marking:
- *   - first push of a branch (no `@{upstream}`, no `refs/remotes/origin/<branch>`),
- *     where `getPushabilitySnapshot` degrades to just the last commit;
- *   - `git push -u` advancing the upstream ref mid-flight, which empties an
- *     `@{upstream}..HEAD` range if it is read too late.
- *
- * `HEAD --not --remotes=origin` = commits reachable from HEAD but not already on
- * any origin tracking ref = exactly the to-be-published set, independent of
- * upstream config. Bounded to the adoption window and unioned with the snapshot
- * as a safety net. Marking extra SHAs that carry no adoption events is a harmless
- * ES no-op.
- */
 async function collectPublishedCommitShas(
   worktreePath: string,
-  branch: string,
-  baseCommit: string | null
+  publication: PreparedGitPublication
 ): Promise<string[]> {
+  const { remote, sourceSha, destination } = publication
   const sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()
-  const shas = new Set<string>()
-  try {
-    const out = await runGit(
-      worktreePath,
-      [
-        "rev-list",
-        "--no-merges",
-        "--max-count=1000",
-        `--since=${sinceIso}`,
-        "HEAD",
-        "--not",
-        "--remotes=origin"
-      ],
-      { silent: true }
-    )
-    for (const line of out.split("\n")) {
-      const sha = line.trim()
-      if (/^[0-9a-f]{40}$/i.test(sha)) shas.add(sha)
-    }
-  } catch {
-    // fall through to the upstream-based snapshot
-  }
-  try {
-    const snapshot = await getPushabilitySnapshot(worktreePath, branch, baseCommit, {
-      silent: true
-    })
-    for (const commit of snapshot.pendingCommits) {
-      if (/^[0-9a-f]{40}$/i.test(commit.hash)) shas.add(commit.hash)
-    }
-  } catch {
-    // snapshot is best-effort
-  }
-  return Array.from(shas)
+  const quiet = { silent: true, timeoutMs: GIT_CONTEXT_QUERY_TIMEOUT_MS }
+  const unpublished = [sourceSha, "--not", `--remotes=${remote}`, "--"]
+  const destinationTrackingRef = `refs/remotes/${remote}/${destination.slice("refs/heads/".length)}`
+  const [recent, branchCommits] = await Promise.all([
+    runGit(worktreePath, ["rev-list", "--no-merges", "--max-count=1000", `--since=${sinceIso}`,
+      ...unpublished], quiet),
+    // A first push has no destination tracking ref; include pending commits relative
+    // to all tracking refs of this remote, including commits outside the recent window.
+    runGit(worktreePath, ["rev-list", `--max-count=${GIT_PANEL_MAX_PENDING_COMMITS}`,
+      `${destinationTrackingRef}..${sourceSha}`, "--"], quiet).catch(() =>
+      runGit(worktreePath, ["rev-list", `--max-count=${GIT_PANEL_MAX_PENDING_COMMITS}`,
+        ...unpublished], quiet))
+  ])
+  return [...new Set((recent + "\n" + branchCommits).split(/\s+/).filter(
+    (sha) => /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(sha)
+  ))]
 }
 
 async function runWithConcurrency<T>(
@@ -2253,8 +2192,23 @@ async function pullAuthorizedBranch(
 const GIT_REBASE_CONFLICT_MESSAGE =
   "检测到代码冲突，已自动中止本次拉取。请前往 IDE 解决冲突后重试。冲突处理功能后续会上线，敬请期待。"
 
-const GIT_PUSH_REJECTED_NEEDS_PULL_MESSAGE =
-  "推送失败：远端已有新提交，请先 Pull 最新代码后再推送。如 Pull 过程中出现冲突，请前往 IDE 解决。冲突处理功能后续会上线，敬请期待。"
+function isGitPushRequest(value: unknown): value is GitPushRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const { operationId, retryId, mode } = value as GitPushRequest
+  return [operationId, retryId].every((id) =>
+    id === undefined || (typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+  ) && (mode === undefined || mode === "system" || mode === "terminal" || mode === "terminal-basic")
+}
+
+function gitPushParentHwnd(event: IpcMainInvokeEvent): string | undefined {
+  if (process.platform !== "win32") return undefined
+  const parent = BrowserWindow.fromWebContents(event.sender)
+  if (!parent || parent.isDestroyed()) return undefined
+  const handle = parent.getNativeWindowHandle()
+  if (handle.length === 8) return handle.readBigUInt64LE().toString()
+  if (handle.length === 4) return handle.readUInt32LE().toString()
+  return undefined
+}
 
 function isGitRebaseConflictError(error: unknown): boolean {
   const text = getExecErrorText(error).toLowerCase()
@@ -2265,18 +2219,6 @@ function isGitRebaseConflictError(error: unknown): boolean {
     text.includes("patch failed at") ||
     text.includes("resolve all conflicts manually") ||
     text.includes("could not apply")
-  )
-}
-
-function isGitPushRejectedNeedsPullError(error: unknown): boolean {
-  const text = getExecErrorText(error).toLowerCase()
-  return (
-    text.includes("non-fast-forward") ||
-    text.includes("fetch first") ||
-    text.includes("failed to push some refs") ||
-    text.includes("updates were rejected") ||
-    text.includes("tip of your current branch is behind") ||
-    text.includes("remote contains work that you do not have locally")
   )
 }
 
@@ -6567,13 +6509,52 @@ export function registerModelHandlers(
     }
   )
 
+  const claimedPushApprovals = new WeakSet<object>()
+  const cancelPushes = new Map<string, () => void>()
+  ipcMain.handle("workspace:cancelPushWorktree", (event, { threadId, operationId }) => {
+    if (!trustedTaskRenderer(event) || typeof threadId !== "string" || typeof operationId !== "string") return
+    cancelPushes.get(JSON.stringify([event.sender.id, threadId, operationId]))?.()
+  })
+
   ipcMain.handle(
     "workspace:pushWorktree",
     async (
       event,
-      { threadId, options }: { threadId: string; options?: GitPanelOperationOptions }
+      { threadId, options }: { threadId: string; options?: GitPanelPushOptions }
     ) => {
       logGitStep(threadId, "push", "开始推送流程")
+      const request = options?.pushRequest
+      if (request !== undefined && (!trustedTaskRenderer(event) || !isGitPushRequest(request))) {
+        return { success: false, error: "请在桌面任务窗口重新发起推送" }
+      }
+      const approvalId = options?.approvalRequestId
+      if (approvalId !== undefined && (typeof approvalId !== "string" || !approvalId ||
+          !trustedTaskRenderer(event) || !request || options?.panelRepository)) {
+        return { success: false, kind: "stale", error: "当前推送审批无效" }
+      }
+      const sender = event.sender
+      const owner = JSON.stringify([sender.id, threadId, approvalId ? ["approval", approvalId] : options?.panelRepository
+        ? ["authorized", options.panelBindingVersion, options.panelRevision]
+        : "workspace"])
+      const operationId = request?.operationId ?? randomUUID()
+      const key = JSON.stringify([sender.id, threadId, operationId])
+      if (cancelPushes.has(key)) return { success: false, kind: "busy", error: "推送正在进行" }
+      let cancelled = false
+      let senderGone = false
+      let settlement: AbortSignal | undefined
+      let pushRejection: AbortSignal | undefined
+      const cancel = () => {
+        cancelled = true
+        cancelRecoverableGitPush(owner, operationId, sender.id)
+      }
+      const invalidateSender = () => {
+        senderGone = true
+        cancel()
+      }
+      cancelPushes.set(key, cancel)
+      sender.once("destroyed", invalidateSender)
+      sender.once("render-process-gone", invalidateSender)
+      sender.once("did-navigate", invalidateSender)
       const steps: PushStepResult[] = []
       const preparation = prepareGitPanelWrite(options?.panelRepository ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
@@ -6611,19 +6592,6 @@ export function registerModelHandlers(
         // 若后续 push 失败，会把错误精确返回给用户处理（例如非 fast-forward）。
         steps.push({ step: "pull", status: "skipped", detail: "快速模式：跳过 pull --rebase" })
 
-        // Capture the to-be-published commits BEFORE the push and await it, so
-        // `git push -u` advancing the upstream ref mid-flight can't empty the set
-        // and first pushes with no upstream are still resolved (via
-        // `--not --remotes=origin`). If this still returns empty, the
-        // hook-independent push reconciler marks them on a later sweep.
-        const pushedCommitShasPromise = collectPublishedCommitShas(
-          worktreePath,
-          branch,
-          context.worktreeBaseCommit
-        ).catch((e) => {
-          console.warn("[GitPush] failed to capture published commit SHAs:", e)
-          return [] as string[]
-        })
         const pushPrepStartedAt = Date.now()
         const upstreamRef = await getConfiguredUpstreamRef(worktreePath, { silent: true })
         const useDefaultPush = shouldUseDefaultGitPush(upstreamRef, branch)
@@ -6635,53 +6603,101 @@ export function registerModelHandlers(
         const pushRef = currentBranch === null ? "HEAD" : `refs/heads/${currentBranch}`
         // Pin the external push to the reviewed commit and branch even when a native
         // checkout advances after confirmation or origin has custom push refspecs.
-        const pushArgs = authorized
-          ? ["-c", "remote.origin.mirror=false", "push", "--no-follow-tags", "origin", `${authorized.head}:${pushRef}`]
-          : useDefaultPush ? ["push"] : ["push", "-u", "origin", pushRef]
-        const pushLabel = authorized ? `push origin ${pushRef}` : useDefaultPush ? "push" : `push -u origin ${pushRef}`
-
-        // Step 2: Push
-        try {
-          logGitStep(threadId, "push", `执行 ${pushLabel}`)
-          const pushStartedAt = Date.now()
-          await runGitPushWithLfsCompat(threadId, worktreePath, pushArgs, authorized?.assertCurrent)
-          if (authorized && !useDefaultPush) {
-            // Pushing an object ID cannot establish upstream tracking through -u.
-            // The publication already succeeded even if tracking setup is unavailable.
-            try {
-              await authorized.assertCurrent()
-              await runGit(worktreePath, ["branch", "--set-upstream-to", `refs/remotes/origin/${branch}`, "--", branch])
-            } catch (cause) {
-              console.warn("[GitPush] could not set upstream after successful push:", cause)
-            }
+        const retryId = request?.retryId
+        const backgroundOwner = backgroundGitPushOwner(threadId)
+        const backgroundArgs = !authorized && !approvalId && retryId
+          ? await getGitPushRetryArgs(backgroundOwner, worktreePath, retryId)
+          : undefined
+        // A background auto-commit uses Git's configured push. When its first
+        // interactive recovery fails, the replacement token belongs to this window.
+        const savedArgs = backgroundArgs ?? (!authorized && retryId
+          ? await getGitPushRetryArgs(owner, worktreePath, retryId)
+          : undefined)
+        let approvedArgs: string[] | undefined
+        if (approvalId && !savedArgs) {
+          const { pendingApprovals } = await import("../agent/runtime")
+          const pending = pendingApprovals.get(approvalId)
+          const original = pending?.request
+          if (retryId || !pending || pending.threadId !== threadId ||
+              !pending.targetWebContentsIds.includes(sender.id) ||
+              original?.operation !== "git_push" || !original.gitPushArgs ||
+              !original.suggestedGitWorktreePath ||
+              path.relative(await fs.realpath(original.suggestedGitWorktreePath), worktreePath)) {
+            return { success: false, kind: "stale", error: "推送审批已结束，或仓库与审批不符" }
           }
-          const pushElapsedMs = Date.now() - pushStartedAt
-          logGitStep(threadId, "push", `${pushLabel} 成功，用时=${pushElapsedMs}ms`)
-          steps.push({ step: "push", status: "ok", detail: `${pushLabel} 成功` })
-        } catch (pushError) {
-          const detail = getExecErrorText(pushError)
-          if (detail.toLowerCase().includes("detected dubious ownership")) {
-            steps.push({ step: "push", status: "failed", detail: "Git safe.directory 校验失败" })
-            steps.push({ step: "final", status: "failed", detail: "流程中断：仓库权限校验失败" })
-            return {
-              success: false,
-              error: `Git 安全目录校验失败，请执行：git config --global --add safe.directory "${worktreePath}"`,
-              steps
-            }
+          if (claimedPushApprovals.has(pending) || pendingApprovals.get(approvalId) !== pending) {
+            return { success: false, kind: "stale", error: "推送审批已结束" }
           }
-          if (isGitPushRejectedNeedsPullError(pushError)) {
-            steps.push({ step: "push", status: "failed", detail: "远端已有新提交，需要先 Pull" })
-            steps.push({ step: "final", status: "failed", detail: "流程结束：push 被远端拒绝" })
-            return {
-              success: false,
-              error: GIT_PUSH_REJECTED_NEEDS_PULL_MESSAGE,
-              steps
-            }
-          }
-          steps.push({ step: "push", status: "failed", detail: detail || "push 失败" })
-          steps.push({ step: "final", status: "failed", detail: "流程结束：push 失败" })
-          return { success: false, error: detail || "推送失败", steps }
+          claimedPushApprovals.add(pending)
+          approvedArgs = original.gitPushArgs
+          pushRejection = pending.pushRejectionSignal
+          settlement = pending.settlementSignal
+          settlement?.addEventListener("abort", cancel, { once: true })
         }
+        const pushArgs = authorized
+          ? ["-c", "remote.origin.mirror=false", "push", "--no-follow-tags",
+              "origin", `${authorized.head}:${pushRef}`]
+          : approvedArgs ?? savedArgs ?? (useDefaultPush ? ["push"] : ["push", "-u", "origin", pushRef])
+        let prepared: { commitShas: string[]; branch: string; remoteUrl: string } | undefined
+        const pushLabel = authorized ? `push origin ${pushRef}` : pushArgs.join(" ")
+        logGitStep(threadId, "push", `执行 ${pushLabel}`)
+        const pushStartedAt = Date.now()
+        const assertCurrent = async (phase?: "verify") => {
+          const assertActive = () => {
+            if (senderGone || (cancelled && phase !== "verify")) {
+              throw new DOMException("已取消推送", "AbortError")
+            }
+          }
+          assertActive()
+          if (request && !trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口重新发起推送")
+          if (authorized) await authorized.assertCurrent()
+          else if (approvalId || retryId || request?.mode || phase === "verify") {
+            const current = await resolveThreadWorkspaceContext(threadId)
+            const checked = await resolveGitOperationTarget(current, worktreePath)
+            if ("error" in checked || path.relative(target.gitRoot, checked.gitRoot)) {
+              throw new Error("工作区或仓库已变化，请刷新后重新审核推送")
+            }
+          }
+          assertActive()
+        }
+        const outcome = await runRecoverableGitPush({
+          cwd: worktreePath,
+          args: pushArgs,
+          parentRepositoryOnly: !!authorized,
+          env: GIT_BASE_ENV,
+          owner,
+          retryOwner: backgroundArgs ? backgroundOwner : undefined,
+          pushRejection,
+          request: { ...request, operationId },
+          webContentsId: sender.id,
+          parentHwnd: request?.mode === "system" ? gitPushParentHwnd(event) : undefined,
+          assertCurrent,
+          onPrepared: async (publication) => {
+            prepared = {
+              commitShas: await collectPublishedCommitShas(worktreePath, publication).catch(() => []),
+              branch: publication.destination.slice("refs/heads/".length),
+              remoteUrl: gitRemoteUrlForTelemetry(publication.pushUrl)
+            }
+          },
+          lfsCompat: true
+        })
+        if (!outcome.success) {
+          const detail = outcome.error || "推送失败"
+          steps.push({ step: "push", status: "failed", detail })
+          steps.push({ step: "final", status: "failed", detail: "推送未完成" })
+          return { ...outcome, error: detail, steps }
+        }
+        if (authorized && !useDefaultPush) {
+          // A pinned SHA cannot establish upstream tracking through -u.
+          try {
+            await authorized.assertCurrent()
+            await runGit(worktreePath, ["branch", "--set-upstream-to", `refs/remotes/origin/${branch}`, "--", branch])
+          } catch {
+            console.warn("[GitPush] could not set upstream after successful push")
+          }
+        }
+        logGitStep(threadId, "push", `${pushLabel} 成功，用时=${Date.now() - pushStartedAt}ms`)
+        steps.push({ step: "push", status: "ok", detail: `${pushLabel} 成功` })
 
         steps.push({ step: "final", status: "ok", detail: "推送成功" })
         notifyWorkspaceFilesChanged(threadId, worktreePath, "meta")
@@ -6696,25 +6712,24 @@ export function registerModelHandlers(
         // Operational telemetry and code-adoption marking run in the background so
         // the user sees push success as soon as git push itself completes.
         void (async () => {
-          const pushedCommitShas = await pushedCommitShasPromise
           const pushOperationId = randomUUID()
           const pushedAt = nowIsoLocal()
-          let remoteUrl = ""
-          try {
-            remoteUrl = (
-              await runGit(worktreePath, ["remote", "get-url", "origin"], { silent: true })
-            ).trim()
-          } catch {
-            /* best-effort */
+          const operation = { repoPath: worktreePath, pushedAt, pushOperationId }
+          // A successful operation may publish several refs or endpoints. The hook
+          // reconciles adoption separately when we cannot attribute individual commits.
+          if (!prepared || outcome.confirmedDestination !== "refs/heads/" + prepared.branch) {
+            trackGitEventWithSkills("git.push.executed", threadId, operation)
+            return
           }
+          const { commitShas: pushedCommitShas, branch: publishedBranch, remoteUrl } = prepared
           const remoteInfo = parseGitRemoteInfo(remoteUrl)
           console.log(
-            `[GitPush] scheduling code adoption push marking: commitCount=${pushedCommitShas.length} shas=${pushedCommitShas.join(",")} branch=${branch}`
+            `[GitPush] scheduling code adoption push marking: commitCount=${pushedCommitShas.length} shas=${pushedCommitShas.join(",")} branch=${publishedBranch}`
           )
           scheduleMarkCodeAdoptionCommitsPushed({
             commitShas: pushedCommitShas,
             repoPath: worktreePath,
-            branch,
+            branch: publishedBranch,
             remoteUrl,
             repositoryName: remoteInfo?.repositoryName ?? "",
             repositoryFullName: remoteInfo?.repositoryFullName ?? "",
@@ -6725,17 +6740,15 @@ export function registerModelHandlers(
             pushOperationId
           })
           trackGitEventWithSkills("git.push.executed", threadId, {
-            repoPath: worktreePath,
-            branch,
+            ...operation,
+            branch: publishedBranch,
             remoteUrl,
             repositoryName: remoteInfo?.repositoryName ?? "",
             repositoryFullName: remoteInfo?.repositoryFullName ?? "",
             repositoryHost: remoteInfo?.repositoryHost ?? "",
             repositoryWebUrl: remoteInfo?.repositoryWebUrl ?? "",
             pushedCommitShas,
-            pushedCommitCount: pushedCommitShas.length,
-            pushedAt,
-            pushOperationId
+            pushedCommitCount: pushedCommitShas.length
           })
         })().catch((e) => {
           console.warn("[GitPush] background telemetry failed:", e)
@@ -6743,7 +6756,7 @@ export function registerModelHandlers(
 
         return { success: true, autoCommitted: false, steps }
       } catch (e) {
-        const detail = getExecErrorText(e)
+        const detail = redactPossiblyTruncatedSensitiveText(getExecErrorText(e))
         logGitStep(
           threadId,
           "push",
@@ -6756,6 +6769,11 @@ export function registerModelHandlers(
           steps
         }
       } finally {
+        settlement?.removeEventListener("abort", cancel)
+        cancelPushes.delete(key)
+        sender.removeListener("destroyed", invalidateSender)
+        sender.removeListener("render-process-gone", invalidateSender)
+        sender.removeListener("did-navigate", invalidateSender)
         releaseWrite?.()
         preparation.dispose()
       }

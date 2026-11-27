@@ -1,3 +1,5 @@
+import type { GitPushFailureKind } from "./git-push-recovery"
+
 export type AgentAutoCommitMode = "off" | "ask" | "always"
 export type AgentAutoCommitMessageStrategy = "template" | "prompt" | "diff"
 
@@ -23,6 +25,12 @@ export type AgentAutoCommitStatus =
   | "failed"
   | "needs_confirmation"
 
+export interface AutoCommitPushRecovery {
+  repoPath: string
+  retryId: string
+  kind?: GitPushFailureKind
+}
+
 export interface AgentAutoCommitRepoResult {
   repoPath: string
   displayPath: string
@@ -36,6 +44,7 @@ export interface AgentAutoCommitRepoResult {
   reasons?: string[]
   pushed?: boolean
   pushError?: string
+  pushRecovery?: AutoCommitPushRecovery
 }
 
 export interface AgentAutoCommitResult {
@@ -51,6 +60,7 @@ export interface AgentAutoCommitResult {
   pushed?: boolean
   /** Error message from the push attempt, if it failed. Commit still succeeded. */
   pushError?: string
+  pushRecovery?: AutoCommitPushRecovery
   /** Per-repository result for a workspace that contains multiple Git repositories. */
   repoResults?: AgentAutoCommitRepoResult[]
 }

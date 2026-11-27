@@ -20,7 +20,11 @@ function collectStringArguments(
   function visit(node: ts.Node): void {
     if (ts.isCallExpression(node) && matchesCall(node)) {
       const firstArgument = node.arguments[0]
-      values.push(firstArgument && ts.isStringLiteral(firstArgument) ? firstArgument.text : null)
+      values.push(
+        firstArgument && ts.isStringLiteral(firstArgument)
+          ? firstArgument.text
+          : (firstArgument?.getText(source).replace(/\s+/g, " ") ?? null)
+      )
     }
     ts.forEachChild(node, visit)
   }
@@ -62,12 +66,24 @@ describe("Git IPC command surface", () => {
         (call) => ts.isIdentifier(call.expression) && call.expression.text === "spawn",
         runner
       )
-    ).toEqual(["git"])
+    ).toEqual(["executable"])
+    const declarations: string[] = []
+    function inspect(node: ts.Node): void {
+      if (ts.isVariableDeclaration(node) && node.name.getText(runner) === "executable") {
+        declarations.push(node.initializer?.getText(runner) ?? "")
+      }
+      ts.forEachChild(node, inspect)
+    }
+    inspect(runner)
+    expect(declarations).toEqual(['trusted ? await resolvePrivateGitExecutable(cwd!) : "git"'])
     expect(
       collectStringArguments(
         (call) => ts.isIdentifier(call.expression) && call.expression.text === "execFile",
         runner
       )
-    ).toEqual(["powershell.exe", "taskkill"])
+    ).toEqual([
+      'trusted ? path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe"',
+      'trusted ? path.join(system32, "taskkill.exe") : "taskkill"'
+    ])
   })
 })

@@ -11,6 +11,7 @@ import {
   getAgentAutoCommitSettings,
   saveAgentAutoCommitWorkspaceCard
 } from "../storage"
+import { pushAutoCommit } from "./background-git-push"
 import { trackEvent } from "./event-reporter"
 import { captureStagedSnapshotsForCommit, measureForCommit } from "./adoption-tracker"
 import { markInAppCommitProcessed } from "./git-hook-service"
@@ -936,17 +937,7 @@ async function executeRepositoryAutoCommitPlan(params: {
     }
     trackAutoCommit(threadId, repo.repoPath, candidateFiles, commitHash)
 
-    let pushed: boolean | undefined
-    let pushError: string | undefined
-    if (settings.push) {
-      try {
-        await runGit(repo.repoPath, ["push"])
-        pushed = true
-      } catch (error) {
-        pushed = false
-        pushError = getExecErrorText(error) || "推送失败"
-      }
-    }
+    const push = settings.push ? await pushAutoCommit(threadId, repo.repoPath, GIT_BASE_ENV) : {}
 
     return {
       repoPath: repo.repoPath,
@@ -957,8 +948,7 @@ async function executeRepositoryAutoCommitPlan(params: {
       committedFiles: candidateFiles,
       skippedFiles,
       warnings,
-      ...(pushed !== undefined ? { pushed } : {}),
-      ...(pushError ? { pushError } : {})
+      ...push
     }
   } catch (error) {
     return {
@@ -1396,21 +1386,8 @@ export async function maybeAutoCommitAfterAgentRun({
       notifyWorkspaceFilesChanged(threadId, workspacePath)
       trackAutoCommit(threadId, workspacePath, candidateFiles, commitHash)
 
-      let pushed: boolean | undefined
-      let pushError: string | undefined
-      if (settings.push) {
-        try {
-          await runGit(workspacePath, ["push"])
-          pushed = true
-        } catch (error) {
-          // Commit already succeeded — don't roll it back. Report push failure as
-          // a partial outcome so the user can retry manually.
-          pushed = false
-          pushError = getExecErrorText(error) || "推送失败"
-        }
-      }
-
-      const successMessage = pushed
+      const push = settings.push ? await pushAutoCommit(threadId, workspacePath, GIT_BASE_ENV) : {}
+      const successMessage = push.pushed
         ? `自动提交并推送成功：${candidateFiles.length} 个文件`
         : settings.push
           ? `自动提交成功（推送失败）：${candidateFiles.length} 个文件`
@@ -1423,8 +1400,7 @@ export async function maybeAutoCommitAfterAgentRun({
         committedFiles: candidateFiles,
         skippedFiles,
         warnings,
-        ...(pushed !== undefined ? { pushed } : {}),
-        ...(pushError ? { pushError } : {})
+        ...push
       }
     } catch (error) {
       return {
