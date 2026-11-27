@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,6 +8,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { buildGitPanelDiffState, buildGitPanelFileDiffState, registerModelHandlers } from "./models"
 import { prepareGitPanelWrite } from "../services/git-worktree-write-gate"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
+import * as recovery from "../services/git-push-recovery"
+import * as gitProcess from "../services/git-graph-process"
+import { ApprovalDecisionBroker } from "../agent/approval-decision-broker"
+import type { ApprovalRequest } from "../types"
 import { resolveGitOperationPath } from "../services/git-repository-discovery"
 
 const mock = vi.hoisted(() => ({
@@ -20,7 +25,7 @@ const mock = vi.hoisted(() => ({
 }))
 vi.mock("electron", () => ({
   app: { getPath: () => tmpdir(), getName: () => "test", getVersion: () => "test" },
-  BrowserWindow: { getAllWindows: () => [] },
+  BrowserWindow: { getAllWindows: () => [], fromWebContents: () => null },
   dialog: {},
   ipcMain: { handle: vi.fn(), on: vi.fn() }
 }))
@@ -98,7 +103,7 @@ beforeEach(() => {
 afterAll(() => rmSync(container, { recursive: true, force: true }))
 
 describe("Git panel task repository reads", { timeout: 30_000 }, () => {
-  const event = { sender: { id: 77, once: vi.fn() } } as unknown as IpcMainInvokeEvent
+  const event = { sender: Object.assign(new EventEmitter(), { id: 77 }) } as unknown as IpcMainInvokeEvent
   const repository = { worktreePath: target, panelRepository: true }
   function invoke(
     name: string,
@@ -301,6 +306,322 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(await invoke("getGitPanelMeta", { options: repository })).toMatchObject({ success: false })
   })
 
+  it.each([
+    { refspec: "HEAD:review", destination: "refs/heads/review" },
+    { refspec: "HEAD:refs/heads/review", destination: "refs/heads/review" },
+    { refspec: "HEAD:review", destination: "refs/tags/review" }
+  ])("publishes only the approved fork refspec $refspec resolving to $destination and rejects replay", async ({ refspec, destination }) => {
+    const { pendingApprovals } = await import("../agent/runtime")
+    const { extractApprovedGitPushArgs } = await import("../agent/exec-policy")
+    const repo = mkdtempSync(path.join(container, "approval-repo-"))
+    const origin = mkdtempSync(path.join(container, "approval-origin-"))
+    const fork = mkdtempSync(path.join(container, "approval-fork-"))
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "-c", "user.name=test", "-c", "user.email=test@invalid.example",
+      "commit", "--allow-empty", "-qm", "approved change")
+    for (const [name, remote] of [["origin", origin], ["fork", fork]]) {
+      git(remote, "init", "-q", "--bare")
+      git(repo, "remote", "add", name, remote)
+    }
+    const isTag = destination.startsWith("refs/tags/")
+    if (isTag) git(repo, "push", "-q", "fork", "HEAD:" + destination)
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    const command = "git push fork " + refspec
+    const adoption = await import("../services/code-adoption-push-updater")
+    const mark = vi.spyOn(adoption, "scheduleMarkCodeAdoptionCommitsPushed").mockImplementation(() => {})
+    const id = "approval-1"
+    pendingApprovals.set(id, {
+      threadId: "task", runtimeThreadId: "task", targetWebContentsIds: [77], resolve: vi.fn(),
+      request: { id, operation: "git_push", command, cwd: repo, suggestedGitWorktreePath: repo,
+        allowed_decisions: ["approve", "reject"], allowed_approval_types: ["approve", "reject"],
+        safety_level: "needs_approval", tool_call: { id, name: "execute", args: { command } },
+        gitPushArgs: extractApprovedGitPushArgs(command)! }
+    })
+    try {
+      const fields = { options: { worktreePath: repo, approvalRequestId: id, pushRequest: {} } }
+      expect(await invoke("pushWorktree", fields)).toMatchObject({ success: true })
+      expect(git(fork, "rev-parse", destination)).toBe(git(repo, "rev-parse", "HEAD"))
+      expect(git(origin, "for-each-ref")).toBe("")
+      if (isTag) {
+        expect(git(fork, "for-each-ref", "refs/heads/review")).toBe("")
+        expect(mark).not.toHaveBeenCalled()
+      } else {
+        expect(mark).toHaveBeenCalledWith(expect.objectContaining({
+          branch: "review", commitShas: [git(repo, "rev-parse", "HEAD")]
+        }))
+      }
+      expect(await invoke("pushWorktree", fields)).toMatchObject({ success: false, kind: "stale" })
+    } finally {
+      pendingApprovals.delete(id)
+      mark.mockRestore()
+    }
+  })
+
+  it.each(["reject before retry", "reject during retry", "background error"] as const)(
+    "honors chat approval settlement across credential retries: %s",
+    async (scenario) => {
+      const { pendingApprovals, createApprovalSettlement } = await import("../agent/runtime")
+      const repo = mkdtempSync(path.join(container, "chat-retry-"))
+      const bare = mkdtempSync(path.join(container, "chat-remote-"))
+      git(repo, "init", "-q", "-b", "main")
+      git(repo, "-c", "user.name=test", "-c", "user.email=test@invalid.example",
+        "commit", "--allow-empty", "-qm", "approved change")
+      git(bare, "init", "--bare", "-q")
+      git(repo, "remote", "add", "fork", bare)
+      mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+
+      const id = "chat-retry-" + scenario
+      const args = ["push", "fork", "HEAD:refs/heads/review"]
+      const command = "git " + args.join(" ")
+      const request: ApprovalRequest = {
+        id, operation: "git_push", command, cwd: repo, suggestedGitWorktreePath: repo,
+        allowed_decisions: ["approve", "reject"], allowed_approval_types: ["approve", "reject"],
+        safety_level: "needs_approval", tool_call: { id, name: "execute", args: { command } },
+        gitPushArgs: args
+      }
+      const settlement = createApprovalSettlement(request.operation)
+      const registration = {
+        request, threadId: "task", runtimeThreadId: "task",
+        resolve(decision: Parameters<typeof settlement.settle>[0]) {
+          pendingApprovals.delete(id)
+          settlement.settle(decision)
+        }
+      }
+      pendingApprovals.set(id, { ...registration, ...settlement, targetWebContentsIds: [77] })
+      const broker = new ApprovalDecisionBroker()
+      broker.register(registration)
+      const settle = (type: "reject" | "error") => {
+        const source = type === "reject"
+          ? { kind: "im" as const, principalId: "reviewer", conversationKey: "chat" }
+          : { kind: "desktop" as const, webContentsId: 77 }
+        expect(broker.decide({
+          source, requestId: id, decision: { type, tool_call_id: id }
+        }).accepted).toBe(true)
+      }
+      const push = (retryId?: string) => invoke("pushWorktree", { options: {
+        worktreePath: repo, approvalRequestId: id,
+        pushRequest: retryId ? { retryId, mode: "system" } : {}
+      } })
+      const started = Promise.withResolvers<void>()
+      const realRun = gitProcess.runGitProcessTree
+      let attempts = 0
+      const runner = vi.spyOn(gitProcess, "runGitProcessTree").mockImplementation((argv, options) => {
+        if (argv.includes("push")) {
+          attempts++
+          if (attempts <= 2) return Promise.reject(new Error("Authentication failed"))
+          if (scenario === "reject during retry") {
+            started.resolve()
+            return new Promise((_resolve, reject) => options.signal!.addEventListener(
+              "abort", () => reject(options.signal!.reason), { once: true }
+            ))
+          }
+        }
+        return realRun(argv, options)
+      })
+      try {
+        const first = await push()
+        expect(first.retryId).toEqual(expect.any(String))
+        if (scenario === "background error") settle("error")
+        const second = await push(first.retryId)
+        expect(second.retryId).toEqual(expect.any(String))
+        if (scenario === "reject before retry") settle("reject")
+        const final = push(second.retryId)
+        if (scenario === "reject during retry") {
+          await Promise.race([started.promise, final.then((result) => { throw Error(JSON.stringify(result)) })])
+          settle("reject")
+        }
+        const result = await final
+        if (scenario === "background error") {
+          expect(result.success).toBe(true)
+          expect(git(bare, "rev-parse", "refs/heads/review")).toBe(git(repo, "rev-parse", "HEAD"))
+        } else {
+          expect(result.kind).toBe(scenario === "reject before retry" ? "stale" : "cancelled")
+          expect(git(bare, "for-each-ref")).toBe("")
+        }
+        expect(attempts).toBe(scenario === "reject before retry" ? 2 : 3)
+      } finally {
+        runner.mockRestore()
+        pendingApprovals.delete(id)
+      }
+    }
+  )
+
+  it("marks the pushed release branch without attributing the unpublished main commit", async () => {
+    const repo = mkdtempSync(path.join(container, "tracking-repo-"))
+    const bare = mkdtempSync(path.join(container, "tracking-bare-"))
+    const commit = (name: string) => git(repo, "-c", "user.name=test", "-c",
+      "user.email=test@invalid.example", "commit", "--allow-empty", "-qm", name)
+    git(bare, "init", "--bare", "-q")
+    git(repo, "init", "-q", "-b", "release")
+    commit("first release")
+    const first = git(repo, "rev-parse", "HEAD")
+    commit("second release")
+    const release = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "main")
+    commit("unpublished main")
+    const main = git(repo, "rev-parse", "HEAD")
+    git(repo, "remote", "add", "origin", bare)
+    git(repo, "update-ref", "refs/remotes/origin/main", main)
+    git(repo, "branch", "--set-upstream-to", "origin/main", "main")
+    // This stale tracking ref exists solely to select a configured bare push. The
+    // range for release is relative to the release destination, not to main.
+    git(repo, "update-ref", "refs/remotes/origin/main", first)
+    git(repo, "config", "remote.origin.push", "refs/heads/release:refs/heads/release")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    const adoption = await import("../services/code-adoption-push-updater")
+    const mark = vi.spyOn(adoption, "scheduleMarkCodeAdoptionCommitsPushed").mockImplementation(() => {})
+    const events = await import("../services/event-reporter")
+    const track = vi.spyOn(events, "trackEvent").mockImplementation(() => {})
+    try {
+      expect(await invoke("pushWorktree", { options: { worktreePath: repo } })).toMatchObject({ success: true })
+      expect(git(bare, "rev-parse", "refs/heads/release")).toBe(release)
+      await vi.waitFor(() => expect(mark).toHaveBeenCalledOnce())
+      expect(mark.mock.calls[0][0]).toMatchObject({ branch: "release", commitShas: [release] })
+      expect(mark.mock.calls[0][0].commitShas).not.toContain(main)
+      await vi.waitFor(() => expect(track).toHaveBeenCalledWith("git.push.executed", "git",
+        expect.objectContaining({ branch: "release", pushedCommitShas: [release] })))
+      track.mockClear()
+      mark.mockClear()
+      git(repo, "config", "--add", "remote.origin.push", "refs/heads/main:refs/heads/main")
+      expect(await invoke("pushWorktree", { options: { worktreePath: repo } })).toMatchObject({ success: true })
+      expect(mark).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(track).toHaveBeenCalledWith("git.push.executed", "git",
+        expect.objectContaining({ repoPath: repo, pushOperationId: expect.any(String) })))
+      const operations = track.mock.calls.filter(([name]) => name === "git.push.executed")
+      expect(operations).toHaveLength(1)
+      expect(operations[0][2]).not.toHaveProperty("branch")
+      expect(operations[0][2]).not.toHaveProperty("pushedCommitShas")
+    } finally {
+      track.mockRestore()
+      mark.mockRestore()
+    }
+  })
+
+  it("retries a background push with the configured destination in its original workspace", async () => {
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: target } })
+    const lookup = vi.spyOn(recovery, "getGitPushRetryArgs").mockImplementation(async (owner, cwd) =>
+      owner === "auto-commit:task" && !path.relative(cwd, target) ? ["push"] : undefined)
+    const run = vi.spyOn(recovery, "runRecoverableGitPush").mockImplementation(async (input) => {
+      await input.assertCurrent?.()
+      return { success: false, kind: "auth-failed", error: "需重新登录", retryId: "new-token" }
+    })
+    try {
+      const fields = { options: {
+        worktreePath: target, pushRequest: { retryId: "old-token", mode: "terminal", operationId: "push-1" }
+      } }
+      expect(await invoke("pushWorktree", fields)).toMatchObject({
+        success: false, retryId: "new-token", kind: "auth-failed"
+      })
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({
+        args: ["push"], retryOwner: "auto-commit:task", webContentsId: 77
+      }))
+      mock.projection.mockResolvedValue({ metadata: { workspacePath: sibling } })
+      expect(await invoke("pushWorktree", fields)).toMatchObject({ success: false })
+      expect(run).toHaveBeenCalledTimes(1)
+    } finally {
+      lookup.mockRestore()
+      run.mockRestore()
+    }
+  })
+
+  it("binds cancellation to the initiating task and sender while a push is active", async () => {
+    const options = { panelRepository: true, worktreePath: target }
+    const meta = await invoke("getGitPanelMeta", { options })
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    const cancel = vi.spyOn(recovery, "cancelRecoverableGitPush").mockReturnValue(true)
+    const run = vi.spyOn(recovery, "runRecoverableGitPush").mockImplementation(async (input) => {
+      await input.assertCurrent?.()
+      started.resolve()
+      await finish.promise
+      await expect(input.assertCurrent?.()).rejects.toMatchObject({ name: "AbortError" })
+      return { success: false, kind: "cancelled", error: "已取消推送" }
+    })
+    const fields = {
+      options: {
+        ...options, panelBindingVersion: meta.panelBindingVersion, panelRevision: meta.panelRevision,
+        pushRequest: { operationId: "push-1" }
+      }
+    }
+    try {
+      const push = invoke("pushWorktree", fields)
+      await Promise.race([started.promise, push.then((result) => { throw Error(JSON.stringify(result)) })])
+      const wrong = { sender: Object.assign(new EventEmitter(), { id: 999 }) } as unknown as IpcMainInvokeEvent
+      await invoke("cancelPushWorktree", { operationId: "push-1" }, wrong)
+      await invoke("cancelPushWorktree", { threadId: "other", operationId: "push-1" })
+      expect(cancel).not.toHaveBeenCalled()
+      expect(await invoke("pushWorktree", fields)).toMatchObject({ success: false, kind: "busy" })
+      await invoke("cancelPushWorktree", { operationId: "push-1" })
+      expect(cancel).toHaveBeenCalledWith(run.mock.calls[0][0].owner, "push-1", 77)
+      finish.resolve()
+      expect(await push).toMatchObject({ success: false, kind: "cancelled" })
+      await invoke("cancelPushWorktree", { operationId: "push-1" })
+      expect(cancel).toHaveBeenCalledTimes(1)
+    } finally {
+      finish.resolve()
+      run.mockRestore()
+      cancel.mockRestore()
+    }
+  })
+
+  it("checks unpublished submodules for a reviewed panel push while ordinary Git can publish them", async () => {
+    const fixture = mkdtempSync(path.join(container, "panel-submodule-"))
+    const parent = path.join(fixture, "parent")
+    const childRemote = path.join(fixture, "child.git")
+    const parentRemote = path.join(fixture, "parent.git")
+    git(fixture, "clone", "-q", "--bare", target, childRemote)
+    git(fixture, "init", "-q", "--bare", parentRemote)
+    git(fixture, "clone", "-q", target, parent)
+    git(parent, "remote", "set-url", "origin", parentRemote)
+    git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", childRemote, "child")
+    const child = path.join(parent, "child")
+    const branch = git(child, "symbolic-ref", "--short", "HEAD")
+    const originalChild = git(child, "rev-parse", "HEAD")
+    const commit = (cwd: string, message: string) => git(cwd, "-c", "user.name=test",
+      "-c", "user.email=test@invalid.example", "commit", "--allow-empty", "-qm", message)
+    const advance = (message: string) => {
+      commit(child, message)
+      git(parent, "add", "child")
+      commit(parent, message)
+    }
+    advance("reviewed parent commit")
+    mock.binding.mockResolvedValue({ version: "v1", workspacePath: workspace, repositoryPaths: [parent] })
+    const options = { panelRepository: true, worktreePath: parent }
+    const meta = await invoke("getGitPanelMeta", { options })
+    const pushPanel = () => invoke("pushWorktree", { options: {
+      ...options, panelBindingVersion: meta.panelBindingVersion, panelRevision: meta.panelRevision
+    } })
+    for (const [key, value] of [
+      ["push.recurseSubmodules", "check"], ["push.recurseSubmodules", "on-demand"],
+      ["push.recurseSubmodules", "only"], ["submodule.recurse", "true"]
+    ]) {
+      git(parent, "config", key, value)
+      expect(await pushPanel()).toMatchObject({
+        success: false, kind: "submodule-unpublished", error: expect.stringContaining("先推送")
+      })
+      expect(git(parentRemote, "for-each-ref", "refs/heads")).toBe("")
+      expect(git(childRemote, "rev-parse", branch)).toBe(originalChild)
+      git(parent, "config", "--unset", key)
+    }
+    git(parent, "config", "submodule.recurse", "true")
+    git(child, "push", "-q", "origin", branch)
+    expect(await pushPanel()).toMatchObject({ success: true })
+    expect(git(parentRemote, "rev-parse", branch)).toBe(git(parent, "rev-parse", "HEAD"))
+    expect(git(childRemote, "rev-parse", branch)).toBe(git(child, "rev-parse", "HEAD"))
+
+    advance("ordinary recursive push")
+    const onPrepared = vi.fn()
+    const result = await recovery.runRecoverableGitPush({
+      owner: "workspace", cwd: parent, args: ["push"], env: process.env, onPrepared
+    })
+    expect(result.success).toBe(true)
+    expect(result.confirmedDestination).toBeUndefined()
+    expect(result.pushRemoteName).toBeUndefined()
+    expect(onPrepared).not.toHaveBeenCalled()
+    expect(git(childRemote, "rev-parse", branch)).toBe(git(child, "rev-parse", "HEAD"))
+    expect(git(parentRemote, "rev-parse", branch)).toBe(git(parent, "rev-parse", "HEAD"))
+  }, 90_000)
+
   it("pushes the reviewed external branch and pulls only from its own origin", async () => {
     const fixture = mkdtempSync(path.join(container, "remote-"))
     const local = path.join(fixture, "local")
@@ -330,7 +651,7 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(await invoke("pullWorktree", { options: { panelRepository: true } })).toMatchObject({ success: false })
     expect(await invoke("pushWorktree", { options: { ...writeOptions, worktreePath: sibling } })).toMatchObject({ success: false })
     expect(await invoke("pushWorktree", { options: writeOptions }, {
-      sender: { id: 999 }
+      sender: Object.assign(new EventEmitter(), { id: 999 })
     } as IpcMainInvokeEvent)).toMatchObject({ success: false })
     git(local, "checkout", "-q", "unreviewed")
     expect(await invoke("pushWorktree", { options: writeOptions })).toMatchObject({ success: false })

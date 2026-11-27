@@ -96,6 +96,7 @@ import { collectChangedStreamingThreadIds } from "./thread-stream-activity"
 import { forgetBtw, setBtwPendingInteraction, subscribeBtwSkillEvolution } from "@/lib/btw-chat"
 import { isBtwThreadId } from "../../../shared/btw-chat"
 import { toast } from "sonner"
+import { offerGitPushRecovery } from "./git-push-interaction"
 import { formatAutoCommitText } from "../../../shared/auto-commit-format"
 import {
   normalizeHarnessAgentmdLoadStatus,
@@ -5019,8 +5020,18 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         case "auto_commit_result":
           if (data.result) {
             const message = formatAutoCommitText(data.result)
+            const repositories = data.result.repoResults ?? [data.result]
+            for (const repo of repositories) {
+              if (!repo.pushRecovery) continue
+              const { repoPath, retryId, kind } = repo.pushRecovery
+              offerGitPushRecovery(
+                { threadId, label: repoPath, target: { worktreePath: repoPath } },
+                { success: false, kind, retryId, error: repo.pushError }
+              )
+            }
             if (data.result.status === "committed") {
-              toast.success(message || "自动提交成功")
+              if (data.result.pushed === false) toast.warning(message || "已提交，推送未完成")
+              else toast.success(message || "自动提交成功")
             } else if (data.result.status === "failed") {
               toast.error(message || "自动提交失败")
             } else if (data.result.status === "skipped") {

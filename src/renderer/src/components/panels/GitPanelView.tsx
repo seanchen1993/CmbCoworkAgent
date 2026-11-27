@@ -30,7 +30,8 @@ import { toast } from "sonner"
 import { GitCommitDialog } from "./GitCommitDialog"
 import type { CommitType } from "./GitCommitDialog"
 import { GitPanelRepositoryPicker } from "./GitPanelRepositoryPicker"
-import type { GitPanelRepository, GitPanelSnapshot } from "../../../../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../../../../shared/git-panel-repository"
+import { runInteractiveGitPush } from "@/lib/git-push-interaction"
 import { GitPushDialog } from "./GitPushDialog"
 import { GitRejectDialog, type GitRejectFile } from "./GitRejectDialog"
 import {
@@ -433,7 +434,7 @@ function GitPanelWorkspaceView({
     if (authorizedPath) return { worktreePath: authorizedPath, panelRepository: true as const }
     return repo ? { worktreePath: repo.path } : undefined
   }, [authorizedPath])
-  const writeTarget = useCallback((repo?: GitRepositoryInfo | null, state?: GitPanelSnapshot | null) => {
+  const writeTarget = useCallback((repo?: GitRepositoryInfo | null, state?: GitPanelSnapshot | null): GitPanelOperationOptions | undefined => {
     const target = readTarget(repo)
     if (!authorizedPath) return target
     if (!state?.panelBindingVersion || !state.panelRevision) {
@@ -452,6 +453,7 @@ function GitPanelWorkspaceView({
   const panelRootsRef = useRef<string[] | undefined>(undefined)
   const operationScope = useRef(createOperationScope())
   const [checkoutRefreshRoots, setCheckoutRefreshRoots] = useState<ReadonlySet<CheckoutRoot>>(() => new Set())
+  const activePush = useRef<AbortController | null>(null)
   const rejectInFlightRef = useRef(false)
   const suppressFileChangeRefreshUntilRef = useRef(0)
   const rejectDialogRequestIdRef = useRef(0)
@@ -1283,6 +1285,7 @@ function GitPanelWorkspaceView({
       `后台 Git 操作（${repository?.gitRoot ?? workspacePath ?? threadId}）：${message}`
     return {
       inPanel,
+      isCurrent: () => inPanel() && sameCheckout(),
       finishedInCurrentCheckout: (message: string, meta: boolean) => {
         if (!inPanel()) {
           showToast(backgroundResult(message))
@@ -1416,8 +1419,8 @@ function GitPanelWorkspaceView({
   ])
 
   const runSubmit = useCallback(
-    async (action: "commit" | "push") => {
-      if (!threadId) return
+    async (action: "commit" | "push", mode?: "terminal") => {
+      if (!threadId || (action === "push" && activePush.current)) return
       const hasPendingChanges = Boolean(diffState?.hasPendingDiff)
 
       if (action === "commit" && !hasPendingChanges) {
@@ -1490,10 +1493,14 @@ function GitPanelWorkspaceView({
           // Remember the card actually committed with for this workspace.
           persistWorkspaceCard(commitCardNumber.trim())
         } else {
-          const result = await window.api.workspace.pushWorktree(
+          const target = writeTarget(actionRepository, pushMetaState)
+          const controller = new AbortController()
+          activePush.current = controller
+          const result = await runInteractiveGitPush({
             threadId,
-            writeTarget(actionRepository, pushMetaState)
-          )
+            label: target?.worktreePath || workspacePath || "当前仓库",
+            target
+          }, { controller, firstMode: mode, canPrompt: operation.isCurrent })
           if (!result.success) throw new Error(result.error || "推送失败")
           if (!operation.finishedInCurrentCheckout("推送成功", true)) return
           showToast("推送成功", "success")
@@ -1510,6 +1517,7 @@ function GitPanelWorkspaceView({
       } catch (e) {
         operation.reportFailure(e, "操作失败")
       } finally {
+        if (action === "push") activePush.current = null
         if (operation.inPanel()) {
           if (
             action === "commit" &&
@@ -1524,6 +1532,7 @@ function GitPanelWorkspaceView({
     [
       captureOperation,
       threadId,
+      workspacePath,
       commitCardNumber,
       pushMetaState,
       writeTarget,
@@ -2840,8 +2849,9 @@ function GitPanelWorkspaceView({
             setSubmitAction(null)
           }
         }}
-        onSubmit={() => {
-          void runSubmit("push")
+        onCancelPush={() => activePush.current?.abort()}
+        onSubmit={(mode) => {
+          void runSubmit("push", mode)
         }}
       />
     </div>

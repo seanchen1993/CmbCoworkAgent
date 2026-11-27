@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { realpath } from "node:fs/promises"
@@ -92,7 +93,7 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
   const invoke = (channel: string, payload: unknown): Promise<unknown> => {
     const handler = handlers.get(channel)
     if (!handler) throw new Error(`Missing IPC handler ${channel}`)
-    return handler(null, payload)
+    return handler({ sender: Object.assign(new EventEmitter(), { id: 5 }) }, payload)
   }
   const panel = (action: string, path?: string, fields: Record<string, unknown> = {}) =>
     invoke(`workspace:${action}`, {
@@ -291,12 +292,14 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     expect(git(repoA, "rev-parse", "main")).toBe(expectedTip)
 
     git(repoA, "checkout", "-q", "topic")
+    const selectedTip = git(repoA, "rev-parse", "HEAD")
     thread.metadata = JSON.stringify({ workspacePath: repoA, worktreeBranch: "main" })
     const result = await whileGitRuns(repoA, "push", () => panel("pushWorktree"), async () => {
       const args = readFileSync(join(harness, "args"), "utf8").trimEnd().split("\n")
-      expect(args.slice(2)).toEqual(["push", "-u", "origin", "refs/heads/topic"])
+      expect(args.slice(2)).toEqual(["push", "--recurse-submodules=no", "origin", selectedTip + ":refs/heads/topic"])
     }, true)
-    expect(result).toMatchObject({ success: false, error: expect.stringContaining("deliberate Git error") })
+    expect(result).toMatchObject({ success: false, kind: "failed" })
+    expect(JSON.stringify(result)).not.toContain("deliberate Git error")
   }, 15_000)
 
   it("pulls the branch tip when origin has an older tag with the same name", async () => {
@@ -336,7 +339,8 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
 
     const result = await whileGitRuns(repoA, "symbolic-ref", () => panel(action, repoA), async () => {}, true)
 
-    expect(result).toMatchObject({ success: false, error: expect.stringContaining("deliberate Git error") })
+    expect(result).toMatchObject({ success: false, kind: "failed" })
+    expect(JSON.stringify(result)).not.toContain("deliberate Git error")
     expect(existsSync(join(harness, "writes"))).toBe(false)
     expect(git(repoA, "symbolic-ref", "HEAD")).toBe("refs/heads/topic")
     expect(git(repoA, "rev-parse", "refs/heads/topic")).toBe(topicBefore)

@@ -19,6 +19,7 @@ import {
   derivePermanentApprovalPattern,
   extractGitCommitPathspecs,
   extractGitCommitMessage,
+  extractApprovedGitPushArgs,
   hasUnsupportedGitCommitScope,
   isAmendOrFixupCommit,
   isChainedShellCommand,
@@ -429,15 +430,8 @@ export class ToolOrchestrator {
         return rawExecute(command, sandboxMode, cwd)
       }
 
-      // 2.6 git push → route a plain (non-force) push through workspace:pushWorktree — the
-      // same robust, unsandboxed mechanism the Git Panel uses. Running push inside the
-      // sandbox often hangs on Git Credential Manager prompts and times out. This branch is
-      // intentionally before the YOLO shortcut so YOLO pushes can still use the Git Panel
-      // path; the renderer auto-accepts git_push requests in YOLO mode. Force pushes and
-      // chained pushes keep the raw path (pushWorktree only performs a plain
-      // `push -u origin <current branch>`), and we only route when the push actually targets
-      // the current cwd — a `git -C <other>` push to a different repo would otherwise be
-      // silently redirected to the thread's worktree.
+      // Route literal pushes before the YOLO shortcut so unattended pushes can use
+      // cached credentials. Bind the approved Git arguments to the repository selected by -C.
       if (
         this.sandboxEscapeAllowed &&
         isGitPushCommand(command, shellSyntax) &&
@@ -446,7 +440,11 @@ export class ToolOrchestrator {
       ) {
         const gitCommandCwd = resolveGitPushCommandCwd(command, cwd, shellSyntax)
         if (isPathInsideOrSame(gitCommandCwd, cwd)) {
-          return this.requestWorktreePush(command, cwd, gitCommandCwd, execution?.signal)
+          const args = extractApprovedGitPushArgs(command, shellSyntax)
+          if (!args) {
+            return { output: "此推送命令无法在 Git 面板按原样执行。请在终端确认后运行原命令。", exitCode: 1, truncated: false }
+          }
+          return this.requestWorktreePush(command, cwd, gitCommandCwd, args, execution?.signal)
         }
       }
 
@@ -763,16 +761,14 @@ export class ToolOrchestrator {
   }
 
   /**
-   * Handle a plain `git push` by routing it through the renderer's workspace:pushWorktree —
-   * the same path the Git Panel push button uses (unsandboxed `push -u origin <branch>` in
-   * the main process, with LFS compat + adoption push-marking). This avoids the sandbox
-   * credential-prompt hang/timeout. We never run the raw `git push` ourselves; the renderer
-   * performs the push and reports the outcome back via decision.pushResult.
+   * The renderer acknowledges the approval and asks the main process to run the
+   * exact approved arguments. Its reply carries the outcome back to the agent.
    */
   private async requestWorktreePush(
     command: string,
     cwd: string,
     gitCommandCwd: string,
+    gitPushArgs: string[],
     signal?: AbortSignal
   ): Promise<ExecuteResponse> {
     const gitCommandCwdError = await validateGitOperationCwd(cwd, gitCommandCwd, "push")
@@ -791,10 +787,11 @@ export class ToolOrchestrator {
       tool_call: { id: randomUUID(), name: "execute", args: { command } },
       safety_level: "needs_approval",
       operation: "git_push",
+      gitPushArgs,
       command,
       cwd,
       suggestedGitWorktreePath: gitCommandCwd,
-      reason: "Git 推送将通过 Git 面板的推送机制执行（push -u origin <当前分支>）",
+      reason: "确认按所示命令推送 Git 提交",
       allowed_decisions: ["approve", "reject"],
       allowed_approval_types: ["approve", "reject"]
     }
@@ -813,7 +810,7 @@ export class ToolOrchestrator {
     }
 
     if (result?.success) {
-      return { output: "推送成功（push -u origin 当前分支）。", exitCode: 0, truncated: false }
+      return { output: "推送成功。", exitCode: 0, truncated: false }
     }
     return {
       output: `推送失败：${result?.error || "未知错误"}`,

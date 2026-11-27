@@ -1,7 +1,10 @@
 import { execFile, spawn } from "node:child_process"
+import path from "node:path"
+import { resolvePrivateGitExecutable } from "./git-push-executable"
 
 type GitProcessTreeOptions = {
   cwd?: string
+  trustedGit?: boolean
   env: NodeJS.ProcessEnv
   signal?: AbortSignal
   input?: string
@@ -11,11 +14,15 @@ type GitProcessTreeOptions = {
   operation: string
   terminationGraceMs?: number
   consume?: (chunk: Buffer) => void
+  failureFromStdout?: (output: string) => Error | undefined
 }
 
 const windowsProcessOptions = { windowsHide: true, timeout: 3000 } as const
 
-function readWindowsGitChildren(pid: number): Promise<string[]> {
+const applicationDirectory = path.dirname(process.execPath)
+const system32 = path.join(process.env.SystemRoot || "C:\\Windows", "System32")
+
+function readWindowsGitChildren(pid: number, trusted: boolean): Promise<string[]> {
   // Git for Windows can launch the actual Git from a git.exe wrapper.
   const script = [
     `$children = @(Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${pid}' -ErrorAction Stop)`,
@@ -26,20 +33,23 @@ function readWindowsGitChildren(pid: number): Promise<string[]> {
   ].join("\n")
   return new Promise((resolve) => {
     execFile(
-      "powershell.exe",
+      trusted
+        ? path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")
+        : "powershell.exe",
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-      windowsProcessOptions,
-      (error, output) => resolve(error ? [] : output.split(/\s+/).filter((id) => /^[1-9]\d*$/.test(id)))
+      { ...windowsProcessOptions, cwd: trusted ? applicationDirectory : undefined },
+      (error, output) =>
+        resolve(error ? [] : output.split(/\s+/).filter((id) => /^[1-9]\d*$/.test(id)))
     )
   })
 }
 
-function killWindowsProcessTrees(pids: string[]): Promise<boolean> {
+function killWindowsProcessTrees(pids: string[], trusted: boolean): Promise<boolean> {
   return new Promise((resolve) => {
     execFile(
-      "taskkill",
+      trusted ? path.join(system32, "taskkill.exe") : "taskkill",
       ["/T", "/F", ...pids.flatMap((pid) => ["/PID", pid])],
-      windowsProcessOptions,
+      { ...windowsProcessOptions, cwd: trusted ? applicationDirectory : undefined },
       (error) => resolve(!error)
     )
   })
@@ -47,12 +57,23 @@ function killWindowsProcessTrees(pids: string[]): Promise<boolean> {
 
 // Git can start transports, smudge filters and hooks. Stop descendants before
 // releasing a cancelled read or allowing another write after a timeout.
-export function runGitProcessTree(args: string[], options: GitProcessTreeOptions): Promise<string> {
+export async function runGitProcessTree(
+  args: string[],
+  options: GitProcessTreeOptions
+): Promise<string> {
   const { cwd, env, signal, timeout, maxBuffer, operation } = options
+  signal?.throwIfAborted()
+  const trusted = options.trustedGit === true
+  const executable = trusted ? await resolvePrivateGitExecutable(cwd!) : "git"
   signal?.throwIfAborted()
   return new Promise((resolve, reject) => {
     const windows = process.platform === "win32"
-    const child = spawn("git", args, { cwd, env, detached: !windows, windowsHide: true })
+    const child = spawn(executable, args, {
+      cwd: trusted ? applicationDirectory : cwd,
+      env,
+      detached: !windows,
+      windowsHide: true
+    })
     const windowsGitClosed = windows ? Promise.withResolvers<void>() : undefined
     let failure: Error | undefined
     let termination: Promise<void> | undefined
@@ -71,10 +92,10 @@ export function runGitProcessTree(args: string[], options: GitProcessTreeOptions
     async function stopWindows(pid: number, gitClosed: Promise<void>): Promise<void> {
       const grace = options.terminationGraceMs
       if (grace !== undefined) {
-      const descendants = await readWindowsGitChildren(pid)
+        const descendants = await readWindowsGitChildren(pid, trusted)
         if (isChildRunning() && descendants.length) {
           // Let Git handle the child failure and release its own locks.
-          await killWindowsProcessTrees(descendants)
+          await killWindowsProcessTrees(descendants, trusted)
           let timer: NodeJS.Timeout | undefined
           try {
             await Promise.race([
@@ -88,7 +109,7 @@ export function runGitProcessTree(args: string[], options: GitProcessTreeOptions
           }
         }
       }
-      if (isChildRunning() && !(await killWindowsProcessTrees([String(pid)]))) {
+      if (isChildRunning() && !(await killWindowsProcessTrees([String(pid)], trusted))) {
         child.kill("SIGKILL")
       }
       closePipes()
@@ -164,6 +185,8 @@ export function runGitProcessTree(args: string[], options: GitProcessTreeOptions
       if (termination) await termination
       if (failure) return reject(failure)
       if (code === 0) return resolve(Buffer.concat(stdout).toString(options.encoding ?? "utf8"))
+      const classified = options.failureFromStdout?.(Buffer.concat(stdout).toString("utf8"))
+      if (classified) return reject(classified)
       const message = Buffer.concat(stderr).toString("utf8")
       reject(
         Object.assign(new Error(message.trim() || `${operation}失败`), {
