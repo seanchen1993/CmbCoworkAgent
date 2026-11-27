@@ -31,7 +31,7 @@ vi.mock("../storage-usage", () => ({
 vi.mock("../storage-migration/filesystem", () => ({
   validateLocalStorageParent: (path: string) => path,
   exists: () => false,
-  assertSeparateStorageRoots() {}
+  assertSeparateStorageRoots: vi.fn()
 }))
 vi.mock("../storage-migration", () => ({
   prepareStorageMigration: fixture.prepare,

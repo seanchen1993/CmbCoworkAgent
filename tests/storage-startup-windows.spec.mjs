@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { access, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
+import { DatabaseSync } from "node:sqlite"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -94,8 +95,29 @@ require(process.env.STORAGE_TEST_ENTRY)
   assert.deepEqual(await run(), ["数据存储恢复"])
   await assert.rejects(access(selected), { code: "ENOENT" })
   assert.deepEqual(await run({ CMB_COWORK_AGENT_HOME: join(fixture, "independent") }), ["business"])
+  await rename(selected + "-offline", selected)
+  const migrated = JSON.stringify({
+    ...locator,
+    generation: 2,
+    lastTransactionId: "synthetic-move"
+  })
+  await Promise.all([pointer, pointer + ".authority"].map((file) => writeFile(file, migrated)))
+  const mainFile = join(selected, "cmbcoworkagent.sqlite")
+  const sqlite = new DatabaseSync(mainFile)
+  sqlite.exec(
+    "PRAGMA page_size=1024; CREATE TABLE threads(thread_id TEXT PRIMARY KEY); " +
+      "CREATE TABLE other(data BLOB); INSERT INTO other VALUES(zeroblob(5000))"
+  )
+  const row = sqlite.prepare("SELECT rootpage FROM sqlite_schema WHERE name='other'").get()
+  sqlite.close()
+  assert.deepEqual(await run(), ["business"])
+  const damaged = await readFile(mainFile)
+  damaged[(Number(row.rootpage) - 1) * 1024] = 255
+  await writeFile(mainFile, damaged)
+  assert.deepEqual(await run(), ["数据存储恢复"])
+  assert.deepEqual(await readFile(mainFile), damaged)
   console.log(
-    "PASS Windows Electron startup: first selection, relaunch, offline recovery, isolated deployment"
+    "PASS Windows Electron startup: first selection, relaunch, offline recovery, isolated deployment, corrupt database admission"
   )
 } finally {
   await rm(fixture, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 })

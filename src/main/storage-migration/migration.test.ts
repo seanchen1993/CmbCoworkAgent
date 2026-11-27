@@ -220,25 +220,45 @@ describe("offline storage migration", () => {
     const ws = join(state.source, "project-workspaces", "p1")
     await mkdir(ws, { recursive: true })
     const prompt = "User prose refers to " + state.source
-    await writeFile(join(state.source, "scheduled-tasks.json"), JSON.stringify([{id:"job", name:"job", prompt, workDir:ws}]))
-    await writeFile(join(state.source, "heartbeat-config.json"), JSON.stringify({enabled:true, workDir:ws, prompt}))
-    await writeFile(join(state.source, "agent-auto-commit-workspace-cards.json"), JSON.stringify({
-      [ws.replace(/\\/g,"/").toLowerCase()]: { workspacePath:ws, cardNumber:"T1" }
-    }))
+    await writeFile(
+      join(state.source, "scheduled-tasks.json"),
+      JSON.stringify([{ id: "job", name: "job", prompt, workDir: ws }])
+    )
+    await writeFile(
+      join(state.source, "heartbeat-config.json"),
+      JSON.stringify({ enabled: true, workDir: ws, prompt })
+    )
+    await writeFile(
+      join(state.source, "agent-auto-commit-workspace-cards.json"),
+      JSON.stringify({
+        [ws.replace(/\\/g, "/").toLowerCase()]: { workspacePath: ws, cardNumber: "T1" }
+      })
+    )
     const plugin = join(state.source, "plugins", "sample")
     await mkdir(plugin, { recursive: true })
-    await writeFile(join(plugin,".mcp.json"), JSON.stringify({mcpServers:{demo:{url:"http://localhost:3000"}}}))
-    await writeFile(join(state.source, "plugins.json"), JSON.stringify([{id:"pid", name:"demo", enabled:true, path:plugin}]))
+    await writeFile(
+      join(plugin, ".mcp.json"),
+      JSON.stringify({ mcpServers: { demo: { url: "http://localhost:3000" } } })
+    )
+    await writeFile(
+      join(state.source, "plugins.json"),
+      JSON.stringify([{ id: "pid", name: "demo", enabled: true, path: plugin }])
+    )
     await prepareStorageMigration(parent)
     await runPendingStorageMigration()
     vi.resetModules()
     const storage = await import("../storage")
     const moved = join(state.active, "project-workspaces", "p1")
-    expect(storage.getScheduledTasks()[0]).toMatchObject({ prompt, workDir:moved })
-    expect(storage.getHeartbeatConfig()).toMatchObject({ enabled:true, prompt, workDir:moved })
-    expect(storage.getAgentAutoCommitWorkspaceCard(moved)).toMatchObject({workspacePath:moved,cardNumber:"T1"})
-    expect(storage.getPlugins()[0].path).toBe(join(state.active,"plugins","sample"))
-    expect(storage.getEnabledPluginMcpConfigs()["plugin:pid/demo"]).toMatchObject({url:"http://localhost:3000"})
+    expect(storage.getScheduledTasks()[0]).toMatchObject({ prompt, workDir: moved })
+    expect(storage.getHeartbeatConfig()).toMatchObject({ enabled: true, prompt, workDir: moved })
+    expect(storage.getAgentAutoCommitWorkspaceCard(moved)).toMatchObject({
+      workspacePath: moved,
+      cardNumber: "T1"
+    })
+    expect(storage.getPlugins()[0].path).toBe(join(state.active, "plugins", "sample"))
+    expect(storage.getEnabledPluginMcpConfigs()["plugin:pid/demo"]).toMatchObject({
+      url: "http://localhost:3000"
+    })
     const history = join(state.active, "cmbcoworkagent.sqlite")
     await rm(history)
     await expect(releasePreviousStorage()).rejects.toThrow("活动主数据库")

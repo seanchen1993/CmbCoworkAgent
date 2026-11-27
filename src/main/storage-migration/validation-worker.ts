@@ -13,6 +13,11 @@ void validateDataFiles(request.source, request.payload, request.target, request.
   (error: unknown) =>
     parentPort!.postMessage({
       ok: false,
-      error: error instanceof Error ? error.message : "离线校验失败"
+      error:
+        error instanceof SyntaxError
+          ? "历史配置 JSON 无法解析"
+          : error instanceof Error
+            ? error.message
+            : "离线校验失败"
     })
 )

@@ -18,6 +18,7 @@ import {
   markMemorySessionOptInMigrated
 } from "../storage"
 import { type NativeSqliteAdapter, type NativeSqliteExecResult, type NativeSqliteValue, openNativeSqliteDatabase } from "./native-sqlite-adapter"
+import { isMigratedMainDatabasePath } from "../storage-management/runtime-location"
 import { readPriorToolReplayIds } from "../thread-message-hydration/tool-replay-evidence"
 import { ensureLegacyTranscriptSlots, ensureThreadGraphTranscriptBoundaries } from "./legacy-transcript-slots"
 import { mergeThreadValueObjects } from "../../shared/thread-values"
@@ -438,7 +439,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   void initializeTurnFileCaptureSidecars(dbPath)
   console.log("Initializing database at:", dbPath)
   threadMessageIdAliases.clear()
-  const opened = openNativeSqliteDatabase(dbPath, "DB")
+  const opened = openNativeSqliteDatabase(dbPath, "DB", isMigratedMainDatabasePath(dbPath))
   db = opened.database
 
   initializeChatProjectTables(db)

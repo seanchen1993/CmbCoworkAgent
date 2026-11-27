@@ -4,6 +4,7 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   renameSync,
@@ -11,6 +12,7 @@ import {
   unlinkSync
 } from "fs"
 import { dirname } from "path"
+import { pathToFileURL } from "node:url"
 import { registerSqliteQuarantineArtifact } from "../utils/sqlite-durable-file"
 
 export type NativeSqliteValue = string | number | bigint | null | Uint8Array
@@ -37,7 +39,7 @@ export interface NativeSqliteCloseOptions {
   checkpoint?: boolean
 }
 
-import { SQLITE_RECOVERY_SUFFIXES } from "./sqlite-recovery-family"
+import { SQLITE_RECOVERY_SUFFIXES, sqliteRecoveryFamilyKey } from "./sqlite-recovery-family"
 const NATIVE_SIDECAR_SUFFIXES = ["-wal", "-shm"]
 
 function normalizeBinding(value: unknown): NativeSqliteValue {
@@ -382,9 +384,85 @@ function chooseRecoveryCandidate(
   return null
 }
 
+interface MainRecoveryProof {
+  databasePath: string
+  family: string
+  candidate: RecoveryCandidate
+  liveValid: boolean
+}
+
+function requireThreads(database: DatabaseSync): void {
+  if (
+    !database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='threads'").get()
+  ) {
+    throw new Error("主数据库缺少会话表")
+  }
+  database.prepare("SELECT thread_id FROM threads LIMIT 1").get()
+}
+
+function requireHealthyPages(database: DatabaseSync): void {
+  if (database.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") {
+    throw new Error("主数据库页完整性校验失败")
+  }
+}
+
+function readMainRecoveryProof(databasePath: string): MainRecoveryProof {
+  // Migration rejects links. A link introduced later must not redirect this verification,
+  // checkpoint promotion or a writable open into an unrelated database.
+  for (const suffix of [...SQLITE_RECOVERY_SUFFIXES, ".recovery.tmp"]) {
+    for (const sidecar of ["", "-wal", "-shm", "-journal"]) {
+      const entry = lstatSync(databasePath + suffix + sidecar, { throwIfNoEntry: false })
+      if (entry && (!entry.isFile() || entry.nlink !== 1)) {
+        throw new Error("迁移后的主数据库或恢复候选包含非独占普通文件。")
+      }
+    }
+  }
+  const family = sqliteRecoveryFamilyKey(databasePath)
+  let liveValid = false
+  const candidate = chooseRecoveryCandidate(getRecoveryCandidates(databasePath), (path) => {
+    let view: DatabaseSync | undefined
+    try {
+      view = new DatabaseSync(path, {
+        readOnly: true,
+        timeout: 1000,
+        enableForeignKeyConstraints: false
+      })
+      view.exec("BEGIN")
+      requireThreads(view)
+      requireHealthyPages(view)
+      if (path === databasePath) liveValid = true
+      return true
+    } catch (error) {
+      // A busy or temporarily inaccessible live database can still contain the latest data.
+      const code = (error as { errcode?: number }).errcode
+      if (code !== undefined && ![1, 11, 26].includes(code & 0xff)) throw error
+      return false
+    } finally {
+      view?.close()
+    }
+  })
+  if (!candidate || sqliteRecoveryFamilyKey(databasePath) !== family) {
+    throw new Error("无法验证迁移后的主数据库和会话表，已暂停启动以保留原数据。")
+  }
+  return { databasePath, family, candidate, liveValid }
+}
+
+let startupMainProof: MainRecoveryProof | undefined
+
+/** Cold startup only. A later open must still match this exact main/WAL/candidate family. */
+export function preflightExistingMainDatabase(databasePath: string): void {
+  startupMainProof = readMainRecoveryProof(databasePath)
+}
+
+/** An explicit, read-only full verification independent of the startup cache. */
+export function findReadableMainDatabase(databasePath: string): string {
+  return readMainRecoveryProof(databasePath).candidate.path
+}
+
 /** Resolve a durable recovery source without publishing, renaming or modifying its files. */
 export function findNativeSqliteRecoverySource(
-  dbPath: string, maximumBytes: number
+  dbPath: string,
+  maximumBytes: number
 ): string | null {
   const candidates = getRecoveryCandidates(dbPath)
   const checkSize = (candidatePath: string) => {
@@ -432,12 +510,21 @@ function archiveInvalidLiveFile(dbPath: string, label: string): void {
   }
 }
 
-function restoreCandidate(dbPath: string, candidatePath: string): void {
+function existingWritablePath(path: string): string {
+  // The standard path constructor includes SQLITE_OPEN_CREATE. SQLite's URI flag instead
+  // refuses to create a file when the verified candidate disappears between check and open.
+  return pathToFileURL(path).href + "?mode=rw"
+}
+
+function restoreCandidate(dbPath: string, candidatePath: string, existingMain = false): void {
   if (existsSync(`${candidatePath}-wal`)) {
-    const candidate = new DatabaseSync(candidatePath, {
-      enableForeignKeyConstraints: false,
-      timeout: 5_000
-    })
+    const candidate = new DatabaseSync(
+      existingMain ? existingWritablePath(candidatePath) : candidatePath,
+      {
+        enableForeignKeyConstraints: false,
+        timeout: 5_000
+      }
+    )
     try {
       const result = candidate.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
         | Record<string, NativeSqliteValue>
@@ -468,29 +555,53 @@ function restoreCandidate(dbPath: string, candidatePath: string): void {
  */
 export function openNativeSqliteDatabase(
   dbPath: string,
-  label = "NativeSqlite"
+  label = "NativeSqlite",
+  requireExistingMain = false
 ): OpenNativeSqliteResult {
-  mkdirSync(dirname(dbPath), { recursive: true })
+  if (!requireExistingMain) mkdirSync(dirname(dbPath), { recursive: true })
+  let proof: MainRecoveryProof | undefined
+  if (requireExistingMain) {
+    proof =
+      startupMainProof?.databasePath === dbPath &&
+      startupMainProof.family === sqliteRecoveryFamilyKey(dbPath)
+        ? startupMainProof
+        : readMainRecoveryProof(dbPath)
+    startupMainProof = undefined
+  }
   const candidates = getRecoveryCandidates(dbPath)
   const liveCandidate = candidates.find((candidate) => candidate.suffix === "")
-  const selected = chooseRecoveryCandidate(candidates)
+  const selected = proof?.candidate ?? chooseRecoveryCandidate(candidates)
 
   if (!selected && liveCandidate) archiveInvalidLiveFile(dbPath, label)
   if (selected && selected.suffix !== "") {
-    if (liveCandidate && !probeSqliteFile(liveCandidate.path, false)) {
+    if (liveCandidate && !(proof ? proof.liveValid : probeSqliteFile(liveCandidate.path, false))) {
       archiveInvalidLiveFile(dbPath, label)
     }
-    restoreCandidate(dbPath, selected.path)
+    restoreCandidate(dbPath, selected.path, !!proof)
     console.warn(`[${label}] Recovered database from: ${selected.path}`)
   }
 
-  const native = new DatabaseSync(dbPath, {
+  const native = new DatabaseSync(proof ? existingWritablePath(dbPath) : dbPath, {
     enableForeignKeyConstraints: false,
     timeout: 5_000
   })
-  native.exec("PRAGMA journal_mode = WAL")
-  native.exec("PRAGMA synchronous = NORMAL")
-  native.exec("PRAGMA busy_timeout = 5000")
+  try {
+    if (proof) {
+      native.exec("BEGIN")
+      requireThreads(native)
+      if (proof.candidate.suffix) requireHealthyPages(native)
+      else if (sqliteRecoveryFamilyKey(dbPath) !== proof.family) {
+        throw new Error("验证后主数据库或 WAL 已变化，请重新启动。")
+      }
+      native.exec("COMMIT")
+    }
+    native.exec("PRAGMA journal_mode = WAL")
+    native.exec("PRAGMA synchronous = NORMAL")
+    native.exec("PRAGMA busy_timeout = 5000")
+  } catch (error) {
+    native.close()
+    throw error
+  }
 
   return {
     database: new NativeSqliteAdapter(native),

@@ -1,4 +1,5 @@
-import { getStorageLocation, type StorageLocation } from "./location"
+import { join } from "node:path"
+import { equalStoragePaths, getStorageLocation, type StorageLocation } from "./location"
 
 let cached:
   | {
@@ -27,4 +28,12 @@ export function windowsStorageLocation(): StorageLocation {
 
 export function mayUseLegacyDataRoot(): boolean {
   return process.platform !== "win32" || windowsStorageLocation().allowLegacyHomeReads
+}
+
+export function isMigratedMainDatabasePath(path: string): boolean {
+  if (process.platform !== "win32") return false
+  const location = windowsStorageLocation()
+  return (
+    location.generation > 1 && equalStoragePaths(path, join(location.root, "cmbcoworkagent.sqlite"))
+  )
 }

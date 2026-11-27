@@ -154,7 +154,10 @@ export function StoragePanel(): React.JSX.Element {
                         const result = await api.release(copy.id)
                         if (result)
                           setMessage(
-                            `已移除 ${result.removedFiles} 个旧文件（${size(result.releasedBytes)}），保留 ${result.preservedFiles} 个文件。`
+                            `已移除 ${result.removedFiles} 个旧文件（${size(result.releasedBytes)}），保留 ${result.preservedFiles} 个文件。` +
+                              (result.unverifiedTargetFiles
+                                ? `其中 ${result.unverifiedTargetFiles} 个文件在当前位置缺少匹配的副本，已保留在原位置。`
+                                : "")
                           )
                         setState(await api.state())
                       })

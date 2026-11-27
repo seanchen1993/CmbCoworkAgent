@@ -12,6 +12,7 @@ import {
 import { beginStorageGitBarrier, finishStorageGitBarrier } from "../storage-git-barrier"
 import {
   assertSeparateStorageRoots,
+  checkWindowsReparsePoints,
   copyManifest,
   createPrivateDataDirectory,
   directoryIdentity,
@@ -25,7 +26,8 @@ import {
   validateLocalStorageParent,
   writeJsonAtomic
 } from "./filesystem"
-import { assertReadableActiveHistory, checkWorktrees } from "./validate"
+import { checkWorktrees, publishedNameResolver } from "./validate"
+import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
 import { validateCopiedDataset } from "./validation-runner"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 
@@ -162,7 +164,7 @@ export async function prepareStorageMigration(
     assertSeparateStorageRoots(source, target, getStorageControlDir())
     if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
     const old = readJournal()
-    if (old?.phase === "completed" || (old?.phase === "released" && old.remainingFiles)) {
+    if (old?.phase === "completed" || old?.phase === "released") {
       // Preserve the old receipt for interrupted cleanup and support investigations after D→E.
       await writeJsonAtomic(join(getStorageControlDir(), "migration-" + old.id + ".json"), old)
     }
@@ -252,6 +254,7 @@ async function copyAndValidate(
   if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
   await beginStorageGitBarrier(j.source, j.target)
   progress?.("正在核对源文件和可用空间")
+  await checkWindowsReparsePoints(j.source, signal)
   const current = await scanStorageTree(j.source, signal)
   checkWorktrees(current)
   let resume = j.phase === "copying" && !!j.payloadId && (await exists(payloadPath(j)))
@@ -281,7 +284,16 @@ async function copyAndValidate(
   }
   await assertSource(j)
   await assertStage(j)
-  j.publishedHash = contentSignature(await scanStorageTree(payloadPath(j), signal))
+  await markPublishedHistory(payloadPath(j), j.id, current)
+  const targetTree = await scanStorageTree(payloadPath(j), signal)
+  j.publishedHash = contentSignature(targetTree)
+  const destHashes = new Map(targetTree.files.map(file => [file.name, file.hash]))
+  const mappedName = publishedNameResolver(j.source, j.target, current)
+  const evidence = current.files.filter(file => safeToRelease(file.name, file.hash)).map(file => {
+    const dest = mappedName(file.name)
+    return [file.name, file.hash, dest, destHashes.get(dest) ?? null]
+  })
+  await writeJsonAtomic(receiptPath(j), { id: j.id, datasetId: j.datasetId, tree: current, evidence })
   signal?.throwIfAborted()
   j.phase = "committing"
   j.remainingFiles = current.files.filter((file) => safeToRelease(file.name, file.hash)).length
@@ -346,9 +358,12 @@ export async function runPendingStorageMigration(
       await finishCommit(j, recovering)
     } catch (error) {
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
-      const failure = error instanceof SyntaxError
-        ? new Error("历史数据中有无法解析的 JSON，已保留原始文件")
-        : error instanceof Error ? error : new Error("迁移未完成")
+      const failure =
+        error instanceof SyntaxError
+          ? new Error("历史数据中有无法解析的 JSON，已保留原始文件")
+          : error instanceof Error
+            ? error
+            : new Error("迁移未完成")
       j.error = failure.message
       await save(j)
       throw failure
@@ -474,6 +489,65 @@ async function releaseVerifiedFile(
   return "removed"
 }
 
+type FileProof = [source: string, sourceHash: string, destination: string, destinationHash: string | null]
+
+async function targetEvidence(j: Journal, active: string, generation: number, tree: TreeManifest) {
+  const journals = [j]
+  const current = readJournal()
+  if (current) journals.push(current)
+  for (const name of await readdir(getStorageControlDir())) {
+    if (/^migration-[a-f0-9-]{36}\.json$/.test(name)) {
+      const archived = readJournal(join(getStorageControlDir(), name))
+      if (archived) journals.push(archived)
+    }
+  }
+  const steps: Map<string, FileProof>[] = []
+  let authority = j.source
+  for (let g = j.generation; g < generation; g++) {
+    const step = journals.find(row => row.datasetId === j.datasetId && row.generation === g &&
+      !relative(row.source, authority) && ["completed", "released"].includes(row.phase))
+    if (!step) throw new Error("缺少跨代迁移凭据，已保留旧副本")
+    const data = JSON.parse(await readFile(receiptPath(step), "utf8"))
+    if (data.id !== step.id || !Array.isArray(data.evidence)) throw new Error("目标校验凭据不可用，已保留旧副本")
+    const evidence = data.evidence as FileProof[]
+    steps.push(new Map(evidence.map(row => [row[0], row])))
+    authority = step.target
+  }
+  if (relative(active, authority)) throw new Error("活动数据位置与迁移链不符，已保留旧副本")
+  const families = new Map<string, FileEntry[]>()
+  const familyKey = (name: string) => {
+    const base = sqliteDurableVariantBase(basename(name))
+    return base && join(dirname(name), base + ".sqlite")
+  }
+  for (const file of tree.files) {
+    const key = familyKey(file.name)
+    if (key) families.set(key, [...families.get(key) ?? [], file])
+  }
+  async function evidenceExists(file: FileEntry): Promise<boolean> {
+    let name = file.name, hash = file.hash
+    for (const step of steps) {
+      const proof = step.get(name)
+      if (!proof || proof[1] !== hash || !proof[3]) return false
+      name = proof[2]; hash = proof[3]
+    }
+    if (!isWithin(active, join(active, name)) || !(await exists(join(active, name)))) return false
+    return (await hashStableFile(active, name)).hash === hash
+  }
+  const verifiedGroups = new Map<string, boolean>()
+  return async (file: FileEntry) => {
+    const family = familyKey(file.name)
+    if (!family) return evidenceExists(file)
+    if (!verifiedGroups.has(family)) {
+      let proven = true
+      for (const member of families.get(family) ?? []) {
+        if (!await evidenceExists(member)) { proven = false; break }
+      }
+      verifiedGroups.set(family, proven)
+    }
+    return verifiedGroups.get(family) === true
+  }
+}
+
 export async function releasePreviousStorage(
   id?: string
 ): Promise<{ removedFiles: number; releasedBytes: number; preservedFiles: number }> {
@@ -497,8 +571,9 @@ export async function releasePreviousStorage(
     ) {
       throw new Error("活动目录或旧副本身份已改变")
     }
-    assertReadableActiveHistory(loc.root)
+    assertPublishedHistory(loc.root, j.id)
     const tree = await readReceipt(j)
+    const canRelease = await targetEvidence(j, loc.root, loc.generation, tree)
     const before = await statfs(j.source, { bigint: true })
     let removedFiles = 0,
       preservedFiles = 0,
@@ -510,6 +585,7 @@ export async function releasePreviousStorage(
       }
       try {
         if ((await directoryIdentity(j.source)) !== j.sourceId) throw new Error("旧副本已改变")
+        if (!await canRelease(file)) { preservedFiles++; continue }
         const result = await releaseVerifiedFile(j, file)
         if (result === "removed") removedFiles++
         if (result === "kept") preservedFiles++

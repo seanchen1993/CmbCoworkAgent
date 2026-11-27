@@ -186,7 +186,7 @@ function submissionDigest(input: unknown): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex")
 }
 
-type SubmissionScope = { workspace: string; incarnation: string }
+type SubmissionScope = { workspace: string; incarnation: string; digestWorkspace?: string }
 
 function currentSubmissionScope(threadId: string): SubmissionScope | undefined {
   const row = getThreadCore(threadId)
@@ -431,9 +431,14 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
   })
   const sourceScope = currentSubmissionScope(threadId)
   if (!sourceScope) throw new Error("图片消息所属会话已关闭")
+  // A verified storage move updates the access scope. Existing v3 request hashes were
+  // minted with the original workspace and must still reject a different retry payload.
+  if (stored?.scope?.digestWorkspace && matchesSubmissionScope(stored.scope, sourceScope)) {
+    sourceScope.digestWorkspace = stored.scope.digestWorkspace
+  }
   const fingerprint = [message, refs, request.modelId ?? null, request.agentMode ?? null,
     Boolean(request.managedExecution), Boolean(request.coordinatorInternalNotification)]
-  const digest = "v3:" + submissionDigest([...fingerprint, sourceScope.workspace, sourceScope.incarnation])
+  const digest = "v3:" + submissionDigest([...fingerprint, sourceScope.digestWorkspace ?? sourceScope.workspace, sourceScope.incarnation])
   if (stored) {
     if (stored.scope && !matchesSubmissionScope(stored.scope, sourceScope))
       throw new Error("图片消息所属工作区或会话已变更，请回到原工作区核对")

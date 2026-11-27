@@ -1158,7 +1158,16 @@ if (browserNativeMessagingHostLaunch) {
     if (harnessConfigAvailable) startHarnessStatusReporter()
 
     // Initialize database
-    await initializeDatabase()
+    try {
+      await initializeDatabase()
+    } catch (error) {
+      if (process.platform !== "win32") throw error
+      const { windowsStorageLocation } = await import("./storage-management/runtime-location")
+      if (windowsStorageLocation().generation <= 1) throw error
+      const { showStorageStartupRecovery } = await import("./storage-management/startup")
+      await showStorageStartupRecovery(error)
+      return
+    }
     void import("./chat-images").then(images => images.sweepChatImageStorage())
       .catch(error => console.warn("[Main] 图片缓存清理失败", error))
     startChatProjectReporter()

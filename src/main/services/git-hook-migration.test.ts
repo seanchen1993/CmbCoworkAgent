@@ -28,6 +28,31 @@ afterEach(async () => {
 describe.skipIf(process.platform !== "win32")(
   "standalone Git capture across storage migration",
   () => {
+    it("keeps incomplete capture evidence and permits a return to the source", async () => {
+      temp = await mkdtemp(join(tmpdir(), "cmb-incomplete-ingress-"))
+      fixture.root = join(temp, "source")
+      fixture.control = join(temp, "control")
+      const target = join(temp, "target")
+      await mkdir(fixture.root)
+      await writeFile(join(fixture.root, ".cmb-storage-dataset-v1.json"), JSON.stringify({
+        version: 1, datasetId: "c98c6c28-a0ff-461c-a0da-a4f29cd7a457"
+      }))
+      await beginStorageGitBarrier(fixture.root, target)
+      const ingress = join(fixture.control, "git-ingress")
+      const route = JSON.parse(await readFile(join(ingress, "route.json"), "utf8"))
+      const incomplete = join(ingress, route.queue, "a".repeat(40), "pending", "100-12-a0123456")
+      await mkdir(incomplete, { recursive: true })
+      await mkdir(target)
+      const publish = vi.fn()
+      await expect(finishStorageGitBarrier(target, publish)).rejects.toThrow()
+      expect(publish).not.toHaveBeenCalled()
+      await finishStorageGitBarrier(fixture.root)
+      expect(JSON.parse(await readFile(join(ingress, "route.json"), "utf8"))).toMatchObject({
+        phase: "live", authority: fixture.root
+      })
+      expect(await readdir(incomplete)).toEqual([])
+    }, 30_000)
+
     it.each(["commit", "cancel"])(
       "reconciles a pre-freeze snapshot on %s",
       async (outcome) => {

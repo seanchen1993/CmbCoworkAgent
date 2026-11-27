@@ -19,6 +19,7 @@ import {
   validateIndependentRoot
 } from "./location"
 import { acquireRootLease, acquireStorageLease, DESKTOP_ROOT_LEASE } from "./desktop-lease"
+import { preflightExistingMainDatabase } from "../db/native-sqlite-adapter"
 
 const loadEntry = createRequire(__filename)
 let ownsControlLease = false
@@ -147,6 +148,11 @@ async function recovery(message: string, cancellable = false): Promise<void> {
   app.exit(0)
 }
 
+/** A last-moment failure opening the verified database still takes the restricted recovery path. */
+export function showStorageStartupRecovery(error: unknown): Promise<void> {
+  return recovery(error instanceof Error ? error.message : String(error))
+}
+
 async function selectFirstRoot(): Promise<void> {
   await app.whenReady()
   const fallback = getDefaultStorageRoot()
@@ -258,6 +264,8 @@ export function startWindowsDesktop(loadApplication: () => void): void {
       return
     }
     if (firstRun) throw new Error("原数据目录已变化，请重新启动。")
+    if (locked.generation > 1)
+      preflightExistingMainDatabase(join(locked.root, "cmbcoworkagent.sqlite"))
   } catch (error) {
     void recovery(error instanceof Error ? error.message : String(error))
     return

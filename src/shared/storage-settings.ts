@@ -28,7 +28,10 @@ export interface StorageSettingsApi {
   clean(token: string): Promise<StorageCleanupResult | null>
   move(): Promise<void>
   cancelMove(): Promise<void>
-  release(
-    id: string
-  ): Promise<{ removedFiles: number; releasedBytes: number; preservedFiles: number } | null>
+  release(id: string): Promise<{
+    removedFiles: number
+    releasedBytes: number
+    preservedFiles: number
+    unverifiedTargetFiles: number
+  } | null>
 }
