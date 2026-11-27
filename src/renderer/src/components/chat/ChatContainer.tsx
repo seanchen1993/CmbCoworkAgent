@@ -172,7 +172,7 @@ import {
   type DurableChatSearchMatch,
   type DurableChatSearchPage
 } from "./ChatSearchOverlay"
-import { chatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
+import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
 import { WelcomeSkills } from "./WelcomeSkills"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
@@ -994,6 +994,7 @@ interface ChatContainerProps {
   restoredBotDraftError?: string | null
   threadId: string
   surface?: ChatSurface
+  visible?: boolean
   hideWelcomeSkillTabs?: boolean
   readOnlyReason?: string | null
   historyOnly?: boolean
@@ -1790,6 +1791,7 @@ export function ChatContainer({
   composerNotice,
   threadId,
   surface = "default",
+  visible = true,
   hideWelcomeSkillTabs = false,
   readOnlyReason = null,
   historyOnly = false,
@@ -1813,6 +1815,7 @@ export function ChatContainer({
         : null)
   const surfaceConfig = CHAT_SURFACE_CONFIG[surface]
   const [threadProjectionRuntime] = useState(() => getChatThreadProjectionRuntime(threadId))
+  const chatScrollSessionStore = getChatScrollSessionStore(threadId)
   const [initialChatScrollView] = useState(() => chatScrollSessionStore.open(threadId))
   const initialChatScrollSession = initialChatScrollView.session
   const chatScrollSessionLeaseRef = useRef(initialChatScrollView.lease)
@@ -1837,7 +1840,16 @@ export function ChatContainer({
   const textareaResizeFrameRef = useRef<number | null>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const chatRootRef = useRef<HTMLDivElement>(null)
-  useFloatingChatLayout(chatRootRef, threadId)
+  const mainComposerActionsRef = useMainComposerActionsRef(threadId, surface === "default")
+  const adjustTextareaHeight = useCallback((): void => {
+    const textarea = inputRef.current
+    if (textarea) {
+      textarea.style.height = "auto"
+      const height = textarea.scrollHeight
+      if (height > 0) textarea.style.height = `${Math.min(height, 200)}px`
+    }
+  }, [])
+  useFloatingChatLayout(chatRootRef, threadId, adjustTextareaHeight)
   const [dismissedRemoteTipThreadIds, setDismissedRemoteTipThreadIds] = useState(
     loadRemoteThreadTipDismissals
   )
@@ -4362,7 +4374,7 @@ export function ChatContainer({
       if (lease.threadId !== threadId) return
       chatScrollSessionStore.setPendingRevealMessageId(lease, messageId)
     },
-    [threadId]
+    [chatScrollSessionStore, threadId]
   )
   const invalidateDurableMessageReveal = useCallback((): void => {
     durableMessageWindowGenerationRef.current += 1
@@ -4376,6 +4388,9 @@ export function ChatContainer({
     setSearchOpen(false)
   }, [invalidateDurableMessageReveal])
 
+  const trackTranscriptScroll = surface !== "btw" || displayMessages.length > 0
+  const browsingWelcome = surface === "default" && displayMessages.length === 0 &&
+    !isLoading && !historyLoading && !navigation
   // Get the actual scrollable viewport element from Radix ScrollArea
   const getViewport = useCallback((): HTMLDivElement | null => {
     return scrollRef.current?.querySelector(
@@ -4443,7 +4458,7 @@ export function ChatContainer({
     upwardUserScrollIntentUntilRef.current = 0
     downwardUserScrollIntentUntilRef.current = 0
     scrollbarUserIntentActiveRef.current = false
-  }, [threadId])
+  }, [chatScrollSessionStore, threadId])
 
   useEffect(() => {
     if (scrollParent || !scrollRef.current) return
@@ -4713,7 +4728,7 @@ export function ChatContainer({
         bottomScrollFrameRef.current = null
       }
     }
-  }, [cancelMessageWindowLoad, getViewport, threadId])
+  }, [cancelMessageWindowLoad, chatScrollSessionStore, getViewport, threadId])
   const searchDurableMessages = useCallback(
     (query: string, options: DurableChatSearchOptions): Promise<DurableChatSearchPage> => {
       return window.api.threads.searchMessages(threadId, query, {
@@ -4812,7 +4827,8 @@ export function ChatContainer({
   )
 
   useEffect(() => {
-    if (!scrollParent) return
+    // Browsing welcome skills must not opt the first conversation turn out of following.
+    if (!scrollParent || !trackTranscriptScroll || browsingWelcome) return
     lastObservedScrollTopRef.current = scrollParent.scrollTop
 
     const confirmOrDetachFromScroll = (): void => {
@@ -4981,7 +4997,7 @@ export function ChatContainer({
       window.removeEventListener("pointercancel", cancelScrollbarPointerIntent, true)
       window.removeEventListener("blur", cancelScrollbarPointerIntent)
     }
-  }, [cancelActiveSearchNavigation, dispatchChatScrollEvent, invalidateDurableMessageReveal, scrollParent])
+  }, [browsingWelcome, cancelActiveSearchNavigation, dispatchChatScrollEvent, invalidateDurableMessageReveal, scrollParent, trackTranscriptScroll])
 
   const scrollToMessageById = useCallback(
     (messageId: string, virtualBehavior: "smooth" | "auto" = "smooth"): void => {
@@ -5865,7 +5881,97 @@ export function ChatContainer({
     [setInput, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
   )
 
-  const applySlashCommand = useCallback(
+  async function openSideQuestion(question: string, clearComposer = true) {
+    if (question.length > MAX_INPUT_CHARS) {
+      toast.error(`辅助问题超过 ${MAX_INPUT_CHARS.toLocaleString()} 字符，请精简后发送。`)
+      return
+    }
+    if (question && (!currentModel || !models.some(model => model.id === currentModel && model.available))) {
+      toast.error("请先选择可用的模型。")
+      return
+    }
+    if (!question && clearComposer) {
+      const app = useAppStore.getState()
+      const { selected: selectedTabs, fullSideView } = useBtwChat.getState()
+      const selected = selectedTabs[threadId]
+      if (selected && !isBtwSubmissionBlocked(selected) && (app.rightModule !== "btw" || app.rightPanelCollapsed)) {
+        const completeFocus = prepareBtwComposerFocus(threadId)
+        if (fullSideView?.parentId === threadId && fullSideView.showMain) {
+          useBtwChat.setState({ fullSideView: { parentId: threadId, showMain: false } })
+        }
+        useAppStore.setState({ rightModule: "btw", rightPanelCollapsed: false })
+        setInput("")
+        completeFocus(selected)
+        return selected
+      }
+    }
+    const requestKey = JSON.stringify([threadId, question])
+    const pending = openingSideRequests.get(requestKey)
+    const completeFocus = clearComposer ? prepareBtwComposerFocus(threadId) : undefined
+    const history = !pending && question ? preparePromptHistory(historyWorkspace, input) : undefined
+    const request = pending ?? openBtw(threadId, currentModel || "", question ? {
+      text: question,
+      context: threadContext,
+      settleHistory: workspace => {
+        if (isSameGitWorkspacePath(historyWorkspace, workspace)) history?.accept()
+        else history?.discard()
+      }
+    } : undefined)
+      .catch(error => {
+        toast.error(error instanceof Error ? error.message : "无法创建辅助对话。")
+        return undefined
+      })
+    if (!pending) openingSideRequests.set(requestKey, request)
+    let openedId: string | undefined
+    try {
+      openedId = await request
+      if (openedId && clearComposer && threadContext.getThreadState(threadId).draftInput === input) setInput("")
+      return openedId
+    } finally {
+      if (!openedId) history?.discard()
+      if (!pending) openingSideRequests.delete(requestKey)
+      completeFocus?.(openedId)
+    }
+  }
+
+  async function addSideSelection(reference: BtwReference) {
+    if (reference.text.length > 8000) {
+      toast.error("每条选区最多 8,000 字。")
+      return
+    }
+    const completeFocus = prepareBtwComposerFocus(threadId)
+    let focusedId: string | undefined
+    try {
+      const side = useBtwChat.getState()
+      const selected = useAppStore.getState().rightModule === "btw" ? side.selected[threadId] : undefined
+      const id = selected && !isBtwSubmissionBlocked(selected) && side.tabs.some(tab => tab.parentId === threadId && tab.id === selected)
+        ? selected : await openSideQuestion("", false)
+      if (!id || isBtwSubmissionBlocked(id)) return
+      const target = threadContext.getThreadState(id)
+      if (target.pendingApproval || target.pendingUserInput) {
+        toast.error("请先处理辅助对话中的待办请求。")
+        return
+      }
+      addBtwReference(id, reference)
+      // A newly created tab already opens through openBtw if navigation stayed current.
+      if (id === selected) useAppStore.getState().setRightPanelCollapsed(false)
+      focusedId = id
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "无法添加选区。")
+    } finally {
+      completeFocus(focusedId)
+    }
+  }
+
+  const applySlashCommand = (command: SlashCommandItem) => {
+    if (command.id === "btw") {
+      if (btwAvailable) void openSideQuestion("")
+      return
+    }
+    applyComposerCommand(command)
+  }
+
+  const applyComposerCommand = useCallback(
     (command: SlashCommandItem) => {
       if (isBuiltinBrowserCommandSelection(command)) {
         setSelectedSkill(null)
@@ -7708,15 +7814,8 @@ export function ChatContainer({
   }
 
   // Auto-resize textarea based on content
-  const adjustTextareaHeight = useCallback((): void => {
-    const textarea = inputRef.current
-    if (textarea) {
-      textarea.style.height = "auto"
-      textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
-    }
-  }, [])
-
   useEffect(() => {
+    if (!visible) return
     if (textareaResizeFrameRef.current !== null) {
       cancelAnimationFrame(textareaResizeFrameRef.current)
     }
@@ -7730,7 +7829,7 @@ export function ChatContainer({
         textareaResizeFrameRef.current = null
       }
     }
-  }, [adjustTextareaHeight, input, composerReadOnly])
+  }, [adjustTextareaHeight, input, composerReadOnly, visible])
 
   const handleCancel = async (e): Promise<void> => {
     e.preventDefault()
@@ -8862,7 +8961,7 @@ export function ChatContainer({
       {/* Skill creation confirmation dialog */}
       <SkillCreateConfirmDialog
         request={skillConfirmRequest}
-        visible={!historyOnly && !showCustomizeView}
+        visible={visible && !historyOnly && !showCustomizeView}
         onApprove={handleSkillApprove}
         onReject={handleSkillReject}
       />
@@ -10371,23 +10470,23 @@ export function ChatContainer({
                     </div>
                     {/* Keep the upward-opening request panel outside the composer's clipped shell. */}
                     {surface !== "bot" && <>
-                      <AgentGitCommitDialog
-                        key={agentCommitApproval?.id ?? "agent-commit-idle"}
-                        // Portal 不受工作区 inert 限制；设置期间只隐藏，保留待审批请求。
-                        open={Boolean(agentCommitApproval) && !showCustomizeView}
+                      {agentCommitApproval && <AgentGitCommitDialog
+                        key={agentCommitApproval.id}
+                        // 提交审批通过 Portal 显示，跟随会话可见性，切回后继续处理。
+                        open={visible && !showCustomizeView}
                         threadId={threadId}
                         workspacePath={workspacePath}
-                        suggestedMessage={agentCommitApproval?.suggestedCommitMessage}
-                        suggestedFilePaths={agentCommitApproval?.suggestedCommitFilePaths}
-                        suggestedFileBasePath={agentCommitApproval?.suggestedCommitFileBasePath}
-                        suggestedGitWorktreePath={agentCommitApproval?.suggestedGitWorktreePath}
-                        suggestedGitRepositories={agentCommitApproval?.suggestedGitRepositories}
+                        suggestedMessage={agentCommitApproval.suggestedCommitMessage}
+                        suggestedFilePaths={agentCommitApproval.suggestedCommitFilePaths}
+                        suggestedFileBasePath={agentCommitApproval.suggestedCommitFileBasePath}
+                        suggestedGitWorktreePath={agentCommitApproval.suggestedGitWorktreePath}
+                        suggestedGitRepositories={agentCommitApproval.suggestedGitRepositories}
                         suggestedFileSelectionSource={
-                          agentCommitApproval?.suggestedCommitFileSelectionSource
+                          agentCommitApproval.suggestedCommitFileSelectionSource
                         }
                         onCommitted={handleAgentCommitCommitted}
                         onCancel={handleAgentCommitCancel}
-                      />
+                      />}
                       <UserInputRequestDialog
                         request={pendingUserInput}
                         onSubmit={handleUserInputSubmit}

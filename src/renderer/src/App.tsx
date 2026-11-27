@@ -1,3 +1,5 @@
+import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
+import { setFullSideView, useBtwChat, useDesktopBtwViewport } from "./lib/btw-chat"
 import { ProjectAgentWorkspaceHost } from "@/components/dashboard/ProjectAgentWorkspaceHost"
 import { ThreadSearchButton, ThreadSearchDialog } from "@/components/search/ThreadSearchDialog"
 import {
@@ -734,6 +736,18 @@ function App(): React.JSX.Element {
   const showRightPanelModuleControls =
     mainView === "thread" || (mainView === "harness" && Boolean(harnessSessionThreadId))
 
+  const showBtwTabs = Boolean(showBtw && renderedMainView === "thread" && !rightPanelCollapsed && !isAgentFocusActive && !showCustomizeView)
+  const fullSideView = useBtwChat(s => s.fullSideView)
+  const fullSideHasTab = useBtwChat(s => Boolean(s.fullSideView && s.selected[s.fullSideView.parentId]))
+  useEffect(() => {
+    if (!fullSideView || fullSideHasTab) return
+    useBtwChat.setState(s => s.fullSideView === fullSideView && !s.selected[fullSideView.parentId]
+      ? { fullSideView: null }
+      : s)
+  }, [fullSideView, fullSideHasTab])
+  const sideFull = showBtwTabs && fullSideView?.parentId === renderedThreadId
+  const mainTabVisible = sideFull && fullSideView.showMain
+  const sidePanelStyle = sideFull ? undefined : fullscreenRightPanelStyle
   const selectGitModule = useCallback(() => {
     if (activeRightPanelThreadId) {
       setGitChangeNoticePending(activeRightPanelThreadId, false)
@@ -1037,6 +1051,7 @@ function App(): React.JSX.Element {
       <BotConversationTransitions />
       <ThreadSearchDialog activateChat={() => {
         if (previewFullscreen || browserFullscreen) setRightModule("work")
+        if (sideFull) setFullSideView(null)
       }} />
       {/*
         isolate：把 app 内部的 z-index 关进自己的层叠上下文。
@@ -1225,7 +1240,10 @@ function App(): React.JSX.Element {
                     ? "text-muted-foreground/90 hover:text-foreground hover:bg-muted/45"
                     : "text-foreground bg-muted/35 hover:bg-muted/50"
                 }`}
-                onClick={toggleRightPanel}
+                onClick={() => {
+                  if (sideFull) setFullSideView(null)
+                  toggleRightPanel()
+                }}
                 title={rightPanelToggleText}
                 aria-label={rightPanelToggleText}
                 aria-pressed={!rightPanelCollapsed}
@@ -1317,7 +1335,7 @@ function App(): React.JSX.Element {
                     </Suspense>
                   </main>
                 ) : (
-                  <>
+                  <div className={sideFull ? "flex min-w-0 flex-1 flex-col overflow-hidden" : "contents"}>
                     {/* Center - Content Panel */}
                     {isAgentFocusActive ? (
                       <main
@@ -1352,7 +1370,7 @@ function App(): React.JSX.Element {
                         <main
                           ref={rightPanelMainRef}
                           className={fullscreenMainClassName}
-                          style={fullscreenMainStyle}
+                          style={sideFull && !mainTabVisible ? { display: "none" } : fullscreenMainStyle}
                         >
                           {renderedThreadId ? (
                             <TabbedPanel threadId={renderedThreadId} showTabBar={false} floatingChat />
@@ -1364,34 +1382,45 @@ function App(): React.JSX.Element {
                         </main>
                       )
                     )}
-                  </>
-                )}
 
-                {renderedMainView === "thread" && !rightPanelCollapsed && !isAgentFocusActive && (
-                  <>
-                    {showRightResizeHandle && (
-                      <ResizeHandle
-                        onDragStart={handleRightResizeStart}
-                        onDrag={handleRightResize}
-                        onDragEnd={handleRightResizeEnd}
-                      />
+                    {renderedMainView === "thread" && !rightPanelCollapsed && !isAgentFocusActive && (
+                      <>
+                        {showRightResizeHandle && !sideFull && (
+                          <ResizeHandle
+                            onDragStart={handleRightResizeStart}
+                            onDrag={handleRightResize}
+                            onDragEnd={handleRightResizeEnd}
+                          />
+                        )}
+                        {/* Right Panel - floating style */}
+                        <div
+                          ref={sideFull ? undefined : rightPanelContainerRef}
+                          style={sidePanelStyle}
+                          className={`${fullscreenRightPanelClassName} ${showBtw ? "border-l border-border" : ""} ${sideFull ? (mainTabVisible ? "order-first h-9" : "min-h-0 flex-1") : ""}`}
+                        >
+                          {/* Keep the main thread's file tracking and work-panel state alive during side chat. */}
+                          <RightPanel
+                            threadId={renderedThreadId}
+                            moduleMode={panelModule}
+                            onRequestPreviewMode={selectPreviewModule}
+                            onRequestWorkMode={selectWorkModule}
+                            onPreviewFullscreenChange={setPreviewFullscreen}
+                            onBrowserFullscreenChange={setBrowserFullscreen}
+                          />
+                          {showBtw && renderedThreadId && (
+                            <BtwPane
+                              key={renderedThreadId}
+                              parentId={renderedThreadId}
+                              full={sideFull}
+                              mainTabVisible={mainTabVisible}
+                              showMainTab={showMain => setFullSideView({ parentId: renderedThreadId, showMain })}
+                              toggleFull={() => setFullSideView(sideFull ? null : { parentId: renderedThreadId, showMain: false })}
+                            />
+                          )}
+                        </div>
+                      </>
                     )}
-                    {/* Right Panel - floating style */}
-                    <div
-                      ref={rightPanelContainerRef}
-                      style={fullscreenRightPanelStyle}
-                      className={fullscreenRightPanelClassName}
-                    >
-                      <RightPanel
-                        threadId={renderedThreadId}
-                        moduleMode={rightModule}
-                        onRequestPreviewMode={selectPreviewModule}
-                        onRequestWorkMode={selectWorkModule}
-                        onPreviewFullscreenChange={setPreviewFullscreen}
-                        onBrowserFullscreenChange={setBrowserFullscreen}
-                      />
-                    </div>
-                  </>
+                  </div>
                 )}
               </div>
             ) : null}
@@ -1617,6 +1646,8 @@ function App(): React.JSX.Element {
                 isAgentFocusActive={isAgentFocusActive}
                 renderedMainView={renderedMainView}
                 renderedPanelThreadId={renderedRightPanelThreadId}
+                btwTabsVisible={showBtwTabs}
+                btwPaneVisible={showBtwTabs && !mainTabVisible}
               />
             )}
           </div>
