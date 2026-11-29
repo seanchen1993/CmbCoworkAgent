@@ -1,7 +1,7 @@
 import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { addMessages } from "@langchain/langgraph"
-import type { BrowserWindow } from "electron"
+import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -14,6 +14,8 @@ import {
   INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY,
   NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY
 } from "../../shared/graph-transcript-boundary"
+import type { TurnFileSummary } from "../../shared/turn-file-changes"
+import { resolveTurnFileAnchors } from "../../renderer/src/lib/turn-file-anchor"
 import {
   buildMessageRoleCollisionId,
   buildMessageSameRoleDuplicateId,
@@ -48,6 +50,7 @@ import {
   createSerializedValuesMessageAccumulator,
   createStreamDataSerializer
 } from "./stream-data-serialization"
+import { registerTurnFileHandlers } from "./turn-files"
 
 const storage = vi.hoisted(() => ({ path: "" }))
 vi.mock("electron", async (importOriginal) => ({
@@ -64,6 +67,16 @@ const window = {
   isDestroyed: () => false,
   webContents: { isDestroyed: () => false, send: vi.fn() }
 } as unknown as BrowserWindow
+
+async function readUserFileSummary(threadId: string): Promise<TurnFileSummary> {
+  const handlers = new Map<string, (event: IpcMainInvokeEvent, thread: string, ids: string[]) => unknown>()
+  registerTurnFileHandlers({ handle: handlers.set.bind(handlers) } as unknown as IpcMain,
+    (_event, candidate) => candidate === threadId, () => false)
+  const result = await handlers.get("turnFiles:summaries")!({} as IpcMainInvokeEvent, threadId, ["user"])
+  const summaries = result as TurnFileSummary[]
+  expect(summaries).toHaveLength(1)
+  return summaries[0]
+}
 
 it("routes physical hidden inputs through the durable boundary helper", () => {
   const agentSource = readFileSync(join(__dirname, "agent.ts"), "utf8")
@@ -293,6 +306,12 @@ it.each([
       })
       const history = [user, previousCall, previousResult, previousReply]
       forwardValues(history)
+      db.getDb().run(
+        `INSERT INTO turn_file_changes(thread,turn,root,path,note,shell,added,removed,bytes)
+         VALUES (?,'user',?,'fixture.txt','',0,1,1,0)`,
+        [threadId, directory]
+      )
+      expect((await readUserFileSummary(threadId)).notificationBoundary).toBeUndefined()
 
       const gateInput = kind === "completion gate"
       const hidden = gateInput
@@ -303,7 +322,8 @@ it.each([
             signal,
             goal,
             fields,
-            notification ? "notification" : "goal"
+            notification ? "notification" : "goal",
+            notification ? { turn: { runToken }, initial: true } : undefined
           )
       expect(hidden.id).toBeDefined()
       expect(hidden.id).not.toBe(fields.id)
@@ -407,6 +427,12 @@ it.each([
         provider_source_id: notification ? executionId : providerId,
         provider_occurrence: notification ? 1 : 3
       })
+      const summary = await readUserFileSummary(threadId)
+      expect(summary.notificationBoundary).toEqual(notification
+        ? { ordinal: 4, lastOwnedMessageId: persisted[3].id }
+        : undefined)
+      expect([...resolveTurnFileAnchors(persisted, [0, 1, 2, 3, 4], undefined, false, new Map([["user", summary]]))])
+        .toEqual([[notification ? 3 : 4, "user"]])
       serialize = createStreamDataSerializer({ projectMessageChunks: true })
       values = createSerializedValuesMessageAccumulator()
       forwardValues(updated)
@@ -454,6 +480,9 @@ it.each([
       ])
 
       if (notification) {
+        const reloaded = db.getThreadMessages(threadId)
+        expect((await readUserFileSummary(threadId)).notificationBoundary)
+          .toEqual({ ordinal: 5, lastOwnedMessageId: reloaded.at(-2)?.id })
         const resumedRun = "resumed-approval"
         setCurrentRunMessageQueueOwner(threadId, resumedRun)
         try {

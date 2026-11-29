@@ -16,7 +16,8 @@ import {
   isUserInterruptedForkBoundary,
   readForkBoundaryMarker,
   readForkDurableTail,
-  readInterruptedTurnUserId
+  readInterruptedTurnUserId,
+  type ForkBoundaryMarker
 } from "../../shared/checkpoint-forkability"
 import { getCheckpointGraphInputUserId } from "../../shared/checkpoint-transcript"
 import { readGraphInputForkReplay } from "./fork-replay-proof"
@@ -1870,6 +1871,29 @@ export class SqlJsSaver extends BaseCheckpointSaver {
     await this.initialize()
     if (!this.db) throw new Error("Database not initialized")
     return this.readForkTurnUserId(this.db, threadId, checkpointId)
+  }
+
+  /** Read the archive marker without hydrating the preceding checkpoint's messages. */
+  async getPreviousForkBoundary(threadId: string, checkpointId: string): Promise<ForkBoundaryMarker | null> {
+    await this.initialize()
+    if (!this.db) throw new Error("Database not initialized")
+    const row = this.db.exec(
+      `SELECT prior.type, CASE WHEN LENGTH(prior.metadata) <= 65536 THEN prior.metadata END,
+              EXISTS (SELECT 1 FROM writes WHERE thread_id=prior.thread_id
+                      AND checkpoint_ns='' AND checkpoint_id=prior.checkpoint_id)
+       FROM checkpoints AS held JOIN checkpoints AS prior USING (thread_id, checkpoint_ns)
+       WHERE held.thread_id=? AND held.checkpoint_ns='' AND held.checkpoint_id=?
+         AND prior.fork_boundary_marker=1
+         AND (COALESCE(prior.checkpoint_ts,prior.checkpoint_id),prior.checkpoint_id) <
+             (COALESCE(held.checkpoint_ts,held.checkpoint_id),held.checkpoint_id)
+       ORDER BY COALESCE(prior.checkpoint_ts,prior.checkpoint_id) DESC,prior.checkpoint_id DESC
+       LIMIT 1`,
+      [threadId, checkpointId]
+    )[0]?.values[0]
+    const [type, metadata, hasPendingWrites] = row ?? []
+    if (hasPendingWrites || !(typeof metadata === "string" || metadata instanceof Uint8Array)) return null
+    const saved = await this.serde.loadsTyped(typeof type === "string" ? type : "json", metadata) as CheckpointMetadata
+    return saved?.source === "input" ? null : readForkBoundaryMarker(saved)
   }
 
   private async readForkTurnUserId(

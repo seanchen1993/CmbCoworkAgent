@@ -55,7 +55,11 @@ function throwIfProjectionAborted(signal?: AbortSignal): void {
 }
 
 function normalizePath(filePath: string): string {
-  return filePath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "")
+  const platform = (globalThis as { window?: { electron?: { process: { platform: string } } } }).window?.electron?.process.platform
+  // The scan uses slash-delimited paths. Only Windows treats a backslash in
+  // the spelling of a path as another separator.
+  const path = !platform || platform === "win32" ? filePath.replace(/\\/g, "/") : filePath
+  return path.replace(/^\/+/, "").replace(/\/+$/, "")
 }
 
 function compareNodes(left: WorkspaceFileTreeNode, right: WorkspaceFileTreeNode): number {

@@ -1,5 +1,10 @@
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
+import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
+import {
+  initializeTurnFileCaptureSidecars,
+  prepareTurnFileCaptureCleanup
+} from "../services/turn-file-sidecars"
 import { publishThreadDirectoryIdentityChanged } from "./thread-directory-lifecycle"
 import { ensureManagedRunSchedulesSchema } from "./managed-run-schedules"
 import { installThreadSearchSchema } from "../thread-search/schema"
@@ -430,6 +435,7 @@ function migrateLegacyMemorySessionOptIn(database: NativeSqliteAdapter): void {
 export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   if (db) return db
   const dbPath = getDbPath()
+  void initializeTurnFileCaptureSidecars(dbPath)
   console.log("Initializing database at:", dbPath)
   threadMessageIdAliases.clear()
   const opened = openNativeSqliteDatabase(dbPath, "DB")
@@ -450,6 +456,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     )
   `)
 
+  db.run(TURN_FILES_SCHEMA)
   db.run(`
     CREATE TABLE IF NOT EXISTS thread_messages (
       thread_id TEXT NOT NULL,
@@ -597,6 +604,38 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
       throw error
     }
   }
+
+  runSchemaMigration("turn-files-predecessor-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "predecessor")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN predecessor TEXT")
+    }
+  })
+
+  runSchemaMigration("turn-files-recovery-path-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "recovery_path")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN recovery_path TEXT")
+    }
+  })
+
+  runSchemaMigration("turn-files-text-encodings-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "text_encodings")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN text_encodings TEXT")
+    }
+  })
+
+  // Early summary previews included inferred Shell effects. Only file-tool evidence belongs here.
+  runSchemaMigration("turn-files-drop-inferred-shell-v1", () => {
+    // A preview build could also leave an overflow sentinel on an exclusively Shell turn.
+    db!.run(`DELETE FROM turn_file_changes AS marker WHERE marker.path=''
+      AND EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn AND f.shell=1)
+      AND NOT EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn
+        AND f.path<>'' AND (f.shell=0 OR f.note='混有 Shell 和文件工具的修改'))
+      AND NOT EXISTS (SELECT 1 FROM turn_file_capture_events e WHERE e.thread=marker.thread AND e.turn=marker.turn AND e.state='pending')`)
+    db!.run("DELETE FROM turn_file_changes WHERE shell=1 AND note<>'混有 Shell 和文件工具的修改'")
+  })
 
   runSchemaMigration("thread-message-reasoning-v1", () => {
     const columns = db!.exec("PRAGMA table_info(thread_messages)")[0]?.values ?? []
@@ -1043,7 +1082,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   saveToDisk()
 
   console.log("Database initialized successfully")
-  return db
+  return database
 }
 
 export async function closeDatabase(): Promise<void> {
@@ -1108,6 +1147,8 @@ interface ThreadMessageBucketRow {
 export interface UpsertThreadMessagesOptions {
   streamAttempt?: ThreadMessageStreamAttempt
   touchThreadUpdatedAt?: boolean
+  /** Persist the file-summary anchor with its visible steering message. */
+  turnFileGuidance?: { turnId: string; guideId: string }
   /**
    * Streaming deltas are already in durable append order. Keep existing ordinals
    * intact and only append new rows instead of loading and reconciling the full
@@ -5401,6 +5442,27 @@ export function upsertThreadMessages(
     if (changed > 0 && options.touchThreadUpdatedAt === true) {
       database.run("UPDATE threads SET updated_at = ? WHERE thread_id = ?", [Date.now(), threadId])
     }
+    const guidance = options.turnFileGuidance
+    if (
+      guidance &&
+      guidance.turnId !== guidance.guideId &&
+      resolvedIncomingIds.includes(guidance.guideId)
+    ) {
+      // The transcript already holds the SQLite writer. Do not acquire it again after flush.
+      const { turnId, guideId } = guidance
+      try {
+        database.run(
+          `INSERT INTO turn_file_guidance(thread,turn,last_guide)
+           SELECT ?,?,? WHERE NOT EXISTS(
+             SELECT 1 FROM turn_file_guidance WHERE thread=? AND last_guide=? AND turn<>?
+           ) ON CONFLICT(thread,turn) DO UPDATE SET last_guide=excluded.last_guide`,
+          [threadId, turnId, guideId, threadId, guideId, turnId]
+        )
+      } catch (error) {
+        // A missing summary anchor can fall back to the original turn. Keep the message.
+        console.warn("[DB] Could not update file-summary anchor", error)
+      }
+    }
     return changed
   })
   if (changed > 0) saveToDisk()
@@ -6591,6 +6653,12 @@ export function mergeThreadValues(
 export function deleteThread(threadId: string): void {
   const database = getDb()
   threadMessageIdAliases.delete(threadId)
+  let cleanupFileCaptures: (() => void) | undefined
+  try {
+    cleanupFileCaptures = prepareTurnFileCaptureCleanup(database, threadId)
+  } catch (error) {
+    console.warn("[DB] Could not prepare file capture cleanup", error)
+  }
   database.run("BEGIN")
   try {
     database.run("DELETE FROM thread_subagent_text_fragments WHERE thread_id = ?", [threadId])
@@ -6613,6 +6681,9 @@ export function deleteThread(threadId: string): void {
     database.run("DELETE FROM thread_goals WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_messages WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_input_owners WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM turn_file_changes WHERE thread = ?", [threadId])
+    database.run("DELETE FROM turn_file_capture_events WHERE thread = ?", [threadId])
+    database.run("DELETE FROM turn_file_guidance WHERE thread = ?", [threadId])
     database.run("DELETE FROM threads WHERE thread_id = ?", [threadId])
     database.run("COMMIT")
   } catch (error) {
@@ -6623,6 +6694,7 @@ export function deleteThread(threadId: string): void {
     }
     throw error
   }
+  cleanupFileCaptures?.()
   saveToDisk()
   publishThreadDirectoryIdentityChanged(threadId)
 }

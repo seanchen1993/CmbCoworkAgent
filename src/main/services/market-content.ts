@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync
 } from "node:fs"
-import { readFile } from "node:fs/promises"
+import { access, readFile, realpath } from "node:fs/promises"
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { randomUUID } from "node:crypto"
@@ -82,6 +82,48 @@ export function findProtectedMarketRoot(filePath: string): string | null {
     return findMarker(realpathSync(existing))
   } catch {
     return null
+  }
+}
+
+/** File history checks both spellings without blocking the main process or revisiting common ancestors. */
+export async function findProtectedMarketRootAsync(
+  filePath: string,
+  physicalPath?: string,
+  signal?: AbortSignal,
+  read: <T>(lookup: () => Promise<T>) => Promise<T> = lookup => lookup()
+): Promise<string | null> {
+  const visited = new Set<string>()
+  function missing(error: NodeJS.ErrnoException): null {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null
+    throw error
+  }
+  async function findFrom(start: string): Promise<string | null> {
+    let current = start
+    while (!visited.has(current)) {
+      signal?.throwIfAborted()
+      visited.add(current)
+      if (await read(() => access(join(current, MARKET_CONTENT_MARKER)).then(() => true, missing))) {
+        return current
+      }
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+    return null
+  }
+
+  const lexicalPath = resolve(filePath)
+  const lexical = await findFrom(lexicalPath)
+  if (lexical) return lexical
+  if (physicalPath) return findFrom(physicalPath)
+  let existing = lexicalPath
+  for (;;) {
+    signal?.throwIfAborted()
+    const physical = await read(() => realpath(existing).catch(missing))
+    if (physical) return findFrom(physical)
+    const parent = dirname(existing)
+    if (parent === existing) return null
+    existing = parent
   }
 }
 

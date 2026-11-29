@@ -1,10 +1,20 @@
 import type { WorkspaceFilePreviewWorkspacePathKind } from "../../../shared/workspace-file-preview"
 import type { BotDeliveredFileSource } from "../../../shared/bots/file-delivery"
 import { inferWorkspacePreviewPathKind } from "./resource-preview-paths"
+import { invalidateWorkspaceFilePreviewCache } from "./workspace-file-preview-cache"
 
 export interface OpenResourcePreviewDetail {
   threadId: string
   filePath: string
+  turnFile?: {
+    turn: string
+    id: number
+    currentPath?: string
+    choices?: { id: number; path: string; currentPath?: string }[]
+    trigger?: WeakRef<HTMLButtonElement>
+  }
+  /** An explicit request to view the current workspace file alongside saved turn diffs. */
+  turnFileSource?: { trigger?: WeakRef<HTMLButtonElement> }
   /** Original workspace document used only to resolve Markdown's relative images. */
   markdownBasePath?: string
   /** Applies Bot Markdown display conventions without granting file access. */
@@ -32,6 +42,7 @@ export type OpenResourcePreviewRequest = Omit<
 }
 
 const RESOURCE_PREVIEW_OPEN_EVENT = "resource-preview:open"
+const RESOURCE_PREVIEW_RELOAD_EVENT = "resource-preview:reload"
 const RESOURCE_PREVIEW_THREAD_INTENT_LIMIT = 5_000
 let nextResourcePreviewIntentId = 0
 const latestResourcePreviewIntentByThread = new Map<string, number>()
@@ -103,4 +114,34 @@ export function onOpenResourcePreview(
   return () => {
     window.removeEventListener(RESOURCE_PREVIEW_OPEN_EVENT, handler as EventListener)
   }
+}
+
+type ResourcePreviewReloadDetail = {
+  workspacePath: string
+  canonicalWorkspaceRoot?: string
+  paths: readonly string[]
+}
+
+export function emitReloadResourcePreview(detail: ResourcePreviewReloadDetail): void {
+  if (!detail.paths.length) return
+  invalidateWorkspaceFilePreviewCache(detail.workspacePath, detail.paths, detail.canonicalWorkspaceRoot)
+  window.dispatchEvent(new CustomEvent(RESOURCE_PREVIEW_RELOAD_EVENT, { detail }))
+}
+
+export function onReloadResourcePreview(
+  callback: (detail: ResourcePreviewReloadDetail) => void
+): () => void {
+  const handler = (event: Event): void => {
+    const detail = (event as CustomEvent<ResourcePreviewReloadDetail>).detail
+    if (
+      typeof detail?.workspacePath === "string" &&
+      (detail.canonicalWorkspaceRoot === undefined || typeof detail.canonicalWorkspaceRoot === "string") &&
+      Array.isArray(detail.paths) &&
+      detail.paths.every((path) => typeof path === "string")
+    ) {
+      callback(detail)
+    }
+  }
+  window.addEventListener(RESOURCE_PREVIEW_RELOAD_EVENT, handler)
+  return () => window.removeEventListener(RESOURCE_PREVIEW_RELOAD_EVENT, handler)
 }

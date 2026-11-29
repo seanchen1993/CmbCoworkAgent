@@ -128,7 +128,7 @@ describe("plugin run artifact isolation", () => {
     expect(previewSurface).toContain("previewThreadIdRef.current = currentThreadId")
     expect(previewSurface).toContain("previewThreadIdRef.current = threadId")
     expect(previewSurface).toContain("previewThreadIdRef.current = null")
-    expect(previewSurface).toContain("{previewPathForCurrentThread ? (")
+    expect(previewSurface).toMatch(/[{:]\s*previewPathForCurrentThread\s*\?\s*\(\s*<ResourcePreview\b/)
     expect(previewSurface).toContain("filePath={previewPathForCurrentThread}")
     expect(previewSurface).toContain("previewExternalAuthorizationForCurrentThread")
   })

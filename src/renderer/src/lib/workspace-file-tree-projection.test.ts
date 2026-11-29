@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   appendWorkspaceFileTreeProjectionPage,
   buildWorkspaceFileTreeProjection,
@@ -91,6 +91,30 @@ describe("workspace file tree projection", () => {
     expect(getWorkspaceFileTreeProjection(nextFiles)).toBe(projection)
     expect(projection.tree.map((node) => node.path)).toEqual(["/src", "/b.txt"])
     expect(projection.tree[0]?.children.map((node) => node.path)).toEqual(["/src/a.ts"])
+  })
+
+  it.each(["darwin", "linux", "win32"])("resolves backslashes using the %s file tree rules", async (platform) => {
+    vi.stubGlobal("window", { electron: { process: { platform } } })
+    try {
+      const nested = { path: "/nested/path.txt", size: 6 }
+      const backslash = { path: "/nested\\path.txt", size: 7 }
+      const files = [nested, backslash]
+      const projection = await buildWorkspaceFileTreeProjection(files)
+      const nestedPath = "nested/path.txt"
+      const literalPath = "nested\\path.txt"
+      if (platform === "win32") {
+        expect(projection.nodesByPath.get(nestedPath)?.file).toBe(backslash)
+        expect(projection.nodesByPath.has(literalPath)).toBe(false)
+      } else {
+        expect(projection.nodesByPath.get(nestedPath)?.file).toBe(nested)
+        expect(projection.nodesByPath.get(literalPath)?.file).toBe(backslash)
+        patchWorkspaceFileTreeProjection(files, [nested], [], [backslash.path])
+        expect(projection.nodesByPath.get(nestedPath)?.file).toBe(nested)
+        expect(projection.nodesByPath.has(literalPath)).toBe(false)
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it("cancels a discarded build before publishing its projection", async () => {

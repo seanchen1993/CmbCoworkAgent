@@ -92,7 +92,7 @@ describe("workspace file loading", () => {
     expect(rightPanelSource).toMatch(/setWorkspaceFiles\?\.\(files\)/)
     expect(rightPanelSource).toMatch(/requestFenceRef\.current\.observe\(threadId, workspacePath\)/)
     expect(rightPanelSource).toMatch(/requestFenceRef\.current\.isCurrent\(requestToken\)/)
-    expect(rightPanelSource).toMatch(/\}, \[threadId, workspaceKey, visible\]\)/)
+    expect(rightPanelSource).toMatch(/\}, \[threadId, workspaceKey, visible, refreshRevision\]\)/)
   })
 
   it("loads the side conversation file index for @ completion or direct @path submission", () => {

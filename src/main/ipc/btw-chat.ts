@@ -44,6 +44,10 @@ interface SideThreadTeardown {
 const sideWindows = new WeakMap<WebContents, SideWindow>()
 const sideThreadTeardowns = new Map<string, SideThreadTeardown>()
 
+export function ownsSideHistory(sender: WebContents, thread: string): boolean {
+  return !getBtwParentId(thread) || sideWindows.get(sender)?.ids.has(thread) === true
+}
+
 export function canRunSideThread(threadId: string): boolean {
   const parentId = getBtwParentId(threadId)
   if (!parentId) return true

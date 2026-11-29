@@ -1793,6 +1793,20 @@ const api = {
       }>
     }
   },
+  turnFiles: {
+    onRecovered: (callback) => {
+      const handler = () => callback()
+      ipcRenderer.on("turnFiles:recovered", handler)
+      return () => { ipcRenderer.removeListener("turnFiles:recovered", handler) }
+    },
+    summaries: (thread, messageIds) => ipcRenderer.invoke("turnFiles:summaries", thread, messageIds),
+    files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
+    fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
+    workspaceStatus: (thread, paths) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths),
+    patch: (thread, turn, id) => ipcRenderer.invoke("turnFiles:patch",thread,turn,id),
+    preview: (thread, turn) => ipcRenderer.invoke("turnFiles:preview",thread,turn),
+    rewind: (thread, turn) => ipcRenderer.invoke("turnFiles:rewind",thread,turn)
+  } satisfies import("../shared/turn-file-changes").TurnFilesApi,
   workspace: {
     get: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:get", threadId)

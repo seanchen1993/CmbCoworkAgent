@@ -12,6 +12,8 @@ function selectedRow(root: HTMLElement) {
   }
   const row = rowAt(selection.anchorNode)
   if (!row || row !== rowAt(selection.focusNode) || !root.contains(row)) return
+  const fileCard = row.querySelector("[data-turn-file-card]")
+  if (fileCard && selection.getRangeAt(0).intersectsNode(fileCard)) return
   const text = selection.toString()
   return text.trim() ? { selection, row, text } : undefined
 }

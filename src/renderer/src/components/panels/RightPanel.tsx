@@ -4,6 +4,7 @@ import {
   useRef,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useSyncExternalStore,
   memo,
@@ -36,6 +37,7 @@ import {
   Power,
   AlertCircle,
   RotateCcw,
+  Search,
   Webhook,
   Maximize2,
   Minimize2,
@@ -87,6 +89,8 @@ import {
   isCurrentOpenResourcePreviewIntent,
   type OpenResourcePreviewDetail
 } from "@/lib/resource-preview-events"
+import { TurnFilePreview, turnFilePreviewSessions } from "./TurnFilePreview"
+import { LazyFileViewer as FileViewer } from "@/components/tabs/lazy-file-viewer"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import { marketApi, type MarketItem } from "@/api/market"
 import type { Todo, SkillMetadata, PluginMetadata, LspConfig, LspStatus } from "@/types"
@@ -154,6 +158,7 @@ import {
   type ResourceMessage
 } from "@/lib/latest-completed-resource"
 import { resourcePreviewModeForPath } from "@/lib/file-preview-mode"
+import { isSameGitWorkspacePath } from "../../../../shared/workspace-path"
 
 type HookConfig = Awaited<ReturnType<typeof window.api.hooks.list>>[number]
 type PluginHookMetadata = Awaited<ReturnType<typeof window.api.plugins.listHooks>>[number]
@@ -168,9 +173,6 @@ type DisplayHook = HookConfig & {
   hookPath?: string
 }
 
-const FileViewer = lazy(() =>
-  import("@/components/tabs/FileViewer").then((m) => ({ default: m.FileViewer }))
-)
 const GitPanelView = lazy(() =>
   import("@/components/panels/GitPanelView").then((m) => ({ default: m.GitPanelView }))
 )
@@ -427,10 +429,14 @@ function LazySectionFallback({ label }: { label: string }): React.JSX.Element {
 const RightPanelStreamEffects = memo(function RightPanelStreamEffects({
   threadId,
   moduleMode,
+  reviewingTurnFile,
+  onReviewedFilesChanged,
   onApplyPreview
 }: {
   threadId: string
   moduleMode: RightPanelProps["moduleMode"]
+  reviewingTurnFile: boolean
+  onReviewedFilesChanged: (files: string[], lastFile: string) => void
   onApplyPreview: (
     path: string,
     workspacePathKind: WorkspaceFilePreviewWorkspacePathKind,
@@ -469,6 +475,11 @@ const RightPanelStreamEffects = memo(function RightPanelStreamEffects({
 
     if (lastAppliedPreviewKeyRef.current === latestResourceEvent.key) return
     lastAppliedPreviewKeyRef.current = latestResourceEvent.key
+    // Completing a run must leave the user's open historical diff and its focus in place.
+    if (reviewingTurnFile) {
+      onReviewedFilesChanged(latestCompletedLlmBatch?.files ?? [], latestResourceEvent.path)
+      return
+    }
     const intentId = beginOpenResourcePreviewIntent(threadId)
     let switchToPreview = moduleMode !== "git" && moduleMode !== "browser"
     if (
@@ -511,6 +522,8 @@ const RightPanelStreamEffects = memo(function RightPanelStreamEffects({
     latestResourceEvent,
     moduleMode,
     onApplyPreview,
+    onReviewedFilesChanged,
+    reviewingTurnFile,
     streamData.isLoading,
     threadId
   ])
@@ -592,6 +605,7 @@ export function RightPanel({
   const coordinatorWorkers =
     useThreadStateSelector(currentThreadId, (state) => state.coordinatorWorkers) ?? []
   const workspacePath = useThreadStateSelector(currentThreadId, (state) => state.workspacePath)
+  const previewOwner = useThreadActions(currentThreadId)
   const workPanelVisible = moduleMode === "work"
   const workPanelKey = useMemo(() => JSON.stringify([currentThreadId, workspacePath]), [currentThreadId, workspacePath])
   const [retainedWorkPanelKey, setRetainedWorkPanelKey] = useState<string | null>(null)
@@ -716,13 +730,41 @@ export function RightPanel({
     }
     return (await pending.promise).grant
   }, [replacePreviewExternalAuthorization])
+  const [turnPreview, setTurnPreview] = useState<{
+    request: OpenResourcePreviewDetail; workspace: string | null
+  } | null>(null)
+  const showOrdinaryPreview = useCallback(() => {
+    const saved = previewOwner && turnFilePreviewSessions.get(previewOwner)
+    if (saved) saved.dormant = true
+    setTurnPreview(null)
+  }, [previewOwner])
   const [previewReloadToken, setPreviewReloadToken] = useState(0)
+  const reloadPreview = useCallback(() => setPreviewReloadToken((v) => v + 1), [])
+  const refreshReviewedFile = useCallback((files: string[], lastFile: string) => {
+    const saved = previewOwner && turnFilePreviewSessions.get(previewOwner)
+    const current = saved?.state.tabs[saved.state.active]
+    const root = workspacePathRef.current
+    if (!root || saved?.dormant || !current?.absolutePath || current.patch) return
+    const selectedPath = current.absolutePath
+    const matches = (file: string) => {
+      if (file === current.path || isSameGitWorkspacePath(file, selectedPath)) return true
+      const resolved = resolveResourcePreviewPaths(file, root, window.electron.process.platform)
+      return resolved.inWorkspace && isSameGitWorkspacePath(resolved.fullPath, selectedPath)
+    }
+    if (matches(lastFile) || files.some(matches)) reloadPreview()
+  }, [previewOwner, reloadPreview])
   const lastThreadIdRef = useRef<string | null>(null)
   // A thread switch renders before its cleanup effect runs. Gate the preview
   // synchronously so the new thread never receives the previous thread's path
   // or external capability during that transition frame.
   const previewPathForCurrentThread =
     currentThreadId && previewThreadIdRef.current === currentThreadId ? previewPath : null
+  const rememberedPreview = previewOwner && turnFilePreviewSessions.get(previewOwner)
+  const turnPreviewForThread = turnPreview && turnPreview.request.threadId === currentThreadId &&
+    turnPreview.workspace === (workspacePath ?? null) ? turnPreview.request
+    : !previewPathForCurrentThread && rememberedPreview && !rememberedPreview.dormant &&
+      rememberedPreview.workspacePath === (workspacePath ?? null)
+      ? rememberedPreview.request : null
   const previewExternalAuthorizationForCurrentThread =
     previewPathForCurrentThread &&
     previewExternalAuthorization?.threadId === currentThreadId &&
@@ -1378,6 +1420,10 @@ export function RightPanel({
         return
       }
       latestPreviewIntentIdRef.current = intentId
+      // A background result should preserve the explicit file tabs that the user left open.
+      const saved = previewOwner && turnFilePreviewSessions.get(previewOwner)
+      if ((moduleModeRef.current === "git" || moduleModeRef.current === "browser") &&
+          saved && !saved.dormant && saved.workspacePath === workspacePathRef.current) return
       const shouldUseExternalAuthorization = Boolean(
         authorization &&
           !resolveResourcePreviewPaths(
@@ -1388,6 +1434,7 @@ export function RightPanel({
           ).inWorkspace
       )
       previewThreadIdRef.current = currentThreadId
+      showOrdinaryPreview()
       setPreviewPath(path)
       setPreviewWorkspacePathKind(workspacePathKind)
       previewExternalGrantRefreshPromiseRef.current = null
@@ -1410,6 +1457,8 @@ export function RightPanel({
     [
       currentThreadId,
       onRequestPreviewMode,
+      previewOwner,
+      showOrdinaryPreview,
       replacePreviewExternalAuthorization
     ]
   )
@@ -1420,6 +1469,7 @@ export function RightPanel({
       if (previousThreadId) beginOpenResourcePreviewIntent(previousThreadId)
       lastThreadIdRef.current = currentThreadId
       previewThreadIdRef.current = null
+      setTurnPreview(null)
       setPreviewPath(null)
       setPreviewWorkspacePathKind("relative")
       previewExternalGrantRefreshPromiseRef.current = null
@@ -1461,6 +1511,17 @@ export function RightPanel({
       return
     }
     latestPreviewIntentIdRef.current = intentId
+    if (request.turnFile || request.turnFileSource) {
+      previewThreadIdRef.current = null
+      previewExternalGrantRefreshPromiseRef.current = null
+      replacePreviewExternalAuthorization(null)
+      setPreviewPath(null)
+      setTurnPreview({ request, workspace: workspacePath ?? null })
+      onRequestPreviewMode?.()
+      handleResourcePreviewRequestHandled()
+      return
+    }
+    showOrdinaryPreview()
     const deliverySource = botDeliverySource?.threadId === threadId ? botDeliverySource : undefined
     const shouldUseExternalAuthorization = Boolean(
       externalPreviewGrant &&
@@ -1496,16 +1557,17 @@ export function RightPanel({
     currentThreadId,
     onRequestPreviewMode,
     activeResourcePreviewRequest,
+    showOrdinaryPreview,
     handleResourcePreviewRequestHandled,
     replacePreviewExternalAuthorization,
     workspacePath
   ])
 
   useEffect(() => {
-    if (moduleMode !== "preview" || !previewPathForCurrentThread) {
+    if (moduleMode !== "preview" || (!previewPathForCurrentThread && !turnPreviewForThread)) {
       onPreviewFullscreenChange?.(false)
     }
-  }, [moduleMode, previewPathForCurrentThread, onPreviewFullscreenChange])
+  }, [moduleMode, previewPathForCurrentThread, turnPreviewForThread, onPreviewFullscreenChange])
 
   useEffect(() => {
     if (moduleMode !== "browser") onBrowserFullscreenChange?.(false)
@@ -2080,6 +2142,12 @@ export function RightPanel({
           key={currentThreadId}
           threadId={currentThreadId}
           moduleMode={moduleMode}
+          reviewingTurnFile={Boolean(
+            (moduleMode === "preview" && turnPreviewForThread) ||
+            (activeResourcePreviewRequest?.threadId === currentThreadId &&
+              (activeResourcePreviewRequest.turnFile || activeResourcePreviewRequest.turnFileSource))
+          )}
+          onReviewedFilesChanged={refreshReviewedFile}
           onApplyPreview={applyStreamPreview}
         />
       )}
@@ -2101,7 +2169,30 @@ export function RightPanel({
             data-testid="resource-preview-surface"
             className="flex min-h-0 flex-1 flex-col bg-background-elevated"
           >
-            {previewPathForCurrentThread ? (
+            {turnPreviewForThread ? (
+              <TurnFilePreview
+                key={JSON.stringify([currentThreadId, workspacePath])}
+                request={turnPreviewForThread}
+                owner={previewOwner}
+                reloadToken={previewReloadToken}
+                onReload={reloadPreview}
+                workspacePath={workspacePath ?? null}
+                renderNavigation={(activePath, select, tree) => (
+                  <FilesContent
+                    key={turnPreviewForThread.threadId}
+                    threadId={turnPreviewForThread.threadId}
+                    visible
+                    preview={{ activePath, onSelect: select, tree }}
+                  />
+                )}
+                onFullscreenChange={onPreviewFullscreenChange}
+                onHide={onRequestWorkMode}
+                onClose={() => {
+                  setTurnPreview(null)
+                  onRequestWorkMode?.()
+                }}
+              />
+            ) : previewPathForCurrentThread ? (
               <ResourcePreview
                 filePath={previewPathForCurrentThread}
                 workspacePathKind={previewWorkspacePathKind}
@@ -2116,7 +2207,7 @@ export function RightPanel({
                     : undefined
                 }
                 reloadToken={previewReloadToken}
-                onReload={() => setPreviewReloadToken((v) => v + 1)}
+                onReload={reloadPreview}
                 onFullscreenChange={onPreviewFullscreenChange}
                 onHidePreview={onRequestWorkMode}
               />
@@ -2635,7 +2726,36 @@ function isAbsolutePath(filePath: string): boolean {
   return /^(?:[a-zA-Z]:[\\/]|[/\\]{2}|\/)/.test(filePath)
 }
 
-function FilesContent({ threadId, visible }: { threadId: string | null; visible: boolean }): React.JSX.Element {
+// The main pane and the drawer can both show a file tree. Keep one optional
+// Git read per window, including while a pane closes and immediately reopens.
+let previewStatusPending = false
+const waitingPreviewTrees = new Set<() => void>()
+
+type FileTreePreviewNavigation = {
+  activePath?: string | null
+  onSelect: (relativePath: string) => void
+  tree: { query: string }
+}
+
+/** Strip the workspace index's leading slash while preserving native filename characters. */
+function previewTreeRelativePath(filePath: string): string | undefined {
+  const path = filePath.replace(/^\//, "")
+  const windows = window.electron.process.platform === "win32"
+  const relative = windows ? path.replace(/\\/g, "/") : path
+  if (relative.includes("\0") || (windows && relative.includes(":"))) return undefined
+  if (relative.split("/").some((part) => !part || part === "." || part === "..")) return undefined
+  return relative
+}
+
+function FilesContent({
+  threadId,
+  visible,
+  preview
+}: {
+  threadId: string | null
+  visible: boolean
+  preview?: FileTreePreviewNavigation
+}): React.JSX.Element {
   const liveFiles = useThreadStateSelector(threadId, (state) => visible ? state.workspaceFiles : null)
   const [retainedFiles, setRetainedFiles] = useState(liveFiles)
   // A covered tree keeps its last input until the work panel is visible again.
@@ -2648,7 +2768,8 @@ function FilesContent({ threadId, visible }: { threadId: string | null; visible:
   const concealWorkspacePath = isRemoteInboxThread(thread)
   const workspaceName = concealWorkspacePath
     ? REMOTE_INBOX_WORKSPACE_NAME
-    : workspacePath?.split(/[\\/]/).filter(Boolean).pop()
+    : workspacePath?.split(preview && window.electron.process.platform !== "win32" ? "/" : /[\\/]/)
+        .filter(Boolean).at(-1)
   const threadActions = useThreadActions(threadId)
   const setWorkspacePath = threadActions?.setWorkspacePath
   const setWorkspaceFiles = threadActions?.setWorkspaceFiles
@@ -2660,6 +2781,7 @@ function FilesContent({ threadId, visible }: { threadId: string | null; visible:
     continuationAvailable: boolean
   } | null>(null)
   const [continuationLoading, setContinuationLoading] = useState(false)
+  const [refreshRevision, setRefreshRevision] = useState(0)
   const continuationControllerRef = useRef<AbortController | null>(null)
   const requestFenceRef = useRef(new WorkspaceFileRequestFence())
   const workspaceKey = workspacePath ? normalizeWorkspaceFileKey(workspacePath) : ""
@@ -2761,7 +2883,7 @@ function FilesContent({ threadId, visible }: { threadId: string | null; visible:
     // The normalized workspace key is part of the lifecycle: switching A -> B
     // within one thread invalidates every late A read/scan/continuation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId, workspaceKey, visible])
+  }, [threadId, workspaceKey, visible, refreshRevision])
 
   useEffect(() => {
     if (!threadId || !workspacePath) return
@@ -2831,61 +2953,368 @@ function FilesContent({ threadId, visible }: { threadId: string | null; visible:
     }
   }, [continuationLoading, setWorkspaceFiles, threadId, workspaceFiles.length, workspacePath])
 
+  const refresh = () => {
+    if (!threadId || !workspacePath) return
+    markWorkspaceFilesStale(threadId, workspacePath)
+    setRefreshRevision((revision) => revision + 1)
+  }
+
+  const workspaceTitle = concealWorkspacePath ? REMOTE_INBOX_WORKSPACE_NAME : workspacePath || undefined
+  const emptyState = workspaceFiles.length > 0 ? null : scanProgress !== null ? (
+    <div className="flex flex-col items-center justify-center text-center text-sm text-muted-foreground py-8 px-4 flex-1">
+      <Loader2 className="size-7 mb-2 animate-spin opacity-60" />
+      <span>正在加载工作区文件</span>
+      <span className="text-xs mt-1 tabular-nums">已扫描 {scanProgress} 项</span>
+    </div>
+  ) : (
+    <div className="flex flex-col items-center justify-center text-center text-sm text-muted-foreground py-8 px-4 flex-1">
+      <FolderTree className="size-8 mb-2 opacity-50" />
+      <span>暂无工作区文件</span>
+      <span className="text-xs mt-1">
+        {workspacePath ? `已关联 ${workspaceName}` : "请在工作区选择器中设置文件夹"}
+      </span>
+    </div>
+  )
+  const loadBoundaryFooter = !emptyState && currentLoadBoundary?.truncated && (
+    <div className="shrink-0 border-t border-border/50 bg-background/80 px-3 py-2 text-xs text-muted-foreground">
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate">
+          目录较大，当前已加载 {workspaceFiles.length} 项
+        </span>
+        {currentLoadBoundary.continuationAvailable && (
+          <button
+            type="button"
+            className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border px-2 py-1 hover:bg-muted/50 disabled:cursor-wait disabled:opacity-60"
+            disabled={continuationLoading}
+            onClick={() => void handleContinueWorkspace()}
+          >
+            {continuationLoading && <Loader2 className="size-3 animate-spin" />}
+            {continuationLoading ? "加载中" : "继续加载"}
+          </button>
+        )}
+      </div>
+    </div>
+  )
+  if (preview) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        <PreviewTreeContents
+          key={workspaceKey}
+          files={workspaceFiles}
+          threadId={threadId}
+          workspacePath={workspacePath}
+          workspaceTitle={workspaceTitle}
+          workspaceLabel={workspaceName || workspacePath || "未关联文件夹"}
+          onRefresh={workspacePath && scanProgress === null && !continuationLoading ? refresh : undefined}
+          emptyState={emptyState}
+          refreshing={scanProgress !== null}
+          preview={preview}
+        />
+        {loadBoundaryFooter}
+      </div>
+    )
+  }
+
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-border/50 bg-background/30">
         <span
           className="text-[10px] text-muted-foreground truncate flex-1"
-          title={concealWorkspacePath ? REMOTE_INBOX_WORKSPACE_NAME : workspacePath || undefined}
+          title={workspaceTitle}
         >
           {workspacePath ? workspaceName : "未关联文件夹"}
         </span>
       </div>
 
       {/* File tree or empty state */}
-      {workspaceFiles.length === 0 && scanProgress !== null ? (
-        <div className="flex flex-col items-center justify-center text-center text-sm text-muted-foreground py-8 px-4 flex-1">
-          <Loader2 className="size-7 mb-2 animate-spin opacity-60" />
-          <span>正在加载工作区文件</span>
-          <span className="text-xs mt-1 tabular-nums">已扫描 {scanProgress} 项</span>
-        </div>
-      ) : workspaceFiles.length === 0 ? (
-        <div className="flex flex-col items-center justify-center text-center text-sm text-muted-foreground py-8 px-4 flex-1">
-          <FolderTree className="size-8 mb-2 opacity-50" />
-          <span>暂无工作区文件</span>
-          <span className="text-xs mt-1">
-            {workspacePath ? `已关联 ${workspaceName}` : "请在工作区选择器中设置文件夹"}
-          </span>
-        </div>
-      ) : (
+      {emptyState ?? (
         <div className="flex min-h-0 flex-1 flex-col">
           <div className="py-1 overflow-auto flex-1">
             <FileTree files={workspaceFiles} threadId={threadId} visible={visible} />
           </div>
-          {currentLoadBoundary?.truncated && (
-            <div className="shrink-0 border-t border-border/50 bg-background/80 px-3 py-2 text-xs text-muted-foreground">
-              <div className="flex items-center justify-between gap-2">
-                <span className="min-w-0 truncate">
-                  目录较大，当前已加载 {workspaceFiles.length} 项
-                </span>
-                {currentLoadBoundary.continuationAvailable && (
-                  <button
-                    type="button"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-sm border border-border px-2 py-1 hover:bg-muted/50 disabled:cursor-wait disabled:opacity-60"
-                    disabled={continuationLoading}
-                    onClick={() => void handleContinueWorkspace()}
-                  >
-                    {continuationLoading && <Loader2 className="size-3 animate-spin" />}
-                    {continuationLoading ? "加载中" : "继续加载"}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
+          {loadBoundaryFooter}
         </div>
       )}
     </div>
+  )
+}
+
+const previewFileTreeRow = "flex h-7 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md border border-transparent pr-1.5 text-left text-sm hover:bg-background-interactive focus-visible:outline-ring"
+const selectedPreviewFileTreeRow = "border-ring/70 bg-background-interactive text-foreground"
+
+function revealPreviewTreeRow(row: HTMLElement | null) {
+  const viewport = row?.closest<HTMLElement>("[data-turn-preview-tree-scroll]")
+  if (!row || !viewport) return
+  const file = row.getBoundingClientRect()
+  if (!file.height) return
+  const area = viewport.getBoundingClientRect()
+  if (file.top < area.top) viewport.scrollTop += file.top - area.top
+  else if (file.bottom > area.bottom) viewport.scrollTop += file.bottom - area.bottom
+}
+
+function PreviewTreeContents({
+  files,
+  threadId,
+  workspacePath,
+  workspaceTitle,
+  workspaceLabel,
+  onRefresh,
+  emptyState,
+  refreshing,
+  preview
+}: {
+  files: FileInfo[]
+  threadId: string | null
+  workspacePath: string | null | undefined
+  workspaceTitle?: string
+  workspaceLabel: string
+  onRefresh?: () => void
+  emptyState: React.ReactNode
+  refreshing: boolean
+  preview: FileTreePreviewNavigation
+}): React.JSX.Element {
+  const [input, setInput] = useState(() => ({ tree: preview.tree, value: preview.tree.query }))
+  const query = input.tree === preview.tree ? input.value : preview.tree.query
+  const setQuery = (value: string) => {
+    preview.tree.query = value
+    setInput({ tree: preview.tree, value })
+  }
+  const search = (window.electron.process.platform === "win32" ? query.replace(/\\/g, "/") : query)
+    .trim().toLowerCase()
+  const [matches, setMatches] = useState<{
+    files: FileInfo[]
+    query: string
+    paths: string[]
+    limited: boolean
+  } | null>(null)
+  const result = matches?.files === files && matches.query === search ? matches : null
+  const activePath = preview.activePath ? previewTreeRelativePath(preview.activePath) : undefined
+  const statusActivePath = useRef(activePath)
+  const scheduleStatus = useRef<(() => void) | undefined>(undefined)
+  const treeRows = useRef<HTMLDivElement>(null)
+  const searchRows = useRef<HTMLDivElement>(null)
+  const [workspaceStatus, setWorkspaceStatus] = useState<{
+    files: FileInfo[]
+    values: Record<string, string>
+  } | null>(null)
+  const statuses = workspaceStatus?.files === files ? workspaceStatus.values : undefined
+
+  useEffect(() => {
+    if (!search) return
+    let current = true
+    async function findMatches() {
+      const paths: string[] = []
+      // Yield during large scans and mount at most one small page of matches.
+      for (let index = 0; current && index < files.length && paths.length <= 50; index += 1) {
+        const { path, is_dir } = files[index]
+        if (!is_dir && path.toLowerCase().includes(search)) {
+          const relative = previewTreeRelativePath(path)
+          if (relative) paths.push(relative)
+        }
+        if ((index + 1) % 1024 === 0) await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      if (current) setMatches({ files, query: search, paths: paths.slice(0, 50), limited: paths.length > 50 })
+    }
+    void findMatches()
+    return () => { current = false }
+  }, [files, search])
+
+  useEffect(() => {
+    const readStatus = window.api.turnFiles?.workspaceStatus
+    const rows = search ? searchRows.current : treeRows.current
+    if (!readStatus || !rows || !threadId || !workspacePath || refreshing) return
+
+    const tracked = new Set<HTMLElement>()
+    const visible = new Set<HTMLElement>()
+    let timer: number | undefined
+    let disposed = false
+    let queued = false
+    let revision = 0
+    let lastRequest = ""
+    const flush = () => {
+      if (!queued || disposed) return
+      if (previewStatusPending) { waitingPreviewTrees.add(flush); return }
+      queued = false
+      const paths = new Set<string>()
+      if (statusActivePath.current) paths.add(statusActivePath.current)
+      for (const element of visible) {
+        if (paths.size >= 128) break
+        const path = element.dataset.turnPreviewPath
+        if (path) paths.add(path)
+      }
+      const keys = [...paths].sort()
+      const signature = JSON.stringify([revision, keys])
+      if (!keys.length || signature === lastRequest) return
+      lastRequest = signature
+      const startedRevision = revision
+      previewStatusPending = true
+      void readStatus(threadId, keys).then(
+        (values) => {
+          if (!disposed && startedRevision === revision) setWorkspaceStatus({ files, values })
+        },
+        () => {
+          if (!disposed && startedRevision === revision) setWorkspaceStatus(null)
+        }
+      ).finally(() => {
+        previewStatusPending = false
+        const waiting = [...waitingPreviewTrees]
+        waitingPreviewTrees.clear()
+        waiting.forEach(resume => resume())
+      })
+    }
+    const queueStatus = () => {
+      if (disposed) return
+      queued = false
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        queued = true
+        flush()
+      }, 150)
+    }
+    const unsubscribe = window.api.workspace.onFilesChanged((event) => {
+      if (
+        !event.threadIds.includes(threadId) ||
+        !isSameGitWorkspacePath(event.literalWorkspacePath ?? event.workspacePath, workspacePath)
+      ) return
+      const update = event.update
+      if (event.changeType === "file" && update?.kind === "patch" &&
+        update.upserts.length === 0 && update.deletes.length === 0) return
+      revision++
+      queueStatus()
+    })
+    const visibility = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const element = entry.target as HTMLElement
+        if (entry.isIntersecting && tracked.has(element)) visible.add(element)
+        else visible.delete(element)
+      }
+      queueStatus()
+    }, { root: rows.parentElement })
+    const updateRows = () => {
+      const current = new Set(rows.querySelectorAll<HTMLElement>("[data-turn-preview-path]"))
+      let changed = false
+      for (const element of tracked) {
+        if (current.has(element)) continue
+        visibility.unobserve(element)
+        tracked.delete(element)
+        changed = visible.delete(element) || changed
+      }
+      for (const element of current) {
+        if (tracked.has(element)) continue
+        tracked.add(element)
+        visibility.observe(element)
+      }
+      if (changed) queueStatus()
+    }
+    const mutations = new MutationObserver(updateRows)
+    mutations.observe(rows, { childList: true, subtree: true })
+    scheduleStatus.current = queueStatus
+    updateRows()
+    queueStatus()
+    return () => {
+      disposed = true
+      scheduleStatus.current = undefined
+      waitingPreviewTrees.delete(flush)
+      window.clearTimeout(timer)
+      mutations.disconnect()
+      visibility.disconnect()
+      unsubscribe()
+    }
+  }, [threadId, workspacePath, files, search, refreshing])
+
+  useEffect(() => {
+    statusActivePath.current = activePath
+    scheduleStatus.current?.()
+  }, [activePath])
+
+  useLayoutEffect(() => {
+    if (!search) revealPreviewTreeRow(treeRows.current?.querySelector('[aria-current="true"]') ?? null)
+  }, [search])
+
+  return (
+    <>
+      <div className="relative shrink-0 px-2 pt-2 pb-1">
+        <Search aria-hidden className="pointer-events-none absolute top-3.5 left-4 size-3.5 text-muted-foreground" />
+        <input
+          type="search"
+          aria-label="搜索工作区文件"
+          placeholder="搜索文件…"
+          value={query}
+          onChange={(event) => setQuery(event.currentTarget.value)}
+          className="h-7 w-full min-w-0 rounded-md border border-border bg-background px-2 pl-7 text-sm outline-none focus-visible:border-ring"
+        />
+      </div>
+      <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border/50 px-2">
+        <span className="min-w-0 flex-1 truncate pl-0.5 text-sm font-medium text-muted-foreground" title={workspaceTitle}>
+          {workspaceLabel}
+        </span>
+        <button
+          type="button"
+          aria-label="刷新文件目录"
+          title="刷新文件目录"
+          disabled={!onRefresh}
+          onClick={onRefresh}
+          className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-background-interactive hover:text-foreground focus-visible:outline-ring disabled:opacity-40"
+        >
+          <RotateCcw aria-hidden className="size-3.5" />
+        </button>
+      </div>
+      <div data-turn-preview-tree-scroll className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-1.5 py-1">
+        {emptyState ? <div className="flex min-h-full flex-col">{emptyState}</div> : (
+          <>
+            <div ref={treeRows} hidden={Boolean(search)}>
+              <FileTree files={files} threadId={threadId} visible preview={preview} statuses={statuses} />
+            </div>
+            {search && (
+              <div ref={searchRows}>
+                {result?.paths.map((path) => {
+                  const status = statuses?.[path]
+                  return (
+                    <button
+                      key={path}
+                      type="button"
+                      data-turn-preview-path={path}
+                      aria-current={path === activePath ? "true" : undefined}
+                      title={path}
+                      onClick={() => preview.onSelect(path)}
+                      className={cn(previewFileTreeRow, "pl-1.5", path === activePath && selectedPreviewFileTreeRow)}
+                    >
+                      <FileIcon name={path} isDir={false} />
+                      <span className={cn("min-w-0 flex-1 truncate", fileTreeStatusColor(status))}>{path}</span>
+                      <FileTreeStatusMark status={status} />
+                    </button>
+                  )
+                })}
+                {result?.limited && (
+                  <p className="px-2 py-1 text-xs text-muted-foreground">仅显示前 50 项，请缩小搜索范围。</p>
+                )}
+                {!result?.paths.length && (
+                  <p role="status" className="px-2 py-2 text-xs text-muted-foreground">
+                    {result ? "已加载的文件中没有匹配项" : "正在查找文件…"}
+                  </p>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  )
+}
+
+function fileTreeStatusColor(status?: string): string | undefined {
+  if (status === "M") return "text-status-warning-foreground"
+  if (status === "D") return "text-status-critical-foreground"
+  return status === "A" || status === "U" ? "text-status-nominal-foreground" : undefined
+}
+
+function FileTreeStatusMark({ status }: { status?: string }): React.JSX.Element | null {
+  if (!status) return null
+  return (
+    <span title={`Git ${status}`} className={cn("shrink-0 font-mono text-sm font-semibold leading-none", fileTreeStatusColor(status))}>
+      {status}
+    </span>
   )
 }
 
@@ -3415,6 +3844,7 @@ function ResourcePreview({
             botDeliveryMarkdown={botDeliveryMarkdown}
             resolveExternalPreviewGrant={resolveExternalPreviewGrant}
             reloadToken={reloadToken}
+            workspacePath={workspacePath}
             previewMode={filePreviewMode}
           />
         </Suspense>
@@ -3431,13 +3861,25 @@ type TreeNode = WorkspaceFileTreeNode
 const FileTree = memo(function FileTree({
   files,
   threadId,
-  visible
+  visible,
+  preview,
+  statuses
 }: {
   files: FileInfo[]
   threadId: string | null
   visible: boolean
+  preview?: FileTreePreviewNavigation
+  statuses?: Record<string, string>
 }): React.JSX.Element {
-  const openFile = useThreadActions(threadId)?.openFile
+  const openWorkspaceTab = useThreadActions(threadId)?.openFile
+  const selectPreviewFile = useRef(preview?.onSelect)
+  useLayoutEffect(() => { selectPreviewFile.current = preview?.onSelect }, [preview?.onSelect])
+  const activePath = preview?.activePath ? previewTreeRelativePath(preview.activePath) : undefined
+  const activeTreePath = activePath ? `/${activePath}` : undefined
+  const openPreviewFile = useCallback((path: string) => {
+    const relative = previewTreeRelativePath(path)
+    if (relative) selectPreviewFile.current?.(relative)
+  }, [])
   const workspacePath = useThreadStateSelector(threadId, (state) => state.workspacePath) ?? ""
   const projectedTree = getWorkspaceFileTreeProjection(files)?.tree
   const [displayedTree, setDisplayedTree] = useState<{
@@ -3454,6 +3896,14 @@ const FileTree = memo(function FileTree({
   }
   const tree = projectedTree ?? retainedTree
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (!activeTreePath) return
+    const parts = activeTreePath.split("/")
+    const parents = parts.slice(2).map((_, index) => parts.slice(0, index + 2).join("/"))
+    setExpanded((current) => parents.some((parent) => !current.has(parent))
+      ? new Set([...current, ...parents]) : current)
+  }, [activeTreePath])
 
   useEffect(() => {
     if (!visible || projectedTree) return
@@ -3495,8 +3945,12 @@ const FileTree = memo(function FileTree({
         depth={0}
         expanded={expanded}
         onToggle={toggleExpand}
-        openFile={openFile}
+        openFile={preview ? openPreviewFile : openWorkspaceTab}
         workspacePath={workspacePath}
+        preview={Boolean(preview)}
+        activePath={activePath}
+        activeTreePath={activeTreePath}
+        statuses={statuses}
       />
     </div>
   )
@@ -3510,7 +3964,11 @@ function FileTreeNodeList({
   expanded,
   onToggle,
   openFile,
-  workspacePath
+  workspacePath,
+  preview,
+  activePath,
+  activeTreePath,
+  statuses
 }: {
   nodes: TreeNode[]
   depth: number
@@ -3518,10 +3976,18 @@ function FileTreeNodeList({
   onToggle: (path: string) => void
   openFile?: (path: string, name: string) => void
   workspacePath: string
+  preview: boolean
+  activePath?: string
+  activeTreePath?: string
+  statuses?: Record<string, string>
 }): React.JSX.Element {
-  const nodesPageKey = `${nodes.length}:${nodes[0]?.path ?? ""}:${nodes.at(-1)?.path ?? ""}`
-  const [pageState, setPageState] = useState({ nodesPageKey, requestedPage: 0 })
-  const requestedPage = pageState.nodesPageKey === nodesPageKey ? pageState.requestedPage : 0
+  const activeChildPath = activeTreePath?.split("/").slice(0, depth + 2).join("/")
+  const nodesPageKey = `${nodes.length}:${nodes[0]?.path ?? ""}:${nodes.at(-1)?.path ?? ""}:${activeChildPath ?? ""}`
+  const activeChildIndex = useMemo(() => activeChildPath
+    ? nodes.findIndex((node) => node.path === activeChildPath) : -1, [nodes, activeChildPath, nodesPageKey])
+  const initialPage = activeChildIndex < 0 ? 0 : Math.floor(activeChildIndex / FILE_TREE_NODE_PAGE_SIZE)
+  const [pageState, setPageState] = useState({ nodesPageKey, requestedPage: initialPage })
+  const requestedPage = pageState.nodesPageKey === nodesPageKey ? pageState.requestedPage : initialPage
   const pageCount = Math.max(1, Math.ceil(nodes.length / FILE_TREE_NODE_PAGE_SIZE))
   const page = Math.min(requestedPage, pageCount - 1)
   const pageStart = page * FILE_TREE_NODE_PAGE_SIZE
@@ -3539,12 +4005,16 @@ function FileTreeNodeList({
           onToggle={onToggle}
           openFile={openFile}
           workspacePath={workspacePath}
+          preview={preview}
+          activePath={node.path === activeChildPath ? activePath : undefined}
+          activeTreePath={node.path === activeChildPath ? activeTreePath : undefined}
+          statuses={statuses}
         />
       ))}
       {pageCount > 1 ? (
         <div
           className="flex items-center justify-between gap-2 py-1.5 pr-3 text-[11px] text-muted-foreground"
-          style={{ paddingLeft: 8 + depth * 16 }}
+          style={{ paddingLeft: preview ? 6 + depth * 12 : 8 + depth * 16 }}
         >
           <button
             type="button"
@@ -3583,7 +4053,11 @@ const FileTreeNode = memo(
     expanded,
     onToggle,
     openFile,
-    workspacePath
+    workspacePath,
+    preview,
+    activePath,
+    activeTreePath,
+    statuses
   }: {
     node: TreeNode
     revision: number | boolean
@@ -3592,6 +4066,10 @@ const FileTreeNode = memo(
     onToggle: (path: string) => void
     openFile?: (path: string, name: string) => void
     workspacePath: string
+    preview: boolean
+    activePath?: string
+    activeTreePath?: string
+    statuses?: Record<string, string>
   }): React.JSX.Element {
     useSyncExternalStore(
       useCallback(
@@ -3612,28 +4090,42 @@ const FileTreeNode = memo(
     )
     const isExpanded = expanded.has(node.path)
     const hasChildren = node.children.length > 0
-    const paddingLeft = 8 + depth * 16
+    const paddingLeft = preview ? 5 + depth * 12 : 8 + depth * 16
+    const selectionPath = preview ? node.file?.path ?? node.path : node.path
+    const previewPath = preview && !node.is_dir ? previewTreeRelativePath(selectionPath) : undefined
+    const status = previewPath ? statuses?.[previewPath] : undefined
+    const isCurrent = previewPath !== undefined && previewPath === activePath
+    const Row = preview ? "button" : "div"
+    const revealSelectedFile = useCallback((row: HTMLElement | null) => {
+      if (isCurrent) revealPreviewTreeRow(row)
+    }, [isCurrent])
 
     const handleClick = (): void => {
       if (node.is_dir) {
         onToggle(node.path)
       } else if (openFile) {
-        // Open file in a new tab
-        openFile(node.path, node.name)
+        openFile(selectionPath, node.name)
       }
     }
 
     return (
       <>
-        <div
+        <Row
+          ref={preview ? revealSelectedFile : undefined}
+          type={preview ? "button" : undefined}
           onClick={handleClick}
+          aria-current={isCurrent ? "true" : undefined}
+          aria-expanded={preview && node.is_dir && hasChildren ? isExpanded : undefined}
+          title={preview ? selectionPath : undefined}
+          data-turn-preview-path={previewPath}
           className={cn(
-            "flex items-center gap-1.5 py-1 pr-3 text-xs hover:bg-background-interactive cursor-pointer"
+            preview ? previewFileTreeRow : "flex items-center gap-1.5 py-1 pr-3 text-xs hover:bg-background-interactive cursor-pointer",
+            isCurrent && selectedPreviewFileTreeRow
           )}
           style={{ paddingLeft }}
         >
           {/* Expand/collapse chevron for directories */}
-          {node.is_dir ? (
+          {node.is_dir && (!preview || hasChildren) ? (
             <span className="w-3.5 flex items-center justify-center shrink-0">
               {hasChildren &&
                 (isExpanded ? (
@@ -3642,23 +4134,26 @@ const FileTreeNode = memo(
                   <ChevronRight className="size-3 text-muted-foreground" />
                 ))}
             </span>
-          ) : (
+          ) : !preview && (
             <span className="w-3.5 shrink-0" />
           )}
 
           {/* Icon */}
-          <FileIcon name={node.name} isDir={node.is_dir} isOpen={isExpanded} />
+          {(!preview || !node.is_dir || !hasChildren) && (
+            <FileIcon name={node.name} isDir={node.is_dir} isOpen={isExpanded} />
+          )}
 
           {/* Name */}
-          <span className="truncate flex-1">{node.name}</span>
+          <span className={cn("truncate flex-1", fileTreeStatusColor(status))}>{node.name}</span>
 
           {/* Size for files */}
-          {!node.is_dir && node.file?.size !== undefined && (
+          {!preview && !node.is_dir && node.file?.size !== undefined && (
             <span className="text-[10px] text-muted-foreground tabular-nums shrink-0">
               {formatSize(node.file.size)}
             </span>
           )}
-        </div>
+          {previewPath && <FileTreeStatusMark status={status} />}
+        </Row>
 
         {/* Children */}
         {node.is_dir && isExpanded && (
@@ -3669,6 +4164,10 @@ const FileTreeNode = memo(
             onToggle={onToggle}
             openFile={openFile}
             workspacePath={workspacePath}
+            preview={preview}
+            activePath={activePath}
+            activeTreePath={activeTreePath}
+            statuses={statuses}
           />
         )}
       </>
@@ -3677,6 +4176,8 @@ const FileTreeNode = memo(
   (prevProps, nextProps) => {
     const wasExpanded = prevProps.expanded.has(prevProps.node.path)
     const isExpanded = nextProps.expanded.has(nextProps.node.path)
+    const statusPath = nextProps.preview && !nextProps.node.is_dir && nextProps.statuses !== prevProps.statuses
+      ? previewTreeRelativePath(nextProps.node.file?.path ?? nextProps.node.path) : undefined
     return (
       prevProps.node === nextProps.node &&
       prevProps.revision === nextProps.revision &&
@@ -3686,6 +4187,11 @@ const FileTreeNode = memo(
       prevProps.openFile === nextProps.openFile &&
       prevProps.onToggle === nextProps.onToggle &&
       prevProps.workspacePath === nextProps.workspacePath &&
+      prevProps.preview === nextProps.preview &&
+      prevProps.activePath === nextProps.activePath &&
+      prevProps.activeTreePath === nextProps.activeTreePath &&
+      (!isExpanded || prevProps.statuses === nextProps.statuses) &&
+      (!statusPath || prevProps.statuses?.[statusPath] === nextProps.statuses?.[statusPath]) &&
       prevProps.depth === nextProps.depth
     )
   }

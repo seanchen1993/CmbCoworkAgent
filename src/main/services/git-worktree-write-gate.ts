@@ -65,7 +65,8 @@ export interface GitPanelWritePreparation {
 // The panel cannot identify its worktree until after async repository discovery.
 // Remember checkouts that finish in that gap, then compare the physical Git directory.
 export function prepareGitPanelWrite(
-  kind: Exclude<WorktreeWriteKind, "checkout"> = "panel"
+  kind: Exclude<WorktreeWriteKind, "checkout"> = "panel",
+  resolvePath: (directory: string) => Promise<string> = realpath
 ): GitPanelWritePreparation {
   const changedWorktrees = new Set<string>()
   preparingPanelWrites.add(changedWorktrees)
@@ -73,8 +74,8 @@ export function prepareGitPanelWrite(
     async reserve(worktreePath, readGitDir) {
       const gitDir = (await readGitDir).replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, "")
       if (!gitDir) throw new Error("无法读取 Git 仓库目录")
-      const base = path.isAbsolute(gitDir) ? worktreePath : await realpath(worktreePath)
-      const canonicalGitDir = await realpath(normalizeGitDirPath(gitDir, base))
+      const base = path.isAbsolute(gitDir) ? worktreePath : await resolvePath(worktreePath)
+      const canonicalGitDir = await resolvePath(normalizeGitDirPath(gitDir, base))
       if (changedWorktrees.has(gitWorktreeWriteKey(canonicalGitDir))) {
         throw new Error("当前工作树已切换分支，请刷新后重试")
       }

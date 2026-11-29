@@ -120,10 +120,11 @@ import {
 } from "../agent/current-run-message-queue"
 import {
   hasScopedGraphTranscriptBoundary,
+  INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX,
   INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY,
   NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY
 } from "../../shared/graph-transcript-boundary"
-import type { CheckpointMetadata } from "@langchain/langgraph-checkpoint"
+import type { CheckpointMetadata, CheckpointTuple } from "@langchain/langgraph-checkpoint"
 import {
   addThreadGoalEvent,
   appendThreadMessageTextDelta,
@@ -209,6 +210,7 @@ import {
   checkpointHasInterrupt,
   deriveCheckpointTranscriptIndex,
   getCheckpointUserMessageIndex,
+  isVisibleTranscriptMessage,
   isWorkflowPlumbingTranscriptContent,
   neutralizeWorkflowPlumbingUserText
 } from "../../shared/checkpoint-transcript"
@@ -643,7 +645,7 @@ const agentRunExecutionContextStorage = new AsyncLocalStorage<AgentRunExecutionC
 const goalBackgroundEvidenceStash = new GoalBackgroundEvidenceStash()
 let restoredRuntimeGoalsReconciled = false
 
-function hasPendingApprovalForThread(threadId: string): boolean {
+export function hasPendingApprovalForThread(threadId: string): boolean {
   for (const approval of pendingApprovals.values()) {
     if (approval.threadId === threadId || approval.runtimeThreadId === threadId) return true
   }
@@ -1970,6 +1972,7 @@ interface TurnState {
   runToken: string
   turnId?: string
   userMessageId?: string
+  fileChangeTurnId?: string
 }
 
 const turnStates = new Map<string, TurnState>()
@@ -2003,6 +2006,7 @@ function resetTurnStateForNewInvoke(
   state.skillHookKeys = new Set<string>()
   state.stopContextCollector = new StopHookContextCollector(initialUserMessage)
   state.turnId = turnId
+  delete state.fileChangeTurnId
   delete state.autoCommitSnapshot
   clearAdoptionContext(threadId)
 }
@@ -2017,6 +2021,93 @@ function getOrCreateTurnState(
   const fresh = createTurnState(threadId, initialUserMessage, turnId)
   turnStates.set(threadId, fresh)
   return fresh
+}
+
+async function recoverLegacyFileChangeTurnId(threadId: string, tuple: CheckpointTuple): Promise<string | undefined> {
+  const { checkpoint, pendingWrites } = tuple
+  const marked = readInterruptedTurnUserId(checkpoint, getForkBoundaryMarker(tuple))
+  if (marked) return marked
+  if (
+    !checkpointHasInterrupt(checkpoint) &&
+    !pendingWrites?.some(([, channel]) => channel === "__interrupt__")
+  ) return
+
+  // An input checkpoint can age out before approval. Require a single user
+  // in both the durable transcript and the unsummarized graph since the last
+  // proven completion, excluding steering and graph-only inputs.
+  const channels = checkpoint.channel_values
+  if (channels._summarizationEvent || !Array.isArray(channels.messages)) return
+  const messages: unknown[] = channels.messages
+  function uniqueUser(rows: unknown[][] | undefined, after = -1) {
+    const id = rows?.length === 1 ? rows[0][0] : undefined
+    if (typeof id !== "string") return
+    const index = getCheckpointUserMessageIndex(checkpoint, id)
+    return index > after && messages.every((message, i) =>
+      i <= after || i === index || getSerializedMessageRole(message) !== "user"
+    ) ? id : undefined
+  }
+
+  const db = getDb()
+  const rows = db.exec(
+    `SELECT message_id FROM thread_messages WHERE thread_id=? AND role='user' LIMIT 2`,
+    [threadId]
+  )[0]?.values
+  if (rows?.length !== 2) return uniqueUser(rows)
+
+  const boundary = await withCheckpointer(threadId, (checkpointer) =>
+    checkpointer.getPreviousForkBoundary(threadId, getCheckpointId(tuple))
+  )
+  if (boundary?.source !== "agent_run_complete" || boundary.outcome !== "completed") return
+  const { lastVisibleMessageId: replyId, turnId: priorUserId } = boundary
+  if (typeof replyId !== "string" || typeof priorUserId !== "string") return
+
+  const isReply = (message: unknown) => {
+    const record = asPlainRecord(message)
+    const id = asPlainRecord(record?.kwargs)?.id ?? record?.id
+    return id === replyId && getSerializedMessageRole(message) === "assistant"
+  }
+  const after = messages.findLastIndex(isReply)
+  const priorUser = getCheckpointUserMessageIndex(checkpoint, priorUserId)
+  if (priorUser < 0 || priorUser >= after || messages.findIndex(isReply) !== after) return
+  const candidates = db.exec(
+    `SELECT candidate.message_id
+     FROM thread_messages AS boundary JOIN thread_messages AS candidate
+       ON candidate.thread_id=boundary.thread_id AND candidate.ordinal>boundary.ordinal
+     WHERE boundary.thread_id=? AND boundary.message_id=? AND boundary.role='assistant'
+       AND candidate.role='user' AND EXISTS (
+         SELECT 1 FROM thread_messages AS prior
+         WHERE prior.thread_id=boundary.thread_id AND prior.message_id=? AND prior.role='user'
+           AND prior.ordinal<boundary.ordinal
+       ) LIMIT 2`,
+    [threadId, replyId, priorUserId]
+  )[0]?.values
+  return uniqueUser(candidates, after)
+}
+
+async function restoreFileChangeTurnId(
+  threadId: string,
+  turn: TurnState,
+  metadata: Record<string, unknown>,
+  tuple: CheckpointTuple | undefined,
+  recoveredUserId?: string
+): Promise<string | undefined> {
+  try {
+    if (
+      metadata.botHostId === "local" ||
+      getCheckpointInitialNotificationUserMessageId(threadId, tuple?.checkpoint)
+    ) return
+    if (turn.fileChangeTurnId) return turn.fileChangeTurnId
+    const id = recoveredUserId ?? turn.userMessageId ??
+      (tuple && await recoverLegacyFileChangeTurnId(threadId, tuple))
+    if (!id) return
+    const [message] = getThreadMessagesByIds(threadId, [id])
+    if (message?.role === "user" && isVisibleTranscriptMessage(message.role, message.content)) {
+      return id
+    }
+  } catch (error) {
+    console.warn("[TurnFiles] Could not verify the resumed user's message", error)
+  }
+  return undefined
 }
 
 /**
@@ -4480,7 +4571,9 @@ export function createPhysicalRunHiddenUserMessage(
   if (!currentGoal && scope !== "notification") return new HumanMessage(fields)
 
   flushPendingStreamTranscriptMessages(threadId, runToken, { throwOnError: true })
-  const graphUserId = uuid()
+  const graphUserId = scope === "notification" && notification?.initial
+    ? `${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}${uuid()}`
+    : uuid()
   reserveThreadGraphTranscriptBoundary(threadId, graphUserId)
   // The previous graph stream has finished. Only the new input belongs to
   // the next attempt, so retire the prior journal and cached identities.
@@ -4542,10 +4635,16 @@ setCurrentRunTranscriptFlushBeforeInjection((threadId, runToken) => {
   flushPendingStreamTranscriptMessages(threadId, runToken, { throwOnError: true })
   const key = pendingStreamTranscriptKey(threadId, runToken)
   streamTranscriptAssistantIdentities.delete(key)
-  return (userMessageId) => {
-    discardStreamTranscriptToolCallAccumulators(threadId, runToken)
-    if (userMessageId && streamTranscriptBoundaries.has(key)) {
-      streamTranscriptBoundaries.set(key, { id: userMessageId })
+  const turn = turnStates.get(threadId)
+  const fileChangeTurnId = turn?.runToken === runToken && getLocalThreadRunLease(threadId)?.owner === "desktop"
+    ? turn.fileChangeTurnId : undefined
+  return {
+    fileChangeTurnId,
+    commit(userMessageId) {
+      discardStreamTranscriptToolCallAccumulators(threadId, runToken)
+      if (userMessageId && streamTranscriptBoundaries.has(key)) {
+        streamTranscriptBoundaries.set(key, { id: userMessageId })
+      }
     }
   }
 })
@@ -9100,6 +9199,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             onStartHookSkipped: onHookSkippedFactory("SubagentStart"),
             onStopHookSkipped: onHookSkippedFactory("SubagentStop")
           })
+          if (
+            runExecutionContext.source === "desktop" &&
+            metadata.botHostId !== "local" &&
+            !isManagedTransportWindow(window) &&
+            !isInternalNotificationTurn
+          ) {
+            turnState.fileChangeTurnId = turnState.userMessageId ?? userMessageId
+          }
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
             runLease: {
@@ -9181,6 +9288,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
+              fileChangeTurnId: turnState.fileChangeTurnId,
               hookTurnId: turnState.turnId,
               onHookSkippedFactory,
               hookScope,
@@ -12114,6 +12222,13 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             onStartHookSkipped: onHookSkippedFactory("SubagentStart"),
             onStopHookSkipped: onHookSkippedFactory("SubagentStop")
           })
+          const fileOwner = await awaitResumeSetup(() =>
+            restoreFileChangeTurnId(
+              threadId, turnState, metadata, resumeDurableRuntimeTail.checkpointTuple, forkBoundarySetup.value
+            )
+          )
+          if (fileOwner.status === "abandoned") return
+          turnState.fileChangeTurnId = fileOwner.value
           const resumeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
             runLease: { owner: "desktop", runId: runToken },
@@ -12145,6 +12260,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
+              fileChangeTurnId: turnState.fileChangeTurnId,
               hookTurnId: turnState.turnId,
               onHookSkippedFactory,
               hookScope,
@@ -13296,6 +13412,13 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             onStartHookSkipped: onHookSkippedFactory("SubagentStart"),
             onStopHookSkipped: onHookSkippedFactory("SubagentStop")
           })
+          const fileOwner = await awaitInterruptSetup(() =>
+            restoreFileChangeTurnId(
+              threadId, turnState, metadata, interruptTail.checkpointTuple, forkBoundarySetup.value
+            )
+          )
+          if (fileOwner.status === "abandoned") return
+          turnState.fileChangeTurnId = fileOwner.value
           const interruptRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: "desktop",
             runLease: { owner: "desktop", runId: runToken },
@@ -13328,6 +13451,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
+              fileChangeTurnId: turnState.fileChangeTurnId,
               hookTurnId: turnState.turnId,
               onHookSkippedFactory,
               hookScope,

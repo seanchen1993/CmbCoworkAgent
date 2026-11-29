@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { buildLineDiffRows, parseUnifiedDiffRows } from "./diff-utils"
+import { buildLineDiffRows, parseUnifiedDiffRows, savedPatchReviewRows } from "./diff-utils"
 
 function countRows(
   rows: ReturnType<typeof buildLineDiffRows>,
@@ -47,4 +47,21 @@ describe("buildLineDiffRows", () => {
       { type: "add", text: "TWO" }
     ])
   })
+})
+
+it("displays historical hunk coordinates and literal lines without exposing patch headers", () => {
+  const patch = [
+    "Index: a.txt", "===================================================================",
+    "--- a.txt", "+++ a.txt", "@@ -4,2 +4,2 @@", " one", "--- content", "+++ content",
+    "@@ -19,1 +19,2 @@", " nineteen", "+twenty", "\\ No newline at end of file", ""
+  ].join("\n")
+  expect(savedPatchReviewRows(patch)).toEqual([
+    { kind: "context", oldLine: 4, newLine: 4, text: "one" },
+    { kind: "del", oldLine: 5, text: "-- content" },
+    { kind: "add", newLine: 5, text: "++ content" },
+    { kind: "note", text: "⋯" },
+    { kind: "context", oldLine: 19, newLine: 19, text: "nineteen" },
+    { kind: "add", newLine: 20, text: "twenty" },
+    { kind: "note", text: "文件末尾无换行符" }
+  ])
 })

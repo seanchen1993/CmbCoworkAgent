@@ -549,6 +549,12 @@ export function registerWorkspaceFilePreviewHandlers(
           transferred = true
           return {
             success: true,
+            ...(!botImage && "threadId" in prepared.source
+              ? {
+                  canonicalWorkspacePath: path.relative(stableFile.rootPath, stableFile.filePath),
+                  canonicalWorkspaceRoot: stableFile.rootPath
+                }
+              : {}),
             previewUrl: mediaPreviewUrl(entry),
             inlineAllowed: inlinePolicy.allowed,
             inlineBlockedReason: inlinePolicy.reason,

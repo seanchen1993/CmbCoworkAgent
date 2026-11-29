@@ -1571,6 +1571,7 @@ interface CustomAPI {
       mode: "workspace+file+line" | "workspace+file" | "workspace"
     }>
   }
+  turnFiles: import("../shared/turn-file-changes").TurnFilesApi
   workspace: {
     get: (threadId?: string) => Promise<string | null>
     set: (threadId: string | undefined, path: string | null) => Promise<string | null>

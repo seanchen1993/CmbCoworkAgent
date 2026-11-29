@@ -336,13 +336,20 @@ if (!browserNativeMessagingHostLaunch) {
 }
 import {
   disposeAllAgentThreadStates,
+  getActiveAgentRunSettlement,
   hasAnyActiveAgentTasks,
+  hasActiveAgentRun,
+  hasPendingApprovalForThread,
+  isActiveAgentRunAborting,
   registerAgentHandlers,
   shutdownAllAgentTasks
 } from "./ipc/agent"
 import { registerWorkflowHandlers } from "./ipc/workflows"
 import { registerThreadHandlers } from "./ipc/threads"
 import { invalidateGitPanelHeadCaches, registerModelHandlers } from "./ipc/models"
+import { registerTurnFileHandlers } from "./ipc/turn-files"
+import { onTurnFileCapturesRecovered } from "./services/turn-file-sidecars"
+import { ownsSideHistory } from "./ipc/btw-chat"
 import { registerWorkspaceFilePreviewHandlers } from "./ipc/file-preview"
 import { trackChatDocumentNavigation, trustedChatDocumentWindow } from "./ipc/chat-attachment-window"
 import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client"
@@ -1195,6 +1202,13 @@ if (browserNativeMessagingHostLaunch) {
         isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
         isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
     }
+    registerTurnFileHandlers(
+      ipcMain,
+      (event, thread) => trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread),
+      thread => hasActiveAgentRun(thread) || hasPendingApprovalForThread(thread),
+      thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined
+    )
+    onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
     registerWorkspaceFilePreviewProtocol()

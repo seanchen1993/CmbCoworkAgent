@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
+import { CodeViewer } from "./CodeViewer"
 
 const fileViewer = readFileSync(new URL("./FileViewer.tsx", import.meta.url), "utf8")
 const tabbedPanel = readFileSync(new URL("./TabbedPanel.tsx", import.meta.url), "utf8")
@@ -146,6 +149,22 @@ describe("persisted active file preview isolation", () => {
     expect(codeViewer).toContain("requestCodeHighlight")
     expect(highlightWorker).toContain('from "shiki/core"')
     expect(highlightWorker).toContain("MAX_HIGHLIGHT_HTML_CHARS")
+  })
+
+  it("shows line numbers for opted-in short source and starts from the page's first line", () => {
+    const input = { filePath: "C:\\workspace\\notes.txt", content: "first\r\nsecond\r\n" }
+    const preview = renderToStaticMarkup(createElement(CodeViewer, input))
+    expect(preview).not.toContain("data-source-line-number")
+    expect(preview).toContain(input.filePath)
+
+    const source = renderToStaticMarkup(createElement(CodeViewer, {
+      ...input, showLineNumbers: true, firstLineNumber: 19
+    }))
+    expect(source).toContain('data-source-line-number="19"')
+    expect(source).toContain('data-source-line-number="20"')
+    expect(source).not.toContain('data-source-line-number="21"')
+    expect(source).not.toContain(input.filePath)
+    expect(source).not.toContain("first\r")
   })
 
   it("assembles bounded web-source pages and soft-wraps compact minified source", () => {

@@ -38,6 +38,14 @@ import {
   type FilePreviewMode,
   type HtmlPreviewPolicy
 } from "@/lib/file-preview-mode"
+import { normalizeGitWorkspacePathKey } from "../../../../shared/workspace-path"
+import { onReloadResourcePreview } from "@/lib/resource-preview-events"
+import { restorePreviewScrollPosition, type PreviewScrollPosition } from "@/lib/preview-scroll-position"
+import {
+  canonicalWorkspacePreviewFileKey,
+  matchesRecordedWorkspacePreviewPath,
+  resolveResourcePreviewPaths
+} from "@/lib/resource-preview-paths"
 
 /** Optional presentation and read budget; FileViewer owns bounded reads and cancellation. */
 export interface TextFilePreviewAdapter {
@@ -70,13 +78,41 @@ interface FileViewerProps {
   /** Resolve a fresh capability before every external file read. */
   resolveExternalPreviewGrant?: () => Promise<string>
   reloadToken?: number
+  workspacePath?: string | null
   previewMode?: FilePreviewMode
+  /** Add a gutter when this surface displays file source. */
+  showSourceLineNumbers?: boolean
+  readingPosition?: FileViewerReadingPosition
   /** Fail-closed: only the workspace file tab may opt into isolated HTML/JS rendering. */
   htmlPreviewPolicy?: HtmlPreviewPolicy
   /** Stable per surface so a persisted file tab cancels the prior task's preview. */
   requestLane?: string
   textPreview?: TextFilePreviewAdapter
   officePreview?: OfficeFilePreviewAdapter
+}
+
+interface TextPageLocation {
+  offset: number
+  firstLineNumber: number
+}
+
+export interface FileViewerReadingPosition {
+  scroll: PreviewScrollPosition
+  page?: {
+    locations: TextPageLocation[]
+    index: number
+    size: number
+    modifiedAt: string
+  }
+}
+
+const FIRST_TEXT_PAGE: TextPageLocation = { offset: 0, firstLineNumber: 1 }
+
+function matchesTextPageVersion(
+  page: NonNullable<FileViewerReadingPosition["page"]>,
+  result: WorkspaceFilePreviewTextResult | null
+): boolean {
+  return result !== null && result.size === page.size && result.modified_at === page.modifiedAt
 }
 
 const MAX_HTML_DEPENDENCY_REQUESTS = 16
@@ -114,7 +150,10 @@ export function FileViewer({
   externalPreviewGrant,
   resolveExternalPreviewGrant,
   reloadToken,
+  workspacePath,
   previewMode,
+  showSourceLineNumbers,
+  readingPosition,
   htmlPreviewPolicy,
   requestLane,
   textPreview,
@@ -135,9 +174,15 @@ export function FileViewer({
         ? `external:${externalFullPath}\u0000`
         : `workspace:${threadId ?? ""}:${workspacePathKind ?? "relative"}:${filePath}\u0000`)
 
+  const workspaceKey =
+    workspacePath && !externalFullPath && !knowledgeBaseId
+      ? normalizeGitWorkspacePathKey(workspacePath)
+      : undefined
   const fileName = displayPath.split(/[/\\]/).pop() || displayPath
   const ext = fileName.includes(".") ? (fileName.split(".").pop()?.toLowerCase() ?? "") : ""
   const markdownLike = ext === "md" || ext === "markdown" || ext === "mdx"
+  const markdownViewport = useCallback((node: HTMLDivElement | null) =>
+    restorePreviewScrollPosition(node, readingPosition?.scroll), [readingPosition])
   const htmlLike = ext === "html" || ext === "htm"
   const allowHtmlRender =
     htmlPreviewPolicy === "workspace-scripted" &&
@@ -146,7 +191,7 @@ export function FileViewer({
     Boolean(threadId)
   const webSourceLike = shouldAssembleWebSourcePreview(fileName)
   const TextPreview =
-    previewMode !== "source" && textPreview?.extensions.includes(ext)
+    !showSourceLineNumbers && previewMode !== "source" && textPreview?.extensions.includes(ext)
       ? textPreview.component
       : undefined
   const textPreviewReadBudget = TextPreview ? textPreview?.readBudget : undefined
@@ -158,11 +203,73 @@ export function FileViewer({
 
   const [textPage, setTextPage] = useState<WorkspaceFilePreviewTextResult | null>(null)
   const [media, setMedia] = useState<WorkspaceFilePreviewMediaResult | null>(null)
-  const [pageOffsets, setPageOffsets] = useState([0])
+  const [pageLocations, setPageLocations] = useState([FIRST_TEXT_PAGE])
   const [pageIndex, setPageIndex] = useState(0)
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<FilePreviewErrorState | null>(null)
+  const [workspaceReloadToken, setWorkspaceReloadToken] = useState(0)
   const generationRef = useRef(0)
+  const pendingWorkspaceChanges = useRef<Set<string> | null>(null)
+  const canonicalWorkspaceFile = useRef<{
+    source: string
+    path: string
+    fileKey?: string
+  } | null>(null)
+  const reloadWorkspaceFile = useCallback((resetPosition = false) => {
+    if (resetPosition && readingPosition) readingPosition.page = undefined
+    generationRef.current += 1
+    setWorkspaceReloadToken((token) => token + 1)
+  }, [readingPosition])
+  const acceptWorkspaceFile = useCallback(
+    ({ canonicalWorkspacePath, canonicalWorkspaceRoot }: Pick<
+      WorkspaceFilePreviewTextResult, "canonicalWorkspacePath" | "canonicalWorkspaceRoot"
+    >) => {
+      if (!canonicalWorkspacePath) return true
+      const fileKey = canonicalWorkspaceRoot
+        ? canonicalWorkspacePreviewFileKey(canonicalWorkspaceRoot, canonicalWorkspacePath)
+        : undefined
+      canonicalWorkspaceFile.current = {
+        source: sourceCachePrefix,
+        path: canonicalWorkspacePath,
+        fileKey
+      }
+      const changes = pendingWorkspaceChanges.current
+      pendingWorkspaceChanges.current = null
+      if (fileKey !== undefined && changes?.has(fileKey)) {
+        reloadWorkspaceFile(true)
+        return false
+      }
+      return true
+    },
+    [reloadWorkspaceFile, sourceCachePrefix]
+  )
+  useEffect(() => {
+    if (workspaceKey === undefined) return
+    const platform = window.electron.process.platform
+    const resolved = resolveResourcePreviewPaths(
+      filePath,
+      workspacePath ?? null,
+      platform,
+      workspacePathKind ?? "relative"
+    )
+    return onReloadResourcePreview(({ workspacePath: changedWorkspace, canonicalWorkspaceRoot, paths }) => {
+      const file = canonicalWorkspaceFile.current
+      const canonical = file?.source === sourceCachePrefix ? file : undefined
+      const changedRoot = canonicalWorkspaceRoot ?? changedWorkspace
+      const matches = canonical?.fileKey !== undefined
+        ? paths.some((path) => canonical.fileKey === canonicalWorkspacePreviewFileKey(changedRoot, path))
+        : normalizeGitWorkspacePathKey(changedWorkspace) === workspaceKey &&
+          paths.some((path) => matchesRecordedWorkspacePreviewPath(resolved, path, platform, canonical?.path))
+      if (matches) {
+        reloadWorkspaceFile(true)
+      } else if (pendingWorkspaceChanges.current) {
+        // The first read may have opened an old inode through another workspace or alias.
+        for (const path of paths) {
+          pendingWorkspaceChanges.current.add(canonicalWorkspacePreviewFileKey(changedRoot, path))
+        }
+      }
+    })
+  }, [filePath, reloadWorkspaceFile, sourceCachePrefix, workspaceKey, workspacePath, workspacePathKind])
   const requestTokenRef = useRef("")
   const dependencyBudgetRef = useRef({
     htmlRequests: 0,
@@ -209,7 +316,7 @@ export function FileViewer({
     ): Promise<WorkspaceFilePreviewTextResult | null> => {
       const cacheKey = `${sourceCachePrefix}${offset}`
       const cached = allowCache ? readWorkspaceFilePreviewCache(cacheKey) : undefined
-      if (cached) return cached
+      if (cached) return acceptWorkspaceFile(cached) ? cached : null
 
       const previewSource = await previewSourceForPath(displayPath)
       if (generation !== generationRef.current) return null
@@ -229,10 +336,11 @@ export function FileViewer({
         }
         return null
       }
-      writeWorkspaceFilePreviewCache(cacheKey, result)
+      if (!acceptWorkspaceFile(result)) return null
+      writeWorkspaceFilePreviewCache(cacheKey, result, workspaceKey)
       return result
     },
-    [displayPath, lane, previewSourceForPath, sourceCachePrefix, transport]
+    [acceptWorkspaceFile, displayPath, lane, previewSourceForPath, sourceCachePrefix, transport, workspaceKey]
   )
 
   const loadTextPreview = useCallback(
@@ -256,7 +364,6 @@ export function FileViewer({
               }
             )
           : first
-      if (generation === generationRef.current) setTextPage(result)
       return generation === generationRef.current ? result : null
     },
     [loadTextPage, webSourceLike, TextPreview, textPreviewReadBudget]
@@ -265,6 +372,7 @@ export function FileViewer({
   useEffect(() => {
     const generation = generationRef.current + 1
     generationRef.current = generation
+    pendingWorkspaceChanges.current = workspaceKey === undefined ? null : new Set()
     const requestToken = createRequestToken()
     requestTokenRef.current = requestToken
     dependencyBudgetRef.current = {
@@ -279,10 +387,11 @@ export function FileViewer({
     setError(null)
     setTextPage(null)
     setMedia(null)
-    setPageOffsets([0])
+    setPageLocations([FIRST_TEXT_PAGE])
     setPageIndex(0)
     setIsLoading(true)
-    if (reloadToken !== undefined) clearWorkspaceFilePreviewCachePrefix(sourceCachePrefix)
+    const forceReload = reloadToken !== undefined || workspaceReloadToken > 0
+    if (forceReload) clearWorkspaceFilePreviewCachePrefix(sourceCachePrefix)
 
     void (async () => {
       try {
@@ -309,7 +418,7 @@ export function FileViewer({
             setError({ message: "当前应用进程尚不支持 Office 预览，请保存原文件查看" })
             return
           }
-          setTextPage(result)
+          if (acceptWorkspaceFile(result)) setTextPage(result)
         } else if (isBinary) {
           const previewSource = await previewSourceForPath(displayPath)
           if (generation !== generationRef.current) return
@@ -319,7 +428,7 @@ export function FileViewer({
             requestToken,
             mimeType: fileTypeInfo.mimeType
           })
-          if (generation !== generationRef.current) {
+          if (generation !== generationRef.current || (result.success && !acceptWorkspaceFile(result))) {
             if (result.success && result.previewUrl) {
               void transport.releaseFilePreview({ previewUrl: result.previewUrl })
             }
@@ -337,18 +446,46 @@ export function FileViewer({
           releasedMediaUrl = result.previewUrl
           setMedia(result)
         } else {
-          await loadTextPreview(0, generation, requestToken, reloadToken === undefined)
+          const saved = readingPosition?.page
+          const offset = saved?.locations[saved.index].offset ?? 0
+          let result = await loadTextPreview(offset, generation, requestToken, !forceReload)
+          if (generation !== generationRef.current) return
+          if (saved && !matchesTextPageVersion(saved, result)) {
+            // Stored byte offsets and line numbers are valid only for the version that produced them.
+            if (readingPosition) readingPosition.page = undefined
+            if (offset) {
+              setError(null)
+              result = await loadTextPreview(0, generation, requestToken, !forceReload)
+            }
+          } else if (saved) {
+            setPageLocations(saved.locations)
+            setPageIndex(saved.index)
+          }
+          if (result && generation === generationRef.current) {
+            if (readingPosition && !readingPosition.page) {
+              readingPosition.scroll.top = 0
+              readingPosition.scroll.left = 0
+              readingPosition.page = {
+                locations: [FIRST_TEXT_PAGE], index: 0, size: result.size, modifiedAt: result.modified_at
+              }
+            }
+            setTextPage(result)
+          }
         }
       } catch (caught) {
         if (generation === generationRef.current) {
           setError(normalizeFilePreviewError(caught))
         }
       } finally {
-        if (generation === generationRef.current) setIsLoading(false)
+        if (generation === generationRef.current) {
+          pendingWorkspaceChanges.current = null
+          setIsLoading(false)
+        }
       }
     })()
 
     return () => {
+      pendingWorkspaceChanges.current = null
       if (generationRef.current === generation) generationRef.current += 1
       void transport.cancelFilePreview({ lanePrefix: lane, requestToken })
       if (releasedMediaUrl) {
@@ -356,6 +493,7 @@ export function FileViewer({
       }
     }
   }, [
+    acceptWorkspaceFile,
     externalFullPath,
     externalPreviewGrant,
     fileTypeInfo.mimeType,
@@ -365,14 +503,17 @@ export function FileViewer({
     OfficePreview,
     displayPath,
     previewSourceForPath,
+    readingPosition,
     reloadToken,
     sourceCachePrefix,
     threadId,
-    transport
+    transport,
+    workspaceKey,
+    workspaceReloadToken
   ])
 
-  const navigateToOffset = useCallback(
-    async (offset: number, nextIndex: number, nextOffsets: number[]): Promise<void> => {
+  const navigateToPage = useCallback(
+    async (nextIndex: number, nextPages: TextPageLocation[]): Promise<void> => {
       const generation = generationRef.current
       const requestToken = requestTokenRef.current
       dependencyBudgetRef.current = {
@@ -393,9 +534,22 @@ export function FileViewer({
       setIsLoading(true)
       setError(null)
       try {
-        const result = await loadTextPreview(offset, generation, requestToken, true)
-        if (!result || generation !== generationRef.current) return
-        setPageOffsets(nextOffsets)
+        const result = await loadTextPreview(nextPages[nextIndex].offset, generation, requestToken, true)
+        if (generation !== generationRef.current) return
+        if (readingPosition?.page && !matchesTextPageVersion(readingPosition.page, result)) {
+          reloadWorkspaceFile(true)
+          return
+        }
+        if (!result) return
+        if (readingPosition) {
+          readingPosition.scroll.top = 0
+          readingPosition.scroll.left = 0
+          readingPosition.page = {
+            locations: nextPages, index: nextIndex, size: result.size, modifiedAt: result.modified_at
+          }
+        }
+        setTextPage(result)
+        setPageLocations(nextPages)
         setPageIndex(nextIndex)
       } catch (caught) {
         if (generation === generationRef.current) {
@@ -405,22 +559,26 @@ export function FileViewer({
         if (generation === generationRef.current) setIsLoading(false)
       }
     },
-    [lane, loadTextPreview]
+    [lane, loadTextPreview, readingPosition, reloadWorkspaceFile, transport]
   )
 
   const showNextPage = useCallback((): void => {
     if (!textPage?.hasMore || textPage.nextOffset === null) return
     const nextIndex = pageIndex + 1
-    const nextOffsets = pageOffsets.slice(0, nextIndex)
-    nextOffsets[nextIndex] = textPage.nextOffset
-    void navigateToOffset(textPage.nextOffset, nextIndex, nextOffsets)
-  }, [navigateToOffset, pageIndex, pageOffsets, textPage])
+    const nextPages = pageLocations.slice(0, nextIndex)
+    // A byte-limited page can end halfway through its last line.
+    const lineBreaks = textPage.lineCount - Number(textPage.lineCount > 0 && !textPage.content.endsWith("\n"))
+    nextPages.push({
+      offset: textPage.nextOffset,
+      firstLineNumber: pageLocations[pageIndex].firstLineNumber + lineBreaks
+    })
+    void navigateToPage(nextIndex, nextPages)
+  }, [navigateToPage, pageIndex, pageLocations, textPage])
 
   const showPreviousPage = useCallback((): void => {
     if (pageIndex <= 0) return
-    const nextIndex = pageIndex - 1
-    void navigateToOffset(pageOffsets[nextIndex], nextIndex, pageOffsets)
-  }, [navigateToOffset, pageIndex, pageOffsets])
+    void navigateToPage(pageIndex - 1, pageLocations)
+  }, [navigateToPage, pageIndex, pageLocations])
 
   const readHtmlDependencyFile = useCallback(
     async (resolvedPath: string): Promise<string | null> => {
@@ -599,12 +757,15 @@ export function FileViewer({
     truncated: textPage?.truncated ?? false
   })
   let body: React.JSX.Element
-  if (previewKind === "markdown") {
+  if (previewKind === "markdown" && !(showSourceLineNumbers && previewMode === "source")) {
     body = (
-      <div className="h-full min-h-0 overflow-y-auto right-panel-scroll">
+      <div ref={readingPosition ? markdownViewport : undefined} className="h-full min-h-0 overflow-y-auto right-panel-scroll">
         <MarkdownPreview
           content={content}
           path={externalFullPath && !botDeliveryImage ? displayPath : (markdownBasePath ?? displayPath)}
+          // A tab with a reading position is an explicitly selected workspace file in the turn preview.
+          nativeWorkspacePaths={Boolean(readingPosition && workspacePathKind === "absolute" &&
+            !externalFullPath && !knowledgeBaseId && !markdownBasePath && !botDelivery)}
           showHeader={false}
           showModeToggle={false}
           viewMode={previewMode}
@@ -627,7 +788,15 @@ export function FileViewer({
   } else if (TextPreview && !textPage?.truncated) {
     body = <TextPreview content={content} filePath={displayPath} />
   } else {
-    body = <CodeViewer filePath={displayPath} content={content} />
+    body = (
+      <CodeViewer
+        filePath={displayPath}
+        content={content}
+        showLineNumbers={showSourceLineNumbers}
+        firstLineNumber={pageLocations[pageIndex].firstLineNumber}
+        scrollPosition={readingPosition?.scroll}
+      />
+    )
   }
 
   return (

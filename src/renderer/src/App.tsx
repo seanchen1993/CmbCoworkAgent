@@ -1110,6 +1110,7 @@ function App(): React.JSX.Element {
                       rightModule === "preview" ? moduleActiveClass : moduleInactiveClass
                     }`}
                     onClick={selectPreviewModule}
+                    data-turn-file-focus-fallback
                     title="文件预览"
                     aria-label="文件预览"
                     aria-pressed={rightModule === "preview"}

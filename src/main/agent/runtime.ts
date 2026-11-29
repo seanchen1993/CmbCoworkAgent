@@ -113,6 +113,7 @@ import {
 } from "./local-sandbox"
 import { foregroundCommandCall, foregroundCommandEvidence } from "./foreground-command-evidence"
 import { taskCommitCall, withTaskCommitCall } from "./task-commit-call"
+import { createFileObserver } from "../services/turn-file-client"
 import { recordTaskCommitEdit } from "../services/task-commit-edits"
 import { approvalMatchesRuntimeThread } from "./approval-thread-match"
 import {
@@ -308,7 +309,10 @@ export type { CurrentRunQueuedMessage } from "./current-run-message-queue"
 type CurrentRunTranscriptFlush = (
   threadId: string,
   runToken: string
-) => (userMessageId: string | undefined) => void
+) => {
+  fileChangeTurnId?: string
+  commit: (userMessageId: string | undefined) => void
+}
 
 let flushTranscriptBeforeCurrentRunInjection: CurrentRunTranscriptFlush | null = null
 
@@ -1007,10 +1011,11 @@ setCurrentRunInjectionNotifier(async (threadId, messages, context) => {
   if (!context?.runToken) {
     throw new Error("Current-run transcript flush is missing its physical run token")
   }
-  const commitTranscriptInjection = flushTranscriptBeforeCurrentRunInjection(
+  const transcriptFlush = flushTranscriptBeforeCurrentRunInjection(
     threadId,
     context.runToken
   )
+  const { fileChangeTurnId } = transcriptFlush
   // afterModel runs before the outer stream consumer receives the final AI
   // message. Resolve and migrate the exact provider occurrence before writing
   // the completed reply so a reused raw provider id cannot overwrite history.
@@ -1114,8 +1119,13 @@ setCurrentRunInjectionNotifier(async (threadId, messages, context) => {
       created_at: new Date()
     }))
   ]
+  const lastTranscriptMessage = transcriptMessages.at(-1)
   const persistedCount = upsertThreadMessages(threadId, transcriptMessages, {
-    preserveExistingOrder: true
+    preserveExistingOrder: true,
+    ...(fileChangeTurnId && lastTranscriptMessage?.role === "user" &&
+      isCurrentRunMessageQueueOwner(threadId, context.runToken) && {
+        turnFileGuidance: { turnId: fileChangeTurnId, guideId: lastTranscriptMessage.id }
+      })
   })
   assertCurrentRunMessagesDurablyPersisted(transcriptMessages.length, persistedCount)
   const transcriptMessageIds = transcriptMessages.map((message) => message.id)
@@ -1125,7 +1135,7 @@ setCurrentRunInjectionNotifier(async (threadId, messages, context) => {
     moveThreadMessagesAfterLastNonAssistant(threadId, transcriptMessageIds)
   }
   await flushStrict()
-  commitTranscriptInjection(messages.at(-1)?.id)
+  transcriptFlush.commit(messages.at(-1)?.id)
   // Persistence above is still valid if a replacement run took ownership while
   // fsync was in flight, but old-run stream events are not: they would append the
   // injected user turn after the replacement's optimistic bubble and reset its
@@ -5154,6 +5164,8 @@ export interface CreateAgentRuntimeOptions {
   }) => void
   onCoordinatorNotificationAction?: (notificationIds: string[]) => void
   coordinatorNotificationDelivery?: CoordinatorNotificationDelivery
+  /** Durable user message owning successful file-tool effects. */
+  fileChangeTurnId?: string
   /** Renderer user message id that owns this chat turn, used to group hook logs. */
   hookTurnId?: string
   /**
@@ -5563,6 +5575,13 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     rootDir: fileRoot,
     agentId,
     taskCommitRepositoryPaths: () => callBinding()?.repositoryPaths,
+    turnFileObserver: options.fileChangeTurnId && threadId === approvalThreadId &&
+      !managedExecution && !options.worktreeIsolation
+      ? createFileObserver(threadId, options.fileChangeTurnId, fileRoot, () => {
+          const call = taskCommitCall.getStore()
+          return call?.threadId === threadId ? call.callId : undefined
+        })
+      : undefined,
     onTaskCommitEdit: (file, before, after) => {
       const version = callBinding()?.version
       if (version) recordTaskCommitEdit(threadId, version, file, before, after)

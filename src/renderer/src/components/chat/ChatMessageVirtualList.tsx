@@ -19,6 +19,9 @@ import {
 } from "@/lib/message-render-stability"
 import type { HITLRequest, Message, ToolCallState } from "@/types"
 import { HookLogChip } from "./HookLogViews"
+import { TurnFileCard } from "./TurnFileCard"
+import { resolveTurnFileAnchors, type CompletedTurnFileAnchor } from "@/lib/turn-file-anchor"
+import type { TurnFileSummary } from "../../../../shared/turn-file-changes"
 import { MessageBubble } from "./MessageBubble"
 import { ChatSearchContext } from "./ChatSearchContext"
 import { ReasoningExpansionContext, ReasoningExpansionStore } from "./reasoning-expansion-context"
@@ -112,6 +115,11 @@ export function resolveChatScrollVirtualRangeSnapshot(
 }
 
 export interface ChatMessageVirtualListProps {
+  turnFileMode?: "editable" | "readonly"
+  turnFileBusy?: boolean
+  turnFilePassiveRun?: boolean
+  turnFileAwaitingSidePrompt?: boolean
+  turnFileHistoryGapIndex?: number
   /** Bot-only entry presentation. Ordinary workbench rows retain their existing rendering. */
   historyReady?: boolean
   /** Mount the virtual list on a confirmed empty workbench thread before the first send. */
@@ -155,6 +163,7 @@ export interface ChatMessageVirtualListProps {
   assistantDurationMsById: Map<string, number>
   userSendTimeLabelById: Map<string, string>
   customScrollParent: HTMLDivElement | null
+  viewportVisible?: boolean
   virtuosoRef: React.RefObject<VirtuosoHandle | null>
   navigatorVirtualRangeRef: ChatScrollVirtualRangeRef
   /**
@@ -180,6 +189,11 @@ interface ChatMessageRowProps {
   hasUserAfterHead: boolean
   showAssistantMeta: boolean
   hookLogBucket?: HookLogBucket
+  fileSummary?: TurnFileSummary
+  fileReadOnly: boolean
+  fileBusy: boolean
+  fileCardVisible: boolean
+  refreshFiles: (userId: string) => void
   contentMessageRefs: React.RefObject<Map<string, HTMLDivElement>>
   setMessageRef: ChatMessageVirtualListProps["setMessageRef"]
   isLoading: boolean
@@ -210,6 +224,11 @@ function ChatMessageRowImpl({
   hasUserAfterHead,
   showAssistantMeta,
   hookLogBucket,
+  fileSummary,
+  fileReadOnly,
+  fileBusy,
+  fileCardVisible,
+  refreshFiles,
   contentMessageRefs,
   setMessageRef,
   isLoading,
@@ -251,8 +270,20 @@ function ChatMessageRowImpl({
     if (hookLogBucket) onOpenHookLogBucket(hookLogBucket.turnId)
   }, [hookLogBucket, onOpenHookLogBucket])
 
+  const fileCard = fileSummary ? (
+    <TurnFileCard
+      key={JSON.stringify([threadId, fileSummary.turnId])}
+      thread={threadId}
+      summary={fileSummary}
+      readOnly={fileReadOnly}
+      busy={fileBusy}
+      visible={fileCardVisible}
+      refresh={refreshFiles}
+    />
+  ) : undefined
   const bubble = (
     <MessageBubble
+      fileCard={message.role === "assistant" ? fileCard : undefined}
       messageGeneration={messageGeneration}
       messageRevision={messageRevision}
       searchLocation={message.role === "assistant" && searchLocation?.kind === "body"
@@ -299,6 +330,7 @@ function ChatMessageRowImpl({
       ) : (
         bubble
       )}
+      {message.role !== "assistant" && fileCard}
       {(message.role !== "assistant" || searchLocation?.kind !== "body") &&
         <ChatSearchContext location={searchLocation} />}
       {hookLogBucket && hookLogBucket.entries.length > 0 && (
@@ -326,6 +358,10 @@ function areChatMessageRowPropsEqual(
     previous.isLastMessage === next.isLastMessage &&
     previous.hasUserAfterHead === next.hasUserAfterHead &&
     previous.showAssistantMeta === next.showAssistantMeta &&
+    previous.fileSummary === next.fileSummary &&
+    (!next.fileSummary || (previous.fileReadOnly === next.fileReadOnly &&
+      previous.fileBusy === next.fileBusy && previous.fileCardVisible === next.fileCardVisible &&
+      previous.refreshFiles === next.refreshFiles)) &&
     previous.hookLogBucket === next.hookLogBucket &&
     previous.contentMessageRefs === next.contentMessageRefs &&
     previous.setMessageRef === next.setMessageRef &&
@@ -372,6 +408,7 @@ interface ChatVirtualListContext {
   header: React.ReactNode
   footer: React.ReactNode
   anchorUpwardResize: true
+  viewportVisible: boolean
 }
 
 function ChatVirtualListHeader({
@@ -397,6 +434,11 @@ const chatVirtualListComponents = {
 }
 
 export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList({
+  turnFileMode,
+  turnFileBusy = false,
+  turnFilePassiveRun = false,
+  turnFileAwaitingSidePrompt = false,
+  turnFileHistoryGapIndex,
   historyReady = true,
   mountWhenEmpty = false,
   canAnimateMessages = true,
@@ -437,6 +479,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   userSendTimeLabelById,
   searchReveal,
   customScrollParent,
+  viewportVisible = true,
   virtuosoRef,
   navigatorVirtualRangeRef,
   initialTopMostItemIndex,
@@ -541,6 +584,160 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
     </div>
   ), [canLoadReleasedHistory, historyPageLoading, onLoadReleasedHistoryWindow, onRestoreLatestHistoryWindow])
 
+  type TurnHeaderCache = {
+    threadId: string
+    sidecarsRecovered: boolean
+    rows: Map<string, TurnFileSummary | null>
+  }
+  const [turnHeaders, setTurnHeaders] = useState<TurnHeaderCache | null>(null)
+  const turnHeaderCache = useRef<TurnHeaderCache | null>(null)
+  const [sidecarsRecovered, setSidecarsRecovered] = useState(false)
+  const [fileRefresh, setFileRefresh] = useState<{ threadId: string; userId: string } | null>(null)
+  const lastFileRefresh = useRef<typeof fileRefresh>(null)
+  const refreshFiles = useCallback((userId: string) => setFileRefresh({ threadId, userId }), [threadId])
+  const historyMessages = useRef(messages)
+  useLayoutEffect(() => { historyMessages.current = messages }, [messages])
+  const firstHistoryId = messages[0]?.id
+  const lastUserId = messages[lastUserMessageIndex]?.id
+  const fileTurnInProgress = isLoading || turnFileBusy
+  // A new side-chat prompt enters the transcript after main admits it.
+  const tailIncomplete = fileTurnInProgress && (!turnFileAwaitingSidePrompt || turnFilePassiveRun)
+  const activeUserId = tailIncomplete && !turnFilePassiveRun ? lastUserId : undefined
+  const turnFilesEnabled = Boolean(
+    turnFileMode && typeof window !== "undefined" && window.api?.turnFiles
+  )
+  if (turnHeaders && (!turnFilesEnabled || !firstHistoryId)) setTurnHeaders(null)
+  type CompletedTail = { threadId: string; anchor: CompletedTurnFileAnchor }
+  const [tailOwnership, setTailOwnership] = useState<{
+    completedTail?: CompletedTail
+    passiveTail?: CompletedTail
+  }>({})
+  const { completedTail, passiveTail } = tailOwnership
+  const priorTail = passiveTail ?? (turnFilePassiveRun ? completedTail : undefined)
+  const heldTail = priorTail?.threadId === threadId && priorTail.anchor.userId !== activeUserId
+    ? priorTail : undefined
+
+  useEffect(() => {
+    if (turnFilesEnabled) {
+      return window.api.turnFiles.onRecovered?.(() => setSidecarsRecovered(true))
+    }
+    return undefined
+  }, [turnFilesEnabled])
+
+  useEffect(() => {
+    if (!turnFilesEnabled || !firstHistoryId) {
+      turnHeaderCache.current = null
+      return
+    }
+    // Keep measured rows in a hidden side chat and wait to read until it returns.
+    if (!viewportVisible) return
+    let current = true
+    const previous = turnHeaderCache.current
+    const cached = previous?.threadId === threadId && previous.sidecarsRecovered === sidecarsRecovered
+      ? previous.rows : undefined
+    const refreshUserId = fileRefresh !== lastFileRefresh.current && fileRefresh?.threadId === threadId
+      ? fileRefresh.userId : undefined
+    // Read the durable cutoff once the passive run has settled.
+    const passiveUserId = turnFilePassiveRun ? undefined : heldTail?.anchor.userId
+    const rows = new Map<string, TurnFileSummary | null>()
+    const pending: string[] = []
+    for (const { id, role } of historyMessages.current) {
+      if (role !== "user") continue
+      const summary = cached?.get(id)
+      if (id === activeUserId && !summary?.notificationBoundary) continue
+      if (summary !== undefined) rows.set(id, summary)
+      if (summary === undefined || id === refreshUserId ||
+        (id === passiveUserId && !summary?.notificationBoundary)) pending.push(id)
+    }
+    function publish(rows: TurnHeaderCache["rows"]) {
+      const cache = { threadId, sidecarsRecovered, rows }
+      turnHeaderCache.current = cache
+      for (const summary of rows.values()) {
+        if (summary) {
+          setTurnHeaders(cache)
+          return
+        }
+      }
+      // Pure conversation history only needs the negative cache, never a second list render.
+      setTurnHeaders(null)
+    }
+    // If work resumed on a previously cached prompt, invalidate its result before later guides arrive.
+    if (activeUserId && cached?.has(activeUserId)) publish(new Map(rows))
+    async function load() {
+      for (let offset = 0; current && offset < pending.length; offset += 256) {
+        const ids = pending.slice(offset, offset + 256)
+        const batch = await window.api.turnFiles.summaries(threadId, ids)
+        for (const id of ids) {
+          if (!turnFilePassiveRun || id !== lastUserId || rows.has(id)) rows.set(id, null)
+        }
+        for (const row of batch) {
+          const id = row.anchorUserId ?? row.turnId
+          // A cold view may query before the hidden input has its durable
+          // ordinal. Read again at settlement so its reply cannot own the card.
+          if (!turnFilePassiveRun || id !== lastUserId || row.notificationBoundary ||
+            id === heldTail?.anchor.userId) rows.set(id, row)
+        }
+      }
+      if (current) {
+        if (passiveUserId && pending.includes(passiveUserId)) {
+          setTailOwnership((previous) => previous.passiveTail === heldTail
+            ? { completedTail: previous.completedTail } : previous)
+        }
+        lastFileRefresh.current = fileRefresh
+        publish(rows)
+      }
+    }
+    void load().catch(() => { if (current) publish(rows) })
+    return () => { current = false }
+  }, [threadId, turnFilesEnabled, firstHistoryId, lastUserId, activeUserId, historyWindowRevision,
+    fileRefresh, turnFilePassiveRun, heldTail, sidecarsRecovered, viewportVisible])
+
+  const turnSummaries = turnFileMode && turnHeaders?.threadId === threadId ? turnHeaders.rows : undefined
+  const turnFileAnchors = useMemo(() => {
+    if (!turnSummaries) return undefined
+    return resolveTurnFileAnchors(
+      messages,
+      visibleMessageIndexes,
+      turnFileHistoryGapIndex,
+      tailIncomplete || Boolean(showReleasedHistoryAtEnd),
+      turnSummaries,
+      heldTail?.anchor
+    )
+  }, [
+    turnSummaries,
+    messages,
+    visibleMessageIndexes,
+    turnFileHistoryGapIndex,
+    tailIncomplete,
+    showReleasedHistoryAtEnd,
+    heldTail
+  ])
+
+  const completedMessageId = useMemo(() => {
+    if (tailIncomplete || !lastUserId || !turnSummaries?.get(lastUserId)) return undefined
+    for (let index = messages.length - 1; index >= lastUserMessageIndex; index -= 1) {
+      if (turnFileAnchors?.get(index) === lastUserId) return messages[index]?.id
+    }
+    return undefined
+  }, [turnSummaries, tailIncomplete, lastUserId, lastUserMessageIndex, turnFileAnchors, messages])
+
+  // Remember the last rendered completed turn and keep it stable through the
+  // passive stream and the first durable lookup. A foreground resume still
+  // invalidates a card for the user message it actually owns.
+  const nextPassiveTail = turnFilesEnabled && heldTail &&
+    !turnSummaries?.get(heldTail.anchor.userId)?.notificationBoundary ? heldTail : undefined
+  const nextCompletedTail = !turnFilesEnabled ? undefined
+    : turnFilePassiveRun ? heldTail
+    : completedMessageId && lastUserId
+      ? (completedTail?.threadId === threadId &&
+        completedTail.anchor.userId === lastUserId &&
+        completedTail.anchor.messageId === completedMessageId
+        ? completedTail : { threadId, anchor: { userId: lastUserId, messageId: completedMessageId } })
+      : undefined
+  if (completedTail !== nextCompletedTail || passiveTail !== nextPassiveTail) {
+    setTailOwnership({ completedTail: nextCompletedTail, passiveTail: nextPassiveTail })
+  }
+
   const renderMessage = useCallback(
     (visibleIndex: number, messageIndex: number): React.JSX.Element | null => {
       const row = messages[messageIndex]
@@ -561,6 +758,8 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
           ? hookLogBucketByTurnId.get(message.id)
           : undefined
 
+      const turnId = turnFileAnchors?.get(messageIndex)
+      const fileSummary = turnId ? turnHeaders?.rows.get(turnId) ?? undefined : undefined
       return (
         <>
           {startsAfterReleasedHistory && releasedHistory}
@@ -575,8 +774,13 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
             isLastMessage={visibleIndex === visibleMessageIndexes.length - 1}
             hasUserAfterHead={messageIndex < lastUserMessageIndex}
             showAssistantMeta={
-              message.role !== "assistant" || nextMessage === null || nextMessage.role !== "assistant"
+              Boolean(fileSummary) || message.role !== "assistant" || nextMessage?.role !== "assistant"
             }
+            fileSummary={fileSummary}
+            fileReadOnly={turnFileMode !== "editable"}
+            fileBusy={fileTurnInProgress}
+            fileCardVisible={viewportVisible}
+            refreshFiles={refreshFiles}
             hookLogBucket={hookLogBucket}
             contentMessageRefs={contentMessageRefs}
             setMessageRef={setMessageRef}
@@ -600,6 +804,12 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
       )
     },
     [
+      turnFileMode,
+      fileTurnInProgress,
+      viewportVisible,
+      turnFileAnchors,
+      turnHeaders,
+      refreshFiles,
       assistantDurationMsById,
       assistantReplayContent,
       autoApproveGitPush,
@@ -746,7 +956,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
         itemsRendered={handleItemsRendered}
         rangeChanged={handleVirtualRangeChanged}
         totalListHeightChanged={onContentHeightChanged}
-        context={{ header: historyHeader, footer: footerContent, anchorUpwardResize: true }}
+        context={{ header: historyHeader, footer: footerContent, anchorUpwardResize: true, viewportVisible }}
         components={chatVirtualListComponents}
         itemContent={(visibleIndex, messageIndex) => renderMessage(visibleIndex, messageIndex)}
       />

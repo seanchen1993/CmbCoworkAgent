@@ -49,7 +49,7 @@ export class StableBoundedReadError extends Error {
 
 function isPathInside(parent: string, child: string): boolean {
   const relative = path.relative(parent, child)
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
 /**
@@ -62,12 +62,14 @@ function isPathInside(parent: string, child: string): boolean {
  */
 export async function openStableFileHandle(
   trustedRootPath: string,
-  candidatePath: string
+  candidatePath: string,
+  options?: { serialPathResolution?: boolean }
 ): Promise<StableFileHandle> {
-  const [realRoot, initialRealCandidate] = await Promise.all([
-    realpath(path.resolve(trustedRootPath)),
-    realpath(path.resolve(candidatePath))
-  ])
+  const absoluteRoot = path.resolve(trustedRootPath)
+  const absoluteCandidate = path.resolve(candidatePath)
+  const [realRoot, initialRealCandidate] = options?.serialPathResolution
+    ? [await realpath(absoluteRoot), await realpath(absoluteCandidate)]
+    : await Promise.all([realpath(absoluteRoot), realpath(absoluteCandidate)])
   if (!isPathInside(realRoot, initialRealCandidate)) {
     throw new Error("Access denied: file is outside the trusted root")
   }
@@ -195,13 +197,14 @@ export async function readStableFileHandleBounded(
 export async function openStableWritableFileHandle(
   trustedRootPath: string,
   candidatePath: string,
-  mode: "write" | "append" = "write"
+  mode: "write" | "append" = "write",
+  options?: { serialPathResolution?: boolean }
 ): Promise<StableWritableFileHandle> {
+  const absoluteRoot = path.resolve(trustedRootPath)
   const absoluteCandidate = path.resolve(candidatePath)
-  const [realRoot, initialRealCandidate] = await Promise.all([
-    realpath(path.resolve(trustedRootPath)),
-    realpath(absoluteCandidate)
-  ])
+  const [realRoot, initialRealCandidate] = options?.serialPathResolution
+    ? [await realpath(absoluteRoot), await realpath(absoluteCandidate)]
+    : await Promise.all([realpath(absoluteRoot), realpath(absoluteCandidate)])
   if (!isPathInside(realRoot, initialRealCandidate)) {
     throw new Error("Access denied: file is outside the trusted root")
   }
@@ -220,10 +223,9 @@ export async function openStableWritableFileHandle(
       throw new Error("Writable capability must not have hard links")
     }
 
-    const [pathEntry, currentRealCandidate] = await Promise.all([
-      lstat(absoluteCandidate, { bigint: true }),
-      realpath(absoluteCandidate)
-    ])
+    const [pathEntry, currentRealCandidate] = options?.serialPathResolution
+      ? [await lstat(absoluteCandidate, { bigint: true }), await realpath(absoluteCandidate)]
+      : await Promise.all([lstat(absoluteCandidate, { bigint: true }), realpath(absoluteCandidate)])
     if (!pathEntry.isFile() || pathEntry.isSymbolicLink()) {
       throw new Error("Writable capability path is not a regular file")
     }

@@ -7,16 +7,15 @@ import { LinkedBotConversation } from "@/components/bots/LinkedBotConversation"
 import { ConversationTaskControls } from "@/components/bots/ConversationTaskControls"
 import { isRegularChatThread, isManagedLocalWorkConversation } from "@/lib/thread-classification"
 import { isRemoteInboxThread } from "@/lib/remote-thread-display"
-import { lazy, memo, Suspense, useEffect, useRef, useState } from "react"
+import { memo, Suspense, useEffect, useRef, useState } from "react"
 import { useThreadActions, useThreadContext, useThreadStateSelector } from "@/lib/thread-context"
 import { TabBar } from "./TabBar"
+import { LazyFileViewer as FileViewer } from "./lazy-file-viewer"
 import { ChatContainer, type ChatSurface } from "@/components/chat/ChatContainer"
 import { ArrowLeft, Loader2 } from "lucide-react"
 import { workspaceFilePreviewModeForPath } from "@/lib/file-preview-mode"
 import { resolveAgentModeFromMetadata } from "../../../../shared/agent-mode-metadata"
 import { bindDetachedBotThreadDraft, hasBotThreadDraft } from "@/lib/bot-conversation-draft"
-
-const FileViewer = lazy(() => import("./FileViewer").then((m) => ({ default: m.FileViewer })))
 
 interface TabbedPanelProps {
   threadId: string
@@ -105,6 +104,7 @@ export const TabbedPanel = memo(function TabbedPanel({
   const linked = useBotConversationLink(threadId, managedCandidate)
   const activeTab = useThreadStateSelector(threadId, (state) => state.activeTab) ?? "agent"
   const openFiles = useThreadStateSelector(threadId, (state) => state.openFiles) ?? []
+  const workspacePath = useThreadStateSelector(threadId, (state) => state.workspacePath)
   const pendingApproval = useThreadStateSelector(threadId, (state) => state.pendingApproval)
   const setActiveTab = useThreadActions(threadId)?.setActiveTab
   const navigation = useThreadSearch((state) => state.navigation &&
@@ -217,6 +217,7 @@ export const TabbedPanel = memo(function TabbedPanel({
                 key={JSON.stringify([threadId, activeFile.path])}
                 filePath={activeFile.path}
                 threadId={threadId}
+                workspacePath={workspacePath}
                 workspacePathKind="relative"
                 previewMode={activeFilePreviewMode}
                 htmlPreviewPolicy={

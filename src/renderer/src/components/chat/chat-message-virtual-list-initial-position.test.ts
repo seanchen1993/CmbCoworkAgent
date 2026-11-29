@@ -54,7 +54,7 @@ describe("chat message virtual list initial location", () => {
       /initialTopMostItemIndex=\{resolvedInitialTopMostItemIndex\}/
     )
     expect(source).toMatch(
-      /context=\{\{\s*header: historyHeader,\s*footer: footerContent,\s*anchorUpwardResize: true\s*\}\}/
+      /context=\{\{\s*header: historyHeader,\s*footer: footerContent,\s*anchorUpwardResize: true,\s*viewportVisible\s*\}\}/
     )
     expect(source).toMatch(/return message \? `\$\{message\.role\}:\$\{message\.id\}`/)
     expect(source).toMatch(/totalListHeightChanged=\{onContentHeightChanged\}/)

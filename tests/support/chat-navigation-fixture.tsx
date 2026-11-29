@@ -8,6 +8,10 @@ import {
 } from "../../src/renderer/src/components/chat/ChatMessageVirtualList"
 import { ChatSearchOverlay } from "../../src/renderer/src/components/chat/ChatSearchOverlay"
 import { StreamingMarkdown } from "../../src/renderer/src/components/chat/StreamingMarkdown"
+import { TurnFilePreview } from "../../src/renderer/src/components/panels/TurnFilePreview"
+import { TurnFileCard } from "../../src/renderer/src/components/chat/TurnFileCard"
+import { onOpenResourcePreview, type OpenResourcePreviewDetail } from "../../src/renderer/src/lib/resource-preview-events"
+import { OverlayDrawer } from "../../src/renderer/src/components/panels/OverlayDrawer"
 import type { ChatSearchCorpus } from "../../src/renderer/src/lib/chat-search-matches"
 import { createChatSearchPlan } from "../../src/shared/chat-search-plan"
 import type { ChatSearchReveal } from "../../src/shared/chat-search-types"
@@ -24,11 +28,15 @@ interface Metrics {
 declare global {
   interface Window {
     chatSearchWorkerUrl: string
+    codeHighlightWorkerUrl: string
     chatNavigationMetrics: Metrics
     chatNavigationFixture: {
-      mountList(count: number): void
+      mountList(count: number, viewportHeight?: number, initiallyVisible?: boolean): void
+      setListVisible?: (visible: boolean) => void
       mountSearch(kind: SearchCase): void
       mountFileLinks(): void
+      mountPreviewDrawer(historical: boolean): void
+      mountTurnTabs(workspacePath?: string): void
       hideRow?: () => void
       tick?: () => void
       finishHydration?: () => void
@@ -197,8 +205,13 @@ function SearchFixture({ kind }: { kind: SearchCase }): React.JSX.Element {
   )
 }
 
-function ListFixture({ count }: { count: number }): React.JSX.Element {
+function ListFixture({ count, viewportHeight, initiallyVisible }: {
+  count: number
+  viewportHeight: number
+  initiallyVisible: boolean
+}): React.JSX.Element {
   const [parent, setParent] = useState<HTMLDivElement | null>(null)
+  const [visible, setVisible] = useState(initiallyVisible)
   const viewportRef = useRef<HTMLDivElement>(null)
   const props = useMemo<ChatMessageVirtualListProps>(
     () => ({
@@ -251,6 +264,7 @@ function ListFixture({ count }: { count: number }): React.JSX.Element {
     [count]
   )
   useLayoutEffect(() => {
+    window.chatNavigationFixture.setListVisible = setVisible
     const metrics = window.chatNavigationMetrics
     metrics.beforeParent = {
       renders: metrics.renders,
@@ -261,8 +275,8 @@ function ListFixture({ count }: { count: number }): React.JSX.Element {
     setParent(viewportRef.current)
   }, [])
   return (
-    <div ref={viewportRef} style={{ height: 400, overflow: "auto", width: 700 }}>
-      <ChatMessageVirtualList {...props} customScrollParent={parent} />
+    <div ref={viewportRef} data-chat-navigation-viewport style={{ display: visible ? undefined : "none", height: viewportHeight, overflow: "auto", width: 700 }}>
+      <ChatMessageVirtualList {...props} customScrollParent={parent} viewportVisible={visible} />
     </div>
   )
 }
@@ -281,6 +295,57 @@ function FileLinkFixture(): React.JSX.Element {
   )
 }
 
+function PreviewDrawerFixture({ historical }: { historical: boolean }): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [trigger, setTrigger] = useState<WeakRef<HTMLButtonElement>>()
+  const close = () => setOpen(false)
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={(event) => {
+          setTrigger(new WeakRef(event.currentTarget))
+          setOpen(true)
+        }}
+      >
+        打开预览
+      </button>
+      <OverlayDrawer open={open} title="文件预览" onClose={close}>
+        {historical ? (
+          <TurnFilePreview
+            request={{ threadId: "thread", filePath: "report.txt", intentId: 1, workspacePathKind: "relative", turnFile: { turn: "turn", id: 1, currentPath: "C:/workspace/report.txt", trigger } }}
+            workspacePath="C:/workspace"
+            renderNavigation={() => null}
+            onClose={close}
+          />
+        ) : <p>当前文件</p>}
+      </OverlayDrawer>
+    </>
+  )
+}
+
+const twoFileTurn = { turnId: "turn", files: 2, added: 2, removed: 2, unknown: 0, reverted: false }
+function TurnTabsFixture({ workspacePath }: { workspacePath: string }) {
+  const [owner] = useState(() => ({}))
+  const [reloadToken, setReloadToken] = useState(0)
+  const [request, setRequest] = useState<OpenResourcePreviewDetail | null>(null)
+  const [visible, setVisible] = useState(true)
+  const [fullscreen, setFullscreen] = useState(false)
+  useEffect(() => onOpenResourcePreview(next => { setRequest(next); setVisible(true) }), [])
+  return <>
+    {!fullscreen && <TurnFileCard thread="thread" summary={twoFileTurn} busy={false} readOnly refresh={noop} />}
+    <button type="button" data-turn-file-focus-fallback onClick={() => setVisible(!visible)}>切换文件面板</button>
+    <div data-testid="preview-width" style={{ width: 680 }}>
+      {visible && request && <TurnFilePreview request={request} owner={owner} workspacePath={workspacePath}
+        onReload={() => setReloadToken(value => value + 1)} reloadToken={reloadToken}
+        onClose={() => setVisible(false)} onFullscreenChange={setFullscreen} renderNavigation={(_, select) => (
+          <button type="button" onClick={() => select("b.txt")}>文件树 b.txt</button>
+        )} />}
+    </div>
+  </>
+}
+
 let root: Root | undefined
 function mount(component: React.ReactNode): void {
   root?.unmount()
@@ -290,9 +355,13 @@ function mount(component: React.ReactNode): void {
   root.render(component)
 }
 window.chatNavigationFixture = {
-  mountList: (count) => mount(<ListFixture count={count} />),
+  mountList: (count, viewportHeight = 400, initiallyVisible = true) => mount(
+    <ListFixture count={count} viewportHeight={viewportHeight} initiallyVisible={initiallyVisible} />
+  ),
   mountSearch: (kind) => mount(<SearchFixture kind={kind} />),
   mountFileLinks: () => mount(<FileLinkFixture />),
+  mountPreviewDrawer: (historical) => mount(<PreviewDrawerFixture historical={historical} />),
+  mountTurnTabs: (workspacePath = "C:/workspace") => mount(<TurnTabsFixture workspacePath={workspacePath} />),
   async stressSearch() {
     const body = `needle\n\n${"A **formatted** paragraph with `code`.\n\n".repeat(8000)}`
     const blocks = Array.from({ length: 32 }, () => ({ type: "text", text: body }))

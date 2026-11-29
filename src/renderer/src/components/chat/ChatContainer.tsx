@@ -4112,9 +4112,9 @@ export function ChatContainer({
     if (!historyWindowGap) return undefined
     return threadMessages[findThreadMessageGapTailStart(threadMessages, historyWindowGap)]?.id ?? null
   }, [historyWindowGap, threadMessages])
-  const historyGapBeforeVisibleMessageId = useMemo(() => {
+  const historyGapMessageIndex = useMemo(() => {
     const beforeMessageId = historyGapBeforeRawMessageId
-    if (!beforeMessageId) return null
+    if (!beforeMessageId) return undefined
     let boundaryIndex = displayMessageProjection.indexById.get(beforeMessageId)
     if (boundaryIndex === undefined) {
       const tailStart = resolveChatSearchContiguousTailStart(
@@ -4123,20 +4123,21 @@ export function ChatContainer({
       const boundary = threadDisplayBaseline[tailStart]
       boundaryIndex = boundary && displayMessageProjection.indexById.get(boundary.id)
     }
-    if (boundaryIndex === undefined) return null
-    const visibleBoundaryIndex = visibleMessageIndexes.find((index) => index >= boundaryIndex)
-    return visibleBoundaryIndex === undefined
-      ? null
-      : (displayMessages[visibleBoundaryIndex]?.id ?? null)
+    return boundaryIndex
   }, [
     displayMessageProjection.indexById,
-    displayMessages,
     displayMessagesStructureVersion,
     historyGapBeforeRawMessageId,
     threadDisplayBaseline,
-    threadMessages,
-    visibleMessageIndexes
+    threadMessages
   ])
+  const historyGapBeforeVisibleMessageId = useMemo(() => {
+    if (historyGapMessageIndex === undefined) return null
+    const visibleBoundaryIndex = visibleMessageIndexes.find((index) => index >= historyGapMessageIndex)
+    return visibleBoundaryIndex === undefined
+      ? null
+      : (displayMessages[visibleBoundaryIndex]?.id ?? null)
+  }, [displayMessages, displayMessagesStructureVersion, historyGapMessageIndex, visibleMessageIndexes])
   const lastVisibleMessageIndex = visibleMessageIndexes[visibleMessageIndexes.length - 1]
   const lastContentMessageId =
     lastVisibleMessageIndex === undefined
@@ -10137,6 +10138,15 @@ export function ChatContainer({
                     <ChatUserImagePresentationContext.Provider value={presentUserImages}>
                     <ChatToolPresentationContext.Provider value={presentInlineQuestion}>
                       <ChatMessageVirtualList
+                        turnFileMode={surface === "default" || surface === "btw"
+                          ? (readOnly ? "readonly" : "editable")
+                          : undefined}
+                        turnFileBusy={Boolean(pendingApproval || pendingUserInput)}
+                        turnFilePassiveRun={scheduledTaskLoading && !streamData.isLoading}
+                        turnFileAwaitingSidePrompt={
+                          sideComposer && streamData.isLoading && liveSubmitPreparingThreads.has(threadId)
+                        }
+                        turnFileHistoryGapIndex={historyGapMessageIndex}
                         historyWindowRevision={historyWindowRevision}
                         historyReady={!historyLoading && !historyPageLoading}
                         mountWhenEmpty={
@@ -10187,6 +10197,7 @@ export function ChatContainer({
                         assistantDurationMsById={assistantDurationMsById}
                         userSendTimeLabelById={userSendTimeLabelById}
                         customScrollParent={scrollParent}
+                        viewportVisible={visible}
                         virtuosoRef={virtuosoRef}
                         navigatorVirtualRangeRef={virtualRangeRef}
                         initialTopMostItemIndex={
