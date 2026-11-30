@@ -4771,7 +4771,7 @@ describe("desktop messages to a Zhaohu group", () => {
     const a = await f.binding(), b = await f.binding(), dm = await f.binding("dm")
     const localId = (id: string) => botImScopeId("realm", "owner", id)
     const target = localId(a.id), other = localId(b.id), owner = f.bot.id
-    const message = "请核对 D:/fixture/notes.md 中的 **标题**"
+    const message = "请核对 D:/fixture/notes.md 中的 **标题**\n---\n第一段\n\n第二段"
     const post = (id = target, text = message) => f.host.sendImConversation(owner, id, "one-message", text)
     post()
     post()
@@ -4782,7 +4782,7 @@ describe("desktop messages to a Zhaohu group", () => {
     await eventually(() => f.client.submitReply.mock.calls.length >= 2)
     const sent = f.client.submitReply.mock.calls.map(([reply]) => reply)
     expect(sent.map(reply => reply.conversationKey)).toEqual([a.conversationKey, a.conversationKey])
-    expect(sent[0].message).toEqual({type:"text", content:"来自 App 的消息\n\n" + message})
+    expect(sent[0].message).toEqual({type:"text", content:"来自 App 的消息\n---\n" + message})
     expect(sent[1].message.content).toContain("reply:")
     expect(f.calls.map(task => task.message)).toEqual([message])
     expect(f.calls[0].threadId).toBe(f.store.contexts.forBinding(owner, target)!.threadId)
@@ -4795,6 +4795,21 @@ describe("desktop messages to a Zhaohu group", () => {
     expect(() => f.host.sendImConversation(owner, target, "revoked", message)).toThrow(/解绑|不可用/)
     expect(f.calls).toHaveLength(1)
     expect(f.errors).toEqual([])
+  })
+
+  it("reads the original body of a pre-upgrade App post and delivers its queued text verbatim", async () => {
+    const f = fixture()
+    const group = await f.binding()
+    const target = botImScopeId("realm", "owner", group.id)
+    const message = "---\n你好\n\n来自 App 的消息\n---\n第二段"
+    const legacyText = "来自 App 的消息\n\n" + message
+    const receipt = f.store.sendImConversation(f.bot.id, target, "legacy-post", message)
+    f.db.run("UPDATE bot_im_outbox SET text=? WHERE id=?", [legacyText, receipt.messageId])
+
+    const history = f.host.imConversationHistory(f.bot.id, target).items
+    expect(history.find(item => item.id === receipt.messageId)).toMatchObject({ fromApp: true, text: message })
+    await eventually(() => f.client.submitReply.mock.calls.length > 0)
+    expect(f.client.submitReply.mock.calls[0][0].message).toEqual({ type: "text", content: legacyText })
   })
 })
 

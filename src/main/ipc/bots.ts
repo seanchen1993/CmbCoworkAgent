@@ -593,6 +593,9 @@ export function registerBotHandlers(
       )
     }
   )
+  ipcMain.handle("bots:work:recent-for-group-import", (event, hostId, botId) =>
+    desktopHost(event, hostId).recentWorksForGroupImport(botIdentifier(botId))
+  )
   ipcMain.handle("bots:work:summaries", (_event, hostId: unknown, botId: unknown, ids: unknown, allowMissing: unknown) => {
     if (!Array.isArray(ids) || ids.length > 40 || new Set(ids).size !== ids.length ||
         (allowMissing !== undefined && allowMissing !== true))

@@ -1102,6 +1102,9 @@ export class LocalBotHost {
         !this.runtime.answerUserInput?.(response))
       throw new BotError("CONFLICT", "问题已处理或已失效，请核对原任务。")
   }
+  recentWorksForGroupImport(botId: string) {
+    return this.store.recentWorksForGroupImport(this.getBot(botId))
+  }
   listWorks(botId: string, cursor?: string, query?: string) {
     this.getBot(botId)
     return this.withWorkExecution(

@@ -181,7 +181,10 @@ export interface BotWorkApproval extends BotWorkInteractionSource {
 }
 export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 
+export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
+
 export interface BotWorkClient {
+  recentForGroupImport?(botId: string): Promise<string[]>
   pendingQuestions?(botId: string, groupId?: string): Promise<BotWorkInteraction[]>
   answerQuestion?(botId: string, taskId: string, response: UserInputResponse, groupId?: string): Promise<void>
   control?(input: BotWorkControlInput): Promise<BotWorkItem>

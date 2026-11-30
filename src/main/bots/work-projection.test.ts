@@ -57,6 +57,57 @@ function addPrivateHistory(f: ReturnType<typeof fixture>, count: number) {
 }
 
 describe("work activity projection query boundaries", () => {
+  it("suggests the three most recently dispatched private works, including stopped runs but excluding drafts and other scopes", () => {
+    const { db, store, owner, other, works } = fixture()
+    const create = (operationId: string, botId = owner.id) =>
+      store.createWork({ botId, operationId, title: "同名任务", goal: "继续处理" })
+    const recent = create("ran-then-stopped")
+    store.transition(recent.task.id, "running")
+    store.transition(recent.task.id, "cancelled")
+    const oldest = works[8].work
+    const again = store.enqueue({ botId: owner.id, workId: oldest.id, requestId: "ran-again", message: "继续" })
+    store.transition(again.id, "running")
+    store.settle(again.id, "completed", null, "完成")
+    const newest = create("active")
+    store.transition(newest.task.id, "running")
+    const neverRan = create("never-started")
+    store.transition(create("withdrawn").task.id, "cancelled")
+    const outside = create("another-bot", other.id)
+    store.transition(outside.task.id, "running")
+    db.run("UPDATE bot_work_items SET updated_at=9999999 WHERE id=?", [neverRan.work.id])
+    expect(store.recentWorksForGroupImport(owner)).toEqual([newest.work.id, oldest.id, recent.work.id])
+    expect(store.recentWorksForGroupImport(other)).toEqual([outside.work.id])
+    expect(store.recentWorksForGroupImport({ ...owner, threadContext: {
+      threadId: owner.threadId, revision: 1, projectId: null, mode: "reuse_bot_thread"
+    } })).toEqual([])
+    db.run("UPDATE bot_work_items SET audience_key='im:other-group' WHERE id=?", [newest.work.id])
+    db.run("UPDATE bot_work_items SET thread_context_json=? WHERE id=?", [JSON.stringify({ groupScopeId: "legacy-group" }), oldest.id])
+    db.run("UPDATE bot_work_items SET detached=1 WHERE id=?", [recent.work.id])
+    const eligible = store.recentWorksForGroupImport(owner)
+    expect(eligible).toHaveLength(3)
+    expect(eligible).not.toContain(newest.work.id)
+    expect(eligible).not.toContain(oldest.id)
+    expect(eligible).not.toContain(recent.work.id)
+    db.run("INSERT INTO bot_work_commands(command_id,fingerprint,receipt) VALUES (?,?,?)",
+      ["work-delete:" + eligible[0], "pending", JSON.stringify({ phase: "stopping" })])
+    expect(store.recentWorksForGroupImport(owner)).not.toContain(eligible[0])
+    db.run("UPDATE bot_work_items SET last_run_at=-9999999999 WHERE bot_id=?", [owner.id])
+    expect(store.recentWorksForGroupImport(owner)).toEqual([])
+  })
+
+  it("backfills recent executions on upgrade without selecting a previously queued task", () => {
+    const { db, store, owner } = fixture()
+    const queued = store.createWork({ botId: owner.id, operationId: "pending", title: "新任务", goal: "待处理" })
+    const expected = store.recentWorksForGroupImport(owner)
+    // Simulate an existing desktop database created before last_run_at was introduced.
+    db.run("DROP INDEX bot_work_private_runs")
+    db.run("ALTER TABLE bot_work_items DROP COLUMN last_run_at")
+    const upgraded = new BotStore(db, () => 100_000)
+    const ids = upgraded.recentWorksForGroupImport(owner)
+    expect(ids).toEqual(expected)
+    expect(ids).not.toContain(queued.work.id)
+  })
+
   it("seeks the existing family index for list, detail and summaries despite unrelated private history", () => {
     const f = fixture()
     addPrivateHistory(f, 2000)

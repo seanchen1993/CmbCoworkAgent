@@ -1,4 +1,4 @@
-import { APP_GROUP_MESSAGE_PREFIX } from "../../shared/bots/im-channel"
+import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody } from "../../shared/bots/im-channel"
 import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
 import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createHash, randomUUID } from "node:crypto"
@@ -1415,7 +1415,7 @@ ${help.instruction.slice(0, 500)}
             delivery: this.fileStatus(row)
           }
         : {}),
-      text: row.kind === "app" ? String(row.text).slice(APP_GROUP_MESSAGE_PREFIX.length) : String(row.text),
+      text: row.kind === "app" ? appGroupMessageBody(String(row.text)) : String(row.text),
       senderId: row.kind === "app" ? "App" : String(row.sender),
       replyToMessageId: row.reply == null ? null : String(row.reply),
       state: row.state as BotMockFeedEntry["state"],

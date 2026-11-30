@@ -157,6 +157,7 @@ async function main() {
                     "./BotExecutionDetailsToggle",
                     "./BotImChannelDialog",
                     "./BotImGroupConnection",
+                    "./BotImGroupReceipt",
                     "./BotGroupChatStart",
                     "./BotGroupImportWorkPicker",
                     "./BotTaskWorkspaceButton"

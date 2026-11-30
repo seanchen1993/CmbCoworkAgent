@@ -1,6 +1,6 @@
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery } from "./work-result-settlement"
-import { isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
+import { GROUP_IMPORT_RECENT_WORK, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import { BotWorkInvalidations } from "./work-invalidation"
 import { pageBotWorkInputs, type BotWorkInput, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
 import { parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
@@ -665,7 +665,8 @@ export class BotStore {
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, bot_id TEXT NOT NULL,
         thread_id TEXT UNIQUE NOT NULL, parent_thread_id TEXT NOT NULL, title TEXT NOT NULL, goal TEXT NOT NULL,
         audience_key TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active', version INTEGER NOT NULL DEFAULT 1,
-        initialized INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        initialized INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        last_run_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS bot_work_owner ON bot_work_items(bot_id,audience_key,ordinal);
       CREATE TABLE IF NOT EXISTS bot_work_commands (
@@ -694,6 +695,22 @@ export class BotStore {
       )
       db.run("CREATE INDEX IF NOT EXISTS bot_tasks_updated ON bot_tasks(updated_at,id)")
       upgradeWorkConversationSchema(db)
+      if (!this.rows("PRAGMA table_info(bot_work_items)").some(column => column.name === "last_run_at")) {
+        db.run("ALTER TABLE bot_work_items ADD COLUMN last_run_at INTEGER")
+        // Older rows have no dispatch timestamp. Use recent execution evidence;
+        // a queued cancellation or preflight failure alone doesn't establish a run.
+        db.run(`UPDATE bot_work_items AS w SET last_run_at=recent.at FROM (
+          SELECT bot_id,thread_id,work_id,MAX(updated_at) AS at FROM bot_tasks
+          WHERE updated_at>=? AND work_id IS NOT NULL AND injected_into IS NULL
+            AND state IN ('running','waiting_user','completed','interrupted','outcome_unknown')
+            AND COALESCE(json_extract(origin_json,'$.kind'),'user') IN ('work','user','schedule')
+            AND json_extract(origin_json,'$.observation') IS NULL AND json_extract(origin_json,'$.fixedReminder') IS NULL
+          GROUP BY bot_id,thread_id,work_id) recent
+          WHERE w.id=recent.work_id AND w.bot_id=recent.bot_id AND w.thread_id=recent.thread_id`,
+          [this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY])
+      }
+      db.run(`CREATE INDEX IF NOT EXISTS bot_work_private_runs ON bot_work_items(bot_id,parent_thread_id,last_run_at DESC,ordinal DESC)
+        WHERE detached=0 AND audience_key='desktop' AND last_run_at IS NOT NULL`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_tasks_admission ON bot_tasks(${queuedTaskOrder()}) WHERE state='queued'`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_work_directory ON bot_work_items(bot_id,ordinal) WHERE detached=0;
         CREATE INDEX IF NOT EXISTS bot_work_recent ON bot_work_items(bot_id,audience_key,updated_at DESC,ordinal DESC) WHERE detached=0;
@@ -2109,6 +2126,16 @@ export class BotStore {
         ...(status ? { imState: status.state } : {}) }
     })
     return { summary: (work.resultConclusion?.summary ?? packet.summary).slice(0, 400), files, fileCount: packet.attachments.length }
+  }
+  recentWorksForGroupImport(bot: BotDefinition): string[] {
+    if (bot.threadContext?.mode === "reuse_bot_thread") return []
+    const since = this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY
+    return this.rows(`SELECT w.id FROM bot_work_items w
+      WHERE w.bot_id=? AND w.parent_thread_id=? AND w.last_run_at>=? AND w.audience_key='desktop' AND w.detached=0
+        AND json_extract(w.thread_context_json,'$.groupScopeId') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id)
+      ORDER BY w.last_run_at DESC,w.ordinal DESC LIMIT ?`,
+      [bot.id, bot.threadId, since, GROUP_IMPORT_RECENT_WORK.limit]).map(row => String(row.id))
   }
   /** Resolve only live private tasks. A copied task receives fresh control, schedule and delivery ownership. */
   privateWorkForGroup(bot: BotDefinition, id: string) {
@@ -5874,10 +5901,17 @@ export class BotStore {
         // Withdrawing an unstarted input is not stopping the previous result.
         this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.workInputWithdrawn',json('true')) WHERE id=?", [id])
       }
+      const now = this.now()
+      if (state === "running" && current.state === "queued" && current.workId && !current.injectedInto &&
+          (current.origin.kind === "work" || current.origin.kind === "user" ||
+            (current.origin.kind === "schedule" && !current.origin.observation && !current.origin.fixedReminder))) {
+        this.db.run("UPDATE bot_work_items SET last_run_at=? WHERE id=? AND bot_id=? AND thread_id=?",
+          [now, current.workId, current.botId, current.threadId])
+      }
       this.db.run("UPDATE bot_tasks SET state=?, error=?, updated_at=? WHERE id=?", [
         state,
         error?.slice(0, 2000) ?? null,
-        this.now(),
+        now,
         id
       ])
       // Record only the snapshot actually dispatched to a first room turn. A

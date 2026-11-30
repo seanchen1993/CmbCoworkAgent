@@ -30,8 +30,18 @@ export type BotGroupContextSelection =
   | { mode: "reuse_bot_thread" }
   | { mode: "reconnect"; previousBindingId: string }
 
+const appGroupMessageHeading = "来自 App 的消息\n"
+export const APP_GROUP_MESSAGE_PREFIX = appGroupMessageHeading + "---\n"
+const legacyAppGroupMessagePrefix = appGroupMessageHeading + "\n"
+
+/** The outbox retains the original wire text, including the separator used when queued. */
+export function appGroupMessageBody(text: string): string {
+  if (text.startsWith(APP_GROUP_MESSAGE_PREFIX)) return text.slice(APP_GROUP_MESSAGE_PREFIX.length)
+  if (text.startsWith(legacyAppGroupMessagePrefix)) return text.slice(legacyAppGroupMessagePrefix.length)
+  return text
+}
+
 /** Negotiated separately from the existing personal IM/project protocol. */
-export const APP_GROUP_MESSAGE_PREFIX = "来自 App 的消息\n\n"
 export const BOT_IM_EXTENSION = "bot-channel-v1"
 export interface BotImRoute {
   bindingId: string

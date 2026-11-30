@@ -7,24 +7,31 @@ import { BotGroupImportWorkPicker } from "./BotGroupImportWorkPicker"
 export type GroupStartDraft = {
   start: "blank" | "import"
   includeHistory: boolean
-  workIds: string[]
   includeWorkspaceFiles: boolean
+  /** Undefined uses the recent private runs. An explicit empty list means no tasks. */
+  workIds?: string[]
 }
 
 export function groupStartDraft(selection?: BotGroupContextSelection): GroupStartDraft {
-  const includeHistory = selection?.mode === "copy_private_history"
-  const workIds = selection && "workIds" in selection ? selection.workIds : []
-  const includeWorkspaceFiles = !!(selection && "includeWorkspaceFiles" in selection && selection.includeWorkspaceFiles)
+  if (!selection) return { start: "blank", includeHistory: true, includeWorkspaceFiles: true }
+  const includeHistory = selection.mode === "copy_private_history"
+  const workIds = "workIds" in selection ? selection.workIds : []
+  const includeWorkspaceFiles = "includeWorkspaceFiles" in selection && !!selection.includeWorkspaceFiles
   return {
-    start: includeHistory || selection?.mode === "copy_tasks" || includeWorkspaceFiles ? "import" : "blank",
+    start: includeHistory || selection.mode === "copy_tasks" || includeWorkspaceFiles ? "import" : "blank",
     includeHistory, workIds, includeWorkspaceFiles
   }
 }
 
-export function BotGroupChatStart({ bot, works, draft, onChange, disabled, legacyTaskRetry }: {
+export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecentRuns, recentFailed, onRetry, onChange, disabled, legacyTaskRetry }: {
   bot: BotDefinition
   works: BotClient["works"]
   draft: GroupStartDraft
+  workIds: string[]
+  summary: string
+  noRecentRuns: boolean
+  recentFailed: boolean
+  onRetry(): void
   onChange(next: GroupStartDraft): void
   disabled: boolean
   legacyTaskRetry: boolean
@@ -33,59 +40,66 @@ export function BotGroupChatStart({ bot, works, draft, onChange, disabled, legac
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const shared = bot.threadContext?.mode === "reuse_bot_thread"
   const wasShared = bot.threadContext?.privateHistoryAfter !== undefined
+  const importing = draft.start === "import"
   return (
     <fieldset className="bot-im-connect-field bot-im-connect-group-chat" disabled={disabled}>
       <legend>群聊怎么开始？</legend>
       <div className="bot-im-start-choices">
         {(["blank", "import"] as const).map(start => (
-          <label className="bot-im-start-choice" key={start}>
-            <input type="radio" name={id} value={start} checked={draft.start === start}
-              aria-labelledby={id + start} aria-describedby={id + start + "-note"}
-              onChange={() => onChange({ ...draft, start })} />
-            <span>
-              <strong id={id + start}>{start === "blank" ? "从空白开始" : "从私聊带入内容"}</strong>
-              <span id={id + start + "-note"}>{start === "blank"
-                ? "私聊里的聊天记录、任务和文件都留在原处。"
-                : "把选中的内容复制到群里，之后群聊和私聊各自继续。"}</span>
-            </span>
-          </label>
-        ))}
-        <div className="bot-im-import-options" hidden={draft.start !== "import"}>
-          <label className="bot-im-workspace-option">
-            <input type="checkbox" checked={draft.includeHistory} disabled={shared}
-              aria-labelledby={id + "-history"} aria-describedby={id + "-history-note"}
-              onChange={event => onChange({ ...draft, includeHistory: event.target.checked })} />
-            <span>
-              <strong id={id + "-history"}>带入之前的私聊记录</strong>
-              <span id={id + "-history-note"}>{shared ? "请先将旧版共享群切换为独立群聊。" : wasShared
-                ? "只复制与原群分开后的私聊记录，供 Bot 在群里回答时引用。"
-                : "Bot 在群里回答时，可以引用生成指令前的私聊内容。"}</span>
-            </span>
-          </label>
-          {works && <BotGroupImportWorkPicker works={works} bot={bot} selected={draft.workIds}
-            onSelect={workIds => onChange({ ...draft, workIds })}
-            includePrivateWorkspace={draft.includeWorkspaceFiles} legacyTaskRetry={legacyTaskRetry} />}
-          <div className="bot-im-advanced">
-            <button type="button" className="bot-im-copy-toggle" aria-expanded={advancedOpen}
-              aria-controls={id + "-advanced"} onClick={() => setAdvancedOpen(!advancedOpen)}>
-              <span>高级选项</span>
-              <span>{draft.includeWorkspaceFiles && !advancedOpen && "已选私聊工作空间"}<ChevronDown size={14} aria-hidden="true" /></span>
-            </button>
-            <div id={id + "-advanced"} hidden={!advancedOpen}>
-              <label className="bot-im-workspace-option">
-                <input type="checkbox" checked={draft.includeWorkspaceFiles} disabled={shared || wasShared}
-                  aria-labelledby={id + "-files"} aria-describedby={id + "-file-note"}
-                  onChange={event => onChange({ ...draft, includeWorkspaceFiles: event.target.checked })} />
-                <span>
-                  <strong id={id + "-files"}>带入私聊工作空间</strong>
-                  <span id={id + "-file-note"}>{shared || wasShared
-                    ? "这个工作空间曾与旧群共用。你可以在新群里单独添加文件。"
-                    : "复制私聊工作空间里的可见文件，供群里的 Bot 和任务使用。"}</span>
-                </span>
-              </label>
-            </div>
+          <div className="bot-im-start-row" key={start}>
+            <label className="bot-im-start-choice">
+              <input type="radio" name={id} value={start} checked={draft.start === start}
+                aria-labelledby={id + start} aria-describedby={id + start + "-note"}
+                onChange={() => onChange({ ...draft, start })} />
+              <span>
+                <strong id={id + start}>{start === "blank" ? "从空白开始" : "从私聊带入内容"}</strong>
+                <span id={id + start + "-note"} aria-live={start === "import" ? "polite" : undefined}>{start === "blank"
+                  ? "私聊里的聊天记录、任务和文件都不带入招乎群聊"
+                  : importing && summary ? summary : "将私聊内容复制到群里，之后两边各自聊天。"}</span>
+              </span>
+            </label>
+            {start === "import" && importing && <button type="button" className="bot-im-settings-toggle"
+              aria-expanded={advancedOpen} aria-controls={id + "-advanced"} onClick={() => setAdvancedOpen(!advancedOpen)}>
+              高级设置<ChevronDown size={14} aria-hidden="true" />
+            </button>}
           </div>
-        </div>
+        ))}
+        {importing && <div className="bot-im-import-options" hidden={!advancedOpen && !recentFailed}>
+          {recentFailed && <div role="alert" className="bot-im-recent-error">
+            <span>未能读取最近任务。</span>
+            <button type="button" onClick={onRetry}>重试</button>
+            <button type="button" onClick={() => { onChange({ ...draft, workIds: [] }); setAdvancedOpen(true) }}>手动选择任务</button>
+          </div>}
+          <div id={id + "-advanced"} hidden={!advancedOpen} className="bot-im-import-settings">
+            <label className="bot-im-workspace-option">
+              <input type="checkbox" checked={draft.includeHistory && !shared} disabled={shared}
+                aria-labelledby={id + "-history"} aria-describedby={id + "-history-note"}
+                onChange={event => onChange({ ...draft, includeHistory: event.target.checked })} />
+              <span>
+                <strong id={id + "-history"}>私聊记录</strong>
+                <span id={id + "-history-note"}>{shared ? "请先将旧版共享群切换为独立群聊。" : wasShared
+                  ? "只带入与原群分开后的私聊记录。"
+                  : "群里的 Bot 可以参考生成指令前的全部私聊记录。"}</span>
+              </span>
+            </label>
+            <label className="bot-im-workspace-option">
+              <input type="checkbox" checked={draft.includeWorkspaceFiles && !shared && !wasShared} disabled={shared || wasShared}
+                aria-labelledby={id + "-files"} aria-describedby={id + "-file-note"}
+                onChange={event => onChange({ ...draft, includeWorkspaceFiles: event.target.checked })} />
+              <span>
+                <strong id={id + "-files"}>私聊工作区文件</strong>
+                <span id={id + "-file-note"}>{shared || wasShared
+                  ? "这个工作区曾与旧群共用，可在新群里单独添加文件。"
+                  : draft.includeHistory && !draft.includeWorkspaceFiles
+                    ? "聊天记录只保留文字。群里要用到私聊工作区里的原文件，请勾选此项。"
+                    : "复制工作区里的可见文件，供群里的 Bot 使用。"}</span>
+              </span>
+            </label>
+            {advancedOpen && works && <BotGroupImportWorkPicker works={works} bot={bot} selected={workIds} noRecentRuns={noRecentRuns}
+              onSelect={workIds => onChange({ ...draft, workIds })}
+              includePrivateWorkspace={draft.includeWorkspaceFiles && !shared && !wasShared} legacyTaskRetry={legacyTaskRetry} />}
+          </div>
+        </div>}
       </div>
     </fieldset>
   )

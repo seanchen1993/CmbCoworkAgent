@@ -21,7 +21,7 @@ import {BotContextProject,BotContextBanner} from './src/renderer/src/components/
 import {applyThemePreference} from './src/renderer/src/lib/theme-preference';
 import {BotGroupImportWorkPicker} from './src/renderer/src/components/bots/BotGroupImportWorkPicker';
 window.setFixtureTheme=applyThemePreference;applyThemePreference('cmbdevclaw-white');
-const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],projectReads:0,projectUpdates:[],bindings:[],opened:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
+const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],projectReads:0,projectUpdates:[],bindings:[],opened:[],historyReads:0,openedGroups:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
 Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{if(state.clipboardDenied)throw Error('denied');state.clipboard=text}}});
 const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
 list:async()=>{await state.listReady;return {items:state.bindings,before:null}},
@@ -35,13 +35,19 @@ create:async(botId,kind,operationId,replace,selection)=>{
   return b
 },
 revoke:async()=>{state.bindings=[{...state.bindings[0],state:'revoked',version:2,instruction:undefined}];return state.bindings[0]},
-history:async()=>({items:state.bindings[0]?.state==='active'?[{id:'reply',kind:'bot',text:'这是群内通知的回复',senderId:'Bot',state:'accepted',replyToMessageId:null,createdAt:1,workId:'work-one'}]:[],before:null})};
+history:async()=>{state.historyReads++;return {items:state.bindings[0]?.state==='active'?[{id:'reply',kind:'bot',text:'这是群内通知的回复',senderId:'Bot',state:'accepted',replyToMessageId:null,createdAt:1,workId:'work-one'}]:[],before:null}}};
 const bot={id:'bot',version:3,threadId:'native-original',name:'小 R',archived:false,defaultProjectId:'pay',threadContext:{revision:1,threadId:'native-original',projectId:'pay'}};
 const choices=[{id:'private-work',parentThreadId:'native-original',title:'支付回归清单'},
   {id:'other-work',parentThreadId:'group-other',title:'群内隐藏任务'},
-  ...Array.from({length:96},(_,i)=>({id:'choice-'+i,parentThreadId:'native-original',title:i===95?'历史归档 · 对账核验':'迭代需求 '+i,
-    state:'completed',updatedAt:Date.UTC(2026,0,1)+i*86400000}))];
+  ...Array.from({length:96},(_,i)=>({id:'choice-'+i,parentThreadId:'native-original',title:({1:'版本发布清单',2:'客户反馈整理',3:'接口回归检查',95:'历史归档 · 对账核验'})[i]??'迭代需求 '+i,
+    state:'completed',updatedAt:Date.now()-i*86400000}))];
 const client={hostId:'local',im:api,works:{
+  recentForGroupImport:async()=>{
+    state.recentReads=(state.recentReads||0)+1;
+    if(state.delayRecent)await new Promise(resolve=>{state.releaseRecent=resolve});
+    if(state.failRecent)throw new Error('暂时离线');
+    return state.recentIds??['choice-1','choice-2','choice-3'];
+  },
   list:async(_bot,cursor,query)=>{
     state.workReads=(state.workReads||0)+1;
     if(query==='延迟')await new Promise(resolve=>{state.releaseSearch=resolve});
@@ -53,9 +59,11 @@ features:{projects:async()=>{state.projectReads++;return [{id:'pay',name:'支付
 const root=createRoot(document.getElementById('root'));
 window.showDetails=()=>root.render(<><BotContextBanner bot={bot} client={client}/><BotContextProject bot={bot} client={client}/></>);
 window.showShared=()=>{bot.threadContext={...bot.threadContext,mode:'reuse_bot_thread',groupLabel:'支付研发群',connected:true};window.showDetails()};
-window.showDialog=()=>root.render(<BotImChannelDialog client={client} bot={bot} onOpenSettings={()=>state.settingsOpened++} onClose={()=>state.close++} onOpenWork={id=>state.opened.push(id)} onOpenMain={()=>state.mainOpened++}/>);
+window.showDialog=()=>root.render(<BotImChannelDialog client={client} bot={bot} onOpenSettings={()=>state.settingsOpened++} onClose={()=>state.close++} onOpenWork={id=>state.opened.push(id)} onOpenMain={()=>state.mainOpened++} onOpenConversation={async id=>{if(state.openGroupError)throw Error(state.openGroupError);state.openedGroups.push(id)}}/>);
+window.showAfterSplit=()=>{bot.threadContext={threadId:bot.threadId,revision:2,privateHistoryAfter:15,projectId:null};state.recentIds=[];window.showDialog()};
+window.showOlderDesktop=()=>{delete client.works.recentForGroupImport;bot.threadContext={threadId:bot.threadId,revision:3,projectId:null};window.showDialog()};
 window.showLargeSelection=()=>root.render(<BotGroupImportWorkPicker works={client.works} bot={bot}
-  selected={choices.filter(w=>w.id.startsWith('choice-')).map(w=>w.id)} onSelect={()=>{}} includePrivateWorkspace={false} legacyTaskRetry={false}/>);
+  selected={choices.filter(w=>w.id.startsWith('choice-')).map(w=>w.id)} onSelect={()=>{}} includePrivateWorkspace={false} legacyTaskRetry={false} noRecentRuns={false}/>);
 window.showDialog();`
       },
       bundle: true,
@@ -111,6 +119,15 @@ window.showDialog();`
           animations: "disabled"
         })
     }
+    // Deliver a new gateway response and let the open dialog discover it by polling.
+    const groupResult = async (update: Record<string, unknown>, heading: string) => {
+      await page.evaluate(update => {
+        const f = (window as any).fixture
+        const previous = f.bindings[0]
+        f.bindings = [{ ...previous, version: previous.version + 1, ...update }]
+      }, update)
+      await page.getByRole("dialog", { name: heading, exact: true }).waitFor()
+    }
     await page.getByText("尚未连接招乎", { exact: true }).waitFor()
     assert(await page.getByRole("button", { name: "生成绑定指令" }).isDisabled())
     await screenshot("bot-im-connect-offline.png")
@@ -139,11 +156,11 @@ window.showDialog();`
     const blank = page.getByRole("radio", { name: "从空白开始", exact: true })
     const bring = page.getByRole("radio", { name: "从私聊带入内容", exact: true })
     const copyGroup = page.getByRole("button", { name: "复制接入指令", exact: true })
-    const sharedChat = page.getByRole("checkbox", { name: "带入之前的私聊记录", exact: true })
+    const sharedChat = page.getByRole("checkbox", { name: "私聊记录", exact: true })
     const groupProject = page.getByRole("dialog").getByRole("combobox", { name: /项目/ })
     assert(await directChat.isChecked())
-    const advanced = page.getByRole("button", { name: /高级选项/ })
-    const files = page.getByRole("checkbox", { name: "带入私聊工作空间", exact: true })
+    const advanced = page.getByRole("button", { name: "高级设置", exact: true })
+    const files = page.getByRole("checkbox", { name: "私聊工作区文件", exact: true })
     assert.equal(await advanced.count(), 0)
     assert.equal(await sharedChat.count(), 0)
     assert.equal(await groupProject.count(), 0)
@@ -155,23 +172,43 @@ window.showDialog();`
     assert(await copyGroup.isEnabled())
     await screenshot("bot-im-connect-ready.png")
     await screenshot("bot-im-group-independent.png", '[role="dialog"]')
+    assert.equal(await page.evaluate(() => (window as any).fixture.recentReads || 0), 0)
+    await page.evaluate(() => { (window as any).fixture.delayRecent = true })
     await blank.focus()
     await blank.press("ArrowDown")
     assert(await bring.isChecked())
+    await page.getByText("正在读取最近运行的任务…", { exact: true }).waitFor()
     assert(await copyGroup.isDisabled())
-    await page.getByText("请至少选一项要带入的内容。", { exact: true }).waitFor()
+    await page.waitForFunction(() => typeof (window as any).fixture.releaseRecent === "function")
+    await page.evaluate(() => { const f = (window as any).fixture; f.delayRecent = false; f.releaseRecent() })
+    const defaults = page.getByText(/私聊记录、工作区文件和最近运行的 3 项任务会复制到群里/)
+    await defaults.waitFor()
+    assert(await copyGroup.isEnabled())
     assert.equal(await page.evaluate(() => (window as any).fixture.workReads || 0), 0)
-    assert.equal(await sharedChat.isChecked(), false)
     assert.equal(await advanced.getAttribute("aria-expanded"), "false")
-    await page.getByText("Bot 在群里回答时，可以引用生成指令前的私聊内容。", { exact: true }).click()
-    assert(await sharedChat.isChecked())
-    await page.getByText("将带入 私聊记录", { exact: true }).waitFor()
-    await screenshot("bot-im-group-history-only.png", '[role="dialog"]')
+    assert.equal(await sharedChat.count(), 0)
+    assert.equal(await page.locator(".bot-im-start-choices button:visible").count(), 1)
+    await page.getByText("群聊怎么开始？", { exact: true }).click()
+    await screenshot("bot-im-group-import-default.png", ".bot-im-connect-group-chat")
     await advanced.click()
-    assert.equal(await files.isChecked(), false)
+    assert(await sharedChat.isChecked())
+    assert(await files.isChecked())
+    await page.getByRole("checkbox", { name: "客户反馈整理", exact: true }).waitFor()
+    assert(await page.getByRole("checkbox", { name: "客户反馈整理", exact: true }).isChecked())
+    await screenshot("bot-im-group-import-settings.png", ".bot-im-connect-group-chat")
+    const clearTasks = page.getByRole("button", { name: "清空已选任务" })
+    await clearTasks.click()
+    await files.uncheck()
+    await page.getByText(/聊天记录只保留文字/).waitFor()
+    await sharedChat.uncheck()
+    await page.getByText("请至少选一项要带入的内容。", { exact: true }).waitFor()
+    assert(await copyGroup.isDisabled())
+    await sharedChat.check()
+    await page.getByText(/^私聊记录会复制到群里/).waitFor()
+    await screenshot("bot-im-group-history-only.png", '[role="dialog"]')
     await files.check()
     await advanced.click()
-    await page.getByRole("button", { name: /高级选项.*已选私聊工作空间/ }).waitFor()
+    await page.getByText(/^私聊记录和工作区文件会复制到群里/).waitFor()
     assert.equal(await groupProject.count(), 0)
     assert.equal(await page.getByText("支付项目", { exact: true }).count(), 0)
     await page.getByRole("button", { name: "复制接入指令", exact: true }).waitFor()
@@ -186,10 +223,12 @@ window.showDialog();`
     assert.equal(await page.evaluate(() => (window as any).fixture.attempts.length), 0)
     await blank.check()
     assert.equal(await sharedChat.count(), 0)
-    assert.equal(await page.getByText(/^将带入 /).count(), 0)
-    await page.getByText("把选中的内容复制到群里，之后群聊和私聊各自继续。", { exact: true }).click()
-    assert(await sharedChat.isChecked())
-    await page.getByRole("button", { name: /高级选项.*已选私聊工作空间/ }).waitFor()
+    assert.equal(await advanced.count(), 0)
+    await bring.check()
+    await page.getByText(/^私聊记录和工作区文件会复制到群里/).waitFor()
+    await advanced.click()
+    assert(await sharedChat.isChecked() && await files.isChecked())
+    assert.equal(await clearTasks.count(), 0)
     await page.evaluate(() => { (window as any).fixture.available = false })
     await page.getByRole("button", { name: "刷新", exact: true }).click()
     await page.getByText("需要启用 Bot 接入", { exact: true }).waitFor()
@@ -206,7 +245,7 @@ window.showDialog();`
     assert(await sharedChat.isDisabled())
     await page.getByRole("button", { name: "重试复制接入指令" }).click()
     await page.getByText("/绑定Bot abcdefghijklmnopqrstuvwx", { exact: true }).waitFor()
-    await page.getByText("等待你在目标群发送", { exact: true }).waitFor()
+    await page.getByRole("heading", { name: "在招乎群发送接入指令", exact: true }).waitFor()
     assert.equal(await page.evaluate(() => (window as any).fixture.clipboard), "/绑定Bot abcdefghijklmnopqrstuvwx")
     await page
       .getByText("在目标招乎群 @CMBDevClaw Bot，粘贴并发送这条指令。", { exact: true })
@@ -233,14 +272,24 @@ window.showDialog();`
     )
     await page.setViewportSize({ width: 1100, height: 950 })
     await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
-    await page.evaluate(() => {
-      const b = (window as any).fixture.bindings[0]
-      b.state = "active"
-      b.conversationKey = "group"
-      delete b.instruction
-    })
-    await page.getByRole("button", { name: "刷新", exact: true }).click()
-    await page.getByText("接入记录", { exact: true }).click()
+    await groupResult({ state: "active", conversationKey: "group", peerLabel: "工作组", copiedWorkspaceFileCount: 2 }, "群聊已接入")
+    await page.getByText("2 个工作空间文件", { exact: true }).waitFor()
+    assert.equal(await page.locator(".bot-im-connect-code, .bot-im-connect-help, .bot-im-connect-history, .bot-im-connect-status").count(), 0)
+    assert.equal(await page.evaluate(() => (window as any).fixture.historyReads), 0)
+    const openGroup = page.getByRole("button", { name: "打开群对话", exact: true })
+    const closedBeforeGroup = await page.evaluate(() => (window as any).fixture.close)
+    await page.evaluate(() => { (window as any).fixture.openGroupError = "群对话暂时无法打开" })
+    await openGroup.click()
+    await page.getByRole("alert").getByText("群对话暂时无法打开").waitFor()
+    assert.equal(await page.evaluate(() => (window as any).fixture.close), closedBeforeGroup)
+    await page.evaluate(() => { (window as any).fixture.openGroupError = null })
+    await openGroup.click()
+    assert.equal(await page.evaluate(() => (window as any).fixture.openedGroups[0] === (window as any).fixture.bindings[0].id), true)
+    assert.equal(await page.evaluate(() => (window as any).fixture.close), closedBeforeGroup + 1)
+    await page.getByRole("button", { name: "返回接入设置", exact: true }).click()
+    await page.getByRole("button", { name: /^工作组/ }).click()
+    assert.equal(await page.evaluate(() => (window as any).fixture.historyReads), 0)
+    await page.getByText("消息收发记录", { exact: true }).click()
     await page.getByText("这是群内通知的回复", { exact: true }).waitFor()
     await page.getByText("网关已接收", { exact: true }).waitFor()
     if (process.env.BOT_TEST_APP_OUT)
@@ -250,7 +299,6 @@ window.showDialog();`
       })
     await page.getByRole("button", { name: "打开独立任务" }).click()
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.opened), ["work-one"])
-    await page.getByRole("button", { name: "返回接入设置", exact: true }).click()
     await page.getByRole("button", { name: "撤销", exact: true }).click()
     await page.getByText("已撤销", { exact: true }).waitFor()
     assert.equal(await page.getByRole("button", { name: "撤销", exact: true }).count(), 0)
@@ -347,7 +395,7 @@ window.showDialog();`
     assert.equal(await page.getByRole("combobox", { name: "换绑目标" }).inputValue(), "")
     await page.getByRole("combobox", { name: "换绑目标" }).selectOption("previous-group")
     await bring.check()
-    await sharedChat.check()
+    await defaults.waitFor()
     await page.getByRole("button", { name: "换绑并复制指令", exact: true }).waitFor()
     await blank.check()
     await screenshot("bot-im-replace-group.png")
@@ -376,7 +424,7 @@ window.showDialog();`
       f.bindings = []
       f.targets = []
     })
-    await page.getByRole("button", { name: "刷新", exact: true }).click()
+    await page.getByRole("button", { name: "刷新状态", exact: true }).click()
     await page.getByRole("region", { name: "已有接入" }).waitFor({ state: "detached" })
     assert.equal(await page.getByRole("button", { name: "换绑并复制指令", exact: true }).count(), 0)
     await page.getByRole("button", { name: "复制接入指令", exact: true }).click()
@@ -387,21 +435,27 @@ window.showDialog();`
     await page.getByText("/绑定Bot abcdefghijklmnopqrstuvwx", { exact: true }).waitFor({ state: "hidden" })
     assert.equal(await groupProject.count(), 0)
     await page.evaluate(() => { (window as any).fixture.clipboardDenied = true })
-    assert.equal(await page.evaluate(()=>(window as any).fixture.workReads||0),0)
+    await page.evaluate(() => { (window as any).fixture.failRecent = true })
     await bring.check()
-    await page.getByRole("button",{name:/选择独立任务/}).click()
+    await page.getByText(/未能读取最近任务/).waitFor()
+    assert(await copyGroup.isDisabled())
+    await page.evaluate(() => { (window as any).fixture.failRecent = false; (window as any).fixture.delayRecent = true; delete (window as any).fixture.releaseRecent })
+    await page.getByRole("button", { name: "重试", exact: true }).click()
+    await page.waitForFunction(() => typeof (window as any).fixture.releaseRecent === "function")
+    await advanced.click()
+    await sharedChat.uncheck()
+    await files.uncheck()
     await page.getByRole("checkbox",{name:"支付回归清单"}).check()
-    await page.getByText("任务和它的专用工作目录会一起复制到群里，之后可以接着做。", { exact: true }).waitFor()
-    await page.getByText("有任务共用私聊工作空间。已交付附件会带入，其他文件可在「高级选项」中选择带入。", { exact: true }).waitFor()
-    assert.equal(await advanced.getAttribute("aria-expanded"), "false")
+    await page.evaluate(() => { const f = (window as any).fixture; f.delayRecent = false; f.releaseRecent() })
+    await page.getByText(/共用私聊工作区的任务只带入已交付附件/).waitFor()
     assert.equal(await page.getByText("群内隐藏任务").count(),0)
-    await page.getByRole("button",{name:/已选 1 项/}).waitFor()
+    await page.getByText("已选 1 项", {exact: true}).waitFor()
     await screenshot("bot-group-copy-selection.png", '[role="dialog"]')
-    const workPicker = page.getByRole("button", { name: /选择独立任务/ })
-    await workPicker.click()
-    await page.getByText("将带入 1 项任务", { exact: true }).waitFor()
+    await advanced.click()
+    await page.getByText(/^1 项任务会复制到群里/).waitFor()
     await screenshot("bot-im-group-task-only.png", ".bot-im-connect-setup")
-    await workPicker.click()
+    await advanced.click()
+    await page.getByRole("button", { name: "查看全部任务", exact: true }).click()
     const search = page.getByRole("searchbox", { name: "搜索可带入的任务" })
     const chosen = page.getByRole("button", { name: "只看已选" })
     await page.getByRole("button", { name: "下一页任务" }).click()
@@ -421,14 +475,14 @@ window.showDialog();`
     assert.equal(await page.locator(".bot-im-copy-list input:checked").count(), 3)
     await screenshot("bot-group-import-selected.png", ".bot-im-work-picker")
     await page.getByRole("checkbox", { name: "迭代需求 42", exact: true }).click()
-    await page.getByRole("button", { name: /已选 2 项/ }).waitFor()
-    await page.getByRole("button", { name: "返回列表" }).click()
+    await page.getByText("已选 2 项", {exact: true}).waitFor()
+    await page.getByRole("button", { name: "查看全部任务" }).click()
     await search.fill("不存在的名称")
     await page.getByText("没有匹配的任务").waitFor()
     await page.evaluate(() => { (window as any).fixture.unavailable = "choice-95" })
     await chosen.click()
     await page.getByRole("button", { name: "从已选中移除" }).click()
-    await page.getByRole("button", { name: /已选 1 项/ }).waitFor()
+    await page.getByText("已选 1 项", {exact: true}).waitFor()
     // create() returns the wire receipt. The annotated list may arrive later.
     await page.evaluate(() => {
       const f = (window as any).fixture
@@ -436,7 +490,7 @@ window.showDialog();`
     })
     await page.getByRole("button",{name:"复制接入指令"}).click()
     assert.deepEqual(await page.evaluate(()=>(window as any).fixture.selections.at(-1)),{mode:"copy_tasks",workIds:["private-work"],includeTaskWorkspaces:true})
-    await page.getByText("本次带入 1 项任务。", { exact: true }).waitFor()
+    await page.getByText("1 项任务", { exact: true }).waitFor()
     await page.getByText("未能复制，请选中上方指令手动复制。", { exact: true }).waitFor()
     const attemptsBeforeCopy = await page.evaluate(() => (window as any).fixture.attempts.length)
     await page.evaluate(() => { (window as any).fixture.clipboardDenied = false })
@@ -446,12 +500,16 @@ window.showDialog();`
     await page.getByRole("button", { name: "返回接入设置" }).click()
     await page.getByRole("button", { name: "复制绑定指令", exact: true }).waitFor({state: "hidden"})
     await bring.check()
-    await sharedChat.check()
+    await defaults.waitFor()
     await copyGroup.click()
-    await page.getByText("等待你在目标群发送", { exact: true }).waitFor()
+    await page.getByRole("heading", { name: "在招乎群发送接入指令", exact: true }).waitFor()
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)), {
-      mode: "copy_private_history", workIds: []
+      mode: "copy_private_history", workIds: ["choice-1","choice-2","choice-3"], includeTaskWorkspaces: true, includeWorkspaceFiles: true
     })
+    await groupResult({ state: "expired" }, "接入指令已过期")
+    assert.equal(await openGroup.count(), 0)
+    assert.equal(await page.locator(".bot-im-connect-code").count(), 0)
+    await screenshot("bot-im-receipt-expired.png", '[role="dialog"]')
     await page.getByRole("button", { name: "返回接入设置" }).click()
     await directChat.check()
     await page.evaluate(() => {
@@ -463,11 +521,32 @@ window.showDialog();`
     await groupChat.check()
     await page.getByRole("button", { name: "重新选择接入" }).waitFor()
     assert(await bring.isChecked())
-    assert(await sharedChat.isChecked())
+    await page.getByText(/^私聊记录和1 项任务会复制到群里/).waitFor()
     await page.getByRole("button", { name: "重试复制接入指令", exact: true }).click()
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)), {
       mode: "copy_private_history", workIds: ["private-work"]
     })
+    await groupResult({ state: "active", peerLabel: "产品协作群", copiedPrivateHistory: undefined }, "群聊已接入")
+    await page.getByText("私聊记录、1 项任务", { exact: true }).waitFor()
+    await page.setViewportSize({ width: 1100, height: 950 })
+    await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
+    await screenshot("bot-im-receipt-active.png", '[role="dialog"]')
+    await page.evaluate(() => (window as any).setFixtureTheme("codex-dark"))
+    await page.setViewportSize({ width: 320, height: 480 })
+    const longGroup = "研发协作群" + "ReleaseEngineering".repeat(6)
+    await groupResult({ peerLabel: longGroup }, "群聊已接入")
+    await page.getByText(longGroup, { exact: true }).waitFor()
+    for (const selector of ['[role="dialog"]', ".bot-im-receipt-body", ".bot-im-receipt-summary dd"]) {
+      assert(await page.locator(selector).evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth)))
+    }
+    await screenshot("bot-im-receipt-compact-dark.png", '[role="dialog"]')
+    await page.setViewportSize({ width: 1100, height: 950 })
+    await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
+    await groupResult({ localError: "任务文件复制失败。", peerLabel: "产品协作群" }, "群聊接入未完成")
+    await page.getByRole("alert").getByText(/任务文件复制失败/).waitFor()
+    assert.equal(await openGroup.count(), 0)
+    assert.equal(await page.getByText("已带入", { exact: true }).count(), 0)
+    await screenshot("bot-im-receipt-error.png", '[role="dialog"]')
     await page.getByRole("button", { name: "返回接入设置" }).click()
     await directChat.check()
     await page.evaluate(() => {
@@ -487,6 +566,9 @@ window.showDialog();`
       mode: "independent", projectId: "pay"
     })
     assert.equal(await page.evaluate(() => (window as any).fixture.projectReads), 0)
+    await groupResult({ state: "revoked" }, "群聊接入已撤销")
+    assert.equal(await page.locator(".bot-im-connect-code").count(), 0)
+    assert.equal(await openGroup.count(), 0)
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.projectUpdates), [])
     await page.evaluate(()=>(window as any).showShared())
     await page.getByText("主对话与「支付研发群」共享",{exact:true}).waitFor()
@@ -518,9 +600,39 @@ window.showDialog();`
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)), {
       mode: "reconnect", previousBindingId: "prior-group"
     })
+    await page.getByRole("button", { name: "返回接入设置" }).click()
+    await bring.check()
+    await advanced.click()
+    assert(await files.isDisabled() && !await files.isChecked())
+    assert(await sharedChat.isDisabled() && !await sharedChat.isChecked())
+    assert(await copyGroup.isDisabled())
+    await page.evaluate(() => (window as any).showDetails())
+    await page.getByRole("button", { name: "关联项目", exact: true }).waitFor()
+    await page.evaluate(() => (window as any).showAfterSplit())
+    await groupChat.check()
+    await bring.check()
+    await page.getByText(/^分开后的私聊记录会复制到群里/).waitFor()
+    assert(await copyGroup.isEnabled())
+    await advanced.click()
+    await page.getByText(/近 30 天没有运行过的私聊任务/).waitFor()
+    assert(await sharedChat.isChecked() && await files.isDisabled() && !await files.isChecked())
+    await copyGroup.click()
+    await page.getByRole("heading", { name: "在招乎群发送接入指令" }).waitFor()
+    assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)),
+      { mode: "copy_private_history", workIds: [] })
+    await page.evaluate(() => (window as any).showDetails())
+    await page.getByRole("button", { name: "关联项目", exact: true }).waitFor()
+    await page.evaluate(() => (window as any).showOlderDesktop())
+    await groupChat.check()
+    await bring.check()
+    await advanced.click()
+    await page.getByText(/更新并重启 App 后可自动勾选最近任务/).waitFor()
+    assert(await copyGroup.isEnabled())
+    await page.getByRole("checkbox", { name: "支付回归清单", exact: true }).check()
+    await page.getByText("已选 1 项", { exact: true }).waitFor()
     await page.evaluate(() => { (window as any).fixture.unavailable = null; (window as any).showLargeSelection() })
-    await page.getByRole("button", { name: /已选 96 项/ }).click()
-    await page.getByRole("button", { name: "只看已选" }).click()
+    await page.getByText("已选 96 项", {exact: true}).waitFor()
+    await page.getByRole("button", { name: "查看全部任务", exact: true }).waitFor()
     await page.getByRole("checkbox", { name: "迭代需求 0", exact: true }).waitFor()
     assert.equal(await page.locator(".bot-im-copy-list input:checked").count(), 40)
     await page.getByRole("button", { name: "下一页任务" }).click()
@@ -531,7 +643,8 @@ window.showDialog();`
     assert.equal(await page.locator(".bot-im-copy-list input:checked").count(), 16)
     assert.ok(await page.getByRole("button", { name: "下一页任务" }).isDisabled())
     console.log("PASS: task search, stale response, cross-page selection, missing work removal and 96 selected tasks in three pages")
-    console.log("PASS: blank default, keyboard choice, optional imports, explicit empty validation, draft restoration, blank payload after changing choice, history-only and workspace-only")
+    console.log("PASS: group receipts from pending to active, expiry, revocation or local import error; group navigation, lazy delivery log, compact and dark layout")
+    console.log("PASS: opt-in defaults, one advanced control, lazy reads, history-only and workspace-only choices, delayed defaults cannot overwrite manual edits, legacy sharing and empty recent list")
     console.log("PASS: binding never reads or edits projects, new group carries only conversation mode, legacy retry preserved, one-time private chat copy, optional scoped tasks, separate project editor")
     assert.deepEqual(errors, [])
     console.log(
