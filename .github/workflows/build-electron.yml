@@ -60,6 +60,15 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path (Split-Path $env:CMB_STORAGE_TEST_VHD_PATH) 'desktop.log'
+          $systemRoot = $env:SystemDrive + '\'
+          $targetRoot = [IO.Path]::GetPathRoot($env:CMB_STORAGE_TEST_TARGET_PARENT)
+          $sourceDisk = Get-Partition -DriveLetter ([char]$systemRoot[0]) | Get-Disk
+          $targetDisk = Get-Partition -DriveLetter ([char]$targetRoot[0]) | Get-Disk
+          if ($sourceDisk.Number -eq $targetDisk.Number) { throw 'Test requires separate disks.' }
+          $sourceTemp = Join-Path $systemRoot ('cmb-storage-source-' + [guid]::NewGuid().ToString('N'))
+          $env:TEMP = (New-Item -ItemType Directory -Path $sourceTemp).FullName
+          $env:TMP = $env:TEMP
+          Write-Host "Source $systemRoot (disk $($sourceDisk.Number)), target $targetRoot (disk $($targetDisk.Number))"
           node tests/storage-migration-windows.spec.mjs 2>&1 | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath $env:CMB_STORAGE_TEST_EVIDENCE -PathType Leaf)) {
