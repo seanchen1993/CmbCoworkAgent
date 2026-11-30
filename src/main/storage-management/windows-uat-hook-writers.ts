@@ -36,6 +36,9 @@ foreach ($row in $rows) {
     if (-not $p.WaitForExit([int][Math]::Max(0, 30000 - $timer.ElapsedMilliseconds))) { exit 2 }
   } finally { $p.Dispose() }
 }
+# Windows PowerShell otherwise returns the status of the last statement, including a
+# handled GetProcessById failure for a process that exited during the snapshot.
+exit 0
 `
 
 export async function waitForWindowsUatHookWriters(helper: string): Promise<void> {
