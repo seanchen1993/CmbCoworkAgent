@@ -84,16 +84,18 @@ export const localBotsApi: BotClient = {
     history: (botId, id, before) =>
       ipcRenderer.invoke("bots:im:history", LOCAL_BOT_HOST_ID, botId, id, before),
     status: () => ipcRenderer.invoke("bots:im:status", LOCAL_BOT_HOST_ID),
+    conversationBinding: (botId, id, receiptId) =>
+      ipcRenderer.invoke("bots:im:conversation-binding", LOCAL_BOT_HOST_ID, botId, id, receiptId),
     list: (botId, before) => ipcRenderer.invoke("bots:im:list", LOCAL_BOT_HOST_ID, botId, before),
     replacementTargets: (kind) =>
       ipcRenderer.invoke("bots:im:replacement-targets", LOCAL_BOT_HOST_ID, kind),
-    create: (botId, kind, operationId, replace, selection) =>
-      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection),
+    create: (botId, kind, operationId, replace, selection, conversationId) =>
+      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection, conversationId),
     separateShared: (botId, bindingId) => ipcRenderer.invoke("bots:im:separate-shared", LOCAL_BOT_HOST_ID, botId, bindingId),
     remove: (botId, bindingId) =>
       ipcRenderer.invoke("bots:im:remove", LOCAL_BOT_HOST_ID, botId, bindingId),
-    revoke: (botId, bindingId, version) =>
-      ipcRenderer.invoke("bots:im:revoke", LOCAL_BOT_HOST_ID, botId, bindingId, version)
+    revoke: (botId, bindingId, version, conversationId) =>
+      ipcRenderer.invoke("bots:im:revoke", LOCAL_BOT_HOST_ID, botId, bindingId, version, conversationId)
   },
   works: {
     pendingQuestions: (botId, groupId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId),

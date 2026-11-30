@@ -670,7 +670,7 @@ export function BotImConversationDetails({
                 {conversation.threadId && <BotContextProject bot={bot} client={client} conversation={conversation}/>}
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
-                <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
+                <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}
                   description={imConversationStatus(conversation)} onClick={onManage} />
               </BotDetailCard>
               <BotWorkPanel

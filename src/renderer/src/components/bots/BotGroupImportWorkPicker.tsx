@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import type { BotWorkClient, BotWorkSummary } from "../../../../shared/bots/work"
@@ -21,6 +21,7 @@ export function BotGroupImportWorkPicker({
   legacyTaskRetry: boolean
 }) {
   const [open, setOpen] = useState(false)
+  const pickerId = useId()
   const [query, setQuery] = useState("")
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined])
   const [onlySelected, setOnlySelected] = useState(false)
@@ -100,11 +101,11 @@ export function BotGroupImportWorkPicker({
 
   return (
     <div className="bot-im-copy-works">
-      <button type="button" className="bot-im-copy-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" className="bot-im-copy-toggle" aria-expanded={open} aria-controls={open ? pickerId : undefined} onClick={() => setOpen(!open)}>
         <span>选择独立任务</span>
-        <span>{selected.length ? `已选 ${selected.length} 项` : "可选"} <ChevronDown size={14} /></span>
+        <span>{selected.length > 0 && `已选 ${selected.length} 项`} <ChevronDown size={14} aria-hidden="true" /></span>
       </button>
-      {open && <div className="bot-im-work-picker">
+      {open && <div id={pickerId} className="bot-im-work-picker">
         <p className="bot-im-connect-hint">{legacyTaskRetry ? "这条旧指令会带入任务记录和已交付附件。" :
           "任务和它的专用工作目录会一起复制到群里，之后可以接着做。"}</p>
         <div className="bot-im-picker-controls">

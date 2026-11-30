@@ -1,0 +1,79 @@
+import { useState } from "react"
+import { ArrowRight, RefreshCw } from "lucide-react"
+import type { BotDefinition } from "../../../../shared/bots/contracts"
+import type { BotImBinding, BotImConversation } from "../../../../shared/bots/im-channel"
+
+interface Props {
+  group: BotImConversation
+  bot: BotDefinition
+  status: { connected: boolean; available: boolean } | null
+  binding: BotImBinding | null | undefined
+  busy: boolean
+  refreshing: boolean
+  waitingReceipt: boolean
+  onRefresh(): void
+  onSettings?: () => void
+  onDisconnect(binding: BotImBinding): void
+  onReconnect(): void
+  onSeparate?: () => void
+}
+
+export function BotImGroupConnection({
+  group, bot, status, binding, busy, refreshing, waitingReceipt, onRefresh, onSettings,
+  onDisconnect, onReconnect, onSeparate
+}: Props) {
+  const [confirmVersion, setConfirmVersion] = useState<number | null>(null)
+  const revoked = group.state === "revoked" || binding?.state === "revoked"
+  const online = !revoked && group.connected && status?.available && binding?.state === "active"
+  const wrongAccount = status?.available && binding === null
+  const unverified = !status || (status.available && binding === undefined)
+  const statusLabel = revoked ? "已解除接入" : online ? "已连接招乎" : unverified
+    ? (refreshing ? "正在检查连接…" : "连接状态待确认") : "暂时离线"
+  const needsSettings = status && (!status.available || wrongAccount)
+  let message = "已有聊天和任务可以在 App 中查看。连接恢复后，就能继续在群里收发消息。"
+  if (revoked) message = "已有聊天和任务保留在这里。重新接入原群后，可以接着聊。"
+  if (online) message = "在招乎群里 @Bot，它会在本群回复。"
+  if (unverified) message = refreshing ? "正在查看这个群的连接状态。" : "可以刷新后再查看本群连接。"
+  if (waitingReceipt) message = "正在核对上次重新接入的指令。"
+  if (wrongAccount) message = "当前招乎账号没有连接这个群。请切回原账号查看，本地记录仍可查看。"
+  if (status?.connected && !status.available) message = "当前招乎服务尚未启用 Bot 接入。已有聊天和任务仍可查看。"
+  const legacy = group.contextMode === "reuse_bot_thread"
+  const botAvailable = !bot.archived && !bot.deleting
+  if (!botAvailable && revoked && !needsSettings) message = "已有聊天和任务保留在这里。恢复 Bot 后，可以重新接入原群。"
+  const canSeparate = legacy && botAvailable && onSeparate && status?.available && binding
+  const canReconnect = revoked && !legacy && botAvailable && status?.available && binding?.state === "revoked" && !waitingReceipt
+  const canDisconnect = !revoked && status?.available && binding?.state === "active"
+  const confirming = canDisconnect && confirmVersion === binding.version
+
+  return <section className="bot-im-group-connection" aria-label="本群连接状态">
+    <div className="bot-im-group-connection-card">
+      <div className="bot-im-group-connection-row">
+        <div>
+          <span>群内 Bot</span>
+          <strong>{bot.name}</strong>
+        </div>
+        <button type="button" className="bot-im-connect-icon" aria-label="刷新本群连接" title="刷新本群连接"
+          disabled={busy || refreshing} onClick={onRefresh}>
+          <RefreshCw size={15} className={refreshing ? "animate-spin" : undefined} aria-hidden="true" />
+        </button>
+      </div>
+      <div className="bot-im-group-connection-state" role="status">
+        <span className="bot-im-connect-dot" data-online={Boolean(online)} />{statusLabel}
+      </div>
+    </div>
+    <p>{message}</p>
+    {legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
+    {needsSettings && onSettings && <button type="button" className="bot-im-connect-button bot-im-connect-primary"
+      onClick={onSettings}>{wrongAccount || status.connected ? "查看招乎设置" : "去连接招乎"} <ArrowRight size={14} aria-hidden="true" /></button>}
+    {canReconnect && <button type="button" className="bot-im-connect-button bot-im-connect-primary"
+      disabled={busy} onClick={onReconnect}>重新接入本群 <ArrowRight size={14} aria-hidden="true" /></button>}
+    {canSeparate && <button type="button" className="bot-im-connect-link" disabled={busy} onClick={onSeparate}>切换为独立群聊</button>}
+    {canDisconnect && (confirming ? <div className="bot-im-group-disconnect">
+      <p>解除后，Bot 将停止在本群收发消息。已有聊天和任务会保留。</p>
+      <div><button type="button" className="bot-im-connect-button" disabled={busy} onClick={() => setConfirmVersion(null)}>取消</button>
+        <button type="button" className="bot-im-connect-button bot-im-group-confirm" disabled={busy}
+          onClick={() => onDisconnect(binding)}>确认解除</button></div>
+    </div> : <button type="button" className="bot-im-connect-link bot-im-group-disconnect-link" disabled={busy}
+      onClick={() => setConfirmVersion(binding.version)}>解除本群接入</button>)}
+  </section>
+}

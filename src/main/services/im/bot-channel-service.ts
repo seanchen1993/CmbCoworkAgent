@@ -261,17 +261,38 @@ export class BotImChannelService {
     }
     return targets
   }
+  private currentGroup(botId: string, conversationId: string, principal: string) {
+    const route = this.getHost().imGateway.binding(conversationId)
+    return route?.realm === this.realm && route.principal === principal &&
+      route.binding.kind === "group" && route.binding.botId === botId ? route.binding : null
+  }
+  async conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null> {
+    const principal = this.identity()
+    const source = this.currentGroup(botId, conversationId, principal)
+    if (!source || !receiptId) return source
+    // A reconnect issues a new grant. Only follow a receipt reserved for this original group.
+    const contexts = this.getHost().threadContexts
+    const intent = contexts.intent(botImScopeId(this.realm, principal, receiptId))
+    if (!source.conversationKey || intent?.botId !== botId ||
+      intent.target.threadId !== contexts.forBinding(botId, conversationId)?.threadId ||
+      intent.target.expectedGroup !== botImScopeId(this.realm, principal, source.conversationKey)) return null
+    return this.findRemoteBinding(botId, receiptId)
+  }
   async create(
     botId: string,
     kind: "dm" | "group",
     operationId: string,
     replace?: BotImReplacement,
-    selection?: BotGroupContextSelection
+    selection?: BotGroupContextSelection,
+    conversationId?: string
   ): Promise<BotImBinding> {
     const epoch = this.epoch,
       principal = this.identity(),
       bot = this.getHost().getBot(botId)
     if (bot.archived || bot.deleting) throw new Error("请先恢复 Bot")
+    if (conversationId !== undefined && (kind !== "group" || replace || selection?.mode !== "reconnect" ||
+      this.currentGroup(botId, conversationId, principal)?.id !== selection.previousBindingId))
+      throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
     if (replace) {
       await this.checkReplacement(kind, replace)
       if (epoch !== this.epoch || principal !== this.identity())
@@ -375,7 +396,8 @@ export class BotImChannelService {
     }
   }
   private async checkReplacement(kind: "dm" | "group", replace: BotImReplacement): Promise<void> {
-    const target = await this.remoteBinding(replace.botId, replace.bindingId)
+    const target = await this.findRemoteBinding(replace.botId, replace.bindingId)
+    if (!target) throw new Error("绑定不属于当前 Bot")
     if (
       target.kind !== kind ||
       !(
@@ -385,7 +407,7 @@ export class BotImChannelService {
     )
       throw new Error("原接入已变化，请重新生成绑定指令。")
   }
-  private async remoteBinding(botId: string, bindingId: string): Promise<BotImBinding> {
+  private async findRemoteBinding(botId: string, bindingId: string): Promise<BotImBinding | null> {
     this.getHost().getBot(botId)
     let before: string | undefined
     const seen = new Set<string>()
@@ -397,7 +419,7 @@ export class BotImChannelService {
       if (before && seen.has(before)) throw new Error("IM 绑定分页游标重复")
       if (before) seen.add(before)
     } while (before)
-    throw new Error("绑定不属于当前 Bot")
+    return null
   }
   async list(botId: string, before?: string): Promise<BotImBindingPage> {
     const epoch = this.epoch,
@@ -433,10 +455,12 @@ export class BotImChannelService {
       items: this.getHost().imGateway.visibleBindings(this.realm, principal, items)
     }
   }
-  async revoke(botId: string, bindingId: string, expectedVersion: number): Promise<BotImBinding> {
+  async revoke(botId: string, bindingId: string, expectedVersion: number, conversationId?: string): Promise<BotImBinding> {
     const epoch = this.epoch,
       principal = this.identity()
-    await this.remoteBinding(botId, bindingId)
+    if (conversationId !== undefined && this.currentGroup(botId, conversationId, principal)?.id !== bindingId)
+      throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
+    if (!await this.findRemoteBinding(botId, bindingId)) throw new Error("绑定不属于当前 Bot")
     if (epoch !== this.epoch || principal !== this.identity())
       throw new Error("连接已变化，请刷新绑定")
     const value = await this.client.botBindingCommand({

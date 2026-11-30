@@ -238,6 +238,8 @@ export interface BotImClient {
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
   status(): Promise<{ connected: boolean; available: boolean; scope?: string }>
+  /** The local conversation identifies the original group and account, including for a reconnect receipt. */
+  conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>
   replacementTargets?(kind: "dm" | "group"): Promise<BotImBinding[]>
   create(
@@ -245,10 +247,11 @@ export interface BotImClient {
     kind: "dm" | "group",
     operationId: string,
     replace?: BotImReplacement,
-    selection?: BotGroupContextSelection
+    selection?: BotGroupContextSelection,
+    conversationId?: string
   ): Promise<BotImBinding>
   separateShared?(botId: string, bindingId: string): Promise<void>
-  revoke(botId: string, bindingId: string, version: number): Promise<BotImBinding>
+  revoke(botId: string, bindingId: string, version: number, conversationId?: string): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */
   remove(botId: string, bindingId: string): Promise<void>
 }

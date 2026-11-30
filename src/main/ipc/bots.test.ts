@@ -693,6 +693,10 @@ describe("Bot IPC boundaries", () => {
         })
         expect(() => call("bots:im:history", "local", other.id, bindingId)).toThrow("不属于")
         const localId = host.snapshot().imConversations![0].id
+        expect(await call("bots:im:conversation-binding", "local", bot.id, localId)).toMatchObject({ id: bindingId, state: "active" })
+        expect(await call("bots:im:conversation-binding", "local", other.id, localId)).toBeNull()
+        expect(() => call("bots:im:conversation-binding", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-binding", "local", bot.id, localId, "../invalid")).toThrow("标识")
         call("bots:memory:list", "local", bot.id, localId)
         expect(fixture.listMemory).toHaveBeenLastCalledWith(bot.id, { groupId: localId })
         call("bots:memory:list", "local", bot.id)

@@ -110,6 +110,9 @@ const f = ((window as any).fixture = {
   release: null as any,
   fail: false,
   groups,
+  gatewayAvailable: true,
+  originalAccount: true,
+  bindingListReads: 0,
   nativeGroups: [
     { id: "local-group", hostId: "local", name: "本地方案讨论组", memberIds: [bot.id], version: 1 }
   ],
@@ -344,9 +347,23 @@ const client = {
       priority: [],
       nextCursor: null
     }),
-    status: async () => ({ connected: true, available: true }),
-    list: async () => ({
-      items: [
+    status: async () => ({ connected: f.gatewayAvailable, available: f.gatewayAvailable }),
+    conversationBinding: async (owner: string, id: string) => {
+      const group = groups.find(item => item.id === id && item.botId === owner)
+      return f.originalAccount && group ? { id: group.bindingId, botId: owner, kind: "group", state: group.state,
+        version: group.state === "active" ? 1 : 2, peerLabel: group.title } : null
+    },
+    revoke: async (owner: string, bindingId: string, version: number, id: string) => {
+      const group = groups.find(item => item.id === id && item.bindingId === bindingId && item.botId === owner)
+      if (!group || !f.originalAccount || version !== 1) throw Error("本群接入已变化")
+      group.state = "revoked"
+      group.connected = false
+      f.bump()
+      return { id: bindingId, version: 2, state: group.state }
+    },
+    list: async () => {
+      f.bindingListReads++
+      const items = [
         {
           id: "binding-a",
           botId: "bot",
@@ -366,9 +383,9 @@ const client = {
           createdAt: new Date(t).toISOString(),
           expiresAt: new Date(t).toISOString()
         }))
-      ].filter((binding) => !removedBindings.has(binding.id)),
-      before: null
-    }),
+      ].filter((binding) => !removedBindings.has(binding.id))
+      return { items, before: null }
+    },
     remove: async (_botId: string, id: string) => {
       removedBindings.add(id)
     },

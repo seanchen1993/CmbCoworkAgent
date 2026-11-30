@@ -87,6 +87,11 @@ export class BotImGatewayStore {
         (old.binding.state === "revoked" && binding.state !== "revoked"))
     )
       throw new BotError("CONFLICT", "IM 绑定与本地记录不一致")
+    // A list response may omit the code issued by create. Keep it for this pending
+    // grant only, so reopening its conversation can still show the same instruction.
+    if (binding.kind === "group" && binding.state === "pending" && !binding.instruction && old?.binding.state === "pending" &&
+      binding.version === old.binding.version && old.binding.instruction)
+      binding = { ...binding, instruction: old.binding.instruction }
     if (binding.kind === "dm" && binding.state === "active") {
       const owner = this.rows("SELECT realm,principal FROM bot_im_personal_owners WHERE bot_id=?", [
         binding.botId

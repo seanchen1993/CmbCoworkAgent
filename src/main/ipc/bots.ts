@@ -374,6 +374,10 @@ export function registerBotHandlers(
       throw new BotError("INVALID_INPUT", "IM 绑定游标无效")
     return imChannel().list(botId, before)
   })
+  ipcMain.handle("bots:im:conversation-binding", (event, hostId, botId, id, receiptId) => {
+    desktopHost(event, hostId).getBot(botIdentifier(botId))
+    return imChannel().conversationBinding(botId, botIdentifier(id), receiptId === undefined ? undefined : botImExternalId(receiptId))
+  })
   ipcMain.handle("bots:im:history", (event, hostId, botId, id, before) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().history(botId, botImExternalId(id), historyCursor(before))
@@ -412,7 +416,7 @@ export function registerBotHandlers(
     if (!Number.isSafeInteger(version) || version < 1) throw new BotError("INVALID_INPUT","Bot 版本无效")
     return desktopHost(event,hostId).changeThreadProject(botIdentifier(id),version,projectId === null ? null : botProjectId(projectId),threadId === undefined ? undefined : botIdentifier(threadId))
   })
-  ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection) => {
+  ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection, conversationId) => {
     const host = desktopHost(event, hostId)
     host.getBot(botIdentifier(botId))
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
@@ -457,7 +461,8 @@ export function registerBotHandlers(
         choice = {mode:selection.mode, previousBindingId:botImExternalId(selection.previousBindingId)}
       else throw new BotError("INVALID_INPUT","群上下文选择无效")
     }
-    return imChannel().create(botId, kind, botIdentifier(operationId), target,choice)
+    return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
+      conversationId === undefined ? undefined : botIdentifier(conversationId))
   })
   ipcMain.handle("bots:im:separate-shared", (event, hostId, botId, id) => {
     return desktopHost(event, hostId).separateSharedGroup(botIdentifier(botId), botIdentifier(id))
@@ -466,11 +471,11 @@ export function registerBotHandlers(
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().remove(botId, botImExternalId(id))
   })
-  ipcMain.handle("bots:im:revoke", (event, hostId, botId, id, version) => {
+  ipcMain.handle("bots:im:revoke", (event, hostId, botId, id, version, conversationId) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     if (!Number.isSafeInteger(version) || version < 1)
       throw new BotError("INVALID_INPUT", "IM 绑定版本无效")
-    return imChannel().revoke(botId, botImExternalId(id), version)
+    return imChannel().revoke(botId, botImExternalId(id), version, conversationId === undefined ? undefined : botIdentifier(conversationId))
   })
   ipcMain.handle(
     "bots:browser:preview",

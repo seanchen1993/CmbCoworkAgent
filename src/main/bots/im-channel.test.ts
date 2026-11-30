@@ -868,12 +868,37 @@ describe("Bot conversation foundation", () => {
     )
     const original = f.calls[0]
     await f.host.changeThreadProject(f.bot.id, f.bot.version, "marketing", original.threadId)
-    await f.service.revoke(f.bot.id, group.id, group.version)
+    const localGroup = botImScopeId("realm", "owner", group.id)
+    const other = await f.binding(), localOther = botImScopeId("realm", "owner", other.id)
+    const dm = await f.binding("dm")
+    const calls = f.client.botBindingCommand.mock.calls.length
+    expect(await f.service.conversationBinding(f.bot.id, localGroup)).toMatchObject({ id: group.id, state: "active" })
+    expect(await f.service.conversationBinding(f.bot.id, botImScopeId("realm", "owner", dm.id))).toBeNull()
+    expect(await f.service.conversationBinding(f.bot.id, botImScopeId("realm", "other", group.id))).toBeNull()
+    const identity = vi.spyOn(f.client, "getStatus").mockReturnValue({ ...f.client.getStatus(), principalId: "another-account" })
+    expect(await f.service.conversationBinding(f.bot.id, localGroup)).toBeNull()
+    await expect(f.service.revoke(f.bot.id, group.id, group.version, localGroup)).rejects.toThrow("本群")
+    identity.mockRestore()
+    await expect(f.service.revoke(f.bot.id, group.id, group.version, localOther)).rejects.toThrow("本群")
+    expect(f.client.botBindingCommand.mock.calls).toHaveLength(calls)
+    await f.service.revoke(f.bot.id, group.id, group.version, localGroup)
+    await expect(f.service.create(f.bot.id, "group", "bad-restore", undefined,
+      { mode: "reconnect", previousBindingId: other.id }, localGroup)).rejects.toThrow("本群")
     const reconnect = await f.service.create(f.bot.id, "group", "restore", undefined, {
       mode: "reconnect",
       previousBindingId: group.id
+    }, localGroup)
+    expect(await f.service.conversationBinding(f.bot.id, localOther, reconnect.id)).toBeNull()
+    expect(reconnect.instruction).toBeTruthy()
+    f.remote.set(reconnect.id, { ...f.remote.get(reconnect.id)!, instruction: undefined })
+    expect(await f.service.conversationBinding(f.bot.id, localGroup, reconnect.id)).toMatchObject({
+      state: "pending", id: reconnect.id, instruction: reconnect.instruction
     })
+    f.remote.delete(reconnect.id)
+    expect(await f.service.conversationBinding(f.bot.id, localGroup, reconnect.id)).toBeNull()
     const restored = await f.active(reconnect, group.conversationKey!)
+    expect(await f.service.conversationBinding(f.bot.id, localGroup, reconnect.id)).toMatchObject({ state: "active", id: reconnect.id })
+    expect((await f.service.conversationBinding(f.bot.id, localGroup, reconnect.id))?.instruction).toBeUndefined()
     expect(restored.localError).toBeUndefined()
     expect(restored.projectId).toBe("marketing")
     const current = f.remote.get(reconnect.id)!

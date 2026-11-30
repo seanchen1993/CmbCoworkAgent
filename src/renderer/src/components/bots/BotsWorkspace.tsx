@@ -81,6 +81,7 @@ import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../sha
 import type {
   BotClient,
   BotDefinition,
+  BotSnapshot,
   BotTask,
   BotGroup,
   CreateBotInput
@@ -559,8 +560,11 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
   const [renaming, setRenaming] = useState<BotDefinition | null>(null)
   const [editor, setEditor] = useState<BotDefinition | "new" | null>(null)
   const [newBotName, setNewBotName] = useState("")
-  const [imBot, setImBot] = useState<BotDefinition | null>(null)
-  const [imBindingId, setImBindingId] = useState<string | null>(null)
+  const [imEntry, setImEntry] = useState<{ botId: string; groupId?: string } | null>(null)
+  const imBot = imEntry && snapshot?.bots.find(bot => bot.id === imEntry.botId)
+  const imGroup = imEntry?.groupId
+    ? snapshot?.imConversations?.find(group => group.id === imEntry.groupId && group.botId === imEntry.botId)
+    : undefined
   const editorTrigger = useRef<HTMLElement | null>(null)
   const profileMenuTrigger = useRef<HTMLButtonElement | null>(null)
   const newConversationTrigger = useRef<HTMLButtonElement | null>(null)
@@ -2367,10 +2371,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               revision={snapshot.revision}
               detailOpen={detailOpen}
               onDetails={() => setDetailOpen(!detailOpen)}
-              onManage={() => {
-                setImBindingId(selectedIm.bindingId)
-                setImBot(selected)
-              }}
+              onManage={() => setImEntry({ botId: selected.id, groupId: selectedIm.id })}
               onMain={() => openPrivateMain(selected.id)}
               onWork={openWork}
             />
@@ -2576,10 +2577,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                 memoryGroupLabels={memoryGroupLabels}
                 revision={snapshot?.revision ?? 0}
                 onClose={() => setDetailOpen(false)}
-                onManage={() => {
-                  setImBindingId(selectedIm.bindingId)
-                  setImBot(selected)
-                }}
+                onManage={() => setImEntry({ botId: selected.id, groupId: selectedIm.id })}
                 onMain={() => openPrivateMain(selected.id)}
                 onWork={selectWork}
                 controller={works}
@@ -2697,10 +2695,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                     {client.im && (
                       <button
                         className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                        onClick={() => {
-                          setImBindingId(null)
-                          setImBot(selected)
-                        }}
+                        onClick={() => setImEntry({ botId: selected.id })}
                       >
                         <MessageCircle className="mr-2 size-4" aria-hidden="true" />
                         招乎接入
@@ -2838,7 +2833,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
                         <BotDetailRow ref={memoryTriggerRef} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}
                           onClick={() => setDetailTab("memory")} />
                         {client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
-                          onClick={() => { setImBindingId(null); setImBot(selected) }} />}
+                          onClick={() => setImEntry({ botId: selected.id })} />}
                       </BotDetailCard>
                       <BotWorkPanel
                         key={`${client.hostId}:${selected.id}`}
@@ -3018,22 +3013,24 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             onSaved={() => setRenaming(null)}
           />
         )}
-        {imBot && client.im && (
+        {imBot && client.im && (!imEntry?.groupId || imGroup) && (
           <BotImChannelDialog
-            key={`${client.hostId}:${imBot.id}`}
+            key={`${client.hostId}:${imBot.id}:${imGroup?.id ?? "setup"}`}
             client={client}
             bot={imBot}
-            initialBindingId={imBindingId}
+            group={imGroup}
             onOpenSettings={() => useAppStore.getState().setShowCustomizeView(true, "robot")}
             onOpenConversation={async (bindingId) => {
-              const matches = (item: { botId: string; bindingId: string }) =>
-                item.botId === imBot.id && item.bindingId === bindingId
+              const matches = (item: NonNullable<BotSnapshot["imConversations"]>[number]) =>
+                item.botId === imBot.id && item.bindingId === bindingId &&
+                (!imGroup || (item.groupScopeId ?? item.id) === (imGroup.groupScopeId ?? imGroup.id))
               const group = snapshot?.imConversations?.find(matches) ??
                 (await client.snapshot()).imConversations?.find(matches)
               if (!group) throw new Error("群对话正在同步，请稍后再打开。")
-              openImConversation(group.id)
+              closeNewChat()
+              updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], group.botId, group.id))
             }}
-            onClose={() => setImBot(null)}
+            onClose={() => setImEntry(null)}
             onOpenMain={() =>
               updateView({
                 selectedId: imBot.id,

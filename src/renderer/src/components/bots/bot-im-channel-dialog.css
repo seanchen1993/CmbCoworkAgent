@@ -37,6 +37,23 @@
   padding: 26px 52px 12px 28px;
   flex-shrink: 0;
 }
+.bot-im-connect[data-cmb-modal-dialog][data-group-connection] { max-width: 430px; }
+.bot-im-group-connection { display: grid; gap: 14px; justify-items: start; }
+.bot-im-group-connection-card { width: 100%; padding: 14px 16px; border-radius: 12px; background: var(--im-soft); }
+.bot-im-group-connection-row, .bot-im-group-connection-row > div, .bot-im-group-connection-state {
+  display: flex; align-items: center; gap: 8px;
+}
+.bot-im-group-connection-row { justify-content: space-between; }
+.bot-im-group-connection-row > div { min-width: 0; }
+.bot-im-group-connection-row span { color: var(--im-muted); flex-shrink: 0; }
+.bot-im-group-connection-row strong { font-weight: 600; overflow-wrap: anywhere; }
+.bot-im-group-connection-state { font-size: 12px; color: var(--im-muted); }
+.bot-im-group-connection-state .bot-im-connect-dot { margin: 0; }
+.bot-im-group-connection > p, .bot-im-group-disconnect p { font-size: 13px; color: var(--im-muted); }
+.bot-im-group-disconnect { width: 100%; border-top: 1px solid var(--im-line); padding-top: 12px; }
+.bot-im-group-disconnect > div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.bot-im-group-confirm { color: var(--destructive); background: var(--im-soft); }
+.bot-im-group-connection .bot-im-group-disconnect-link { color: var(--im-muted); }
 .bot-im-connect-header h2 {
   outline: none;
   font-size: 20px;
@@ -199,12 +216,64 @@
 .bot-im-connect-group-chat {
   margin-top: 22px;
 }
-.bot-im-connect-group-chat legend small {
-  margin-inline-start: 5px;
+.bot-im-start-choices {
+  border: 1px solid var(--im-line);
+  border-radius: 12px;
+}
+.bot-im-start-choice {
+  display: flex;
+  align-items: baseline;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 12px 12px 0 0;
+  cursor: pointer;
+}
+.bot-im-start-choice + .bot-im-start-choice {
+  border-top: 1px solid var(--im-line);
+  border-radius: 0 0 12px 12px;
+}
+.bot-im-start-choice:has(input:checked) {
+  background: var(--im-soft);
+}
+.bot-im-start-choice:has(input:focus-visible) {
+  outline: 2px solid var(--foreground);
+  outline-offset: -2px;
+}
+.bot-im-start-choice input {
+  flex: none;
+  align-self: flex-start;
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  accent-color: var(--foreground);
+}
+.bot-im-start-choice strong, .bot-im-start-choice span span {
+  display: block;
+}
+.bot-im-start-choice strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.bot-im-start-choice span span {
+  margin-top: 2px;
   font-size: 12px;
-  font-weight: 400;
   color: var(--im-muted);
 }
+.bot-im-start-choice:has(+ .bot-im-import-options:not([hidden])) {
+  border-radius: 0;
+}
+.bot-im-import-options {
+  padding: 0 14px 4px;
+}
+.bot-im-import-options > .bot-im-workspace-option {
+  padding: 10px 4px 8px;
+}
+.bot-im-import-options .bot-im-copy-works {
+  margin-top: 0;
+  border-top: 1px solid var(--im-line);
+}
+.bot-im-import-options .bot-im-copy-toggle { padding-block: 10px; }
+.bot-im-start-choice:has(input:disabled), .bot-im-workspace-option:has(input:disabled) { cursor: default; }
 .bot-im-connect-receipt h3 { margin: 16px 0 6px; font-size: 17px; }
 .bot-im-connect-binding-row[hidden] { display: none; }
 .bot-im-connect-receipt ~ .bot-im-connect-bindings { margin-top: 0; }
@@ -220,9 +289,15 @@
   border-top: 1px solid var(--im-line);
 }
 .bot-im-connect-create p {
-  max-width: 34ch;
+  min-width: 0;
   font-size: 12px;
   color: var(--im-muted);
+}
+.bot-im-create-summary {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--foreground);
+  font-weight: 500;
 }
 .bot-im-connect-button {
   display: inline-flex;
@@ -494,7 +569,6 @@
   margin-top: 12px;
 }
 
-.bot-im-copy-works { margin-top: 8px; }
 .bot-im-copy-toggle, .bot-im-copy-list label {
   display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 4px; text-align: start;
 }
@@ -520,7 +594,6 @@
 .bot-im-copy-list input { flex-shrink: 0; accent-color: var(--foreground); }
 
 .bot-im-advanced {
-  margin-top: 8px;
   border-top: 1px solid var(--im-line);
 }
 .bot-im-workspace-option {

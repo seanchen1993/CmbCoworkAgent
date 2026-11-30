@@ -348,6 +348,7 @@ async function main() {
       const methods = {
         status: () => ({ available: true, connected: true, scope: "two-groups-demo" }),
         list: (...a) => service.list(...a),
+        "conversation-binding": (...a) => service.conversationBinding(...a),
         "replacement-targets": (kind) => service.replacementTargets(kind),
         create: (...a) => service.create(...a),
         history: (...a) => service.history(...a),
@@ -491,14 +492,32 @@ async function main() {
     await appDetails.getByRole("button", { name: "招乎接入", exact: true }).click()
     const dialog = page.getByRole("dialog")
     await dialog.getByRole("radio", { name: "招乎群聊", exact: true }).check()
+    const blank = dialog.getByRole("radio", { name: "从空白开始", exact: true })
+    const bring = dialog.getByRole("radio", { name: "从私聊带入内容", exact: true })
     const historyChoice = dialog.getByRole("checkbox", { name: "带入之前的私聊记录", exact: true })
-    assert.equal(await historyChoice.isChecked(), false)
-    if (i && withHistory) await historyChoice.check()
     const advanced = dialog.getByRole("button", { name: "高级选项", exact: true })
-    assert.equal(await advanced.getAttribute("aria-expanded"), "false")
-    assert.equal(await dialog.getByRole("checkbox", { name: "带入私聊工作空间" }).count(), 0)
     const copyPrivate = filesOnly ? i === 0 : i === 1
     const copyTasks = i === 1
+    assert(await blank.isChecked())
+    assert.equal(await historyChoice.count(), 0)
+    assert.equal(await advanced.count(), 0)
+    if (copyPrivate || copyTasks) {
+      await bring.check()
+      assert.equal(await historyChoice.isChecked(), false)
+      assert.equal(await advanced.getAttribute("aria-expanded"), "false")
+      assert.equal(await dialog.getByRole("checkbox", { name: "带入私聊工作空间" }).count(), 0)
+      if (i && withHistory) await historyChoice.check()
+    } else {
+      // Switch back after choosing all three sources. The real group must still start empty.
+      await bring.check()
+      await historyChoice.check()
+      await dialog.getByRole("button", { name: /选择独立任务/ }).click()
+      await dialog.getByRole("checkbox", { name: privateCodeTask.title, exact: true }).check()
+      await advanced.click()
+      await dialog.getByRole("checkbox", { name: "带入私聊工作空间", exact: true }).check()
+      await blank.check()
+      assert.equal(await dialog.getByText(/^将带入 /).count(), 0)
+    }
     if (copyPrivate) {
       await advanced.click()
       const checkbox = dialog.getByRole("checkbox", { name: "带入私聊工作空间", exact: true })
@@ -565,6 +584,12 @@ async function main() {
       id
     )
     assert.ok(row?.threadId)
+    await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+    await dialog.getByRole("heading", { name: "「" + mode.group + "」的招乎连接", exact: true }).waitFor()
+    await dialog.getByText("已连接招乎", { exact: true }).waitFor()
+    assert.equal(await dialog.getByRole("radio").count(), 0)
+    if (!i) await dialog.screenshot({ path: join(run, "group-connection-online.png"), animations: "disabled" })
+    await page.keyboard.press("Escape")
     nativeGroups.push(row)
     assert.notEqual(row.threadId, bot.threadId)
     assert.equal(row.projectId, null)
@@ -819,6 +844,36 @@ async function main() {
     }
     console.log("SCOPED RECALL PASS private / group alpha / group beta")
   }
+  // Manage a group from inside its conversation and resume that exact thread after reconnect.
+  const source = nativeGroups[1], originalGrant = bindings.get(source.bindingId)
+  const connection = page.getByRole("dialog", { name: "「" + source.title + "」的招乎连接" })
+  await sidebar.getByRole("button", { name: "招乎群聊：" + source.title, exact: true }).click()
+  await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+  await connection.getByRole("button", { name: "解除本群接入" }).click()
+  await connection.getByRole("button", { name: "确认解除" }).click()
+  await connection.getByRole("button", { name: "重新接入本群" }).click()
+  await connection.getByText("等待你在本群发送指令", { exact: true }).waitFor()
+  assert.equal(bindings.size, 3)
+  const replacement = [...bindings.values()].find(record => record.state === "pending")
+  assert.ok(replacement?.instruction)
+  const code = replacement.instruction
+  assert.equal(await page.evaluate(() => window.__groupClipboard), code)
+  // Some gateways expose the code only once. Reopen without issuing a second grant.
+  delete replacement.instruction
+  await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+  await connection.getByText(code, { exact: true }).waitFor()
+  assert.equal(bindings.size, 3)
+  Object.assign(replacement, { state: "active", conversationKey: originalGrant.conversationKey, peerLabel: source.title })
+  await connection.getByRole("button", { name: "打开群对话", exact: true }).click()
+  await connection.waitFor({ state: "hidden" })
+  const restored = await page.evaluate(async id => (await window.api.bots.snapshot()).imConversations.find(row => row.bindingId === id), replacement.id)
+  assert.equal(restored.threadId, source.threadId)
+  assert.equal(restored.groupScopeId, source.groupScopeId)
+  const restoredWorks = await app.evaluate((_e, args) => globalThis.__groupDemo.host.imConversationWorks(...args).items.map(work => work.id), [bot.id, restored.id])
+  assert.ok(restoredWorks.includes(copiedCodeTask.id))
+  assert.equal(bindings.get(nativeGroups[0].bindingId).state, "active")
+  console.log("GROUP CONNECTION PASS: scoped revoke, resume pending instruction, same thread and tasks")
   const hostErrors = await app.evaluate(() => globalThis.__groupDemo.failures)
   assert.deepEqual(hostErrors, [])
   assert.deepEqual(errors, [])
@@ -834,6 +889,7 @@ async function main() {
         laterPrivateMessageInModelRequest: modelCalls.filter((x) => x.question).map((x) => x.later),
         chatDeliveries,
         groupDeliveries: replies.length,
+        groupReconnect: { sameThread: true, retainedTask: true, instructionRestored: true, otherGroupConnected: true },
         ...(process.env.BOT_GROUP_RECALL_CASE === "1" && { scopedRecall: modelCalls.filter(call => call.recallIds).map(call => call.recallIds) }),
         originalTaskKept: true,
         privateSchedules: privateState.scheduleWorkIds.length,
