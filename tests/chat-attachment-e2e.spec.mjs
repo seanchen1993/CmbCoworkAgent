@@ -302,6 +302,12 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
 }
 
 async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename }) {
+  // History rows outside the virtual window have no gallery in the DOM yet.
+  const openQuestionImage = async (number, row, name) => {
+    await chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true }).click()
+    await verifyInlineImage(page, row, name)
+    return row.getAttribute("data-chat-message-id")
+  }
   const waitForIdle = () => page.waitForFunction(async id =>
     (await window.api.threads.get(id)).status === "idle", threadId, { timeout: 90_000 })
   const link = page.getByRole("button", { name: "关联为 Bot 任务", exact: true })
@@ -317,7 +323,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     await more.waitFor()
   }
   await associate("Image history work")
-  await verifyInlineImage(page, message, filename)
+  await openQuestionImage(1, message, filename)
 
   await page.getByRole("button", { name: "获取控制权", exact: true }).click()
   const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
@@ -337,13 +343,14 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
   await page.getByRole("button", { name: "确认解除", exact: true }).click()
   await link.waitFor()
-  await verifyInlineImage(page, workMessage, workFilename)
+  await openQuestionImage(3, workMessage, workFilename)
   await page.reload({ waitUntil: "domcontentloaded" })
   const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
   await page.getByText(saved.title, { exact: true }).first().click()
-  await verifyInlineImage(page, message, filename)
-  await verifyInlineImage(page, workMessage, workFilename)
-  const ids = await Promise.all([message, workMessage].map(row => row.getAttribute("data-chat-message-id")))
+  const ids = [
+    await openQuestionImage(1, message, filename),
+    await openQuestionImage(3, workMessage, workFilename)
+  ]
   assert.ok(ids.every(Boolean))
   const foreignResults = await page.evaluate(async ({ ids, workspacePath }) => {
     const api = window.api
@@ -359,8 +366,8 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   }, { ids, workspacePath })
   assert.deepEqual(foreignResults, [0, 0], "another thread cannot read these messages' image receipts")
   await associate("New work on the same conversation")
-  await verifyInlineImage(page, message, filename)
-  await verifyInlineImage(page, workMessage, workFilename)
+  await openQuestionImage(1, message, filename)
+  await openQuestionImage(3, workMessage, workFilename)
   console.log("Ordinary and work images survived link, unlink, reload and reassociation with cross-thread isolation")
 }
 
@@ -534,7 +541,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await app.evaluate(() => globalThis.attachmentQueueFixture.releaseStatus())
 
   await composer.fill("/browser")
-  await chat.getByRole("option", { name: /内置浏览器/ }).click()
+  await chat.getByRole("option", { name: /^内置浏览器(?:\s|$)/ }).click()
   await chat.getByRole("button", { name: "移除内置浏览器" }).waitFor()
   await sendImage("send-now.png", "First accepted image")
   await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length > 0)
@@ -549,7 +556,8 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }, workspacePath)
   assert.equal(accepted.total, 1)
   assert.deepEqual(accepted.files.map(file => file.filename), ["send-now.png"])
-  assert.match(accepted.message, /使用内置浏览器/)
+  assert.match(accepted.message, /^<builtin-browser-instructions>\n请使用 devclaw-in-app-browser 技能/)
+  assert.ok(accepted.message.includes("</builtin-browser-instructions>\nFirst accepted image"))
   await chat.locator('[data-chat-message-id="' + accepted.id + '"]').waitFor()
   await sending.waitFor({ state: "hidden" })
   assert.equal(await queue.count(), 0, "an acknowledged image is only shown in the transcript")
