@@ -1,7 +1,10 @@
 import type { TreeManifest } from "./filesystem"
 import { performStorageValidation, verifyHistoricalTrace, type ValidationRequest } from "./validate"
 
-async function runValidation(request: ValidationRequest, signal?: AbortSignal): Promise<void> {
+async function runValidation(
+  request: ValidationRequest,
+  signal?: AbortSignal
+): Promise<boolean | void> {
   signal?.throwIfAborted()
   if (process.versions.electron && process.type === "browser") {
     const factory = await import("./validation-worker?nodeWorker")
@@ -9,7 +12,7 @@ async function runValidation(request: ValidationRequest, signal?: AbortSignal): 
       name: "storage-migration-validation",
       workerData: request
     })
-    let result: { ok: boolean; error?: string } | undefined
+    let result: { ok: boolean; error?: string; mainHistoryConfirmed?: boolean } | undefined
     const cancel = () => {
       void worker.terminate()
     }
@@ -28,22 +31,32 @@ async function runValidation(request: ValidationRequest, signal?: AbortSignal): 
         signal?.addEventListener("abort", cancel, { once: true })
         if (signal?.aborted) cancel()
       })
+      signal?.throwIfAborted()
+      return result?.mainHistoryConfirmed
     } finally {
       signal?.removeEventListener("abort", cancel)
     }
   } else {
     // Node-only recovery fixtures have no Electron worker loader.
-    await performStorageValidation(request)
+    const result = await performStorageValidation(request)
+    signal?.throwIfAborted()
+    return result
   }
-  signal?.throwIfAborted()
 }
 
-export function verifyCleanupHistory(
+export async function verifyCleanupHistory(
   root: string,
   transaction: string,
   activeTransaction: string
-): Promise<void> {
-  return runValidation({ action: "verifyHistory", root, transaction, activeTransaction })
+): Promise<boolean> {
+  const result = await runValidation({
+    action: "verifyHistory",
+    root,
+    transaction,
+    activeTransaction
+  })
+  if (typeof result !== "boolean") throw new Error("活动数据集验证结果缺失，已保留旧副本")
+  return result
 }
 
 export async function validateCopiedDataset(

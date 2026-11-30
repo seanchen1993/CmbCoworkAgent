@@ -57,6 +57,7 @@ type Phase =
   | "released"
   | "cancelled"
 interface Journal {
+  releaseRetryCountVersion?: 1
   legacyRequirementsPromoted?: boolean
   version: 1
   id: string
@@ -627,8 +628,18 @@ export async function getReleasableStorageCopies(): Promise<
     if (j && j.id !== current.id && j.datasetId === current.datasetId) candidates.push(j)
   }
   return candidates
-    .filter((j) => j.phase === "completed" || (j.phase === "released" && j.remainingFiles))
-    .map(({ id, source, target, remainingFiles }) => ({ id, source, target, remainingFiles }))
+    .filter(
+      (j) => j.phase === "completed" ||
+        (j.phase === "released" && (j.releaseRetryCountVersion !== 1 || j.remainingFiles))
+    )
+    // Earlier releases counted only file-operation errors. Their zero is unknown until
+    // the next confirmed cleanup rechecks the source and target receipts.
+    .map(({ id, source, target, remainingFiles, phase, releaseRetryCountVersion }) => ({
+      id,
+      source,
+      target,
+      remainingFiles: phase === "released" && releaseRetryCountVersion !== 1 ? undefined : remainingFiles
+    }))
 }
 
 function releaseToken(j: Journal, file: FileEntry): string {
@@ -778,7 +789,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
       throw new Error("活动目录或旧副本身份已改变")
     }
     if (!loc.lastTransactionId) throw new Error("活动数据集缺少最近迁移的定位凭据")
-    await verifyCleanupHistory(loc.root, j.id, loc.lastTransactionId)
+    const mainHistoryConfirmed = await verifyCleanupHistory(loc.root, j.id, loc.lastTransactionId)
     const tree = await readReceipt(j)
     const canRelease = await targetEvidence(j, loc.root, loc.generation)
     const before = await statfs(j.source, { bigint: true })
@@ -809,6 +820,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
           if (await retainSourceFile(j, file)) {
             preservedFiles++
             unverifiedTargetFiles++
+            retryableFiles++
           }
           continue
         }
@@ -823,7 +835,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
     for (const [family, members] of families) {
       try {
         if ((await directoryIdentity(j.source)) !== j.sourceId) throw new Error("旧副本已改变")
-        let targetProven = true
+        let targetProven = family !== "cmbcoworkagent.sqlite" || mainHistoryConfirmed
         for (const member of members) {
           // Recover an interruption of the previous, single-file release protocol.
           if (await exists(join(j.source, releaseToken(j, member))))
@@ -840,7 +852,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
         )
         removedFiles += result.removed
         preservedFiles += result.kept
-        retryableFiles += result.retryable
+        retryableFiles += targetProven ? result.retryable : Math.max(result.retryable, result.kept)
         if (!targetProven) unverifiedTargetFiles += result.kept
       } catch {
         preservedFiles += members.length
@@ -849,6 +861,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
     }
     j.phase = "released"
     j.remainingFiles = retryableFiles
+    j.releaseRetryCountVersion = 1
     await writeJsonAtomic(path, j)
     const after = await statfs(j.source, { bigint: true })
     const releasedBytes = Math.max(

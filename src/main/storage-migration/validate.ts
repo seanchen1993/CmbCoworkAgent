@@ -17,7 +17,7 @@ import { isAdoptionHistoryColumn, migrateAdoptionHistory } from "./adoption-hist
 import { migratePreviewSources } from "./preview-sources"
 import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
-import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
+import { verifyPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
 import { designRecordConverter, isManagedDesignPath } from "./design-sessions"
 import {
@@ -687,9 +687,9 @@ export type ValidationRequest =
     }
   | { action: "verifyHistory"; root: string; transaction: string; activeTransaction: string }
 
-export async function performStorageValidation(request: ValidationRequest): Promise<void> {
+export async function performStorageValidation(request: ValidationRequest): Promise<boolean | void> {
   if (request.action === "verifyHistory")
-    return assertPublishedHistory(request.root, request.transaction, request.activeTransaction)
+    return verifyPublishedHistory(request.root, request.transaction, request.activeTransaction)
   await validateDataFiles(
     request.source,
     request.payload,
