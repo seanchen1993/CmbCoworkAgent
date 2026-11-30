@@ -12,7 +12,9 @@
 | `node tests/storage-settings-windows.spec.mjs` | 通过真实设置页统计用量、预览一条 Git 归档、取消清理，再确认清理。归档删除，旁边的受保护文件仍存在。 |
 | `node tests/storage-migration-windows.spec.mjs` | 旧桌面创建会话，通过 preload 发起迁移。维护进程启动发布用的校验 worker。新桌面读到原会话，新建会话只出现在目标主库。 |
 
-本机只有一块可用于测试的固定 NTFS 卷。历史目录离线场景通过重命名专用测试目录验证，不涉及真实用户资料。物理双盘环境的跨卷写入与拔盘恢复仍待验证。
+单卷开发机可通过临时移开目标目录验证启动恢复。跨卷验收在 GitHub Actions 的 **Build Electron App** 工作流中运行。选择待验收的开发分支及 `windows-and-linux` 平台，打开 **Storage relocation and offline recovery (Windows)** 作业查看结果。
+
+该作业在 Windows runner 上创建独立的固定 NTFS 虚拟磁盘。迁移后保留原盘副本、关闭桌面并卸载目标盘，再启动应用，检查是否进入恢复界面。重新挂载原磁盘后重试，核验会话正文、附件内容及新数据的实际落点。运行产物 `windows-storage-volume-<提交 SHA>` 包含卷的磁盘与分区 GUID、卸载及重挂记录、桌面断言结果和日志。这个场景覆盖应用关闭后目标卷掉线及重新启动，不覆盖写入中突然断电。
 
 桌面迁移脚本模拟了系统目录选择、确认按钮和重启调度。旧、新桌面和中间的维护进程各自启动。启动故障脚本单独拦截业务入口，以便确认发生错误时是否有机会打开数据库。
 
