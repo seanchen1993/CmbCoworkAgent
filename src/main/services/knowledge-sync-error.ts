@@ -10,10 +10,13 @@ const MESSAGES = {
   dns: "无法解析仓库或代理地址，请检查网络、企业内网连接及代理配置。",
   disk: "本机磁盘空间不足，请释放空间后重试。",
   localAccess: "无法读写本地知识库目录，请检查目录权限或文件是否被其他程序占用。",
+  pathLength:
+    "当前 Git 无法处理知识库路径长度，请在存储管理中选择同一磁盘上层级较浅的目录，迁移后重新同步。",
   unknown: "知识库更新失败，请稍后重试；持续失败时请联系维护人员。"
 }
 
 const ERROR_CODES: Record<string, string> = {
+  KNOWLEDGE_INCOMPLETE_CHECKOUT: "Git 未能完整检出知识库文件，请检查磁盘空间和本地路径后重新同步。",
   ETIMEDOUT: MESSAGES.timeout,
   ESOCKETTIMEDOUT: MESSAGES.timeout,
   ECONNREFUSED: MESSAGES.network,
@@ -28,9 +31,19 @@ const ERROR_CODES: Record<string, string> = {
   EBUSY: MESSAGES.localAccess
 }
 
+export function isKnowledgeGitPathError(error: unknown): boolean {
+  if (process.platform !== "win32" || !error || typeof error !== "object") return false
+  const details = error as { code?: string; stderr?: string }
+  return (
+    details.code === "ENAMETOOLONG" ||
+    /filename too long|['"]?\$GIT_DIR['"]? too big|文件名或扩展名太长/i.test(details.stderr ?? "")
+  )
+}
+
 /** Report only the first failure, using process codes before Git's fixed error messages. */
 export function formatKnowledgeSyncError(error: unknown): string {
   if (error instanceof AggregateError) return formatKnowledgeSyncError(error.errors[0])
+  if (isKnowledgeGitPathError(error)) return MESSAGES.pathLength
 
   const details = error && typeof error === "object" ? (error as Record<string, unknown>) : {}
   const code = String(details.code ?? "")
