@@ -5,6 +5,7 @@ import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import type { BotMessageMention } from "../../../shared/bots/contracts"
 import { parseBotInputFileIds } from "../../../shared/bots/input-files"
 import { readBtwReferences } from "../../../shared/btw-references"
+import { relocateManagedStoragePath, type RequirementStorageMove } from "../../../shared/requirement-storage-path"
 // Relative (not "@/") so this module stays importable from tsx unit tests, which
 // don't resolve the "@/" path alias for runtime values. skill-marker has no
 // imports of its own, so the chain stays alias-free.
@@ -22,6 +23,51 @@ import {
 // live (non-queued) send composes, so a drained draft is byte-identical to typing
 // and sending it directly.
 
+// Only the outer, composer-generated envelopes carry operational paths. File contents
+// (including examples of attachment tags), user prose and Bot receipt payloads are opaque.
+function relocateQueuedBlocks(blocks: string, moves: readonly RequirementStorageMove[]): string {
+  const relocateXml = (encoded: string) => {
+    const path = encoded
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&")
+    const next = relocateManagedStoragePath(path, moves)
+    return next === path
+      ? encoded
+      : next
+          .replace(/&/g, "&amp;")
+          .replace(/"/g, "&quot;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+  }
+  const envelope =
+    /\n\n<attachment filename="[^"]*"(?: media="image" slot="\d+" \/>|(?: input_id="[^"]*")?(?: path="([^"]*)")? type="[^"]*" size="\d+"(?: truncated="true")?>\n[\s\S]*?\n<\/attachment>)/gy
+  let offset = 0
+  let result = ""
+  while (offset < blocks.length) {
+    const part = envelope.exec(blocks)
+    if (!part) return blocks
+    result += part[1]
+      ? part[0].replace(/ path="[^"]*"/, () => ' path="' + relocateXml(part[1]) + '"')
+      : part[0]
+    offset = envelope.lastIndex
+  }
+  return result
+}
+
+function relocateQueuedSkill(block: string, moves: readonly RequirementStorageMove[]): string {
+  const skill = parseSkillUseBlock(block)
+  if (!skill || skill.rest) return block
+  const updated = relocateManagedStoragePath(skill.skillPath, moves)
+  if (updated === skill.skillPath) return block
+  const encoded = updated.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  return block.replace(
+    /<path>[^<>]*<\/path>(?=\s*<\/CMBDEVCLAW-SKILL-USE-V1>\s*$)/,
+    () => "<path>" + encoded + "</path>"
+  )
+}
+
 export function getQueuedModelContent(
   message: QueuedMessage,
   browserTarget: "workbench" | "bot" = "workbench"
@@ -30,14 +76,32 @@ export function getQueuedModelContent(
   const text =
     message.builtinBrowser && browserTarget === "bot"
       ? `${BOT_BROWSER_PROMPT_PREFIX}${message.text}`
-      : formatBuiltinBrowserTransportMessage(message.text, !workbenchReply && message.builtinBrowser === true)
-  const primary = `${text}${message.attachmentModelBlocks ?? ""}`.trim()
-  const content = [primary, message.skillBlock].filter((part) => part && part.trim()).join("\n\n")
+      : formatBuiltinBrowserTransportMessage(
+          message.text,
+          !workbenchReply && message.builtinBrowser === true
+        )
+  const moves =
+    browserTarget === "workbench" &&
+    !message.imageDelivery?.frozen &&
+    (message.attachmentModelBlocks || message.skillBlock) &&
+    typeof window !== "undefined"
+      ? (window.api?.storageManagement?.requirementMoves?.() ?? [])
+      : []
+  const attachments = message.attachmentModelBlocks ?? ""
+  const primary =
+    `${text}${moves.length ? relocateQueuedBlocks(attachments, moves) : attachments}`.trim()
+  const skill =
+    moves.length && message.skillBlock
+      ? relocateQueuedSkill(message.skillBlock, moves)
+      : message.skillBlock
+  const content = [primary, skill].filter((part) => part && part.trim()).join("\n\n")
   if (!message.botReplyTo) return content
   const quoted = formatBotMessageReply(content, message.botReplyTo, browserTarget)
   // The workbench browser prefix stays outermost. The quote is only model
   // context here; this path cannot issue a Bot reply receipt.
-  return workbenchReply ? formatBuiltinBrowserTransportMessage(quoted, message.builtinBrowser === true) : quoted
+  return workbenchReply
+    ? formatBuiltinBrowserTransportMessage(quoted, message.builtinBrowser === true)
+    : quoted
 }
 
 export function getQueuedDisplayContent(message: QueuedMessage, includeWorkbenchReply = false): string {

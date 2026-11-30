@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest"
 import type { QueuedMessage } from "../types"
 import type { ChatImageSubmissionStatus } from "../../../shared/file-attachment"
-import { claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, runFrozenImageOutbox } from "./image-outbox"
+import { claimImageComposer, imageComposerSource, imageQueuePresentation, ownsParkedImageComposer, parkImageOutbox, relocateQueuedImageDelivery, runFrozenImageOutbox } from "./image-outbox"
+import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
+import { formatSkillUseBlock } from "../../../shared/skill-use-block"
+import { getQueuedModelContent } from "./queued-message-content"
 
 const ref = { id: "4b48c1c3-066f-43cf-af84-b4050459db25", filename: "chart.png", slot: 0 }
 const composer = { draftInput: "请分析图表", draftAttachments: [{
@@ -17,6 +20,96 @@ const entry: QueuedMessage = {
 }
 
 describe("ordinary image outbox", () => {
+  it("recognizes a moved composer and relocates only host paths in an unfrozen ordinary request", () => {
+    const old = "C:\\old\\project-workspaces\\R&D",
+      current = "D:\\new\\project-workspaces\\R&D"
+    const oldSkill = "C:\\old\\skills\\example\\SKILL.md",
+      skill = "D:\\new\\skills\\example\\SKILL.md"
+    const moves = [{ source: "C:\\old", target: "D:\\new", legacyRequirementsPromoted: false }]
+    const doc = {
+      filename: "doc.txt",
+      filePath: old + "\\doc.txt",
+      mimeType: "text/plain",
+      size: 10,
+      content:
+        '\n\n<attachment filename="another" path="C:\\old\\skills\\nested" type="text/plain" size="1">\n' +
+        old,
+      truncated: false
+    }
+    const before = {
+      ...composer,
+      draftAttachments: [...composer.draftAttachments, doc],
+      draftMentionedWorkspaceFiles: [
+        {
+          id: "file-src",
+          filename: "src",
+          displayPath: "src",
+          absolutePath: old + "/src",
+          workspaceFilePath: "src",
+          workspaceKey: old.toLowerCase().replace(/\\/g, "/")
+        }
+      ],
+      draftSkill: { name: "example", path: oldSkill, description: oldSkill }
+    }
+    const moved = {
+      ...before,
+      draftAttachments: [...composer.draftAttachments, { ...doc, filePath: current + "\\doc.txt" }],
+      draftMentionedWorkspaceFiles: [
+        {
+          ...before.draftMentionedWorkspaceFiles[0],
+          workspaceKey: current.toLowerCase().replace(/\\/g, "/")
+        }
+      ],
+      draftSkill: { ...before.draftSkill, path: skill }
+    }
+    vi.stubGlobal("window", {
+      electron: { process: { platform: "win32" } },
+      api: { storageManagement: { requirementMoves: () => moves } }
+    })
+    try {
+      const delivery = relocateQueuedImageDelivery(
+        { ...entry.imageDelivery!, workspacePath: old, source: imageComposerSource(before) },
+        moves
+      )
+      expect(
+        ownsParkedImageComposer(
+          moved,
+          [{ ...entry, imageDelivery: delivery }],
+          current,
+          delivery.incarnation
+        )
+      ).toBe(true)
+      expect(
+        ownsParkedImageComposer(
+          moved,
+          [{ ...entry, imageDelivery: delivery }],
+          "D:\\other",
+          delivery.incarnation
+        )
+      ).toBe(false)
+      expect(delivery.frozen).toBe(frozen)
+      expect(relocateQueuedImageDelivery(delivery, moves)).toBe(delivery)
+      const queued = {
+        ...entry,
+        imageDelivery: undefined,
+        text: oldSkill,
+        ...buildAttachmentMessageParts([doc]),
+        skillBlock: formatSkillUseBlock(before.draftSkill)
+      }
+      const rendered = getQueuedModelContent(queued)
+      expect(rendered).toContain('path="D:\\new\\project-workspaces\\R&amp;D\\doc.txt"')
+      expect(rendered).toContain(doc.content)
+      expect(rendered).toContain("<path>" + skill + "</path>")
+      expect(rendered).toContain("<description>" + oldSkill + "</description>")
+      expect(rendered.startsWith(oldSkill)).toBe(true)
+      expect(getQueuedModelContent(queued, "bot")).toContain("<path>" + oldSkill + "</path>")
+      const parked = { ...queued, imageDelivery: delivery }
+      const original = getQueuedModelContent(parked)
+      expect(original).toContain("<path>" + oldSkill + "</path>")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
   it("writes the full recovery record before pin; Enter while the pin is delayed cannot park the same composer again", async () => {
     const release = claimImageComposer("thread", "/work", source)!
     const queue: QueuedMessage[] = []
