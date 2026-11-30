@@ -625,6 +625,69 @@ describe("offline storage migration", () => {
     }
   }, 60_000)
 
+  it("preserves an unreadable hook registry that the normal hook loader treats as empty", async () => {
+    const name = "trusted-workspace-hooks.json"
+    const stale = "{incomplete"
+    await writeFile(join(state.source, name), stale)
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(state.active, name), "utf8")).toBe(stale)
+  }, 60_000)
+
+  it("recovers Harness workspaces and literal titles and requires fresh trust for copied hooks", async () => {
+    const subdir = join("project-workspaces", "repo")
+    const workspace = join(state.source, subdir)
+    const targetWorkspace = join(parent, "CmbCoworkAgentData", subdir)
+    await mkdir(workspace, { recursive: true })
+    const title = "检查 " + join(state.source, "logs")
+    const db = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    try {
+      db.prepare("UPDATE threads SET metadata=?").run(JSON.stringify({
+        title, requirementTitle: title, requirementSourceName: title, workspacePath: workspace
+      }))
+    } finally { db.close() }
+    const grant = { fileHashes: { "hook.json": "abcd" }, trustedAt: new Date(0).toISOString() }
+    const external = join(temp, "external")
+    const trustFile = "trusted-workspace-hooks.json"
+    await writeFile(join(state.source, trustFile), JSON.stringify({
+      [workspace]: grant, [targetWorkspace]: grant, [external]: grant
+    }))
+    const mapping = { deployUnitIdMapping: "m1", deployUnitId: "backend", localRepoPath: workspace }
+    const feature = {
+      projectId: "project", featureId: "feature", selectedDeployUnitMappings: [mapping],
+      sessionWorkspace: { source: "directory", path: workspace }
+    }
+    for (const version of [1, 2]) {
+      const suffix = version === 1 ? ".json" : ".v2.json"
+      const mappings = version === 1 ? [mapping] : [{ ...mapping, repositoryPaths: [
+        { pathId: "p1", localRepoPath: workspace }, { pathId: "p2", localRepoPath: external }
+      ] }]
+      await writeFile(join(state.source, "harness-board-features" + suffix), JSON.stringify({ version, bindings: [feature] }))
+      await writeFile(join(state.source, "harness-deployUnitId-mapping" + suffix), JSON.stringify({ version, mappings }))
+    }
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const read = async (name: string) => JSON.parse(await readFile(join(state.active, name), "utf8"))
+    expect(await read(trustFile)).toEqual({ [external]: grant })
+    for (const suffix of [".json", ".v2.json"]) {
+      const { bindings } = await read("harness-board-features" + suffix)
+      expect(bindings[0].sessionWorkspace.path).toBe(targetWorkspace)
+      expect(bindings[0].selectedDeployUnitMappings[0].localRepoPath).toBe(targetWorkspace)
+    }
+    expect((await read("harness-deployUnitId-mapping.json")).mappings[0].localRepoPath).toBe(targetWorkspace)
+    expect((await read("harness-deployUnitId-mapping.v2.json")).mappings[0].repositoryPaths).toEqual([
+      { pathId: "p1", localRepoPath: targetWorkspace }, { pathId: "p2", localRepoPath: external }
+    ])
+    const { parseFeatureV2 } = await import("../harness-board/config-v2")
+    expect(parseFeatureV2(await read("harness-board-features.v2.json")).bindings[0].sessionWorkspace)
+      .toEqual({ source: "directory", path: targetWorkspace })
+    const moved = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), { readOnly: true })
+    try {
+      expect(JSON.parse(String(moved.prepare("SELECT metadata FROM threads").get()?.metadata)))
+        .toEqual({ title, requirementTitle: title, requirementSourceName: title, workspacePath: targetWorkspace })
+    } finally { moved.close() }
+  }, 60_000)
+
   it("remaps a managed thread workspace and its history key while preserving incarnation", async () => {
     const ws = join(state.source, "bots", "workspaces", "b")
     await mkdir(ws, { recursive: true })

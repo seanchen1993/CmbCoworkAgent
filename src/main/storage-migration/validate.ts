@@ -312,6 +312,10 @@ function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
   const record = JSON.parse(raw) as Record<string, unknown>
   let modified = false
   for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string" && [
+      "title", "requirementTitle", "requirementId", "requirementSystem", "requirementSourceType",
+      "requirementSourceName"
+    ].includes(key)) continue
     if (typeof value === "string" && simplePathFields.has(key)) {
       const updated = refs.path(value, key)
       if (updated !== value) {
