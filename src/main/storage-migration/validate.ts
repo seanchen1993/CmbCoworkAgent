@@ -272,6 +272,33 @@ export function publishedNameResolver(
   return (name) => publishedName(name, renames)
 }
 
+/** The product-mode thread stores this association independently of the requirement index. */
+function convertRequirementDevelopment(value: Record<string, unknown>, refs: ReferenceMap): boolean {
+  let changed = false
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "requirementFilePath" && typeof item === "string") {
+      const path = refs.historyPath(item)
+      if (path !== item) {
+        value[key] = path
+        changed = true
+      }
+    } else if (key === "prototypeFilePaths" && Array.isArray(item) && item.every(path => typeof path === "string")) {
+      const paths = item.map(path => refs.historyPath(path))
+      if (paths.some((path, index) => path !== item[index])) {
+        value[key] = paths
+        changed = true
+      }
+    } else if (
+      key !== "requirementId" &&
+      !(key === "requirementTitle" && typeof item === "string") &&
+      refs.hasOldRoot(JSON.stringify(item))
+    ) {
+      throw new Error("需求开发会话含尚未识别的托管路径字段：" + key)
+    }
+  }
+  return changed
+}
+
 function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
   if (!refs.hasOldRoot(raw)) return raw
   const record = JSON.parse(raw) as Record<string, unknown>
@@ -283,6 +310,9 @@ function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
         record[key] = updated
         modified = true
       }
+    } else if (key === "requirementDevelopment" && value && typeof value === "object" &&
+      "requirementId" in value && typeof value.requirementId === "string") {
+      if (convertRequirementDevelopment(value as Record<string, unknown>, refs)) modified = true
     } else if (value !== null && refs.hasOldRoot(JSON.stringify(value))) {
       throw new Error("会话元数据含尚未识别的托管路径字段：" + key)
     }

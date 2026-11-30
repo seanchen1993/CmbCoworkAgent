@@ -578,6 +578,53 @@ describe("offline storage migration", () => {
     expect(await readFile(join(history(state.active), "record"), "utf8")).toBe("original")
   }, 60_000)
 
+  it("reopens the persisted product-development association after promoting legacy requirements", async () => {
+    const prd = join("designworkbench", "requirements", "req-7-title", "prd", "a.md")
+    const prototype = join("design-workspace", "versions", "a.html")
+    for (const name of [prd, prototype]) {
+      await mkdir(dirname(join(state.source, name)), { recursive: true })
+      await writeFile(join(state.source, name), name)
+    }
+    const metadata = {
+      workspacePath: temp,
+      requirementDevelopment: {
+        requirementId: "req-7",
+        requirementTitle: "历史记录 " + state.source,
+        requirementFilePath: join(state.source, prd),
+        prototypeFilePaths: [join(state.source, prototype), join(temp, "external.html")],
+        functionCount: 1,
+        hasPrototype: true
+      }
+    }
+    const path = join(state.source, "cmbcoworkagent.sqlite")
+    const sourceDb = new DatabaseSync(path)
+    try {
+      sourceDb.prepare("UPDATE threads SET metadata=? WHERE thread_id=?").run(JSON.stringify(metadata), "old-1")
+    } finally {
+      sourceDb.close()
+    }
+    await copyFile(path, path + ".bak")
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    await rename(state.source, join(temp, "offline"))
+    for (const suffix of ["", ".bak"]) {
+      const db = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite" + suffix), { readOnly: true })
+      try {
+        const row = db.prepare("SELECT metadata FROM threads WHERE thread_id=?").get("old-1")
+        const saved = JSON.parse(String(row?.metadata))
+        expect(saved).toEqual({ ...metadata, requirementDevelopment: {
+          ...metadata.requirementDevelopment,
+          requirementFilePath: join(state.active, "requirements", "req-7-title", "prd", "a.md"),
+          prototypeFilePaths: [join(state.active, prototype), join(temp, "external.html")]
+        } })
+        expect(await readFile(saved.requirementDevelopment.requirementFilePath, "utf8")).toBe(prd)
+        expect(await readFile(saved.requirementDevelopment.prototypeFilePaths[0], "utf8")).toBe(prototype)
+      } finally {
+        db.close()
+      }
+    }
+  }, 60_000)
+
   it("remaps a managed thread workspace and its history key while preserving incarnation", async () => {
     const ws = join(state.source, "bots", "workspaces", "b")
     await mkdir(ws, { recursive: true })
