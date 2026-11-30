@@ -1,5 +1,9 @@
-import type { DesignUrlImportApi } from "../shared/design-url-import"
+import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
+import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitGraphPage } from "../shared/git-graph"
+import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
+import type { DesignUrlImportApi } from "../shared/design-url-import"
 import type { DesignSessionApi, DesignSessionChange, DesignSessionSnapshot } from "../shared/managed-design-session"
 import type {
   DesignArtifactPackageRef,
@@ -41,7 +45,6 @@ import type {
   PersonalEfficiencyData,
   PersonalEfficiencyFilters
 } from "../shared/personal-efficiency"
-import type { GitGraphPage } from "../shared/git-graph"
 import type {
   ManagedRunSchedule,
   ManagedRunScheduleInput,
@@ -176,7 +179,9 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
-  AttachmentGrantParseRequest
+  AttachmentGrantParseRequest,
+  WorkspaceChatImageRequest, ChatImageOwnerRequest, ChatImageStatusRequest, ChatImageSubmissionStatus,
+  DraftAttachmentImage, DraftChatImageRequest
 } from "../shared/file-attachment"
 import type { ParsedAttachment } from "../main/file-parser"
 import type { SkillPreviewGrantRequest, SkillPreviewGrantResult } from "../shared/skill-preview"
@@ -256,6 +261,8 @@ import {
 } from "../shared/harness-board-types"
 import type {
   ProjectMetricFilters,
+  ProjectMetricGroup,
+  ProjectMetricGroupOptions,
   ProjectMetricListOptions,
   ProjectMetricOverviewData,
   ProjectMetricTrendFilters
@@ -652,7 +659,8 @@ const api = {
       modelId?: string,
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
-      userMessageId?: string
+      userMessageId?: string,
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
     ): (() => void) => {
       const ambientChannel = command
         ? `agent:stream:${threadId}`
@@ -685,7 +693,8 @@ const api = {
           modelId,
           agentMode,
           coordinatorInternalNotification,
-          userMessageId
+          userMessageId,
+          chatImages
         })
       }
 
@@ -1066,6 +1075,16 @@ const api = {
     close: (id: string): Promise<void> => ipcRenderer.invoke("btw:close", id)
   },
   threads: {
+    onChatProjectChanged: (callback: (change: ChatProjectChange) => void): (() => void) => {
+      const listener = (_: Electron.IpcRendererEvent, change: ChatProjectChange) => callback(change)
+      ipcRenderer.on("threads:chatProjectChanged", listener)
+      return () => ipcRenderer.removeListener("threads:chatProjectChanged", listener)
+    },
+    workspaceProjects: (): Promise<Record<string, ChatProject>> => ipcRenderer.invoke("threads:workspaceProjects"),
+    setWorkspaceProject: (path: string, project: ChatProject | null): Promise<void> =>
+      ipcRenderer.invoke("threads:setWorkspaceProject", path, project),
+    setChatProject: (id: string, project: ChatProject | null): Promise<void> =>
+      ipcRenderer.invoke("threads:setChatProject", id, project),
     searchEnabled: process.env.CMB_DISABLE_THREAD_SEARCH !== "1",
     searchStart: (request: ThreadSearchStartRequest): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-start", request),
     searchContinue: (cursor: string): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-continue", cursor),
@@ -1110,8 +1129,8 @@ const api = {
     ): Promise<Thread | null> => {
       return ipcRenderer.invoke("threads:get", threadId, options)
     },
-    create: (metadata?: Record<string, unknown>): Promise<Thread> => {
-      return ipcRenderer.invoke("threads:create", metadata)
+    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject): Promise<Thread> => {
+      return ipcRenderer.invoke("threads:create", metadata, newWorkspaceProject)
     },
     fork: (params: ThreadForkParams): Promise<ThreadForkResponse> => {
       return ipcRenderer.invoke("threads:fork", params)
@@ -1549,6 +1568,7 @@ const api = {
       return ipcRenderer.invoke("models:setCustomConfig", config) as Promise<void>
     },
     upsertCustomConfig: (config: {
+      inputModalities?: ("text" | "image")[]
       id?: string
       name: string
       baseUrl: string
@@ -1631,6 +1651,23 @@ const api = {
       }>
     }
   },
+  turnFiles: {
+    onRecovered: (callback) => {
+      const handler = () => callback()
+      ipcRenderer.on("turnFiles:recovered", handler)
+      return () => { ipcRenderer.removeListener("turnFiles:recovered", handler) }
+    },
+    summaries: (thread, messageIds) => ipcRenderer.invoke("turnFiles:summaries", thread, messageIds),
+    files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
+    fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
+    workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),
+    workspaceStatusPathSpellings: (thread, paths) => ipcRenderer.invoke("turnFiles:workspaceStatusPathSpellings", thread, paths),
+    workspaceLfsStatus: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "lfs", request),
+    cancelStatusFilter: (thread, request) => ipcRenderer.invoke("turnFiles:cancelStatusFilter", thread, request),
+    patch: (thread, turn, id) => ipcRenderer.invoke("turnFiles:patch",thread,turn,id),
+    preview: (thread, turn) => ipcRenderer.invoke("turnFiles:preview",thread,turn),
+    rewind: (thread, turn) => ipcRenderer.invoke("turnFiles:rewind",thread,turn)
+  } satisfies import("../shared/turn-file-changes").TurnFilesApi,
   workspace: {
     get: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:get", threadId)
@@ -1859,14 +1896,16 @@ const api = {
         error?: string
       }>
     },
+    listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
+      ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
     getGitPanelMeta: (
       threadId: string,
-      options?: {
-        worktreePath?: string
+      options?: GitPanelOperationOptions & {
         includeSummary?: boolean
+        refreshHead?: boolean
         includePushability?: boolean
       }
-    ): Promise<{
+    ): Promise<GitPanelSnapshot & {
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
@@ -1874,12 +1913,14 @@ const api = {
       changedFilesTotal?: number
       hasPendingDiff: boolean
       hasPushableCommit: boolean
+      panelCardNumber?: string
       pendingCommits?: Array<{ hash: string; message: string; date: string }>
       trackedFiles?: string[]
+      repositoryRoots?: string[]
       worktreeBranch?: string | null
       error?: string
     }> => {
-      return ipcRenderer.invoke("workspace:getGitPanelMeta", { threadId, options }) as Promise<{
+      return ipcRenderer.invoke("workspace:getGitPanelMeta", { threadId, options }) as Promise<GitPanelSnapshot & {
         success: boolean
         isWorktree: boolean
         isGitRepo?: boolean
@@ -1887,22 +1928,28 @@ const api = {
         changedFilesTotal?: number
         hasPendingDiff: boolean
         hasPushableCommit: boolean
+        panelCardNumber?: string
         pendingCommits?: Array<{ hash: string; message: string; date: string }>
         trackedFiles?: string[]
+        repositoryRoots?: string[]
         worktreeBranch?: string | null
         error?: string
       }>
     },
     getGitPanelDiffs: (
       threadId: string,
-      options?: {
+      options?: GitPanelOperationOptions & {
         includeDiffs?: boolean
         includeChangedFiles?: boolean
         statusUntrackedMode?: "all" | "normal" | "no"
         visibleFileLimit?: number
-        worktreePath?: string
+        commitBindingVersion?: string
+        includeCommitTarget?: boolean
       }
-    ): Promise<{
+    ): Promise<GitPanelSnapshot & {
+      commitPreviewRevision?: string
+      unavailableFileCount?: number
+      commitPreviewTarget?: { root: string; scope: string; branch: string }
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
@@ -1925,7 +1972,10 @@ const api = {
       suggestedCommitMessage?: string
       error?: string
     }> => {
-      return ipcRenderer.invoke("workspace:getGitPanelDiffs", { threadId, options }) as Promise<{
+      return ipcRenderer.invoke("workspace:getGitPanelDiffs", { threadId, options }) as Promise<GitPanelSnapshot & {
+        commitPreviewRevision?: string
+        unavailableFileCount?: number
+        commitPreviewTarget?: { root: string; scope: string; branch: string }
         success: boolean
         isWorktree: boolean
         isGitRepo?: boolean
@@ -1952,7 +2002,10 @@ const api = {
     getGitPanelFileDiff: (
       threadId: string,
       filePath: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions & {
+        commitBindingVersion?: string
+        commitPreviewRevision?: string
+      }
     ): Promise<{
       success: boolean
       isWorktree: boolean
@@ -1994,7 +2047,7 @@ const api = {
       threadId: string,
       targetPath: string,
       kind: "file" | "directory",
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{
       success: boolean
       entry?: string
@@ -2135,8 +2188,8 @@ const api = {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: { worktreePath?: string; agentInitiated?: boolean }
-    ): Promise<{ success: boolean; error?: string }> => {
+      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
+    ): Promise<{ success: boolean; error?: string; warning?: string }> => {
       return ipcRenderer.invoke("workspace:commitWorktree", {
         threadId,
         message,
@@ -2145,11 +2198,12 @@ const api = {
       }) as Promise<{
         success: boolean
         error?: string
+        warning?: string
       }>
     },
     pushWorktree: (
       threadId: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{
       success: boolean
       autoCommitted?: boolean
@@ -2173,7 +2227,7 @@ const api = {
     },
     pullWorktree: (
       threadId: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{ success: boolean; detail?: string; error?: string }> => {
       return ipcRenderer.invoke("workspace:pullWorktree", { threadId, options }) as Promise<{
         success: boolean
@@ -2184,7 +2238,7 @@ const api = {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> => {
       return ipcRenderer.invoke("workspace:rejectWorktreeChanges", {
         threadId,
@@ -2199,7 +2253,7 @@ const api = {
     rejectWorktreeFile: (
       threadId: string,
       filePath: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ): Promise<{ success: boolean; error?: string }> => {
       return ipcRenderer.invoke("workspace:rejectWorktreeFile", {
         threadId,
@@ -2273,6 +2327,16 @@ const api = {
     }
   },
   file: {
+    readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
+      ipcRenderer.invoke("workspace:readDraftChatImage", request),
+    readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>
+      ipcRenderer.invoke("workspace:readMessageChatImages", request),
+    updateImageOwners: (request: ChatImageOwnerRequest): Promise<void> =>
+      ipcRenderer.invoke("workspace:updateChatImageOwners", request),
+    chatImageSubmissionStatus: (request: ChatImageStatusRequest): Promise<ChatImageSubmissionStatus> =>
+      ipcRenderer.invoke("workspace:chatImageSubmissionStatus", request),
+    attachWorkspaceImage: (request: WorkspaceChatImageRequest): Promise<ParsedAttachment> =>
+      ipcRenderer.invoke("workspace:attachChatImage", request),
     parseSelected: (
       request: AttachmentGrantParseRequest
     ): Promise<{
@@ -2875,6 +2939,18 @@ const api = {
       }
     }
   },
+  taskCommitBinding: {
+    onChanged: (callback) => {
+      const handler = (_: unknown, threadId: string): void => callback(threadId)
+      ipcRenderer.on("taskCommitBinding:changed", handler)
+      return () => { ipcRenderer.removeListener("taskCommitBinding:changed", handler) }
+    },
+    read: (threadId) => ipcRenderer.invoke("taskCommitBinding:read", threadId),
+    open: (threadId) => ipcRenderer.invoke("taskCommitBinding:open", threadId),
+    choose: (token) => ipcRenderer.invoke("taskCommitBinding:choose", token),
+    save: (token, card, roots) => ipcRenderer.invoke("taskCommitBinding:save", token, card, roots),
+    revoke: (token) => ipcRenderer.invoke("taskCommitBinding:revoke", token)
+  } satisfies TaskCommitBindingApi,
   autoCommit: {
     getSettings: (): Promise<AgentAutoCommitSettings> =>
       ipcRenderer.invoke("autoCommit:getSettings") as Promise<AgentAutoCommitSettings>,
@@ -4083,12 +4159,16 @@ const api = {
       ipcRenderer.invoke("dashboard:knowledgeCommitRate", range, opts),
     efficiency: (
       range: { from: string; to: string },
-      opts?: { upperOrgLv1?: string | string[] | null } & EfficiencyPluginFilter
+      opts?: {
+        upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
+        factRefreshKey?: number
+      } & EfficiencyPluginFilter
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:efficiency", range, opts),
     projectMetricGroupOptions: (
-      filters: Pick<ProjectMetricFilters, "range" | "upperOrgLv1">
-    ): Promise<{ success: boolean; data?: string[]; error?: string }> =>
+      filters: ProjectMetricGroupOptions
+    ): Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectMetricGroupOptions", filters),
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
@@ -4100,6 +4180,10 @@ const api = {
       options?: PersonalEfficiencyExportOptions
     ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
       ipcRenderer.invoke("dashboard:personalEfficiencyExport", filters, options),
+    projectMetricIndicatorExport: (
+      filters: ProjectMetricFilters
+    ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
+      ipcRenderer.invoke("dashboard:projectMetricIndicatorExport", filters),
     projectMetricOverview: (
       filters: ProjectMetricFilters
     ): Promise<{ success: boolean; data?: ProjectMetricOverviewData; error?: string }> =>
@@ -4289,6 +4373,8 @@ const api = {
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:userList", range, options),
+    userGenerationSplit: (sapId: string, range: { from: string; to: string }): Promise<{ success: boolean; data?: UserGenerationSplit; error?: string }> =>
+      ipcRenderer.invoke("dashboard:userGenerationSplit", sapId, range),
     userDetail: (
       sapId: string,
       range: { from: string; to: string },
@@ -5406,14 +5492,15 @@ const api = {
   },
   gitPanel: {
     getCommitHistory: (
-      threadId: string
+      threadId: string,
+      options?: GitPanelOperationOptions
     ): Promise<{
       success: boolean
       projectPath: string | null
       records: GitCommitHistoryRecord[]
       error?: string
     }> =>
-      ipcRenderer.invoke("git-panel:getCommitHistory", { threadId }) as Promise<{
+      ipcRenderer.invoke("git-panel:getCommitHistory", { threadId, options }) as Promise<{
         success: boolean
         projectPath: string | null
         records: GitCommitHistoryRecord[]

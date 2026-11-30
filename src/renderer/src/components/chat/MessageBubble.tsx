@@ -30,7 +30,8 @@ import {
   ChatFoldedToolCallsContext,
   ChatToolPresentationContext,
   ChatMessagePresentationContext,
-  ChatUserTextPresentationContext
+  ChatUserTextPresentationContext,
+  ChatUserImagePresentationContext
 } from "./chat-presentation-context"
 import { BotMessageActions } from "@/components/bots/BotMessageActions"
 import { BotDeliveredFiles } from "@/components/bots/BotDeliveredFile"
@@ -349,6 +350,7 @@ interface ToolResultInfo {
 }
 
 interface MessageBubbleProps {
+  fileCard?: React.ReactElement
   messageGeneration?: number
   messageRevision?: number
   searchLocation?: import("../../../../shared/chat-search-types").ChatSearchLocation
@@ -379,6 +381,7 @@ interface MessageBubbleProps {
 const USER_MESSAGE_COLLAPSED_MAX_PX = 260
 
 function MessageBubbleImpl({
+  fileCard,
   messageGeneration = 0,
   messageRevision = 0,
   message,
@@ -417,6 +420,7 @@ function MessageBubbleImpl({
   const foldedToolCalls = useContext(ChatFoldedToolCallsContext)
   const presentTool = useContext(ChatToolPresentationContext)
   const presentMessage = useContext(ChatMessagePresentationContext)
+  const presentUserImages = useContext(ChatUserImagePresentationContext)
   const presentUserText = useContext(ChatUserTextPresentationContext)
   const [collapsedTools, setCollapsedTools] = useState<Set<string>>(new Set())
   const [collapsedHtmlTools, setCollapsedHtmlTools] = useState<Set<string>>(new Set())
@@ -864,10 +868,10 @@ function MessageBubbleImpl({
 
   // Don't render if there's no content and no tool calls
   const presentedMessage = presentMessage?.(message)
-  if (presentedMessage) return <>{presentedMessage}</>
+  if (presentedMessage) return <>{presentedMessage}{fileCard}</>
 
   if (!content && !hasToolCalls && !reasoningText) {
-    return null
+    return fileCard ?? null
   }
 
   const hasDeliveredFiles = presentation === "bot" && message.tool_calls?.some((call, index) => {
@@ -927,6 +931,7 @@ function MessageBubbleImpl({
                 : "bg-primary/10"
             )}
           >
+            {presentUserImages?.(message)}
             {staticReply && (
               <div className="bot-group-reply-preview" aria-label="原消息引用">
                 <Reply size={14} />
@@ -1529,6 +1534,7 @@ function MessageBubbleImpl({
               )}
           </div>
         )}
+        {fileCard}
         {!content && botAssistantActions}
         {shouldShowAssistantActions && presentation !== "bot" && (
           <div
@@ -1631,6 +1637,7 @@ function areMessageBubblePropsEqual(
   next: Readonly<MessageBubbleProps>
 ): boolean {
   return (
+    previous.fileCard === next.fileCard &&
     areMessageRenderFieldsEqual(previous.message, next.message) &&
     (previous.message === next.message ||
       getAssistantStartTime(previous.message) === getAssistantStartTime(next.message)) &&

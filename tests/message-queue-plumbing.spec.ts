@@ -574,13 +574,13 @@ function testClearOnEveryRunExit(): void {
   assertSourceOrder(
     foregroundDeleteBody,
     "controller.abort()",
-    "waitForReplacedRunToSettle(threadId)",
+    "waitForReplacedRunToSettle(threadId, physicalSettlement)",
     "thread deletion aborts and bounded-waits for its foreground run"
   )
   assertSourceOrder(
     foregroundDeleteBody,
     "LocalSandbox.cancelBackgroundTasksWithin(",
-    "if (!controller) return (await shellSettlement)",
+    "if (!controller && !physicalSettlement) return (await shellSettlement)",
     "thread deletion waits for detached Bash even when no foreground run is active"
   )
   assertSourceOrder(
@@ -684,8 +684,9 @@ function testClearOnEveryRunExit(): void {
 
 function testInvokeWiresBoundedCheckpointRecoveryThroughSettlementFence(): void {
   const replacementStart = agentIpc.indexOf("const replacement = await withThreadRunMutationLock")
-  assert(replacementStart >= 0, "new invoke replacement block exists")
-  const replacementBody = agentIpc.slice(replacementStart, replacementStart + 5000)
+  const replacementEnd = agentIpc.indexOf('if ("startRejectedDuringShutdown" in replacement)', replacementStart)
+  assert(replacementStart >= 0 && replacementEnd > replacementStart, "new invoke replacement block exists")
+  const replacementBody = agentIpc.slice(replacementStart, replacementEnd)
 
   assertIncludes(
     replacementBody,
@@ -706,6 +707,12 @@ function testInvokeWiresBoundedCheckpointRecoveryThroughSettlementFence(): void 
       settlementWaitOffset > abortOffset &&
       replacementBody.slice(abortOffset, settlementWaitOffset).includes("\n            }"),
     "invoke waits for a still-registered settlement even after its controller was released"
+  )
+  const publicationOffset = replacementBody.indexOf("activeRuns.set(threadId, nextAbortController)")
+  assert(
+    publicationOffset > settlementWaitOffset &&
+      replacementBody.slice(settlementWaitOffset, publicationOffset).includes("rejectClosedSideThread(threadId, window, channel)"),
+    "invoke rechecks the side conversation after waiting and before publishing its next controller"
   )
   assertIncludes(
     replacementBody,
@@ -1674,8 +1681,15 @@ function testStreamTranscriptBuffersArePhysicalRunScoped(): void {
   assertSourceOrder(
     cancelBody,
     "flushPendingStreamTranscriptMessages(threadId, activeRunToken)",
-    "controller.abort()",
+    "stopDesktopRun(controller)",
     "explicit cancel also persists already-rendered chunks before aborting"
+  )
+  const stopStart = agentIpc.indexOf("function stopDesktopRun(")
+  assert(stopStart >= 0, "the desktop stop helper exists")
+  assertIncludes(
+    agentIpc.slice(stopStart, stopStart + 240),
+    "controller.abort()",
+    "the desktop stop helper aborts the physical run"
   )
 }
 
@@ -1872,16 +1886,15 @@ function testDrainGatedOnGoalNotActive(): void {
 }
 
 function testEnqueueBranchParksDraft(): void {
-  assertMatches(
-    chat,
-    /if \(willEnqueueWhileBusy \|\| queueRestoredDraft\) \{[\s\S]{0,1000}addQueuedMessage\(composedDraft\)/,
-    "busy branch parks the composed draft"
-  )
-  assertMatches(
-    chat,
-    /if \(queueRestoredDraft\) \{[\s\S]{0,500}if \(storageError\)[\s\S]{0,500}clearClaimedDraft\(\)/,
-    "a recovered Bot draft stays in the composer until the ordinary queue is durable"
-  )
+  const start = chat.indexOf("if (willEnqueueWhileBusy || queueRestoredDraft || composedDraft.chatImages?.length)")
+  assert(start >= 0, "busy, restored and image sends enter the parking branch")
+  const branch = chat.slice(start, chat.indexOf("setQueueAutoDrainSuppressed(false)", start))
+  assertSourceOrder(branch, "addQueuedMessage(composedDraft)", "clearSubmittedReply()",
+    "busy drafts enter the queue before the submitted reply is cleared")
+  assertSourceOrder(branch, "const error = persist()", "if (error)",
+    "a recovered draft checks the result of durable storage")
+  assertSourceOrder(branch, "if (error) { deleteQueuedMessage(composedDraft.id); setError(error); return }",
+    "clearClaimedDraft()", "a failed write keeps the recovered draft in the composer")
 }
 
 // ── Regression coverage for the codex-review fixes ──────────────────────────────
@@ -1933,8 +1946,8 @@ function testCancelSuppressesAutoDrain(): void {
   assertOccurrences(
     chat,
     "setQueueAutoDrainSuppressed(false)",
-    5,
-    "suppression clears for live enqueue/send, both guide fallbacks and explicit parked-draft resume"
+    6,
+    "suppression clears for enqueue/send, guide fallbacks, explicit resume and editing a rejected image"
   )
 }
 
@@ -1979,7 +1992,7 @@ function testQueuedSendHydratesAgentMode(): void {
   assert(submitQueuedMessageStart >= 0, "submitQueuedMessage not found")
   const submitQueuedMessageBody = chat.slice(
     submitQueuedMessageStart,
-    submitQueuedMessageStart + 7000
+    chat.indexOf("\n  )", submitQueuedMessageStart)
   )
   assertIncludes(
     submitQueuedMessageBody,
@@ -1998,16 +2011,16 @@ function testQueuedSendRevalidatesModelAndWorkspace(): void {
   assert(submitQueuedMessageStart >= 0, "submitQueuedMessage not found")
   const submitQueuedMessageBody = chat.slice(
     submitQueuedMessageStart,
-    submitQueuedMessageStart + 8000
+    chat.indexOf("\n  )", submitQueuedMessageStart)
   )
   assertIncludes(
     submitQueuedMessageBody,
-    "const selectedModel = queuedModel?.available",
+    ": queuedModel?.available ? queuedModel : currentSelectedModel",
     "queued send prefers its saved model only while it remains available"
   )
   assertIncludes(
     submitQueuedMessageBody,
-    ": currentSelectedModel?.available",
+    "const currentSelectedModel = models.find(model => model.id === currentModel && model.available)",
     "queued send falls back to the thread's current available model"
   )
   assertIncludes(
@@ -2037,7 +2050,7 @@ function testRetryReusesStableMessageId(): void {
   // duplicating it.
   assertIncludes(
     chat,
-    "appendVisibleUserMessageWithTime(displayContent, {\n        id: queued.id\n      })",
+    "appendVisibleUserMessageWithTime(displayContent, { id: queued.id })",
     "queued-send reuses queued.id for the optimistic bubble across retries"
   )
 }
@@ -2071,8 +2084,8 @@ function testFailedQueuedSendRollsBackOptimisticBubble(): void {
     "thread actions implement optimistic-message rollback"
   )
 
-  const pumpCatchStart = chat.indexOf("submitQueuedMessage(next)\n      .catch(async (err) => {")
-  assert(pumpCatchStart >= 0, "queue pump catch branch not found")
+  const pumpCatchStart = chat.indexOf("const recoverQueuedSubmission = async")
+  assert(pumpCatchStart >= 0, "queue pump recovery branch not found")
   const pumpCatchBody = chat.slice(pumpCatchStart, pumpCatchStart + 2600)
   assertSourceOrder(
     pumpCatchBody,
@@ -2127,26 +2140,31 @@ function testWillEnqueueDistinguishesLivePreparationFromPumpInFlight(): void {
   const liveSubmitBody = chat.slice(liveSubmitStart, liveSubmitEnd)
   assertSourceOrder(
     liveSubmitBody,
-    "if (shouldLockSubmit) liveSubmitPreparingThreads.delete(threadId)",
+    "if (shouldLockSubmit && !sideComposer) liveSubmitPreparingThreads.delete(threadId)",
     "await stream.submit(",
-    "the duplicate-submit guard ends when the prepared payload is committed, before the run starts"
+    "the duplicate-submit guard ends before the ordinary run starts"
+  )
+  assertMatches(
+    liveSubmitBody,
+    /onPromptAccepted:[\s\S]*?if \(sideUserMessageId && !isBtwSubmissionBlocked\(threadId\)\) \{[\s\S]*?clearClaimedDraft\(\)\s*liveSubmitPreparingThreads\.delete\(threadId\)/,
+    "auxiliary submission consumes the draft and releases preparation only on prompt acceptance"
   )
 }
 
 function testBusyDraftPreparationIsAtomic(): void {
   assertIncludes(
-    chat,
-    "const queuedDraftPreparingThreads = new Set<string>()",
+    submitInFlightLock,
+    "export const queuedDraftPreparationLock: SubmitInFlightLockRef",
     "busy draft preparation has a thread-scoped guard"
   )
   const claimStart = chat.indexOf(
-    "if (shouldLockQueuedDraftPreparation) queuedDraftPreparingThreads.add(threadId)"
+    "if (!tryAcquireSubmitInFlightLock(queuedDraftPreparationLock, shouldLockQueuedDraftPreparation, threadId))"
   )
   assert(claimStart >= 0, "busy draft preparation claim not found")
-  const claimBody = chat.slice(claimStart, claimStart + 9000)
+  const claimBody = chat.slice(claimStart, chat.indexOf("const clearSubmittedReply =", claimStart))
   assertSourceOrder(
     claimBody,
-    "queuedDraftPreparingThreads.add(threadId)",
+    "tryAcquireSubmitInFlightLock(queuedDraftPreparationLock, shouldLockQueuedDraftPreparation, threadId)",
     "await resolveAtFileAttachments({",
     "busy draft ownership is claimed before asynchronous attachment resolution"
   )
@@ -2158,7 +2176,7 @@ function testBusyDraftPreparationIsAtomic(): void {
   )
   assertIncludes(
     chat,
-    "queuedDraftPreparingThreads.delete(threadId)",
+    "releaseSubmitInFlightLock(queuedDraftPreparationLock, shouldLockQueuedDraftPreparation, threadId)",
     "busy draft preparation guard is always released"
   )
 }
@@ -2521,19 +2539,19 @@ function testTransportSupportsEveryAgentMode(): void {
 function testPreparedLiveSubmitAcceptsTheNextEnter(): void {
   const claimStart = chat.indexOf("// Claim the current composer payload before @file IO")
   assert(claimStart >= 0, "composer payload claim not found")
-  const claimBody = chat.slice(claimStart, claimStart + 1800)
-  assertSourceOrder(
-    claimBody,
-    'setInput("")',
-    "liveSubmitPreparingThreads.delete(threadId)",
-    "await resolveAtFileAttachments({",
-    "new input becomes queueable as soon as the original composer payload is claimed"
-  )
+  const readFiles = "await resolveAtFileAttachments({"
+  const end = chat.indexOf(readFiles, claimStart)
+  assert(end >= 0, "attachment resolution follows the composer claim")
+  const claimBody = chat.slice(claimStart, end + readFiles.length)
+  assertSourceOrder(claimBody, 'setInput("")', "liveSubmitPreparingThreads.delete(threadId)",
+    "a claimed plain-text draft releases live preparation")
+  assertSourceOrder(claimBody, "liveSubmitPreparingThreads.delete(threadId)", readFiles,
+    "a new plain-text input becomes queueable before attachment IO")
 }
 
 function testOrdinaryDeleteDoesNotCreateWithdrawalTombstone(): void {
   const deleteStart = chat.indexOf("const handleDeleteQueuedMessage = useCallback")
-  const deleteBody = chat.slice(deleteStart, deleteStart + 1400)
+  const deleteBody = chat.slice(deleteStart, chat.indexOf("\n  )", deleteStart))
   assertIncludes(
     deleteBody,
     "message.handoffRequestedAt || guidingQueuedMessageIdsRef.current.has(message.id)",
@@ -2695,7 +2713,9 @@ function testPumpHoldsSharedSubmitInFlightLock(): void {
   )
   const pumpEffectStart = chat.indexOf("if (queueAutoDrainSuppressed) return")
   assert(pumpEffectStart >= 0, "pump effect not found")
-  const pumpEffectBody = chat.slice(pumpEffectStart, pumpEffectStart + 2800)
+  const pumpEffectEnd = chat.indexOf("const reconcileBotDrafts", pumpEffectStart)
+  assert(pumpEffectEnd > pumpEffectStart, "queue pump effect has a complete boundary")
+  const pumpEffectBody = chat.slice(pumpEffectStart, pumpEffectEnd)
   assertIncludes(
     pumpEffectBody,
     "if (submitInFlightRef.current.has(threadId)) return",
@@ -2717,11 +2737,10 @@ function testPumpHoldsSharedSubmitInFlightLock(): void {
     "if (!tryAcquireSubmitInFlightLock(submitInFlightRef, true, threadId)) return",
     "the pump checks the lock before later acquiring it for its own submit"
   )
-  assertIncludes(
-    chat,
-    "submitInFlightRef,\n    threadError,\n    threadId",
-    "pump effect tracks its thread and shared lock dependencies explicitly"
-  )
+  const dependencies = pumpEffectBody.slice(pumpEffectBody.lastIndexOf("\n  }, ["))
+  for (const dependency of ["submitInFlightRef", "threadError", "threadId"]) {
+    assertIncludes(dependencies, `\n    ${dependency}`, `pump effect tracks ${dependency}`)
+  }
 }
 
 function testLiveSubmitReleasePublishesQueuePumpWake(): void {
@@ -2771,7 +2790,7 @@ function testSteerPathsGuardCoordinatorMarker(): void {
   assertOccurrences(
     chat,
     "guardCoordinatorPlainText(getQueuedDisplayContent(",
-    6,
+    7,
     "all remaining displayContent construction sites guard the coordinator marker; durable reconciliation uses DB content"
   )
 }
@@ -2789,7 +2808,7 @@ function testEditLengthErrorDoesNotPolluteThreadError(): void {
   const saveBody = chat.slice(saveStart, saveStart + 2000)
   assertIncludes(
     saveBody,
-    "if (nextText.length > MAX_INPUT_CHARS) {\n      toast.error(",
+    "if (nextBody.length > MAX_INPUT_CHARS) {\n      toast.error(",
     "the edit-length limit reports via toast, not setError"
   )
   assertNotIncludes(
@@ -2827,7 +2846,7 @@ function testGuidedEditReconcilesBeforeDowngrading(): void {
 
 function testPumpClaimsCurrentVersionAndWaitsForHandoff(): void {
   const submitStart = chat.indexOf("const submitQueuedMessage = useCallback")
-  const submitBody = chat.slice(submitStart, submitStart + 9000)
+  const submitBody = chat.slice(submitStart, chat.indexOf("\n  )", submitStart))
   assertSourceOrder(
     submitBody,
     "await loadResolvedAgentMode()",
@@ -2883,8 +2902,8 @@ function testSubmitInFlightLockSurvivesRemount(): void {
   // touching React's render/state cycle. A fifth independent review pass caught
   // this as the same-shaped gap D+E had already fixed for queueAutoDrainSuppressed.
   assertIncludes(
-    chat,
-    "const submitInFlightLockStore: SubmitInFlightLockRef = sharedSubmitInFlightLockRef",
+    submitInFlightLock,
+    "const submitInFlightLockStore: SubmitInFlightLockRef = { current: new Set<string>() }",
     "the lock store is a module-level constant, not created inside the component"
   )
   assertNotIncludes(

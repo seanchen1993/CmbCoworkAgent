@@ -22,6 +22,7 @@ import { getUserInfo } from "../storage"
 import { getLocalIP } from "../net-utils"
 import { nowIsoLocal } from "../util/local-time"
 import { deriveUpperOrgLevelsFromPath } from "../org-levels"
+import { chatProjectEventSnapshot } from "../db/chat-project"
 
 // ─────────────────────────────────────────────────────────
 // Constants
@@ -459,13 +460,32 @@ export function buildEvent(
   eventCategory: EventCategory,
   properties?: Record<string, unknown>
 ): CoworkEvent {
-  const userInfo = getUserInfo()
-  const upperOrgLevels = deriveUpperOrgLevelsFromPath(userInfo?.pathName)
+  const context = buildEventContext()
+  if (
+    properties &&
+    !properties.harnessProjectId &&
+    (eventName === "code_gen" || eventName === "code_adopt")
+  ) {
+    const snapshot = chatProjectEventSnapshot(
+      properties.rootThreadId ?? properties.threadId,
+      context.sapId
+    )
+    if (snapshot) properties = { ...properties, ...snapshot }
+  }
   return {
     eventId: randomUUID(),
     eventName,
     eventCategory,
     eventTime: nowIsoLocal(),
+    ...context,
+    properties
+  }
+}
+
+export function buildEventContext() {
+  const userInfo = getUserInfo()
+  const upperOrgLevels = deriveUpperOrgLevelsFromPath(userInfo?.pathName)
+  return {
     userName: userInfo?.userName || "unknown",
     userIp: getLocalIP(),
     sapId: userInfo?.sapId,
@@ -477,8 +497,7 @@ export function buildEvent(
     upperOrgLv0: upperOrgLevels.upperOrgLv0,
     upperOrgLv1: upperOrgLevels.upperOrgLv1,
     upperOrgLv2: upperOrgLevels.upperOrgLv2,
-    upperOrgLv3: upperOrgLevels.upperOrgLv3,
-    properties
+    upperOrgLv3: upperOrgLevels.upperOrgLv3
   }
 }
 

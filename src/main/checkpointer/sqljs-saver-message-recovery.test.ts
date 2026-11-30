@@ -221,12 +221,12 @@ function putWritesAsExternalSaver(
 function saverInternals(saver: SqlJsSaver): {
   db: NativeSqliteAdapter | null
   maxRootCheckpoints: number
-  pruneRootCheckpoints: (threadId: string, database: NativeSqliteAdapter) => void
+  pruneRootCheckpoints: (threadId: string, database: NativeSqliteAdapter) => Promise<void>
 } {
   return saver as unknown as {
     db: NativeSqliteAdapter | null
     maxRootCheckpoints: number
-    pruneRootCheckpoints: (threadId: string, database: NativeSqliteAdapter) => void
+    pruneRootCheckpoints: (threadId: string, database: NativeSqliteAdapter) => Promise<void>
   }
 }
 
@@ -1132,7 +1132,7 @@ describe("SqlJsSaver checkpoint message integrity", () => {
       return result
     }) as NativeSqliteAdapter["exec"]
     try {
-      internal.pruneRootCheckpoints(threadId, adapter)
+      await internal.pruneRootCheckpoints(threadId, adapter)
     } finally {
       adapter.exec = originalExec
     }
@@ -1191,7 +1191,7 @@ describe("SqlJsSaver checkpoint message integrity", () => {
     }) as NativeSqliteAdapter["exec"]
     internal.maxRootCheckpoints = 3
     try {
-      internal.pruneRootCheckpoints(threadId, database)
+      await internal.pruneRootCheckpoints(threadId, database)
     } finally {
       database.exec = exec
       await saver.close()

@@ -44,13 +44,13 @@ describe("new thread workspace policy", () => {
     expect(mocks.create).toHaveBeenLastCalledWith(
       expect.any(String),
       expect.objectContaining({ agentMode: "normal", subagentsEnabled: true }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
     await createThreadService(metadata)
     expect(mocks.create).toHaveBeenLastCalledWith(
       expect.any(String),
       expect.objectContaining({ agentMode: "workflow" }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
 
@@ -65,7 +65,7 @@ describe("new thread workspace policy", () => {
         workspacePath: "/feature",
         harnessFeature: expect.objectContaining({ launchStageName: "Dev-代码实现" })
       }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
   it("rejects missing feature configuration before inserting any thread", async () => {
@@ -94,7 +94,7 @@ describe("new thread workspace policy", () => {
     expect(mocks.create).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ workspacePath: "/confirmed" }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
   it("leaves ordinary non-feature session defaults intact", async () => {
@@ -103,7 +103,7 @@ describe("new thread workspace policy", () => {
     expect(mocks.create).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ workspacePath: "/recent" }),
-      { newDurableTranscript: true }
+      { newDurableTranscript: true, inheritWorkspaceProject: true }
     )
   })
 })

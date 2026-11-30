@@ -1194,7 +1194,7 @@ if (browserNativeMessagingHostLaunch) {
     startRegisteredGitHookEventSync()
 
     // Register IPC handlers
-    registerAgentHandlers(ipcMain)
+    registerAgentHandlers(ipcMain, () => mainWindow)
     registerWorkflowHandlers(ipcMain)
     const deleteThread = registerThreadHandlers(ipcMain)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow)

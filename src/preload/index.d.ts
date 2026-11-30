@@ -1,6 +1,9 @@
+import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { DesignUrlImportApi } from "../shared/design-url-import"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
+import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
+import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type { PersonalEfficiencyExportOptions } from "../shared/personal-efficiency-export"
 import type {
   PersonalEfficiencyData,
@@ -221,6 +224,8 @@ import type {
 } from "../shared/knowledge-base-types"
 import type {
   ProjectMetricFilters,
+  ProjectMetricGroup,
+  ProjectMetricGroupOptions,
   ProjectMetricListOptions,
   ProjectMetricOverviewData,
   ProjectMetricProjectsData,
@@ -259,7 +264,9 @@ import type {
 import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
-  AttachmentGrantParseRequest
+  AttachmentGrantParseRequest,
+  WorkspaceChatImageRequest, ChatImageOwnerRequest, ChatImageStatusRequest, ChatImageSubmissionStatus,
+  DraftAttachmentImage, DraftChatImageRequest
 } from "../shared/file-attachment"
 import type { ParsedAttachment } from "../main/file-parser"
 import type { SkillPreviewGrantRequest, SkillPreviewGrantResult } from "../shared/skill-preview"
@@ -1109,7 +1116,8 @@ interface CustomAPI {
       modelId?: string,
       agentMode?: "normal" | "coordinator" | "workflow",
       coordinatorInternalNotification?: boolean,
-      userMessageId?: string
+      userMessageId?: string,
+      chatImages?: import("../shared/file-attachment").SubmittedChatImage[]
     ) => () => void
     interrupt: (
       threadId: string,
@@ -1231,6 +1239,10 @@ interface CustomAPI {
     close(id: string): Promise<void>
   }
   threads: {
+    onChatProjectChanged: (callback: (change: ChatProjectChange) => void) => () => void
+    workspaceProjects: () => Promise<Record<string, ChatProject>>
+    setWorkspaceProject: (path: string, project: ChatProject | null) => Promise<void>
+    setChatProject: (id: string, project: ChatProject | null) => Promise<void>
     searchEnabled: boolean
     searchStart: (request: ThreadSearchStartRequest) => Promise<ThreadSearchPage>
     searchContinue: (cursor: string) => Promise<ThreadSearchPage>
@@ -1247,7 +1259,7 @@ interface CustomAPI {
       threadId: string,
       options?: { requestScope?: "foreground-hydration" }
     ) => Promise<Thread | null>
-    create: (metadata?: Record<string, unknown>) => Promise<Thread>
+    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject) => Promise<Thread>
     fork: (params: ThreadForkParams) => Promise<ThreadForkResponse>
     listForkableCheckpoints: (threadId: string) => Promise<ForkableCheckpoint[]>
     resolveForkCheckpointForMessage: (
@@ -1493,6 +1505,7 @@ interface CustomAPI {
     }) => Promise<void>
     // Backward-compatible alias, prefer upsertCustomConfig in new code.
     upsertCustomConfig: (config: {
+      inputModalities?: ("text" | "image")[]
       id?: string
       name: string
       baseUrl: string
@@ -1539,6 +1552,7 @@ interface CustomAPI {
       mode: "workspace+file+line" | "workspace+file" | "workspace"
     }>
   }
+  turnFiles: import("../shared/turn-file-changes").TurnFilesApi
   workspace: {
     get: (threadId?: string) => Promise<string | null>
     set: (threadId: string | undefined, path: string | null) => Promise<string | null>
@@ -1635,14 +1649,15 @@ interface CustomAPI {
       suggestedCommitMessage?: string
       error?: string
     }>
+    listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
     getGitPanelMeta: (
       threadId: string,
-      options?: {
-        worktreePath?: string
+      options?: GitPanelOperationOptions & {
         includeSummary?: boolean
+        refreshHead?: boolean
         includePushability?: boolean
       }
-    ) => Promise<{
+    ) => Promise<GitPanelSnapshot & {
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
@@ -1650,21 +1665,27 @@ interface CustomAPI {
       changedFilesTotal?: number
       hasPendingDiff: boolean
       hasPushableCommit: boolean
+      panelCardNumber?: string
       pendingCommits?: Array<{ hash: string; message: string; date: string }>
       trackedFiles?: string[]
+      repositoryRoots?: string[]
       worktreeBranch?: string | null
       error?: string
     }>
     getGitPanelDiffs: (
       threadId: string,
-      options?: {
+      options?: GitPanelOperationOptions & {
         includeDiffs?: boolean
         includeChangedFiles?: boolean
         statusUntrackedMode?: "all" | "normal" | "no"
         visibleFileLimit?: number
-        worktreePath?: string
+        commitBindingVersion?: string
+        includeCommitTarget?: boolean
       }
-    ) => Promise<{
+    ) => Promise<GitPanelSnapshot & {
+      commitPreviewRevision?: string
+      unavailableFileCount?: number
+      commitPreviewTarget?: { root: string; scope: string; branch: string }
       success: boolean
       isWorktree: boolean
       isGitRepo?: boolean
@@ -1690,7 +1711,10 @@ interface CustomAPI {
     getGitPanelFileDiff: (
       threadId: string,
       filePath: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions & {
+        commitBindingVersion?: string
+        commitPreviewRevision?: string
+      }
     ) => Promise<{
       success: boolean
       isWorktree: boolean
@@ -1711,7 +1735,7 @@ interface CustomAPI {
       threadId: string,
       targetPath: string,
       kind: "file" | "directory",
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ) => Promise<{
       success: boolean
       entry?: string
@@ -1779,14 +1803,15 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: { worktreePath?: string; agentInitiated?: boolean }
+      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
     ) => Promise<{
       success: boolean
       error?: string
+      warning?: string
     }>
     pushWorktree: (
       threadId: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ) => Promise<{
       success: boolean
       autoCommitted?: boolean
@@ -1799,7 +1824,7 @@ interface CustomAPI {
     }>
     pullWorktree: (
       threadId: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ) => Promise<{
       success: boolean
       detail?: string
@@ -1808,7 +1833,7 @@ interface CustomAPI {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ) => Promise<{
       success: boolean
       revertedFileCount?: number
@@ -1817,7 +1842,7 @@ interface CustomAPI {
     rejectWorktreeFile: (
       threadId: string,
       filePath: string,
-      options?: { worktreePath?: string }
+      options?: GitPanelOperationOptions
     ) => Promise<{
       success: boolean
       error?: string
@@ -1842,6 +1867,11 @@ interface CustomAPI {
     deleteCustom: (directoryId: string) => Promise<{ success: boolean; error?: string }>
   }
   file: {
+    readDraftChatImage: (request: DraftChatImageRequest) => Promise<string>
+    readMessageChatImages: (request: ChatImageStatusRequest) => Promise<DraftAttachmentImage[]>
+    attachWorkspaceImage: (request: WorkspaceChatImageRequest) => Promise<ParsedAttachment>
+    updateImageOwners: (request: ChatImageOwnerRequest) => Promise<void>
+    chatImageSubmissionStatus: (request: ChatImageStatusRequest) => Promise<ChatImageSubmissionStatus>
     parseSelected: (request: AttachmentGrantParseRequest) => Promise<{
       success: boolean
       attachment?: ParsedAttachment
@@ -2099,6 +2129,7 @@ interface CustomAPI {
     getCompileModelInfo: (threadId: string) => Promise<TaskMmdCompileModelInfo>
     onChanged: (callback: (payload: { threadId?: string }) => void) => () => void
   }
+  taskCommitBinding: TaskCommitBindingApi
   autoCommit: {
     getSettings: () => Promise<AgentAutoCommitSettings>
     saveSettings: (updates: Partial<AgentAutoCommitSettings>) => Promise<AgentAutoCommitSettings>
@@ -3011,11 +3042,15 @@ interface CustomAPI {
     ) => Promise<{ success: boolean; data?: DashboardKnowledgeCommitRate; error?: string }>
     efficiency: (
       range: { from: string; to: string },
-      opts?: { upperOrgLv1?: string | string[] | null } & EfficiencyPluginFilter
+      opts?: {
+        upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
+        factRefreshKey?: number
+      } & EfficiencyPluginFilter
     ) => Promise<{ success: boolean; data?: DashboardEfficiencyData; error?: string }>
     projectMetricGroupOptions: (
-      filters: Pick<ProjectMetricFilters, "range" | "upperOrgLv1">
-    ) => Promise<{ success: boolean; data?: string[]; error?: string }>
+      filters: ProjectMetricGroupOptions
+    ) => Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }>
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
       sapId?: string
@@ -3023,6 +3058,9 @@ interface CustomAPI {
     personalEfficiencyExport: (
       filters: PersonalEfficiencyFilters,
       options?: PersonalEfficiencyExportOptions
+    ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
+    projectMetricIndicatorExport: (
+      filters: ProjectMetricFilters
     ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
     projectMetricOverview: (
       filters: ProjectMetricFilters
@@ -3168,6 +3206,7 @@ interface CustomAPI {
       range: { from: string; to: string },
       options?: DashboardUserListOptions
     ) => Promise<{ success: boolean; data?: DashboardUserListData; error?: string }>
+    userGenerationSplit: (sapId: string, range: TimeRange) => Promise<{ success: boolean; data?: UserGenerationSplit; error?: string }>
     userDetail: (
       sapId: string,
       range: { from: string; to: string },
@@ -3561,7 +3600,7 @@ interface CustomAPI {
     createBranch: (branch: string, cwd?: string) => Promise<{ success: boolean; error?: string }>
   }
   gitPanel: {
-    getCommitHistory: (threadId: string) => Promise<{
+    getCommitHistory: (threadId: string, options?: GitPanelOperationOptions) => Promise<{
       success: boolean
       projectPath: string | null
       records: GitCommitHistoryRecord[]

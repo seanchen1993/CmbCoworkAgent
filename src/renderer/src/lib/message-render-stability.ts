@@ -54,6 +54,7 @@ export function areMessageRenderFieldsEqual(
     left.role === right.role &&
     left.contextLabel === right.contextLabel &&
     left.reasoning === right.reasoning &&
+    left.hasChatImages === right.hasChatImages &&
     areStructuredValuesEqual(left.botHistoryInputOrigin, right.botHistoryInputOrigin) &&
     areStructuredValuesEqual(left.botHistoryDeliveryScope, right.botHistoryDeliveryScope) &&
     left.content_preview_notice === right.content_preview_notice &&

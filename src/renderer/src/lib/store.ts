@@ -1,3 +1,4 @@
+import type { ChatProject, ChatProjectChange } from "../../../shared/chat-project"
 import {
   compatibleWorkerProviderIdentity,
   createWorkerSignatureMatches,
@@ -36,7 +37,7 @@ import {
   mergeThreadDirectoryFirstPage
 } from "./thread-directory-pagination"
 import { queueStorageKey } from "./queued-message-content"
-import { botConversationDraftKey, botThreadDraftKey } from "./bot-draft-storage"
+import { botConversationDraftKey, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
 import { isBtwThreadId } from "../../../shared/btw-chat"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
@@ -73,24 +74,6 @@ export function isThreadRetired(threadId: string): boolean {
   return rendererRetiredThreadIds.has(threadId)
 }
 
-/** Release renderer resources once a thread or side conversation is retired. */
-export function retireRendererThread(threadId: string, deferDirectoryUpdate = false): void {
-  rendererDeletingThreadIds.delete(threadId)
-  if (!isBtwThreadId(threadId)) rendererRetiredThreadIds.add(threadId)
-  runBestEffortCommittedDeletionCleanups([
-    { label: "Failed to remove deleted thread queue", run: () => window.localStorage.removeItem(queueStorageKey(threadId)) },
-    { label: "Failed to remove deleted thread draft", run: () => window.localStorage.removeItem(botThreadDraftKey(threadId)) },
-    { label: "Failed to clear deleted thread projection", run: () => clearChatThreadProjectionRuntime(threadId) },
-    { label: "Failed to clear deleted thread scroll state", run: () => getChatScrollSessionStore(threadId).delete(threadId) },
-    { label: "Failed to clear deleted thread skill generation", run: () => useAppStore.getState().setSkillGenerationPhase(null, undefined, threadId) },
-    { label: "Failed to clear deleted thread visual edit annotations", run: () => clearVisualEditAnnotationsForThread(threadId) },
-    ...(deferDirectoryUpdate ? [] : [{
-      label: "Failed to finalize deleted thread directory state",
-      run: () => useAppStore.getState().finalizeThreadDeletions([threadId])
-    }])
-  ])
-}
-
 /** The native thread and the Bot work acknowledge deletion separately. */
 export function applyCommittedBotWorkDeletion(work: NonNullable<BotConversationDeletionOutcome["deletedWork"]>): void {
   runBestEffortCommittedDeletionCleanups([
@@ -98,6 +81,50 @@ export function applyCommittedBotWorkDeletion(work: NonNullable<BotConversationD
       label: "Failed to remove deleted Bot work draft",
       run: () => globalThis.localStorage.removeItem(botConversationDraftKey(LOCAL_BOT_HOST_ID, work.botId, work.workId))
     }
+  ])
+}
+
+/** Release renderer resources when an execution surface has been retired. */
+export function retireRendererThread(threadId: string, deferDirectoryUpdate = false): void {
+  rendererDeletingThreadIds.delete(threadId)
+  if (!isBtwThreadId(threadId)) rendererRetiredThreadIds.add(threadId)
+  // The durable queue, projection and scroll caches outlive the database row.
+  runBestEffortCommittedDeletionCleanups([
+    {
+      label: "Failed to remove deleted thread queue",
+      run: () => window.localStorage.removeItem(queueStorageKey(threadId))
+    },
+    {
+      label: "Failed to remove deleted thread draft",
+      run: () => {
+        window.localStorage.removeItem(botThreadDraftKey(threadId))
+        clearOrdinaryImageDrafts(threadId)
+      }
+    },
+    {
+      label: "Failed to clear deleted thread projection",
+      run: () => clearChatThreadProjectionRuntime(threadId)
+    },
+    {
+      label: "Failed to clear deleted thread scroll state",
+      run: () => getChatScrollSessionStore(threadId).delete(threadId)
+    },
+    {
+      label: "Failed to clear deleted thread skill generation",
+      run: () => useAppStore.getState().setSkillGenerationPhase(null, undefined, threadId)
+    },
+    {
+      label: "Failed to clear deleted thread visual edit annotations",
+      run: () => clearVisualEditAnnotationsForThread(threadId)
+    },
+    ...(deferDirectoryUpdate
+      ? []
+      : [
+          {
+            label: "Failed to finalize deleted thread directory state",
+            run: () => useAppStore.getState().finalizeThreadDeletions([threadId])
+          }
+        ])
   ])
 }
 
@@ -950,6 +977,7 @@ interface ThreadNavigationOptions {
 }
 
 interface ThreadCreationOptions extends ThreadNavigationOptions {
+  newWorkspaceProject?: ChatProject
   selectIf?: () => boolean
 }
 
@@ -1422,15 +1450,19 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   touchThreadSummaries: (threadIds, updatedAt) => {
-    const uniqueIds = new Set(threadIds)
+    const uniqueIds = new Set<string>()
+    // A side run has no directory row and never needs a pagination fence.
+    for (const threadId of threadIds) {
+      if (!isBtwThreadId(threadId)) uniqueIds.add(threadId)
+    }
     if (uniqueIds.size === 0) return
-    for (const threadId of uniqueIds) markThreadDirectoryMutation(threadId)
     set((state) => {
       const indexById = getThreadDirectoryIndex(state.threads)
       let threads: Thread[] | null = null
       for (const threadId of uniqueIds) {
         const index = indexById.get(threadId)
         if (index === undefined) continue
+        markThreadDirectoryMutation(threadId)
         threads ??= [...state.threads]
         threads[index] = { ...threads[index], updated_at: updatedAt }
       }
@@ -1453,7 +1485,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   createThread: async (metadata?: Record<string, unknown>, options?: ThreadCreationOptions) => {
-    const thread = await window.api.threads.create(metadata)
+    const thread = await window.api.threads.create(metadata, options?.newWorkspaceProject)
     if (options?.selectIf?.() === false) {
       get().addThreadSummary(thread)
       return thread
@@ -2811,10 +2843,25 @@ export function registerSideThreadSummary(thread: Thread): void {
   }))
 }
 
-export function selectThreadSummary(
-  state: Pick<AppState, "threads" | "sideThreads">,
-  threadId: string
-): Thread | undefined {
+export function applyThreadProjectChange(
+  change: Extract<ChatProjectChange, { kind: "thread" }>
+): void {
+  const threads = useAppStore.getState().threads
+  const index = getThreadDirectoryIndex(threads).get(change.id)
+  if (index === undefined || isThreadDeletionPending(change.id)) return
+  const row = threads[index]
+  if (+new Date(row.created_at) !== change.createdAt) return
+  markThreadDirectoryMutation(change.id)
+  const next = [...threads]
+  next[index] = {
+    ...row,
+    updated_at: new Date(Math.max(+new Date(row.updated_at), change.updatedAt)),
+    metadata: { ...row.metadata, chatProject: change.project }
+  }
+  useAppStore.setState({ threads: adoptThreadDirectorySnapshot(next) })
+}
+
+export function selectThreadSummary(state: Pick<AppState, "threads" | "sideThreads">, threadId: string): Thread | undefined {
   if (isBtwThreadId(threadId)) return state.sideThreads.get(threadId)
   const index = getThreadDirectoryIndex(state.threads).get(threadId)
   return index === undefined ? undefined : state.threads[index]

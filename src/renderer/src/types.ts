@@ -53,6 +53,7 @@ export interface Provider {
 }
 
 export interface ModelConfig {
+  inputModalities?: ("text" | "image")[]
   id: string
   name: string
   provider: ProviderId
@@ -280,11 +281,17 @@ export type StreamEvent =
 
 export interface Message {
   id: string
+  hasChatImages?: true
   /** Verified display/edit metadata from native history, not execution authority. */
   botHistoryInputOrigin?: import("../../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../../shared/bots/file-delivery").BotHistoryDeliveryScope
   /** Durable transcript order. Present on messages read from thread_messages pages. */
   ordinal?: number
+  /** An exact physical tool result verified by a durable page read. */
+  historical_tool_replay_id?: string
+  legacy_checkpoint_replay_of?: string
+  legacy_checkpoint_replay_end?: string
+  legacy_checkpoint_tool_outcomes?: readonly import("../../shared/tool-result-ownership").VerifiedToolOutcome[]
   /** A rendered Goal event occupies the position immediately before its durable anchor. */
   transcript_anchor_message_id?: string
   provider_source_id?: string
@@ -377,6 +384,14 @@ export interface Message {
  *                               current run (awaiting injection); cleared on run end
  */
 export interface QueuedMessage {
+  imageDelivery?: {
+    workspacePath: string
+    incarnation: string
+    source: string
+    immediate?: true
+    frozen?: { message: string; mode: "normal" | "coordinator" | "workflow"; modelId: string }
+  }
+  chatImages?: import("../../shared/file-attachment").SubmittedChatImage[]
   id: string
   text: string
   contextLabel?: "requirement-workbench"
@@ -509,6 +524,7 @@ export interface HITLRequest {
   suggestedCommitFilePaths?: string[]
   suggestedCommitFileBasePath?: string
   suggestedGitWorktreePath?: string
+  commitBindingVersion?: string
   suggestedGitRepositories?: Array<{
     path: string
     displayPath: string

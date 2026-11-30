@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "child_process"
 import { existsSync } from "fs"
-import { join, normalize } from "path"
+import { join, normalize, win32 } from "path"
 import { getConfiguredIdeExecutablePath, getIdeSettings, saveIdeSettings } from "../storage"
 import type {
   ConfigurePreferredIdeRequest,
@@ -13,6 +13,7 @@ type IdeLauncher = {
   label: string
   command: string
   argsPrefix?: string[]
+  shell?: false
 }
 
 type OpenIdeMode = "workspace+file+line" | "workspace+file" | "workspace"
@@ -21,6 +22,8 @@ type OpenIdeResult = {
   editor: string
   mode: OpenIdeMode
 }
+
+type NativeIdeOpenResult = OpenIdeResult | { status: "needs-executable-path"; message: string }
 
 const FOLLOW_UP_OPEN_DELAY_MS = 500
 
@@ -270,6 +273,22 @@ export function configurePreferredIde(
   return { status: "configured", settings }
 }
 
+function getWindowsExecutable(ide: SupportedIde, configuredPath: string): string | undefined {
+  const launcher = win32.normalize(configuredPath)
+  const { root, dir, base, ext } = win32.parse(launcher)
+  if (win32.isAbsolute(launcher) && root.length > 1) {
+    if (ext.toLowerCase() === ".exe") return launcher
+    if (ide === "vscode" && base.toLowerCase() === "code.cmd" && win32.basename(dir).toLowerCase() === "bin") {
+      const installation = win32.dirname(dir)
+      const executable = win32.join(installation, "Code.exe")
+      const cli = win32.join(installation, "resources", "app", "out", "cli.js")
+      // Match the layout of the VS Code distribution without executing its shim.
+      if (existsSync(launcher) && existsSync(executable) && existsSync(cli)) return executable
+    }
+  }
+  return undefined
+}
+
 function getConfiguredLauncher(ide: SupportedIde): IdeLauncher {
   const executablePath = getConfiguredIdeExecutablePath(ide)
   if (!executablePath) {
@@ -352,7 +371,7 @@ function spawnDetachedWithPrefix(
   argsPrefix: string[] | undefined,
   args: string[]
 ): Promise<void> {
-  const shell = shouldUseShell(launcher.command)
+  const shell = launcher.shell ?? shouldUseShell(launcher.command)
   const launchPreview = [launcher.command, ...(argsPrefix ?? []), ...args]
     .map((value) => (/\s/.test(value) ? JSON.stringify(value) : value))
     .join(" ")
@@ -474,11 +493,28 @@ async function delay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export async function openIde(request: OpenIdeRequest): Promise<OpenIdeResult> {
+export function openIde(request: OpenIdeRequest): Promise<OpenIdeResult>
+export function openIde(request: OpenIdeRequest, options: { noShell: true }): Promise<NativeIdeOpenResult>
+export async function openIde(
+  request: OpenIdeRequest,
+  { noShell = false }: { noShell?: boolean } = {}
+): Promise<NativeIdeOpenResult> {
   const workspacePath = normalize(request.workspacePath)
   const filePath = request.filePath ? normalize(request.filePath) : undefined
   const line = typeof request.line === "number" && request.line > 0 ? request.line : undefined
   const launcher = getConfiguredLauncher(request.ide)
+  if (noShell) {
+    if (process.platform === "win32") {
+      const command = getWindowsExecutable(request.ide, launcher.command)
+      if (!command) return {
+        status: "needs-executable-path",
+        message: `请选择 ${IDE_LABELS[request.ide]} 的 .exe 文件完整路径。`
+      }
+      launcher.command = command
+      launcher.label = command
+    }
+    launcher.shell = false
+  }
   const failures: string[] = []
   let workspaceOpened = false
   let fileOpened = false

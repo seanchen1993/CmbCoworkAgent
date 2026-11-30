@@ -5,6 +5,7 @@ type GitProcessTreeOptions = {
   env: NodeJS.ProcessEnv
   signal?: AbortSignal
   input?: string
+  encoding?: BufferEncoding
   timeout: number
   maxBuffer: number
   operation: string
@@ -162,7 +163,7 @@ export function runGitProcessTree(args: string[], options: GitProcessTreeOptions
       signal?.removeEventListener("abort", abort)
       if (termination) await termination
       if (failure) return reject(failure)
-      if (code === 0) return resolve(Buffer.concat(stdout).toString("utf8"))
+      if (code === 0) return resolve(Buffer.concat(stdout).toString(options.encoding ?? "utf8"))
       const message = Buffer.concat(stderr).toString("utf8")
       reject(
         Object.assign(new Error(message.trim() || `${operation}失败`), {

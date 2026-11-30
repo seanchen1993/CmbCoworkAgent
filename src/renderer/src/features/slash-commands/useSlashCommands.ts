@@ -146,14 +146,22 @@ function commandMatchesFilter(command: SlashCommandItem, filter: string): boolea
   )
 }
 
+export function findInlineSlashQuery(input: string, caret: number) {
+  if (!input.includes("/") || /\S/u.test(input.charAt(caret))) return null
+  const match = input.slice(0, caret).match(/(?:^|\s)(\/[^\s/]*)$/u)
+  if (!match) return null
+  return { query: match[1], start: caret - match[1].length, end: caret }
+}
+
 export function buildSlashPopoverMode(params: {
   input: string
   skills: SkillMetadata[]
   skillSelected: boolean
   browserSelected?: boolean
   generalCommands?: SlashCommandItem[]
+  showEmptyResults?: boolean
 }): PopoverMode {
-  const { input, skills, skillSelected, browserSelected = false } = params
+  const { input, skills, skillSelected, browserSelected = false, showEmptyResults = true } = params
 
   if (skillSelected || browserSelected) return { kind: "closed" }
   if (!input.startsWith("/")) return { kind: "closed" }
@@ -170,6 +178,7 @@ export function buildSlashPopoverMode(params: {
       )
     : skills
 
+  if (!showEmptyResults && filter && !commands.length && !filteredSkills.length) return { kind: "closed" }
   return { kind: "slash", filter, commands, skills: filteredSkills }
 }
 
@@ -188,8 +197,9 @@ export function useSlashCommands(params: {
   skillSelected: boolean
   browserSelected?: boolean
   generalCommands?: SlashCommandItem[]
+  showEmptyResults?: boolean
 }) {
-  const { input, skills, skillSelected, browserSelected = false } = params
+  const { input, skills, skillSelected, browserSelected = false, generalCommands, showEmptyResults } = params
   const [selectedIdx, setSelectedIdx] = useState(0)
 
   const mode = useMemo<PopoverMode>(() => {
@@ -198,9 +208,10 @@ export function useSlashCommands(params: {
       skills,
       skillSelected,
       browserSelected,
-      generalCommands: params.generalCommands
+      generalCommands,
+      showEmptyResults
     })
-  }, [input, skills, skillSelected, browserSelected, params.generalCommands])
+  }, [input, skills, skillSelected, browserSelected, generalCommands, showEmptyResults])
 
   // Reset highlight to top whenever the popover (re-)opens or the filter changes,
   // so pressing Enter right after typing never selects a stale carry-over item.

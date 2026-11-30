@@ -13,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle
 } from "@/components/ui/dialog"
+import { PROJECT_METRIC_DEVELOPMENT_LABELS } from "../../../../../shared/project-metrics"
 import {
   type PersonalEfficiencyFilters,
   type PersonalEfficiencyPerson
@@ -167,6 +168,7 @@ export function PersonalEfficiencyDetail({
                         {[
                           "项目",
                           "所属室",
+                          "所属组",
                           "关联特性",
                           "功能点",
                           "缺陷数",
@@ -190,6 +192,7 @@ export function PersonalEfficiencyDetail({
                             <div className="text-muted-foreground">{project.prjCode}</div>
                           </td>
                           <td className="p-2">{project.roomName || "—"}</td>
+                          <td className="p-2">{project.groupName || "—"}</td>
                           <td className="p-2">
                             {project.features.map((feature) => (
                               <div key={feature.featureCode}>
@@ -231,13 +234,15 @@ export function PersonalEfficiencyDetail({
                 </div>
               </div>
               <div>
-                <h3 className="mb-2 font-semibold">项目模式代码明细</h3>
+                <h3 className="mb-2 font-semibold">DevClaw 代码明细</h3>
                 <table className="w-full text-left">
                   <thead className="bg-muted/40 text-muted-foreground">
                     <tr>
                       {[
                         "项目编号",
+                        "开发方式",
                         "代码所属室",
+                        "代码所属组",
                         "已 Push 采纳行数",
                         "对应有效生成行数",
                         "AI代码入库率"
@@ -251,11 +256,17 @@ export function PersonalEfficiencyDetail({
                   <tbody>
                     {detail.code.map((code) => (
                       <tr
-                        key={`${code.harnessProjectId}:${code.roomName}`}
+                        key={`${code.harnessProjectId}:${code.prjCode}:${code.roomName}:${code.groupName ?? ""}`}
                         className="border-b border-border/60"
                       >
                         <td className="p-2">{code.prjCode}</td>
+                        <td className="p-2 text-muted-foreground">
+                          {code.harnessProjectId
+                            ? PROJECT_METRIC_DEVELOPMENT_LABELS.devclaw_project
+                            : PROJECT_METRIC_DEVELOPMENT_LABELS.devclaw_chat}
+                        </td>
                         <td className="p-2">{code.roomName || "—"}</td>
+                        <td className="p-2">{code.groupName || "—"}</td>
                         <td className="p-2 tabular-nums">
                           {formatPersonalMetric(code.pushedAdoptedLines)}
                         </td>

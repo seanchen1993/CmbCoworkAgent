@@ -127,7 +127,8 @@ export function OverlayDrawer({
       inert={!open}
     >
       <aside
-        className={`pointer-events-auto relative flex h-full min-w-0 flex-col border-l border-border bg-background-elevated shadow-[-12px_0_32px_rgba(0,0,0,0.14)] motion-reduce:animate-none ${
+        data-overlay-drawer-panel
+        className={`group/drawer pointer-events-auto relative flex h-full min-w-0 flex-col border-l border-border bg-background-elevated shadow-[-12px_0_32px_rgba(0,0,0,0.14)] data-[turn-file-maximized]:w-full! motion-reduce:animate-none ${
           leaving
             ? "animate-out slide-out-to-right-8 duration-150"
             : "animate-in slide-in-from-right-8 duration-200"
@@ -140,7 +141,7 @@ export function OverlayDrawer({
           aria-orientation="vertical"
           title="拖动调整右侧面板宽度"
           onMouseDown={handleResizeStart}
-          className="group absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize select-none"
+          className="group absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize select-none group-data-[turn-file-maximized]/drawer:hidden"
         >
           <div className="absolute inset-y-0 left-1 w-px bg-border transition-colors group-hover:bg-border-emphasis group-active:bg-primary/70" />
         </div>
@@ -150,6 +151,7 @@ export function OverlayDrawer({
             type="button"
             className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/45 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border"
             onClick={onClose}
+            data-overlay-drawer-close
             title="关闭面板"
             aria-label="关闭面板"
           >

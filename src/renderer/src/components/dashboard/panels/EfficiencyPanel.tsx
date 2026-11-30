@@ -6,7 +6,7 @@ import type {
  * 研发效能面板
  *
  * 展示 AI 编码有效性与算力产出效能。
- * 范围固定为「项目模式 + 已绑定精益项目」。算力指标默认 Dev，
+ * 范围为已绑定精益项目的项目与对话。算力指标默认 Dev，
  * 可切换原有全流程口径，并单独筛选项目绑定的插件及其版本。
  */
 import React, { useMemo, useState } from "react"
@@ -21,6 +21,12 @@ import {
   Loader2
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Select, SelectValue } from "@/components/ui/select"
+import {
+  EfficiencySelectContent,
+  EfficiencySelectItem,
+  EfficiencySelectTrigger
+} from "../EfficiencyFilterSelect"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import type {
@@ -29,6 +35,10 @@ import type {
   DashboardEfficiencyData
 } from "../use-dashboard"
 import { ProjectMetricsSection } from "./ProjectMetricsSection"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { PersonalEfficiencySection } from "./PersonalEfficiencySection"
+import { ProjectMetricDateBasisSelect } from "./ProjectMetricDateBasisSelect"
+import type { ProjectMetricFilters } from "../../../../../shared/project-metrics"
 
 // ─────────────────────────────────────────────────────────
 // 目标线
@@ -721,71 +731,85 @@ function ComputeSection({
     <section className="space-y-3">
       <div className="flex flex-wrap items-center gap-3 text-xs">
         <label htmlFor="efficiency-scope">统计口径</label>
-        <select
-          id="efficiency-scope"
+        <Select
           value={scope}
           disabled={loading}
-          onChange={(event) =>
-            onPluginFilterChange({
-              ...pluginFilter,
-              scope: event.target.value === "all" ? "all" : "dev"
-            })
+          onValueChange={(value) =>
+            onPluginFilterChange({ ...pluginFilter, scope: value === "all" ? "all" : "dev" })
           }
-          className="h-8 rounded-md border border-border bg-background px-2"
         >
-          <option value="dev">Dev 研发阶段</option>
-          <option value="all">全流程</option>
-        </select>
+          <EfficiencySelectTrigger id="efficiency-scope" className="w-36">
+            <SelectValue />
+          </EfficiencySelectTrigger>
+          <EfficiencySelectContent>
+            <EfficiencySelectItem value="dev">Dev 研发阶段</EfficiencySelectItem>
+            <EfficiencySelectItem value="all">全流程</EfficiencySelectItem>
+          </EfficiencySelectContent>
+        </Select>
         <label htmlFor="efficiency-plugin">算力统计插件</label>
-        <select
-          id="efficiency-plugin"
-          value={name}
+        <Select
+          value={name ? `option:${name}` : "all"}
           disabled={loading}
-          onChange={(event) =>
+          onValueChange={(value) =>
             onPluginFilterChange({
               ...pluginFilter,
-              adapterName: event.target.value || null,
+              adapterName: value === "all" ? null : value.slice("option:".length),
               adapterVersion: null
             })
           }
-          className="h-8 max-w-64 rounded-md border border-border bg-background px-2"
         >
-          <option value="">全部插件</option>
-          {name && !options.some((option) => option.adapterName === name) ? (
-            <option value={name}>{name}（本期无记录）</option>
-          ) : null}
-          {options.map((option) => (
-            <option key={option.adapterName} value={option.adapterName}>
-              {option.adapterName}
-            </option>
-          ))}
-        </select>
+          <EfficiencySelectTrigger id="efficiency-plugin" className="w-auto max-w-64">
+            <SelectValue />
+          </EfficiencySelectTrigger>
+          <EfficiencySelectContent className="w-auto min-w-[var(--radix-select-trigger-width)] max-w-80">
+            <EfficiencySelectItem value="all">全部插件</EfficiencySelectItem>
+            {name && !options.some((option) => option.adapterName === name) ? (
+              <EfficiencySelectItem value={`option:${name}`}>
+                {name}（本期无记录）
+              </EfficiencySelectItem>
+            ) : null}
+            {options.map((option) => (
+              <EfficiencySelectItem
+                key={option.adapterName}
+                value={`option:${option.adapterName}`}
+                className="whitespace-normal break-words"
+              >
+                {option.adapterName}
+              </EfficiencySelectItem>
+            ))}
+          </EfficiencySelectContent>
+        </Select>
         {name ? (
           <>
             <label htmlFor="efficiency-version">版本</label>
-            <select
-              id="efficiency-version"
-              value={version}
+            <Select
+              value={version ? `option:${version}` : "all"}
               disabled={loading}
-              onChange={(event) =>
+              onValueChange={(value) =>
                 onPluginFilterChange({
                   ...pluginFilter,
                   adapterName: name,
-                  adapterVersion: event.target.value || null
+                  adapterVersion: value === "all" ? null : value.slice("option:".length)
                 })
               }
-              className="h-8 max-w-48 rounded-md border border-border bg-background px-2"
             >
-              <option value="">全部版本</option>
-              {version && !versions.includes(version) ? (
-                <option value={version}>{version}（本期无记录）</option>
-              ) : null}
-              {versions.map((item) => (
-                <option key={item} value={item}>
-                  {item}
-                </option>
-              ))}
-            </select>
+              <EfficiencySelectTrigger id="efficiency-version" className="w-auto max-w-48">
+                <SelectValue />
+              </EfficiencySelectTrigger>
+              <EfficiencySelectContent className="w-auto min-w-[var(--radix-select-trigger-width)] max-w-72">
+                <EfficiencySelectItem value="all">全部版本</EfficiencySelectItem>
+                {version && !versions.includes(version) ? (
+                  <EfficiencySelectItem value={`option:${version}`}>
+                    {version}（本期无记录）
+                  </EfficiencySelectItem>
+                ) : null}
+                {versions.map((item) => (
+                  <EfficiencySelectItem key={item} value={`option:${item}`}>
+                    {item}
+                  </EfficiencySelectItem>
+                ))}
+              </EfficiencySelectContent>
+            </Select>
           </>
         ) : null}
       </div>
@@ -818,7 +842,9 @@ export function EfficiencyPanel({
   onPluginFilterChange,
   range,
   upperOrgLv1,
-  groupNames,
+  selectedGroups,
+  dateBasis,
+  onDateBasisChange,
   projectMetricRefreshKey
 }: {
   data: DashboardEfficiencyData | null
@@ -828,57 +854,98 @@ export function EfficiencyPanel({
   onPluginFilterChange: (filter: EfficiencyPluginFilter) => void
   range: { from: string; to: string }
   upperOrgLv1: string[]
-  groupNames: string[]
+  selectedGroups: NonNullable<ProjectMetricFilters["selectedGroups"]>
+  dateBasis: NonNullable<ProjectMetricFilters["dateBasis"]>
+  onDateBasisChange: (value: NonNullable<ProjectMetricFilters["dateBasis"]>) => void
   projectMetricRefreshKey: number
 }): React.JSX.Element {
+  const [view, setView] = useState<"organization" | "personal">("organization")
+  const [personalVisited, setPersonalVisited] = useState(false)
   return (
-    <div className="space-y-4 px-6 py-4">
-      <ProjectMetricsSection
-        range={range}
-        upperOrgLv1={upperOrgLv1}
-        groupNames={groupNames}
-        refreshKey={projectMetricRefreshKey}
-      />
-
-      {loading && !data ? (
-        <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
-          <Loader2 className="mr-2 size-4 animate-spin" />
-          加载现有研发效能指标
+    <div className="px-6 py-4">
+      <Tabs
+        value={view}
+        onValueChange={(value) => {
+          if (value !== "organization" && value !== "personal") return
+          setView(value)
+          if (value === "personal") setPersonalVisited(true)
+        }}
+      >
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <TabsList aria-label="研发效能视图">
+            <TabsTrigger value="organization">组织效能</TabsTrigger>
+            <TabsTrigger value="personal">个人效能</TabsTrigger>
+          </TabsList>
+          <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
         </div>
-      ) : error ? (
-        <div className="flex items-start gap-2 rounded-md bg-destructive/10 px-4 py-3 text-sm text-destructive">
-          <AlertCircle className="mt-0.5 size-4 shrink-0" />
-          <span>{error}</span>
-        </div>
-      ) : !data ? (
-        <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
-          暂无现有研发效能数据
-        </div>
-      ) : (
-        <>
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-            <span>统计范围：项目模式 · 已绑定精益项目</span>
-            <span>·</span>
-            <span>{formatCount(data.meta.projectCount)} 个项目</span>
-            {data.meta.truncated ? (
-              <>
-                <span>·</span>
-                <span className="text-status-warning-foreground">
-                  项目数超过上限，以下为截断后的子集
-                </span>
-              </>
-            ) : null}
-          </div>
-
-          <AdoptionCard adoption={data.adoption} />
-          <ComputeSection
-            data={data}
-            loading={loading}
-            pluginFilter={pluginFilter}
-            onPluginFilterChange={onPluginFilterChange}
+        <TabsContent
+          value="organization"
+          forceMount
+          hidden={view !== "organization"}
+          className="space-y-4"
+        >
+          <ProjectMetricsSection
+            range={range}
+            upperOrgLv1={upperOrgLv1}
+            selectedGroups={selectedGroups}
+            refreshKey={projectMetricRefreshKey}
+            dateBasis={dateBasis}
           />
-        </>
-      )}
+
+          {loading && !data ? (
+            <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
+              <Loader2 className="mr-2 size-4 animate-spin" />
+              加载现有研发效能指标
+            </div>
+          ) : error ? (
+            <div className="flex items-start gap-2 rounded-md bg-destructive/10 px-4 py-3 text-sm text-destructive">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          ) : !data ? (
+            <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
+              暂无现有研发效能数据
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <span>统计范围：已绑定精益项目的项目与对话</span>
+                <span>·</span>
+                <span>{formatCount(data.meta.projectCount)} 个活跃 Harness 项目</span>
+                {data.meta.truncated ? (
+                  <>
+                    <span>·</span>
+                    <span className="text-status-warning-foreground">
+                      项目数超过上限，以下为截断后的子集
+                    </span>
+                  </>
+                ) : null}
+              </div>
+
+              <AdoptionCard adoption={data.adoption} />
+              <ComputeSection
+                data={data}
+                loading={loading}
+                pluginFilter={pluginFilter}
+                onPluginFilterChange={onPluginFilterChange}
+              />
+            </>
+          )}
+        </TabsContent>
+        {personalVisited ? (
+          <TabsContent value="personal" forceMount hidden={view !== "personal"}>
+            <div className="rounded-lg border border-border bg-card p-4">
+              <PersonalEfficiencySection
+                range={range}
+                upperOrgLv1={upperOrgLv1}
+                selectedGroups={selectedGroups}
+                dateBasis={dateBasis}
+                refreshKey={projectMetricRefreshKey}
+              />
+            </div>
+          </TabsContent>
+        ) : null}
+      </Tabs>
     </div>
   )
 }

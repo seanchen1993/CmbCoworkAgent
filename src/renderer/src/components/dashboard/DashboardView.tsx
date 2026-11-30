@@ -1,3 +1,12 @@
+import { UserGenerationDistribution } from "./UserGenerationDistribution"
+import type { ProjectMetricFilters, ProjectMetricGroup } from "../../../../shared/project-metrics"
+import { EfficiencyGroupFilter } from "./EfficiencyGroupFilter"
+import {
+  EFFICIENCY_FILTER_MENU,
+  EFFICIENCY_FILTER_OPTION,
+  EFFICIENCY_FILTER_TRIGGER,
+  EFFICIENCY_ORG_FILTER_WIDTH
+} from "./efficiency-filter-styles"
 import { TimeControlBar } from "./TimeControlBar"
 import {
   formatRangeLabel,
@@ -75,7 +84,6 @@ import { BotOverviewPanel } from "./panels/BotOverviewPanel"
 import { ProjectModePanel } from "./panels/ProjectModePanel"
 import { DrilldownArrow } from "./DrilldownArrow"
 import { EfficiencyPanel } from "./panels/EfficiencyPanel"
-import { ProjectMetricGroupFilter } from "./panels/ProjectMetricGroupFilter"
 import { AwardsPanel, type AwardSkillRow, type TeamBenchmarkRow } from "./panels/AwardsPanel"
 import { formatAwardAdoptionExportValues } from "@/lib/award-code-adoption"
 import { STAGE_BUCKET_LABELS, type StageBucket } from "../../../../shared/harness-stage-bucket"
@@ -389,7 +397,7 @@ function OrgFilterBar({
           <Button
             variant="outline"
             size="sm"
-            className="h-7 w-[240px] justify-between gap-1 text-xs font-normal"
+            className={cn(EFFICIENCY_FILTER_TRIGGER, EFFICIENCY_ORG_FILTER_WIDTH)}
             title={triggerLabel}
             disabled={loading && options.length === 0}
           >
@@ -399,23 +407,21 @@ function OrgFilterBar({
             <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-[240px] p-1">
+        <PopoverContent
+          align="start"
+          className={cn(EFFICIENCY_FILTER_MENU, "w-[var(--radix-popover-trigger-width)] p-1")}
+        >
           <button
             type="button"
-            className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-xs hover:bg-muted/60"
+            aria-pressed={!value.length}
+            className={cn("flex w-full items-center justify-between", EFFICIENCY_FILTER_OPTION)}
             onClick={() => onChange([])}
           >
-            <span
-              className={
-                value.length === 0 ? "font-medium text-foreground" : "text-muted-foreground"
-              }
-            >
-              全部
-            </span>
-            {value.length === 0 && <Check className="size-3.5 text-primary" />}
+            <span>全部</span>
+            {value.length === 0 && <Check className="size-3.5 shrink-0" />}
           </button>
           <div className="my-1 h-px bg-border" />
-          <div className="max-h-64 overflow-y-auto pr-1">
+          <div className="max-h-64 space-y-0.5 overflow-y-auto">
             {options.length === 0 ? (
               <div className="px-2 py-3 text-center text-[11px] text-muted-foreground">
                 暂无可选室
@@ -427,13 +433,17 @@ function OrgFilterBar({
                   <button
                     key={org}
                     type="button"
-                    className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted/60"
+                    aria-pressed={checked}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 text-left",
+                      EFFICIENCY_FILTER_OPTION
+                    )}
                     onClick={() => toggleOrg(org)}
                   >
                     <span className={cn("truncate", checked && "font-medium text-foreground")}>
                       {orgOptionLabel(org)}
                     </span>
-                    {checked && <Check className="size-3.5 shrink-0 text-primary" />}
+                    {checked && <Check className="size-3.5 shrink-0" />}
                   </button>
                 )
               })
@@ -1089,6 +1099,7 @@ function UserListPage({
 }
 
 function UserDetailPage({
+  range,
   data,
   loading,
   error,
@@ -1105,6 +1116,7 @@ function UserDetailPage({
   exporting,
   loadThreadTraces
 }: {
+  range: TimeRange
   data: DashboardUserDetail | null
   loading: boolean
   error: string | null
@@ -1266,6 +1278,14 @@ function UserDetailPage({
               <div className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-xs text-muted-foreground">
                 当前时间范围内暂无该用户的代码生成或采纳数据
               </div>
+            )}
+            {!projectMode && data.codeStats && (
+              <UserGenerationDistribution
+                key={JSON.stringify([data.sapId, range.from, range.to])}
+                sapId={data.sapId}
+                from={range.from}
+                to={range.to}
+              />
             )}
           </div>
 
@@ -2228,13 +2248,12 @@ function DashboardContent({
 
   const [exporting, setExporting] = useState(false)
   const [projectMetricRefreshKey, setProjectMetricRefreshKey] = useState(0)
+  const [efficiencyDateBasis, setEfficiencyDateBasis] =
+    useState<NonNullable<ProjectMetricFilters["dateBasis"]>>("developmentCompleted")
+  const [efficiencyGroups, setEfficiencyGroups] = useState<ProjectMetricGroup[]>([])
   const [botRefreshKey, setBotRefreshKey] = useState(0)
   const [activeMainTab, setActiveMainTab] = useState<DashboardMainTab>("overview")
   const [projectModeAllowed, setProjectModeAllowed] = useState(false)
-  const [selectedGroupNames, setSelectedGroupNames] = useState<string[]>([])
-  const [groupOptions, setGroupOptions] = useState<string[]>([])
-  const [groupOptionsLoading, setGroupOptionsLoading] = useState(false)
-  const [groupOptionsError, setGroupOptionsError] = useState<string | null>(null)
   const [knowledgeRefreshKey, setKnowledgeRefreshKey] = useState(0)
   const [knowledgeCreatedInRangeOnly, setKnowledgeCreatedInRangeOnly] = useState(false)
   const knowledgeOverview = useKnowledgeOverview(
@@ -2244,39 +2263,6 @@ function DashboardContent({
     knowledgeRefreshKey,
     knowledgeCreatedInRangeOnly
   )
-  useEffect(() => {
-    setSelectedGroupNames([])
-    setGroupOptions([])
-  }, [selectedOrgLv1List])
-  useEffect(() => {
-    if (activeMainTab !== "efficiency" || !projectModeAllowed || selectedOrgLv1List.length === 0) {
-      setGroupOptionsLoading(false)
-      return
-    }
-    let cancelled = false
-    setGroupOptionsLoading(true)
-    setGroupOptionsError(null)
-    void window.api.dashboard
-      .projectMetricGroupOptions({ range, upperOrgLv1: selectedOrgLv1List })
-      .then((result) => {
-        if (cancelled) return
-        if (!result.success) throw new Error(result.error || "获取项目组失败")
-        const options = result.data ?? []
-        setGroupOptions(options)
-        setSelectedGroupNames((current) => current.filter((group) => options.includes(group)))
-      })
-      .catch((error) => {
-        if (cancelled) return
-        setGroupOptions([])
-        setGroupOptionsError(error instanceof Error ? error.message : String(error))
-      })
-      .finally(() => {
-        if (!cancelled) setGroupOptionsLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [activeMainTab, projectModeAllowed, projectMetricRefreshKey, range, selectedOrgLv1List])
   const [traceEvolverReviewAdmin, setTraceEvolverReviewAdmin] = useState(false)
   // 「生成但未提交分析」下钻权限：已登录可见；主进程按身份限制为全量 / 本室 / 本人数据。
   const [uncommittedAnalysisAllowed, setUncommittedAnalysisAllowed] = useState(false)
@@ -2615,8 +2601,16 @@ function DashboardContent({
   // 不挂「仅精益项目」开关——该范围在后端固定，不随开关变化。
   useEffect(() => {
     if (activeMainTab !== "efficiency" || !projectModeAllowed) return
-    void fetchEfficiency(range, selectedOrgLv1List)
-  }, [activeMainTab, fetchEfficiency, projectModeAllowed, range, selectedOrgLv1List])
+    void fetchEfficiency(range, selectedOrgLv1List, efficiencyGroups, projectMetricRefreshKey)
+  }, [
+    activeMainTab,
+    fetchEfficiency,
+    projectModeAllowed,
+    range,
+    selectedOrgLv1List,
+    efficiencyGroups,
+    projectMetricRefreshKey
+  ])
 
   // 评奖辅助看板懒加载：进入 tab + 名单可见时拉取；时间范围变化重拉。
   // 技能贡献奖需待应用市场技能（个人构建）加载完成后再查。
@@ -3227,15 +3221,14 @@ function DashboardContent({
       }
     }
     if (activeMainTab === "efficiency") {
-      void fetchEfficiency(range, selectedOrgLv1List)
-      setProjectMetricRefreshKey((current) => current + 1)
+      const refreshTime = Date.now()
+      setProjectMetricRefreshKey((current) => Math.max(current + 1, refreshTime))
     }
   }, [
     activeMainTab,
     clearSkillEval,
     fetchProjectMode,
     fetchKnowledgeCommitRate,
-    fetchEfficiency,
     granularity,
     range,
     refresh,
@@ -4635,21 +4628,25 @@ function DashboardContent({
                 options={orgOptions}
                 loading={loading}
                 onChange={(rooms) => {
-                  setSelectedGroupNames([])
-                  setGroupOptions([])
+                  setEfficiencyGroups((groups) =>
+                    groups.some((group) => !rooms.includes(group.roomName))
+                      ? groups.filter((group) => rooms.includes(group.roomName))
+                      : groups
+                  )
                   setOrgFilter(rooms)
                 }}
               />
-              {activeMainTab === "efficiency" && projectModeAllowed ? (
-                <ProjectMetricGroupFilter
-                  value={selectedGroupNames}
-                  options={groupOptions}
-                  loading={groupOptionsLoading}
-                  disabled={selectedOrgLv1List.length === 0}
-                  error={groupOptionsError}
-                  onChange={setSelectedGroupNames}
+              {activeMainTab === "efficiency" && projectModeAllowed && (
+                <EfficiencyGroupFilter
+                  range={range}
+                  granularity={granularity}
+                  upperOrgLv1={selectedOrgLv1List}
+                  dateBasis={efficiencyDateBasis}
+                  value={efficiencyGroups}
+                  onChange={setEfficiencyGroups}
+                  refreshKey={projectMetricRefreshKey}
                 />
-              ) : null}
+              )}
             </>
           ) : null
         }
@@ -4722,6 +4719,7 @@ function DashboardContent({
       ) : subPage.kind === "user-detail" ? (
         <ScrollArea className="flex-1">
           <UserDetailPage
+            range={range}
             data={userDetail}
             loading={userDetailLoading}
             error={userDetailError}
@@ -4903,7 +4901,9 @@ function DashboardContent({
               error={efficiencyError}
               range={range}
               upperOrgLv1={selectedOrgLv1List}
-              groupNames={selectedGroupNames}
+              selectedGroups={efficiencyGroups}
+              dateBasis={efficiencyDateBasis}
+              onDateBasisChange={setEfficiencyDateBasis}
               projectMetricRefreshKey={projectMetricRefreshKey}
             />
           ) : (

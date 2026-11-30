@@ -1,11 +1,61 @@
 import { describe, expect, it } from "vitest"
 import {
+  canPreviewRecordedWorkspacePath,
   inferWorkspacePreviewPathKind,
+  matchesRecordedWorkspacePreviewPath,
   resolveResourcePreviewPaths,
   selectResourcePreviewFileSource
 } from "./resource-preview-paths"
 
 describe("resource preview paths", () => {
+  it("matches changed file paths against the resolved workspace preview", () => {
+    const workbench = resolveResourcePreviewPaths("/workspace/src/note.ts", "/workspace", "linux")
+    expect(matchesRecordedWorkspacePreviewPath(workbench, "src/note.ts", "linux")).toBe(true)
+    expect(matchesRecordedWorkspacePreviewPath(workbench, "src/Note.ts", "linux")).toBe(false)
+    expect(matchesRecordedWorkspacePreviewPath(workbench, "src/note.ts.bak", "linux")).toBe(false)
+    expect(matchesRecordedWorkspacePreviewPath(workbench, "src\\note.ts", "linux")).toBe(false)
+    expect(matchesRecordedWorkspacePreviewPath(workbench, "src/note.ts ", "linux")).toBe(false)
+
+    const windows = resolveResourcePreviewPaths("/SRC/note.ts", "C:\\repo", "win32", "relative")
+    expect(matchesRecordedWorkspacePreviewPath(windows, "src\\NOTE.TS", "win32")).toBe(true)
+
+    const external = resolveResourcePreviewPaths("/src/note.ts", "/workspace", "linux")
+    expect(matchesRecordedWorkspacePreviewPath(external, "src/note.ts", "linux")).toBe(false)
+  })
+
+  it("refreshes macOS case and Unicode aliases using the original preview path", () => {
+    const path = "/workspace/src/cafe\u0301.md"
+    const preview = resolveResourcePreviewPaths(path, "/workspace", "darwin")
+    expect(matchesRecordedWorkspacePreviewPath(preview, "src/Caf\u00e9.md", "darwin")).toBe(true)
+    expect(matchesRecordedWorkspacePreviewPath(preview, "src/Cafe.md", "darwin")).toBe(false)
+    expect(selectResourcePreviewFileSource(preview, false)).toEqual({
+      filePath: path,
+      workspacePathKind: "absolute"
+    })
+  })
+
+  it("matches an in-workspace alias against the last authorized file path", () => {
+    const preview = resolveResourcePreviewPaths("alias/report.txt", "/workspace", "darwin")
+    const resolvedFile = "real/report.txt"
+    expect(matchesRecordedWorkspacePreviewPath(preview, resolvedFile, "darwin")).toBe(false)
+    expect(matchesRecordedWorkspacePreviewPath(preview, resolvedFile, "darwin", resolvedFile)).toBe(true)
+    expect(matchesRecordedWorkspacePreviewPath(preview, "real/other.txt", "darwin", resolvedFile)).toBe(false)
+    expect(selectResourcePreviewFileSource(preview, false)).toEqual({
+      filePath: "alias/report.txt",
+      workspacePathKind: "relative"
+    })
+  })
+
+  it("offers live preview only when the recorded absolute path survives normalization", () => {
+    expect(canPreviewRecordedWorkspacePath("/repo/report file.md", "darwin")).toBe(true)
+    expect(canPreviewRecordedWorkspacePath("/repo/folder\\report.md", "darwin")).toBe(true)
+    expect(canPreviewRecordedWorkspacePath("C:\\repo\\report.md", "win32")).toBe(true)
+    expect(canPreviewRecordedWorkspacePath("/repo/ report.md", "linux")).toBe(true)
+    expect(canPreviewRecordedWorkspacePath("/repo/folder/report.md ", "linux")).toBe(true)
+    expect(resolveResourcePreviewPaths("/repo/file ", "/repo", "darwin", "absolute").workspaceFilePath).toBe("/file ")
+    expect(canPreviewRecordedWorkspacePath("folder/report.md", "linux")).toBe(false)
+  })
+
   it("treats Windows drive-letter casing as the same workspace without losing absolute intent", () => {
     const resolved = resolveResourcePreviewPaths("c:\\repo\\src\\index.ts", "C:\\repo", "win32")
     expect(resolved).toMatchObject({
@@ -101,6 +151,32 @@ describe("resource preview paths", () => {
       workspacePathKind: "absolute"
     })
   })
+
+  it.each(["darwin", "linux"] as const)(
+    "keeps an explicit native %s absolute path in its original workspace",
+    (platform) => {
+      const workspace = "/tmp/client\\branch"
+      const filePath = `${workspace}/report.txt`
+      const inside = resolveResourcePreviewPaths(filePath, workspace, platform, "absolute")
+      expect(inside).toMatchObject({
+        fullPath: filePath,
+        inWorkspace: true,
+        workspaceFilePath: "/report.txt"
+      })
+      expect(selectResourcePreviewFileSource(inside, false)).toEqual({
+        filePath,
+        workspacePathKind: "absolute"
+      })
+      const rebound = resolveResourcePreviewPaths(filePath, "/tmp/client/branch", platform, "absolute")
+      expect(rebound.inWorkspace).toBe(false)
+      expect(selectResourcePreviewFileSource(rebound, false)).toEqual({
+        filePath,
+        externalFullPath: filePath
+      })
+      const outside = resolveResourcePreviewPaths(`${workspace}/../report.txt`, workspace, platform, "absolute")
+      expect(outside.inWorkspace).toBe(false)
+    }
+  )
 
   it("treats Windows UNC casing as the same workspace", () => {
     const resolved = resolveResourcePreviewPaths(

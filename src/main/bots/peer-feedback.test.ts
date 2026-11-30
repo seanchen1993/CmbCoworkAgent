@@ -588,7 +588,8 @@ describe("peer feedback with checkpoint-only predecessors", () => {
     const callback = transpileModule(source.slice(begin, end), {
       compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS }
     }).outputText
-    const flush = vi.fn(), identities = vi.fn(() => []), resolve = vi.fn(() => undefined)
+    const flush = vi.fn(() => ({ commit: vi.fn() }))
+    const identities = vi.fn(() => []), resolve = vi.fn(() => undefined)
     const writes = vi.fn((_thread: string, messages: unknown[]) => messages.length)
     const moveAfterAnchor = vi.fn(), moveAfterLast = vi.fn(), strict = vi.fn(async () => {})
     const send = vi.fn()

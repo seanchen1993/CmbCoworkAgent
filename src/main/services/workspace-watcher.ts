@@ -108,9 +108,8 @@ const MICROMATCH_OPTIONS = {
   nocase: process.platform === "win32"
 }
 
-function normalizeRelativePath(input: string): string {
-  return input
-    .replace(/\\/g, "/")
+function normalizeRelativePath(input: string, literalBackslashes = false): string {
+  return (literalBackslashes ? input : input.replace(/\\/g, "/"))
     .replace(/^\.\/+/, "")
     .replace(/^\/+/, "")
     .replace(/\/+/g, "/")
@@ -139,7 +138,7 @@ function resolveWorkspaceChildPath(
 }
 
 function isWorkspaceHookPath(relativePath: string): boolean {
-  const normalized = normalizeRelativePath(relativePath).toLowerCase()
+  const normalized = relativePath.toLowerCase()
   return normalized === ".cmbdevclaw/hooks" || normalized.startsWith(".cmbdevclaw/hooks/")
 }
 
@@ -306,8 +305,7 @@ function invalidateGitignoreRules(workspacePath: string): void {
 }
 
 // 判断单条规则是否命中当前相对路径
-function matchesGitignoreRule(relativePath: string, rule: GitignoreRule): boolean {
-  const normalizedPath = normalizeRelativePath(relativePath)
+function matchesGitignoreRule(normalizedPath: string, rule: GitignoreRule): boolean {
   if (!normalizedPath) return false
 
   if (rule.directoryOnly) {
@@ -458,9 +456,11 @@ async function resolveFileUpdate(
   const visibleRelativePaths: string[] = []
   let matchOperations = 0
   for (const relativePath of relativePaths) {
+    // Keep ignore matching consistent with the full workspace scan.
+    const ignorePath = normalizeRelativePath(relativePath)
     let ignored = false
     for (const rule of gitignoreRules) {
-      if (matchesGitignoreRule(relativePath, rule)) ignored = !rule.negated
+      if (matchesGitignoreRule(ignorePath, rule)) ignored = !rule.negated
       matchOperations += 1
       if (matchOperations >= 64) {
         matchOperations = 0
@@ -468,7 +468,11 @@ async function resolveFileUpdate(
         if (!isCurrent()) return null
       }
     }
-    if (!ignored) visibleRelativePaths.push(relativePath)
+    if (ignored) continue
+    // The patch format normalizes backslashes as separators. Use a literal
+    // scan only after the native POSIX spelling passes the visibility rules.
+    if (process.platform !== "win32" && relativePath.includes("\\")) return { kind: "rescan" }
+    visibleRelativePaths.push(relativePath)
   }
   if (visibleRelativePaths.length === 0) return { kind: "patch", upserts: [], deletes: [] }
 
@@ -560,7 +564,7 @@ function handleWorkspaceWatcherEvent(
 ): void {
   if (activeWatchersByPath.get(workspaceKey) !== entry) return
   const { eventType, filename } = event
-  const relativePath = filename ? normalizeRelativePath(filename) : ""
+  const relativePath = filename ? normalizeRelativePath(filename, process.platform !== "win32") : ""
 
   if (relativePath && isWorkspaceHookPath(relativePath)) {
     console.log(

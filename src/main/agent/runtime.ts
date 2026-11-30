@@ -1,3 +1,6 @@
+import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
+import { captureDesktopImageAccess } from "../chat-images"
+import { inspectImageRequest } from "../models/image-request"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
@@ -60,10 +63,11 @@ import {
 } from "../storage"
 import { getAvailableModelConfigOrDefault, getModelConfigByRef } from "../models/registry"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
-import { getModelClientOptions } from "../models/connection"
+import { getIdleModelServiceHoursRejection, getModelClientOptions } from "../models/connection"
 import type { ModelTransport } from "../../shared/model-catalog"
 import {
   createCmbSummarizationMiddleware,
+  isCmbContextOverflow,
   isGatewayContextOverflow
 } from "./context-summarization-middleware"
 import {
@@ -104,6 +108,9 @@ import {
   type SkillHookContextProvider
 } from "./local-sandbox"
 import { foregroundCommandCall, foregroundCommandEvidence } from "./foreground-command-evidence"
+import { taskCommitCall, withTaskCommitCall } from "./task-commit-call"
+import { createFileObserver } from "../services/turn-file-client"
+import { recordTaskCommitEdit } from "../services/task-commit-edits"
 import { approvalMatchesRuntimeThread } from "./approval-thread-match"
 import {
   createShellTaskMonitorTools,
@@ -193,7 +200,7 @@ import path from "path"
 import { join, resolve, delimiter } from "path"
 import fs from "fs/promises"
 import { app, BrowserWindow } from "electron"
-import { sendCurrentAgentRunStreamEvent } from "./agent-run-service"
+import { canDisplayTaskCommitReview, sendCurrentAgentRunStreamEvent } from "./agent-run-service"
 import {
   appendTaskCompletionAndRepetitionPrompt,
   getOutputStylePrompt,
@@ -297,7 +304,10 @@ export type { CurrentRunQueuedMessage } from "./current-run-message-queue"
 type CurrentRunTranscriptFlush = (
   threadId: string,
   runToken: string
-) => (userMessageId: string | undefined) => void
+) => {
+  fileChangeTurnId?: string
+  commit: (userMessageId: string | undefined) => void
+}
 
 let flushTranscriptBeforeCurrentRunInjection: CurrentRunTranscriptFlush | null = null
 
@@ -931,6 +941,9 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const toolCall = request.toolCall as { id?: string; name?: string } | undefined
       const toolCallId = toolCall?.id?.trim()
       const toolName = toolCall?.name?.trim()
+      if (toolName === "execute" && toolCallId) {
+        return withTaskCommitCall(threadId, toolCallId, () => handler(request))
+      }
       if (
         !toolCallId ||
         !toolName ||
@@ -938,9 +951,10 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       ) {
         return handler(request)
       }
-      return runWithTrustedToolFilePreviewContext({ threadId, toolCallId, toolName }, () =>
+      const invoke = () => runWithTrustedToolFilePreviewContext({ threadId, toolCallId, toolName }, () =>
         handler(request)
       )
+      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke)
     }
   })
 }
@@ -988,10 +1002,11 @@ setCurrentRunInjectionNotifier(async (threadId, messages, context) => {
   if (!context?.runToken) {
     throw new Error("Current-run transcript flush is missing its physical run token")
   }
-  const commitTranscriptInjection = flushTranscriptBeforeCurrentRunInjection(
+  const transcriptFlush = flushTranscriptBeforeCurrentRunInjection(
     threadId,
     context.runToken
   )
+  const { fileChangeTurnId } = transcriptFlush
   // afterModel runs before the outer stream consumer receives the final AI
   // message. Resolve and migrate the exact provider occurrence before writing
   // the completed reply so a reused raw provider id cannot overwrite history.
@@ -1095,8 +1110,13 @@ setCurrentRunInjectionNotifier(async (threadId, messages, context) => {
       created_at: new Date()
     }))
   ]
+  const lastTranscriptMessage = transcriptMessages.at(-1)
   const persistedCount = upsertThreadMessages(threadId, transcriptMessages, {
-    preserveExistingOrder: true
+    preserveExistingOrder: true,
+    ...(fileChangeTurnId && lastTranscriptMessage?.role === "user" &&
+      isCurrentRunMessageQueueOwner(threadId, context.runToken) && {
+        turnFileGuidance: { turnId: fileChangeTurnId, guideId: lastTranscriptMessage.id }
+      })
   })
   assertCurrentRunMessagesDurablyPersisted(transcriptMessages.length, persistedCount)
   const transcriptMessageIds = transcriptMessages.map((message) => message.id)
@@ -1106,7 +1126,7 @@ setCurrentRunInjectionNotifier(async (threadId, messages, context) => {
     moveThreadMessagesAfterLastNonAssistant(threadId, transcriptMessageIds)
   }
   await flushStrict()
-  commitTranscriptInjection(messages.at(-1)?.id)
+  transcriptFlush.commit(messages.at(-1)?.id)
   // Persistence above is still valid if a replacement run took ownership while
   // fsync was in flight, but old-run stream events are not: they would append the
   // injected user turn after the replacement's optimistic bubble and reset its
@@ -2561,6 +2581,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     checkFinalDelivery,
     openingReplyReminder = false,
     onBotDispatchFeedback,
+    chatImageMessageScope,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
@@ -2573,6 +2594,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onFailureFuseNotice?: FailureFuseNoticeCallback
     onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
     checkFinalDelivery?: TurnFinalDeliveryCheck
+    chatImageMessageScope?: ChatImageMessageScope
     onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
     openingReplyReminder?: boolean
     botResultReport?: boolean
@@ -2687,6 +2709,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     })
   }
   const mainSummarizationOptions = {
+    chatImageMessageScope,
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -3427,6 +3450,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ),
       ...(onBotDispatchFeedback ? [createBotDispatchFeedbackMiddleware(onBotDispatchFeedback)] : []),
       createCmbSummarizationMiddleware(mainSummarizationOptions),
+      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope)] : []),
       anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
       // Recover from malformed/truncated tool-call JSON (deepseek et al.): promote
       // invalid_tool_calls into normalized tool_calls (the guard middleware above
@@ -4378,11 +4402,15 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string }
+  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
+  beforeAttempt?: () => Response | undefined
 ): typeof fetch {
   const totalAttempts = Math.max(1, maxAttempts)
   const maxRetries = totalAttempts - 1
   return async (input, init) => {
+    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
+    if (imageRequest?.rejection) return imageRequest.rejection
+    const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
     const parentSignal = (init?.signal ?? undefined) as AbortSignal | undefined
     let lastError: unknown = undefined
 
@@ -4391,21 +4419,50 @@ export function createRetryingFetch(
     // gateway codes (480/485/…) or non-OpenAI bodies this clone is the only place
     // the real reason survives. Called both for non-retryable statuses and when
     // the retry budget is exhausted on a retryable status (432/433/429/5xx).
-    const prepareErrorResponse = async (res: Response): Promise<Response> => {
-      if (res.status !== 485 && !hooks?.onFetchError) return res
-      const requestId = res.headers.get("x-request-id") ?? undefined
+    const prepareErrorResponse = async (res: Response, upstreamImage = Boolean(imageRequest)): Promise<Response> => {
+      if (res.status !== 485 && !hooks?.onFetchError && !upstreamImage) return res
       let rawBody: string | undefined
       try {
         rawBody = await res.clone().text()
       } catch {
-        // The SDK still receives the original response when its body cannot be read.
+        // The SDK can still consume the original response on the ordinary text path.
       }
+      if (upstreamImage || (rawBody && /data:image\//i.test(rawBody))) {
+        // Some gateways echo the bare encoded pixels without a data URL prefix.
+        // Keep the recovery signal and numeric limit, never the upstream error text.
+        const failure = { status: res.status, responseBody: rawBody }
+        const overflow = isCmbContextOverflow(failure)
+        const limit = overflow ? contextWindowFromError(rawBody) : undefined
+        const message = overflow
+          ? "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
+          : "图片请求失败（HTTP " + res.status + "）"
+        const code = overflow ? "context_length_exceeded" : "image_request_failed"
+        const safeBody = JSON.stringify({ error: { code, message } })
+        hooks?.onFetchError?.({ status: res.status, rawBody: safeBody })
+        return new Response(safeBody, {
+          status: res.status,
+          headers: { "content-type": "application/json" }
+        })
+      }
+      const requestId = res.headers.get("x-request-id") ?? undefined
       hooks?.onFetchError?.({ status: res.status, requestId, rawBody })
       return res.status === 485 && rawBody ? normalizeLailasInputOverflow(res, rawBody) : res
     }
 
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
       if (parentSignal?.aborted) throw new DOMException("Aborted", "AbortError")
+      try {
+        validateAccess?.()
+      } catch {
+        return Response.json({ error: { message: "当前任务的图片读取权限已失效" } }, { status: 403 })
+      }
+      // Backoff can cross the closing boundary even on an already created model.
+      const rejection = beforeAttempt?.()
+      if (rejection) {
+        const response = await prepareErrorResponse(rejection, false)
+        if (attempt > 1) hooks?.onRetrySuccess?.()
+        return response
+      }
 
       // Per-attempt controller: fresh each iteration so a timeout on attempt N
       // does not leak into attempt N+1. Parent (user cancel) is forwarded in
@@ -4445,7 +4502,7 @@ export function createRetryingFetch(
         // turn ("Received empty response from chat model call.") can be traced
         // back to the exact upstream response that produced it.
         console.log(
-          `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${res.headers.get("content-type") ?? "unknown"}, request-id=${res.headers.get("x-request-id") ?? "unknown"}`
+          `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
         )
 
         // 580 also represents context overflow. Let summarization reduce the
@@ -4730,6 +4787,7 @@ function configureLocalCompactionTokenEstimation(model: ChatOpenAI): ChatOpenAI 
 /** @internal Exported for protocol-level tests. */
 export function getModelInstance(
   customConfig: {
+    inputModalities?: ("text" | "image")[]
     id: string
     model: string
     baseUrl: string
@@ -4747,7 +4805,8 @@ export function getModelInstance(
   retryHooks?: ModelRetryHooks,
   maxRetryAttempts?: number,
   purpose: ModelInstancePurpose = "agent",
-  captureThreadId?: string
+  captureThreadId?: string,
+  validateImageAccess?: () => void
 ): ChatOpenAI {
   const apiKey = customConfig.apiKey
   if (!apiKey) {
@@ -4775,9 +4834,15 @@ export function getModelInstance(
   // return empty content, so keep thinking exclusive to normal agent calls.
   const enableThinking = purpose === "agent" && thinkingConfigured
   const enableThinkingEffort = enableThinking && customConfig.enableThinkingEffort === true
-  const modelFetch = createRetryingFetch(retryHooks, maxRetryAttempts, {
-    threadId: captureThreadId
-  })
+  const modelFetch = createRetryingFetch(
+    retryHooks,
+    maxRetryAttempts,
+    { threadId: captureThreadId, validateImageAccess, allowImages: purpose === "agent" &&
+      customConfig.inputModalities?.includes("image") === true },
+    customConfig.transport === "idle-gateway"
+      ? () => getIdleModelServiceHoursRejection(customConfig)
+       : undefined
+  )
 
   const baseFields = {
     model: resolvedModel,
@@ -4886,6 +4951,7 @@ function applyDeployUnitMappingsToAgentmdLoadStatus(
 }
 
 export interface CreateAgentRuntimeOptions {
+  validateChatDocument?: () => void
   /** Optional working-context budget; does not change the provider output limit. */
   contextBudgetTokens?: number
   /** Internal inheritance override; absent on top-level runs to capture the global setting. */
@@ -4908,6 +4974,7 @@ export interface CreateAgentRuntimeOptions {
   /** Trusted main-turn delivery only; not forwarded to leaf agents. */
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
+  chatImageMessageScope?: ChatImageMessageScope
   onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
   openingReplyReminder?: boolean
   /** Ordinary-path todo completion gate. Defaults to enabled. */
@@ -5096,6 +5163,8 @@ export interface CreateAgentRuntimeOptions {
   }) => void
   onCoordinatorNotificationAction?: (notificationIds: string[]) => void
   coordinatorNotificationDelivery?: CoordinatorNotificationDelivery
+  /** Durable user message owning successful file-tool effects. */
+  fileChangeTurnId?: string
   /** Renderer user message id that owns this chat turn, used to group hook logs. */
   hookTurnId?: string
   /**
@@ -5348,7 +5417,16 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // DeepSeek thinking mode rejects named tool_choice; workers keep their configured thinking.
   const modelPurpose = options.botCommunication && options.botSkillDispatch && !options.botResultReport
     ? "bot-skill-dispatch" : "agent"
-  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId)
+  const activeImageScope = options.chatImageMessageScope
+  const desktopImageScope = isDesktopChatImageScope(activeImageScope)
+  const validateMediaScope = desktopImageScope
+    ? threadId ? captureDesktopImageAccess(threadId) : undefined
+    : activeImageScope?.validateAccess
+  const validateDocument = options.validateChatDocument
+  const validateImageAccess = desktopImageScope && validateDocument
+    ? () => { validateDocument(); validateMediaScope?.() }
+    : validateMediaScope
+  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId, validateImageAccess)
   const contextCompactionModel = getModelInstance(
     customConfig,
     retryHooks,
@@ -5486,12 +5564,29 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const baseHooks = hookScope.disabled ? [] : getEnabledHooks(workspacePath)
   console.log(`[Runtime] Loaded ${baseHooks.length} base enabled hooks`)
 
+  const taskCommitEnabled = threadId === approvalThreadId && !options.worktreeIsolation
+  const callBinding = () => {
+    const call = taskCommitCall.getStore()
+    return taskCommitEnabled && call?.threadId === threadId ? call.binding : null
+  }
   const backend = new LocalSandbox({
     // File tools are rooted in the independent checkout. Shell starts there and
     // keeps the worktree Git guard; the user's configured OS sandbox, if any,
     // remains an additional execution policy rather than a worktree prerequisite.
     rootDir: fileRoot,
     agentId,
+    taskCommitRepositoryPaths: () => callBinding()?.repositoryPaths,
+    turnFileObserver: options.fileChangeTurnId && threadId === approvalThreadId &&
+      !managedExecution && !options.worktreeIsolation
+      ? createFileObserver(threadId, options.fileChangeTurnId, fileRoot, () => {
+          const call = taskCommitCall.getStore()
+          return call?.threadId === threadId ? call.callId : undefined
+        })
+      : undefined,
+    onTaskCommitEdit: (file, before, after) => {
+      const version = callBinding()?.version
+      if (version) recordTaskCommitEdit(threadId, version, file, before, after)
+    },
     worktreeIsolation: options.worktreeIsolation,
     virtualMode: false,
     // Native Git in an isolated worktree runs through the normal shell path.
@@ -5754,7 +5849,14 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     getYoloMode,
     options.autoApproveFileEdits === true,
     !options.worktreeIsolation,
-    workspacePath
+    workspacePath,
+    threadId === approvalThreadId && !options.worktreeIsolation
+      ? {
+          threadId,
+          canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() &&
+            BrowserWindow.getAllWindows().some(win => !win.isDestroyed())
+        }
+      : undefined
   )
   backend.setOrchestrator(orchestrator)
 
@@ -7492,6 +7594,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
+    chatImageMessageScope: options.chatImageMessageScope,
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
     soloTaskTraceManager,
     actionStationarityTurnId,

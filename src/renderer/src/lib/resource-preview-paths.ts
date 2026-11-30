@@ -1,4 +1,5 @@
 import type { WorkspaceFilePreviewWorkspacePathKind } from "../../../shared/workspace-file-preview"
+import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
 
 export interface ResolvedResourcePreviewPaths {
   inputPath: string
@@ -28,14 +29,14 @@ function isWindowsAbsolutePath(filePath: string): boolean {
   )
 }
 
-function normalizeLexicalPath(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, "/")
+function normalizeLexicalPath(filePath: string, nativePosix = false): string {
+  const normalized = nativePosix ? filePath : filePath.replace(/\\/g, "/")
   let root = ""
   let remainder = normalized
   let absolute = false
-  const extendedUncRoot = normalized.match(/^(\/\/\?\/UNC\/[^/]+\/[^/]+)(?:\/|$)/i)
-  const uncRoot = extendedUncRoot ? null : normalized.match(/^(\/\/[^/]+\/[^/]+)(?:\/|$)/)
-  const driveRoot = normalized.match(/^([a-zA-Z]:)\//)
+  const extendedUncRoot = nativePosix ? null : normalized.match(/^(\/\/\?\/UNC\/[^/]+\/[^/]+)(?:\/|$)/i)
+  const uncRoot = nativePosix || extendedUncRoot ? null : normalized.match(/^(\/\/[^/]+\/[^/]+)(?:\/|$)/)
+  const driveRoot = nativePosix ? null : normalized.match(/^([a-zA-Z]:)\//)
 
   if (extendedUncRoot) {
     root = extendedUncRoot[1]
@@ -75,8 +76,8 @@ function normalizeLexicalPath(filePath: string): string {
   return suffix ? `${root}/${suffix}` : root
 }
 
-function trimWorkspaceTrailingSeparators(workspacePath: string): string {
-  const normalized = normalizeLexicalPath(workspacePath)
+function trimWorkspaceTrailingSeparators(workspacePath: string, nativePosix = false): string {
+  const normalized = normalizeLexicalPath(workspacePath, nativePosix)
   if (normalized === "/" || /^[a-zA-Z]:\/$/.test(normalized)) return normalized
   return normalized.replace(/\/+$/, "")
 }
@@ -109,14 +110,58 @@ export function inferWorkspacePreviewPathKind(
   return input.startsWith("/") ? "absolute" : "relative"
 }
 
+export function canPreviewRecordedWorkspacePath(absolutePath: string, platform: NodeJS.Platform): boolean {
+  // The card emits an absolute path. Allow it only if the preview resolver
+  // preserves that path, including literal POSIX filename characters.
+  const resolved = resolveResourcePreviewPaths(absolutePath, null, platform, "absolute")
+  const expected = platform === "win32" ? absolutePath.replace(/\\/g, "/") : absolutePath
+  return resolved.inputIsAbsolute && resolved.inputPath === expected
+}
+
+/** Join the verified root and relative file without changing literal POSIX names. */
+export function canonicalWorkspacePreviewFileKey(root: string, filePath: string): string {
+  return normalizeGitWorkspacePathKey(`${normalizeGitWorkspacePathKey(root)}/${filePath}`)
+}
+
+export function matchesRecordedWorkspacePreviewPath(
+  preview: ResolvedResourcePreviewPaths,
+  recordedPath: string,
+  platform: NodeJS.Platform,
+  canonicalWorkspacePath?: string
+): boolean {
+  const windows = platform === "win32"
+  const macOS = platform === "darwin"
+  function compare(filePath: string) {
+    const relative = windows ? filePath.replace(/\\/g, "/") : filePath
+    // A match reloads the original preview path. Case-sensitive volumes can
+    // therefore tolerate an extra reload when two distinct filenames match.
+    return comparisonPath(macOS ? relative.normalize("NFC") : relative, windows || macOS)
+  }
+  const recorded = compare(recordedPath)
+  return (
+    (preview.inWorkspace && compare(preview.workspaceFilePath.slice(1)) === recorded) ||
+    (canonicalWorkspacePath !== undefined && compare(canonicalWorkspacePath) === recorded)
+  )
+}
+
 export function resolveResourcePreviewPaths(
   filePath: string,
   workspacePath: string | null,
   platform: NodeJS.Platform = "linux",
   requestedPathKind?: WorkspaceFilePreviewWorkspacePathKind
 ): ResolvedResourcePreviewPaths {
-  const rawInput = filePath.trim().replace(/\\/g, "/")
-  const input = normalizeLexicalPath(rawInput)
+  const trimmedInput = filePath.trim()
+  // An explicit native absolute path must keep its original workspace spelling.
+  // A backslash is a filename character on POSIX, including in the workspace root.
+  const nativePosix =
+    platform !== "win32" &&
+    requestedPathKind === "absolute" &&
+    trimmedInput.startsWith("/") &&
+    !trimmedInput.startsWith("//")
+  // The filesystem accepts both "report" and "report ". Keep their native
+  // absolute paths distinct when the caller already supplied a literal path.
+  const rawInput = nativePosix ? filePath.trimStart() : trimmedInput.replace(/\\/g, "/")
+  const input = normalizeLexicalPath(rawInput, nativePosix)
   const workspacePathKind = requestedPathKind ?? inferWorkspacePreviewPathKind(filePath, platform)
   const inputIsAbsolute = inferWorkspacePreviewPathKind(filePath, platform) === "absolute"
   if (!workspacePath) {
@@ -131,7 +176,7 @@ export function resolveResourcePreviewPaths(
     }
   }
 
-  const workspace = trimWorkspaceTrailingSeparators(workspacePath)
+  const workspace = trimWorkspaceTrailingSeparators(workspacePath, nativePosix)
   const absoluteCandidateIsInWorkspace = inputIsAbsolute && isPathWithinWorkspace(input, workspace)
   const resolveAgainstWorkspace =
     workspacePathKind === "relative" ||

@@ -4,13 +4,14 @@
  */
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { build } from "esbuild"
 import { _electron, type Page } from "playwright"
+import { virtuosoResizeAnchor } from "../scripts/vite-virtuoso-resize-anchor"
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const require = createRequire(import.meta.url)
@@ -52,6 +53,14 @@ async function main(): Promise<void> {
     bundle: true,
     platform: "browser",
     format: "iife",
+    write: false,
+    alias: { "decode-named-character-reference": require.resolve("decode-named-character-reference") }
+  })
+  const highlightWorkerBundle = await build({
+    entryPoints: [join(projectRoot, "src/renderer/src/components/tabs/code-highlight-worker.ts")],
+    bundle: true,
+    platform: "browser",
+    format: "iife",
     write: false
   })
   writeFileSync(join(artifacts, "search-worker.js"), workerBundle.outputFiles[0].text)
@@ -68,6 +77,21 @@ async function main(): Promise<void> {
       {
         name: "navigation-fixture",
         setup(builder) {
+          // Vite supplies the constructor in the app. The browser fixture still runs the real worker.
+          builder.onResolve({ filter: /code-highlight-worker\?worker$/ }, () => ({
+            path: "highlight", namespace: "navigation-worker"
+          }))
+          builder.onLoad({ filter: /.*/, namespace: "navigation-worker" }, () => ({
+            contents: "export default class extends Worker { constructor(options) { super(window.codeHighlightWorkerUrl, options) } }"
+          }))
+          if (!baseline) {
+            const transform = virtuosoResizeAnchor().transform
+            if (typeof transform !== "function") throw new Error("Expected a Virtuoso transform")
+            builder.onLoad({ filter: /[\\/]react-virtuoso[\\/]dist[\\/]index\.mjs$/ }, async ({ path }) => {
+              const patched = await Reflect.apply(transform, undefined, [readFileSync(path, "utf8"), path])
+              return { contents: patched.code }
+            })
+          }
           if (baseline)
             builder.onLoad(
               {
@@ -171,11 +195,10 @@ async function main(): Promise<void> {
         )
       })
     })
-    await page.evaluate((source) => {
-      window.chatSearchWorkerUrl = URL.createObjectURL(
-        new Blob([source], { type: "text/javascript" })
-      )
-    }, workerBundle.outputFiles[0].text)
+    await page.evaluate(({ search, highlight }) => {
+      window.chatSearchWorkerUrl = URL.createObjectURL(new Blob([search], { type: "text/javascript" }))
+      window.codeHighlightWorkerUrl = URL.createObjectURL(new Blob([highlight], { type: "text/javascript" }))
+    }, { search: workerBundle.outputFiles[0].text, highlight: highlightWorkerBundle.outputFiles[0].text })
     await page.addScriptTag({ content: bundle.outputFiles[0].text })
     await check("file links without code spans emit preview requests", async () => {
       if (baseline) return { skipped: true }
@@ -194,6 +217,389 @@ async function main(): Promise<void> {
         ["C:/workspace/src/index.ts", "C:/workspace/src/data.json"]
       )
       return events
+    })
+    await check("Escape closes the historical diff from the drawer header and restores focus", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", {
+          configurable: true,
+          value: { turnFiles: { patch: async () => "--- report.txt\n+++ report.txt\n@@ -0,0 +1 @@\n+saved\n" } }
+        })
+        window.chatNavigationFixture.mountPreviewDrawer(true)
+      })
+      const trigger = page.getByRole("button", { name: "打开预览" })
+      const drawer = page.getByRole("dialog", { name: "文件预览" })
+      const close = drawer.getByRole("button", { name: "关闭面板" })
+      const preview = drawer.getByRole("region", { name: "本轮差异" })
+      await trigger.press("Enter")
+      await preview.waitFor()
+      assert(await preview.evaluate((node) => document.activeElement === node))
+      await page.keyboard.press("Shift+Tab")
+      assert(await close.evaluate((node) => document.activeElement === node))
+      await page.keyboard.press("Escape")
+      await drawer.waitFor({ state: "hidden" })
+      assert(await trigger.evaluate((node) => document.activeElement === node))
+
+      await trigger.press("Enter")
+      await preview.getByRole("button", { name: "进入完整视图" }).click()
+      await preview.getByRole("button", { name: "文件操作 report.txt" }).click()
+      await page.getByRole("menuitem", { name: "复制相对路径" }).click()
+      await page.getByRole("menu").waitFor({ state: "hidden" })
+      await preview.getByRole("button", { name: "退出完整视图" }).click()
+      await close.click()
+      await drawer.waitFor({ state: "hidden" })
+
+      await page.evaluate(() => window.chatNavigationFixture.mountPreviewDrawer(false))
+      await trigger.press("Enter")
+      await close.press("Escape")
+      assert.equal(await trigger.getAttribute("aria-expanded"), "true")
+      await close.press("Enter")
+      await drawer.waitFor({ state: "hidden" })
+    })
+    await check("card tabs distinguish saved diffs and current files, survive a panel switch, and retain keyboard focus", async () => {
+      if (baseline) return { skipped: true }
+      let diskVersion = "REV2"
+      await page.exposeFunction("readCurrentTabText", () => diskVersion)
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", { configurable: true, value: {
+          turnFiles: {
+            files: async () => ["a.txt", "b.txt"].map((path, i) => ({
+              id: i + 1, path, currentPath: "C:/workspace/" + path, added: 1, removed: 1, reviewable: true, note: ""
+            })),
+            patch: async () => "--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-USER_DRAFT\n+REV1\n"
+          },
+          workspace: {
+            readFilePreview: async () => ({
+              success: true, content: await (window as typeof window & { readCurrentTabText: () => Promise<string> }).readCurrentTabText(),
+              size: 4, contentBytes: 4, offset: 0,
+              hasMore: false, hasPrevious: false, truncated: false, modified_at: "2026-01-01", lineCount: 1
+            }),
+            cancelFilePreview: async () => {}, releaseFilePreview: async () => {}
+          }
+        } })
+        window.chatNavigationFixture.mountTurnTabs()
+      })
+      await page.getByRole("button", { name: "审查 a.txt", exact: true }).click()
+      await page.getByText("USER_DRAFT", { exact: true }).waitFor()
+      await page.getByText("REV1", { exact: true }).waitFor()
+      const tree = page.getByRole("navigation", { name: "工作区文件" })
+      const separator = page.getByRole("separator", { name: "调整文件目录宽度" })
+      const treeWidth = () => tree.evaluate(node => node.getBoundingClientRect().width)
+      // This isolated fixture does not load Tailwind. Give the two panes a real flex row.
+      const splitStyles = await page.addStyleTag({ content: `
+        [data-testid="preview-width"] div:has(> nav) { display: flex; height: 200px }
+        [data-testid="preview-width"] [role="separator"] { width: 4px; flex-shrink: 0 }
+      ` })
+      const initialWidth = await treeWidth()
+      const edge = await separator.boundingBox()
+      assert(edge && edge.width > 0 && edge.height > 0)
+      const x = edge.x + edge.width / 2, y = edge.y + edge.height / 2
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(x + 80, y, { steps: 6 })
+      await page.mouse.up()
+      const draggedWidth = await treeWidth()
+      assert(Math.abs(draggedWidth - initialWidth - 80) < 2)
+      await separator.press("ArrowLeft")
+      assert(await treeWidth() < draggedWidth)
+      const savedWidth = await treeWidth()
+      const host = page.getByTestId("preview-width")
+      await page.getByRole("button", { name: "收起文件导航" }).click()
+      await page.getByRole("button", { name: "展开文件导航" }).click()
+      const treeButton = tree.getByRole("button", { name: "文件树 b.txt" })
+      await treeButton.focus()
+      await host.evaluate(node => { node.style.width = "320px" })
+      await separator.waitFor({ state: "hidden" })
+      assert(await treeButton.evaluate(node => node === document.activeElement))
+      await host.evaluate(node => { node.style.width = "680px" })
+      await separator.waitFor()
+      assert(await treeButton.evaluate(node => node === document.activeElement))
+      await host.evaluate(node => { node.style.width = "410px" })
+      await page.waitForFunction(() => document.querySelector('[aria-label="调整文件目录宽度"]')?.getAttribute("aria-valuemax") === "246")
+      await separator.press("ArrowRight")
+      await host.evaluate(node => { node.style.width = "320px" })
+      await separator.waitFor({ state: "hidden" })
+      await page.keyboard.press("Escape")
+      await tree.waitFor({ state: "hidden" })
+      await host.evaluate(node => { node.style.width = "680px" })
+      await page.getByRole("button", { name: "展开文件导航" }).click()
+      assert(Math.abs(await treeWidth() - savedWidth) < 2)
+      await page.getByRole("button", { name: "进入完整视图" }).click()
+      const fullEdge = await separator.boundingBox()
+      assert(fullEdge)
+      await page.mouse.move(fullEdge.x + fullEdge.width / 2, fullEdge.y + fullEdge.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(fullEdge.x + 60, fullEdge.y + fullEdge.height / 2)
+      await page.keyboard.press("Escape")
+      await page.mouse.move(fullEdge.x + 90, fullEdge.y + fullEdge.height / 2)
+      await page.mouse.up()
+      assert(Math.abs(await treeWidth() - savedWidth) < 2)
+      await page.getByRole("button", { name: "退出完整视图" }).waitFor()
+      await page.getByRole("button", { name: "退出完整视图" }).click()
+      await page.getByRole("button", { name: "打开当前文件 a.txt", exact: true }).click()
+      const tabs = page.getByRole("tablist", { name: "文件预览标签" })
+      await page.getByText("REV2", { exact: true }).waitFor()
+      assert.equal(await tabs.getByRole("tab").count(), 2)
+      await tabs.getByRole("tab", { name: "a.txt · Diff" }).click()
+      await page.getByRole("button", { name: "切换文件面板" }).click()
+      await tabs.waitFor({ state: "hidden" })
+      await page.getByRole("button", { name: "切换文件面板" }).click()
+      assert.equal(await tabs.getByRole("tab", { selected: true }).getAttribute("aria-label"), "a.txt · Diff")
+      assert.equal(await tabs.getByRole("tab").count(), 2)
+      assert(Math.abs(await treeWidth() - savedWidth) < 2)
+      await page.getByRole("button", { name: "打开当前文件 b.txt", exact: true }).click()
+      await tabs.getByRole("tab", { name: "a.txt · Diff" }).click()
+      await page.getByTestId("preview-width").evaluate(node => { node.style.width = "320px" })
+      await page.getByRole("button", { name: "展开文件导航" }).click()
+      await page.getByRole("button", { name: "文件树 b.txt" }).click()
+      assert.equal(await tabs.getByRole("tab").count(), 3)
+      assert.equal(await tabs.getByRole("tab", { name: "b.txt", exact: true }).count(), 2)
+      assert(await page.getByRole("region", { name: "当前文件" }).evaluate(node => node === document.activeElement))
+      await page.getByText("REV2", { exact: true }).waitFor()
+      diskVersion = "REV3"
+      await page.getByRole("button", { name: "展开文件导航" }).click()
+      await page.getByRole("button", { name: "文件树 b.txt" }).click()
+      await page.getByText("REV3", { exact: true }).waitFor()
+      await page.keyboard.press("Escape")
+      await tabs.waitFor({ state: "hidden" })
+      await splitStyles.evaluate(node => node.remove())
+    })
+    await check("folding file navigation preserves the open directory, page, and scroll", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", { configurable: true, value: { turnFiles: {
+          files: async () => [{ id: 1, path: "a.txt", added: 1, removed: 0, reviewable: true }],
+          patch: async () => "--- a.txt\n+++ a.txt\n@@ -0,0 +1 @@\n+saved\n"
+        } } })
+        window.chatNavigationFixture.mountTurnTabs(undefined, true)
+      })
+      await page.getByRole("button", { name: "审查 a.txt", exact: true }).click()
+      const tree = page.getByRole("navigation", { name: "工作区文件" })
+      const folder = tree.getByRole("button", { name: "非活动目录" })
+      const viewport = tree.getByTestId("preview-directory-scroll")
+      await folder.click()
+      await tree.getByRole("button", { name: "下一页" }).click()
+      await viewport.evaluate(node => { node.scrollTop = 115 })
+      assert.equal(await viewport.evaluate(node => node.scrollTop), 115)
+
+      await page.getByRole("button", { name: "收起文件导航" }).click()
+      await tree.waitFor({ state: "hidden" })
+      await page.getByRole("button", { name: "展开文件导航" }).click()
+      await tree.getByText("第 2 页", { exact: true }).waitFor()
+      assert.equal(await folder.getAttribute("aria-expanded"), "true")
+      assert.equal(await viewport.evaluate(node => node.scrollTop), 115)
+    })
+    await check("the summary opens current Markdown as a document and its historical edit as a diff", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", { configurable: true, value: {
+          turnFiles: {
+            files: async () => ["note.md", "other.md"].map((path, i) => ({
+              id: i + 1, path, currentPath: "C:/workspace/" + path, added: 1, removed: 1, reviewable: true, note: ""
+            })),
+            patch: async () => "--- note.md\n+++ note.md\n@@ -1 +1 @@\n-# Draft\n+# First revision\n"
+          },
+          workspace: {
+            readFilePreview: async () => ({
+              success: true, content: "# Current\n", size: 10, contentBytes: 10, offset: 0, hasMore: false,
+              hasPrevious: false, truncated: false, modified_at: "2026-01-01", lineCount: 1
+            }),
+            cancelFilePreview: async () => {}, releaseFilePreview: async () => {}
+          }
+        } })
+        window.chatNavigationFixture.mountTurnTabs()
+      })
+      await page.getByRole("button", { name: "打开当前文件 note.md" }).click()
+      const file = page.getByRole("region", { name: "当前文件" })
+      await file.getByRole("heading", { name: "Current" }).waitFor()
+      const mode = file.getByRole("combobox", { name: "Markdown 显示方式" })
+      await mode.selectOption("source")
+      await file.getByText("# Current", { exact: true }).waitFor()
+      assert.deepEqual(await file.locator("[data-source-line-number]").allTextContents(), ["1"])
+      await page.getByRole("button", { name: "审查 note.md" }).click()
+      await page.getByRole("region", { name: "本轮差异" }).getByText("# First revision", { exact: true }).waitFor()
+      await page.getByRole("tab", { name: "note.md", exact: true }).click()
+      assert.equal(await mode.inputValue(), "source")
+      await file.getByText("# Current", { exact: true }).waitFor()
+      await page.getByRole("button", { name: "打开当前文件 other.md" }).click()
+      assert.equal(await mode.inputValue(), "preview")
+      await file.getByRole("heading", { name: "Current" }).waitFor()
+      const overview = page.getByRole("button", { name: "标签页总览" })
+      await overview.click()
+      const search = page.getByRole("combobox", { name: "搜索标签页" })
+      await search.fill("other.md")
+      await search.press("Escape")
+      await search.waitFor({ state: "hidden" })
+      await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "标签页总览")
+      assert(await file.isVisible())
+      await file.getByRole("button", { name: "关闭 other.md", exact: true }).click()
+      await overview.click()
+      await search.fill("other.md")
+      await search.press("Enter")
+      await file.getByRole("tab", { name: "other.md", selected: true }).waitFor()
+      await file.getByRole("button", { name: "在新标签页打开文件" }).click()
+      await file.getByRole("button", { name: "文件树 b.txt" }).click()
+      await file.getByRole("tab", { name: "b.txt", selected: true }).waitFor()
+      assert(await file.getByRole("tab", { name: "other.md", exact: true }).isVisible())
+      await page.getByRole("button", { name: "打开当前文件 note.md" }).click()
+      assert.equal(await mode.inputValue(), "source")
+      await mode.selectOption("preview")
+      await file.getByRole("heading", { name: "Current" }).waitFor()
+    })
+    await check("card Markdown reads native POSIX image names and keeps Windows UNC roots", async () => {
+      if (baseline) return { skipped: true }
+      const content = String.raw`# Image paths
+
+![Legacy](./icons\first.png)
+
+![Literal](./icons%5Cfirst.png)
+
+![Reference][image]
+
+[image]: ./icons\second.png`
+      try {
+        for (const [platform, workspace, paths] of [
+          ["darwin", "/workspace/native\\folder", ["icons/first.png", "icons\\first.png", "icons/second.png"]],
+          ["win32", "\\\\server\\share", ["icons/first.png", "icons/first.png", "icons/second.png"]]
+        ] as const) {
+          await page.evaluate(({ platform, workspace, content }) => {
+            Object.defineProperty(window, "electron", { configurable: true, value: { process: { platform } } })
+            const imagePaths: string[] = []
+            Object.defineProperty(window, "cardImagePaths", { configurable: true, value: imagePaths })
+            Object.defineProperty(window, "api", { configurable: true, value: {
+              turnFiles: { files: async () => [{
+                id: 1, path: "note.md", currentPath: `${workspace}/note.md`, added: 1, removed: 0, reviewable: true, note: ""
+              }] },
+              workspace: {
+                readFilePreview: async () => ({
+                  success: true, content, size: content.length, contentBytes: content.length, offset: 0,
+                  hasMore: false, hasPrevious: false, truncated: false, modified_at: "2026-01-01", lineCount: 9
+                }),
+                openMediaPreview: async ({ source }: { source: { filePath: string } }) => {
+                  imagePaths.push(source.filePath)
+                  return { success: true, inlineAllowed: true, size: 1, previewUrl: "data:image/png;base64,AA==" }
+                },
+                cancelFilePreview: async () => {}, releaseFilePreview: async () => {}
+              }
+            } })
+            window.chatNavigationFixture.mountTurnTabs(workspace)
+          }, { platform, workspace, content })
+          await page.getByRole("button", { name: "打开当前文件 note.md" }).click()
+          await page.getByRole("heading", { name: "Image paths" }).waitFor()
+          await page.waitForFunction(() => Reflect.get(window, "cardImagePaths").length === 3)
+          const root = platform === "win32" ? workspace.replace(/\\/g, "/") : workspace
+          const requested = await page.evaluate((): string[] => Reflect.get(window, "cardImagePaths"))
+          assert.deepEqual(requested.sort(), paths.map(path => `${root}/${path}`).sort())
+        }
+      } finally {
+        await page.evaluate(() => {
+          Object.defineProperty(window, "electron", { configurable: true, value: { process: { platform: "win32" } } })
+        })
+      }
+    })
+    await check("rapid file tab navigation reads only the remaining selection after a slow patch", async () => {
+      if (baseline) return { skipped: true }
+      const firstRequest = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const reads: number[] = []
+      await page.exposeFunction("readSlowTurnPatch", async (id: number) => {
+        reads.push(id)
+        firstRequest.resolve()
+        await release.promise
+        return `--- note.txt\n+++ note.txt\n@@ -1 +1 @@\n-DRAFT\n+REV-${id}\n`
+      })
+      await page.evaluate(() => {
+        const { readSlowTurnPatch } = window as typeof window & {
+          readSlowTurnPatch: (id: number) => Promise<string>
+        }
+        Object.defineProperty(window, "api", { configurable: true, value: {
+          turnFiles: {
+            files: async () => ["a.txt", "b.txt"].map((path, i) => ({
+              id: i + 1, path, currentPath: "C:/workspace/" + path, added: 1, removed: 1, reviewable: true, note: ""
+            })),
+            patch: (_thread: string, _turn: string, id: number) => readSlowTurnPatch(id)
+          }
+        } })
+        window.chatNavigationFixture.mountTurnTabs()
+      })
+      try {
+        await page.getByRole("button", { name: "审查 a.txt", exact: true }).click()
+        await firstRequest.promise
+        await page.getByRole("button", { name: "审查 b.txt", exact: true }).click()
+        const last = page.getByRole("tab", { name: "b.txt · Diff", selected: true })
+        await last.focus()
+        for (let index = 0; index < 30; index++) await page.keyboard.press("ArrowRight")
+        await last.waitFor()
+        assert.deepEqual(reads, [1])
+        release.resolve()
+        await page.getByText("REV-2", { exact: true }).waitFor()
+        assert.deepEqual(reads, [1, 2])
+      } finally {
+        release.resolve()
+      }
+    })
+    await check("closing after fullscreen restores focus when the original card was unmounted", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => window.chatNavigationFixture.mountTurnTabs())
+      const trigger = page.getByRole("button", { name: "审查 a.txt", exact: true })
+      const preview = page.getByRole("region", { name: "本轮差异" })
+      const fallback = page.getByRole("button", { name: "切换文件面板" })
+      await trigger.press("Enter")
+      await preview.getByRole("button", { name: "进入完整视图" }).click()
+      await trigger.waitFor({ state: "detached" })
+      await page.keyboard.press("Escape")
+      await trigger.waitFor()
+      await page.keyboard.press("Escape")
+      await preview.waitFor({ state: "hidden" })
+      assert(await fallback.evaluate(node => document.activeElement === node))
+    })
+    await check("short highlighted source keeps both scroll positions across tabs", async () => {
+      if (baseline) return { skipped: true }
+      const style = await page.addStyleTag({ content: `
+        [data-testid="preview-width"] [data-radix-scroll-area-viewport] { height: 240px; }
+        [data-testid="preview-width"] [data-radix-scroll-area-viewport] > div { display: block !important; }
+        [data-testid="preview-width"] .shiki-content pre { margin: 0; overflow-x: auto; }
+      ` })
+      try {
+        await page.evaluate(() => {
+          const content = Array.from({ length: 90 }, (_, index) =>
+            `export const example${index} = "${"a very wide line ".repeat(10)}"`
+          ).join("\n")
+          Object.defineProperty(window, "api", { configurable: true, value: {
+            turnFiles: {
+              files: async () => [{ id: 1, path: "a.ts", currentPath: "C:/workspace/a.ts", added: 1, removed: 0, reviewable: true, note: "" }],
+              patch: async () => "--- a.ts\n+++ a.ts\n@@ -0,0 +1 @@\n+after\n"
+            },
+            workspace: {
+              readFilePreview: async () => ({ success: true, content, size: content.length,
+                contentBytes: content.length, offset: 0, hasMore: false, hasPrevious: false, truncated: false,
+                modified_at: "2026-01-01", lineCount: 90 }),
+              cancelFilePreview: async () => {}, releaseFilePreview: async () => {}
+            }
+          } })
+          window.chatNavigationFixture.mountTurnTabs()
+        })
+        await page.getByRole("button", { name: "审查 a.ts", exact: true }).click()
+        await page.getByRole("button", { name: "打开当前文件 a.ts", exact: true }).click()
+        const pre = page.locator(".shiki-content pre")
+        const before = await pre.evaluate((code) => {
+          const viewport = code.closest<HTMLElement>("[data-radix-scroll-area-viewport]")!
+          code.scrollLeft = 300
+          viewport.scrollTop = 600
+          return { left: code.scrollLeft, top: viewport.scrollTop }
+        })
+        assert.deepEqual(before, { left: 300, top: 600 })
+        await page.getByRole("tab", { name: "a.ts · Diff", exact: true }).click()
+        await pre.waitFor({ state: "detached" })
+        await page.getByRole("tab", { name: "a.ts", exact: true }).click()
+        const after = await pre.evaluate((code) => ({
+          left: code.scrollLeft,
+          top: code.closest<HTMLElement>("[data-radix-scroll-area-viewport]")!.scrollTop
+        }))
+        assert.deepEqual(after, before)
+      } finally {
+        await style.evaluate((element) => element.remove())
+      }
     })
     const open = async (
       kind: "occurrences" | "folded" | "delayed" | "dense" | "tail" | "inline"
@@ -221,7 +627,11 @@ async function main(): Promise<void> {
         (top) => Math.abs(document.getElementById("viewport")!.scrollTop - top) < 4,
         first.scrollTop
       )
-      assert((await activeMatch(page)).visible)
+      await waitForActiveMatch(page)
+      const returned = await activeMatch(page)
+      assert.equal(returned.status, first.status)
+      assert(Math.abs(returned.scrollTop - first.scrollTop) < 4)
+      assert.equal(returned.highlightedText, first.highlightedText)
       return { first, second }
     })
     await check("folded assistant search exposes its middle", async () => {
@@ -343,13 +753,31 @@ async function main(): Promise<void> {
     })
     await check("stream repaint never remounts an offscreen result", async () => {
       await open("occurrences")
-      const before = await page.evaluate(() => window.chatNavigationMetrics.reveals.length)
+      await waitForActiveMatch(page)
+      await page.locator("#viewport").hover()
+      await page.mouse.wheel(0, -1000)
+      await page.waitForFunction(() => {
+        const viewport = document.getElementById("viewport")!
+        const row = viewport.querySelector('[data-chat-message-id="message"]')
+        return row && row.getBoundingClientRect().top >= viewport.getBoundingClientRect().bottom
+      })
+      const before = await page.evaluate(() => ({
+        reveals: window.chatNavigationMetrics.reveals.length,
+        scrollTop: document.getElementById("viewport")!.scrollTop,
+        painted: (CSS as unknown as { highlights: Map<string, unknown> }).highlights.has("chat-search-active")
+      }))
+      assert(before.painted)
       await page.evaluate(() => {
+        // The fixture removes the scrolled-out row at the point the real list virtualizes it.
         window.chatNavigationFixture.hideRow!()
         window.chatNavigationFixture.tick!()
       })
-      await page.waitForTimeout(600)
-      assert.equal(await page.evaluate(() => window.chatNavigationMetrics.reveals.length), before)
+      await page.waitForFunction(() =>
+        !document.querySelector('[data-chat-message-id="message"]') &&
+        !(CSS as unknown as { highlights: Map<string, unknown> }).highlights.has("chat-search-active")
+      )
+      assert.equal(await page.evaluate(() => window.chatNavigationMetrics.reveals.length), before.reveals)
+      assert.equal((await activeMatch(page)).scrollTop, before.scrollTop)
     })
     await check("durable hydration uses committed callbacks despite local repaint", async () => {
       await open("delayed")
@@ -403,6 +831,117 @@ async function main(): Promise<void> {
           () => document.querySelectorAll("[data-chat-message-id]").length > 0
         )
         return metrics
+      })
+    }
+    await check("history opens at the tail before viewport resize notifications", async () => {
+      if (baseline) return { skipped: true }
+      const restore = await page.evaluateHandle(() => {
+        const Original = window.ResizeObserver
+        window.ResizeObserver = class extends Original {
+          constructor(callback: ResizeObserverCallback) {
+            super((entries, observer) => {
+              // Model a missing initial viewport observation while keeping item sizing active.
+              if (entries.some(({ target }) => target.matches(
+                "[data-viewport-type], [data-chat-navigation-viewport]"
+              ))) return
+              callback(entries, observer)
+            })
+          }
+        }
+        return () => { window.ResizeObserver = Original }
+      })
+      try {
+        await page.evaluate(() => window.chatNavigationFixture.mountList(128))
+        await page.getByTestId("virtuoso-item-list")
+          .locator('[data-chat-message-id="message-127"]').waitFor({ state: "visible" })
+        assert.equal(await page.locator('[data-chat-message-id="message-0"]').count(), 0)
+        const viewport = page.locator("[data-chat-navigation-viewport]")
+        const bottom = await viewport.evaluate((node) => node.scrollTop)
+        assert(bottom > 1000)
+        await viewport.hover()
+        await page.mouse.wheel(0, -180)
+        await page.waitForFunction((top) =>
+          document.querySelector("[data-chat-navigation-viewport]")!.scrollTop < top, bottom)
+        await page.waitForFunction(() =>
+          getComputedStyle(document.querySelector('[data-testid="virtuoso-item-list"]')!).visibility === "visible")
+        return { initialScrollTop: bottom }
+      } finally {
+        await restore.evaluate((reset) => reset())
+        await restore.dispose()
+      }
+    })
+    await check("an initially zero-height viewport preserves the history tail on reveal", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => window.chatNavigationFixture.mountList(128, 0))
+      await page.getByTestId("virtuoso-item-list").waitFor({ state: "attached" })
+      await page.waitForTimeout(200)
+      const viewport = page.locator("[data-chat-navigation-viewport]")
+      await viewport.evaluate((node) => { (node as HTMLElement).style.height = "400px" })
+      await page.getByTestId("virtuoso-item-list")
+        .locator('[data-chat-message-id="message-127"]').waitFor({ state: "visible" })
+      const top = await viewport.evaluate((node) => node.scrollTop)
+      assert(top > 1000)
+      return { initialScrollTop: top }
+    })
+    for (const reveal of ["window return", "chat tab switch"] as const) {
+      await check(`a zero-height history opens when its resize is missed on ${reveal}`, async () => {
+        if (baseline) return { skipped: true }
+        const switchTab = reveal === "chat tab switch"
+        const restore = await page.evaluateHandle((switchTab) => {
+          const Original = window.ResizeObserver
+          const missed = new WeakSet<Element>()
+          window.ResizeObserver = class extends Original {
+            constructor(callback: ResizeObserverCallback) {
+              super((entries, observer) => {
+                const delivered = entries.filter(({ target }) => {
+                  if (!target.matches("[data-viewport-type], [data-chat-navigation-viewport]")) return true
+                  if (switchTab) return false
+                  const viewport = document.querySelector("[data-chat-navigation-viewport]")
+                  if (!viewport?.clientHeight || missed.has(target)) return true
+                  missed.add(target)
+                  return false
+                })
+                if (delivered.length) callback(delivered, observer)
+              })
+            }
+          }
+          return () => { window.ResizeObserver = Original }
+        }, switchTab)
+        try {
+          await page.evaluate((switchTab) => {
+            window.chatNavigationFixture.mountList(128, switchTab ? 400 : 0, !switchTab)
+          }, switchTab)
+          await page.getByTestId("virtuoso-item-list").waitFor({ state: "attached" })
+          const viewport = page.locator("[data-chat-navigation-viewport]")
+          assert.equal(await viewport.evaluate((node) => node.clientHeight), 0)
+          await page.evaluate((switchTab) => {
+            if (switchTab) {
+              window.chatNavigationFixture.setListVisible?.(true)
+              return
+            }
+            document.querySelector<HTMLElement>("[data-chat-navigation-viewport]")!.style.height = "400px"
+            document.dispatchEvent(new Event("visibilitychange"))
+            window.dispatchEvent(new Event("focus"))
+          }, switchTab)
+          await page.getByTestId("virtuoso-item-list")
+            .locator('[data-chat-message-id="message-127"]').waitFor({ state: "visible" })
+          const bottom = await viewport.evaluate((node) => node.scrollTop)
+          assert(bottom > 1000)
+          await viewport.hover()
+          await page.mouse.wheel(0, -180)
+          await page.waitForFunction((bottom) =>
+            document.querySelector("[data-chat-navigation-viewport]")!.scrollTop < bottom, bottom)
+          const beforeReturn = await viewport.evaluate((node) => node.scrollTop)
+          await page.evaluate(() => {
+            window.dispatchEvent(new Event("focus"))
+            return new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+          })
+          assert.equal(await viewport.evaluate((node) => node.scrollTop), beforeReturn)
+          return { initialScrollTop: bottom }
+        } finally {
+          await restore.evaluate((reset) => reset())
+          await restore.dispose()
+        }
       })
     }
     assert.deepEqual(errors, [], "no unhandled browser errors")

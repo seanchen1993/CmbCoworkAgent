@@ -1,3 +1,10 @@
+import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
+import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
+import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
+import {
+  initializeTurnFileCaptureSidecars,
+  prepareTurnFileCaptureCleanup
+} from "../services/turn-file-sidecars"
 import { publishThreadDirectoryIdentityChanged } from "./thread-directory-lifecycle"
 import { ensureManagedRunSchedulesSchema } from "./managed-run-schedules"
 import { installThreadSearchSchema } from "../thread-search/schema"
@@ -82,7 +89,7 @@ import {
 import { createHash, randomUUID } from "crypto"
 import {
   attachFreshThreadIncarnation,
-  preserveThreadIncarnationMetadata
+  preserveDatabaseOwnedThreadMetadata
 } from "../services/thread-incarnation"
 import {
   legacySubagentMigrationBatchTransactionBytes,
@@ -428,10 +435,13 @@ function migrateLegacyMemorySessionOptIn(database: NativeSqliteAdapter): void {
 export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   if (db) return db
   const dbPath = getDbPath()
+  void initializeTurnFileCaptureSidecars(dbPath)
   console.log("Initializing database at:", dbPath)
   threadMessageIdAliases.clear()
   const opened = openNativeSqliteDatabase(dbPath, "DB")
   db = opened.database
+
+  initializeChatProjectTables(db)
 
   // Create tables if they don't exist
   db.run(`
@@ -446,6 +456,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     )
   `)
 
+  db.run(TURN_FILES_SCHEMA)
   db.run(`
     CREATE TABLE IF NOT EXISTS thread_messages (
       thread_id TEXT NOT NULL,
@@ -474,6 +485,28 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
     )
   `)
 
+  db.run(`
+    CREATE TABLE IF NOT EXISTS chat_image_messages (
+      thread_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      request_digest TEXT NOT NULL,
+      images_json TEXT NOT NULL,
+      PRIMARY KEY (thread_id, message_id)
+    )
+  `)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS chat_image_input_owners (
+      thread_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      asset_id TEXT NOT NULL,
+      workspace_key TEXT NOT NULL,
+      PRIMARY KEY (thread_id, asset_id, message_id)
+    )
+  `)
+  db.run(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_image_request_id
+    ON chat_image_messages(thread_id, json_extract(images_json, '$.submissionId'))
+  `)
   db.run(`
     CREATE TABLE IF NOT EXISTS thread_fork_replay_names (
       thread_id TEXT NOT NULL,
@@ -571,6 +604,38 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
       throw error
     }
   }
+
+  runSchemaMigration("turn-files-predecessor-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "predecessor")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN predecessor TEXT")
+    }
+  })
+
+  runSchemaMigration("turn-files-recovery-path-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "recovery_path")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN recovery_path TEXT")
+    }
+  })
+
+  runSchemaMigration("turn-files-text-encodings-v1", () => {
+    const columns = db!.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
+    if (!columns.some((column) => column[1] === "text_encodings")) {
+      db!.run("ALTER TABLE turn_file_changes ADD COLUMN text_encodings TEXT")
+    }
+  })
+
+  // Early summary previews included inferred Shell effects. Only file-tool evidence belongs here.
+  runSchemaMigration("turn-files-drop-inferred-shell-v1", () => {
+    // A preview build could also leave an overflow sentinel on an exclusively Shell turn.
+    db!.run(`DELETE FROM turn_file_changes AS marker WHERE marker.path=''
+      AND EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn AND f.shell=1)
+      AND NOT EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn
+        AND f.path<>'' AND (f.shell=0 OR f.note='混有 Shell 和文件工具的修改'))
+      AND NOT EXISTS (SELECT 1 FROM turn_file_capture_events e WHERE e.thread=marker.thread AND e.turn=marker.turn AND e.state='pending')`)
+    db!.run("DELETE FROM turn_file_changes WHERE shell=1 AND note<>'混有 Shell 和文件工具的修改'")
+  })
 
   runSchemaMigration("thread-message-reasoning-v1", () => {
     const columns = db!.exec("PRAGMA table_info(thread_messages)")[0]?.values ?? []
@@ -961,6 +1026,51 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   )
 
   ensureAppNotificationsSchema(db)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS task_commit_edits (
+      thread_id TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL,
+      before_hash TEXT, after_hash TEXT,
+      PRIMARY KEY(thread_id, version, path)
+    );
+    CREATE TRIGGER IF NOT EXISTS delete_task_commit_edits AFTER DELETE ON threads
+    BEGIN DELETE FROM task_commit_edits WHERE thread_id = OLD.thread_id; END;
+    CREATE TABLE IF NOT EXISTS task_commit_pending_indexes (
+      worktree TEXT PRIMARY KEY, thread_id TEXT NOT NULL, sha TEXT NOT NULL,
+      branch TEXT NOT NULL, recovery TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS task_commit_receipts (
+      thread_id TEXT NOT NULL,
+      call_id TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      candidate TEXT,
+      result TEXT,
+      recorded INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(thread_id, call_id)
+    );
+    CREATE TRIGGER IF NOT EXISTS delete_task_commit_receipts AFTER DELETE ON threads
+    BEGIN DELETE FROM task_commit_receipts WHERE thread_id = OLD.thread_id; END;
+    CREATE TABLE IF NOT EXISTS task_commit_bindings (
+      thread_id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, workspace TEXT NOT NULL,
+      version TEXT NOT NULL, card TEXT, repositories TEXT, dirty_at_selection TEXT, guards TEXT
+    );
+    CREATE TRIGGER IF NOT EXISTS delete_task_commit_binding AFTER DELETE ON threads
+    BEGIN
+      DELETE FROM task_commit_bindings WHERE thread_id = OLD.thread_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
+    WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE thread_id = NEW.thread_id)
+    BEGIN
+      DELETE FROM task_commit_bindings WHERE thread_id = NEW.thread_id AND (
+        workspace IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.workspacePath')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.isWorktree')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.isWorktree')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.harnessFeature.projectId')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.harnessFeature.projectId')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.harnessFeature.slug')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.harnessFeature.slug')
+      );
+    END;
+  `)
   ensureUiGuideSchema(db)
   ensureManagedRunSchedulesSchema(db)
   ensureImServiceSchema(db)
@@ -972,7 +1082,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   saveToDisk()
 
   console.log("Database initialized successfully")
-  return db
+  return database
 }
 
 export async function closeDatabase(): Promise<void> {
@@ -981,6 +1091,7 @@ export async function closeDatabase(): Promise<void> {
   if (!db) return
   const closingDatabase = db
   db = null
+  closeChatProjectSnapshots()
   closingDatabase.close()
 }
 
@@ -1036,6 +1147,8 @@ interface ThreadMessageBucketRow {
 export interface UpsertThreadMessagesOptions {
   streamAttempt?: ThreadMessageStreamAttempt
   touchThreadUpdatedAt?: boolean
+  /** Persist the file-summary anchor with its visible steering message. */
+  turnFileGuidance?: { turnId: string; guideId: string }
   /**
    * Streaming deltas are already in durable append order. Keep existing ordinals
    * intact and only append new rows instead of loading and reconciling the full
@@ -5329,6 +5442,27 @@ export function upsertThreadMessages(
     if (changed > 0 && options.touchThreadUpdatedAt === true) {
       database.run("UPDATE threads SET updated_at = ? WHERE thread_id = ?", [Date.now(), threadId])
     }
+    const guidance = options.turnFileGuidance
+    if (
+      guidance &&
+      guidance.turnId !== guidance.guideId &&
+      resolvedIncomingIds.includes(guidance.guideId)
+    ) {
+      // The transcript already holds the SQLite writer. Do not acquire it again after flush.
+      const { turnId, guideId } = guidance
+      try {
+        database.run(
+          `INSERT INTO turn_file_guidance(thread,turn,last_guide)
+           SELECT ?,?,? WHERE NOT EXISTS(
+             SELECT 1 FROM turn_file_guidance WHERE thread=? AND last_guide=? AND turn<>?
+           ) ON CONFLICT(thread,turn) DO UPDATE SET last_guide=excluded.last_guide`,
+          [threadId, turnId, guideId, threadId, guideId, turnId]
+        )
+      } catch (error) {
+        // A missing summary anchor can fall back to the original turn. Keep the message.
+        console.warn("[DB] Could not update file-summary anchor", error)
+      }
+    }
     return changed
   })
   if (changed > 0) saveToDisk()
@@ -5724,6 +5858,25 @@ export function replaceThreadMessageId(
 
     const aliasRole = source?.role ?? target?.role ?? role ?? fromAlias.role ?? toAlias.role
     if (!source) return { aliasRole, changed: false }
+
+    if (source.role === "user") {
+      const bindings = database.exec(
+        "SELECT message_id, request_digest, images_json FROM chat_image_messages WHERE thread_id = ? AND message_id IN (?, ?)",
+        [threadId, fromId, toId]
+      )[0]?.values ?? []
+      const from = bindings.find(([id]) => id === fromId)
+      const to = bindings.find(([id]) => id === toId)
+      if (target && (from || to) && (source.content_json !== target.content_json ||
+        target.role !== "user" || Boolean(from) !== Boolean(to) ||
+        from?.[1] !== to?.[1] || from?.[2] !== to?.[2])) return false
+      if (from && !to) {
+        database.run("UPDATE chat_image_messages SET message_id = ? WHERE thread_id = ? AND message_id = ?",
+          [toId, threadId, fromId])
+      } else if (from && to) {
+        database.run("DELETE FROM chat_image_messages WHERE thread_id = ? AND message_id = ?",
+          [threadId, fromId])
+      }
+    }
 
     const replayKey = recordForkMessageLineage(database, threadId, source, target)
     if (!target) {
@@ -6345,11 +6498,19 @@ export function getThread(threadId: string): ThreadRow | null {
 export function createThread(
   threadId: string,
   metadata?: Record<string, unknown>,
-  options?: { newDurableTranscript?: boolean }
+  options?: { newDurableTranscript?: boolean; inheritWorkspaceProject?: boolean; newWorkspaceProject?: ChatProject }
 ): ThreadRow {
   const database = getDb()
   const now = Date.now()
   const storedMetadata = attachFreshThreadIncarnation(metadata)
+  const mode = options?.inheritWorkspaceProject ? chatGenerationMode(threadId, storedMetadata) : null
+  delete storedMetadata.chatProject
+  const initialProject = options?.newWorkspaceProject
+  const path = storedMetadata.workspacePath
+  if (initialProject && (mode !== "chat" || typeof path !== "string" || !path.trim()))
+    throw new Error("新增工作区需要普通会话和工作区路径")
+  const project = initialProject ?? (mode === "chat" ? workspaceProject(database, path) : null)
+  if (mode === "chat") storedMetadata.chatProject = project
   const title = (storedMetadata.title as string) || null
   const serializedMetadata = JSON.stringify(storedMetadata)
 
@@ -6357,11 +6518,13 @@ export function createThread(
     `INSERT INTO threads (thread_id, created_at, updated_at, metadata, status, title)
      VALUES (?, ?, ?, ?, ?, ?)`, [threadId, now, now, serializedMetadata, "idle", title]
   )
-  if (options?.newDurableTranscript) {
+  if (options?.newDurableTranscript || mode) {
     database.run("SAVEPOINT create_durable_thread")
     try {
       insertThread()
-      database.run(
+      if (initialProject && typeof path === "string") saveWorkspaceProject(database, path, initialProject)
+      if (mode) saveChatBinding(database, threadId, mode, project)
+      if (options?.newDurableTranscript) database.run(
         `INSERT INTO legacy_checkpoint_transcript_migrations
          (thread_id, checkpoint_id, total_messages, next_index, status, updated_at, search_projection_state)
          VALUES (?, ?, 0, 0, 'complete', ?, 'complete')`, [threadId, NATIVE_DURABLE_CHECKPOINT_ID, now]
@@ -6389,6 +6552,23 @@ export function createThread(
   }
 }
 
+export function setThreadChatProject(threadId: string, project: ChatProject | null): ThreadSummaryRow {
+  const db = getDb()
+  const updated = db.withImmediateWriteTransaction(() => {
+    const row = getThreadCore(threadId)
+    if (!row) throw new Error("会话不存在")
+    const metadata = JSON.parse(row.metadata || "{}") as Record<string, unknown>
+    if (chatGenerationMode(threadId, metadata) !== "chat") throw new Error("仅普通会话支持项目关联")
+    saveChatBinding(db, threadId, "chat", project)
+    const serialized = JSON.stringify({ ...metadata, chatProject: project })
+    const now = Date.now()
+    db.run("UPDATE threads SET metadata=?, updated_at=? WHERE thread_id=?", [serialized, now, threadId])
+    return { ...row, metadata: serialized, updated_at: now }
+  })
+  publishThreadDirectoryIdentityChanged(threadId)
+  return updated
+}
+
 export function updateThread(
   threadId: string,
   updates: Partial<Omit<ThreadRow, "thread_id" | "created_at">>
@@ -6403,7 +6583,7 @@ export function updateThread(
   const values: (string | number | null)[] = [now]
   const serializedMetadata =
     updates.metadata !== undefined
-      ? preserveThreadIncarnationMetadata(
+      ? preserveDatabaseOwnedThreadMetadata(
           existing.metadata,
           typeof updates.metadata === "string" ? updates.metadata : JSON.stringify(updates.metadata)
         )
@@ -6473,6 +6653,12 @@ export function mergeThreadValues(
 export function deleteThread(threadId: string): void {
   const database = getDb()
   threadMessageIdAliases.delete(threadId)
+  let cleanupFileCaptures: (() => void) | undefined
+  try {
+    cleanupFileCaptures = prepareTurnFileCaptureCleanup(database, threadId)
+  } catch (error) {
+    console.warn("[DB] Could not prepare file capture cleanup", error)
+  }
   database.run("BEGIN")
   try {
     database.run("DELETE FROM thread_subagent_text_fragments WHERE thread_id = ?", [threadId])
@@ -6493,6 +6679,11 @@ export function deleteThread(threadId: string): void {
     ])
     database.run("DELETE FROM thread_goal_events WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM thread_goals WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM chat_image_messages WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM chat_image_input_owners WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM turn_file_changes WHERE thread = ?", [threadId])
+    database.run("DELETE FROM turn_file_capture_events WHERE thread = ?", [threadId])
+    database.run("DELETE FROM turn_file_guidance WHERE thread = ?", [threadId])
     database.run("DELETE FROM threads WHERE thread_id = ?", [threadId])
     database.run("COMMIT")
   } catch (error) {
@@ -6503,6 +6694,7 @@ export function deleteThread(threadId: string): void {
     }
     throw error
   }
+  cleanupFileCaptures?.()
   saveToDisk()
   publishThreadDirectoryIdentityChanged(threadId)
 }

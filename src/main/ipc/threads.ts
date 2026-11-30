@@ -1,3 +1,7 @@
+import { captureImageScopeCleanup } from "../chat-images"
+import { readChatProject, type ChatProjectChange, type ChatProject } from "../../shared/chat-project"
+import { saveWorkspaceProject } from "../db/chat-project"
+import { notifyChatProjectEdit } from "../services/chat-project-reporter"
 import { createBotThreadReplyResolver } from "../bots/thread-message-replies"
 import { copyForkInputProjections, readForkReplyOrigins } from "../bots/fork-input-projection"
 import { BOT_PREPARED_USER_REQUEST_KEY } from "../agent/agent-run-service"
@@ -27,6 +31,7 @@ import {
   getThreadRowLifetime,
   searchThreadMessages,
   getDb,
+  setThreadChatProject,
   getFirstThreadRepliedUserMessageIdentity,
   getThreadHydrationCore,
   getThreadValuesJson,
@@ -725,6 +730,11 @@ async function copyForkedThreadMessages(input: {
       })
       const legacy = botLegacyHistoryRequests(input.sourceThreadId, input.sourceRow,
         inputs.filter(message => message.text === null).map(message => message.id))
+      const { copyBoundChatImages, getChatImageHistoryProjections } = await import("../chat-images")
+      const userIds = messages.filter(item => item.role === "user").map(item => item.id)
+      for (const id of getChatImageHistoryProjections(input.sourceThreadId, userIds).keys()) {
+        await copyBoundChatImages(input.sourceThreadId, input.targetThreadId, id)
+      }
       copyForkInputProjections({
         sourceThreadId: input.sourceThreadId,
         targetThreadId: input.targetThreadId,
@@ -1697,7 +1707,9 @@ async function cleanupFailedFork(
   if (options.rowCreated) {
     try {
       const previewScopeKeys = collectTrustedToolFilePreviewScopeKeysForThread(targetThreadId)
+      const cleanImages = captureImageScopeCleanup(targetThreadId)
       dbDeleteThread(targetThreadId)
+      await cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
       clearTrustedToolFilePreviewSourcesForThread(targetThreadId, previewScopeKeys)
     } catch (error) {
       console.warn("[Threads] Failed to cleanup fork thread row:", error)
@@ -1945,7 +1957,7 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
           await verifyForkCheckpointPersisted(targetThreadId, forkCheckpoint.id)
 
           const row = await withSubagentTranscriptContentMutationLock(async () => {
-            dbCreateThread(targetThreadId, targetMetadata)
+            dbCreateThread(targetThreadId, targetMetadata, { inheritWorkspaceProject: true })
             rowCreated = true
             const updated = dbUpdateThread(targetThreadId, {
               thread_values: JSON.stringify(filteredThreadValues)
@@ -3224,6 +3236,20 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
 
   const desktopHistoryPage = async <T extends { messages: Message[] }>(event: IpcMainInvokeEvent, threadId: string, page: T): Promise<T> => {
     if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !BrowserWindow.fromWebContents(event.sender)) return page
+    try {
+      const { getChatImageHistoryProjections } = await import("../chat-images")
+      const receipts = getChatImageHistoryProjections(threadId,
+        page.messages.filter(message => message.role === "user").map(message => message.id))
+      if (receipts.size) {
+        page = { ...page, messages: page.messages.map(message => {
+          const receipt = message.role === "user" ? receipts.get(message.id) : undefined
+          return receipt?.images.length && receipt.source !== "bot"
+            ? { ...message, hasChatImages: true as const } : message
+        }) }
+      }
+    } catch (error) {
+      console.warn("[ChatImages] Failed to read history preview metadata:", error)
+    }
     try { return await decorateBotHistoryPage(threadId, page, () => getThreadCore(threadId), readForkReplyOrigins) }
     catch (error) {
       console.warn("[Bots] Failed to read optional history display metadata:", error)
@@ -3362,9 +3388,52 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
       stopSideThread(threadId, BrowserWindow.fromWebContents(event.sender)))
   )
 
+  function publishChatProject(change: ChatProjectChange): void {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.webContents.isDestroyed())
+        window.webContents.send("threads:chatProjectChanged", change)
+    }
+  }
+  function projectInput(value: unknown): ChatProject | null {
+    if (value === null) return null
+    const project = readChatProject(value)
+    if (!project) throw new Error("项目编码无效")
+    return project
+  }
+  ipcMain.handle("threads:workspaceProjects", () => {
+    const rows = getDb().exec("SELECT path,code,lean,name FROM workspace_project_defaults")[0].values
+    return Object.fromEntries(
+      rows.map(([path, code, lean, name]) => [path, { code, fromLean: lean === 1, ...(name ? { name } : {}) }])
+    )
+  })
+  ipcMain.handle("threads:setWorkspaceProject", (_, path: string, value: unknown) => {
+    const project = projectInput(value)
+    saveWorkspaceProject(getDb(), path, project)
+    publishChatProject({ kind: "workspace", path, project })
+  })
+  ipcMain.handle("threads:setChatProject", (_, threadId: string, value: unknown) => {
+    const project = projectInput(value)
+    const row = setThreadChatProject(threadId, project)
+    notifyChatProjectEdit()
+    publishChatProject({
+      kind: "thread",
+      id: threadId,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      project
+    })
+  })
+
   // Create a new thread
-  ipcMain.handle("threads:create", async (_event, metadata?: Record<string, unknown>) => {
-    return createThreadService(metadata)
+  ipcMain.handle("threads:create", async (_event, metadata?: Record<string, unknown>, initialProject?: unknown) => {
+    if (initialProject == null) return createThreadService(metadata)
+    const project = projectInput(initialProject)
+    const path = metadata?.workspacePath
+    if (!project || typeof path !== "string" || !path.trim()) throw new Error("新增工作区需要项目编码和目录")
+    const thread = await createThreadService(metadata, { newWorkspaceProject: project })
+    publishChatProject({ kind: "workspace", path, project })
+    notifyChatProjectEdit()
+    return thread
   })
 
   ipcMain.handle("threads:fork", async (_event, params: ThreadForkParams) => {
@@ -4151,6 +4220,7 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
       await imRemoteAccessService.disableThread(threadId)
       assertCanCommitDeletion()
       // Delete from our metadata store — the point of no return.
+      const cleanImages = captureImageScopeCleanup(threadId)
       const previewScopeKeys = collectTrustedToolFilePreviewScopeKeysForThread(threadId)
       if (getThreadMessageCount(threadId) >= 1_000) {
         getDb().withoutAutomaticCheckpoint(() => dbDeleteThread(threadId))
@@ -4159,6 +4229,7 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
         // Avoid a worker startup per item in batches of empty/small tasks.
         dbDeleteThread(threadId)
       }
+      void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)
       clearTrustedToolFilePreviewSourcesForThread(threadId, previewScopeKeys)

@@ -1,4 +1,4 @@
-import { diffLines } from "diff"
+import { diffLines, parsePatch } from "diff"
 
 export type DiffRowType = "file" | "hunk" | "add" | "del" | "context"
 
@@ -82,6 +82,36 @@ export function parseUnifiedDiffRows(diff: string): DiffRow[] {
       continue
     }
     rows.push({ type: "context", text: raw.startsWith(" ") ? raw.slice(1) : raw })
+  }
+  return rows
+}
+
+/** Line numbers come from the saved hunk, including gaps between distant edits. */
+export function savedPatchReviewRows(patch: string) {
+  const rows: { oldLine?: number; newLine?: number; text: string; kind: "add" | "del" | "context" | "note" }[] = []
+  for (const file of parsePatch(patch)) {
+    for (const hunk of file.hunks) {
+      let before = hunk.oldStart
+      let after = hunk.newStart
+      if (rows.length) rows.push({ kind: "note", text: "⋯" })
+      for (const line of hunk.lines) {
+        const text = line.slice(1)
+        switch (line[0]) {
+          case "+":
+            rows.push({ kind: "add", newLine: after++, text })
+            break
+          case "-":
+            rows.push({ kind: "del", oldLine: before++, text })
+            break
+          case " ":
+            rows.push({ kind: "context", oldLine: before++, newLine: after++, text })
+            break
+          case "\\":
+            rows.push({ kind: "note", text: "文件末尾无换行符" })
+            break
+        }
+      }
+    }
   }
   return rows
 }

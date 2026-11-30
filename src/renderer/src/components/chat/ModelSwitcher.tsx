@@ -386,6 +386,7 @@ function ModelSwitcherImpl({
                 <CustomIcon className="size-3.5 shrink-0" />
                 <span className="flex-1 truncate">
                   {model.name}
+                  {model.inputModalities?.includes("image") && "（支持图片）"}
                   {!model.available
                     ? model.unavailableReason
                       ? "（用户信息不完整）"
