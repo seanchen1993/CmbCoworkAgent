@@ -607,6 +607,16 @@ async function invokeProjectAgent<T>(
 }
 
 const api = {
+  storageManagement: {
+    state: () => ipcRenderer.invoke("storage:state"),
+    scan: () => ipcRenderer.invoke("storage:scan"),
+    cancelScan: () => ipcRenderer.invoke("storage:cancelScan"),
+    previewCleanup: () => ipcRenderer.invoke("storage:previewCleanup"),
+    clean: (token: string) => ipcRenderer.invoke("storage:clean", token),
+    move: () => ipcRenderer.invoke("storage:move"),
+    cancelMove: () => ipcRenderer.invoke("storage:cancelMove"),
+    release: (id: string) => ipcRenderer.invoke("storage:release", id)
+  } satisfies import("../shared/storage-settings").StorageSettingsApi,
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>

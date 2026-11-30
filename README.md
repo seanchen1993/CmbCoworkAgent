@@ -88,9 +88,15 @@ flowchart LR
 
 ## 数据存储
 
-应用主数据目录：`~/.cmbcoworkagent`
+应用主数据目录默认为 `~/.cmbcoworkagent`。Windows 首次启动时可以选择其他本地固定 NTFS 磁盘上的文件夹。已有用户在 **自定义设置 → 存储管理 → 更改位置并迁移** 中选择父目录，应用会创建 `CmbCoworkAgentData` 子目录，重启后复制并校验会话、附件和其他业务数据。
 
-- `cmbcoworkagent.sqlite`：线程元数据数据库（sql.js）
+选择本地固定 NTFS 磁盘上的父目录，例如 `D:\应用数据`。应用将在其中创建 `CmbCoworkAgentData`。安装目录及更新程序使用的同名 `.bak`、`.new`、`.failed`、`.restore` 目录需留给更新和回滚。
+
+迁移完成后，先打开历史会话和附件，再回到存储管理选择 **释放旧副本**。应用会保留无法核验的文件。目标盘离线时，启动恢复界面可用于重试。存储管理也能统计目录占用，并预览和清理超过 30 天的已处理或已跳过 Git 归档。
+
+部署设置了 `CMB_COWORK_AGENT_HOME` 时，设置页显示实际目录。单独配置的跟踪目录、Electron 配置和系统临时文件仍使用各自的位置。
+
+- `cmbcoworkagent.sqlite`：线程元数据数据库（SQLite）
 - `threads/*.sqlite`：按线程的 LangGraph checkpoint
 - `custom-models.json`：模型配置
 - `settings.json`：应用运行设置，支持打包后修改 Bot 上下文预算
@@ -106,9 +112,7 @@ flowchart LR
 
 ### Bot 上下文预算
 
-打包后的应用也会读取数据目录中的 `settings.json`：Windows 为
-`%USERPROFILE%\.cmbcoworkagent\settings.json`，macOS 为 `~/.cmbcoworkagent/settings.json`。
-如配置了 `CMB_COWORK_AGENT_HOME`，使用该目录下的同名文件。
+打包后的应用从当前业务数据目录读取 `settings.json`。Windows 用户可以在存储管理中查看实际目录。macOS 默认使用 `~/.cmbcoworkagent/settings.json`。
 
 退出应用后，在现有 JSON 对象中增加或修改以下字段，保留其他配置项，再重新启动应用，无需重新打包：
 

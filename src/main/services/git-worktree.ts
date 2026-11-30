@@ -13,6 +13,7 @@ import {
   getWorkflowWorktreeTimeoutMs
 } from "../../shared/agent-runtime-limits"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
+import { mayUseLegacyDataRoot } from "../storage-management/runtime-location"
 import { withoutGitRepositoryOverrides } from "./git-environment"
 import {
   openStableFileHandle,
@@ -927,7 +928,7 @@ export function setLegacyWorktreeAppDataRootForTest(root?: string): void {
 function worktreeAppDataReadRoots(explicitRoot?: string): string[] {
   const roots = explicitRoot
     ? [path.resolve(explicitRoot)]
-    : [defaultWorktreeAppDataRoot(), legacyHomeWorktreeAppDataRoot()]
+    : [defaultWorktreeAppDataRoot(), ...(mayUseLegacyDataRoot() ? [legacyHomeWorktreeAppDataRoot()] : [])]
   const seen = new Set<string>()
   return roots.filter((root) => {
     const key = canonicalKey(path.resolve(root))

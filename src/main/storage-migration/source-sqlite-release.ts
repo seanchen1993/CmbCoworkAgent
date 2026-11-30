@@ -1,0 +1,201 @@
+import { createHash } from "node:crypto"
+import { link, lstat, mkdir, readdir, rename, rmdir, unlink } from "node:fs/promises"
+import { basename, dirname, join, relative } from "node:path"
+import { SQLITE_FAMILY_SUFFIXES, sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
+import { directoryIdentity, hashStableFile, type FileEntry } from "./filesystem"
+
+export function sqliteFamilyName(name: string): string | null {
+  const entry = basename(name).replace(/-journal$/, "")
+  const stem = sqliteDurableVariantBase(entry)
+  return stem && join(dirname(name), stem + ".sqlite")
+}
+
+interface CleanupResult {
+  removed: number
+  kept: number
+  retryable: number
+}
+
+async function directoryMembers(directory: string): Promise<string[] | undefined> {
+  try {
+    await directoryIdentity(directory)
+    return await readdir(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw error
+  }
+}
+
+/** This returns bytes to their original names without overwriting a late writer's replacement. */
+async function returnStaged(
+  directory: string,
+  source: string,
+  expected: Set<string>
+): Promise<void> {
+  const heldNames = (await directoryMembers(directory)) ?? []
+  for (const name of heldNames) {
+    if (!expected.has(name)) return
+    const original = await lstat(join(source, name), { bigint: true }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      return undefined
+    })
+    if (original) {
+      const held = await lstat(join(directory, name), { bigint: true })
+      if (original.dev !== held.dev || original.ino !== held.ino) return
+    }
+  }
+  for (const name of heldNames) {
+    const held = join(directory, name)
+    const original = join(source, name)
+    const before = await lstat(held, { bigint: true })
+    if (!before.isFile() || before.isSymbolicLink()) continue
+    try {
+      await link(held, original)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    }
+    const after = await lstat(original, { bigint: true })
+    if (after.dev === before.dev && after.ino === before.ino) await unlink(held)
+  }
+  try {
+    await rmdir(directory)
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? ""))
+      throw error
+  }
+}
+
+/** Move the whole family aside before unlinking its first member. On Windows an open SQLite
+ * writer prevents renaming its database. A stale writer that finished since the manifest
+ * was recorded is detected by its main, WAL, journal, or a newly published recovery file.
+ * The atomic pending → ready directory rename records the all-members-verified boundary. */
+export async function releaseSourceSqliteFamily(
+  root: string,
+  transaction: string,
+  family: string,
+  files: FileEntry[],
+  targetProven: boolean
+): Promise<CleanupResult> {
+  const source = join(root, dirname(family))
+  const base = basename(family)
+  const expected = new Map(files.map((file) => [basename(file.name), file]))
+  const allowed = new Set(expected.keys())
+  const key = createHash("sha256").update(family).digest("hex").slice(0, 24)
+  const pending = join(source, ".cmb-sqlite-release-" + transaction + "-" + key)
+  const ready = pending + ".ready"
+  const result: CleanupResult = { removed: 0, kept: 0, retryable: 0 }
+
+  // Probe the finite recovery family: a directory scan per shard would be quadratic
+  // in the number of threads. Timestamped quarantine archives are independent files.
+  const visible = async () => {
+    const names = await Promise.all(
+      SQLITE_FAMILY_SUFFIXES.map(async (suffix) => {
+        const name = base + suffix
+        try {
+          await lstat(join(source, name))
+          return name
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+          throw error
+        }
+      })
+    )
+    return names.filter((name): name is string => name !== undefined)
+  }
+  const initial = await visible()
+  let staged = await directoryMembers(pending)
+  let committed = await directoryMembers(ready)
+  if (!initial.length && !staged && !committed) return result
+  if (staged && committed) throw new Error("发现冲突的数据库清理凭据，已保全两个副本")
+  const preserve = async (): Promise<CleanupResult> => {
+    if (staged) await returnStaged(pending, source, allowed)
+    // After the all-member commit, an interrupted purge may leave only sidecars.
+    // Keep such a subset in its own directory, away from any newly created DB.
+    if (committed?.length === expected.size && !(await visible()).length)
+      await returnStaged(ready, source, allowed)
+    result.kept = [...new Set([...initial, ...(staged ?? []), ...(committed ?? [])])].filter(
+      (name) => allowed.has(name)
+    ).length
+    return result
+  }
+
+  const verify = async (directory: string, name: string): Promise<FileEntry | undefined> => {
+    const file = expected.get(name)
+    if (!file) return undefined
+    const data = await hashStableFile(root, relative(root, join(directory, name)))
+    // Returning a previously staged inode changes ctime. Its contents, last write
+    // and persistent file identity are still exactly the migration snapshot.
+    return data.id === file.id && data.hash === file.hash && data.modified === file.modified
+      ? data
+      : undefined
+  }
+
+  if (
+    !targetProven ||
+    initial.some((name) => !expected.has(name)) ||
+    files.some((file) => file.name.endsWith("-journal"))
+  )
+    return preserve()
+  try {
+    const verified = new Map<string, FileEntry>()
+    if (!committed) {
+      const held = new Set(staged)
+      const originals = new Set(initial)
+      if ([...held].some((name) => !expected.has(name) || originals.has(name))) return preserve()
+      for (const [name] of expected) {
+        if (held.has(name)) {
+          if (!(await verify(pending, name))) return preserve()
+        } else if (!originals.has(name) || !(await verify(source, name))) return preserve()
+      }
+      if (!staged) {
+        await mkdir(pending, { mode: 0o700 })
+        await directoryIdentity(pending)
+        staged = []
+      }
+      // Claim database handles first. Moving a sidecar while its database is still open
+      // could split an uncheckpointed commit from the only process capable of reading it.
+      const order = [...originals].sort(
+        (a, b) => Number(/-(?:wal|shm|journal)$/.test(a)) - Number(/-(?:wal|shm|journal)$/.test(b))
+      )
+      for (const name of order) await rename(join(source, name), join(pending, name))
+      const members = await directoryMembers(pending)
+      if (members?.length !== expected.size || (await visible()).length) return preserve()
+      for (const name of members) {
+        const file = await verify(pending, name)
+        if (!file) return preserve()
+        verified.set(name, file)
+      }
+      if ((await visible()).length) return preserve()
+      await rename(pending, ready)
+      committed = members
+      staged = undefined
+    }
+    // A crash may leave only a subset in a committed directory. Never infer this from
+    // missing source members alone. The ready name is the persisted commit decision.
+    if ((await visible()).length || committed.some((name) => !expected.has(name))) return preserve()
+    for (const name of committed) {
+      const file = verified.get(name) ?? (await verify(ready, name))
+      if (!file) return preserve()
+      verified.set(name, file)
+    }
+    const isUnchanged = async (name: string, file: FileEntry) => {
+      const current = await lstat(join(ready, name), { bigint: true })
+      return (
+        file.id === [current.dev, current.ino].join(":") && file.changed === String(current.ctimeNs)
+      )
+    }
+    for (const [name, file] of verified) if (!(await isUnchanged(name, file))) return preserve()
+    if ((await visible()).length) return preserve()
+    for (const [name, file] of verified) {
+      if (!(await isUnchanged(name, file))) throw new Error("暂存数据库已改变，已保留剩余文件")
+      await unlink(join(ready, name))
+      result.removed++
+    }
+    await rmdir(ready)
+  } catch {
+    if (staged) await returnStaged(pending, source, allowed)
+    result.kept = files.length - result.removed
+    result.retryable = result.kept
+  }
+  return result
+}

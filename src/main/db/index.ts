@@ -17,7 +17,8 @@ import {
   getMemorySessionOptInMigrationState,
   markMemorySessionOptInMigrated
 } from "../storage"
-import { type NativeSqliteAdapter, type NativeSqliteExecResult, type NativeSqliteValue, openNativeSqliteDatabase } from "./native-sqlite-adapter"
+import { INITIAL_THREADS_SCHEMA, type NativeSqliteAdapter, type NativeSqliteExecResult, type NativeSqliteValue, openNativeSqliteDatabase } from "./native-sqlite-adapter"
+import { migratedMainTransaction } from "../storage-management/runtime-location"
 import { readPriorToolReplayIds } from "../thread-message-hydration/tool-replay-evidence"
 import { ensureLegacyTranscriptSlots, ensureThreadGraphTranscriptBoundaries } from "./legacy-transcript-slots"
 import { mergeThreadValueObjects } from "../../shared/thread-values"
@@ -435,26 +436,16 @@ function migrateLegacyMemorySessionOptIn(database: NativeSqliteAdapter): void {
 export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   if (db) return db
   const dbPath = getDbPath()
-  void initializeTurnFileCaptureSidecars(dbPath)
   console.log("Initializing database at:", dbPath)
   threadMessageIdAliases.clear()
-  const opened = openNativeSqliteDatabase(dbPath, "DB")
+  const opened = openNativeSqliteDatabase(dbPath, "DB", migratedMainTransaction(dbPath))
   db = opened.database
+  void initializeTurnFileCaptureSidecars(dbPath)
 
   initializeChatProjectTables(db)
 
   // Create tables if they don't exist
-  db.run(`
-    CREATE TABLE IF NOT EXISTS threads (
-      thread_id TEXT PRIMARY KEY,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      metadata TEXT,
-      status TEXT DEFAULT 'idle',
-      thread_values TEXT,
-      title TEXT
-    )
-  `)
+  db.run(INITIAL_THREADS_SCHEMA)
 
   db.run(TURN_FILES_SCHEMA)
   db.run(`

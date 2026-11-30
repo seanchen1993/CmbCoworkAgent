@@ -1092,6 +1092,7 @@ interface DashboardPluginAggregate {
 }
 
 interface CustomAPI {
+  storageManagement: import("../shared/storage-settings").StorageSettingsApi
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>

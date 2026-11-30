@@ -1,3 +1,4 @@
+import { windowsUpdateSuffix } from "../storage-management/installation-paths"
 import { bashLoggingHeader } from "./script-logging"
 import { updaterLog } from "./logger"
 import { app } from "electron"
@@ -23,6 +24,7 @@ import {
   type UpdateMarker
 } from "./update-marker"
 import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
+import { assertInstallationSwapSafe, assertLocatorCompatiblePackage, assertUpdateTarget } from "./storage-compatibility"
 
 const ROLLBACK_ATTEMPT_MARKER_TTL_MS = 30 * 60 * 1000
 const FULL_BACKUP_CLEANUP_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -45,13 +47,26 @@ function getCurrentAppDir(): string {
 }
 
 function getFullBackupDir(): string {
-  return `${getCurrentAppDir()}.bak`
+  return getCurrentAppDir() + windowsUpdateSuffix.backup
 }
 
 function hasFullBackup(): boolean {
   const appDir = getCurrentAppDir()
-  const fullBackupDir = `${appDir}.bak`
+  const fullBackupDir = appDir + windowsUpdateSuffix.backup
   return isExpectedFullBackupDir(appDir, fullBackupDir) && existsSync(fullBackupDir)
+}
+
+/** An automatic rollback may use either backup, depending on the update marker type. */
+export async function assertRollbackAllowsMigration(): Promise<void> {
+  if (process.platform !== "win32") return
+  if (existsSync(getMarkerPath()) || existsSync(getRollbackAttemptMarkerPath()) ||
+      existsSync(join(getUpdatesDir(), "pending-update-chain.json"))) {
+    throw new Error("有尚未完成的更新或回滚，请先完成更新再迁移数据")
+  }
+  if (existsSync(getBackupPath())) await assertLocatorCompatiblePackage(getBackupPath())
+  if (hasFullBackup()) {
+    await assertLocatorCompatiblePackage(join(getFullBackupDir(), "resources", "app.asar"))
+  }
 }
 
 function fullBackupBelongsToCurrentVersionOrUnknown(): boolean {
@@ -251,6 +266,12 @@ export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
       return {}
     }
 
+    try {
+      await assertFullRollbackTarget(fullBackupDir)
+    } catch (error) {
+      updaterLog.warn("[Updater] Automatic rollback deferred:", error)
+      return { retainedFullBackup: true }
+    }
     clearPendingUpdateChain()
     markFullRollbackAttempting(markerPath)
     executeFullRollback(fullBackupDir)
@@ -264,6 +285,12 @@ export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
     return {}
   }
 
+  try {
+    await assertUpdateTarget(backupPath)
+  } catch (error) {
+    updaterLog.warn("[Updater] Automatic rollback deferred:", error)
+    return {}
+  }
   clearPendingUpdateChain()
   executeRollback(backupPath)
   return {}
@@ -459,6 +486,12 @@ function cleanupBackupPaths(args: {
   }
 
   if (isWindows) {
+    try {
+      assertInstallationSwapSafe(getExePath())
+    } catch (error) {
+      updaterLog.warn("[Updater] Retaining backup to protect storage:", error)
+      return
+    }
     if (includeAsarBackup) {
       removePathNow(asarBackup, false, "ASAR backup")
     }
@@ -752,8 +785,8 @@ $rollbackAttemptMarkerPath = ${toPsString(rollbackAttemptMarkerPath)}
 $cleanupStatePath = ${toPsString(cleanupStatePath)}
 $exePath       = ${toPsString(exePath)}
 $exeDir        = Split-Path -Parent $exePath
-$restoreDir    = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + '.restore')
-$failedDir     = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + '.failed')
+$restoreDir    = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + ${toPsString(windowsUpdateSuffix.restore)})
+$failedDir     = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + ${toPsString(windowsUpdateSuffix.failed)})
 $exeFileName   = Split-Path -Leaf $exePath
 
 function Write-Stage {
@@ -1048,8 +1081,14 @@ function scheduleLinuxBackupCleanup(
 /**
  * Execute a rollback by spawning a platform-specific script and quitting.
  */
+async function assertFullRollbackTarget(backup: string): Promise<void> {
+  if (isWindows) assertInstallationSwapSafe(getExePath())
+  await assertUpdateTarget(join(backup, "resources", "app.asar"))
+}
+
 function executeFullRollback(fullBackupDir: string): void {
   if (isWindows) {
+    assertInstallationSwapSafe(getExePath())
     const ps1Content = generateFullRollbackPs1(fullBackupDir)
     const ps1Path = join(getUpdatesDir(), "full-rollback.ps1")
     writePowerShellScript(ps1Path, ps1Content)
@@ -1089,23 +1128,28 @@ function executeRollback(backupAsarPath: string): void {
  * Tries local backup first, then downloads from server if needed.
  */
 export async function rollbackToPrevious(baseUrl: string): Promise<void> {
-  clearPendingUpdateChain()
   const backupPath = getBackupPath()
   const fullBackupDir = getFullBackupDir()
 
   if (hasFullBackup() && fullBackupBelongsToCurrentVersionOrUnknown()) {
+    await assertFullRollbackTarget(fullBackupDir)
+    clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
     executeFullRollback(fullBackupDir)
     return
   }
 
   if (existsSync(backupPath)) {
+    await assertUpdateTarget(backupPath)
+    clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local backup:", backupPath)
     executeRollback(backupPath)
     return
   }
 
   if (hasFullBackup()) {
+    await assertFullRollbackTarget(fullBackupDir)
+    clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
     executeFullRollback(fullBackupDir)
     return
@@ -1127,6 +1171,8 @@ export async function rollbackToPrevious(baseUrl: string): Promise<void> {
     0
   )
 
+  await assertUpdateTarget(downloadedPath)
+  clearPendingUpdateChain()
   executeRollback(downloadedPath)
 }
 

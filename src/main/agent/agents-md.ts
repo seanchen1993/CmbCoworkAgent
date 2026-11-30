@@ -1,6 +1,6 @@
 import { constants as fsConstants, type Stats } from "fs"
 import { lstat, open, realpath, stat } from "fs/promises"
-import { homedir } from "os"
+import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { dirname, isAbsolute, join, relative, resolve } from "path"
 import type { HarnessAgentmdLoadStatusItem } from "../../shared/harness-board-types"
 
@@ -382,11 +382,7 @@ function normalizeAgentsPromptBudget(budget: AgentsPromptBudget): NormalizedAgen
 }
 
 export function getCmbCoworkAgentsHome(): string {
-  const configuredHome = process.env.CMB_COWORK_AGENT_HOME?.trim()
-  if (configuredHome) {
-    return resolve(configuredHome)
-  }
-  return join(homedir(), ".cmbcoworkagent")
+  return getCmbCoworkAgentDataRoot()
 }
 
 export async function discoverGlobalAgentsFiles(

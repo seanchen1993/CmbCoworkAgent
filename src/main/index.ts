@@ -344,6 +344,8 @@ import {
   registerAgentHandlers,
   shutdownAllAgentTasks
 } from "./ipc/agent"
+import { registerStorageManagement } from "./ipc/storage-management"
+import { storageUpdatePending } from "./updater"
 import { registerWorkflowHandlers } from "./ipc/workflows"
 import { registerThreadHandlers } from "./ipc/threads"
 import { invalidateGitPanelHeadCaches, registerModelHandlers } from "./ipc/models"
@@ -1052,7 +1054,8 @@ function prewarmRecentSandboxWorkspaces(): void {
 }
 
 // Native hosts must not participate in the desktop app's single-instance lifecycle.
-const gotTheLock = browserNativeMessagingHostLaunch ? false : app.requestSingleInstanceLock()
+const gotTheLock = !browserNativeMessagingHostLaunch &&
+  (app.hasSingleInstanceLock() || app.requestSingleInstanceLock())
 if (browserNativeMessagingHostLaunch) {
   void runBrowserNativeMessagingHost().then(
     () => app.exit(typeof process.exitCode === "number" ? process.exitCode : 0),
@@ -1184,7 +1187,16 @@ if (browserNativeMessagingHostLaunch) {
     if (harnessConfigAvailable) startHarnessStatusReporter()
 
     // Initialize database
-    await initializeDatabase()
+    try {
+      await initializeDatabase()
+    } catch (error) {
+      if (process.platform !== "win32") throw error
+      const { windowsStorageLocation } = await import("./storage-management/runtime-location")
+      if (windowsStorageLocation().generation === 0) throw error
+      const { showStorageStartupRecovery } = await import("./storage-management/startup")
+      await showStorageStartupRecovery(error)
+      return
+    }
     void import("./chat-images").then(images => images.sweepChatImageStorage())
       .catch(error => console.warn("[Main] 图片缓存清理失败", error))
     startChatProjectReporter()
@@ -1238,6 +1250,11 @@ if (browserNativeMessagingHostLaunch) {
       thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
+    registerStorageManagement(ipcMain, trustedTaskRenderer, () => hasActiveForegroundRuns() || storageUpdatePending(), () => {
+      setAppQuitting(true)
+      app.relaunch()
+      app.quit()
+    })
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
     registerWorkspaceFilePreviewProtocol()

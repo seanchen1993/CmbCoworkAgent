@@ -1,16 +1,20 @@
+import { randomUUID } from "node:crypto"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 import {
   closeSync,
+  linkSync,
   copyFileSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   renameSync,
   statSync,
   unlinkSync
 } from "fs"
-import { dirname } from "path"
+import { dirname, join } from "path"
+import { pathToFileURL } from "node:url"
 import { registerSqliteQuarantineArtifact } from "../utils/sqlite-durable-file"
 
 export type NativeSqliteValue = string | number | bigint | null | Uint8Array
@@ -37,17 +41,13 @@ export interface NativeSqliteCloseOptions {
   checkpoint?: boolean
 }
 
-import { SQLITE_RECOVERY_SUFFIXES } from "./sqlite-recovery-family"
+import { SQLITE_RECOVERY_SUFFIXES, sqliteRecoveryFamilyKey } from "./sqlite-recovery-family"
 const NATIVE_SIDECAR_SUFFIXES = ["-wal", "-shm"]
 
 function normalizeBinding(value: unknown): NativeSqliteValue {
   if (value === undefined || value === null) return null
   if (typeof value === "boolean") return value ? 1 : 0
-  if (
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "bigint"
-  ) {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") {
     return value
   }
   if (value instanceof Uint8Array) return value
@@ -382,9 +382,115 @@ function chooseRecoveryCandidate(
   return null
 }
 
+interface MainRecoveryProof {
+  databasePath: string
+  family: string
+  candidate: RecoveryCandidate
+  liveValid: boolean
+  transactionId?: string
+}
+
+function requireMainIdentity(database: DatabaseSync, transactionId?: string): void {
+  if (
+    !database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='threads'").get()
+  ) {
+    throw new Error("主数据库缺少会话表")
+  }
+  database.prepare("SELECT thread_id FROM threads LIMIT 1").get()
+  // A user may legitimately delete every historical thread after switching volumes. The
+  // publication receipt survives those deletions and binds the snapshot to this generation.
+  if (transactionId !== undefined) {
+    const table = database
+      .prepare(
+        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='storage_migration_proofs_v1'"
+      )
+      .get()
+    if (
+      !table ||
+      !database
+        .prepare("SELECT 1 FROM main.storage_migration_proofs_v1 WHERE transaction_id=? LIMIT 1")
+        .get(transactionId)
+    ) {
+      throw new Error("主数据库未能证明已提交的迁移身份")
+    }
+  }
+}
+
+function requireHealthyPages(database: DatabaseSync): void {
+  if (database.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") {
+    throw new Error("主数据库页完整性校验失败")
+  }
+}
+
+function readMainRecoveryProof(
+  databasePath: string,
+  transactionId?: string,
+  legacyHistory = false
+): MainRecoveryProof {
+  // Migration rejects links. A link introduced later must not redirect this verification,
+  // checkpoint promotion or a writable open into an unrelated database.
+  for (const suffix of [...SQLITE_RECOVERY_SUFFIXES, ".recovery.tmp"]) {
+    for (const sidecar of ["", "-wal", "-shm", "-journal"]) {
+      const entry = lstatSync(databasePath + suffix + sidecar, { throwIfNoEntry: false })
+      if (entry && (!entry.isFile() || entry.nlink !== 1)) {
+        throw new Error("迁移后的主数据库或恢复候选包含非独占普通文件。")
+      }
+    }
+  }
+  const family = sqliteRecoveryFamilyKey(databasePath)
+  let liveValid = false
+  const candidate = chooseRecoveryCandidate(getRecoveryCandidates(databasePath), (path) => {
+    let view: DatabaseSync | undefined
+    try {
+      view = new DatabaseSync(path, {
+        readOnly: true,
+        timeout: 1000,
+        enableForeignKeyConstraints: false
+      })
+      view.exec("BEGIN")
+      requireMainIdentity(view, transactionId)
+      if (
+        legacyHistory &&
+        (!view.prepare("SELECT 1 FROM threads LIMIT 1").get() ||
+          view
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='storage_migration_proofs_v1'")
+            .get())
+      )
+        return false
+      requireHealthyPages(view)
+      if (path === databasePath) liveValid = true
+      return true
+    } catch (error) {
+      // A busy or temporarily inaccessible live database can still contain the latest data.
+      const code = (error as { errcode?: number }).errcode
+      if (code !== undefined && ![1, 11, 26].includes(code & 0xff)) throw error
+      return false
+    } finally {
+      view?.close()
+    }
+  })
+  if (!candidate || sqliteRecoveryFamilyKey(databasePath) !== family) {
+    throw new Error("无法验证迁移后的主数据库和会话表，已暂停启动以保留原数据。")
+  }
+  return { databasePath, family, candidate, liveValid, transactionId }
+}
+
+let startupMainProof: MainRecoveryProof | undefined
+
+/** Cold startup only. A later open must still match this exact main/WAL/candidate family. */
+export function preflightExistingMainDatabase(databasePath: string, transactionId?: string): void {
+  startupMainProof = readMainRecoveryProof(databasePath, transactionId)
+}
+
+/** An explicit, read-only full verification independent of the startup cache. */
+export function findReadableMainDatabase(databasePath: string, transactionId?: string): string {
+  return readMainRecoveryProof(databasePath, transactionId).candidate.path
+}
+
 /** Resolve a durable recovery source without publishing, renaming or modifying its files. */
 export function findNativeSqliteRecoverySource(
-  dbPath: string, maximumBytes: number
+  dbPath: string,
+  maximumBytes: number
 ): string | null {
   const candidates = getRecoveryCandidates(dbPath)
   const checkSize = (candidatePath: string) => {
@@ -432,13 +538,33 @@ function archiveInvalidLiveFile(dbPath: string, label: string): void {
   }
 }
 
-function restoreCandidate(dbPath: string, candidatePath: string): void {
+function existingWritablePath(path: string): string {
+  // The standard path constructor includes SQLITE_OPEN_CREATE. SQLite's URI flag instead
+  // refuses to create a file when the verified candidate disappears between check and open.
+  return pathToFileURL(path).href + "?mode=rw"
+}
+
+function restoreCandidate(
+  dbPath: string,
+  candidatePath: string,
+  label: string,
+  archiveLive: boolean,
+  proof?: MainRecoveryProof
+): void {
   if (existsSync(`${candidatePath}-wal`)) {
-    const candidate = new DatabaseSync(candidatePath, {
-      enableForeignKeyConstraints: false,
-      timeout: 5_000
-    })
+    const candidate = new DatabaseSync(
+      proof ? existingWritablePath(candidatePath) : candidatePath,
+      {
+        enableForeignKeyConstraints: false,
+        timeout: 5_000
+      }
+    )
     try {
+      if (proof) {
+        candidate.exec("BEGIN")
+        requireMainIdentity(candidate, proof.transactionId)
+        candidate.exec("COMMIT")
+      }
       const result = candidate.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
         | Record<string, NativeSqliteValue>
         | undefined
@@ -458,6 +584,21 @@ function restoreCandidate(dbPath: string, candidatePath: string): void {
   } finally {
     closeSync(descriptor)
   }
+  if (proof) {
+    // The exact staged bytes must be a self-contained, authenticated main DB before
+    // touching the live database. Opening immutable ignores any stale staging sidecars.
+    const staged = new DatabaseSync(pathToFileURL(recoveryPath).href + "?immutable=1", {
+      readOnly: true
+    })
+    try {
+      staged.exec("BEGIN")
+      requireMainIdentity(staged, proof.transactionId)
+      requireHealthyPages(staged)
+    } finally {
+      staged.close()
+    }
+  }
+  if (archiveLive) archiveInvalidLiveFile(dbPath, label)
   removeNativeSidecars(dbPath)
   renameSync(recoveryPath, dbPath)
 }
@@ -468,33 +609,179 @@ function restoreCandidate(dbPath: string, candidatePath: string): void {
  */
 export function openNativeSqliteDatabase(
   dbPath: string,
-  label = "NativeSqlite"
+  label = "NativeSqlite",
+  existingMain: boolean | string = false
 ): OpenNativeSqliteResult {
-  mkdirSync(dirname(dbPath), { recursive: true })
+  const transactionId = typeof existingMain === "string" ? existingMain : undefined
+  const requireExistingMain = existingMain !== false
+  if (!requireExistingMain) mkdirSync(dirname(dbPath), { recursive: true })
+  let proof: MainRecoveryProof | undefined
+  if (requireExistingMain) {
+    proof =
+      startupMainProof?.databasePath === dbPath &&
+      startupMainProof.transactionId === transactionId &&
+      startupMainProof.family === sqliteRecoveryFamilyKey(dbPath)
+        ? startupMainProof
+        : readMainRecoveryProof(dbPath, transactionId)
+    startupMainProof = undefined
+  }
   const candidates = getRecoveryCandidates(dbPath)
   const liveCandidate = candidates.find((candidate) => candidate.suffix === "")
-  const selected = chooseRecoveryCandidate(candidates)
+  const selected = proof?.candidate ?? chooseRecoveryCandidate(candidates)
 
   if (!selected && liveCandidate) archiveInvalidLiveFile(dbPath, label)
   if (selected && selected.suffix !== "") {
-    if (liveCandidate && !probeSqliteFile(liveCandidate.path, false)) {
-      archiveInvalidLiveFile(dbPath, label)
-    }
-    restoreCandidate(dbPath, selected.path)
+    const archiveLive =
+      !!liveCandidate && !(proof ? proof.liveValid : probeSqliteFile(liveCandidate.path, false))
+    restoreCandidate(dbPath, selected.path, label, archiveLive, proof)
     console.warn(`[${label}] Recovered database from: ${selected.path}`)
   }
 
-  const native = new DatabaseSync(dbPath, {
+  const native = new DatabaseSync(proof ? existingWritablePath(dbPath) : dbPath, {
     enableForeignKeyConstraints: false,
     timeout: 5_000
   })
-  native.exec("PRAGMA journal_mode = WAL")
-  native.exec("PRAGMA synchronous = NORMAL")
-  native.exec("PRAGMA busy_timeout = 5000")
+  try {
+    if (proof) {
+      native.exec("BEGIN")
+      requireMainIdentity(native, transactionId)
+      if (proof.candidate.suffix) requireHealthyPages(native)
+      else if (sqliteRecoveryFamilyKey(dbPath) !== proof.family) {
+        throw new Error("验证后主数据库或 WAL 已变化，请重新启动。")
+      }
+      native.exec("COMMIT")
+    }
+    native.exec("PRAGMA journal_mode = WAL")
+    native.exec("PRAGMA synchronous = NORMAL")
+    native.exec("PRAGMA busy_timeout = 5000")
+  } catch (error) {
+    native.close()
+    throw error
+  }
 
   return {
     database: new NativeSqliteAdapter(native),
     sourcePath: selected?.path ?? null,
     recovered: Boolean(selected && selected.suffix !== "")
   }
+}
+
+export const INITIAL_THREADS_SCHEMA = `
+    CREATE TABLE IF NOT EXISTS threads (
+      thread_id TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      metadata TEXT,
+      status TEXT DEFAULT 'idle',
+      thread_values TEXT,
+      title TEXT
+    )
+  `
+
+function stampInitialMain(db: DatabaseSync, proof: string): void {
+  db.exec(
+    "CREATE TABLE storage_migration_proofs_v1 (transaction_id TEXT PRIMARY KEY, first_thread TEXT)"
+  )
+  db.prepare(
+    "INSERT INTO storage_migration_proofs_v1(transaction_id,first_thread) VALUES(?,NULL)"
+  ).run(proof)
+}
+
+/** The durable registration intent is the only creation permit; it precedes locator publication. */
+export function initializeFirstSelectedDatabase(root: string, id: string): void {
+  const path = join(root, "cmbcoworkagent.sqlite")
+  const proof = "initial-" + id
+  const seed = join(root, ".cmb-initial-main-" + id)
+  const live = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  const staged = lstatSync(seed, { bigint: true, throwIfNoEntry: false })
+  if (live) {
+    // A crash can leave both names immediately after atomic, no-replace publication.
+    if (
+      staged &&
+      live.isFile() &&
+      staged.isFile() &&
+      staged.dev === live.dev &&
+      staged.ino === live.ino
+    )
+      unlinkSync(seed)
+    preflightExistingMainDatabase(path, proof)
+    return
+  }
+  if (
+    SQLITE_RECOVERY_SUFFIXES.some((suffix) =>
+      [suffix, suffix + "-wal", suffix + "-journal", suffix + "-shm"].some(
+        (s) => s && lstatSync(path + s, { throwIfNoEntry: false })
+      )
+    )
+  ) {
+    preflightExistingMainDatabase(path, proof)
+    return
+  }
+  if (staged) {
+    if (!staged.isFile() || staged.nlink !== 1n) throw new Error("首次数据库暂存文件身份异常")
+    unlinkSync(seed)
+  }
+  const fd = openSync(seed, "wx", 0o600)
+  closeSync(fd)
+  const db = new DatabaseSync(existingWritablePath(seed))
+  try {
+    db.exec("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
+    db.exec(INITIAL_THREADS_SCHEMA)
+    stampInitialMain(db, proof)
+    db.exec("COMMIT")
+  } finally {
+    db.close()
+  }
+  linkSync(seed, path)
+  unlinkSync(seed)
+  preflightExistingMainDatabase(path, proof)
+}
+
+/** A pre-enrollment locator grants no right to initialize. Prefer a proven candidate, then
+ * an unclaimed candidate with real thread history, even if a newer empty DB has a valid header. */
+export function adoptFirstSelectedDatabase(root: string, id: string): string {
+  const path = join(root, "cmbcoworkagent.sqlite")
+  const proof = "initial-" + id
+  try {
+    preflightExistingMainDatabase(path, proof)
+    return proof
+  } catch {
+    const old = readMainRecoveryProof(path, undefined, true)
+    const db = new DatabaseSync(existingWritablePath(old.candidate.path))
+    try {
+      db.exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
+      if (
+        sqliteRecoveryFamilyKey(path) !== old.family ||
+        !db.prepare("SELECT 1 FROM threads LIMIT 1").get()
+      )
+        throw new Error("旧主数据库已变化，请重新启动。")
+      stampInitialMain(db, proof)
+      db.exec("COMMIT")
+    } finally {
+      db.close()
+    }
+    return proof
+  }
+}
+
+/** The default desktop may have a legitimately empty history. Bind its already-open handle
+ * before registering the location, so cancelling the move preserves that exact database. */
+export function claimRunningMainDatabase(database: NativeSqliteAdapter, root: string): string {
+  const id = database.withImmediateWriteTransaction(() => {
+    database.run(
+      "CREATE TABLE IF NOT EXISTS storage_migration_proofs_v1 (transaction_id TEXT PRIMARY KEY, first_thread TEXT)"
+    )
+    const prior = database.exec(
+      "SELECT transaction_id FROM storage_migration_proofs_v1 WHERE transaction_id LIKE 'initial-%' LIMIT 1"
+    )[0]?.values[0]?.[0]
+    if (typeof prior === "string" && /^initial-[0-9a-f-]{36}$/i.test(prior)) return prior.slice(8)
+    const id = randomUUID()
+    database.run(
+      "INSERT INTO storage_migration_proofs_v1(transaction_id,first_thread) VALUES(?, NULL)",
+      ["initial-" + id]
+    )
+    return id
+  })
+  preflightExistingMainDatabase(join(root, "cmbcoworkagent.sqlite"), "initial-" + id)
+  return id
 }
