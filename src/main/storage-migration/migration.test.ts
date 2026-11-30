@@ -826,6 +826,26 @@ describe("offline storage migration", () => {
     } finally { moved.close() }
   }, 60_000)
 
+  it("retains sibling external projects with the same prefix without overlooking real root references", async () => {
+    const projects = ["-projects", " projects", ".other", "_旧", "'s work"].map((suffix, index) => ({
+      id: String(index), workspacePath: state.source + suffix, projectDir: "project"
+    }))
+    await Promise.all(projects.map(project => mkdir(project.workspacePath)))
+    const name = "harness-board-projects.json"
+    const writeProjects = (rows: unknown[]) =>
+      writeFile(join(state.source, name), JSON.stringify({ version: 1, projects: rows }))
+    for (const reference of [state.source, join(state.source, "logs"), "cd " + state.source + " && run"]) {
+      await writeProjects([{ ...projects[0], unknownOperation: reference }, ...projects.slice(1)])
+      await prepareStorageMigration(parent)
+      await expect(runPendingStorageMigration()).rejects.toThrow("仍包含未识别")
+      await cancelStorageMigration()
+    }
+    await writeProjects(projects)
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(JSON.parse(await readFile(join(state.active, name), "utf8")).projects).toEqual(projects)
+  }, 60_000)
+
   it("remaps a managed thread workspace and its history key while preserving incarnation", async () => {
     const ws = join(state.source, "bots", "workspaces", "b")
     await mkdir(ws, { recursive: true })
