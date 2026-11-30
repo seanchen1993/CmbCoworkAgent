@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { promises as nativeFs } from "node:fs"
 import { tmpdir } from "node:os"
@@ -72,7 +72,8 @@ vi.mock("./chat-image-worker?nodeWorker", () => ({
 
 let directory = ""
 beforeAll(async () => {
-  directory = mkdtempSync(join(tmpdir(), "chat-image-test-"))
+  // Windows runners may expose TEMP through an 8.3 alias. The migration verifies physical paths.
+  directory = await nativeFs.realpath(await nativeFs.mkdtemp(join(tmpdir(), "chat-image-test-")))
   state.path = join(directory, "threads.sqlite")
   vi.stubEnv("CMB_COWORK_AGENT_HOME", directory)
   await db.initializeDatabase()
