@@ -982,7 +982,7 @@ function worktreeRecordPath(commonDir: string, id: string, appDataRoot: string):
   return path.join(worktreeRecordsRootFor(commonDir, appDataRoot), `${readable}-${identity}.json`)
 }
 
-function isWorkflowWorktreeRecord(value: unknown): value is WorkflowWorktreeRecord {
+export function isWorkflowWorktreeRecord(value: unknown): value is WorkflowWorktreeRecord {
   if (!value || typeof value !== "object") return false
   const record = value as Record<string, unknown>
   const validStatuses = new Set([

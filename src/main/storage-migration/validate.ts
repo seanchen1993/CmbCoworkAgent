@@ -27,6 +27,7 @@ import {
 } from "../storage-management/managed-workspace"
 import { assertDisabledHooksRemoved } from "../storage-management/windows-git-hooks"
 import { convertBotWorkResult, migrateBotSkillOrigin } from "./bot-work-results"
+import { validateWorkflowHistory } from "./workflow-history"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
@@ -876,12 +877,7 @@ export async function validateDataFiles(
         throw new Error("托管项目记忆没有可验证的 Git 工作区归属")
       }
     }
-    if (
-      /^projects\/.*\/(?:workflow|workflows)\/.*\.json$/.test(name) &&
-      refs.hasOldRoot(await readFile(join(payload, file.name), "utf8"))
-    ) {
-      throw new Error("已有工作流状态引用旧数据目录，需要先完成或保全该工作流")
-    }
+    await validateWorkflowHistory(payload, name, source, refs.hasOldRoot)
   }
   for (const dir of refs.memories.keys()) {
     if (!(await exists(join(payload, dir, ".project.json"))))

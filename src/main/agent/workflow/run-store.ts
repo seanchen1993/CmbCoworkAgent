@@ -1239,7 +1239,7 @@ async function parseWorkflowRunJsonAsync(
   )
 }
 
-function isPersistedWorkflowRunShape(value: unknown): value is PersistedWorkflowRun {
+export function isPersistedWorkflowRunShape(value: unknown): value is PersistedWorkflowRun {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const mutable = value as Record<string, unknown>
   if (mutable.status === "failed") mutable.status = "error"
