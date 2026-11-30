@@ -69,7 +69,8 @@ describe.skipIf(process.platform !== "win32")(
         const oldHelper = join(source, "git-hooks", "cmbdevclaw-git-hook.cjs")
         if (version === "UAT") {
           const shippedHelper = await readFile(
-            join(process.cwd(), "tests", "fixtures", "git-hooks", "uat-v1-helper.txt"), "utf8"
+            join(process.cwd(), "tests", "fixtures", "git-hooks", "uat-v1-helper.txt"),
+            "utf8"
           )
           await writeFile(oldHelper, shippedHelper.replace(/\r\n/g, "\n"))
           for (const hook of HOOK_NAMES) {

@@ -144,7 +144,7 @@ export async function upgradeRegisteredWindowsHooks(
       if (!scripts.some((text) => text !== undefined && resemblesManagedWrapper(text))) continue
       // Installation owns all three wrappers. If just one has since been removed or
       // entirely replaced with a custom program, preserve it and require user resolution.
-      const updates = []
+      const updates: Array<{ path: string; text: string; replaced: string }> = []
       for (const [i, path] of group.entries()) {
         const hook = HOOK_NAMES[i],
           text = scripts[i]
