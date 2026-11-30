@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
 import { test } from "node:test"
 import {
   mkdtempSync,
@@ -43,17 +44,29 @@ function fixture(t, platform = "darwin") {
 test("makes ARM64 prebuilt helper and ripgrep executable", async (t) => {
   const f = fixture(t)
   const helper = f.native("prebuilds/darwin-arm64")
+  const chmod = t.mock.method(fs, "chmodSync")
   await afterPack(f.context)
-  for (const binary of [helper, f.rg]) assert.equal(statSync(binary).mode & 0o777, 0o755)
+  assertExecutableMode(chmod, [helper, f.rg])
 })
+
+function assertExecutableMode(chmod, binaries) {
+  for (const binary of binaries) {
+    assert.ok(
+      chmod.mock.calls.some(({ arguments: args }) => args[0] === binary && args[1] === 0o755)
+    )
+    // NTFS exposes only the writable flag through Node's POSIX mode bits.
+    if (process.platform !== "win32") assert.equal(statSync(binary).mode & 0o777, 0o755)
+  }
+}
 
 test("repairs rebuilt, debug and prebuilt helpers before signing", async (t) => {
   const f = fixture(t)
   const helpers = ["build/Release", "build/Debug", "prebuilds/darwin-arm64"].map((dir) =>
     f.native(dir)
   )
+  const chmod = t.mock.method(fs, "chmodSync")
   await afterPack(f.context)
-  for (const helper of helpers) assert.equal(statSync(helper).mode & 0o777, 0o755)
+  assertExecutableMode(chmod, helpers)
 })
 
 test("rejects a missing helper beside the module node-pty actually selects", async (t) => {
@@ -84,8 +97,9 @@ test("keeps the Linux binary and no-sandbox launcher behavior", async (t) => {
 
 test("routes a Windows target to the task-commit Git installer", async (t) => {
   const f = fixture(t, "win32")
+  const originalMode = statSync(f.rg).mode
   f.context.arch = -1
   await assert.rejects(afterPack(f.context), /No MinGit package/)
   assert.equal(existsSync(join(f.root, "CMBDevClaw")), false)
-  assert.equal(statSync(f.rg).mode & 0o777, 0o644)
+  assert.equal(statSync(f.rg).mode, originalMode)
 })

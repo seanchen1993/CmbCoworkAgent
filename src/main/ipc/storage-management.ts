@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { join } from "node:path"
 import { getStorageControlDir, getStorageLocation } from "../storage-management/location"
+import { activeRequirementStorageMoves } from "../storage-migration/requirement-paths"
 
 export function registerStorageManagement(
   ipc: IpcMain,
@@ -44,6 +45,11 @@ export function registerStorageManagement(
     return result.response === 1
   }
 
+  // Product-mode relations are hydrated synchronously once per renderer. The desktop already
+  // resolved and cached its active locator before opening this window.
+  ipc.on("storage:requirementMoves", (event) => {
+    event.returnValue = trusted(event) ? activeRequirementStorageMoves() : []
+  })
   ipc.handle("storage:state", async (event) => {
     owner(event)
     const { root, source } = getStorageLocation()

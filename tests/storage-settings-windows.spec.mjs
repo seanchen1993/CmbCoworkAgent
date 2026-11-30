@@ -16,6 +16,11 @@ const packagedExecutable = process.env.CMB_STORAGE_PACKAGED_EXE
 const executable = packagedExecutable || createRequire(import.meta.url)("electron")
 let app
 try {
+  if (packagedExecutable) {
+    // Empty namesakes in a shortcut's working directory must not hide bundled catalogs.
+    await mkdir(join(fixture, "design-systems"))
+    await mkdir(join(fixture, "design-templates"))
+  }
   const env = {}
   for (const key of ["PATH", "Path", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"]) {
     if (process.env[key]) env[key] = process.env[key]
@@ -47,7 +52,7 @@ try {
       `--user-data-dir=${join(fixture, "electron")}`,
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"
     ],
-    cwd: project,
+    cwd: packagedExecutable ? fixture : project,
     env,
     timeout: 90000
   })
@@ -58,6 +63,33 @@ try {
     )
   const page = await app.firstWindow({ timeout: 90000 })
   page.setDefaultTimeout(45000)
+  await page.getByRole("tab", { name: "产品模式" }).click()
+  await page.getByRole("button", { name: "需求特性", exact: true }).waitFor()
+  await page.getByRole("button", { name: "原型设计", exact: true }).click()
+  const handlers = await app.evaluate(({ session }) =>
+    Promise.all(
+      ["cmb-preview", "design-asset"].map((scheme) =>
+        session.defaultSession.protocol.isProtocolHandled(scheme)
+      )
+    )
+  )
+  assert.deepEqual(handlers, [true, true])
+  const product = await page.evaluate(async () => {
+    const [requirements, systems, templates] = await Promise.all([
+      window.api.requirements.list(),
+      window.api.design.listSystems(),
+      window.api.design.listTemplates()
+    ])
+    return {
+      requirements: requirements.length,
+      system: systems.find((s) => s.id === "wplus"),
+      templates: templates.length
+    }
+  })
+  assert.equal(product.requirements, 0)
+  assert.ok(product.system)
+  assert.ok(product.templates > 0)
+  await page.getByRole("tab", { name: "对话模式" }).click()
   await page.getByRole("button", { name: "自定义设置", exact: true }).click()
   await page.getByRole("button", { name: "存储管理", exact: true }).click()
   await page.getByText("由部署环境变量 CMB_COWORK_AGENT_HOME 管理。", { exact: true }).waitFor()
@@ -89,7 +121,7 @@ try {
   await assert.rejects(access(meta), { code: "ENOENT" })
   await access(protectedFile)
   assert.equal(await readFile(join(legacyAgents, "usage-fixture.txt"), "utf8"), "1234567")
-  console.log("PASS real Windows settings, usage, preview, cancel and confirmed archive cleanup")
+  console.log("PASS product mode, bundled design catalogs, requirements IPC and storage settings")
 } finally {
   if (app) await app.close()
   await rm(fixture, { force: true, recursive: true, maxRetries: 6, retryDelay: 150 })

@@ -20,6 +20,10 @@ function size(bytes: number | null): string {
 const categories: Record<string, string> = {
   threads: "会话检查点",
   "git-hooks": "Git 事件",
+  "design-workspace": "默认设计工作区",
+  "design-template-packages": "设计模板",
+  "design-system-library": "设计系统库",
+  requirements: "需求工作台",
   databases: "主数据库与备份",
   projects: "项目会话文件",
   traces: "运行跟踪",

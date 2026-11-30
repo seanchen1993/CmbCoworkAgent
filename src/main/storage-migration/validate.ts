@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { readFile, rename, utimes } from "node:fs/promises"
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { createInterface } from "node:readline"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
@@ -19,6 +19,7 @@ import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
 import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
+import { designRecordConverter } from "./design-sessions"
 import {
   isManagedWorkspace,
   managedWorkspaceName as workspaceName
@@ -63,6 +64,7 @@ function projectKey(path: string): string {
 }
 
 interface ReferenceMap {
+  designPath(value: string, key: string): string
   historyPath(value: string): string
   previewPath(value: string): string | null
   path(input: string, key: string): string
@@ -74,18 +76,35 @@ interface ReferenceMap {
   memories: Map<string, { gitRoot: string; id: string; newId: string }>
 }
 
+function publishedName(name: string, renames: Map<string, string>): string {
+  const key = folded(name)
+  for (const [before, after] of renames) {
+    const prefix = folded(before)
+    if (key === prefix || key.startsWith(prefix + "/")) return join(after, relative(before, name))
+  }
+  return name
+}
+
 function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
   const oldRoot = folded(source)
   const names = new Set([...tree.directories, ...tree.files.map((entry) => entry.name)])
   const identities = new Set([...names].map(folded))
   const files = new Map(tree.files.map((entry) => [folded(entry.name), entry]))
   const renames = new Map<string, string>()
+  const legacyRequirements = tree.directories.find(
+    (name) => folded(name) === "designworkbench/requirements"
+  )
+  if (legacyRequirements && !identities.has("requirements"))
+    renames.set(legacyRequirements, "requirements")
   const memories: ReferenceMap["memories"] = new Map()
   for (const name of tree.directories) {
     // Only these application-owned workspace families may change project identity.
     if (!workspaceName(name)) continue
     const oldPath = join(source, name)
-    const newPath = join(target, name)
+    const newPath =
+      legacyRequirements && renames.has(legacyRequirements) && isWithin(legacyRequirements, name)
+        ? join(target, "requirements", relative(legacyRequirements, name))
+        : join(target, name)
     const oldProject = join("projects", sanitizeHistoryPathComponent(oldPath))
     if (names.has(oldProject)) {
       const newProject = join("projects", sanitizeHistoryPathComponent(newPath))
@@ -114,11 +133,26 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   return {
     renames,
     memories,
+    designPath(value, key) {
+      if (key === "workspacePath") return this.path(value, key)
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const name = relative(source, value)
+      // Temporary drafts and selected skills can outlive their on-disk version. The
+      // consumer still checks its workspace or skill allowlist before reading/writing.
+      if (
+        isManagedWorkspace(name) ||
+        /^(?:skills|plugins|design-system-library|design-template-packages)(?:\/|$)/i.test(
+          slash(name)
+        )
+      )
+        return join(target, publishedName(name, renames))
+      return this.path(value, "filePath")
+    },
     historyPath(value) {
       // Event labels can outlive the workspace or file they describe. They carry no read grant.
       if (!isAbsolute(value) || !isWithin(source, value)) return value
       const name = relative(source, value)
-      return isManagedWorkspace(name) ? join(target, name) : value
+      return isManagedWorkspace(name) ? join(target, publishedName(name, renames)) : value
     },
     previewPath(value) {
       if (!isAbsolute(value)) return null
@@ -182,7 +216,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       const owner = dirname(dirname(dirname(file.attachmentPath)))
       const ownerName = slash(relative(source, owner))
       if (workspaceName(ownerName) === folded(ownerName) && isWithin(owner, file.filePath))
-        return join(target, name)
+        return join(target, publishedName(name, renames))
       const bucket = /^projects\/([^/]+)\/[^/]+\/attachments\//.exec(ownerName)?.[1]
       if (bucket) {
         for (
@@ -196,7 +230,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
             renames.has(join("projects", bucket))
           ) {
             // The old spelling identifies this output. Only the retained snapshot grants file access.
-            return join(target, name)
+            return join(target, publishedName(name, renames))
           }
         }
       }
@@ -221,14 +255,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (!identities.has(folded(oldName))) {
         throw new Error("历史托管路径缺少可验证的文件或目录（" + key + "）")
       }
-      let name = oldName
-      for (const [oldKey, newKey] of renames) {
-        if (name === oldKey || name.startsWith(oldKey + sep)) {
-          name = join(newKey, relative(oldKey, name))
-          break
-        }
-      }
-      const newPath = join(target, name)
+      const newPath = join(target, publishedName(oldName, renames))
       return key.endsWith("_key") ? normalizeWorkspacePathKey(newPath) : newPath
     }
   }
@@ -240,13 +267,7 @@ export function publishedNameResolver(
   tree: TreeManifest
 ): (name: string) => string {
   const { renames } = referenceMap(source, target, tree)
-  return (name) => {
-    for (const [oldDir, newDir] of renames) {
-      if (name === oldDir || name.startsWith(oldDir + sep))
-        return join(newDir, relative(oldDir, name))
-    }
-    return name
-  }
+  return (name) => publishedName(name, renames)
 }
 
 function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
@@ -493,6 +514,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
           (tableName === "workspace_project_defaults" && key === "path") ||
           (memory && ["chunks", "file_hashes"].includes(tableName) && key === "path")
         const json = sqlJsonFields.has(tableName + "." + key)
+        const design = main && designRecordConverter(tableName, key)
         // Block unversioned bot receipts instead of guessing a new hash or changing the
         // request/attachment the historical permission authorizes.
         const pendingCommit =
@@ -500,6 +522,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
         if (
           !typed &&
           !json &&
+          !design &&
           !pendingCommit &&
           !(bot && /json|payload|receipt|prepared_input/i.test(key))
         )
@@ -516,11 +539,13 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
           if (!refs.hasOldRoot(raw)) continue
           if (pendingCommit)
             throw new Error("存在仍绑定旧目录的提交记录，请先在原工作区完成或保全相关任务")
-          const value = json
-            ? convertThreadMetadata(raw, refs)
-            : typed
-              ? refs.path(raw, tableName === "workspace_project_defaults" ? "workspace_key" : key)
-              : convertBotField(tableName + "." + key, raw, refs)
+          const value = design
+            ? design(raw, refs.designPath.bind(refs))
+            : json
+              ? convertThreadMetadata(raw, refs)
+              : typed
+                ? refs.path(raw, tableName === "workspace_project_defaults" ? "workspace_key" : key)
+                : convertBotField(tableName + "." + key, raw, refs)
           if (value !== raw) update.run(value, row.rid)
         }
       }
@@ -642,7 +667,7 @@ export async function validateDataFiles(
       // Disabled rows also outlive removal of a checkout. A tombstone cannot authorize
       // capture, so preserve it under the corresponding target name even if the repo is gone.
       if (await exists(join(repo.gitRoot, ".git"))) await assertDisabledHooksRemoved(repo.gitRoot)
-      repo.gitRoot = join(target, relative(source, repo.gitRoot))
+      repo.gitRoot = join(target, publishedName(relative(source, repo.gitRoot), refs.renames))
       changed = true
     }
     if (changed) {
@@ -723,6 +748,7 @@ export async function validateDataFiles(
   await migrateOperationalConfigs(
     source,
     payload,
+    target,
     tree.files.map((file) => file.name),
     refs
   )

@@ -1,3 +1,4 @@
+import { migrateRequirementFiles } from "./requirement-files"
 import { readFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative } from "node:path"
 import { normalizeNativePathKey as panelProjectKey } from "../utils/native-path-key"
@@ -5,6 +6,7 @@ import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { isWithin, writeJsonAtomic } from "./filesystem"
 
 interface Paths {
+  historyPath(value: string): string
   path(value: string, key: string): string
   hasOldRoot(value: string): boolean
 }
@@ -115,9 +117,11 @@ function migratePanelHistory(history: unknown, refs: Paths): Record<string, unkn
 export async function migrateOperationalConfigs(
   source: string,
   payload: string,
+  target: string,
   names: string[],
   refs: Paths
 ): Promise<void> {
+  await migrateRequirementFiles(source, payload, target, names, refs.historyPath)
   for (const name of names.filter(isConfig)) {
     const path = join(payload, name)
     const raw = await readFile(path, "utf8")

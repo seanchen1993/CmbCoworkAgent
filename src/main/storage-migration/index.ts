@@ -57,6 +57,7 @@ type Phase =
   | "released"
   | "cancelled"
 interface Journal {
+  legacyRequirementsPromoted?: boolean
   version: 1
   id: string
   datasetId: string
@@ -114,6 +115,7 @@ function readJournal(path = journalPath()): Journal | undefined {
   const j = JSON.parse(raw) as Journal
   if (
     j.version !== 1 ||
+    (j.legacyRequirementsPromoted !== undefined && typeof j.legacyRequirementsPromoted !== "boolean") ||
     !phases.has(j.phase) ||
     !/^[0-9a-f-]{36}$/i.test(j.id) ||
     typeof j.datasetId !== "string" ||
@@ -340,12 +342,14 @@ async function copyAndValidate(
     previousTransaction,
     signal
   )
+  const mappedName = publishedNameResolver(j.source, j.target, current)
   const gitBucketMoves = await rekeyManagedGitBuckets(
     j.source,
     payloadPath(j),
     j.target,
     current,
-    signal
+    signal,
+    mappedName
   )
   if (JSON.stringify(current) !== JSON.stringify(await scanStorageTree(j.source, signal))) {
     throw new Error("校验期间源数据发生变化，请关闭外部写入后重试")
@@ -354,8 +358,10 @@ async function copyAndValidate(
   await assertStage(j)
   const targetTree = await scanStorageTree(payloadPath(j), signal)
   j.publishedHash = nonEventContentSignature(targetTree)
+  const legacyRequirements = current.directories.find(name =>
+    name.replace(/\\/g, "/").toLowerCase() === "designworkbench/requirements")
+  j.legacyRequirementsPromoted = !!legacyRequirements && mappedName(legacyRequirements) === "requirements"
   const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
-  const mappedName = publishedNameResolver(j.source, j.target, current)
   const evidence = current.files
     .filter((file) => safeToRelease(file.name, file.hash))
     .map((file) => {
@@ -414,7 +420,7 @@ async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
       locator.generation !== j.generation + 1)
   )
     throw new Error("目标定位记录与 Git 迁移事务不符")
-  await finishStorageGitBarrier(j.target, () => commitStorageRoot(j.source, j.target, j.id), {
+  await finishStorageGitBarrier(j.target, () => commitStorageRoot(j.source, j.target, j.id, j.legacyRequirementsPromoted), {
     stage: stagePath(j),
     priorPublication: published
       ? {

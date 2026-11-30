@@ -14,7 +14,7 @@ if (process.platform !== "win32") process.exit(0)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const bundled = process.env.CMB_STORAGE_TEST_ENTRY || join(root, "out", "main", "index.js")
 await access(bundled.match(/^(.+?\.asar)(?:[\\/]|$)/i)?.[1] ?? bundled)
-const electron = createRequire(import.meta.url)("electron")
+const electron = process.env.CMB_STORAGE_TEST_ELECTRON || createRequire(import.meta.url)("electron")
 const execute = promisify(execFile)
 const fixture = await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-"))
 try {

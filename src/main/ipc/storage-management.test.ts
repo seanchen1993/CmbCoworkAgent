@@ -24,6 +24,11 @@ vi.mock("../storage-management/location", () => ({
   getStorageControlDir: () => "control"
 }))
 vi.mock("../updater", () => ({ assertUpdateAllowsStorageMigration: fixture.checkUpdate }))
+vi.mock("../db", () => ({ getDb: vi.fn() }))
+vi.mock("../db/native-sqlite-adapter", () => ({ claimRunningMainDatabase: vi.fn() }))
+vi.mock("../storage-migration/requirement-paths", () => ({
+  activeRequirementStorageMoves: () => [{ source: "old", target: "new", legacyRequirementsPromoted: false }]
+}))
 vi.mock("../storage-usage", () => ({
   scanStorageUsage: fixture.scan,
   diskFreeBytes: fixture.diskFree
@@ -44,8 +49,10 @@ vi.mock("../storage-migration", () => ({
 function setup(trusted = true, busy = () => false) {
   const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>()
   const restarting = vi.fn()
+  const syncHandlers = new Map<string, (event: {returnValue?: unknown}) => void>()
   registerStorageManagement(
     {
+      on: (name: string, cb: (event: {returnValue?: unknown}) => void) => syncHandlers.set(name, cb),
       handle: (name: string, cb: (...args: unknown[]) => Promise<unknown>) => handlers.set(name, cb)
     } as unknown as IpcMain,
     () => trusted,
@@ -54,6 +61,11 @@ function setup(trusted = true, busy = () => false) {
   )
   const event = { sender: new EventEmitter() } as unknown as IpcMainInvokeEvent
   return {
+    readMoves: () => {
+      const syncEvent: {returnValue?: unknown} = {}
+      syncHandlers.get("storage:requirementMoves")!(syncEvent)
+      return syncEvent.returnValue
+    },
     invoke: (name: string, ...args: unknown[]) => handlers.get("storage:" + name)!(event, ...args),
     restarting
   }
@@ -69,6 +81,10 @@ beforeEach(() => {
 })
 
 describe("storage settings desktop IPC", () => {
+  it("returns only the active location's requirement mappings to the desktop", () => {
+    expect(setup(false).readMoves()).toEqual([])
+    expect(setup().readMoves()).toEqual([{source: "old", target: "new", legacyRequirementsPromoted: false}])
+  })
   it("rejects other documents before reading paths or showing a picker", async () => {
     const { invoke } = setup(false)
     await expect(invoke("state")).rejects.toThrow("桌面设置窗口")

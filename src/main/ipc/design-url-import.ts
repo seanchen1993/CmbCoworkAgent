@@ -8,13 +8,15 @@ import {
   type DesignImportRequest
 } from "../../shared/design-url-import"
 
-export function registerDesignUrlImportHandlers(getWorkspace: () => string): void {
+export function registerDesignUrlImportHandlers(getWorkspace: () => string): () => boolean {
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
   let recordingOwner: number | undefined
+  let recording = false
   const clearRecording = (owner: number) => {
     if (recordingOwner !== owner) return
     recordingOwner = undefined
+    recording = false
     const contents = getGlobalBrowserService()?.getWebContents()
     if (contents) void controlDesignFrameInteractionRecording(contents, "clear").catch(() => {})
   }
@@ -65,15 +67,20 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
       return { recording: false, count: 0 }
     const contents = getGlobalBrowserService()?.getWebContents()
     if (!contents || !/^https?:\/\//i.test(contents.getURL())) {
-      if (action === "clear" || action === "status") return { recording: false, count: 0 }
+      if (action === "clear" || action === "status") {
+        recording = false
+        return { recording: false, count: 0 }
+      }
       throw new Error("请先在内置浏览器打开目标页面")
     }
     if (action === "start") recordingOwner = event.sender.id
     if (action === "clear") recordingOwner = undefined
-    return controlDesignFrameInteractionRecording(
+    const status = await controlDesignFrameInteractionRecording(
       contents,
       action as "start" | "stop" | "clear" | "status"
     )
+    recording = status.recording
+    return status
   })
   ipcMain.handle("design:finish-url-import", (event, requestId: string, keep: boolean) =>
     service.finish(event.sender.id, requestId, keep === true)
@@ -103,4 +110,5 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
       }
     }
   })
+  return () => service.hasActiveOperations() || recording
 }

@@ -2350,6 +2350,7 @@ interface CustomAPI {
     cancelByThread: (threadId: string) => Promise<boolean>
   }
   design: {
+    getPreferredWorkspace: () => Promise<string | null>
     importTemplate: DesignTemplateApi["importTemplate"]
     updateTemplateAssociation: DesignTemplateApi["updateTemplateAssociation"]
     listImportedTemplates: DesignTemplateApi["listImportedTemplates"]

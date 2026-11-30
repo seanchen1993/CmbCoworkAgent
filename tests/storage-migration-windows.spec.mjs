@@ -18,7 +18,7 @@ const entry = process.env.CMB_STORAGE_TEST_ENTRY ?? join(repo, "out", "main", "i
 const archive = entry.match(/^(.+?\.asar)(?:[\\/]|$)/i)
 await access(archive?.[1] ?? entry)
 const fixture = await realpath(await mkdtemp(join(tmpdir(), "cmb-migration-desktop-")))
-const electron = createRequire(import.meta.url)("electron")
+const electron = process.env.CMB_STORAGE_TEST_ELECTRON || createRequire(import.meta.url)("electron")
 const env = {}
 let desktop
 let externalTarget

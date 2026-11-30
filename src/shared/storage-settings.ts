@@ -22,6 +22,7 @@ export interface StorageSettingsState {
 }
 
 export interface StorageSettingsApi {
+  requirementMoves(): import("./requirement-storage-path").RequirementStorageMove[]
   state(): Promise<StorageSettingsState>
   scan(): Promise<StorageUsageReport>
   cancelScan(): Promise<void>

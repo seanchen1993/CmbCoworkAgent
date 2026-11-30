@@ -1250,7 +1250,8 @@ if (browserNativeMessagingHostLaunch) {
       thread => isActiveAgentRunAborting(thread) ? getActiveAgentRunSettlement(thread) : undefined
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerStorageManagement(ipcMain, trustedTaskRenderer, () => hasActiveForegroundRuns() || storageUpdatePending(), () => {
+    let designWorkActive = () => false
+    registerStorageManagement(ipcMain, trustedTaskRenderer, () => hasActiveForegroundRuns() || designWorkActive() || storageUpdatePending(), () => {
       setAppQuitting(true)
       app.relaunch()
       app.quit()
@@ -1277,7 +1278,7 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain)
-    registerDesignHandlers()
+    designWorkActive = registerDesignHandlers()
     registerRequirementHandlers(ipcMain)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)

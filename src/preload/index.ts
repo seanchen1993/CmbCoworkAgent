@@ -608,6 +608,7 @@ async function invokeProjectAgent<T>(
 
 const api = {
   storageManagement: {
+    requirementMoves: () => ipcRenderer.sendSync("storage:requirementMoves"),
     state: () => ipcRenderer.invoke("storage:state"),
     scan: () => ipcRenderer.invoke("storage:scan"),
     cancelScan: () => ipcRenderer.invoke("storage:cancelScan"),
@@ -4912,6 +4913,7 @@ const api = {
     }
   },
   design: {
+    getPreferredWorkspace: (): Promise<string | null> => ipcRenderer.invoke("design:preferred-workspace"),
     importTemplate: ((source, designSystemKey) =>
       ipcRenderer.invoke(
         "design:import-template",

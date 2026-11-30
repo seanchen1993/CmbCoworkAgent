@@ -71,6 +71,21 @@ async function prepareTarget() {
 }
 
 describe("Windows storage authority", () => {
+  it("keeps requirement directory promotions for the right source generations", async () => {
+    await prepareTarget()
+    commitStorageRoot(source, target, randomUUID(), true)
+    const third = join(temp, "第三位置")
+    await mkdir(third)
+    for (const name of [DATASET_MARKER, "cmbcoworkagent.sqlite"])
+      await writeFile(join(third, name), await readFile(join(target, name)))
+    commitStorageRoot(target, third, randomUUID(), false)
+    expect(getStorageLocation().requirementMoves).toEqual([
+      { source, target: third, legacyRequirementsPromoted: true },
+      { source: target, target: third, legacyRequirementsPromoted: false }
+    ])
+    vi.stubEnv("CMB_COWORK_AGENT_HOME", join(temp, "independent"))
+    expect(getStorageLocation().requirementMoves).toBeUndefined()
+  })
   it("opens existing default profiles without mutating or claiming them", async () => {
     expect(getStorageLocation()).toMatchObject({ root: source, source: "default", generation: 0 })
     await expect(readFile(join(source, DATASET_MARKER))).rejects.toMatchObject({ code: "ENOENT" })

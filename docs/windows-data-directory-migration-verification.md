@@ -1,6 +1,6 @@
 # Windows 存储管理验收记录
 
-本分支从 `uat-without-mods` 开发，最终整合的上游提交为 `dc28a60a3bf418f3c0d9328d3d8e0f285802185d`。测试使用 Windows x64、本地 NTFS、Node 22.23.3、npm 10.9.9 和 Electron 39.8.10。测试的主库、会话、附件、浏览器配置和迁移目标均为测试数据。
+本分支从 `uat-without-mods` 开发，最终整合的上游提交为 `383bd292cbfdabc18092584bbb15fcfb0c03f10b`。测试使用 Windows x64、本地 NTFS、Node 22.23.3、npm 10.9.9。开发用 Electron 为 39.8.10，Windows 打包配置固定为 39.8.0。测试的主库、会话、附件、浏览器配置和迁移目标均为测试数据。
 
 ## 桌面回归
 
@@ -22,6 +22,10 @@
 $env:CMB_STORAGE_TEST_TARGET_PARENT = 'D:\StorageUAT'
 node tests/storage-migration-windows.spec.mjs
 ```
+
+## 产品模式兼容
+
+需求工作台支持当前索引和旧版 `designworkbench/requirements`。测试让旧目录离线，再从目标读取需求、设计附件及 HTML 原型，校验外部项目引用和历史描述。设计会话专项覆盖当前主库和备份、草稿恢复和重试。桌面专项通过产品模式的需求列表和原型设计入口加载内置模板与设计系统。
 
 ## 行为与恢复边界
 
@@ -52,6 +56,7 @@ npx vitest run src/main/storage-migration/migration.test.ts -t 'measures an isol
 | 整合新版 UAT 后再次同卷迁移 | 13.65 秒，2.34 MiB/s。事件循环延迟 p95 为 31.87 ms，p99 为 48.14 ms。 |
 | 补齐知识库、IM 和容量统计后的同卷复测 | 9.44 秒，3.39 MiB/s。事件循环延迟 p95 为 32.00 ms，p99 为 32.60 ms。 |
 | 16 个 16 MiB 的合成文件，共 256 MiB | 6.22 秒，41.16 MiB/s。事件循环延迟 p95 为 33.52 ms，p99 为 37.58 ms。 |
+| 整合 `383bd292c` 后，基线用例和 lint 同时运行 | 32 MiB 小文件组为 18.04 秒，1.77 MiB/s，事件循环 p95 为 34.18 ms。256 MiB 大文件组为 5.76 秒，44.43 MiB/s，p95 为 33.01 ms。2,048 文件的容量扫描为 134 ms。 |
 | 与构建、测试并行时的同卷迁移 | 两次记录分别为 44.35 秒、61.06 秒。 |
 | 2,048 个文件的容量扫描 | 前次为 116 ms，期间计时器触发 99 次。最近复测为 63 ms，期间触发 53 次。 |
 | 64.14 MiB 主库启动只读完整性校验 | 五次的中位数为 376.93 ms。文件族未变时复用校验结果，实际开库中位数为 3.93 ms。 |
