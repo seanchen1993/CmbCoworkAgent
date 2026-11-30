@@ -1,6 +1,6 @@
 # Windows 存储管理验收记录
 
-本分支从 `uat-without-mods` 开发，最终整合的上游提交为 `383bd292cbfdabc18092584bbb15fcfb0c03f10b`。测试使用 Windows x64、本地 NTFS、Node 22.23.3、npm 10.9.9。开发用 Electron 为 39.8.10，Windows 打包配置固定为 39.8.0。测试的主库、会话、附件、浏览器配置和迁移目标均为测试数据。
+本分支从 `uat-without-mods` 开发。首轮全量回归使用上游 `383bd292c`，跨卷补充验收期间合入了更新文件预览的 `7b93e9bab`。本地测试使用 Windows x64、本地 NTFS、Node 22.23.3、npm 10.9.9。开发用 Electron 为 39.8.10，Windows 打包配置固定为 39.8.0。测试的主库、会话、附件、浏览器配置和迁移目标均为测试数据。
 
 ## 桌面回归
 
