@@ -1,13 +1,23 @@
 import { keepAtSource } from "../storage-management/migration-scope"
+import { createPrivateDirectoryScript } from "./windows-private-directory"
 import { execFile } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
 import { createReadStream, createWriteStream } from "node:fs"
 import { lstat, mkdir, open, readdir, realpath, rename, rm, statfs, utimes } from "node:fs/promises"
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, parse, relative, resolve, sep, toNamespacedPath } from "node:path"
 import { promisify } from "node:util"
 import { pipeline } from "node:stream/promises"
 
 const execute = promisify(execFile)
+const mkdirErrorCodes: Record<number, string | undefined> = {
+  2: "ENOENT",
+  3: "ENOENT",
+  5: "EACCES",
+  80: "EEXIST",
+  112: "ENOSPC",
+  183: "EEXIST",
+  267: "ENOTDIR"
+}
 
 async function windowsDirectoryOperation(path: string, script: string): Promise<void> {
   const powershell = join(
@@ -61,36 +71,18 @@ export async function validateLocalStorageParent(parent: string): Promise<string
 }
 
 export async function createPrivateDataDirectory(path: string): Promise<void> {
-  // Reserve ownership with an exclusive mkdir. No data is written until this ACL is verified.
-  await mkdir(path, { mode: 0o700 })
-  if (process.platform !== "win32") return
-  await windowsDirectoryOperation(
-    path,
-    [
-      "$p = $env:CMB_STORAGE_CHECK_PATH",
-      "$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User",
-      "$sidType = [Security.Principal.SecurityIdentifier]",
-      "$original = [IO.Directory]::GetAccessControl($p, [Security.AccessControl.AccessControlSections]::Owner)",
-      "if (!$original.GetOwner($sidType).Equals($owner)) { throw 'Unexpected new directory owner' }",
-      // Writing the owner, even if unchanged, requests WRITE_OWNER. Owners can replace the
-      // DACL on a directory inherited from a Modify-only parent without that extra right.
-      "$acl = New-Object Security.AccessControl.DirectorySecurity",
-      "$acl.SetAccessRuleProtection($true, $false)",
-      "$ids = @($owner, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))",
-      "foreach ($id in $ids) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow')) }",
-      "[IO.Directory]::SetAccessControl($p,$acl)",
-      "$actual = [IO.Directory]::GetAccessControl($p)",
-      "if (!$actual.AreAccessRulesProtected -or !$actual.GetOwner($sidType).Equals($owner)) { throw 'Unexpected owner or inherited ACL' }",
-      "$required = [Collections.Generic.HashSet[string]]::new([string[]]$ids.Value)",
-      "foreach ($rule in $actual.GetAccessRules($true,$true,$sidType)) {",
-      "  if (!$required.Remove($rule.IdentityReference.Value) -or $rule.IsInherited -or $rule.AccessControlType -ne 'Allow') { throw 'Unexpected access grant' }",
-      "  if ($rule.FileSystemRights -ne 'FullControl' -or $rule.InheritanceFlags -ne 'ContainerInherit,ObjectInherit' -or $rule.PropagationFlags -ne 'None') { throw 'Unexpected access rights' }",
-      "}",
-      "if ($required.Count) { throw 'Missing access grant' }"
-    ].join("\n")
-  ).catch(() => {
-    throw new Error("无法为目标目录设置并验证当前用户专用的访问权限")
-  })
+  if (process.platform !== "win32") {
+    await mkdir(path, { mode: 0o700 })
+    return
+  }
+  try {
+    await windowsDirectoryOperation(toNamespacedPath(path), createPrivateDirectoryScript)
+  } catch (cause) {
+    const win32Error = (cause as { code?: number }).code
+    throw Object.assign(new Error("无法为目标目录设置并验证当前用户专用的访问权限", { cause }), {
+      code: mkdirErrorCodes[win32Error ?? 0], path
+    })
+  }
 }
 
 export async function reserveSpace(path: string, bytes: number, label = "目标磁盘"): Promise<void> {

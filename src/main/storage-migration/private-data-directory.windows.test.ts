@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -29,9 +29,9 @@ async function inspectAcl(path: string, script: string): Promise<string> {
 }
 
 it.runIf(process.platform === "win32")(
-  "protects a new data directory under a Modify-only parent without changing its owner",
+  "creates a protected directory owned by the current user under a Modify-only parent",
   async () => {
-    const root = await mkdtemp(join(tmpdir(), "cmb-acl-"))
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cmb-acl-")))
     try {
       const parent = join(root, "parent")
       const child = join(parent, "application-data")
@@ -63,6 +63,50 @@ it.runIf(process.platform === "win32")(
         ].join("\n")
       )
       expect(verified).toBe("True")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+  90_000
+)
+
+it.runIf(process.platform === "win32")(
+  "leaves an existing directory and its ACL untouched when creation collides",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cmb-acl-collision-")))
+    try {
+      const directory = join(root, "existing")
+      await mkdir(directory)
+      const marker = join(directory, "owned.txt")
+      await writeFile(marker, "existing contents")
+      const sddl = "[IO.Directory]::GetAccessControl($env:CMB_TEST_ACL_PATH).Sddl"
+      const originalAcl = await inspectAcl(directory, sddl)
+      await expect(createPrivateDataDirectory(directory)).rejects.toMatchObject({ code: "EEXIST" })
+      expect(await inspectAcl(directory, sddl)).toBe(originalAcl)
+      expect(await readFile(marker, "utf8")).toBe("existing contents")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+  90_000
+)
+
+it.runIf(process.platform === "win32")(
+  "allows only one creator at a long Unicode path",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cmb-acl-long-")))
+    try {
+      const parent = join(root, "a".repeat(110), "b".repeat(110), "迁移到新的卷")
+      await mkdir(parent, { recursive: true })
+      const directory = join(parent, "CmbCoworkAgentData")
+      expect(directory.length).toBeGreaterThan(260)
+      const results = await Promise.allSettled([
+        createPrivateDataDirectory(directory), createPrivateDataDirectory(directory)
+      ])
+      expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1)
+      expect(results.find(result => result.status === "rejected"))
+        .toMatchObject({ reason: { code: "EEXIST" } })
+      await writeFile(join(directory, "history.txt"), "history")
     } finally {
       await rm(root, { recursive: true, force: true })
     }
