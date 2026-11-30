@@ -82,9 +82,10 @@ test("keeps the Linux binary and no-sandbox launcher behavior", async (t) => {
   assert.equal(existsSync(join(f.root, "chrome-sandbox")), false)
 })
 
-test("does not apply Linux or macOS handling to a Windows target", async (t) => {
+test("routes a Windows target to the task-commit Git installer", async (t) => {
   const f = fixture(t, "win32")
-  await afterPack(f.context)
+  f.context.arch = -1
+  await assert.rejects(afterPack(f.context), /No MinGit package/)
   assert.equal(existsSync(join(f.root, "CMBDevClaw")), false)
   assert.equal(statSync(f.rg).mode & 0o777, 0o644)
 })

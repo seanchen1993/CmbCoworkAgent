@@ -1,8 +1,15 @@
-/* eslint-disable @typescript-eslint/no-require-imports */
+/* eslint-disable @typescript-eslint/no-require-imports, @typescript-eslint/explicit-function-return-type */
 const fs = require("fs")
 const path = require("path")
 
 module.exports = async function (context) {
+  if (context?.electronPlatformName === "win32") {
+    const { Arch } = require("builder-util")
+    const { installTaskCommitGit } = await import("./prepare-task-commit-git.mjs")
+    await installTaskCommitGit(path.join(context.appOutDir, "resources"), Arch[context.arch])
+    return
+  }
+
   if (context?.electronPlatformName === "darwin") {
     const { Arch } = require("electron-builder")
     const arch = Arch[context.arch]
