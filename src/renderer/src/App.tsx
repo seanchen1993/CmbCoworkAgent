@@ -451,6 +451,15 @@ function App(): React.JSX.Element {
   const renderRoutePending = renderedRoute !== selectedRenderRoute
   const renderedMainView = renderedRoute.mainView
   const renderedThreadId = renderedRoute.threadId
+  const desktopBtw = useDesktopBtwViewport()
+  const hasBtw = useBtwChat((state) => state.tabs.some((tab) => tab.parentId === renderedThreadId))
+  const hasBtwLauncher = useBtwChat(
+    (state) => renderedThreadId !== null && state.selected[renderedThreadId] === BTW_LAUNCHER_TAB
+  )
+  const showBtw = desktopBtw && rightModule === "btw" && (hasBtw || hasBtwLauncher)
+  const panelModule: Exclude<typeof rightModule, "btw"> = rightModule === "btw"
+    ? "work"
+    : rightModule
   const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
   const isThreadWorkerFocusActive =
     renderedMainView === "thread" &&
@@ -1579,7 +1588,7 @@ function App(): React.JSX.Element {
                       >
                         <RightPanel
                           threadId={renderedHarnessSessionThreadId}
-                          moduleMode={rightModule}
+                          moduleMode={rightModule === "btw" ? "work" : rightModule}
                           showSystemConstraints={renderedMainView === "harness"}
                           onRequestPreviewMode={selectPreviewModule}
                           onRequestWorkMode={selectWorkModule}

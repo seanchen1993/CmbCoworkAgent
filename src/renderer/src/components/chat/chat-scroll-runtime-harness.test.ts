@@ -156,11 +156,15 @@ function makeVirtualListProps(
 
 function renderVirtualList(
   messageCount: number,
-  runtime: ChatScrollRuntimeHarness
+  runtime: ChatScrollRuntimeHarness,
+  mountWhenEmpty = false
 ): CapturedVirtuosoProps | null {
   virtuosoProbe.latestProps = null
   renderToStaticMarkup(
-    React.createElement(ChatMessageVirtualList, makeVirtualListProps(messageCount, runtime))
+    React.createElement(ChatMessageVirtualList, {
+      ...makeVirtualListProps(messageCount, runtime),
+      mountWhenEmpty
+    })
   )
   return virtuosoProbe.latestProps as unknown as CapturedVirtuosoProps | null
 }

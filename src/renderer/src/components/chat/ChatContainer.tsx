@@ -1,5 +1,14 @@
 import "./chat-floating.css"
-import { useFloatingChatLayout } from "./use-floating-chat-layout"
+import { addBtwReference, type BtwReference } from "@/lib/btw-references"
+import {
+  isBtwSubmissionBlocked,
+  openBtw,
+  useBtwChat,
+  useDesktopBtwViewport
+} from "@/lib/btw-chat"
+import { preparePromptHistory } from "@/lib/prompt-history"
+import { useFloatingChatLayout, useMainComposerActionsRef } from "./use-floating-chat-layout"
+import { BtwSelection } from "./BtwSelection"
 import { chatScrollInsets } from "@/lib/chat-scroll-insets"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import type { BotGroupInputControl } from "@/components/bots/BotGroupMentionInput"
@@ -200,6 +209,7 @@ import {
   isGoalSlashTransportSensitiveControlCommandInput,
   isGoalTerminatingControlCommandInput,
   resolveGoalRuntimeComposerState,
+  BTW_SLASH_COMMANDS,
   useSlashCommands,
   type SlashCommandItem
 } from "@/features/slash-commands/useSlashCommands"
@@ -220,7 +230,11 @@ import { DEFAULT_IM_CHANNEL_ID } from "../../../../shared/im-gateway-contract"
 import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-events"
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
-import { normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
+import {
+  isSameGitWorkspacePath,
+  normalizeGitWorkspacePathKey,
+  normalizeWorkspacePathKey
+} from "../../../../shared/workspace-path"
 import {
   MAX_ATTACHMENT_FILE_BYTES,
   type SelectedAttachmentFileGrant
@@ -900,6 +914,7 @@ interface AgentStreamValues {
 }
 
 export type ChatSurface =
+  | "btw"
   | "default"
   | "harness-project"
   | "harness-feature-session"
@@ -913,6 +928,7 @@ interface ChatSurfaceConfig {
 }
 
 const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
+  btw: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
   bot: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
   "requirement-session": {
     showWelcomeHeadline: false,
@@ -935,6 +951,8 @@ const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
     showHarnessDialogTips: false
   }
 }
+
+const SIDE_COMPOSER_SLASH_COMMANDS = [BUILTIN_BROWSER_COMMAND]
 
 const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGroupMentionInput")
   .then((module) => ({ default: module.BotPrivateMentionInput })))
@@ -1124,6 +1142,9 @@ const submitInFlightLockStore: SubmitInFlightLockRef = sharedSubmitInFlightLockR
 // this preparation window is a duplicate gesture and must be rejected; a genuinely
 // new message racing a pump before isLoading updates should still be queued.
 const liveSubmitPreparingThreads = new Set<string>()
+
+// A side conversation can still be opening when its parent composer remounts.
+const openingSideRequests = new Map<string, Promise<string | undefined>>()
 // Busy sends bypass the long-lived run lock so they can be parked while a turn
 // is active. This short-lived guard atomically claims the current composer
 // payload while @file attachments are being resolved.
@@ -1785,6 +1806,36 @@ function SystemPromptPreviewButton({
       </PopoverContent>
     </Popover>
   )
+}
+
+export function focusBtwPaneComposer(pane: HTMLElement): void {
+  const chat = pane.querySelector<HTMLElement>('[data-chat-surface="btw"]')
+  const target = chat?.querySelector<HTMLTextAreaElement>("textarea.composer-textarea:enabled") ??
+    chat ?? pane.querySelector<HTMLButtonElement>("[data-btw-active-tab]") ?? pane
+  if (document.activeElement !== target) target.focus({ preventScroll: true })
+}
+
+export function prepareBtwComposerFocus(parentId: string): (id: string | undefined) => void {
+  const intent = new AbortController()
+  const cancel = () => intent.abort()
+  for (const type of ["pointerdown", "keydown", "focusin"]) {
+    window.addEventListener(type, cancel, { capture: true, signal: intent.signal })
+  }
+  return (id) => {
+    if (!id || intent.signal.aborted) {
+      cancel()
+      return
+    }
+    requestAnimationFrame(() => {
+      if (intent.signal.aborted) return
+      cancel()
+      const app = useAppStore.getState()
+      if (app.currentThreadId !== parentId || app.mainView !== "thread" || app.rightModule !== "btw" ||
+        app.rightPanelCollapsed || app.showCustomizeView || useBtwChat.getState().selected[parentId] !== id) return
+      const pane = document.querySelector<HTMLElement>("[data-btw-pane]")
+      if (pane?.dataset.btwPane === id) focusBtwPaneComposer(pane)
+    })
+  }
 }
 
 export function ChatContainer({
@@ -5723,7 +5774,11 @@ export function ChatContainer({
       ? []
       : managedTurn
         ? [BUILTIN_BROWSER_COMMAND]
-        : undefined
+        : surface === "btw"
+          ? SIDE_COMPOSER_SLASH_COMMANDS
+          : surface === "default" && Boolean(workspacePath)
+            ? BTW_SLASH_COMMANDS
+            : undefined
   })
   const loadMoreWorkspaceMentionFiles = useCallback(
     async (signal: AbortSignal) => {
@@ -5796,6 +5851,13 @@ export function ChatContainer({
     isHarnessContextReminderEnabled,
     contextReminder
   )
+  const desktopBtw = useDesktopBtwViewport()
+  const historyWorkspace = (surface === "default" || surface === "btw") && !managedTurn && !readOnly && workspacePath
+    ? normalizeGitWorkspacePathKey(workspacePath) || "/"
+    : null
+  const btwAvailable = desktopBtw && surface === "default" && !managedTurn && !readOnly &&
+    Boolean(workspacePath) && !historyLoading && !hasPendingFilePayload && !selectedSkill &&
+    !selectedBuiltinBrowser && !contextReminderPending && !bizRetryPending
   // 项目已删除时，会话仅可查看历史：禁用输入框与编辑器控件。
   const effectiveInputDisabled =
     (managedTurn ? historyLoading : inputDisabled) ||
@@ -8889,6 +8951,9 @@ export function ChatContainer({
       style={{ "--chat-question-inset": `${userInputScrollPadding ?? 0}px` } as React.CSSProperties}
       className="relative flex flex-1 flex-col min-h-0 overflow-hidden"
     >
+      {btwAvailable && !pendingApproval && !pendingUserInput && (
+        <BtwSelection root={chatRootRef} parentId={threadId} onAddToSide={addSideSelection} />
+      )}
       {remoteThreadInfo && !dismissedRemoteTipThreadIds.has(threadId) ? (
         <div data-chat-notice className="flex shrink-0 items-start gap-2 border-b border-status-info/20 bg-status-info/5 px-4 py-2 text-xs">
           <Info className="mt-0.5 size-3.5 shrink-0 text-status-info" />
@@ -10358,6 +10423,7 @@ export function ChatContainer({
                       )}
                       {/* Bottom bar: primary execution controls left, send button right */}
                       <div
+                        ref={mainComposerActionsRef}
                         data-composer-actions
                         className="flex items-center justify-between px-3 pb-2 w-full"
                       >

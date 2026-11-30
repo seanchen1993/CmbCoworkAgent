@@ -366,6 +366,7 @@ interface RightPanelProps {
   resourcePreviewRequest?: OpenResourcePreviewDetail | null
   onResourcePreviewRequestHandled?: () => void
   listenForResourcePreview?: boolean
+  observeCompletedResources?: boolean
   onRequestPreviewMode?: () => void
   onRequestWorkMode?: () => void
   onPreviewFullscreenChange?: (isFullscreen: boolean) => void
@@ -544,6 +545,7 @@ export function RightPanel({
   resourcePreviewRequest = null,
   onResourcePreviewRequestHandled,
   listenForResourcePreview = true,
+  observeCompletedResources = true,
   onRequestPreviewMode,
   onRequestWorkMode,
   onPreviewFullscreenChange,
@@ -2066,7 +2068,7 @@ export function RightPanel({
         allPanelsClosed ? "h-auto self-start" : "h-full"
       )}
     >
-      {currentThreadId && (
+      {currentThreadId && observeCompletedResources && (
         <RightPanelStreamEffects
           key={currentThreadId}
           threadId={currentThreadId}
@@ -3780,7 +3782,7 @@ function FileIcon({
   }
 }
 
-function SkillGenerationCard({
+export function SkillGenerationCard({
   phase,
   streamedText,
   errorText,

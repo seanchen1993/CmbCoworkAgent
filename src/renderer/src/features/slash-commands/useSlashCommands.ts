@@ -35,6 +35,19 @@ const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
   BUILTIN_BROWSER_COMMAND
 ]
 
+export const BTW_SLASH_COMMANDS: SlashCommandItem[] = [
+  ...GENERAL_SLASH_COMMANDS,
+  {
+    id: "btw",
+    title: "辅助对话",
+    command: "/btw",
+    usage: "/btw <问题>",
+    description: "在右侧参考当前对话提问",
+    insertText: "/btw ",
+    keywords: ["side", "辅助对话", "侧边", "追问"]
+  }
+]
+
 export function isGoalSlashCommandInput(input: string): boolean {
   const trimmed = input.trim()
   return /^\/goal(?:$|\s+)/i.test(trimmed)

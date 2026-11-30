@@ -14,17 +14,19 @@ function formatBrowserViewLifecycleError(error: unknown): string {
 interface UseBrowserViewLifecycleOptions {
   currentThreadId: string | null
   harnessSessionThreadId: string | null
+  visibleBtwThreadId?: string | null
   mainView: string
   rightPanelCollapsed: boolean
   isAgentFocusActive: boolean
   overlayModule?: "preview" | "git" | "browser" | null
   overlayThreadId?: string | null
-  onRequestBrowserPanel: () => void
+  onRequestBrowserPanel: (threadId: string | null) => void
 }
 
 export function useBrowserViewLifecycle({
   currentThreadId,
   harnessSessionThreadId,
+  visibleBtwThreadId = null,
   mainView,
   rightPanelCollapsed,
   isAgentFocusActive,
@@ -138,7 +140,14 @@ export function useBrowserViewLifecycle({
       // "design" instead of "thread".
       const activeThreadId =
         mainView === "harness" ? harnessSessionThreadId : (currentThreadId ?? overlayThreadId)
-      if (requestedThreadId && activeThreadId && requestedThreadId !== activeThreadId) return
+      const isVisibleBtwRequest =
+        mainView === "thread" && requestedThreadId === visibleBtwThreadId
+      if (
+        requestedThreadId &&
+        activeThreadId &&
+        requestedThreadId !== activeThreadId &&
+        !isVisibleBtwRequest
+      ) return
       if (requestedThreadId && !activeThreadId) return
       if (request.panelWidth !== undefined || request.restoreDefaultPanelWidth) {
         window.dispatchEvent(
@@ -147,7 +156,14 @@ export function useBrowserViewLifecycle({
           })
         )
       }
-      onRequestBrowserPanel()
+      onRequestBrowserPanel(requestedThreadId)
     })
-  }, [currentThreadId, harnessSessionThreadId, mainView, onRequestBrowserPanel, overlayThreadId])
+  }, [
+    currentThreadId,
+    harnessSessionThreadId,
+    mainView,
+    onRequestBrowserPanel,
+    overlayThreadId,
+    visibleBtwThreadId
+  ])
 }

@@ -1,4 +1,11 @@
 import type { DesignUrlImportApi } from "../shared/design-url-import"
+import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
+import type { GitGraphPage } from "../shared/git-graph"
+import type { PersonalEfficiencyExportOptions } from "../shared/personal-efficiency-export"
+import type {
+  PersonalEfficiencyData,
+  PersonalEfficiencyFilters
+} from "../shared/personal-efficiency"
 import type { DesignSessionApi, DesignSessionSnapshot } from "../shared/managed-design-session"
 import type {
   DesignArtifactPackageRef,
@@ -215,6 +222,7 @@ import type {
 import type {
   ProjectMetricFilters,
   ProjectMetricListOptions,
+  ProjectMetricOverviewData,
   ProjectMetricProjectsData,
   ProjectMetricSummaryData,
   ProjectMetricTrendData,
@@ -1217,6 +1225,10 @@ interface CustomAPI {
     /** Display-only live subagent tool-stream (keyed by parent threadId; payload carries
      * runId+agentIndex). Best-effort, not persisted. Returns unsubscribe. */
     onWorkflowAgentStream: (threadId: string, callback: (payload: unknown) => void) => () => void
+  }
+  btw: {
+    create(request: BtwRequest): Promise<{ id: string; ordinal: number; thread: Thread }>
+    close(id: string): Promise<void>
   }
   threads: {
     searchEnabled: boolean
@@ -2577,7 +2589,7 @@ interface CustomAPI {
         context: unknown
       }) => void
     ) => () => void
-    intentResponse: (requestId: string, accepted: boolean) => Promise<void>
+    intentResponse: (requestId: string, accepted: boolean) => Promise<boolean>
     /**
      * Manually retry a failed skill generation. Skips the intent banner and
      * jumps straight to generate → confirm → write.
@@ -2591,6 +2603,7 @@ interface CustomAPI {
       callback: (req: {
         threadId?: string
         requestId: string
+        source?: "proposal"
         skillId: string
         name: string
         description: string
@@ -2598,11 +2611,12 @@ interface CustomAPI {
       }) => void
     ) => () => void
     confirmResponse: (requestId: string, approved: boolean, content?: string) => Promise<void>
+    onBtwRequestClosed: (callback: (request: BtwSkillRequestClosed) => void) => () => void
     /** Listen to streaming generation progress from the main process */
     onGenerating: (
       callback: (event: {
         threadId?: string
-        phase: "start" | "token" | "done" | "error"
+        phase: "start" | "token" | "done" | "error" | "settled"
         text: string
       }) => void
     ) => () => void
@@ -3002,6 +3016,17 @@ interface CustomAPI {
     projectMetricGroupOptions: (
       filters: Pick<ProjectMetricFilters, "range" | "upperOrgLv1">
     ) => Promise<{ success: boolean; data?: string[]; error?: string }>
+    personalEfficiency: (
+      filters: PersonalEfficiencyFilters,
+      sapId?: string
+    ) => Promise<{ success: boolean; data?: PersonalEfficiencyData; error?: string }>
+    personalEfficiencyExport: (
+      filters: PersonalEfficiencyFilters,
+      options?: PersonalEfficiencyExportOptions
+    ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
+    projectMetricOverview: (
+      filters: ProjectMetricFilters
+    ) => Promise<{ success: boolean; data?: ProjectMetricOverviewData; error?: string }>
     projectMetricSummary: (
       filters: ProjectMetricFilters
     ) => Promise<{ success: boolean; data?: ProjectMetricSummaryData; error?: string }>
@@ -3513,6 +3538,13 @@ interface CustomAPI {
     onError: (callback: (err: { message: string; silent?: boolean }) => void) => () => void
   }
   git: {
+    cancelCommitGraph: () => Promise<void>
+    getCommitGraph: (
+      cwd?: string,
+      skip?: number,
+      snapshot?: string,
+      forDialog?: true
+    ) => Promise<GitGraphPage>
     currentBranch: (cwd?: string) => Promise<{
       isGitRepo: boolean
       branch: string | null

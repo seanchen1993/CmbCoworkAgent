@@ -6,6 +6,16 @@ export const sharedSubmitInFlightLockRef: SubmitInFlightLockRef = {
   current: new Set<string>()
 }
 
+// BTW and the main composer must serialize submissions through the same
+// per-thread lock. Keep the UAT export name as an alias for compatibility.
+export const submitInFlightLockStore = sharedSubmitInFlightLockRef
+
+// Attachment preparation may overlap an active run, but not another draft
+// preparation for the same thread.
+export const queuedDraftPreparationLock: SubmitInFlightLockRef = {
+  current: new Set<string>()
+}
+
 type SubmitInFlightReleaseStore = {
   listenersByKey: Map<string, Set<() => void>>
   versionsByKey: Map<string, number>

@@ -113,7 +113,11 @@ export interface ProjectMetricSummaryData {
   warnings: string[]
 }
 
-export type ProjectMetricTrendFilters = Omit<ProjectMetricFilters, "range">
+export type ProjectMetricTrendDateField = "createDate" | "endDate"
+
+export type ProjectMetricTrendFilters = Omit<ProjectMetricFilters, "range"> & {
+  dateField?: ProjectMetricTrendDateField
+}
 
 export interface ProjectMetricTrendData {
   months: Array<{ month: string; groups: ProjectMetricSummaryGroup[] }>
