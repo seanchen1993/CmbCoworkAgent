@@ -55,6 +55,8 @@ jobs:
           cache: npm
 
       - run: npm ci --include=optional
+      - name: Verify NTFS directory ownership and creation permissions
+        run: npx vitest run src/main/storage-migration/private-data-directory.windows.test.ts
       - run: npm run build
 
       - name: Migrate, detach, reconnect and open historical data
