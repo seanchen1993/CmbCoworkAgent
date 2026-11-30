@@ -67,6 +67,10 @@ try {
     assert.equal(sourceDrive.toLowerCase(), (process.env.SystemDrive + "\\").toLowerCase())
   }
   await writeFile(join(source, "existing-profile.txt"), "synthetic profile")
+  const deepFile = join("documents", "a".repeat(125), "b".repeat(125), "长期保存的附件.txt")
+  assert.ok(join(source, deepFile).length > 260)
+  await mkdir(dirname(join(source, deepFile)), { recursive: true })
+  await writeFile(join(source, deepFile), "已保存的附件正文")
   const fixtureUser = { sapId: "storage-fixture", ystId: "storage-fixture", userName: "Storage QA" }
   await writeFile(join(source, "userinfo-models.json"), JSON.stringify(fixtureUser))
   Object.assign(env, {
@@ -270,6 +274,7 @@ try {
   try {
     window = await open("new-desktop")
     assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
+    assert.equal(await readFile(join(target, deepFile), "utf8"), "已保存的附件正文")
     await check(window, target, historical, true)
     await assert.rejects(access(source), { code: "ENOENT" })
   } finally {

@@ -4,9 +4,20 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { expect, it } from "vitest"
-import { createPrivateDataDirectory, validateLocalStorageParent } from "./filesystem"
+import {
+  createPrivateDataDirectory,
+  isSupportedWindowsStorageVolume,
+  validateLocalStorageParent
+} from "./filesystem"
 
 const exec = promisify(execFile)
+
+it("accepts only a fixed NTFS volume", () => {
+  expect(isSupportedWindowsStorageVolume("Fixed/NTFS")).toBe(true)
+  expect(isSupportedWindowsStorageVolume("Fixed/ReFS")).toBe(false)
+  expect(isSupportedWindowsStorageVolume("Removable/NTFS")).toBe(false)
+  expect(isSupportedWindowsStorageVolume("Network/NTFS")).toBe(false)
+})
 
 async function inspectAcl(path: string, script: string): Promise<string> {
   const powershell = join(
@@ -127,7 +138,7 @@ it.runIf(process.platform === "win32")(
       await symlink(target, link, "junction")
       const selected = join(link, "目录")
       expect(selected.length).toBeGreaterThan(260)
-      await expect(validateLocalStorageParent(selected)).rejects.toThrow("目录联接")
+      await expect(validateLocalStorageParent(selected)).rejects.toThrow("Windows 重解析点")
     } finally {
       await rm(root, { recursive: true, force: true })
     }

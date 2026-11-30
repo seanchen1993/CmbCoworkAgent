@@ -19,7 +19,7 @@ const mkdirErrorCodes: Record<number, string | undefined> = {
   267: "ENOTDIR"
 }
 
-async function windowsDirectoryOperation(path: string, script: string): Promise<void> {
+async function windowsDirectoryOperation(path: string, script: string): Promise<string> {
   const powershell = join(
     process.env.SystemRoot || "C:\\Windows",
     "System32",
@@ -27,7 +27,7 @@ async function windowsDirectoryOperation(path: string, script: string): Promise<
     "v1.0",
     "powershell.exe"
   )
-  await execute(
+  const { stdout } = await execute(
     powershell,
     [
       "-NoProfile",
@@ -41,6 +41,7 @@ async function windowsDirectoryOperation(path: string, script: string): Promise<
       timeout: 30000
     }
   )
+  return stdout.trim()
 }
 
 export function isWithin(parent: string, candidate: string): boolean {
@@ -48,37 +49,42 @@ export function isWithin(parent: string, candidate: string): boolean {
   return suffix === "" || (suffix !== ".." && !suffix.startsWith(".." + sep) && !isAbsolute(suffix))
 }
 
+export function isSupportedWindowsStorageVolume(drive: string): boolean {
+  return drive === "Fixed/NTFS"
+}
+
 export async function validateLocalStorageParent(parent: string): Promise<string> {
   if (!isAbsolute(parent)) throw new Error("请选择本地磁盘上的绝对路径")
   const path = await realpath(parent)
-  if (relative(resolve(parent), path) || !(await lstat(path)).isDirectory()) {
-    throw new Error("存储路径不能通过链接、目录联接或别名访问")
-  }
   if (process.platform === "win32") {
-    await windowsDirectoryOperation(
-      path,
+    const drive = await windowsDirectoryOperation(
+      resolve(parent),
       String.raw`
 [AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling',$false)
 [AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)
 $path = $env:CMB_STORAGE_CHECK_PATH
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
-if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') {
-  throw 'A fixed local NTFS drive is required.'
-}
+if ($path -notmatch '^[a-z]:\\') { throw 'A local drive letter is required.' }
 # Windows PowerShell's Get-Item can reject paths longer than MAX_PATH.
 $directory = [IO.DirectoryInfo]::new('\\?\' + $path)
 while ($null -ne $directory) {
   $attributes = [IO.File]::GetAttributes($directory.FullName)
-  if (!($attributes -band [IO.FileAttributes]::Directory) -or
-      ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw 'Expected an ordinary directory.'
-  }
+  if ($attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Output 'reparse'; return }
+  if (!($attributes -band [IO.FileAttributes]::Directory)) { throw 'Expected a directory.' }
   $directory = $directory.Parent
 }
+Write-Output ($drive.DriveType.ToString() + '/' + $drive.DriveFormat)
 `
     ).catch(() => {
       throw new Error("请选择本地固定 NTFS 磁盘中的普通文件夹")
     })
+    if (drive === "reparse") throw new Error("存储路径经过 Windows 重解析点或目录联接")
+    if (!isSupportedWindowsStorageVolume(drive)) {
+      throw new Error("请选择本地固定 NTFS 磁盘中的普通文件夹")
+    }
+  }
+  if (relative(resolve(parent), path) || !(await lstat(path)).isDirectory()) {
+    throw new Error("存储路径不能通过链接、目录联接或别名访问")
   }
   return path
 }

@@ -2,7 +2,7 @@
 // Most cases stop at admission. The late-open case runs the isolated business entry.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, copyFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { access, copyFile, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { DatabaseSync } from "node:sqlite"
 import { tmpdir } from "node:os"
@@ -16,7 +16,7 @@ const bundled = process.env.CMB_STORAGE_TEST_ENTRY || join(root, "out", "main", 
 await access(bundled.match(/^(.+?\.asar)(?:[\\/]|$)/i)?.[1] ?? bundled)
 const electron = process.env.CMB_STORAGE_TEST_ELECTRON || createRequire(import.meta.url)("electron")
 const execute = promisify(execFile)
-const fixture = await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-"))
+const fixture = await realpath(await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-")))
 try {
   const home = join(fixture, "user")
   const parent = join(fixture, "工作 数据")
@@ -59,6 +59,7 @@ if (process.env.STORAGE_TEST_LATE_OPEN) {
 }
 dialog.showMessageBox = async opts => {
   remember(opts.title)
+  if (opts.title === "数据存储恢复" && process.env.STORAGE_TEST_REVIEW_DETAIL) remember(opts.detail)
   const repair = process.env.STORAGE_TEST_REPAIR && opts.title === "数据存储恢复"
   return {response: opts.title === "应用数据位置" ? 1 : repair ? opts.buttons.indexOf("定位原数据目录") : opts.cancelId}
 }
@@ -88,6 +89,13 @@ require(process.env.STORAGE_TEST_ENTRY)
     })
     return JSON.parse(await readFile(report, "utf8"))
   }
+  const longParent = join(parent, "a".repeat(125), "b".repeat(125))
+  await mkdir(longParent, { recursive: true })
+  const refused = await run({ STORAGE_TEST_PARENT: longParent, STORAGE_TEST_REVIEW_DETAIL: "1" })
+  assert.deepEqual(refused.slice(0, 2), ["应用数据位置", "数据存储恢复"])
+  assert.match(refused[2], /目标路径过长，请选择更靠近盘根的目录/)
+  await assert.rejects(access(join(longParent, "CmbCoworkAgentData")), { code: "ENOENT" })
+  await assert.rejects(access(join(control, "CmbCoworkAgent", "storage", "location.json")), { code: "ENOENT" })
   assert.deepEqual(await run(), ["应用数据位置", "relaunch"])
   const selected = join(parent, "CmbCoworkAgentData")
   const locator = JSON.parse(

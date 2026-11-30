@@ -29,6 +29,7 @@ import {
   writeJsonAtomic
 } from "./filesystem"
 import { WindowsStorageInspection } from "./windows-stream-inspection"
+import { assertWindowsMigrationDatabasePaths, migrationStageDirectory } from "./windows-database-paths"
 import { checkWorktrees, publishedNameResolver } from "./validate"
 import {
   publishedGitBucketName,
@@ -88,7 +89,7 @@ export interface StorageMigrationStatus {
 const journalPath = () => join(getStorageControlDir(), "migration.json")
 const receiptPath = (j: Journal) =>
   join(getStorageControlDir(), "migration-" + j.id + ".manifest.json")
-const stagePath = (j: Journal) => join(dirname(j.target), ".cmb-migration-" + j.id)
+const stagePath = (j: Journal) => migrationStageDirectory(dirname(j.target), j.id)
 const payloadPath = (j: Journal) => join(stagePath(j), "payload")
 const openPhases = new Set<Phase>(["prepared", "copying", "validating", "committing", "cancelling"])
 const phases = new Set<Phase>([...openPhases, "completed", "released", "cancelled"])
@@ -189,6 +190,7 @@ export async function prepareStorageMigration(
     assertOutsideInstallation(target)
     assertSeparateStorageRoots(source, target, getStorageControlDir())
     if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
+    await assertWindowsMigrationDatabasePaths(source, parent)
     const old = readJournal()
     if (old?.phase === "cancelled") await removeCancelledManifest(old)
     if (old?.phase === "completed" || old?.phase === "released") {
@@ -198,7 +200,7 @@ export async function prepareStorageMigration(
     const registered = ensureStorageDataset(claimRunning)
     if (relative(registered.root, source)) throw new Error("源数据位置已改变")
     const id = randomUUID()
-    const stage = join(parent, ".cmb-migration-" + id)
+    const stage = migrationStageDirectory(parent, id)
     await createPrivateDataDirectory(stage)
     const j: Journal = {
       version: 1,
@@ -310,6 +312,7 @@ async function copyAndValidate(
   await assertSource(j)
   await assertStage(j)
   if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
+  await assertWindowsMigrationDatabasePaths(j.source, dirname(j.target))
   await beginStorageGitBarrier(j.source, j.target)
   progress?.("正在核对源文件和可用空间")
   await inspection.assertTree(j.source, signal)

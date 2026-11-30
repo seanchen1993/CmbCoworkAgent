@@ -135,6 +135,9 @@ export function registerStorageManagement(
       const target = join(parent, "CmbCoworkAgentData")
       assertSeparateStorageRoots(root, target, getStorageControlDir())
       if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
+      const { assertWindowsMigrationDatabasePaths } =
+        await import("../storage-migration/windows-database-paths")
+      await assertWindowsMigrationDatabasePaths(root, parent)
       const [report, free] = await Promise.all([
         scanStorageUsage(root, { migrationOnly: true }),
         diskFreeBytes(parent)
