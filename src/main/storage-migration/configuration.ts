@@ -1,3 +1,4 @@
+import { migrateSkillEvolutionBackups } from "./skill-evolution-backups"
 import { readFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative } from "node:path"
 import { normalizeNativePathKey as panelProjectKey } from "../utils/native-path-key"
@@ -5,6 +6,7 @@ import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { isWithin, writeJsonAtomic } from "./filesystem"
 
 interface Paths {
+  historyPath(value: string): string
   path(value: string, key: string): string
   hasOldRoot(value: string): boolean
 }
@@ -115,12 +117,33 @@ function migratePanelHistory(history: unknown, refs: Paths): Record<string, unkn
 export async function migrateOperationalConfigs(
   source: string,
   payload: string,
+  target: string,
   names: string[],
   refs: Paths
 ): Promise<void> {
+  await migrateSkillEvolutionBackups(source, payload, target, names)
   for (const name of names.filter(isConfig)) {
     const path = join(payload, name)
     const raw = await readFile(path, "utf8")
+    if (name === "trusted-workspace-hooks.json") {
+      let grants: unknown
+      try {
+        grants = JSON.parse(raw)
+      } catch {
+        // The hook reader treats a malformed registry as having no grants.
+        continue
+      }
+      if (!grants || typeof grants !== "object" || Array.isArray(grants)) continue
+      // A grant belongs to the original workspace. Require confirmation for hooks
+      // in the new physical copy, including a stale grant for the target spelling.
+      const entries = Object.entries(grants)
+      const retained = entries.filter(([workspace]) =>
+        !isAbsolute(workspace) ||
+        (refs.historyPath(workspace) === workspace && !isWithin(target, workspace))
+      )
+      if (retained.length !== entries.length) await writeJsonAtomic(path, Object.fromEntries(retained))
+      continue
+    }
     if (!refs.hasOldRoot(raw)) continue
     const config: unknown = JSON.parse(raw)
     if (name === "git-panel-commit-history.json") {
@@ -128,6 +151,8 @@ export async function migrateOperationalConfigs(
       if (converted) await writeJsonAtomic(path, converted)
       continue
     }
+    const featureBindings = /^harness-board-features(?:\.v2)?\.json$/.test(name)
+    const deploymentMappings = /^harness-deployUnitId-mapping(?:\.v2)?\.json$/.test(name)
     const cards = name === "agent-auto-commit-workspace-cards.json"
     if (name === "plugins.json" && !Array.isArray(config)) throw new Error("插件登记列表格式异常")
     let changed = false
@@ -138,10 +163,11 @@ export async function migrateOperationalConfigs(
         if (
           (["scheduled-tasks.json", "heartbeat-config.json"].includes(name) && key === "workDir") ||
           (cards && key === "workspacePath") ||
+          ((featureBindings || deploymentMappings) && key === "localRepoPath") ||
           (name === "settings.json" &&
             ["workDir", "workspacePath", "workingDirectory", "cwd", "filePath"].includes(key))
         ) {
-          next = refs.path(value, key)
+          next = refs.path(value, key === "localRepoPath" ? "workspacePath" : key)
         } else if (name === "plugins.json" && key === "path" && depth === 2) {
           if (!isAbsolute(value) || relative(dirname(value), join(source, "plugins"))) {
             throw new Error("插件登记的安装目录不是应用托管插件，无法确认卸载边界")
@@ -169,7 +195,13 @@ export async function migrateOperationalConfigs(
         }
         if (Object.prototype.hasOwnProperty.call(out, dest))
           throw new Error("配置迁移产生同名路径键：" + name)
-        out[dest] = map(fieldValue, field, depth + 1)
+        if (featureBindings && key === "sessionWorkspace" && field === "path" &&
+          "source" in value && value.source === "directory" && typeof fieldValue === "string") {
+          out[dest] = refs.path(fieldValue, "workspacePath")
+          changed ||= out[dest] !== fieldValue
+        } else {
+          out[dest] = map(fieldValue, field, depth + 1)
+        }
       }
       return out
     }

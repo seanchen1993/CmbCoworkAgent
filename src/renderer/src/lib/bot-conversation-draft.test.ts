@@ -143,6 +143,90 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   recovered.close()
 })
 
+it("recovers a moved cold draft with the same incarnation after a failed first write", () => {
+  const moves = [{ source: "C:\\Old", target: "D:\\New" }]
+  vi.stubGlobal("window", { electron: { process: { platform: "win32" } },
+    api: { storageManagement: { managedMoves: () => moves } } })
+  const oldRoot = "c:/old/project-workspaces/repo"
+  const newRoot = "d:/new/project-workspaces/repo"
+  const row: Thread = { thread_id: "moved", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
+  const ref = { id: "10000000-2000-4000-8000-000000000123", filename: "x.png",
+    width: 2, height: 2, draftWorkspace: oldRoot }
+  function open(root: string, thread = row) {
+    const target = fixture()
+    target.publish({ workspacePath: root })
+    const errors: string[] = []
+    const close = bindOrdinaryImageDraft(target.context, thread, root, error => { if (error) errors.push(error) })
+    return { target, errors, close }
+  }
+  const first = open(oldRoot)
+  first.target.publish({ draftInput: oldRoot, draftAttachments: [
+    { ...file, filePath: oldRoot + "/document.csv", embeddedImages: [ref] }, file
+  ], draftMentionedWorkspaceFiles: [{ id: "x.csv", displayPath: "x.csv", workspaceFilePath: "x.csv",
+    filename: "x.csv", absolutePath: oldRoot + "/x.csv", workspaceKey: oldRoot }],
+    draftSkill: { ...skill, path: "C:\\Old\\skills\\check\\SKILL.md" } })
+  first.close()
+  const oldRecords = [...values]
+  expect(oldRecords).toHaveLength(1)
+  const recreated = open(newRoot, { ...row, created_at: new Date(2) })
+  expect(recreated.target.state().draftAttachments).toEqual([])
+  recreated.close()
+
+  vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw new Error("quota") })
+  const interrupted = open(newRoot)
+  expect(interrupted.errors).toHaveLength(1)
+  interrupted.close()
+  expect([...values]).toEqual(oldRecords)
+  const resumed = open(newRoot)
+  expect(resumed.errors).toEqual([])
+  expect(resumed.target.state()).toMatchObject({
+    draftInput: oldRoot,
+    draftAttachments: [{ filePath: "D:\\New\\project-workspaces\\repo\\document.csv",
+      embeddedImages: [{ ...ref, draftWorkspace: newRoot }] }, file],
+    draftMentionedWorkspaceFiles: [{ workspaceKey: newRoot, absolutePath: "D:/New/project-workspaces/repo/x.csv" }],
+    draftSkill: { path: "D:\\New\\skills\\check\\SKILL.md" }
+  })
+  expect(values.has(oldRecords[0][0])).toBe(false)
+  resumed.target.publish({ draftAttachments: [], draftInput: "" })
+  resumed.close()
+  expect(values.size).toBe(0)
+})
+
+it("restores local Bot and linked thread composers while retaining picker grants and remote paths", () => {
+  const moves = [{ source: "C:\\Old", target: "D:\\New" }]
+  vi.stubGlobal("window", { electron: { process: { platform: "win32" } },
+    api: { storageManagement: { managedMoves: () => moves } } })
+  const ws = "c:/old/project-workspaces/project"
+  const absolutePath = ws + "/report.csv"
+  const grant = { ...file, filePath: absolutePath, botInputId: "input-10000000-2000-4000-8000-000000000000" }
+  const prior = fixture()
+  prior.publish({
+    draftInput: absolutePath,
+    draftAttachments: [grant],
+    draftMentionedWorkspaceFiles: [{ id: "report.csv", displayPath: "report.csv",
+      workspaceFilePath: "report.csv", absolutePath, workspaceKey: ws, filename: "report.csv" }],
+    draftSkill: { ...skill, path: "C:\\Old\\skills\\check\\SKILL.md" }
+  })
+  const ref: BotOrdinaryThreadRef = { kind: "local_thread", threadId: "thread",
+    incarnation: { token: "token", legacyCreatedAt: 1 } }
+  for (const host of ["local", "remote"]) {
+    expect(saveBotConversationDraft(prior.context, host, "bot", "thread", "work")).toBeNull()
+    const restored = fixture()
+    expect(restoreBotConversationDraft(restored.context, host, "bot", "thread", "work")).toBeNull()
+    expect(restored.state()).toMatchObject({
+      draftInput: absolutePath, draftAttachments: [grant],
+      draftSkill: { path: host === "local" ? "D:\\New\\skills\\check\\SKILL.md" : "C:\\Old\\skills\\check\\SKILL.md" },
+      draftMentionedWorkspaceFiles: [{ workspaceKey: host === "local" ? "d:/new/project-workspaces/project" : ws,
+        absolutePath: host === "local" ? "D:/New/project-workspaces/project/report.csv" : absolutePath }]
+    })
+  }
+  const linked = fixture()
+  const close = bindBotConversationDraft(linked.context, "local", "bot", ref.threadId, vi.fn(), "work", ref)
+  expect(linked.state().draftSkill?.path).toBe("D:\\New\\skills\\check\\SKILL.md")
+  expect(linked.state().draftAttachments).toEqual([grant])
+  close()
+})
+
 it("recovers a crash after the complete outbox was saved but before its image composer was cleared", () => {
   const row: Thread = { thread_id: "interrupted", created_at: new Date(1), updated_at: new Date(1), status: "idle" }
   const image: FileAttachment = { filename: "figure.png", filePath: "", content: "", size: 10,

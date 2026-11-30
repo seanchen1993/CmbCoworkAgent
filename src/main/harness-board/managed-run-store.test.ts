@@ -35,6 +35,14 @@ function runPath(store: ManagedRunStore, runId: string): string {
 }
 
 describe("ManagedRunStore", () => {
+  it("does not treat running snapshots left by a previous process as live work", () => {
+    const store = makeStore()
+    const run = store.createRun("project-1", "feature-1")
+    const restarted = new ManagedRunStore({ rootDir: store.getRootDir() })
+    expect(restarted.getRun(run).snapshot?.status).toBe("running")
+    expect(restarted.hasLiveRuns()).toBe(false)
+  })
+
   it("persists cumulative retries and treats old snapshots without the field as zero", () => {
     const store = makeStore()
     const run = store.createRun("project-1", "feature-1")

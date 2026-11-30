@@ -4,6 +4,7 @@ import {
   session as electronSession,
   type CookiesSetDetails,
   type Rectangle,
+  type Session,
   type WebContents
 } from "electron"
 import { existsSync } from "fs"
@@ -48,6 +49,21 @@ const MAX_BROWSER_ZOOM_FACTOR = 5
 const BROWSER_PROFILE_PARTITION = "persist:cmbdevclaw-browser-profile"
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
 const MAX_EXTRACTED_IFRAME_LINKS = 100
+const observedDownloadSessions = new WeakSet<Session>()
+let activeDownloadCount = 0
+
+export function hasActiveBrowserDownloads(): boolean {
+  return activeDownloadCount > 0
+}
+
+export function observeBrowserDownloads(session: Session): void {
+  if (observedDownloadSessions.has(session)) return
+  observedDownloadSessions.add(session)
+  session.on("will-download", (_event, item) => {
+    activeDownloadCount++
+    item.once("done", () => { activeDownloadCount-- })
+  })
+}
 
 function buildIframeExtractionScript(options: {
   textOffset: number
@@ -911,6 +927,7 @@ export class BrowserService {
 
   private configureSessionGuards(session: BrowserSession): void {
     const electronSession = session.view.webContents.session
+    observeBrowserDownloads(electronSession)
     electronSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
       callback(false)
     })

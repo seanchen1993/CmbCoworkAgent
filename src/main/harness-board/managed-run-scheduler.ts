@@ -60,6 +60,10 @@ export class ManagedRunScheduler {
     return this.store.listActive()
   }
 
+  hasStartDue(now = new Date()): boolean {
+    return Boolean(this.runtime && this.store.hasStartDue(formatGmt8Timestamp(now)))
+  }
+
   hasActiveProject(projectId: string): boolean {
     return this.store.hasActiveProject(projectId)
   }

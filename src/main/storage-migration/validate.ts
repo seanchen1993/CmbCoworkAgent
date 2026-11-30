@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { readFile, rename, utimes } from "node:fs/promises"
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import { basename, dirname, isAbsolute, join, relative } from "node:path"
+import type { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { createInterface } from "node:readline"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
 import { TraceLocalStorage } from "../agent/trace/local-storage"
@@ -13,18 +14,20 @@ import {
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { migrateOperationalConfigs } from "./configuration"
+import { migrateBrowserScriptLibrary } from "./browser-library"
 import { isAdoptionHistoryColumn, migrateAdoptionHistory } from "./adoption-history"
 import { migratePreviewSources } from "./preview-sources"
 import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
-import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
+import { verifyPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
 import {
   isManagedWorkspace,
   managedWorkspaceName as workspaceName
 } from "../storage-management/managed-workspace"
 import { assertDisabledHooksRemoved } from "../storage-management/windows-git-hooks"
-import { convertBotWorkResult } from "./bot-work-results"
+import { convertBotWorkResult, migrateBotSkillOrigin } from "./bot-work-results"
+import { validateWorkflowHistory } from "./workflow-history"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
@@ -63,6 +66,7 @@ function projectKey(path: string): string {
 }
 
 interface ReferenceMap {
+  botSkillPath(value: string): string
   historyPath(value: string): string
   previewPath(value: string): string | null
   path(input: string, key: string): string
@@ -74,10 +78,26 @@ interface ReferenceMap {
   memories: Map<string, { gitRoot: string; id: string; newId: string }>
 }
 
+function publishedName(name: string, renames: Map<string, string>): string {
+  const key = folded(name)
+  for (const [before, after] of renames) {
+    const prefix = folded(before)
+    if (key === prefix || key.startsWith(prefix + "/")) return join(after, relative(before, name))
+  }
+  return name
+}
+
+// Both roots are resolved before staging. Names in the manifest use the physical spelling
+// returned by readdir; the history reader additionally applies NFC to that spelling.
+function projectHistoryKey(physicalPath: string): string {
+  return sanitizeHistoryPathComponent(physicalPath.normalize("NFC"))
+}
+
 function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
   const oldRoot = folded(source)
   const names = new Set([...tree.directories, ...tree.files.map((entry) => entry.name)])
   const identities = new Set([...names].map(folded))
+  const directoryNames = new Map(tree.directories.map((name) => [folded(name), name]))
   const files = new Map(tree.files.map((entry) => [folded(entry.name), entry]))
   const renames = new Map<string, string>()
   const memories: ReferenceMap["memories"] = new Map()
@@ -86,9 +106,9 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
     if (!workspaceName(name)) continue
     const oldPath = join(source, name)
     const newPath = join(target, name)
-    const oldProject = join("projects", sanitizeHistoryPathComponent(oldPath))
+    const oldProject = join("projects", projectHistoryKey(oldPath))
     if (names.has(oldProject)) {
-      const newProject = join("projects", sanitizeHistoryPathComponent(newPath))
+      const newProject = join("projects", projectHistoryKey(newPath))
       if (renames.has(oldProject) && renames.get(oldProject) !== newProject) {
         throw new Error("托管工作区的历史目录键发生冲突")
       }
@@ -114,11 +134,18 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   return {
     renames,
     memories,
+    botSkillPath(value) {
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const name = relative(source, value)
+      // A completed task can legitimately outlive a removed skill. Exact skill registry
+      // admission still checks both name and file before a future execution.
+      return /^(?:skills|plugins)\/.+\/SKILL\.md$/i.test(slash(name)) ? join(target, name) : value
+    },
     historyPath(value) {
       // Event labels can outlive the workspace or file they describe. They carry no read grant.
       if (!isAbsolute(value) || !isWithin(source, value)) return value
       const name = relative(source, value)
-      return isManagedWorkspace(name) ? join(target, name) : value
+      return isManagedWorkspace(name) ? join(target, publishedName(name, renames)) : value
     },
     previewPath(value) {
       if (!isAbsolute(value)) return null
@@ -128,7 +155,18 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
     },
     hasOldRoot(text) {
       const normalized = folded(text.replace(/\\+/g, "\\"))
-      return normalized.includes(oldRoot)
+      for (let pos = normalized.indexOf(oldRoot); pos !== -1; pos = normalized.indexOf(oldRoot, pos + oldRoot.length)) {
+        const before = normalized[pos - 1]
+        const after = normalized[pos + oldRoot.length]
+        // A component ends at a separator, the end of the value or the end of a quoted
+        // path. Names such as "data-projects" and "data projects" are separate workspaces.
+        if (!after || after < " " || /[/"<>|?:*]/.test(after)) return true
+        if (before === after && (after === "'" || after === "`")) return true
+        // Keep unquoted command arguments detectable (for example "cd C:/data && ...").
+        if (before && !/["'/]/.test(before) && before !== "`" &&
+          /[\s;&,()]/.test(after)) return true
+      }
+      return false
     },
     verifySnapshot(path, size, owner) {
       if (!isWithin(source, path)) return
@@ -182,7 +220,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       const owner = dirname(dirname(dirname(file.attachmentPath)))
       const ownerName = slash(relative(source, owner))
       if (workspaceName(ownerName) === folded(ownerName) && isWithin(owner, file.filePath))
-        return join(target, name)
+        return join(target, publishedName(name, renames))
       const bucket = /^projects\/([^/]+)\/[^/]+\/attachments\//.exec(ownerName)?.[1]
       if (bucket) {
         for (
@@ -190,13 +228,14 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
           isWithin(source, dir) && relative(source, dir);
           dir = dirname(dir)
         ) {
+          const physicalName = directoryNames.get(folded(relative(source, dir)))
           if (
-            identities.has(folded(relative(source, dir))) &&
-            sanitizeHistoryPathComponent(dir) === bucket &&
+            physicalName &&
+            projectHistoryKey(join(source, physicalName)) === bucket &&
             renames.has(join("projects", bucket))
           ) {
             // The old spelling identifies this output. Only the retained snapshot grants file access.
-            return join(target, name)
+            return join(target, publishedName(name, renames))
           }
         }
       }
@@ -221,14 +260,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (!identities.has(folded(oldName))) {
         throw new Error("历史托管路径缺少可验证的文件或目录（" + key + "）")
       }
-      let name = oldName
-      for (const [oldKey, newKey] of renames) {
-        if (name === oldKey || name.startsWith(oldKey + sep)) {
-          name = join(newKey, relative(oldKey, name))
-          break
-        }
-      }
-      const newPath = join(target, name)
+      const newPath = join(target, publishedName(oldName, renames))
       return key.endsWith("_key") ? normalizeWorkspacePathKey(newPath) : newPath
     }
   }
@@ -240,13 +272,7 @@ export function publishedNameResolver(
   tree: TreeManifest
 ): (name: string) => string {
   const { renames } = referenceMap(source, target, tree)
-  return (name) => {
-    for (const [oldDir, newDir] of renames) {
-      if (name === oldDir || name.startsWith(oldDir + sep))
-        return join(newDir, relative(oldDir, name))
-    }
-    return name
-  }
+  return (name) => publishedName(name, renames)
 }
 
 function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
@@ -254,6 +280,7 @@ function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
   const record = JSON.parse(raw) as Record<string, unknown>
   let modified = false
   for (const [key, value] of Object.entries(record)) {
+    if (key === "title" && typeof value === "string") continue
     if (typeof value === "string" && simplePathFields.has(key)) {
       const updated = refs.path(value, key)
       if (updated !== value) {
@@ -323,19 +350,33 @@ function convertBotField(field: string, raw: string, refs: ReferenceMap): string
     convertBotWorkspace(workspace, refs)
     return JSON.stringify(workspace)
   }
+  if (
+    ["bot_tasks.origin_json", "bot_exchange_archive.origin_json", "bot_reply_outbox.origin_json"].includes(field)
+  ) {
+    const origin = JSON.parse(raw)
+    if (migrateBotSkillOrigin(origin, refs.botSkillPath)) return JSON.stringify(origin)
+  }
+  if (field === "bot_schedules.payload") {
+    const schedule = JSON.parse(raw)
+    const origin = { kind: "schedule", explicitSkill: schedule.explicitSkill }
+    if (migrateBotSkillOrigin(origin, refs.botSkillPath))
+      return JSON.stringify(schedule)
+  }
   if (field === "bot_work_commands.receipt") {
     const value = JSON.parse(raw)
-    if (value.work?.workspace && typeof value.work.id === "string") {
+    // Work creation/continuation returns { work, task }, a send returns the task itself.
+    const task = value.task ?? value
+    const hasTask = typeof task.id === "string" && typeof task.requestId === "string"
+    const skill = hasTask && migrateBotSkillOrigin(task.origin, refs.botSkillPath)
+    if (typeof value.work?.id === "string" && value.work.workspace)
       convertBotWorkspace(value.work.workspace, refs)
-      // The source request/message and the fingerprint returned by retries are immutable.
-      const remaining = JSON.stringify({
-        ...value,
-        work: { ...value.work, workspace: undefined, title: undefined, goal: undefined },
-        ...(value.task
-          ? { task: { ...value.task, message: undefined, preparedInput: undefined } }
-          : {})
-      })
-      if (!refs.hasOldRoot(remaining)) return JSON.stringify(value)
+    if (skill || (value.work?.workspace && typeof value.work.id === "string")) {
+      const original = { ...task, message: undefined, preparedInput: undefined }
+      if (skill) original.origin = { ...task.origin, requestSkillPath: undefined }
+      const remaining = value.task
+        ? { ...value, task: original, work: { ...value.work, workspace: undefined, title: undefined, goal: undefined } }
+        : original
+      if (!refs.hasOldRoot(JSON.stringify(remaining))) return JSON.stringify(value)
     }
   }
   if (
@@ -440,28 +481,38 @@ function prepareTaskCommitBindings(db: DatabaseSync, refs: ReferenceMap): void {
   }
 }
 
-function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
-  const health = new DatabaseSync(path, { readOnly: true })
+function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected: boolean): void {
+  const name = slash(file)
+  const main = /^cmbcoworkagent\.sqlite(?:\.|$)/.test(name)
+  const health = openSqliteFile(path, { readOnly: true })
   try {
-    if (health.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") {
+    if (health.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") {
+      if (!elected) return
       throw new Error("数据库完整性检查失败：" + file)
     }
+    if (main && !health.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='threads'").get()) {
+      if (!elected) return
+      throw new Error("主数据库缺少会话表")
+    }
+  } catch (error) {
+    // A corrupt historical copy stays byte-for-byte in the manifest. Access and I/O
+    // errors can be transient and may conceal valid data, so they still stop migration.
+    const code = (error as { errcode?: number }).errcode
+    if (!elected && code !== undefined && [11, 26].includes(code & 0xff)) return
+    throw error
   } finally {
     health.close()
   }
-  const name = slash(file)
-  const main = /^cmbcoworkagent\.sqlite(?:\.|$)/.test(name)
   const bot = /^bots\/control\.sqlite(?:\.|$)/.test(name)
   const adoption = /^adoption-index\.sqlite(?:\.|$)/.test(name)
   const memory = /^memory\/(?:index|global\/index|projects\/[^/]+\/index)\.sqlite(?:\.|$)/.test(
     name
   )
   if (!main && !bot && !memory && !adoption) return
-  const db = new DatabaseSync(path)
+  const db = openSqliteFile(path)
   try {
     db.exec("PRAGMA trusted_schema=OFF")
     const tables = db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all()
-    if (main && !tables.some((row) => row.name === "threads")) throw new Error("主数据库缺少会话表")
     db.exec("BEGIN IMMEDIATE")
     if (main && tables.some((row) => row.name === "task_commit_bindings"))
       prepareTaskCommitBindings(db, refs)
@@ -517,10 +568,10 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
           if (pendingCommit)
             throw new Error("存在仍绑定旧目录的提交记录，请先在原工作区完成或保全相关任务")
           const value = json
-            ? convertThreadMetadata(raw, refs)
-            : typed
-              ? refs.path(raw, tableName === "workspace_project_defaults" ? "workspace_key" : key)
-              : convertBotField(tableName + "." + key, raw, refs)
+              ? convertThreadMetadata(raw, refs)
+              : typed
+                ? refs.path(raw, tableName === "workspace_project_defaults" ? "workspace_key" : key)
+                : convertBotField(tableName + "." + key, raw, refs)
           if (value !== raw) update.run(value, row.rid)
         }
       }
@@ -598,9 +649,9 @@ export type ValidationRequest =
     }
   | { action: "verifyHistory"; root: string; transaction: string; activeTransaction: string }
 
-export async function performStorageValidation(request: ValidationRequest): Promise<void> {
+export async function performStorageValidation(request: ValidationRequest): Promise<boolean | void> {
   if (request.action === "verifyHistory")
-    return assertPublishedHistory(request.root, request.transaction, request.activeTransaction)
+    return verifyPublishedHistory(request.root, request.transaction, request.activeTransaction)
   await validateDataFiles(
     request.source,
     request.payload,
@@ -642,7 +693,7 @@ export async function validateDataFiles(
       // Disabled rows also outlive removal of a checkout. A tombstone cannot authorize
       // capture, so preserve it under the corresponding target name even if the repo is gone.
       if (await exists(join(repo.gitRoot, ".git"))) await assertDisabledHooksRemoved(repo.gitRoot)
-      repo.gitRoot = join(target, relative(source, repo.gitRoot))
+      repo.gitRoot = join(target, publishedName(relative(source, repo.gitRoot), refs.renames))
       changed = true
     }
     if (changed) {
@@ -699,7 +750,7 @@ export async function validateDataFiles(
         : findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER)
     const winner = elected()
     if (!winner) throw new Error("未找到完整的数据库恢复候选：" + family)
-    verifyDatabase(winner, family, refs)
+    verifyDatabase(winner, family, refs, true)
     // Preserve relative mtimes used to choose a newer .tmp/.flush.tmp over the live DB.
     const file = tree.files.find((entry) => entry.name === relative(payload, winner))
     if (file) await utimes(winner, file.modified, file.modified)
@@ -707,22 +758,24 @@ export async function validateDataFiles(
     // do not leave it silently pointing into the retired data set.
     for (const suffix of ["", ".bak", ".tmp", ".flush.tmp", ".bak.tmp"]) {
       const candidate = dbPath + suffix
-      if (winner === candidate || !(await exists(candidate))) continue
-      const isValid =
-        findNativeSqliteRecoverySource(candidate, Number.MAX_SAFE_INTEGER) === candidate
-      if (isValid) {
-        verifyDatabase(candidate, family + suffix, refs)
-        const entry = tree.files.find((item) => item.name === relative(payload, candidate))
-        if (entry) await utimes(candidate, entry.modified, entry.modified)
-      }
+      if (winner === candidate) continue
+      const entry = tree.files.find((item) => item.name === family + suffix)
+      if (!entry?.size) continue
+      verifyDatabase(candidate, family + suffix, refs, false)
+      await utimes(candidate, entry.modified, entry.modified)
     }
     if (relative(winner, elected() || payload)) {
       throw new Error("转换前后的数据库恢复候选不同：" + family)
     }
   }
+  const browserLibrary = tree.files.find((file) => folded(file.name) === "browser/browser.json")
+  if (browserLibrary) {
+    await migrateBrowserScriptLibrary(join(payload, browserLibrary.name), refs.historyPath)
+  }
   await migrateOperationalConfigs(
     source,
     payload,
+    target,
     tree.files.map((file) => file.name),
     refs
   )
@@ -780,12 +833,7 @@ export async function validateDataFiles(
         throw new Error("托管项目记忆没有可验证的 Git 工作区归属")
       }
     }
-    if (
-      /^projects\/.*\/(?:workflow|workflows)\/.*\.json$/.test(name) &&
-      refs.hasOldRoot(await readFile(join(payload, file.name), "utf8"))
-    ) {
-      throw new Error("已有工作流状态引用旧数据目录，需要先完成或保全该工作流")
-    }
+    await validateWorkflowHistory(payload, name, source, refs.hasOldRoot)
   }
   for (const dir of refs.memories.keys()) {
     if (!(await exists(join(payload, dir, ".project.json"))))

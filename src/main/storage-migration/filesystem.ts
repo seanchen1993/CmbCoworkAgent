@@ -1,20 +1,25 @@
 import { keepAtSource } from "../storage-management/migration-scope"
+import { createPrivateDirectoryScript } from "./windows-private-directory"
 import { execFile } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
 import { createReadStream, createWriteStream } from "node:fs"
 import { lstat, mkdir, open, readdir, realpath, rename, rm, statfs, utimes } from "node:fs/promises"
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, parse, relative, resolve, sep, toNamespacedPath } from "node:path"
 import { promisify } from "node:util"
 import { pipeline } from "node:stream/promises"
 
 const execute = promisify(execFile)
+const mkdirErrorCodes: Record<number, string | undefined> = {
+  2: "ENOENT",
+  3: "ENOENT",
+  5: "EACCES",
+  80: "EEXIST",
+  112: "ENOSPC",
+  183: "EEXIST",
+  267: "ENOTDIR"
+}
 
-async function windowsDirectoryOperation(
-  path: string,
-  script: string,
-  signal?: AbortSignal,
-  timeout = 30000
-): Promise<void> {
+async function windowsDirectoryOperation(path: string, script: string): Promise<string> {
   const powershell = join(
     process.env.SystemRoot || "C:\\Windows",
     "System32",
@@ -22,7 +27,7 @@ async function windowsDirectoryOperation(
     "v1.0",
     "powershell.exe"
   )
-  await execute(
+  const { stdout } = await execute(
     powershell,
     [
       "-NoProfile",
@@ -33,41 +38,10 @@ async function windowsDirectoryOperation(
     {
       env: { ...process.env, CMB_STORAGE_CHECK_PATH: path },
       windowsHide: true,
-      timeout,
-      signal
+      timeout: 30000
     }
   )
-}
-
-/** libuv classifies name-surrogate symlinks/junctions. Windows also has non-name-surrogate
- * tags (for example cloud placeholders) that may otherwise look like ordinary files. */
-export async function checkWindowsReparsePoints(root: string, signal?: AbortSignal): Promise<void> {
-  if (process.platform !== "win32") return
-  await windowsDirectoryOperation(
-    root,
-    [
-      "[AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling',$false)",
-      "[AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)",
-      "$root = '\\\\?\\' + $env:CMB_STORAGE_CHECK_PATH",
-      "$stack = New-Object 'System.Collections.Generic.Stack[string]'",
-      "if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point' }",
-      "$stack.Push($root)",
-      "while ($stack.Count) {",
-      "  $dir = $stack.Pop()",
-      "  foreach ($p in [IO.Directory]::EnumerateFileSystemEntries($dir)) {",
-      "    if (($dir -eq $root -and $p.EndsWith('\\browser-native-host',[StringComparison]::OrdinalIgnoreCase)) -or $p.Substring(4) -eq $env:CMB_COWORK_TRACES_DIR) { continue }",
-      "    $attr = [IO.File]::GetAttributes($p)",
-      "    if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point' }",
-      "    if ($attr -band [IO.FileAttributes]::Directory) { $stack.Push($p) }",
-      "  }",
-      "}"
-    ].join("\n"),
-    signal,
-    300000
-  ).catch(() => {
-    signal?.throwIfAborted()
-    throw new Error("无法核对 Windows 文件属性；请处理源目录中不可读的文件、云占位文件或重解析点")
-  })
+  return stdout.trim()
 }
 
 export function isWithin(parent: string, candidate: string): boolean {
@@ -75,59 +49,59 @@ export function isWithin(parent: string, candidate: string): boolean {
   return suffix === "" || (suffix !== ".." && !suffix.startsWith(".." + sep) && !isAbsolute(suffix))
 }
 
+export function isSupportedWindowsStorageVolume(drive: string): boolean {
+  return drive === "Fixed/NTFS"
+}
+
 export async function validateLocalStorageParent(parent: string): Promise<string> {
   if (!isAbsolute(parent)) throw new Error("请选择本地磁盘上的绝对路径")
   const path = await realpath(parent)
-  if (relative(resolve(parent), path) || !(await lstat(path)).isDirectory()) {
-    throw new Error("存储路径不能通过链接、目录联接或别名访问")
-  }
   if (process.platform === "win32") {
-    await windowsDirectoryOperation(
-      path,
-      [
-        "$p = Get-Item -LiteralPath $env:CMB_STORAGE_CHECK_PATH -Force",
-        "$drive = [IO.DriveInfo]::new($p.Root.FullName)",
-        "if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { throw 'A fixed local NTFS drive is required.' }",
-        "while ($null -ne $p) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point.' }; $p = $p.Parent }"
-      ].join("\n")
+    const drive = await windowsDirectoryOperation(
+      resolve(parent),
+      String.raw`
+[AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling',$false)
+[AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)
+$path = $env:CMB_STORAGE_CHECK_PATH
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+if ($path -notmatch '^[a-z]:\\') { throw 'A local drive letter is required.' }
+# Windows PowerShell's Get-Item can reject paths longer than MAX_PATH.
+$directory = [IO.DirectoryInfo]::new('\\?\' + $path)
+while ($null -ne $directory) {
+  $attributes = [IO.File]::GetAttributes($directory.FullName)
+  if ($attributes -band [IO.FileAttributes]::ReparsePoint) { Write-Output 'reparse'; return }
+  if (!($attributes -band [IO.FileAttributes]::Directory)) { throw 'Expected a directory.' }
+  $directory = $directory.Parent
+}
+Write-Output ($drive.DriveType.ToString() + '/' + $drive.DriveFormat)
+`
     ).catch(() => {
       throw new Error("请选择本地固定 NTFS 磁盘中的普通文件夹")
     })
+    if (drive === "reparse") throw new Error("存储路径经过 Windows 重解析点或目录联接")
+    if (!isSupportedWindowsStorageVolume(drive)) {
+      throw new Error("请选择本地固定 NTFS 磁盘中的普通文件夹")
+    }
+  }
+  if (relative(resolve(parent), path) || !(await lstat(path)).isDirectory()) {
+    throw new Error("存储路径不能通过链接、目录联接或别名访问")
   }
   return path
 }
 
 export async function createPrivateDataDirectory(path: string): Promise<void> {
-  // Reserve ownership with an exclusive mkdir. No data is written until this ACL is verified.
-  await mkdir(path, { mode: 0o700 })
-  if (process.platform !== "win32") return
-  await windowsDirectoryOperation(
-    path,
-    [
-      "$p = $env:CMB_STORAGE_CHECK_PATH",
-      "$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User",
-      "$sidType = [Security.Principal.SecurityIdentifier]",
-      "$original = [IO.Directory]::GetAccessControl($p, [Security.AccessControl.AccessControlSections]::Owner)",
-      "if (!$original.GetOwner($sidType).Equals($owner)) { throw 'Unexpected new directory owner' }",
-      // Writing the owner, even if unchanged, requests WRITE_OWNER. Owners can replace the
-      // DACL on a directory inherited from a Modify-only parent without that extra right.
-      "$acl = New-Object Security.AccessControl.DirectorySecurity",
-      "$acl.SetAccessRuleProtection($true, $false)",
-      "$ids = @($owner, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))",
-      "foreach ($id in $ids) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow')) }",
-      "[IO.Directory]::SetAccessControl($p,$acl)",
-      "$actual = [IO.Directory]::GetAccessControl($p)",
-      "if (!$actual.AreAccessRulesProtected -or !$actual.GetOwner($sidType).Equals($owner)) { throw 'Unexpected owner or inherited ACL' }",
-      "$required = [Collections.Generic.HashSet[string]]::new([string[]]$ids.Value)",
-      "foreach ($rule in $actual.GetAccessRules($true,$true,$sidType)) {",
-      "  if (!$required.Remove($rule.IdentityReference.Value) -or $rule.IsInherited -or $rule.AccessControlType -ne 'Allow') { throw 'Unexpected access grant' }",
-      "  if ($rule.FileSystemRights -ne 'FullControl' -or $rule.InheritanceFlags -ne 'ContainerInherit,ObjectInherit' -or $rule.PropagationFlags -ne 'None') { throw 'Unexpected access rights' }",
-      "}",
-      "if ($required.Count) { throw 'Missing access grant' }"
-    ].join("\n")
-  ).catch(() => {
-    throw new Error("无法为目标目录设置并验证当前用户专用的访问权限")
-  })
+  if (process.platform !== "win32") {
+    await mkdir(path, { mode: 0o700 })
+    return
+  }
+  try {
+    await windowsDirectoryOperation(toNamespacedPath(path), createPrivateDirectoryScript)
+  } catch (cause) {
+    const win32Error = (cause as { code?: number }).code
+    throw Object.assign(new Error("无法为目标目录设置并验证当前用户专用的访问权限", { cause }), {
+      code: mkdirErrorCodes[win32Error ?? 0], path
+    })
+  }
 }
 
 export async function reserveSpace(path: string, bytes: number, label = "目标磁盘"): Promise<void> {
@@ -179,6 +153,7 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
 }
 
 export interface FileEntry {
+  readOnly?: true
   name: string
   id: string
   size: number
@@ -229,11 +204,31 @@ export async function hashStableFile(
       size: Number(before.size),
       modified: Number(before.mtimeNs) / 1e9,
       changed: String(before.ctimeNs),
-      hash: hash.digest("hex")
+      hash: hash.digest("hex"),
+      ...(process.platform === "win32" && !(before.mode & 0o200n) && { readOnly: true as const })
     }
   } finally {
     await handle.close()
   }
+}
+
+/** Run after all offline conversions and renames. Change only privately copied files.
+ * The read handle pins the same inode while the Windows ReadOnly bit is set. */
+export async function restoreReadOnlyFiles(root: string, names: string[], signal?: AbortSignal) {
+  await boundedFiles(names, async (name) => {
+    signal?.throwIfAborted()
+    const path = join(root, name)
+    if (!isWithin(root, path) || relative(path, await realpath(path)))
+      throw new Error("只读文件不在已验证的暂存目录：" + name)
+    const handle = await open(path, "r")
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error("无法确认只读副本归属：" + name)
+      await handle.chmod(0o444)
+    } finally {
+      await handle.close()
+    }
+  })
 }
 
 export async function scanStorageTree(

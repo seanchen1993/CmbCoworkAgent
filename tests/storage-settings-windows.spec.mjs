@@ -47,7 +47,7 @@ try {
       `--user-data-dir=${join(fixture, "electron")}`,
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"
     ],
-    cwd: project,
+    cwd: packagedExecutable ? fixture : project,
     env,
     timeout: 90000
   })

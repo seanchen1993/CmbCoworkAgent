@@ -22,6 +22,7 @@ export interface StorageSettingsState {
 }
 
 export interface StorageSettingsApi {
+  managedMoves(): import("./managed-storage-path").ManagedStorageMove[]
   state(): Promise<StorageSettingsState>
   scan(): Promise<StorageUsageReport>
   cancelScan(): Promise<void>

@@ -13,7 +13,7 @@ import { installAsarUpdate, installFullUpdate } from "./installer"
 
 const activity = vi.hoisted(() => ({ pending: false, quit: vi.fn() }))
 vi.mock("../storage-migration", () => ({ hasPendingStorageMigration: () => activity.pending }))
-vi.mock("electron", () => ({ app: { quit: activity.quit } }))
+vi.mock("electron", () => ({ app: { quit: activity.quit, getPath: () => join(temp, "app", "desktop.exe") } }))
 vi.mock("./downloader", () => ({ getUpdatesDir: () => temp }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => temp }))
 

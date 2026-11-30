@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { copyFile } from "node:fs/promises"
 import { promises as nativeFs } from "node:fs"
 import { tmpdir } from "node:os"
@@ -41,6 +41,14 @@ import {
   unpinQueuedChatImages
 } from "./chat-images"
 import * as db from "./db"
+import { scanStorageTree } from "./storage-migration/filesystem"
+import { validateDataFiles } from "./storage-migration/validate"
+import { captureOrdinaryImageDraft } from "./workspace-chat-image"
+import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
+import { runFrozenImageOutbox } from "../renderer/src/lib/image-outbox"
+import { readQueuedMessages } from "../renderer/src/lib/queued-message-recovery"
+import type { QueuedMessage } from "../renderer/src/types"
+import { randomUUID } from "node:crypto"
 
 const state = vi.hoisted(() => ({ path: "" }))
 vi.mock("node:fs/promises", async importOriginal => {
@@ -64,7 +72,8 @@ vi.mock("./chat-image-worker?nodeWorker", () => ({
 
 let directory = ""
 beforeAll(async () => {
-  directory = mkdtempSync(join(tmpdir(), "chat-image-test-"))
+  // Windows runners may expose TEMP through an 8.3 alias. The migration verifies physical paths.
+  directory = await nativeFs.realpath(await nativeFs.mkdtemp(join(tmpdir(), "chat-image-test-")))
   state.path = join(directory, "threads.sqlite")
   vi.stubEnv("CMB_COWORK_AGENT_HOME", directory)
   await db.initializeDatabase()
@@ -77,6 +86,132 @@ afterAll(async () => {
 })
 
 describe("chat image input", () => {
+  it.skipIf(process.platform !== "win32")(
+    "drains a renderer outbox against the moved SQLite receipt and image pin exactly once",
+    async () => {
+      const source = join(directory, "source"),
+        target = join(directory, "moved")
+      const workspace = join(source, "project-workspaces", "chat"),
+        active = join(target, "project-workspaces", "chat")
+      const originalDb = state.path
+      const threadId = "moved-outbox"
+      const filename = "cmbcoworkagent.sqlite"
+      await db.closeDatabase()
+      try {
+        await nativeFs.mkdir(workspace, { recursive: true })
+        vi.stubEnv("CMB_COWORK_AGENT_HOME", source)
+        state.path = join(source, filename)
+        await db.initializeDatabase()
+        db.createThread(threadId, { workspacePath: workspace })
+        const incarnation = threadIncarnationKey(
+          captureThreadIncarnation(db.getThreadCore(threadId)!)
+        )
+        const pixels = await sharp({
+          create: { width: 3, height: 3, channels: 3, background: "blue" }
+        })
+          .png()
+          .toBuffer()
+        const parked: QueuedMessage[] = []
+        for (const accepted of [false, true]) {
+          const id = randomUUID()
+          const image = (
+            await stageChatImage(threadId, "chart.png", Uint8Array.from(pixels).buffer, {
+              draftWorkspace: normalizeGitWorkspacePathKey(workspace)
+            })
+          ).image!
+          const refs = [{ id: image.id, slot: 0, filename: image.filename }]
+          const frozen = {
+            message: "User's literal original path: " + workspace,
+            mode: "normal" as const,
+            modelId: "vision"
+          }
+          pinQueuedChatImages(threadId, workspace, id, [image.id])
+          parked.push({
+            id,
+            text: frozen.message,
+            chatImages: refs,
+            created_at: new Date(),
+            updated_at: new Date(),
+            imageDelivery: { workspacePath: workspace, incarnation, source: "", frozen }
+          })
+          if (accepted) {
+            const initial = beginChatImageSubmission({
+              threadId,
+              userMessageId: id,
+              message: frozen.message,
+              modelId: frozen.modelId,
+              agentMode: frozen.mode,
+              chatImages: refs
+            })
+            if (!initial || !("owner" in initial)) throw new Error("missing original submission")
+            initial.owner.accept(frozen.message, refs)
+            initial.owner.release()
+          }
+        }
+        const serialized = JSON.stringify(parked)
+        await db.closeDatabase()
+        const tree = await scanStorageTree(source)
+        await nativeFs.cp(source, target, { recursive: true })
+        await validateDataFiles(source, target, target, tree)
+        await nativeFs.rename(source, source + "-offline")
+        vi.stubEnv("CMB_COWORK_AGENT_HOME", target)
+        state.path = join(target, filename)
+        await db.initializeDatabase()
+        let graphStarts = 0
+        const recovered = readQueuedMessages(
+          serialized,
+          [{ source, target }],
+          true
+        )
+        for (const entry of recovered) {
+          const delivery = entry.imageDelivery!
+          expect(delivery.workspacePath).toBe(active)
+          expect(() => captureOrdinaryImageDraft(threadId, workspace, () => {})).toThrow()
+          const scope = captureOrdinaryImageDraft(threadId, delivery.workspacePath, () => {})
+          expect(threadIncarnationKey(scope.identity)).toBe(delivery.incarnation)
+          const status = async () => getChatImageSubmissionStatus(threadId, entry.id)
+          expect(await status()).toBe(graphStarts === 0 ? "missing" : "accepted")
+          const finish = vi.fn()
+          const operations = {
+            status,
+            finish,
+            send: async (frozen: NonNullable<typeof delivery.frozen>, id: string) => {
+              const input = {
+                threadId,
+                userMessageId: id,
+                message: frozen.message,
+                agentMode: frozen.mode,
+                modelId: frozen.modelId,
+                chatImages: entry.chatImages
+              }
+              if ((await status()) === "accepted")
+                expect(() => beginChatImageSubmission({ ...input, message: "edited" })).toThrow(
+                  "不同内容"
+                )
+              const result = beginChatImageSubmission(input)
+              if (!result || !("owner" in result)) throw new Error("missing recovered submission")
+              expect(Boolean(result.owner.recovered)).toBe(graphStarts === 1)
+              result.owner.accept(frozen.message, entry.chatImages!)
+              result.owner.start()
+              graphStarts++
+              result.owner.finish("success")
+              result.owner.release()
+            }
+          }
+          expect(await runFrozenImageOutbox(entry, operations)).toBe("succeeded")
+          expect(await runFrozenImageOutbox(entry, operations)).toBe("succeeded")
+          expect(await readMessageChatImages(threadId, entry.id, () => {})).toHaveLength(1)
+        }
+        expect(graphStarts).toBe(2)
+      } finally {
+        await db.closeDatabase()
+        state.path = originalDb
+        vi.stubEnv("CMB_COWORK_AGENT_HOME", directory)
+        await db.initializeDatabase()
+      }
+    },
+    60_000
+  )
   const request = {
     threadId: "parent",
     userMessageId: "deduplicated",

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { resolve } from "node:path"
 
 const cdpMocks = vi.hoisted(() => ({
   getCurrentBrowserCdpPort: vi.fn()
@@ -24,6 +25,7 @@ import { executeRecordingScriptInBuiltinBrowser } from "../../src/main/browser/r
 import {
   cancelRecordingScriptExecutionInBuiltinBrowser,
   getBrowserScriptExecutionState,
+  hasActiveBrowserScriptExecution,
   onBrowserScriptExecutionStateChange
 } from "../../src/main/browser/record/common/browser-script-execution-service"
 
@@ -315,6 +317,7 @@ test("recorded script flow", async ({ page }) => {
   })
 
   it("supports cancelling a running replay", async () => {
+    let finishClose!: () => void
     const states = [] as Array<ReturnType<typeof getBrowserScriptExecutionState>>
     const dispose = onBrowserScriptExecutionStateChange((state) => {
       states.push(state)
@@ -336,7 +339,7 @@ test("recorded script flow", async ({ page }) => {
     }
     const browser = {
       contexts: vi.fn(() => [browserPanelContext]),
-      disconnect: vi.fn()
+      close: vi.fn(() => new Promise<void>((resolve) => { finishClose = resolve }))
     }
     playwrightMocks.connectOverCDP.mockResolvedValue(browser)
 
@@ -354,11 +357,16 @@ test("recorded script flow", async ({ page }) => {
       progressPercent: 0
     })
     await vi.waitFor(() => expect(waitForTimeout).toHaveBeenCalledOnce())
+    expect(hasActiveBrowserScriptExecution()).toBe(true)
     expect(await cancelRecordingScriptExecutionInBuiltinBrowser()).toBe(true)
+    await vi.waitFor(() => expect(browser.close).toHaveBeenCalledOnce())
+    expect(getBrowserScriptExecutionState().status).toBe("cancelled")
+    expect(hasActiveBrowserScriptExecution()).toBe(true)
+    finishClose()
     await expect(executionPromise).rejects.toThrow("回放已终止")
     expect(getBrowserScriptExecutionState().status).toBe("cancelled")
     expect(states.filter((state) => state.status === "cancelled")).toHaveLength(1)
-    expect(browser.disconnect).toHaveBeenCalledOnce()
+    expect(hasActiveBrowserScriptExecution()).toBe(false)
     dispose()
   })
 
@@ -392,6 +400,6 @@ test("recorded script flow", async ({ page }) => {
     })
 
     expect(page.locator).toHaveBeenCalledWith("#avatar")
-    expect(setInputFiles).toHaveBeenCalledWith("/tmp/workspace/think.webp")
+    expect(setInputFiles).toHaveBeenCalledWith(resolve("/tmp/workspace", "think.webp"))
   })
 })

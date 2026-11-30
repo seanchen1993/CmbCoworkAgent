@@ -3,6 +3,7 @@ import { link, lstat, mkdir, readdir, rename, rmdir, unlink } from "node:fs/prom
 import { basename, dirname, join, relative } from "node:path"
 import { SQLITE_FAMILY_SUFFIXES, sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { directoryIdentity, hashStableFile, type FileEntry } from "./filesystem"
+import { WindowsStorageInspection } from "./windows-stream-inspection"
 
 export function sqliteFamilyName(name: string): string | null {
   const entry = basename(name).replace(/-journal$/, "")
@@ -30,7 +31,8 @@ async function directoryMembers(directory: string): Promise<string[] | undefined
 async function returnStaged(
   directory: string,
   source: string,
-  expected: Set<string>
+  expected: Set<string>,
+  inspection: WindowsStorageInspection
 ): Promise<void> {
   const heldNames = (await directoryMembers(directory)) ?? []
   for (const name of heldNames) {
@@ -58,7 +60,7 @@ async function returnStaged(
     if (after.dev === before.dev && after.ino === before.ino) await unlink(held)
   }
   try {
-    await rmdir(directory)
+    if (!(await inspection.mustPreserve(directory))) await rmdir(directory)
   } catch (error) {
     if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? ""))
       throw error
@@ -74,7 +76,8 @@ export async function releaseSourceSqliteFamily(
   transaction: string,
   family: string,
   files: FileEntry[],
-  targetProven: boolean
+  targetProven: boolean,
+  inspection: WindowsStorageInspection
 ): Promise<CleanupResult> {
   const source = join(root, dirname(family))
   const base = basename(family)
@@ -108,11 +111,11 @@ export async function releaseSourceSqliteFamily(
   if (!initial.length && !staged && !committed) return result
   if (staged && committed) throw new Error("发现冲突的数据库清理凭据，已保全两个副本")
   const preserve = async (): Promise<CleanupResult> => {
-    if (staged) await returnStaged(pending, source, allowed)
+    if (staged) await returnStaged(pending, source, allowed, inspection)
     // After the all-member commit, an interrupted purge may leave only sidecars.
     // Keep such a subset in its own directory, away from any newly created DB.
     if (committed?.length === expected.size && !(await visible()).length)
-      await returnStaged(ready, source, allowed)
+      await returnStaged(ready, source, allowed, inspection)
     result.kept = [...new Set([...initial, ...(staged ?? []), ...(committed ?? [])])].filter(
       (name) => allowed.has(name)
     ).length
@@ -121,11 +124,15 @@ export async function releaseSourceSqliteFamily(
 
   const verify = async (directory: string, name: string): Promise<FileEntry | undefined> => {
     const file = expected.get(name)
-    if (!file) return undefined
+    if (!file || file.readOnly) return undefined
+    if (await inspection.mustPreserve(join(directory, name))) return undefined
     const data = await hashStableFile(root, relative(root, join(directory, name)))
     // Returning a previously staged inode changes ctime. Its contents, last write
     // and persistent file identity are still exactly the migration snapshot.
-    return data.id === file.id && data.hash === file.hash && data.modified === file.modified
+    return !data.readOnly &&
+      data.id === file.id &&
+      data.hash === file.hash &&
+      data.modified === file.modified
       ? data
       : undefined
   }
@@ -172,10 +179,15 @@ export async function releaseSourceSqliteFamily(
     }
     // A crash may leave only a subset in a committed directory. Never infer this from
     // missing source members alone. The ready name is the persisted commit decision.
-    if ((await visible()).length || committed.some((name) => !expected.has(name))) return preserve()
+    if (
+      (await visible()).length ||
+      committed.some((name) => !expected.has(name)) ||
+      (await inspection.mustPreserve(ready))
+    )
+      return preserve()
     for (const name of committed) {
       const file = verified.get(name) ?? (await verify(ready, name))
-      if (!file) return preserve()
+      if (!file || (await inspection.mustPreserve(join(ready, name)))) return preserve()
       verified.set(name, file)
     }
     const isUnchanged = async (name: string, file: FileEntry) => {
@@ -191,9 +203,9 @@ export async function releaseSourceSqliteFamily(
       await unlink(join(ready, name))
       result.removed++
     }
-    await rmdir(ready)
+    if (!(await inspection.mustPreserve(ready))) await rmdir(ready)
   } catch {
-    if (staged) await returnStaged(pending, source, allowed)
+    if (staged) await returnStaged(pending, source, allowed, inspection)
     result.kept = files.length - result.removed
     result.retryable = result.kept
   }

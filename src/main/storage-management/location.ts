@@ -18,11 +18,13 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 import { SQLITE_RECOVERY_SUFFIXES } from "../db/sqlite-recovery-family"
 
+import type { ManagedStorageMove } from "../../shared/managed-storage-path"
 import { assertOutsideInstallation } from "./installation-paths"
 
 export const DATASET_MARKER = ".cmb-storage-dataset-v1.json"
 
 export interface StorageLocation {
+  managedMoves?: ManagedStorageMove[]
   initialMainEnrolled?: true | "existing"
   root: string
   source: "environment" | "default" | "selection"
@@ -324,6 +326,7 @@ export function getStorageLocation(): StorageLocation {
       initialMainEnrolled: record.initialMainEnrolled,
       lastTransactionId: record.lastTransactionId,
       generation: record.generation,
+      managedMoves: record.retiredRoots.map(source => ({ source, target: root })),
       allowLegacyHomeReads: false
     }
   }

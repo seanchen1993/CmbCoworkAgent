@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { parentPort, workerData, type MessagePort } from "node:worker_threads"
@@ -14,7 +14,7 @@ import {
   type FileObservation
 } from "./turn-file-store"
 
-const db = new DatabaseSync(workerData as string)
+const db = openSqliteFile(workerData as string)
 // Match the main WAL connection and avoid syncing the WAL for each capture.
 db.exec("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=250")
 const checkoutReads = new AsyncSemaphore(2)

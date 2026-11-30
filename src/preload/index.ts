@@ -530,6 +530,8 @@ function createBrowserApi() {
       ipcRenderer.invoke("browser:resumeScriptRecording") as Promise<BrowserRecordingSession>,
     stopScriptRecording: (): Promise<BrowserRecordingSession> =>
       ipcRenderer.invoke("browser:stopScriptRecording") as Promise<BrowserRecordingSession>,
+    discardScriptRecording: (id: string): Promise<BrowserRecordingSession> =>
+      ipcRenderer.invoke("browser:discardScriptRecording", id) as Promise<BrowserRecordingSession>,
     getScriptRecording: (): Promise<BrowserRecordingSession> =>
       ipcRenderer.invoke("browser:getScriptRecording") as Promise<BrowserRecordingSession>,
     saveScriptLibraryEntry: (
@@ -748,8 +750,11 @@ async function invokeProjectAgent<T>(
   }
 }
 
+// Storage authority changes only across a full desktop relaunch.
+let currentManagedMoves: import("../shared/managed-storage-path").ManagedStorageMove[] | undefined
 const api = {
   storageManagement: {
+    managedMoves: () => currentManagedMoves ??= ipcRenderer.sendSync("storage:managedMoves"),
     state: () => ipcRenderer.invoke("storage:state"),
     scan: () => ipcRenderer.invoke("storage:scan"),
     cancelScan: () => ipcRenderer.invoke("storage:cancelScan"),

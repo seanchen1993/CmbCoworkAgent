@@ -77,6 +77,8 @@ async function inspectCandidate(path: string, cutoff: number): Promise<Candidate
   const files: Member[] = []
   async function add(file: string): Promise<void> {
     const entry = await lstat(file, { bigint: true })
+    if (process.platform === "win32" && !(entry.mode & 0o200n))
+      throw new Error("归档含只读保护文件")
     if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1n) {
       throw new Error("归档内包含非独占普通文件")
     }

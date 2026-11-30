@@ -13,6 +13,7 @@ import {
 } from "../../../../src/main/browser/record/script-record/script-recorder-playwright-adapter"
 import {
   getScriptRecording,
+  getScriptRecordingMigrationBlocker,
   installScriptRecorder,
   markNextScriptNavigationExplicit,
   installScriptRecorderForSubtree,
@@ -1138,8 +1139,11 @@ test("recorded script flow", async ({ page }) => {
     ])
     await Promise.resolve()
     expect(isolatedExecutions).toBe(1)
+    expect(stopScriptRecording().hasUnsavedResult).toBe(false)
+    expect(getScriptRecordingMigrationBlocker()).toContain("收尾")
     releaseExecution?.()
     await pendingInjection
+    expect(getScriptRecordingMigrationBlocker()).toBeUndefined()
   })
 
   it("marks the frame only after the recorder is initialized", () => {

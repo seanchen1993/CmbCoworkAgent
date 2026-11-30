@@ -29,7 +29,7 @@ interface PendingProof {
 export type PendingGitProofs = Record<string, PendingProof>
 interface GitHistoryTree {
   directories: string[]
-  files: { name: string; hash: string }[]
+  files: { name: string; hash: string; readOnly?: true }[]
 }
 interface GitHistoryReceipt {
   tree: GitHistoryTree
@@ -90,7 +90,7 @@ export async function saveGitReplayReceipt(stage: string, root: string, current:
   const receipt: GitHistoryReceipt = {
     tree: {
       directories: current.directories,
-      files: current.files.map(({ name, hash }) => ({ name, hash }))
+      files: current.files.map(({ name, hash, readOnly }) => ({ name, hash, readOnly }))
     },
     pendingGit: await collectPendingGitProofs(root, current)
   }
@@ -121,11 +121,12 @@ export async function verifyFrozenGitHistory(
   current: GitHistoryTree,
   replay: GitReplayEvidence,
   pendingProofs?: PendingGitProofs,
-  bucketMoves?: GitBucketMoves
+  bucketMoves?: GitBucketMoves,
+  checkReadOnly = false
 ): Promise<void> {
   const directories = new Set(current.directories.map(slash).filter(isGitHistory))
   const files = new Map(
-    current.files.filter((f) => isGitHistory(slash(f.name))).map((f) => [slash(f.name), f.hash])
+    current.files.filter((f) => isGitHistory(slash(f.name))).map((f) => [slash(f.name), f])
   )
   const seen = new Set<string>()
   const liveItems = new Set<string>()
@@ -150,13 +151,15 @@ export async function verifyFrozenGitHistory(
     const name = slash(publishedGitBucketName(file.name, bucketMoves))
     if (!isGitHistory(name)) continue
     const dest = destination(name)
-    if (!files.has(dest)) changed(name)
+    const found = files.get(dest)
+    if (!found || (checkReadOnly && Boolean(found.readOnly) !== Boolean(file.readOnly)))
+      changed(name)
     if (dest !== name && name.endsWith("/meta.json")) {
       // Older interrupted transactions may only have the original per-file hashes.
       const proof = pendingProofs?.[file.hash] ?? (await pendingProof(source, name, file.hash))
       const next = JSON.parse(await readFile(join(target, dest), "utf8"))
       if (proof.hash !== promotionHash(next, proof.hasBranch, proof.hasCommonDir)) changed(name)
-    } else if (files.get(dest) !== file.hash) changed(name)
+    } else if (found.hash !== file.hash) changed(name)
     seen.add(dest)
   }
   for (const name of [...directories, ...files.keys()]) {

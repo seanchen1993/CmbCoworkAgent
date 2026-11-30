@@ -35,6 +35,8 @@ try {
     cwd: root, env, timeout: 60_000
   })
   const page = await app.firstWindow()
+  // Keep historical galleries outside the initial transcript viewport on large monitors too.
+  await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
   const docx = visualDocx([bytes, bytes])
@@ -219,13 +221,13 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const composer = chat.locator("textarea.composer-textarea")
     await submitImage(page, composer, composer, filename, bytes, question)
     const message = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: question })
-    await verifyInlineImage(page, message, filename)
+    await verifyQuestionImage(page, chat, 1, message, filename)
     await chat.getByText(answer, { exact: true }).first().waitFor({ timeout: 90_000 })
     assert.ok(receivedImage, "the submitted image also reached the model")
     await page.reload({ waitUntil: "domcontentloaded" })
     const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
     await page.getByText(saved.title, { exact: true }).first().click()
-    await verifyInlineImage(page, message, filename)
+    await verifyQuestionImage(page, chat, 1, message, filename)
 
     const docQuestion = "Compare the figures in this report."
     const docName = "illustrated-report.docx"
@@ -233,8 +235,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await submitImage(page, composer, composer, docName, visualDocx([bytes, other]), docQuestion,
       docName + " · 图 2")
     const docMessage = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: docQuestion })
-    await verifyInlineImage(page, docMessage, docName + " · 图 1")
-    await verifyInlineImage(page, docMessage, docName + " · 图 2", [5, 8])
+    await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 1")
+    await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 2", [5, 8])
 
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
@@ -272,6 +274,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await verifyInlineImage(page, groupMessage, groupFilename)
     console.log("Sent image pixels, lightbox and restored history passed in ordinary, private Bot and group chats")
   } catch (error) {
+    console.error("Image history fixture failed:", error)
     console.error("Image history fixture UI at failure:", (await page.locator("body").innerText()).slice(-3600))
     const history = await page.evaluate(async () => {
       const chat = document.querySelector("[data-chat-thread-id]")
@@ -282,7 +285,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const incarnation = token ? "uuid:" + token : "legacy:" + new Date(thread.created_at).getTime()
       const rows = [...chat.querySelectorAll('[data-chat-message-row][data-message-role="user"]')].map(row => ({
         id: row.getAttribute("data-chat-message-id"), galleries: row.querySelectorAll('[data-testid="message-image-gallery"]').length,
-        images: row.querySelectorAll('button[aria-label^="预览图片 "] img').length
+        images: row.querySelectorAll('button[aria-label^="预览图片 "] img').length,
+        galleryRect: row.querySelector('[data-testid="message-image-gallery"]')?.getBoundingClientRect(),
+        viewport: row.closest("[data-radix-scroll-area-viewport]")?.getBoundingClientRect()
       }))
       const { messages } = await window.api.threads.getMessagesPage(threadId)
       const receipts = await Promise.all(messages.filter(m => m.role === "user").slice(-8).map(async m => ({
@@ -302,6 +307,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
 }
 
 async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename }) {
+  const openQuestionImage = (number, row, name) => verifyQuestionImage(page, chat, number, row, name)
   const waitForIdle = () => page.waitForFunction(async id =>
     (await window.api.threads.get(id)).status === "idle", threadId, { timeout: 90_000 })
   const link = page.getByRole("button", { name: "关联为 Bot 任务", exact: true })
@@ -317,7 +323,7 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     await more.waitFor()
   }
   await associate("Image history work")
-  await verifyInlineImage(page, message, filename)
+  await openQuestionImage(1, message, filename)
 
   await page.getByRole("button", { name: "获取控制权", exact: true }).click()
   const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
@@ -326,24 +332,25 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await submitImage(page, chat.getByRole("button", { name: "添加文件", exact: true }),
     editor, workFilename, bytes, workQuestion)
   const workMessage = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: workQuestion })
-  await verifyInlineImage(page, workMessage, workFilename)
   await page.waitForFunction(async id => {
     const snapshot = await window.api.bots.snapshot()
     const tasks = snapshot.tasks.filter(task => task.threadId === id)
     return tasks.length > 0 && tasks.every(task => !["queued", "running", "waiting_user"].includes(task.state))
   }, threadId, { timeout: 90_000 })
   await waitForIdle()
+  await openQuestionImage(3, workMessage, workFilename)
   await more.click()
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
   await page.getByRole("button", { name: "确认解除", exact: true }).click()
   await link.waitFor()
-  await verifyInlineImage(page, workMessage, workFilename)
+  await openQuestionImage(3, workMessage, workFilename)
   await page.reload({ waitUntil: "domcontentloaded" })
   const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
   await page.getByText(saved.title, { exact: true }).first().click()
-  await verifyInlineImage(page, message, filename)
-  await verifyInlineImage(page, workMessage, workFilename)
-  const ids = await Promise.all([message, workMessage].map(row => row.getAttribute("data-chat-message-id")))
+  const ids = [
+    await openQuestionImage(1, message, filename),
+    await openQuestionImage(3, workMessage, workFilename)
+  ]
   assert.ok(ids.every(Boolean))
   const foreignResults = await page.evaluate(async ({ ids, workspacePath }) => {
     const api = window.api
@@ -359,8 +366,8 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   }, { ids, workspacePath })
   assert.deepEqual(foreignResults, [0, 0], "another thread cannot read these messages' image receipts")
   await associate("New work on the same conversation")
-  await verifyInlineImage(page, message, filename)
-  await verifyInlineImage(page, workMessage, workFilename)
+  await openQuestionImage(1, message, filename)
+  await openQuestionImage(3, workMessage, workFilename)
   console.log("Ordinary and work images survived link, unlink, reload and reassociation with cross-thread isolation")
 }
 
@@ -380,26 +387,32 @@ async function submitImage(page, drop, composer, filename, bytes, question, prev
   }
 }
 
-async function verifyInlineImage(page, message, filename, dimensions = [12, 6]) {
+async function verifyQuestionImage(page, chat, number, row, filename, dimensions) {
+  const marker = chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
+  await verifyInlineImage(page, row, filename, dimensions, marker)
+  return row.getAttribute("data-chat-message-id")
+}
+
+async function verifyInlineImage(page, message, filename, dimensions = [12, 6], marker) {
   const preview = message.getByRole("button", { name: `预览图片 ${filename}`, exact: true })
   const thumbnail = preview.locator("img")
-  // Use the wheel to bring a historical gallery into view and trigger its lazy image read.
-  const scroll = await message.getByTestId("message-image-gallery").evaluate(gallery => {
-    const viewport = gallery.closest("[data-radix-scroll-area-viewport]") ??
-      gallery.closest("[data-virtuoso-scroller]")
-    if (!viewport) return null
-    const target = gallery.getBoundingClientRect()
-    const box = viewport.getBoundingClientRect()
-    if (target.bottom > box.top && target.top < box.bottom) return null
-    return {
-      x: box.left + box.width / 2,
-      y: box.top + box.height / 2,
-      delta: target.top + target.height / 2 - box.top - box.height / 2
+  const gallery = message.getByTestId("message-image-gallery")
+  // A reload, new reply or image decode can replace the virtual row and shift its scroll
+  // anchor. Reacquire the current gallery as a reader would until the thumbnail arrives.
+  const deadline = Date.now() + 30_000
+  if (marker) await marker.click()
+  for (;;) {
+    const mounted = await gallery.evaluateAll(elements => {
+      elements[0]?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" })
+      return elements.length > 0
+    })
+    if (!mounted && marker) await marker.click()
+    try {
+      await thumbnail.waitFor({ state: "attached", timeout: 750 })
+      break
+    } catch (error) {
+      if (error.name !== "TimeoutError" || Date.now() >= deadline) throw error
     }
-  })
-  if (scroll) {
-    await page.mouse.move(scroll.x, scroll.y)
-    await page.mouse.wheel(0, scroll.delta)
   }
   const pixels = await thumbnail.evaluate(async img => {
     await img.decode()
@@ -534,7 +547,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await app.evaluate(() => globalThis.attachmentQueueFixture.releaseStatus())
 
   await composer.fill("/browser")
-  await chat.getByRole("option", { name: /内置浏览器/ }).click()
+  await chat.getByRole("option", { name: /^内置浏览器(?:\s|$)/ }).click()
   await chat.getByRole("button", { name: "移除内置浏览器" }).waitFor()
   await sendImage("send-now.png", "First accepted image")
   await waitForFixture(() => globalThis.attachmentQueueFixture.runs.length > 0)
@@ -549,7 +562,8 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }, workspacePath)
   assert.equal(accepted.total, 1)
   assert.deepEqual(accepted.files.map(file => file.filename), ["send-now.png"])
-  assert.match(accepted.message, /使用内置浏览器/)
+  assert.match(accepted.message, /^<builtin-browser-instructions>\n使用内置浏览器 browser_\* 工具/)
+  assert.ok(accepted.message.includes("</builtin-browser-instructions>\nFirst accepted image"))
   await chat.locator('[data-chat-message-id="' + accepted.id + '"]').waitFor()
   await sending.waitFor({ state: "hidden" })
   assert.equal(await queue.count(), 0, "an acknowledged image is only shown in the transcript")

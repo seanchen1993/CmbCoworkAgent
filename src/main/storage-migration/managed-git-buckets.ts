@@ -27,7 +27,8 @@ export async function rekeyManagedGitBuckets(
   payload: string,
   target: string,
   tree: TreeManifest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  publishedName: (name: string) => string = (name) => name
 ): Promise<GitBucketMoves> {
   const occupied = new Set<string>()
   const invalid = new Set<string>()
@@ -62,7 +63,7 @@ export async function rekeyManagedGitBuckets(
     )
       return
     const old = gitHookRepoKey(join(source, name)),
-      next = gitHookRepoKey(join(target, name))
+      next = gitHookRepoKey(join(target, publishedName(name)))
     if (old === next) return
     if (occupied.has(next) || (destinations.has(next) && moves[old] !== next))
       throw new Error("目标位置已有 Git 历史桶，无法确定账本归属")

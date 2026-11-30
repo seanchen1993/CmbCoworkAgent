@@ -1,3 +1,4 @@
+import { activeBotSkillPath } from "../bots/skill-request-identity"
 import { AIMessage } from "@langchain/core/messages"
 import { createMiddleware } from "langchain"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -16,7 +17,7 @@ export function selectedMainBotSkill(task: Pick<BotTask, "workId" | "mockSource"
   if (task.workId || task.mockSource || task.origin.kind !== "user") return
   if (task.origin.explicitSkill) return { ...task.origin.explicitSkill, block: "" }
   const selected = parseSkillUseBlock(task.message)
-  return selected ? { name: selected.skillName, path: selected.skillPath, block: selected.block } : undefined
+  return selected ? { name: selected.skillName, path: activeBotSkillPath(selected.skillPath), block: selected.block } : undefined
 }
 
 /** Preserve the stored/visible source; the dispatcher must not receive the executor's read-SKILL instruction. */

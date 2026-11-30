@@ -13,5 +13,9 @@ export function managedWorkspaceName(name: string): string | undefined {
 
 export function isManagedWorkspace(name: string): boolean {
   const path = normalizedName(name)
-  return path === "bots/workspaces" || path === "project-workspaces" || workspace.test(path)
+  return (
+    path === "bots/workspaces" ||
+    path === "project-workspaces" ||
+    workspace.test(path)
+  )
 }

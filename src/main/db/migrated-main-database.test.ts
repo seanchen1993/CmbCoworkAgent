@@ -8,7 +8,9 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   utimesSync,
+  writeFileSync,
   writeSync
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -16,11 +18,13 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
   adoptFirstSelectedDatabase,
+  certifyClosedMainDatabase,
   initializeFirstSelectedDatabase,
   findReadableMainDatabase,
   openNativeSqliteDatabase,
   preflightExistingMainDatabase
 } from "./native-sqlite-adapter"
+import { takeCleanMainReceipt } from "./clean-main-database"
 
 let directory: string
 let path: string
@@ -60,6 +64,106 @@ function markPublished(db: DatabaseSync, transaction: string): void {
 }
 
 describe("migrated main database admission", () => {
+  it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1")(
+    "measures repeated 64 MiB clean starts",
+    () => {
+      seed(path, "history")
+      const db = new DatabaseSync(path)
+      markPublished(db, "current")
+      db.exec("PRAGMA journal_mode=WAL; BEGIN")
+      const insert = db.prepare("INSERT INTO payload VALUES(zeroblob(16384))")
+      for (let i = 0; i < 4096; i++) insert.run()
+      db.exec("COMMIT")
+      db.close()
+      const full: number[] = [],
+        fast: number[] = [],
+        cleanExit: number[] = []
+      for (let i = 0; i < 5; i++) {
+        const t = performance.now()
+        expect(preflightExistingMainDatabase(path, "current")).toBe("full")
+        full.push(performance.now() - t)
+        // Simulate actual business open, a commit and a clean shutdown before the next start.
+        const opened = openNativeSqliteDatabase(path, "main", "current")
+        opened.database.run("INSERT INTO threads VALUES(?)", ["thread-" + i])
+        opened.database.close()
+        const closing = performance.now()
+        const receipt = certifyClosedMainDatabase(path, "current")
+        cleanExit.push(performance.now() - closing)
+        const starting = performance.now()
+        expect(preflightExistingMainDatabase(path, "current", receipt)).toBe("clean")
+        fast.push(performance.now() - starting)
+      }
+      const median = (values: number[]) => Number(values.sort((a, b) => a - b)[2].toFixed(2))
+      console.log("Storage start benchmark (5 runs):", {
+        databaseMiB: +(statSync(path).size / 1024 ** 2).toFixed(2),
+        fullMs: median(full),
+        cleanMs: median(fast),
+        exitVerificationMs: median(cleanExit)
+      })
+    },
+    120_000
+  )
+
+  it("consumes a verified clean exit only once and checks late database or journal changes", () => {
+    const offset = seed(path, "history")
+    const db = new DatabaseSync(path)
+    markPublished(db, "current")
+    db.close()
+    const signature = certifyClosedMainDatabase(path, "current")
+    expect(signature).toMatch(/^[a-f0-9]{64}$/)
+    const receipt = join(directory, "clean-main-v1.json")
+    writeFileSync(receipt, JSON.stringify(signature))
+    expect(preflightExistingMainDatabase(path, "current", takeCleanMainReceipt(receipt))).toBe(
+      "clean"
+    )
+    expect(takeCleanMainReceipt(receipt)).toBeUndefined()
+    expect(() => preflightExistingMainDatabase(path, "another-generation", signature)).toThrow()
+    const stamp = statSync(path).mtime
+    writeFileSync(path + "-wal", "")
+    writeFileSync(path + "-shm", Buffer.alloc(32768))
+    expect(certifyClosedMainDatabase(path, "current")).toBe(signature)
+    writeFileSync(path + "-wal", Buffer.alloc(32))
+    expect(certifyClosedMainDatabase(path, "current")).toBeUndefined()
+    rmSync(path + "-wal")
+    rmSync(path + "-shm")
+    writeFileSync(path + "-journal", "unresolved")
+    expect(certifyClosedMainDatabase(path, "current")).toBeUndefined()
+    expect(() => preflightExistingMainDatabase(path, "current", signature)).toThrow()
+    rmSync(path + "-journal", { force: true })
+    const clean = certifyClosedMainDatabase(path, "current")
+    expect(preflightExistingMainDatabase(path, "current", clean)).toBe("clean")
+    damage(path, offset)
+    utimesSync(path, stamp, stamp)
+    expect(() => openNativeSqliteDatabase(path, "main", "current")).toThrow("无法验证")
+    expect(() => preflightExistingMainDatabase(path, "current", clean)).toThrow("无法验证")
+    expect(() => certifyClosedMainDatabase(path, "current")).toThrow()
+  })
+
+  it("re-elects newer temp snapshots and observes committed WAL after a clean exit", () => {
+    seed(path, "original")
+    const writer = new DatabaseSync(path)
+    markPublished(writer, "current")
+    writer.close()
+    const receipt = certifyClosedMainDatabase(path, "current")
+    copyFileSync(path, path + ".tmp")
+    const next = new DatabaseSync(path + ".tmp")
+    next.exec("PRAGMA journal_mode=WAL; INSERT INTO threads VALUES('new')")
+    try {
+      const future = new Date(Date.now() + 30_000)
+      utimesSync(path + ".tmp", future, future)
+      expect(preflightExistingMainDatabase(path, "current", receipt)).toBe("full")
+      const opened = openNativeSqliteDatabase(path, "main", "current")
+      try {
+        expect(opened.sourcePath).toBe(path + ".tmp")
+        expect(opened.database.exec("SELECT count(*) FROM threads")[0].values).toEqual([[2]])
+      } finally {
+        opened.database.close()
+      }
+    } finally {
+      next.close()
+    }
+  })
+
   it("refuses a healthy replacement and an old backup belonging to a previous publication", () => {
     seed(path, "unrelated")
     const backup = new DatabaseSync(path + ".bak")

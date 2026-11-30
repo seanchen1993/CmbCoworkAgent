@@ -1,5 +1,6 @@
 import { matchesThreadIncarnationSnapshot, THREAD_INCARNATION_METADATA_KEY } from "../../shared/thread-incarnation"
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementSync } from "node:sqlite"
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { existsSync, statSync } from "node:fs"
 import { isDeepStrictEqual } from "node:util"
 import { findNativeSqliteRecoverySource, NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -778,7 +779,7 @@ export function readLegacyReplayCheckpoint(
 ): { id: string; checkpoint: Record<string, unknown> } | undefined {
   const source = resolveForegroundCheckpointReadPath(path)
   if (!existsSync(source)) return
-  const database = new DatabaseSync(source, { readOnly: true, timeout: 100 })
+  const database = openSqliteFile(source, { readOnly: true, timeout: 100 })
   try {
     database.exec("BEGIN")
     throwIfCancelled(cancellation)
@@ -808,7 +809,7 @@ export function readLegacyReplayCheckpointAncestors(
 ): Set<string> {
   const source = resolveForegroundCheckpointReadPath(path)
   if (!existsSync(source)) return new Set()
-  const database = new DatabaseSync(source, { readOnly: true, timeout: 100 })
+  const database = openSqliteFile(source, { readOnly: true, timeout: 100 })
   let ledger: DatabaseSync | undefined
   try {
     database.exec("BEGIN")
@@ -816,7 +817,7 @@ export function readLegacyReplayCheckpointAncestors(
       WHERE thread_id = ? AND checkpoint_ns = '' AND checkpoint_id = ?`).get(threadId, checkpointId)
     if (!root) return new Set()
     if (existsSync(messageDatabasePath))
-      ledger = new DatabaseSync(messageDatabasePath, { readOnly: true, timeout: 100 })
+      ledger = openSqliteFile(messageDatabasePath, { readOnly: true, timeout: 100 })
     const descendsFrom = createLegacyCheckpointAncestry(database, ledger, threadId, "", {
       checkpointId,
       parentCheckpointId: typeof root.parent_checkpoint_id === "string" ? root.parent_checkpoint_id : null
@@ -945,7 +946,7 @@ export function hasVisibleCheckpointTranscript(
   const cancellation = cancellationBuffer ? new Int32Array(cancellationBuffer) : undefined
   throwIfCancelled(cancellation)
   if (!existsSync(checkpointDatabasePath)) return false
-  const database = new DatabaseSync(checkpointDatabasePath, { timeout: 5_000 })
+  const database = openSqliteFile(checkpointDatabasePath, { timeout: 5_000 })
   try {
     database.exec("PRAGMA busy_timeout = 5000")
     throwIfCancelled(cancellation)
@@ -1155,7 +1156,7 @@ export function ensureCheckpointRuntimeProjection(
     stale: false
   })
   if (!existsSync(databasePath)) return emptyStats()
-  const database = new DatabaseSync(databasePath, { timeout: 5_000 })
+  const database = openSqliteFile(databasePath, { timeout: 5_000 })
   try {
     database.exec("PRAGMA busy_timeout = 5000")
     // Projection persistence always needs its source and destination tables.
@@ -1208,7 +1209,7 @@ export function readLatestCheckpointRuntimeTuple(
   const sourcePath = resolveForegroundCheckpointReadPath(databasePath)
   if (!existsSync(sourcePath)) return null
   const usingSidecar = sourcePath !== databasePath
-  const database = new DatabaseSync(sourcePath, { readOnly: usingSidecar, timeout: 5_000 })
+  const database = openSqliteFile(sourcePath, { readOnly: usingSidecar, timeout: 5_000 })
   try {
     database.exec("PRAGMA busy_timeout = 5000")
     const layout = assertCheckpointSchemaIsPublished(database)
@@ -1664,7 +1665,7 @@ function separatePublishedLegacyDrafts(
   }
   const groups = [...indices.values()].filter((slots) => slots.length > 1)
   if (!groups.length || !existsSync(databasePath)) return
-  const database = new DatabaseSync(databasePath, { readOnly: true, timeout: 100 })
+  const database = openSqliteFile(databasePath, { readOnly: true, timeout: 100 })
   try {
     database.exec("BEGIN")
     const snapshot = readLegacyOccurrenceSnapshot(database, threadId)
@@ -2060,7 +2061,7 @@ function buildDurableLegacyCheckpointMessages(
 
 function readPublishedLegacyReplaySlots(databasePath: string, threadId: string) {
   if (!existsSync(databasePath)) return
-  const database = new DatabaseSync(databasePath, { readOnly: true, timeout: 100 })
+  const database = openSqliteFile(databasePath, { readOnly: true, timeout: 100 })
   try {
     const columns = database.prepare("PRAGMA table_info(legacy_checkpoint_transcript_migrations)").all()
     if (!columns.length) return
@@ -3168,7 +3169,7 @@ function legacySourceTurns(messages: readonly DurableLegacyCheckpointMessage[]):
 
 function bindLegacyImplicitOccurrences(input: LegacyTranscriptCopyInput): LegacyTranscriptCopyInput {
   if (!existsSync(input.databasePath)) return input
-  const database = new DatabaseSync(input.databasePath, { readOnly: true, timeout: input.searchGuard ? 100 : 5_000 })
+  const database = openSqliteFile(input.databasePath, { readOnly: true, timeout: input.searchGuard ? 100 : 5_000 })
   try {
     database.exec("BEGIN")
     const migrationColumns = database.prepare("PRAGMA table_info(legacy_checkpoint_transcript_migrations)").all()
@@ -3777,7 +3778,7 @@ function bindLegacyImplicitOccurrences(input: LegacyTranscriptCopyInput): Legacy
 
 function keepPublishedShadowSlots(input: LegacyTranscriptCopyInput): LegacyTranscriptCopyInput {
   if (!existsSync(input.databasePath)) return input
-  const reader = new DatabaseSync(input.databasePath, { readOnly: true, timeout: input.searchGuard ? 100 : 5_000 })
+  const reader = openSqliteFile(input.databasePath, { readOnly: true, timeout: input.searchGuard ? 100 : 5_000 })
   try {
     const columns = reader.prepare("PRAGMA table_info(legacy_checkpoint_transcript_migrations)").all()
     if (!columns.some((column) => column.name === "shadow_slots")) return input
@@ -4410,7 +4411,7 @@ function writeLegacyStreamRepairBatches(
     if (!input.sourceStillCurrent?.() || !input.sourceFamilyStillCurrent()) throw searchBootstrapSuperseded()
   }
   const { databasePath, threadId } = input
-  const database = new DatabaseSync(databasePath, { timeout: 5_000 })
+  const database = openSqliteFile(databasePath, { timeout: 5_000 })
   try {
     const wal = configureLegacyTranscriptWriter(database)
     if (wal) database.exec("PRAGMA wal_autocheckpoint = 0")
@@ -4611,7 +4612,7 @@ function writeLegacyStreamRepairBatches(
 
 function collectLegacyRetiredFragments(input: LegacyTranscriptCopyInput): void {
   const { databasePath, threadId } = input
-  const database = new DatabaseSync(databasePath, { timeout: 100 })
+  const database = openSqliteFile(databasePath, { timeout: 100 })
   try {
     const pending = database.prepare(`SELECT message_id, rewrite_progress FROM legacy_checkpoint_transcript_imports
       WHERE thread_id = ? AND rewrite_progress IS NOT NULL LIMIT ?`)
@@ -4771,7 +4772,7 @@ function migrateLegacyMessagesIntoDurableRows(source: LegacyTranscriptCopyInput)
     let readVersion: StatementSync | undefined
     let repairBatches: { repairs: ReadonlyMap<string, LegacyStreamRepair>; schema: LegacyStreamSchema } | undefined
     function readSnapshot<T>(read: (db: DatabaseSync) => T): T {
-      reader ??= new DatabaseSync(input.databasePath, { readOnly: true, timeout: input.searchGuard ? 100 : 5_000 })
+      reader ??= openSqliteFile(input.databasePath, { readOnly: true, timeout: input.searchGuard ? 100 : 5_000 })
       reader.exec("BEGIN")
       try {
         return read(reader)
@@ -5025,7 +5026,7 @@ function writeLegacyMessagesIntoDurableRows(
   copied: { migratedMessages: number; batches: number }
 ): LegacyCheckpointTranscriptMigrationStats {
   const scope = input.searchGuard
-  const database = new DatabaseSync(input.databasePath, { timeout: scope ? 100 : 5_000 })
+  const database = openSqliteFile(input.databasePath, { timeout: scope ? 100 : 5_000 })
   const writerTurn = createLegacyWriterTurn(input.cancellation)
   const assertSourceFamily = () => {
     if (!input.sourceFamilyStillCurrent()) throw searchBootstrapSuperseded()
@@ -7239,7 +7240,7 @@ function resolveForegroundCheckpointReadPath(path: string): string {
 
 function readLegacyReservationSource(path: string, threadId: string): string | undefined {
   if (!existsSync(path)) return undefined
-  const database = new DatabaseSync(path, { readOnly: true, timeout: 100 })
+  const database = openSqliteFile(path, { readOnly: true, timeout: 100 })
   try {
     if (!database.prepare(`SELECT 1 FROM sqlite_master
       WHERE type = 'table' AND name = 'legacy_checkpoint_transcript_slots'`).get()) return undefined
@@ -7307,7 +7308,7 @@ function bootstrapLegacyTranscript(
   }
   // Only the saver owns physical publication. This compatibility reader can
   // recover a transcript from a backup, but never rewrites the file family.
-  const checkpointDatabase = new DatabaseSync(sourcePath, {
+  const checkpointDatabase = openSqliteFile(sourcePath, {
     readOnly: !searchGuard, timeout: searchGuard ? 100 : 5_000
   })
   let verifiedSource: { checkpointId: string; key: string } | undefined
@@ -7376,7 +7377,7 @@ function bootstrapLegacyTranscript(
     const transcriptRevision = reference?.[EXTERNAL_MESSAGES_MARKER] === true &&
       typeof reference.transcriptRevision === "string" ? reference.transcriptRevision : null
     if (existsSync(messageDatabasePath)) {
-      lineageDatabase = new DatabaseSync(messageDatabasePath, { readOnly: true, timeout: searchGuard ? 100 : 5_000 })
+      lineageDatabase = openSqliteFile(messageDatabasePath, { readOnly: true, timeout: searchGuard ? 100 : 5_000 })
     }
     const descendsFrom = createLegacyCheckpointAncestry(
       checkpointDatabase, lineageDatabase, threadId, checkpointNs, row, cancellation
@@ -7417,7 +7418,7 @@ function bootstrapLegacyTranscript(
     lineageDatabase?.close()
     checkpointDatabase.close()
     if (verifiedSource && sqliteRecoveryFamilyKey(checkpointDatabasePath) === verifiedSource.key) {
-      const database = new DatabaseSync(messageDatabasePath, { timeout: searchGuard ? 100 : 5000 })
+      const database = openSqliteFile(messageDatabasePath, { timeout: searchGuard ? 100 : 5000 })
       try {
         database.prepare(`UPDATE legacy_checkpoint_transcript_migrations SET source_key = ?
           WHERE thread_id = ? AND checkpoint_id = ? AND status = 'complete' AND source_key IS NOT ?`)
@@ -8355,7 +8356,7 @@ export function readLatestCheckpointTuple(
     : undefined
   throwIfCancelled(cancellation)
   if (!existsSync(databasePath)) return null
-  const database = new DatabaseSync(databasePath, {
+  const database = openSqliteFile(databasePath, {
     readOnly: true,
     timeout: 5_000
   })

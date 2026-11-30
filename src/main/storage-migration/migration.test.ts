@@ -6,6 +6,8 @@ import { once } from "node:events"
 import { monitorEventLoopDelay, performance } from "node:perf_hooks"
 import { parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import {
+  appendFile,
+  chmod,
   copyFile,
   mkdtemp,
   mkdir,
@@ -22,6 +24,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { openSqliteFile } from "../db/sqlite-file"
 import { captureThreadIncarnation } from "../services/thread-incarnation"
 import {
   threadIncarnationKey,
@@ -29,7 +32,7 @@ import {
 } from "../../shared/thread-incarnation"
 import * as filesystem from "./filesystem"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
+import { getProjectThreadDataDirectorySync, sanitizeHistoryPathComponent } from "../agent/context-history-path"
 
 const state = vi.hoisted(() => ({
   control: "",
@@ -139,6 +142,244 @@ afterEach(async () => {
 })
 
 describe("offline storage migration", () => {
+  it.runIf(process.platform === "win32")(
+    "migrates a long checkpoint and deep ordinary files into a long Windows root",
+    async () => {
+      const subpath = join("files", "d".repeat(125), "e".repeat(125), "资料.txt")
+      await mkdir(join(state.source, dirname(subpath)), { recursive: true })
+      await writeFile(join(state.source, subpath), "附件内容")
+      expect(join(state.source, subpath).length).toBeGreaterThan(260)
+
+      const checkpoints = join(state.source, "threads")
+      await mkdir(checkpoints)
+      const checkpoint = "worker".repeat(24) + ".sqlite.bak"
+      await copyFile(join(state.source, "cmbcoworkagent.sqlite"), join(checkpoints, checkpoint))
+      const selected = join(parent, "中国".repeat(65), "a".repeat(110), "资料#100%")
+      await mkdir(selected, { recursive: true })
+      await prepareStorageMigration(selected)
+      await runPendingStorageMigration()
+      expect(await readFile(join(state.active, subpath), "utf8")).toBe("附件内容")
+      expect(await readFile(join(state.source, subpath), "utf8")).toBe("附件内容")
+      const db = openSqliteFile(join(state.active, "threads", checkpoint), { readOnly: true })
+      try {
+        expect(db.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+      } finally {
+        db.close()
+      }
+    },
+    90_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "restores NTFS ReadOnly after converting SQLite, JSON and renamed Git archives",
+    async () => {
+      const { gitHookRepoKey } = await import("../services/git-hook-context")
+      const workspace = join("project-workspaces", "example")
+      const gitObject = join(workspace, ".git", "objects", "ab", "object")
+      const backup = "cmbcoworkagent.sqlite.bak"
+      const settings = "settings.json"
+      const archive = (root: string) =>
+        join(
+          "git-hooks",
+          "events",
+          gitHookRepoKey(join(root, workspace)),
+          "skipped",
+          "1-1-aabbccdd",
+          "meta.json"
+        )
+      await mkdir(dirname(join(state.source, gitObject)), { recursive: true })
+      await mkdir(dirname(join(state.source, archive(state.source))), { recursive: true })
+      await writeFile(join(state.source, gitObject), "immutable")
+      await writeFile(
+        join(state.source, archive(state.source)),
+        JSON.stringify({ gitRoot: join(state.source, workspace) })
+      )
+      await writeFile(
+        join(state.source, settings),
+        JSON.stringify({ workspacePath: join(state.source, workspace) })
+      )
+      await copyFile(join(state.source, "cmbcoworkagent.sqlite"), join(state.source, backup))
+      for (const name of [gitObject, settings, backup, archive(state.source)])
+        await chmod(join(state.source, name), 0o444)
+      await prepareStorageMigration(parent)
+      state.flushHook = async () => {
+        throw new Error("interrupted after switch")
+      }
+      await expect(runPendingStorageMigration()).rejects.toThrow("interrupted after switch")
+      state.flushHook = undefined
+      const activeArchive = join(state.active, archive(state.active))
+      await chmod(activeArchive, 0o600)
+      await expect(runPendingStorageMigration()).rejects.toThrow("Git 历史缺失或改变")
+      await chmod(activeArchive, 0o444)
+      await runPendingStorageMigration()
+      expect(JSON.parse(await readFile(join(state.active, settings), "utf8")).workspacePath).toBe(
+        join(state.active, workspace)
+      )
+      for (const name of [gitObject, settings, backup, archive(state.active)])
+        await expect(appendFile(join(state.active, name), "x")).rejects.toMatchObject({
+          code: "EPERM"
+        })
+      await releasePreviousStorage()
+      for (const name of [gitObject, settings, backup, archive(state.source)])
+        await expect(appendFile(join(state.source, name), "x")).rejects.toMatchObject({
+          code: "EPERM"
+        })
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "catches a target-only NTFS ReadOnly change during publication and cancels a protected payload",
+    async () => {
+      const write = filesystem.writeJsonAtomic
+      const protectedName = "private-note.txt"
+      await chmod(join(state.source, protectedName), 0o444)
+      await prepareStorageMigration(parent)
+      let stage = ""
+      const watch = vi.spyOn(filesystem, "writeJsonAtomic").mockImplementation(async (p, value) => {
+        await write(p, value)
+        const journal = value as { phase?: string; id: string }
+        if (!stage && journal.phase === "committing") {
+          stage = join(parent, ".cmb-migration-" + journal.id)
+          await chmod(join(stage, "payload", "logs", "main.log"), 0o444)
+        }
+      })
+      try {
+        await expect(runPendingStorageMigration()).rejects.toThrow("只读属性")
+        await expect(runPendingStorageMigration()).rejects.toThrow("只读属性")
+        await chmod(join(parent, "CmbCoworkAgentData", "logs", "main.log"), 0o600)
+        await chmod(join(state.source, "logs", "main.log"), 0o444)
+        await expect(runPendingStorageMigration()).rejects.toThrow("只读属性")
+        expect(state.active).toBe(state.source)
+        await cancelStorageMigration()
+        expect(await filesystem.exists(stage)).toBe(false)
+        expect(await filesystem.exists(join(parent, "CmbCoworkAgentData"))).toBe(false)
+        await expect(appendFile(join(state.source, protectedName), "x")).rejects.toMatchObject({
+          code: "EPERM"
+        })
+      } finally {
+        watch.mockRestore()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "recovers an older published manifest and retains a target-only NTFS ReadOnly difference",
+    async () => {
+      const move = await prepareStorageMigration(parent)
+      state.flushHook = async () => {
+        throw new Error("interrupted after switch")
+      }
+      await expect(runPendingStorageMigration()).rejects.toThrow("interrupted after switch")
+      state.flushHook = undefined
+      expect(state.active).toBe(move.target)
+      const journal = JSON.parse(await readFile(join(state.control, "migration.json"), "utf8"))
+      const receipt = join(state.control, "migration-" + journal.id + ".manifest.json")
+      const legacy = JSON.parse(await readFile(receipt, "utf8"))
+      delete legacy.targetReadOnly
+      await writeFile(receipt, JSON.stringify(legacy))
+      await runPendingStorageMigration()
+      const log = join("logs", "main.log")
+      await chmod(join(state.active, log), 0o444)
+      expect((await releasePreviousStorage()).unverifiedTargetFiles).toBeGreaterThan(0)
+      expect(await readFile(join(state.source, log), "utf8")).toBe("old log")
+      await chmod(join(state.active, log), 0o600)
+      await releasePreviousStorage()
+      expect(await filesystem.exists(join(state.source, log))).toBe(false)
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "pauses publication and commit-stage recovery for NTFS streams added after validation",
+    async () => {
+      const note = join(state.source, "private-note.txt")
+      const write = filesystem.writeJsonAtomic
+      const stream = note + ":Zone.Identifier"
+      await prepareStorageMigration(parent)
+      let injected = false
+      const publishing = vi.spyOn(filesystem, "writeJsonAtomic").mockImplementation(async (p, v) => {
+        await write(p, v)
+        if (!injected && (v as { phase?: string }).phase === "committing") {
+          injected = true
+          await writeFile(stream, "[ZoneTransfer]\r\nZoneId=3")
+        }
+      })
+      try {
+        await expect(runPendingStorageMigration()).rejects.toThrow("NTFS 命名数据流")
+        expect(state.active).toBe(state.source)
+        await expect(runPendingStorageMigration()).rejects.toThrow("NTFS 命名数据流")
+        expect(await readFile(stream, "utf8")).toContain("ZoneId=3")
+      } finally {
+        publishing.mockRestore()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "retains NTFS streams when releasing old unversioned file receipts",
+    async () => {
+      await prepareStorageMigration(parent)
+      await runPendingStorageMigration()
+      const sourceFiles = ["cmbcoworkagent.sqlite", join("logs", "main.log")]
+      const [copy] = await getReleasableStorageCopies()
+      const receipt = join(state.control, "migration-" + copy.id + ".manifest.json")
+      const previous = JSON.parse(await readFile(receipt, "utf8"))
+      for (const name of sourceFiles) {
+        await writeFile(join(state.source, name) + ":metadata", "original stream")
+        // Older builds recorded the ordinary stream only, even when an ADS already existed.
+        const index = previous.tree.files.findIndex((file: { name: string }) => file.name === name)
+        previous.tree.files[index] = await filesystem.hashStableFile(state.source, name)
+      }
+      await writeFile(receipt, JSON.stringify(previous))
+      expect((await releasePreviousStorage()).removedFiles).toBe(0)
+      for (const name of sourceFiles)
+        expect(await readFile(join(state.source, name) + ":metadata", "utf8")).toBe(
+          "original stream"
+        )
+    },
+    60_000
+  )
+
+  it("preserves an unelected backup with a readable schema and a damaged data page", async () => {
+    const main = "cmbcoworkagent.sqlite"
+    const backup = join(state.source, main + ".bak")
+    await copyFile(join(state.source, main), backup)
+    const db = new DatabaseSync(backup)
+    let page: number
+    let size: number
+    try {
+      db.exec("CREATE TABLE historical(id INTEGER PRIMARY KEY, data BLOB)")
+      db.exec("INSERT INTO historical VALUES (1, zeroblob(2000))")
+      page = Number(db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='historical'").get()?.rootpage)
+      size = Number(db.prepare("PRAGMA page_size").get()?.page_size)
+    } finally {
+      db.close()
+    }
+    const damaged = await readFile(backup)
+    // Damage only the historical table's B-tree. SQLite can still read threads and the schema.
+    damaged[(page - 1) * size] = 0
+    await writeFile(backup, damaged)
+    const shallow = new DatabaseSync(backup, { readOnly: true })
+    try {
+      expect(shallow.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+      expect(() => shallow.prepare("SELECT * FROM historical").all()).toThrow()
+    } finally {
+      shallow.close()
+    }
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(state.active, main + ".bak"))).toEqual(damaged)
+    const active = new DatabaseSync(join(state.active, main), { readOnly: true })
+    try {
+      expect(active.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+    } finally {
+      active.close()
+    }
+  }, 60_000)
+
   it("verifies relocated Git archives on crash recovery and through two release generations", async () => {
     const { gitHookRepoKey } = await import("../services/git-hook-context")
     const checkout = join("project-workspaces", "retired")
@@ -412,17 +653,25 @@ describe("offline storage migration", () => {
     expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("old log")
     expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
   }, 30000)
-  it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1").each([
-    { files: 1024, bytes: 32 * 1024 },
-    { files: 16, bytes: 16 * 1024 * 1024 }
-  ])(
-    "measures an isolated multi-file migration ($files files of $bytes bytes)",
-    async ({ files, bytes }) => {
+  it
+    .runIf(process.env.CMB_STORAGE_BENCHMARK === "1")
+    .each([
+      { files: 1024, bytes: 32 * 1024, readOnlyFiles: 0 },
+      { files: 16, bytes: 16 * 1024 * 1024, readOnlyFiles: 0 },
+      ...(process.platform === "win32"
+        ? [{ files: 1024, bytes: 32 * 1024, readOnlyFiles: 512 }]
+        : [])
+    ])(
+    "measures an isolated multi-file migration ($files files of $bytes bytes, $readOnlyFiles ReadOnly)",
+    async ({ files, bytes, readOnlyFiles }) => {
       const bag = join(state.source, "synthetic-content")
       await mkdir(bag)
       const buffer = Buffer.alloc(bytes, 0x2e)
-      for (let index = 0; index < files; index++)
-        await writeFile(join(bag, String(index) + ".bin"), buffer)
+      for (let index = 0; index < files; index++) {
+        const path = join(bag, index + ".bin")
+        await writeFile(path, buffer)
+        if (index < readOnlyFiles) await chmod(path, 0o444)
+      }
       const loop = monitorEventLoopDelay({ resolution: 20 })
       loop.enable()
       const begin = performance.now()
@@ -432,10 +681,17 @@ describe("offline storage migration", () => {
       loop.disable()
       const last = await readFile(join(state.active, "synthetic-content", files - 1 + ".bin"))
       expect(last.equals(buffer)).toBe(true)
+      if (readOnlyFiles) {
+        for (let index = 0; index < files; index++) {
+          const copy = join(state.active, "synthetic-content", index + ".bin")
+          expect(((await stat(copy)).mode & 0o200) === 0).toBe(index < readOnlyFiles)
+        }
+      }
       console.log(
         "Storage migration synthetic benchmark",
         JSON.stringify({
           files,
+          readOnlyFiles,
           payloadMiB: (bytes * files) / 1048576,
           seconds,
           payloadMiBPerSecond: (bytes * files) / 1048576 / seconds,
@@ -474,6 +730,103 @@ describe("offline storage migration", () => {
     expect((await releasePreviousStorage()).removedFiles).toBe(0)
     expect(await getReleasableStorageCopies()).toEqual([])
   }, 30000)
+
+  it("opens moved project history through the runtime reader for decomposed Unicode paths", async () => {
+    const workspace = join("project-workspaces", "Re\u0301sume\u0301")
+    parent = join(parent, "Cafe\u0301")
+    await mkdir(parent)
+    await mkdir(join(state.source, workspace), { recursive: true })
+    const history = (root: string) =>
+      getProjectThreadDataDirectorySync(join(root, workspace), "old-1", root)
+    await mkdir(history(state.source), { recursive: true })
+    await writeFile(join(history(state.source), "record"), "original")
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(history(state.active), "record"), "utf8")).toBe("original")
+  }, 60_000)
+
+  it("preserves an unreadable hook registry that the normal hook loader treats as empty", async () => {
+    const name = "trusted-workspace-hooks.json"
+    const stale = "{incomplete"
+    await writeFile(join(state.source, name), stale)
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(state.active, name), "utf8")).toBe(stale)
+  }, 60_000)
+
+  it("recovers Harness workspaces and literal titles and requires fresh trust for copied hooks", async () => {
+    const subdir = join("project-workspaces", "repo")
+    const workspace = join(state.source, subdir)
+    const targetWorkspace = join(parent, "CmbCoworkAgentData", subdir)
+    await mkdir(workspace, { recursive: true })
+    const title = "检查 " + join(state.source, "logs")
+    const db = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    try {
+      db.prepare("UPDATE threads SET metadata=?").run(JSON.stringify({
+        title, workspacePath: workspace
+      }))
+    } finally { db.close() }
+    const grant = { fileHashes: { "hook.json": "abcd" }, trustedAt: new Date(0).toISOString() }
+    const external = join(temp, "external")
+    const trustFile = "trusted-workspace-hooks.json"
+    await writeFile(join(state.source, trustFile), JSON.stringify({
+      [workspace]: grant, [targetWorkspace]: grant, [external]: grant
+    }))
+    const mapping = { deployUnitIdMapping: "m1", deployUnitId: "backend", localRepoPath: workspace }
+    const feature = {
+      projectId: "project", featureId: "feature", selectedDeployUnitMappings: [mapping],
+      sessionWorkspace: { source: "directory", path: workspace }
+    }
+    for (const version of [1, 2]) {
+      const suffix = version === 1 ? ".json" : ".v2.json"
+      const mappings = version === 1 ? [mapping] : [{ ...mapping, repositoryPaths: [
+        { pathId: "p1", localRepoPath: workspace }, { pathId: "p2", localRepoPath: external }
+      ] }]
+      await writeFile(join(state.source, "harness-board-features" + suffix), JSON.stringify({ version, bindings: [feature] }))
+      await writeFile(join(state.source, "harness-deployUnitId-mapping" + suffix), JSON.stringify({ version, mappings }))
+    }
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const read = async (name: string) => JSON.parse(await readFile(join(state.active, name), "utf8"))
+    expect(await read(trustFile)).toEqual({ [external]: grant })
+    for (const suffix of [".json", ".v2.json"]) {
+      const { bindings } = await read("harness-board-features" + suffix)
+      expect(bindings[0].sessionWorkspace.path).toBe(targetWorkspace)
+      expect(bindings[0].selectedDeployUnitMappings[0].localRepoPath).toBe(targetWorkspace)
+    }
+    expect((await read("harness-deployUnitId-mapping.json")).mappings[0].localRepoPath).toBe(targetWorkspace)
+    expect((await read("harness-deployUnitId-mapping.v2.json")).mappings[0].repositoryPaths).toEqual([
+      { pathId: "p1", localRepoPath: targetWorkspace }, { pathId: "p2", localRepoPath: external }
+    ])
+    const { parseFeatureV2 } = await import("../harness-board/config-v2")
+    expect(parseFeatureV2(await read("harness-board-features.v2.json")).bindings[0].sessionWorkspace)
+      .toEqual({ source: "directory", path: targetWorkspace })
+    const moved = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), { readOnly: true })
+    try {
+      expect(JSON.parse(String(moved.prepare("SELECT metadata FROM threads").get()?.metadata)))
+        .toEqual({ title, workspacePath: targetWorkspace })
+    } finally { moved.close() }
+  }, 60_000)
+
+  it("retains sibling external projects with the same prefix without overlooking real root references", async () => {
+    const projects = ["-projects", " projects", ".other", "_旧", "'s work"].map((suffix, index) => ({
+      id: String(index), workspacePath: state.source + suffix, projectDir: "project"
+    }))
+    await Promise.all(projects.map(project => mkdir(project.workspacePath)))
+    const name = "harness-board-projects.json"
+    const writeProjects = (rows: unknown[]) =>
+      writeFile(join(state.source, name), JSON.stringify({ version: 1, projects: rows }))
+    for (const reference of [state.source, join(state.source, "logs"), "cd " + state.source + " && run"]) {
+      await writeProjects([{ ...projects[0], unknownOperation: reference }, ...projects.slice(1)])
+      await prepareStorageMigration(parent)
+      await expect(runPendingStorageMigration()).rejects.toThrow("仍包含未识别")
+      await cancelStorageMigration()
+    }
+    await writeProjects(projects)
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(JSON.parse(await readFile(join(state.active, name), "utf8")).projects).toEqual(projects)
+  }, 60_000)
 
   it("remaps a managed thread workspace and its history key while preserving incarnation", async () => {
     const ws = join(state.source, "bots", "workspaces", "b")
@@ -786,6 +1139,11 @@ describe("offline storage migration", () => {
   }, 30000)
 
   it("preserves Bot picker grants and tool receipts, and remaps project-memory IDs and searchable paths", async () => {
+    const source = join(temp, "saved-Cafe\u0301")
+    await rename(state.source, source)
+    state.active = state.source = source
+    parent = join(parent, "target-Cafe\u0301")
+    await mkdir(parent)
     const { BotStore } = await import("../bots/store")
     const { verifyInputFiles, retainedInputFileIds } = await import("../bots/input-files")
     const { buildAttachmentMessageParts } = await import("../../shared/attachment-message-parts")
@@ -817,10 +1175,7 @@ describe("offline storage migration", () => {
     const digest = createHash("sha256").update("report").digest("hex")
     const receiptThread = "thread-" + "1".repeat(64)
     const store = join(
-      state.source,
-      "projects",
-      sanitizeHistoryPathComponent(ws),
-      "old-1",
+      getProjectThreadDataDirectorySync(ws, "old-1", state.source),
       "attachments",
       receiptThread
     )
@@ -1010,7 +1365,7 @@ describe("offline storage migration", () => {
       )
     )
     const parsed = parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["work1"] })
-    expect(parsed?.[0].attachmentRoot).toContain(sanitizeHistoryPathComponent(newWs))
+    expect(parsed?.[0].attachmentRoot).toContain(getProjectThreadDataDirectorySync(newWs, "old-1", state.active))
     expect(await readFile(parsed![0].attachmentPath!, "utf8")).toBe("report")
     expect(
       parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["different-work"] })

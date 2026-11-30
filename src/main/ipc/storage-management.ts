@@ -1,15 +1,20 @@
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { join } from "node:path"
 import { getStorageControlDir, getStorageLocation } from "../storage-management/location"
+import { activeManagedStorageMoves } from "../storage-migration/managed-paths"
 
 export function registerStorageManagement(
   ipc: IpcMain,
   trusted: (event: IpcMainInvokeEvent) => boolean,
-  busy: () => boolean,
+  busy: () => boolean | string,
   restart: () => void
 ): void {
   let scanner: AbortController | undefined
   let exclusive = false
+  const requireIdle = (fallback: string) => {
+    const blocker = busy()
+    if (blocker) throw new Error(typeof blocker === "string" ? blocker : fallback)
+  }
   const owner = (event: IpcMainInvokeEvent) => {
     if (!trusted(event)) throw new Error("请在桌面设置窗口管理存储")
     const window = BrowserWindow.fromWebContents(event.sender)
@@ -44,6 +49,10 @@ export function registerStorageManagement(
     return result.response === 1
   }
 
+  // Queued messages and Bot drafts use the active dataset's retired roots at hydration.
+  ipc.on("storage:managedMoves", (event) => {
+    event.returnValue = trusted(event) ? activeManagedStorageMoves() : []
+  })
   ipc.handle("storage:state", async (event) => {
     owner(event)
     const { root, source } = getStorageLocation()
@@ -109,7 +118,7 @@ export function registerStorageManagement(
       if (process.platform !== "win32" || getStorageLocation().source === "environment") {
         throw new Error("当前部署由外部管理数据位置")
       }
-      if (busy()) throw new Error("请先结束正在进行的任务或更新")
+      requireIdle("请先结束正在进行的任务或更新")
       const picked = await dialog.showOpenDialog(owner(event), {
         title: "选择应用数据的父目录",
         properties: ["openDirectory", "createDirectory"]
@@ -138,20 +147,20 @@ export function registerStorageManagement(
         !(await confirm(
           event,
           "重启并迁移应用数据？",
-          `源位置：${root}\n目标位置：${target}\n预计复制 ${mib(report.logicalBytes)}，含预留需要 ${mib(budget)}，目标可用 ${mib(free)}。旧副本保留到你确认释放。迁入工作区的历史文件差异仍可查看，迁移前的编辑无法再一键撤销。`,
+          `源位置：${root}\n目标位置：${target}\n预计复制 ${mib(report.logicalBytes)}，含预留需要 ${mib(budget)}，目标可用 ${mib(free)}。旧副本保留到你确认释放。迁入工作区的历史文件差异仍可查看，迁移前的编辑无法再一键撤销。迁移期间到期的托管预约可能被标记为错过。`,
           "重启并迁移"
         ))
       )
         return
       const migration = await import("../storage-migration")
-      if (busy()) throw new Error("有任务正在运行，请稍后重试")
+      requireIdle("有任务正在运行，请稍后重试")
       const { getDb } = await import("../db")
       const { claimRunningMainDatabase } = await import("../db/native-sqlite-adapter")
       await migration.prepareStorageMigration(parent, (root) => claimRunningMainDatabase(getDb(), root))
       try {
         await assertUpdateAllowsStorageMigration()
         owner(event)
-        if (busy()) throw new Error("有新任务开始，请稍后重试")
+        requireIdle("有新任务开始，请稍后重试")
       } catch (error) {
         await migration.cancelStorageMigration()
         throw error

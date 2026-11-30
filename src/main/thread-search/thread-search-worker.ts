@@ -4,7 +4,7 @@ import { legacySearchProjectionIssue } from "../checkpointer/runtime-projection-
 import { EMPTY_SQLITE_RECOVERY_FAMILY_KEY, sqliteRecoveryFamilyKey } from "../db/sqlite-recovery-family"
 import { join } from "node:path"
 import { opendirSync, statSync } from "node:fs"
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { parentPort, workerData } from "node:worker_threads"
 import { createThreadSearchReader } from "./reader"
 import { ThreadSearchSession } from "./session"
@@ -16,7 +16,7 @@ const { databasePath, checkpointDirectory } = workerData as {
   databasePath: string
   checkpointDirectory: string
 }
-const database = new DatabaseSync(databasePath, { readOnly: true, timeout: 250 })
+const database = openSqliteFile(databasePath, { readOnly: true, timeout: 250 })
 const reader = createThreadSearchReader(database)
 const sessions = new Map<string, { session: ThreadSearchSession; lastAccess: number }>()
 const ttl = 5 * 60_000

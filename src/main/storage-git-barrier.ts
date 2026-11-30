@@ -163,7 +163,12 @@ async function verifyTree(source: string, dest?: string): Promise<void> {
     }
     for (const name of names) await verifyTree(join(source, name), dest && join(dest, name))
   } else if (st.isFile() && (!other || other.isFile())) {
-    if (dest && (st.size !== other?.size || (await digest(source)) !== (await digest(dest)))) {
+    if (
+      dest &&
+      (st.size !== other?.size ||
+        (process.platform === "win32" && (st.mode & 0o200) !== (other.mode & 0o200)) ||
+        (await digest(source)) !== (await digest(dest)))
+    ) {
       throw new Error("Git 暂存文件校验失败")
     }
   } else throw new Error("Git 暂存包含无法识别的项目")

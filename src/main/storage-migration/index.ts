@@ -14,7 +14,6 @@ import { assertOutsideInstallation } from "../storage-management/installation-pa
 import { beginStorageGitBarrier, finishStorageGitBarrier } from "../storage-git-barrier"
 import {
   assertSeparateStorageRoots,
-  checkWindowsReparsePoints,
   copyManifest,
   createPrivateDataDirectory,
   directoryIdentity,
@@ -22,12 +21,14 @@ import {
   hashStableFile,
   isWithin,
   reserveSpace,
+  restoreReadOnlyFiles,
   scanStorageTree,
   type FileEntry,
   type TreeManifest,
   validateLocalStorageParent,
   writeJsonAtomic
 } from "./filesystem"
+import { WindowsStorageInspection } from "./windows-stream-inspection"
 import { checkWorktrees, publishedNameResolver } from "./validate"
 import {
   publishedGitBucketName,
@@ -57,6 +58,7 @@ type Phase =
   | "released"
   | "cancelled"
 interface Journal {
+  releaseRetryCountVersion?: 1
   version: 1
   id: string
   datasetId: string
@@ -235,18 +237,34 @@ function nonEventContentSignature(tree: TreeManifest): string {
   return hash.digest("hex")
 }
 
-async function readReceiptData(
-  j: Journal
-): Promise<{ tree: TreeManifest; pendingGit?: PendingGitProofs; gitBucketMoves?: GitBucketMoves }> {
+async function readReceiptData(j: Journal): Promise<{
+  tree: TreeManifest
+  targetReadOnly?: string[]
+  pendingGit?: PendingGitProofs
+  gitBucketMoves?: GitBucketMoves
+}> {
   const data = JSON.parse(await readFile(receiptPath(j), "utf8"))
   if (
     data.id !== j.id ||
     data.datasetId !== j.datasetId ||
     !Array.isArray(data.tree?.files) ||
-    !Array.isArray(data.tree?.directories)
+    !Array.isArray(data.tree?.directories) ||
+    (data.targetReadOnly !== undefined &&
+      (!Array.isArray(data.targetReadOnly) ||
+        !data.targetReadOnly.every((n: unknown) => typeof n === "string")))
   )
     throw new Error("迁移校验清单缺失或损坏")
   return data
+}
+
+function assertReadOnlyFiles(expected: string[], observed: string[]): void {
+  const actual = new Set(observed)
+  if (actual.size !== expected.length || expected.some((name) => !actual.has(name)))
+    throw new Error("迁移文件的只读属性已改变，请核对源与目标后重试")
+}
+
+function readOnlyNames(tree: TreeManifest): string[] {
+  return tree.files.filter((file) => file.readOnly).map((file) => file.name)
 }
 
 async function readReceipt(j: Journal): Promise<TreeManifest> {
@@ -283,6 +301,7 @@ async function createPayload(j: Journal): Promise<void> {
 
 async function copyAndValidate(
   j: Journal,
+  inspection: WindowsStorageInspection,
   signal?: AbortSignal,
   progress?: (message: string) => void
 ): Promise<void> {
@@ -291,7 +310,7 @@ async function copyAndValidate(
   if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
   await beginStorageGitBarrier(j.source, j.target)
   progress?.("正在核对源文件和可用空间")
-  await checkWindowsReparsePoints(j.source, signal)
+  await inspection.assertTree(j.source, signal)
   const current = await scanStorageTree(j.source, signal)
   checkWorktrees(current)
   // The atomic replacement temporarily coexists with the initial receipt. Account for
@@ -340,22 +359,28 @@ async function copyAndValidate(
     previousTransaction,
     signal
   )
+  const mappedName = publishedNameResolver(j.source, j.target, current)
   const gitBucketMoves = await rekeyManagedGitBuckets(
     j.source,
     payloadPath(j),
     j.target,
     current,
-    signal
+    signal,
+    mappedName
   )
   if (JSON.stringify(current) !== JSON.stringify(await scanStorageTree(j.source, signal))) {
     throw new Error("校验期间源数据发生变化，请关闭外部写入后重试")
   }
   await assertSource(j)
   await assertStage(j)
+  const targetReadOnly = readOnlyNames(current).map((name) =>
+    publishedGitBucketName(mappedName(name), gitBucketMoves)
+  )
+  await restoreReadOnlyFiles(payloadPath(j), targetReadOnly, signal)
   const targetTree = await scanStorageTree(payloadPath(j), signal)
+  assertReadOnlyFiles(targetReadOnly, readOnlyNames(targetTree))
   j.publishedHash = nonEventContentSignature(targetTree)
   const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
-  const mappedName = publishedNameResolver(j.source, j.target, current)
   const evidence = current.files
     .filter((file) => safeToRelease(file.name, file.hash))
     .map((file) => {
@@ -366,6 +391,7 @@ async function copyAndValidate(
     id: j.id,
     datasetId: j.datasetId,
     tree: current,
+    targetReadOnly,
     gitBucketMoves,
     pendingGit: await collectPendingGitProofs(payloadPath(j), targetTree),
     evidence
@@ -376,7 +402,11 @@ async function copyAndValidate(
   await save(j)
 }
 
-async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
+async function finishCommit(
+  j: Journal,
+  recovering: boolean,
+  inspection: WindowsStorageInspection
+): Promise<void> {
   if (!j.payloadId) throw new Error("目标数据集身份缺失")
   if (relative(getActiveRootForMigration(), j.target)) assertOutsideInstallation(j.target)
   await assertStage(j)
@@ -387,11 +417,18 @@ async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
     await rename(payloadPath(j), j.target)
   }
   if ((await directoryIdentity(j.target)) !== j.payloadId) throw new Error("目标目录已被替换")
+  const frozen = await readReceiptData(j)
   if (!relative(getActiveRootForMigration(), j.source)) {
     await assertSource(j)
+    // Old receipts and ordinary stream hashes cannot prove the source has no NTFS ADS.
+    // This also covers a stream added during validation or before a commit-stage restart.
+    const sourceReadOnly = await inspection.assertTree(j.source)
+    if (frozen.targetReadOnly === undefined && sourceReadOnly.length)
+      throw new Error("旧版迁移未记录只读属性，请撤回此次迁移后重试")
+    assertReadOnlyFiles(readOnlyNames(frozen.tree), sourceReadOnly)
     if (
       recovering &&
-      JSON.stringify(await readReceipt(j)) !== JSON.stringify(await scanStorageTree(j.source))
+      JSON.stringify(frozen.tree) !== JSON.stringify(await scanStorageTree(j.source))
     ) {
       throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
     }
@@ -429,11 +466,17 @@ async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
         }
       : undefined,
     verify: async (replay) => {
-      if (!recovering && !replay.directories.size && !replay.items.size) return
+      const checkGit = recovering || replay.directories.size > 0 || replay.items.size > 0
+      if (frozen.targetReadOnly !== undefined) {
+        const observed = await inspection.assertTree(j.target)
+        // A legitimate Git promotion can change a pending file's name. The frozen
+        // Git verifier below follows that specific move and checks its ReadOnly bit.
+        const included = (name: string) => !checkGit || !isGitHistory(name)
+        assertReadOnlyFiles(frozen.targetReadOnly.filter(included), observed.filter(included))
+      }
+      if (!checkGit) return
       const published = await scanStorageTree(j.target, undefined, isGitHistory)
-      const receipt = j.replayHash
-        ? await readGitReplayReceipt(stagePath(j), j.replayHash)
-        : await readReceiptData(j)
+      const receipt = j.replayHash ? await readGitReplayReceipt(stagePath(j), j.replayHash) : frozen
       await verifyFrozenGitHistory(
         j.source,
         j.target,
@@ -441,7 +484,8 @@ async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
         published,
         replay,
         receipt.pendingGit,
-        "gitBucketMoves" in receipt ? receipt.gitBucketMoves : undefined
+        "gitBucketMoves" in receipt ? receipt.gitBucketMoves : undefined,
+        frozen.targetReadOnly !== undefined
       )
       if (!replay.live && replay.items.size) {
         j.replayHash = await saveGitReplayReceipt(stagePath(j), j.target, published)
@@ -480,6 +524,7 @@ export async function runPendingStorageMigration(
   await exclusive(async () => {
     const j = readJournal()
     if (!j || !openPhases.has(j.phase)) return
+    const inspection = new WindowsStorageInspection()
     try {
       delete j.error
       if (j.phase === "cancelling") {
@@ -488,9 +533,9 @@ export async function runPendingStorageMigration(
         return
       }
       const recovering = j.phase === "committing"
-      if (!recovering) await copyAndValidate(j, signal, progress)
+      if (!recovering) await copyAndValidate(j, inspection, signal, progress)
       progress?.("正在提交已校验的数据位置并恢复 Git 写入")
-      await finishCommit(j, recovering)
+      await finishCommit(j, recovering, inspection)
     } catch (error) {
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
       const failure =
@@ -502,6 +547,8 @@ export async function runPendingStorageMigration(
       j.error = failure.message
       await save(j)
       throw failure
+    } finally {
+      inspection.close()
     }
   })
 }
@@ -610,8 +657,18 @@ export async function getReleasableStorageCopies(): Promise<
     if (j && j.id !== current.id && j.datasetId === current.datasetId) candidates.push(j)
   }
   return candidates
-    .filter((j) => j.phase === "completed" || (j.phase === "released" && j.remainingFiles))
-    .map(({ id, source, target, remainingFiles }) => ({ id, source, target, remainingFiles }))
+    .filter(
+      (j) => j.phase === "completed" ||
+        (j.phase === "released" && (j.releaseRetryCountVersion !== 1 || j.remainingFiles))
+    )
+    // Earlier releases counted only file-operation errors. Their zero is unknown until
+    // the next confirmed cleanup rechecks the source and target receipts.
+    .map(({ id, source, target, remainingFiles, phase, releaseRetryCountVersion }) => ({
+      id,
+      source,
+      target,
+      remainingFiles: phase === "released" && releaseRetryCountVersion !== 1 ? undefined : remainingFiles
+    }))
 }
 
 function releaseToken(j: Journal, file: FileEntry): string {
@@ -637,7 +694,8 @@ async function retainSourceFile(j: Journal, file: FileEntry): Promise<boolean> {
 
 async function releaseVerifiedFile(
   j: Journal,
-  file: FileEntry
+  file: FileEntry,
+  inspection: WindowsStorageInspection
 ): Promise<"removed" | "absent" | "kept"> {
   const original = join(j.source, file.name)
   const tokenName = releaseToken(j, file)
@@ -645,14 +703,25 @@ async function releaseVerifiedFile(
   if (!(await exists(staged))) {
     if (!(await exists(original))) return "absent"
     const before = await hashStableFile(j.source, file.name)
-    if (before.id !== file.id || before.hash !== file.hash || before.changed !== file.changed)
+    if (
+      before.readOnly ||
+      before.id !== file.id ||
+      before.hash !== file.hash ||
+      before.changed !== file.changed
+    )
       return "kept"
+    if (await inspection.mustPreserve(original)) return "kept"
     await rename(original, staged)
   }
   // A concurrent replacement between hashing and rename must never turn into an unlink
   // of that replacement. A deterministic token also recovers a kill just after rename.
   const moved = await hashStableFile(j.source, tokenName)
-  if (moved.id !== file.id || moved.hash !== file.hash) {
+  if (
+    moved.readOnly ||
+    moved.id !== file.id ||
+    moved.hash !== file.hash ||
+    (await inspection.mustPreserve(staged))
+  ) {
     try {
       await link(staged, original) // Exclusive publication: never overwrite a newly created file.
       await unlink(staged)
@@ -678,8 +747,10 @@ type FileProof = [
 export function controlReceiptBytes(tree: TreeManifest): number {
   const base = Buffer.byteLength(JSON.stringify(tree))
   const evidence = tree.files.reduce((total, file) => {
-    if (!safeToRelease(file.name, file.hash)) return total
-    return total + 2 * Buffer.byteLength(JSON.stringify(file.name)) + 512
+    const nameBytes = Buffer.byteLength(JSON.stringify(file.name))
+    const protection = file.readOnly ? nameBytes + 512 : 0
+    if (!safeToRelease(file.name, file.hash)) return total + protection
+    return total + protection + 2 * nameBytes + 512
   }, 0)
   // A relocated Git bucket adds two SHA-1 names to the final receipt.
   const buckets = tree.directories.filter((dir) =>
@@ -727,7 +798,8 @@ async function targetEvidence(j: Journal, active: string, generation: number) {
       hash = proof[3]
     }
     if (!isWithin(active, join(active, name)) || !(await exists(join(active, name)))) return false
-    return (await hashStableFile(active, name)).hash === hash
+    const target = await hashStableFile(active, name)
+    return target.hash === hash && Boolean(target.readOnly) === Boolean(file.readOnly)
   }
 }
 
@@ -737,6 +809,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
   preservedFiles: number
   unverifiedTargetFiles: number
 }> {
+  const inspection = new WindowsStorageInspection()
   return exclusive(async () => {
     if (id && !/^[a-f0-9-]{36}$/.test(id)) throw new Error("请选择已登记的迁移记录")
     const current = readJournal()
@@ -758,7 +831,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
       throw new Error("活动目录或旧副本身份已改变")
     }
     if (!loc.lastTransactionId) throw new Error("活动数据集缺少最近迁移的定位凭据")
-    await verifyCleanupHistory(loc.root, j.id, loc.lastTransactionId)
+    const mainHistoryConfirmed = await verifyCleanupHistory(loc.root, j.id, loc.lastTransactionId)
     const tree = await readReceipt(j)
     const canRelease = await targetEvidence(j, loc.root, loc.generation)
     const before = await statfs(j.source, { bigint: true })
@@ -789,10 +862,11 @@ export async function releasePreviousStorage(id?: string): Promise<{
           if (await retainSourceFile(j, file)) {
             preservedFiles++
             unverifiedTargetFiles++
+            retryableFiles++
           }
           continue
         }
-        const result = await releaseVerifiedFile(j, file)
+        const result = await releaseVerifiedFile(j, file, inspection)
         if (result === "removed") removedFiles++
         if (result === "kept") preservedFiles++
       } catch {
@@ -803,7 +877,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
     for (const [family, members] of families) {
       try {
         if ((await directoryIdentity(j.source)) !== j.sourceId) throw new Error("旧副本已改变")
-        let targetProven = true
+        let targetProven = family !== "cmbcoworkagent.sqlite" || mainHistoryConfirmed
         for (const member of members) {
           // Recover an interruption of the previous, single-file release protocol.
           if (await exists(join(j.source, releaseToken(j, member))))
@@ -815,11 +889,12 @@ export async function releasePreviousStorage(id?: string): Promise<{
           j.id,
           family,
           members,
-          targetProven
+          targetProven,
+          inspection
         )
         removedFiles += result.removed
         preservedFiles += result.kept
-        retryableFiles += result.retryable
+        retryableFiles += targetProven ? result.retryable : Math.max(result.retryable, result.kept)
         if (!targetProven) unverifiedTargetFiles += result.kept
       } catch {
         preservedFiles += members.length
@@ -828,6 +903,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
     }
     j.phase = "released"
     j.remainingFiles = retryableFiles
+    j.releaseRetryCountVersion = 1
     await writeJsonAtomic(path, j)
     const after = await statfs(j.source, { bigint: true })
     const releasedBytes = Math.max(
@@ -835,5 +911,5 @@ export async function releasePreviousStorage(id?: string): Promise<{
       Number(after.bavail * after.bsize - before.bavail * before.bsize)
     )
     return { removedFiles, releasedBytes, preservedFiles, unverifiedTargetFiles }
-  })
+  }).finally(() => inspection.close())
 }

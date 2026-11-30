@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { mkdirSync, realpathSync } from "node:fs"
-import { mkdtemp, realpath, rm } from "node:fs/promises"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from "node:path"
+import { realpath, rm } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotInputFile } from "../../shared/bots/input-files"
 import type { BotWorkItem } from "../../shared/bots/work"
@@ -87,10 +88,7 @@ function createWorkAttachmentStorage(workspace: string, threadId: string, key: s
 export async function withStagedWorkAttachments<T>(storage: string, run: (staging: string) => Promise<T>): Promise<T> {
   // Match the canonical paths returned by the import and snapshot writers, including Windows 8.3 aliases.
   const root = await realpath(storage)
-  const prefix = join(root, ".input-batch-")
-  // libuv's mkdtemp needs an explicit extended-length path on Windows.
-  const temporary = await mkdtemp(toNamespacedPath(prefix))
-  const staging = join(root, basename(temporary))
+  const staging = await createTemporaryDirectory(root, ".input-batch-")
   try {
     return await run(staging)
   } finally {

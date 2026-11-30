@@ -2175,6 +2175,7 @@ interface CustomAPI {
     ) => Promise<BrowserRecordingSession>
     resumeScriptRecording: () => Promise<BrowserRecordingSession>
     stopScriptRecording: () => Promise<BrowserRecordingSession>
+    discardScriptRecording: (id: string) => Promise<BrowserRecordingSession>
     getScriptRecording: () => Promise<BrowserRecordingSession>
     saveScriptLibraryEntry: (
       input: BrowserScriptLibrarySaveInput

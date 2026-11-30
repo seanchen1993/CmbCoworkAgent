@@ -2,11 +2,11 @@
 // Most cases stop at admission. The late-open case runs the isolated business entry.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, copyFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { access, copyFile, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { DatabaseSync } from "node:sqlite"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, toNamespacedPath } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
@@ -14,12 +14,12 @@ if (process.platform !== "win32") process.exit(0)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const bundled = process.env.CMB_STORAGE_TEST_ENTRY || join(root, "out", "main", "index.js")
 await access(bundled.match(/^(.+?\.asar)(?:[\\/]|$)/i)?.[1] ?? bundled)
-const electron = createRequire(import.meta.url)("electron")
+const electron = process.env.CMB_STORAGE_TEST_ELECTRON || createRequire(import.meta.url)("electron")
 const execute = promisify(execFile)
-const fixture = await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-"))
+const fixture = await realpath(await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-")))
 try {
   const home = join(fixture, "user")
-  const parent = join(fixture, "工作 数据")
+  const parent = join(fixture, "a".repeat(120), "b".repeat(120), "工作 #100%")
   const control = join(fixture, "local")
   const electronProfile = join(fixture, "electron")
   await Promise.all(
@@ -88,6 +88,7 @@ require(process.env.STORAGE_TEST_ENTRY)
     })
     return JSON.parse(await readFile(report, "utf8"))
   }
+  assert.ok(parent.length > 260)
   assert.deepEqual(await run(), ["应用数据位置", "relaunch"])
   const selected = join(parent, "CmbCoworkAgentData")
   const locator = JSON.parse(
@@ -112,7 +113,8 @@ require(process.env.STORAGE_TEST_ENTRY)
   assert.deepEqual(await run({ CMB_COWORK_AGENT_HOME: join(fixture, "independent") }), ["business"])
   await rename(selected + "-offline", selected)
   const mainFile = join(selected, "cmbcoworkagent.sqlite")
-  const first = new DatabaseSync(mainFile)
+  const openFixtureDb = path => new DatabaseSync("file:" + encodeURIComponent(toNamespacedPath(path)) + "?vfs=win32-longpath")
+  const first = openFixtureDb(mainFile)
   first.prepare("INSERT INTO threads(thread_id,created_at,updated_at) VALUES('first-history',1,1)").run()
   first.close()
   assert.deepEqual(await run(), ["business"])
@@ -123,7 +125,7 @@ require(process.env.STORAGE_TEST_ENTRY)
   assert.deepEqual(await run(), ["数据存储恢复"])
   assert.equal(await readFile(mainFile, "utf8"), "damaged")
   await rm(mainFile)
-  const empty = new DatabaseSync(mainFile)
+  const empty = openFixtureDb(mainFile)
   empty.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
   empty.close()
   assert.deepEqual(await run(), ["数据存储恢复"])
@@ -137,7 +139,7 @@ require(process.env.STORAGE_TEST_ENTRY)
     lastTransactionId: "synthetic-move"
   })
   await Promise.all([pointer, pointer + ".authority"].map((file) => writeFile(file, migrated)))
-  const sqlite = new DatabaseSync(mainFile)
+  const sqlite = openFixtureDb(mainFile)
   sqlite.exec(
     "PRAGMA page_size=1024; CREATE TABLE threads(thread_id TEXT PRIMARY KEY); " +
       "CREATE TABLE other(data BLOB); INSERT INTO other VALUES(zeroblob(5000))"
@@ -146,7 +148,7 @@ require(process.env.STORAGE_TEST_ENTRY)
   sqlite.close()
   const proofSchema = "CREATE TABLE storage_migration_proofs_v1(transaction_id TEXT PRIMARY KEY)"
   await copyFile(mainFile, mainFile + ".bak")
-  const staleBackup = new DatabaseSync(mainFile + ".bak")
+  const staleBackup = openFixtureDb(mainFile + ".bak")
   try {
     staleBackup.exec(proofSchema)
     staleBackup.prepare("INSERT INTO storage_migration_proofs_v1 VALUES(?)").run("prior-move")
@@ -157,7 +159,7 @@ require(process.env.STORAGE_TEST_ENTRY)
   const replacement = await readFile(mainFile)
   assert.deepEqual(await run(), ["数据存储恢复"])
   assert.deepEqual(await readFile(mainFile), replacement)
-  const published = new DatabaseSync(mainFile)
+  const published = openFixtureDb(mainFile)
   try {
     published.exec(proofSchema)
     published.prepare("INSERT INTO storage_migration_proofs_v1 VALUES(?)").run("synthetic-move")

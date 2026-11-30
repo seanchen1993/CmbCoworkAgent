@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { DatabaseSync, type StatementSync } from "node:sqlite"
+import type { DatabaseSync, StatementSync } from "node:sqlite"
+import { openSqliteFile } from "./sqlite-file"
 import {
   closeSync,
   linkSync,
@@ -14,8 +15,8 @@ import {
   unlinkSync
 } from "fs"
 import { dirname, join } from "path"
-import { pathToFileURL } from "node:url"
 import { registerSqliteQuarantineArtifact } from "../utils/sqlite-durable-file"
+import { cleanMainSignature } from "./clean-main-database"
 
 export type NativeSqliteValue = string | number | bigint | null | Uint8Array
 export type NativeSqliteBindings = readonly unknown[] | Record<string, unknown>
@@ -339,7 +340,7 @@ function getRecoveryCandidates(dbPath: string): RecoveryCandidate[] {
 function probeSqliteFile(path: string, verifyAllPages: boolean): boolean {
   let candidate: DatabaseSync | null = null
   try {
-    candidate = new DatabaseSync(path, {
+    candidate = openSqliteFile(path, {
       readOnly: true,
       enableForeignKeyConstraints: false,
       timeout: 1_000
@@ -383,6 +384,7 @@ function chooseRecoveryCandidate(
 }
 
 interface MainRecoveryProof {
+  cleanSignature?: string
   databasePath: string
   family: string
   candidate: RecoveryCandidate
@@ -442,7 +444,7 @@ function readMainRecoveryProof(
   const candidate = chooseRecoveryCandidate(getRecoveryCandidates(databasePath), (path) => {
     let view: DatabaseSync | undefined
     try {
-      view = new DatabaseSync(path, {
+      view = openSqliteFile(path, {
         readOnly: true,
         timeout: 1000,
         enableForeignKeyConstraints: false
@@ -477,9 +479,57 @@ function readMainRecoveryProof(
 
 let startupMainProof: MainRecoveryProof | undefined
 
+/** Only called after the registered writable connection has closed. The immutable open must
+ * never ignore committed WAL pages: the signature excludes nonempty WALs on both sides. */
+export function certifyClosedMainDatabase(path: string, transaction: string): string | undefined {
+  const before = cleanMainSignature(path, transaction)
+  if (!before) return
+  const db = openSqliteFile(path, { readOnly: true }, "immutable=1")
+  try {
+    requireMainIdentity(db, transaction)
+    requireHealthyPages(db)
+  } finally {
+    db.close()
+  }
+  return cleanMainSignature(path, transaction) === before ? before : undefined
+}
+
 /** Cold startup only. A later open must still match this exact main/WAL/candidate family. */
-export function preflightExistingMainDatabase(databasePath: string, transactionId?: string): void {
+export function preflightExistingMainDatabase(
+  databasePath: string,
+  transactionId?: string,
+  cleanReceipt?: string
+): "clean" | "full" {
+  startupMainProof = undefined
+  if (
+    transactionId &&
+    cleanReceipt &&
+    cleanMainSignature(databasePath, transactionId) === cleanReceipt
+  ) {
+    const db = openSqliteFile(databasePath, { readOnly: true }, "immutable=1")
+    try {
+      requireMainIdentity(db, transactionId)
+      const candidate = getRecoveryCandidates(databasePath).find((entry) => !entry.suffix)
+      const family = sqliteRecoveryFamilyKey(databasePath)
+      if (candidate && cleanMainSignature(databasePath, transactionId) === cleanReceipt) {
+        startupMainProof = {
+          databasePath,
+          transactionId,
+          candidate,
+          family,
+          liveValid: true,
+          cleanSignature: cleanReceipt
+        }
+        return "clean"
+      }
+    } catch {
+      // Re-elect from all candidates using their full page and publication checks.
+    } finally {
+      db.close()
+    }
+  }
   startupMainProof = readMainRecoveryProof(databasePath, transactionId)
+  return "full"
 }
 
 /** An explicit, read-only full verification independent of the startup cache. */
@@ -538,12 +588,6 @@ function archiveInvalidLiveFile(dbPath: string, label: string): void {
   }
 }
 
-function existingWritablePath(path: string): string {
-  // The standard path constructor includes SQLITE_OPEN_CREATE. SQLite's URI flag instead
-  // refuses to create a file when the verified candidate disappears between check and open.
-  return pathToFileURL(path).href + "?mode=rw"
-}
-
 function restoreCandidate(
   dbPath: string,
   candidatePath: string,
@@ -552,12 +596,13 @@ function restoreCandidate(
   proof?: MainRecoveryProof
 ): void {
   if (existsSync(`${candidatePath}-wal`)) {
-    const candidate = new DatabaseSync(
-      proof ? existingWritablePath(candidatePath) : candidatePath,
+    const candidate = openSqliteFile(
+      candidatePath,
       {
         enableForeignKeyConstraints: false,
         timeout: 5_000
-      }
+      },
+      proof ? "mode=rw" : undefined
     )
     try {
       if (proof) {
@@ -587,9 +632,7 @@ function restoreCandidate(
   if (proof) {
     // The exact staged bytes must be a self-contained, authenticated main DB before
     // touching the live database. Opening immutable ignores any stale staging sidecars.
-    const staged = new DatabaseSync(pathToFileURL(recoveryPath).href + "?immutable=1", {
-      readOnly: true
-    })
+    const staged = openSqliteFile(recoveryPath, { readOnly: true }, "immutable=1")
     try {
       staged.exec("BEGIN")
       requireMainIdentity(staged, proof.transactionId)
@@ -620,6 +663,9 @@ export function openNativeSqliteDatabase(
     proof =
       startupMainProof?.databasePath === dbPath &&
       startupMainProof.transactionId === transactionId &&
+      (!startupMainProof.cleanSignature ||
+        (!!transactionId &&
+          cleanMainSignature(dbPath, transactionId) === startupMainProof.cleanSignature)) &&
       startupMainProof.family === sqliteRecoveryFamilyKey(dbPath)
         ? startupMainProof
         : readMainRecoveryProof(dbPath, transactionId)
@@ -637,10 +683,11 @@ export function openNativeSqliteDatabase(
     console.warn(`[${label}] Recovered database from: ${selected.path}`)
   }
 
-  const native = new DatabaseSync(proof ? existingWritablePath(dbPath) : dbPath, {
+  // A proven database must still exist when SQLite opens it.
+  const native = openSqliteFile(dbPath, {
     enableForeignKeyConstraints: false,
     timeout: 5_000
-  })
+  }, proof ? "mode=rw" : undefined)
   try {
     if (proof) {
       native.exec("BEGIN")
@@ -723,7 +770,7 @@ export function initializeFirstSelectedDatabase(root: string, id: string): void 
   }
   const fd = openSync(seed, "wx", 0o600)
   closeSync(fd)
-  const db = new DatabaseSync(existingWritablePath(seed))
+  const db = openSqliteFile(seed, undefined, "mode=rw")
   try {
     db.exec("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
     db.exec(INITIAL_THREADS_SCHEMA)
@@ -747,7 +794,7 @@ export function adoptFirstSelectedDatabase(root: string, id: string): string {
     return proof
   } catch {
     const old = readMainRecoveryProof(path, undefined, true)
-    const db = new DatabaseSync(existingWritablePath(old.candidate.path))
+    const db = openSqliteFile(old.candidate.path, undefined, "mode=rw")
     try {
       db.exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
       if (

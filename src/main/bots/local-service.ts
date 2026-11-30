@@ -5,7 +5,7 @@ import { createBotNotificationDispatcher } from "./notification-dispatch"
 import { BotError } from "../../shared/bots/contracts"
 import { join } from "node:path"
 import { existsSync, realpathSync } from "node:fs"
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { openNativeSqliteDatabase, NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
@@ -425,7 +425,7 @@ export function removeLocalBotMessageReactionsForThreads(threadIds: readonly str
   const path = join(getCmbCoworkAgentDataRoot(), "bots", "control.sqlite")
   if (!existsSync(path)) return
   // The normal opener performs recovery/migrations. Orphan cleanup only opens this existing DB.
-  const cleanup = new NativeSqliteAdapter(new DatabaseSync(path, { timeout: 0 }))
+  const cleanup = new NativeSqliteAdapter(openSqliteFile(path, { timeout: 0 }))
   try {
     if (
       !cleanup.exec(

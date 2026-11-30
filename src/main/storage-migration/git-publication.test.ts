@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process"
 import {
+  chmod,
+  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -108,7 +110,20 @@ it.skipIf(process.platform !== "win32").each(["before", "after"])(
     if (at === "before") {
       await rename(source + "-offline", source)
       await cancelStorageMigration()
-    } else await runPendingStorageMigration()
+    } else {
+      // A crash after writing the destination may leave an existing spool copy to verify.
+      const ready = join(gitHookRepoKey(repo), "ready")
+      const queued = join(ingress, route.queue, ready)
+      const [id] = await readdir(queued)
+      const receipt = join(id, "meta.json")
+      const copied = join(target, "git-hooks", "events", ready)
+      await chmod(join(queued, receipt), 0o444)
+      await cp(queued, copied, { recursive: true })
+      await chmod(join(copied, receipt), 0o600)
+      await expect(runPendingStorageMigration()).rejects.toThrow("Git 暂存文件校验失败")
+      await chmod(join(copied, receipt), 0o444)
+      await runPendingStorageMigration()
+    }
     const authority = at === "after" ? target : source
     expect(getStorageLocation().root).toBe(authority)
     expect(await readRoute()).toMatchObject({ phase: "live", authority })

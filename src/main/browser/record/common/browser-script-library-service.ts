@@ -28,6 +28,11 @@ interface BrowserScriptLibraryManifest {
 
 let browserScriptLibraryRootOverride: string | null = null
 let browserScriptLibraryMutationQueue: Promise<void> = Promise.resolve()
+let pendingLibraryWrites = 0
+
+export function hasPendingBrowserScriptLibraryWrites(): boolean {
+  return pendingLibraryWrites > 0
+}
 
 function getBrowserScriptLibraryRoot(): string {
   return browserScriptLibraryRootOverride ?? getHistoricallyHomeStore(BROWSER_LIBRARY_DIR)
@@ -156,7 +161,10 @@ function getScriptPath(fileName: string): string {
 }
 
 function runSerializedMutation<T>(operation: () => Promise<T>): Promise<T> {
-  const task = browserScriptLibraryMutationQueue.then(operation, operation)
+  pendingLibraryWrites++
+  const task = browserScriptLibraryMutationQueue.then(operation, operation).finally(() => {
+    pendingLibraryWrites--
+  })
   browserScriptLibraryMutationQueue = task.then(
     () => undefined,
     () => undefined

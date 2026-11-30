@@ -392,6 +392,10 @@ export function getBrowserScriptExecutionState(): BrowserScriptExecutionState {
   return cloneBrowserScriptExecutionState(browserScriptExecutionState)
 }
 
+export function hasActiveBrowserScriptExecution(): boolean {
+  return activeBrowserScriptExecution !== null
+}
+
 export function onBrowserScriptExecutionStateChange(
   listener: (state: BrowserScriptExecutionState) => void
 ): () => void {
@@ -430,7 +434,6 @@ export async function executeRecordingScriptInBuiltinBrowser(
     completedSteps,
     totalSteps
   })
-  emitBrowserScriptExecutionState(runningState)
 
   let browserConnection: PlaywrightBrowser | null = null
   let rejectCancellation: ((error: BrowserScriptExecutionCancelledError) => void) | null = null
@@ -467,6 +470,7 @@ export async function executeRecordingScriptInBuiltinBrowser(
   }
 
   try {
+    emitBrowserScriptExecutionState(runningState)
     const { browser, context, page } = await connectInAppBrowser({
       threadId: input.threadId,
       workspacePath: input.workspacePath,
@@ -543,7 +547,9 @@ export async function executeRecordingScriptInBuiltinBrowser(
     throw error
   } finally {
     if (browserConnection) {
-      await closeBrowserConnection(browserConnection)
+      await closeBrowserConnection(browserConnection).catch((error) => {
+        console.warn(`${BROWSER_SCRIPT_EXECUTION_LOG_PREFIX} failed to close replay`, error)
+      })
     }
     if (activeBrowserScriptExecution === executionController) {
       activeBrowserScriptExecution = null

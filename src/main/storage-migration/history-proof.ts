@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { utimes } from "node:fs/promises"
 import { join, relative } from "node:path"
 import { findReadableMainDatabase } from "../db/native-sqlite-adapter"
@@ -23,7 +23,7 @@ export async function markPublishedHistory(
   previousTransaction?: string
 ): Promise<void> {
   const selected = selectedMain(root, previousTransaction)
-  const db = new DatabaseSync(selected)
+  const db = openSqliteFile(selected)
   try {
     db.exec("PRAGMA trusted_schema=OFF")
     db.exec(
@@ -56,13 +56,13 @@ export async function markPublishedHistory(
   if (selectedMain(root, transaction) !== selected) throw new Error("迁移凭据改变了数据库恢复来源")
 }
 
-export function assertPublishedHistory(
+export function verifyPublishedHistory(
   root: string,
   transaction: string,
   activeTransaction: string
-): void {
+): boolean {
   const selected = selectedMain(root, activeTransaction)
-  const db = new DatabaseSync(selected, { readOnly: true })
+  const db = openSqliteFile(selected, { readOnly: true })
   try {
     db.exec("BEGIN")
     if (
@@ -87,17 +87,20 @@ export function assertPublishedHistory(
       !samples.every((id) => typeof id === "string")
     )
       throw new Error()
-    if (
-      samples.length &&
-      !db
-        .prepare(
-          "SELECT 1 FROM threads WHERE thread_id IN (SELECT value FROM json_each(?)) LIMIT 1"
-        )
-        .get(JSON.stringify(samples))
+    // A normal thread deletion can retire every sampled ID. The transaction witnesses
+    // still identify this dataset. Only the original main DB needs the stronger witness.
+    return (
+      samples.length === 0 ||
+      Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM threads WHERE thread_id IN (SELECT value FROM json_each(?)) LIMIT 1"
+          )
+          .get(JSON.stringify(samples))
+      )
     )
-      throw new Error()
   } catch {
-    throw new Error("活动主数据库缺少已迁移会话或数据集凭据，已保留旧副本")
+    throw new Error("活动主数据库缺少有效的迁移凭据，已保留旧副本")
   } finally {
     db.close()
   }
