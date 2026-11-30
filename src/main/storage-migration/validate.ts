@@ -85,10 +85,17 @@ function publishedName(name: string, renames: Map<string, string>): string {
   return name
 }
 
+// Both roots are resolved before staging. Names in the manifest use the physical spelling
+// returned by readdir; the history reader additionally applies NFC to that spelling.
+function projectHistoryKey(physicalPath: string): string {
+  return sanitizeHistoryPathComponent(physicalPath.normalize("NFC"))
+}
+
 function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
   const oldRoot = folded(source)
   const names = new Set([...tree.directories, ...tree.files.map((entry) => entry.name)])
   const identities = new Set([...names].map(folded))
+  const directoryNames = new Map(tree.directories.map((name) => [folded(name), name]))
   const files = new Map(tree.files.map((entry) => [folded(entry.name), entry]))
   const renames = new Map<string, string>()
   const legacyRequirements = tree.directories.find(
@@ -105,9 +112,9 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       legacyRequirements && renames.has(legacyRequirements) && isWithin(legacyRequirements, name)
         ? join(target, "requirements", relative(legacyRequirements, name))
         : join(target, name)
-    const oldProject = join("projects", sanitizeHistoryPathComponent(oldPath))
+    const oldProject = join("projects", projectHistoryKey(oldPath))
     if (names.has(oldProject)) {
-      const newProject = join("projects", sanitizeHistoryPathComponent(newPath))
+      const newProject = join("projects", projectHistoryKey(newPath))
       if (renames.has(oldProject) && renames.get(oldProject) !== newProject) {
         throw new Error("托管工作区的历史目录键发生冲突")
       }
@@ -218,9 +225,10 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
           isWithin(source, dir) && relative(source, dir);
           dir = dirname(dir)
         ) {
+          const physicalName = directoryNames.get(folded(relative(source, dir)))
           if (
-            identities.has(folded(relative(source, dir))) &&
-            sanitizeHistoryPathComponent(dir) === bucket &&
+            physicalName &&
+            projectHistoryKey(join(source, physicalName)) === bucket &&
             renames.has(join("projects", bucket))
           ) {
             // The old spelling identifies this output. Only the retained snapshot grants file access.
@@ -455,17 +463,28 @@ function prepareTaskCommitBindings(db: DatabaseSync, refs: ReferenceMap): void {
   }
 }
 
-function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
+function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected: boolean): void {
+  const name = slash(file)
+  const main = /^cmbcoworkagent\.sqlite(?:\.|$)/.test(name)
   const health = new DatabaseSync(path, { readOnly: true })
   try {
-    if (health.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") {
+    if (health.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") {
+      if (!elected) return
       throw new Error("数据库完整性检查失败：" + file)
     }
+    if (main && !health.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='threads'").get()) {
+      if (!elected) return
+      throw new Error("主数据库缺少会话表")
+    }
+  } catch (error) {
+    // A corrupt historical copy stays byte-for-byte in the manifest. Access and I/O
+    // errors can be transient and may conceal valid data, so they still stop migration.
+    const code = (error as { errcode?: number }).errcode
+    if (!elected && code !== undefined && [11, 26].includes(code & 0xff)) return
+    throw error
   } finally {
     health.close()
   }
-  const name = slash(file)
-  const main = /^cmbcoworkagent\.sqlite(?:\.|$)/.test(name)
   const bot = /^bots\/control\.sqlite(?:\.|$)/.test(name)
   const adoption = /^adoption-index\.sqlite(?:\.|$)/.test(name)
   const memory = /^memory\/(?:index|global\/index|projects\/[^/]+\/index)\.sqlite(?:\.|$)/.test(
@@ -476,7 +495,6 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
   try {
     db.exec("PRAGMA trusted_schema=OFF")
     const tables = db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all()
-    if (main && !tables.some((row) => row.name === "threads")) throw new Error("主数据库缺少会话表")
     db.exec("BEGIN IMMEDIATE")
     if (main && tables.some((row) => row.name === "task_commit_bindings"))
       prepareTaskCommitBindings(db, refs)
@@ -718,7 +736,7 @@ export async function validateDataFiles(
         : findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER)
     const winner = elected()
     if (!winner) throw new Error("未找到完整的数据库恢复候选：" + family)
-    verifyDatabase(winner, family, refs)
+    verifyDatabase(winner, family, refs, true)
     // Preserve relative mtimes used to choose a newer .tmp/.flush.tmp over the live DB.
     const file = tree.files.find((entry) => entry.name === relative(payload, winner))
     if (file) await utimes(winner, file.modified, file.modified)
@@ -726,14 +744,11 @@ export async function validateDataFiles(
     // do not leave it silently pointing into the retired data set.
     for (const suffix of ["", ".bak", ".tmp", ".flush.tmp", ".bak.tmp"]) {
       const candidate = dbPath + suffix
-      if (winner === candidate || !(await exists(candidate))) continue
-      const isValid =
-        findNativeSqliteRecoverySource(candidate, Number.MAX_SAFE_INTEGER) === candidate
-      if (isValid) {
-        verifyDatabase(candidate, family + suffix, refs)
-        const entry = tree.files.find((item) => item.name === relative(payload, candidate))
-        if (entry) await utimes(candidate, entry.modified, entry.modified)
-      }
+      if (winner === candidate) continue
+      const entry = tree.files.find((item) => item.name === family + suffix)
+      if (!entry?.size) continue
+      verifyDatabase(candidate, family + suffix, refs, false)
+      await utimes(candidate, entry.modified, entry.modified)
     }
     if (relative(winner, elected() || payload)) {
       throw new Error("转换前后的数据库恢复候选不同：" + family)

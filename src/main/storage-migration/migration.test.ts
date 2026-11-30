@@ -29,7 +29,7 @@ import {
 } from "../../shared/thread-incarnation"
 import * as filesystem from "./filesystem"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
+import { getProjectThreadDataDirectorySync, sanitizeHistoryPathComponent } from "../agent/context-history-path"
 
 const state = vi.hoisted(() => ({
   control: "",
@@ -190,6 +190,43 @@ describe("offline storage migration", () => {
     },
     60_000
   )
+
+  it("preserves an unelected backup with a readable schema and a damaged data page", async () => {
+    const main = "cmbcoworkagent.sqlite"
+    const backup = join(state.source, main + ".bak")
+    await copyFile(join(state.source, main), backup)
+    const db = new DatabaseSync(backup)
+    let page: number
+    let size: number
+    try {
+      db.exec("CREATE TABLE historical(id INTEGER PRIMARY KEY, data BLOB)")
+      db.exec("INSERT INTO historical VALUES (1, zeroblob(2000))")
+      page = Number(db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='historical'").get()?.rootpage)
+      size = Number(db.prepare("PRAGMA page_size").get()?.page_size)
+    } finally {
+      db.close()
+    }
+    const damaged = await readFile(backup)
+    // Damage only the historical table's B-tree. SQLite can still read threads and the schema.
+    damaged[(page - 1) * size] = 0
+    await writeFile(backup, damaged)
+    const shallow = new DatabaseSync(backup, { readOnly: true })
+    try {
+      expect(shallow.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+      expect(() => shallow.prepare("SELECT * FROM historical").all()).toThrow()
+    } finally {
+      shallow.close()
+    }
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(state.active, main + ".bak"))).toEqual(damaged)
+    const active = new DatabaseSync(join(state.active, main), { readOnly: true })
+    try {
+      expect(active.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+    } finally {
+      active.close()
+    }
+  }, 60_000)
 
   it("verifies relocated Git archives on crash recovery and through two release generations", async () => {
     const { gitHookRepoKey } = await import("../services/git-hook-context")
@@ -527,6 +564,20 @@ describe("offline storage migration", () => {
     expect(await getReleasableStorageCopies()).toEqual([])
   }, 30000)
 
+  it("opens moved project history through the runtime reader for decomposed Unicode paths", async () => {
+    const workspace = join("project-workspaces", "Re\u0301sume\u0301")
+    parent = join(parent, "Cafe\u0301")
+    await mkdir(parent)
+    await mkdir(join(state.source, workspace), { recursive: true })
+    const history = (root: string) =>
+      getProjectThreadDataDirectorySync(join(root, workspace), "old-1", root)
+    await mkdir(history(state.source), { recursive: true })
+    await writeFile(join(history(state.source), "record"), "original")
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(history(state.active), "record"), "utf8")).toBe("original")
+  }, 60_000)
+
   it("remaps a managed thread workspace and its history key while preserving incarnation", async () => {
     const ws = join(state.source, "bots", "workspaces", "b")
     await mkdir(ws, { recursive: true })
@@ -838,6 +889,11 @@ describe("offline storage migration", () => {
   }, 30000)
 
   it("preserves Bot picker grants and tool receipts, and remaps project-memory IDs and searchable paths", async () => {
+    const source = join(temp, "saved-Cafe\u0301")
+    await rename(state.source, source)
+    state.active = state.source = source
+    parent = join(parent, "target-Cafe\u0301")
+    await mkdir(parent)
     const { BotStore } = await import("../bots/store")
     const { verifyInputFiles, retainedInputFileIds } = await import("../bots/input-files")
     const { buildAttachmentMessageParts } = await import("../../shared/attachment-message-parts")
@@ -869,10 +925,7 @@ describe("offline storage migration", () => {
     const digest = createHash("sha256").update("report").digest("hex")
     const receiptThread = "thread-" + "1".repeat(64)
     const store = join(
-      state.source,
-      "projects",
-      sanitizeHistoryPathComponent(ws),
-      "old-1",
+      getProjectThreadDataDirectorySync(ws, "old-1", state.source),
       "attachments",
       receiptThread
     )
@@ -1062,7 +1115,7 @@ describe("offline storage migration", () => {
       )
     )
     const parsed = parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["work1"] })
-    expect(parsed?.[0].attachmentRoot).toContain(sanitizeHistoryPathComponent(newWs))
+    expect(parsed?.[0].attachmentRoot).toContain(getProjectThreadDataDirectorySync(newWs, "old-1", state.active))
     expect(await readFile(parsed![0].attachmentPath!, "utf8")).toBe("report")
     expect(
       parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["different-work"] })
