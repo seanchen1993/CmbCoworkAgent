@@ -107,12 +107,15 @@ export async function storedImage(root, thread) {
   return path
 }
 
-export async function createDocument(window, thread, root) {
-  const result = await window.evaluate(async ({ thread, root }) => {
+export async function createDocument(window, thread, root, firstSelection) {
+  // The first requirement records the user's choice. Subsequent dialogs restore that choice.
+  const workDir = firstSelection ? root : await window.evaluate(() => window.api.requirements.getWorkDir())
+  assert.equal(workDir, root, "The requirements dialog must default to the active volume")
+  const result = await window.evaluate(async ({ thread, workDir }) => {
     const content = "验收附件 — " + thread.messageId
     const fileName = thread.messageId + ".txt"
     const created = await window.api.requirements.create({
-      systemId: "storage-acceptance", title: thread.filename, workDir: root,
+      systemId: "storage-acceptance", title: thread.filename, workDir,
       source: { type: "text", fileName: "", initialDescription: thread.text,
         attachments: [{ fileName, bytes: new TextEncoder().encode(content).buffer }] }
     })
@@ -121,7 +124,7 @@ export async function createDocument(window, thread, root) {
     const bound = await window.api.requirements.attachThread({ reqId, threadId: thread.id })
     if (!bound.success) throw new Error(bound.error)
     return { reqId, requirementPath, fileName, content }
-  }, { thread, root })
+  }, { thread, workDir })
   const directory = relative(root, result.requirementPath)
   assert.ok(directory.startsWith("requirements" + sep) && !isAbsolute(directory))
   return { reqId: result.reqId, fileName: result.fileName, content: result.content,

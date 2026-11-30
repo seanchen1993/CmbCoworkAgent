@@ -134,7 +134,7 @@ try {
   }
   const add = async (page, root, label, color, deferMessage = false) => {
     const thread = await createTestThread(page, fixture, label, color, deferMessage)
-    thread.document = await createDocument(page, thread, root)
+    thread.document = await createDocument(page, thread, root, root === source)
     return thread
   }
   const check = async (page, root, thread, sent = false) => {
