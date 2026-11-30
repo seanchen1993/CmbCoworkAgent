@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { exists, hashStableFile, type FileEntry } from "./filesystem"
 import { releaseSourceSqliteFamily } from "./source-sqlite-release"
+import { WindowsStorageInspection } from "./windows-stream-inspection"
 
 describe("interrupted SQLite family release", () => {
   const name = "thread.sqlite"
@@ -12,8 +13,10 @@ describe("interrupted SQLite family release", () => {
   let root: string
   let pending: string
   let files: FileEntry[]
+  let inspection: WindowsStorageInspection
 
   beforeEach(async () => {
+    inspection = new WindowsStorageInspection()
     root = await realpath(await mkdtemp(join(tmpdir(), "sqlite-release-")))
     const token = createHash("sha256").update(name).digest("hex").slice(0, 24)
     pending = join(root, ".cmb-sqlite-release-" + transaction + "-" + token)
@@ -24,6 +27,7 @@ describe("interrupted SQLite family release", () => {
     }
   })
   afterEach(async () => {
+    inspection.close()
     await rm(root, { recursive: true, force: true })
   })
 
@@ -32,7 +36,8 @@ describe("interrupted SQLite family release", () => {
     await rename(join(root, name), join(pending, name))
     const wal = join(root, name + "-wal")
     await writeFile(wal, "late")
-    const release = () => releaseSourceSqliteFamily(root, transaction, name, files, true)
+    const release = () =>
+      releaseSourceSqliteFamily(root, transaction, name, files, true, inspection)
     expect(await release()).toEqual({ removed: 0, kept: 2, retryable: 0 })
     expect(await readFile(join(root, name), "utf8")).toBe(name)
     expect(await readFile(wal, "utf8")).toBe("late")
@@ -47,7 +52,8 @@ describe("interrupted SQLite family release", () => {
     for (const file of files) await rename(join(root, file.name), join(ready, file.name))
     await rm(join(ready, name))
     await writeFile(join(root, name), "different generation")
-    const release = () => releaseSourceSqliteFamily(root, transaction, name, files, true)
+    const release = () =>
+      releaseSourceSqliteFamily(root, transaction, name, files, true, inspection)
     expect(await release()).toMatchObject({ removed: 0 })
     expect(await exists(join(root, name + ".bak"))).toBe(false)
     expect(await readFile(join(ready, name + ".bak"), "utf8")).toBe(name + ".bak")

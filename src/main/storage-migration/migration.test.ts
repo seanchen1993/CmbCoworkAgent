@@ -139,6 +139,58 @@ afterEach(async () => {
 })
 
 describe("offline storage migration", () => {
+  it.runIf(process.platform === "win32")(
+    "pauses publication and commit-stage recovery for NTFS streams added after validation",
+    async () => {
+      const note = join(state.source, "private-note.txt")
+      const write = filesystem.writeJsonAtomic
+      const stream = note + ":Zone.Identifier"
+      await prepareStorageMigration(parent)
+      let injected = false
+      const publishing = vi.spyOn(filesystem, "writeJsonAtomic").mockImplementation(async (p, v) => {
+        await write(p, v)
+        if (!injected && (v as { phase?: string }).phase === "committing") {
+          injected = true
+          await writeFile(stream, "[ZoneTransfer]\r\nZoneId=3")
+        }
+      })
+      try {
+        await expect(runPendingStorageMigration()).rejects.toThrow("NTFS 命名数据流")
+        expect(state.active).toBe(state.source)
+        await expect(runPendingStorageMigration()).rejects.toThrow("NTFS 命名数据流")
+        expect(await readFile(stream, "utf8")).toContain("ZoneId=3")
+      } finally {
+        publishing.mockRestore()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "retains NTFS streams when releasing old unversioned file receipts",
+    async () => {
+      await prepareStorageMigration(parent)
+      await runPendingStorageMigration()
+      const sourceFiles = ["cmbcoworkagent.sqlite", join("logs", "main.log")]
+      const [copy] = await getReleasableStorageCopies()
+      const receipt = join(state.control, "migration-" + copy.id + ".manifest.json")
+      const previous = JSON.parse(await readFile(receipt, "utf8"))
+      for (const name of sourceFiles) {
+        await writeFile(join(state.source, name) + ":metadata", "original stream")
+        // Older builds recorded the ordinary stream only, even when an ADS already existed.
+        const index = previous.tree.files.findIndex((file: { name: string }) => file.name === name)
+        previous.tree.files[index] = await filesystem.hashStableFile(state.source, name)
+      }
+      await writeFile(receipt, JSON.stringify(previous))
+      expect((await releasePreviousStorage()).removedFiles).toBe(0)
+      for (const name of sourceFiles)
+        expect(await readFile(join(state.source, name) + ":metadata", "utf8")).toBe(
+          "original stream"
+        )
+    },
+    60_000
+  )
+
   it("verifies relocated Git archives on crash recovery and through two release generations", async () => {
     const { gitHookRepoKey } = await import("../services/git-hook-context")
     const checkout = join("project-workspaces", "retired")

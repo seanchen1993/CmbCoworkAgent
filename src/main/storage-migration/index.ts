@@ -14,7 +14,6 @@ import { assertOutsideInstallation } from "../storage-management/installation-pa
 import { beginStorageGitBarrier, finishStorageGitBarrier } from "../storage-git-barrier"
 import {
   assertSeparateStorageRoots,
-  checkWindowsReparsePoints,
   copyManifest,
   createPrivateDataDirectory,
   directoryIdentity,
@@ -28,6 +27,7 @@ import {
   validateLocalStorageParent,
   writeJsonAtomic
 } from "./filesystem"
+import { WindowsStorageInspection } from "./windows-stream-inspection"
 import { checkWorktrees, publishedNameResolver } from "./validate"
 import {
   publishedGitBucketName,
@@ -285,6 +285,7 @@ async function createPayload(j: Journal): Promise<void> {
 
 async function copyAndValidate(
   j: Journal,
+  inspection: WindowsStorageInspection,
   signal?: AbortSignal,
   progress?: (message: string) => void
 ): Promise<void> {
@@ -293,7 +294,7 @@ async function copyAndValidate(
   if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
   await beginStorageGitBarrier(j.source, j.target)
   progress?.("正在核对源文件和可用空间")
-  await checkWindowsReparsePoints(j.source, signal)
+  await inspection.assertTree(j.source, signal)
   const current = await scanStorageTree(j.source, signal)
   checkWorktrees(current)
   // The atomic replacement temporarily coexists with the initial receipt. Account for
@@ -382,7 +383,11 @@ async function copyAndValidate(
   await save(j)
 }
 
-async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
+async function finishCommit(
+  j: Journal,
+  recovering: boolean,
+  inspection: WindowsStorageInspection
+): Promise<void> {
   if (!j.payloadId) throw new Error("目标数据集身份缺失")
   if (relative(getActiveRootForMigration(), j.target)) assertOutsideInstallation(j.target)
   await assertStage(j)
@@ -395,6 +400,9 @@ async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
   if ((await directoryIdentity(j.target)) !== j.payloadId) throw new Error("目标目录已被替换")
   if (!relative(getActiveRootForMigration(), j.source)) {
     await assertSource(j)
+    // Old receipts and ordinary stream hashes cannot prove the source has no NTFS ADS.
+    // This also covers a stream added during validation or before a commit-stage restart.
+    await inspection.assertTree(j.source)
     if (
       recovering &&
       JSON.stringify(await readReceipt(j)) !== JSON.stringify(await scanStorageTree(j.source))
@@ -486,6 +494,7 @@ export async function runPendingStorageMigration(
   await exclusive(async () => {
     const j = readJournal()
     if (!j || !openPhases.has(j.phase)) return
+    const inspection = new WindowsStorageInspection()
     try {
       delete j.error
       if (j.phase === "cancelling") {
@@ -494,9 +503,9 @@ export async function runPendingStorageMigration(
         return
       }
       const recovering = j.phase === "committing"
-      if (!recovering) await copyAndValidate(j, signal, progress)
+      if (!recovering) await copyAndValidate(j, inspection, signal, progress)
       progress?.("正在提交已校验的数据位置并恢复 Git 写入")
-      await finishCommit(j, recovering)
+      await finishCommit(j, recovering, inspection)
     } catch (error) {
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
       const failure =
@@ -508,6 +517,8 @@ export async function runPendingStorageMigration(
       j.error = failure.message
       await save(j)
       throw failure
+    } finally {
+      inspection.close()
     }
   })
 }
@@ -643,7 +654,8 @@ async function retainSourceFile(j: Journal, file: FileEntry): Promise<boolean> {
 
 async function releaseVerifiedFile(
   j: Journal,
-  file: FileEntry
+  file: FileEntry,
+  inspection: WindowsStorageInspection
 ): Promise<"removed" | "absent" | "kept"> {
   const original = join(j.source, file.name)
   const tokenName = releaseToken(j, file)
@@ -653,12 +665,13 @@ async function releaseVerifiedFile(
     const before = await hashStableFile(j.source, file.name)
     if (before.id !== file.id || before.hash !== file.hash || before.changed !== file.changed)
       return "kept"
+    if (await inspection.mustPreserve(original)) return "kept"
     await rename(original, staged)
   }
   // A concurrent replacement between hashing and rename must never turn into an unlink
   // of that replacement. A deterministic token also recovers a kill just after rename.
   const moved = await hashStableFile(j.source, tokenName)
-  if (moved.id !== file.id || moved.hash !== file.hash) {
+  if (moved.id !== file.id || moved.hash !== file.hash || (await inspection.mustPreserve(staged))) {
     try {
       await link(staged, original) // Exclusive publication: never overwrite a newly created file.
       await unlink(staged)
@@ -743,6 +756,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
   preservedFiles: number
   unverifiedTargetFiles: number
 }> {
+  const inspection = new WindowsStorageInspection()
   return exclusive(async () => {
     if (id && !/^[a-f0-9-]{36}$/.test(id)) throw new Error("请选择已登记的迁移记录")
     const current = readJournal()
@@ -798,7 +812,7 @@ export async function releasePreviousStorage(id?: string): Promise<{
           }
           continue
         }
-        const result = await releaseVerifiedFile(j, file)
+        const result = await releaseVerifiedFile(j, file, inspection)
         if (result === "removed") removedFiles++
         if (result === "kept") preservedFiles++
       } catch {
@@ -821,7 +835,8 @@ export async function releasePreviousStorage(id?: string): Promise<{
           j.id,
           family,
           members,
-          targetProven
+          targetProven,
+          inspection
         )
         removedFiles += result.removed
         preservedFiles += result.kept
@@ -841,5 +856,5 @@ export async function releasePreviousStorage(id?: string): Promise<{
       Number(after.bavail * after.bsize - before.bavail * before.bsize)
     )
     return { removedFiles, releasedBytes, preservedFiles, unverifiedTargetFiles }
-  })
+  }).finally(() => inspection.close())
 }

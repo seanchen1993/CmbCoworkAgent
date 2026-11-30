@@ -9,12 +9,7 @@ import { pipeline } from "node:stream/promises"
 
 const execute = promisify(execFile)
 
-async function windowsDirectoryOperation(
-  path: string,
-  script: string,
-  signal?: AbortSignal,
-  timeout = 30000
-): Promise<void> {
+async function windowsDirectoryOperation(path: string, script: string): Promise<void> {
   const powershell = join(
     process.env.SystemRoot || "C:\\Windows",
     "System32",
@@ -33,41 +28,9 @@ async function windowsDirectoryOperation(
     {
       env: { ...process.env, CMB_STORAGE_CHECK_PATH: path },
       windowsHide: true,
-      timeout,
-      signal
+      timeout: 30000
     }
   )
-}
-
-/** libuv classifies name-surrogate symlinks/junctions. Windows also has non-name-surrogate
- * tags (for example cloud placeholders) that may otherwise look like ordinary files. */
-export async function checkWindowsReparsePoints(root: string, signal?: AbortSignal): Promise<void> {
-  if (process.platform !== "win32") return
-  await windowsDirectoryOperation(
-    root,
-    [
-      "[AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling',$false)",
-      "[AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)",
-      "$root = '\\\\?\\' + $env:CMB_STORAGE_CHECK_PATH",
-      "$stack = New-Object 'System.Collections.Generic.Stack[string]'",
-      "if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point' }",
-      "$stack.Push($root)",
-      "while ($stack.Count) {",
-      "  $dir = $stack.Pop()",
-      "  foreach ($p in [IO.Directory]::EnumerateFileSystemEntries($dir)) {",
-      "    if (($dir -eq $root -and $p.EndsWith('\\browser-native-host',[StringComparison]::OrdinalIgnoreCase)) -or $p.Substring(4) -eq $env:CMB_COWORK_TRACES_DIR) { continue }",
-      "    $attr = [IO.File]::GetAttributes($p)",
-      "    if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point' }",
-      "    if ($attr -band [IO.FileAttributes]::Directory) { $stack.Push($p) }",
-      "  }",
-      "}"
-    ].join("\n"),
-    signal,
-    300000
-  ).catch(() => {
-    signal?.throwIfAborted()
-    throw new Error("无法核对 Windows 文件属性；请处理源目录中不可读的文件、云占位文件或重解析点")
-  })
 }
 
 export function isWithin(parent: string, candidate: string): boolean {
