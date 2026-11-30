@@ -3148,7 +3148,7 @@ function PreviewTreeContents({
   const [changedOnly, setChangedOnly] = useState(false)
   const [gitAvailable, setGitAvailable] = useState(false)
   const [changes, setChanges] = useState<{
-    values: Record<string, string>
+    values: Map<string, string>
     lfs: Record<string, string>
     current: () => boolean
   } | null>(null)
@@ -3181,10 +3181,6 @@ function PreviewTreeContents({
       const statuses: Record<string, string> = Object.create(null)
       const previous = lastFiltered.current
       let same = !!previous
-      const markAt = (path: string) => {
-        const supplement = previewStatusAt(lfs, path)
-        return supplement === "D" ? supplement : previewStatusAt(values, path) ?? supplement
-      }
       const add = (file: FileInfo, path: string, mark: string) => {
         const oldFile = previous?.files[selected.length]
         if (oldFile?.path !== file.path || oldFile.missingFromDisk !== file.missingFromDisk ||
@@ -3198,6 +3194,12 @@ function PreviewTreeContents({
       const mac = platform === "darwin"
       const verifySpellings = mac || platform === "win32" ? window.api.turnFiles.workspaceStatusPathSpellings : undefined
       const diskKey = (path: string) => mac ? path.normalize("NFC") : path
+      const fold = (path: string) => path.normalize("NFC").toLowerCase()
+      let hasUnmatchedFile = false
+      const markAt = (path: string) => {
+        const supplement = previewStatusAt(lfs, path)
+        return supplement === "D" ? supplement : values.get(path) ?? values.get(diskKey(path)) ?? supplement
+      }
       for (let index = 0; index < files.length; index++) {
         const file = files[index]
         const path = previewTreeRelativePath(file.path)
@@ -3209,7 +3211,7 @@ function PreviewTreeContents({
             if (mark) {
               add(file, path, mark)
               present.add(key)
-            }
+            } else hasUnmatchedFile = true
           }
         }
         if ((index + 1) % 1024 === 0) {
@@ -3217,15 +3219,14 @@ function PreviewTreeContents({
           if (!current()) return
         }
       }
-      const fold = (path: string) => path.normalize("NFC").toLowerCase()
       const folded = new Map<string, Set<string>>()
       const deleted = new Set<string>()
       let count = 0
-      for (const source of [values, lfs]) {
-        for (const path in source) {
+      for (const source of [values.keys(), Object.keys(lfs)]) {
+        for (const path of source) {
           if (!present.has(diskKey(path))) {
             if (markAt(path) === "D") deleted.add(path)
-            else if (verifySpellings) {
+            else if (verifySpellings && hasUnmatchedFile) {
               const key = fold(path)
               const variants = folded.get(key)
               if (variants) variants.add(path)
@@ -3335,13 +3336,13 @@ function PreviewTreeContents({
     let timer: number | undefined
     let disposed = false
     let queued = false
-    let bulkRequest: string | undefined
+    let activeRequest: string | undefined
     let verifyingLfs = false
     let revision = 0
     let lastRequest = ""
     const flush = () => {
       if (!queued || disposed) return
-      if (changedOnly && bulkRequest) return
+      if (changedOnly && activeRequest) return
       if (!changedOnly && previewStatusPending) { waitingPreviewTrees.add(flush); return }
       queued = false
       const paths = new Set<string>()
@@ -3357,36 +3358,46 @@ function PreviewTreeContents({
       lastRequest = signature
       const startedRevision = revision
       const current = () => !disposed && startedRevision === revision
-      if (changedOnly) bulkRequest = crypto.randomUUID()
-      else previewStatusPending = true
-      void readStatus(threadId, changedOnly ? "changes" : keys, bulkRequest).then(
-        async (values) => {
+      const requestId = crypto.randomUUID()
+      activeRequest = requestId
+      if (!changedOnly) previewStatusPending = true
+      const statusRequest = changedOnly ? window.api.turnFiles.workspaceChanges(threadId, requestId) : readStatus(threadId, keys, requestId)
+      void statusRequest.then(
+        async (result) => {
           if (!current()) return
-          setGitAvailable(values !== null)
-          if (!values) {
+          setGitAvailable(result !== null)
+          if (!result) {
             setChangedOnly(false)
             lastFiltered.current = null
             setFiltered(null)
           }
-          if (changedOnly) {
-            setChanges(values && { values, lfs: lastLfs.current, current })
+          if (Array.isArray(result)) {
+            const values = new Map<string, string>()
+            for (let index = 0; index < result.length; index++) {
+              if (index > 0) {
+                await new Promise(resolve => setTimeout(resolve, 0))
+                if (!current()) return
+              }
+              for (const row of result[index].split("\0")) {
+                if (row) values.set(row.slice(1), row[0])
+              }
+            }
+            setChanges({ values, lfs: lastLfs.current, current })
             setFilterError("")
-            if (values && bulkRequest) {
-              verifyingLfs = true
-              setLfsNotice("正在核对 Git LFS 文件…")
-              const lfs = await window.api.turnFiles.workspaceLfsStatus(threadId, bulkRequest).catch(() => null)
-              if (!current()) return
-              setLfsNotice(lfs && !lfs.incomplete ? "" : "部分 Git LFS 文件的状态未能确认。")
-              if (lfs) {
-                const hadLfs = Object.keys(lastLfs.current).length > 0
-                lastLfs.current = lfs.values
-                if (hadLfs || Object.keys(lfs.values).length) {
-                  setChanges({ values, lfs: lfs.values, current })
-                }
+            verifyingLfs = true
+            setLfsNotice("正在核对 Git LFS 文件…")
+            const lfs = await window.api.turnFiles.workspaceLfsStatus(threadId, requestId).catch(() => null)
+            if (!current()) return
+            setLfsNotice(lfs && !lfs.incomplete ? "" : "部分 Git LFS 文件的状态未能确认。")
+            if (lfs) {
+              const hadLfs = Object.keys(lastLfs.current).length > 0
+              lastLfs.current = lfs.values
+              if (hadLfs || Object.keys(lfs.values).length) {
+                setChanges({ values, lfs: lfs.values, current })
               }
             }
           } else if (badgeFiles) {
-            setWorkspaceStatus(values && { files: badgeFiles, values })
+            setWorkspaceStatus(result && { files: badgeFiles, values: result })
           }
         },
         (error: unknown) => {
@@ -3396,9 +3407,9 @@ function PreviewTreeContents({
           else setWorkspaceStatus(null)
         }
       ).finally(() => {
+        activeRequest = undefined
         if (changedOnly) {
           verifyingLfs = false
-          bulkRequest = undefined
           if (queued && !disposed) flush()
           return
         }
@@ -3419,7 +3430,7 @@ function PreviewTreeContents({
     }
     const invalidateStatus = () => {
       revision++
-      if (verifyingLfs && bulkRequest) void window.api.turnFiles.cancelStatusFilter(threadId, bulkRequest).catch(() => {})
+      if (activeRequest && (!changedOnly || verifyingLfs)) void window.api.turnFiles.cancelStatusFilter(threadId, activeRequest).catch(() => {})
       if (changedOnly) setChanges(null)
       queueStatus()
     }
@@ -3471,7 +3482,7 @@ function PreviewTreeContents({
       scheduleStatus.current = undefined
       waitingPreviewTrees.delete(flush)
       if (changedOnly) window.removeEventListener("focus", invalidateStatus)
-      if (bulkRequest) void window.api.turnFiles.cancelStatusFilter(threadId, bulkRequest).catch(() => {})
+      if (activeRequest) void window.api.turnFiles.cancelStatusFilter(threadId, activeRequest).catch(() => {})
       window.clearTimeout(timer)
       mutations.disconnect()
       visibility.disconnect()
