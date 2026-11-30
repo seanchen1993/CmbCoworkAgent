@@ -2,14 +2,19 @@
 // Only path selection, confirmation and relaunch scheduling are substituted by the test.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
+import { access, mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, parse, relative } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
+import { setTimeout as delay } from "node:timers/promises"
 import { _electron } from "playwright"
+import {
+  assertDocumentOpens, assertThreadOpens, createDocument, createTestThread, seedHistoricalReceipt,
+  sourceSnapshot, storedImage
+} from "./storage-desktop-fixture.mjs"
 
 if (process.platform !== "win32") process.exit(0)
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -19,6 +24,8 @@ const archive = entry.match(/^(.+?\.asar)(?:[\\/]|$)/i)
 await access(archive?.[1] ?? entry)
 const fixture = await realpath(await mkdtemp(join(tmpdir(), "cmb-migration-desktop-")))
 const electron = process.env.CMB_STORAGE_TEST_ELECTRON || createRequire(import.meta.url)("electron")
+const execute = promisify(execFile)
+const imagePath = process.env.CMB_STORAGE_TEST_VHD_PATH
 const env = {}
 let desktop
 let externalTarget
@@ -40,16 +47,30 @@ try {
   const target = join(targetParent, "CmbCoworkAgentData")
   const profile = join(fixture, "electron")
   const report = join(fixture, "events.ndjson")
+  const choiceFile = join(fixture, "document-choice.txt")
+  const retrySignal = join(fixture, "disk-is-back")
   const main = join(fixture, "launch.cjs")
   await Promise.all([mkdir(source), mkdir(profile)])
   if (!externalTarget) await mkdir(targetParent)
-  const sameVolume =
-    (await stat(source, { bigint: true })).dev === (await stat(targetParent, { bigint: true })).dev
+  const device = async path => String((await stat(path, { bigint: true })).dev)
+  const sourceDevice = await device(source)
+  const targetDevice = await device(targetParent)
+  const sameVolume = sourceDevice === targetDevice
+  const sourceDrive = parse(source).root
+  const targetDrive = parse(target).root
+  if (imagePath) {
+    assert.ok(externalParent && !sameVolume, "A detached-volume test needs distinct volumes")
+    assert.equal(sourceDrive.toLowerCase(), (process.env.SystemDrive + "\\").toLowerCase())
+  }
   await writeFile(join(source, "existing-profile.txt"), "synthetic profile")
+  const fixtureUser = { sapId: "storage-fixture", ystId: "storage-fixture", userName: "Storage QA" }
+  await writeFile(join(source, "userinfo-models.json"), JSON.stringify(fixtureUser))
   Object.assign(env, {
     CMB_TASK_CARDS_MOCK: "1",
     CMB_TEST_ENTRY: entry,
     CMB_TEST_REPORT: report,
+    CMB_TEST_DOCUMENT_CHOICE: choiceFile,
+    CMB_TEST_RETRY_SIGNAL: retrySignal,
     CMB_TEST_DEST: targetParent,
     CMB_TEST_BROWSER_PROFILE: profile
   })
@@ -57,7 +78,7 @@ try {
     main,
     [
       'const { app, dialog } = require("electron")',
-      'const { appendFileSync } = require("node:fs")',
+      'const { appendFileSync, existsSync, readFileSync } = require("node:fs")',
       'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail])+"\\n")',
       'if (process.env.CMB_TEST_PHASE === "clean-restart") {',
       '  const { DatabaseSync } = require("node:sqlite"), path = require("node:path")',
@@ -72,8 +93,19 @@ try {
       'app.commandLine.appendSwitch("host-resolver-rules","MAP * ~NOTFOUND, EXCLUDE localhost")',
       'global.fetch = async () => { throw new Error("External fetch disabled for isolated storage smoke") }',
       'app.relaunch = () => note("relaunch")',
-      "dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[process.env.CMB_TEST_DEST] })",
-      'dialog.showMessageBox = async (...args) => { const o=args.at(-1); note("dialog",o.title+" "+o.message+" "+(o.detail||"")); if(o.buttons?.includes("重启并迁移")) return {response:o.buttons.indexOf("重启并迁移")}; if(o.buttons?.includes("退出")) { setTimeout(()=>app.exit(61),10); return {response:o.buttons.indexOf("退出")}; } return {response:o.cancelId ?? 0} }',
+      'app.on("browser-window-created", () => note("browser-window"))',
+      'dialog.showOpenDialog = async (...args) => ({ canceled:false, filePaths:[args.at(-1).title === "选择附件" ? readFileSync(process.env.CMB_TEST_DOCUMENT_CHOICE, "utf8") : process.env.CMB_TEST_DEST] })',
+      'dialog.showMessageBox = async (...args) => {',
+      '  const o = args.at(-1); note("dialog", o.title+" "+o.message+" "+(o.detail||""))',
+      '  if (process.env.CMB_TEST_PHASE === "offline" && o.title === "数据存储恢复") {',
+      '    note("recovery", {detail:o.detail, buttons:o.buttons})',
+      '    while (!existsSync(process.env.CMB_TEST_RETRY_SIGNAL)) await new Promise(resolve => setTimeout(resolve, 100))',
+      '    note("retry"); return {response: o.buttons.indexOf("重试")}',
+      '  }',
+      '  if (o.buttons?.includes("重启并迁移")) return {response:o.buttons.indexOf("重启并迁移")}',
+      '  if(o.buttons?.includes("退出")) return {response:o.buttons.indexOf("退出")}',
+      '  return {response:o.cancelId ?? 0}',
+      '}',
       "require(process.env.CMB_TEST_ENTRY)"
     ].join("\n")
   )
@@ -86,18 +118,35 @@ try {
       cwd: fixture,
       timeout: 90000
     })
-  desktop = await launchDesktop("old-desktop")
-  let window = await desktop.firstWindow({ timeout: 90000 })
-  await window.waitForFunction(() => !!window.api?.threads?.create)
-  const oldThread = await window.evaluate(
-    async ({ fixture }) => {
-      const row = await window.api.threads.create({ workspacePath: fixture })
-      const id = row.thread_id ?? row.id
-      if (!id) throw new Error("Thread IPC returned no ID")
-      return id
-    },
-    { fixture }
-  )
+  const open = async phase => {
+    desktop = await launchDesktop(phase)
+    await desktop.context().route("**/cowork/login-info", route =>
+      route.fulfill({ json: { returnCode: "SUC0000", body: fixtureUser } }))
+    const page = await desktop.firstWindow({ timeout: 90000 })
+    await page.getByRole("tablist", { name: "工作模式" }).waitFor({ timeout: 90000 })
+    return page
+  }
+  const quit = async () => {
+    const closed = desktop.waitForEvent("close", { timeout: 90000 })
+    await desktop.evaluate(({ app }) => { app.quit() })
+    await closed
+    desktop = undefined
+  }
+  const add = async (page, root, label, color) => {
+    const thread = await createTestThread(page, fixture, label, color)
+    thread.document = await createDocument(page, thread, root)
+    return thread
+  }
+  const check = async (page, root, thread, sent = false) => {
+    await assertThreadOpens(page, thread, sent)
+    await assertDocumentOpens(page, thread, root, choiceFile)
+  }
+  let window = await open("seed")
+  const historical = await add(window, source, "历史附件", "#950101")
+  await quit()
+  seedHistoricalReceipt(source, historical)
+  window = await open("old-desktop")
+  await check(window, source, historical, true)
   const phaseDone = desktop.waitForEvent("close", { timeout: 90000 })
   const moving = window
     .evaluate(() => window.api.storageManagement.move())
@@ -111,7 +160,7 @@ try {
     JSON.parse(await readFile(join(control, "migration.json"), "utf8")).phase,
     "prepared"
   )
-  await promisify(execFile)(electron, args, {
+  await execute(electron, args, {
     cwd: fixture,
     env: { ...env, CMB_TEST_PHASE: "maintenance" },
     windowsHide: true,
@@ -120,56 +169,139 @@ try {
   const record = JSON.parse(await readFile(join(control, "migration.json"), "utf8"))
   assert.equal(record.phase, "completed")
   assert.equal(record.target, target)
-  desktop = await launchDesktop("new-desktop")
-  window = await desktop.firstWindow({ timeout: 90000 })
-  await window.waitForFunction(() => !!window.api?.storageManagement?.state)
-  const observed = await window.evaluate(
-    async ({ oldThread, fixture }) => {
-      const state = await window.api.storageManagement.state()
-      const old = await window.api.threads.get(oldThread)
-      const fresh = await window.api.threads.create({ workspacePath: fixture })
-      return { state, old: old?.thread_id ?? old?.id, fresh: fresh.thread_id ?? fresh.id }
-    },
-    { oldThread, fixture }
-  )
-  assert.equal(observed.old, oldThread)
-  assert.ok(observed.fresh && observed.fresh !== oldThread)
-  assert.ok(Object.values(observed.state).includes(target))
-  const quit = desktop.waitForEvent("close", { timeout: 90000 })
-  await desktop.evaluate(({ app }) => { app.quit() })
-  await quit
+  const originalSnapshot = await sourceSnapshot(source)
+  const location = join(control, "location.json")
+  const locator = await readFile(location, "utf8")
+  assert.equal(JSON.parse(locator).root, target)
+  await storedImage(source, historical)
+  // Open the new desktop with the entire retired copy unavailable so neither the transcript
+  // nor either attachment reader can silently fall back to an identical original.
+  await rename(source, source + ".withheld")
+  try {
+    window = await open("new-desktop")
+    assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
+    await check(window, target, historical, true)
+    await assert.rejects(access(source), { code: "ENOENT" })
+  } finally {
+    await rename(source + ".withheld", source)
+  }
+  const beforeDisconnect = await add(window, target, "迁移后附件", "#1746b0")
+  await quit()
   const cleanReceipt = join(control, "clean-main-v1.json")
   assert.match(JSON.parse(await readFile(cleanReceipt, "utf8")), /^[a-f0-9]{64}$/)
-  desktop = await launchDesktop("clean-restart")
-  window = await desktop.firstWindow({ timeout: 90000 })
-  await window.waitForFunction(() => !!window.api?.threads?.get)
-  assert.equal(await window.evaluate(async id => {
-    const row = await window.api.threads.get(id)
-    return row?.thread_id ?? row?.id
-  }, observed.fresh), observed.fresh)
+  window = await open("clean-restart")
+  await check(window, target, beforeDisconnect)
   await assert.rejects(access(cleanReceipt), { code: "ENOENT" })
   assert.ok(!(await readFile(report, "utf8")).includes('"startup-full-check"'))
-  await desktop.close()
-  desktop = undefined
-  for (const [dir, present] of [
-    [source, false],
-    [target, true]
-  ]) {
+  await quit()
+  assert.equal(await sourceSnapshot(source), originalSnapshot)
+
+  const volumeAction = async action => {
+    if (imagePath) {
+      await execute("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", join(repo, "tests", "storage-test-volume.ps1"),
+        "-Action", action, "-ImagePath", imagePath, "-MountRoot", externalParent
+      ], { windowsHide: true, timeout: 120000 })
+    } else if (action === "Dismount") {
+      await rename(target, target + ".test-offline")
+    } else {
+      await rename(target + ".test-offline", target)
+    }
+  }
+  const offlineEvents = async () => {
+    const lines = (await readFile(report, "utf8")).trim().split("\n")
+    return lines.map(line => JSON.parse(line)).filter(([phase]) => phase === "offline")
+  }
+  await volumeAction("Dismount")
+  let offlineRun
+  try {
+    await assert.rejects(access(imagePath ? targetDrive : target), { code: "ENOENT" })
+    await access(join(source, "cmbcoworkagent.sqlite"))
+    offlineRun = execute(electron, args, {
+      cwd: fixture, env: { ...env, CMB_TEST_PHASE: "offline" }, windowsHide: true, timeout: 150000
+    })
+    // Poll for the actual production recovery dialog while the complete source copy is available.
+    const waitForRecovery = async () => {
+      const until = Date.now() + 90000
+      for (;;) {
+        const events = await offlineEvents()
+        assert.ok(!events.some(([, event]) => event === "browser-window"))
+        const recovery = events.find(([, event]) => event === "recovery")
+        if (recovery) {
+          assert.ok(recovery[2].detail.includes(target))
+          assert.ok(recovery[2].buttons.includes("重试"))
+          return
+        }
+        assert.ok(Date.now() < until, "Timed out waiting for target-offline recovery")
+        await delay(200)
+      }
+    }
+    await Promise.race([waitForRecovery(), offlineRun.then(() => {
+      throw new Error("Desktop exited before recovery")
+    })])
+    assert.equal(await sourceSnapshot(source), originalSnapshot)
+    assert.equal(await readFile(location, "utf8"), locator)
+  } finally {
+    try {
+      await volumeAction("Remount")
+    } finally {
+      await writeFile(retrySignal, "retry")
+      if (offlineRun) await offlineRun
+    }
+  }
+  const events = await offlineEvents()
+  assert.deepEqual(events.map(([, event]) => event), ["dialog", "recovery", "retry", "relaunch"])
+  assert.equal(await device(targetParent), targetDevice)
+  assert.equal(await readFile(location, "utf8"), locator)
+  window = await open("recovered-desktop")
+  assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
+  await check(window, target, historical, true)
+  await check(window, target, beforeDisconnect)
+  const afterReconnect = await add(window, target, "恢复后附件", "#075a24")
+  await quit()
+  window = await open("final-restart")
+  await check(window, target, afterReconnect)
+  await quit()
+
+  const finalSnapshot = await sourceSnapshot(source)
+  assert.equal(finalSnapshot, originalSnapshot, "The retired source tree was modified")
+  const all = [historical, beforeDisconnect, afterReconnect]
+  for (const item of all) {
+    const image = await storedImage(target, item)
+    if (item !== historical) {
+      await assert.rejects(access(join(source, relative(target, image))), { code: "ENOENT" })
+      await assert.rejects(access(join(source, item.document.directory)), { code: "ENOENT" })
+    }
+  }
+  for (const dir of [source, target]) {
     const db = new DatabaseSync(join(dir, "cmbcoworkagent.sqlite"), { readOnly: true })
     try {
-      assert.ok(db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(oldThread))
-      assert.equal(
-        !!db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(observed.fresh),
-        present
-      )
+      for (const thread of all) {
+        const present = dir === target || thread === historical
+        assert.equal(!!db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(thread.id), present)
+        assert.equal(!!db.prepare("SELECT 1 FROM thread_messages WHERE thread_id=? AND message_id=?")
+          .get(thread.id, thread.messageId), present)
+      }
     } finally {
       db.close()
     }
   }
-  console.log(
-    "PASS Windows old desktop → renderer migration IPC → isolated maintenance worker → new desktop. Historical thread read through production preload; new thread only in target. " +
-      (sameVolume ? "Same-volume fixture." : "Cross-volume fixture.")
-  )
+  const evidence = {
+    sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
+    historicalDataOpenedWithEntireOldRootUnavailable: true,
+    outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
+    recovery: events.map(([, event]) => event), sourceTreeBefore: originalSnapshot,
+    sourceTreeAfter: finalSnapshot,
+    threads: all.map(item => ({
+      id: item.id, messageId: item.messageId, imageSha256: item.attachmentSha256,
+      documentSha256: item.document.sha256, onlyInTarget: item !== historical
+    }))
+  }
+  if (process.env.CMB_STORAGE_TEST_EVIDENCE) {
+    await writeFile(process.env.CMB_STORAGE_TEST_EVIDENCE, JSON.stringify(evidence, null, 2))
+  }
+  console.log("PASS Windows desktop migration and target-offline recovery.", JSON.stringify(evidence))
 } catch (error) {
   console.error(error)
   try {
