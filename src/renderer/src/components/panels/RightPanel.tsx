@@ -1529,7 +1529,7 @@ export function RightPanel({
       replacePreviewExternalAuthorization(null)
       setPreviewPath(null)
       setTurnPreview({ request, workspace: workspacePath ?? null })
-      onRequestPreviewMode?.()
+      if (moduleMode !== "turn") onRequestPreviewMode?.()
       handleResourcePreviewRequestHandled()
       return
     }
@@ -1563,7 +1563,7 @@ export function RightPanel({
         : null
     )
     setPreviewReloadToken((v) => v + 1)
-    onRequestPreviewMode?.()
+    if (moduleMode !== "preview") onRequestPreviewMode?.()
     handleResourcePreviewRequestHandled()
   }, [
     currentThreadId,

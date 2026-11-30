@@ -63,6 +63,7 @@ export function ResourcePanelOverlay({
   const [browserUrl, setBrowserUrl] = useState<string | null>(null)
   const [inlinePreview, setInlinePreview] = useState<ResourcePanelInlinePreview | null>(null)
   const [filePreview, setFilePreview] = useState<OpenResourcePreviewDetail | null>(null)
+  const [filePreviewThreadId, setFilePreviewThreadId] = useState<string | null>(null)
   const latestPreviewIntent = useRef(0)
   const handlePreviewRequest = useCallback((request: OpenResourcePreviewDetail): void => {
     if (request.intentId <= latestPreviewIntent.current) return
@@ -78,7 +79,7 @@ export function ResourcePanelOverlay({
   const drawerInScope = drawerOwner === null || drawerFromSide ||
     (drawerOwner === activeThreadId && (mode !== "browser" || drawerOwner === browserRequestThreadId))
   const drawerVisible = open && drawerInScope
-  const overlayThreadId = drawerFromSide ? btwThreadId : activeThreadId
+  const overlayThreadId = drawerFromSide ? btwThreadId : (filePreviewThreadId ?? activeThreadId)
   const preview = drawerFromSide ? sidePreview : parentPreview
 
   const detachBrowser = useCallback(() => {
@@ -91,6 +92,7 @@ export function ResourcePanelOverlay({
     setOpen(false)
     setDrawerOwner(null)
     setFilePreview(null)
+    setFilePreviewThreadId(null)
     parentPreview.clear()
     sidePreview.clear()
     detachBrowser()
@@ -129,7 +131,11 @@ export function ResourcePanelOverlay({
     setMode(nextMode)
     setBrowserUrl(options?.browserUrl ?? null)
     setInlinePreview(options?.inlinePreview ?? null)
-    setFilePreview(options?.filePreview ? createOpenResourcePreviewDetail(options.filePreview) : null)
+    const nextFilePreview = options?.filePreview
+      ? createOpenResourcePreviewDetail(options.filePreview)
+      : null
+    setFilePreview(nextFilePreview)
+    setFilePreviewThreadId(nextFilePreview?.threadId ?? null)
     setOpen(true)
   }, [btwTabsVisible, close, detachBrowser, mode, setRightModule, standardRightPanelMounted])
   useEffect(() => onOpenResourcePanelOverlay((detail) => selectMode(detail.mode, detail)), [selectMode])
@@ -174,14 +180,25 @@ export function ResourcePanelOverlay({
           showSystemConstraints={renderedMainView === "harness"}
           resourcePreviewRequest={filePreview ?? preview.request}
           onResourcePreviewRequestHandled={() => {
-            setFilePreview(null)
+            // Keep an explicitly supplied overlay preview alive for the lifetime
+            // of the drawer. RightPanel stores the selected path locally after
+            // handling the request; clearing the parent request here races with
+            // mounting the panel for a different thread (notably from the
+            // requirement design page), leaving an open drawer with empty state.
             preview.clear()
           }}
           listenForResourcePreview={false}
           observeCompletedResources={
             !(btwTabsVisible && standardRightPanelMounted && overlayThreadId === activeThreadId)
           }
-          onRequestPreviewMode={() => setMode("preview")}
+          onRequestPreviewMode={() => {
+            // A file request has already selected preview mode and supplied the
+            // thread/path context. Running selectMode("preview") again would
+            // clear that context and make RightPanel reset the path it just
+            // accepted.
+            if (mode === "preview") return
+            setMode("preview")
+          }}
           onRequestWorkMode={close}
         />
       )}

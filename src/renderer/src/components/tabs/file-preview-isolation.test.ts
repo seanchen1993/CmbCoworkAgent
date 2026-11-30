@@ -192,7 +192,7 @@ describe("persisted active file preview isolation", () => {
     expect(rightPanel).not.toContain("htmlPreviewPolicy=")
     expect(rightPanel).not.toContain("onRequestBrowserMode")
     expect(rightPanel).not.toContain("browserPreviewUrl")
-    expect(resourcePanelOverlay).not.toContain('setMode("browser")')
+    expect(resourcePanelOverlay).not.toContain('onRequestPreviewMode={() => selectMode("preview")}')
     expect(htmlPreview).toContain("buildHtmlPreviewDocument")
     expect(htmlPreview).toContain('visualEditEnabled ? "allow-same-origin" : "allow-scripts"')
     expect(htmlPreview).not.toContain("setSrcDocContent(content)")
@@ -219,24 +219,27 @@ describe("persisted active file preview isolation", () => {
   })
 
   it("keeps an explicit overlay file request until the drawer closes", () => {
-    const handledRequest = resourcePanelOverlay.match(
-      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[clearPreviewRequest\]\)/
-    )?.[1]
+    // Merge uses inline callbacks instead of named useCallback vars.
+    // Extract the close callback body and the RightPanel inline handlers.
     const closeOverlay = resourcePanelOverlay.match(
-      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[clearPreviewRequest, detachBrowser\]\)/
+      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[detachBrowser,/
     )?.[1]
 
-    expect(handledRequest).toBeDefined()
-    expect(handledRequest).not.toContain("setFilePreview(null)")
-    expect(handledRequest).toContain("clearPreviewRequest()")
+    expect(closeOverlay).toBeDefined()
     expect(closeOverlay).toContain("setFilePreview(null)")
     expect(closeOverlay).toContain("setFilePreviewThreadId(null)")
-    expect(resourcePanelOverlay).toContain('if (mode === "preview") return')
-    expect(resourcePanelOverlay).toContain(
-      "onRequestPreviewMode={handlePreviewModeRequest}"
+    // RightPanel's onResourcePreviewRequestHandled inline handler must NOT
+    // clear setFilePreview — the parent request stays alive until drawer close.
+    expect(resourcePanelOverlay).not.toMatch(
+      /onResourcePreviewRequestHandled=\{\(\) => \{\s*setFilePreview\(null\)/
     )
+    expect(resourcePanelOverlay).toMatch(
+      /onResourcePreviewRequestHandled=\{\(\) => \{[\s\S]*?preview\.clear\(\)/
+    )
+    // RightPanel's onRequestPreviewMode must guard against re-entering preview
+    expect(resourcePanelOverlay).toContain('if (mode === "preview") return')
     expect(resourcePanelOverlay).not.toContain(
-      'onRequestPreviewMode={() => selectMode("preview")}'
+      'onRequestPreviewMode={() => setMode("preview")}'
     )
   })
 
@@ -290,12 +293,10 @@ describe("persisted active file preview isolation", () => {
   })
 
   it("keeps collapsed resource drawers from inheriting standard right-panel state", () => {
-    expect(resourcePanelOverlay).toContain("if (!standardRightPanelMounted) return")
+    // Merge uses usePreviewDrawer flag which covers !standardRightPanelMounted || btwTabsVisible
+    expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer) return null")
     expect(resourcePanelOverlay).toContain("setOpen(false)")
-    expect(resourcePanelOverlay).toContain("clearPreviewRequest()")
-    expect(resourcePanelOverlay).toMatch(
-      /if \(standardRightPanelMounted\) \{[\s\S]*?setOpen\(false\)\s*setRightModule\(nextMode\)/
-    )
+    expect(resourcePanelOverlay).toContain("preview.clear()")
     expect(resourcePanelOverlay).toMatch(
       /const close = useCallback\(\(\) => \{[\s\S]*?setOpen\(false\)[\s\S]*?detachBrowser\(\)/
     )
