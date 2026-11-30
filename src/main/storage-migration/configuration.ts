@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises"
-import { dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative } from "node:path"
+import { normalizeNativePathKey as panelProjectKey } from "../utils/native-path-key"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { isWithin, writeJsonAtomic } from "./filesystem"
 
@@ -65,12 +66,6 @@ function isConfig(name: string): boolean {
     configurations.has(path) ||
     /^(?:plugins|skills)\/.+\/(?:\.mcp\.json|plugin\.json|hooks\.json)$/.test(path)
   )
-}
-
-// The Git panel indexes by native path.resolve spelling, with case folded only on Windows.
-function panelProjectKey(path: string): string {
-  const key = resolve(path)
-  return process.platform === "win32" ? key.toLowerCase() : key
 }
 
 function migratePanelHistory(history: unknown, refs: Paths): Record<string, unknown> | undefined {

@@ -13,6 +13,8 @@ import {
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { migrateOperationalConfigs } from "./configuration"
+import { isAdoptionHistoryColumn, migrateAdoptionHistory } from "./adoption-history"
+import { migratePreviewSources } from "./preview-sources"
 import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
 import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
@@ -61,6 +63,8 @@ function projectKey(path: string): string {
 }
 
 interface ReferenceMap {
+  historyPath(value: string): string
+  previewPath(value: string): string | null
   path(input: string, key: string): string
   hasOldRoot(text: string): boolean
   renames: Map<string, string>
@@ -110,6 +114,18 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   return {
     renames,
     memories,
+    historyPath(value) {
+      // Event labels can outlive the workspace or file they describe. They carry no read grant.
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const name = relative(source, value)
+      return isManagedWorkspace(name) ? join(target, name) : value
+    },
+    previewPath(value) {
+      if (!isAbsolute(value)) return null
+      if (!isWithin(source, value)) return value
+      if (!files.has(folded(relative(source, value)))) return null
+      return this.path(value, "filePath")
+    },
     hasOldRoot(text) {
       const normalized = folded(text.replace(/\\+/g, "\\"))
       return normalized.includes(oldRoot)
@@ -453,13 +469,18 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
     }
     if (main) convertToolReceipts(db, refs)
     if (main) migrateImEventTargets(db, refs)
+    if (adoption) migrateAdoptionHistory(db, refs.historyPath)
+    if (main && tables.some((row) => row.name === "trusted_tool_file_preview_sources"))
+      migratePreviewSources(db, refs.previewPath.bind(refs))
     for (const table of tables) {
       const tableName = String(table.name)
+      if (main && tableName === "trusted_tool_file_preview_sources") continue
       if (tableName.startsWith("sqlite_") || /VIRTUAL TABLE|WITHOUT ROWID/i.test(String(table.sql)))
         continue
       const columns = db.prepare("PRAGMA table_info(" + quoteIdentifier(tableName) + ")").all()
       for (const column of columns) {
         const key = String(column.name)
+        if (adoption && isAdoptionHistoryColumn(tableName, key)) continue
         if (bot && tableName === "bot_tasks" && key === "prepared_input") continue
         if (skipArchiveFields.has(key) || !/TEXT|CHAR|CLOB/i.test(String(column.type))) continue
         const typed =
