@@ -2,7 +2,7 @@
 // Only path selection, confirmation and relaunch scheduling are substituted by the test.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, parse, relative } from "node:path"
@@ -27,6 +27,9 @@ const electron = process.env.CMB_STORAGE_TEST_ELECTRON || createRequire(import.m
 const execute = promisify(execFile)
 const imagePath = process.env.CMB_STORAGE_TEST_VHD_PATH
 const env = {}
+const started = Date.now()
+const progress = (stage, detail = {}) =>
+  console.log("[storage-e2e]", JSON.stringify({ seconds: (Date.now() - started) / 1000, stage, ...detail }))
 let desktop
 let externalTarget
 let externalParent
@@ -58,6 +61,7 @@ try {
   const sameVolume = sourceDevice === targetDevice
   const sourceDrive = parse(source).root
   const targetDrive = parse(target).root
+  progress("fixture", { source, target, sourceDevice, targetDevice })
   if (imagePath) {
     assert.ok(externalParent && !sameVolume, "A detached-volume test needs distinct volumes")
     assert.equal(sourceDrive.toLowerCase(), (process.env.SystemDrive + "\\").toLowerCase())
@@ -79,7 +83,18 @@ try {
     [
       'const { app, dialog } = require("electron")',
       'const { appendFileSync, existsSync, readFileSync } = require("node:fs")',
-      'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail])+"\\n")',
+      'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail, Date.now()])+"\\n")',
+      'if (["old-desktop", "maintenance"].includes(process.env.CMB_TEST_PHASE)) {',
+      '  require("node:diagnostics_channel").subscribe("child_process", ({ process: child }) => {',
+      '    child.once("spawn", () => {',
+      '      const exe = require("node:path").basename(child.spawnfile).toLowerCase()',
+      '      if (!["powershell.exe", "icacls.exe", "whoami.exe"].includes(exe)) return',
+      '      const began = Date.now(), id = child.pid',
+      '      note("child-start", { exe, id })',
+      '      child.once("exit", (code, signal) => note("child-exit", { exe, id, code, signal, ms: Date.now() - began }))',
+      '    })',
+      '  })',
+      '}',
       'if (process.env.CMB_TEST_PHASE === "clean-restart") {',
       '  const { DatabaseSync } = require("node:sqlite"), path = require("node:path")',
       '  const prepare = DatabaseSync.prototype.prepare',
@@ -102,7 +117,7 @@ try {
       '    while (!existsSync(process.env.CMB_TEST_RETRY_SIGNAL)) await new Promise(resolve => setTimeout(resolve, 100))',
       '    note("retry"); return {response: o.buttons.indexOf("重试")}',
       '  }',
-      '  if (o.buttons?.includes("重启并迁移")) return {response:o.buttons.indexOf("重启并迁移")}',
+      '  if (o.buttons?.includes("重启并迁移")) { note("move-confirmed"); return {response:o.buttons.indexOf("重启并迁移")} }',
       '  if(o.buttons?.includes("退出")) return {response:o.buttons.indexOf("退出")}',
       '  return {response:o.cancelId ?? 0}',
       '}',
@@ -119,11 +134,13 @@ try {
       timeout: 90000
     })
   const open = async phase => {
+    progress(phase + "/launch")
     desktop = await launchDesktop(phase)
     await desktop.context().route("**/cowork/login-info", route =>
       route.fulfill({ json: { returnCode: "SUC0000", body: fixtureUser } }))
     const page = await desktop.firstWindow({ timeout: 90000 })
     await page.getByRole("tablist", { name: "工作模式" }).waitFor({ timeout: 90000 })
+    progress(phase + "/ready")
     return page
   }
   const quit = async () => {
@@ -151,25 +168,94 @@ try {
   historical.text += '\n\n<attachment filename="' + historical.filename + '" media="image" slot="0" />'
   window = await open("old-desktop")
   await check(window, source, historical, true)
-  const phaseDone = desktop.waitForEvent("close", { timeout: 90000 })
-  const moving = window
-    .evaluate(() => window.api.storageManagement.move())
-    .catch((error) => {
-      if (!/closed|destroyed|renderer/i.test(String(error))) throw error
-    })
-  await Promise.race([phaseDone, moving.then(() => phaseDone)])
-  desktop = undefined
   const control = join(env.LOCALAPPDATA, "CmbCoworkAgent", "storage")
-  assert.equal(
-    JSON.parse(await readFile(join(control, "migration.json"), "utf8")).phase,
-    "prepared"
+  const journal = join(control, "migration.json")
+  let eventsSeen = 0
+  // Read only fixture metadata. Never log PowerShell command lines, environment or file contents.
+  const observe = async () => {
+    let phase = "absent"
+    try {
+      phase = JSON.parse(await readFile(journal, "utf8")).phase
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error
+    }
+    const stages = await readdir(targetParent)
+    const rows = (await readFile(report, "utf8")).split("\n").slice(0, -1)
+    for (const line of rows.slice(eventsSeen)) {
+      const [owner, event, detail, timestamp] = JSON.parse(line)
+      if ((owner === "old-desktop" || owner === "maintenance") &&
+        ["child-start", "child-exit", "move-confirmed", "relaunch"].includes(event)) {
+        progress(owner + "/" + event, { eventSeconds: (timestamp - started) / 1000,
+          ...(event.startsWith("child-") ? detail : {}) })
+      }
+    }
+    eventsSeen = rows.length
+    return { phase, stagePresent: stages.some(name => name.startsWith(".cmb-migration-")),
+      targetPresent: stages.includes("CmbCoworkAgentData") }
+  }
+  const waitForStage = async (stage, budgetMs, completed) => {
+    const start = Date.now()
+    let previous
+    let lastUpdate = start
+    for (;;) {
+      const state = await observe()
+      const signature = JSON.stringify(state)
+      const elapsed = Date.now() - start
+      if (previous !== signature || Date.now() - lastUpdate >= 20000) {
+        progress(stage, { ...state, elapsedMs: elapsed })
+        previous = signature
+        lastUpdate = Date.now()
+      }
+      if (completed(state)) {
+        progress(stage + "/done", { ...state, elapsedMs: elapsed })
+        return
+      }
+      if (elapsed >= budgetMs) throw new Error(stage + " timed out after " + elapsed + " ms: " + signature)
+      await delay(250)
+    }
+  }
+  let closed = false
+  desktop.once("close", () => { closed = true })
+  let ipcFinished = false
+  let ipcFailure
+  const moving = window.evaluate(() => window.api.storageManagement.move()).then(
+    () => { ipcFinished = true },
+    error => {
+      ipcFinished = true
+      if (!/Target (page|window).*clos|Execution context was destroyed|window (was|has been) destroyed/i.test(String(error))) {
+        ipcFailure = error
+      }
+    }
   )
-  await execute(electron, args, {
-    cwd: fixture,
-    env: { ...env, CMB_TEST_PHASE: "maintenance" },
-    windowsHide: true,
-    timeout: 120000
+  // Preparing performs real capacity, NTFS, ACL and source-database checks before it asks
+  // Electron to relaunch. Its budget is separate from the application's subsequent shutdown.
+  await waitForStage("desktop/prepare", 6 * 60000, state => {
+    if (ipcFailure) throw ipcFailure
+    if (state.phase === "prepared") return true
+    if (closed || ipcFinished) throw new Error("Move ended without a prepared migration journal")
+    return false
   })
+  await waitForStage("desktop/shutdown", 90000, () => {
+    if (ipcFailure) throw ipcFailure
+    return closed
+  })
+  await moving
+  desktop = undefined
+
+  let maintenanceFinished = false
+  let maintenanceFailure
+  const maintenance = execute(electron, args, {
+    cwd: fixture, env: { ...env, CMB_TEST_PHASE: "maintenance" }, windowsHide: true,
+    timeout: 7 * 60000
+  }).then(() => { maintenanceFinished = true }, error => {
+    maintenanceFailure = new Error("Maintenance process failed (code " + error.code +
+      ", signal " + error.signal + ", killed " + error.killed + ")")
+  })
+  await waitForStage("maintenance", 7 * 60000 + 5000, () => {
+    if (maintenanceFailure) throw maintenanceFailure
+    return maintenanceFinished
+  })
+  await maintenance
   const record = JSON.parse(await readFile(join(control, "migration.json"), "utf8"))
   assert.equal(record.phase, "completed")
   assert.equal(record.target, target)
@@ -230,11 +316,13 @@ try {
         resolve()
       }))
     }
+    progress(phase + "/dismount")
     await volumeAction("Dismount")
     let offlineRun
     try {
       const unreachable = imagePath ? targetDrive : target
       await assert.rejects(access(unreachable), { code: "ENOENT" })
+      progress(phase + "/target-unavailable")
       await access(join(source, "cmbcoworkagent.sqlite"))
       if (running) {
         // Data checked before removal was already committed in a previous process. Give the
@@ -270,6 +358,7 @@ try {
           if (recovery) {
             assert.ok(recovery[2].detail.includes(target))
             assert.ok(recovery[2].buttons.includes("重试"))
+            progress(phase + "/recovery-dialog")
             return
           }
           assert.ok(Date.now() < until, "Timed out waiting for target-offline recovery")
@@ -284,6 +373,7 @@ try {
     } finally {
       try {
         await volumeAction("Remount")
+        progress(phase + "/remounted")
       } finally {
         await writeFile(signal, "retry")
         if (offlineRun) await offlineRun
