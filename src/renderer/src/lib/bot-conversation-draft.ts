@@ -9,6 +9,7 @@ import type { useThreadContext } from "./thread-context"
 import { isThreadRetired } from "./store"
 import type { Thread } from "../types"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
+import { relocateManagedStoragePath, type RequirementStorageMove } from "../../../shared/requirement-storage-path"
 import { threadIncarnationKey } from "../../../shared/thread-incarnation"
 import { ownsParkedImageComposer } from "./image-outbox"
 import {
@@ -71,6 +72,73 @@ const ordinaryImageDraft = draftFields.extend({
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 
+function loadOrdinaryImageDraft(
+  id: string, incarnation: string, root: string, key: string, moves: RequirementStorageMove[]
+): ReturnType<typeof loadBotDraftRecord<z.infer<typeof ordinaryImageDraft>>> {
+  if (!moves.length) return loadBotDraftRecord(key, ordinaryImageDraft)
+  const relocate = (value: string) => relocateManagedStoragePath(value, moves)
+  const keyFor = (value: string) => normalizeGitWorkspacePathKey(relocate(value))
+  const origins = new Set<string>([key])
+  // The target and incarnation are supplied by the current thread, never by an old draft.
+  for (const move of moves) {
+    const target = normalizeGitWorkspacePathKey(move.target) + "/"
+    if (!root.startsWith(target)) continue
+    const tail = root.slice(target.length)
+    const tails = [tail]
+    if (move.legacyRequirementsPromoted && /^requirements(?:\/|$)/.test(tail)) {
+      tails.push("designworkbench/" + tail)
+    }
+    for (const name of tails) {
+      const old = normalizeGitWorkspacePathKey(move.source) + "/" + name
+      if (keyFor(old) === root) origins.add(ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([id, incarnation, old]))
+    }
+  }
+  const oldKeys: string[] = []
+  let chosenContent: string | undefined
+  let chosen: z.infer<typeof ordinaryImageDraft> | undefined
+  let modified = false
+  for (const candidate of origins) {
+    const record = loadBotDraftRecord(candidate, ordinaryImageDraft)
+    if (record.error) return record
+    if (!record.draft) continue
+    const draft = record.draft
+    const previous = JSON.stringify(draft)
+    for (const file of draft.attachments) {
+      file.filePath = relocate(file.filePath)
+      for (const image of attachmentImages(file)) {
+        if (keyFor(image.draftWorkspace ?? "") !== root) {
+          return { error: "图片草稿的工作区身份不一致，已保留原记录。" }
+        }
+        image.draftWorkspace = root
+      }
+    }
+    for (const file of draft.workspaceFiles ?? []) {
+      const path = relocate(file.absolutePath)
+      if (path !== file.absolutePath) file.absolutePath = path.replace(/\\/g, "/")
+      file.workspaceKey = keyFor(file.workspaceKey)
+    }
+    if (draft.skill) draft.skill.path = relocate(draft.skill.path)
+    const converted = JSON.stringify(draft)
+    if (chosenContent !== undefined && converted !== chosenContent) {
+      return { error: "在两个数据位置发现不同的会话草稿，已保留两份记录。" }
+    }
+    chosenContent = converted
+    chosen = draft
+    modified ||= converted !== previous
+    if (candidate !== key) oldKeys.push(candidate)
+  }
+  if (chosen && (modified || oldKeys.length)) {
+    const error = saveBotDraftRecord(key, chosen, ordinaryImageDraft, false)
+    if (error) return { error }
+    try {
+      for (const old of oldKeys) globalThis.localStorage.removeItem(old)
+    } catch {
+      return { error: "草稿已复制，旧草稿尚未清理，请重试。" }
+    }
+  }
+  return { draft: chosen }
+}
+
 /** Restore only user-selected image descriptors for this incarnation and workspace. */
 export function bindOrdinaryImageDraft(context: DraftContext,
   row: Pick<Thread, "thread_id" | "created_at" | "metadata">, workspace: string | null,
@@ -88,7 +156,8 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   return bindDraft(context, id, () => {
     let fromStorage = false
     const error = restoreDraft(context, id, () => {
-      const record = loadBotDraftRecord(key, ordinaryImageDraft)
+      const moves = typeof window !== "undefined" ? window.api?.storageManagement?.requirementMoves?.() ?? [] : []
+      const record = loadOrdinaryImageDraft(id, incarnation, root, key, moves)
       saved = Boolean(record.draft)
       fromStorage = saved
       return record

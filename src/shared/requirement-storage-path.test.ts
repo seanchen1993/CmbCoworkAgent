@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { relocateRequirementPath } from "./requirement-storage-path"
+import { relocateManagedStoragePath, relocateRequirementPath } from "./requirement-storage-path"
 
 describe("requirement storage references", () => {
   const root = "C:\\old",
@@ -16,6 +16,14 @@ describe("requirement storage references", () => {
     expect(resolve("C:/old/requirements/req-1778900000000-a93b61a2-title/other.html")).toBe(
       target + "\\requirements\\req-1778900000000-a93b61a2-title\\other.html"
     )
+  })
+  it("relocates the same managed parent workspaces as the main process", () => {
+    const promoted = [{ source: root, target, legacyRequirementsPromoted: true }]
+    for (const name of ["project-workspaces", "bots/workspaces", "requirements"]) {
+      expect(relocateManagedStoragePath(root + "/" + name, promoted)).toBe(target + "\\" + name.replace("/", "\\"))
+    }
+    expect(relocateManagedStoragePath(root + "/designworkbench/requirements", promoted)).toBe(target + "\\requirements")
+    expect(relocateManagedStoragePath(root + "/my-workspaces/doc.md", promoted)).toBe(root + "/my-workspaces/doc.md")
   })
   it("keeps externally owned checkouts, other requirements, traversal and URLs intact", () => {
     for (const path of [

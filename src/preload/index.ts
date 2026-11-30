@@ -606,9 +606,11 @@ async function invokeProjectAgent<T>(
   }
 }
 
+// Storage authority changes only across a full desktop relaunch.
+let currentRequirementMoves: import("../shared/requirement-storage-path").RequirementStorageMove[] | undefined
 const api = {
   storageManagement: {
-    requirementMoves: () => ipcRenderer.sendSync("storage:requirementMoves"),
+    requirementMoves: () => currentRequirementMoves ??= ipcRenderer.sendSync("storage:requirementMoves"),
     state: () => ipcRenderer.invoke("storage:state"),
     scan: () => ipcRenderer.invoke("storage:scan"),
     cancelScan: () => ipcRenderer.invoke("storage:cancelScan"),

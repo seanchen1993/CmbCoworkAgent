@@ -15,13 +15,17 @@ export function relocateRequirementPath(
   requirementId: string,
   moves: readonly RequirementStorageMove[]
 ): string {
-  if (
-    !moves.length ||
-    !/^[a-z]:[\\/]/i.test(path) ||
-    typeof requirementId !== "string" ||
-    !requirementId
-  )
-    return path
+  if (!requirementId) return path
+  return mapManagedPath(path, moves, requirementId)
+}
+
+/** The caller already owns the concrete thread or workspace. Only known managed directories follow a move. */
+export function relocateManagedStoragePath(path: string, moves: readonly RequirementStorageMove[]): string {
+  return mapManagedPath(path, moves)
+}
+
+function mapManagedPath(path: string, moves: readonly RequirementStorageMove[], requirementId?: string): string {
+  if (!moves.length || !/^[a-z]:[\\/]/i.test(path)) return path
   const normalized = path.replace(/\\/g, "/")
   const key = normalized.toLowerCase()
   let origin: RequirementStorageMove | undefined
@@ -48,16 +52,21 @@ export function relocateRequirementPath(
   const match = /^(designworkbench\/)?requirements\/([^/]+)(?:\/|$)/i.exec(rest)
   if (match) {
     const name = match[2].toLowerCase()
-    const id = requirementId.toLowerCase()
+    const id = requirementId?.toLowerCase()
     // A requirement may use a previously generated requirement's prototype as its HTML.
     if (
-      name !== id &&
+      id && name !== id &&
       !name.startsWith(id + "-") &&
       name !== "imported-html" &&
       !/^req-\d{13}-[a-f0-9]{8}(?:-|$)/.test(name)
     )
       return path
     if (match[1] && origin.legacyRequirementsPromoted) rest = rest.slice(match[1].length)
-  } else if (!otherWorkspace.test(rest)) return path
+  } else if (!requirementId && /^(?:designworkbench\/)?requirements$/i.test(rest)) {
+    if (origin.legacyRequirementsPromoted) rest = "requirements"
+  } else if (
+    !otherWorkspace.test(rest) &&
+    (requirementId || !/^(?:project-workspaces$|bots\/workspaces$|(?:skills|plugins)\/)/i.test(rest))
+  ) return path
   return origin.target + "\\" + rest.replace(/\//g, "\\")
 }
