@@ -4,7 +4,8 @@ import { inspectImageRequest } from "../models/image-request"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
-import { getSideThreadLifetimeSignal } from "../ipc/btw-chat"
+import { getSideThreadContext, getSideThreadLifetimeSignal } from "../ipc/btw-chat"
+import { createSideConversationMiddleware } from "./side-conversation-context"
 import { BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
 import { createForegroundWorkBudgetMiddleware, type ForegroundWorkBudget } from "./foreground-work-budget"
 import {
@@ -7484,9 +7485,13 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     ? resolvedProjectContextPrompt
     : combinedAgentsPrompt
 
+  const inheritedSideContext = getSideThreadContext(threadId)
   const agent = createDeepAgent({
     middleware: [
       ...(traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : []),
+      ...(inheritedSideContext?.length
+        ? [createSideConversationMiddleware(inheritedSideContext, mainModelInputBudget)]
+        : []),
       ...(options.mainMiddleware ?? [])
     ],
     subagentLifecycleMiddleware: options.subagentLifecycle

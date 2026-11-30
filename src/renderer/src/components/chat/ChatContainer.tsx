@@ -3823,7 +3823,8 @@ export function ChatContainer({
   const toolDerivationProjection = threadProjectionRuntime.projectToolDerivationMessages(
     displayMessages,
     displayMessageProjection.changedMessages,
-    displayMessagesStructureVersion
+    displayMessagesStructureVersion,
+    replayAliases.size ? replayAliases : undefined
   )
   const toolDerivationMessages = toolDerivationProjection.messages
   const resolveDisplayMessageId = useCallback(

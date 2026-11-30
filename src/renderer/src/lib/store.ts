@@ -1616,7 +1616,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const deletedIds = new Set(threadIds)
     if (deletedIds.size === 0) return
     set((state) => {
-      const threads = state.threads.filter((thread) => !deletedIds.has(thread.thread_id))
+      const touchesDirectory = [...deletedIds].some((id) => !isBtwThreadId(id))
+      const threads = touchesDirectory
+        ? state.threads.filter((thread) => !deletedIds.has(thread.thread_id))
+        : state.threads
       const directoryChanged = threads.length !== state.threads.length
       let sideThreads: Map<string, Thread> | undefined
       for (const id of deletedIds) {
@@ -1675,6 +1678,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   updateThread: async (threadId: string, updates: Partial<Thread>) => {
     if (isThreadDeletionPending(threadId)) return
+    if (isBtwThreadId(threadId)) {
+      const updated = await window.api.threads.update(threadId, updates)
+      if (get().sideThreads.has(threadId)) get().addThreadSummary(updated)
+      return
+    }
     markThreadDirectoryMutation(threadId)
     const updated = await window.api.threads.update(threadId, updates)
     if (isThreadDeletionPending(threadId)) return
@@ -1688,6 +1696,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   patchThreadMetadata: async (threadId: string, patch: ThreadMetadataPatch) => {
+    if (isBtwThreadId(threadId)) {
+      if (isThreadDeletionPending(threadId)) return
+      const updated = await window.api.threads.patchMetadata(threadId, patch)
+      if (get().sideThreads.has(threadId)) get().addThreadSummary(updated)
+      return
+    }
     markThreadDirectoryMutation(threadId)
     const updated = await window.api.threads.patchMetadata(threadId, patch)
     set((state) => {

@@ -3,6 +3,15 @@ import type { DesignUrlImportApi } from "../shared/design-url-import"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
 import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
+import type {
+  GitBranchKind,
+  GitCurrentBranchResult,
+  GitBranchListResult,
+  GitBranchMenuCursor,
+  GitBranchMenuPage,
+  GitBranchMenuResult,
+  GitBranchMutationResult
+} from "../shared/git-branches"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type { PersonalEfficiencyExportOptions } from "../shared/personal-efficiency-export"
 import type {
@@ -3584,20 +3593,23 @@ interface CustomAPI {
       snapshot?: string,
       forDialog?: true
     ) => Promise<GitGraphPage>
-    currentBranch: (cwd?: string) => Promise<{
-      isGitRepo: boolean
-      branch: string | null
-      isWorktree: boolean
-      isMultiRepo?: boolean
-      repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      error?: string
-    }>
+    currentBranch: (cwd?: string, forSwitcher?: true) => Promise<GitCurrentBranchResult>
+    cancelBranchProbe: () => Promise<void>
+    readBranchHead: (gitDir: string) => Promise<string | null | undefined>
+    cancelBranchHead: () => Promise<void>
+    cancelBranchList: () => Promise<void>
     listBranches: (
       cwd?: string,
       options?: { refreshRemote?: boolean }
-    ) => Promise<{ success: boolean; branches: string[]; error?: string }>
-    switchBranch: (branch: string, cwd?: string) => Promise<{ success: boolean; error?: string }>
-    createBranch: (branch: string, cwd?: string) => Promise<{ success: boolean; error?: string }>
+    ) => Promise<GitBranchListResult>
+    listBranchMenu: (
+      cwd?: string,
+      options?: { refreshRemote?: boolean; paged?: true }
+    ) => Promise<GitBranchMenuResult>
+    readBranchMenuPage: (cursor: GitBranchMenuCursor) => Promise<GitBranchMenuPage>
+    getChangedFileCount: (cwd?: string, branch?: string | null) => Promise<number>
+    switchBranch: (branch: string, cwd?: string, kind?: GitBranchKind) => Promise<GitBranchMutationResult>
+    createBranch: (branch: string, cwd?: string) => Promise<GitBranchMutationResult>
   }
   gitPanel: {
     getCommitHistory: (threadId: string, options?: GitPanelOperationOptions) => Promise<{

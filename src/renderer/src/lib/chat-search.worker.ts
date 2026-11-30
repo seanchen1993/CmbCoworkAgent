@@ -5,17 +5,23 @@ import {
   type ProjectedChatSearchSegment
 } from "../../../shared/chat-search-index"
 import { CHAT_SEARCH_INPUT_LIMIT } from "../../../shared/chat-search-plan"
-import type { ChatSearchSourceSegment, ChatSearchLocation } from "../../../shared/chat-search-types"
+import type {
+  ChatSearchLocation,
+  ChatSearchPlan,
+  ChatSearchSourceSegment
+} from "../../../shared/chat-search-types"
+
+type SearchPlanOptions = Pick<
+  ChatSearchPlan,
+  "role" | "sideUserContent" | "stripThink" | "cleanAttachments"
+>
 
 type Request =
   | {
       type: "begin"
       requestId: number
       id: number
-      role: string
-      stripThink?: boolean
-      cleanAttachments?: boolean
-    }
+    } & SearchPlanOptions
   | {
       type: "part"
       requestId: number
@@ -39,13 +45,10 @@ const forget = (id: number): void => {
 }
 let pending: {
   id: number
-  role: string
-  stripThink?: boolean
-  cleanAttachments?: boolean
   units: number
   segments: ChatSearchSourceSegment[]
   parts: string[]
-} | null = null
+} & SearchPlanOptions | null = null
 
 self.onmessage = (event: MessageEvent<Request>): void => {
   const request = event.data
@@ -54,6 +57,7 @@ self.onmessage = (event: MessageEvent<Request>): void => {
       pending = {
         id: request.id,
         role: request.role,
+        sideUserContent: request.sideUserContent,
         stripThink: request.stripThink,
         cleanAttachments: request.cleanAttachments,
         units: 0,
@@ -79,6 +83,7 @@ self.onmessage = (event: MessageEvent<Request>): void => {
       if (!pending || pending.parts.length) throw new Error("Incomplete search document")
       const plan = {
         role: pending.role,
+        sideUserContent: pending.sideUserContent,
         stripThink: pending.stripThink,
         cleanAttachments: pending.cleanAttachments,
         truncated: false,

@@ -324,7 +324,11 @@ export function MarkdownPreview({
       ...(botDelivery ? BOT_DELIVERY_MARKDOWN_COMPONENTS : MARKDOWN_COMPONENTS),
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       a({ node: _node, href, children }) {
-        if (isExternalHref(href)) return <a href={href}>{children}</a>
+        if (isExternalHref(href)) {
+          return botDelivery
+            ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+            : <a href={href}>{children}</a>
+        }
         const resolvedPath = href && path ? resolveMarkdownImagePath(path, href, nativeImagePaths) : null
         if (resolvedPath && /\.html?$/i.test(stripQueryAndHash(resolvedPath)) && readHtmlFile) {
           return <MarkdownHtml path={resolvedPath} label={children} readHtmlFile={readHtmlFile} />

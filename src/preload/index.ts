@@ -2,6 +2,15 @@ import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../sha
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
 import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
+import type {
+  GitBranchKind,
+  GitCurrentBranchResult,
+  GitBranchListResult,
+  GitBranchMenuCursor,
+  GitBranchMenuPage,
+  GitBranchMenuResult,
+  GitBranchMutationResult
+} from "../shared/git-branches"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type { DesignUrlImportApi } from "../shared/design-url-import"
 import type { DesignSessionApi, DesignSessionChange, DesignSessionSnapshot } from "../shared/managed-design-session"
@@ -5529,46 +5538,44 @@ const api = {
       forDialog?: true
     ): Promise<GitGraphPage> =>
       ipcRenderer.invoke("git:getCommitGraph", { cwd, skip, snapshot, forDialog }),
-    currentBranch: (
-      cwd?: string
-    ): Promise<{
-      isGitRepo: boolean
-      branch: string | null
-      isWorktree: boolean
-      isMultiRepo?: boolean
-      repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      error?: string
-    }> =>
-      ipcRenderer.invoke("git:currentBranch", cwd) as Promise<{
-        isGitRepo: boolean
-        branch: string | null
-        isWorktree: boolean
-        isMultiRepo?: boolean
-        repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-        error?: string
-      }>,
+    currentBranch: (cwd?: string, forSwitcher?: true): Promise<GitCurrentBranchResult> =>
+      ipcRenderer.invoke("git:currentBranch", cwd, forSwitcher),
+    cancelBranchProbe: (): Promise<void> => ipcRenderer.invoke("git:cancelBranchProbe"),
+    readBranchHead: (gitDir: string): Promise<string | null | undefined> =>
+      ipcRenderer.invoke("git:readBranchHead", gitDir),
+    cancelBranchHead: (): Promise<void> => ipcRenderer.invoke("git:cancelBranchHead"),
+    cancelBranchList: (): Promise<void> => ipcRenderer.invoke("git:cancelBranchList"),
     listBranches: (
       cwd?: string,
       options?: { refreshRemote?: boolean }
-    ): Promise<{ success: boolean; branches: string[]; error?: string }> =>
+    ): Promise<GitBranchListResult> =>
       ipcRenderer.invoke("git:listBranches", {
         cwd,
-        refreshRemote: Boolean(options?.refreshRemote)
-      }) as Promise<{
-        success: boolean
-        branches: string[]
-        error?: string
-      }>,
-    switchBranch: (branch: string, cwd?: string): Promise<{ success: boolean; error?: string }> =>
-      ipcRenderer.invoke("git:switchBranch", { branch, cwd }) as Promise<{
-        success: boolean
-        error?: string
-      }>,
-    createBranch: (branch: string, cwd?: string): Promise<{ success: boolean; error?: string }> =>
-      ipcRenderer.invoke("git:createBranch", { branch, cwd }) as Promise<{
-        success: boolean
-        error?: string
-      }>
+        refreshRemote: Boolean(options?.refreshRemote),
+        forBranchMenu: true
+      }),
+    listBranchMenu: (
+      cwd?: string,
+      options?: { refreshRemote?: boolean; paged?: true }
+    ): Promise<GitBranchMenuResult> =>
+      ipcRenderer.invoke("git:listBranches", {
+        cwd,
+        refreshRemote: Boolean(options?.refreshRemote),
+        forBranchMenu: true,
+        format: "menu",
+        paged: options?.paged
+      }),
+    readBranchMenuPage: (cursor: GitBranchMenuCursor): Promise<GitBranchMenuPage> =>
+      ipcRenderer.invoke("git:readBranchMenuPage", cursor),
+    getChangedFileCount: (cwd?: string, branch?: string | null): Promise<number> =>
+      ipcRenderer.invoke("git:getChangedFileCount", cwd, branch),
+    switchBranch: (
+      branch: string,
+      cwd?: string,
+      kind?: GitBranchKind
+    ): Promise<GitBranchMutationResult> => ipcRenderer.invoke("git:switchBranch", { branch, cwd, kind }),
+    createBranch: (branch: string, cwd?: string): Promise<GitBranchMutationResult> =>
+      ipcRenderer.invoke("git:createBranch", { branch, cwd })
   }
 }
 
