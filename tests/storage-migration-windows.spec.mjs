@@ -433,9 +433,11 @@ try {
     }
   }
   let sourceRequestDigest
+  const openReadOnly = path => new DatabaseSync("file:" +
+    encodeURIComponent(toNamespacedPath(path)) + "?vfs=win32-longpath&immutable=1", { readOnly: true })
   for (const dir of [source, target]) {
-    const uri = "file:" + encodeURIComponent(toNamespacedPath(join(dir, "cmbcoworkagent.sqlite")))
-    const db = new DatabaseSync(uri + "?vfs=win32-longpath", { readOnly: true })
+    const db = openReadOnly(join(dir, "cmbcoworkagent.sqlite"))
+    const bots = openReadOnly(join(dir, "bots", "control.sqlite"))
     try {
       const row = db.prepare("SELECT request_digest, images_json FROM chat_image_messages WHERE thread_id=? AND message_id=?")
         .get(historical.id, historical.messageId)
@@ -456,7 +458,7 @@ try {
         assert.equal(!!db.prepare("SELECT 1 FROM thread_messages WHERE thread_id=? AND message_id=?")
           .get(thread.id, thread.messageId), present)
         const doc = thread.document
-        const input = db.prepare("SELECT payload FROM bot_input_files WHERE bot_id=? AND id=?")
+        const input = bots.prepare("SELECT payload FROM bot_input_files WHERE bot_id=? AND id=?")
           .get(doc.botId, doc.inputId)
         assert.equal(Boolean(input), present)
         if (input) {
@@ -468,6 +470,7 @@ try {
         }
       }
     } finally {
+      bots.close()
       db.close()
     }
   }

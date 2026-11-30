@@ -527,6 +527,33 @@ describe("offline storage migration", () => {
     expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("edit during publication")
   }, 60000)
 
+  it.each(["before target verification", "after target verification"])(
+    "refuses to publish a target missing a historical image %s",
+    async (when) => {
+      const image = join("chat-images", "saved.webp")
+      await mkdir(join(state.source, "chat-images"))
+      await writeFile(join(state.source, image), "saved image")
+      const move = await prepareStorageMigration(parent)
+      const target = move.target!
+      const original = filesystem.scanStorageTree
+      const scan = vi.spyOn(filesystem, "scanStorageTree").mockImplementation(async (...args) => {
+        const tree = await original(...args)
+        const trigger = when === "before target verification" ? state.source : target
+        if (args[0] === trigger && getStorageMigrationStatus().phase === "committing")
+          await rm(join(target, image), { force: true })
+        return tree
+      })
+      try {
+        await expect(runPendingStorageMigration()).rejects.toThrow("目标数据")
+        expect(state.active).toBe(state.source)
+      } finally {
+        scan.mockRestore()
+      }
+      await cancelStorageMigration()
+      expect(await readFile(join(state.source, image), "utf8")).toBe("saved image")
+    }, 60000
+  )
+
   it("resumes interrupted cancellation without publishing or stranding the selected target", async () => {
     await prepareStorageMigration(parent)
     await expect(

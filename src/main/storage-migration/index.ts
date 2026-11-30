@@ -408,12 +408,17 @@ async function copyAndValidate(
   await save(j)
 }
 
-// Git writes to the control-volume spool until publication. Hash the old source before
-// closing Git admission and watch for ordinary workspace edits across the final replay.
-function watchPublicationSource(root: string) {
+// Hash outside Git admission and monitor ordinary edits until the synchronous locator switch.
+// Target Git events have their own receipt: replay may legitimately add or promote entries.
+function watchPublicationTree(root: string, side: "source" | "target", signal: AbortSignal) {
   let changed = false
-  const watcher = watch(root, { recursive: true }, (_event, name) => {
+  let gitRevision = 0
+  const watcher = watch(root, { recursive: true, signal }, (_event, name) => {
     if (name) {
+      if (side === "target" && isGitHistory(name)) {
+        gitRevision++
+        return
+      }
       for (let path = join(root, name); path !== root; path = dirname(path)) {
         if (keepAtSource(root, path)) return
         if (dirname(path) === path) break
@@ -421,12 +426,19 @@ function watchPublicationSource(root: string) {
     }
     changed = true
   })
-  watcher.on("error", () => { changed = true })
+  watcher.on("error", () => {
+    changed = true
+  })
   return {
-    assertUnchanged() {
-      if (changed) throw new Error("发布前源数据发生变化，请撤回迁移、关闭外部写入后重试")
+    get gitRevision() {
+      return gitRevision
     },
-    close: () => watcher.close()
+    assertUnchanged(verifiedGitRevision = gitRevision) {
+      if (changed || verifiedGitRevision !== gitRevision) {
+        const label = side === "source" ? "源数据" : "目标数据"
+        throw new Error("发布前" + label + "发生变化，请关闭外部写入后重试")
+      }
+    }
   }
 }
 
@@ -434,7 +446,7 @@ async function finishCommit(
   j: Journal,
   recovering: boolean,
   inspection: WindowsStorageInspection,
-  sourceWatch?: ReturnType<typeof watchPublicationSource>
+  watchSignal: AbortSignal
 ): Promise<void> {
   if (!j.payloadId) throw new Error("目标数据集身份缺失")
   if (relative(getActiveRootForMigration(), j.target)) assertOutsideInstallation(j.target)
@@ -446,8 +458,13 @@ async function finishCommit(
     await rename(payloadPath(j), j.target)
   }
   if ((await directoryIdentity(j.target)) !== j.payloadId) throw new Error("目标目录已被替换")
+  // Arm only after rename. Rechecking the published bytes covers the interval since staging.
+  const targetWatch = watchPublicationTree(j.target, "target", watchSignal)
   const frozen = await readReceiptData(j)
-  if (!relative(getActiveRootForMigration(), j.source)) {
+  const sourceWatch = !relative(getActiveRootForMigration(), j.source)
+    ? watchPublicationTree(j.source, "source", watchSignal)
+    : undefined
+  if (sourceWatch) {
     await assertSource(j)
     // Old receipts and ordinary stream hashes cannot prove the source has no NTFS ADS.
     // This also covers a stream added during validation or before a commit-stage restart.
@@ -459,15 +476,15 @@ async function finishCommit(
       throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
     }
   }
-  if (recovering) {
-    const other = await scanStorageTree(
-      j.target,
-      undefined,
-      (name) => name !== join("git-hooks", "events")
-    )
-    if (j.publishedHash !== nonEventContentSignature(other))
-      throw new Error("恢复校验发现目标数据缺失或改变；未放行业务写入")
-  }
+  let verifiedGitRevision = targetWatch.gitRevision
+  // A recovered live route can still write Git history. Its scan waits for admission to close.
+  const publishedTree = await scanStorageTree(
+    j.target,
+    undefined,
+    recovering ? (name) => name !== join("git-hooks", "events") : undefined
+  )
+  if (j.publishedHash !== nonEventContentSignature(publishedTree))
+    throw new Error("发布校验发现目标数据缺失或改变，未放行业务写入")
   const locator = getStorageLocation()
   const published = !relative(locator.root, j.target)
   if (
@@ -479,6 +496,7 @@ async function finishCommit(
     throw new Error("目标定位记录与 Git 迁移事务不符")
   const publish = () => {
     sourceWatch?.assertUnchanged()
+    targetWatch.assertUnchanged(verifiedGitRevision)
     commitStorageRoot(j.source, j.target, j.id)
   }
   await finishStorageGitBarrier(j.target, publish, {
@@ -496,16 +514,22 @@ async function finishCommit(
         }
       : undefined,
     verify: async (replay) => {
-      const checkGit = recovering || replay.directories.size > 0 || replay.items.size > 0
       if (frozen.targetReadOnly !== undefined) {
         const observed = await inspection.assertTree(j.target)
         // A legitimate Git promotion can change a pending file's name. The frozen
         // Git verifier below follows that specific move and checks its ReadOnly bit.
-        const included = (name: string) => !checkGit || !isGitHistory(name)
+        const included = (name: string) => !isGitHistory(name)
         assertReadOnlyFiles(frozen.targetReadOnly.filter(included), observed.filter(included))
       }
-      if (!checkGit) return
-      const published = await scanStorageTree(j.target, undefined, isGitHistory)
+      const rescanGit =
+        recovering ||
+        replay.directories.size > 0 ||
+        replay.items.size > 0 ||
+        targetWatch.gitRevision !== verifiedGitRevision
+      verifiedGitRevision = targetWatch.gitRevision
+      const published = rescanGit
+        ? await scanStorageTree(j.target, undefined, isGitHistory)
+        : publishedTree
       const receipt = j.replayHash ? await readGitReplayReceipt(stagePath(j), j.replayHash) : frozen
       await verifyFrozenGitHistory(
         j.source,
@@ -521,6 +545,7 @@ async function finishCommit(
         j.replayHash = await saveGitReplayReceipt(stagePath(j), j.target, published)
         await save(j)
       }
+      if ((await directoryIdentity(j.target)) !== j.payloadId) throw new Error("目标目录已被替换")
     }
   })
   j.phase = "completed"
@@ -555,6 +580,7 @@ export async function runPendingStorageMigration(
     const j = readJournal()
     if (!j || !openPhases.has(j.phase)) return
     const inspection = new WindowsStorageInspection()
+    const publicationWatch = new AbortController()
     try {
       delete j.error
       if (j.phase === "cancelling") {
@@ -566,14 +592,7 @@ export async function runPendingStorageMigration(
       assertMigrationTargetPlacement(j.source, j.target)
       if (!recovering) await copyAndValidate(j, inspection, signal, progress)
       progress?.("正在提交已校验的数据位置并恢复 Git 写入")
-      const sourceWatch = relative(getActiveRootForMigration(), j.target)
-        ? watchPublicationSource(j.source)
-        : undefined
-      try {
-        await finishCommit(j, recovering, inspection, sourceWatch)
-      } finally {
-        sourceWatch?.close()
-      }
+      await finishCommit(j, recovering, inspection, publicationWatch.signal)
     } catch (error) {
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
       const failure =
@@ -586,6 +605,7 @@ export async function runPendingStorageMigration(
       await save(j)
       throw failure
     } finally {
+      publicationWatch.abort()
       inspection.close()
     }
   })

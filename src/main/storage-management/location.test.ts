@@ -120,6 +120,26 @@ describe("Windows storage authority", () => {
     vi.stubEnv("CMB_COWORK_AGENT_HOME", join(temp, "independent"))
     expect(getStorageLocation().managedMoves).toBeUndefined()
   })
+  it("refuses to reconstruct a nested destination from an older completed receipt", async () => {
+    await prepareTarget()
+    commitStorageRoot(source, target, randomUUID())
+    const nested = join(source, "CmbCoworkAgentData")
+    await mkdir(nested)
+    for (const name of [DATASET_MARKER, "cmbcoworkagent.sqlite"])
+      await writeFile(join(nested, name), await readFile(join(target, name)))
+    const control = getStorageControlDir()
+    const pointer = join(control, "location.json")
+    const active = JSON.parse(await readFile(pointer, "utf8"))
+    const { directoryIdentity } = await import("../storage-migration/filesystem")
+    await writeFile(join(control, "migration.json"), JSON.stringify({
+      version: 1, id: randomUUID(), datasetId: active.datasetId, generation: active.generation,
+      source: target, target: nested, phase: "completed", sourceId: active.rootIdentity,
+      payloadId: await directoryIdentity(nested)
+    }))
+    await writeFile(pointer, "{")
+    expect(() => repairStorageLocation(nested)).toThrow("旧副本目录重叠")
+    expect(await readFile(pointer, "utf8")).toBe("{")
+  })
   it("opens existing default profiles without mutating or claiming them", async () => {
     expect(getStorageLocation()).toMatchObject({ root: source, source: "default", generation: 0 })
     await expect(readFile(join(source, DATASET_MARKER))).rejects.toMatchObject({ code: "ENOENT" })
