@@ -462,7 +462,10 @@ function App(): React.JSX.Element {
     (state) => renderedThreadId !== null && state.selected[renderedThreadId] === BTW_LAUNCHER_TAB
   )
   const showBtw = desktopBtw && rightModule === "btw" && (hasBtw || hasBtwLauncher)
-  const panelModule: Exclude<typeof rightModule, "btw"> = rightModule === "btw"
+  // A mounted auxiliary conversation owns the right panel. Keep the work panel
+  // alive but hidden in `btw` mode so it cannot consume the chat pane's height.
+  // Fall back to work only when there is no auxiliary surface to render.
+  const panelModule = rightModule === "btw" && (!showBtw || renderedMainView !== "thread")
     ? "work"
     : rightModule
   const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
