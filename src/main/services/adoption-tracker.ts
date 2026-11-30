@@ -41,7 +41,7 @@ import {
   resolve as resolvePath,
   sep
 } from "path"
-import { createHash, randomUUID } from "crypto"
+import { randomUUID } from "crypto"
 import { execFile } from "child_process"
 import { promisify } from "util"
 import { gzipSync, gunzipSync } from "zlib"

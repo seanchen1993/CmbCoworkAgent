@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { isAbsolute, relative, resolve as resolvePath } from "node:path"
 import { promisify } from "node:util"
@@ -6,6 +7,10 @@ import { HOOK_NAMES, type HookName } from "./git-hook-wrapper"
 
 const execFileAsync = promisify(execFile)
 export const GIT_EXEC_TIMEOUT_MS = 10_000
+
+export function gitHookRepoKey(gitRoot: string): string {
+  return createHash("sha1").update(gitRoot.trim().replace(/\\/g, "/").toLowerCase()).digest("hex")
+}
 
 interface GitContext {
   gitRoot: string

@@ -18,9 +18,12 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path"
 import { SQLITE_RECOVERY_SUFFIXES } from "../db/sqlite-recovery-family"
 
+import { assertOutsideInstallation } from "./installation-paths"
+
 export const DATASET_MARKER = ".cmb-storage-dataset-v1.json"
 
 export interface StorageLocation {
+  initialMainEnrolled?: true | "existing"
   root: string
   source: "environment" | "default" | "selection"
   datasetId?: string
@@ -30,6 +33,7 @@ export interface StorageLocation {
 }
 
 interface LocationRecord {
+  initialMainEnrolled?: true | "existing"
   version: 1
   datasetId: string
   generation: number
@@ -128,6 +132,9 @@ function parseRecord(raw: string): LocationRecord {
     !Array.isArray(row.retiredRoots) ||
     !row.retiredRoots.every(validRoot) ||
     (row.lastTransactionId !== undefined && typeof row.lastTransactionId !== "string") ||
+    (row.initialMainEnrolled !== undefined &&
+      row.initialMainEnrolled !== true &&
+      row.initialMainEnrolled !== "existing") ||
     (row.generation > 1 && !row.lastTransactionId?.trim())
   ) {
     throw new Error("存储定位记录损坏或所用版本过新。")
@@ -147,6 +154,7 @@ function readRecord(): LocationRecord | undefined {
         record.generation !== acknowledged.generation ||
         record.datasetId !== acknowledged.datasetId ||
         record.lastTransactionId !== acknowledged.lastTransactionId ||
+        record.initialMainEnrolled !== acknowledged.initialMainEnrolled ||
         !equalStoragePaths(record.root, acknowledged.root) ||
         record.rootIdentity !== acknowledged.rootIdentity ||
         JSON.stringify(record.retiredRoots) !== JSON.stringify(acknowledged.retiredRoots)
@@ -173,7 +181,9 @@ export function hasPendingStorageRegistration(): boolean {
 
 /** Only the owner of the fixed desktop lease finishes a first selection. The intent precedes
  * both marker and pointer so a crash during first enrollment cannot create an orphan. */
-export function finishStorageRegistration(): void {
+type InitializeFirstDatabase = (root: string, id: string) => void
+
+export function finishStorageRegistration(initialize?: InitializeFirstDatabase): void {
   const intent = optionalFile(registrationPath())
   if (intent === undefined) return
   if (process.env.CMB_COWORK_AGENT_HOME?.trim())
@@ -199,6 +209,7 @@ export function finishStorageRegistration(): void {
     (current &&
       (current.datasetId !== record.datasetId ||
         current.generation !== 1 ||
+        current.initialMainEnrolled !== record.initialMainEnrolled ||
         current.rootIdentity !== record.rootIdentity ||
         !equalStoragePaths(current.root, record.root)))
   ) {
@@ -214,6 +225,10 @@ export function finishStorageRegistration(): void {
         datasetId: record.datasetId
       })
     )
+  if (!current && record.initialMainEnrolled === true) {
+    if (!initialize) throw new Error("请从桌面入口继续首次数据库初始化。")
+    initialize(record.root, record.datasetId)
+  }
   if (!current) storeRecord(record)
   unlinkSync(registrationPath())
 }
@@ -306,6 +321,7 @@ export function getStorageLocation(): StorageLocation {
       root,
       source: configured ? "environment" : "selection",
       datasetId: record.datasetId,
+      initialMainEnrolled: record.initialMainEnrolled,
       lastTransactionId: record.lastTransactionId,
       generation: record.generation,
       allowLegacyHomeReads: false
@@ -513,6 +529,7 @@ export function needsStorageLocationRepair(): boolean {
 }
 
 export function validateIndependentRoot(directory: string): void {
+  assertOutsideInstallation(directory)
   assertSeparateFromStorageControl(directory)
   let record: LocationRecord | undefined
   try {
@@ -546,28 +563,60 @@ export function bindIndependentSession(directory: string): void {
   process.env.CMB_STORAGE_RECOVERY_SESSION = id
 }
 
-function registerDataRoot(root: string): LocationRecord {
+function registerDataRoot(
+  root: string,
+  initialize?: InitializeFirstDatabase,
+  claimedId?: string
+): LocationRecord {
   assertSeparateFromStorageControl(root)
   const rootIdentity = directoryIdentity(root)
   const previousMarker = readMarker(root)
-  const datasetId = previousMarker ?? randomUUID()
+  if (claimedId && previousMarker && previousMarker !== claimedId)
+    throw new Error("活动数据库与目录登记身份不一致。")
+  const datasetId = claimedId ?? previousMarker ?? randomUUID()
   const record: LocationRecord = {
     version: 1,
     datasetId,
     root,
     generation: 1,
+    ...(initialize && { initialMainEnrolled: true as const }),
+    ...(claimedId && { initialMainEnrolled: "existing" as const }),
     rootIdentity,
     retiredRoots: []
   }
   mkdirSync(getStorageControlDir(), { recursive: true, mode: 0o700 })
   if (hasPendingStorageRegistration()) throw new Error("首次存储选择尚未完成，请重新启动。")
   durableReplace(registrationPath(), JSON.stringify(record))
-  finishStorageRegistration()
+  finishStorageRegistration(initialize)
   return record
 }
 
+/** Existing deployments and retained old copies can predate placement checks. */
+export function updateProtectedStorageRoots(): string[] {
+  const record = readRecord()
+  const trace = process.env.CMB_COWORK_TRACES_DIR?.trim()
+  const roots = [getStorageLocation().root, getStorageControlDir(), getDefaultStorageRoot()]
+  if (trace) roots.push(resolve(trace))
+  if (record) {
+    roots.push(record.root)
+    for (const path of record.retiredRoots) {
+      try {
+        lstatSync(path)
+        roots.push(path)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      }
+    }
+  }
+  return [...new Set(roots)]
+}
+
 /** The caller owns the desktop storage lease while changing the selection. */
-export function ensureStorageDataset(): { root: string; datasetId: string; generation: number } {
+export function ensureStorageDataset(claimRunning?: (root: string) => string): {
+  root: string
+  datasetId: string
+  generation: number
+} {
   if (process.env.CMB_COWORK_AGENT_HOME?.trim()) throw new Error("数据位置由部署环境管理。")
   const record = readRecord()
   if (record) {
@@ -575,14 +624,27 @@ export function ensureStorageDataset(): { root: string; datasetId: string; gener
     return { root: record.root, datasetId: record.datasetId, generation: record.generation }
   }
   const root = realpathSync.native(getDefaultStorageRoot())
-  return registerDataRoot(root)
+  return registerDataRoot(root, undefined, claimRunning?.(root))
 }
 
-export function registerFirstStorageRoot(root: string): void {
+export function registerFirstStorageRoot(root: string, initialize?: InitializeFirstDatabase): void {
+  assertOutsideInstallation(root)
   if (process.env.CMB_COWORK_AGENT_HOME?.trim() || readRecord()) {
     throw new Error("数据位置已配置，请重新启动。")
   }
-  registerDataRoot(realpathSync.native(root))
+  registerDataRoot(realpathSync.native(root), initialize)
+}
+
+export function acknowledgeInitialMain(location: StorageLocation): void {
+  const record = readRecord()
+  if (
+    !record ||
+    record.generation !== 1 ||
+    record.datasetId !== location.datasetId ||
+    !equalStoragePaths(record.root, location.root)
+  )
+    throw new Error("首次主数据库登记身份已改变。")
+  if (!record.initialMainEnrolled) storeRecord({ ...record, initialMainEnrolled: true }, record)
 }
 
 /** All data checks happen before this atomic authority change. No destination writes afterward

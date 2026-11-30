@@ -373,8 +373,11 @@ function convertToolReceipts(db: DatabaseSync, refs: ReferenceMap): void {
     .all()
     .map((record) => String(record.name))
   if (!["name", "role", "content_json"].every((key) => columns.includes(key))) return
+  const successful = columns.includes("is_error") ? " AND COALESCE(is_error, 0) = 0" : ""
   const read = db.prepare(
-    "SELECT rowid AS rid,content_json FROM thread_messages WHERE role='tool' AND name='bot_deliver_files'"
+    "SELECT rowid AS rid,content_json FROM thread_messages " +
+      "WHERE role='tool' AND name='bot_deliver_files'" +
+      successful
   )
   const update = db.prepare("UPDATE thread_messages SET content_json=? WHERE rowid=?")
   for (const row of read.iterate()) {

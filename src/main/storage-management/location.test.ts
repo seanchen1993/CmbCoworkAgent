@@ -13,6 +13,11 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  claimRunningMainDatabase,
+  initializeFirstSelectedDatabase,
+  openNativeSqliteDatabase
+} from "../db/native-sqlite-adapter"
 import { acquireStorageLease } from "./desktop-lease"
 import {
   bindIndependentSession,
@@ -139,6 +144,58 @@ describe("Windows storage authority", () => {
       release()
     }
     acquireStorageLease(location)()
+  })
+
+  it("keeps an existing empty default database after the migration is cancelled", async () => {
+    const path = join(source, "cmbcoworkagent.sqlite")
+    const open = openNativeSqliteDatabase(path).database
+    open.run("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+    let claimed = ""
+    try {
+      // Retry after a crash between the database-side commit and location registration.
+      claimed = claimRunningMainDatabase(open, source)
+      const enrolled = ensureStorageDataset((root) => claimRunningMainDatabase(open, root))
+      expect(enrolled.datasetId).toBe(claimed)
+      expect(getStorageLocation().initialMainEnrolled).toBe("existing")
+    } finally {
+      open.close()
+    }
+    const reopened = openNativeSqliteDatabase(path, "test", "initial-" + claimed).database
+    expect(reopened.exec("SELECT count(*) FROM threads")[0].values[0]).toEqual([0])
+    reopened.close()
+    await rm(path)
+    expect(() => openNativeSqliteDatabase(path, "test", "initial-" + claimed)).toThrow()
+  })
+
+  it("resumes interrupted database enrollment without replacing a seeded database", async () => {
+    const pointer = join(getStorageControlDir(), "location.json")
+    expect(() =>
+      registerFirstStorageRoot(target, (root, id) => {
+        initializeFirstSelectedDatabase(root, id)
+        const db = openNativeSqliteDatabase(
+          join(root, "cmbcoworkagent.sqlite"),
+          "test",
+          "initial-" + id
+        ).database
+        db.run("INSERT INTO threads(thread_id,created_at,updated_at) VALUES('seeded',1,1)")
+        db.close()
+        throw new Error("power loss")
+      })
+    ).toThrow("power loss")
+    await expect(readFile(pointer)).rejects.toMatchObject({ code: "ENOENT" })
+    finishStorageRegistration(initializeFirstSelectedDatabase)
+    const active = getStorageLocation()
+    expect(active.initialMainEnrolled).toBe(true)
+    const live = new DatabaseSync(join(target, "cmbcoworkagent.sqlite"), { readOnly: true })
+    try {
+      expect(live.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("seeded")
+    } finally {
+      live.close()
+    }
+    // Power loss after authority publication but before locator publication.
+    await rename(pointer, join(getStorageControlDir(), "initial-location.json"))
+    finishStorageRegistration(initializeFirstSelectedDatabase)
+    expect(getStorageLocation().datasetId).toBe(active.datasetId)
   })
 
   it("resumes a first selection interrupted between persisting intent and writing the marker", async () => {

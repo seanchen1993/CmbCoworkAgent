@@ -12,12 +12,24 @@ export function migrateTurnFileHistory(
   const interrupted = db.prepare(
     "SELECT 1 FROM turn_file_changes WHERE root=? AND state='applying' LIMIT 1"
   )
-  const backups = db.prepare(
-    "SELECT id,recovery_path FROM turn_file_changes WHERE root=? AND recovery_path IS NOT NULL"
+  // A readable backup may predate the schema upgrades applied to the live database.
+  const columns = new Set(
+    db
+      .prepare("PRAGMA table_info(turn_file_changes)")
+      .all()
+      .map((row) => row.name)
   )
-  const moveBackup = db.prepare("UPDATE turn_file_changes SET recovery_path=? WHERE id=?")
+  const recovery = columns.has("recovery_path")
+    ? {
+        rows: db.prepare(
+          "SELECT id,recovery_path FROM turn_file_changes WHERE root=? AND recovery_path IS NOT NULL"
+        ),
+        update: db.prepare("UPDATE turn_file_changes SET recovery_path=? WHERE id=?")
+      }
+    : undefined
+  const reset = columns.has("predecessor") ? ",predecessor=NULL" : ""
   const moveHistory = db.prepare(
-    "UPDATE turn_file_changes SET root=?,guard=NULL,predecessor=NULL WHERE root=?"
+    `UPDATE turn_file_changes SET root=?,guard=NULL${reset} WHERE root=?`
   )
   for (const { root } of roots) {
     if (typeof root !== "string" || !root) continue
@@ -26,8 +38,10 @@ export function migrateTurnFileHistory(
     if (interrupted.get(root)) {
       throw new Error("托管工作区有未完成的文件撤销，请先在原位置核对恢复文件后再迁移。")
     }
-    for (const { id, recovery_path: backup } of backups.all(root)) {
-      if (typeof backup === "string") moveBackup.run(relocate(backup, "filePath"), id)
+    if (recovery) {
+      for (const { id, recovery_path: backup } of recovery.rows.all(root)) {
+        if (typeof backup === "string") recovery.update.run(relocate(backup, "filePath"), id)
+      }
     }
     moveHistory.run(next, root)
   }

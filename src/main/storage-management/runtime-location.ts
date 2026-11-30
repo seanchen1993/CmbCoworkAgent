@@ -32,9 +32,13 @@ export function mayUseLegacyDataRoot(): boolean {
 
 export function migratedMainTransaction(path: string): string | undefined {
   if (process.platform !== "win32") return undefined
-  const location = windowsStorageLocation()
+  // Enrolling the default store can happen after this process cached its original root.
+  const location = getStorageLocation()
   if (equalStoragePaths(path, join(location.root, "cmbcoworkagent.sqlite"))) {
-    return location.lastTransactionId
+    return (
+      location.lastTransactionId ??
+      (location.generation === 1 ? "initial-" + location.datasetId : undefined)
+    )
   }
   return undefined
 }

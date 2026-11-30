@@ -301,6 +301,7 @@ async function main() {
   let release
   try {
     release = await admitWriter()
+    if (!release) return
     const command = process.argv[2]
     if (command === "pre-commit") capturePreCommit()
     else if (command === "post-commit") promotePostCommit()

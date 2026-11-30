@@ -1,5 +1,5 @@
 // Run after npm run build. Exercise the shipped synchronous bootstrap in real Electron processes.
-// Intercept the business entry after admission so this test cannot start agents, hooks or services.
+// Most cases stop at admission. The late-open case runs the isolated business entry.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { access, copyFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
@@ -12,8 +12,8 @@ import { promisify } from "node:util"
 
 if (process.platform !== "win32") process.exit(0)
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-const bundled = join(root, "out", "main", "index.js")
-await access(bundled)
+const bundled = process.env.CMB_STORAGE_TEST_ENTRY || join(root, "out", "main", "index.js")
+await access(bundled.match(/^(.+?\.asar)(?:[\\/]|$)/i)?.[1] ?? bundled)
 const electron = createRequire(import.meta.url)("electron")
 const execute = promisify(execFile)
 const fixture = await mkdtemp(join(tmpdir(), "cmb-electron-storage-startup-"))
@@ -31,7 +31,7 @@ try {
     harness,
     `
 const { app, dialog } = require("electron")
-const { writeFileSync } = require("node:fs")
+const { writeFileSync, renameSync } = require("node:fs")
 const Module = require("node:module")
 const messages = []
 const save = () => writeFileSync(process.env.STORAGE_TEST_REPORT, JSON.stringify(messages))
@@ -41,6 +41,11 @@ const load = Module._load
 Module._load = function (id) {
   if (id === "./application.js") {
     remember("business")
+    if (process.env.STORAGE_TEST_LATE_OPEN) {
+      const db = process.env.STORAGE_TEST_LATE_OPEN
+      renameSync(db, db + ".unavailable")
+      return load.apply(this, arguments)
+    }
     app.whenReady().then(() => app.exit(0))
     return {}
   }
@@ -48,6 +53,10 @@ Module._load = function (id) {
 }
 app.setPath("userData", process.env.STORAGE_TEST_ELECTRON_PROFILE)
 app.setPath("sessionData", process.env.STORAGE_TEST_ELECTRON_PROFILE)
+if (process.env.STORAGE_TEST_LATE_OPEN) {
+  app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE localhost")
+  global.fetch = async () => { throw new Error("External fetch disabled for isolated storage smoke") }
+}
 dialog.showMessageBox = async opts => {
   remember(opts.title)
   const repair = process.env.STORAGE_TEST_REPAIR && opts.title === "数据存储恢复"
@@ -86,6 +95,12 @@ require(process.env.STORAGE_TEST_ENTRY)
   )
   assert.equal(locator.root, selected)
   assert.deepEqual(await run(), ["business"])
+  const lateOpen = join(selected, "cmbcoworkagent.sqlite")
+  assert.deepEqual(await run({ STORAGE_TEST_LATE_OPEN: lateOpen, CMB_TASK_CARDS_MOCK: "1" }), [
+    "business", "数据存储恢复"
+  ])
+  await assert.rejects(access(lateOpen), { code: "ENOENT" })
+  await rename(lateOpen + ".unavailable", lateOpen)
   const pointer = join(control, "CmbCoworkAgent", "storage", "location.json")
   await writeFile(pointer, "{")
   assert.deepEqual(await run({ STORAGE_TEST_REPAIR: selected }), ["数据存储恢复", "relaunch"])
@@ -96,13 +111,32 @@ require(process.env.STORAGE_TEST_ENTRY)
   await assert.rejects(access(selected), { code: "ENOENT" })
   assert.deepEqual(await run({ CMB_COWORK_AGENT_HOME: join(fixture, "independent") }), ["business"])
   await rename(selected + "-offline", selected)
+  const mainFile = join(selected, "cmbcoworkagent.sqlite")
+  const first = new DatabaseSync(mainFile)
+  first.prepare("INSERT INTO threads(thread_id,created_at,updated_at) VALUES('first-history',1,1)").run()
+  first.close()
+  assert.deepEqual(await run(), ["business"])
+  await rename(mainFile, mainFile + ".saved")
+  assert.deepEqual(await run(), ["数据存储恢复"])
+  await assert.rejects(access(mainFile), { code: "ENOENT" })
+  await writeFile(mainFile, "damaged")
+  assert.deepEqual(await run(), ["数据存储恢复"])
+  assert.equal(await readFile(mainFile, "utf8"), "damaged")
+  await rm(mainFile)
+  const empty = new DatabaseSync(mainFile)
+  empty.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+  empty.close()
+  assert.deepEqual(await run(), ["数据存储恢复"])
+  await rename(mainFile + ".saved", mainFile + ".bak")
+  assert.deepEqual(await run(), ["business"])
+  await rm(mainFile + ".bak")
+  await rm(mainFile)
   const migrated = JSON.stringify({
     ...locator,
     generation: 2,
     lastTransactionId: "synthetic-move"
   })
   await Promise.all([pointer, pointer + ".authority"].map((file) => writeFile(file, migrated)))
-  const mainFile = join(selected, "cmbcoworkagent.sqlite")
   const sqlite = new DatabaseSync(mainFile)
   sqlite.exec(
     "PRAGMA page_size=1024; CREATE TABLE threads(thread_id TEXT PRIMARY KEY); " +

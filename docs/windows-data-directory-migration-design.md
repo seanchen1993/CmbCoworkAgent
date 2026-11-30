@@ -1,6 +1,6 @@
 # Windows 应用数据换盘与容量治理方案
 
-设计基线为 `origin/uat-without-mods` 的 `43abd84f4519ece1714a1a7eae54f65fbaef3514`。首发面向同一台 Windows 机器、同一登录账户和本地固定 NTFS 磁盘。本文是实施与验收设计。
+设计基线为 `origin/uat-without-mods` 的 `43abd84f4519ece1714a1a7eae54f65fbaef3514`。首发面向同一台 Windows 机器、同一登录账户和本地固定 NTFS 磁盘。实现已整合 `uat-without-mods` 的 `dc28a60a3`。实际测试范围、性能与未验证项见[验收记录](windows-data-directory-migration-verification.md)。
 
 ## 决策与收益
 

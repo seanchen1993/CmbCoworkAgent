@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process"
 import { extname, join } from "node:path"
 import { promisify } from "node:util"
-import { requiresStorageLocationProtocol } from "../storage-management/location"
+import { assertOutsideInstallation } from "../storage-management/installation-paths"
+import { requiresStorageLocationProtocol, updateProtectedStorageRoots } from "../storage-management/location"
 
 const run = promisify(execFile)
 
@@ -71,6 +72,12 @@ export async function assertLocatorCompatiblePackage(path: string, full = false)
     })
   } catch {
     throw new Error("更新或回滚包未能验证数据定位协议 v1，请使用兼容版本")
+  }
+}
+
+export function assertInstallationSwapSafe(exe: string): void {
+  if (process.platform === "win32") {
+    for (const root of updateProtectedStorageRoots()) assertOutsideInstallation(root, exe)
   }
 }
 

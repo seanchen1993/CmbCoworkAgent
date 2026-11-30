@@ -1163,7 +1163,7 @@ if (browserNativeMessagingHostLaunch) {
     } catch (error) {
       if (process.platform !== "win32") throw error
       const { windowsStorageLocation } = await import("./storage-management/runtime-location")
-      if (windowsStorageLocation().generation <= 1) throw error
+      if (windowsStorageLocation().generation === 0) throw error
       const { showStorageStartupRecovery } = await import("./storage-management/startup")
       await showStorageStartupRecovery(error)
       return

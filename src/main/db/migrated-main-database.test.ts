@@ -15,6 +15,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import {
+  adoptFirstSelectedDatabase,
+  initializeFirstSelectedDatabase,
   findReadableMainDatabase,
   openNativeSqliteDatabase,
   preflightExistingMainDatabase
@@ -211,4 +213,38 @@ describe("migrated main database admission", () => {
       newer.close()
     }
   })
+})
+
+it("publishes the initial schema and dataset receipt before the first business open", () => {
+  const proof = "initial-dataset"
+  initializeFirstSelectedDatabase(directory, "dataset")
+  initializeFirstSelectedDatabase(directory, "dataset")
+  const first = openNativeSqliteDatabase(path, "test", proof).database
+  first.run("INSERT INTO threads(thread_id,created_at,updated_at) VALUES('saved',1,1)")
+  first.close()
+  copyFileSync(path, path + ".bak")
+  rmSync(path)
+  const empty = new DatabaseSync(path)
+  empty.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+  empty.close()
+  expect(findReadableMainDatabase(path, proof)).toBe(path + ".bak")
+  const opened = openNativeSqliteDatabase(path, "test", proof).database
+  expect(opened.exec("SELECT thread_id FROM threads")[0].values[0]).toEqual(["saved"])
+  opened.close()
+  rmSync(path + ".bak", { force: true })
+  rmSync(path)
+  expect(() => openNativeSqliteDatabase(path, "test", proof)).toThrow()
+  expect(existsSync(path)).toBe(false)
+})
+
+it("claims an older registered historical candidate before a newer valid empty replacement", () => {
+  const older = new DatabaseSync(path + ".bak")
+  older.exec("CREATE TABLE threads(thread_id TEXT); INSERT INTO threads VALUES('history')")
+  older.close()
+  const newer = new DatabaseSync(path)
+  newer.exec("CREATE TABLE threads(thread_id TEXT)")
+  newer.close()
+  expect(adoptFirstSelectedDatabase(directory, "legacy")).toBe("initial-legacy")
+  expect(adoptFirstSelectedDatabase(directory, "legacy")).toBe("initial-legacy")
+  expect(findReadableMainDatabase(path, "initial-legacy")).toBe(path + ".bak")
 })

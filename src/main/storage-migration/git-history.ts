@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { validateQueuedItem, type GitReplayEvidence } from "../storage-git-barrier"
 import { reserveSpace, writeJsonAtomic } from "./filesystem"
+import { publishedGitBucketName, type GitBucketMoves } from "./managed-git-buckets"
 
 const slash = (name: string) => name.replace(/\\/g, "/")
 const prefix = "git-hooks/events"
@@ -119,7 +120,8 @@ export async function verifyFrozenGitHistory(
   frozen: GitHistoryTree,
   current: GitHistoryTree,
   replay: GitReplayEvidence,
-  pendingProofs?: PendingGitProofs
+  pendingProofs?: PendingGitProofs,
+  bucketMoves?: GitBucketMoves
 ): Promise<void> {
   const directories = new Set(current.directories.map(slash).filter(isGitHistory))
   const files = new Map(
@@ -138,14 +140,14 @@ export async function verifyFrozenGitHistory(
     return ready + name.slice(pending.length)
   }
   for (const dir of frozen.directories) {
-    const name = slash(dir)
+    const name = slash(publishedGitBucketName(dir, bucketMoves))
     if (!isGitHistory(name)) continue
     const dest = destination(name)
     if (!directories.has(dest)) changed(name)
     seen.add(dest)
   }
   for (const file of frozen.files) {
-    const name = slash(file.name)
+    const name = slash(publishedGitBucketName(file.name, bucketMoves))
     if (!isGitHistory(name)) continue
     const dest = destination(name)
     if (!files.has(dest)) changed(name)

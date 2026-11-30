@@ -184,6 +184,11 @@ export function StoragePanel(): React.JSX.Element {
                 {state.migration.error}
               </p>
             )}
+            {state.migration.warning && (
+              <p role="alert" className="text-sm">
+                {state.migration.warning}
+              </p>
+            )}
             <details className="text-xs text-muted-foreground">
               <summary>系统目录</summary>
               <p className="mt-2 break-all">Electron 配置 {state.profile}</p>

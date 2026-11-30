@@ -17,6 +17,7 @@ export interface StorageSettingsState {
     target?: string
     remainingFiles?: number
     error?: string
+    warning?: string
   }
 }
 

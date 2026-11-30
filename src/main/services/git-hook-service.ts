@@ -9,9 +9,15 @@ import {
   type HookName
 } from "./git-hook-wrapper"
 export { CMBDEVCLAW_GIT_HOOK_VERSION, CMBDEVCLAW_INTERNAL_GIT_ENV } from "./git-hook-wrapper"
-import { resolveGitPath, runGit, resolveGitContext, GIT_EXEC_TIMEOUT_MS } from "./git-hook-context"
+import {
+  gitHookRepoKey,
+  resolveGitPath,
+  runGit,
+  resolveGitContext,
+  GIT_EXEC_TIMEOUT_MS
+} from "./git-hook-context"
 import { execFile } from "child_process"
-import { createHash, randomUUID } from "crypto"
+import { randomUUID } from "crypto"
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
 import { statSync } from "node:fs"
 import { utimes } from "node:fs/promises"
@@ -192,10 +198,6 @@ function normalizePathForKey(input: string): string {
   return input.trim().replace(/\\/g, "/").toLowerCase()
 }
 
-function repoKey(gitRoot: string): string {
-  return createHash("sha1").update(normalizePathForKey(gitRoot)).digest("hex")
-}
-
 function getGitHookBaseDir(): string {
   return join(getOpenworkDir(), "git-hooks")
 }
@@ -215,7 +217,7 @@ function getHookEventsDir(): string {
 }
 
 function getRepoEventsDir(gitRoot: string): string {
-  return join(getHookEventsDir(), repoKey(gitRoot))
+  return join(getHookEventsDir(), gitHookRepoKey(gitRoot))
 }
 
 async function ensureDir(dir: string): Promise<void> {

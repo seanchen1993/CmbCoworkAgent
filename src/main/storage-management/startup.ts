@@ -1,9 +1,11 @@
+import { activeMainProof } from "./main-database-proof"
 import { createRequire } from "node:module"
 import { app, dialog } from "electron"
 import { lstatSync, opendirSync } from "node:fs"
 import { dirname, join } from "node:path"
 import {
   assertSeparateFromStorageControl,
+  acknowledgeInitialMain,
   bindIndependentSession,
   equalStoragePaths,
   finishStorageRegistration,
@@ -19,7 +21,13 @@ import {
   validateIndependentRoot
 } from "./location"
 import { acquireRootLease, acquireStorageLease, DESKTOP_ROOT_LEASE } from "./desktop-lease"
-import { preflightExistingMainDatabase } from "../db/native-sqlite-adapter"
+import {
+  adoptFirstSelectedDatabase,
+  initializeFirstSelectedDatabase,
+  preflightExistingMainDatabase
+} from "../db/native-sqlite-adapter"
+
+import { assertOutsideInstallation } from "./installation-paths"
 
 const loadEntry = createRequire(__filename)
 let ownsControlLease = false
@@ -187,12 +195,13 @@ async function selectFirstRoot(): Promise<void> {
   } else {
     await validateLocalStorageParent(hasFile(root) ? root : dirname(root))
   }
+  assertOutsideInstallation(root)
   assertSeparateFromStorageControl(root)
   if (!newDefaultInstallation()) throw new Error("原目录已出现应用数据，请重新启动并使用迁移向导。")
   if (response === 1 || !hasFile(root)) await createPrivateDataDirectory(root)
   process.once("exit", acquireRootLease(root))
   if (!newDefaultInstallation()) throw new Error("原目录已出现应用数据，请重新启动。")
-  registerFirstStorageRoot(root)
+  registerFirstStorageRoot(root, initializeFirstSelectedDatabase)
   restart()
 }
 
@@ -216,7 +225,7 @@ export function startWindowsDesktop(loadApplication: () => void): void {
       )
       process.once("exit", release)
       ownsControlLease = true
-      finishStorageRegistration()
+      finishStorageRegistration(initializeFirstSelectedDatabase)
       restart()
       return
     }
@@ -250,6 +259,14 @@ export function startWindowsDesktop(loadApplication: () => void): void {
               maintenance.runPendingStorageMigration,
               maintenance.cancelStorageMigration
             )
+            const { warning } = maintenance.getStorageMigrationStatus()
+            if (warning)
+              await dialog.showMessageBox({
+                type: "warning",
+                title: "数据迁移已完成",
+                message: warning,
+                buttons: ["继续启动"]
+              })
           })
           .then(restart)
           .catch((error: unknown) =>
@@ -265,11 +282,13 @@ export function startWindowsDesktop(loadApplication: () => void): void {
       return
     }
     if (firstRun) throw new Error("原数据目录已变化，请重新启动。")
-    if (locked.lastTransactionId) {
-      preflightExistingMainDatabase(
-        join(locked.root, "cmbcoworkagent.sqlite"),
-        locked.lastTransactionId
-      )
+    let proof = activeMainProof(locked)
+    if (locked.generation === 1 && locked.datasetId && !proof) {
+      proof = adoptFirstSelectedDatabase(locked.root, locked.datasetId)
+      acknowledgeInitialMain(locked)
+    }
+    if (proof) {
+      preflightExistingMainDatabase(join(locked.root, "cmbcoworkagent.sqlite"), proof)
     }
   } catch (error) {
     void recovery(error instanceof Error ? error.message : String(error))

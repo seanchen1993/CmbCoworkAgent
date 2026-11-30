@@ -4,11 +4,12 @@ import { tmpdir } from "os"
 import { join } from "path"
 
 const state = vi.hoisted(() => ({
-  root: "", version: "1.5.0", managed: false, pendingMove: false, quit: vi.fn(), launch: vi.fn()
+  root: "", protectedRoot: "", version: "1.5.0", managed: false, pendingMove: false, quit: vi.fn(), launch: vi.fn()
 }))
 vi.mock("electron", () => ({ app: { getVersion: () => state.version, quit: state.quit } }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => state.root }))
 vi.mock("../storage-management/location", () => ({
+  updateProtectedStorageRoots: () => [state.protectedRoot || join(state.root, "profile")],
   requiresStorageLocationProtocol: () => state.managed
 }))
 vi.mock("../storage-migration", () => ({ hasPendingStorageMigration: () => state.pendingMove }))
@@ -35,6 +36,7 @@ function logText(): string {
 }
 
 beforeEach(() => {
+  state.protectedRoot = ""
   state.managed = false
   state.pendingMove = false
   state.root = mkdtempSync(join(tmpdir(), "cmb-update-startup-"))
@@ -53,6 +55,22 @@ afterEach(() => {
 })
 
 describe("startup self-check diagnostics", () => {
+  it.runIf(process.platform === "win32").each(["app.bak", "app.restore"])("preserves existing data inside full rollback directory %s", async (dir) => {
+    state.protectedRoot = join(state.root, dir, "CmbCoworkAgentData")
+    mkdirSync(state.protectedRoot, { recursive: true })
+    const receipt = join(state.protectedRoot, "thread.txt")
+    writeFileSync(receipt, "preserved")
+    writeFileSync(markerPath(), JSON.stringify({
+      fromVersion: "1.4.10", toVersion: "1.5.1", updateType: "full", minVersion: "1.5.0"
+    }))
+    expect(await runStartupSelfCheck()).toEqual({ retainedFullBackup: true })
+    await expect(rollbackToPrevious("")).rejects.toThrow("回滚目录重叠")
+    expect(existsSync(markerPath())).toBe(true)
+    expect(readFileSync(receipt, "utf8")).toBe("preserved")
+    expect(state.launch).not.toHaveBeenCalled()
+    expect(state.quit).not.toHaveBeenCalled()
+  })
+
   it.skipIf(process.platform !== "win32")("retains the marker and backup when the rollback target has unknown locator support", async () => {
     state.managed = true
     writeFileSync(markerPath(), JSON.stringify({

@@ -139,6 +139,51 @@ afterEach(async () => {
 })
 
 describe("offline storage migration", () => {
+  it("verifies relocated Git archives on crash recovery and through two release generations", async () => {
+    const { gitHookRepoKey } = await import("../services/git-hook-context")
+    const checkout = join("project-workspaces", "retired")
+    const archive = join("processed", "1712345678000-123-a1b2c3d4")
+    const bucket = (root: string) =>
+      join(root, "git-hooks", "events", gitHookRepoKey(join(root, checkout)))
+    const sourceBucket = bucket(state.source)
+    const metadata = JSON.stringify({ gitRoot: join(state.source, checkout) })
+    // This unregistered checkout has already been removed. Its terminal record
+    // proves the hash even on the second migration while keeping its original label.
+    await mkdir(join(sourceBucket, archive, "files"), { recursive: true })
+    await writeFile(join(sourceBucket, archive, "meta.json"), metadata)
+    await writeFile(join(sourceBucket, archive, "files", "0000.blob"), "original")
+    await writeFile(join(sourceBucket, "processed-commits.json"), JSON.stringify(["a".repeat(40)]))
+    await prepareStorageMigration(parent)
+    state.flushHook = async () => {
+      throw new Error("interrupted after switch")
+    }
+    await expect(runPendingStorageMigration()).rejects.toThrow("interrupted after switch")
+    state.flushHook = undefined
+    const publishedBlob = join(bucket(state.active), archive, "files", "0000.blob")
+    await writeFile(publishedBlob, "tampered")
+    await expect(runPendingStorageMigration()).rejects.toThrow("Git 历史缺失或改变")
+    await writeFile(publishedBlob, "original")
+    await runPendingStorageMigration()
+    const [first] = await getReleasableStorageCopies()
+    const final = join(temp, "last")
+    await mkdir(final)
+    await prepareStorageMigration(final)
+    await runPendingStorageMigration()
+    expect(await readFile(join(bucket(state.active), archive, "meta.json"), "utf8")).toBe(metadata)
+    expect(await readFile(join(bucket(state.active), archive, "files", "0000.blob"), "utf8")).toBe(
+      "original"
+    )
+    expect(
+      JSON.parse(await readFile(join(bucket(state.active), "processed-commits.json"), "utf8"))
+    ).toEqual(["a".repeat(40)])
+    await releasePreviousStorage(first.id)
+    await expect(readFile(join(sourceBucket, archive, "meta.json"))).rejects.toMatchObject({
+      code: "ENOENT"
+    })
+    await expect(readFile(join(sourceBucket, archive, "files", "0000.blob"))).rejects.toMatchObject(
+      { code: "ENOENT" }
+    )
+  }, 120000)
   it("reserves control-volume space for both manifests before payload copying", async () => {
     const reserve = filesystem.reserveSpace
     const test = vi.spyOn(filesystem, "reserveSpace").mockImplementation(async (path, bytes) => {
@@ -188,6 +233,22 @@ describe("offline storage migration", () => {
     }
   }, 60000)
 
+  it("can withdraw after the staging directory is created but its identity has not been saved", async () => {
+    await prepareStorageMigration(parent)
+    const stage = join(parent, (await readdir(parent))[0])
+    const payload = join(stage, "payload")
+    await mkdir(payload)
+    const unexpected = join(payload, "preserve.txt")
+    await writeFile(unexpected, "untouched")
+    await expect(cancelStorageMigration()).rejects.toThrow()
+    expect(await readFile(unexpected, "utf8")).toBe("untouched")
+    await rm(unexpected)
+    await runPendingStorageMigration()
+    expect(getStorageMigrationStatus().phase).toBe("cancelled")
+    expect(state.active).toBe(state.source)
+    expect(await readdir(parent)).toEqual([])
+  }, 30000)
+
   it("resumes interrupted cancellation without publishing or stranding the selected target", async () => {
     await prepareStorageMigration(parent)
     await expect(
@@ -201,6 +262,12 @@ describe("offline storage migration", () => {
     )
     const target = join(parent, "CmbCoworkAgentData")
     await rename(join(stage, "payload"), target)
+    const manifest = (await readdir(state.control)).find((name) => name.endsWith(".manifest.json"))!
+    expect(manifest).toBeTruthy()
+    const abandoned = join(state.control, manifest + "." + randomUUID() + ".tmp")
+    const unrelated = join(state.control, manifest + ".personal.tmp")
+    await writeFile(abandoned, "partial manifest")
+    await writeFile(unrelated, "user file")
     const unexpected = join(stage, "unrecognized-file")
     await writeFile(unexpected, "preserve unknown input")
     await expect(cancelStorageMigration()).rejects.toThrow()
@@ -210,6 +277,9 @@ describe("offline storage migration", () => {
     await rm(unexpected)
     await runPendingStorageMigration()
     expect(getStorageMigrationStatus().phase).toBe("cancelled")
+    expect(await filesystem.exists(join(state.control, manifest))).toBe(false)
+    expect(await filesystem.exists(abandoned)).toBe(false)
+    expect(await readFile(unrelated, "utf8")).toBe("user file")
     expect(await readdir(parent)).toEqual([])
     await prepareStorageMigration(parent)
     expect(getStorageMigrationStatus().phase).toBe("prepared")
@@ -342,11 +412,12 @@ describe("offline storage migration", () => {
     expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("old log")
     expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
   }, 30000)
-  it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1")(
-    "measures an isolated multi-file migration",
-    async () => {
-      const files = 1024,
-        bytes = 32768
+  it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1").each([
+    { files: 1024, bytes: 32 * 1024 },
+    { files: 16, bytes: 16 * 1024 * 1024 }
+  ])(
+    "measures an isolated multi-file migration ($files files of $bytes bytes)",
+    async ({ files, bytes }) => {
       const bag = join(state.source, "synthetic-content")
       await mkdir(bag)
       const buffer = Buffer.alloc(bytes, 0x2e)
@@ -359,7 +430,8 @@ describe("offline storage migration", () => {
       await runPendingStorageMigration()
       const seconds = (performance.now() - begin) / 1000
       loop.disable()
-      expect(await readFile(join(state.active, "synthetic-content", "1023.bin"))).toEqual(buffer)
+      const last = await readFile(join(state.active, "synthetic-content", files - 1 + ".bin"))
+      expect(last.equals(buffer)).toBe(true)
       console.log(
         "Storage migration synthetic benchmark",
         JSON.stringify({
@@ -848,7 +920,8 @@ describe("offline storage migration", () => {
     control.close()
     const main = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
     main.exec(
-      "ALTER TABLE thread_messages ADD COLUMN name TEXT; ALTER TABLE thread_messages ADD COLUMN role TEXT"
+      "ALTER TABLE thread_messages ADD COLUMN name TEXT; ALTER TABLE thread_messages ADD COLUMN role TEXT; " +
+        "ALTER TABLE thread_messages ADD COLUMN is_error INTEGER"
     )
     const receipt = {
       kind: "bot-file-delivery",
@@ -867,6 +940,17 @@ describe("offline storage migration", () => {
     main
       .prepare("INSERT INTO thread_messages(id,content_json,name,role) VALUES(?,?,?,?)")
       .run("delivery", JSON.stringify(JSON.stringify(receipt)), "bot_deliver_files", "tool")
+    const missing = join(ws, "missing.txt")
+    const failedDelivery = JSON.stringify(
+      JSON.stringify({
+        ok: false,
+        error: `ENOENT: no such file or directory, realpath '${missing}'`,
+        recovery: "Correct the file path inside this conversation's workspace."
+      })
+    )
+    main
+      .prepare("INSERT INTO thread_messages(id,content_json,name,role,is_error) VALUES(?,?,?,?,1)")
+      .run("failed-delivery", failedDelivery, "bot_deliver_files", "tool")
     main.close()
     const idFor = (value: string) =>
       createHash("sha256")
@@ -915,6 +999,10 @@ describe("offline storage migration", () => {
     const newMain = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), {
       readOnly: true
     })
+    expect(
+      newMain.prepare("SELECT content_json FROM thread_messages WHERE id='failed-delivery'").get()
+        ?.content_json
+    ).toBe(failedDelivery)
     const inner = JSON.parse(
       String(
         newMain.prepare("SELECT content_json FROM thread_messages WHERE id='delivery'").get()
@@ -1098,6 +1186,20 @@ describe("offline storage migration", () => {
     ).toContain("user hook")
   }, 60000)
 
+  it.runIf(process.platform === "win32")("refuses an updater staging directory before preparing a move", async () => {
+    const app = join(temp, "desktop")
+    const reserved = app + ".new"
+    await mkdir(reserved)
+    const original = Object.getOwnPropertyDescriptor(process, "execPath")!
+    try {
+      Object.defineProperty(process, "execPath", { ...original, value: join(app, "app.exe") })
+      await expect(prepareStorageMigration(reserved)).rejects.toThrow("回滚目录重叠")
+      expect(await readdir(reserved)).toEqual([])
+      expect(hasPendingStorageMigration()).toBe(false)
+    } finally {
+      Object.defineProperty(process, "execPath", original)
+    }
+  })
   it("refuses overlapping roots, existing destinations, and deployment overrides", async () => {
     await expect(prepareStorageMigration(state.source)).rejects.toThrow("独立")
     await mkdir(join(parent, "CmbCoworkAgentData"))

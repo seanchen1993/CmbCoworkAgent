@@ -158,12 +158,12 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
   const temp = path + "." + randomUUID() + ".tmp"
   const handle = await open(temp, "wx", 0o600)
   try {
-    await handle.writeFile(JSON.stringify(value))
-    await handle.sync()
-  } finally {
-    await handle.close()
-  }
-  try {
+    try {
+      await handle.writeFile(JSON.stringify(value))
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
     await rename(temp, path)
   } finally {
     await rm(temp, { force: true })

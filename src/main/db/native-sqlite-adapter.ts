@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 import {
   closeSync,
+  linkSync,
   copyFileSync,
   existsSync,
   fsyncSync,
@@ -11,7 +13,7 @@ import {
   statSync,
   unlinkSync
 } from "fs"
-import { dirname } from "path"
+import { dirname, join } from "path"
 import { pathToFileURL } from "node:url"
 import { registerSqliteQuarantineArtifact } from "../utils/sqlite-durable-file"
 
@@ -45,11 +47,7 @@ const NATIVE_SIDECAR_SUFFIXES = ["-wal", "-shm"]
 function normalizeBinding(value: unknown): NativeSqliteValue {
   if (value === undefined || value === null) return null
   if (typeof value === "boolean") return value ? 1 : 0
-  if (
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "bigint"
-  ) {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") {
     return value
   }
   if (value instanceof Uint8Array) return value
@@ -424,7 +422,11 @@ function requireHealthyPages(database: DatabaseSync): void {
   }
 }
 
-function readMainRecoveryProof(databasePath: string, transactionId?: string): MainRecoveryProof {
+function readMainRecoveryProof(
+  databasePath: string,
+  transactionId?: string,
+  legacyHistory = false
+): MainRecoveryProof {
   // Migration rejects links. A link introduced later must not redirect this verification,
   // checkpoint promotion or a writable open into an unrelated database.
   for (const suffix of [...SQLITE_RECOVERY_SUFFIXES, ".recovery.tmp"]) {
@@ -447,6 +449,14 @@ function readMainRecoveryProof(databasePath: string, transactionId?: string): Ma
       })
       view.exec("BEGIN")
       requireMainIdentity(view, transactionId)
+      if (
+        legacyHistory &&
+        (!view.prepare("SELECT 1 FROM threads LIMIT 1").get() ||
+          view
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='storage_migration_proofs_v1'")
+            .get())
+      )
+        return false
       requireHealthyPages(view)
       if (path === databasePath) liveValid = true
       return true
@@ -654,4 +664,124 @@ export function openNativeSqliteDatabase(
     sourcePath: selected?.path ?? null,
     recovered: Boolean(selected && selected.suffix !== "")
   }
+}
+
+export const INITIAL_THREADS_SCHEMA = `
+    CREATE TABLE IF NOT EXISTS threads (
+      thread_id TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      metadata TEXT,
+      status TEXT DEFAULT 'idle',
+      thread_values TEXT,
+      title TEXT
+    )
+  `
+
+function stampInitialMain(db: DatabaseSync, proof: string): void {
+  db.exec(
+    "CREATE TABLE storage_migration_proofs_v1 (transaction_id TEXT PRIMARY KEY, first_thread TEXT)"
+  )
+  db.prepare(
+    "INSERT INTO storage_migration_proofs_v1(transaction_id,first_thread) VALUES(?,NULL)"
+  ).run(proof)
+}
+
+/** The durable registration intent is the only creation permit; it precedes locator publication. */
+export function initializeFirstSelectedDatabase(root: string, id: string): void {
+  const path = join(root, "cmbcoworkagent.sqlite")
+  const proof = "initial-" + id
+  const seed = join(root, ".cmb-initial-main-" + id)
+  const live = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  const staged = lstatSync(seed, { bigint: true, throwIfNoEntry: false })
+  if (live) {
+    // A crash can leave both names immediately after atomic, no-replace publication.
+    if (
+      staged &&
+      live.isFile() &&
+      staged.isFile() &&
+      staged.dev === live.dev &&
+      staged.ino === live.ino
+    )
+      unlinkSync(seed)
+    preflightExistingMainDatabase(path, proof)
+    return
+  }
+  if (
+    SQLITE_RECOVERY_SUFFIXES.some((suffix) =>
+      [suffix, suffix + "-wal", suffix + "-journal", suffix + "-shm"].some(
+        (s) => s && lstatSync(path + s, { throwIfNoEntry: false })
+      )
+    )
+  ) {
+    preflightExistingMainDatabase(path, proof)
+    return
+  }
+  if (staged) {
+    if (!staged.isFile() || staged.nlink !== 1n) throw new Error("首次数据库暂存文件身份异常")
+    unlinkSync(seed)
+  }
+  const fd = openSync(seed, "wx", 0o600)
+  closeSync(fd)
+  const db = new DatabaseSync(existingWritablePath(seed))
+  try {
+    db.exec("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
+    db.exec(INITIAL_THREADS_SCHEMA)
+    stampInitialMain(db, proof)
+    db.exec("COMMIT")
+  } finally {
+    db.close()
+  }
+  linkSync(seed, path)
+  unlinkSync(seed)
+  preflightExistingMainDatabase(path, proof)
+}
+
+/** A pre-enrollment locator grants no right to initialize. Prefer a proven candidate, then
+ * an unclaimed candidate with real thread history, even if a newer empty DB has a valid header. */
+export function adoptFirstSelectedDatabase(root: string, id: string): string {
+  const path = join(root, "cmbcoworkagent.sqlite")
+  const proof = "initial-" + id
+  try {
+    preflightExistingMainDatabase(path, proof)
+    return proof
+  } catch {
+    const old = readMainRecoveryProof(path, undefined, true)
+    const db = new DatabaseSync(existingWritablePath(old.candidate.path))
+    try {
+      db.exec("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; BEGIN IMMEDIATE")
+      if (
+        sqliteRecoveryFamilyKey(path) !== old.family ||
+        !db.prepare("SELECT 1 FROM threads LIMIT 1").get()
+      )
+        throw new Error("旧主数据库已变化，请重新启动。")
+      stampInitialMain(db, proof)
+      db.exec("COMMIT")
+    } finally {
+      db.close()
+    }
+    return proof
+  }
+}
+
+/** The default desktop may have a legitimately empty history. Bind its already-open handle
+ * before registering the location, so cancelling the move preserves that exact database. */
+export function claimRunningMainDatabase(database: NativeSqliteAdapter, root: string): string {
+  const id = database.withImmediateWriteTransaction(() => {
+    database.run(
+      "CREATE TABLE IF NOT EXISTS storage_migration_proofs_v1 (transaction_id TEXT PRIMARY KEY, first_thread TEXT)"
+    )
+    const prior = database.exec(
+      "SELECT transaction_id FROM storage_migration_proofs_v1 WHERE transaction_id LIKE 'initial-%' LIMIT 1"
+    )[0]?.values[0]?.[0]
+    if (typeof prior === "string" && /^initial-[0-9a-f-]{36}$/i.test(prior)) return prior.slice(8)
+    const id = randomUUID()
+    database.run(
+      "INSERT INTO storage_migration_proofs_v1(transaction_id,first_thread) VALUES(?, NULL)",
+      ["initial-" + id]
+    )
+    return id
+  })
+  preflightExistingMainDatabase(join(root, "cmbcoworkagent.sqlite"), "initial-" + id)
+  return id
 }

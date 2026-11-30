@@ -25,6 +25,9 @@ interface Route {
   datasetId: string
   phase: "live" | "spool"
   source: string
+  // Once the verified target is available, old and new standalone programs read
+  // frozen snapshots from source=target but continue writing to the same spool.
+  originalSource?: string
   target: string
 }
 
@@ -101,7 +104,10 @@ export async function beginStorageGitBarrier(source: string, target: string): Pr
     const old = await readRoute(dir)
     const { datasetId } = JSON.parse(await readFile(join(source, DATASET_MARKER), "utf8"))
     if (!datasetId || (old && old.datasetId !== datasetId)) throw new Error("Git 数据集归属不匹配")
-    if (old?.phase === "spool" && (old.source !== source || old.target !== target))
+    if (
+      old?.phase === "spool" &&
+      ((old.originalSource ?? old.source) !== source || old.target !== target)
+    )
       throw new Error("Git 已有其他迁移待完成")
     return { old, datasetId }
   }
@@ -213,6 +219,12 @@ export interface GitReplayEvidence {
 interface CommitVerification {
   stage: string
   verify: (replay: GitReplayEvidence) => Promise<void>
+  // Supplied only after validating the published locator's transaction and generation.
+  priorPublication?: {
+    source: string
+    datasetId: string
+    recordCaptureGap: (queue: string) => Promise<void>
+  }
 }
 
 async function replayQueue(
@@ -221,6 +233,7 @@ async function replayQueue(
   reverting: boolean,
   source: string,
   evidence: GitReplayEvidence,
+  retainIncomplete: boolean,
   stage?: string
 ): Promise<boolean> {
   let retained = false
@@ -265,7 +278,8 @@ async function replayQueue(
           await verifyTree(item)
           await validateQueuedItem(item, state, id, reverting ? undefined : source)
         } catch (error) {
-          if (!reverting) throw error
+          const code = (error as NodeJS.ErrnoException).code
+          if (!retainIncomplete || (!reverting && code && code !== "ENOENT")) throw error
           retained = true
           continue
         }
@@ -319,22 +333,38 @@ export async function finishStorageGitBarrier(
       await publish?.()
       return
     }
-    if (![old.source, old.target].includes(resolve(authority)))
-      throw new Error("Git 迁移目标不匹配")
+    const source = old.originalSource ?? old.source
+    if (![source, old.target].includes(resolve(authority))) throw new Error("Git 迁移目标不匹配")
     if (!/^queue-[a-f0-9-]{36}$/.test(old.queue)) throw new Error("Git 暂存记录损坏")
     const failed = (await readFile(join(dir, "capture-failed-" + old.queue)))[0] !== 0
-    if (authority !== old.source && failed) {
+    const reverting = authority === source
+    const published = verification?.priorPublication
+    if (
+      published &&
+      (published.source !== source ||
+        published.datasetId !== old.datasetId ||
+        authority !== old.target)
+    )
+      throw new Error("Git 暂存路由与已发布事务不符")
+    if (!reverting && failed && !published) {
       throw new Error("迁移期间 Git 采集失败，请撤回到原目录并核对提交记录")
     }
+    const identity = await directoryIdentity(authority)
+    const anchorTarget = () =>
+      saveRoute(dir, { ...old, originalSource: source, source: authority, authority, identity })
+    // Old journals can already point the desktop at the target while the hook still
+    // reads the source. Repair that routing even if a later replay needs another retry.
+    if (published && !old.originalSource) await anchorTarget()
     const queue = join(dir, old.queue)
-    if (process.platform === "win32" && authority !== old.source)
+    if (process.platform === "win32" && !reverting)
       await upgradeRegisteredWindowsHooks(authority, dir, old.datasetId, old.roots)
     const retained = await replayQueue(
       queue,
       authority,
-      authority === old.source,
-      old.source,
+      reverting,
+      source,
       evidence,
+      reverting || !!published,
       verification?.stage
     )
     if (verification) {
@@ -342,11 +372,19 @@ export async function finishStorageGitBarrier(
       await rm(join(verification.stage, "git-pending.partial"), { force: true, recursive: true })
       await verification.verify(evidence)
     }
+    if (published && (failed || retained)) await published.recordCaptureGap(old.queue)
+    if (publish && !reverting && !old.originalSource && !published) {
+      // Advance the standalone programs' read anchor first. They continue spooling
+      // until both durable decisions finish; a failed locator write remains cancellable.
+      await anchorTarget()
+    }
     await publish?.()
     await saveRoute(dir, {
       ...old,
+      originalSource: undefined,
+      source,
       authority,
-      identity: await directoryIdentity(authority),
+      identity,
       phase: "live"
     })
     // Only remove the acknowledged transaction queue. A new migration always gets a fresh ID.

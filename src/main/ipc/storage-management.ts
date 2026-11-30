@@ -145,7 +145,9 @@ export function registerStorageManagement(
         return
       const migration = await import("../storage-migration")
       if (busy()) throw new Error("有任务正在运行，请稍后重试")
-      await migration.prepareStorageMigration(parent)
+      const { getDb } = await import("../db")
+      const { claimRunningMainDatabase } = await import("../db/native-sqlite-adapter")
+      await migration.prepareStorageMigration(parent, (root) => claimRunningMainDatabase(getDb(), root))
       try {
         await assertUpdateAllowsStorageMigration()
         owner(event)

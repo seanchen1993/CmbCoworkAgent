@@ -93,6 +93,11 @@ async function admitWriter() {
     const lease = path.join(writers, process.pid + "-" + crypto.randomUUID())
     fs.writeFileSync(lease, "", {flag:"wx"})
     return () => fs.unlinkSync(lease)
+  } catch {
+    // No lease exists on admission failure. Record the gap before releasing the
+    // gate, while this exact spool is still authoritative.
+    markCaptureError()
+    return undefined
   } finally { await new Promise(resolve => server.close(resolve)) }
 }`
 }

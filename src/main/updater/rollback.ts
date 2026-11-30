@@ -1,3 +1,4 @@
+import { windowsUpdateSuffix } from "../storage-management/installation-paths"
 import { bashLoggingHeader } from "./script-logging"
 import { updaterLog } from "./logger"
 import { app } from "electron"
@@ -23,7 +24,7 @@ import {
   type UpdateMarker
 } from "./update-marker"
 import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
-import { assertLocatorCompatiblePackage, assertUpdateTarget } from "./storage-compatibility"
+import { assertInstallationSwapSafe, assertLocatorCompatiblePackage, assertUpdateTarget } from "./storage-compatibility"
 
 const ROLLBACK_ATTEMPT_MARKER_TTL_MS = 30 * 60 * 1000
 const FULL_BACKUP_CLEANUP_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -46,12 +47,12 @@ function getCurrentAppDir(): string {
 }
 
 function getFullBackupDir(): string {
-  return `${getCurrentAppDir()}.bak`
+  return getCurrentAppDir() + windowsUpdateSuffix.backup
 }
 
 function hasFullBackup(): boolean {
   const appDir = getCurrentAppDir()
-  const fullBackupDir = `${appDir}.bak`
+  const fullBackupDir = appDir + windowsUpdateSuffix.backup
   return isExpectedFullBackupDir(appDir, fullBackupDir) && existsSync(fullBackupDir)
 }
 
@@ -266,7 +267,7 @@ export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
     }
 
     try {
-      await assertUpdateTarget(join(fullBackupDir, "resources", "app.asar"))
+      await assertFullRollbackTarget(fullBackupDir)
     } catch (error) {
       updaterLog.warn("[Updater] Automatic rollback deferred:", error)
       return { retainedFullBackup: true }
@@ -485,6 +486,12 @@ function cleanupBackupPaths(args: {
   }
 
   if (isWindows) {
+    try {
+      assertInstallationSwapSafe(getExePath())
+    } catch (error) {
+      updaterLog.warn("[Updater] Retaining backup to protect storage:", error)
+      return
+    }
     if (includeAsarBackup) {
       removePathNow(asarBackup, false, "ASAR backup")
     }
@@ -778,8 +785,8 @@ $rollbackAttemptMarkerPath = ${toPsString(rollbackAttemptMarkerPath)}
 $cleanupStatePath = ${toPsString(cleanupStatePath)}
 $exePath       = ${toPsString(exePath)}
 $exeDir        = Split-Path -Parent $exePath
-$restoreDir    = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + '.restore')
-$failedDir     = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + '.failed')
+$restoreDir    = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + ${toPsString(windowsUpdateSuffix.restore)})
+$failedDir     = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + ${toPsString(windowsUpdateSuffix.failed)})
 $exeFileName   = Split-Path -Leaf $exePath
 
 function Write-Stage {
@@ -1074,8 +1081,14 @@ function scheduleLinuxBackupCleanup(
 /**
  * Execute a rollback by spawning a platform-specific script and quitting.
  */
+async function assertFullRollbackTarget(backup: string): Promise<void> {
+  if (isWindows) assertInstallationSwapSafe(getExePath())
+  await assertUpdateTarget(join(backup, "resources", "app.asar"))
+}
+
 function executeFullRollback(fullBackupDir: string): void {
   if (isWindows) {
+    assertInstallationSwapSafe(getExePath())
     const ps1Content = generateFullRollbackPs1(fullBackupDir)
     const ps1Path = join(getUpdatesDir(), "full-rollback.ps1")
     writePowerShellScript(ps1Path, ps1Content)
@@ -1119,7 +1132,7 @@ export async function rollbackToPrevious(baseUrl: string): Promise<void> {
   const fullBackupDir = getFullBackupDir()
 
   if (hasFullBackup() && fullBackupBelongsToCurrentVersionOrUnknown()) {
-    await assertUpdateTarget(join(fullBackupDir, "resources", "app.asar"))
+    await assertFullRollbackTarget(fullBackupDir)
     clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
     executeFullRollback(fullBackupDir)
@@ -1135,7 +1148,7 @@ export async function rollbackToPrevious(baseUrl: string): Promise<void> {
   }
 
   if (hasFullBackup()) {
-    await assertUpdateTarget(join(fullBackupDir, "resources", "app.asar"))
+    await assertFullRollbackTarget(fullBackupDir)
     clearPendingUpdateChain()
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
     executeFullRollback(fullBackupDir)
