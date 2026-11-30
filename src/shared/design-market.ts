@@ -1,8 +1,41 @@
 import type { DesignSystemInfo } from "./design-system"
 import type { DesignTemplatePackage } from "./design-template"
 
-export const DESIGN_MARKET_CATEGORIES = ["企业应用", "移动端", "数据展示", "通用"] as const
+export const DESIGN_MARKET_CATEGORIES = [
+  "中后台系统",
+  "移动端应用",
+  "数据可视化",
+  "AI 与智能体",
+  "官网与内容",
+  "通用基础"
+] as const
 export type DesignMarketCategory = (typeof DESIGN_MARKET_CATEGORIES)[number]
+export type DesignMarketLegacyCategory = "企业应用" | "移动端" | "数据展示" | "通用"
+export type DesignMarketCategoryInput = DesignMarketCategory | DesignMarketLegacyCategory
+export type DesignMarketDisplayCategory = DesignMarketCategory | (string & {})
+export const DEFAULT_DESIGN_MARKET_CATEGORY: DesignMarketCategory = DESIGN_MARKET_CATEGORIES[0]
+
+const LEGACY_DESIGN_MARKET_CATEGORY_MAP = new Map<string, DesignMarketCategory>([
+  ["企业应用", "中后台系统"],
+  ["移动端", "移动端应用"],
+  ["数据展示", "数据可视化"],
+  ["通用", "通用基础"]
+])
+
+/** Normalizes canonical and legacy design-market category labels into the current taxonomy. */
+export function normalizeDesignMarketCategory(raw: unknown): DesignMarketCategory | null {
+  if (typeof raw !== "string") return null
+  const trimmed = raw.trim()
+  if ((DESIGN_MARKET_CATEGORIES as readonly string[]).includes(trimmed)) {
+    return trimmed as DesignMarketCategory
+  }
+  return LEGACY_DESIGN_MARKET_CATEGORY_MAP.get(trimmed) ?? null
+}
+
+/** Converts any persisted or remote category value into a safe non-empty display label. */
+export function toDisplayDesignMarketCategory(raw: unknown): DesignMarketDisplayCategory {
+  return normalizeDesignMarketCategory(raw) ?? (typeof raw === "string" && raw.trim() ? raw.trim() : "未分类")
+}
 
 export const DESIGN_MARKET_SCENARIOS = ["列表", "表单", "流程", "看板", "详情", "通用"] as const
 export type DesignMarketScenario = (typeof DESIGN_MARKET_SCENARIOS)[number]
@@ -72,7 +105,7 @@ export interface MarketTemplateVersionRecord extends MarketVersionRecord {
 export interface MarketSystemDraft {
   name: string
   description: string
-  category: DesignMarketCategory
+  category: DesignMarketDisplayCategory
   markdown: string
   palette: MarketSystemPalette
   version: string
@@ -129,7 +162,7 @@ export interface MarketSystemSummary {
   systemId: string
   name: string
   description: string
-  category: DesignMarketCategory
+  category: DesignMarketDisplayCategory
   ownerId: string
   ownerName: string
   palette: MarketSystemPalette
@@ -159,6 +192,7 @@ export interface MarketTemplateSummary {
   visibility: MarketTemplateVisibility
   visibilityReason?: string
   parentStatus: MarketAssetStatus
+  parentMissing?: boolean
   effectiveStatus: MarketTemplateEffectiveStatus
   latestVersion: string | null
   latestVersionId: string | null
@@ -195,7 +229,7 @@ export interface MarketTemplateDetail {
 
 export interface MarketCatalogQuery {
   query?: string
-  category?: DesignMarketCategory | "全部"
+  category?: DesignMarketCategoryInput | "全部"
   sort?: "recent"
 }
 
@@ -219,7 +253,7 @@ export interface MarketMyUploadsResponse {
 export interface MarketCreateSystemDraftInput {
   name?: string
   description?: string
-  category?: DesignMarketCategory
+  category?: DesignMarketCategoryInput
   markdown: string
   palette?: MarketSystemPalette
   version?: string
@@ -231,7 +265,7 @@ export interface MarketSaveSystemDraftInput {
   expectedRevision: number
   name: string
   description: string
-  category: DesignMarketCategory
+  category: DesignMarketCategoryInput
   markdown: string
   palette: MarketSystemPalette
   version: string
@@ -308,7 +342,7 @@ export interface LocalMarketSystemEntry {
   version: string
   name: string
   description: string
-  category: DesignMarketCategory
+  category: DesignMarketDisplayCategory
   ownerId: string
   ownerName: string
   palette: MarketSystemPalette
@@ -396,6 +430,11 @@ export interface DesignMarketDownloadResult {
   reusedExisting?: boolean
 }
 
+export interface LocalMarketUninstallResult {
+  state: LocalMarketAssetsState
+  pendingDiskCleanup?: boolean
+}
+
 export interface DesignMarketActionResult<T = void> {
   success: boolean
   data?: T
@@ -422,6 +461,7 @@ export interface DesignMarketApi {
     systemId: string,
     status: "published" | "unpublished"
   ) => Promise<DesignMarketActionResult<{ detail: MarketSystemDetail; affectedTemplateCount: number }>>
+  deleteSystem: (systemId: string) => Promise<DesignMarketActionResult<void>>
   pickAndStageTemplatePackage: (
     source: "file" | "directory"
   ) => Promise<DesignMarketActionResult<MarketStagedPackageInfo> & { canceled?: boolean }>
@@ -437,6 +477,7 @@ export interface DesignMarketApi {
     templateId: string,
     status: "published" | "unpublished"
   ) => Promise<DesignMarketActionResult<MarketTemplateDetail>>
+  deleteTemplate: (templateId: string) => Promise<DesignMarketActionResult<void>>
   setTemplateVisibilityBySystemOwner: (
     templateId: string,
     visibility: MarketTemplateVisibility,
@@ -470,6 +511,8 @@ export interface DesignMarketApi {
   restoreSystemToPicker: (localSystemId: string) => Promise<LocalMarketAssetsState>
   removeTemplateFromPicker: (localTemplateId: string) => Promise<LocalMarketAssetsState>
   restoreTemplateToPicker: (localTemplateId: string) => Promise<LocalMarketAssetsState>
+  uninstallSystem: (localSystemId: string) => Promise<DesignMarketActionResult<LocalMarketUninstallResult>>
+  uninstallTemplate: (localTemplateId: string) => Promise<DesignMarketActionResult<LocalMarketUninstallResult>>
   copySystemToLocal: (localSystemId: string) => Promise<DesignMarketActionResult<DesignSystemInfo>>
   copyTemplateToLocal: (localTemplateId: string) => Promise<DesignMarketActionResult<DesignTemplatePackage>>
   previewDownloadedTemplate: (localTemplateId: string, entryPath?: string) => Promise<DesignMarketActionResult<{ previewUrl: string; pages: string[]; entryPath: string }>>

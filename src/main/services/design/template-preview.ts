@@ -38,9 +38,14 @@ export class DesignTemplatePreview {
   private starting?: Promise<number>
   private packages = new Map<string, { rootDir: string; files: Set<string> }>()
   private tokens = new Map<string, string>()
+  private revocationEpochs = new Map<string, number>()
 
   async url(template: DesignTemplatePackage): Promise<string> {
+    const epoch = this.revocationEpochs.get(template.id) ?? 0
     const port = await this.listen()
+    if ((this.revocationEpochs.get(template.id) ?? 0) !== epoch) {
+      throw new Error("模板已卸载，预览已取消")
+    }
     let token = this.tokens.get(template.id)
     if (!token) {
       token = randomUUID()
@@ -48,6 +53,15 @@ export class DesignTemplatePreview {
     }
     this.packages.set(token, { rootDir: template.rootDir, files: new Set(template.files) })
     return `http://127.0.0.1:${port}/${token}/${template.entryPath.split("/").map(encodeURIComponent).join("/")}`
+  }
+
+  revoke(templateId: string): void {
+    this.revocationEpochs.set(templateId, (this.revocationEpochs.get(templateId) ?? 0) + 1)
+    const token = this.tokens.get(templateId)
+    if (token) {
+      this.tokens.delete(templateId)
+      this.packages.delete(token)
+    }
   }
 
   private listen(): Promise<number> {

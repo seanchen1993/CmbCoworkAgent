@@ -1,6 +1,10 @@
-import { Bell, Edit3, Eye, RotateCcw } from "lucide-react"
+import { Bell, Edit3, Eye, RotateCcw, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import type { MarketMyUploadsResponse } from "../../../../../shared/design-market"
+import type {
+  MarketMyUploadsResponse,
+  MarketSystemSummary,
+  MarketTemplateSummary
+} from "../../../../../shared/design-market"
 import { formatMarketVersion } from "../../../../../shared/design-market-semver"
 
 function templateStatusLabel(status: MarketMyUploadsResponse["templates"][number]["effectiveStatus"]) {
@@ -25,10 +29,12 @@ export function DesignMarketMyUploads({
   onEditSystem,
   onDiscardSystemDraft,
   onToggleSystemStatus,
+  onDeleteSystem,
   onOpenTemplate,
   onEditTemplate,
   onDiscardTemplateDraft,
-  onToggleTemplateStatus
+  onToggleTemplateStatus,
+  onDeleteTemplate
 }: {
   uploads: MarketMyUploadsResponse | null
   loading: boolean
@@ -36,10 +42,12 @@ export function DesignMarketMyUploads({
   onEditSystem: (systemId: string) => void
   onDiscardSystemDraft: (systemId: string) => void
   onToggleSystemStatus: (systemId: string, status: "published" | "unpublished") => void
+  onDeleteSystem: (system: MarketSystemSummary) => void
   onOpenTemplate: (templateId: string) => void
   onEditTemplate: (templateId: string) => void
   onDiscardTemplateDraft: (templateId: string) => void
   onToggleTemplateStatus: (templateId: string, status: "published" | "unpublished") => void
+  onDeleteTemplate: (template: MarketTemplateSummary) => void
 }): React.JSX.Element {
   if (loading) {
     return (
@@ -133,6 +141,18 @@ export function DesignMarketMyUploads({
                       {sys.status === "published" ? "下架" : "重新上架"}
                     </Button>
                   )}
+                  {sys.status !== "admin_removed" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                      onClick={() => onDeleteSystem(sys)}
+                    >
+                      <Trash2 className="size-3.5" />
+                      {sys.latestVersionId ? "删除" : "删除草稿"}
+                    </Button>
+                  )}
                 </div>
               </div>
             ))}
@@ -176,34 +196,50 @@ export function DesignMarketMyUploads({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTemplate(tpl.templateId)}>
-                      <Eye className="size-3.5" />
-                      查看
-                    </Button>
-                    <Button type="button" size="sm" variant="outline" onClick={() => onEditTemplate(tpl.templateId)}>
-                      <Edit3 className="size-3.5" />
-                      {tpl.hasDraft ? "继续编辑草稿" : "编辑"}
-                    </Button>
-                    {tpl.hasDraft && tpl.latestVersionId && (
-                      <Button type="button" size="sm" variant="ghost" onClick={() => onDiscardTemplateDraft(tpl.templateId)}>
-                        <RotateCcw className="size-3.5" />
-                        放弃草稿
-                      </Button>
+                    {!tpl.parentMissing && (
+                      <>
+                        <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTemplate(tpl.templateId)}>
+                          <Eye className="size-3.5" />
+                          查看
+                        </Button>
+                        <Button type="button" size="sm" variant="outline" onClick={() => onEditTemplate(tpl.templateId)}>
+                          <Edit3 className="size-3.5" />
+                          {tpl.hasDraft ? "继续编辑草稿" : "编辑"}
+                        </Button>
+                        {tpl.hasDraft && tpl.latestVersionId && (
+                          <Button type="button" size="sm" variant="ghost" onClick={() => onDiscardTemplateDraft(tpl.templateId)}>
+                            <RotateCcw className="size-3.5" />
+                            放弃草稿
+                          </Button>
+                        )}
+                        {tpl.latestVersionId && tpl.status !== "admin_removed" && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={tpl.status !== "published" && tpl.parentStatus !== "published"}
+                            onClick={() =>
+                              onToggleTemplateStatus(
+                                tpl.templateId,
+                                tpl.status === "published" ? "unpublished" : "published"
+                              )
+                            }
+                          >
+                            {tpl.status === "published" ? "下架" : "重新上架"}
+                          </Button>
+                        )}
+                      </>
                     )}
-                    {tpl.latestVersionId && tpl.status !== "admin_removed" && (
+                    {tpl.status !== "admin_removed" && (
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        disabled={tpl.status !== "published" && tpl.parentStatus !== "published"}
-                        onClick={() =>
-                          onToggleTemplateStatus(
-                            tpl.templateId,
-                            tpl.status === "published" ? "unpublished" : "published"
-                          )
-                        }
+                        className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                        onClick={() => onDeleteTemplate(tpl)}
                       >
-                        {tpl.status === "published" ? "下架" : "重新上架"}
+                        <Trash2 className="size-3.5" />
+                        {tpl.latestVersionId ? "删除" : "删除草稿"}
                       </Button>
                     )}
                   </div>

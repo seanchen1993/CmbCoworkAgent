@@ -49,6 +49,21 @@ export function isHigherSemVer(candidate: string, baseline: string): boolean {
   return compareSemVer(candidate, baseline) > 0
 }
 
+/** Compares two version strings without throwing on invalid SemVer inputs. */
+export function safeCompareSemVer(a: string, b: string): number {
+  try {
+    return compareSemVer(a, b)
+  } catch {
+    return 0
+  }
+}
+
+/** Returns the item carrying the highest SemVer version, or null when empty. */
+export function pickHighestSemVer<T>(items: readonly T[], getVersion: (item: T) => string): T | null {
+  if (items.length === 0) return null
+  return [...items].sort((a, b) => safeCompareSemVer(getVersion(b), getVersion(a)))[0] ?? null
+}
+
 export function isSystemVersionCompatible(systemVersion: string, minSystemVersion: string): boolean {
   const sys = parseSemVer(systemVersion)
   const min = parseSemVer(minSystemVersion)

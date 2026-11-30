@@ -5,19 +5,25 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle
 } from "@/components/ui/dialog"
 import { cn } from "@/lib/utils"
-import type {
-  DesignMarketCategory,
-  DesignMarketDownloadProgress,
-  LocalMarketAssetsState,
-  MarketCatalogResponse,
-  MarketMyUploadsResponse,
-  MarketSystemDetail,
-  MarketTemplateDetail
+import {
+  DESIGN_MARKET_CATEGORIES,
+  DESIGN_MARKET_SCENARIOS,
+  type DesignMarketCategory,
+  type DesignMarketDownloadProgress,
+  type LocalMarketAssetsState,
+  type MarketCatalogResponse,
+  type MarketMyUploadsResponse,
+  type MarketSystemDetail,
+  type MarketSystemSummary,
+  type MarketTemplateDetail,
+  type MarketTemplateSummary
 } from "../../../../../shared/design-market"
+import { formatMarketVersion } from "../../../../../shared/design-market-semver"
 import { DesignMarketDownloaded } from "./DesignMarketDownloaded"
 import { DesignMarketHome } from "./DesignMarketHome"
 import { DesignMarketMyUploads } from "./DesignMarketMyUploads"
@@ -34,6 +40,18 @@ type MarketRoute =
   | { view: "template_detail"; templateId: string }
   | { view: "system_editor"; systemId: string | null }
   | { view: "template_editor"; systemId: string; templateId: string | null }
+
+type PendingConfirm =
+  | { kind: "uninstall_system"; localId: string; name: string; version: string }
+  | { kind: "uninstall_template"; localId: string; name: string; version: string }
+  | { kind: "delete_system"; systemId: string; name: string; draftOnly: boolean }
+  | {
+      kind: "delete_template"
+      templateId: string
+      systemId: string
+      name: string
+      draftOnly: boolean
+    }
 
 export function DesignMarketPanel({
   mode,
@@ -82,6 +100,8 @@ export function DesignMarketPanel({
     pages: string[]
     entryPath: string
   } | null>(null)
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
 
   const mountedRef = useRef(true)
 
@@ -103,8 +123,8 @@ export function DesignMarketPanel({
         actor: null,
         online: false,
         offlineReason: "设计市场接口未就绪",
-        categories: ["企业应用", "移动端", "数据展示", "通用"],
-        scenarios: ["列表", "表单", "流程", "看板", "详情", "通用"],
+        categories: DESIGN_MARKET_CATEGORIES,
+        scenarios: DESIGN_MARKET_SCENARIOS,
         categoryCounts: { 全部: 0 },
         systems: []
       })
@@ -292,6 +312,148 @@ export function DesignMarketPanel({
       pages: res.data.pages,
       entryPath: res.data.entryPath
     })
+  }
+
+  const requestUninstallSystem = (entry: { localId: string; name: string; version: string }) => {
+    setPendingConfirm({
+      kind: "uninstall_system",
+      localId: entry.localId,
+      name: entry.name,
+      version: entry.version
+    })
+  }
+
+  const requestUninstallTemplate = (entry: { localId: string; name: string; version: string }) => {
+    setPendingConfirm({
+      kind: "uninstall_template",
+      localId: entry.localId,
+      name: entry.name,
+      version: entry.version
+    })
+  }
+
+  const requestDeleteSystem = (system: MarketSystemSummary) => {
+    setPendingConfirm({
+      kind: "delete_system",
+      systemId: system.systemId,
+      name: system.name,
+      draftOnly: system.status === "unpublished" && !system.latestVersionId
+    })
+  }
+
+  const requestDeleteTemplate = (template: MarketTemplateSummary) => {
+    setPendingConfirm({
+      kind: "delete_template",
+      templateId: template.templateId,
+      systemId: template.systemId,
+      name: template.name,
+      draftOnly: template.status === "unpublished" && !template.latestVersionId
+    })
+  }
+
+  const executePendingConfirm = async () => {
+    const api = window.api?.designMarket
+    if (!api || !pendingConfirm || confirmBusy) return
+    const target = pendingConfirm
+    setConfirmBusy(true)
+    setDetailError(null)
+    setBanner(null)
+    try {
+      if (target.kind === "uninstall_system") {
+        const res = await api.uninstallSystem(target.localId)
+        if (!mountedRef.current) return
+        if (!res.success || !res.data) {
+          setDetailError(res.error || "卸载设计系统失败")
+          setPendingConfirm(null)
+          return
+        }
+        setDownloaded(res.data.state)
+        setPendingConfirm(null)
+        setBanner({
+          message: res.data.pendingDiskCleanup
+            ? `已从本地列表卸载「${target.name}」${formatMarketVersion(target.version)}（本地目录被占用，将在下次启动或卸载时自动清理）`
+            : `已卸载「${target.name}」${formatMarketVersion(target.version)}`
+        })
+        onAssetsChanged?.()
+        await Promise.all([loadDownloaded(), loadCatalog(query, category)])
+        return
+      }
+
+      if (target.kind === "uninstall_template") {
+        const res = await api.uninstallTemplate(target.localId)
+        if (!mountedRef.current) return
+        if (!res.success || !res.data) {
+          setDetailError(res.error || "卸载模板失败")
+          setPendingConfirm(null)
+          return
+        }
+        setDownloaded(res.data.state)
+        setLocalPreview((prev) => (prev?.localTemplateId === target.localId ? null : prev))
+        setPendingConfirm(null)
+        setBanner({
+          message: res.data.pendingDiskCleanup
+            ? `已从本地列表卸载模板「${target.name}」${formatMarketVersion(target.version)}（本地目录被占用，将在下次启动或卸载时自动清理）`
+            : `已卸载模板「${target.name}」${formatMarketVersion(target.version)}`
+        })
+        onAssetsChanged?.()
+        await Promise.all([loadDownloaded(), loadCatalog(query, category)])
+        return
+      }
+
+      if (target.kind === "delete_system") {
+        const res = await api.deleteSystem(target.systemId)
+        if (!mountedRef.current) return
+        if (!res.success) {
+          setDetailError(res.error || "删除设计系统失败")
+          setPendingConfirm(null)
+          return
+        }
+        setPendingConfirm(null)
+        setSystemDetail(null)
+        setTemplateDetail(null)
+        if (route.view !== "my_uploads") {
+          setRoute({ view: "home" })
+        }
+        setBanner({
+          message: target.draftOnly
+            ? `已删除设计系统草稿「${target.name}」`
+            : `已从设计市场删除「${target.name}」`
+        })
+        await Promise.all([loadMyUploads(), loadCatalog(query, category)])
+        return
+      }
+
+      const res = await api.deleteTemplate(target.templateId)
+      if (!mountedRef.current) return
+      if (!res.success) {
+        setDetailError(res.error || "删除模板失败")
+        setPendingConfirm(null)
+        return
+      }
+      setPendingConfirm(null)
+      setTemplateDetail(null)
+      setBanner({
+        message: target.draftOnly
+          ? `已删除模板草稿「${target.name}」`
+          : `已从设计市场删除模板「${target.name}」`
+      })
+      if (route.view === "template_detail") {
+        const sysRes = await api.getSystemDetail(target.systemId)
+        if (!mountedRef.current) return
+        if (sysRes.success && sysRes.data && sysRes.data.system.status === "published") {
+          setSystemDetail(sysRes.data)
+          setRoute({ view: "system_detail", systemId: target.systemId })
+        } else {
+          setSystemDetail(null)
+          setRoute({ view: "my_uploads" })
+        }
+      } else if (route.view === "system_detail") {
+        await openSystemDetail(target.systemId)
+      }
+      await Promise.all([loadMyUploads(), loadCatalog(query, category)])
+    } finally {
+      if (mountedRef.current) setConfirmBusy(false)
+    }
   }
 
   const topTab =
@@ -506,6 +668,8 @@ export function DesignMarketPanel({
               onOpenTemplate={(templateId) => void openTemplateDetail(templateId)}
               onDownloadSystem={(sys) => void executeDownloadSystem(sys.systemId, sys.latestVersionId ?? undefined)}
               onDownloadTemplate={(tpl) => void executeDownloadTemplate(tpl.templateId, tpl.latestVersionId ?? undefined)}
+              onUninstallSystem={requestUninstallSystem}
+              onUninstallTemplate={requestUninstallTemplate}
             />
           )}
 
@@ -544,6 +708,7 @@ export function DesignMarketPanel({
                     }
                   })
               }}
+              onDeleteSystem={requestDeleteSystem}
               onOpenTemplate={(templateId) => void openTemplateDetail(templateId)}
               onEditTemplate={(templateId) => {
                 void window.api?.designMarket?.getTemplateDetail(templateId).then(async (res) => {
@@ -572,6 +737,7 @@ export function DesignMarketPanel({
                     else setDetailError(res.error || "操作失败")
                   })
               }}
+              onDeleteTemplate={requestDeleteTemplate}
             />
           )}
 
@@ -584,18 +750,12 @@ export function DesignMarketPanel({
               onRepairSystemForTemplate={(templateId, versionId) =>
                 void executeDownloadTemplate(templateId, versionId)
               }
-              onRemoveSystem={async (localId) => {
-                await window.api?.designMarket?.removeSystemFromPicker(localId)
-                await refreshActiveRoute()
-              }}
+              onUninstallSystem={requestUninstallSystem}
               onRestoreSystem={async (localId) => {
                 await window.api?.designMarket?.restoreSystemToPicker(localId)
                 await refreshActiveRoute()
               }}
-              onRemoveTemplate={async (localId) => {
-                await window.api?.designMarket?.removeTemplateFromPicker(localId)
-                await refreshActiveRoute()
-              }}
+              onUninstallTemplate={requestUninstallTemplate}
               onRestoreTemplate={async (localId) => {
                 await window.api?.designMarket?.restoreTemplateToPicker(localId)
                 await refreshActiveRoute()
@@ -636,6 +796,7 @@ export function DesignMarketPanel({
                 onEditSystem={() =>
                   setRoute({ view: "system_editor", systemId: systemDetail.system.systemId })
                 }
+                onDeleteSystem={requestDeleteSystem}
                 onUploadTemplate={() => {
                   setTemplateDetail(null)
                   setRoute({
@@ -657,12 +818,15 @@ export function DesignMarketPanel({
                     }
                   })
                 }}
+                onDeleteTemplate={requestDeleteTemplate}
                 onDownloadSystem={(systemId, versionId) =>
                   void executeDownloadSystem(systemId, versionId)
                 }
                 onDownloadTemplate={(tpl) =>
                   void executeDownloadTemplate(tpl.templateId, tpl.latestVersionId ?? undefined)
                 }
+                onUninstallSystem={requestUninstallSystem}
+                onUninstallTemplate={requestUninstallTemplate}
                 onToggleTemplateVisibility={async (templateId, visibility, reason) => {
                   const res = await window.api?.designMarket?.setTemplateVisibilityBySystemOwner(
                     templateId,
@@ -710,9 +874,11 @@ export function DesignMarketPanel({
                       })
                     })
                 }}
+                onDeleteTemplate={requestDeleteTemplate}
                 onDownloadVersion={(templateId, versionId) =>
                   void executeDownloadTemplate(templateId, versionId)
                 }
+                onUninstallTemplate={requestUninstallTemplate}
                 onSaveLocalCopy={(localTemplateId) => {
                   void window.api?.designMarket?.copyTemplateToLocal(localTemplateId).then((res) => {
                     if (res.success && res.data) {
@@ -838,6 +1004,71 @@ export function DesignMarketPanel({
               />
             )}
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(pendingConfirm)}
+        onOpenChange={(open) => {
+          if (!open && !confirmBusy) setPendingConfirm(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          {pendingConfirm && (
+            <>
+              <DialogHeader>
+                <DialogTitle>
+                  {pendingConfirm.kind === "uninstall_system"
+                    ? "确认卸载设计系统"
+                    : pendingConfirm.kind === "uninstall_template"
+                      ? "确认卸载模板"
+                      : pendingConfirm.kind === "delete_system"
+                        ? pendingConfirm.draftOnly
+                          ? "确认删除设计系统草稿"
+                          : "确认删除设计系统"
+                        : pendingConfirm.draftOnly
+                          ? "确认删除模板草稿"
+                          : "确认删除模板"}
+                </DialogTitle>
+                <DialogDescription>
+                  {pendingConfirm.kind === "uninstall_system"
+                    ? `卸载后将移除「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从「新建设计」的设计系统选择器中移除。你在设计市场中的上传与历史发布记录不受影响，如需使用可随时重新下载。`
+                    : pendingConfirm.kind === "uninstall_template"
+                      ? `卸载后将移除模板「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从本地模板选择器中移除。已另存为本地自定义模板的副本及市场历史记录不受影响，如需使用可随时重新下载。`
+                      : pendingConfirm.kind === "delete_system"
+                        ? pendingConfirm.draftOnly
+                          ? `删除后将永久移除尚未发布的设计系统草稿「${pendingConfirm.name}」，此操作不可恢复。`
+                          : `删除后将从设计市场永久删除「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该设计系统（已下载到本地的副本不受影响）。此操作不可恢复。`
+                        : pendingConfirm.draftOnly
+                          ? `删除后将永久移除尚未发布的模板草稿「${pendingConfirm.name}」，此操作不可恢复。`
+                          : `删除后将从设计市场永久删除模板「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该模板（已下载到本地的模板副本不受影响）。此操作不可恢复。`}
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter className="mt-4 gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={confirmBusy}
+                  onClick={() => setPendingConfirm(null)}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={confirmBusy}
+                  onClick={() => void executePendingConfirm()}
+                >
+                  {confirmBusy && <Loader2 className="size-3.5 animate-spin" />}
+                  {pendingConfirm.kind === "uninstall_system" || pendingConfirm.kind === "uninstall_template"
+                    ? "确认卸载"
+                    : pendingConfirm.draftOnly
+                      ? "确认删除草稿"
+                      : "确认删除"}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </div>

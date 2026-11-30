@@ -9,8 +9,10 @@ import {
   Info,
   Layers,
   Plus,
+  RefreshCw,
   Search,
-  ShieldAlert
+  ShieldAlert,
+  Trash2
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -21,9 +23,14 @@ import {
   type DesignMarketScenario,
   type LocalMarketAssetsState,
   type MarketSystemDetail,
+  type MarketSystemSummary,
   type MarketTemplateSummary
 } from "../../../../../shared/design-market"
-import { formatMarketVersion } from "../../../../../shared/design-market-semver"
+import {
+  formatMarketVersion,
+  pickHighestSemVer,
+  safeCompareSemVer
+} from "../../../../../shared/design-market-semver"
 
 export function DesignMarketSystemDetail({
   detail,
@@ -31,11 +38,15 @@ export function DesignMarketSystemDetail({
   downloadingKey,
   onBack,
   onEditSystem,
+  onDeleteSystem,
   onUploadTemplate,
   onOpenTemplate,
   onEditTemplate,
+  onDeleteTemplate,
   onDownloadSystem,
   onDownloadTemplate,
+  onUninstallSystem,
+  onUninstallTemplate,
   onToggleTemplateVisibility,
   onAdminAction
 }: {
@@ -44,11 +55,15 @@ export function DesignMarketSystemDetail({
   downloadingKey: string | null
   onBack: () => void
   onEditSystem: () => void
+  onDeleteSystem: (system: MarketSystemSummary) => void
   onUploadTemplate: () => void
   onOpenTemplate: (templateId: string) => void
   onEditTemplate: (templateId: string) => void
+  onDeleteTemplate: (template: MarketTemplateSummary) => void
   onDownloadSystem: (systemId: string, versionId?: string) => void
   onDownloadTemplate: (template: MarketTemplateSummary) => void
+  onUninstallSystem: (entry: { localId: string; name: string; version: string }) => void
+  onUninstallTemplate: (entry: { localId: string; name: string; version: string }) => void
   onToggleTemplateVisibility: (
     templateId: string,
     visibility: "visible" | "hidden_by_system_owner",
@@ -68,9 +83,17 @@ export function DesignMarketSystemDetail({
   const localSysVersions = downloaded.systems.filter(
     (item) => item.systemId === system.systemId && !item.removedFromPicker
   )
+  const highestLocalSys = pickHighestSemVer(localSysVersions, (item) => item.version)
   const hasLatestSys =
     system.latestVersionId != null &&
     localSysVersions.some((item) => item.versionId === system.latestVersionId)
+  const sysUpdateAvailable = Boolean(
+    highestLocalSys &&
+      !hasLatestSys &&
+      system.latestVersion &&
+      safeCompareSemVer(system.latestVersion, highestLocalSys.version) > 0
+  )
+  const isInstalledAtOrAboveLatest = Boolean(highestLocalSys) && !sysUpdateAvailable
 
   const filteredTemplates = useMemo(() => {
     const q = tplSearch.trim().toLowerCase()
@@ -139,16 +162,33 @@ export function DesignMarketSystemDetail({
           </div>
 
           <div className="relative flex flex-wrap items-center gap-2">
-            {hasLatestSys && (
+            {sysUpdateAvailable && system.latestVersion ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-primary/12 px-2.5 py-1 text-xs font-medium text-primary">
+                <RefreshCw className="size-3.5" />
+                可更新至 {formatMarketVersion(system.latestVersion)}
+              </span>
+            ) : isInstalledAtOrAboveLatest && highestLocalSys ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-1 text-xs font-medium text-emerald-700">
                 <CheckCircle2 className="size-3.5" />
-                已下载
+                {hasLatestSys ? "已下载" : `已下载 ${formatMarketVersion(highestLocalSys.version)}`}
               </span>
-            )}
+            ) : null}
             {system.canEdit && (
               <Button type="button" variant="outline" size="sm" onClick={onEditSystem}>
                 <Edit3 className="size-3.5" />
                 编辑设计系统
+              </Button>
+            )}
+            {system.canEdit && system.status !== "admin_removed" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                onClick={() => onDeleteSystem(system)}
+              >
+                <Trash2 className="size-3.5" />
+                删除
               </Button>
             )}
             {system.canModerate && (
@@ -167,9 +207,50 @@ export function DesignMarketSystemDetail({
                 {system.status === "admin_removed" ? "管理员恢复" : "应急下架"}
               </Button>
             )}
+            {highestLocalSys && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                onClick={() =>
+                  onUninstallSystem({
+                    localId: highestLocalSys.localId,
+                    name: system.name,
+                    version: highestLocalSys.version
+                  })
+                }
+              >
+                <Trash2 className="size-3.5" />
+                卸载
+              </Button>
+            )}
             {system.status === "published" && (
               <div className="relative">
-                {hasLatestSys ? (
+                {sysUpdateAvailable ? (
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={Boolean(downloadingKey)}
+                      onClick={() => onDownloadSystem(system.systemId, system.latestVersionId ?? undefined)}
+                    >
+                      <RefreshCw className="size-3.5" />
+                      更新
+                    </Button>
+                    {versions.length > 1 && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        aria-label="选择系统下载版本"
+                        onClick={() => setVersionMenuOpen((open) => !open)}
+                      >
+                        <ChevronDown className="size-3.5" />
+                      </Button>
+                    )}
+                  </div>
+                ) : isInstalledAtOrAboveLatest ? (
                   <Button
                     type="button"
                     variant="outline"
@@ -206,10 +287,10 @@ export function DesignMarketSystemDetail({
                 {versionMenuOpen && (
                   <div className="absolute right-0 top-10 z-20 w-60 rounded-lg border border-border bg-background-elevated p-2 shadow-lg">
                     <p className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                      选择版本下载
+                      选择版本下载或卸载
                     </p>
                     {versions.map((ver) => {
-                      const installed = localSysVersions.some((item) => item.versionId === ver.versionId)
+                      const installed = localSysVersions.find((item) => item.versionId === ver.versionId)
                       return (
                         <div
                           key={ver.versionId}
@@ -217,7 +298,22 @@ export function DesignMarketSystemDetail({
                         >
                           <span className="font-medium">{formatMarketVersion(ver.version)}</span>
                           {installed ? (
-                            <span className="text-[11px] text-emerald-700">已下载</span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-2 text-[11px] text-destructive hover:bg-destructive/10"
+                              onClick={() => {
+                                setVersionMenuOpen(false)
+                                onUninstallSystem({
+                                  localId: installed.localId,
+                                  name: system.name,
+                                  version: installed.version
+                                })
+                              }}
+                            >
+                              卸载
+                            </Button>
                           ) : (
                             <Button
                               type="button"
@@ -356,14 +452,19 @@ export function DesignMarketSystemDetail({
           ) : (
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
               {filteredTemplates.map((tpl) => {
-                const downloadedEntry = downloaded.templates.find(
-                  (item) =>
-                    !item.removedFromPicker &&
-                    item.templateId === tpl.templateId &&
-                    item.versionId === tpl.latestVersionId
-                )
-                const anyLocal = downloaded.templates.some(
+                const tplLocalList = downloaded.templates.filter(
                   (item) => !item.removedFromPicker && item.templateId === tpl.templateId
+                )
+                const tplHighestLocal = pickHighestSemVer(tplLocalList, (item) => item.version)
+                const downloadedEntry =
+                  tpl.latestVersionId != null
+                    ? tplLocalList.find((item) => item.versionId === tpl.latestVersionId)
+                    : undefined
+                const tplUpdateAvailable = Boolean(
+                  tplHighestLocal &&
+                    !downloadedEntry &&
+                    tpl.latestVersion &&
+                    safeCompareSemVer(tpl.latestVersion, tplHighestLocal.version) > 0
                 )
                 const isHidden = tpl.effectiveStatus === "hidden_by_system_owner"
                 return (
@@ -400,6 +501,11 @@ export function DesignMarketSystemDetail({
                         {tpl.latestVersion ? formatMarketVersion(tpl.latestVersion) : "未发布"}
                         {tpl.canEdit ? " · 本人上传" : ""}
                       </p>
+                      {tplUpdateAvailable && tpl.latestVersion && (
+                        <p className="mt-1 text-[11px] font-medium text-primary">
+                          可更新至 {formatMarketVersion(tpl.latestVersion)}
+                        </p>
+                      )}
                       {tpl.effectiveStatus !== "published" && (
                         <p className="mt-1 text-[11px] font-medium text-amber-700">
                           {tpl.effectiveStatus === "hidden_by_system_owner"
@@ -465,13 +571,20 @@ export function DesignMarketSystemDetail({
                               编辑
                             </Button>
                           )}
-                          {tpl.effectiveStatus === "published" &&
-                            (downloadedEntry ? (
-                              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-1 text-[11px] font-medium text-emerald-700">
-                                <CheckCircle2 className="size-3" />
-                                已下载
-                              </span>
-                            ) : (
+                          {tpl.canEdit && tpl.status !== "admin_removed" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 gap-1 border-destructive/30 px-2.5 text-xs text-destructive hover:bg-destructive/10"
+                              onClick={() => onDeleteTemplate(tpl)}
+                            >
+                              <Trash2 className="size-3.5" />
+                              删除
+                            </Button>
+                          )}
+                          {!tplHighestLocal ? (
+                            tpl.effectiveStatus === "published" && (
                               <Button
                                 type="button"
                                 size="sm"
@@ -481,9 +594,42 @@ export function DesignMarketSystemDetail({
                                 onClick={() => onDownloadTemplate(tpl)}
                               >
                                 <Download className="size-3.5" />
-                                {anyLocal ? "更新模板" : "下载模板"}
+                                下载模板
                               </Button>
-                            ))}
+                            )
+                          ) : (
+                            <>
+                              {tplUpdateAvailable && tpl.effectiveStatus === "published" && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  className="h-8 gap-1 px-2.5 text-xs"
+                                  disabled={Boolean(downloadingKey)}
+                                  onClick={() => onDownloadTemplate(tpl)}
+                                >
+                                  <RefreshCw className="size-3.5" />
+                                  更新
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-8 gap-1 border-destructive/30 px-2.5 text-xs text-destructive hover:bg-destructive/10"
+                                onClick={() =>
+                                  onUninstallTemplate({
+                                    localId: tplHighestLocal.localId,
+                                    name: tpl.name,
+                                    version: tplHighestLocal.version
+                                  })
+                                }
+                              >
+                                <Trash2 className="size-3.5" />
+                                卸载
+                              </Button>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -503,7 +649,7 @@ export function DesignMarketSystemDetail({
             </div>
           ) : (
             versions.map((ver) => {
-              const installed = localSysVersions.some((item) => item.versionId === ver.versionId)
+              const installed = localSysVersions.find((item) => item.versionId === ver.versionId)
               return (
                 <div
                   key={ver.versionId}
@@ -523,24 +669,41 @@ export function DesignMarketSystemDetail({
                       {ver.createdByName} · {new Date(ver.createdAt).toLocaleString("zh-CN")}
                     </p>
                   </div>
-                  {system.status === "published" &&
-                    (installed ? (
+                  {installed ? (
+                    <div className="flex items-center gap-2">
                       <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2.5 py-1 text-xs font-medium text-emerald-700">
                         <CheckCircle2 className="size-3.5" />
                         已下载
                       </span>
-                    ) : (
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        disabled={Boolean(downloadingKey)}
-                        onClick={() => onDownloadSystem(system.systemId, ver.versionId)}
+                        className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                        onClick={() =>
+                          onUninstallSystem({
+                            localId: installed.localId,
+                            name: system.name,
+                            version: installed.version
+                          })
+                        }
                       >
-                        <Download className="size-3.5" />
-                        下载此版本
+                        <Trash2 className="size-3.5" />
+                        卸载
                       </Button>
-                    ))}
+                    </div>
+                  ) : system.status === "published" ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={Boolean(downloadingKey)}
+                      onClick={() => onDownloadSystem(system.systemId, ver.versionId)}
+                    >
+                      <Download className="size-3.5" />
+                      下载此版本
+                    </Button>
+                  ) : null}
                 </div>
               )
             })

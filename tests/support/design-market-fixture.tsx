@@ -33,6 +33,9 @@ function Fixture() {
   const refresh = useCallback(async () => {
     const list = await window.api.design.listSystems()
     setSystems(list)
+    setSelectedSystemId((prev) =>
+      prev && list.some((s) => s.id === prev && !s.removedFromPicker) ? prev : null
+    )
     setCatalogRevision((prev) => prev + 1)
   }, [])
 

@@ -3,10 +3,13 @@ import path from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import AdmZip from "adm-zip"
 import {
+  DEFAULT_DESIGN_MARKET_CATEGORY,
   DESIGN_MARKET_CATEGORIES,
   DESIGN_MARKET_SCENARIOS,
   DESIGN_MARKET_SYSTEM_MAX_BYTES,
+  normalizeDesignMarketCategory,
   normalizeMarketAccountId,
+  toDisplayDesignMarketCategory,
   type DesignMarketActor,
   type DesignMarketCategory,
   type DesignMarketScenario,
@@ -114,6 +117,10 @@ interface MarketStateFile {
   templates: Record<string, StoredTemplateEntity>
   notices: MarketGovernanceNotice[]
   audits: MarketAuditRecord[]
+  pendingDeletes?: {
+    systems?: string[]
+    templates?: string[]
+  }
 }
 
 export interface MarketBlobDescriptor {
@@ -126,9 +133,8 @@ export interface MarketBlobDescriptor {
 }
 
 function assertCategory(raw: unknown): DesignMarketCategory {
-  if (typeof raw === "string" && (DESIGN_MARKET_CATEGORIES as readonly string[]).includes(raw)) {
-    return raw as DesignMarketCategory
-  }
+  const normalized = normalizeDesignMarketCategory(raw)
+  if (normalized) return normalized
   throw new MarketServiceError(
     422,
     "VALIDATION",
@@ -213,6 +219,7 @@ export class DesignMarketService {
     fs.mkdirSync(this.blobsDir, { recursive: true })
     if (fs.existsSync(this.statePath)) {
       this.state = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as MarketStateFile
+      this.migrateLegacyCategories()
     } else {
       this.state = {
         version: 1,
@@ -235,15 +242,21 @@ export class DesignMarketService {
     const systemIds = new Set(systems.map((item) => item.systemId))
     const templateIds = new Set(templates.map((item) => item.templateId))
     for (const system of Object.values(this.state.systems)) {
-      if (!systemIds.has(system.systemId)) system.status = "unpublished"
+      if (!systemIds.has(system.systemId) && system.status !== "admin_removed") {
+        system.status = "unpublished"
+      }
     }
     for (const template of Object.values(this.state.templates)) {
-      if (!templateIds.has(template.templateId)) template.status = "unpublished"
+      if (!templateIds.has(template.templateId) && template.status !== "admin_removed") {
+        template.status = "unpublished"
+      }
     }
     for (const { record, ...system } of systems) {
+      if (this.hasPendingDelete("system", system.systemId)) continue
       const prior = this.state.systems[system.systemId]
       const sameOwner = prior?.ownerId === system.ownerId
       const previous = sameOwner ? prior : undefined
+      if (previous?.status === "admin_removed") continue
       const sameVersion = previous?.versions.find((ver) => ver.versionId === record.versionId)
       this.state.systems[system.systemId] = Object.assign(previous ?? {}, {
         ...system,
@@ -259,8 +272,10 @@ export class DesignMarketService {
       })
     }
     for (const { record, ...template } of templates) {
+      if (this.hasPendingDelete("template", template.templateId)) continue
       const prior = this.state.templates[template.templateId]
       const previous = prior?.ownerId === template.ownerId ? prior : undefined
+      if (previous?.status === "admin_removed") continue
       this.state.templates[template.templateId] = Object.assign(previous ?? {}, {
         ...template,
         latestVersionId: record.versionId,
@@ -290,6 +305,29 @@ export class DesignMarketService {
 
   cacheMarketplaceBlob(buffer: Buffer): void {
     this.writeBlobBuffer(buffer)
+  }
+
+  private migrateLegacyCategories(): void {
+    for (const sys of Object.values(this.state.systems ?? {})) {
+      const normalizedSys = normalizeDesignMarketCategory(sys.category)
+      if (normalizedSys && normalizedSys !== sys.category) {
+        sys.category = normalizedSys
+      }
+      if (sys.draft) {
+        const normalizedDraft = normalizeDesignMarketCategory(sys.draft.category)
+        if (normalizedDraft && normalizedDraft !== sys.draft.category) {
+          sys.draft.category = normalizedDraft
+        }
+      }
+    }
+  }
+
+  private sanitizeDraft(draft: MarketSystemDraft | null): MarketSystemDraft | null {
+    if (!draft) return null
+    return {
+      ...draft,
+      category: toDisplayDesignMarketCategory(draft.category)
+    }
   }
 
   private persist(): void {
@@ -381,7 +419,7 @@ export class DesignMarketService {
       systemId: sys.systemId,
       name: sys.name,
       description: sys.description,
-      category: sys.category,
+      category: toDisplayDesignMarketCategory(sys.category),
       ownerId: sys.ownerId,
       ownerName: sys.ownerName,
       palette: sys.palette,
@@ -449,7 +487,10 @@ export class DesignMarketService {
   listCatalog(query: MarketCatalogQuery = {}, rawActor: DesignMarketActor | null): MarketCatalogResponse {
     const actor = this.requireActor(rawActor)
     const search = (query.query || "").trim().toLowerCase()
-    const categoryFilter = query.category && query.category !== "全部" ? query.category : null
+    const categoryFilter =
+      query.category && query.category !== "全部"
+        ? (normalizeDesignMarketCategory(query.category) ?? query.category)
+        : null
 
     const publishedSystems = Object.values(this.state.systems).filter(
       (sys) => sys.status === "published" && sys.latestVersionId !== null
@@ -469,12 +510,15 @@ export class DesignMarketService {
         )
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 
+      const canonicalCategory = normalizeDesignMarketCategory(sys.category)
+      const displayCategory = toDisplayDesignMarketCategory(sys.category)
+
       const sysMatchesSearch =
         !search ||
         sys.name.toLowerCase().includes(search) ||
         sys.description.toLowerCase().includes(search) ||
         sys.ownerName.toLowerCase().includes(search) ||
-        sys.category.toLowerCase().includes(search)
+        displayCategory.toLowerCase().includes(search)
 
       const matchedTemplates = search
         ? publicTemplates
@@ -491,9 +535,11 @@ export class DesignMarketService {
       if (!sysMatchesSearch && matchedTemplates.length === 0) continue
 
       categoryCounts["全部"] = (categoryCounts["全部"] || 0) + 1
-      categoryCounts[sys.category] = (categoryCounts[sys.category] || 0) + 1
+      if (canonicalCategory !== null) {
+        categoryCounts[canonicalCategory] = (categoryCounts[canonicalCategory] || 0) + 1
+      }
 
-      if (categoryFilter && sys.category !== categoryFilter) continue
+      if (categoryFilter && (canonicalCategory ?? displayCategory) !== categoryFilter) continue
       matchingSystems.push({
         sys,
         matchedTemplates: matchedTemplates.length > 0 ? matchedTemplates : undefined
@@ -544,7 +590,7 @@ export class DesignMarketService {
       markdown,
       versions: [...sys.versions].sort((a, b) => compareSemVer(b.version, a.version)),
       templates,
-      draft: canEdit ? sys.draft : null,
+      draft: canEdit ? this.sanitizeDraft(sys.draft) : null,
       notices: this.noticesForAsset(sys.systemId, actor, sys.ownerId)
     }
   }
@@ -591,9 +637,40 @@ export class DesignMarketService {
       .filter((tpl) => this.isOwner(tpl.ownerId, actor))
       .map((tpl) => {
         const parent = this.state.systems[tpl.systemId]
-        return parent ? this.summarizeTemplate(tpl, parent, actor) : null
+        if (parent) return this.summarizeTemplate(tpl, parent, actor)
+        const latest = tpl.versions.find((v) => v.versionId === tpl.latestVersionId) ?? null
+        const canEdit = this.isOwner(tpl.ownerId, actor)
+        return {
+          templateId: tpl.templateId,
+          systemId: tpl.systemId,
+          systemName: tpl.systemId,
+          name: tpl.name,
+          description: tpl.description,
+          scenario: tpl.scenario,
+          ownerId: tpl.ownerId,
+          ownerName: tpl.ownerName,
+          status: tpl.status,
+          visibility: tpl.visibility,
+          visibilityReason: tpl.visibilityReason,
+          parentStatus: "unpublished",
+          parentMissing: true,
+          effectiveStatus: tpl.status === "admin_removed" ? "admin_removed" : "parent_unpublished",
+          latestVersion: latest?.version ?? null,
+          latestVersionId: latest?.versionId ?? null,
+          highestPublishedVersion: tpl.highestPublishedVersion,
+          minSystemVersion: latest?.minSystemVersion ?? tpl.draft?.minSystemVersion ?? "1.0.0",
+          defaultEntryPath: latest?.defaultEntryPath ?? tpl.draft?.defaultEntryPath ?? "",
+          pages: latest?.pages ?? tpl.draft?.pages ?? [],
+          framework: latest?.framework ?? tpl.draft?.framework ?? "HTML",
+          totalBytes: latest?.bytes ?? tpl.draft?.totalBytes ?? 0,
+          coverDataUrl: latest?.coverDataUrl ?? tpl.draft?.coverDataUrl ?? "",
+          updatedAt: tpl.updatedAt,
+          hasDraft: Boolean(tpl.draft?.dirty),
+          canEdit,
+          canSystemOwnerManage: false,
+          canModerate: Boolean(actor.isAdmin)
+        } satisfies MarketTemplateSummary
       })
-      .filter((item): item is MarketTemplateSummary => item !== null)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 
     const myAssetIds = new Set([...systems.map((s) => s.systemId), ...templates.map((t) => t.templateId)])
@@ -612,7 +689,7 @@ export class DesignMarketService {
     if (!name || name.length > 80) {
       throw new MarketServiceError(422, "VALIDATION", "设计系统名称不能为空，且不能超过 80 个字符")
     }
-    const category = assertCategory(input.category ?? "企业应用")
+    const category = assertCategory(input.category ?? DEFAULT_DESIGN_MARKET_CATEGORY)
     const palette = input.palette ? validatePalette(input.palette) : extractDesignSystemPalette(markdown)
     const version = normalizeSemVer(input.version ?? "1.0.0")
     const description =
@@ -872,6 +949,196 @@ export class DesignMarketService {
     }
     this.persist()
     return { detail: this.getSystemDetail(systemId, actor), affectedTemplateCount }
+  }
+
+  hasPendingDelete(kind: "system" | "template", assetId: string): boolean {
+    const key = kind === "system" ? "systems" : "templates"
+    return Boolean(this.state.pendingDeletes?.[key]?.includes(assetId))
+  }
+
+  hasSystemEntity(systemId: string): boolean {
+    return Boolean(this.state.systems[systemId])
+  }
+
+  hasTemplateEntity(templateId: string): boolean {
+    return Boolean(this.state.templates[templateId])
+  }
+
+  markPendingDelete(kind: "system" | "template", assetId: string): void {
+    const key = kind === "system" ? "systems" : "templates"
+    const existing = this.state.pendingDeletes?.[key] ?? []
+    if (existing.includes(assetId)) return
+    const nextPending = {
+      ...this.state.pendingDeletes,
+      [key]: [...existing, assetId]
+    }
+    const nextState: MarketStateFile = {
+      ...this.state,
+      pendingDeletes: nextPending
+    }
+    atomicWriteJson(this.statePath, nextState)
+    this.state = nextState
+  }
+
+  clearPendingDelete(kind: "system" | "template", assetId: string): void {
+    if (!this.hasPendingDelete(kind, assetId)) return
+    const nextState: MarketStateFile = {
+      ...this.state,
+      pendingDeletes: this.withoutPendingDelete(this.state.pendingDeletes, kind, assetId)
+    }
+    atomicWriteJson(this.statePath, nextState)
+    this.state = nextState
+  }
+
+  private withoutPendingDelete(
+    pendingDeletes: MarketStateFile["pendingDeletes"],
+    kind: "system" | "template",
+    assetId: string
+  ): MarketStateFile["pendingDeletes"] {
+    if (!pendingDeletes) return undefined
+    const key = kind === "system" ? "systems" : "templates"
+    const nextList = (pendingDeletes[key] ?? []).filter((id) => id !== assetId)
+    const nextSystems = key === "systems" ? nextList : (pendingDeletes.systems ?? [])
+    const nextTemplates = key === "templates" ? nextList : (pendingDeletes.templates ?? [])
+    if (nextSystems.length === 0 && nextTemplates.length === 0) return undefined
+    return {
+      ...(nextSystems.length > 0 ? { systems: nextSystems } : {}),
+      ...(nextTemplates.length > 0 ? { templates: nextTemplates } : {})
+    }
+  }
+
+  assertCanDeleteSystem(
+    systemId: string,
+    rawActor: DesignMarketActor | null,
+    options: { ignoreStaleRemoteMirrors?: boolean } = {}
+  ): StoredSystemEntity {
+    const actor = this.requireActor(rawActor)
+    const sys = this.state.systems[systemId]
+    if (!sys) throw new MarketServiceError(404, "NOT_FOUND", "设计系统不存在")
+    if (!this.isOwner(sys.ownerId, actor)) {
+      throw new MarketServiceError(403, "FORBIDDEN", "只有该设计系统的上传者可以删除该系统")
+    }
+    if (sys.status === "admin_removed" && !actor.isAdmin) {
+      throw new MarketServiceError(403, "FORBIDDEN", "该设计系统已被平台管理员下架，不可自行删除")
+    }
+    const blockingTemplates = Object.values(this.state.templates).filter((tpl) => {
+      if (tpl.systemId !== systemId) return false
+      if (!options.ignoreStaleRemoteMirrors) return true
+      // In remote mode, stale mirrors without local drafts are checked against live remote rows,
+      // whereas local drafts (owned by any local account) are always checked here.
+      return tpl.draft !== null || tpl.latestVersionId === null
+    })
+    if (blockingTemplates.length > 0) {
+      throw new MarketServiceError(
+        422,
+        "VALIDATION",
+        `该设计系统下仍有 ${blockingTemplates.length} 个关联模板，请先删除关联模板后再删除设计系统，或使用「下架」停止新增下载`
+      )
+    }
+    return sys
+  }
+
+  assertCanDeleteTemplate(templateId: string, rawActor: DesignMarketActor | null): StoredTemplateEntity {
+    const actor = this.requireActor(rawActor)
+    const tpl = this.state.templates[templateId]
+    if (!tpl) throw new MarketServiceError(404, "NOT_FOUND", "模板不存在")
+    if (!this.isOwner(tpl.ownerId, actor)) {
+      throw new MarketServiceError(403, "FORBIDDEN", "只有该模板的上传者可以删除该模板")
+    }
+    if (tpl.status === "admin_removed" && !actor.isAdmin) {
+      throw new MarketServiceError(403, "FORBIDDEN", "该模板已被平台管理员下架，不可自行删除")
+    }
+    return tpl
+  }
+
+  deleteSystem(
+    systemId: string,
+    rawActor: DesignMarketActor | null,
+    options: { ignoreStaleRemoteMirrors?: boolean } = {}
+  ): void {
+    const actor = this.requireActor(rawActor)
+    const existing = this.state.systems[systemId]
+    if (!existing) {
+      if (this.hasPendingDelete("system", systemId)) {
+        const nextState: MarketStateFile = {
+          ...this.state,
+          pendingDeletes: this.withoutPendingDelete(this.state.pendingDeletes, "system", systemId)
+        }
+        atomicWriteJson(this.statePath, nextState)
+        this.state = nextState
+        return
+      }
+      throw new MarketServiceError(404, "NOT_FOUND", "设计系统不存在")
+    }
+    this.assertCanDeleteSystem(systemId, actor, options)
+    const nextSystems = { ...this.state.systems }
+    delete nextSystems[systemId]
+    const nextState: MarketStateFile = {
+      ...this.state,
+      systems: nextSystems,
+      notices: this.state.notices.filter(
+        (notice) => !(notice.assetKind === "system" && notice.assetId === systemId)
+      ),
+      audits: [
+        ...this.state.audits,
+        {
+          id: `aud_${randomUUID().slice(0, 10)}`,
+          assetKind: "system",
+          assetId: systemId,
+          action: "delete_system",
+          reason: "作者删除设计系统",
+          actorId: actor.userId,
+          actorName: actor.userName,
+          createdAt: new Date().toISOString()
+        }
+      ],
+      pendingDeletes: this.withoutPendingDelete(this.state.pendingDeletes, "system", systemId)
+    }
+    atomicWriteJson(this.statePath, nextState)
+    this.state = nextState
+  }
+
+  deleteTemplate(templateId: string, rawActor: DesignMarketActor | null): void {
+    const actor = this.requireActor(rawActor)
+    const existing = this.state.templates[templateId]
+    if (!existing) {
+      if (this.hasPendingDelete("template", templateId)) {
+        const nextState: MarketStateFile = {
+          ...this.state,
+          pendingDeletes: this.withoutPendingDelete(this.state.pendingDeletes, "template", templateId)
+        }
+        atomicWriteJson(this.statePath, nextState)
+        this.state = nextState
+        return
+      }
+      throw new MarketServiceError(404, "NOT_FOUND", "模板不存在")
+    }
+    this.assertCanDeleteTemplate(templateId, actor)
+    const nextTemplates = { ...this.state.templates }
+    delete nextTemplates[templateId]
+    const nextState: MarketStateFile = {
+      ...this.state,
+      templates: nextTemplates,
+      notices: this.state.notices.filter(
+        (notice) => !(notice.assetKind === "template" && notice.assetId === templateId)
+      ),
+      audits: [
+        ...this.state.audits,
+        {
+          id: `aud_${randomUUID().slice(0, 10)}`,
+          assetKind: "template",
+          assetId: templateId,
+          action: "delete_template",
+          reason: "作者删除市场模板",
+          actorId: actor.userId,
+          actorName: actor.userName,
+          createdAt: new Date().toISOString()
+        }
+      ],
+      pendingDeletes: this.withoutPendingDelete(this.state.pendingDeletes, "template", templateId)
+    }
+    atomicWriteJson(this.statePath, nextState)
+    this.state = nextState
   }
 
   stageTemplateBlob(zipBuffer: Buffer, rawActor: DesignMarketActor | null, preferredEntryPath?: string): {
@@ -1605,7 +1872,7 @@ export class DesignMarketService {
       systemId: "msys_enterprise_workbench",
       name: "企业工作台",
       description: "面向企业后台的表单、列表与流程页面规范",
-      category: "企业应用",
+      category: "中后台系统",
       ownerId: "demo-linan",
       ownerName: "林安",
       palette: ["#3B6BE0", "#7E9EF0", "#DAE5FA", "#182B59"],
@@ -1618,7 +1885,7 @@ export class DesignMarketService {
       systemId: "msys_ops_console",
       name: "运营后台",
       description: "适合运营活动配置、审核流与数据报表的后台规范",
-      category: "企业应用",
+      category: "中后台系统",
       ownerId: "demo-zhouning",
       ownerName: "周宁",
       palette: ["#9A7B64", "#D8B9A3", "#EFE2D5", "#43342D"],
@@ -1628,7 +1895,7 @@ export class DesignMarketService {
       systemId: "msys_mobile_exp",
       name: "移动体验",
       description: "移动端卡片流、底部操作栏与安全区适配规范",
-      category: "移动端",
+      category: "移动端应用",
       ownerId: "demo-xuqing",
       ownerName: "许青",
       palette: ["#367A57", "#8AB89F", "#DCECE2", "#1B402D"],
@@ -1638,7 +1905,7 @@ export class DesignMarketService {
       systemId: "msys_data_board",
       name: "数据看板",
       description: "面向驾驶舱与实时指标趋势的深浅双主题图表规范",
-      category: "数据展示",
+      category: "数据可视化",
       ownerId: "demo-lizhe",
       ownerName: "李哲",
       palette: ["#7E68AF", "#AC99D6", "#DFD9F2", "#3D2D66"],
@@ -1648,7 +1915,7 @@ export class DesignMarketService {
       systemId: "msys_common_base",
       name: "通用基础",
       description: "高兼容的基础排版、中性色板与表单控件原子规范",
-      category: "通用",
+      category: "通用基础",
       ownerId: "demo-linan",
       ownerName: "林安",
       palette: ["#546577", "#9AA7B4", "#DCE2E8", "#232F3D"],
@@ -1658,7 +1925,7 @@ export class DesignMarketService {
       systemId: "msys_form_spec",
       name: "表单规范",
       description: "高密度业务表单、多步骤校验与抽屉录入规范",
-      category: "企业应用",
+      category: "中后台系统",
       ownerId: "demo-chenlu",
       ownerName: "陈璐",
       palette: ["#B59A5B", "#D8C58E", "#EDE5CC", "#4D3D1C"],

@@ -4,7 +4,9 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import {
+  DEFAULT_DESIGN_MARKET_CATEGORY,
   DESIGN_MARKET_CATEGORIES,
+  normalizeDesignMarketCategory,
   type DesignMarketCategory,
   type MarketSystemDetail,
   type MarketSystemPalette
@@ -13,6 +15,17 @@ import { formatMarketVersion } from "../../../../../shared/design-market-semver"
 import type { DesignSystemInfo } from "../../../../../shared/design-system"
 
 const DEFAULT_PALETTE: MarketSystemPalette = ["#3B6BE0", "#7E9EF0", "#DAE5FA", "#182B59"]
+
+function resolveEditorCategory(
+  draftCategory?: unknown,
+  systemCategory?: unknown
+): DesignMarketCategory {
+  return (
+    normalizeDesignMarketCategory(draftCategory) ??
+    normalizeDesignMarketCategory(systemCategory) ??
+    DEFAULT_DESIGN_MARKET_CATEGORY
+  )
+}
 
 export function DesignMarketSystemEditor({
   detail,
@@ -31,8 +44,8 @@ export function DesignMarketSystemEditor({
   const [description, setDescription] = useState(
     initialDraft?.description ?? detail?.system.description ?? ""
   )
-  const [category, setCategory] = useState<DesignMarketCategory>(
-    initialDraft?.category ?? detail?.system.category ?? "企业应用"
+  const [category, setCategory] = useState<DesignMarketCategory>(() =>
+    resolveEditorCategory(initialDraft?.category, detail?.system.category)
   )
   const [markdown, setMarkdown] = useState(
     initialDraft?.markdown ??
@@ -220,7 +233,7 @@ export function DesignMarketSystemEditor({
       const d = res.data.draft
       setName(d?.name ?? res.data.system.name)
       setDescription(d?.description ?? res.data.system.description)
-      setCategory(d?.category ?? res.data.system.category)
+      setCategory(resolveEditorCategory(d?.category, res.data.system.category))
       setMarkdown(d?.markdown ?? res.data.markdown)
       setPalette(d?.palette ?? res.data.system.palette)
       setVersion(d?.version ?? "1.0.1")
@@ -261,7 +274,7 @@ export function DesignMarketSystemEditor({
     if (!fresh) return
     setName(fresh.draft?.name ?? fresh.system.name)
     setDescription(fresh.draft?.description ?? fresh.system.description)
-    setCategory(fresh.draft?.category ?? fresh.system.category)
+    setCategory(resolveEditorCategory(fresh.draft?.category, fresh.system.category))
     setMarkdown(fresh.draft?.markdown ?? fresh.markdown)
     setPalette(fresh.draft?.palette ?? fresh.system.palette)
     setVersion(fresh.draft?.version ?? "1.0.1")

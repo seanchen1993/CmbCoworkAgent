@@ -5323,6 +5323,11 @@ const api = {
         systemId,
         status
       )) satisfies DesignMarketApi["setSystemStatus"],
+    deleteSystem: ((systemId) =>
+      ipcRenderer.invoke(
+        "design-market:delete-system",
+        systemId
+      )) satisfies DesignMarketApi["deleteSystem"],
     pickAndStageTemplatePackage: ((source) =>
       ipcRenderer.invoke(
         "design-market:pick-and-stage-template",
@@ -5363,6 +5368,11 @@ const api = {
         templateId,
         status
       )) satisfies DesignMarketApi["setTemplateStatus"],
+    deleteTemplate: ((templateId) =>
+      ipcRenderer.invoke(
+        "design-market:delete-template",
+        templateId
+      )) satisfies DesignMarketApi["deleteTemplate"],
     setTemplateVisibilityBySystemOwner: ((templateId, visibility, reason) =>
       ipcRenderer.invoke(
         "design-market:set-template-visibility",
@@ -5435,6 +5445,16 @@ const api = {
         "design-market:restore-template",
         localTemplateId
       )) satisfies DesignMarketApi["restoreTemplateToPicker"],
+    uninstallSystem: ((localSystemId) =>
+      ipcRenderer.invoke(
+        "design-market:uninstall-system",
+        localSystemId
+      )) satisfies DesignMarketApi["uninstallSystem"],
+    uninstallTemplate: ((localTemplateId) =>
+      ipcRenderer.invoke(
+        "design-market:uninstall-template",
+        localTemplateId
+      )) satisfies DesignMarketApi["uninstallTemplate"],
     copySystemToLocal: ((localSystemId) =>
       ipcRenderer.invoke(
         "design-market:copy-system-local",

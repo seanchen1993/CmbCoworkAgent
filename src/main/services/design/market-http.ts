@@ -117,10 +117,20 @@ export function createDesignMarketHttpServer(
         sendJson(response, 200, service.getSystemDetail(decodeURIComponent(systemDetailMatch[1]), actor))
         return
       }
+      if (method === "DELETE" && systemDetailMatch) {
+        service.deleteSystem(decodeURIComponent(systemDetailMatch[1]), actor)
+        sendJson(response, 200, { success: true })
+        return
+      }
 
       const templateDetailMatch = /^\/templates\/([^/]+)$/.exec(pathname)
       if (method === "GET" && templateDetailMatch) {
         sendJson(response, 200, service.getTemplateDetail(decodeURIComponent(templateDetailMatch[1]), actor))
+        return
+      }
+      if (method === "DELETE" && templateDetailMatch) {
+        service.deleteTemplate(decodeURIComponent(templateDetailMatch[1]), actor)
+        sendJson(response, 200, { success: true })
         return
       }
 
@@ -298,6 +308,7 @@ export interface DesignMarketBackendTransport {
     status: "published" | "unpublished",
     actor: DesignMarketActor | null
   ): Promise<{ detail: MarketSystemDetail; affectedTemplateCount: number }>
+  deleteSystem(systemId: string, actor: DesignMarketActor | null): Promise<void>
   stageTemplateBlob(
     zipBuffer: Buffer,
     actor: DesignMarketActor | null,
@@ -321,6 +332,7 @@ export interface DesignMarketBackendTransport {
     status: "published" | "unpublished",
     actor: DesignMarketActor | null
   ): Promise<MarketTemplateDetail>
+  deleteTemplate(templateId: string, actor: DesignMarketActor | null): Promise<void>
   setTemplateVisibilityBySystemOwner(
     templateId: string,
     visibility: MarketTemplateVisibility,
@@ -388,6 +400,9 @@ export class LocalDesignMarketTransport implements DesignMarketBackendTransport 
   ): Promise<{ detail: MarketSystemDetail; affectedTemplateCount: number }> {
     return this.service.setSystemStatus(systemId, status, actor)
   }
+  async deleteSystem(systemId: string, actor: DesignMarketActor | null): Promise<void> {
+    this.service.deleteSystem(systemId, actor)
+  }
   async stageTemplateBlob(
     zipBuffer: Buffer,
     actor: DesignMarketActor | null,
@@ -413,6 +428,9 @@ export class LocalDesignMarketTransport implements DesignMarketBackendTransport 
     actor: DesignMarketActor | null
   ): Promise<MarketTemplateDetail> {
     return this.service.setTemplateStatus(templateId, status, actor)
+  }
+  async deleteTemplate(templateId: string, actor: DesignMarketActor | null): Promise<void> {
+    this.service.deleteTemplate(templateId, actor)
   }
   async setTemplateVisibilityBySystemOwner(
     templateId: string,
@@ -577,6 +595,9 @@ export class DesignMarketHttpClient implements DesignMarketBackendTransport {
       { status }
     )
   }
+  async deleteSystem(systemId: string, actor: DesignMarketActor | null): Promise<void> {
+    await this.requestJson("DELETE", `/design/systems/${encodeURIComponent(systemId)}`, actor)
+  }
   async stageTemplateBlob(zipBuffer: Buffer, actor: DesignMarketActor | null, preferredEntryPath?: string) {
     const qs = preferredEntryPath ? `?entryPath=${encodeURIComponent(preferredEntryPath)}` : ""
     const response = await fetch(this.url(`/design/templates/stage${qs}`), {
@@ -625,6 +646,9 @@ export class DesignMarketHttpClient implements DesignMarketBackendTransport {
       actor,
       { status }
     )
+  }
+  async deleteTemplate(templateId: string, actor: DesignMarketActor | null): Promise<void> {
+    await this.requestJson("DELETE", `/design/templates/${encodeURIComponent(templateId)}`, actor)
   }
   setTemplateVisibilityBySystemOwner(
     templateId: string,

@@ -9,7 +9,11 @@ import { fileURLToPath } from "node:url"
 import AdmZip from "adm-zip"
 import { buildSync } from "esbuild"
 import { chromium } from "playwright"
-import type { DesignMarketActor } from "../src/shared/design-market"
+import type {
+  DesignMarketActor,
+  MarketSystemSummary,
+  MarketTemplateSummary
+} from "../src/shared/design-market"
 import { createDesignMarketHttpServer, DesignMarketHttpClient } from "../src/main/services/design/market-http"
 import { DesignMarketLocalStore } from "../src/main/services/design/market-local-store"
 import { DesignMarketService } from "../src/main/services/design/market-service"
@@ -47,7 +51,7 @@ const sysDraft = service.createSystemDraft(
   {
     name: "企业工作台",
     description: "面向企业后台的表单与列表规范",
-    category: "企业应用",
+    category: "中后台系统",
     markdown: "# 企业工作台\n\n```css\n:root{--accent:#3B6BE0;--primary:#7E9EF0;--surface:#DAE5FA;--fg:#182B59}\n```",
     version: "1.2.0",
     changelog: "基础规范 v1.2.0"
@@ -66,7 +70,7 @@ const sysDraft200 = service.saveSystemDraft(
     expectedRevision: sysPub120.draft!.revision,
     name: "企业工作台",
     description: "面向企业后台的表单与列表规范",
-    category: "企业应用",
+    category: "中后台系统",
     markdown: "# 企业工作台 v2\n\n升级主版本规范",
     palette: sysPub120.system.palette,
     version: "2.0.0",
@@ -227,7 +231,72 @@ try {
       return { success: false, error: e.message }
     }
   })
-  await page.exposeFunction("dmListDownloaded", () => localStore.getLocalState())
+  await page.exposeFunction("dmListDownloaded", async () => {
+    try {
+      const catalog = await transport.listCatalog({}, currentActor)
+      const sysMap = new Map<string, MarketSystemSummary>(
+        catalog.systems.map((sys) => [sys.systemId, sys])
+      )
+      const tplMap = new Map<string, MarketTemplateSummary>()
+      const uploads = await transport.listMyUploads(currentActor).catch(() => null)
+      for (const s of uploads?.systems ?? []) sysMap.set(s.systemId, s)
+      for (const t of uploads?.templates ?? []) tplMap.set(t.templateId, t)
+      const uniqueSystemIds = new Set(
+        localStore.getLocalState().templates.map((t) => t.systemId)
+      )
+      await Promise.all(
+        [...uniqueSystemIds].map(async (sid) => {
+          const detail = await transport.getSystemDetail(sid, currentActor).catch(() => null)
+          if (detail) {
+            sysMap.set(detail.system.systemId, detail.system)
+            for (const tpl of detail.templates) tplMap.set(tpl.templateId, tpl)
+          }
+        })
+      )
+      return localStore.getLocalState({ systems: sysMap, templates: tplMap })
+    } catch {
+      return localStore.getLocalState()
+    }
+  })
+  await page.exposeFunction("dmListMyUploads", async () => {
+    try {
+      return { success: true, data: await transport.listMyUploads(currentActor) }
+    } catch (e: unknown) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+  await page.exposeFunction("dmDeleteSystem", async (systemId: string) => {
+    try {
+      await transport.deleteSystem(systemId, currentActor)
+      return { success: true, data: { deleted: true } }
+    } catch (e: unknown) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+  await page.exposeFunction("dmDeleteTemplate", async (templateId: string) => {
+    try {
+      await transport.deleteTemplate(templateId, currentActor)
+      return { success: true, data: { deleted: true } }
+    } catch (e: unknown) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+  await page.exposeFunction("dmUninstallSystem", (localSystemId: string) => {
+    try {
+      return { success: true, data: localStore.uninstallSystem(localSystemId) }
+    } catch (e: unknown) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+  await page.exposeFunction("dmUninstallTemplate", (localTemplateId: string) => {
+    try {
+      const data = localStore.uninstallTemplate(localTemplateId)
+      templatePackages.unregisterMarket(localTemplateId)
+      return { success: true, data }
+    } catch (e: unknown) {
+      return { success: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
   await page.exposeFunction("dmPlanDownload", async (kind: "system" | "template", assetId: string, versionId?: string, selectedLocalSystemId?: string | null) => {
     try {
       return {
@@ -314,8 +383,10 @@ try {
         listCatalog: (q: unknown) => w.dmListCatalog(q),
         getSystemDetail: (id: string) => w.dmGetSystemDetail(id),
         getTemplateDetail: (id: string) => w.dmGetTemplateDetail(id),
-        listMyUploads: async () => ({ success: true, data: { actor: null, systems: [], templates: [], notices: [] } }),
+        listMyUploads: () => w.dmListMyUploads(),
         listDownloaded: () => w.dmListDownloaded(),
+        deleteSystem: (id: string) => w.dmDeleteSystem(id),
+        deleteTemplate: (id: string) => w.dmDeleteTemplate(id),
         planDownload: (k: any, a: any, v: any, s: any) => w.dmPlanDownload(k, a, v, s),
         downloadSystem: (s: string, v?: string) => w.dmDownloadSystem(s, v),
         downloadTemplate: (t: string, v?: string, s?: string | null) => w.dmDownloadTemplate(t, v, s),
@@ -324,6 +395,8 @@ try {
         countAffectedTemplatesForSystemRemoval: (id: string) => w.dmCountAffected(id),
         removeSystemFromPicker: (id: string) => w.dmRemoveSystem(id),
         restoreSystemToPicker: (id: string) => w.dmRestoreSystem(id),
+        uninstallSystem: (id: string) => w.dmUninstallSystem(id),
+        uninstallTemplate: (id: string) => w.dmUninstallTemplate(id),
         onDownloadProgress: () => () => {}
       }
     }
@@ -332,9 +405,28 @@ try {
   const uiPort = (uiServer.address() as AddressInfo).port
   await page.goto(`http://127.0.0.1:${uiPort}`)
 
-  // Scenario 1 & 2: Standalone market as ChenLu -> edit visibility, static img only, search nested hit
+  // Scenario 1 & 2: Standalone market as ChenLu -> Scheme 1 category tabs, edit visibility, static img only, search nested hit
   await page.getByLabel("切换测试账号").selectOption("chenlu")
   await page.getByRole("button", { name: "进入独立市场", exact: true }).click()
+  const categoryTablist = page.getByRole("tablist", { name: "设计系统分类" })
+  const expectedCategories = [
+    "中后台系统",
+    "移动端应用",
+    "数据可视化",
+    "AI 与智能体",
+    "官网与内容",
+    "通用基础"
+  ]
+  for (const label of expectedCategories) {
+    await categoryTablist.getByRole("tab", { name: new RegExp(`^${label}\\s*\\d+$`) }).waitFor()
+  }
+  await categoryTablist.getByRole("tab", { name: /^AI 与智能体\s*0$/ }).click()
+  await page.getByText("0 个设计系统", { exact: true }).waitFor()
+  await categoryTablist.getByRole("tab", { name: /^中后台系统\s*1$/ }).click()
+  await page.getByText("1 个设计系统", { exact: true }).waitFor()
+  await page.getByTestId(`market-system-card-${sysId}`).waitFor()
+  await categoryTablist.getByRole("tab", { name: /^全部\s*1$/ }).click()
+
   await page.getByRole("textbox", { name: "搜索设计系统或模板" }).fill("筛选表格")
   await page.getByText("匹配到的所属模板").waitFor()
   // No template iframe rendered on market browse!
@@ -361,7 +453,7 @@ try {
       expectedRevision: 1,
       name: "非法修改",
       description: "x",
-      category: "企业应用",
+      category: "中后台系统",
       markdown: "# x",
       palette: ["#111111", "#222222", "#333333", "#444444"],
       version: "3.0.0",
@@ -375,8 +467,17 @@ try {
   await page.getByText("v1.2.0 及以上，低于 v2.0.0").waitFor()
   assert.equal(await page.locator("iframe").count(), 0)
 
-  // Switch to LinAn: hide ChenLu's template then restore it (remount resets panel to home)
+  // Switch to LinAn: verify editor category select defaults & options, then hide ChenLu's template and restore it
   await page.getByLabel("切换测试账号").selectOption("linan")
+  await page.getByRole("button", { name: "上传设计系统", exact: true }).click()
+  const categorySelect = page.getByLabel("设计系统分类选择")
+  assert.equal(await categorySelect.inputValue(), "中后台系统")
+  assert.deepEqual(
+    await categorySelect.locator("option").allTextContents(),
+    expectedCategories
+  )
+  await page.getByRole("button", { name: "← 返回", exact: true }).click()
+
   await page.getByTestId(`market-system-card-${sysId}`).getByRole("button", { name: "详情", exact: true }).click()
   await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "隐藏" }).click()
   await page.getByPlaceholder("请输入隐藏展示原因（必填）").fill("测试隐藏展示")
@@ -445,32 +546,239 @@ try {
   const editorOut = JSON.parse((await page.getByTestId("editor-template").textContent()) || "{}")
   assert.equal(editorOut.name, "筛选表格")
 
-  // Scenario 5: Remove last compatible system -> 需补齐设计系统 -> repair restores
+  // Scenario 5: Uninstall compatible systems -> 需补齐设计系统 -> repair restores + stale picker reset
   await page.getByRole("button", { name: "进入独立市场", exact: true }).click()
-  await page
-    .getByRole("navigation", { name: "设计市场导航" })
-    .getByRole("button", { name: /^已下载/ })
-    .click()
+  const nav = page.getByRole("navigation", { name: "设计市场导航" })
+  await nav.getByRole("button", { name: /^已下载/ }).click()
   const sysSection = page.locator("section").filter({ hasText: "已下载的设计系统" })
   const v200Row = sysSection
     .locator("div.rounded-xl")
     .filter({ has: page.getByText("v2.0.0", { exact: true }) })
-  await v200Row.getByRole("button", { name: "从选择器移除", exact: true }).click()
-  await v200Row.getByRole("button", { name: "恢复到选择器", exact: true }).waitFor()
+  await v200Row.getByRole("button", { name: "卸载", exact: true }).click()
+  await page.getByRole("button", { name: "确认卸载", exact: true }).click()
+  await v200Row.waitFor({ state: "detached" })
 
   const v120Row = sysSection
     .locator("div.rounded-xl")
     .filter({ has: page.getByText("v1.2.0", { exact: true }) })
-  await v120Row.getByRole("button", { name: "从选择器移除", exact: true }).click()
-  await page.getByRole("button", { name: "确认移除", exact: true }).click()
+  await v120Row.getByRole("button", { name: "卸载", exact: true }).click()
+  await page.getByRole("button", { name: "确认卸载", exact: true }).click()
+  await v120Row.waitFor({ state: "detached" })
 
   await page.getByText(/需补齐设计系统/).waitFor()
   await page.getByRole("button", { name: "补齐设计系统", exact: true }).click()
   await page.getByText(/已下载模板「筛选表格」/).waitFor()
   await page.getByText(/需补齐设计系统/).waitFor({ state: "detached" })
 
+  // Selecting repaired v1.2.0 in creation view -> uninstalling it in overlay clears stale selection
+  await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
+  const repairedV120 = localStore.listAllSystemInfos().find((s) => s.marketVersion === "1.2.0")!
+  const pickerSelect = page.getByLabel("测试直接切换系统版本")
+  await pickerSelect.locator(`option[value="${repairedV120.id}"]`).waitFor({ state: "attached" })
+  await pickerSelect.selectOption(repairedV120.id)
+  assert.equal(await pickerSelect.inputValue(), repairedV120.id)
+
+  await page.getByRole("button", { name: "浏览设计市场", exact: true }).click()
+  const overlayDialog = page.getByRole("dialog", { name: "设计市场浮层" })
+  await overlayDialog.waitFor()
+  await overlayDialog
+    .getByRole("navigation", { name: "设计市场导航" })
+    .getByRole("button", { name: /^已下载/ })
+    .click()
+  const overlayV120Row = overlayDialog
+    .locator("section")
+    .filter({ hasText: "已下载的设计系统" })
+    .locator("div.rounded-xl")
+    .filter({ has: page.getByText("v1.2.0", { exact: true }) })
+  await overlayV120Row.getByRole("button", { name: "卸载", exact: true }).click()
+  await page.getByRole("button", { name: "确认卸载", exact: true }).click()
+  await overlayV120Row.waitFor({ state: "detached" })
+  await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
+  assert.equal(await pickerSelect.inputValue(), "")
+
+  // Scenario 6: App-market 3-state UI (下载 -> 卸载 -> 可更新至 + 更新 + 卸载) on Home, Detail & Downloaded
+  const updDraft100 = service.createSystemDraft(
+    {
+      name: "更新测试系统",
+      description: "验证三态按钮与版本更新",
+      category: "中后台系统",
+      markdown: "# 更新测试系统 v1.0.0",
+      version: "1.0.0",
+      changelog: "初始版本"
+    },
+    actors.chenlu
+  )
+  const updPub100 = service.publishSystem(
+    { systemId: updDraft100.system.systemId, expectedRevision: updDraft100.draft!.revision },
+    actors.chenlu
+  )
+  const updSysId = updPub100.system.systemId
+
+  await page.getByRole("button", { name: "进入独立市场", exact: true }).click()
+  await nav.getByRole("button", { name: "设计系统", exact: true }).click()
+  const updCard = page.getByTestId(`market-system-card-${updSysId}`)
+  await updCard.waitFor()
+  assert.equal(await updCard.getByRole("button", { name: "下载", exact: true }).count(), 1)
+  assert.equal(await updCard.getByRole("button", { name: "卸载", exact: true }).count(), 0)
+  assert.equal(await updCard.getByRole("button", { name: "更新", exact: true }).count(), 0)
+
+  await updCard.getByRole("button", { name: "下载", exact: true }).click()
+  await page.getByText(/已下载「更新测试系统」/).waitFor()
+  assert.equal(await updCard.getByRole("button", { name: "卸载", exact: true }).count(), 1)
+  assert.equal(await updCard.getByRole("button", { name: "下载", exact: true }).count(), 0)
+  assert.equal(await updCard.getByRole("button", { name: "更新", exact: true }).count(), 0)
+
+  const updDraft110 = service.saveSystemDraft(
+    {
+      systemId: updSysId,
+      expectedRevision: updPub100.draft!.revision,
+      name: "更新测试系统",
+      description: "验证三态按钮与版本更新",
+      category: "中后台系统",
+      markdown: "# 更新测试系统 v1.1.0",
+      palette: updPub100.system.palette,
+      version: "1.1.0",
+      changelog: "升级次版本"
+    },
+    actors.chenlu
+  )
+  service.publishSystem(
+    { systemId: updSysId, expectedRevision: updDraft110.draft!.revision },
+    actors.chenlu
+  )
+
+  await nav.getByRole("button", { name: "我的上传", exact: true }).click()
+  await nav.getByRole("button", { name: "设计系统", exact: true }).click()
+  await updCard.getByText("可更新至 v1.1.0", { exact: true }).waitFor()
+  assert.equal(await updCard.getByRole("button", { name: "更新", exact: true }).count(), 1)
+  assert.equal(await updCard.getByRole("button", { name: "卸载", exact: true }).count(), 1)
+
+  await nav.getByRole("button", { name: /^已下载/ }).click()
+  const updDownloadedRow = page
+    .locator("section")
+    .filter({ hasText: "已下载的设计系统" })
+    .locator("div.rounded-xl")
+    .filter({ hasText: "更新测试系统" })
+  await updDownloadedRow.getByText("可更新至 v1.1.0", { exact: true }).waitFor()
+  await updDownloadedRow.getByRole("button", { name: "更新", exact: true }).click()
+  await page.getByText(/已下载「更新测试系统」1\.1\.0/).waitFor()
+  assert.equal(await updDownloadedRow.getByRole("button", { name: "更新", exact: true }).count(), 0)
+  const updV110Row = updDownloadedRow.filter({ has: page.getByText("v1.1.0", { exact: true }) })
+  await updV110Row.waitFor()
+  assert.equal(await updV110Row.getByRole("button", { name: "卸载", exact: true }).count(), 1)
+
+  // Uninstalling v1.1.0 directly on 已下载 immediately restores 可更新至 v1.1.0 on remaining v1.0.0 row
+  await updV110Row.getByRole("button", { name: "卸载", exact: true }).click()
+  await page.getByRole("button", { name: "确认卸载", exact: true }).click()
+  await updV110Row.waitFor({ state: "detached" })
+  await updDownloadedRow.getByText("可更新至 v1.1.0", { exact: true }).waitFor()
+  assert.equal(await updDownloadedRow.getByRole("button", { name: "更新", exact: true }).count(), 1)
+  await updDownloadedRow.getByRole("button", { name: "更新", exact: true }).click()
+  await updV110Row.waitFor()
+
+  // Publish template under 更新测试系统 -> test 3-state UI on template card & detail, then test author Delete
+  const childZip = makeZip({
+    "index.html": "<!doctype html><html><body><h1>子模板 v1</h1></body></html>"
+  })
+  const stagedChild = service.stageTemplateBlob(childZip, actors.chenlu, "index.html")
+  const childDraft = service.createTemplateDraft(
+    {
+      systemId: updSysId,
+      name: "可删子模板",
+      description: "用于验证模板三态与删除",
+      scenario: "通用",
+      minSystemVersion: "1.0.0",
+      defaultEntryPath: "index.html",
+      pages: stagedChild.pages,
+      filesCount: stagedChild.filesCount,
+      totalBytes: stagedChild.totalBytes,
+      framework: stagedChild.framework,
+      stagedBlobSha256: stagedChild.sha256,
+      coverDataUrl: buildFallbackTemplateCoverSvg("可删子模板", "HTML", "index.html"),
+      version: "1.0.0"
+    },
+    actors.chenlu
+  )
+  const childPub = service.publishTemplate(
+    { templateId: childDraft.template.templateId, expectedRevision: childDraft.draft!.revision },
+    actors.chenlu
+  )
+  const childTplId = childPub.template.templateId
+
+  await nav.getByRole("button", { name: "设计系统", exact: true }).click()
+  await updCard.getByRole("button", { name: "详情", exact: true }).click()
+  await page.getByRole("heading", { name: "更新测试系统" }).waitFor()
+  const childTplCard = page.getByTestId(`market-template-card-${childTplId}`)
+  await childTplCard.getByRole("button", { name: "详情与预览", exact: true }).click()
+  await page.getByRole("button", { name: "下载模板", exact: true }).click()
+  await page.getByText(/已下载模板「可删子模板」/).waitFor()
+  await page.getByText("已下载最新版", { exact: true }).waitFor()
+  assert.equal(await page.getByRole("button", { name: "卸载", exact: true }).count(), 2)
+  await page.getByRole("button", { name: "卸载", exact: true }).first().click()
+  await page.getByRole("button", { name: "确认卸载", exact: true }).click()
+  await page.getByRole("button", { name: "下载模板", exact: true }).waitFor()
+
+  // Scenario 7: Author delete (draft -> template -> system) & local download preserved
+  const draftToDelete = service.createSystemDraft(
+    {
+      name: "待删系统草稿",
+      description: "未发布草稿",
+      category: "通用基础",
+      markdown: "# 待删草稿",
+      version: "1.0.0"
+    },
+    actors.chenlu
+  )
+  await page.getByLabel("切换测试账号").selectOption("chenlu")
+  await nav.getByRole("button", { name: "我的上传", exact: true }).click()
+  const draftRow = page
+    .locator("section")
+    .filter({ hasText: "我上传的设计系统" })
+    .locator("div.rounded-xl")
+    .filter({ hasText: draftToDelete.system.name })
+  await draftRow.getByRole("button", { name: "删除草稿", exact: true }).click()
+  await page.getByRole("button", { name: "确认删除草稿", exact: true }).click()
+  await draftRow.waitFor({ state: "detached" })
+  assert.equal(await page.locator('[role="alert"]').count(), 0)
+
+  // ChenLu deletes 筛选表格 from template detail while LinAn already has it downloaded locally
+  const filterUploadRow = page
+    .locator("section")
+    .filter({ hasText: "我上传的模板" })
+    .locator("div.rounded-xl")
+    .filter({ hasText: "筛选表格" })
+  await filterUploadRow.getByRole("button", { name: "查看", exact: true }).click()
+  await page.getByRole("heading", { name: "筛选表格" }).waitFor()
+  await page.getByRole("button", { name: "删除", exact: true }).click()
+  await page.getByRole("button", { name: "确认删除", exact: true }).click()
+  await page.getByRole("heading", { name: "企业工作台" }).waitFor()
+  assert.equal(await page.locator('[role="alert"]').count(), 0)
+
+  // ChenLu deletes 可删子模板 inside system_detail, then deletes 更新测试系统 from system_detail
+  await nav.getByRole("button", { name: "设计系统", exact: true }).click()
+  await updCard.getByRole("button", { name: "详情", exact: true }).click()
+  await page.getByRole("heading", { name: "更新测试系统" }).waitFor()
+  await childTplCard.getByRole("button", { name: "删除", exact: true }).click()
+  await page.getByRole("button", { name: "确认删除", exact: true }).click()
+  await childTplCard.waitFor({ state: "detached" })
+
+  // Delete the system itself from system_detail -> routes cleanly to home without alert
+  await page.getByRole("button", { name: "删除", exact: true }).first().click()
+  await page.getByRole("button", { name: "确认删除", exact: true }).click()
+  await updCard.waitFor({ state: "detached" })
+  assert.equal(await page.locator('[role="alert"]').count(), 0)
+
+  // Switch back to LinAn -> verify locally downloaded 筛选表格 is preserved despite market delete
+  await page.getByLabel("切换测试账号").selectOption("linan")
+  await nav.getByRole("button", { name: /^已下载/ }).click()
+  await page
+    .locator("section")
+    .filter({ hasText: "已下载的模板" })
+    .getByText("筛选表格", { exact: true })
+    .waitFor()
+
   assert.deepEqual(errors, [])
-  console.log("PASS design market UI, auth/403, compatibility, overlay preservation & repair E2E")
+  console.log("PASS design market UI, auth/403, 3-state, uninstall, delete & repair E2E")
 } finally {
   await browser.close()
   await new Promise<void>((resolve) => uiServer.close(() => resolve()))

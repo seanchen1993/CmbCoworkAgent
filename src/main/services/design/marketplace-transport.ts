@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto"
 import { Readable } from "node:stream"
 import {
-  DESIGN_MARKET_CATEGORIES,
   DESIGN_MARKET_SCENARIOS,
   DESIGN_MARKET_SYSTEM_MAX_BYTES,
   DESIGN_MARKET_TEMPLATE_ZIP_MAX_BYTES,
+  normalizeDesignMarketCategory,
   normalizeMarketAccountId,
   type DesignMarketActor,
   type MarketCatalogQuery,
@@ -20,6 +20,7 @@ import {
 } from "../../../shared/design-market"
 import { normalizeSemVer, parseSemVer } from "../../../shared/design-market-semver"
 import { marketplaceApiUrl, marketplaceEndpoints } from "../../../shared/marketplace-api"
+import { redactAndTruncateSensitiveText } from "../../log-redaction"
 import { LocalDesignMarketTransport } from "./market-http"
 import {
   DesignMarketService,
@@ -50,6 +51,34 @@ interface MarketplaceItem {
 }
 
 type MarketplaceCatalog = Record<Kind, MarketplaceItem[]>
+
+async function readMarketplaceFailure(response: Response, credential: string): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) return ""
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      bytes += value.byteLength
+      if (bytes > 4096) return ""
+      chunks.push(value)
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    const detail = [body?.detail, body?.message, body?.error].find(
+      (value): value is string => typeof value === "string" && Boolean(value.trim())
+    )
+    return detail
+      ? redactAndTruncateSensitiveText(detail.replaceAll(credential, "[REDACTED]").trim(), 240)
+      : ""
+  } catch {
+    return ""
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
 
 function checkMetadata(item: MarketplaceItem, maxBytes: number) {
   const version = parseSemVer(item.version)
@@ -87,7 +116,7 @@ function checkMetadata(item: MarketplaceItem, maxBytes: number) {
 
 function readSystem(item: MarketplaceItem): MarketplaceSystemSnapshot | null {
   const parsed = checkMetadata(item, DESIGN_MARKET_SYSTEM_MAX_BYTES)
-  const category = DESIGN_MARKET_CATEGORIES.find((value) => value === item.category)
+  const category = normalizeDesignMarketCategory(item.category)
   if (!parsed || !category) return null
   try {
     const palette = validatePalette(parsed.data.palette)
@@ -159,6 +188,8 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
   private readonly baseUrl: string | null
   private readonly publishing = new Set<string>()
   private pendingCatalog?: { account: string; result: Promise<MarketplaceCatalog> }
+  private mutationEpoch = 0
+  private readonly deletedEpochs = new Map<string, number>()
 
   constructor(
     baseUrl: string | undefined,
@@ -184,7 +215,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
       headers: { Authorization: token }
     })
     if (!response.ok) {
-      await response.body?.cancel()
+      const detail = await readMarketplaceFailure(response, token)
       const code =
         response.status === 401
           ? "UNAUTHORIZED"
@@ -193,7 +224,12 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
             : response.status === 404
               ? "NOT_FOUND"
               : "VALIDATION"
-      throw new MarketServiceError(response.status, code, `插件市场请求失败（${response.status}）`)
+      const request = `${options.method ?? "GET"} ${url.pathname}`
+      throw new MarketServiceError(
+        response.status,
+        code,
+        `插件市场请求失败（${response.status}） · ${request}${detail ? ` · ${detail}` : ""}`
+      )
     }
     return response
   }
@@ -219,12 +255,17 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
   }
 
   private async loadCatalog(actor: Actor): Promise<MarketplaceCatalog> {
+    const fetchEpoch = this.mutationEpoch
     const [systemRows, templateRows] = await Promise.all([
       this.list("system", actor),
       this.list("template", actor)
     ])
-    const systems = systemRows.flatMap((item) => readSystem(item) ?? [])
-    const templates = templateRows.flatMap((item) => readTemplate(item) ?? [])
+    const systems = systemRows
+      .filter((item) => (this.deletedEpochs.get(`system:${item.name}`) ?? 0) <= fetchEpoch)
+      .flatMap((item) => readSystem(item) ?? [])
+    const templates = templateRows
+      .filter((item) => (this.deletedEpochs.get(`template:${item.name}`) ?? 0) <= fetchEpoch)
+      .flatMap((item) => readTemplate(item) ?? [])
     this.drafts.synchronizeMarketplace(systems, templates)
     return { system: systemRows, template: templateRows }
   }
@@ -272,20 +313,24 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
   }
 
   override async createTemplateDraft(input: MarketCreateTemplateDraftInput, actor: Actor) {
-    await this.refresh(actor)
-    return super.createTemplateDraft(input, actor)
+    return this.mutate(input.systemId, async () => {
+      await this.refresh(actor)
+      return super.createTemplateDraft(input, actor)
+    })
   }
 
   override async saveTemplateDraft(input: MarketSaveTemplateDraftInput, actor: Actor) {
     const detail = this.drafts.getTemplateDetail(input.templateId, actor)
-    const sha = input.stagedBlobSha256 || detail.draft?.stagedBlobSha256
-    const version = detail.versions.find((item) => item.sha256 === sha)
-    if (detail.template.canEdit && version && !this.drafts.marketplaceBlob(version.sha256)) {
-      this.drafts.cacheMarketplaceBlob(
-        await this.readAsset("template", input.templateId, version, actor)
-      )
-    }
-    return super.saveTemplateDraft(input, actor)
+    return this.mutate([input.templateId, detail.template.systemId], async () => {
+      const sha = input.stagedBlobSha256 || detail.draft?.stagedBlobSha256
+      const version = detail.versions.find((item) => item.sha256 === sha)
+      if (detail.template.canEdit && version && !this.drafts.marketplaceBlob(version.sha256)) {
+        this.drafts.cacheMarketplaceBlob(
+          await this.readAsset("template", input.templateId, version, actor)
+        )
+      }
+      return super.saveTemplateDraft(input, actor)
+    })
   }
 
   private authorizeWrite(kind: Kind, id: string, actor: Actor, rows: MarketplaceCatalog) {
@@ -300,14 +345,16 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
     return current
   }
 
-  private async mutate<T>(id: string, action: () => Promise<T>): Promise<T> {
-    if (this.publishing.has(id))
-      throw new MarketServiceError(409, "CONFLICT", "此资产正在提交，请重试")
-    this.publishing.add(id)
+  private async mutate<T>(ids: string | string[], action: () => Promise<T>): Promise<T> {
+    const keys = [...new Set(Array.isArray(ids) ? ids : [ids])].filter(Boolean)
+    if (keys.some((key) => this.publishing.has(key))) {
+      throw new MarketServiceError(409, "CONFLICT", "此资产或所属设计系统正在提交或删除，请重试")
+    }
+    for (const key of keys) this.publishing.add(key)
     try {
       return await action()
     } finally {
-      this.publishing.delete(id)
+      for (const key of keys) this.publishing.delete(key)
     }
   }
 
@@ -396,6 +443,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
         metadata: { palette: publication.record.palette },
         file: Buffer.from(publication.record.markdown)
       })
+      this.deletedEpochs.delete(`system:${input.systemId}`)
       return this.systemDetail(publication.commit())
     })
   }
@@ -404,7 +452,8 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
     input: MarketPublishTemplateInput,
     actor: Actor
   ): Promise<MarketTemplateDetail> {
-    return this.mutate(input.templateId, async () => {
+    const parentSystemId = this.drafts.getTemplateDetail(input.templateId, actor).template.systemId
+    return this.mutate([input.templateId, parentSystemId], async () => {
       const current = this.authorizeWrite(
         "template",
         input.templateId,
@@ -428,6 +477,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
           coverDataUrl
         }
       })
+      this.deletedEpochs.delete(`template:${input.templateId}`)
       return publication.commit()
     })
   }
@@ -444,6 +494,95 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
     return this.mutate(id, async () => {
       await this.unpublish("template", id, status, actor)
       return super.setTemplateStatus(id, status, actor)
+    })
+  }
+
+  override deleteSystem(id: string, actor: Actor): Promise<void> {
+    return this.deleteAsset("system", id, actor)
+  }
+
+  override deleteTemplate(id: string, actor: Actor): Promise<void> {
+    return this.deleteAsset("template", id, actor)
+  }
+
+  private async deleteAsset(kind: Kind, id: string, actor: Actor): Promise<void> {
+    return this.mutate(id, async () => {
+      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计市场")
+      const [systemRows, templateRows] = await Promise.all([
+        this.list("system", actor),
+        this.list("template", actor)
+      ])
+      const rows: MarketplaceCatalog = { system: systemRows, template: templateRows }
+      const current = rows[kind].find((item) => item.name === id)
+      if (current) this.authorizeWrite(kind, id, actor, rows)
+
+      const hasLocal =
+        kind === "system" ? this.drafts.hasSystemEntity(id) : this.drafts.hasTemplateEntity(id)
+      const isPendingRetry = this.drafts.hasPendingDelete(kind, id)
+      if (!current && !hasLocal && !isPendingRetry) {
+        throw new MarketServiceError(
+          404,
+          "NOT_FOUND",
+          kind === "system" ? "设计系统不存在" : "模板不存在"
+        )
+      }
+
+      if (hasLocal) {
+        if (kind === "system") {
+          this.drafts.assertCanDeleteSystem(id, actor, {
+            ignoreStaleRemoteMirrors: true
+          })
+        } else {
+          this.drafts.assertCanDeleteTemplate(id, actor)
+        }
+      }
+      if (kind === "system") {
+        const remoteChildren = templateRows.filter((row) => {
+          try {
+            return JSON.parse(row.extra_json || "{}")?.designMarket?.systemId === id
+          } catch {
+            return false
+          }
+        }).length
+        if (remoteChildren > 0) {
+          throw new MarketServiceError(
+            422,
+            "VALIDATION",
+            `该设计系统下仍有 ${remoteChildren} 个关联模板，请先删除关联模板后再删除设计系统，或使用「下架」停止新增下载`
+          )
+        }
+      }
+
+      if (current) {
+        this.drafts.markPendingDelete(kind, id)
+        try {
+          const response = await this.request(this.itemRoute(kind, id), actor, {
+            method: "DELETE"
+          })
+          await this.checkMutationResponse(response)
+        } catch (error) {
+          if (!(error instanceof MarketServiceError && error.statusCode === 404)) {
+            if (
+              error instanceof MarketServiceError &&
+              (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 422)
+            ) {
+              this.drafts.clearPendingDelete(kind, id)
+            }
+            throw error
+          }
+        }
+      }
+
+      this.mutationEpoch += 1
+      this.deletedEpochs.set(`${kind}:${id}`, this.mutationEpoch)
+      this.pendingCatalog = undefined
+      if (hasLocal || this.drafts.hasPendingDelete(kind, id)) {
+        if (kind === "system") {
+          this.drafts.deleteSystem(id, actor, { ignoreStaleRemoteMirrors: true })
+        } else {
+          this.drafts.deleteTemplate(id, actor)
+        }
+      }
     })
   }
 

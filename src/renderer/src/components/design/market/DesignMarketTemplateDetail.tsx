@@ -6,17 +6,22 @@ import {
   Edit3,
   ExternalLink,
   Info,
-  ShieldAlert
+  RefreshCw,
+  ShieldAlert,
+  Trash2
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import type {
   DesignMarketDownloadPlan,
   LocalMarketAssetsState,
-  MarketTemplateDetail
+  MarketTemplateDetail,
+  MarketTemplateSummary
 } from "../../../../../shared/design-market"
 import {
   formatCompatibilityRange,
-  formatMarketVersion
+  formatMarketVersion,
+  pickHighestSemVer,
+  safeCompareSemVer
 } from "../../../../../shared/design-market-semver"
 
 function formatBytes(bytes: number): string {
@@ -33,7 +38,9 @@ export function DesignMarketTemplateDetail({
   onBackToMarket,
   onBackToSystem,
   onEditTemplate,
+  onDeleteTemplate,
   onDownloadVersion,
+  onUninstallTemplate,
   onSaveLocalCopy,
   onPreviewLocal,
   onAdminAction
@@ -45,7 +52,9 @@ export function DesignMarketTemplateDetail({
   onBackToMarket: () => void
   onBackToSystem: (systemId: string) => void
   onEditTemplate: () => void
+  onDeleteTemplate: (template: MarketTemplateSummary) => void
   onDownloadVersion: (templateId: string, versionId?: string) => void
+  onUninstallTemplate: (entry: { localId: string; name: string; version: string }) => void
   onSaveLocalCopy: (localTemplateId: string) => void
   onPreviewLocal: (localTemplateId: string, entryPath?: string) => void
   onAdminAction: (action: "takedown" | "restore", reason: string) => Promise<void>
@@ -53,15 +62,21 @@ export function DesignMarketTemplateDetail({
   const { template, system, versions } = detail
   const [plan, setPlan] = useState<DesignMarketDownloadPlan | null>(null)
 
-  const latestLocal = downloaded.templates.find(
-    (item) =>
-      !item.removedFromPicker &&
-      item.templateId === template.templateId &&
-      item.versionId === template.latestVersionId
-  )
-  const anyLocal = downloaded.templates.find(
+  const localVersions = downloaded.templates.filter(
     (item) => !item.removedFromPicker && item.templateId === template.templateId
   )
+  const latestLocal =
+    template.latestVersionId != null
+      ? localVersions.find((item) => item.versionId === template.latestVersionId)
+      : undefined
+  const anyLocal = pickHighestSemVer(localVersions, (item) => item.version)
+  const updateAvailable = Boolean(
+    anyLocal &&
+      !latestLocal &&
+      template.latestVersion &&
+      safeCompareSemVer(template.latestVersion, anyLocal.version) > 0
+  )
+  const isInstalledAtOrAboveLatest = Boolean(anyLocal) && !updateAvailable
   const latestVersionRecord =
     versions.find((v) => v.versionId === template.latestVersionId) ?? versions[0]
   const staticCover = latestVersionRecord?.coverDataUrl || template.coverDataUrl
@@ -139,6 +154,18 @@ export function DesignMarketTemplateDetail({
               编辑模板
             </Button>
           )}
+          {template.canEdit && template.status !== "admin_removed" && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="border-destructive/30 text-destructive hover:bg-destructive/10"
+              onClick={() => onDeleteTemplate(template)}
+            >
+              <Trash2 className="size-3.5" />
+              删除
+            </Button>
+          )}
           {template.canModerate && (
             <Button
               type="button"
@@ -177,13 +204,19 @@ export function DesignMarketTemplateDetail({
               </Button>
             </>
           )}
-          {template.effectiveStatus === "published" &&
-            (latestLocal ? (
-              <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-700">
-                <CheckCircle2 className="size-3.5" />
-                已下载最新版
-              </span>
-            ) : plan && !plan.compatible ? (
+          {updateAvailable && template.latestVersion && (
+            <span className="inline-flex items-center gap-1 rounded-lg bg-primary/12 px-3 py-1.5 text-xs font-medium text-primary">
+              <RefreshCw className="size-3.5" />
+              可更新至 {formatMarketVersion(template.latestVersion)}
+            </span>
+          )}
+          {isInstalledAtOrAboveLatest && anyLocal ? (
+            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-700">
+              <CheckCircle2 className="size-3.5" />
+              {latestLocal ? "已下载最新版" : `已下载 ${formatMarketVersion(anyLocal.version)}`}
+            </span>
+          ) : template.effectiveStatus === "published" ? (
+            plan && !plan.compatible ? (
               <span className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-800">
                 缺少适配版本
               </span>
@@ -194,10 +227,39 @@ export function DesignMarketTemplateDetail({
                 disabled={Boolean(downloadingKey)}
                 onClick={() => onDownloadVersion(template.templateId, template.latestVersionId ?? undefined)}
               >
-                <Download className="size-3.5" />
-                {anyLocal ? "更新模板" : "下载模板"}
+                {updateAvailable ? (
+                  <>
+                    <RefreshCw className="size-3.5" />
+                    更新
+                  </>
+                ) : (
+                  <>
+                    <Download className="size-3.5" />
+                    下载模板
+                  </>
+                )}
               </Button>
-            ))}
+            )
+          ) : null}
+          {(latestLocal || anyLocal) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="border-destructive/30 text-destructive hover:bg-destructive/10"
+              onClick={() => {
+                const target = latestLocal || anyLocal!
+                onUninstallTemplate({
+                  localId: target.localId,
+                  name: template.name,
+                  version: target.version
+                })
+              }}
+            >
+              <Trash2 className="size-3.5" />
+              卸载
+            </Button>
+          )}
         </div>
       </div>
 
@@ -284,12 +346,7 @@ export function DesignMarketTemplateDetail({
             ) : (
               <div className="space-y-3 divide-y divide-border/60">
                 {versions.map((ver) => {
-                  const installed = downloaded.templates.some(
-                    (item) =>
-                      !item.removedFromPicker &&
-                      item.templateId === template.templateId &&
-                      item.versionId === ver.versionId
-                  )
+                  const installed = localVersions.find((item) => item.versionId === ver.versionId)
                   return (
                     <div key={ver.versionId} className="flex items-start justify-between gap-3 pt-3 first:pt-0">
                       <div className="min-w-0">
@@ -307,9 +364,26 @@ export function DesignMarketTemplateDetail({
                         </span>
                       )}
                       {installed ? (
-                        <span className="shrink-0 text-[11px] font-medium text-emerald-700">
-                          已下载
-                        </span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="text-[11px] font-medium text-emerald-700">
+                            已下载
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 border-destructive/30 px-2 text-[11px] text-destructive hover:bg-destructive/10"
+                            onClick={() =>
+                              onUninstallTemplate({
+                                localId: installed.localId,
+                                name: template.name,
+                                version: installed.version
+                              })
+                            }
+                          >
+                            卸载
+                          </Button>
+                        </div>
                       ) : template.effectiveStatus === "published" ? (
                         <Button
                           type="button"

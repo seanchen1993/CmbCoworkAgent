@@ -170,6 +170,10 @@ export function useDesignTemplateSelection(
           } else {
             setSelectedTemplateId("")
           }
+        } else {
+          setSelectedTemplateId((prev) =>
+            prev && !next.some((item) => item.id === prev) ? "" : prev
+          )
         }
       })
       .catch((error: unknown) => {

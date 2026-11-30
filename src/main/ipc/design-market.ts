@@ -297,6 +297,10 @@ export function registerDesignMarketHandlers(deps: {
       runAction(() => transport.setSystemStatus(systemId, status, getActor()))
   )
 
+  ipcMain.handle("design-market:delete-system", (_event, systemId: string) =>
+    runAction(() => transport.deleteSystem(systemId, getActor()))
+  )
+
   ipcMain.handle(
     "design-market:pick-and-stage-template",
     async (event, source: "file" | "directory") => {
@@ -360,6 +364,10 @@ export function registerDesignMarketHandlers(deps: {
     "design-market:set-template-status",
     (_event, templateId: string, status: "published" | "unpublished") =>
       runAction(() => transport.setTemplateStatus(templateId, status, getActor()))
+  )
+
+  ipcMain.handle("design-market:delete-template", (_event, templateId: string) =>
+    runAction(() => transport.deleteTemplate(templateId, getActor()))
   )
 
   ipcMain.handle(
@@ -478,6 +486,24 @@ export function registerDesignMarketHandlers(deps: {
     deps.onLocalAssetsChanged?.()
     return next
   })
+
+  ipcMain.handle("design-market:uninstall-system", (_event, localSystemId: string) =>
+    runAction(() => {
+      const result = deps.localStore.uninstallSystem(localSystemId)
+      deps.onLocalAssetsChanged?.()
+      return result
+    })
+  )
+
+  ipcMain.handle("design-market:uninstall-template", (_event, localTemplateId: string) =>
+    runAction(() => {
+      const result = deps.localStore.uninstallTemplate(localTemplateId)
+      deps.templatePackages.unregisterMarket(localTemplateId)
+      deps.templatePreview.revoke(localTemplateId)
+      deps.onLocalAssetsChanged?.()
+      return result
+    })
+  )
 
   ipcMain.handle("design-market:copy-system-local", (_event, localSystemId: string) =>
     runAction(() => {

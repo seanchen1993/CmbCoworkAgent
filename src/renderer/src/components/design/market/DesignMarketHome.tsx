@@ -1,15 +1,20 @@
-import { CheckCircle2, ChevronRight, Download, Layers, RefreshCw, Search } from "lucide-react"
+import { CheckCircle2, ChevronRight, Download, Layers, RefreshCw, Search, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
-import type {
-  DesignMarketCategory,
-  LocalMarketAssetsState,
-  MarketCatalogResponse,
-  MarketSystemSummary,
-  MarketTemplateSummary
+import {
+  DESIGN_MARKET_CATEGORIES,
+  type DesignMarketCategory,
+  type LocalMarketAssetsState,
+  type MarketCatalogResponse,
+  type MarketSystemSummary,
+  type MarketTemplateSummary
 } from "../../../../../shared/design-market"
-import { formatMarketVersion } from "../../../../../shared/design-market-semver"
+import {
+  formatMarketVersion,
+  pickHighestSemVer,
+  safeCompareSemVer
+} from "../../../../../shared/design-market-semver"
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -29,7 +34,9 @@ export function DesignMarketHome({
   onOpenSystem,
   onOpenTemplate,
   onDownloadSystem,
-  onDownloadTemplate
+  onDownloadTemplate,
+  onUninstallSystem,
+  onUninstallTemplate
 }: {
   catalog: MarketCatalogResponse | null
   downloaded: LocalMarketAssetsState
@@ -43,10 +50,12 @@ export function DesignMarketHome({
   onOpenTemplate: (templateId: string) => void
   onDownloadSystem: (system: MarketSystemSummary) => void
   onDownloadTemplate: (template: MarketTemplateSummary) => void
+  onUninstallSystem: (entry: { localId: string; name: string; version: string }) => void
+  onUninstallTemplate: (entry: { localId: string; name: string; version: string }) => void
 }): React.JSX.Element {
   const categories: Array<DesignMarketCategory | "全部"> = [
     "全部",
-    ...(catalog?.categories ?? ["企业应用", "移动端", "数据展示", "通用"])
+    ...(catalog?.categories ?? DESIGN_MARKET_CATEGORIES)
   ]
   const counts = catalog?.categoryCounts ?? { 全部: 0 }
   const systems = catalog?.systems ?? []
@@ -129,11 +138,16 @@ export function DesignMarketHome({
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
               {systems.map((sys) => {
                 const localVersions = downloadedSystemMap.get(sys.systemId) ?? []
+                const highestLocal = pickHighestSemVer(localVersions, (item) => item.version)
                 const hasLatest =
                   sys.latestVersionId != null &&
                   localVersions.some((item) => item.versionId === sys.latestVersionId)
-                const hasAny = localVersions.length > 0
-                const updateAvailable = hasAny && !hasLatest
+                const updateAvailable = Boolean(
+                  highestLocal &&
+                    !hasLatest &&
+                    sys.latestVersion &&
+                    safeCompareSemVer(sys.latestVersion, highestLocal.version) > 0
+                )
                 const isDownloading = downloadingKey === `system:${sys.systemId}:${sys.latestVersionId}`
                 const accent = sys.palette[0] || "#3B6BE0"
 
@@ -182,8 +196,16 @@ export function DesignMarketHome({
                             匹配到的所属模板（{sys.matchedTemplates.length}）
                           </p>
                           {sys.matchedTemplates.map((tpl) => {
-                            const tplDownloaded = (downloadedTemplateMap.get(tpl.templateId) ?? []).some(
-                              (item) => item.versionId === tpl.latestVersionId
+                            const tplVersions = downloadedTemplateMap.get(tpl.templateId) ?? []
+                            const tplHighestLocal = pickHighestSemVer(tplVersions, (item) => item.version)
+                            const tplDownloaded =
+                              tpl.latestVersionId != null &&
+                              tplVersions.some((item) => item.versionId === tpl.latestVersionId)
+                            const tplUpdateAvailable = Boolean(
+                              tplHighestLocal &&
+                                !tplDownloaded &&
+                                tpl.latestVersion &&
+                                safeCompareSemVer(tpl.latestVersion, tplHighestLocal.version) > 0
                             )
                             return (
                               <div
@@ -219,11 +241,7 @@ export function DesignMarketHome({
                                   >
                                     模板详情
                                   </Button>
-                                  {tplDownloaded ? (
-                                    <span className="inline-flex items-center gap-1 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                                      已下载
-                                    </span>
-                                  ) : (
+                                  {!tplHighestLocal ? (
                                     <Button
                                       type="button"
                                       size="sm"
@@ -234,6 +252,37 @@ export function DesignMarketHome({
                                     >
                                       下载
                                     </Button>
+                                  ) : (
+                                    <>
+                                      {tplUpdateAvailable && tpl.latestVersion && (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="secondary"
+                                          className="h-7 px-2 text-[11px]"
+                                          title={`可更新至 ${formatMarketVersion(tpl.latestVersion)}`}
+                                          disabled={Boolean(downloadingKey)}
+                                          onClick={() => onDownloadTemplate(tpl)}
+                                        >
+                                          更新
+                                        </Button>
+                                      )}
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        className="h-7 px-2 text-[11px] text-destructive border-destructive/30 hover:bg-destructive/10"
+                                        onClick={() =>
+                                          onUninstallTemplate({
+                                            localId: tplHighestLocal.localId,
+                                            name: tpl.name,
+                                            version: tplHighestLocal.version
+                                          })
+                                        }
+                                      >
+                                        卸载
+                                      </Button>
+                                    </>
                                   )}
                                 </div>
                               </div>
@@ -243,7 +292,12 @@ export function DesignMarketHome({
                       )}
 
                       <div className="mt-4 flex items-center justify-between gap-2 pt-1">
-                        {hasLatest ? (
+                        {updateAvailable && sys.latestVersion ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-primary/12 px-2 py-1 text-[11px] font-medium text-primary">
+                            <RefreshCw className="size-3" />
+                            可更新至 {formatMarketVersion(sys.latestVersion)}
+                          </span>
+                        ) : highestLocal ? (
                           <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-1 text-[11px] font-medium text-emerald-700">
                             <CheckCircle2 className="size-3" />
                             已下载
@@ -265,7 +319,7 @@ export function DesignMarketHome({
                             详情
                             <ChevronRight className="size-3.5" />
                           </Button>
-                          {!hasLatest && (
+                          {!highestLocal ? (
                             <Button
                               type="button"
                               size="sm"
@@ -274,18 +328,41 @@ export function DesignMarketHome({
                               disabled={Boolean(downloadingKey)}
                               onClick={() => onDownloadSystem(sys)}
                             >
-                              {updateAvailable ? (
-                                <>
-                                  <RefreshCw className="size-3.5" />
-                                  更新
-                                </>
-                              ) : (
-                                <>
-                                  <Download className="size-3.5" />
-                                  {isDownloading ? "下载中" : "下载"}
-                                </>
-                              )}
+                              <Download className="size-3.5" />
+                              {isDownloading ? "下载中" : "下载"}
                             </Button>
+                          ) : (
+                            <>
+                              {updateAvailable && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  className="h-8 gap-1 px-2.5 text-xs"
+                                  disabled={Boolean(downloadingKey)}
+                                  onClick={() => onDownloadSystem(sys)}
+                                >
+                                  <RefreshCw className="size-3.5" />
+                                  {isDownloading ? "更新中" : "更新"}
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-8 gap-1 border-destructive/30 px-2.5 text-xs text-destructive hover:bg-destructive/10"
+                                onClick={() =>
+                                  onUninstallSystem({
+                                    localId: highestLocal.localId,
+                                    name: sys.name,
+                                    version: highestLocal.version
+                                  })
+                                }
+                              >
+                                <Trash2 className="size-3.5" />
+                                卸载
+                              </Button>
+                            </>
                           )}
                         </div>
                       </div>

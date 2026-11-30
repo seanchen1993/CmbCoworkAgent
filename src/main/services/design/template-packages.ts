@@ -148,6 +148,10 @@ export class DesignTemplatePackages {
     })
   }
 
+  unregisterMarket(id: string): void {
+    this.markets.delete(id)
+  }
+
   /** Bundled resources stay in the app until materialized into a design's own directory. */
   registerBuiltin(id: string, sourceDir: string, designSystemKey: string | null): void {
     if (!/^builtin_[a-z0-9_-]+$/.test(id)) throw new Error("内置模板 ID 无效")

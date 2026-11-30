@@ -1,4 +1,3 @@
-import { useState } from "react"
 import {
   AlertTriangle,
   Copy,
@@ -18,9 +17,9 @@ export function DesignMarketDownloaded({
   onUpdateSystem,
   onUpdateTemplate,
   onRepairSystemForTemplate,
-  onRemoveSystem,
+  onUninstallSystem,
   onRestoreSystem,
-  onRemoveTemplate,
+  onUninstallTemplate,
   onRestoreTemplate,
   onCopySystemLocal,
   onCopyTemplateLocal,
@@ -31,56 +30,16 @@ export function DesignMarketDownloaded({
   onUpdateSystem: (systemId: string) => void
   onUpdateTemplate: (templateId: string) => void
   onRepairSystemForTemplate: (templateId: string, versionId: string) => void
-  onRemoveSystem: (localSystemId: string) => Promise<void>
+  onUninstallSystem: (entry: { localId: string; name: string; version: string }) => void
   onRestoreSystem: (localSystemId: string) => Promise<void>
-  onRemoveTemplate: (localTemplateId: string) => Promise<void>
+  onUninstallTemplate: (entry: { localId: string; name: string; version: string }) => void
   onRestoreTemplate: (localTemplateId: string) => Promise<void>
   onCopySystemLocal: (localSystemId: string) => void
   onCopyTemplateLocal: (localTemplateId: string) => void
   onPreviewTemplate: (localTemplateId: string) => void
 }): React.JSX.Element {
-  const [confirmRemoveSys, setConfirmRemoveSys] = useState<{
-    localId: string
-    name: string
-    affectedCount: number
-  } | null>(null)
-
-  const askRemoveSystem = async (localId: string, name: string) => {
-    const affected =
-      (await window.api?.designMarket?.countAffectedTemplatesForSystemRemoval(localId)) ?? 0
-    if (affected > 0) {
-      setConfirmRemoveSys({ localId, name, affectedCount: affected })
-      return
-    }
-    await onRemoveSystem(localId)
-  }
-
   return (
     <div className="space-y-6">
-      {confirmRemoveSys && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-2 text-xs">
-          <p className="font-medium text-amber-900">
-            确认从选择器移除「{confirmRemoveSys.name}」？本地将有 {confirmRemoveSys.affectedCount} 个模板失去可用兼容设计系统并进入「需补齐设计系统」状态（已有历史设计仍可打开）。
-          </p>
-          <div className="flex gap-2">
-            <Button
-              size="sm"
-              variant="destructive"
-              onClick={() => {
-                const target = confirmRemoveSys.localId
-                setConfirmRemoveSys(null)
-                void onRemoveSystem(target)
-              }}
-            >
-              确认移除
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setConfirmRemoveSys(null)}>
-              取消
-            </Button>
-          </div>
-        </div>
-      )}
-
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-foreground">
           已下载的设计系统（{downloaded.systems.length}）
@@ -138,7 +97,7 @@ export function DesignMarketDownloaded({
                     <Copy className="size-3.5" />
                     另存为本地副本
                   </Button>
-                  {sys.removedFromPicker ? (
+                  {sys.removedFromPicker && (
                     <Button
                       type="button"
                       size="sm"
@@ -148,17 +107,23 @@ export function DesignMarketDownloaded({
                       <RotateCcw className="size-3.5" />
                       恢复到选择器
                     </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => void askRemoveSystem(sys.localId, `${sys.name} ${formatMarketVersion(sys.version)}`)}
-                    >
-                      <Trash2 className="size-3.5" />
-                      从选择器移除
-                    </Button>
                   )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                    onClick={() =>
+                      onUninstallSystem({
+                        localId: sys.localId,
+                        name: sys.name,
+                        version: sys.version
+                      })
+                    }
+                  >
+                    <Trash2 className="size-3.5" />
+                    卸载
+                  </Button>
                 </div>
               </div>
             ))}
@@ -260,7 +225,7 @@ export function DesignMarketDownloaded({
                     <Copy className="size-3.5" />
                     另存为本地副本
                   </Button>
-                  {tpl.removedFromPicker ? (
+                  {tpl.removedFromPicker && (
                     <Button
                       type="button"
                       size="sm"
@@ -270,17 +235,23 @@ export function DesignMarketDownloaded({
                       <RotateCcw className="size-3.5" />
                       恢复到选择器
                     </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => void onRemoveTemplate(tpl.localId)}
-                    >
-                      <Trash2 className="size-3.5" />
-                      从选择器移除
-                    </Button>
                   )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                    onClick={() =>
+                      onUninstallTemplate({
+                        localId: tpl.localId,
+                        name: tpl.name,
+                        version: tpl.version
+                      })
+                    }
+                  >
+                    <Trash2 className="size-3.5" />
+                    卸载
+                  </Button>
                 </div>
               </div>
             ))}
