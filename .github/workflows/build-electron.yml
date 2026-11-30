@@ -32,14 +32,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-
-      - run: npm ci --include=optional
-      - run: npm run build
-
       - name: Create a separate NTFS test disk
         shell: pwsh
         run: |
@@ -56,6 +48,14 @@ jobs:
           "CMB_STORAGE_TEST_VHD_PATH=$image" >> $env:GITHUB_ENV
           "CMB_STORAGE_TEST_TARGET_PARENT=$target" >> $env:GITHUB_ENV
           "CMB_STORAGE_TEST_EVIDENCE=$directory/desktop.json" >> $env:GITHUB_ENV
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci --include=optional
+      - run: npm run build
 
       - name: Migrate, detach, reconnect and open historical data
         shell: pwsh

@@ -59,12 +59,26 @@ if ($Action -eq 'Create') {
     throw 'Test image directory and target drive letter must be unused.'
   }
   New-Item -ItemType Directory -Path $directory | Out-Null
-  $commands = Join-Path $directory 'create.diskpart'
-  $line = 'create vdisk file="' + $ImagePath + '" maximum=4096 type=expandable'
-  [IO.File]::WriteAllText($commands, $line + [Environment]::NewLine, [Text.Encoding]::Unicode)
-  & "$env:SystemRoot\System32\diskpart.exe" /s $commands | Out-Host
-  if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $ImagePath -PathType Leaf)) {
-    throw 'Could not create the test image.'
+  if (Get-Command New-VHD -ErrorAction SilentlyContinue) {
+    try {
+      New-VHD -Path $ImagePath -Dynamic -SizeBytes 4GB | Out-Null
+    } catch {
+      if (Test-Path -LiteralPath $ImagePath) { throw }
+      Write-Warning "New-VHD unavailable: $($_.Exception.Message)"
+    }
+  }
+  if (!(Test-Path -LiteralPath $ImagePath -PathType Leaf)) {
+    # DiskPart on Server 2022 treats a UTF-16 BOM as part of the first command.
+    if ($ImagePath -match '[^\x20-\x7e]') {
+      throw 'DiskPart needs an ASCII test image path when New-VHD is unavailable.'
+    }
+    $commands = Join-Path $directory 'create.diskpart'
+    $line = 'create vdisk file="' + $ImagePath + '" maximum=4096 type=expandable'
+    [IO.File]::WriteAllText($commands, $line + [Environment]::NewLine, [Text.Encoding]::ASCII)
+    & "$env:SystemRoot\System32\diskpart.exe" /s $commands | Out-Host
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $ImagePath -PathType Leaf)) {
+      throw 'DiskPart could not create the test image.'
+    }
   }
   Mount-DiskImage -ImagePath $ImagePath -Access ReadWrite -NoDriveLetter | Out-Null
   try {
