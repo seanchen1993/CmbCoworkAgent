@@ -24,6 +24,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { openSqliteFile } from "../db/sqlite-file"
 import { captureThreadIncarnation } from "../services/thread-incarnation"
 import {
   threadIncarnationKey,
@@ -142,22 +143,7 @@ afterEach(async () => {
 
 describe("offline storage migration", () => {
   it.runIf(process.platform === "win32")(
-    "rejects long SQLite staging paths before creating a target, journal or dataset registration",
-    async () => {
-      const selected = join(parent, "d".repeat(220 - parent.length))
-      await mkdir(selected)
-      const claim = vi.fn()
-      await expect(prepareStorageMigration(selected, claim)).rejects.toThrow("更靠近盘根")
-      expect(await readdir(selected)).toEqual([])
-      expect(await readdir(state.control)).toEqual([])
-      expect(claim).not.toHaveBeenCalled()
-      expect(state.active).toBe(state.source)
-    },
-    30_000
-  )
-
-  it.runIf(process.platform === "win32")(
-    "checks existing long checkpoint IDs separately from ordinary files in deep directories",
+    "migrates a long checkpoint and deep ordinary files into a long Windows root",
     async () => {
       const subpath = join("files", "d".repeat(125), "e".repeat(125), "资料.txt")
       await mkdir(join(state.source, dirname(subpath)), { recursive: true })
@@ -166,16 +152,20 @@ describe("offline storage migration", () => {
 
       const checkpoints = join(state.source, "threads")
       await mkdir(checkpoints)
-      const checkpoint = join(checkpoints, "worker".repeat(24) + ".sqlite.bak")
-      await copyFile(join(state.source, "cmbcoworkagent.sqlite"), checkpoint)
-      await expect(prepareStorageMigration(parent)).rejects.toThrow("更靠近盘根")
-      expect(await readdir(parent)).toEqual([])
-      await rm(checkpoint)
-
-      await prepareStorageMigration(parent)
+      const checkpoint = "worker".repeat(24) + ".sqlite.bak"
+      await copyFile(join(state.source, "cmbcoworkagent.sqlite"), join(checkpoints, checkpoint))
+      const selected = join(parent, "中国".repeat(65), "a".repeat(110), "资料#100%")
+      await mkdir(selected, { recursive: true })
+      await prepareStorageMigration(selected)
       await runPendingStorageMigration()
       expect(await readFile(join(state.active, subpath), "utf8")).toBe("附件内容")
       expect(await readFile(join(state.source, subpath), "utf8")).toBe("附件内容")
+      const db = openSqliteFile(join(state.active, "threads", checkpoint), { readOnly: true })
+      try {
+        expect(db.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+      } finally {
+        db.close()
+      }
     },
     90_000
   )

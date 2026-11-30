@@ -137,8 +137,6 @@ async function recovery(message: string, cancellable = false): Promise<void> {
         await import("../storage-migration/filesystem")
       const root = join(await validateLocalStorageParent(pick.filePaths[0]), "CmbCoworkAgentData")
       validateIndependentRoot(root)
-      const { assertWindowsDataRootPaths } = await import("../storage-migration/windows-database-paths")
-      assertWindowsDataRootPaths(root)
       const confirmed = await dialog.showMessageBox({
         type: "question",
         title: "独立启动",
@@ -200,8 +198,6 @@ async function selectFirstRoot(): Promise<void> {
   }
   assertOutsideInstallation(root)
   assertSeparateFromStorageControl(root)
-  const { assertWindowsDataRootPaths } = await import("../storage-migration/windows-database-paths")
-  assertWindowsDataRootPaths(root)
   if (!newDefaultInstallation()) throw new Error("原目录已出现应用数据，请重新启动并使用迁移向导。")
   if (response === 1 || !hasFile(root)) await createPrivateDataDirectory(root)
   process.once("exit", acquireRootLease(root))

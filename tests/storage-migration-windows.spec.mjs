@@ -5,7 +5,7 @@ import { execFile } from "node:child_process"
 import { access, mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { dirname, join, parse, relative } from "node:path"
+import { dirname, join, parse, relative, toNamespacedPath } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
@@ -44,9 +44,10 @@ try {
   const source = join(env.USERPROFILE, ".cmbcoworkagent")
   if (process.env.CMB_STORAGE_TEST_TARGET_PARENT) {
     externalParent = await realpath(process.env.CMB_STORAGE_TEST_TARGET_PARENT)
-    externalTarget = await mkdtemp(join(externalParent, "cmb-migration-volume-"))
+    externalTarget = await realpath(await mkdtemp(toNamespacedPath(join(externalParent, "cmb-migration-volume-"))))
   }
-  const targetParent = externalTarget ?? join(fixture, "目标资料")
+  const targetParent = join(externalTarget ?? fixture, "目标资料 #100%", "a".repeat(120), "b".repeat(120))
+  assert.ok(targetParent.length > 260)
   const target = join(targetParent, "CmbCoworkAgentData")
   const profile = join(fixture, "electron")
   const report = join(fixture, "events.ndjson")
@@ -54,7 +55,7 @@ try {
   const retrySignal = join(fixture, "disk-is-back")
   const main = join(fixture, "launch.cjs")
   await Promise.all([mkdir(source), mkdir(profile)])
-  if (!externalTarget) await mkdir(targetParent)
+  await mkdir(targetParent, { recursive: true })
   const device = async path => String((await stat(path, { bigint: true })).dev)
   const sourceDevice = await device(source)
   const targetDevice = await device(targetParent)
@@ -104,7 +105,7 @@ try {
       '  const prepare = DatabaseSync.prototype.prepare',
       '  const mainFile = path.join(process.env.CMB_TEST_DEST, "CmbCoworkAgentData", "cmbcoworkagent.sqlite")',
       '  DatabaseSync.prototype.prepare = function(sql, ...args) {',
-      '    if (/^PRAGMA quick_check/i.test(sql) && this.location() && !path.relative(this.location(), mainFile)) note("startup-full-check")',
+      '    if (/^PRAGMA quick_check/i.test(sql) && this.location() && path.toNamespacedPath(this.location()) === path.toNamespacedPath(mainFile)) note("startup-full-check")',
       '    return prepare.call(this, sql, ...args)',
       '  }',
       '}',
@@ -428,7 +429,8 @@ try {
   }
   let sourceRequestDigest
   for (const dir of [source, target]) {
-    const db = new DatabaseSync(join(dir, "cmbcoworkagent.sqlite"), { readOnly: true })
+    const uri = "file:" + encodeURIComponent(toNamespacedPath(join(dir, "cmbcoworkagent.sqlite")))
+    const db = new DatabaseSync(uri + "?vfs=win32-longpath", { readOnly: true })
     try {
       const row = db.prepare("SELECT request_digest, images_json FROM chat_image_messages WHERE thread_id=? AND message_id=?")
         .get(historical.id, historical.messageId)

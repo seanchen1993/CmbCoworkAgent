@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite"
+import type { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { parentPort } from "node:worker_threads"
 import {
   fingerprintSubagentTranscriptContent,
@@ -338,7 +339,7 @@ function waitForBatchAcknowledgement(
 
 async function streamMigration(request: LegacySubagentMigrationStartRequest): Promise<void> {
   const cancellation = new Int32Array(request.cancellationBuffer)
-  const database = new DatabaseSync(request.databasePath, {
+  const database = openSqliteFile(request.databasePath, {
     enableForeignKeyConstraints: false,
     timeout: 5_000
   })

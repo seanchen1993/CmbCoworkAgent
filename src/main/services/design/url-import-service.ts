@@ -1,5 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
+import { createTemporaryDirectory } from "../../utils/temporary-directory"
 import { randomUUID } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { BrowserWindow } from "electron"
@@ -276,7 +277,7 @@ export class DesignUrlImportService {
       // realpath prevents a pre-existing .cmb-design symlink from escaping the chosen workspace.
       if ((await fs.realpath(root)) !== path.join(canonicalWorkspace, ".cmb-design"))
         throw new Error("设计产物目录不能是符号链接")
-      staging = await fs.mkdtemp(path.join(root, ".capture-"))
+      staging = await createTemporaryDirectory(root, ".capture-")
       progress("saving_assets", "保存样式、图片和字体资源")
       const assets = await this.dependencies.localize({
         html: page.snapshot.html,

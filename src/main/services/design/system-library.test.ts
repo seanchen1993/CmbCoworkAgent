@@ -16,7 +16,10 @@ afterEach(() => {
 
 describe("personal design system library", () => {
   it("persists independent copies and keeps old session references immutable after updates", () => {
-    const library = fixture()
+    const base = fixture()
+    const library = process.platform === "win32"
+      ? new DesignSystemLibrary(path.join(base.storageDir, "资料".repeat(65), "归档".repeat(65)))
+      : base
     const first = library.save(designSystemFileDraft("design.md", "# 团队规范\n\n主色：红色"))
     const second = library.save({
       name: "团队规范更新",

@@ -1,5 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
+import { createTemporaryDirectorySync } from "../../utils/temporary-directory"
 import { randomUUID } from "node:crypto"
 import {
   DESIGN_SYSTEM_MAX_BYTES,
@@ -126,7 +127,7 @@ export class DesignSystemLibrary {
       path: path.join(this.storageDir, id, "DESIGN.md")
     }
     fs.mkdirSync(this.storageDir, { recursive: true })
-    const staging = fs.mkdtempSync(path.join(this.storageDir, ".saving-"))
+    const staging = createTemporaryDirectorySync(this.storageDir, ".saving-")
     try {
       fs.writeFileSync(path.join(staging, "DESIGN.md"), content, "utf8")
       fs.writeFileSync(path.join(staging, "meta.json"), JSON.stringify(info, null, 2), "utf8")

@@ -2,7 +2,8 @@ import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { readFile, rename, utimes } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import type { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { createInterface } from "node:readline"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
 import { TraceLocalStorage } from "../agent/trace/local-storage"
@@ -535,7 +536,7 @@ function prepareTaskCommitBindings(db: DatabaseSync, refs: ReferenceMap): void {
 function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected: boolean): void {
   const name = slash(file)
   const main = /^cmbcoworkagent\.sqlite(?:\.|$)/.test(name)
-  const health = new DatabaseSync(path, { readOnly: true })
+  const health = openSqliteFile(path, { readOnly: true })
   try {
     if (health.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") {
       if (!elected) return
@@ -560,7 +561,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
     name
   )
   if (!main && !bot && !memory && !adoption) return
-  const db = new DatabaseSync(path)
+  const db = openSqliteFile(path)
   try {
     db.exec("PRAGMA trusted_schema=OFF")
     const tables = db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all()

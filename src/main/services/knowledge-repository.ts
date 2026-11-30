@@ -1,5 +1,6 @@
 import { execFile } from "child_process"
-import { mkdir, mkdtemp, realpath, rename, rm, stat } from "fs/promises"
+import { mkdir, realpath, rename, rm, stat } from "fs/promises"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
 import { join } from "path"
 import { promisify } from "util"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
@@ -269,7 +270,7 @@ export async function syncKnowledgeRepository(
       return { ...normalized, path: destination, commit: localCommit, updated: false }
     }
   }
-  const staging = await mkdtemp(join(root, ".sync-"))
+  const staging = await createTemporaryDirectory(root, ".sync-")
   const checkout = join(staging, "checkout")
   const backup = join(staging, "previous")
   let hadPrevious = false

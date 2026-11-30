@@ -10,7 +10,6 @@ import { registerStorageManagement } from "./storage-management"
 const fixture = vi.hoisted(() => ({
   scan: vi.fn(),
   prepare: vi.fn(),
-  validatePaths: vi.fn(),
   cancel: vi.fn(),
   release: vi.fn(),
   open: vi.fn(),
@@ -44,9 +43,6 @@ vi.mock("../storage-migration/filesystem", () => ({
   validateLocalStorageParent: (path: string) => path,
   exists: () => false,
   assertSeparateStorageRoots: vi.fn()
-}))
-vi.mock("../storage-migration/windows-database-paths", () => ({
-  assertWindowsMigrationDatabasePaths: fixture.validatePaths
 }))
 vi.mock("../storage-migration", () => ({
   prepareStorageMigration: fixture.prepare,
@@ -91,16 +87,6 @@ beforeEach(() => {
 })
 
 describe("storage settings desktop IPC", () => {
-  it.runIf(process.platform === "win32")("rejects an unsupported path before confirmation", async () => {
-    fixture.validatePaths.mockRejectedValue(new Error("目标路径过长"))
-    const { invoke, restarting } = setup()
-    await expect(invoke("move")).rejects.toThrow("目标路径过长")
-    expect(fixture.validatePaths).toHaveBeenCalledWith(fixture.location.root, "D:\\target")
-    expect(fixture.confirm).not.toHaveBeenCalled()
-    expect(fixture.prepare).not.toHaveBeenCalled()
-    expect(restarting).not.toHaveBeenCalled()
-  })
-
   it.skipIf(process.platform !== "win32")(
     "protects live browser recordings across pause, failed save, save, and explicit discard",
     async () => {

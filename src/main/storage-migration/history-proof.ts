@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { utimes } from "node:fs/promises"
 import { join, relative } from "node:path"
 import { findReadableMainDatabase } from "../db/native-sqlite-adapter"
@@ -23,7 +23,7 @@ export async function markPublishedHistory(
   previousTransaction?: string
 ): Promise<void> {
   const selected = selectedMain(root, previousTransaction)
-  const db = new DatabaseSync(selected)
+  const db = openSqliteFile(selected)
   try {
     db.exec("PRAGMA trusted_schema=OFF")
     db.exec(
@@ -62,7 +62,7 @@ export function verifyPublishedHistory(
   activeTransaction: string
 ): boolean {
   const selected = selectedMain(root, activeTransaction)
-  const db = new DatabaseSync(selected, { readOnly: true })
+  const db = openSqliteFile(selected, { readOnly: true })
   try {
     db.exec("BEGIN")
     if (

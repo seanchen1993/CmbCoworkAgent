@@ -1,6 +1,6 @@
 import { mkdirSync, realpathSync } from "node:fs"
 import { join } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import {
   equalStoragePaths,
   getDefaultStorageRoot,
@@ -13,7 +13,7 @@ import {
 export const DESKTOP_ROOT_LEASE = ".cmb-storage-desktop-lease.sqlite"
 
 function openLease(path: string): () => void {
-  const lease = new DatabaseSync(path, { timeout: 0 })
+  const lease = openSqliteFile(path, { timeout: 0 })
   try {
     lease.exec("BEGIN EXCLUSIVE")
   } catch (error) {
