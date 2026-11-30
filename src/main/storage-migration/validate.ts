@@ -19,7 +19,7 @@ import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
 import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
-import { designRecordConverter } from "./design-sessions"
+import { designRecordConverter, isManagedDesignPath } from "./design-sessions"
 import {
   isManagedWorkspace,
   managedWorkspaceName as workspaceName
@@ -139,13 +139,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       const name = relative(source, value)
       // Temporary drafts and selected skills can outlive their on-disk version. The
       // consumer still checks its workspace or skill allowlist before reading/writing.
-      if (
-        isManagedWorkspace(name) ||
-        /^(?:skills|plugins|design-system-library|design-template-packages)(?:\/|$)/i.test(
-          slash(name)
-        )
-      )
-        return join(target, publishedName(name, renames))
+      if (isManagedDesignPath(name, key)) return join(target, publishedName(name, renames))
       return this.path(value, "filePath")
     },
     historyPath(value) {

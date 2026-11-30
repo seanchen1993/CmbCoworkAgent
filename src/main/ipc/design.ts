@@ -14,6 +14,8 @@ import { ipcMain, BrowserWindow, app, dialog, type WebContents } from "electron"
 import { DesignTemplatePackages, buildTemplatePackageContext } from "../services/design/template-packages"
 import { listBuiltinTemplateBundle, prepareBuiltinTemplatePreview } from "../services/design/builtin-template-bundles"
 import { registerDesignUrlImportHandlers } from "./design-url-import"
+import { relocateLegacyDesignSeed } from "../storage-migration/design-sessions"
+import { activeRequirementStorageMoves } from "../storage-migration/requirement-paths"
 import { registerDesignSystemLibraryHandlers } from "./design-system-library"
 import { DesignSystemLibrary } from "../services/design/system-library"
 import type { DesignSystemInfo } from "../../shared/design-system"
@@ -2652,16 +2654,22 @@ export function registerDesignHandlers(): () => boolean {
   )
   ipcMain.handle(
     "design:sessions-migrate",
-    (_event, seeds: DesignSessionSeed[]) =>
-      manager.migrate(seeds.map((seed) => prepareSeed(seed, true))),
+    (_event, seeds: DesignSessionSeed[]) => {
+      const moves = seeds.length ? activeRequirementStorageMoves() : []
+      return manager.migrate(seeds.map((seed) => {
+        const relocated = relocateLegacyDesignSeed(seed, app.getPath("userData"), moves)
+        return prepareSeed(relocated, true)
+      }))
+    },
   )
   ipcMain.handle("design:sessions-list", () => manager.list())
   const prepareSeed = (seed: DesignSessionSeed, legacy = false): DesignSessionSeed => {
     const workspacePath = legacy
       ? seed.workspacePath?.trim() || storedDesignWorkspace() || app.getPath("userData")
       : resolveDesignWorkspace(seed.workspacePath, seed.state.artifactPath)
-    const artifact = seed.state.artifactPath
-      ? readSavedDesignArtifactFile(seed.state.artifactPath, workspacePath)
+    const storedArtifact = seed.state.artifactPath || (legacy && seed.meta.artifactPath)
+    const artifact = storedArtifact
+      ? readSavedDesignArtifactFile(storedArtifact, workspacePath)
       : readDesignArtifact(`${seed.id}_design-main`, workspacePath)
     if (artifact.success && artifact.html) {
       seed.state.html = artifact.html
