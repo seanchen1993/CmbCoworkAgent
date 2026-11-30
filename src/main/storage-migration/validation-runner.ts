@@ -1,19 +1,13 @@
 import type { TreeManifest } from "./filesystem"
-import { validateDataFiles, verifyHistoricalTrace } from "./validate"
+import { performStorageValidation, verifyHistoricalTrace, type ValidationRequest } from "./validate"
 
-export async function validateCopiedDataset(
-  source: string,
-  payload: string,
-  target: string,
-  tree: TreeManifest,
-  signal?: AbortSignal
-): Promise<void> {
+async function runValidation(request: ValidationRequest, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted()
   if (process.versions.electron && process.type === "browser") {
     const factory = await import("./validation-worker?nodeWorker")
     const worker = factory.default({
       name: "storage-migration-validation",
-      workerData: { source, payload, target, tree }
+      workerData: request
     })
     let result: { ok: boolean; error?: string } | undefined
     const cancel = () => {
@@ -39,9 +33,24 @@ export async function validateCopiedDataset(
     }
   } else {
     // Node-only recovery fixtures have no Electron worker loader.
-    await validateDataFiles(source, payload, target, tree)
+    await performStorageValidation(request)
   }
   signal?.throwIfAborted()
+}
+
+export function verifyCleanupHistory(root: string, transaction: string): Promise<void> {
+  return runValidation({ action: "verifyHistory", root, transaction })
+}
+
+export async function validateCopiedDataset(
+  source: string,
+  payload: string,
+  target: string,
+  tree: TreeManifest,
+  transaction: string,
+  signal?: AbortSignal
+): Promise<void> {
+  await runValidation({ action: "validate", source, payload, target, tree, transaction }, signal)
   // safeStorage is owned by Electron's main process and is never passed to a worker.
   await verifyHistoricalTrace(payload, tree.files)
 }

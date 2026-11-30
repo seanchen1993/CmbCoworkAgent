@@ -13,7 +13,7 @@ import { _electron } from "playwright"
 
 if (process.platform !== "win32") process.exit(0)
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
-const entry = join(repo, "out", "main", "index.js")
+const entry = process.env.CMB_STORAGE_TEST_ENTRY ?? join(repo, "out", "main", "index.js")
 await access(entry)
 const fixture = await realpath(await mkdtemp(join(tmpdir(), "cmb-migration-desktop-")))
 const electron = createRequire(import.meta.url)("electron")
@@ -35,71 +35,112 @@ try {
   const main = join(fixture, "launch.cjs")
   await Promise.all([mkdir(source), mkdir(targetParent), mkdir(profile)])
   await writeFile(join(source, "existing-profile.txt"), "synthetic profile")
-  Object.assign(env, { CMB_TASK_CARDS_MOCK: "1", CMB_TEST_ENTRY: entry, CMB_TEST_REPORT: report,
-    CMB_TEST_DEST: targetParent, CMB_TEST_BROWSER_PROFILE: profile })
-  await writeFile(main, [
-    'const { app, dialog } = require("electron")',
-    'const { appendFileSync } = require("node:fs")',
-    'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail])+"\\n")',
-    'app.setPath("userData",process.env.CMB_TEST_BROWSER_PROFILE)',
-    'app.commandLine.appendSwitch("host-resolver-rules","MAP * ~NOTFOUND, EXCLUDE localhost")',
-    'global.fetch = async () => { throw new Error("External fetch disabled for isolated storage smoke") }',
-    'app.relaunch = () => note("relaunch")',
-    'dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[process.env.CMB_TEST_DEST] })',
-    'dialog.showMessageBox = async (...args) => { const o=args.at(-1); note("dialog",o.title+" "+o.message+" "+(o.detail||"")); if(o.buttons?.includes("重启并迁移")) return {response:o.buttons.indexOf("重启并迁移")}; if(o.buttons?.includes("退出")) { setTimeout(()=>app.exit(61),10); return {response:o.buttons.indexOf("退出")}; } return {response:o.cancelId ?? 0} }',
-    'require(process.env.CMB_TEST_ENTRY)'
-  ].join("\n"))
+  Object.assign(env, {
+    CMB_TASK_CARDS_MOCK: "1",
+    CMB_TEST_ENTRY: entry,
+    CMB_TEST_REPORT: report,
+    CMB_TEST_DEST: targetParent,
+    CMB_TEST_BROWSER_PROFILE: profile
+  })
+  await writeFile(
+    main,
+    [
+      'const { app, dialog } = require("electron")',
+      'const { appendFileSync } = require("node:fs")',
+      'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail])+"\\n")',
+      'app.setPath("userData",process.env.CMB_TEST_BROWSER_PROFILE)',
+      'app.commandLine.appendSwitch("host-resolver-rules","MAP * ~NOTFOUND, EXCLUDE localhost")',
+      'global.fetch = async () => { throw new Error("External fetch disabled for isolated storage smoke") }',
+      'app.relaunch = () => note("relaunch")',
+      "dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[process.env.CMB_TEST_DEST] })",
+      'dialog.showMessageBox = async (...args) => { const o=args.at(-1); note("dialog",o.title+" "+o.message+" "+(o.detail||"")); if(o.buttons?.includes("重启并迁移")) return {response:o.buttons.indexOf("重启并迁移")}; if(o.buttons?.includes("退出")) { setTimeout(()=>app.exit(61),10); return {response:o.buttons.indexOf("退出")}; } return {response:o.cancelId ?? 0} }',
+      "require(process.env.CMB_TEST_ENTRY)"
+    ].join("\n")
+  )
   const args = [main, "--user-data-dir=" + profile, "--disable-background-networking"]
-  const launchDesktop = phase => _electron.launch({
-    executablePath: electron, args, env: { ...env, CMB_TEST_PHASE:phase }, cwd: fixture, timeout:90000
-  })
+  const launchDesktop = (phase) =>
+    _electron.launch({
+      executablePath: electron,
+      args,
+      env: { ...env, CMB_TEST_PHASE: phase },
+      cwd: fixture,
+      timeout: 90000
+    })
   desktop = await launchDesktop("old-desktop")
-  let window = await desktop.firstWindow({timeout:90000})
+  let window = await desktop.firstWindow({ timeout: 90000 })
   await window.waitForFunction(() => !!window.api?.threads?.create)
-  const oldThread = await window.evaluate(async ({fixture}) => {
-    const row = await window.api.threads.create({workspacePath:fixture})
-    const id = row.thread_id ?? row.id
-    if (!id) throw new Error("Thread IPC returned no ID")
-    return id
-  }, {fixture})
-  const phaseDone = desktop.waitForEvent("close", {timeout:90000})
-  const moving = window.evaluate(() => window.api.storageManagement.move()).catch(error => {
-    if (!/closed|destroyed|renderer/i.test(String(error))) throw error
-  })
+  const oldThread = await window.evaluate(
+    async ({ fixture }) => {
+      const row = await window.api.threads.create({ workspacePath: fixture })
+      const id = row.thread_id ?? row.id
+      if (!id) throw new Error("Thread IPC returned no ID")
+      return id
+    },
+    { fixture }
+  )
+  const phaseDone = desktop.waitForEvent("close", { timeout: 90000 })
+  const moving = window
+    .evaluate(() => window.api.storageManagement.move())
+    .catch((error) => {
+      if (!/closed|destroyed|renderer/i.test(String(error))) throw error
+    })
   await Promise.race([phaseDone, moving.then(() => phaseDone)])
   desktop = undefined
   const control = join(env.LOCALAPPDATA, "CmbCoworkAgent", "storage")
-  assert.equal(JSON.parse(await readFile(join(control, "migration.json"), "utf8")).phase, "prepared")
-  await promisify(execFile)(electron, args, { cwd:fixture, env:{...env, CMB_TEST_PHASE:"maintenance"}, windowsHide:true, timeout:120000 })
-  const record = JSON.parse(await readFile(join(control,"migration.json"),"utf8"))
-  assert.equal(record.phase,"completed")
-  assert.equal(record.target,target)
+  assert.equal(
+    JSON.parse(await readFile(join(control, "migration.json"), "utf8")).phase,
+    "prepared"
+  )
+  await promisify(execFile)(electron, args, {
+    cwd: fixture,
+    env: { ...env, CMB_TEST_PHASE: "maintenance" },
+    windowsHide: true,
+    timeout: 120000
+  })
+  const record = JSON.parse(await readFile(join(control, "migration.json"), "utf8"))
+  assert.equal(record.phase, "completed")
+  assert.equal(record.target, target)
   desktop = await launchDesktop("new-desktop")
-  window = await desktop.firstWindow({timeout:90000})
+  window = await desktop.firstWindow({ timeout: 90000 })
   await window.waitForFunction(() => !!window.api?.storageManagement?.state)
-  const observed = await window.evaluate(async ({oldThread, fixture}) => {
-    const state = await window.api.storageManagement.state()
-    const old = await window.api.threads.get(oldThread)
-    const fresh = await window.api.threads.create({workspacePath:fixture})
-    return { state, old: old?.thread_id ?? old?.id, fresh:fresh.thread_id ?? fresh.id }
-  }, {oldThread,fixture})
-  assert.equal(observed.old,oldThread)
-  assert.ok(observed.fresh && observed.fresh!==oldThread)
+  const observed = await window.evaluate(
+    async ({ oldThread, fixture }) => {
+      const state = await window.api.storageManagement.state()
+      const old = await window.api.threads.get(oldThread)
+      const fresh = await window.api.threads.create({ workspacePath: fixture })
+      return { state, old: old?.thread_id ?? old?.id, fresh: fresh.thread_id ?? fresh.id }
+    },
+    { oldThread, fixture }
+  )
+  assert.equal(observed.old, oldThread)
+  assert.ok(observed.fresh && observed.fresh !== oldThread)
   assert.ok(Object.values(observed.state).includes(target))
   await desktop.close()
   desktop = undefined
-  for (const [dir, present] of [[source,false],[target,true]]) {
-    const db = new DatabaseSync(join(dir,"cmbcoworkagent.sqlite"),{readOnly:true})
+  for (const [dir, present] of [
+    [source, false],
+    [target, true]
+  ]) {
+    const db = new DatabaseSync(join(dir, "cmbcoworkagent.sqlite"), { readOnly: true })
     try {
       assert.ok(db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(oldThread))
-      assert.equal(!!db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(observed.fresh),present)
-    } finally { db.close() }
+      assert.equal(
+        !!db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(observed.fresh),
+        present
+      )
+    } finally {
+      db.close()
+    }
   }
-  console.log("PASS Windows old desktop → renderer migration IPC → isolated maintenance worker → new desktop. Historical thread read through production preload; new thread only in target.")
+  console.log(
+    "PASS Windows old desktop → renderer migration IPC → isolated maintenance worker → new desktop. Historical thread read through production preload; new thread only in target."
+  )
 } catch (error) {
-  try { console.error(await readFile(join(fixture,"events.ndjson"),"utf8")) } catch {}
+  try {
+    console.error(await readFile(join(fixture, "events.ndjson"), "utf8"))
+  } catch {}
   throw error
 } finally {
   if (desktop) await desktop.close().catch(() => {})
-  await rm(fixture,{recursive:true,force:true,maxRetries:8,retryDelay:250})
+  await rm(fixture, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
 }

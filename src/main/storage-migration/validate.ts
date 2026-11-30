@@ -10,6 +10,8 @@ import { findNativeSqliteRecoverySource } from "../db/native-sqlite-adapter"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { migrateOperationalConfigs } from "./configuration"
+import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
+import { migrateTurnFileHistory } from "./turn-file-history"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
@@ -152,11 +154,16 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   }
 }
 
-export function publishedNameResolver(source: string, target: string, tree: TreeManifest): (name: string) => string {
+export function publishedNameResolver(
+  source: string,
+  target: string,
+  tree: TreeManifest
+): (name: string) => string {
   const { renames } = referenceMap(source, target, tree)
-  return name => {
+  return (name) => {
     for (const [oldDir, newDir] of renames) {
-      if (name === oldDir || name.startsWith(oldDir + sep)) return join(newDir, relative(oldDir, name))
+      if (name === oldDir || name.startsWith(oldDir + sep))
+        return join(newDir, relative(oldDir, name))
     }
     return name
   }
@@ -251,7 +258,9 @@ function convertToolReceipts(db: DatabaseSync, refs: ReferenceMap): void {
 }
 
 function migrateSubmissionScopes(db: DatabaseSync, refs: ReferenceMap): void {
-  const select = db.prepare("SELECT rowid AS id,images_json,request_digest FROM chat_image_messages")
+  const select = db.prepare(
+    "SELECT rowid AS id,images_json,request_digest FROM chat_image_messages"
+  )
   const update = db.prepare("UPDATE chat_image_messages SET images_json=? WHERE rowid=?")
   for (const row of select.iterate()) {
     const raw = String(row.images_json)
@@ -269,16 +278,23 @@ function migrateSubmissionScopes(db: DatabaseSync, refs: ReferenceMap): void {
 }
 
 function prepareTaskCommitBindings(db: DatabaseSync, refs: ReferenceMap): void {
-  const read = db.prepare("SELECT thread_id,workspace,card,repositories,dirty_at_selection,guards FROM task_commit_bindings")
+  const read = db.prepare(
+    "SELECT thread_id,workspace,card,repositories,dirty_at_selection,guards FROM task_commit_bindings"
+  )
   const update = db.prepare("UPDATE task_commit_bindings SET workspace=? WHERE thread_id=?")
   for (const row of read.iterate()) {
     const prior = String(row.workspace)
     const next = refs.path(prior, "workspacePath")
-    const dependent = [row.repositories, row.guards, row.dirty_at_selection]
-      .some(value => typeof value === "string" && refs.hasOldRoot(value))
+    const dependent = [row.repositories, row.guards, row.dirty_at_selection].some(
+      (value) => typeof value === "string" && refs.hasOldRoot(value)
+    )
     if (next === prior && !dependent) continue
-    if ([row.card, row.repositories, row.guards, row.dirty_at_selection].some(v => v !== null)) {
-      throw new Error("任务 " + row.thread_id + " 的提交授权绑定了原 Git 工作区，请在该会话撤销选卡/仓库授权后重试")
+    if ([row.card, row.repositories, row.guards, row.dirty_at_selection].some((v) => v !== null)) {
+      throw new Error(
+        "任务 " +
+          row.thread_id +
+          " 的提交授权绑定了原 Git 工作区，请在该会话撤销选卡/仓库授权后重试"
+      )
     }
     // Empty edit records carry no Git authorization. Keep their identity and version
     // consistent before the normal metadata trigger sees the new workspace.
@@ -309,8 +325,13 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
     const tables = db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table'").all()
     if (main && !tables.some((row) => row.name === "threads")) throw new Error("主数据库缺少会话表")
     db.exec("BEGIN IMMEDIATE")
-    if (main && tables.some(row => row.name === "task_commit_bindings")) prepareTaskCommitBindings(db, refs)
-    if (main && tables.some(row => row.name === "chat_image_messages")) migrateSubmissionScopes(db, refs)
+    if (main && tables.some((row) => row.name === "task_commit_bindings"))
+      prepareTaskCommitBindings(db, refs)
+    if (main && tables.some((row) => row.name === "chat_image_messages"))
+      migrateSubmissionScopes(db, refs)
+    if (main && tables.some((row) => row.name === "turn_file_changes")) {
+      migrateTurnFileHistory(db, refs.path)
+    }
     if (main) convertToolReceipts(db, refs)
     for (const table of tables) {
       const tableName = String(table.name)
@@ -373,23 +394,6 @@ function managedDatabase(name: string): boolean {
   )
 }
 
-export function assertReadableActiveHistory(root: string): void {
-  const selected = findNativeSqliteRecoverySource(
-    join(root, "cmbcoworkagent.sqlite"),
-    Number.MAX_SAFE_INTEGER
-  )
-  if (!selected) throw new Error("活动主数据库及恢复候选均不可读，已保留旧副本")
-  const db = new DatabaseSync(selected, { readOnly: true })
-  try {
-    if (!db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name='threads'").get()) {
-      throw new Error("活动主数据库缺少会话表，已保留旧副本")
-    }
-    db.prepare("SELECT thread_id FROM threads LIMIT 1").get()
-  } finally {
-    db.close()
-  }
-}
-
 export async function verifyHistoricalTrace(
   root: string,
   files: TreeManifest["files"]
@@ -435,6 +439,24 @@ export function checkWorktrees(tree: TreeManifest): void {
   })
   if (record)
     throw new Error("存在仍需核对的 Git 工作树，请先完成或保全工作树后再迁移：" + record.name)
+}
+
+export type ValidationRequest =
+  | {
+      action: "validate"
+      source: string
+      payload: string
+      target: string
+      tree: TreeManifest
+      transaction: string
+    }
+  | { action: "verifyHistory"; root: string; transaction: string }
+
+export async function performStorageValidation(request: ValidationRequest): Promise<void> {
+  if (request.action === "verifyHistory")
+    return assertPublishedHistory(request.root, request.transaction)
+  await validateDataFiles(request.source, request.payload, request.target, request.tree)
+  await markPublishedHistory(request.payload, request.transaction, request.tree)
 }
 
 export async function validateDataFiles(

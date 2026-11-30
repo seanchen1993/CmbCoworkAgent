@@ -12,7 +12,8 @@ const project = dirname(dirname(fileURLToPath(import.meta.url)))
 const fixture = await mkdtemp(join(tmpdir(), "cmb-storage-ui-"))
 const profile = join(fixture, "应用数据")
 const screenshot = process.env.CMB_STORAGE_SCREENSHOT
-const executable = createRequire(import.meta.url)("electron")
+const packagedExecutable = process.env.CMB_STORAGE_PACKAGED_EXE
+const executable = packagedExecutable || createRequire(import.meta.url)("electron")
 let app
 try {
   const env = {}
@@ -37,7 +38,7 @@ try {
   app = await _electron.launch({
     executablePath: executable,
     args: [
-      join(project, "out", "main", "index.js"),
+      ...(packagedExecutable ? [] : [join(project, "out", "main", "index.js")]),
       `--user-data-dir=${join(fixture, "electron")}`
     ],
     cwd: project,

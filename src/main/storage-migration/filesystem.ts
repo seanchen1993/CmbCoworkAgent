@@ -105,15 +105,24 @@ export async function createPrivateDataDirectory(path: string): Promise<void> {
     [
       "$p = $env:CMB_STORAGE_CHECK_PATH",
       "$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User",
+      "$sidType = [Security.Principal.SecurityIdentifier]",
+      "$original = [IO.Directory]::GetAccessControl($p, [Security.AccessControl.AccessControlSections]::Owner)",
+      "if (!$original.GetOwner($sidType).Equals($owner)) { throw 'Unexpected new directory owner' }",
+      // Writing the owner, even if unchanged, requests WRITE_OWNER. Owners can replace the
+      // DACL on a directory inherited from a Modify-only parent without that extra right.
       "$acl = New-Object Security.AccessControl.DirectorySecurity",
       "$acl.SetAccessRuleProtection($true, $false)",
-      "$acl.SetOwner($owner)",
       "$ids = @($owner, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'), [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))",
       "foreach ($id in $ids) { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow')) }",
       "[IO.Directory]::SetAccessControl($p,$acl)",
       "$actual = [IO.Directory]::GetAccessControl($p)",
-      "if (!$actual.AreAccessRulesProtected) { throw 'ACL inheritance enabled' }",
-      "foreach ($rule in $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) { if ($rule.IdentityReference.Value -notin $ids.Value) { throw 'Unexpected access grant' } }"
+      "if (!$actual.AreAccessRulesProtected -or !$actual.GetOwner($sidType).Equals($owner)) { throw 'Unexpected owner or inherited ACL' }",
+      "$required = [Collections.Generic.HashSet[string]]::new([string[]]$ids.Value)",
+      "foreach ($rule in $actual.GetAccessRules($true,$true,$sidType)) {",
+      "  if (!$required.Remove($rule.IdentityReference.Value) -or $rule.IsInherited -or $rule.AccessControlType -ne 'Allow') { throw 'Unexpected access grant' }",
+      "  if ($rule.FileSystemRights -ne 'FullControl' -or $rule.InheritanceFlags -ne 'ContainerInherit,ObjectInherit' -or $rule.PropagationFlags -ne 'None') { throw 'Unexpected access rights' }",
+      "}",
+      "if ($required.Count) { throw 'Missing access grant' }"
     ].join("\n")
   ).catch(() => {
     throw new Error("无法为目标目录设置并验证当前用户专用的访问权限")

@@ -27,8 +27,7 @@ import {
   writeJsonAtomic
 } from "./filesystem"
 import { checkWorktrees, publishedNameResolver } from "./validate"
-import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
-import { validateCopiedDataset } from "./validation-runner"
+import { validateCopiedDataset, verifyCleanupHistory } from "./validation-runner"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 
 type Phase =
@@ -257,6 +256,9 @@ async function copyAndValidate(
   await checkWindowsReparsePoints(j.source, signal)
   const current = await scanStorageTree(j.source, signal)
   checkWorktrees(current)
+  // The atomic replacement temporarily coexists with the initial receipt. Account for
+  // actual UTF-8 names and conservatively allow longer renamed project-key components.
+  await reserveSpace(getStorageControlDir(), controlReceiptBytes(current))
   let resume = j.phase === "copying" && !!j.payloadId && (await exists(payloadPath(j)))
   if (resume) {
     if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
@@ -278,22 +280,28 @@ async function copyAndValidate(
   j.phase = "validating"
   await save(j)
   progress?.("正在验证数据库、历史附件和工作区")
-  await validateCopiedDataset(j.source, payloadPath(j), j.target, current, signal)
+  await validateCopiedDataset(j.source, payloadPath(j), j.target, current, j.id, signal)
   if (JSON.stringify(current) !== JSON.stringify(await scanStorageTree(j.source, signal))) {
     throw new Error("校验期间源数据发生变化，请关闭外部写入后重试")
   }
   await assertSource(j)
   await assertStage(j)
-  await markPublishedHistory(payloadPath(j), j.id, current)
   const targetTree = await scanStorageTree(payloadPath(j), signal)
   j.publishedHash = contentSignature(targetTree)
-  const destHashes = new Map(targetTree.files.map(file => [file.name, file.hash]))
+  const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
   const mappedName = publishedNameResolver(j.source, j.target, current)
-  const evidence = current.files.filter(file => safeToRelease(file.name, file.hash)).map(file => {
-    const dest = mappedName(file.name)
-    return [file.name, file.hash, dest, destHashes.get(dest) ?? null]
+  const evidence = current.files
+    .filter((file) => safeToRelease(file.name, file.hash))
+    .map((file) => {
+      const dest = mappedName(file.name)
+      return [file.name, file.hash, dest, destHashes.get(dest) ?? null]
+    })
+  await writeJsonAtomic(receiptPath(j), {
+    id: j.id,
+    datasetId: j.datasetId,
+    tree: current,
+    evidence
   })
-  await writeJsonAtomic(receiptPath(j), { id: j.id, datasetId: j.datasetId, tree: current, evidence })
   signal?.throwIfAborted()
   j.phase = "committing"
   j.remainingFiles = current.files.filter((file) => safeToRelease(file.name, file.hash)).length
@@ -489,7 +497,21 @@ async function releaseVerifiedFile(
   return "removed"
 }
 
-type FileProof = [source: string, sourceHash: string, destination: string, destinationHash: string | null]
+type FileProof = [
+  source: string,
+  sourceHash: string,
+  destination: string,
+  destinationHash: string | null
+]
+
+export function controlReceiptBytes(tree: TreeManifest): number {
+  const base = Buffer.byteLength(JSON.stringify(tree))
+  const evidence = tree.files.reduce((total, file) => {
+    if (!safeToRelease(file.name, file.hash)) return total
+    return total + 2 * Buffer.byteLength(JSON.stringify(file.name)) + 512
+  }, 0)
+  return 2 * base + evidence + 256 * 1024
+}
 
 async function targetEvidence(j: Journal, active: string, generation: number, tree: TreeManifest) {
   const journals = [j]
@@ -504,13 +526,19 @@ async function targetEvidence(j: Journal, active: string, generation: number, tr
   const steps: Map<string, FileProof>[] = []
   let authority = j.source
   for (let g = j.generation; g < generation; g++) {
-    const step = journals.find(row => row.datasetId === j.datasetId && row.generation === g &&
-      !relative(row.source, authority) && ["completed", "released"].includes(row.phase))
+    const step = journals.find(
+      (row) =>
+        row.datasetId === j.datasetId &&
+        row.generation === g &&
+        !relative(row.source, authority) &&
+        ["completed", "released"].includes(row.phase)
+    )
     if (!step) throw new Error("缺少跨代迁移凭据，已保留旧副本")
     const data = JSON.parse(await readFile(receiptPath(step), "utf8"))
-    if (data.id !== step.id || !Array.isArray(data.evidence)) throw new Error("目标校验凭据不可用，已保留旧副本")
+    if (data.id !== step.id || !Array.isArray(data.evidence))
+      throw new Error("目标校验凭据不可用，已保留旧副本")
     const evidence = data.evidence as FileProof[]
-    steps.push(new Map(evidence.map(row => [row[0], row])))
+    steps.push(new Map(evidence.map((row) => [row[0], row])))
     authority = step.target
   }
   if (relative(active, authority)) throw new Error("活动数据位置与迁移链不符，已保留旧副本")
@@ -521,14 +549,16 @@ async function targetEvidence(j: Journal, active: string, generation: number, tr
   }
   for (const file of tree.files) {
     const key = familyKey(file.name)
-    if (key) families.set(key, [...families.get(key) ?? [], file])
+    if (key) families.set(key, [...(families.get(key) ?? []), file])
   }
   async function evidenceExists(file: FileEntry): Promise<boolean> {
-    let name = file.name, hash = file.hash
+    let name = file.name,
+      hash = file.hash
     for (const step of steps) {
       const proof = step.get(name)
       if (!proof || proof[1] !== hash || !proof[3]) return false
-      name = proof[2]; hash = proof[3]
+      name = proof[2]
+      hash = proof[3]
     }
     if (!isWithin(active, join(active, name)) || !(await exists(join(active, name)))) return false
     return (await hashStableFile(active, name)).hash === hash
@@ -540,7 +570,10 @@ async function targetEvidence(j: Journal, active: string, generation: number, tr
     if (!verifiedGroups.has(family)) {
       let proven = true
       for (const member of families.get(family) ?? []) {
-        if (!await evidenceExists(member)) { proven = false; break }
+        if (!(await evidenceExists(member))) {
+          proven = false
+          break
+        }
       }
       verifiedGroups.set(family, proven)
     }
@@ -550,7 +583,12 @@ async function targetEvidence(j: Journal, active: string, generation: number, tr
 
 export async function releasePreviousStorage(
   id?: string
-): Promise<{ removedFiles: number; releasedBytes: number; preservedFiles: number }> {
+): Promise<{
+  removedFiles: number
+  releasedBytes: number
+  preservedFiles: number
+  unverifiedTargetFiles: number
+}> {
   return exclusive(async () => {
     if (id && !/^[a-f0-9-]{36}$/.test(id)) throw new Error("请选择已登记的迁移记录")
     const current = readJournal()
@@ -571,12 +609,13 @@ export async function releasePreviousStorage(
     ) {
       throw new Error("活动目录或旧副本身份已改变")
     }
-    assertPublishedHistory(loc.root, j.id)
+    await verifyCleanupHistory(loc.root, j.id)
     const tree = await readReceipt(j)
     const canRelease = await targetEvidence(j, loc.root, loc.generation, tree)
     const before = await statfs(j.source, { bigint: true })
     let removedFiles = 0,
       preservedFiles = 0,
+      unverifiedTargetFiles = 0,
       retryableFiles = 0
     for (const file of tree.files) {
       if (!safeToRelease(file.name, file.hash) || !isWithin(j.source, join(j.source, file.name))) {
@@ -585,7 +624,13 @@ export async function releasePreviousStorage(
       }
       try {
         if ((await directoryIdentity(j.source)) !== j.sourceId) throw new Error("旧副本已改变")
-        if (!await canRelease(file)) { preservedFiles++; continue }
+        if (!(await canRelease(file))) {
+          if (await exists(join(j.source, file.name))) {
+            preservedFiles++
+            unverifiedTargetFiles++
+          }
+          continue
+        }
         const result = await releaseVerifiedFile(j, file)
         if (result === "removed") removedFiles++
         if (result === "kept") preservedFiles++
@@ -602,6 +647,6 @@ export async function releasePreviousStorage(
       0,
       Number(after.bavail * after.bsize - before.bavail * before.bsize)
     )
-    return { removedFiles, releasedBytes, preservedFiles }
+    return { removedFiles, releasedBytes, preservedFiles, unverifiedTargetFiles }
   })
 }

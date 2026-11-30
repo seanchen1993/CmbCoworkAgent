@@ -1,14 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads"
-import { validateDataFiles } from "./validate"
-import type { TreeManifest } from "./filesystem"
+import { performStorageValidation, type ValidationRequest } from "./validate"
 
-const request = workerData as {
-  source: string
-  payload: string
-  target: string
-  tree: TreeManifest
-}
-void validateDataFiles(request.source, request.payload, request.target, request.tree).then(
+void performStorageValidation(workerData as ValidationRequest).then(
   () => parentPort!.postMessage({ ok: true }),
   (error: unknown) =>
     parentPort!.postMessage({

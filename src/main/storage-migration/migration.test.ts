@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+import { execFileSync } from "node:child_process"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { monitorEventLoopDelay, performance } from "node:perf_hooks"
@@ -17,7 +18,15 @@ import {
   writeFile
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { captureThreadIncarnation } from "../services/thread-incarnation"
+import {
+  threadIncarnationKey,
+  THREAD_INCARNATION_METADATA_KEY
+} from "../../shared/thread-incarnation"
+import * as filesystem from "./filesystem"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
 
@@ -60,6 +69,7 @@ vi.mock("../storage-git-barrier", () => ({
 }))
 import {
   cancelStorageMigration,
+  controlReceiptBytes,
   getReleasableStorageCopies,
   getStorageMigrationStatus,
   hasPendingStorageMigration,
@@ -111,6 +121,76 @@ afterEach(async () => {
 })
 
 describe("offline storage migration", () => {
+  it("reserves control-volume space for both manifests before payload copying", async () => {
+    const reserve = filesystem.reserveSpace
+    const test = vi.spyOn(filesystem, "reserveSpace").mockImplementation(async (path, bytes) => {
+      if (path === state.control) throw new Error("控制目录空间不足")
+      return reserve(path, bytes)
+    })
+    try {
+      const tree = await filesystem.scanStorageTree(state.source)
+      const small = controlReceiptBytes(tree)
+      tree.files[0].name += "长路径".repeat(100)
+      expect(controlReceiptBytes(tree)).toBeGreaterThan(small)
+      await prepareStorageMigration(parent)
+      await expect(runPendingStorageMigration()).rejects.toThrow("控制目录空间不足")
+      expect(test).toHaveBeenCalledWith(state.control, small)
+      expect(state.active).toBe(state.source)
+      expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("old log")
+    } finally {
+      test.mockRestore()
+    }
+  }, 30000)
+
+  it("retains the last checkpoint, attachment and changed database when their target proofs disappear", async () => {
+    const shard = join("threads", "old-1.sqlite")
+    await mkdir(join(state.source, "threads"))
+    const checkpoint = new DatabaseSync(join(state.source, shard))
+    checkpoint.exec(
+      "CREATE TABLE checkpoints(value TEXT); INSERT INTO checkpoints VALUES('history')"
+    )
+    checkpoint.close()
+    const attachment = join(
+      "bots",
+      "workspaces",
+      "test",
+      ".bot-deliveries",
+      createHash("sha256").update("report").digest("hex"),
+      "report.txt"
+    )
+    await mkdir(dirname(join(state.source, attachment)), { recursive: true })
+    await writeFile(join(state.source, attachment), "report")
+    const original = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    original.prepare("INSERT INTO threads VALUES(?,?)").run("first-to-delete", "{}")
+    original.close()
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    await rm(join(state.active, shard))
+    await rm(join(state.active, attachment))
+    const db = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"))
+    db.prepare("INSERT INTO threads VALUES(?,?)").run("new", "{}")
+    db.prepare("DELETE FROM threads WHERE thread_id='first-to-delete'").run()
+    db.close()
+    const result = await releasePreviousStorage()
+    expect(result.removedFiles).toBe(1)
+    expect(result.unverifiedTargetFiles).toBe(3)
+    expect(await readFile(join(state.source, attachment), "utf8")).toBe("report")
+    expect(await filesystem.exists(join(state.source, shard))).toBe(true)
+    expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
+  }, 30000)
+
+  it("retains the whole source when an empty well-formed database replaces the verified target", async () => {
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const path = join(state.active, "cmbcoworkagent.sqlite")
+    await rm(path)
+    const db = new DatabaseSync(path)
+    db.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY, metadata TEXT)")
+    db.close()
+    await expect(releasePreviousStorage()).rejects.toThrow("活动主数据库")
+    expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("old log")
+    expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
+  }, 30000)
   it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1")(
     "measures an isolated multi-file migration",
     async () => {
@@ -215,6 +295,152 @@ describe("offline storage migration", () => {
     ).toBe(personal)
     active.close()
   }, 30000)
+
+  it("opens scoped image bytes, replays the original request, and retains project and Git identities", async () => {
+    const managed = join(state.source, "project-workspaces", "owned")
+    const external = join(temp, "personal")
+    for (const repo of [managed, external]) {
+      await mkdir(repo, { recursive: true })
+      execFileSync("git", ["init", "--quiet", repo], { windowsHide: true })
+    }
+    let native = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    let adapter = new NativeSqliteAdapter(native)
+    vi.resetModules()
+    vi.doMock("../db", () => ({
+      getDb: () => adapter,
+      getThreadCore: (id: string) =>
+        native.prepare("SELECT * FROM threads WHERE thread_id=?").get(id)
+    }))
+    try {
+      const { initializeChatProjectTables, saveWorkspaceProject, workspaceProject } =
+        await import("../db/chat-project")
+      const {
+        beginTaskCommitBindingEdit,
+        authorizeTaskCommitBinding,
+        revokeTaskCommitBinding,
+        readCurrentTaskCommitBinding
+      } = await import("../services/task-commit-binding")
+      const { beginChatImageSubmission, getChatImageHistoryProjections, readMessageChatImages } =
+        await import("../chat-images")
+      const threadId = "old-1"
+      const metadata = JSON.stringify({
+        workspacePath: managed,
+        [THREAD_INCARNATION_METADATA_KEY]: randomUUID()
+      })
+      native.exec(`ALTER TABLE threads ADD COLUMN created_at INTEGER DEFAULT 37;
+        CREATE TABLE chat_image_messages(thread_id TEXT,message_id TEXT,request_digest TEXT,images_json TEXT);
+        CREATE TABLE task_commit_bindings(thread_id TEXT PRIMARY KEY,incarnation TEXT,workspace TEXT,
+          version TEXT,card TEXT,repositories TEXT,dirty_at_selection TEXT,guards TEXT);
+        CREATE TRIGGER invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
+          BEGIN DELETE FROM task_commit_bindings WHERE thread_id=NEW.thread_id
+            AND workspace IS NOT json_extract(NEW.metadata,'$.workspacePath'); END`)
+      native.prepare("UPDATE threads SET metadata=?").run(metadata)
+      native
+        .prepare("INSERT INTO threads(thread_id,metadata) VALUES(?,?)")
+        .run(
+          "external",
+          JSON.stringify({
+            workspacePath: external,
+            [THREAD_INCARNATION_METADATA_KEY]: randomUUID()
+          })
+        )
+      const project = { code: "P1", fromLean: true, name: "Project" }
+      initializeChatProjectTables(adapter)
+      for (const workspace of [managed, external]) saveWorkspaceProject(adapter, workspace, project)
+      for (const [thread, workspace] of [
+        [threadId, managed],
+        ["external", external]
+      ]) {
+        const { identity } = beginTaskCommitBindingEdit(thread)
+        await authorizeTaskCommitBinding(identity, "TEST-42", [workspace], false)
+        expect(readCurrentTaskCommitBinding(thread)?.cardNumber).toBe("TEST-42")
+      }
+      const incarnation = captureThreadIncarnation({ created_at: 37, metadata })
+      const scope = {
+        workspace: normalizeGitWorkspacePathKey(managed),
+        incarnation: threadIncarnationKey(incarnation)
+      }
+      const img = { id: randomUUID(), slot: 0, filename: "test.webp" }
+      const message = "Image",
+        userMessageId = randomUUID()
+      const request = { threadId, userMessageId, message, chatImages: [img] }
+      const fingerprint = [
+        message,
+        [[img.id, img.slot, img.filename]],
+        null,
+        null,
+        false,
+        false,
+        scope.workspace,
+        scope.incarnation
+      ]
+      const digest = "v3:" + createHash("sha256").update(JSON.stringify(fingerprint)).digest("hex")
+      const imageDir = createHash("sha256")
+        .update(JSON.stringify([threadId, incarnation]))
+        .digest("hex")
+      const webp = Buffer.from("524946460400000057454250", "hex")
+      await mkdir(join(state.source, "chat-images", imageDir), { recursive: true })
+      await writeFile(join(state.source, "chat-images", imageDir, img.id + ".webp"), webp)
+      native
+        .prepare("INSERT INTO chat_image_messages VALUES(?,?,?,?)")
+        .run(
+          threadId,
+          userMessageId,
+          digest,
+          JSON.stringify({ images: [img], phase: "completed", submissionId: userMessageId, scope })
+        )
+      native.close()
+      await prepareStorageMigration(parent)
+      await expect(runPendingStorageMigration()).rejects.toThrow(/old-1.*提交授权/)
+      expect(state.active).toBe(state.source)
+      native = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+      adapter = new NativeSqliteAdapter(native)
+      expect(readCurrentTaskCommitBinding(threadId)?.repositoryPaths).toEqual([managed])
+      revokeTaskCommitBinding(beginTaskCommitBindingEdit(threadId).identity)
+      const neutralVersion = beginTaskCommitBindingEdit(threadId).identity.version
+      native.close()
+      await runPendingStorageMigration()
+      native = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"))
+      adapter = new NativeSqliteAdapter(native)
+      const newManaged = join(state.active, "project-workspaces", "owned")
+      expect(beginTaskCommitBindingEdit(threadId).identity).toMatchObject({
+        version: neutralVersion,
+        workspacePath: newManaged
+      })
+      expect(readCurrentTaskCommitBinding("external")?.repositoryPaths).toEqual([external])
+      expect(workspaceProject(adapter, newManaged)).toEqual(project)
+      expect(workspaceProject(adapter, managed)).toBeNull()
+      expect(workspaceProject(adapter, external)).toEqual(project)
+      expect(
+        getChatImageHistoryProjections(threadId, [userMessageId]).get(userMessageId)?.images
+      ).toEqual([img])
+      expect(await readMessageChatImages(threadId, userMessageId, () => {})).toEqual([
+        {
+          filename: img.filename,
+          url: "data:image/webp;base64," + webp.toString("base64")
+        }
+      ])
+      const replay = beginChatImageSubmission(request)
+      expect(replay && "replay" in replay && (await replay.replay)?.images).toEqual([img])
+      expect(() => beginChatImageSubmission({ ...request, message: "different" })).toThrow(
+        "不同内容"
+      )
+      native.prepare("UPDATE threads SET metadata=? WHERE thread_id=?").run(
+        JSON.stringify({
+          workspacePath: newManaged,
+          [THREAD_INCARNATION_METADATA_KEY]: randomUUID()
+        }),
+        threadId
+      )
+      expect(
+        getChatImageHistoryProjections(threadId, [userMessageId]).get(userMessageId)
+      ).toBeNull()
+    } finally {
+      if (native.isOpen) native.close()
+      vi.doUnmock("../db")
+      vi.resetModules()
+    }
+  }, 60000)
 
   it("loads the relocated scheduled task, heartbeat, workspace card and installed MCP plugin through production readers", async () => {
     const ws = join(state.source, "project-workspaces", "p1")
