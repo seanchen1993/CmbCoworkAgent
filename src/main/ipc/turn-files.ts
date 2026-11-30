@@ -70,7 +70,8 @@ const INCOMPLETE_PATH = "未完成记录的文件"
 const INCOMPLETE_REASON = "本轮的文件记录不完整"
 const CAPTURE_RECOVERY_REASON = "暂时无法验证文件记录"
 const MAX_SAVE_COPY_BYTES = 50 * 1024 * 1024
-const STATUS_FILES_PER_BATCH = 32
+const STATUS_FILES_PER_BATCH = 16
+const STATUS_BATCH_PARALLELISM = 4
 const copyFileMetadata = promisify(execFile)
 const nativeRealpath = promisify(fsRealpath.native)
 
@@ -200,7 +201,7 @@ function previewStatusMark(code: string): string | undefined {
   if (code === "??") return "U"
   if (code.includes("U") || code === "AA" || code === "DD") return "M"
   if (code.includes("D")) return "D"
-  if (code[0] === "A") return "A"
+  if (code.includes("A")) return "A"
   return /[MT]/.test(code) ? "M" : undefined
 }
 
@@ -417,7 +418,7 @@ async function readWorkspaceStatus(
   deadline.unref()
   // Let Git enter the workspace after it starts. The main process need not
   // resolve a potentially disconnected volume or wait for a killed child to exit.
-  const git = (args: string[], input?: string, encoding?: BufferEncoding) => Promise.race([
+  const git = async (args: string[], input?: string, encoding?: BufferEncoding) => Promise.race([
     runGitProcessTree(["-C", workspace, ...args], {
       env,
       signal: controller.signal,
@@ -440,6 +441,13 @@ async function readWorkspaceStatus(
     inWorktree = true
     const prefix = scope.slice(scope.indexOf("\n") + 1).replace(windows ? /\r?\n$/ : /\n$/, "")
     const flags = ["-c", "core.fsmonitor=false", "-c", "core.preloadIndex=false"]
+    const readStatus = (pathspecs: string[], untracked: "no" | "normal") =>
+      git([...flags, "status", "--porcelain=v1", "-z", "--no-renames", `--untracked-files=${untracked}`,
+        "--ignore-submodules=all", "--", ...pathspecs])
+    const readStaged = (pathspecs: string[]) => git([...flags, "diff", "--cached", "--name-status", "-z",
+      "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--ignore-submodules=all", "--", ...pathspecs])
+    const readUntracked = (pathspecs: string[]) =>
+      git([...flags, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ...pathspecs])
     if (requestedPaths === "lfs") {
       return await readWorkspaceLfsChanges(git, flags, workspace, prefix, controller.signal, expired.promise)
     }
@@ -447,20 +455,18 @@ async function readWorkspaceStatus(
       // Only working-tree comparisons can run a repository's clean driver.
       // The index and untracked filenames are safe to read for all paths.
       const [worktree, staged, untracked] = await Promise.all([
-        git([...flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no",
-          "--ignore-submodules=all", "--", ":(attr:!filter).", ":(attr:-filter).", ":(attr:filter)."]),
-        git([...flags, "diff", "--cached", "--name-status", "-z", "--no-ext-diff", "--no-textconv",
-          "--no-renames", "--no-relative", "--ignore-submodules=all", "--", "."]),
-        git([...flags, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", "."])
+        readStatus([":(attr:!filter).", ":(attr:-filter).", ":(attr:filter)."], "no"),
+        readStaged(["."]),
+        readUntracked(["."])
       ])
-      const changed: Record<string, string> = Object.create(null)
+      const changed = new Map<string, string>()
       let resultBytes = 0
       function record(name: string, mark: string | undefined) {
         if (!mark || !name.startsWith(prefix)) return
         const relative = name.slice(prefix.length)
-        if (!changed[relative]) resultBytes += Buffer.byteLength(relative) + 4
+        if (!changed.has(relative)) resultBytes += Buffer.byteLength(relative) + 4
         if (resultBytes > filterByteLimit) throw new Error("读取文件 Git 状态输出超过大小限制")
-        changed[relative] = mark
+        changed.set(relative, mark)
       }
       let count = 0
       for (const [format, output] of [["staged", staged], ["worktree", worktree], ["untracked", untracked]]) {
@@ -476,7 +482,21 @@ async function readWorkspaceStatus(
           }
         }
       }
-      return changed
+      // Large objects are expensive to copy through Electron IPC and the context bridge.
+      // Git paths cannot contain NUL, so each chunk can be decoded independently.
+      const chunks: string[] = []
+      let rows: string[] = []
+      for (const [name, mark] of changed) {
+        rows.push(mark + name + "\0")
+        if (rows.length === 2048) {
+          chunks.push(rows.join(""))
+          rows = []
+          await new Promise<void>(resolve => setImmediate(resolve))
+          controller.signal.throwIfAborted()
+        }
+      }
+      if (rows.length) chunks.push(rows.join(""))
+      return chunks
     }
     if (!paths.size) return {}
     const attributes = (await git(
@@ -487,54 +507,83 @@ async function readWorkspaceStatus(
       const quoting = /[\s"]/.test(arg) ? 2 + (arg.match(/[\\"]/g)?.length ?? 0) : 0
       return arg.length + quoting + 1
     }
-    // CreateProcessW caps the complete command line at 32,767 UTF-16 units.
-    // Leave room for Git's executable and flags, and keep each pathspec pair together.
-    const argumentBudget = windows ? 31_000 - windowsArgumentSize(workspace) : Infinity
-    const batches: string[][] = [[]]
-    let batchSize = 0
+    // Leave room for the executable, workspace and flags under the Windows command line cap.
+    const argumentBudget = windows ? 31_000 - windowsArgumentSize(workspace) : 64 * 1024
+    const argumentSize = (args: string[]) => args.reduce((total, arg) =>
+      total + (windows ? windowsArgumentSize(arg) : Buffer.byteLength(arg) + 1), 0)
+    const globLiteral = (relative: string) => relative.replace(/[\\*?[\]]/g, "\\$&")
+    function literalFile(relative: string, predicate?: string): string[] {
+      // Keep a file-shaped pathspec from matching a directory's descendants.
+      return [
+        predicate ? `:(literal,attr:${predicate})${relative}` : `:(literal)${relative}`,
+        `:(glob,exclude)${globLiteral(relative)}/**`
+      ]
+    }
+    function batches(groups: string[][], groupLimit: number): string[][] {
+      const batches: string[][] = []
+      let args: string[] = []
+      let count = 0
+      let size = 0
+      for (const group of groups) {
+        const bytes = argumentSize(group)
+        if (count === groupLimit || (count > 0 && size + bytes > argumentBudget)) {
+          batches.push(args)
+          args = []
+          count = 0
+          size = 0
+        }
+        args.push(...group)
+        count++
+        size += bytes
+      }
+      if (args.length) batches.push(args)
+      return batches
+    }
+    const ordinary: string[][] = []
+    const named: string[][] = []
     for (let index = 0; index + 2 < attributes.length; index += 3) {
       const [relative, name, value] = attributes.slice(index, index + 3)
       if (name !== "filter" || !files.has(relative)) continue
       const predicate = value === "unspecified" ? "!filter"
         : value === "unset" ? "-filter" : value === "set" ? "filter" : undefined
-      if (!predicate) continue
-      // Git's literal pathspecs can match directories. Exclude descendants
-      // without traversing the workspace in the file history I/O budget.
-      const glob = relative.replace(/[\\*?[\]]/g, "\\$&")
-      const group = [
-        // Recheck the allowed attribute in status itself. A concurrent attributes
-        // edit must not make the status command run a named clean filter.
-        `:(literal,attr:${predicate})${relative}`,
-        `:(glob,exclude)${glob}/**`
-      ]
-      const size = windows ? group.reduce((total, arg) => total + windowsArgumentSize(arg), 0) : 0
-      const current = batches[batches.length - 1]
-      // Git checks the attribute for every pathspec against index entries.
-      // Keep each status command within its existing deadline on large indexes.
-      const batchFull = current.length >= STATUS_FILES_PER_BATCH * group.length
-      if (batchFull || (current.length > 0 && batchSize + size > argumentBudget)) {
-        batches.push(group)
-        batchSize = size
-      } else {
-        current.push(...group)
-        batchSize += size
-      }
+      if (predicate) ordinary.push(literalFile(relative, predicate))
+      else named.push(literalFile(relative))
     }
     const statuses = new Map<string, string>()
-    for (const pathspecs of batches) {
-      if (pathspecs.length === 0) continue
-      const output = await git([
-        "-c", "core.fsmonitor=false", "-c", "core.preloadIndex=false", "status", "--porcelain=v1", "-z",
-        "--no-renames", "--untracked-files=normal", "--ignore-submodules=all", "--",
-        ...pathspecs
-      ]).catch(() => undefined)
-      if (output === undefined) break // Preserve results from completed batches.
+    async function addStatus(pathspecs: string[]) {
+      // Keep the attribute check in Git's working-tree query, including after an attributes edit.
+      const output = await readStatus(pathspecs, "normal").catch(() => "")
       for (const entry of output.split("\0")) {
         if (entry[2] !== " ") continue
         const status = previewStatusMark(entry.slice(0, 2))
         if (status) statuses.set(entry.slice(3), status)
       }
     }
+    async function addOrdinaryStatuses() {
+      const exact = batches(ordinary, STATUS_FILES_PER_BATCH)
+      // Attribute pathspecs scan the index. Keep each Git command inside its own deadline
+      // while allowing a few exact batches to make progress within the overall deadline.
+      for (let i = 0; i < exact.length && !controller.signal.aborted; i += STATUS_BATCH_PARALLELISM) {
+        await Promise.all(exact.slice(i, i + STATUS_BATCH_PARALLELISM).map(addStatus))
+      }
+    }
+    async function addNamedStatuses() {
+      // Index state and untracked names are available without invoking a named clean driver.
+      for (const pathspecs of batches(named, MAX_TURN_FILES)) {
+        if (controller.signal.aborted) break
+        const [staged, untracked] = await Promise.all([
+          readStaged(pathspecs).catch(() => ""),
+          readUntracked(pathspecs).catch(() => "")
+        ])
+        const entries = staged.split("\0")
+        for (let i = 0; i + 1 < entries.length; i += 2) {
+          const mark = previewStatusMark(entries[i])
+          if (mark) statuses.set(entries[i + 1], mark)
+        }
+        for (const name of untracked.split("\0")) if (name) statuses.set(name, "U")
+      }
+    }
+    await Promise.all([addOrdinaryStatuses(), addNamedStatuses()])
     return Object.fromEntries([...paths].flatMap(([input, relative]) => {
       const gitPath = prefix + relative
       // Git for macOS can emit NFC for a file whose workspace spelling is decomposed.
@@ -1839,7 +1888,7 @@ export function registerTurnFileHandlers(
     const workspace = boundWorkspacePath(row?.metadata)
     if (!row || !workspace) return null
     const incarnation = captureThreadIncarnation(row)
-    const key = typeof paths === "string" && isId(request) ? JSON.stringify([event.sender.id, thread, request]) : null
+    const key = isId(request) ? JSON.stringify([event.sender.id, thread, request]) : null
     const controller = new AbortController()
     const abort = () => controller.abort()
     if (key) {

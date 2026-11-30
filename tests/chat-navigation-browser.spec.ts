@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { build } from "esbuild"
-import { _electron, type Page } from "playwright"
+import { _electron, type Locator, type Page } from "playwright"
 import { virtuosoResizeAnchor } from "../scripts/vite-virtuoso-resize-anchor"
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -122,9 +122,10 @@ async function main(): Promise<void> {
           builder.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => ({
             contents:
               args.path === "thread-context"
-                ? `export function useThreadStateSelector(_threadId, selector) {
-                    return selector({ workspacePath: "C:/workspace", workspaceFiles: [] });
-                  }`
+                ? `const thread = { workspacePath: "C:/workspace", workspaceFiles: [], messages: [], approvalQueue: [] };
+                  export function useThreadStateSelector(_threadId, selector) { return selector(thread); }
+                  export function useCurrentThread() { return thread; }
+                  export function useThreadStream() { return { isLoading: false, stream: null }; }`
                 : args.path === "hooks"
                 ? "export const HookLogChip=()=>null"
                 : `import {StreamingMarkdown} from ${JSON.stringify(join(projectRoot, "src/renderer/src/components/chat/StreamingMarkdown.tsx"))};
@@ -388,6 +389,151 @@ async function main(): Promise<void> {
       await tree.getByText("第 2 页", { exact: true }).waitFor()
       assert.equal(await folder.getAttribute("aria-expanded"), "true")
       assert.equal(await viewport.evaluate(node => node.scrollTop), 115)
+    })
+    await check("historical diff tabs can be dragged, closed from their context menu, and reopened", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", { configurable: true, value: { turnFiles: {
+          files: async () => ["first/a.txt", "second/a.txt"].map((path, index) => ({
+            id: index + 1, path, added: 1, removed: 1, reviewable: true
+          })),
+          patch: async (_thread: string, _turn: string, id: number) =>
+            `--- a.txt\n+++ a.txt\n@@ -1 +1 @@\n-old\n+saved revision ${id}\n`
+        } } })
+        window.chatNavigationFixture.mountTurnTabs()
+      })
+      const layout = await page.addStyleTag({
+        content: '[aria-label="文件预览标签"] { display: flex; gap: 12px; width: 520px; }' +
+          '[aria-label="文件预览标签"] > div { display: inline-flex; width: 180px; height: 30px; }'
+      })
+      try {
+        await page.getByRole("button", { name: "审查 first/a.txt" }).click()
+        await page.getByText("saved revision 1", { exact: true }).waitFor()
+        await page.getByRole("button", { name: "审查 second/a.txt" }).click()
+        await page.getByText("saved revision 2", { exact: true }).waitFor()
+        const strip = page.getByRole("tablist", { name: "文件预览标签" })
+        const first = strip.getByRole("tab", { name: "first/a.txt · Diff", exact: true })
+        const second = strip.getByRole("tab", { name: "second/a.txt · Diff", exact: true })
+        const target = strip.locator("[data-drop-target]").getByRole("tab")
+        const order = () => strip.getByRole("tab").evaluateAll(tabs => tabs.map(tab => tab.getAttribute("aria-label")))
+        const dragFrom = async (tab: Locator) => {
+          const box = await tab.boundingBox()
+          assert(box)
+          const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+          await page.mouse.move(point.x, point.y)
+          await page.mouse.down()
+          return point
+        }
+        const moveOverStripSpace = async (x: number, y: number) => {
+          assert(await strip.evaluate((element, point) => document.elementFromPoint(point.x, point.y) === element, { x, y }))
+          await page.mouse.move(x, y)
+        }
+        const source = page.getByRole("button", { name: "审查 first/a.txt" })
+        const closeFirst = strip.getByRole("button", { name: "关闭 first/a.txt Diff", exact: true })
+
+        assert.deepEqual(await order(), ["first/a.txt · Diff", "second/a.txt · Diff"])
+        const trailing = await second.locator("..").boundingBox()
+        assert(trailing)
+        const start = await dragFrom(first)
+        await moveOverStripSpace(trailing.x + trailing.width + 12, start.y)
+        assert.equal(await target.getAttribute("aria-label"), "second/a.txt · Diff")
+        await page.mouse.up()
+        assert.deepEqual(await order(), ["second/a.txt · Diff", "first/a.txt · Diff"])
+        assert.equal(await target.count(), 0)
+        assert.equal(await second.getAttribute("aria-selected"), "true")
+        assert(await first.evaluate(tab => tab === document.activeElement))
+        await page.getByText("saved revision 2", { exact: true }).waitFor()
+
+        await closeFirst.click()
+        await first.waitFor({ state: "hidden" })
+        assert(await second.evaluate(tab => tab === document.activeElement))
+        await source.click()
+        await first.waitFor()
+        await second.click()
+
+        const leading = await second.locator("..").boundingBox()
+        assert(leading)
+        const reverse = await dragFrom(first)
+        await moveOverStripSpace(leading.x + leading.width + 2, reverse.y)
+        assert.equal(await target.getAttribute("aria-label"), "second/a.txt · Diff")
+        await page.mouse.up()
+        assert.deepEqual(await order(), ["first/a.txt · Diff", "second/a.txt · Diff"])
+
+        const to = await second.boundingBox()
+        const bar = await strip.boundingBox()
+        assert(to && bar)
+        const otherX = to.x + to.width / 2
+        const home = await dragFrom(first)
+        await page.mouse.move(otherX, home.y)
+        assert.equal(await target.getAttribute("aria-label"), "second/a.txt · Diff")
+        await page.mouse.move(home.x, home.y)
+        await page.mouse.up()
+        assert.deepEqual(await order(), ["first/a.txt · Diff", "second/a.txt · Diff"])
+        assert.equal(await target.count(), 0)
+        assert.equal(await second.getAttribute("aria-selected"), "true")
+
+        await dragFrom(first)
+        await page.mouse.move(otherX, home.y)
+        await page.mouse.move(otherX, bar.y + bar.height + 20)
+        assert.equal(await target.count(), 0)
+        await page.mouse.up()
+        assert.deepEqual(await order(), ["first/a.txt · Diff", "second/a.txt · Diff"])
+        await closeFirst.click()
+        await first.waitFor({ state: "hidden" })
+        assert(await second.evaluate(tab => tab === document.activeElement))
+        await source.click()
+        await first.waitFor()
+        await second.click()
+
+        const escapeTarget = await second.boundingBox()
+        assert(escapeTarget)
+        const escapeStart = await dragFrom(first)
+        await page.mouse.move(escapeTarget.x + escapeTarget.width / 2, escapeStart.y)
+        assert.equal(await target.getAttribute("aria-label"), "second/a.txt · Diff")
+        await page.keyboard.press("Escape")
+        await page.mouse.up()
+        assert.deepEqual(await order(), ["second/a.txt · Diff", "first/a.txt · Diff"])
+        assert.equal(await target.count(), 0)
+        assert.equal(await second.getAttribute("aria-selected"), "true")
+
+        await first.click({ button: "right" })
+        const menu = page.getByRole("menu")
+        await menu.getByRole("menuitem", { name: "关闭其他标签页", exact: true }).click()
+        await menu.waitFor({ state: "hidden" })
+        assert.deepEqual(await order(), ["first/a.txt · Diff"])
+        assert.equal(await first.getAttribute("aria-selected"), "true")
+        assert(await first.evaluate(tab => tab === document.activeElement))
+
+        const reopenSecond = async () => {
+          await page.getByRole("button", { name: "标签页总览" }).click()
+          const search = page.getByRole("combobox", { name: "搜索标签页" })
+          await search.fill("second/a.txt")
+          await search.press("Enter")
+          await second.waitFor()
+          await page.getByText("saved revision 2", { exact: true }).waitFor()
+        }
+        await reopenSecond()
+        await second.click({ button: "right" })
+        await menu.getByRole("menuitem", { name: "关闭标签页", exact: true }).click()
+        await second.waitFor({ state: "hidden" })
+        assert.deepEqual(await order(), ["first/a.txt · Diff"])
+
+        await reopenSecond()
+        await second.click({ button: "right" })
+        await menu.getByRole("menuitem", { name: "关闭所有标签页", exact: true }).click()
+        await strip.waitFor({ state: "hidden" })
+        await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "审查 first/a.txt")
+        await page.getByRole("button", { name: "切换文件面板" }).click()
+        await strip.getByRole("tab", { name: "新标签页", exact: true }).waitFor()
+        await reopenSecond()
+        assert.deepEqual(await order(), ["second/a.txt · Diff"])
+        await second.click({ button: "right" })
+        await menu.getByRole("menuitem", { name: "关闭标签页", exact: true }).click()
+        await strip.waitFor({ state: "hidden" })
+        assert(await source.evaluate(button => document.activeElement === button))
+      } finally {
+        await layout.evaluate(node => node.remove())
+      }
     })
     await check("the summary opens current Markdown as a document and its historical edit as a diff", async () => {
       if (baseline) return { skipped: true }
