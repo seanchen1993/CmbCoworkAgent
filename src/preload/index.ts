@@ -1804,6 +1804,7 @@ const api = {
     files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
     fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
     workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),
+    workspaceChanges: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "changes", request),
     workspaceStatusPathSpellings: (thread, paths) => ipcRenderer.invoke("turnFiles:workspaceStatusPathSpellings", thread, paths),
     workspaceLfsStatus: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "lfs", request),
     cancelStatusFilter: (thread, request) => ipcRenderer.invoke("turnFiles:cancelStatusFilter", thread, request),

@@ -1,6 +1,7 @@
-import { Activity, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Activity, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
 import { ChevronRight, Code2, FileDiff, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Plus, X } from "lucide-react"
 import { PreviewFileIcon, TurnPreviewTabOverview } from "./TurnPreviewTabOverview"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { TurnFileOpenButton } from "@/components/ui/turn-file-open-button"
 import { cn } from "@/lib/utils"
 import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
@@ -20,6 +21,10 @@ type PreviewTab = {
   showMarkdownSource?: boolean
   reading: FileViewerReadingPosition
   tree: { query: string }
+}
+
+function tabId(tab: PreviewTab): string {
+  return tab.slot ?? tab.key
 }
 
 function fileName(path: string): string {
@@ -99,6 +104,7 @@ interface PreviewProps {
 }
 
 const iconButton = "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background-interactive hover:text-foreground focus-visible:outline-ring"
+const previewTabSelector = "[data-preview-tab-id]"
 
 function revealPreviewTab(tab: HTMLDivElement | null) {
   const strip = tab?.parentElement
@@ -108,6 +114,29 @@ function revealPreviewTab(tab: HTMLDivElement | null) {
   else if (left + tab.offsetWidth > strip.scrollLeft + strip.clientWidth) {
     strip.scrollLeft = left + tab.offsetWidth - strip.clientWidth
   }
+}
+
+function findPreviewDropTarget(strip: HTMLElement, x: number, y: number): HTMLElement | null {
+  const hit = strip.ownerDocument.elementFromPoint(x, y)
+  if (!hit || !strip.contains(hit)) return null
+  const tab = hit.closest<HTMLElement>(previewTabSelector)
+  if (tab && strip.contains(tab)) return tab
+
+  const viewport = strip.getBoundingClientRect()
+  let nearest: HTMLElement | null = null
+  let distance = Infinity
+  for (const candidate of strip.querySelectorAll<HTMLElement>(previewTabSelector)) {
+    const bounds = candidate.getBoundingClientRect()
+    const left = Math.max(viewport.left, bounds.left)
+    const right = Math.min(viewport.right, bounds.right)
+    if (left >= right) continue
+    const offset = Math.abs(x - (left + right) / 2)
+    if (offset < distance) {
+      nearest = candidate
+      distance = offset
+    }
+  }
+  return nearest
 }
 
 const treeWidthKey = "turn-file-preview.tree-width"
@@ -210,6 +239,10 @@ export function TurnFilePreview({
   }, [owner, workspacePath, request, state])
   const section = useRef<HTMLElement>(null)
   const activeTab = useRef<HTMLDivElement>(null)
+  const tabStrip = useRef<HTMLDivElement>(null)
+  const dragListeners = useRef<AbortController | null>(null)
+  const draggedTab = useRef<string | null>(null)
+  useEffect(() => () => dragListeners.current?.abort(), [])
   const focusActive = useRef(false)
   const focusFileSearch = useRef(false)
   useLayoutEffect(() => {
@@ -323,11 +356,17 @@ export function TurnFilePreview({
     if (!wide) setTreePreference(false)
     section.current?.focus({ preventScroll: true })
   }
-  function closeTab(index: number, fromOverview = false) {
-    const removed = state.tabs[index]
-    const closed = removed.path ? [{ tab: removed, closedAt: Date.now() },
-      ...state.closed.filter(({ tab }) => (tab.slot ?? tab.key) !== (removed.slot ?? removed.key))].slice(0, 20) : state.closed
-    if (state.tabs.length === 1) {
+  function closeTabs(indexes: number[], preferred = state.active, fromOverview = false) {
+    const closing = new Set(indexes)
+    const tabs = state.tabs.filter((_, i) => !closing.has(i))
+    const removed = state.tabs.filter((tab, i) => tab.path && closing.has(i))
+    const removedIds = new Set(removed.map(tabId))
+    const closedAt = Date.now()
+    const closed = [
+      ...removed.map(tab => ({ tab, closedAt })),
+      ...state.closed.filter(({ tab }) => !removedIds.has(tabId(tab)))
+    ].slice(0, 20)
+    if (tabs.length === 0) {
       section.current?.focus({ preventScroll: true })
       const next = { ...state, tabs: [blankFileTab()], closed, active: 0 }
       if (owner) turnFilePreviewSessions.set(owner, { workspacePath, request, state: next })
@@ -336,15 +375,101 @@ export function TurnFilePreview({
       onClose()
       return
     }
-    const tabs = state.tabs.filter((_, i) => i !== index)
     focusActive.current = !fromOverview
-    const active = state.active === index ? Math.min(index, tabs.length - 1) : state.active - Number(index < state.active)
+    const before = state.tabs.slice(0, preferred).filter((_, i) => !closing.has(i)).length
+    const active = Math.min(before, tabs.length - 1)
     setState({ ...state, tabs, closed, active })
+  }
+  function startTabDrag(id: string, event: ReactPointerEvent<HTMLButtonElement>) {
+    const strip = tabStrip.current
+    const tab = event.currentTarget.closest<HTMLElement>(previewTabSelector)
+    if (!strip || !tab || event.button !== 0 || event.pointerType !== "mouse" || !event.isPrimary) return
+    dragListeners.current?.abort()
+    draggedTab.current = null
+    const controller = new AbortController()
+    dragListeners.current = controller
+    const { pointerId, clientX, clientY } = event
+    const options = { capture: true, signal: controller.signal }
+    let scrollTimer: number | undefined
+    let scrollDirection = 0
+    let mouseX = clientX
+    let mouseY = clientY
+    let dropTarget: HTMLElement | null = null
+    const markDropTarget = (target: HTMLElement | null) => {
+      if (dropTarget === target) return
+      if (dropTarget) delete dropTarget.dataset.dropTarget
+      dropTarget = target
+      if (target) target.dataset.dropTarget = ""
+    }
+    const updateDropTarget = () => {
+      const target = findPreviewDropTarget(strip, mouseX, mouseY)
+      markDropTarget(target === tab ? null : target)
+    }
+    const stopDrag = () => controller.abort()
+    controller.signal.addEventListener("abort", () => {
+      window.clearInterval(scrollTimer)
+      delete tab.dataset.dragging
+      markDropTarget(null)
+      dragListeners.current = null
+    }, { once: true })
+    const trackDrag = (move: PointerEvent) => {
+      if (move.pointerId !== pointerId) return
+      mouseX = move.clientX
+      mouseY = move.clientY
+      if (draggedTab.current !== id) {
+        if (Math.hypot(mouseX - clientX, mouseY - clientY) < 5) return
+        draggedTab.current = id
+        tab.dataset.dragging = ""
+      }
+      updateDropTarget()
+      const { left, right, top, bottom, width } = strip.getBoundingClientRect()
+      const edge = Math.min(24, width / 2)
+      let direction = 0
+      if (mouseY >= top && mouseY <= bottom && mouseX >= left && mouseX <= right) {
+        if (mouseX < left + edge && strip.scrollLeft > 0) direction = -1
+        else if (mouseX > right - edge && strip.scrollLeft < strip.scrollWidth - strip.clientWidth) direction = 1
+      }
+      if (direction === scrollDirection) return
+      scrollDirection = direction
+      window.clearInterval(scrollTimer)
+      if (direction) {
+        scrollTimer = window.setInterval(() => {
+          const before = strip.scrollLeft
+          strip.scrollLeft += direction * 16
+          if (before === strip.scrollLeft) window.clearInterval(scrollTimer)
+          else updateDropTarget()
+        }, 16)
+      }
+    }
+    window.addEventListener("pointermove", trackDrag, options)
+    window.addEventListener("pointerup", up => {
+      if (up.pointerId !== pointerId) return
+      trackDrag(up)
+      const to = dropTarget?.dataset.previewTabId
+      stopDrag()
+      if (up.button !== 0 || !to || to === id) return
+      setState(previous => {
+        const fromIndex = previous.tabs.findIndex(tab => tabId(tab) === id)
+        const toIndex = previous.tabs.findIndex(tab => tabId(tab) === to)
+        if (fromIndex < 0 || toIndex < 0) return previous
+        const tabs = [...previous.tabs]
+        const [tab] = tabs.splice(fromIndex, 1)
+        tabs.splice(toIndex, 0, tab)
+        return { ...previous, tabs, active: tabs.indexOf(previous.tabs[previous.active]) }
+      })
+    }, options)
+    window.addEventListener("pointercancel", cancel => { if (cancel.pointerId === pointerId) stopDrag() }, options)
+    window.addEventListener("keydown", key => {
+      if (key.key !== "Escape" || draggedTab.current !== id) return
+      key.preventDefault()
+      stopDrag()
+    }, options)
+    window.addEventListener("blur", stopDrag, { signal: controller.signal })
   }
   function reopen(index: number) {
     setState(old => {
       const tab = old.closed[index].tab
-      let existing = old.tabs.findIndex(item => (item.slot ?? item.key) === (tab.slot ?? tab.key))
+      let existing = old.tabs.findIndex(item => tabId(item) === tabId(tab))
       if (existing < 0 && !old.tabs[old.active].path) existing = old.active
       return { ...old, tabs: existing < 0 ? [...old.tabs, tab] : old.tabs.map((item, i) => i === existing ? tab : item),
         active: existing < 0 ? old.tabs.length : existing, closed: old.closed.filter((_, i) => i !== index) }
@@ -391,40 +516,64 @@ export function TurnFilePreview({
       }}>
       <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border/70 px-2">
         <TurnPreviewTabOverview openTabs={tabInfo.open} closedTabs={tabInfo.closed} active={state.active}
-          onSelect={selectIndex} onReopen={reopen} onCloseTab={i => closeTab(i, true)} />
-        <div role="tablist" aria-label="文件预览标签"
+          onSelect={selectIndex} onReopen={reopen} onCloseTab={i => closeTabs([i], state.active, true)} />
+        <div ref={tabStrip} role="tablist" aria-label="文件预览标签"
           onWheel={event => {
             const strip = event.currentTarget
             if (!event.ctrlKey && event.deltaX === 0 && strip.scrollWidth > strip.clientWidth)
               strip.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1)
           }}
           className="relative flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {state.tabs.map((tab, i) => <div key={tab.slot ?? tab.key} ref={i === state.active ? activeTab : undefined}
-            onMouseDown={event => { if (event.button === 1) event.preventDefault() }}
-            onAuxClick={event => {
-              if (event.button === 1) { event.preventDefault(); closeTab(i) }
-            }}
-            className={cn("group/tab @container/tab relative flex h-7 min-w-[60px] max-w-[156px] flex-[1_1_156px] items-center rounded-lg", i === state.active ? "bg-background-interactive text-foreground" : "text-muted-foreground hover:text-foreground")}>
-            <button type="button" role="tab" aria-selected={i === state.active}
-              aria-label={tabInfo.open[i].title + (tab.patch ? " · Diff" : "")}
-              title={tabInfo.open[i].title + (tab.patch ? " · Diff" : "")}
-              onClick={() => selectIndex(i)}
-              onKeyDown={event => {
-                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
-                event.preventDefault()
-                const next = (i + (event.key === "ArrowRight" ? 1 : -1) + state.tabs.length) % state.tabs.length
-                selectIndex(next)
-                event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
-              }}
-              className="flex h-full min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-2 pr-1 text-sm font-medium focus-visible:outline-ring">
-              {tabInfo.open[i].showDiff ? <FileDiff aria-hidden className="size-3.5 shrink-0 text-blue-500" /> : <PreviewFileIcon path={tab.path} />}
-              <span dir="rtl" className="truncate text-left"><bdi dir="auto">{tabInfo.open[i].label}</bdi></span>
-              {tab.patch && <span aria-hidden className="hidden shrink-0 rounded-full border border-border px-1 text-[10px] leading-3 text-muted-foreground @min-[112px]/tab:inline">Diff</span>}
-            </button>
-            <button type="button" aria-label={"关闭 " + (tab.path || "新标签页") + (tab.patch ? " Diff" : "")}
-              className={cn(iconButton, "mr-1 size-4", i !== state.active && "opacity-0 group-hover/tab:opacity-100 group-focus-within/tab:opacity-100")}
-              onClick={() => closeTab(i)}><X className="size-3.5" /></button>
-          </div>)}
+          {state.tabs.map((tab, i) => {
+            const id = tabId(tab)
+            const active = i === state.active
+            const title = tabInfo.open[i].title + (tab.patch ? " · Diff" : "")
+            return (
+              <ContextMenu key={id} modal={false}>
+                <ContextMenuTrigger asChild>
+                  <div data-preview-tab-id={id} ref={active ? activeTab : undefined}
+                    onMouseDown={event => { if (event.button === 1) event.preventDefault() }}
+                    onAuxClick={event => {
+                      if (event.button === 1) { event.preventDefault(); closeTabs([i]) }
+                    }}
+                    className={cn(
+                      "group/tab @container/tab relative flex h-7 min-w-[60px] max-w-[156px] flex-[1_1_156px] select-none items-center rounded-lg data-[dragging]:opacity-60 data-[drop-target]:inset-ring-1 data-[drop-target]:inset-ring-ring",
+                      active ? "bg-background-interactive text-foreground" : "text-muted-foreground hover:text-foreground"
+                    )}>
+                    <button type="button" role="tab" aria-selected={active} aria-label={title} title={title}
+                      onPointerDown={event => startTabDrag(id, event)}
+                      onClick={event => {
+                        if (event.detail > 0 && draggedTab.current === id) draggedTab.current = null
+                        else selectIndex(i)
+                      }}
+                      onKeyDown={event => {
+                        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+                        event.preventDefault()
+                        const next = (i + (event.key === "ArrowRight" ? 1 : -1) + state.tabs.length) % state.tabs.length
+                        selectIndex(next)
+                        event.currentTarget.closest('[role="tablist"]')?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
+                      }}
+                      className="flex h-full min-w-0 flex-1 items-center gap-1.5 overflow-hidden pl-2 pr-1 text-sm font-medium focus-visible:outline-ring">
+                      {tabInfo.open[i].showDiff ? <FileDiff aria-hidden className="size-3.5 shrink-0 text-blue-500" /> : <PreviewFileIcon path={tab.path} />}
+                      <span dir="rtl" className="truncate text-left"><bdi dir="auto">{tabInfo.open[i].label}</bdi></span>
+                      {tab.patch && <span aria-hidden className="hidden shrink-0 rounded-full border border-border px-1 text-[10px] leading-3 text-muted-foreground @min-[112px]/tab:inline">Diff</span>}
+                    </button>
+                    <button type="button" aria-label={"关闭 " + (tab.path || "新标签页") + (tab.patch ? " Diff" : "")}
+                      className={cn(iconButton, "mr-1 size-4", !active && "opacity-0 group-hover/tab:opacity-100 group-focus-within/tab:opacity-100")}
+                      onClick={() => closeTabs([i])}><X className="size-3.5" /></button>
+                  </div>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="z-[70]">
+                  <ContextMenuItem onSelect={() => closeTabs([i])}>关闭标签页</ContextMenuItem>
+                  <ContextMenuItem disabled={state.tabs.length < 2}
+                    onSelect={() => closeTabs(state.tabs.flatMap((_, index) => index === i ? [] : [index]), i)}>
+                    关闭其他标签页
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => closeTabs(state.tabs.map((_, index) => index))}>关闭所有标签页</ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
+            )
+          })}
         </div>
         {workspacePath && <button type="button" className={iconButton} title="在新标签页打开文件" aria-label="在新标签页打开文件" onClick={newFileTab}><Plus className="size-4" /></button>}
         <button type="button" className={iconButton} title={full ? "退出完整视图" : "进入完整视图"} aria-label={full ? "退出完整视图" : "进入完整视图"} onClick={toggleFull}>
