@@ -4,7 +4,8 @@ import { NativeSqliteAdapter } from "../../../main/db/native-sqlite-adapter"
 import { BotStore } from "../../../main/bots/store"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { BotDraftSender, queueBotChatDraft } from "./bot-draft-sender"
-import { getQueuedBotMessageInput, getQueuedModelContent } from "./queued-message-content"
+import { getQueuedBotMessageInput, getQueuedBotWorkCreationInput, getQueuedModelContent, prepareParkedSkillResume } from "./queued-message-content"
+import { readQueuedMessages } from "./queued-message-recovery"
 import { canonicalBotMessageInput } from "../../../shared/bots/message-mentions"
 import {
   BOT_REQUEST_RECEIPT_RETENTION_MS,
@@ -146,6 +147,220 @@ function fixture() {
     }
   }
 }
+
+describe("Bot skill queue after a Windows storage move", () => {
+  const moves = [{ source: "C:\\old", target: "D:\\new", legacyRequirementsPromoted: true }]
+  const skill = { name: "review", path: "C:\\old\\skills\\review\\SKILL.md" }
+  const movedSkill = { ...skill, path: "D:\\new\\skills\\review\\SKILL.md" }
+  function savedSkillDraft(handoff = false) {
+    const f = fixture()
+    vi.stubGlobal("window", { api: { storageManagement: { requirementMoves: () => moves } } })
+    f.patch({
+      ...readQueuedMessages(
+        JSON.stringify([
+          {
+            ...f.draft(),
+            text: "Keep " + skill.path,
+            skillBlock: formatSkillUseBlock(skill),
+            botExplicitSkill: skill,
+            attachmentModelBlocks: "",
+            attachmentDisplayPrefix: "",
+            ...(handoff ? { handoffRequestedAt: new Date(1000) } : {})
+          }
+        ]),
+        moves,
+        true
+      )[0]
+    })
+    return f
+  }
+
+  it.each([false, true])(
+    "settles a lost acknowledgement with the exact SQLite fingerprint (already handed off: %s)",
+    async (handedOff) => {
+      const f = savedSkillDraft(handedOff)
+      const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+      try {
+        const store = new BotStore(db)
+        const bot = store.create({
+          name: "Test",
+          instructions: "",
+          color: "#ea2845",
+          modelRef: null
+        })
+        const original = f.draft()
+        const originalWire = getQueuedBotMessageInput(original)
+        const client = {
+          hostId: "local",
+          send: vi.fn<BotClient["send"]>(async (input) => {
+            expect(JSON.parse(f.saved())).toMatchObject({
+              id: original.id,
+              botExplicitSkill: movedSkill,
+              handoffRequestedAt: expect.any(String)
+            })
+            store.enqueue(input)
+            throw new Error("lost ACK")
+          }),
+          requestReceipts: vi.fn<BotClient["requestReceipts"]>(async (id, checks) =>
+            store.requestReceipts(id, checks)
+          )
+        }
+        const sender = () => new BotDraftSender(client, bot.id, f.queue, f.report, f.changed)
+        if (handedOff) store.enqueue({ botId: bot.id, requestId: original.id, ...originalWire })
+        else client.requestReceipts.mockRejectedValueOnce(new Error("offline"))
+        const validate = vi.fn(async () => true)
+        await sender().send(original, validate)
+        if (!handedOff) {
+          expect(validate).toHaveBeenCalledExactlyOnceWith(movedSkill)
+          f.reload()
+          await sender().reconcile([f.draft()])
+        }
+        expect(f.draft()).toBeUndefined()
+        expect(client.send).toHaveBeenCalledTimes(handedOff ? 0 : 1)
+        expect(store.recentTasks()).toHaveLength(1)
+        const expected = handedOff ? skill : movedSkill
+        expect(store.recentTasks()[0].origin).toMatchObject({ explicitSkill: expected })
+        const digest = createHash("sha256")
+          .update(canonicalBotMessageInput(originalWire.message, undefined, undefined, expected))
+          .digest("hex")
+        expect(client.requestReceipts).toHaveBeenLastCalledWith(bot.id, [
+          { requestId: original.id, messageHash: digest }
+        ])
+      } finally {
+        db.close()
+      }
+    }
+  )
+
+  it("restores a legacy local marker and only moves managed create directories", async () => {
+    const f = savedSkillDraft()
+    const sender = new BotDraftSender(
+      { ...f.client, hostId: "local" },
+      "bot",
+      f.queue,
+      f.report,
+      f.changed
+    )
+    f.patch({
+      botExplicitSkill: undefined,
+      botSkillTarget: {
+        kind: "create",
+        title: "task",
+        path: "C:\\old\\designworkbench\\requirements\\req-7"
+      }
+    })
+    const ready = (await sender.restoreLegacySkill(f.draft()))!
+    expect(getQueuedBotWorkCreationInput(ready)).toMatchObject({
+      explicitSkill: movedSkill,
+      message: expect.stringContaining(skill.path)
+    })
+    expect(ready.botSkillTarget).toMatchObject({ path: "D:\\new\\requirements\\req-7" })
+    expect(ready.skillBlock).toBe(formatSkillUseBlock(movedSkill))
+    for (const target of [
+      undefined,
+      { kind: "main" },
+      { kind: "work", workId: "w" },
+      { kind: "create", title: "project", projectId: "id" },
+      { kind: "create", title: "external", path: "C:\\old\\checkout" }
+    ] as const) {
+      f.patch({ botSkillTarget: target })
+      expect(sender.prepareUnsentDraft(f.draft()).botSkillTarget).toEqual(target)
+    }
+  })
+
+  it.each([false, true])(
+    "reuses the persisted create operation and its pinned workspace (prior handoff: %s)",
+    (handedOff) => {
+      const f = savedSkillDraft(handedOff)
+      const old = "C:\\old\\project-workspaces\\demo"
+      f.patch({ botSkillTarget: { kind: "create", path: old, title: "Review" } })
+      const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+      try {
+        const store = new BotStore(db)
+        const bot = store.create({
+          name: "Reviews",
+          instructions: "",
+          color: "#ea2845",
+          modelRef: null
+        })
+        const sender = new BotDraftSender(
+          { ...f.client, hostId: "local" },
+          bot.id,
+          f.queue,
+          f.report,
+          f.changed
+        )
+        const create = (draft: QueuedMessage) => {
+          const target = draft.botSkillTarget
+          if (target?.kind !== "create" || !("path" in target)) throw new Error("missing directory")
+          const input = getQueuedBotWorkCreationInput(draft)
+          const workspace = { kind: "directory" as const, path: target.path }
+          return store.createWork(
+            {
+              botId: bot.id,
+              operationId: draft.id,
+              title: target.title,
+              goal: input.message,
+              explicitSkill: input.explicitSkill,
+              workspace
+            },
+            undefined,
+            workspace
+          )
+        }
+        if (handedOff) create(f.draft())
+        const ready = sender.prepareUnsentDraft(f.draft())
+        f.patch({ handoffRequestedAt: new Date(1000) })
+        const sent = create(ready)
+        f.reload()
+        const replay = create(sender.prepareUnsentDraft(f.draft()))
+        expect(replay.work.id).toBe(sent.work.id)
+        expect(replay.task.id).toBe(sent.task.id)
+        expect(replay.work.workspace).toMatchObject({
+          path: handedOff ? old : "D:\\new\\project-workspaces\\demo"
+        })
+        expect(replay.task.origin).toMatchObject({ explicitSkill: handedOff ? skill : movedSkill })
+        expect(store.recentTasks()).toHaveLength(1)
+      } finally {
+        db.close()
+      }
+    }
+  )
+
+  it("retains remote paths, prior handoffs and unresolved legacy identities, and revalidates an explicitly resumed local skill", async () => {
+    const f = savedSkillDraft()
+    const local = new BotDraftSender(
+      { ...f.client, hostId: "local" },
+      "bot",
+      f.queue,
+      f.report,
+      f.changed,
+      () => 2000
+    )
+    const remote = new BotDraftSender(
+      { ...f.client, hostId: "remote" },
+      "bot",
+      f.queue,
+      f.report,
+      f.changed
+    )
+    expect(remote.prepareUnsentDraft(f.draft())).toBe(f.draft())
+    f.patch({ botHandoffTarget: { botId: "bot", workId: "w" } })
+    expect(local.prepareUnsentDraft(f.draft())).toBe(f.draft())
+    f.patch({ botHandoffTarget: undefined, parkedForConversationLink: true })
+    const catalog = [{ ...movedSkill, description: "", source: "user" as const, version: "1" }]
+    expect(prepareParkedSkillResume(f.draft(), catalog, new Set())).toMatchObject({
+      parkedForConversationLink: false,
+      skillBlock: formatSkillUseBlock(movedSkill)
+    })
+    expect(prepareParkedSkillResume(f.draft(), [], new Set())).toBeUndefined()
+    f.patch({ botExplicitSkill: undefined, handoffRequestedAt: new Date(1000) })
+    const before = f.saved()
+    await expect(local.restoreLegacySkill(f.draft())).rejects.toThrow("核对")
+    expect(f.saved()).toBe(before)
+    expect(f.client.send).not.toHaveBeenCalled()
+  })
+})
 
 describe("Bot sends through the original durable draft queue", () => {
   it("retains an exact host-queued visual request until it is admitted or explicitly withdrawn", async () => {

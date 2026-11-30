@@ -68,6 +68,36 @@ function relocateQueuedSkill(block: string, moves: readonly RequirementStorageMo
   )
 }
 
+/** The queue key identifies a thread, not its Host. Only a known local client owns these paths. */
+export function localBotStoragePatch(
+  draft: QueuedMessage,
+  hostId?: string
+): Partial<QueuedMessage> | undefined {
+  if (hostId !== "local" || draft.imageDelivery || typeof window === "undefined") return
+  const moves = window.api?.storageManagement?.requirementMoves?.() ?? []
+  if (!moves.length) return
+  const patch: Partial<QueuedMessage> = {}
+  const skill = draft.botExplicitSkill
+  if (skill) {
+    const path = relocateManagedStoragePath(skill.path, moves)
+    if (path !== skill.path) patch.botExplicitSkill = { ...skill, path }
+  }
+  if (draft.skillBlock) {
+    const block = relocateQueuedSkill(draft.skillBlock, moves)
+    if (block !== draft.skillBlock) patch.skillBlock = block
+  }
+  const target = draft.botSkillTarget
+  if (target?.kind === "create" && "path" in target) {
+    const path = relocateManagedStoragePath(target.path, moves)
+    if (path !== target.path) patch.botSkillTarget = { ...target, path }
+  }
+  if (draft.attachmentModelBlocks) {
+    const blocks = relocateQueuedBlocks(draft.attachmentModelBlocks, moves)
+    if (blocks !== draft.attachmentModelBlocks) patch.attachmentModelBlocks = blocks
+  }
+  return Object.keys(patch).length ? patch : undefined
+}
+
 export function getQueuedModelContent(
   message: QueuedMessage,
   browserTarget: "workbench" | "bot" = "workbench"
@@ -199,7 +229,8 @@ export function prepareParkedSkillResume(
   const { name, path } = message.botExplicitSkill
   const marker = parseSkillUseBlock(message.skillBlock ?? "")
   if (!marker || marker.rest.trim() || marker.skillName !== name.trim() || marker.skillPath !== path.trim()) return
-  const skill = findEnabledSkillSelection(message.botExplicitSkill, skills, disabledSkillIds)
+  const selection = localBotStoragePatch(message, "local")?.botExplicitSkill ?? message.botExplicitSkill
+  const skill = findEnabledSkillSelection(selection, skills, disabledSkillIds)
   if (!skill) return
   return { parkedForConversationLink: false, botExplicitSkill: undefined, skillBlock: formatSkillUseBlock(skill) }
 }
