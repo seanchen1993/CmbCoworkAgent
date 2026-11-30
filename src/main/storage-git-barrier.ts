@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { cp, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises"
 import { createServer, type Server } from "node:net"
-import { join, resolve } from "node:path"
+import { join, relative, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { hookRoutingDirectory, hookRoutingPipe } from "./storage-management/hook-routing"
 import {
@@ -11,7 +11,11 @@ import {
   isWithin
 } from "./storage-migration/filesystem"
 import { DATASET_MARKER } from "./storage-management/location"
-import { upgradeRegisteredWindowsHooks } from "./storage-management/windows-git-hooks"
+import { isManagedWorkspace } from "./storage-management/managed-workspace"
+import {
+  drainLegacyWindowsHooks,
+  upgradeRegisteredWindowsHooks
+} from "./storage-management/windows-git-hooks"
 
 interface Route {
   queue: string
@@ -93,14 +97,24 @@ async function withAdmissionClosed(dir: string, action: () => Promise<void>): Pr
 export async function beginStorageGitBarrier(source: string, target: string): Promise<void> {
   const dir = hookRoutingDirectory()
   await mkdir(dir, { recursive: true })
-  await withAdmissionClosed(dir, async () => {
+  const readStart = async () => {
     const old = await readRoute(dir)
     const { datasetId } = JSON.parse(await readFile(join(source, DATASET_MARKER), "utf8"))
     if (!datasetId || (old && old.datasetId !== datasetId)) throw new Error("Git 数据集归属不匹配")
     if (old?.phase === "spool" && (old.source !== source || old.target !== target))
       throw new Error("Git 已有其他迁移待完成")
-    if (process.platform === "win32")
-      await upgradeRegisteredWindowsHooks(source, dir, datasetId, old?.roots ?? [], true)
+    return { old, datasetId }
+  }
+  const verifyHelper =
+    process.platform === "win32"
+      ? await drainLegacyWindowsHooks(source, dir, (await readStart()).datasetId)
+      : undefined
+  await withAdmissionClosed(dir, async () => {
+    const { datasetId, old } = await readStart()
+    if (verifyHelper) {
+      await verifyHelper()
+      await upgradeRegisteredWindowsHooks(source, dir, datasetId, old?.roots ?? [])
+    }
     if (old?.phase === "spool") {
       return
     }
@@ -159,7 +173,8 @@ export async function validateQueuedItem(
     if (
       source &&
       typeof gitRoot === "string" &&
-      ["project-workspaces", "bots/workspaces"].some((dir) => isWithin(join(source, dir), gitRoot))
+      isWithin(source, gitRoot) &&
+      isManagedWorkspace(relative(source, gitRoot))
     )
       throw new Error("迁移中有托管仓库产生 Git 事件，请撤回并先处理事件")
   }

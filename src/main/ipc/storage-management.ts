@@ -70,7 +70,8 @@ export function registerStorageManagement(
       const { scanStorageUsage } = await import("../storage-usage")
       return await scanStorageUsage(getStorageLocation().root, {
         signal: current.signal,
-        traceRoot: process.env.CMB_COWORK_TRACES_DIR
+        traceRoot: process.env.CMB_COWORK_TRACES_DIR,
+        historicalStores: true
       })
     } finally {
       scanner = undefined

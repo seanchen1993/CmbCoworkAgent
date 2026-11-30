@@ -1,6 +1,6 @@
 // npm run build, then run with Node. All business, browser and OS profile paths are synthetic.
 import assert from "node:assert/strict"
-import { access, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -25,6 +25,9 @@ try {
     await mkdir(env[key], { recursive: true })
   }
   env.CMB_COWORK_AGENT_HOME = profile
+  const legacyAgents = join(env.USERPROFILE, ".cmbcoworkagent", "agents")
+  await mkdir(legacyAgents, { recursive: true })
+  await writeFile(join(legacyAgents, "usage-fixture.txt"), "1234567")
   env.CMB_TASK_CARDS_MOCK = "1"
   const snapshot = join(profile, "git-hooks", "events", "a".repeat(40), "skipped", "1-2-12345678")
   await mkdir(snapshot, { recursive: true })
@@ -48,9 +51,11 @@ try {
     env,
     timeout: 90000
   })
-  await app.context().route("**/cowork/login-info", (route) =>
-    route.fulfill({ json: { returnCode: "SUC0000", body: fixtureUser } })
-  )
+  await app
+    .context()
+    .route("**/cowork/login-info", (route) =>
+      route.fulfill({ json: { returnCode: "SUC0000", body: fixtureUser } })
+    )
   const page = await app.firstWindow({ timeout: 90000 })
   page.setDefaultTimeout(45000)
   await page.getByRole("button", { name: "自定义设置", exact: true }).click()
@@ -60,6 +65,8 @@ try {
   await page.getByText(profile, { exact: true }).waitFor()
   await page.getByRole("button", { name: "统计用量" }).click()
   await page.getByText("Git 事件", { exact: true }).waitFor()
+  await page.getByText(legacyAgents, { exact: true }).waitFor()
+  await page.getByText(/用户智能体.*7 B.*跳过 0 项/).waitFor()
   await page.getByRole("button", { name: "预览可清理归档" }).click()
   await page.getByText(/本批可清理 1 项/).waitFor()
   await access(meta)
@@ -81,6 +88,7 @@ try {
   await page.getByRole("status").filter({ hasText: "已移除 1 项" }).waitFor()
   await assert.rejects(access(meta), { code: "ENOENT" })
   await access(protectedFile)
+  assert.equal(await readFile(join(legacyAgents, "usage-fixture.txt"), "utf8"), "1234567")
   console.log("PASS real Windows settings, usage, preview, cancel and confirmed archive cleanup")
 } finally {
   if (app) await app.close()

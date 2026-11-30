@@ -1,7 +1,18 @@
-import { execFile } from "node:child_process"
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises"
+import { execFile, spawn } from "node:child_process"
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  writeFile
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { beginStorageGitBarrier, finishStorageGitBarrier } from "../storage-git-barrier"
@@ -38,6 +49,120 @@ afterEach(async () => {
 describe.skipIf(process.platform !== "win32")(
   "standalone Git capture across storage migration",
   () => {
+    it.each(["pre-commit", "pre-push"])(
+      "waits for the last loaded UAT %s after an interrupted takeover",
+      async (last) => {
+        temp = await mkdtemp(join(tmpdir(), "cmb-uat-inflight-"))
+        fixture.root = join(temp, "旧版 数据")
+        fixture.control = join(temp, "control")
+        const target = join(temp, "target"),
+          repo = join(temp, "repo")
+        const gitHome = join(fixture.root, "git-hooks")
+        await Promise.all([mkdir(gitHome, { recursive: true }), mkdir(repo)])
+        await writeFile(
+          join(fixture.root, ".cmb-storage-dataset-v1.json"),
+          JSON.stringify({ datasetId: "c98c6c28-a0ff-461c-a0da-a4f29cd7a457" })
+        )
+        const helper = join(gitHome, "cmbdevclaw-git-hook.cjs")
+        const original = await readFile(
+          join(process.cwd(), "tests/fixtures/git-hooks/uat-v1-helper.txt"),
+          "utf8"
+        )
+        await writeFile(helper, original.replace(/\r\n/g, "\n"))
+        await exec("git", ["init", "-q"], { cwd: repo })
+        await writeFile(join(repo, "code.ts"), "export const example = true")
+        await exec("git", ["add", "."], { cwd: repo })
+
+        // Stop each shipped program inside getGitRoot(), after JS has loaded but before
+        // even its first mkdir. pre-push gets a real stdin file, as in the shipped wrapper.
+        const preload = join(temp, "pause.cjs")
+        await writeFile(
+          preload,
+          `
+const fs = require("node:fs"), cp = require("node:child_process")
+const execGit = cp.execFileSync, signal = process.env.CMB_UAT_TEST_SIGNAL
+cp.execFileSync = (...args) => {
+  cp.execFileSync = execGit
+  fs.writeFileSync(signal + ".ready", "")
+  const deadline = Date.now() + 60000
+  while (!fs.existsSync(signal + ".release") && Date.now() < deadline)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+  return execGit(...args)
+}`
+        )
+        const input = join(temp, "push-stdin")
+        await writeFile(
+          input,
+          `refs/heads/main ${"a".repeat(40)} refs/heads/main ${"0".repeat(40)}\n`
+        )
+        const stdin = await open(input, "r")
+        const writers = [last === "pre-commit" ? "pre-push" : "pre-commit", last].map((mode) => {
+          const signal = join(temp!, mode)
+          const child = spawn(process.execPath, ["--require", preload, helper, mode], {
+            cwd: repo,
+            windowsHide: true,
+            stdio: [stdin.fd, "ignore", "ignore"],
+            env: {
+              ...process.env,
+              CMB_COWORK_AGENT_HOME: fixture.root,
+              CMB_UAT_TEST_SIGNAL: signal
+            }
+          })
+          const done = new Promise((resolve, reject) => {
+            child.once("exit", resolve)
+            child.once("error", reject)
+          })
+          return { signal, child, done }
+        })
+        try {
+          await Promise.all(
+            writers.map(({ signal }) =>
+              expect
+                .poll(() => readFile(signal + ".ready", "utf8").catch(() => null), {
+                  timeout: 10000
+                })
+                .toBe("")
+            )
+          )
+          await expect(readdir(join(gitHome, "events"))).rejects.toMatchObject({ code: "ENOENT" })
+          // First run publishes the new script, then cannot complete the Windows census.
+          // A retry must still wait for both memory-resident UAT programs.
+          vi.stubEnv("SystemRoot", temp)
+          try {
+            await expect(beginStorageGitBarrier(fixture.root, target)).rejects.toThrow(
+              "旧版 Git hook"
+            )
+          } finally {
+            vi.unstubAllEnvs()
+          }
+          expect(await readFile(helper, "utf8")).toContain("// cmb-storage-router-v1")
+          const route = join(fixture.control, "git-ingress", "route.json")
+          await expect(readFile(route)).rejects.toMatchObject({ code: "ENOENT" })
+          const barrier = beginStorageGitBarrier(fixture.root, target)
+          const pending = () => Promise.race([barrier.then(() => false), delay(2000, true)])
+          expect(await pending()).toBe(true)
+          await writeFile(writers[0].signal + ".release", "")
+          expect(await writers[0].done).toBe(0)
+          expect(await pending()).toBe(true)
+          await expect(readFile(route)).rejects.toMatchObject({ code: "ENOENT" })
+          await writeFile(writers[1].signal + ".release", "")
+          expect(await writers[1].done).toBe(0)
+          await barrier
+          await cp(fixture.root, target, { recursive: true })
+          await finishStorageGitBarrier(target)
+          const events = join(target, "git-hooks", "events")
+          const [bucket] = await readdir(events)
+          expect(await readdir(join(events, bucket, "pending"))).toHaveLength(1)
+          expect(await readdir(join(events, bucket, "push-intents"))).toHaveLength(1)
+        } finally {
+          for (const { child } of writers) if (child.exitCode === null) child.kill()
+          await Promise.allSettled(writers.map(({ done }) => done))
+          await stdin.close()
+        }
+      },
+      90000
+    )
+
     it.each(["fresh", "UAT"])(
       "keeps %s wrappers capturing after both prior volumes disappear",
       async (version) => {

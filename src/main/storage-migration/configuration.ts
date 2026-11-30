@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises"
-import { dirname, isAbsolute, join, relative } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { isWithin, writeJsonAtomic } from "./filesystem"
 
@@ -23,6 +23,7 @@ const configurations = new Set([
   "custom-models.json",
   "disabled-skills.json",
   "goal-settings.json",
+  "git-panel-commit-history.json",
   "harness-deployUnitId-mapping.json",
   "harness-deployUnitId-mapping.v2.json",
   "harness-board-features.json",
@@ -66,6 +67,56 @@ function isConfig(name: string): boolean {
   )
 }
 
+// The Git panel indexes by native path.resolve spelling, with case folded only on Windows.
+function panelProjectKey(path: string): string {
+  const key = resolve(path)
+  return process.platform === "win32" ? key.toLowerCase() : key
+}
+
+function migratePanelHistory(history: unknown, refs: Paths): Record<string, unknown> | undefined {
+  if (!history || typeof history !== "object" || Array.isArray(history))
+    throw new Error("Git 面板提交历史格式异常")
+  const out: Record<string, unknown> = Object.create(null)
+  const keys = new Map<string, boolean>()
+  let changed = false
+  const move = (path: string): string => {
+    if (!isAbsolute(path)) return path
+    const mapped = refs.path(path, "gitRoot")
+    if (mapped !== path || process.platform !== "win32") return mapped
+    // Old records may use the case returned by Git, whereas their lookup keys are lowercase.
+    const key = panelProjectKey(path)
+    const canonical = refs.path(key, "gitRoot")
+    return canonical !== key ? canonical : path
+  }
+  for (const [key, records] of Object.entries(history)) {
+    const mapped = move(key)
+    const moved = mapped !== key
+    const dest = moved ? panelProjectKey(mapped) : key
+    const canonical = isAbsolute(dest) ? panelProjectKey(dest) : dest
+    if (keys.has(canonical) && (moved || keys.get(canonical)))
+      throw new Error("Git 面板提交历史迁移产生同名仓库键")
+    keys.set(canonical, moved)
+    changed ||= moved
+    if (!Array.isArray(records) && moved) throw new Error("Git 面板提交历史记录格式异常")
+    out[dest] = Array.isArray(records)
+      ? records.map((record: unknown) => {
+          if (
+            !record ||
+            typeof record !== "object" ||
+            !("projectPath" in record) ||
+            typeof record.projectPath !== "string"
+          )
+            return record
+          const projectPath = move(record.projectPath)
+          if (projectPath === record.projectPath) return record
+          changed = true
+          return { ...record, projectPath }
+        })
+      : records
+  }
+  return changed ? out : undefined
+}
+
 export async function migrateOperationalConfigs(
   source: string,
   payload: string,
@@ -77,6 +128,11 @@ export async function migrateOperationalConfigs(
     const raw = await readFile(path, "utf8")
     if (!refs.hasOldRoot(raw)) continue
     const config: unknown = JSON.parse(raw)
+    if (name === "git-panel-commit-history.json") {
+      const converted = migratePanelHistory(config, refs)
+      if (converted) await writeJsonAtomic(path, converted)
+      continue
+    }
     const cards = name === "agent-auto-commit-workspace-cards.json"
     if (name === "plugins.json" && !Array.isArray(config)) throw new Error("插件登记列表格式异常")
     let changed = false

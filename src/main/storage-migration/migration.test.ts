@@ -447,6 +447,68 @@ describe("offline storage migration", () => {
     active.close()
   }, 30000)
 
+  it("resumes a knowledge deposition thread in the same checkout as a new session", async () => {
+    const { mergeCloudKnowledgeState, writeKnowledgeState, knowledgeDirectory } =
+      await import("../services/knowledge-base-state")
+    const { prepareKnowledgeDeposition } = await import("../services/knowledge-base-manager")
+    const id = "知识 A"
+    const knowledge = mergeCloudKnowledgeState(null, [
+      {
+        idKey: id,
+        name: id,
+        description: "",
+        ownerId: "",
+        ownerName: "",
+        repoUrl: "https://example.org/knowledge.git",
+        sshUrl: null,
+        gitRef: "main"
+      }
+    ])
+    for (const workspace of knowledge.knowledgeBases[0].workspaces) {
+      workspace.status = "success"
+      const checkout = knowledgeDirectory(id, workspace.role)
+      await mkdir(checkout, { recursive: true })
+      execFileSync("git", ["init", "--quiet", checkout], { windowsHide: true })
+    }
+    await writeKnowledgeState(knowledge)
+    const original = (await prepareKnowledgeDeposition([id])).path
+    const thread = {
+      workspacePath: original,
+      disableAgentsPrompt: true,
+      harnessProjectSession: { projectId: "board", kind: "system-constraints-update" }
+    }
+    const db = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
+    db.prepare("UPDATE threads SET metadata=?").run(JSON.stringify(thread))
+    db.close()
+    const history = join("old-1", "prior-diff")
+    const project = join(state.source, "projects", sanitizeHistoryPathComponent(original))
+    await mkdir(dirname(join(project, history)), { recursive: true })
+    await writeFile(join(project, history), "history")
+    await writeFile(join(original, "draft.md"), "uncommitted")
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    await rename(state.source, state.source + "-offline")
+    const moved = (await prepareKnowledgeDeposition([id])).path
+    const restored = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"), {
+      readOnly: true
+    })
+    try {
+      const saved = JSON.parse(
+        String(restored.prepare("SELECT metadata FROM threads").get()?.metadata)
+      )
+      expect(saved).toEqual({ ...thread, workspacePath: moved })
+      expect(await readFile(join(saved.workspacePath, "draft.md"), "utf8")).toBe("uncommitted")
+      expect(
+        await readFile(
+          join(state.active, "projects", sanitizeHistoryPathComponent(moved), history),
+          "utf8"
+        )
+      ).toBe("history")
+    } finally {
+      restored.close()
+    }
+  }, 60000)
+
   it("opens scoped image bytes, replays the original request, and retains project and Git identities", async () => {
     const managed = join(state.source, "project-workspaces", "owned")
     const external = join(temp, "personal")
@@ -1002,6 +1064,38 @@ describe("offline storage migration", () => {
     await prepareStorageMigration(parent)
     await expect(runPendingStorageMigration()).rejects.toThrow("待处理快照")
     expect(state.active).toBe(state.source)
+  }, 60000)
+
+  it("moves disabled hook registrations after checking for a remaining capture wrapper", async () => {
+    const name = join("project-workspaces", "owned")
+    const ws = join(state.source, name)
+    const retired = join(state.source, "project-workspaces", "removed")
+    await mkdir(ws, { recursive: true })
+    execFileSync("git", ["init", "--quiet", ws], { windowsHide: true })
+    const hooks = join(state.source, "git-hooks")
+    await mkdir(hooks)
+    const rows = [ws, retired].map((gitRoot) => ({
+      enabled: false,
+      gitRoot,
+      updatedAt: "unchanged"
+    }))
+    await writeFile(join(hooks, "repos.json"), JSON.stringify(rows))
+    const hook = join(ws, ".git", "hooks", "pre-commit")
+    await writeFile(hook, "#!/bin/sh\n# CMBDevClaw hook begin\n")
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration()).rejects.toThrow("仍有 Git 采集入口")
+    await cancelStorageMigration()
+    await writeFile(hook, "#!/bin/sh\necho user hook\n")
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const active = JSON.parse(await readFile(join(state.active, "git-hooks", "repos.json"), "utf8"))
+    expect(active).toEqual([
+      { ...rows[0], gitRoot: join(state.active, name) },
+      { ...rows[1], gitRoot: join(state.active, "project-workspaces", "removed") }
+    ])
+    expect(
+      await readFile(join(state.active, name, ".git", "hooks", "pre-commit"), "utf8")
+    ).toContain("user hook")
   }, 60000)
 
   it("refuses overlapping roots, existing destinations, and deployment overrides", async () => {

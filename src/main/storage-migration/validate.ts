@@ -13,9 +13,15 @@ import {
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { migrateOperationalConfigs } from "./configuration"
+import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
 import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
+import {
+  isManagedWorkspace,
+  managedWorkspaceName as workspaceName
+} from "../storage-management/managed-workspace"
+import { assertDisabledHooksRemoved } from "../storage-management/windows-git-hooks"
 import { convertBotWorkResult } from "./bot-work-results"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
@@ -73,7 +79,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   const memories: ReferenceMap["memories"] = new Map()
   for (const name of tree.directories) {
     // Only these application-owned workspace families may change project identity.
-    if (!/^(?:bots\/workspaces|project-workspaces)\//.test(slash(name))) continue
+    if (!workspaceName(name)) continue
     const oldPath = join(source, name)
     const newPath = join(target, name)
     const oldProject = join("projects", sanitizeHistoryPathComponent(oldPath))
@@ -137,7 +143,12 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
     interimDeliveryPath(filePath, attachmentPath) {
       const saved = attachmentPath && files.get(folded(relative(source, attachmentPath)))
       if (!attachmentPath || !saved) return this.path(filePath, "filePath")
-      return this.deliveryPath({ filePath, attachmentPath, name: basename(filePath), size: saved.size })
+      return this.deliveryPath({
+        filePath,
+        attachmentPath,
+        name: basename(filePath),
+        size: saved.size
+      })
     },
     deliveryPath(file) {
       if (file.attachmentPath)
@@ -148,14 +159,14 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
         !isWithin(source, file.filePath) ||
         !isWithin(source, file.attachmentPath) ||
         identities.has(folded(name)) ||
-        !/^(?:bots\/workspaces|project-workspaces)\/[^/]+\//.test(slash(name))
+        !workspaceName(name)
       ) {
         return this.path(file.filePath, "filePath")
       }
       const owner = dirname(dirname(dirname(file.attachmentPath)))
       const ownerName = slash(relative(source, owner))
-      const prefix = /^(?:bots\/workspaces|project-workspaces)\/[^/]+$/
-      if (prefix.test(ownerName) && isWithin(owner, file.filePath)) return join(target, name)
+      if (workspaceName(ownerName) === folded(ownerName) && isWithin(owner, file.filePath))
+        return join(target, name)
       const bucket = /^projects\/([^/]+)\/[^/]+\/attachments\//.exec(ownerName)?.[1]
       if (bucket) {
         for (
@@ -179,7 +190,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (!isAbsolute(value) || !isWithin(source, value)) return value
       const oldName = relative(source, value)
       const workspace = /workspace|^cwd$|^workDir$|^workingDirectory$|^gitRoot$/i.test(key)
-      const owned = /^(?:bots\/workspaces(?:\/|$)|project-workspaces(?:\/|$))/.test(slash(oldName))
+      const owned = isManagedWorkspace(oldName)
       if (
         !owned &&
         key !== "installedPluginPath" &&
@@ -441,6 +452,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
       migrateTurnFileHistory(db, refs.path)
     }
     if (main) convertToolReceipts(db, refs)
+    if (main) migrateImEventTargets(db, refs)
     for (const table of tables) {
       const tableName = String(table.name)
       if (tableName.startsWith("sqlite_") || /VIRTUAL TABLE|WITHOUT ROWID/i.test(String(table.sql)))
@@ -592,15 +604,29 @@ export async function validateDataFiles(
   const managedGitRoot = (value: unknown) =>
     typeof value === "string" &&
     isAbsolute(value) &&
-    [join(source, "bots", "workspaces"), join(source, "project-workspaces")].some((root) =>
-      isWithin(root, value)
-    )
+    isWithin(source, value) &&
+    isManagedWorkspace(relative(source, value))
   const registry = join(payload, "git-hooks", "repos.json")
   if (await exists(registry)) {
     const repos = JSON.parse(await readFile(registry, "utf8"))
     if (!Array.isArray(repos)) throw new Error("Git hook 仓库登记表无法验证")
-    if (repos.some((repo) => managedGitRoot(repo?.gitRoot))) {
-      throw new Error("托管工作区有 Git hook 仓库登记，请先解除对应登记并处理待消费事件")
+    let changed = false
+    for (const repo of repos) {
+      if (!managedGitRoot(repo?.gitRoot)) continue
+      if (repo.enabled !== false)
+        throw new Error("托管工作区有 Git hook 仓库登记，请先解除对应登记并处理待消费事件")
+      // Disabled rows also outlive removal of a checkout. A tombstone cannot authorize
+      // capture, so preserve it under the corresponding target name even if the repo is gone.
+      if (await exists(join(repo.gitRoot, ".git"))) await assertDisabledHooksRemoved(repo.gitRoot)
+      repo.gitRoot = join(target, relative(source, repo.gitRoot))
+      changed = true
+    }
+    if (changed) {
+      const keys = repos.map((repo) =>
+        typeof repo?.gitRoot === "string" ? folded(repo.gitRoot) : undefined
+      )
+      if (new Set(keys).size !== keys.length) throw new Error("迁移后的 Git 仓库登记路径重复")
+      await writeJsonAtomic(registry, repos)
     }
   }
   const managedBuckets = new Set(
@@ -688,7 +714,7 @@ export async function validateDataFiles(
           throw new Error("项目工作区记录不完整")
         if (
           isWithin(source, project.workspacePath) &&
-          !isWithin(join(source, "project-workspaces"), project.workspacePath)
+          !isManagedWorkspace(relative(source, project.workspacePath))
         ) {
           throw new Error("项目引用的源目录不是应用托管的项目工作区")
         }

@@ -9,7 +9,8 @@ import {
   HOOK_NAMES,
   type HookName
 } from "../services/git-hook-wrapper"
-import { directoryIdentity } from "../storage-migration/filesystem"
+import { directoryIdentity, writeJsonAtomic } from "../storage-migration/filesystem"
+import { waitForWindowsUatHookWriters } from "./windows-uat-hook-writers"
 
 export const helperName = "cmbdevclaw-git-hook.cjs"
 // Exact generated standalone program shipped by dc28a60a3, before storage routing.
@@ -96,28 +97,86 @@ export function resemblesManagedWrapper(text: string): boolean {
   )
 }
 
+/** Uninstall retains a disabled registry row. Confirm neither configured nor default
+ * hooks still contain application capture code before copying the checkout. */
+export async function assertDisabledHooksRemoved(root: string): Promise<void> {
+  const context = await resolveGitContext(root)
+  if (!context || relative(root, context.gitRoot))
+    throw new Error("请核对已停用的托管 Git 仓库：" + root)
+  const paths = new Set(
+    HOOK_NAMES.flatMap((hook) => [
+      join(context.gitCommonDir, "hooks", hook),
+      resolve(context.hookPaths[hook])
+    ])
+  )
+  for (const path of paths) {
+    const text = await regularText(path)
+    if (text !== undefined && resemblesManagedWrapper(text))
+      throw new Error("已停用的仓库仍有 Git 采集入口，请先卸载：" + path)
+  }
+}
+
+/** Run before closing admission so even a new routed helper that raced the replacement
+ * can finish. Publication closes the set of possible unleased writers before the census.
+ * The desktop's startup refresh may already have replaced the UAT file while it was running. */
+export async function drainLegacyWindowsHooks(
+  source: string,
+  control: string,
+  datasetId: string
+): Promise<() => Promise<void>> {
+  const path = join(source, "git-hooks", helperName)
+  const legacy = await regularText(path)
+  if (legacy !== undefined && !legacy.includes("// cmb-storage-router-v1")) {
+    if (createHash("sha256").update(legacy).digest("hex") !== uatHelperSha256)
+      throw new Error("外部 Git helper 尚未完成升级，请先核对并更新：" + path)
+    const script = buildHookHelperScript(
+      source,
+      control,
+      datasetId,
+      await directoryIdentity(source)
+    )
+    await replaceScript(path, legacy, script)
+  }
+  const fileIdentity = async () => {
+    try {
+      const st = await lstat(path, { bigint: true })
+      return [st.dev, st.ino, st.ctimeNs].join(":")
+    } catch (error) {
+      if (!missing(error)) throw error
+      return null
+    }
+  }
+  const identity = await fileIdentity()
+  if ((legacy === undefined) !== (identity === null))
+    throw new Error("Git helper 已更改，请重试迁移")
+  const verify = async () => {
+    if ((await fileIdentity()) !== identity) throw new Error("Git helper 已更改，请重试迁移")
+  }
+  if (legacy !== undefined) {
+    await directoryIdentity(control)
+    const receipt = join(control, "uat-writers-drained-v1.json")
+    const proof = [datasetId, resolve(path).toLowerCase(), identity]
+    // Replacing a script and certifying that previous processes exited are distinct steps.
+    // An interruption before the atomic receipt always repeats the process census.
+    if ((await regularText(receipt)) !== JSON.stringify(proof)) {
+      await waitForWindowsUatHookWriters(path)
+      await verify()
+      await writeJsonAtomic(receipt, proof)
+    }
+  }
+  return verify
+}
+
 /** Called with external capture admission closed, before copying or committing. Registry rows
  * also cover repositories with independent Git hooks. Those scripts are never installed over. */
 export async function upgradeRegisteredWindowsHooks(
   source: string,
   control: string,
   datasetId: string,
-  priorRoots: string[],
-  refreshLegacy = false
+  priorRoots: string[]
 ): Promise<void> {
   const script = buildHookHelperScript(source, control, datasetId, await directoryIdentity(source))
   const fixed = await ensureFixedGitHelper(control, script)
-  if (refreshLegacy) {
-    // Unregistered old wrappers may still call this path until their repository is opened.
-    // Upgrade the known UAT helper before the source manifest freezes.
-    const path = join(source, "git-hooks", helperName)
-    const legacy = await regularText(path)
-    if (legacy !== undefined && !legacy.includes("// cmb-storage-router-v1")) {
-      if (createHash("sha256").update(legacy).digest("hex") !== uatHelperSha256)
-        throw new Error("外部 Git helper 尚未完成升级，请先核对并更新：" + path)
-      await replaceScript(path, legacy, script)
-    }
-  }
   const raw = await regularText(join(source, "git-hooks", "repos.json"))
   if (raw === undefined) return
   const repos: unknown = JSON.parse(raw)

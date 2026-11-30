@@ -3,6 +3,15 @@ export interface StorageUsageCategory {
   bytes: number
 }
 
+export interface StorageLocationUsage {
+  /** Consumer names sharing this physical directory, including the independent trace override. */
+  stores: string[]
+  path: string
+  bytes: number
+  skippedEntries: number
+  includedIn?: string
+}
+
 export interface StorageUsageReport {
   root: string
   scannedAt: number
@@ -17,6 +26,7 @@ export interface StorageUsageReport {
   threads: { threadId: string; bytes: number }[]
   ready: { count: number; oldestAt: number | null }
   externalTraces: { path: string; bytes: number; skippedEntries: number } | null
+  additionalLocations: StorageLocationUsage[]
 }
 
 export interface StorageCleanupPreview {

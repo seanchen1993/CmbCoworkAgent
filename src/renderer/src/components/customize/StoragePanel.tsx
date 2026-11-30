@@ -23,6 +23,12 @@ const categories: Record<string, string> = {
   databases: "主数据库与备份",
   projects: "项目会话文件",
   traces: "运行跟踪",
+  agents: "用户智能体",
+  browser: "浏览器脚本",
+  "lsp-vsix": "语言服务扩展",
+  "lsp-runtime": "语言服务运行时",
+  "lsp-data": "语言服务数据",
+  "lsp-shared-index": "语言服务共享索引",
   logs: "日志",
   other: "其他"
 }
@@ -208,7 +214,7 @@ export function StoragePanel(): React.JSX.Element {
           {usage && (
             <>
               <p className="text-sm">
-                文件合计 {size(usage.logicalBytes)}，硬链接去重后 {size(usage.uniqueBytes)}，卷可用{" "}
+                应用数据目录内文件合计 {size(usage.logicalBytes)}，硬链接去重后 {size(usage.uniqueBytes)}，卷可用{" "}
                 {size(usage.freeBytes)}。
               </p>
               <div className="divide-y">
@@ -229,11 +235,29 @@ export function StoragePanel(): React.JSX.Element {
                   : ""}
                 。
               </p>
-              {usage.externalTraces && (
-                <p className="break-all text-sm">
-                  独立跟踪目录 {usage.externalTraces.path} {size(usage.externalTraces.bytes)}（跳过{" "}
-                  {usage.externalTraces.skippedEntries} 项）
-                </p>
+              {usage.additionalLocations.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-sm font-medium">其他配置的数据位置</h4>
+                  {usage.additionalLocations.map((row) => (
+                    <div key={row.path} className="text-sm">
+                      <p>
+                        {row.stores
+                          .map((key) =>
+                            key === "traces" ? "独立跟踪目录" : (categories[key] ?? key)
+                          )
+                          .join("、")}
+                        {" · "}
+                        {size(row.bytes)}（跳过 {row.skippedEntries} 项）
+                      </p>
+                      <p className="select-text break-all font-mono text-xs">{row.path}</p>
+                      {row.includedIn && (
+                        <p className="break-all text-xs text-muted-foreground">
+                          已计入 {row.includedIn}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
               )}
               {usage.threads.length > 0 && (
                 <details>

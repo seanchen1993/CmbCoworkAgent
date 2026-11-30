@@ -1,8 +1,12 @@
 import { keepAtSource } from "../storage-management/migration-scope"
+import {
+  getHistoricallyHomeStore,
+  historicalStoreNames
+} from "../storage-management/historical-stores"
 import type { BigIntStats } from "node:fs"
 import { lstat } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
-import type { StorageUsageReport } from "../../shared/storage-management"
+import type { StorageLocationUsage, StorageUsageReport } from "../../shared/storage-management"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
 import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
 import { directoryNames, diskFreeBytes, isPlainDirectory, samePath } from "./filesystem"
@@ -24,6 +28,8 @@ const DATA_CATEGORIES = new Set([
   "memory",
   "skills",
   "plugins",
+  "agents",
+  "browser",
   "lsp-data",
   "lsp-runtime",
   "lsp-shared-index",
@@ -47,6 +53,7 @@ function addBytes(map: Map<string, number>, key: string, bytes: number): void {
 interface ScanOptions {
   signal?: AbortSignal
   traceRoot?: string
+  historicalStores?: boolean
   migrationOnly?: boolean
 }
 
@@ -60,9 +67,14 @@ async function walk(
   root: string,
   signal: AbortSignal | undefined,
   collect: (entry: Entry) => void,
-  migrationOnly = false
+  migrationOnly = false,
+  onSkip?: (path: string) => void
 ): Promise<number> {
   let skipped = 0
+  const skip = (path: string) => {
+    skipped++
+    onSkip?.(path)
+  }
   async function visit(components: string[]): Promise<void> {
     signal?.throwIfAborted()
     const path = join(root, ...components)
@@ -73,16 +85,16 @@ async function walk(
       try {
         info = await lstat(child, { bigint: true })
       } catch {
-        skipped++
+        skip(child)
         return null
       }
       if (info.isSymbolicLink() || (!info.isDirectory() && !info.isFile())) {
-        skipped++
+        skip(child)
         return null
       }
       const next = [...components, name]
       if (info.isDirectory() && next.length > MAX_DEPTH) {
-        skipped++
+        skip(child)
         return null
       }
       collect({ path: child, components: next, stat: info })
@@ -95,7 +107,7 @@ async function walk(
     try {
       // Depth-first batches bound both directory handles and queued filesystem requests.
       if (!(await isPlainDirectory(path))) {
-        skipped++
+        skip(path)
         return
       }
       let batch: string[] = []
@@ -110,7 +122,7 @@ async function walk(
       await inspectBatch(batch)
     } catch {
       signal?.throwIfAborted()
-      skipped++
+      skip(path)
     }
   }
   await visit([])
@@ -121,6 +133,48 @@ async function walk(
 function inside(parent: string, path: string): boolean {
   const child = relative(parent, path)
   return child === "" || (!isAbsolute(child) && child !== ".." && !child.startsWith(".." + sep))
+}
+
+function additionalLocations(root: string, options: ScanOptions): StorageLocationUsage[] {
+  const locations: StorageLocationUsage[] = []
+  if (options.migrationOnly) return locations
+  const add = (name: string, value: string, skippedEntries = 0) => {
+    const path = resolve(value)
+    if (samePath(path, join(root, name))) return
+    const existing = locations.find((row) => samePath(row.path, path))
+    if (existing) {
+      existing.stores.push(name)
+      existing.skippedEntries = Math.max(existing.skippedEntries, skippedEntries)
+    } else locations.push({ stores: [name], path, bytes: 0, skippedEntries })
+  }
+  if (options.traceRoot) add("traces", options.traceRoot)
+  if (options.historicalStores) {
+    for (const name of historicalStoreNames) {
+      try {
+        add(name, getHistoricallyHomeStore(name))
+      } catch (error) {
+        const path = (error as NodeJS.ErrnoException).path
+        if (!path) throw error
+        add(name, path, 1)
+      }
+    }
+  }
+  return locations.sort((left, right) => left.path.length - right.path.length)
+}
+
+// A configured path can be a subdirectory of another store. Walk each outer root once,
+// and report nested paths as a breakdown of that root, including skipped entries.
+function locationCounters(rows: StorageLocationUsage[]) {
+  return {
+    bytes(path: string, bytes: number) {
+      for (const row of rows) if (inside(row.path, path)) row.bytes += bytes
+    },
+    skipped(path: string) {
+      for (const row of rows) {
+        if (inside(row.path, path) || inside(path, row.path)) row.skippedEntries++
+      }
+    }
+  }
 }
 
 export async function scanStorageUsage(
@@ -139,10 +193,18 @@ export async function scanStorageUsage(
   let worktreeBlocker: string | undefined
   let readyCount = 0
   let oldestReady: number | null = null
+  const locations = additionalLocations(root, options)
+  for (const row of locations) {
+    if (!row.skippedEntries && !(await isPlainDirectory(row.path).catch(() => false)))
+      row.skippedEntries++
+  }
+  const inRoot = locations.filter((row) => inside(root, row.path))
+  for (const row of inRoot) row.includedIn = root
+  const primaryCounters = locationCounters(inRoot.filter((row) => !row.skippedEntries))
   const skippedEntries = await walk(
     root,
     options.signal,
-    ({ components, stat }) => {
+    ({ path, components, stat }) => {
       const [top, second, third, fourth, fifth] = components
       if (stat.isDirectory()) {
         if (
@@ -160,6 +222,7 @@ export async function scanStorageUsage(
         return
       }
       const bytes = Number(stat.size)
+      if (inRoot.length) primaryCounters.bytes(path, bytes)
       largestFileBytes = Math.max(largestFileBytes, bytes)
       if (
         !worktreeBlocker &&
@@ -194,30 +257,40 @@ export async function scanStorageUsage(
         addBytes(threadBytes, family(second), bytes)
       }
     },
-    options.migrationOnly
+    options.migrationOnly,
+    inRoot.length ? primaryCounters.skipped : undefined
   )
   for (const [key, bytes] of projectBytes) {
     const owner = projectOwners.get(key)
     if (owner) addBytes(threadBytes, owner, bytes)
   }
 
-  let externalTraces: StorageUsageReport["externalTraces"] = null
-  if (options.traceRoot) {
-    const path = resolve(options.traceRoot)
-    if (!samePath(path, join(root, "traces"))) {
-      externalTraces = { path, bytes: 0, skippedEntries: 0 }
-      if (inside(path, root)) externalTraces.skippedEntries = 1
-      else {
-        // When an explicit subdirectory lies inside the data root, it is an independently
-        // configured location. The primary total already includes it; this is a separate view.
-        let bytes = 0
-        const skipped = await walk(path, options.signal, ({ stat }) => {
-          if (stat.isFile()) bytes += Number(stat.size)
-        })
-        externalTraces = { path, bytes, skippedEntries: skipped }
-      }
+  const outside = locations.filter((row) => !row.includedIn)
+  for (const row of outside) {
+    if (row.includedIn || row.skippedEntries) continue
+    if (inside(row.path, root)) {
+      row.skippedEntries++
+      continue
     }
+    const nested = outside.filter(
+      (child) => child !== row && !child.skippedEntries && inside(row.path, child.path)
+    )
+    for (const child of nested) child.includedIn = row.path
+    const counters = locationCounters([row, ...nested])
+    await walk(
+      row.path,
+      options.signal,
+      ({ path, stat }) => {
+        if (stat.isFile()) counters.bytes(path, Number(stat.size))
+      },
+      false,
+      counters.skipped
+    )
   }
+  const trace = locations.find((row) => row.stores.includes("traces"))
+  const externalTraces = trace
+    ? { path: trace.path, bytes: trace.bytes, skippedEntries: trace.skippedEntries }
+    : null
   return {
     root,
     scannedAt: Date.now(),
@@ -235,6 +308,7 @@ export async function scanStorageUsage(
       .sort((a, b) => b.bytes - a.bytes || a.threadId.localeCompare(b.threadId))
       .slice(0, MAX_THREAD_ROWS),
     ready: { count: readyCount, oldestAt: oldestReady },
-    externalTraces
+    externalTraces,
+    additionalLocations: locations
   }
 }
