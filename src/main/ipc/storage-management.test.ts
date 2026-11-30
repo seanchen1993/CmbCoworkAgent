@@ -10,6 +10,7 @@ import { registerStorageManagement } from "./storage-management"
 const fixture = vi.hoisted(() => ({
   scan: vi.fn(),
   prepare: vi.fn(),
+  placement: vi.fn(),
   cancel: vi.fn(),
   release: vi.fn(),
   open: vi.fn(),
@@ -45,6 +46,7 @@ vi.mock("../storage-migration/filesystem", () => ({
   assertSeparateStorageRoots: vi.fn()
 }))
 vi.mock("../storage-migration", () => ({
+  assertMigrationTargetPlacement: fixture.placement,
   prepareStorageMigration: fixture.prepare,
   cancelStorageMigration: fixture.cancel,
   getStorageMigrationStatus: () => ({ phase: "idle" }),
@@ -87,6 +89,14 @@ beforeEach(() => {
 })
 
 describe("storage settings desktop IPC", () => {
+  it.runIf(process.platform === "win32")("rejects a retained parent before scanning or confirming", async () => {
+    fixture.placement.mockImplementationOnce(() => { throw new Error("旧副本目录重叠") })
+    await expect(setup().invoke("move")).rejects.toThrow("旧副本目录重叠")
+    expect(fixture.placement).toHaveBeenCalledWith(fixture.location.root, join("D:\\target", "CmbCoworkAgentData"))
+    expect(fixture.scan).not.toHaveBeenCalled()
+    expect(fixture.confirm).not.toHaveBeenCalled()
+    expect(fixture.prepare).not.toHaveBeenCalled()
+  })
   it.skipIf(process.platform !== "win32")(
     "protects live browser recordings across pause, failed save, save, and explicit discard",
     async () => {

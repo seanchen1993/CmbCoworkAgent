@@ -1,6 +1,6 @@
 import { activeMainProof } from "../storage-management/main-database-proof"
 import { createHash, randomUUID } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readFileSync, watch } from "node:fs"
 import { link, lstat, readFile, readdir, rename, rm, rmdir, statfs, unlink } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative } from "node:path"
 import {
@@ -11,6 +11,8 @@ import {
   getStorageLocation
 } from "../storage-management/location"
 import { assertOutsideInstallation } from "../storage-management/installation-paths"
+import { assertOutsideRetainedCopies } from "../storage-management/retained-roots"
+import { keepAtSource } from "../storage-management/migration-scope"
 import { beginStorageGitBarrier, finishStorageGitBarrier } from "../storage-git-barrier"
 import {
   assertSeparateStorageRoots,
@@ -174,6 +176,14 @@ async function assertSource(j: Journal): Promise<void> {
     throw new Error("源数据集或代次发生变化")
 }
 
+export function assertMigrationTargetPlacement(source: string, target: string): void {
+  const location = getStorageLocation()
+  if (relative(location.root, target)) assertOutsideInstallation(target)
+  assertSeparateStorageRoots(source, target, getStorageControlDir())
+  const retired = location.managedMoves?.map((move) => move.source) ?? []
+  assertOutsideRetainedCopies(target, retired)
+}
+
 export async function prepareStorageMigration(
   targetParent: string,
   claimRunning?: (root: string) => string
@@ -184,8 +194,7 @@ export async function prepareStorageMigration(
     const source = await validateLocalStorageParent(getActiveRootForMigration())
     const parent = await validateLocalStorageParent(targetParent)
     const target = join(parent, "CmbCoworkAgentData")
-    assertOutsideInstallation(target)
-    assertSeparateStorageRoots(source, target, getStorageControlDir())
+    assertMigrationTargetPlacement(source, target)
     if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
     const old = readJournal()
     if (old?.phase === "cancelled") await removeCancelledManifest(old)
@@ -368,9 +377,6 @@ async function copyAndValidate(
     signal,
     mappedName
   )
-  if (JSON.stringify(current) !== JSON.stringify(await scanStorageTree(j.source, signal))) {
-    throw new Error("校验期间源数据发生变化，请关闭外部写入后重试")
-  }
   await assertSource(j)
   await assertStage(j)
   const targetReadOnly = readOnlyNames(current).map((name) =>
@@ -402,10 +408,33 @@ async function copyAndValidate(
   await save(j)
 }
 
+// Git writes to the control-volume spool until publication. Hash the old source before
+// closing Git admission and watch for ordinary workspace edits across the final replay.
+function watchPublicationSource(root: string) {
+  let changed = false
+  const watcher = watch(root, { recursive: true }, (_event, name) => {
+    if (name) {
+      for (let path = join(root, name); path !== root; path = dirname(path)) {
+        if (keepAtSource(root, path)) return
+        if (dirname(path) === path) break
+      }
+    }
+    changed = true
+  })
+  watcher.on("error", () => { changed = true })
+  return {
+    assertUnchanged() {
+      if (changed) throw new Error("发布前源数据发生变化，请撤回迁移、关闭外部写入后重试")
+    },
+    close: () => watcher.close()
+  }
+}
+
 async function finishCommit(
   j: Journal,
   recovering: boolean,
-  inspection: WindowsStorageInspection
+  inspection: WindowsStorageInspection,
+  sourceWatch?: ReturnType<typeof watchPublicationSource>
 ): Promise<void> {
   if (!j.payloadId) throw new Error("目标数据集身份缺失")
   if (relative(getActiveRootForMigration(), j.target)) assertOutsideInstallation(j.target)
@@ -426,10 +455,7 @@ async function finishCommit(
     if (frozen.targetReadOnly === undefined && sourceReadOnly.length)
       throw new Error("旧版迁移未记录只读属性，请撤回此次迁移后重试")
     assertReadOnlyFiles(readOnlyNames(frozen.tree), sourceReadOnly)
-    if (
-      recovering &&
-      JSON.stringify(frozen.tree) !== JSON.stringify(await scanStorageTree(j.source))
-    ) {
+    if (JSON.stringify(frozen.tree) !== JSON.stringify(await scanStorageTree(j.source))) {
       throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
     }
   }
@@ -451,7 +477,11 @@ async function finishCommit(
       locator.generation !== j.generation + 1)
   )
     throw new Error("目标定位记录与 Git 迁移事务不符")
-  await finishStorageGitBarrier(j.target, () => commitStorageRoot(j.source, j.target, j.id), {
+  const publish = () => {
+    sourceWatch?.assertUnchanged()
+    commitStorageRoot(j.source, j.target, j.id)
+  }
+  await finishStorageGitBarrier(j.target, publish, {
     stage: stagePath(j),
     priorPublication: published
       ? {
@@ -533,9 +563,17 @@ export async function runPendingStorageMigration(
         return
       }
       const recovering = j.phase === "committing"
+      assertMigrationTargetPlacement(j.source, j.target)
       if (!recovering) await copyAndValidate(j, inspection, signal, progress)
       progress?.("正在提交已校验的数据位置并恢复 Git 写入")
-      await finishCommit(j, recovering, inspection)
+      const sourceWatch = relative(getActiveRootForMigration(), j.target)
+        ? watchPublicationSource(j.source)
+        : undefined
+      try {
+        await finishCommit(j, recovering, inspection, sourceWatch)
+      } finally {
+        sourceWatch?.close()
+      }
     } catch (error) {
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
       const failure =

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
+import { writeFileSync } from "node:fs"
 import { monitorEventLoopDelay, performance } from "node:perf_hooks"
 import { parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import {
@@ -489,6 +490,42 @@ describe("offline storage migration", () => {
     expect(state.active).toBe(state.source)
     expect(await readdir(parent)).toEqual([])
   }, 30000)
+
+  it("keeps an external edit made after validation on the authoritative source", async () => {
+    const name = "private-note.txt"
+    await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在提交")) writeFileSync(join(state.source, name), "latest draft")
+      })
+    ).rejects.toThrow("发布前源数据")
+    expect(state.active).toBe(state.source)
+    await expect(runPendingStorageMigration()).rejects.toThrow("发布前源数据")
+    await cancelStorageMigration()
+    expect(await readFile(join(state.source, name), "utf8")).toBe("latest draft")
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    expect(await readFile(join(state.active, name), "utf8")).toBe("latest draft")
+  }, 60000)
+
+  it("rejects a source edit after the final hash while Git replay is being verified", async () => {
+    await prepareStorageMigration(parent)
+    const original = filesystem.scanStorageTree
+    const scan = vi.spyOn(filesystem, "scanStorageTree").mockImplementation(async (...args) => {
+      const tree = await original(...args)
+      if (args[0] === state.source && getStorageMigrationStatus().phase === "committing")
+        await writeFile(join(state.source, "private-note.txt"), "edit during publication")
+      return tree
+    })
+    try {
+      await expect(runPendingStorageMigration()).rejects.toThrow("发布前源数据")
+      expect(state.active).toBe(state.source)
+    } finally {
+      scan.mockRestore()
+    }
+    await cancelStorageMigration()
+    expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("edit during publication")
+  }, 60000)
 
   it("resumes interrupted cancellation without publishing or stranding the selected target", async () => {
     await prepareStorageMigration(parent)

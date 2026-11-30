@@ -20,6 +20,7 @@ import { SQLITE_RECOVERY_SUFFIXES } from "../db/sqlite-recovery-family"
 
 import type { ManagedStorageMove } from "../../shared/managed-storage-path"
 import { assertOutsideInstallation } from "./installation-paths"
+import { assertOutsideRetainedCopies } from "./retained-roots"
 
 export const DATASET_MARKER = ".cmb-storage-dataset-v1.json"
 
@@ -462,6 +463,7 @@ function recoveryEvidence(): LocationRecord {
       throw new Error("迁移历史存在缺失或分支。")
     if (completed) {
       if (typeof j.payloadId !== "string" || !j.payloadId) throw new Error("缺少已提交目标身份。")
+      assertOutsideRetainedCopies(j.target, candidate.retiredRoots)
       candidate = {
         ...candidate,
         root: j.target,
@@ -519,6 +521,7 @@ export function repairStorageLocation(directory: string): void {
   if (process.env.CMB_COWORK_AGENT_HOME?.trim()) throw new Error("部署环境不可修改数据位置。")
   const record = readRecoveryRecord()
   if (!equalStoragePaths(directory, record.root)) throw new Error("请将原卷恢复到登记的原路径。")
+  assertOutsideRetainedCopies(record.root, record.retiredRoots)
   validateActive(record)
   storeRecord(record)
 }
@@ -658,6 +661,7 @@ export function commitStorageRoot(source: string, target: string, transactionId:
   assertSeparateFromStorageControl(target)
   const record = readRecord()
   if (!record) throw new Error("缺少源数据集定位记录。")
+  assertOutsideRetainedCopies(target, record.retiredRoots)
   validateActive(record)
   if (record.lastTransactionId === transactionId && equalStoragePaths(record.root, target)) return
   if (

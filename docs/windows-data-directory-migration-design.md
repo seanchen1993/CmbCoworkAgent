@@ -1,6 +1,6 @@
 # Windows 应用数据换盘与容量治理方案
 
-本分支以 `origin/uat-without-mods-new` 的 `dc28a60a3` 为基线，支持同一台 Windows 机器、同一登录账户和本地固定 NTFS 磁盘。验收步骤见[验收记录](windows-data-directory-migration-verification.md)。
+本分支以 `origin/uat-without-mods-new` 的 `ad0a2bd38` 为基线，支持同一台 Windows 机器、同一登录账户和本地固定 NTFS 磁盘。验收步骤见[验收记录](windows-data-directory-migration-verification.md)。
 
 ## 决策与收益
 

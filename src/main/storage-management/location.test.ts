@@ -2,6 +2,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -71,6 +72,39 @@ async function prepareTarget() {
 }
 
 describe("Windows storage authority", () => {
+  it("protects a retained copy during placement, prepare and recovery of an older journal", async () => {
+    const { assertMigrationTargetPlacement, prepareStorageMigration, runPendingStorageMigration } =
+      await import("../storage-migration")
+    await prepareTarget()
+    commitStorageRoot(source, target, randomUUID())
+    const nested = join(source, "CmbCoworkAgentData")
+    const contents = await readdir(source)
+    const journal = join(getStorageControlDir(), "migration.json")
+    expect(() => assertMigrationTargetPlacement(target, nested)).toThrow("旧副本目录重叠")
+    await expect(prepareStorageMigration(source)).rejects.toThrow("旧副本目录重叠")
+    await expect(readFile(journal)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const phase of ["prepared", "committing"]) {
+      const location = getStorageLocation()
+      await writeFile(journal, JSON.stringify({
+        version: 1, id: randomUUID(), datasetId: location.datasetId, generation: location.generation,
+        source: target, target: nested, phase, stageId: "old-stage", parentId: "old-parent",
+        sourceId: "old-source", payloadId: "old-payload"
+      }))
+      await expect(runPendingStorageMigration()).rejects.toThrow("旧副本目录重叠")
+    }
+    expect(await readdir(source)).toEqual(contents)
+    expect(() => commitStorageRoot(target, nested, randomUUID())).toThrow("旧副本目录重叠")
+    expect(getStorageLocation().root).toBe(target)
+    expect(() => assertMigrationTargetPlacement(target, source + "-sibling")).not.toThrow()
+    // Historical mappings survive removal of the former directory. Its exact pathname can be reused.
+    await rename(source, source + "-removed")
+    expect(() => assertMigrationTargetPlacement(target, source)).not.toThrow()
+    await mkdir(source)
+    for (const name of [DATASET_MARKER, "cmbcoworkagent.sqlite"])
+      await writeFile(join(source, name), await readFile(join(target, name)))
+    commitStorageRoot(target, source, randomUUID())
+    expect(getStorageLocation().managedMoves).toEqual([{ source: target, target: source }])
+  }, 30_000)
   it("maps all retired data roots directly to the current generation", async () => {
     await prepareTarget()
     commitStorageRoot(source, target, randomUUID())

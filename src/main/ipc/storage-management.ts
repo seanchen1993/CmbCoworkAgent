@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { join } from "node:path"
-import { getStorageControlDir, getStorageLocation } from "../storage-management/location"
+import { getStorageLocation } from "../storage-management/location"
 import { activeManagedStorageMoves } from "../storage-migration/managed-paths"
 
 export function registerStorageManagement(
@@ -127,12 +127,13 @@ export function registerStorageManagement(
       const { assertUpdateAllowsStorageMigration } = await import("../updater")
       await assertUpdateAllowsStorageMigration()
       const { scanStorageUsage, diskFreeBytes } = await import("../storage-usage")
-      const { assertSeparateStorageRoots, validateLocalStorageParent, exists } =
+      const { validateLocalStorageParent, exists } =
         await import("../storage-migration/filesystem")
       const parent = await validateLocalStorageParent(picked.filePaths[0])
       const root = getStorageLocation().root
       const target = join(parent, "CmbCoworkAgentData")
-      assertSeparateStorageRoots(root, target, getStorageControlDir())
+      const migration = await import("../storage-migration")
+      migration.assertMigrationTargetPlacement(root, target)
       if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
       const [report, free] = await Promise.all([
         scanStorageUsage(root, { migrationOnly: true }),
@@ -152,7 +153,6 @@ export function registerStorageManagement(
         ))
       )
         return
-      const migration = await import("../storage-migration")
       requireIdle("有任务正在运行，请稍后重试")
       const { getDb } = await import("../db")
       const { claimRunningMainDatabase } = await import("../db/native-sqlite-adapter")
