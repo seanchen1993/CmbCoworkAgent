@@ -11,6 +11,7 @@ import {
   isWithin
 } from "./storage-migration/filesystem"
 import { DATASET_MARKER } from "./storage-management/location"
+import { upgradeRegisteredWindowsHooks } from "./storage-management/windows-git-hooks"
 
 interface Route {
   queue: string
@@ -94,18 +95,15 @@ export async function beginStorageGitBarrier(source: string, target: string): Pr
   await mkdir(dir, { recursive: true })
   await withAdmissionClosed(dir, async () => {
     const old = await readRoute(dir)
-    if (old?.phase === "spool") {
-      if (old.source !== source || old.target !== target) throw new Error("Git 已有其他迁移待完成")
-      return
-    }
-    const helper = await optional(
-      readFile(join(source, "git-hooks", "cmbdevclaw-git-hook.cjs"), "utf8")
-    )
-    if (helper !== undefined && !helper.includes("// cmb-storage-router-v1")) {
-      throw new Error("外部 Git helper 尚未完成升级，请先启动应用并重试")
-    }
     const { datasetId } = JSON.parse(await readFile(join(source, DATASET_MARKER), "utf8"))
     if (!datasetId || (old && old.datasetId !== datasetId)) throw new Error("Git 数据集归属不匹配")
+    if (old?.phase === "spool" && (old.source !== source || old.target !== target))
+      throw new Error("Git 已有其他迁移待完成")
+    if (process.platform === "win32")
+      await upgradeRegisteredWindowsHooks(source, dir, datasetId, old?.roots ?? [], true)
+    if (old?.phase === "spool") {
+      return
+    }
     const queue = "queue-" + randomUUID()
     await createPrivateDataDirectory(join(dir, queue))
     // An in-place failure receipt can still be set when the ingress volume fills.
@@ -314,6 +312,8 @@ export async function finishStorageGitBarrier(
       throw new Error("迁移期间 Git 采集失败，请撤回到原目录并核对提交记录")
     }
     const queue = join(dir, old.queue)
+    if (process.platform === "win32" && authority !== old.source)
+      await upgradeRegisteredWindowsHooks(authority, dir, old.datasetId, old.roots)
     const retained = await replayQueue(
       queue,
       authority,

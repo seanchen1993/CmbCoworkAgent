@@ -15,6 +15,7 @@ import {
 } from "../storage-migration/git-history"
 import type { GitReplayEvidence } from "../storage-git-barrier"
 import { installGitHooks } from "./git-hook-service"
+import { buildHookWrapper, HOOK_NAMES } from "./git-hook-wrapper"
 
 const fixture = vi.hoisted(() => ({ root: "", control: "" }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => fixture.root }))
@@ -37,6 +38,104 @@ afterEach(async () => {
 describe.skipIf(process.platform !== "win32")(
   "standalone Git capture across storage migration",
   () => {
+    it.each(["fresh", "UAT"])(
+      "keeps %s wrappers capturing after both prior volumes disappear",
+      async (version) => {
+        temp = await mkdtemp(join(tmpdir(), "cmb-fixed-hook-"))
+        const source = join(temp, "C"),
+          next = join(temp, "D"),
+          final = join(temp, "E")
+        fixture.root = source
+        fixture.control = join(temp, "control")
+        const repo = join(temp, "O'Brien 外部仓库")
+        await Promise.all([mkdir(source), mkdir(repo)])
+        await writeFile(
+          join(source, ".cmb-storage-dataset-v1.json"),
+          JSON.stringify({
+            version: 1,
+            datasetId: "c98c6c28-a0ff-461c-a0da-a4f29cd7a457"
+          })
+        )
+        const terminal = { ...process.env }
+        delete terminal.CMB_COWORK_AGENT_HOME
+        const git = (...args: string[]) => exec("git", args, { cwd: repo, env: terminal })
+        await git("init", "-q")
+        await git("config", "user.name", "Storage fixture")
+        await git("config", "user.email", "fixture@example.org")
+        const hooks = join(repo, ".git", "hooks")
+        const user = '#!/bin/sh\necho ran >> "$(git rev-parse --git-dir)/user-runs"\n'
+        await writeFile(join(hooks, "pre-commit"), user, { mode: 0o755 })
+        await installGitHooks(repo)
+        const oldHelper = join(source, "git-hooks", "cmbdevclaw-git-hook.cjs")
+        if (version === "UAT") {
+          const shippedHelper = await readFile(
+            join(process.cwd(), "tests", "fixtures", "git-hooks", "uat-v1-helper.txt"), "utf8"
+          )
+          await writeFile(oldHelper, shippedHelper.replace(/\r\n/g, "\n"))
+          for (const hook of HOOK_NAMES) {
+            const path = join(hooks, hook)
+            await writeFile(path, buildHookWrapper(hook, path, oldHelper, "node"))
+          }
+          const post = join(hooks, "post-commit"),
+            original = await readFile(post, "utf8")
+          const customized = original + "echo custom\n"
+          await writeFile(post, customized)
+          await expect(beginStorageGitBarrier(source, next)).rejects.toThrow("已自定义")
+          expect(await readFile(post, "utf8")).toBe(customized)
+          const customProgram = "#!/bin/sh\necho local-post-commit\n"
+          await writeFile(post, customProgram)
+          await expect(beginStorageGitBarrier(source, next)).rejects.toThrow("已自定义")
+          expect(await readFile(post, "utf8")).toBe(customProgram)
+          expect(await readFile(join(hooks, "pre-commit.cmbdevclaw-user"), "utf8")).toBe(user)
+          await writeFile(post, original)
+        }
+        const capture = async (root: string, n: number) => {
+          await writeFile(join(repo, "code.ts"), "export const n = " + n)
+          await git("add", "code.ts")
+          await git("commit", "-qm", String(n))
+          const sha = (await git("rev-parse", "HEAD")).stdout.trim()
+          const events = join(root, "git-hooks", "events")
+          const [bucket] = await readdir(events)
+          const ready = join(events, bucket, "ready")
+          const snapshots = await Promise.all(
+            (await readdir(ready)).map(async (id) =>
+              JSON.parse(await readFile(join(ready, id, "meta.json"), "utf8"))
+            )
+          )
+          expect(snapshots.filter((meta) => meta.commitSha === sha)).toHaveLength(1)
+        }
+        await beginStorageGitBarrier(source, next)
+        await finishStorageGitBarrier(source) // Cancel with upgraded wrappers in place.
+        await capture(source, 1)
+        await beginStorageGitBarrier(source, next)
+        await cp(source, next, { recursive: true })
+        await finishStorageGitBarrier(next)
+        await rename(source, source + "-offline")
+        await capture(next, 2)
+        await beginStorageGitBarrier(next, final)
+        await finishStorageGitBarrier(next)
+        await capture(next, 3)
+        await beginStorageGitBarrier(next, final)
+        await cp(next, final, { recursive: true })
+        await finishStorageGitBarrier(final)
+        await rename(next, next + "-offline")
+        terminal.CMB_COWORK_AGENT_HOME = source
+        await capture(final, 4)
+        const remote = join(temp, "remote.git")
+        await git("init", "--bare", "-q", remote)
+        await git("push", remote, "HEAD:refs/heads/main")
+        const events = join(final, "git-hooks", "events")
+        const [bucket] = await readdir(events)
+        expect(await readdir(join(events, bucket, "push-intents"))).toHaveLength(1)
+        expect(
+          (await readFile(join(repo, ".git", "user-runs"), "utf8")).trim().split(/\r?\n/)
+        ).toHaveLength(4)
+        await expect(readdir(source)).rejects.toMatchObject({ code: "ENOENT" })
+        await expect(readdir(next)).rejects.toMatchObject({ code: "ENOENT" })
+      },
+      120_000
+    )
+
     it("keeps incomplete capture evidence and permits a return to the source", async () => {
       temp = await mkdtemp(join(tmpdir(), "cmb-incomplete-ingress-"))
       fixture.root = join(temp, "source")

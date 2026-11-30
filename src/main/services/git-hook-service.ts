@@ -1,13 +1,30 @@
+import { buildHookHelperScript } from "./git-hook-script"
+import {
+  CMBDEVCLAW_GIT_HOOK_VERSION,
+  HOOK_NAMES,
+  isManagedHook,
+  getUserHookPath,
+  shellQuote,
+  buildHookWrapper,
+  type HookName
+} from "./git-hook-wrapper"
+export { CMBDEVCLAW_GIT_HOOK_VERSION, CMBDEVCLAW_INTERNAL_GIT_ENV } from "./git-hook-wrapper"
+import { resolveGitPath, runGit, resolveGitContext, GIT_EXEC_TIMEOUT_MS } from "./git-hook-context"
 import { execFile } from "child_process"
 import { createHash, randomUUID } from "crypto"
 import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
-import { homedir } from "os"
 import { statSync } from "node:fs"
 import { utimes } from "node:fs/promises"
 import { getStorageLocation } from "../storage-management/location"
-import { hookRoutingDirectory, standaloneHookRouting } from "../storage-management/hook-routing"
+import { hookRoutingDirectory } from "../storage-management/hook-routing"
+import {
+  ensureFixedGitHelper,
+  exactWindowsWrapper,
+  helperName,
+  resemblesManagedWrapper
+} from "../storage-management/windows-git-hooks"
 import { withGitArchiveLock } from "../storage-usage/git-archive-lock"
-import { dirname, isAbsolute, join, relative, resolve as resolvePath } from "path"
+import { dirname, join, resolve as resolvePath } from "path"
 import { promisify } from "util"
 import {
   getRegisteredReposPath,
@@ -33,16 +50,6 @@ import { getRemoteRefsSignature } from "./git-refs"
 
 const execFileAsync = promisify(execFile)
 
-export const CMBDEVCLAW_GIT_HOOK_VERSION = 1
-export const CMBDEVCLAW_INTERNAL_GIT_ENV = "CMBDEVCLAW_INTERNAL_GIT"
-
-type HookName = "pre-commit" | "post-commit" | "pre-push"
-
-const HOOK_NAMES: HookName[] = ["pre-commit", "post-commit", "pre-push"]
-const HOOK_BEGIN_MARKER = "# CMBDevClaw hook begin"
-const HOOK_END_MARKER = "# CMBDevClaw hook end"
-const USER_HOOK_SUFFIX = ".cmbdevclaw-user"
-const GIT_EXEC_TIMEOUT_MS = 10_000
 const GIT_PUSH_CHECK_TIMEOUT_MS = 20_000
 const MAX_HOOK_EVENT_AGE_MS = 24 * 60 * 60 * 1000
 const PUSH_RECHECK_INTERVAL_MS = 30_000
@@ -84,12 +91,6 @@ export interface GitHookStatus {
   message?: string
   hooks: GitHookFileStatus[]
   error?: string
-}
-
-interface GitContext {
-  gitRoot: string
-  hookPaths: Record<HookName, string>
-  hasExternalHookPath: boolean
 }
 
 interface HookSnapshotFile {
@@ -199,8 +200,14 @@ function getGitHookBaseDir(): string {
   return join(getOpenworkDir(), "git-hooks")
 }
 
-function getHookHelperPath(): string {
-  return join(getGitHookBaseDir(), "cmbdevclaw-git-hook.cjs")
+function hookDeployment() {
+  const root = getOpenworkDir()
+  const location = process.platform === "win32" ? getStorageLocation() : undefined
+  const control =
+    location?.root === root && (location.source !== "environment" || location.datasetId)
+      ? hookRoutingDirectory()
+      : undefined
+  return { root, location, control, helper: join(control ?? join(root, "git-hooks"), helperName) }
 }
 
 function getHookEventsDir(): string {
@@ -335,83 +342,6 @@ async function disableRegisteredGitHookRepo(gitRoot: string): Promise<void> {
   })
 }
 
-async function runGit(
-  cwd: string,
-  args: string[],
-  options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv }
-): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, {
-    cwd,
-    encoding: "utf-8",
-    timeout: options?.timeoutMs ?? GIT_EXEC_TIMEOUT_MS,
-    maxBuffer: 20 * 1024 * 1024,
-    // 隐藏 Windows 控制台窗口，并禁止缺凭据时挂起等待终端输入。
-    windowsHide: true,
-    env: {
-      ...process.env,
-      GIT_LFS_SKIP_SMUDGE: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      ...(options?.env ?? {})
-    }
-  })
-  return stdout.trim()
-}
-
-function resolveGitPath(rawPath: string, cwd: string): string {
-  const trimmed = rawPath.trim().replace(/^"(.*)"$/, "$1")
-  if (trimmed === "~") return homedir()
-  if (trimmed.startsWith("~/")) return resolvePath(homedir(), trimmed.slice(2))
-  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)
-    ? trimmed
-    : resolvePath(cwd, trimmed)
-}
-
-function isPathInsideOrSame(parent: string, child: string): boolean {
-  const normalizedParent = resolvePath(parent)
-  const normalizedChild = resolvePath(child)
-  if (normalizePathForKey(normalizedParent) === normalizePathForKey(normalizedChild)) return true
-  const rel = relative(normalizedParent, normalizedChild)
-  return !!rel && !rel.startsWith("..") && !isAbsolute(rel)
-}
-
-async function resolveGitCommonDir(gitRoot: string): Promise<string> {
-  const rawPath = await runGit(gitRoot, ["rev-parse", "--git-common-dir"])
-  return resolveGitPath(rawPath, gitRoot)
-}
-
-async function resolveHookPath(
-  gitRoot: string,
-  gitCommonDir: string,
-  hook: HookName
-): Promise<{ path: string; isGitInternal: boolean }> {
-  const rawPath = await runGit(gitRoot, ["rev-parse", "--git-path", `hooks/${hook}`])
-  const hookPath = resolveGitPath(rawPath, gitRoot)
-  return {
-    path: hookPath,
-    isGitInternal: isPathInsideOrSame(gitCommonDir, hookPath)
-  }
-}
-
-async function resolveGitContext(workspacePath: string): Promise<GitContext | null> {
-  const workspace = workspacePath.trim()
-  if (!workspace) return null
-
-  try {
-    const gitRoot = await runGit(workspace, ["rev-parse", "--show-toplevel"])
-    const gitCommonDir = await resolveGitCommonDir(gitRoot)
-    const hookPaths = {} as Record<HookName, string>
-    let hasExternalHookPath = false
-    for (const hook of HOOK_NAMES) {
-      const resolved = await resolveHookPath(gitRoot, gitCommonDir, hook)
-      hookPaths[hook] = resolved.path
-      if (!resolved.isGitInternal) hasExternalHookPath = true
-    }
-    return { gitRoot, hookPaths, hasExternalHookPath }
-  } catch {
-    return null
-  }
-}
-
 // Lightweight git-root resolution for the hot sync path. Unlike resolveGitContext
 // it skips per-hook path resolution (syncGitHookEvents only needs the git root;
 // resolving the 3 hook paths costs ~6 extra `git` spawns per sweep). The result
@@ -446,14 +376,6 @@ function parseManagedHookVersion(content: string): number | undefined {
   if (!match) return undefined
   const version = Number.parseInt(match[1], 10)
   return Number.isFinite(version) ? version : undefined
-}
-
-function isManagedHook(content: string): boolean {
-  return content.includes(HOOK_BEGIN_MARKER) && content.includes(HOOK_END_MARKER)
-}
-
-function getUserHookPath(hookPath: string): string {
-  return `${hookPath}${USER_HOOK_SUFFIX}`
 }
 
 async function inspectHookFile(hook: HookName, hookPath: string): Promise<GitHookFileStatus> {
@@ -497,8 +419,11 @@ async function inspectHookFile(hook: HookName, hookPath: string): Promise<GitHoo
       }
     }
 
-    const helperPath = getHookHelperPath()
-    if (!content.includes(helperPath)) {
+    const deployment = hookDeployment()
+    const current = deployment.control
+      ? exactWindowsWrapper(content, hook, hookPath, [deployment.helper])
+      : content.includes(deployment.helper)
+    if (!current) {
       return {
         hook,
         path: hookPath,
@@ -624,389 +549,24 @@ export async function getGitHookStatus(workspacePath: string): Promise<GitHookSt
   }
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`
-}
-
-function buildHookWrapper(hook: HookName, hookPath: string, helperPath: string): string {
-  const userHookPath = getUserHookPath(hookPath)
-  const helper = shellQuote(helperPath)
-  const userHook = shellQuote(userHookPath)
-  const hookName = shellQuote(hook)
-  // Git for Windows can resolve an npm shell shim named node before the native runtime.
-  const nodeCommand = process.platform === "win32" ? "node.exe" : "node"
-
-  if (hook === "pre-push") {
-    return `#!/bin/sh
-${HOOK_BEGIN_MARKER}
-# CMBDevClaw hook version: ${CMBDEVCLAW_GIT_HOOK_VERSION}
-# hook: ${hook}
-# managed-by: CMBDevClaw
-CMBDEVCLAW_HOOK_HELPER=${helper}
-CMBDEVCLAW_USER_HOOK=${userHook}
-CMBDEVCLAW_PRE_PUSH_STDIN="\${TMPDIR:-/tmp}/cmbdevclaw-pre-push.$$"
-cat > "$CMBDEVCLAW_PRE_PUSH_STDIN"
-if [ -x "$CMBDEVCLAW_USER_HOOK" ]; then
-  "$CMBDEVCLAW_USER_HOOK" "$@" < "$CMBDEVCLAW_PRE_PUSH_STDIN"
-  CMBDEVCLAW_USER_STATUS=$?
-  if [ "$CMBDEVCLAW_USER_STATUS" -ne 0 ]; then
-    rm -f "$CMBDEVCLAW_PRE_PUSH_STDIN"
-    exit "$CMBDEVCLAW_USER_STATUS"
-  fi
-fi
-if [ "$${CMBDEVCLAW_INTERNAL_GIT_ENV}" != "1" ] && command -v ${nodeCommand} >/dev/null 2>&1; then
-  ${nodeCommand} "$CMBDEVCLAW_HOOK_HELPER" ${hookName} "$@" < "$CMBDEVCLAW_PRE_PUSH_STDIN" >/dev/null 2>&1 || true
-fi
-rm -f "$CMBDEVCLAW_PRE_PUSH_STDIN"
-exit 0
-${HOOK_END_MARKER}
-`
-  }
-
-  return `#!/bin/sh
-${HOOK_BEGIN_MARKER}
-# CMBDevClaw hook version: ${CMBDEVCLAW_GIT_HOOK_VERSION}
-# hook: ${hook}
-# managed-by: CMBDevClaw
-CMBDEVCLAW_HOOK_HELPER=${helper}
-CMBDEVCLAW_USER_HOOK=${userHook}
-if [ -x "$CMBDEVCLAW_USER_HOOK" ]; then
-  "$CMBDEVCLAW_USER_HOOK" "$@"
-  CMBDEVCLAW_USER_STATUS=$?
-  if [ "$CMBDEVCLAW_USER_STATUS" -ne 0 ]; then
-    exit "$CMBDEVCLAW_USER_STATUS"
-  fi
-fi
-if [ "$${CMBDEVCLAW_INTERNAL_GIT_ENV}" != "1" ] && command -v ${nodeCommand} >/dev/null 2>&1; then
-  ${nodeCommand} "$CMBDEVCLAW_HOOK_HELPER" ${hookName} "$@" >/dev/null 2>&1 || true
-fi
-exit 0
-${HOOK_END_MARKER}
-`
-}
-
-function buildHookHelperScript(): string {
-  const root = getOpenworkDir()
-  const location = process.platform === "win32" ? getStorageLocation() : undefined
-  const control = location?.source !== "environment" && location?.root === root
-    ? hookRoutingDirectory() : undefined
-  const info = control ? statSync(root, { bigint: true }) : undefined
-  const identity = info ? String(info.dev) + ":" + String(info.ino) : undefined
-  return `#!/usr/bin/env node
-/* eslint-disable no-console */
-const fs = require("fs")
-const os = require("os")
-const path = require("path")
-const crypto = require("crypto")
-const childProcess = require("child_process")
-
-${standaloneHookRouting(root, control, location?.datasetId, identity)}
-const CURRENT_SNAPSHOT_FILE = "cmbdevclaw-adoption-current"
-const STAGED_BLOB_MAX_BYTES = 8 * 1024 * 1024
-const CODE_EXTENSIONS = new Set([
-  "ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "svelte", "html", "css", "scss", "sass", "less",
-  "py", "go", "rs", "java", "kt", "scala", "rb", "php", "c", "cc", "cpp", "h", "hpp", "cs",
-  "swift", "m", "mm", "sh", "bash", "zsh", "sql", "lua", "r", "dart", "proto", "graphql",
-  "tf", "xml"
-  // NOTE: keep in sync with adoption-tracker.ts CODE_EXTENSIONS.
-  // yaml/yml and .properties are intentionally excluded (config/serialization churn).
-])
-const EXCLUDED_PATH_SEGMENTS = new Set(["node_modules", "dist", "build", "out", ".next", "__pycache__", "target", ".venv", "venv", ".git", "coverage"])
-const EXCLUDED_FILENAME_PATTERNS = [/package-lock\\.json$/i, /pnpm-lock\\.yaml$/i, /yarn\\.lock$/i, /\\.min\\.(js|css)$/i, /\\.map$/i]
-
-function ensureDir(dir) {
-  fs.mkdirSync(dir, { recursive: true })
-}
-
-function runGit(args, options = {}) {
-  return childProcess.execFileSync("git", args, {
-    cwd: options.cwd || process.cwd(),
-    encoding: options.encoding || "utf8",
-    maxBuffer: options.maxBuffer || 20 * 1024 * 1024,
-    windowsHide: true,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    stdio: options.stdio || ["ignore", "pipe", "ignore"]
-  })
-}
-
-function getGitRoot() {
-  return runGit(["rev-parse", "--show-toplevel"]).trim()
-}
-
-function getBranch(gitRoot) {
-  try {
-    const branch = runGit(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: gitRoot }).trim()
-    return branch && branch !== "HEAD" ? branch : ""
-  } catch {
-    return ""
-  }
-}
-
-function getGitPath(gitRoot, name) {
-  const raw = runGit(["rev-parse", "--git-path", name], { cwd: gitRoot }).trim()
-  return path.isAbsolute(raw) || /^[A-Za-z]:[\\\\/]/.test(raw) ? raw : path.resolve(gitRoot, raw)
-}
-
-// The repository's shared .git directory. For a linked worktree this points at
-// the MAIN checkout's .git, which survives \`git worktree remove\` — it is the
-// only handle the consumer has left once this worktree is deleted.
-function getGitCommonDir(gitRoot) {
-  try {
-    const raw = runGit(["rev-parse", "--git-common-dir"], { cwd: gitRoot }).trim()
-    if (!raw) return ""
-    return path.isAbsolute(raw) || /^[A-Za-z]:[\\\\/]/.test(raw) ? raw : path.resolve(gitRoot, raw)
-  } catch {
-    return ""
-  }
-}
-
-function getRemoteUrl(gitRoot) {
-  try {
-    return runGit(["remote", "get-url", "origin"], { cwd: gitRoot }).trim()
-  } catch {
-    return ""
-  }
-}
-
-// Committer date AND line counts in ONE call. This runs inside post-commit, so
-// the user is waiting on it — \`--format=%ct\` prints the timestamp on the first
-// line and the numstat rows follow, which saves a whole git spawn (~9ms) over
-// asking separately. Line counts cover the WHOLE commit, not just the code
-// files we snapshot, because they feed the event's filesChanged/insertions/
-// deletions and must match what \`git show --numstat\` reports.
-function getCommitMeta(gitRoot, sha) {
-  try {
-    const output = runGit(["show", "--format=%ct", "--numstat", sha], { cwd: gitRoot })
-    const lines = output.split("\\n")
-    const seconds = Number((lines[0] || "").trim())
-    let fileCount = 0
-    let additions = 0
-    let deletions = 0
-    for (const line of lines) {
-      // The timestamp and the blank separator have fewer than 3 fields, so the
-      // same guard that skips malformed rows skips them too.
-      const parts = line.trim().split("\\t")
-      if (parts.length < 3) continue
-      fileCount += 1
-      const added = Number.parseInt(parts[0], 10)
-      const deleted = Number.parseInt(parts[1], 10)
-      if (Number.isFinite(added)) additions += added
-      if (Number.isFinite(deleted)) deletions += deleted
-    }
-    return {
-      commitTimeMs: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined,
-      filesChanged: fileCount,
-      insertions: additions,
-      deletions: deletions
-    }
-  } catch {
-    return undefined
-  }
-}
-
-function repoKey(gitRoot) {
-  return crypto.createHash("sha1").update(gitRoot.trim().replace(/\\\\/g, "/").toLowerCase()).digest("hex")
-}
-
-function isCodeFile(filePath) {
-  const ext = path.extname(filePath).slice(1).toLowerCase()
-  if (!CODE_EXTENSIONS.has(ext)) return false
-  const normalized = filePath.replace(/\\\\/g, "/").toLowerCase()
-  const segments = normalized.split("/").filter(Boolean)
-  for (const segment of segments) {
-    if (EXCLUDED_PATH_SEGMENTS.has(segment)) return false
-  }
-  for (const pattern of EXCLUDED_FILENAME_PATTERNS) {
-    if (pattern.test(normalized)) return false
-  }
-  return true
-}
-
-function parseNameStatusZ(buffer) {
-  const tokens = buffer.toString("utf8").split("\\0").filter(Boolean)
-  const entries = []
-  for (let i = 0; i < tokens.length;) {
-    const status = tokens[i]
-    if (!status || !/^[ACDMRTU]/.test(status)) {
-      i += 1
-      continue
-    }
-    const isRenameOrCopy = status.startsWith("R") || status.startsWith("C")
-    const relPath = isRenameOrCopy ? tokens[i + 2] : tokens[i + 1]
-    i += isRenameOrCopy ? 3 : 2
-    if (relPath) entries.push({ status, relPath })
-  }
-  return entries
-}
-
-function capturePreCommit() {
-  const gitRoot = getGitRoot()
-  const key = repoKey(gitRoot)
-  const snapshotId = Date.now() + "-" + process.pid + "-" + crypto.randomBytes(4).toString("hex")
-  const pendingDir = path.join(EVENTS_DIR, key, "pending", snapshotId)
-  const filesDir = path.join(pendingDir, "files")
-  ensureDir(filesDir)
-
-  const raw = runGit(["-c", "core.quotepath=false", "diff", "--cached", "--name-status", "-z"], {
-    cwd: gitRoot,
-    encoding: "buffer",
-    maxBuffer: 4 * 1024 * 1024
-  })
-
-  const files = []
-  let blobIndex = 0
-  for (const entry of parseNameStatusZ(raw)) {
-    const absPath = path.resolve(gitRoot, entry.relPath)
-    if (!isCodeFile(absPath)) continue
-    if (entry.status === "D") {
-      files.push({ absPath, relPath: entry.relPath, status: entry.status, deleted: true })
-      continue
-    }
-    let stagedContent
-    try {
-      stagedContent = runGit(["show", ":" + entry.relPath], {
-        cwd: gitRoot,
-        encoding: "buffer",
-        maxBuffer: STAGED_BLOB_MAX_BYTES
-      })
-    } catch { continue } // Existing capture policy excludes oversized/unreadable git objects.
-    if (frozenEvents() && fs.statfsSync) {
-      const volume = fs.statfsSync(filesDir)
-      if (volume.bavail * volume.bsize < stagedContent.length + 32 * 1024 * 1024) throw new Error("Git ingress volume is full")
-    }
-    const blobFile = String(blobIndex).padStart(4, "0") + ".blob"
-    blobIndex += 1
-    fs.writeFileSync(path.join(filesDir, blobFile), stagedContent)
-    files.push({
-      absPath,
-      relPath: entry.relPath,
-      status: entry.status,
-      deleted: false,
-      blobFile: "files/" + blobFile
-    })
-  }
-
-  const meta = {
-    schemaVersion: 2,
-    snapshotId,
-    gitRoot,
-    gitCommonDir: getGitCommonDir(gitRoot),
-    branch: getBranch(gitRoot),
-    createdAt: new Date().toISOString(),
-    files
-  }
-  fs.writeFileSync(path.join(pendingDir, "meta.json"), JSON.stringify(meta, null, 2), "utf8")
-  fs.writeFileSync(getGitPath(gitRoot, CURRENT_SNAPSHOT_FILE), snapshotId, "utf8")
-}
-
-function promotePostCommit() {
-  const gitRoot = getGitRoot()
-  const key = repoKey(gitRoot)
-  const currentPath = getGitPath(gitRoot, CURRENT_SNAPSHOT_FILE)
-  if (!fs.existsSync(currentPath)) return
-  const snapshotId = fs.readFileSync(currentPath, "utf8").trim()
-  if (!/^\\d+-\\d+-[a-f\\d]{8}$/.test(snapshotId)) return
-
-  const pendingDir = path.join(EVENTS_DIR, key, "pending", snapshotId)
-  const readyDir = path.join(EVENTS_DIR, key, "ready", snapshotId)
-  const metaPath = path.join(pendingDir, "meta.json")
-  const frozen = frozenEvents()
-  if (!fs.existsSync(metaPath) && frozen) {
-    const original = path.join(frozen, key, "pending", snapshotId)
-    if (fs.existsSync(path.join(original, "meta.json"))) {
-      fs.mkdirSync(path.dirname(pendingDir), {recursive:true})
-      fs.cpSync(original, pendingDir, {recursive:true, force:false, errorOnExist:true})
-    }
-  }
-  if (!fs.existsSync(metaPath)) {
-    if (frozen) throw new Error("Missing pending snapshot during migration")
-    fs.rmSync(currentPath, { force: true })
-    return
-  }
-
-  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"))
-  meta.commitSha = runGit(["rev-parse", "HEAD"], { cwd: gitRoot }).trim()
-  meta.branch = meta.branch || getBranch(gitRoot)
-  meta.committedAt = new Date().toISOString()
-  // Everything below is captured HERE, while the working tree still exists,
-  // precisely so the consumer never has to come back to it. Three extra
-  // plumbing calls next to the rev-parse we already run.
-  meta.gitCommonDir = meta.gitCommonDir || getGitCommonDir(gitRoot)
-  meta.remoteUrl = getRemoteUrl(gitRoot)
-  const commitMeta = getCommitMeta(gitRoot, meta.commitSha)
-  if (commitMeta) {
-    if (commitMeta.commitTimeMs !== undefined) meta.commitTimeMs = commitMeta.commitTimeMs
-    meta.filesChanged = commitMeta.filesChanged
-    meta.insertions = commitMeta.insertions
-    meta.deletions = commitMeta.deletions
-  }
-  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), "utf8")
-  ensureDir(path.dirname(readyDir))
-  fs.renameSync(pendingDir, readyDir)
-  fs.rmSync(currentPath, { force: true })
-}
-
-function recordPrePush(argv) {
-  const gitRoot = getGitRoot()
-  const key = repoKey(gitRoot)
-  const id = Date.now() + "-" + process.pid + "-" + crypto.randomBytes(4).toString("hex")
-  const remoteName = argv[0] || ""
-  const remoteUrl = argv[1] || ""
-  const input = fs.readFileSync(0, "utf8")
-  const records = input
-    .split(/\\r?\\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split(/\\s+/)
-      return {
-        localRef: parts[0] || "",
-        localSha: parts[1] || "",
-        remoteRef: parts[2] || "",
-        remoteSha: parts[3] || ""
-      }
-    })
-    .filter((record) => /^[0-9a-f]{40}$/i.test(record.localSha || "") && !/^0{40}$/.test(record.localSha || ""))
-
-  if (records.length === 0) return
-  const dir = path.join(EVENTS_DIR, key, "push-intents")
-  ensureDir(dir)
-  fs.writeFileSync(path.join(dir, id + ".json"), JSON.stringify({
-    schemaVersion: 1,
-    id,
-    gitRoot,
-    remoteName,
-    remoteUrl,
-    createdAt: new Date().toISOString(),
-    attempts: 0,
-    records
-  }, null, 2), "utf8")
-}
-
-async function main() {
-  let release
-  try {
-    release = await admitWriter()
-    const command = process.argv[2]
-    if (command === "pre-commit") capturePreCommit()
-    else if (command === "post-commit") promotePostCommit()
-    else if (command === "pre-push") recordPrePush(process.argv.slice(3))
-  } catch {
-    markCaptureError()
-  } finally { if (release) release() }
-}
-
-main()
-`
-}
-
 /** Windows file locks (antivirus, a hook mid-read) surface as these. */
 const HELPER_WRITE_RETRY_CODES = ["EACCES", "EBUSY", "EPERM"]
 
 async function ensureHookHelper(): Promise<string> {
-  const helperPath = getHookHelperPath()
-  const script = buildHookHelperScript()
+  const { root, location, control } = hookDeployment()
+  const info = control ? statSync(root, { bigint: true }) : undefined
+  const script = buildHookHelperScript(
+    root,
+    control,
+    location?.datasetId,
+    info && String(info.dev) + ":" + String(info.ino)
+  )
+  const legacyPath = join(getGitHookBaseDir(), helperName)
+  await ensureLegacyHookHelper(legacyPath, script)
+  return control ? ensureFixedGitHelper(control, script) : legacyPath
+}
 
+async function ensureLegacyHookHelper(helperPath: string, script: string): Promise<string> {
   // Don't touch the file when it is already this build's. Every install and the
   // startup refresh land here, so on Windows — where replacing a file another
   // process holds open fails outright, and where a hook is executing this exact
@@ -1080,6 +640,14 @@ async function installOneHook(hook: HookName, hookPath: string, helperPath: stri
 
   if (await pathExists(hookPath)) {
     const content = await readFile(hookPath, "utf-8").catch(() => "")
+    const deployment = hookDeployment()
+    if (
+      deployment.control &&
+      resemblesManagedWrapper(content) &&
+      !exactWindowsWrapper(content, hook, hookPath, [helperPath, join(getGitHookBaseDir(), helperName)])
+    ) {
+      throw new Error("Git hook 已自定义，请先核对该入口：" + hookPath)
+    }
     if (!isManagedHook(content)) {
       const backupPath = await nextBackupPath(userHookPath)
       await rename(hookPath, backupPath)
@@ -1104,6 +672,7 @@ export async function installGitHooks(workspacePath: string): Promise<GitHookSta
   for (const hook of HOOK_NAMES) {
     await installOneHook(hook, context.hookPaths[hook], helperPath)
   }
+  if (hookDeployment().control) await registerGitHookRepo(context.gitRoot)
   return getGitHookStatus(workspacePath)
 }
 

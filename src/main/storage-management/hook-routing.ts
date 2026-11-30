@@ -77,6 +77,7 @@ async function admitWriter() {
     try { route = JSON.parse(fs.readFileSync(path.join(control, "route.json"), "utf8")) }
     catch (error) { if (error.code !== "ENOENT") throw error }
     const bound = route && route.roots.some(root => path.resolve(root).toLowerCase() === boundRoot.toLowerCase())
+    if (bound && initialId && initialId !== route.datasetId) throw new Error("Git storage dataset changed")
     if (bound && route.phase === "spool") {
       if (!/^queue-[a-f0-9-]{36}$/.test(route.queue)) throw new Error("Invalid Git ingress queue")
       EVENTS_DIR = path.join(control, route.queue)

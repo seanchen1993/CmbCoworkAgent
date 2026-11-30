@@ -32,6 +32,8 @@ try {
   await writeFile(meta, "{}")
   const protectedFile = join(profile, "git-hooks", "retained-ledger.json")
   await writeFile(protectedFile, "{}")
+  const fixtureUser = { sapId: "storage-fixture", ystId: "storage-fixture", userName: "Storage QA" }
+  await writeFile(join(profile, "userinfo-models.json"), JSON.stringify(fixtureUser))
   const old = new Date(Date.now() - 45 * 86400000)
   await utimes(meta, old, old)
   await utimes(snapshot, old, old)
@@ -39,12 +41,16 @@ try {
     executablePath: executable,
     args: [
       ...(packagedExecutable ? [] : [join(project, "out", "main", "index.js")]),
-      `--user-data-dir=${join(fixture, "electron")}`
+      `--user-data-dir=${join(fixture, "electron")}`,
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"
     ],
     cwd: project,
     env,
     timeout: 90000
   })
+  await app.context().route("**/cowork/login-info", (route) =>
+    route.fulfill({ json: { returnCode: "SUC0000", body: fixtureUser } })
+  )
   const page = await app.firstWindow({ timeout: 90000 })
   page.setDefaultTimeout(45000)
   await page.getByRole("button", { name: "自定义设置", exact: true }).click()

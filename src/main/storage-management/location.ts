@@ -409,6 +409,7 @@ function recoveryEvidence(): LocationRecord {
         "copying",
         "validating",
         "committing",
+        "cancelling",
         "completed",
         "released",
         "cancelled"

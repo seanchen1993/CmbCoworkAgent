@@ -160,6 +160,61 @@ describe("offline storage migration", () => {
     }
   }, 30000)
 
+  it("reclaims a verified staging copy before budgeting a validation retry", async () => {
+    await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在验证数据库")) throw new Error("interrupted validation")
+      })
+    ).rejects.toThrow("interrupted validation")
+    const stage = (await readdir(parent)).find((name) => name.startsWith(".cmb-migration-"))!
+    const copied = join(parent, stage, "payload", "logs", "main.log")
+    expect(await readFile(copied, "utf8")).toBe("old log")
+    const reserve = filesystem.reserveSpace
+    const check = vi
+      .spyOn(filesystem, "reserveSpace")
+      .mockImplementation(async (path, bytes, label) => {
+        if (path === state.control && (await filesystem.exists(copied))) {
+          throw new Error("insufficient space for two copies")
+        }
+        return reserve(path, bytes, label)
+      })
+    try {
+      await runPendingStorageMigration()
+      expect(await readFile(join(state.active, "logs", "main.log"), "utf8")).toBe("old log")
+      expect(state.active).not.toBe(state.source)
+    } finally {
+      check.mockRestore()
+    }
+  }, 60000)
+
+  it("resumes interrupted cancellation without publishing or stranding the selected target", async () => {
+    await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在提交")) throw new Error("interrupted publication")
+      })
+    ).rejects.toThrow("interrupted publication")
+    const stage = join(
+      parent,
+      (await readdir(parent)).find((name) => name.startsWith(".cmb-migration-"))!
+    )
+    const target = join(parent, "CmbCoworkAgentData")
+    await rename(join(stage, "payload"), target)
+    const unexpected = join(stage, "unrecognized-file")
+    await writeFile(unexpected, "preserve unknown input")
+    await expect(cancelStorageMigration()).rejects.toThrow()
+    expect(getStorageMigrationStatus().phase).toBe("cancelling")
+    expect(await readFile(unexpected, "utf8")).toBe("preserve unknown input")
+    expect(state.active).toBe(state.source)
+    await rm(unexpected)
+    await runPendingStorageMigration()
+    expect(getStorageMigrationStatus().phase).toBe("cancelled")
+    expect(await readdir(parent)).toEqual([])
+    await prepareStorageMigration(parent)
+    expect(getStorageMigrationStatus().phase).toBe("prepared")
+  }, 60000)
+
   it("retains the last checkpoint, attachment and changed database when their target proofs disappear", async () => {
     const shard = join("threads", "old-1.sqlite")
     await mkdir(join(state.source, "threads"))
@@ -202,6 +257,78 @@ describe("offline storage migration", () => {
     expect(await filesystem.exists(join(state.source, shard))).toBe(true)
     expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
   }, 30000)
+
+  it("preserves the complete retired database after a late writer commits to its WAL and dies", async () => {
+    const shards = join(state.source, "threads")
+    await mkdir(shards)
+    const path = join(shards, "late.sqlite")
+    const db = new DatabaseSync(path)
+    try {
+      db.exec(
+        "PRAGMA journal_mode=WAL; CREATE TABLE checkpoints(id INTEGER); INSERT INTO checkpoints VALUES(1)"
+      )
+    } finally {
+      db.close()
+    }
+    const mainBytes = await readFile(path)
+    const backup = join(shards, "backup.sqlite")
+    const journal = join(shards, "rollback.sqlite")
+    const nested = join(shards, "private.sqlite.bak", "unmanaged.sqlite")
+    await mkdir(dirname(nested))
+    await copyFile(path, nested)
+    await copyFile(path, backup)
+    await copyFile(path, journal)
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const writer = spawn(
+      process.execPath,
+      [
+        "--no-warnings",
+        "-e",
+        [
+          "const db = new (require('node:sqlite').DatabaseSync)(process.argv[1])",
+          "db.exec('PRAGMA wal_autocheckpoint=0; INSERT INTO checkpoints VALUES(2)')",
+          "process.stdout.write('committed')",
+          "setInterval(() => {}, 1000)"
+        ].join(";"),
+        path
+      ],
+      { windowsHide: true }
+    )
+    const finished = once(writer, "exit")
+    try {
+      const data = await Promise.race([
+        once(writer.stdout, "data"),
+        finished.then(() => {
+          throw new Error("SQLite writer exited before its commit")
+        })
+      ])
+      expect(data[0].toString()).toBe("committed")
+    } finally {
+      writer.kill("SIGKILL")
+      await finished
+    }
+    expect(await readFile(path)).toEqual(mainBytes)
+    expect((await stat(path + "-wal")).size).toBeGreaterThan(0)
+    await copyFile(backup, backup + ".bak")
+    await writeFile(journal + "-journal", "new rollback journal")
+    await releasePreviousStorage()
+    await releasePreviousStorage()
+    const recovered = new DatabaseSync(path, { readOnly: true })
+    try {
+      expect(recovered.prepare("SELECT id FROM checkpoints ORDER BY id").all()).toEqual([
+        { id: 1 },
+        { id: 2 }
+      ])
+    } finally {
+      recovered.close()
+    }
+    expect(await readFile(backup)).toEqual(mainBytes)
+    expect(await readFile(backup + ".bak")).toEqual(mainBytes)
+    expect(await readFile(journal)).toEqual(mainBytes)
+    expect(await readFile(journal + "-journal", "utf8")).toBe("new rollback journal")
+    expect(await readFile(nested)).toEqual(mainBytes)
+  }, 60000)
 
   it("retains the whole source when an empty well-formed database replaces the verified target", async () => {
     await prepareStorageMigration(parent)
