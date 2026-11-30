@@ -12,7 +12,7 @@ import { promisify } from "node:util"
 import { setTimeout as delay } from "node:timers/promises"
 import { _electron } from "playwright"
 import {
-  assertDocumentOpens, assertThreadOpens, createDocument, createTestThread, seedHistoricalReceipt,
+  assertDocumentOpens, assertThreadOpens, createDocument, createTestThread, digest,
   sourceSnapshot, storedImage
 } from "./storage-desktop-fixture.mjs"
 
@@ -97,7 +97,7 @@ try {
       'dialog.showOpenDialog = async (...args) => ({ canceled:false, filePaths:[args.at(-1).title === "选择附件" ? readFileSync(process.env.CMB_TEST_DOCUMENT_CHOICE, "utf8") : process.env.CMB_TEST_DEST] })',
       'dialog.showMessageBox = async (...args) => {',
       '  const o = args.at(-1); note("dialog", o.title+" "+o.message+" "+(o.detail||""))',
-      '  if (process.env.CMB_TEST_PHASE === "offline" && o.title === "数据存储恢复") {',
+      '  if (process.env.CMB_TEST_PHASE.startsWith("offline-") && o.title === "数据存储恢复") {',
       '    note("recovery", {detail:o.detail, buttons:o.buttons})',
       '    while (!existsSync(process.env.CMB_TEST_RETRY_SIGNAL)) await new Promise(resolve => setTimeout(resolve, 100))',
       '    note("retry"); return {response: o.buttons.indexOf("重试")}',
@@ -132,8 +132,8 @@ try {
     await closed
     desktop = undefined
   }
-  const add = async (page, root, label, color) => {
-    const thread = await createTestThread(page, fixture, label, color)
+  const add = async (page, root, label, color, deferMessage = false) => {
+    const thread = await createTestThread(page, fixture, label, color, deferMessage)
     thread.document = await createDocument(page, thread, root)
     return thread
   }
@@ -142,9 +142,13 @@ try {
     await assertDocumentOpens(page, thread, root, choiceFile)
   }
   let window = await open("seed")
-  const historical = await add(window, source, "历史附件", "#950101")
+  const historical = await add(window, source, "历史附件", "#950101", true)
   await quit()
-  seedHistoricalReceipt(source, historical)
+  await execute(process.execPath, [
+    "--import", "tsx", join(repo, "tests", "storage-sent-image-fixture.ts"),
+    source, historical.id, historical.messageId, historical.imageId, historical.filename, historical.text
+  ], { cwd: repo, env, windowsHide: true, timeout: 90000 })
+  historical.text += '\n\n<attachment filename="' + historical.filename + '" media="image" slot="0" />'
   window = await open("old-desktop")
   await check(window, source, historical, true)
   const phaseDone = desktop.waitForEvent("close", { timeout: 90000 })
@@ -209,64 +213,117 @@ try {
       await rename(target + ".test-offline", target)
     }
   }
-  const offlineEvents = async () => {
-    const lines = (await readFile(report, "utf8")).trim().split("\n")
-    return lines.map(line => JSON.parse(line)).filter(([phase]) => phase === "offline")
-  }
-  await volumeAction("Dismount")
-  let offlineRun
-  try {
-    await assert.rejects(access(imagePath ? targetDrive : target), { code: "ENOENT" })
-    await access(join(source, "cmbcoworkagent.sqlite"))
-    offlineRun = execute(electron, args, {
-      cwd: fixture, env: { ...env, CMB_TEST_PHASE: "offline" }, windowsHide: true, timeout: 150000
-    })
-    // Poll for the actual production recovery dialog while the complete source copy is available.
-    const waitForRecovery = async () => {
-      const until = Date.now() + 90000
-      for (;;) {
-        const events = await offlineEvents()
-        assert.ok(!events.some(([, event]) => event === "browser-window"))
-        const recovery = events.find(([, event]) => event === "recovery")
-        if (recovery) {
-          assert.ok(recovery[2].detail.includes(target))
-          assert.ok(recovery[2].buttons.includes("重试"))
-          return
+  const recoverAfterOutage = async kind => {
+    const phase = "offline-" + kind
+    const signal = retrySignal + "-" + kind
+    const offlineEvents = async () => {
+      const lines = (await readFile(report, "utf8")).trim().split("\n")
+      return lines.map(line => JSON.parse(line)).filter(([name]) => name === phase)
+    }
+    let running
+    if (desktop) {
+      const identity = await desktop.evaluate(({ app }) => ({ pid: process.pid, profile: app.getPath("userData") }))
+      assert.equal(identity.profile, profile)
+      running = { pid: identity.pid, exited: false, termination: "exited on device loss" }
+      running.closed = new Promise(resolve => desktop.once("close", () => {
+        running.exited = true
+        resolve()
+      }))
+    }
+    await volumeAction("Dismount")
+    let offlineRun
+    try {
+      const unreachable = imagePath ? targetDrive : target
+      await assert.rejects(access(unreachable), { code: "ENOENT" })
+      await access(join(source, "cmbcoworkagent.sqlite"))
+      if (running) {
+        // Data checked before removal was already committed in a previous process. Give the
+        // disconnected desktop one turn to react and check it hasn't written back to C:.
+        await delay(1000)
+        assert.equal(await sourceSnapshot(source), originalSnapshot)
+        if (!running.exited) {
+          try {
+            process.kill(running.pid, "SIGKILL")
+            running.termination = "test terminated disconnected Electron main process"
+          } catch (error) {
+            if (error.code !== "ESRCH") throw error
+          }
         }
-        assert.ok(Date.now() < until, "Timed out waiting for target-offline recovery")
-        await delay(200)
+        const timeout = AbortSignal.timeout(30000)
+        await Promise.race([running.closed, new Promise((_, reject) => {
+          timeout.addEventListener("abort", () => reject(new Error("Disconnected Electron did not exit")), { once: true })
+        })])
+        desktop = undefined
+        await assert.rejects(access(unreachable), { code: "ENOENT" })
+      }
+      offlineRun = execute(electron, args, {
+        cwd: fixture, env: { ...env, CMB_TEST_PHASE: phase, CMB_TEST_RETRY_SIGNAL: signal },
+        windowsHide: true, timeout: 150000
+      })
+      // Verify the production recovery dialog while the complete retired source is available.
+      const waitForRecovery = async () => {
+        const until = Date.now() + 90000
+        for (;;) {
+          const events = await offlineEvents()
+          assert.ok(!events.some(([, event]) => event === "browser-window"))
+          const recovery = events.find(([, event]) => event === "recovery")
+          if (recovery) {
+            assert.ok(recovery[2].detail.includes(target))
+            assert.ok(recovery[2].buttons.includes("重试"))
+            return
+          }
+          assert.ok(Date.now() < until, "Timed out waiting for target-offline recovery")
+          await delay(200)
+        }
+      }
+      await Promise.race([waitForRecovery(), offlineRun.then(() => {
+        throw new Error("Desktop exited before recovery")
+      })])
+      assert.equal(await sourceSnapshot(source), originalSnapshot)
+      assert.equal(await readFile(location, "utf8"), locator)
+    } finally {
+      try {
+        await volumeAction("Remount")
+      } finally {
+        await writeFile(signal, "retry")
+        if (offlineRun) await offlineRun
       }
     }
-    await Promise.race([waitForRecovery(), offlineRun.then(() => {
-      throw new Error("Desktop exited before recovery")
-    })])
-    assert.equal(await sourceSnapshot(source), originalSnapshot)
+    const events = (await offlineEvents()).map(([, name]) => name)
+    assert.deepEqual(events, ["dialog", "recovery", "retry", "relaunch"])
+    assert.equal(await device(targetParent), targetDevice)
     assert.equal(await readFile(location, "utf8"), locator)
-  } finally {
-    try {
-      await volumeAction("Remount")
-    } finally {
-      await writeFile(retrySignal, "retry")
-      if (offlineRun) await offlineRun
-    }
+    return { recovery: events, termination: running?.termination }
   }
-  const events = await offlineEvents()
-  assert.deepEqual(events.map(([, event]) => event), ["dialog", "recovery", "retry", "relaunch"])
-  assert.equal(await device(targetParent), targetDevice)
-  assert.equal(await readFile(location, "utf8"), locator)
+
+  const cold = await recoverAfterOutage("cold")
   window = await open("recovered-desktop")
   assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
   await check(window, target, historical, true)
   await check(window, target, beforeDisconnect)
   const afterReconnect = await add(window, target, "恢复后附件", "#075a24")
   await quit()
-  window = await open("final-restart")
+  const all = [historical, beforeDisconnect, afterReconnect]
+  window = await open("restart-after-cold-recovery")
   await check(window, target, afterReconnect)
+  let runningOutage
+  if (imagePath) {
+    await check(window, target, historical, true)
+    await check(window, target, beforeDisconnect)
+    runningOutage = await recoverAfterOutage("running")
+    window = await open("restart-after-running-outage")
+    assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
+    for (const item of all) await check(window, target, item, item === historical)
+    const afterRunningOutage = await add(window, target, "运行中掉线恢复后", "#6a357a")
+    all.push(afterRunningOutage)
+    await quit()
+    window = await open("final-restart")
+    await check(window, target, afterRunningOutage)
+  }
   await quit()
 
   const finalSnapshot = await sourceSnapshot(source)
   assert.equal(finalSnapshot, originalSnapshot, "The retired source tree was modified")
-  const all = [historical, beforeDisconnect, afterReconnect]
   for (const item of all) {
     const image = await storedImage(target, item)
     if (item !== historical) {
@@ -274,9 +331,23 @@ try {
       await assert.rejects(access(join(source, item.document.directory)), { code: "ENOENT" })
     }
   }
+  let sourceRequestDigest
   for (const dir of [source, target]) {
     const db = new DatabaseSync(join(dir, "cmbcoworkagent.sqlite"), { readOnly: true })
     try {
+      const row = db.prepare("SELECT request_digest, images_json FROM chat_image_messages WHERE thread_id=? AND message_id=?")
+        .get(historical.id, historical.messageId)
+      const receipt = JSON.parse(row.images_json)
+      assert.equal(receipt.phase, "succeeded")
+      assert.equal(receipt.preparedText, historical.text)
+      assert.deepEqual(receipt.images, [{ id: historical.imageId, slot: 0, filename: historical.filename }])
+      const expectedDigest = "v3:" + digest(JSON.stringify([
+        historical.text, [[historical.imageId, 0, historical.filename]], null, null,
+        false, false, receipt.scope.workspace, receipt.scope.incarnation
+      ]))
+      assert.equal(row.request_digest, expectedDigest)
+      if (dir === source) sourceRequestDigest = row.request_digest
+      else assert.equal(row.request_digest, sourceRequestDigest)
       for (const thread of all) {
         const present = dir === target || thread === historical
         assert.equal(!!db.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(thread.id), present)
@@ -290,8 +361,9 @@ try {
   const evidence = {
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
     historicalDataOpenedWithEntireOldRootUnavailable: true,
+    sentImageStatus: "succeeded", sentImageRequestDigest: sourceRequestDigest,
     outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
-    recovery: events.map(([, event]) => event), sourceTreeBefore: originalSnapshot,
+    recovery: cold.recovery, runningOutage, sourceTreeBefore: originalSnapshot,
     sourceTreeAfter: finalSnapshot,
     threads: all.map(item => ({
       id: item.id, messageId: item.messageId, imageSha256: item.attachmentSha256,

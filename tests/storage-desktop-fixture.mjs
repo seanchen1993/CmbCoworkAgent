@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { readFile, readdir, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, sep } from "node:path"
-import { DatabaseSync } from "node:sqlite"
 
 export const digest = bytes => createHash("sha256").update(bytes).digest("hex")
 
@@ -27,8 +26,8 @@ export async function sourceSnapshot(root) {
   return digest(JSON.stringify(entries))
 }
 
-export async function createTestThread(window, workspace, label, color) {
-  const result = await window.evaluate(async ({ workspace, label, color }) => {
+export async function createTestThread(window, workspace, label, color, deferMessage) {
+  const result = await window.evaluate(async ({ workspace, label, color, deferMessage }) => {
     const thread = await window.api.threads.create({ workspacePath: workspace })
     const id = thread.thread_id ?? thread.id
     const messageId = crypto.randomUUID()
@@ -49,51 +48,35 @@ export async function createTestThread(window, workspace, label, color) {
     const preview = await window.api.file.readDraftChatImage({
       threadId: id, workspacePath: workspace, imageId
     })
-    await window.api.threads.appendMessages(id, [{
-      id: messageId, role: "user", content: text, created_at: new Date()
-    }])
+    if (!deferMessage) {
+      await window.api.threads.appendMessages(id, [{
+        id: messageId, role: "user", content: text, created_at: new Date()
+      }])
+    }
     return { id, workspace, text, imageId, filename, messageId, preview }
-  }, { workspace, label, color })
+  }, { workspace, label, color, deferMessage })
   assert.match(result.preview, /^data:image\/webp;base64,/)
   const { preview, ...thread } = result
   return { ...thread, attachmentSha256: digest(Buffer.from(preview.split(",")[1], "base64")) }
 }
 
-// Supply a previously sent message fixture without a provider account. Its thread, transcript,
-// image import and WebP bytes were created via the normal desktop APIs. Only its existing
-// sent-message receipt is seeded, while the business process is closed.
-export function seedHistoricalReceipt(source, thread) {
-  const db = new DatabaseSync(join(source, "cmbcoworkagent.sqlite"))
-  try {
-    const images = [{ id: thread.imageId, filename: thread.filename, slot: 0 }]
-    const { workspace_key } = db.prepare("SELECT workspace_key FROM chat_image_input_owners WHERE thread_id=? AND asset_id=?")
-      .get(thread.id, thread.imageId)
-    const metadata = db.prepare("SELECT metadata FROM threads WHERE thread_id=?").get(thread.id).metadata
-    const scope = { workspace: workspace_key, incarnation: "uuid:" + JSON.parse(metadata).cmb_thread_incarnation }
-    const fingerprint = [thread.text, [[thread.imageId, 0, thread.filename]], null, null,
-      false, false, scope.workspace, scope.incarnation]
-    const receipt = { images, phase: "completed", submissionId: thread.messageId, scope }
-    db.prepare("INSERT INTO chat_image_messages(thread_id,message_id,request_digest,images_json) VALUES(?,?,?,?)")
-      .run(thread.id, thread.messageId, "v3:" + digest(JSON.stringify(fingerprint)), JSON.stringify(receipt))
-    db.prepare("DELETE FROM chat_image_input_owners WHERE thread_id=? AND asset_id=?")
-      .run(thread.id, thread.imageId)
-  } finally {
-    db.close()
-  }
-}
-
 export async function assertThreadOpens(window, thread, sent = false) {
   const observation = await window.evaluate(async ({ thread, sent }) => {
     const row = await window.api.threads.get(thread.id)
-    const messages = await window.api.threads.getMessages(thread.id)
+    const { messages } = await window.api.threads.getMessagesPage(thread.id)
     const message = messages.find(item => item.id === thread.messageId)
     const request = { threadId: thread.id, workspacePath: thread.workspace }
     let preview
     if (sent) {
-      const images = await window.api.file.readMessageChatImages({
+      const statusRequest = {
         ...request, incarnation: "uuid:" + row.metadata.cmb_thread_incarnation,
         messageId: thread.messageId
-      })
+      }
+      if (message?.hasChatImages !== true ||
+        await window.api.file.chatImageSubmissionStatus(statusRequest) !== "succeeded") {
+        throw new Error("Desktop history did not report a successfully sent image")
+      }
+      const images = await window.api.file.readMessageChatImages(statusRequest)
       if (images.length !== 1 || images[0].filename !== thread.filename) {
         throw new Error("History returned the wrong sent attachment")
       }
