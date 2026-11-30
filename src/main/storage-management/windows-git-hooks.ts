@@ -205,12 +205,16 @@ const preservationReceipt = "preserved-hooks.json"
 export async function hasPreservedWindowsHooks(
   control: string,
   datasetId: string,
-  gitRoot: string
+  gitRoot: string,
+  hookDir: string
 ): Promise<boolean> {
   const raw = await regularText(join(control, preservationReceipt))
   if (raw === undefined) return false
   const receipt = JSON.parse(raw)
-  return receipt.datasetId === datasetId && receipt.repos.includes(gitHookRepoKey(gitRoot))
+  if (receipt.datasetId !== datasetId) return false
+  return receipt.hookDirs
+    ? receipt.hookDirs.includes(gitHookRepoKey(resolve(hookDir)))
+    : receipt.repos.includes(gitHookRepoKey(gitRoot))
 }
 
 /** Called with external capture admission closed, before copying or committing. Registry rows
@@ -225,7 +229,7 @@ export async function upgradeRegisteredWindowsHooks(
   const fixed = await ensureFixedGitHelper(control, script)
   const raw = await regularText(join(source, "git-hooks", "repos.json"))
   const preserved = new Set<string>()
-  const preservedRepos = new Set<string>()
+  const preservedHookDirs = new Set<string>()
   const repos: unknown = raw === undefined ? [] : JSON.parse(raw)
   if (!Array.isArray(repos)) throw new Error("Git hook 仓库登记表无法验证")
   const helpers = [
@@ -252,7 +256,7 @@ export async function upgradeRegisteredWindowsHooks(
           isWithin(context.gitCommonDir, path) &&
           exactWindowsWrapper(text, hook, path, helpers)
         if (!owned) {
-          if (!relative(active, path)) preservedRepos.add(gitHookRepoKey(row.gitRoot))
+          preservedHookDirs.add(gitHookRepoKey(dirname(path)))
           if (text === null || (text && resemblesManagedWrapper(text))) preserved.add(path)
           continue
         }
@@ -271,11 +275,11 @@ export async function upgradeRegisteredWindowsHooks(
       }
     }
   }
-  // Retain intentional gaps across cancellation, retry and publication. A repository first
-  // registered after the move can still retry an incomplete automatic installation.
+  // Linked worktrees can share a hook directory before they share any registry history.
+  // Preserve the directory that owns these entries when another checkout first uses it.
   await writeJsonAtomic(join(control, preservationReceipt), {
     datasetId,
-    repos: [...preservedRepos]
+    hookDirs: [...preservedHookDirs]
   })
   return [...preserved]
 }

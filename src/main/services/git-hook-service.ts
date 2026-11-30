@@ -304,15 +304,13 @@ async function updateRegisteredRepos(
   await run
 }
 
-async function registerGitHookRepo(gitRoot: string): Promise<boolean> {
+async function registerGitHookRepo(gitRoot: string): Promise<void> {
   const normalizedRoot = resolvePath(gitRoot)
   const key = normalizePathForKey(normalizedRoot)
   const now = nowIsoLocal()
-  let alreadyRegistered = false
   await updateRegisteredRepos((repos) => {
     const existingIndex = repos.findIndex((repo) => normalizePathForKey(repo.gitRoot) === key)
     if (existingIndex >= 0) {
-      alreadyRegistered = repos[existingIndex].enabled
       repos[existingIndex] = {
         ...repos[existingIndex],
         gitRoot: normalizedRoot,
@@ -330,7 +328,6 @@ async function registerGitHookRepo(gitRoot: string): Promise<boolean> {
       })
     }
   })
-  return alreadyRegistered
 }
 
 async function disableRegisteredGitHookRepo(gitRoot: string): Promise<void> {
@@ -765,14 +762,16 @@ async function autoInstallGitHooksForRoot(gitRoot: string): Promise<void> {
     // husky/lefthook setup, a `modified`/`error` hook state, etc.). Without this,
     // the reconciler's coverage set would silently re-depend on hook installation.
     if (status.state !== "not_git") {
-      const known = await registerGitHookRepo(normalizedRoot)
+      await registerGitHookRepo(normalizedRoot)
       scheduleGitHookEventSync(normalizedRoot, 100)
       // A migrated registration may intentionally contain only user hooks or no
       // hooks at all. An ordinary edit must not silently reinstall those entries.
-      if (known && status.canInstall && !status.installed) {
+      if (status.hookDir && status.canInstall && !status.installed) {
         const { control, location } = hookDeployment()
-        if (control && location?.datasetId &&
-            await hasPreservedWindowsHooks(control, location.datasetId, normalizedRoot)) return
+        if (
+          control && location?.datasetId &&
+          await hasPreservedWindowsHooks(control, location.datasetId, normalizedRoot, status.hookDir)
+        ) return
       }
     }
 

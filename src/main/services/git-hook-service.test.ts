@@ -35,10 +35,11 @@ import {
 } from "fs"
 import { readFile, readdir, rename, stat } from "fs/promises"
 import { tmpdir } from "os"
-import { join } from "path"
+import { dirname, join } from "path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import * as storageLocation from "../storage-management/location"
 import * as routing from "../storage-management/hook-routing"
+import * as windowsHooks from "../storage-management/windows-git-hooks"
 import { gitHookRepoKey } from "./git-hook-context"
 
 const openworkDir = mkdtempSync(join(tmpdir(), "cmbdevclaw-hook-test-"))
@@ -949,6 +950,48 @@ describe("custom Git hook ownership", { timeout: 60_000 }, () => {
     } finally {
       location.mockRestore()
       dir.mockRestore()
+    }
+  })
+
+  it.runIf(process.platform === "win32")("preserves shared hooks when auto-install first sees a linked worktree", async () => {
+    const { repoRoot } = makeRepo()
+    const { repoRoot: unrelated } = makeRepo()
+    const linked = join(mkdtempSync(join(tmpdir(), "cmb-linked-hook-")), "worktree")
+    tempRoots.push(dirname(linked))
+    const datasetId = "daf19be7-ee70-4250-ae1a-c93fc9b69f58"
+    const control = join(openworkDir, "linked-control")
+    const location = vi.spyOn(storageLocation, "getStorageLocation").mockReturnValue({
+      root: openworkDir, source: "selection", datasetId, generation: 1, allowLegacyHomeReads: false
+    })
+    const route = vi.spyOn(routing, "hookRoutingDirectory").mockReturnValue(control)
+    const decision = vi.spyOn(windowsHooks, "hasPreservedWindowsHooks")
+    try {
+      await installGitHooks(repoRoot)
+      const hooks = join(repoRoot, ".git", "hooks")
+      const active = join(hooks, "pre-commit")
+      const removed = join(hooks, "pre-push")
+      const custom = "#!/bin/sh\nexit 29\n"
+      writeFileSync(active, custom)
+      rmSync(removed)
+      const registry = join(openworkDir, "git-hooks", "repos.json")
+      writeFileSync(registry, JSON.stringify([{ gitRoot: repoRoot, enabled: true }]))
+      await windowsHooks.upgradeRegisteredWindowsHooks(openworkDir, control, datasetId, [])
+      git(repoRoot, "worktree", "add", "-q", "--detach", linked, "HEAD")
+      scheduleAutoInstallGitHooksForPath(linked, "a.ts")
+      await vi.waitFor(() => expect(decision).toHaveBeenCalled(), { timeout: 15_000 })
+      expect(await decision.mock.results[0].value).toBe(true)
+      expect(gitHookRepoKey(decision.mock.calls[0][2])).toBe(gitHookRepoKey(linked))
+      expect(gitHookRepoKey(decision.mock.calls[0][3])).toBe(gitHookRepoKey(hooks))
+      expect(readFileSync(active, "utf8")).toBe(custom)
+      expect(existsSync(removed)).toBe(false)
+      expect(existsSync(active + ".cmbdevclaw-user")).toBe(false)
+      scheduleAutoInstallGitHooksForPath(unrelated, "a.ts")
+      await vi.waitFor(() => expect(existsSync(join(unrelated, ".git", "hooks", "pre-push")))
+        .toBe(true), { timeout: 15_000 })
+    } finally {
+      decision.mockRestore()
+      route.mockRestore()
+      location.mockRestore()
     }
   })
 

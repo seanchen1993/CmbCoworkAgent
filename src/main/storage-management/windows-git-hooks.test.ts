@@ -49,9 +49,13 @@ it("upgrades a CRLF wrapper while preserving shared hooks, linked files and abse
   for (let attempt = 0; attempt < 2; attempt++) {
     const preserved = await upgradeRegisteredWindowsHooks(source, control, "dataset", [])
     expect(preserved.sort()).toEqual([linked, external, delegate].sort())
-    expect(await hasPreservedWindowsHooks(control, "dataset", repo)).toBe(true)
-    expect(await hasPreservedWindowsHooks(control, "other-dataset", repo)).toBe(false)
-    expect(await hasPreservedWindowsHooks(control, "dataset", join(temp, "new-repo"))).toBe(false)
+    expect(await hasPreservedWindowsHooks(control, "dataset", repo, shared)).toBe(true)
+    expect(await hasPreservedWindowsHooks(control, "other-dataset", repo, shared)).toBe(false)
+    expect(await hasPreservedWindowsHooks(control, "dataset", join(temp, "new-repo"), shared))
+      .toBe(true)
+    expect(await hasPreservedWindowsHooks(control, "dataset", repo, hooks)).toBe(true)
+    expect(await hasPreservedWindowsHooks(control, "dataset", repo, join(temp, "other-hooks")))
+      .toBe(false)
     expect(await readFile(delegate, "utf8")).toBe(userText)
     expect(await readFile(pre, "utf8")).toBe(
       buildHookWrapper("pre-commit", pre, fixed).replaceAll("\n", "\r\n")
