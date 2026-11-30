@@ -142,6 +142,7 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
 }
 
 export interface FileEntry {
+  readOnly?: true
   name: string
   id: string
   size: number
@@ -192,11 +193,31 @@ export async function hashStableFile(
       size: Number(before.size),
       modified: Number(before.mtimeNs) / 1e9,
       changed: String(before.ctimeNs),
-      hash: hash.digest("hex")
+      hash: hash.digest("hex"),
+      ...(process.platform === "win32" && !(before.mode & 0o200n) && { readOnly: true as const })
     }
   } finally {
     await handle.close()
   }
+}
+
+/** Run after all offline conversions and renames. Change only privately copied files.
+ * The read handle pins the same inode while the Windows ReadOnly bit is set. */
+export async function restoreReadOnlyFiles(root: string, names: string[], signal?: AbortSignal) {
+  await boundedFiles(names, async (name) => {
+    signal?.throwIfAborted()
+    const path = join(root, name)
+    if (!isWithin(root, path) || relative(path, await realpath(path)))
+      throw new Error("只读文件不在已验证的暂存目录：" + name)
+    const handle = await open(path, "r")
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error("无法确认只读副本归属：" + name)
+      await handle.chmod(0o444)
+    } finally {
+      await handle.close()
+    }
+  })
 }
 
 export async function scanStorageTree(

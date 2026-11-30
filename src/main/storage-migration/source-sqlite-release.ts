@@ -124,12 +124,15 @@ export async function releaseSourceSqliteFamily(
 
   const verify = async (directory: string, name: string): Promise<FileEntry | undefined> => {
     const file = expected.get(name)
-    if (!file) return undefined
+    if (!file || file.readOnly) return undefined
     if (await inspection.mustPreserve(join(directory, name))) return undefined
     const data = await hashStableFile(root, relative(root, join(directory, name)))
     // Returning a previously staged inode changes ctime. Its contents, last write
     // and persistent file identity are still exactly the migration snapshot.
-    return data.id === file.id && data.hash === file.hash && data.modified === file.modified
+    return !data.readOnly &&
+      data.id === file.id &&
+      data.hash === file.hash &&
+      data.modified === file.modified
       ? data
       : undefined
   }

@@ -6,6 +6,8 @@ import { once } from "node:events"
 import { monitorEventLoopDelay, performance } from "node:perf_hooks"
 import { parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import {
+  appendFile,
+  chmod,
   copyFile,
   mkdtemp,
   mkdir,
@@ -139,6 +141,127 @@ afterEach(async () => {
 })
 
 describe("offline storage migration", () => {
+  it.runIf(process.platform === "win32")(
+    "restores NTFS ReadOnly after converting SQLite, JSON and renamed Git archives",
+    async () => {
+      const { gitHookRepoKey } = await import("../services/git-hook-context")
+      const workspace = join("project-workspaces", "example")
+      const gitObject = join(workspace, ".git", "objects", "ab", "object")
+      const backup = "cmbcoworkagent.sqlite.bak"
+      const settings = "settings.json"
+      const archive = (root: string) =>
+        join(
+          "git-hooks",
+          "events",
+          gitHookRepoKey(join(root, workspace)),
+          "skipped",
+          "1-1-aabbccdd",
+          "meta.json"
+        )
+      await mkdir(dirname(join(state.source, gitObject)), { recursive: true })
+      await mkdir(dirname(join(state.source, archive(state.source))), { recursive: true })
+      await writeFile(join(state.source, gitObject), "immutable")
+      await writeFile(
+        join(state.source, archive(state.source)),
+        JSON.stringify({ gitRoot: join(state.source, workspace) })
+      )
+      await writeFile(
+        join(state.source, settings),
+        JSON.stringify({ workspacePath: join(state.source, workspace) })
+      )
+      await copyFile(join(state.source, "cmbcoworkagent.sqlite"), join(state.source, backup))
+      for (const name of [gitObject, settings, backup, archive(state.source)])
+        await chmod(join(state.source, name), 0o444)
+      await prepareStorageMigration(parent)
+      state.flushHook = async () => {
+        throw new Error("interrupted after switch")
+      }
+      await expect(runPendingStorageMigration()).rejects.toThrow("interrupted after switch")
+      state.flushHook = undefined
+      const activeArchive = join(state.active, archive(state.active))
+      await chmod(activeArchive, 0o600)
+      await expect(runPendingStorageMigration()).rejects.toThrow("Git 历史缺失或改变")
+      await chmod(activeArchive, 0o444)
+      await runPendingStorageMigration()
+      expect(JSON.parse(await readFile(join(state.active, settings), "utf8")).workspacePath).toBe(
+        join(state.active, workspace)
+      )
+      for (const name of [gitObject, settings, backup, archive(state.active)])
+        await expect(appendFile(join(state.active, name), "x")).rejects.toMatchObject({
+          code: "EPERM"
+        })
+      await releasePreviousStorage()
+      for (const name of [gitObject, settings, backup, archive(state.source)])
+        await expect(appendFile(join(state.source, name), "x")).rejects.toMatchObject({
+          code: "EPERM"
+        })
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "catches a target-only NTFS ReadOnly change during publication and cancels a protected payload",
+    async () => {
+      const write = filesystem.writeJsonAtomic
+      const protectedName = "private-note.txt"
+      await chmod(join(state.source, protectedName), 0o444)
+      await prepareStorageMigration(parent)
+      let stage = ""
+      const watch = vi.spyOn(filesystem, "writeJsonAtomic").mockImplementation(async (p, value) => {
+        await write(p, value)
+        const journal = value as { phase?: string; id: string }
+        if (!stage && journal.phase === "committing") {
+          stage = join(parent, ".cmb-migration-" + journal.id)
+          await chmod(join(stage, "payload", "logs", "main.log"), 0o444)
+        }
+      })
+      try {
+        await expect(runPendingStorageMigration()).rejects.toThrow("只读属性")
+        await expect(runPendingStorageMigration()).rejects.toThrow("只读属性")
+        await chmod(join(parent, "CmbCoworkAgentData", "logs", "main.log"), 0o600)
+        await chmod(join(state.source, "logs", "main.log"), 0o444)
+        await expect(runPendingStorageMigration()).rejects.toThrow("只读属性")
+        expect(state.active).toBe(state.source)
+        await cancelStorageMigration()
+        expect(await filesystem.exists(stage)).toBe(false)
+        expect(await filesystem.exists(join(parent, "CmbCoworkAgentData"))).toBe(false)
+        await expect(appendFile(join(state.source, protectedName), "x")).rejects.toMatchObject({
+          code: "EPERM"
+        })
+      } finally {
+        watch.mockRestore()
+      }
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "recovers an older published manifest and retains a target-only NTFS ReadOnly difference",
+    async () => {
+      const move = await prepareStorageMigration(parent)
+      state.flushHook = async () => {
+        throw new Error("interrupted after switch")
+      }
+      await expect(runPendingStorageMigration()).rejects.toThrow("interrupted after switch")
+      state.flushHook = undefined
+      expect(state.active).toBe(move.target)
+      const journal = JSON.parse(await readFile(join(state.control, "migration.json"), "utf8"))
+      const receipt = join(state.control, "migration-" + journal.id + ".manifest.json")
+      const legacy = JSON.parse(await readFile(receipt, "utf8"))
+      delete legacy.targetReadOnly
+      await writeFile(receipt, JSON.stringify(legacy))
+      await runPendingStorageMigration()
+      const log = join("logs", "main.log")
+      await chmod(join(state.active, log), 0o444)
+      expect((await releasePreviousStorage()).unverifiedTargetFiles).toBeGreaterThan(0)
+      expect(await readFile(join(state.source, log), "utf8")).toBe("old log")
+      await chmod(join(state.active, log), 0o600)
+      await releasePreviousStorage()
+      expect(await filesystem.exists(join(state.source, log))).toBe(false)
+    },
+    60_000
+  )
+
   it.runIf(process.platform === "win32")(
     "pauses publication and commit-stage recovery for NTFS streams added after validation",
     async () => {
@@ -501,17 +624,25 @@ describe("offline storage migration", () => {
     expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("old log")
     expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
   }, 30000)
-  it.runIf(process.env.CMB_STORAGE_BENCHMARK === "1").each([
-    { files: 1024, bytes: 32 * 1024 },
-    { files: 16, bytes: 16 * 1024 * 1024 }
-  ])(
-    "measures an isolated multi-file migration ($files files of $bytes bytes)",
-    async ({ files, bytes }) => {
+  it
+    .runIf(process.env.CMB_STORAGE_BENCHMARK === "1")
+    .each([
+      { files: 1024, bytes: 32 * 1024, readOnlyFiles: 0 },
+      { files: 16, bytes: 16 * 1024 * 1024, readOnlyFiles: 0 },
+      ...(process.platform === "win32"
+        ? [{ files: 1024, bytes: 32 * 1024, readOnlyFiles: 512 }]
+        : [])
+    ])(
+    "measures an isolated multi-file migration ($files files of $bytes bytes, $readOnlyFiles ReadOnly)",
+    async ({ files, bytes, readOnlyFiles }) => {
       const bag = join(state.source, "synthetic-content")
       await mkdir(bag)
       const buffer = Buffer.alloc(bytes, 0x2e)
-      for (let index = 0; index < files; index++)
-        await writeFile(join(bag, String(index) + ".bin"), buffer)
+      for (let index = 0; index < files; index++) {
+        const path = join(bag, index + ".bin")
+        await writeFile(path, buffer)
+        if (index < readOnlyFiles) await chmod(path, 0o444)
+      }
       const loop = monitorEventLoopDelay({ resolution: 20 })
       loop.enable()
       const begin = performance.now()
@@ -521,10 +652,17 @@ describe("offline storage migration", () => {
       loop.disable()
       const last = await readFile(join(state.active, "synthetic-content", files - 1 + ".bin"))
       expect(last.equals(buffer)).toBe(true)
+      if (readOnlyFiles) {
+        for (let index = 0; index < files; index++) {
+          const copy = join(state.active, "synthetic-content", index + ".bin")
+          expect(((await stat(copy)).mode & 0o200) === 0).toBe(index < readOnlyFiles)
+        }
+      }
       console.log(
         "Storage migration synthetic benchmark",
         JSON.stringify({
           files,
+          readOnlyFiles,
           payloadMiB: (bytes * files) / 1048576,
           seconds,
           payloadMiBPerSecond: (bytes * files) / 1048576 / seconds,

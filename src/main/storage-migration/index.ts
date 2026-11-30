@@ -21,6 +21,7 @@ import {
   hashStableFile,
   isWithin,
   reserveSpace,
+  restoreReadOnlyFiles,
   scanStorageTree,
   type FileEntry,
   type TreeManifest,
@@ -238,18 +239,34 @@ function nonEventContentSignature(tree: TreeManifest): string {
   return hash.digest("hex")
 }
 
-async function readReceiptData(
-  j: Journal
-): Promise<{ tree: TreeManifest; pendingGit?: PendingGitProofs; gitBucketMoves?: GitBucketMoves }> {
+async function readReceiptData(j: Journal): Promise<{
+  tree: TreeManifest
+  targetReadOnly?: string[]
+  pendingGit?: PendingGitProofs
+  gitBucketMoves?: GitBucketMoves
+}> {
   const data = JSON.parse(await readFile(receiptPath(j), "utf8"))
   if (
     data.id !== j.id ||
     data.datasetId !== j.datasetId ||
     !Array.isArray(data.tree?.files) ||
-    !Array.isArray(data.tree?.directories)
+    !Array.isArray(data.tree?.directories) ||
+    (data.targetReadOnly !== undefined &&
+      (!Array.isArray(data.targetReadOnly) ||
+        !data.targetReadOnly.every((n: unknown) => typeof n === "string")))
   )
     throw new Error("迁移校验清单缺失或损坏")
   return data
+}
+
+function assertReadOnlyFiles(expected: string[], observed: string[]): void {
+  const actual = new Set(observed)
+  if (actual.size !== expected.length || expected.some((name) => !actual.has(name)))
+    throw new Error("迁移文件的只读属性已改变，请核对源与目标后重试")
+}
+
+function readOnlyNames(tree: TreeManifest): string[] {
+  return tree.files.filter((file) => file.readOnly).map((file) => file.name)
 }
 
 async function readReceipt(j: Journal): Promise<TreeManifest> {
@@ -358,7 +375,12 @@ async function copyAndValidate(
   }
   await assertSource(j)
   await assertStage(j)
+  const targetReadOnly = readOnlyNames(current).map((name) =>
+    publishedGitBucketName(mappedName(name), gitBucketMoves)
+  )
+  await restoreReadOnlyFiles(payloadPath(j), targetReadOnly, signal)
   const targetTree = await scanStorageTree(payloadPath(j), signal)
+  assertReadOnlyFiles(targetReadOnly, readOnlyNames(targetTree))
   j.publishedHash = nonEventContentSignature(targetTree)
   const legacyRequirements = current.directories.find(name =>
     name.replace(/\\/g, "/").toLowerCase() === "designworkbench/requirements")
@@ -374,6 +396,7 @@ async function copyAndValidate(
     id: j.id,
     datasetId: j.datasetId,
     tree: current,
+    targetReadOnly,
     gitBucketMoves,
     pendingGit: await collectPendingGitProofs(payloadPath(j), targetTree),
     evidence
@@ -399,14 +422,18 @@ async function finishCommit(
     await rename(payloadPath(j), j.target)
   }
   if ((await directoryIdentity(j.target)) !== j.payloadId) throw new Error("目标目录已被替换")
+  const frozen = await readReceiptData(j)
   if (!relative(getActiveRootForMigration(), j.source)) {
     await assertSource(j)
     // Old receipts and ordinary stream hashes cannot prove the source has no NTFS ADS.
     // This also covers a stream added during validation or before a commit-stage restart.
-    await inspection.assertTree(j.source)
+    const sourceReadOnly = await inspection.assertTree(j.source)
+    if (frozen.targetReadOnly === undefined && sourceReadOnly.length)
+      throw new Error("旧版迁移未记录只读属性，请撤回此次迁移后重试")
+    assertReadOnlyFiles(readOnlyNames(frozen.tree), sourceReadOnly)
     if (
       recovering &&
-      JSON.stringify(await readReceipt(j)) !== JSON.stringify(await scanStorageTree(j.source))
+      JSON.stringify(frozen.tree) !== JSON.stringify(await scanStorageTree(j.source))
     ) {
       throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
     }
@@ -444,11 +471,17 @@ async function finishCommit(
         }
       : undefined,
     verify: async (replay) => {
-      if (!recovering && !replay.directories.size && !replay.items.size) return
+      const checkGit = recovering || replay.directories.size > 0 || replay.items.size > 0
+      if (frozen.targetReadOnly !== undefined) {
+        const observed = await inspection.assertTree(j.target)
+        // A legitimate Git promotion can change a pending file's name. The frozen
+        // Git verifier below follows that specific move and checks its ReadOnly bit.
+        const included = (name: string) => !checkGit || !isGitHistory(name)
+        assertReadOnlyFiles(frozen.targetReadOnly.filter(included), observed.filter(included))
+      }
+      if (!checkGit) return
       const published = await scanStorageTree(j.target, undefined, isGitHistory)
-      const receipt = j.replayHash
-        ? await readGitReplayReceipt(stagePath(j), j.replayHash)
-        : await readReceiptData(j)
+      const receipt = j.replayHash ? await readGitReplayReceipt(stagePath(j), j.replayHash) : frozen
       await verifyFrozenGitHistory(
         j.source,
         j.target,
@@ -456,7 +489,8 @@ async function finishCommit(
         published,
         replay,
         receipt.pendingGit,
-        "gitBucketMoves" in receipt ? receipt.gitBucketMoves : undefined
+        "gitBucketMoves" in receipt ? receipt.gitBucketMoves : undefined,
+        frozen.targetReadOnly !== undefined
       )
       if (!replay.live && replay.items.size) {
         j.replayHash = await saveGitReplayReceipt(stagePath(j), j.target, published)
@@ -674,7 +708,12 @@ async function releaseVerifiedFile(
   if (!(await exists(staged))) {
     if (!(await exists(original))) return "absent"
     const before = await hashStableFile(j.source, file.name)
-    if (before.id !== file.id || before.hash !== file.hash || before.changed !== file.changed)
+    if (
+      before.readOnly ||
+      before.id !== file.id ||
+      before.hash !== file.hash ||
+      before.changed !== file.changed
+    )
       return "kept"
     if (await inspection.mustPreserve(original)) return "kept"
     await rename(original, staged)
@@ -682,7 +721,12 @@ async function releaseVerifiedFile(
   // A concurrent replacement between hashing and rename must never turn into an unlink
   // of that replacement. A deterministic token also recovers a kill just after rename.
   const moved = await hashStableFile(j.source, tokenName)
-  if (moved.id !== file.id || moved.hash !== file.hash || (await inspection.mustPreserve(staged))) {
+  if (
+    moved.readOnly ||
+    moved.id !== file.id ||
+    moved.hash !== file.hash ||
+    (await inspection.mustPreserve(staged))
+  ) {
     try {
       await link(staged, original) // Exclusive publication: never overwrite a newly created file.
       await unlink(staged)
@@ -708,8 +752,10 @@ type FileProof = [
 export function controlReceiptBytes(tree: TreeManifest): number {
   const base = Buffer.byteLength(JSON.stringify(tree))
   const evidence = tree.files.reduce((total, file) => {
-    if (!safeToRelease(file.name, file.hash)) return total
-    return total + 2 * Buffer.byteLength(JSON.stringify(file.name)) + 512
+    const nameBytes = Buffer.byteLength(JSON.stringify(file.name))
+    const protection = file.readOnly ? nameBytes + 512 : 0
+    if (!safeToRelease(file.name, file.hash)) return total + protection
+    return total + protection + 2 * nameBytes + 512
   }, 0)
   // A relocated Git bucket adds two SHA-1 names to the final receipt.
   const buckets = tree.directories.filter((dir) =>
@@ -757,7 +803,8 @@ async function targetEvidence(j: Journal, active: string, generation: number) {
       hash = proof[3]
     }
     if (!isWithin(active, join(active, name)) || !(await exists(join(active, name)))) return false
-    return (await hashStableFile(active, name)).hash === hash
+    const target = await hashStableFile(active, name)
+    return target.hash === hash && Boolean(target.readOnly) === Boolean(file.readOnly)
   }
 }
 

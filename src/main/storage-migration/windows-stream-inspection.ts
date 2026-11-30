@@ -61,6 +61,7 @@ public static class StorageInspection {
   }
   static string Inspect(string root, bool tree) {
     string trace = Environment.GetEnvironmentVariable("CMB_STORAGE_EXCLUDED_TRACE");
+    var readOnly = new List<string>();
     var pending = new Stack<string>();
     pending.Push(root);
     while (pending.Count > 0) {
@@ -69,6 +70,8 @@ public static class StorageInspection {
       if (((int)flags & ${unsupportedAttributes}) != 0)
         return "A" + (int)flags + ":" + Encode(path.Substring(4));
       if (HasStreams(path)) return "S" + Encode(path.Substring(4));
+      if (tree && (flags & (FileAttributes.Directory | FileAttributes.ReadOnly)) == FileAttributes.ReadOnly)
+        readOnly.Add(Encode(path.Substring(root.Length + 1)));
       if (!tree || (flags & FileAttributes.Directory) == 0) continue;
       foreach (string entry in Directory.EnumerateFileSystemEntries(path)) {
         if (path == root) {
@@ -84,7 +87,7 @@ public static class StorageInspection {
         pending.Push(entry);
       }
     }
-    return "0";
+    return tree ? "L" + String.Join(",", readOnly) : "0";
   }
   public static void Run() {
     string line;
@@ -142,31 +145,18 @@ export class WindowsStorageInspection {
     return child
   }
 
-  private async check(
-    path: string,
-    tree: boolean,
-    signal?: AbortSignal
-  ): Promise<string | undefined> {
+  private async request(path: string, tree: boolean, signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted()
-    if (process.platform !== "win32") return undefined
+    if (process.platform !== "win32") return tree ? "L" : "0"
     const child = this.start()
     const cancel = () => this.close()
     const timeout = setTimeout(cancel, 300_000)
     signal?.addEventListener("abort", cancel, { once: true })
     try {
-      const answer = await new Promise<string>((resolveAnswer, reject) => {
+      return await new Promise<string>((resolveAnswer, reject) => {
         this.pending.push({ resolve: resolveAnswer, reject })
         child.stdin.write((tree ? "T" : "F") + Buffer.from(path).toString("base64") + "\n")
       })
-      if (answer === "0") return undefined
-      if (answer.startsWith("S"))
-        return "NTFS 命名数据流：" + Buffer.from(answer.slice(1), "base64").toString()
-      const attributes = /^A(\d+):([A-Za-z0-9+/=]+)$/.exec(answer)
-      if (attributes) {
-        const issue = unsupportedStorageAttribute(Number(attributes[1]))
-        if (issue) return issue + "：" + Buffer.from(attributes[2], "base64").toString()
-      }
-      throw failed()
     } finally {
       clearTimeout(timeout)
       signal?.removeEventListener("abort", cancel)
@@ -174,13 +164,31 @@ export class WindowsStorageInspection {
     }
   }
 
-  async assertTree(root: string, signal?: AbortSignal): Promise<void> {
-    const issue = await this.check(root, true, signal)
-    if (issue) throw new Error("已保留原数据并暂停迁移，文件或目录含 " + issue)
+  private issue(answer: string): string {
+    if (answer.startsWith("S"))
+      return "NTFS 命名数据流：" + Buffer.from(answer.slice(1), "base64").toString()
+    const attributes = /^A(\d+):([A-Za-z0-9+/=]+)$/.exec(answer)
+    if (attributes) {
+      const issue = unsupportedStorageAttribute(Number(attributes[1]))
+      if (issue) return issue + "：" + Buffer.from(attributes[2], "base64").toString()
+    }
+    throw failed()
+  }
+
+  async assertTree(root: string, signal?: AbortSignal): Promise<string[]> {
+    const answer = await this.request(root, true, signal)
+    if (!answer.startsWith("L"))
+      throw new Error("已保留原数据并暂停迁移，文件或目录含 " + this.issue(answer))
+    if (answer.length === 1) return []
+    return answer
+      .slice(1)
+      .split(",")
+      .map((name) => Buffer.from(name, "base64").toString())
   }
 
   async mustPreserve(path: string): Promise<boolean> {
-    return (await this.check(path, false)) !== undefined
+    const answer = await this.request(path, false)
+    return answer !== "0" && Boolean(this.issue(answer))
   }
 
   close(): void {

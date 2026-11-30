@@ -1,4 +1,5 @@
 import {
+  chmod,
   link,
   mkdir,
   mkdtemp,
@@ -113,6 +114,22 @@ describe("storage usage", () => {
 })
 
 describe("Git terminal archive cleanup", () => {
+  it.runIf(process.platform === "win32")(
+    "retains an archive marked ReadOnly after preview",
+    async () => {
+      const path = await snapshot("skipped")
+      const preview = await previewGitArchiveCleanup(root)
+      const blob = join(path, "files", "0000.blob")
+      await chmod(blob, 0o444)
+      expect(await applyGitArchiveCleanup(root, preview.token)).toMatchObject({
+        removedCount: 0,
+        skippedCount: 1
+      })
+      expect(await previewGitArchiveCleanup(root)).toMatchObject({ eligibleCount: 0 })
+      expect(await readFile(blob, "utf8")).toBe("abcd")
+    }
+  )
+
   it("removes only previewed old terminal snapshots and preserves ledgers and active queues", async () => {
     const old = await snapshot("skipped")
     const ready = await snapshot("ready")
