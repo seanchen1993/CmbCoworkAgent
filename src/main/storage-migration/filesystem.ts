@@ -57,12 +57,25 @@ export async function validateLocalStorageParent(parent: string): Promise<string
   if (process.platform === "win32") {
     await windowsDirectoryOperation(
       path,
-      [
-        "$p = Get-Item -LiteralPath $env:CMB_STORAGE_CHECK_PATH -Force",
-        "$drive = [IO.DriveInfo]::new($p.Root.FullName)",
-        "if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { throw 'A fixed local NTFS drive is required.' }",
-        "while ($null -ne $p) { if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point.' }; $p = $p.Parent }"
-      ].join("\n")
+      String.raw`
+[AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling',$false)
+[AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)
+$path = $env:CMB_STORAGE_CHECK_PATH
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
+if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') {
+  throw 'A fixed local NTFS drive is required.'
+}
+# Windows PowerShell's Get-Item can reject paths longer than MAX_PATH.
+$directory = [IO.DirectoryInfo]::new('\\?\' + $path)
+while ($null -ne $directory) {
+  $attributes = [IO.File]::GetAttributes($directory.FullName)
+  if (!($attributes -band [IO.FileAttributes]::Directory) -or
+      ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Expected an ordinary directory.'
+  }
+  $directory = $directory.Parent
+}
+`
     ).catch(() => {
       throw new Error("请选择本地固定 NTFS 磁盘中的普通文件夹")
     })

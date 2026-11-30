@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { expect, it } from "vitest"
-import { createPrivateDataDirectory } from "./filesystem"
+import { createPrivateDataDirectory, validateLocalStorageParent } from "./filesystem"
 
 const exec = promisify(execFile)
 
@@ -92,14 +92,14 @@ it.runIf(process.platform === "win32")(
 )
 
 it.runIf(process.platform === "win32")(
-  "allows only one creator at a long Unicode path",
+  "validates a long Unicode parent and allows only one creator of its private directory",
   async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "cmb-acl-long-")))
     try {
-      const parent = join(root, "a".repeat(110), "b".repeat(110), "迁移到新的卷")
+      const parent = join(root, "a".repeat(120), "b".repeat(120), "迁移到新的卷", "本地目录")
       await mkdir(parent, { recursive: true })
-      const directory = join(parent, "CmbCoworkAgentData")
-      expect(directory.length).toBeGreaterThan(260)
+      expect(parent.length).toBeGreaterThan(260)
+      const directory = join(await validateLocalStorageParent(parent), "CmbCoworkAgentData")
       const results = await Promise.allSettled([
         createPrivateDataDirectory(directory), createPrivateDataDirectory(directory)
       ])
@@ -107,6 +107,27 @@ it.runIf(process.platform === "win32")(
       expect(results.find(result => result.status === "rejected"))
         .toMatchObject({ reason: { code: "EEXIST" } })
       await writeFile(join(directory, "history.txt"), "history")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+  90_000
+)
+
+it.runIf(process.platform === "win32")(
+  "rejects a long parent reached through an intermediate junction",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cmb-long-junction-")))
+    try {
+      const branch = join(root, "a".repeat(120), "b".repeat(120))
+      const target = join(root, "junction-target")
+      await mkdir(branch, { recursive: true })
+      await mkdir(join(target, "目录"), { recursive: true })
+      const link = join(branch, "junction")
+      await symlink(target, link, "junction")
+      const selected = join(link, "目录")
+      expect(selected.length).toBeGreaterThan(260)
+      await expect(validateLocalStorageParent(selected)).rejects.toThrow("目录联接")
     } finally {
       await rm(root, { recursive: true, force: true })
     }
