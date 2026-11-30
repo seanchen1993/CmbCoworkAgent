@@ -13,6 +13,7 @@ import {
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { migrateOperationalConfigs } from "./configuration"
+import { migrateBrowserScriptLibrary } from "./browser-library"
 import { isAdoptionHistoryColumn, migrateAdoptionHistory } from "./adoption-history"
 import { migratePreviewSources } from "./preview-sources"
 import { migrateImEventTargets } from "./im-event-targets"
@@ -809,6 +810,10 @@ export async function validateDataFiles(
     if (relative(winner, elected() || payload)) {
       throw new Error("转换前后的数据库恢复候选不同：" + family)
     }
+  }
+  const browserLibrary = tree.files.find((file) => folded(file.name) === "browser/browser.json")
+  if (browserLibrary) {
+    await migrateBrowserScriptLibrary(join(payload, browserLibrary.name), refs.historyPath)
   }
   await migrateOperationalConfigs(
     source,
