@@ -22,7 +22,9 @@ if ($MountRoot -notmatch '^[D-Z]:\\CmbStorageUat$') {
 $letter = [char]$MountRoot[0]
 $drive = [IO.Path]::GetPathRoot($MountRoot)
 $receipt = Join-Path $directory 'identity.json'
-$marker = Join-Path $MountRoot 'volume-identity.txt'
+# The target drive does not exist before Create or Remount.
+$marker = [IO.Path]::Combine($MountRoot, 'volume-identity.txt')
+$detachError = $null
 
 function Get-ImageDisk {
   $image = Get-DiskImage -ImagePath $ImagePath
@@ -97,7 +99,17 @@ if ($Action -eq 'Create') {
   }
   if ($Action -eq 'Dismount') {
     Confirm-Volume $identity
-    Dismount-DiskImage -ImagePath $ImagePath | Out-Null
+    try {
+      Dismount-DiskImage -ImagePath $ImagePath | Out-Null
+    } catch {
+      # The live-desktop case still has SQLite handles open. Keep the first error,
+      # then take only the verified test disk offline before detaching its image.
+      $detachError = $_.Exception.Message
+      Write-Warning "Dismount-DiskImage failed: $detachError"
+      Confirm-Volume $identity
+      Get-ImageDisk | Set-Disk -IsOffline $true
+      Dismount-DiskImage -ImagePath $ImagePath | Out-Null
+    }
     if ((Get-DiskImage -ImagePath $ImagePath).Attached -or [IO.Directory]::Exists($drive)) {
       throw 'Windows did not take the target drive offline.'
     }
@@ -126,6 +138,7 @@ $event = [ordered]@{
   diskGuid = $identity.diskGuid
   partitionGuid = $identity.partitionGuid
   reachable = [IO.Directory]::Exists($MountRoot)
+  initialDetachError = $detachError
 }
 $line = $event | ConvertTo-Json -Compress
 Add-Content -LiteralPath (Join-Path $directory 'volume.ndjson') -Value $line -Encoding UTF8

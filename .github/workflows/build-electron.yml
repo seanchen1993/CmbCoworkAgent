@@ -43,6 +43,7 @@ jobs:
       - name: Create a separate NTFS test disk
         shell: pwsh
         run: |
+          ./tests/storage-test-volume-paths.spec.ps1
           $id = [guid]::NewGuid().ToString('N')
           $directory = Join-Path $env:RUNNER_TEMP "cmb-storage-volume-$id"
           $image = Join-Path $directory 'target.vhdx'
@@ -76,9 +77,9 @@ jobs:
           }
           $events = Get-Content (Join-Path (Split-Path $log) 'volume.ndjson') |
             ForEach-Object { $_ | ConvertFrom-Json }
-          if (($events.action -join ',') -ne 'Create,Dismount,Remount' -or
-              $events[1].reachable -or !$events[2].reachable) {
-            throw 'Incomplete Windows volume detach and reconnect evidence.'
+          if (($events.action -join ',') -ne 'Create,Dismount,Remount,Dismount,Remount' -or
+              ($events.reachable -join ',') -ne 'True,False,True,False,True') {
+            throw 'Incomplete cold and live Windows volume detach and reconnect evidence.'
           }
 
       - name: Detach the test disk
