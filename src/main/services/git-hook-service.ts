@@ -304,13 +304,18 @@ async function updateRegisteredRepos(
   await run
 }
 
-async function registerGitHookRepo(gitRoot: string): Promise<void> {
+async function registerGitHookRepo(gitRoot: string, explicit: boolean): Promise<boolean> {
   const normalizedRoot = resolvePath(gitRoot)
   const key = normalizePathForKey(normalizedRoot)
   const now = nowIsoLocal()
+  let enabled = true
   await updateRegisteredRepos((repos) => {
     const existingIndex = repos.findIndex((repo) => normalizePathForKey(repo.gitRoot) === key)
     if (existingIndex >= 0) {
+      if (!explicit && !repos[existingIndex].enabled) {
+        enabled = false
+        return
+      }
       repos[existingIndex] = {
         ...repos[existingIndex],
         gitRoot: normalizedRoot,
@@ -328,6 +333,7 @@ async function registerGitHookRepo(gitRoot: string): Promise<void> {
       })
     }
   })
+  return enabled
 }
 
 async function disableRegisteredGitHookRepo(gitRoot: string): Promise<void> {
@@ -712,7 +718,7 @@ export async function installGitHooks(workspacePath: string): Promise<GitHookSta
   for (const hook of HOOK_NAMES) {
     await installOneHook(hook, context.hookPaths[hook], helperPath)
   }
-  if (hookDeployment().control) await registerGitHookRepo(context.gitRoot)
+  await registerGitHookRepo(context.gitRoot, true)
   return getGitHookStatus(workspacePath)
 }
 
@@ -762,7 +768,7 @@ async function autoInstallGitHooksForRoot(gitRoot: string): Promise<void> {
     // husky/lefthook setup, a `modified`/`error` hook state, etc.). Without this,
     // the reconciler's coverage set would silently re-depend on hook installation.
     if (status.state !== "not_git") {
-      await registerGitHookRepo(normalizedRoot)
+      if (!(await registerGitHookRepo(normalizedRoot, false))) return
       scheduleGitHookEventSync(normalizedRoot, 100)
       // A migrated registration may intentionally contain only user hooks or no
       // hooks at all. An ordinary edit must not silently reinstall those entries.

@@ -237,7 +237,18 @@ export async function upgradeRegisteredWindowsHooks(
     ...[source, ...priorRoots].map((root) => join(root, "git-hooks", helperName))
   ]
   for (const row of repos) {
-    if (row?.enabled === false) continue
+    if (row?.enabled === false) {
+      // An uninstalled checkout can be offline or permanently removed. When it
+      // is available, other worktrees must also respect its shared hook entries.
+      if (typeof row.gitRoot === "string" && isAbsolute(row.gitRoot)) {
+        const context = await resolveGitContext(row.gitRoot)
+        if (context && !relative(row.gitRoot, context.gitRoot)) {
+          preservedHookDirs.add(gitHookRepoKey(join(context.gitCommonDir, "hooks")))
+          preservedHookDirs.add(gitHookRepoKey(dirname(resolve(context.hookPaths["pre-commit"]))))
+        }
+      }
+      continue
+    }
     if (typeof row?.gitRoot !== "string" || !isAbsolute(row.gitRoot))
       throw new Error("Git 仓库登记路径无效")
     const context = await resolveGitContext(row.gitRoot)

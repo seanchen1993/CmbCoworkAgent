@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs"
 import { execFile, spawn } from "node:child_process"
 import {
   cp,
@@ -28,6 +29,8 @@ import type { GitReplayEvidence } from "../storage-git-barrier"
 import { installGitHooks } from "./git-hook-service"
 import { buildHookWrapper, HOOK_NAMES } from "./git-hook-wrapper"
 
+// Windows hosted runners may expose TEMP through an 8.3 alias.
+const fixtureParent = realpathSync.native(tmpdir())
 const fixture = vi.hoisted(() => ({ root: "", control: "" }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => fixture.root }))
 vi.mock("../storage-management/location", () => ({
@@ -52,7 +55,7 @@ describe.skipIf(process.platform !== "win32")(
     it.each(["pre-commit", "pre-push"])(
       "waits for the last loaded UAT %s after an interrupted takeover",
       async (last) => {
-        temp = await mkdtemp(join(tmpdir(), "cmb-uat-inflight-"))
+        temp = await mkdtemp(join(fixtureParent, "cmb-uat-inflight-"))
         fixture.root = join(temp, "旧版 数据")
         fixture.control = join(temp, "control")
         const target = join(temp, "target"),
@@ -166,7 +169,7 @@ cp.execFileSync = (...args) => {
     it.each(["fresh", "UAT"])(
       "keeps %s wrappers capturing after both prior volumes disappear",
       async (version) => {
-        temp = await mkdtemp(join(tmpdir(), "cmb-fixed-hook-"))
+        temp = await mkdtemp(join(fixtureParent, "cmb-fixed-hook-"))
         const source = join(temp, "C"),
           next = join(temp, "D"),
           final = join(temp, "E")
@@ -253,7 +256,7 @@ cp.execFileSync = (...args) => {
     it.each(["removed", "customized"])(
       "preserves mixed hooks through cancellation and relocation when post-commit is %s",
       async (postState) => {
-        temp = await mkdtemp(join(tmpdir(), "cmb-custom-hooks-"))
+        temp = await mkdtemp(join(fixtureParent, "cmb-custom-hooks-"))
         const source = join(temp, "source")
         const target = join(temp, "target")
         const repo = join(temp, "用户仓库")
@@ -350,7 +353,7 @@ cp.execFileSync = (...args) => {
     )
 
     it("keeps incomplete capture evidence and permits a return to the source", async () => {
-      temp = await mkdtemp(join(tmpdir(), "cmb-incomplete-ingress-"))
+      temp = await mkdtemp(join(fixtureParent, "cmb-incomplete-ingress-"))
       fixture.root = join(temp, "source")
       fixture.control = join(temp, "control")
       const target = join(temp, "target")
@@ -382,7 +385,7 @@ cp.execFileSync = (...args) => {
     it.each(["commit", "cancel"])(
       "reconciles a pre-freeze snapshot on %s",
       async (outcome) => {
-        temp = await mkdtemp(join(tmpdir(), "cmb-git-storage-"))
+        temp = await mkdtemp(join(fixtureParent, "cmb-git-storage-"))
         fixture.root = join(temp, "source")
         fixture.control = join(temp, "control")
         const target = join(temp, "target")
