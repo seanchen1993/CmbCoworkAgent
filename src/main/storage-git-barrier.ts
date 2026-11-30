@@ -224,6 +224,7 @@ export interface GitReplayEvidence {
 interface CommitVerification {
   stage: string
   verify: (replay: GitReplayEvidence) => Promise<void>
+  onPreservedHooks?: (paths: string[]) => Promise<void>
   // Supplied only after validating the published locator's transaction and generation.
   priorPublication?: {
     source: string
@@ -361,8 +362,10 @@ export async function finishStorageGitBarrier(
     // reads the source. Repair that routing even if a later replay needs another retry.
     if (published && !old.originalSource) await anchorTarget()
     const queue = join(dir, old.queue)
-    if (process.platform === "win32" && !reverting)
-      await upgradeRegisteredWindowsHooks(authority, dir, old.datasetId, old.roots)
+    if (process.platform === "win32" && !reverting) {
+      const preserved = await upgradeRegisteredWindowsHooks(authority, dir, old.datasetId, old.roots)
+      await verification?.onPreservedHooks?.(preserved)
+    }
     const retained = await replayQueue(
       queue,
       authority,

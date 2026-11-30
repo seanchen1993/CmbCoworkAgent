@@ -74,6 +74,7 @@ interface Journal {
   publishedHash?: string
   replayHash?: string
   gitCaptureWarning?: string
+  preservedHooksWarning?: string
   phase: Exclude<Phase, "idle">
   error?: string
   remainingFiles?: number
@@ -151,7 +152,7 @@ export function getStorageMigrationStatus(): StorageMigrationStatus {
     source: j.source,
     target: j.target,
     error: j.error,
-    warning: j.gitCaptureWarning,
+    warning: [j.gitCaptureWarning, j.preservedHooksWarning].filter(Boolean).join("\n") || undefined,
     remainingFiles: j.remainingFiles
   }
 }
@@ -501,6 +502,15 @@ async function finishCommit(
   }
   await finishStorageGitBarrier(j.target, publish, {
     stage: stagePath(j),
+    onPreservedHooks: async (paths) => {
+      const warning = paths.length
+        ? `已原样保留 ${paths.length} 个 Git hook。若这些脚本调用旧数据目录的采集工具，请在旧盘离线前核对其路径。\n${paths.slice(0, 3).join("\n")}`
+        : undefined
+      if (warning !== j.preservedHooksWarning) {
+        j.preservedHooksWarning = warning
+        await save(j)
+      }
+    },
     priorPublication: published
       ? {
           source: j.source,

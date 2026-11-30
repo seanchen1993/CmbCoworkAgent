@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { chmod, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
-import { resolveGitContext } from "../services/git-hook-context"
+import { gitHookRepoKey, resolveGitContext } from "../services/git-hook-context"
 import { buildHookHelperScript } from "../services/git-hook-script"
 import {
   buildHookWrapper,
@@ -9,7 +9,7 @@ import {
   HOOK_NAMES,
   type HookName
 } from "../services/git-hook-wrapper"
-import { directoryIdentity, writeJsonAtomic } from "../storage-migration/filesystem"
+import { directoryIdentity, isWithin, writeJsonAtomic } from "../storage-migration/filesystem"
 import { waitForWindowsUatHookWriters } from "./windows-uat-hook-writers"
 
 export const helperName = "cmbdevclaw-git-hook.cjs"
@@ -71,6 +71,12 @@ export function exactWindowsWrapper(
   hookPath: string,
   allowedHelpers: string[]
 ): boolean {
+  // Git installations and editors can serialize a generated script with Windows EOLs.
+  if (text.includes("\r\n")) {
+    const normalized = text.replaceAll("\r\n", "\n")
+    if (normalized.replaceAll("\n", "\r\n") !== text) return false
+    text = normalized
+  }
   const literal = (key: string) =>
     new RegExp("^" + key + "='(.*)'$", "m").exec(text)?.[1].replaceAll("'\\''", "'")
   const helper = literal("CMBDEVCLAW_HOOK_HELPER")
@@ -97,6 +103,29 @@ export function resemblesManagedWrapper(text: string): boolean {
   )
 }
 
+// Hook entries belong to the repository owner. Only a regular, independently
+// replaceable entry can be upgraded. Never follow a linked hook to inspect its target.
+async function readHookCandidate(path: string): Promise<string | null | undefined> {
+  try {
+    const st = await lstat(path)
+    // Generated shell wrappers contain only two quoted paths and a small fixed program.
+    // Large user executables can remain installed without loading them into the desktop.
+    if (
+      !st.isFile() ||
+      st.nlink !== 1 ||
+      st.size > 1024 * 1024 ||
+      relative(path, await realpath(path))
+    )
+      return null
+    return await readFile(path, "utf8")
+  } catch (error) {
+    if (missing(error)) return undefined
+    if (["EACCES", "EPERM", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? ""))
+      return null
+    throw error
+  }
+}
+
 /** Uninstall retains a disabled registry row. Confirm neither configured nor default
  * hooks still contain application capture code before copying the checkout. */
 export async function assertDisabledHooksRemoved(root: string): Promise<void> {
@@ -111,7 +140,11 @@ export async function assertDisabledHooksRemoved(root: string): Promise<void> {
   )
   for (const path of paths) {
     const text = await regularText(path)
-    if (text !== undefined && resemblesManagedWrapper(text))
+    if (
+      text
+        ?.split(/\r?\n/)
+        .some((line) => !line.trimStart().startsWith("#") && resemblesManagedWrapper(line))
+    )
       throw new Error("已停用的仓库仍有 Git 采集入口，请先卸载：" + path)
   }
 }
@@ -167,6 +200,19 @@ export async function drainLegacyWindowsHooks(
   return verify
 }
 
+const preservationReceipt = "preserved-hooks.json"
+
+export async function hasPreservedWindowsHooks(
+  control: string,
+  datasetId: string,
+  gitRoot: string
+): Promise<boolean> {
+  const raw = await regularText(join(control, preservationReceipt))
+  if (raw === undefined) return false
+  const receipt = JSON.parse(raw)
+  return receipt.datasetId === datasetId && receipt.repos.includes(gitHookRepoKey(gitRoot))
+}
+
 /** Called with external capture admission closed, before copying or committing. Registry rows
  * also cover repositories with independent Git hooks. Those scripts are never installed over. */
 export async function upgradeRegisteredWindowsHooks(
@@ -174,12 +220,13 @@ export async function upgradeRegisteredWindowsHooks(
   control: string,
   datasetId: string,
   priorRoots: string[]
-): Promise<void> {
+): Promise<string[]> {
   const script = buildHookHelperScript(source, control, datasetId, await directoryIdentity(source))
   const fixed = await ensureFixedGitHelper(control, script)
   const raw = await regularText(join(source, "git-hooks", "repos.json"))
-  if (raw === undefined) return
-  const repos: unknown = JSON.parse(raw)
+  const preserved = new Set<string>()
+  const preservedRepos = new Set<string>()
+  const repos: unknown = raw === undefined ? [] : JSON.parse(raw)
   if (!Array.isArray(repos)) throw new Error("Git hook 仓库登记表无法验证")
   const helpers = [
     fixed,
@@ -195,32 +242,40 @@ export async function upgradeRegisteredWindowsHooks(
     await directoryIdentity(context.gitCommonDir)
     // A core.hooksPath change can leave dormant wrappers in the default hooks directory.
     // Upgrade those too so restoring the original Git configuration is safe after a move.
-    const groups = [HOOK_NAMES.map((hook) => join(context.gitCommonDir, "hooks", hook))]
-    const active = HOOK_NAMES.map((hook) => resolve(context.hookPaths[hook]))
-    if (active.some((path, i) => relative(path, groups[0][i]))) groups.push(active)
-    for (const group of groups) {
-      const scripts = await Promise.all(group.map(regularText))
-      if (!scripts.some((text) => text !== undefined && resemblesManagedWrapper(text))) continue
-      // Installation owns all three wrappers. If just one has since been removed or
-      // entirely replaced with a custom program, preserve it and require user resolution.
-      const updates: Array<{ path: string; text: string; replaced: string }> = []
-      for (const [i, path] of group.entries()) {
-        const hook = HOOK_NAMES[i],
-          text = scripts[i]
-        if (!text) throw new Error("Git hook 已被移除，请先核对该入口：" + path)
-        const replaced = buildHookWrapper(hook, path, fixed)
-        if (text === replaced || exactWindowsWrapper(text, hook, path, [fixed])) continue
-        const internal = relative(context.gitCommonDir, path)
-        if (
-          internal.startsWith("..") ||
-          isAbsolute(internal) ||
-          !exactWindowsWrapper(text, hook, path, helpers)
-        )
-          throw new Error("Git hook 已自定义或无法验证，请先核对该入口：" + path)
+    for (const hook of HOOK_NAMES) {
+      const active = resolve(context.hookPaths[hook])
+      const paths = new Set([join(context.gitCommonDir, "hooks", hook), active])
+      for (const path of paths) {
+        const text = await readHookCandidate(path)
+        const owned =
+          !!text &&
+          isWithin(context.gitCommonDir, path) &&
+          exactWindowsWrapper(text, hook, path, helpers)
+        if (!owned) {
+          if (!relative(active, path)) preservedRepos.add(gitHookRepoKey(row.gitRoot))
+          if (text === null || (text && resemblesManagedWrapper(text))) preserved.add(path)
+          continue
+        }
+        const delegate = getUserHookPath(path)
+        const userText = await readHookCandidate(delegate)
+        if (userText === null || (userText && resemblesManagedWrapper(userText)))
+          preserved.add(delegate)
+        if (exactWindowsWrapper(text, hook, path, [fixed])) continue
         await directoryIdentity(dirname(path))
-        updates.push({ path, text, replaced })
+        const wrapper = buildHookWrapper(hook, path, fixed)
+        await replaceScript(
+          path,
+          text,
+          text.includes("\r\n") ? wrapper.replaceAll("\n", "\r\n") : wrapper
+        )
       }
-      for (const { path, text, replaced } of updates) await replaceScript(path, text, replaced)
     }
   }
+  // Retain intentional gaps across cancellation, retry and publication. A repository first
+  // registered after the move can still retry an incomplete automatic installation.
+  await writeJsonAtomic(join(control, preservationReceipt), {
+    datasetId,
+    repos: [...preservedRepos]
+  })
+  return [...preserved]
 }

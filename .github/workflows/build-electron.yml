@@ -47,6 +47,11 @@ jobs:
           cache: npm
 
       - run: npm ci --include=optional
+      - name: Verify custom Git hooks survive storage migration
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/storage-management/windows-git-hooks.test.ts
+          src/main/services/git-hook-migration.test.ts
       - name: Verify NTFS directory permissions and Windows SQLite paths
         run: >-
           npx vitest run
@@ -512,6 +517,12 @@ jobs:
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: npm ci --ignore-scripts --include=optional
+
+      - name: Verify custom Git hook ownership
+        if: github.event_name == 'workflow_dispatch'
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/services/git-hook-service.test.ts -t "custom Git hook ownership"
 
       - name: Verify sharp image codec
         shell: bash

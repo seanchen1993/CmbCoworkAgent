@@ -24,6 +24,7 @@ import { execFileSync } from "child_process"
 import { createHash } from "crypto"
 import {
   existsSync,
+  chmodSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -32,10 +33,13 @@ import {
   statSync,
   writeFileSync
 } from "fs"
-import { readFile, readdir, stat } from "fs/promises"
+import { readFile, readdir, rename, stat } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterAll, describe, expect, it, vi } from "vitest"
+import * as storageLocation from "../storage-management/location"
+import * as routing from "../storage-management/hook-routing"
+import { gitHookRepoKey } from "./git-hook-context"
 
 const openworkDir = mkdtempSync(join(tmpdir(), "cmbdevclaw-hook-test-"))
 
@@ -63,6 +67,7 @@ vi.mock("fs/promises", async (importOriginal) => {
   return {
     ...actual,
     readdir: vi.fn(actual.readdir),
+    rename: vi.fn(actual.rename),
     stat: vi.fn(actual.stat),
     writeFile: async (path: unknown, data: unknown, ...rest: unknown[]) => {
       if (String(path).endsWith("repos.json")) {
@@ -86,9 +91,11 @@ import {
   getGitHookStatus,
   installGitHooks,
   markInAppCommitProcessed,
+  refreshGitHookHelper,
   scheduleAutoInstallGitHooksForPath,
   syncGitHookEvents,
-  syncRegisteredGitHookEvents
+  syncRegisteredGitHookEvents,
+  uninstallGitHooks
 } from "./git-hook-service"
 
 const tempRoots: string[] = [openworkDir]
@@ -877,6 +884,137 @@ describe("concurrent hook helper installs", () => {
  * steady state: every install and the startup refresh reach ensureHookHelper,
  * and only a genuine version change may touch the file.
  */
+describe("custom Git hook ownership", { timeout: 60_000 }, () => {
+  it("preserves a replaced hook and its existing delegated script through install and uninstall", async () => {
+    const { repoRoot } = makeRepo()
+    const path = join(repoRoot, ".git", "hooks", "pre-commit")
+    const backup = path + ".cmbdevclaw-user"
+    const custom = "#!/bin/sh\nexit 37\n"
+    const saved = "#!/bin/sh\nexit 23\n"
+    writeFileSync(path, custom, { mode: 0o755 })
+    writeFileSync(backup, saved, { mode: 0o755 })
+    await installGitHooks(repoRoot)
+    await uninstallGitHooks(repoRoot)
+    expect(readFileSync(path, "utf8")).toBe(custom)
+    expect(readFileSync(backup, "utf8")).toBe(saved)
+    expect(() => git(repoRoot, "commit", "-qm", "veto", "--allow-empty")).toThrow()
+  })
+
+  it("retains an edited marked wrapper during refresh, reinstall and uninstall", async () => {
+    const { repoRoot } = makeRepo()
+    const path = join(repoRoot, ".git", "hooks", "post-commit")
+    const backup = path + ".cmbdevclaw-user"
+    const user = "#!/bin/sh\nexit 23\n"
+    writeFileSync(path, user, { mode: 0o755 })
+    await installGitHooks(repoRoot)
+    const changed = readFileSync(path, "utf8").replace("#!/bin/sh\n", "#!/bin/sh\nexit 42\n")
+    writeFileSync(path, changed)
+    await refreshGitHookHelper()
+    await installGitHooks(repoRoot)
+    expect((await getGitHookStatus(repoRoot)).state).toBe("modified")
+    await uninstallGitHooks(repoRoot)
+    expect(readFileSync(path, "utf8")).toBe(changed)
+    expect(readFileSync(backup, "utf8")).toBe(user)
+  })
+
+  it.runIf(process.platform === "win32")("honors this dataset's saved hook preservation decision during automatic installation", async () => {
+    const { repoRoot } = makeRepo()
+    const datasetId = "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
+    const control = join(openworkDir, "fixed-control")
+    const location = vi.spyOn(storageLocation, "getStorageLocation").mockReturnValue({
+      root: openworkDir, source: "selection", datasetId, generation: 1, allowLegacyHomeReads: false
+    })
+    const dir = vi.spyOn(routing, "hookRoutingDirectory").mockReturnValue(control)
+    try {
+      await installGitHooks(repoRoot)
+      const path = join(repoRoot, ".git", "hooks", "pre-commit")
+      const removed = join(repoRoot, ".git", "hooks", "pre-push")
+      const custom = "#!/bin/sh\nexit 21\n"
+      writeFileSync(path, custom)
+      rmSync(removed)
+      const registry = join(openworkDir, "git-hooks", "repos.json")
+      writeFileSync(registry, JSON.stringify([{ gitRoot: repoRoot, enabled: true, updatedAt: "old" }]))
+      writeFileSync(join(control, "preserved-hooks.json"),
+        JSON.stringify({ datasetId, repos: [gitHookRepoKey(repoRoot)] }))
+      scheduleAutoInstallGitHooksForPath(repoRoot, "a.ts")
+      await vi.waitFor(() => {
+        const rows = JSON.parse(readFileSync(registry, "utf8"))
+        const registered = rows.find((row: { gitRoot: string }) => row.gitRoot === repoRoot)
+        expect(registered).toBeDefined()
+        expect(registered.updatedAt).not.toBe("old")
+      }, { timeout: 15_000 })
+      expect((await getGitHookStatus(repoRoot)).state).toBe("partial")
+      expect(readFileSync(path, "utf8")).toBe(custom)
+      expect(existsSync(removed)).toBe(false)
+    } finally {
+      location.mockRestore()
+      dir.mockRestore()
+    }
+  })
+
+  it("automatically repairs a partial registered repository without a preservation decision", async () => {
+    const { repoRoot } = makeRepo()
+    await installGitHooks(repoRoot)
+    const path = join(repoRoot, ".git", "hooks", "post-commit")
+    rmSync(path)
+    const registry = join(openworkDir, "git-hooks", "repos.json")
+    writeFileSync(registry, JSON.stringify([{ gitRoot: repoRoot, enabled: true }]))
+    scheduleAutoInstallGitHooksForPath(repoRoot, "a.ts")
+    await vi.waitFor(() => expect(existsSync(path)).toBe(true), { timeout: 15_000 })
+    expect((await getGitHookStatus(repoRoot)).installed).toBe(true)
+  })
+
+  it("keeps the original hook active if wrapper publication fails and reuses its copy on retry", async () => {
+    const { repoRoot } = makeRepo()
+    const path = join(repoRoot, ".git", "hooks", "pre-commit")
+    const user = Buffer.from("#!/bin/sh\nexit 37\n")
+    writeFileSync(path, user, { mode: 0o751 })
+    const mode = statSync(path).mode
+    const actual = await vi.importActual<typeof import("fs/promises")>("fs/promises")
+    vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (to === path) throw new Error("Simulated publication failure")
+      return actual.rename(from, to)
+    })
+    try {
+      await expect(installGitHooks(repoRoot)).rejects.toThrow("Simulated publication failure")
+    } finally {
+      vi.mocked(rename).mockImplementation(actual.rename)
+    }
+    expect(readFileSync(path)).toEqual(user)
+    expect(readFileSync(path + ".cmbdevclaw-user")).toEqual(user)
+    expect(statSync(path + ".cmbdevclaw-user").mode).toBe(mode)
+    expect(() => git(repoRoot, "commit", "-qm", "blocked", "--allow-empty")).toThrow()
+    expect((await installGitHooks(repoRoot)).installed).toBe(true)
+    expect(() => git(repoRoot, "commit", "-qm", "still blocked", "--allow-empty")).toThrow()
+    await uninstallGitHooks(repoRoot)
+    expect(readFileSync(path)).toEqual(user)
+    expect(statSync(path).mode).toBe(mode)
+  })
+
+  it.runIf(process.platform !== "win32")("repairs an exact managed wrapper's executable bit on reinstall", async () => {
+    const { repoRoot } = makeRepo()
+    const path = join(repoRoot, ".git", "hooks", "pre-commit")
+    await installGitHooks(repoRoot)
+    const before = readFileSync(path)
+    chmodSync(path, 0o644)
+    await installGitHooks(repoRoot)
+    expect(statSync(path).mode & 0o100).toBe(0o100)
+    expect(readFileSync(path)).toEqual(before)
+  })
+
+  it.runIf(process.platform === "win32")("preserves an executable pre-push hook on initial install", async () => {
+    const { repoRoot } = makeRepo()
+    const path = join(repoRoot, ".git", "hooks", "pre-push")
+    const executable = Buffer.from([0x4d, 0x5a, 0x90, 0])
+    writeFileSync(path + ".exe", executable)
+    const status = await installGitHooks(repoRoot)
+    expect(status.hooks.find((hook) => hook.hook === "pre-push"))
+      .toMatchObject({ state: "user", userHookPath: path + ".exe" })
+    expect(existsSync(path)).toBe(false)
+    expect(readFileSync(path + ".exe")).toEqual(executable)
+  })
+})
+
 describe("hook helper writes", () => {
   const helperPath = join(openworkDir, "git-hooks", "cmbdevclaw-git-hook.cjs")
 

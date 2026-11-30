@@ -71,6 +71,41 @@ try {
   assert.ok(join(source, deepFile).length > 260)
   await mkdir(dirname(join(source, deepFile)), { recursive: true })
   await writeFile(join(source, deepFile), "已保存的附件正文")
+  const hookRepo = join(fixture, "external-hook-repo")
+  const hooks = join(hookRepo, ".git", "hooks")
+  const git = (...args) => execute("git", args, { cwd: hookRepo, env, windowsHide: true, timeout: 30000 })
+  await mkdir(hookRepo)
+  await git("init", "--quiet")
+  const hookFiles = [
+    ["pre-commit", "#!/bin/sh\necho custom-storage-policy-veto >&2\nexit 37\n"],
+    ["post-commit", [
+      "#!/bin/sh", "# CMBDevClaw hook begin",
+      'CMBDEVCLAW_HOOK_HELPER="$HOME/.cmbcoworkagent/git-hooks/cmbdevclaw-git-hook.cjs"',
+      'if [ -f "$CMBDEVCLAW_HOOK_HELPER" ]; then node "$CMBDEVCLAW_HOOK_HELPER" post-commit; fi',
+      "echo custom-post-action", "# CMBDevClaw hook end", ""
+    ].join("\n")]
+  ]
+  for (const [name, body] of hookFiles) {
+    await writeFile(join(hooks, name), body, { flag: "wx", mode: 0o755 })
+  }
+  const registry = join(source, "git-hooks")
+  await mkdir(registry, { recursive: true })
+  const stamp = new Date().toISOString()
+  await writeFile(join(registry, "repos.json"), JSON.stringify([
+    { gitRoot: hookRepo, enabled: true, registeredAt: stamp, updatedAt: stamp }
+  ]), { flag: "wx" })
+  const assertCustomHooks = async () => {
+    for (const [name, body] of hookFiles) {
+      assert.deepEqual(await readFile(join(hooks, name)), Buffer.from(body))
+    }
+    await assert.rejects(access(join(hooks, "pre-push")), { code: "ENOENT" })
+    await assert.rejects(
+      git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org",
+        "commit", "--allow-empty", "-qm", "veto check"),
+      error => error.code === 1 && error.stderr.includes("custom-storage-policy-veto")
+    )
+  }
+  await assertCustomHooks()
   const fixtureUser = { sapId: "storage-fixture", ystId: "storage-fixture", userName: "Storage QA" }
   await writeFile(join(source, "userinfo-models.json"), JSON.stringify(fixtureUser))
   Object.assign(env, {
@@ -262,6 +297,10 @@ try {
   const record = JSON.parse(await readFile(join(control, "migration.json"), "utf8"))
   assert.equal(record.phase, "completed")
   assert.equal(record.target, target)
+  assert.ok(record.preservedHooksWarning.includes(join(hooks, "post-commit")))
+  const dialogs = (await readFile(report, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line))
+  assert.ok(dialogs.some(([phase, event, message]) => phase === "maintenance" && event === "dialog" &&
+    message.includes("数据迁移已完成") && message.includes(join(hooks, "post-commit"))))
   const originalSnapshot = await sourceSnapshot(source)
   const location = join(control, "location.json")
   const locator = await readFile(location, "utf8")
@@ -422,6 +461,7 @@ try {
     await check(window, target, afterRunningOutage)
   }
   await quit()
+  await assertCustomHooks()
 
   const finalSnapshot = await sourceSnapshot(source)
   assert.equal(finalSnapshot, originalSnapshot, "The retired source tree was modified")
@@ -476,7 +516,7 @@ try {
   }
   const evidence = {
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
-    historicalDataOpenedWithEntireOldRootUnavailable: true,
+    historicalDataOpenedWithEntireOldRootUnavailable: true, customGitHooksPreserved: true,
     sentImageStatus: "succeeded", sentImageRequestDigest: sourceRequestDigest,
     outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
     recovery: cold.recovery, runningOutage, sourceTreeBefore: originalSnapshot,

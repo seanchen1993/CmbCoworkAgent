@@ -202,18 +202,6 @@ cp.execFileSync = (...args) => {
             const path = join(hooks, hook)
             await writeFile(path, buildHookWrapper(hook, path, oldHelper, "node"))
           }
-          const post = join(hooks, "post-commit"),
-            original = await readFile(post, "utf8")
-          const customized = original + "echo custom\n"
-          await writeFile(post, customized)
-          await expect(beginStorageGitBarrier(source, next)).rejects.toThrow("已自定义")
-          expect(await readFile(post, "utf8")).toBe(customized)
-          const customProgram = "#!/bin/sh\necho local-post-commit\n"
-          await writeFile(post, customProgram)
-          await expect(beginStorageGitBarrier(source, next)).rejects.toThrow("已自定义")
-          expect(await readFile(post, "utf8")).toBe(customProgram)
-          expect(await readFile(join(hooks, "pre-commit.cmbdevclaw-user"), "utf8")).toBe(user)
-          await writeFile(post, original)
         }
         const capture = async (root: string, n: number) => {
           await writeFile(join(repo, "code.ts"), "export const n = " + n)
@@ -258,6 +246,105 @@ cp.execFileSync = (...args) => {
         ).toHaveLength(4)
         await expect(readdir(source)).rejects.toMatchObject({ code: "ENOENT" })
         await expect(readdir(next)).rejects.toMatchObject({ code: "ENOENT" })
+      },
+      120_000
+    )
+
+    it.each(["removed", "customized"])(
+      "preserves mixed hooks through cancellation and relocation when post-commit is %s",
+      async (postState) => {
+        temp = await mkdtemp(join(tmpdir(), "cmb-custom-hooks-"))
+        const source = join(temp, "source")
+        const target = join(temp, "target")
+        const repo = join(temp, "用户仓库")
+        const remote = join(temp, "upstream.git")
+        fixture.root = source
+        fixture.control = join(temp, "control")
+        const terminal = { ...process.env }
+        delete terminal.CMB_COWORK_AGENT_HOME
+        const git = (...args: string[]) => exec("git", args, { cwd: repo, env: terminal })
+        await Promise.all([mkdir(source), mkdir(repo)])
+        await writeFile(
+          join(source, ".cmb-storage-dataset-v1.json"),
+          JSON.stringify({ datasetId: "c98c6c28-a0ff-461c-a0da-a4f29cd7a457" })
+        )
+        await git("init", "-q", "-b", "main")
+        await git("config", "user.name", "Storage fixture")
+        await git("config", "user.email", "fixture@example.org")
+        await git("init", "-q", "--bare", remote)
+        await git("remote", "add", "origin", remote)
+        const hooks = join(repo, ".git", "hooks")
+        const pre = join(hooks, "pre-commit")
+        const post = join(hooks, "post-commit")
+        const push = join(hooks, "pre-push")
+        const oldHelper = join(source, "git-hooks", "cmbdevclaw-git-hook.cjs")
+        const fixedHelper = join(fixture.control, "git-ingress", "cmbdevclaw-git-hook.cjs")
+        const customPre = "#!/bin/sh\n[ ! -f .git/user-veto ] || exit 17\n"
+        const customPush = [
+          "#!/bin/sh",
+          'printf "%s\\n" "$@" > .git/user-push-args',
+          "cat > .git/user-push-input",
+          "[ ! -f .git/user-veto ] || exit 23",
+          ""
+        ].join("\n")
+        const editedPost = buildHookWrapper("post-commit", post, oldHelper).replace(
+          "#!/bin/sh\n",
+          "#!/bin/sh\necho custom >> .git/user-post-log\n"
+        )
+        await writeFile(push, customPush, { mode: 0o755 })
+        await installGitHooks(repo)
+        await writeFile(pre, customPre)
+        await writeFile(push, buildHookWrapper("pre-push", push, oldHelper))
+        if (postState === "removed") await rm(post)
+        else await writeFile(post, editedPost)
+
+        const assertHooks = async () => {
+          expect(await readFile(pre)).toEqual(Buffer.from(customPre))
+          expect(await readFile(push + ".cmbdevclaw-user")).toEqual(Buffer.from(customPush))
+          if (postState === "removed") {
+            await expect(readFile(post)).rejects.toMatchObject({ code: "ENOENT" })
+          } else {
+            expect(await readFile(post)).toEqual(Buffer.from(editedPost))
+          }
+        }
+        const commitAndPush = async (label: string) => {
+          await writeFile(join(repo, "data.txt"), label)
+          await git("add", "data.txt")
+          const veto = join(repo, ".git", "user-veto")
+          await writeFile(veto, "")
+          await expect(git("commit", "-qm", label)).rejects.toHaveProperty("code", 1)
+          await rm(veto)
+          await git("commit", "-qm", label)
+          const sha = (await git("rev-parse", "HEAD")).stdout.trim()
+          await writeFile(veto, "")
+          await expect(git("push", "origin", "main")).rejects.toHaveProperty("code", 1)
+          await rm(veto)
+          await git("push", "origin", "main")
+          const args = (await readFile(join(repo, ".git", "user-push-args"), "utf8")).trimEnd()
+          expect(args.replaceAll("\\", "/")).toBe("origin\n" + remote.replaceAll("\\", "/"))
+          expect(await readFile(join(repo, ".git", "user-push-input"), "utf8")).toMatch(
+            new RegExp("^refs/heads/main " + sha + " refs/heads/main [a-f0-9]{40}\\n$")
+          )
+        }
+        await commitAndPush("before")
+        await beginStorageGitBarrier(source, target)
+        await finishStorageGitBarrier(source)
+        await assertHooks()
+        await beginStorageGitBarrier(source, target)
+        await cp(source, target, { recursive: true })
+        await finishStorageGitBarrier(target)
+        await rename(source, source + "-offline")
+        await commitAndPush("after")
+        await assertHooks()
+        expect(await readFile(push, "utf8")).toContain(fixedHelper)
+        const events = join(target, "git-hooks", "events")
+        const [bucket] = await readdir(events)
+        expect(await readdir(join(events, bucket, "push-intents"))).toHaveLength(2)
+        if (postState === "customized") {
+          const log = await readFile(join(repo, ".git", "user-post-log"), "utf8")
+          expect(log).toBe("custom\ncustom\n")
+        }
+        await expect(readdir(source)).rejects.toMatchObject({ code: "ENOENT" })
       },
       120_000
     )

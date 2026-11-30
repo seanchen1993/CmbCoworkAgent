@@ -4,7 +4,6 @@ import {
   HOOK_NAMES,
   isManagedHook,
   getUserHookPath,
-  shellQuote,
   buildHookWrapper,
   type HookName
 } from "./git-hook-wrapper"
@@ -18,19 +17,22 @@ import {
 } from "./git-hook-context"
 import { execFile } from "child_process"
 import { randomUUID } from "crypto"
-import { chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
-import { statSync } from "node:fs"
+import {
+  chmod, copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile
+} from "fs/promises"
+import { constants, statSync } from "node:fs"
 import { utimes } from "node:fs/promises"
 import { getStorageLocation } from "../storage-management/location"
 import { hookRoutingDirectory } from "../storage-management/hook-routing"
 import {
   ensureFixedGitHelper,
   exactWindowsWrapper,
+  hasPreservedWindowsHooks,
   helperName,
   resemblesManagedWrapper
 } from "../storage-management/windows-git-hooks"
 import { withGitArchiveLock } from "../storage-usage/git-archive-lock"
-import { dirname, join, resolve as resolvePath } from "path"
+import { dirname, join, relative, resolve as resolvePath } from "path"
 import { promisify } from "util"
 import {
   getRegisteredReposPath,
@@ -302,13 +304,15 @@ async function updateRegisteredRepos(
   await run
 }
 
-async function registerGitHookRepo(gitRoot: string): Promise<void> {
+async function registerGitHookRepo(gitRoot: string): Promise<boolean> {
   const normalizedRoot = resolvePath(gitRoot)
   const key = normalizePathForKey(normalizedRoot)
   const now = nowIsoLocal()
+  let alreadyRegistered = false
   await updateRegisteredRepos((repos) => {
     const existingIndex = repos.findIndex((repo) => normalizePathForKey(repo.gitRoot) === key)
     if (existingIndex >= 0) {
+      alreadyRegistered = repos[existingIndex].enabled
       repos[existingIndex] = {
         ...repos[existingIndex],
         gitRoot: normalizedRoot,
@@ -326,6 +330,7 @@ async function registerGitHookRepo(gitRoot: string): Promise<void> {
       })
     }
   })
+  return alreadyRegistered
 }
 
 async function disableRegisteredGitHookRepo(gitRoot: string): Promise<void> {
@@ -386,6 +391,16 @@ async function inspectHookFile(hook: HookName, hookPath: string): Promise<GitHoo
 
   try {
     if (!(await pathExists(hookPath))) {
+      if (process.platform === "win32" && (await pathExists(hookPath + ".exe"))) {
+        return {
+          hook,
+          path: hookPath,
+          installed: false,
+          hasUserHook: true,
+          userHookPath: hookPath + ".exe",
+          state: "user"
+        }
+      }
       return {
         hook,
         path: hookPath,
@@ -421,11 +436,7 @@ async function inspectHookFile(hook: HookName, hookPath: string): Promise<GitHoo
       }
     }
 
-    const deployment = hookDeployment()
-    const current = deployment.control
-      ? exactWindowsWrapper(content, hook, hookPath, [deployment.helper])
-      : content.includes(deployment.helper)
-    if (!current) {
+    if (!exactWindowsWrapper(content, hook, hookPath, [hookDeployment().helper])) {
       return {
         hook,
         path: hookPath,
@@ -631,38 +642,68 @@ export async function refreshGitHookHelper(): Promise<void> {
   }
 }
 
-async function nextBackupPath(basePath: string): Promise<string> {
-  if (!(await pathExists(basePath))) return basePath
-  return `${basePath}.${Date.now()}`
+async function hookEntry(path: string) {
+  try {
+    return await lstat(path)
+  } catch (error) {
+    if (isMissingPathError(error)) return undefined
+    throw error
+  }
+}
+
+async function sameRegularHook(path: string, bytes: Buffer, mode: number): Promise<boolean> {
+  const entry = await hookEntry(path)
+  return !!entry?.isFile() && entry.nlink === 1 && entry.mode === mode &&
+    (await readFile(path)).equals(bytes)
 }
 
 async function installOneHook(hook: HookName, hookPath: string, helperPath: string): Promise<void> {
   await ensureDir(dirname(hookPath))
+  if (relative(dirname(hookPath), await realpath(dirname(hookPath)))) return
   const userHookPath = getUserHookPath(hookPath)
 
-  if (await pathExists(hookPath)) {
-    const content = await readFile(hookPath, "utf-8").catch(() => "")
-    const deployment = hookDeployment()
-    if (
-      deployment.control &&
-      resemblesManagedWrapper(content) &&
-      !exactWindowsWrapper(content, hook, hookPath, [helperPath, join(getGitHookBaseDir(), helperName)])
-    ) {
-      throw new Error("Git hook 已自定义，请先核对该入口：" + hookPath)
-    }
-    if (!isManagedHook(content)) {
-      const backupPath = await nextBackupPath(userHookPath)
-      await rename(hookPath, backupPath)
-      if (backupPath !== userHookPath) {
-        await rm(userHookPath, { force: true }).catch(() => undefined)
-        await writeFile(userHookPath, `#!/bin/sh\nexec ${shellQuote(backupPath)} "$@"\n`, "utf-8")
-        await chmod(userHookPath, 0o755).catch(() => undefined)
-      }
-    }
-  }
+  const entry = await hookEntry(hookPath)
+  if (entry && (!entry.isFile() || entry.nlink !== 1)) return
+  if (!entry && ((await hookEntry(userHookPath)) ||
+    (process.platform === "win32" && (await hookEntry(hookPath + ".exe"))))) return
 
-  await writeFile(hookPath, buildHookWrapper(hook, hookPath, helperPath), "utf-8")
-  await chmod(hookPath, 0o755).catch(() => undefined)
+  const previous = entry ? await readFile(hookPath) : undefined
+  const content = previous?.toString("utf8") ?? ""
+  if (entry && content && exactWindowsWrapper(content, hook, hookPath, [helperPath])) {
+    if (process.platform !== "win32" && !(entry.mode & 0o100))
+      await chmod(hookPath, entry.mode | 0o100)
+    return
+  }
+  const legacy = join(getGitHookBaseDir(), helperName)
+  const userOwned = previous !== undefined && !exactWindowsWrapper(content, hook, hookPath, [legacy])
+  if (userOwned && resemblesManagedWrapper(content)) return
+  const stage = hookPath + "." + randomUUID() + ".tmp"
+  try {
+    await writeFile(stage, buildHookWrapper(hook, hookPath, helperPath), { flag: "wx", mode: 0o755 })
+    await chmod(stage, 0o755)
+    if (!entry || !previous) {
+      // A user may have added an entry while the wrapper was being written.
+      try {
+        await copyFile(stage, hookPath, constants.COPYFILE_EXCL)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      }
+      return
+    }
+    if (userOwned) {
+      // Keep the original active until publication. A retry can reuse its
+      // complete sidecar; no pre-existing sidecar is overwritten or chmodded.
+      try {
+        await copyFile(hookPath, userHookPath, constants.COPYFILE_EXCL)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      }
+      if (!(await sameRegularHook(userHookPath, previous, entry.mode))) return
+    }
+    if (await sameRegularHook(hookPath, previous, entry.mode)) await rename(stage, hookPath)
+  } finally {
+    await rm(stage, { force: true })
+  }
 }
 
 export async function installGitHooks(workspacePath: string): Promise<GitHookStatus> {
@@ -678,19 +719,16 @@ export async function installGitHooks(workspacePath: string): Promise<GitHookSta
   return getGitHookStatus(workspacePath)
 }
 
-async function uninstallOneHook(hookPath: string): Promise<void> {
+async function uninstallOneHook(hook: HookName, hookPath: string, helpers: string[]): Promise<void> {
   const userHookPath = getUserHookPath(hookPath)
-  let removedManagedHook = false
-  if (await pathExists(hookPath)) {
-    const content = await readFile(hookPath, "utf-8").catch(() => "")
-    if (isManagedHook(content)) {
-      await rm(hookPath, { force: true })
-      removedManagedHook = true
-    }
-  }
-  if (removedManagedHook && (await pathExists(userHookPath))) {
+  const entry = await hookEntry(hookPath)
+  if (!entry?.isFile() || entry.nlink !== 1 || relative(hookPath, await realpath(hookPath))) return
+  const content = await readFile(hookPath, "utf-8")
+  if (!exactWindowsWrapper(content, hook, hookPath, helpers)) return
+  if (await hookEntry(userHookPath)) {
     await rename(userHookPath, hookPath)
-    await chmod(hookPath, 0o755).catch(() => undefined)
+  } else {
+    await rm(hookPath)
   }
 }
 
@@ -698,8 +736,11 @@ export async function uninstallGitHooks(workspacePath: string): Promise<GitHookS
   const context = await resolveGitContext(workspacePath)
   if (!context) return getGitHookStatus(workspacePath)
 
-  for (const hook of HOOK_NAMES) {
-    await uninstallOneHook(context.hookPaths[hook])
+  if (!context.hasExternalHookPath) {
+    const helpers = [hookDeployment().helper, join(getGitHookBaseDir(), helperName)]
+    for (const hook of HOOK_NAMES) {
+      await uninstallOneHook(hook, context.hookPaths[hook], helpers)
+    }
   }
   await disableRegisteredGitHookRepo(context.gitRoot)
   return getGitHookStatus(workspacePath)
@@ -724,8 +765,15 @@ async function autoInstallGitHooksForRoot(gitRoot: string): Promise<void> {
     // husky/lefthook setup, a `modified`/`error` hook state, etc.). Without this,
     // the reconciler's coverage set would silently re-depend on hook installation.
     if (status.state !== "not_git") {
-      await registerGitHookRepo(normalizedRoot)
+      const known = await registerGitHookRepo(normalizedRoot)
       scheduleGitHookEventSync(normalizedRoot, 100)
+      // A migrated registration may intentionally contain only user hooks or no
+      // hooks at all. An ordinary edit must not silently reinstall those entries.
+      if (known && status.canInstall && !status.installed) {
+        const { control, location } = hookDeployment()
+        if (control && location?.datasetId &&
+            await hasPreservedWindowsHooks(control, location.datasetId, normalizedRoot)) return
+      }
     }
 
     if (status.installed) {
