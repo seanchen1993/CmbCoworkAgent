@@ -59,6 +59,15 @@ try {
       'const { app, dialog } = require("electron")',
       'const { appendFileSync } = require("node:fs")',
       'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail])+"\\n")',
+      'if (process.env.CMB_TEST_PHASE === "clean-restart") {',
+      '  const { DatabaseSync } = require("node:sqlite"), path = require("node:path")',
+      '  const prepare = DatabaseSync.prototype.prepare',
+      '  const mainFile = path.join(process.env.CMB_TEST_DEST, "CmbCoworkAgentData", "cmbcoworkagent.sqlite")',
+      '  DatabaseSync.prototype.prepare = function(sql, ...args) {',
+      '    if (/^PRAGMA quick_check/i.test(sql) && this.location() && !path.relative(this.location(), mainFile)) note("startup-full-check")',
+      '    return prepare.call(this, sql, ...args)',
+      '  }',
+      '}',
       'app.setPath("userData",process.env.CMB_TEST_BROWSER_PROFILE)',
       'app.commandLine.appendSwitch("host-resolver-rules","MAP * ~NOTFOUND, EXCLUDE localhost")',
       'global.fetch = async () => { throw new Error("External fetch disabled for isolated storage smoke") }',
@@ -126,6 +135,20 @@ try {
   assert.equal(observed.old, oldThread)
   assert.ok(observed.fresh && observed.fresh !== oldThread)
   assert.ok(Object.values(observed.state).includes(target))
+  const quit = desktop.waitForEvent("close", { timeout: 90000 })
+  await desktop.evaluate(({ app }) => { app.quit() })
+  await quit
+  const cleanReceipt = join(control, "clean-main-v1.json")
+  assert.match(JSON.parse(await readFile(cleanReceipt, "utf8")), /^[a-f0-9]{64}$/)
+  desktop = await launchDesktop("clean-restart")
+  window = await desktop.firstWindow({ timeout: 90000 })
+  await window.waitForFunction(() => !!window.api?.threads?.get)
+  assert.equal(await window.evaluate(async id => {
+    const row = await window.api.threads.get(id)
+    return row?.thread_id ?? row?.id
+  }, observed.fresh), observed.fresh)
+  await assert.rejects(access(cleanReceipt), { code: "ENOENT" })
+  assert.ok(!(await readFile(report, "utf8")).includes('"startup-full-check"'))
   await desktop.close()
   desktop = undefined
   for (const [dir, present] of [
@@ -148,6 +171,7 @@ try {
       (sameVolume ? "Same-volume fixture." : "Cross-volume fixture.")
   )
 } catch (error) {
+  console.error(error)
   try {
     console.error(await readFile(join(fixture, "events.ndjson"), "utf8"))
   } catch {

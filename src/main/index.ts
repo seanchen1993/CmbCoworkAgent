@@ -2008,6 +2008,14 @@ if (browserNativeMessagingHostLaunch) {
         await flush()
         await flushTraceWriteQueue()
         await flushLogs()
+        if (process.platform === "win32") {
+          try {
+            const { recordCleanMainExit } = await import("./storage-management/clean-exit")
+            await recordCleanMainExit()
+          } catch (error) {
+            console.warn("[Storage] Clean exit verification skipped:", error)
+          }
+        }
         gracefulExit()
       }
     }

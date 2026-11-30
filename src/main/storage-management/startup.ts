@@ -1,4 +1,5 @@
 import { activeMainProof } from "./main-database-proof"
+import { CLEAN_MAIN_RECEIPT, takeCleanMainReceipt } from "../db/clean-main-database"
 import { createRequire } from "node:module"
 import { app, dialog } from "electron"
 import { lstatSync, opendirSync } from "node:fs"
@@ -288,7 +289,8 @@ export function startWindowsDesktop(loadApplication: () => void): void {
       acknowledgeInitialMain(locked)
     }
     if (proof) {
-      preflightExistingMainDatabase(join(locked.root, "cmbcoworkagent.sqlite"), proof)
+      const receipt = takeCleanMainReceipt(join(getStorageControlDir(), CLEAN_MAIN_RECEIPT))
+      preflightExistingMainDatabase(join(locked.root, "cmbcoworkagent.sqlite"), proof, receipt)
     }
   } catch (error) {
     void recovery(error instanceof Error ? error.message : String(error))

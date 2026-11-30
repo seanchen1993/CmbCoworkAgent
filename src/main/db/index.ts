@@ -1076,14 +1076,14 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   return database
 }
 
-export async function closeDatabase(): Promise<void> {
-  await flush()
+export async function closeDatabase(options?: { alreadyFlushed?: boolean }): Promise<void> {
+  if (!options?.alreadyFlushed) await flush()
   threadMessageIdAliases.clear()
   if (!db) return
   const closingDatabase = db
   db = null
   closeChatProjectSnapshots()
-  closingDatabase.close()
+  closingDatabase.close({ checkpoint: !options?.alreadyFlushed })
 }
 
 // Helper functions for common operations

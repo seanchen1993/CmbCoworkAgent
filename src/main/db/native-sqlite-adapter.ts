@@ -16,6 +16,7 @@ import {
 import { dirname, join } from "path"
 import { pathToFileURL } from "node:url"
 import { registerSqliteQuarantineArtifact } from "../utils/sqlite-durable-file"
+import { cleanMainSignature } from "./clean-main-database"
 
 export type NativeSqliteValue = string | number | bigint | null | Uint8Array
 export type NativeSqliteBindings = readonly unknown[] | Record<string, unknown>
@@ -383,6 +384,7 @@ function chooseRecoveryCandidate(
 }
 
 interface MainRecoveryProof {
+  cleanSignature?: string
   databasePath: string
   family: string
   candidate: RecoveryCandidate
@@ -477,9 +479,59 @@ function readMainRecoveryProof(
 
 let startupMainProof: MainRecoveryProof | undefined
 
+/** Only called after the registered writable connection has closed. The immutable open must
+ * never ignore committed WAL pages: the signature excludes nonempty WALs on both sides. */
+export function certifyClosedMainDatabase(path: string, transaction: string): string | undefined {
+  const before = cleanMainSignature(path, transaction)
+  if (!before) return
+  const db = new DatabaseSync(pathToFileURL(path).href + "?immutable=1", { readOnly: true })
+  try {
+    requireMainIdentity(db, transaction)
+    requireHealthyPages(db)
+  } finally {
+    db.close()
+  }
+  return cleanMainSignature(path, transaction) === before ? before : undefined
+}
+
 /** Cold startup only. A later open must still match this exact main/WAL/candidate family. */
-export function preflightExistingMainDatabase(databasePath: string, transactionId?: string): void {
+export function preflightExistingMainDatabase(
+  databasePath: string,
+  transactionId?: string,
+  cleanReceipt?: string
+): "clean" | "full" {
+  startupMainProof = undefined
+  if (
+    transactionId &&
+    cleanReceipt &&
+    cleanMainSignature(databasePath, transactionId) === cleanReceipt
+  ) {
+    const db = new DatabaseSync(pathToFileURL(databasePath).href + "?immutable=1", {
+      readOnly: true
+    })
+    try {
+      requireMainIdentity(db, transactionId)
+      const candidate = getRecoveryCandidates(databasePath).find((entry) => !entry.suffix)
+      const family = sqliteRecoveryFamilyKey(databasePath)
+      if (candidate && cleanMainSignature(databasePath, transactionId) === cleanReceipt) {
+        startupMainProof = {
+          databasePath,
+          transactionId,
+          candidate,
+          family,
+          liveValid: true,
+          cleanSignature: cleanReceipt
+        }
+        return "clean"
+      }
+    } catch {
+      // Re-elect from all candidates using their full page and publication checks.
+    } finally {
+      db.close()
+    }
+  }
   startupMainProof = readMainRecoveryProof(databasePath, transactionId)
+  return "full"
 }
 
 /** An explicit, read-only full verification independent of the startup cache. */
@@ -620,6 +672,9 @@ export function openNativeSqliteDatabase(
     proof =
       startupMainProof?.databasePath === dbPath &&
       startupMainProof.transactionId === transactionId &&
+      (!startupMainProof.cleanSignature ||
+        (!!transactionId &&
+          cleanMainSignature(dbPath, transactionId) === startupMainProof.cleanSignature)) &&
       startupMainProof.family === sqliteRecoveryFamilyKey(dbPath)
         ? startupMainProof
         : readMainRecoveryProof(dbPath, transactionId)
