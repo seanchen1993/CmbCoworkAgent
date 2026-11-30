@@ -1083,10 +1083,12 @@ test("approval requests do not auto-timeout and are cleaned up on run abort", ()
     /requestApproval = async \(\s*req: ApprovalRequest,\s*signal = options\.abortSignal[\s\S]*signal\?\.addEventListener\("abort", onAbort, \{ once: true \}\)/,
     "approval requests should subscribe to the invocation signal, which defaults to the run signal"
   )
-  // On run abort: onAbort → rejectPending("abort") notifies the renderer on the
-  // cancel channel, then resolveOnce removes the pending approval and resolves a
-  // reject decision to unblock the orchestrator. (Coordinator V2 renamed the
-  // thread id to approvalThreadId and factored the reject into rejectDecision.)
+  // An unavailable renderer must not prevent the main process from withdrawing
+  // the approval and cancelling any active credential retry.
+  const rejection = sectionBetween(runtimeApprovalSection, "const rejectPending =", "const onAbort =")
+  const revokeAt = rejection.indexOf("resolveOnce(rejectDecision())")
+  assert.ok(revokeAt >= 0 && revokeAt < rejection.indexOf("win.webContents.send("))
+  assert.match(runtimeApprovalSection, /setTimeout\(\(\) => rejectPending\("timeout"\)/)
   assert.match(
     runtimeApprovalSection,
     /const onAbort = \(\): void => \{\s*rejectPending\("abort"\)/,

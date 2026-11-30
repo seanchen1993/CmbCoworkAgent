@@ -15,6 +15,7 @@ import { createRoot } from "react-dom/client"
 import { Toaster } from "sonner"
 import { Dialog, DialogContent, DialogTitle } from "./src/renderer/src/components/ui/dialog"
 import { GitPanelView } from "./src/renderer/src/components/panels/GitPanelView"
+import { runInteractiveGitPush } from "./src/renderer/src/lib/git-push-interaction"
 import { GIT_BRANCH_REFRESH_EVENT } from "./src/shared/git-branches"
 import { normalizeWorkspaceFilesChangedPayload } from "./src/shared/workspace-files-changed"
 
@@ -35,6 +36,9 @@ let holdMeta = false
 let finishPushMeta
 let approval = false
 let finishPush
+let failExternalPush = true
+const cancelledPushes = []
+const backgroundAttempts = []
 let backgroundEscapes = 0
 window.addEventListener("keydown", event => {
   if (event.key === "Escape" && !event.defaultPrevented) backgroundEscapes++
@@ -109,11 +113,25 @@ window.api = {
       }
     },
     pushWorktree: (_thread, options) => {
+      if (options?.worktreePath === "/background") {
+        backgroundAttempts.push(options.pushRequest)
+        return Promise.resolve(options.pushRequest.retryId === "background-token"
+          ? { success: true }
+          : { success: false, kind: "auth-required", retryId: "background-token", error: "需要认证" })
+      }
       if (options?.panelRepository) {
         externalWrites.push({ action: "push", ...options })
+        if (failExternalPush) {
+          failExternalPush = false
+          return Promise.resolve({ success: false, kind: "auth-failed", error: "远端未接受凭证", retryId: "retry-one" })
+        }
         return Promise.resolve({ success: true })
       }
-      return new Promise(resolve => { finishPush = () => resolve({ success: true }) })
+      return new Promise(resolve => { finishPush = (result) => resolve(result || { success: true }) })
+    },
+    cancelPushWorktree: async (thread, operationId) => {
+      cancelledPushes.push({ thread, operationId })
+      finishPush({ success: false, kind: "cancelled", error: "已取消推送" })
     },
     pullWorktree: (_thread, options) => {
       if (options?.panelRepository) {
@@ -134,7 +152,11 @@ function render() {
   </>)
 }
 window.fixture = {
-  externalWrites,
+  externalWrites, cancelledPushes, backgroundAttempts,
+  autoApprovedPush: () => runInteractiveGitPush(
+    { threadId, label: "/background", target: { worktreePath: "/background" } },
+    { canPrompt: () => false }
+  ),
   holdCatalog: () => { holdCatalog = true },
   finishCatalog: () => finishCatalog(),
   catalogWasCanceled: () => canceledCatalog,
@@ -192,7 +214,9 @@ render()
     const pageErrors: Error[] = []
     page.on("pageerror", (error) => pageErrors.push(error))
     page.setDefaultTimeout(4000)
-    await page.setContent('<main id="root"></main>')
+    await page.route("http://localhost/fixture", (route) =>
+      route.fulfill({ contentType: "text/html", body: '<main id="root"></main>' }))
+    await page.goto("http://localhost/fixture")
     await page.addStyleTag({ content: `
       [popover="manual"]:popover-open { inset: 0; margin: 0; width: 100%; height: 100%; max-width: none; display: grid; place-items: center; padding: 0 }
     ` })
@@ -256,7 +280,17 @@ render()
     await page.keyboard.press("Escape")
     await dialog.waitFor({ state: "hidden" })
     assert.equal(await page.evaluate("window.fixture.backgroundEscapes()"), escapes)
-    await page.evaluate("window.fixture.finishPush()")
+    assert.equal(await page.evaluate("window.fixture.cancelledPushes.length"), 0)
+    await page.locator("[data-sonner-toast]").getByRole("button", { name: "取消推送" }).click()
+    await page.waitForFunction("window.fixture.cancelledPushes.length === 1")
+    await page.evaluate("window.fixture.holdPushMeta()")
+    await pushTrigger.click()
+    await dialog.waitFor()
+    await page.evaluate("window.fixture.finishPushMeta()")
+    await dialog.getByRole("button", { name: "在交互终端推送" }).click()
+    await dialog.getByRole("button", { name: "取消推送" }).click()
+    await page.waitForFunction("window.fixture.cancelledPushes.length === 2")
+    await dialog.getByRole("button", { name: "取消", exact: true }).click()
     await page.getByRole("button", { name: "Pull 远端代码" }).click()
     await page.waitForFunction("window.fixture.hasPendingPull()")
     await page.evaluate("window.fixture.delayDiff()")
@@ -312,14 +346,42 @@ render()
     await pushTrigger.click()
     await dialog.getByText("authorized pending commit").waitFor()
     await push.click()
+    const recovery = page.getByRole("dialog", { name: "恢复 Git 推送" })
+    await recovery.getByText(/远端未接受凭证/).waitFor()
+    await recovery.getByRole("button", { name: "使用系统登录并重试推送" }).click()
     await dialog.waitFor({ state: "hidden" })
     await page.getByRole("button", { name: "Pull 远端代码" }).click()
-    assert.deepEqual(await page.evaluate("window.fixture.externalWrites"), [
+    const writes = await page.evaluate<Array<{
+      action: string
+      worktreePath: string
+      panelRepository: boolean
+      panelBindingVersion: string
+      panelRevision: string
+      pushRequest?: { operationId: string; retryId?: string; mode?: string }
+    }>>("window.fixture.externalWrites")
+    assert.ok(writes[0].pushRequest && writes[1].pushRequest)
+    assert.match(writes[0].pushRequest.operationId, /^[a-f0-9-]{36}$/)
+    assert.equal(writes[0].pushRequest.operationId, writes[1].pushRequest.operationId)
+    assert.equal(writes[1].pushRequest.retryId, "retry-one")
+    assert.equal(writes[1].pushRequest.mode, "system")
+    assert.deepEqual(writes.map(({ action, worktreePath, panelRepository, panelBindingVersion,
+      panelRevision }) => ({ action, worktreePath, panelRepository, panelBindingVersion, panelRevision })), [
+      { action: "push", worktreePath: "/external", panelRepository: true,
+        panelBindingVersion: "auth-v1", panelRevision: "preview-head" },
       { action: "push", worktreePath: "/external", panelRepository: true,
         panelBindingVersion: "auth-v1", panelRevision: "preview-head" },
       { action: "pull", worktreePath: "/external", panelRepository: true,
         panelBindingVersion: "auth-v1", panelRevision: "meta-head" }
     ])
+    await page.evaluate("window.fixture.autoApprovedPush()")
+    assert.equal(await recovery.count(), 0)
+    assert.equal(await page.evaluate("window.fixture.backgroundAttempts.length"), 1)
+    const background = page.locator("[data-sonner-toast]").filter({ hasText: "/background" })
+    await background.getByRole("button", { name: "处理推送" }).click()
+    await recovery.getByText("HTTPS 密码或访问令牌").click()
+    await recovery.getByRole("button", { name: "本次跳过凭证助手，在终端输入" }).click()
+    await page.waitForFunction("window.fixture.backgroundAttempts.length === 2")
+    assert.equal(await page.evaluate("window.fixture.backgroundAttempts[1].mode"), "terminal-basic")
     await page.evaluate("window.fixture.failWorkspaceDiff()")
     await page.getByRole("button", { name: /^操作仓库/ }).click()
     await page.getByTitle("/workspace-child", { exact: true }).click()

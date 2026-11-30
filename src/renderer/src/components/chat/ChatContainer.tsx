@@ -196,6 +196,7 @@ import { YoloEnableConfirmDialog } from "@/components/YoloEnableConfirmDialog"
 import { uploadChatData } from "@/api"
 import { insertLog } from "../../../js/mmjUtils"
 import { toast } from "sonner"
+import { runChatGitPush } from "@/lib/chat-git-push"
 import { SlashCommandPopover } from "@/features/slash-commands/SlashCommandPopover"
 import { BUILTIN_BROWSER_COMMAND } from "@/features/builtin-browser/builtin-browser"
 import { formatHookClockTime, HOOK_TIME_ZONE_LABEL } from "../../../../shared/hook-time"
@@ -3504,6 +3505,11 @@ export function ChatContainer({
 
   // Guards against a rapid double-click on the git_push approve button firing two
   // workspace:pushWorktree calls before the pending approval is cleared on re-render.
+  const visiblePushThread = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    visiblePushThread.current = visible && !historyOnly ? threadId : null
+    return () => { visiblePushThread.current = null }
+  }, [visible, historyOnly, threadId])
   const gitPushInFlightRef = useRef<Set<string>>(new Set())
   const handleApprovalDecision = useCallback(
     async (decision: ChatApprovalDecision): Promise<void> => {
@@ -3529,15 +3535,16 @@ export function ChatContainer({
           setToolCallState(toolCallId, { status: "running" })
           removePendingApproval(pendingApproval.id)
           try {
-            const res = await window.api.workspace.pushWorktree(threadId, {
-              worktreePath:
-                typeof approvalAny.suggestedGitWorktreePath === "string"
-                  ? approvalAny.suggestedGitWorktreePath
-                  : undefined
+            const res = await runChatGitPush({
+              threadId, requestId, autoApproved: autoApproveGitPush, visibleThread: visiblePushThread,
+              worktreePath: typeof approvalAny.suggestedGitWorktreePath === "string"
+                ? approvalAny.suggestedGitWorktreePath : undefined,
+              interrupt: () => setToolCallState(toolCallId, { status: "interrupted", reason: "推送已取消" })
             })
+            if (!res) return
             if (!res.success) {
               setToolCallState(toolCallId, {
-                status: "failed",
+                status: res.kind === "cancelled" ? "interrupted" : "failed",
                 reason: res.error || "推送失败"
               })
             }
@@ -3626,6 +3633,7 @@ export function ChatContainer({
     [
       currentModel,
       agentMode,
+      autoApproveGitPush,
       historyOnly,
       pendingApproval,
       setToolCallState,

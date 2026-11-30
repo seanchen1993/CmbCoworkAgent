@@ -1,3 +1,5 @@
+import type { GitPushRequest } from "./git-push-recovery"
+
 export interface GitPanelRepository {
   path: string
   branch: string | null
@@ -12,4 +14,9 @@ export interface GitPanelSnapshot {
 export interface GitPanelOperationOptions extends GitPanelSnapshot {
   worktreePath?: string
   panelRepository?: boolean
+}
+
+export interface GitPanelPushOptions extends GitPanelOperationOptions {
+  approvalRequestId?: string
+  pushRequest?: GitPushRequest
 }

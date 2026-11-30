@@ -2801,6 +2801,32 @@ export function resolveGitCommandCwd(
   return resolveGitCommandCwdForSubcommand(command, cwd, "commit", shellSyntax) ?? cwd
 }
 
+/** Only lift literal single-remote pushes whose shell semantics can be preserved as Git argv. */
+export function extractApprovedGitPushArgs(
+  command: string,
+  shellSyntax: CommandShellSyntax = hostShellSyntax()
+): string[] | null {
+  if (hasUnsupportedCommitShellSyntax(command, shellSyntax) ||
+      /[;&|*?[\]{}!`$%<>\r\n]/.test(command)) return null
+  const tokens = tokenizeCommand(command.trim(), shellSyntax)
+  if (!tokens || !/^git(?:\.exe)?$/i.test(tokens[0])) return null
+  let i = 1
+  while (tokens[i] === "-C" && tokens[i + 1]) i += 2
+  if (tokens[i] !== "push") return null
+  const args = tokens.slice(i)
+  let index = 1
+  if (args[index] === "-u" || args[index] === "--set-upstream") index++
+  const [remote, ref, extra] = args.slice(index)
+  const namedRemote = /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.-]*$/u
+  const branchRef = /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*(?::[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*)?$/u
+  if (
+    extra !== undefined ||
+    (remote !== undefined && !namedRemote.test(remote)) ||
+    (ref !== undefined && !branchRef.test(ref))
+  ) return null
+  return args
+}
+
 export function resolveGitPushCommandCwd(
   command: string,
   cwd: string,

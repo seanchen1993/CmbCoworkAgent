@@ -1,6 +1,7 @@
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
+import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -1831,17 +1832,16 @@ interface CustomAPI {
     }>
     pushWorktree: (
       threadId: string,
-      options?: GitPanelOperationOptions
-    ) => Promise<{
-      success: boolean
+      options?: GitPanelPushOptions
+    ) => Promise<GitPushOutcome & {
       autoCommitted?: boolean
-      error?: string
       steps?: Array<{
         step: "pull" | "commit" | "push" | "verify" | "final"
         status: "ok" | "failed" | "skipped"
         detail: string
       }>
     }>
+    cancelPushWorktree: (threadId: string, operationId: string) => Promise<void>
     pullWorktree: (
       threadId: string,
       options?: GitPanelOperationOptions
