@@ -95,6 +95,10 @@ export class AsyncKeyedLock {
     return this.pending.has(key)
   }
 
+  hasPendingOperations(): boolean {
+    return this.pending.size > 0
+  }
+
   get waitingCount(): number {
     return this.waiterCount
   }

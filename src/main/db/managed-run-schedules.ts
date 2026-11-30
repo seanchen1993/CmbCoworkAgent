@@ -30,6 +30,8 @@ export function ensureManagedRunSchedulesSchema(database: NativeSqliteAdapter): 
 
 const SELECT_COLUMNS = `schedule_id, project_id, feature_id, workspace_path,
   initial_user_message, existing_thread_id, scheduled_at, status, failure_reason, created_at, updated_at, model_selection`
+const INTERRUPTED_BY_RESTART =
+  "WHERE status = 'starting' OR (status = 'pending' AND scheduled_at <= ?)"
 
 export class ManagedRunScheduleStore {
   constructor(private readonly getDatabase: () => NativeSqliteAdapter) {}
@@ -71,9 +73,15 @@ export class ManagedRunScheduleStore {
   }
 
   interrupted(now: string): ManagedRunSchedule[] {
-    return this.select("WHERE status = 'starting' OR (status = 'pending' AND scheduled_at <= ?)", [
-      now
-    ])
+    return this.select(INTERRUPTED_BY_RESTART, [now])
+  }
+
+  hasStartDue(now: string): boolean {
+    const result = this.getDatabase().exec(
+      "SELECT 1 FROM managed_run_schedules " + INTERRUPTED_BY_RESTART + " LIMIT 1",
+      [now]
+    )
+    return Boolean(result[0]?.values.length)
   }
 
   hasActiveProject(projectId: string): boolean {

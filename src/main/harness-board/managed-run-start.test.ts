@@ -45,7 +45,10 @@ vi.mock("../models/registry", () => ({
   getModelConfigByRef: dependencies.modelConfig
 }))
 vi.mock("./managed-run-scheduler", () => ({
-  managedRunScheduler: { assertCanStart: dependencies.assertScheduleCanStart }
+  managedRunScheduler: {
+    assertCanStart: dependencies.assertScheduleCanStart,
+    hasStartDue: () => false
+  }
 }))
 vi.mock("electron", () => ({ BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock("../db", () => ({
@@ -143,6 +146,7 @@ import { ManagedRunStore as RunStore } from "./managed-run-store"
 import { getManagedRunModelOverride } from "./managed-run-model"
 import { createManagedHarnessSession } from "./auto-mode-action-executor"
 import {
+  hasManagedRunActivity,
   handleAutoModeAgentCancelled,
   handleAutoModeAgentTurnEnd,
   startManagedRun,
@@ -278,6 +282,32 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 describe("start managed mode with an existing session", () => {
+  it.each(["provider retry", "business decision"])(
+    "protects an active run while waiting for a %s",
+    async (wait) => {
+      expect(hasManagedRunActivity()).toBe(false)
+      const starting = start()
+      expect(hasManagedRunActivity()).toBe(true)
+      const run = await starting
+      await handleAutoModeAgentTurnEnd({
+        threadId: "origin",
+        outcome: wait === "provider retry" ? "error" : "success",
+        endReason:
+          wait === "provider retry" ? { code: "provider_error", retryable: true } : { code: "normal" },
+        delivery
+      })
+      if (wait === "provider retry") {
+        expect(dependencies.store!.getRun(run).snapshot?.nextRetryAt).toBeTruthy()
+      } else {
+        expect(dependencies.requestDecision).toHaveBeenCalledOnce()
+      }
+      expect(dependencies.active()).toBe(false)
+      expect(hasManagedRunActivity()).toBe(true)
+      await stopManagedRun(run)
+      expect(hasManagedRunActivity()).toBe(false)
+    }
+  )
+
   it("durably claims a Bot-owned run before submission and transfers the same origin to its next project session", async () => {
     const operationId = "b".repeat(64)
     const claimed = vi.fn()

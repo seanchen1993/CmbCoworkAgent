@@ -117,6 +117,22 @@ describe("storage settings desktop IPC", () => {
     await expect(scan).rejects.toThrow("cancelled")
   })
   it.skipIf(process.platform !== "win32")(
+    "restarts an idle desktop but cancels preparation when a managed run starts", async () => {
+      let busy = false
+      const { invoke, restarting } = setup(true, () => busy)
+      await invoke("move")
+      expect(restarting).toHaveBeenCalledOnce()
+      expect(fixture.confirm.mock.calls[0][1].detail).toContain("迁移期间到期的托管预约")
+
+      fixture.prepare.mockImplementationOnce(() => { busy = true })
+      await expect(invoke("move")).rejects.toThrow("有新任务开始")
+      expect(fixture.cancel).toHaveBeenCalledOnce()
+      await expect(invoke("move")).rejects.toThrow("请先结束")
+      expect(fixture.open).toHaveBeenCalledTimes(2)
+      expect(restarting).toHaveBeenCalledOnce()
+    }
+  )
+  it.skipIf(process.platform !== "win32")(
     "refuses inadequate free space before restarting or recording a migration",
     async () => {
       const { invoke, restarting } = setup()

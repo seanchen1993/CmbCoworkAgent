@@ -397,6 +397,7 @@ import { registerFeatureGateHandlers } from "./ipc/feature-gates"
 import { registerHarnessBoardHandlers } from "./ipc/harness-board"
 import { recoverManagedRunsAtStartup } from "./harness-board/managed-run-recovery"
 import { managedRunController } from "./harness-board/managed-run-controller"
+import { hasManagedRunActivity } from "./harness-board/auto-mode-controller"
 import { managedRunScheduler } from "./harness-board/managed-run-scheduler"
 import { createBrowserWindowAgentRunDelivery } from "./agent/agent-run-service"
 import { configureManagedRunProjectDirectories } from "./harness-board/managed-run-store"
@@ -1251,11 +1252,18 @@ if (browserNativeMessagingHostLaunch) {
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
     let designWorkActive = () => false
-    registerStorageManagement(ipcMain, trustedTaskRenderer, () => hasActiveForegroundRuns() || designWorkActive() || storageUpdatePending(), () => {
-      setAppQuitting(true)
-      app.relaunch()
-      app.quit()
-    })
+    registerStorageManagement(
+      ipcMain,
+      trustedTaskRenderer,
+      () =>
+        hasActiveForegroundRuns() || designWorkActive() ||
+        hasManagedRunActivity() || storageUpdatePending(),
+      () => {
+        setAppQuitting(true)
+        app.relaunch()
+        app.quit()
+      }
+    )
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
     registerWorkspaceFilePreviewProtocol()

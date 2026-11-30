@@ -623,9 +623,14 @@ export function resolveManagedRunProjectRoot(projectDirectory: string): string {
 export class ManagedRunStore {
   private readonly fixedRootDir?: string
   private readonly validatedJournals = new Map<string, JournalValidationState>()
+  private readonly liveRunIds = new Set<string>()
 
   constructor(options: ManagedRunStoreOptions = {}) {
     this.fixedRootDir = options.rootDir
+  }
+
+  hasLiveRuns(): boolean {
+    return this.liveRunIds.size > 0
   }
 
   private rootDirForProject(projectId: string): string {
@@ -790,6 +795,9 @@ export class ManagedRunStore {
       updatedAt: now
     }
     this.writeSnapshot(snapshot)
+    // Startup recovery handles snapshots from older processes. Only runs started
+    // by this process can still be waiting for a retry, decision or agent turn.
+    this.liveRunIds.add(runId)
     return snapshot
   }
 
@@ -799,6 +807,7 @@ export class ManagedRunStore {
     const path = runFilePath(rootDir, validated)
     ensureDirectory(runDirectory(rootDir, validated))
     atomicWrite(path, `${JSON.stringify(validated, null, 2)}\n`)
+    if (validated.status !== "running") this.liveRunIds.delete(validated.runId)
   }
 
   /** occurredAt preserves source event time during notification journal backfill, not append order. */

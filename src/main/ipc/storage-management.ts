@@ -144,7 +144,7 @@ export function registerStorageManagement(
         !(await confirm(
           event,
           "重启并迁移应用数据？",
-          `源位置：${root}\n目标位置：${target}\n预计复制 ${mib(report.logicalBytes)}，含预留需要 ${mib(budget)}，目标可用 ${mib(free)}。旧副本保留到你确认释放。迁入工作区的历史文件差异仍可查看，迁移前的编辑无法再一键撤销。`,
+          `源位置：${root}\n目标位置：${target}\n预计复制 ${mib(report.logicalBytes)}，含预留需要 ${mib(budget)}，目标可用 ${mib(free)}。旧副本保留到你确认释放。迁入工作区的历史文件差异仍可查看，迁移前的编辑无法再一键撤销。迁移期间到期的托管预约可能被标记为错过。`,
           "重启并迁移"
         ))
       )
