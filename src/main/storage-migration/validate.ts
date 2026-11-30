@@ -25,7 +25,7 @@ import {
   managedWorkspaceName as workspaceName
 } from "../storage-management/managed-workspace"
 import { assertDisabledHooksRemoved } from "../storage-management/windows-git-hooks"
-import { convertBotWorkResult } from "./bot-work-results"
+import { convertBotWorkResult, migrateBotSkillOrigin } from "./bot-work-results"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
@@ -64,6 +64,7 @@ function projectKey(path: string): string {
 }
 
 interface ReferenceMap {
+  botSkillPath(value: string): string
   designPath(value: string, key: string): string
   historyPath(value: string): string
   previewPath(value: string): string | null
@@ -140,6 +141,13 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   return {
     renames,
     memories,
+    botSkillPath(value) {
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const name = relative(source, value)
+      // A completed task can legitimately outlive a removed skill. Exact skill registry
+      // admission still checks both name and file before a future execution.
+      return /^(?:skills|plugins)\/.+\/SKILL\.md$/i.test(slash(name)) ? join(target, name) : value
+    },
     designPath(value, key) {
       if (key === "workspacePath") return this.path(value, key)
       if (!isAbsolute(value) || !isWithin(source, value)) return value
@@ -376,19 +384,33 @@ function convertBotField(field: string, raw: string, refs: ReferenceMap): string
     convertBotWorkspace(workspace, refs)
     return JSON.stringify(workspace)
   }
+  if (
+    ["bot_tasks.origin_json", "bot_exchange_archive.origin_json", "bot_reply_outbox.origin_json"].includes(field)
+  ) {
+    const origin = JSON.parse(raw)
+    if (migrateBotSkillOrigin(origin, refs.botSkillPath)) return JSON.stringify(origin)
+  }
+  if (field === "bot_schedules.payload") {
+    const schedule = JSON.parse(raw)
+    const origin = { kind: "schedule", explicitSkill: schedule.explicitSkill }
+    if (migrateBotSkillOrigin(origin, refs.botSkillPath))
+      return JSON.stringify(schedule)
+  }
   if (field === "bot_work_commands.receipt") {
     const value = JSON.parse(raw)
-    if (value.work?.workspace && typeof value.work.id === "string") {
+    // Work creation/continuation returns { work, task }, a send returns the task itself.
+    const task = value.task ?? value
+    const hasTask = typeof task.id === "string" && typeof task.requestId === "string"
+    const skill = hasTask && migrateBotSkillOrigin(task.origin, refs.botSkillPath)
+    if (typeof value.work?.id === "string" && value.work.workspace)
       convertBotWorkspace(value.work.workspace, refs)
-      // The source request/message and the fingerprint returned by retries are immutable.
-      const remaining = JSON.stringify({
-        ...value,
-        work: { ...value.work, workspace: undefined, title: undefined, goal: undefined },
-        ...(value.task
-          ? { task: { ...value.task, message: undefined, preparedInput: undefined } }
-          : {})
-      })
-      if (!refs.hasOldRoot(remaining)) return JSON.stringify(value)
+    if (skill || (value.work?.workspace && typeof value.work.id === "string")) {
+      const original = { ...task, message: undefined, preparedInput: undefined }
+      if (skill) original.origin = { ...task.origin, requestSkillPath: undefined }
+      const remaining = value.task
+        ? { ...value, task: original, work: { ...value.work, workspace: undefined, title: undefined, goal: undefined } }
+        : original
+      if (!refs.hasOldRoot(JSON.stringify(remaining))) return JSON.stringify(value)
     }
   }
   if (

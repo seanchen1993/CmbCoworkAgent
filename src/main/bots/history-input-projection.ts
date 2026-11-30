@@ -1,3 +1,4 @@
+import { requestSkill } from "./skill-request-identity"
 import type { BotWorkItem } from "../../shared/bots/work"
 import { captureThreadIncarnation, matchesThreadIncarnation, type ThreadIncarnationRow } from "../services/thread-incarnation"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -274,10 +275,10 @@ export function clearBotWorkInputHistory(
         [row.request_id, row.bot_id, createHash("sha256").update(canonicalBotMessageInput(String(row.message),
           origin.kind === "user" ? origin.mentions : undefined,
           origin.kind === "user" ? origin.inputFileIds : undefined,
-          origin.kind === "user" ? origin.explicitSkill : undefined)).digest("hex"), row.updated_at, row.work_id,
+          requestSkill(origin))).digest("hex"), row.updated_at, row.work_id,
           row.mock_source_json])
       db.run(`UPDATE bot_tasks SET message='',prepared_input=NULL,input_preparation_required=0,error=NULL,
-        origin_json=json_remove(origin_json,'$.replyTo','$.explicitSkill','$.mentions','$.inputFileIds',
+        origin_json=json_remove(origin_json,'$.replyTo','$.explicitSkill','$.requestSkillPath','$.mentions','$.inputFileIds',
           '$.visualInputFileIds','$.allowedInputFileIds')
         WHERE id=?`, [row.id])
     }
@@ -290,7 +291,7 @@ export function clearBotWorkInputHistory(
   for (const path of ["$", "$.task"]) {
     db.run(`UPDATE bot_work_commands SET receipt=json_remove(
       json_set(receipt,'${path}.message','','${path}.error',NULL),
-      '${path}.origin.replyTo','${path}.origin.explicitSkill','${path}.origin.mentions',
+      '${path}.origin.replyTo','${path}.origin.explicitSkill','${path}.origin.requestSkillPath','${path}.origin.mentions',
       '${path}.origin.inputFileIds','${path}.origin.visualInputFileIds','${path}.origin.allowedInputFileIds')
       WHERE json_extract(receipt,'${path}.botId')=? AND json_extract(receipt,'${path}.workId')=?
         AND json_extract(receipt,'${path}.threadId')=?

@@ -14,6 +14,29 @@ function record(value: unknown): Row {
   return value as Row
 }
 
+/** Runtime consumes these paths. The user request digest continues to bind the original
+ * chooser spelling, including after a second volume change or task pruning. */
+export function migrateBotSkillOrigin(value: unknown, relocate: (path: string) => string): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const origin = value as Row
+  const named =
+    origin.kind === "work" && origin.sourceContext
+      ? record(origin.sourceContext).namedSkill
+      : undefined
+  const selected =
+    origin.kind === "user" || origin.kind === "schedule" ? origin.explicitSkill : named
+  if (!selected) return false
+  const skill = record(selected)
+  if (typeof skill.name !== "string" || typeof skill.path !== "string")
+    throw new Error("Bot 技能选择格式异常")
+  const next = relocate(skill.path)
+  if (next !== skill.path) {
+    if (origin.kind === "user") origin.requestSkillPath ??= skill.path
+    skill.path = next
+  }
+  return true
+}
+
 /** Fields are selected by the table's writer. Command text, outputs, summaries, receipt
  * identifiers and quote text remain byte-for-byte identical as JSON string values. */
 export function convertBotWorkResult(
