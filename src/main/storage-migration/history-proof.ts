@@ -6,11 +6,11 @@ import type { TreeManifest } from "./filesystem"
 
 const main = "cmbcoworkagent.sqlite"
 
-function selectedMain(root: string): string {
+function selectedMain(root: string, transaction?: string): string {
   try {
-    return findReadableMainDatabase(join(root, main))
+    return findReadableMainDatabase(join(root, main), transaction)
   } catch {
-    throw new Error("活动主数据库及恢复候选均不可读，已保留旧副本")
+    throw new Error("无法验证活动主数据库或恢复候选的完整性及数据集身份，已保留旧副本")
   }
 }
 
@@ -19,9 +19,10 @@ function selectedMain(root: string): string {
 export async function markPublishedHistory(
   root: string,
   transaction: string,
-  manifest: TreeManifest
+  manifest: TreeManifest,
+  previousTransaction?: string
 ): Promise<void> {
-  const selected = selectedMain(root)
+  const selected = selectedMain(root, previousTransaction)
   const db = new DatabaseSync(selected)
   try {
     db.exec("PRAGMA trusted_schema=OFF")
@@ -52,13 +53,24 @@ export async function markPublishedHistory(
   }
   const file = manifest.files.find((item) => item.name === relative(root, selected))
   if (file) await utimes(selected, file.modified, file.modified)
-  if (selectedMain(root) !== selected) throw new Error("迁移凭据改变了数据库恢复来源")
+  if (selectedMain(root, transaction) !== selected) throw new Error("迁移凭据改变了数据库恢复来源")
 }
 
-export function assertPublishedHistory(root: string, transaction: string): void {
-  const selected = selectedMain(root)
+export function assertPublishedHistory(
+  root: string,
+  transaction: string,
+  activeTransaction: string
+): void {
+  const selected = selectedMain(root, activeTransaction)
   const db = new DatabaseSync(selected, { readOnly: true })
   try {
+    db.exec("BEGIN")
+    if (
+      !db
+        .prepare("SELECT 1 FROM storage_migration_proofs_v1 WHERE transaction_id=?")
+        .get(activeTransaction)
+    )
+      throw new Error()
     const proof = db
       .prepare("SELECT * FROM storage_migration_proofs_v1 WHERE transaction_id=?")
       .get(transaction)

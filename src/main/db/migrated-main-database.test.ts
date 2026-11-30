@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeSync
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -51,7 +52,93 @@ function damage(file: string, offset: number): void {
   }
 }
 
+function markPublished(db: DatabaseSync, transaction: string): void {
+  db.exec("CREATE TABLE IF NOT EXISTS storage_migration_proofs_v1(transaction_id TEXT PRIMARY KEY)")
+  db.prepare("INSERT INTO storage_migration_proofs_v1 VALUES(?)").run(transaction)
+}
+
 describe("migrated main database admission", () => {
+  it("refuses a healthy replacement and an old backup belonging to a previous publication", () => {
+    seed(path, "unrelated")
+    const backup = new DatabaseSync(path + ".bak")
+    backup.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+    markPublished(backup, "previous")
+    backup.close()
+    const live = new DatabaseSync(path)
+    live.exec("DELETE FROM threads")
+    live.close()
+    const original = readFileSync(path)
+    const originalBackup = readFileSync(path + ".bak")
+    // Offline validation before first publication still has no locator receipt.
+    expect(findReadableMainDatabase(path)).toBe(path)
+    preflightExistingMainDatabase(path)
+    expect(() => openNativeSqliteDatabase(path, "main", "current")).toThrow("无法验证")
+    expect(() => preflightExistingMainDatabase(path, "current")).toThrow("无法验证")
+    expect(readFileSync(path)).toEqual(original)
+    expect(readFileSync(path + ".bak")).toEqual(originalBackup)
+    expect(readdirSync(directory).sort()).toEqual([
+      "cmbcoworkagent.sqlite",
+      "cmbcoworkagent.sqlite.bak"
+    ])
+  })
+
+  it("allows deleting every thread after publication and ignores unproven newer temp files", () => {
+    seed(path, "deleted-by-user")
+    const published = new DatabaseSync(path)
+    markPublished(published, "current")
+    published.exec("DELETE FROM threads")
+    published.close()
+    seed(path + ".tmp", "unrelated")
+    const future = new Date(Date.now() + 30_000)
+    utimesSync(path + ".tmp", future, future)
+    expect(findReadableMainDatabase(path, "current")).toBe(path)
+    preflightExistingMainDatabase(path, "current")
+    const opened = openNativeSqliteDatabase(path, "main", "current")
+    try {
+      expect(opened.recovered).toBe(false)
+      expect(opened.database.exec("SELECT count(*) FROM threads")[0]?.values).toEqual([[0]])
+    } finally {
+      opened.database.close()
+    }
+  })
+
+  it("recovers a backup whose current receipt and committed history are present only in its WAL", () => {
+    seed(path, "foreign-live")
+    seed(path + ".bak", "before-wal")
+    const backup = new DatabaseSync(path + ".bak")
+    try {
+      backup.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE")
+      markPublished(backup, "current")
+      backup.exec("INSERT INTO threads VALUES('after-wal'); COMMIT")
+      expect(existsSync(path + ".bak-wal")).toBe(true)
+      expect(findReadableMainDatabase(path, "current")).toBe(path + ".bak")
+      preflightExistingMainDatabase(path, "current")
+      const opened = openNativeSqliteDatabase(path, "main", "current")
+      try {
+        expect(opened.sourcePath).toBe(path + ".bak")
+        expect(
+          opened.database.exec("SELECT thread_id FROM threads ORDER BY thread_id")[0]?.values
+        ).toEqual([["after-wal"], ["before-wal"]])
+      } finally {
+        opened.database.close()
+      }
+    } finally {
+      backup.close()
+    }
+  })
+
+  it("rejects an intact main database swapped in after a successful startup preflight", () => {
+    seed(path, "legitimate")
+    const published = new DatabaseSync(path)
+    markPublished(published, "current")
+    published.close()
+    preflightExistingMainDatabase(path, "current")
+    rmSync(path)
+    seed(path, "replacement")
+    expect(() => openNativeSqliteDatabase(path, "main", "current")).toThrow("无法验证")
+    expect(readdirSync(directory)).toEqual(["cmbcoworkagent.sqlite"])
+  })
+
   it("rejects corrupted b-tree pages beyond the header and preserves all original files", () => {
     const offset = seed(path, "current")
     damage(path, offset)

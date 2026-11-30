@@ -6,12 +6,17 @@ import { DatabaseSync } from "node:sqlite"
 import { createInterface } from "node:readline"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
 import { TraceLocalStorage } from "../agent/trace/local-storage"
-import { findNativeSqliteRecoverySource } from "../db/native-sqlite-adapter"
+import {
+  findNativeSqliteRecoverySource,
+  findReadableMainDatabase
+} from "../db/native-sqlite-adapter"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { migrateOperationalConfigs } from "./configuration"
+import { inputAttachmentHash } from "../bots/input-files"
 import { assertPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
+import { convertBotWorkResult } from "./bot-work-results"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
@@ -54,6 +59,8 @@ interface ReferenceMap {
   hasOldRoot(text: string): boolean
   renames: Map<string, string>
   verifySnapshot(path: string, size: number, owner?: string): void
+  deliveryPath(file: BotDeliveredFile): string
+  interimDeliveryPath(filePath: string, attachmentPath: string | null): string
   memories: Map<string, { gitRoot: string; id: string; newId: string }>
 }
 
@@ -108,6 +115,10 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       const digest = basename(dirname(path)),
         workspace = dirname(dirname(dirname(path)))
       const legacy = /^bots\/workspaces\/[^/]+$/.test(slash(relative(source, workspace)))
+      const importedImage =
+        /^bot-image-inputs\/[a-f0-9-]{36}\/\.bot-deliveries\/[a-f0-9]{64}\/source\.(png|jpe?g|webp)$/i.test(
+          slash(name)
+        )
       const pinned =
         /^projects\/[^/]+\/[^/]+\/attachments\/(?:thread-[a-f0-9]{64}|work-[a-zA-Z0-9_-]+)$/.test(
           slash(relative(source, workspace))
@@ -117,11 +128,52 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
         file.hash !== digest ||
         file.size !== size ||
         basename(dirname(dirname(path))) !== ".bot-deliveries" ||
-        !(legacy || pinned) ||
+        !(legacy || pinned || importedImage) ||
         (owner && relative(workspace, owner))
       ) {
         throw new Error("托管附件的回执、归属或内容摘要不匹配")
       }
+    },
+    interimDeliveryPath(filePath, attachmentPath) {
+      const saved = attachmentPath && files.get(folded(relative(source, attachmentPath)))
+      if (!attachmentPath || !saved) return this.path(filePath, "filePath")
+      return this.deliveryPath({ filePath, attachmentPath, name: basename(filePath), size: saved.size })
+    },
+    deliveryPath(file) {
+      if (file.attachmentPath)
+        this.verifySnapshot(file.attachmentPath, file.size, file.attachmentRoot)
+      const name = relative(source, file.filePath)
+      if (
+        !file.attachmentPath ||
+        !isWithin(source, file.filePath) ||
+        !isWithin(source, file.attachmentPath) ||
+        identities.has(folded(name)) ||
+        !/^(?:bots\/workspaces|project-workspaces)\/[^/]+\//.test(slash(name))
+      ) {
+        return this.path(file.filePath, "filePath")
+      }
+      const owner = dirname(dirname(dirname(file.attachmentPath)))
+      const ownerName = slash(relative(source, owner))
+      const prefix = /^(?:bots\/workspaces|project-workspaces)\/[^/]+$/
+      if (prefix.test(ownerName) && isWithin(owner, file.filePath)) return join(target, name)
+      const bucket = /^projects\/([^/]+)\/[^/]+\/attachments\//.exec(ownerName)?.[1]
+      if (bucket) {
+        for (
+          let dir = dirname(file.filePath);
+          isWithin(source, dir) && relative(source, dir);
+          dir = dirname(dir)
+        ) {
+          if (
+            identities.has(folded(relative(source, dir))) &&
+            sanitizeHistoryPathComponent(dir) === bucket &&
+            renames.has(join("projects", bucket))
+          ) {
+            // The old spelling identifies this output. Only the retained snapshot grants file access.
+            return join(target, name)
+          }
+        }
+      }
+      throw new Error("原交付文件已删除，保留快照未能证明所属工作区")
     },
     path(value, key) {
       if (!isAbsolute(value) || !isWithin(source, value)) return value
@@ -131,6 +183,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (
         !owned &&
         key !== "installedPluginPath" &&
+        !(key === "inputSnapshot" && /^bot-image-inputs\//.test(slash(oldName))) &&
         (workspace ||
           !/^(?:projects|memory|subagent-transcript-content|traces)(?:\/|$)/.test(slash(oldName)))
       ) {
@@ -193,11 +246,9 @@ function quoteIdentifier(name: string): string {
 
 function convertDeliveryFiles(files: BotDeliveredFile[], refs: ReferenceMap): BotDeliveredFile[] {
   return files.map((file) => {
-    if (file.attachmentPath)
-      refs.verifySnapshot(file.attachmentPath, file.size, file.attachmentRoot)
     return {
       ...file,
-      filePath: refs.path(file.filePath, "filePath"),
+      filePath: refs.deliveryPath(file),
       ...(file.attachmentPath
         ? { attachmentPath: refs.path(file.attachmentPath, "attachmentPath") }
         : {}),
@@ -208,27 +259,84 @@ function convertDeliveryFiles(files: BotDeliveredFile[], refs: ReferenceMap): Bo
   })
 }
 
+function convertBotWorkspace(
+  workspace: { kind?: string; path?: string },
+  refs: ReferenceMap
+): void {
+  if (
+    !workspace ||
+    !["default", "directory", "project"].includes(workspace.kind ?? "") ||
+    typeof workspace.path !== "string"
+  ) {
+    throw new Error("Bot 工作区类型或路径无效")
+  }
+  workspace.path = refs.path(workspace.path, "workspacePath")
+}
+
 function convertBotField(field: string, raw: string, refs: ReferenceMap): string {
-  if (field === "bot_input_files.payload") {
+  if (field === "bot_input_files.payload" || field === "bot_group_image_inputs.payload") {
     const input = JSON.parse(raw)
+    const file = field === "bot_group_image_inputs.payload" ? input.file : input
     if (
-      !input.file ||
-      typeof input.file.filePath !== "string" ||
-      !Number.isSafeInteger(input.file.size) ||
-      (input.attachment && refs.hasOldRoot(JSON.stringify(input.attachment)))
+      !file ||
+      typeof file.filePath !== "string" ||
+      !Number.isSafeInteger(file.size) ||
+      (input.attachment && inputAttachmentHash(input.attachment) !== input.blockHash)
     ) {
-      throw new Error("历史输入凭证绑定的原始附件文本不能安全转换")
+      throw new Error("Bot 历史输入凭证格式或授权摘要无效")
     }
-    refs.verifySnapshot(input.file.filePath, input.file.size)
-    input.file.filePath = refs.path(input.file.filePath, "filePath")
+    // attachment and blockHash bind the originally submitted text. Only filePath is
+    // reopened by the host (after rechecking the byte digest and owner of the receipt).
+    refs.verifySnapshot(file.filePath, file.size)
+    file.filePath = refs.path(file.filePath, "inputSnapshot")
     return JSON.stringify(input)
   }
-  if (field === "bot_tasks.delivered_files_json") {
-    const files = JSON.parse(raw)
-    if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
-      throw new Error("交付列表无效")
-    return JSON.stringify(convertDeliveryFiles(files, refs))
+  if (field === "bot_work_items.workspace_json") {
+    const workspace = JSON.parse(raw)
+    convertBotWorkspace(workspace, refs)
+    return JSON.stringify(workspace)
   }
+  if (field === "bot_work_commands.receipt") {
+    const value = JSON.parse(raw)
+    if (value.work?.workspace && typeof value.work.id === "string") {
+      convertBotWorkspace(value.work.workspace, refs)
+      // The source request/message and the fingerprint returned by retries are immutable.
+      const remaining = JSON.stringify({
+        ...value,
+        work: { ...value.work, workspace: undefined, title: undefined, goal: undefined },
+        ...(value.task
+          ? { task: { ...value.task, message: undefined, preparedInput: undefined } }
+          : {})
+      })
+      if (!refs.hasOldRoot(remaining)) return JSON.stringify(value)
+    }
+  }
+  if (
+    [
+      "bot_tasks.delivered_files_json",
+      "bot_tasks.continuation_files_json",
+      "bot_group_messages.files_json"
+    ].includes(field)
+  ) {
+    const value = JSON.parse(raw)
+    const files = parseBotFileDelivery(raw)
+    if (!files) throw new Error("Bot 交付回执无效")
+    value.files = convertDeliveryFiles(files, refs)
+    if (value.outputBindings) {
+      for (const [output, path] of Object.entries(value.outputBindings)) {
+        const index = files.findIndex((file) => file.filePath === path)
+        if (index < 0) throw new Error("Bot 交付回执的工作成果引用不一致")
+        value.outputBindings[output] = value.files[index].filePath
+      }
+    }
+    if (!parseBotFileDelivery(JSON.stringify(value)))
+      throw new Error("转换后的 Bot 交付引用发生冲突")
+    return JSON.stringify(value)
+  }
+  const workResult = convertBotWorkResult(field, raw, refs, (files) =>
+    convertDeliveryFiles(files, refs)
+  )
+  if (workResult !== undefined) return workResult
   throw new Error("Bot 历史引用需要专用转换：" + field)
 }
 
@@ -340,6 +448,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap): void {
       const columns = db.prepare("PRAGMA table_info(" + quoteIdentifier(tableName) + ")").all()
       for (const column of columns) {
         const key = String(column.name)
+        if (bot && tableName === "bot_tasks" && key === "prepared_input") continue
         if (skipArchiveFields.has(key) || !/TEXT|CHAR|CLOB/i.test(String(column.type))) continue
         const typed =
           sqlPlainFields.has(key) ||
@@ -449,21 +558,34 @@ export type ValidationRequest =
       target: string
       tree: TreeManifest
       transaction: string
+      previousTransaction?: string
     }
-  | { action: "verifyHistory"; root: string; transaction: string }
+  | { action: "verifyHistory"; root: string; transaction: string; activeTransaction: string }
 
 export async function performStorageValidation(request: ValidationRequest): Promise<void> {
   if (request.action === "verifyHistory")
-    return assertPublishedHistory(request.root, request.transaction)
-  await validateDataFiles(request.source, request.payload, request.target, request.tree)
-  await markPublishedHistory(request.payload, request.transaction, request.tree)
+    return assertPublishedHistory(request.root, request.transaction, request.activeTransaction)
+  await validateDataFiles(
+    request.source,
+    request.payload,
+    request.target,
+    request.tree,
+    request.previousTransaction
+  )
+  await markPublishedHistory(
+    request.payload,
+    request.transaction,
+    request.tree,
+    request.previousTransaction
+  )
 }
 
 export async function validateDataFiles(
   source: string,
   payload: string,
   target: string,
-  tree: TreeManifest
+  tree: TreeManifest,
+  previousTransaction?: string
 ): Promise<void> {
   checkWorktrees(tree)
   const refs = referenceMap(source, target, tree)
@@ -521,7 +643,11 @@ export async function validateDataFiles(
   if (!families.has("cmbcoworkagent.sqlite")) throw new Error("源目录缺少可识别的主数据库")
   for (const family of families) {
     const dbPath = join(payload, family)
-    const winner = findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER)
+    const elected = () =>
+      family === "cmbcoworkagent.sqlite"
+        ? findReadableMainDatabase(dbPath, previousTransaction)
+        : findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER)
+    const winner = elected()
     if (!winner) throw new Error("未找到完整的数据库恢复候选：" + family)
     verifyDatabase(winner, family, refs)
     // Preserve relative mtimes used to choose a newer .tmp/.flush.tmp over the live DB.
@@ -540,9 +666,7 @@ export async function validateDataFiles(
         if (entry) await utimes(candidate, entry.modified, entry.modified)
       }
     }
-    if (
-      relative(winner, findNativeSqliteRecoverySource(dbPath, Number.MAX_SAFE_INTEGER) || payload)
-    ) {
+    if (relative(winner, elected() || payload)) {
       throw new Error("转换前后的数据库恢复候选不同：" + family)
     }
   }

@@ -2,7 +2,7 @@
 // Intercept the business entry after admission so this test cannot start agents, hooks or services.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { access, copyFile, mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { DatabaseSync } from "node:sqlite"
 import { tmpdir } from "node:os"
@@ -110,6 +110,26 @@ require(process.env.STORAGE_TEST_ENTRY)
   )
   const row = sqlite.prepare("SELECT rootpage FROM sqlite_schema WHERE name='other'").get()
   sqlite.close()
+  const proofSchema = "CREATE TABLE storage_migration_proofs_v1(transaction_id TEXT PRIMARY KEY)"
+  await copyFile(mainFile, mainFile + ".bak")
+  const staleBackup = new DatabaseSync(mainFile + ".bak")
+  try {
+    staleBackup.exec(proofSchema)
+    staleBackup.prepare("INSERT INTO storage_migration_proofs_v1 VALUES(?)").run("prior-move")
+  } finally {
+    staleBackup.close()
+  }
+  // Both DBs have healthy pages and a real threads table. Neither belongs to this generation.
+  const replacement = await readFile(mainFile)
+  assert.deepEqual(await run(), ["数据存储恢复"])
+  assert.deepEqual(await readFile(mainFile), replacement)
+  const published = new DatabaseSync(mainFile)
+  try {
+    published.exec(proofSchema)
+    published.prepare("INSERT INTO storage_migration_proofs_v1 VALUES(?)").run("synthetic-move")
+  } finally {
+    published.close()
+  }
   assert.deepEqual(await run(), ["business"])
   const damaged = await readFile(mainFile)
   damaged[(Number(row.rootpage) - 1) * 1024] = 255
@@ -117,7 +137,7 @@ require(process.env.STORAGE_TEST_ENTRY)
   assert.deepEqual(await run(), ["数据存储恢复"])
   assert.deepEqual(await readFile(mainFile), damaged)
   console.log(
-    "PASS Windows Electron startup: first selection, relaunch, offline recovery, isolated deployment, corrupt database admission"
+    "PASS Windows Electron startup: first selection, relaunch, offline recovery, isolated deployment, published/foreign/corrupt database admission"
   )
 } finally {
   await rm(fixture, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 })

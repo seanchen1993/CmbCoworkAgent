@@ -50,6 +50,7 @@ export async function checkWindowsReparsePoints(root: string, signal?: AbortSign
       "[AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)",
       "$root = '\\\\?\\' + $env:CMB_STORAGE_CHECK_PATH",
       "$stack = New-Object 'System.Collections.Generic.Stack[string]'",
+      "if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point' }",
       "$stack.Push($root)",
       "while ($stack.Count) {",
       "  $dir = $stack.Pop()",
@@ -129,10 +130,10 @@ export async function createPrivateDataDirectory(path: string): Promise<void> {
   })
 }
 
-export async function reserveSpace(path: string, bytes: number): Promise<void> {
+export async function reserveSpace(path: string, bytes: number, label = "目标磁盘"): Promise<void> {
   const volume = await statfs(path, { bigint: true })
   if (volume.bavail * volume.bsize < BigInt(bytes))
-    throw new Error("磁盘剩余空间不足，请释放空间后重试")
+    throw new Error(label + "剩余空间不足，请释放空间后重试")
 }
 
 export async function exists(path: string): Promise<boolean> {
@@ -235,7 +236,11 @@ export async function hashStableFile(
   }
 }
 
-export async function scanStorageTree(root: string, signal?: AbortSignal): Promise<TreeManifest> {
+export async function scanStorageTree(
+  root: string,
+  signal?: AbortSignal,
+  include?: (relativeName: string) => boolean
+): Promise<TreeManifest> {
   const manifest: TreeManifest = { files: [], directories: [], directoryTimes: Object.create(null) }
   const names: string[] = []
   async function visit(parent: string) {
@@ -246,7 +251,7 @@ export async function scanStorageTree(root: string, signal?: AbortSignal): Promi
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {
       const name = join(parent, entry.name)
-      if (keepAtSource(root, join(root, name))) continue
+      if ((include && !include(name)) || keepAtSource(root, join(root, name))) continue
       if (entry.isSymbolicLink()) throw new Error("数据目录含待处理的文件链接：" + name)
       if (entry.isDirectory()) {
         manifest.directories.push(name)

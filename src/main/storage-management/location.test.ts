@@ -86,6 +86,17 @@ describe("Windows storage authority", () => {
     expect(() => getStorageLocation()).toThrow("身份已改变")
   })
 
+  it("requires a committed transaction id for every migrated location", async () => {
+    await prepareTarget()
+    commitStorageRoot(source, target, "tx")
+    const locator = join(getStorageControlDir(), "location.json")
+    const record = JSON.parse(await readFile(locator, "utf8"))
+    delete record.lastTransactionId
+    await writeFile(locator, JSON.stringify(record))
+    await writeFile(locator + ".authority", JSON.stringify(record))
+    expect(() => getStorageLocation()).toThrow("存储定位记录损坏")
+  })
+
   it("requires an identical dataset and replays only the committed transaction", async () => {
     const located = await prepareTarget()
     expect(() => commitStorageRoot(join(temp, "other"), target, "tx")).toThrow()
@@ -100,6 +111,7 @@ describe("Windows storage authority", () => {
     expect(getStorageLocation()).toMatchObject({
       root: target,
       generation: 2,
+      lastTransactionId: "tx",
       datasetId: located.datasetId
     })
     expect(() => commitStorageRoot(source, target, "different")).toThrow()

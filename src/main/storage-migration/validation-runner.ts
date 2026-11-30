@@ -38,8 +38,12 @@ async function runValidation(request: ValidationRequest, signal?: AbortSignal): 
   signal?.throwIfAborted()
 }
 
-export function verifyCleanupHistory(root: string, transaction: string): Promise<void> {
-  return runValidation({ action: "verifyHistory", root, transaction })
+export function verifyCleanupHistory(
+  root: string,
+  transaction: string,
+  activeTransaction: string
+): Promise<void> {
+  return runValidation({ action: "verifyHistory", root, transaction, activeTransaction })
 }
 
 export async function validateCopiedDataset(
@@ -48,9 +52,13 @@ export async function validateCopiedDataset(
   target: string,
   tree: TreeManifest,
   transaction: string,
+  previousTransaction?: string,
   signal?: AbortSignal
 ): Promise<void> {
-  await runValidation({ action: "validate", source, payload, target, tree, transaction }, signal)
+  await runValidation(
+    { action: "validate", source, payload, target, tree, transaction, previousTransaction },
+    signal
+  )
   // safeStorage is owned by Electron's main process and is never passed to a worker.
   await verifyHistoricalTrace(payload, tree.files)
 }

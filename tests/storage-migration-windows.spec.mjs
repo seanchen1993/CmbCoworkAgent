@@ -2,7 +2,7 @@
 // Only path selection, confirmation and relaunch scheduling are substituted by the test.
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { access, mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { access, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -14,11 +14,15 @@ import { _electron } from "playwright"
 if (process.platform !== "win32") process.exit(0)
 const repo = dirname(dirname(fileURLToPath(import.meta.url)))
 const entry = process.env.CMB_STORAGE_TEST_ENTRY ?? join(repo, "out", "main", "index.js")
-await access(entry)
+// Node sees ASAR as a single file. The spawned Electron resolves its inner main and worker.
+const archive = entry.match(/^(.+?\.asar)(?:[\\/]|$)/i)
+await access(archive?.[1] ?? entry)
 const fixture = await realpath(await mkdtemp(join(tmpdir(), "cmb-migration-desktop-")))
 const electron = createRequire(import.meta.url)("electron")
 const env = {}
 let desktop
+let externalTarget
+let externalParent
 try {
   for (const name of ["Path", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"]) {
     if (process.env[name]) env[name] = process.env[name]
@@ -28,12 +32,19 @@ try {
     await mkdir(env[name])
   }
   const source = join(env.USERPROFILE, ".cmbcoworkagent")
-  const targetParent = join(fixture, "目标资料")
+  if (process.env.CMB_STORAGE_TEST_TARGET_PARENT) {
+    externalParent = await realpath(process.env.CMB_STORAGE_TEST_TARGET_PARENT)
+    externalTarget = await mkdtemp(join(externalParent, "cmb-migration-volume-"))
+  }
+  const targetParent = externalTarget ?? join(fixture, "目标资料")
   const target = join(targetParent, "CmbCoworkAgentData")
   const profile = join(fixture, "electron")
   const report = join(fixture, "events.ndjson")
   const main = join(fixture, "launch.cjs")
-  await Promise.all([mkdir(source), mkdir(targetParent), mkdir(profile)])
+  await Promise.all([mkdir(source), mkdir(profile)])
+  if (!externalTarget) await mkdir(targetParent)
+  const sameVolume =
+    (await stat(source, { bigint: true })).dev === (await stat(targetParent, { bigint: true })).dev
   await writeFile(join(source, "existing-profile.txt"), "synthetic profile")
   Object.assign(env, {
     CMB_TASK_CARDS_MOCK: "1",
@@ -133,14 +144,23 @@ try {
     }
   }
   console.log(
-    "PASS Windows old desktop → renderer migration IPC → isolated maintenance worker → new desktop. Historical thread read through production preload; new thread only in target."
+    "PASS Windows old desktop → renderer migration IPC → isolated maintenance worker → new desktop. Historical thread read through production preload; new thread only in target. " +
+      (sameVolume ? "Same-volume fixture." : "Cross-volume fixture.")
   )
 } catch (error) {
   try {
     console.error(await readFile(join(fixture, "events.ndjson"), "utf8"))
-  } catch {}
+  } catch {
+    // The first desktop can fail before its first event is recorded.
+  }
   throw error
 } finally {
   if (desktop) await desktop.close().catch(() => {})
+  if (externalTarget) {
+    const actual = await realpath(externalTarget)
+    assert.equal(actual, externalTarget)
+    assert.equal(dirname(actual), externalParent)
+    await rm(actual, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
+  }
   await rm(fixture, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
 }

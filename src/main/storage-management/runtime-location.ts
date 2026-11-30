@@ -30,10 +30,11 @@ export function mayUseLegacyDataRoot(): boolean {
   return process.platform !== "win32" || windowsStorageLocation().allowLegacyHomeReads
 }
 
-export function isMigratedMainDatabasePath(path: string): boolean {
-  if (process.platform !== "win32") return false
+export function migratedMainTransaction(path: string): string | undefined {
+  if (process.platform !== "win32") return undefined
   const location = windowsStorageLocation()
-  return (
-    location.generation > 1 && equalStoragePaths(path, join(location.root, "cmbcoworkagent.sqlite"))
-  )
+  if (equalStoragePaths(path, join(location.root, "cmbcoworkagent.sqlite"))) {
+    return location.lastTransactionId
+  }
+  return undefined
 }

@@ -11,6 +11,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  rename,
   realpath,
   rm,
   stat,
@@ -35,6 +36,7 @@ const state = vi.hoisted(() => ({
   active: "",
   source: "",
   generation: 1,
+  lastTransactionId: undefined as string | undefined,
   flushHook: undefined as undefined | (() => Promise<void>)
 }))
 vi.mock("../storage-management/location", () => ({
@@ -46,15 +48,17 @@ vi.mock("../storage-management/location", () => ({
   getStorageLocation: () => ({
     root: state.active,
     datasetId: "data-set",
+    lastTransactionId: state.lastTransactionId,
     generation: state.generation
   }),
   getStorageControlDir: () => state.control,
   getActiveRootForMigration: () => state.active,
   allowLegacyStorageRead: () => false,
-  commitStorageRoot: (source: string, target: string) => {
+  commitStorageRoot: (source: string, target: string, transaction: string) => {
     if (state.active === target) return
     if (state.active !== source) throw new Error("wrong source")
     state.active = target
+    state.lastTransactionId = transaction
     state.generation++
   }
 }))
@@ -62,10 +66,23 @@ vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => state.acti
 vi.mock("electron", () => ({ app: {} }))
 vi.mock("../storage-git-barrier", () => ({
   beginStorageGitBarrier: vi.fn(async () => {}),
-  finishStorageGitBarrier: vi.fn(async (_root: string, commit?: () => void) => {
-    commit?.()
-    await state.flushHook?.()
-  })
+  finishStorageGitBarrier: vi.fn(
+    async (
+      root: string,
+      commit?: () => void,
+      verification?: {
+        verify: (replay: import("../storage-git-barrier").GitReplayEvidence) => Promise<void>
+      }
+    ) => {
+      await verification?.verify({
+        live: state.active === root,
+        directories: new Set(),
+        items: new Set()
+      })
+      commit?.()
+      await state.flushHook?.()
+    }
+  )
 }))
 import {
   cancelStorageMigration,
@@ -109,6 +126,7 @@ beforeEach(async () => {
   state.active = state.source
   state.control = join(temp, "control")
   state.generation = 1
+  state.lastTransactionId = undefined
   state.flushHook = undefined
   parent = join(temp, "new")
   await Promise.all([state.source, state.control, parent].map((path) => mkdir(path)))
@@ -134,7 +152,7 @@ describe("offline storage migration", () => {
       expect(controlReceiptBytes(tree)).toBeGreaterThan(small)
       await prepareStorageMigration(parent)
       await expect(runPendingStorageMigration()).rejects.toThrow("控制目录空间不足")
-      expect(test).toHaveBeenCalledWith(state.control, small)
+      expect(test).toHaveBeenCalledWith(state.control, small, "保存迁移凭据的系统盘")
       expect(state.active).toBe(state.source)
       expect(await readFile(join(state.source, "logs", "main.log"), "utf8")).toBe("old log")
     } finally {
@@ -166,6 +184,12 @@ describe("offline storage migration", () => {
     await prepareStorageMigration(parent)
     await runPendingStorageMigration()
     await rm(join(state.active, shard))
+    const migration = (await getReleasableStorageCopies())[0].id
+    const token = createHash("sha256").update(shard).digest("hex").slice(0, 24)
+    await rename(
+      join(state.source, shard),
+      join(state.source, dirname(shard), ".cmb-release-" + migration + "-" + token)
+    )
     await rm(join(state.active, attachment))
     const db = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"))
     db.prepare("INSERT INTO threads VALUES(?,?)").run("new", "{}")
@@ -335,15 +359,13 @@ describe("offline storage migration", () => {
           BEGIN DELETE FROM task_commit_bindings WHERE thread_id=NEW.thread_id
             AND workspace IS NOT json_extract(NEW.metadata,'$.workspacePath'); END`)
       native.prepare("UPDATE threads SET metadata=?").run(metadata)
-      native
-        .prepare("INSERT INTO threads(thread_id,metadata) VALUES(?,?)")
-        .run(
-          "external",
-          JSON.stringify({
-            workspacePath: external,
-            [THREAD_INCARNATION_METADATA_KEY]: randomUUID()
-          })
-        )
+      native.prepare("INSERT INTO threads(thread_id,metadata) VALUES(?,?)").run(
+        "external",
+        JSON.stringify({
+          workspacePath: external,
+          [THREAD_INCARNATION_METADATA_KEY]: randomUUID()
+        })
+      )
       const project = { code: "P1", fromLean: true, name: "Project" }
       initializeChatProjectTables(adapter)
       for (const workspace of [managed, external]) saveWorkspaceProject(adapter, workspace, project)
@@ -378,7 +400,7 @@ describe("offline storage migration", () => {
       const imageDir = createHash("sha256")
         .update(JSON.stringify([threadId, incarnation]))
         .digest("hex")
-      const webp = Buffer.from("524946460400000057454250", "hex")
+      const webp = Buffer.from("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQvSq0vv+BiOh/AAA=", "base64")
       await mkdir(join(state.source, "chat-images", imageDir), { recursive: true })
       await writeFile(join(state.source, "chat-images", imageDir, img.id + ".webp"), webp)
       native
@@ -503,8 +525,20 @@ describe("offline storage migration", () => {
   }, 30000)
 
   it("preserves Bot picker grants and tool receipts, and remaps project-memory IDs and searchable paths", async () => {
-    const bot = "demo",
-      ws = join(state.source, "bots", "workspaces", bot)
+    const { BotStore } = await import("../bots/store")
+    const { verifyInputFiles, retainedInputFileIds } = await import("../bots/input-files")
+    const { buildAttachmentMessageParts } = await import("../../shared/attachment-message-parts")
+    await mkdir(join(state.source, "bots"))
+    const control = new DatabaseSync(join(state.source, "bots", "control.sqlite"))
+    const botStore = new BotStore(new NativeSqliteAdapter(control))
+    const bot = botStore.create({
+      name: "Demo",
+      instructions: "",
+      color: "#123456",
+      modelRef: null
+    }).id
+    const group = botStore.saveGroup({ name: "Group", memberIds: [bot] }).id
+    const ws = join(state.source, "bots", "workspaces", bot)
     await mkdir(join(ws, ".git"), { recursive: true })
     await writeFile(join(ws, ".git", "HEAD"), "ref: refs/heads/main")
     const harness = join(state.source, "project-workspaces")
@@ -532,14 +566,96 @@ describe("offline storage migration", () => {
     const pinned = join(store, ".bot-deliveries", digest, "report.txt")
     await mkdir(join(store, ".bot-deliveries", digest), { recursive: true })
     await writeFile(pinned, "report")
-    const control = new DatabaseSync(join(state.source, "bots", "control.sqlite"))
-    control.exec(
-      "CREATE TABLE bot_input_files(id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, payload TEXT NOT NULL)"
+    const file = {
+      filename: "report.txt",
+      filePath: pinned,
+      mimeType: "text/plain",
+      size: 6,
+      truncated: false,
+      content: "Original file retained at " + JSON.stringify(pinned) + "."
+    }
+    const picked = botStore.retainInputFile(bot, file, pinned)
+    const body = buildAttachmentMessageParts([picked]).attachmentModelBlocks
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgqvoKAAILAXrunn+yAAAAAElFTkSuQmCC",
+      "base64"
     )
-    const file = { filename: "report.txt", filePath: pinned, mimeType: "text/plain", size: 6 }
-    control
-      .prepare("INSERT INTO bot_input_files VALUES(?,?,?)")
-      .run("input-1", bot, JSON.stringify({ id: "input-1", botId: bot, file }))
+    const image = join(
+      "bot-image-inputs",
+      randomUUID(),
+      ".bot-deliveries",
+      createHash("sha256").update(png).digest("hex"),
+      "source.png"
+    )
+    await mkdir(dirname(join(state.source, image)), { recursive: true })
+    await writeFile(join(state.source, image), png)
+    const pickedImage = botStore.retainGroupImage(
+      group,
+      {
+        filename: "diagram.png",
+        filePath: "",
+        mimeType: "image/png",
+        size: png.length,
+        truncated: false,
+        content: ""
+      },
+      join(state.source, image)
+    )
+    const request = {
+      botId: bot,
+      operationId: "work-create",
+      title: "Inspect",
+      goal: "Analyse the report"
+    }
+    const work = botStore.createWork(request, undefined, { kind: "default", path: ws }).work
+    const delivered = {
+      name: "report.txt",
+      size: 6,
+      filePath: join(ws, "report.txt"),
+      attachmentPath: pinned,
+      attachmentRoot: store
+    }
+    await writeFile(delivered.filePath, "report")
+    const requester = botStore.create({
+      name: "Requester",
+      instructions: "",
+      color: "#112233",
+      modelRef: null
+    })
+    const rootTask = botStore.enqueue({
+      botId: requester.id,
+      requestId: "handoff",
+      message: "prepare report"
+    })
+    botStore.transition(rootTask.id, "running")
+    const peer = botStore.delegate(rootTask.id, bot, "deliver", "peer", ["report.txt"])
+    botStore.transition(peer.id, "running")
+    botStore.recordPeerDelivery(peer.id, [delivered], { "report.txt": delivered.filePath })
+    botStore.deferTask(peer.id, "checkpoint", [delivered])
+    botStore.sendGroup({
+      groupId: group,
+      requestId: "group-request",
+      text: "Report please",
+      targetBotIds: [bot]
+    })
+    const taskRow = control
+      .prepare("SELECT id FROM bot_tasks WHERE json_extract(origin_json,'$.kind')='group'")
+      .get()
+    const groupTask = String(taskRow?.id)
+    botStore.transition(groupTask, "running")
+    botStore.publishGroupFiles(groupTask, "group-delivery", [delivered])
+    await rm(delivered.filePath)
+    const reportSql = "UPDATE bot_group_messages SET files_json=? WHERE files_json IS NOT NULL"
+    const originalReceipt = String(
+      control
+        .prepare("SELECT files_json FROM bot_group_messages WHERE files_json IS NOT NULL")
+        .get()?.files_json
+    )
+    const foreignWs = join(state.source, "bots", "workspaces", "foreign")
+    await mkdir(foreignWs)
+    const foreignReceipt = JSON.parse(originalReceipt)
+    foreignReceipt.files[0].filePath = join(foreignWs, "missing.txt")
+    control.prepare(reportSql).run(JSON.stringify(foreignReceipt))
     control.close()
     const main = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
     main.exec(
@@ -581,6 +697,11 @@ describe("offline storage migration", () => {
     index.prepare("INSERT INTO file_hashes VALUES(?,?)").run(join(memory, "note.md"), digest)
     index.close()
     await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration()).rejects.toThrow("所属工作区")
+    expect(state.active).toBe(state.source)
+    const restore = new DatabaseSync(join(state.source, "bots", "control.sqlite"))
+    restore.prepare(reportSql).run(originalReceipt)
+    restore.close()
     await runPendingStorageMigration()
     const newWs = join(state.active, "bots", "workspaces", bot),
       newId = idFor(newWs)
@@ -618,13 +739,36 @@ describe("offline storage migration", () => {
       parseBotHistoryFileDelivery(inner, { receiptThread, workIds: ["different-work"] })
     ).toBeNull()
     newMain.close()
-    const newBot = new DatabaseSync(join(state.active, "bots", "control.sqlite"), {
-      readOnly: true
+    const newBot = new DatabaseSync(join(state.active, "bots", "control.sqlite"))
+    const moved = new BotStore(new NativeSqliteAdapter(newBot))
+    const inputs = moved.inputFiles(bot, [picked.botInputId!])
+    expect(inputs[0].file.filePath).toBe(parsed![0].attachmentPath)
+    expect(inputs[0].attachment).toEqual(picked)
+    expect(retainedInputFileIds(inputs, body)).toEqual([picked.botInputId])
+    const groupImages = moved.groupImageInputs(group, [pickedImage.botInputId!])
+    expect(groupImages[0].file.filePath).toBe(join(state.active, image))
+    await verifyInputFiles([...inputs, ...groupImages], new AbortController().signal)
+    expect(moved.managedImageSnapshotPaths(join(state.active, "bot-image-inputs"))).toEqual([
+      join(state.active, image)
+    ])
+    expect(moved.getWork(bot, work.id).workspace?.path).toBe(newWs)
+    expect(moved.workCreationReceipt(request)?.work.workspace?.path).toBe(newWs)
+    const expectedDelivery = {
+      ...delivered,
+      filePath: join(newWs, "report.txt"),
+      attachmentPath: inputs[0].file.filePath,
+      attachmentRoot: parsed![0].attachmentRoot
+    }
+    expect(moved.continuationFiles(peer.id)).toEqual([expectedDelivery])
+    expect(await filesystem.exists(expectedDelivery.filePath)).toBe(false)
+    expect(await readFile(expectedDelivery.attachmentPath, "utf8")).toBe("report")
+    expect(moved.peerHandoff(peer.id)).toMatchObject({
+      files: [expectedDelivery],
+      outputBindings: { "report.txt": expectedDelivery.filePath }
     })
-    expect(
-      JSON.parse(String(newBot.prepare("SELECT payload FROM bot_input_files").get()?.payload)).file
-        .filePath
-    ).toBe(parsed![0].attachmentPath)
+    expect(moved.groupMessages(group).flatMap((message) => message.files ?? [])).toContainEqual(
+      expectedDelivery
+    )
     newBot.close()
   }, 60000)
 
@@ -640,13 +784,15 @@ describe("offline storage migration", () => {
     state.flushHook = undefined
     const git = join(state.active, "git-hooks", "events", "abc")
     await mkdir(git, { recursive: true })
-    await writeFile(join(git, "replayed"), "recognised post-verify Git writer")
+    await writeFile(join(git, "replayed"), "unrecognized Git write")
     const mainPath = join(state.active, "cmbcoworkagent.sqlite"),
       bytes = await readFile(mainPath)
     await rm(mainPath)
     await expect(runPendingStorageMigration()).rejects.toThrow("缺失")
     expect(getStorageMigrationStatus().phase).toBe("committing")
     await writeFile(mainPath, bytes)
+    await expect(runPendingStorageMigration()).rejects.toThrow("Git 历史")
+    await rm(git, { recursive: true })
     await runPendingStorageMigration()
     expect(state.generation).toBe(2)
     expect(getStorageMigrationStatus().phase).toBe("completed")
@@ -790,5 +936,23 @@ describe("offline storage migration", () => {
     expect((await getReleasableStorageCopies()).map((copy) => copy.id)).toContain(first.id)
     expect((await releasePreviousStorage(first.id)).removedFiles).toBe(2)
     expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("user content")
+  }, 60000)
+
+  it("does not issue a second migration witness for an unrelated healthy replacement", async () => {
+    await prepareStorageMigration(parent)
+    await runPendingStorageMigration()
+    const active = state.active
+    const main = join(active, "cmbcoworkagent.sqlite")
+    await rm(main)
+    const db = new DatabaseSync(main)
+    db.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY, metadata TEXT)")
+    db.close()
+    const next = join(temp, "third")
+    await mkdir(next)
+    await prepareStorageMigration(next)
+    await expect(runPendingStorageMigration()).rejects.toThrow()
+    expect(state.active).toBe(active)
+    expect(state.generation).toBe(2)
+    expect(await filesystem.exists(join(state.source, "cmbcoworkagent.sqlite"))).toBe(true)
   }, 60000)
 })

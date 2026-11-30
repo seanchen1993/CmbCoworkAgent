@@ -151,7 +151,7 @@ async function verifyTree(source: string, dest?: string): Promise<void> {
   } else throw new Error("Git 暂存包含无法识别的项目")
 }
 
-async function validateQueuedItem(
+export async function validateQueuedItem(
   path: string,
   state: string,
   id: string,
@@ -191,11 +191,24 @@ async function validateQueuedItem(
   }
 }
 
+export interface GitReplayEvidence {
+  live: boolean
+  directories: Set<string>
+  items: Set<string>
+}
+
+interface CommitVerification {
+  stage: string
+  verify: (replay: GitReplayEvidence) => Promise<void>
+}
+
 async function replayQueue(
   queue: string,
   authority: string,
   reverting: boolean,
-  source: string
+  source: string,
+  evidence: GitReplayEvidence,
+  stage?: string
 ): Promise<boolean> {
   let retained = false
   const repos = (await optional(readdir(queue))) ?? []
@@ -205,6 +218,15 @@ async function replayQueue(
       if (!["pending", "ready", "push-intents"].includes(state)) throw new Error("Git 暂存状态异常")
       const group = join(queue, repo, state)
       const dest = join(authority, "git-hooks", "events", repo, state)
+      const relativeGroup = "git-hooks/events/" + repo + "/" + state
+      for (const directory of [
+        "git-hooks",
+        "git-hooks/events",
+        "git-hooks/events/" + repo,
+        relativeGroup
+      ]) {
+        evidence.directories.add(directory)
+      }
       await directoryIdentity(authority)
       await directoryIdentity(group)
       const repoEvents = join(authority, "git-hooks", "events", repo)
@@ -235,13 +257,14 @@ async function replayQueue(
           continue
         }
         if (!(await optional(lstat(published)))) {
-          const staging = join(dest, ".replay-" + id)
+          const staging = stage ? join(stage, "git-replay.partial") : join(dest, ".replay-" + id)
           // This name belongs to the exact event and is only accessed while admission is closed.
           await rm(staging, { force: true, recursive: true })
           await cp(item, staging, { recursive: true, force: false, errorOnExist: true })
           await verifyTree(item, staging)
           await rename(staging, published)
         } else await verifyTree(item, published)
+        evidence.items.add(relativeGroup + "/" + id)
         if (state === "ready") {
           const pending = join(dest, "..", "pending", id)
           const pendingDir = await optional(lstat(pending))
@@ -249,7 +272,14 @@ async function replayQueue(
           const meta = pendingDir && (await optional(readFile(join(pending, "meta.json"), "utf8")))
           if (meta && JSON.parse(meta).snapshotId === id) {
             // Pre-commit preceded the freeze, post-commit published the queued copy.
-            await rm(pending, { recursive: true })
+            if (stage) {
+              // An interrupted recursive delete must not leave half a frozen snapshot in
+              // the published tree. The verified ready item preserves its captured bytes.
+              const retired = join(stage, "git-pending.partial")
+              await rm(retired, { force: true, recursive: true })
+              await rename(pending, retired)
+              await rm(retired, { recursive: true })
+            } else await rm(pending, { recursive: true })
           }
         }
         // Keep the source receipt until the root and routing decision have both been published.
@@ -261,14 +291,18 @@ async function replayQueue(
 
 export async function finishStorageGitBarrier(
   authority: string,
-  publish?: () => unknown
+  publish?: () => unknown,
+  verification?: CommitVerification
 ): Promise<void> {
   const dir = hookRoutingDirectory()
   await withAdmissionClosed(dir, async () => {
     const old = await readRoute(dir)
+    const evidence: GitReplayEvidence = { live: false, directories: new Set(), items: new Set() }
     if (!old || old.phase === "live") {
-      if (old && old.authority !== authority && publish)
+      if (publish && (!old || old.authority !== authority))
         throw new Error("Git 数据根尚未进入迁移状态")
+      evidence.live = true
+      await verification?.verify(evidence)
       await publish?.()
       return
     }
@@ -280,7 +314,19 @@ export async function finishStorageGitBarrier(
       throw new Error("迁移期间 Git 采集失败，请撤回到原目录并核对提交记录")
     }
     const queue = join(dir, old.queue)
-    const retained = await replayQueue(queue, authority, authority === old.source, old.source)
+    const retained = await replayQueue(
+      queue,
+      authority,
+      authority === old.source,
+      old.source,
+      evidence,
+      verification?.stage
+    )
+    if (verification) {
+      await rm(join(verification.stage, "git-replay.partial"), { force: true, recursive: true })
+      await rm(join(verification.stage, "git-pending.partial"), { force: true, recursive: true })
+      await verification.verify(evidence)
+    }
     await publish?.()
     await saveRoute(dir, {
       ...old,

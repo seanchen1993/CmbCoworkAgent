@@ -24,6 +24,7 @@ export interface StorageLocation {
   root: string
   source: "environment" | "default" | "selection"
   datasetId?: string
+  lastTransactionId?: string
   generation: number
   allowLegacyHomeReads: boolean
 }
@@ -126,7 +127,8 @@ function parseRecord(raw: string): LocationRecord {
     !row.rootIdentity ||
     !Array.isArray(row.retiredRoots) ||
     !row.retiredRoots.every(validRoot) ||
-    (row.lastTransactionId !== undefined && typeof row.lastTransactionId !== "string")
+    (row.lastTransactionId !== undefined && typeof row.lastTransactionId !== "string") ||
+    (row.generation > 1 && !row.lastTransactionId?.trim())
   ) {
     throw new Error("存储定位记录损坏或所用版本过新。")
   }
@@ -304,6 +306,7 @@ export function getStorageLocation(): StorageLocation {
       root,
       source: configured ? "environment" : "selection",
       datasetId: record.datasetId,
+      lastTransactionId: record.lastTransactionId,
       generation: record.generation,
       allowLegacyHomeReads: false
     }

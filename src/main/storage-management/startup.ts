@@ -229,7 +229,8 @@ export function startWindowsDesktop(loadApplication: () => void): void {
     if (
       location.source !== locked.source ||
       !equalStoragePaths(location.root, locked.root) ||
-      location.generation !== locked.generation
+      location.generation !== locked.generation ||
+      location.lastTransactionId !== locked.lastTransactionId
     ) {
       throw new Error("数据定位在启动时发生变化，请重试。")
     }
@@ -264,8 +265,12 @@ export function startWindowsDesktop(loadApplication: () => void): void {
       return
     }
     if (firstRun) throw new Error("原数据目录已变化，请重新启动。")
-    if (locked.generation > 1)
-      preflightExistingMainDatabase(join(locked.root, "cmbcoworkagent.sqlite"))
+    if (locked.lastTransactionId) {
+      preflightExistingMainDatabase(
+        join(locked.root, "cmbcoworkagent.sqlite"),
+        locked.lastTransactionId
+      )
+    }
   } catch (error) {
     void recovery(error instanceof Error ? error.message : String(error))
     return

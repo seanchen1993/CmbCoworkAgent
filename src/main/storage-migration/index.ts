@@ -29,6 +29,14 @@ import {
 import { checkWorktrees, publishedNameResolver } from "./validate"
 import { validateCopiedDataset, verifyCleanupHistory } from "./validation-runner"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
+import {
+  collectPendingGitProofs,
+  isGitHistory,
+  readGitReplayReceipt,
+  saveGitReplayReceipt,
+  verifyFrozenGitHistory,
+  type PendingGitProofs
+} from "./git-history"
 
 type Phase =
   | "idle"
@@ -51,6 +59,7 @@ interface Journal {
   stageId: string
   payloadId?: string
   publishedHash?: string
+  replayHash?: string
   phase: Exclude<Phase, "idle">
   error?: string
   remainingFiles?: number
@@ -202,18 +211,18 @@ async function assertCopied(tree: TreeManifest, dest: string, signal?: AbortSign
   }
 }
 
-function contentSignature(tree: TreeManifest): string {
-  // The only post-verification writer is the Git event replay. Exclude its directory
-  // and ancestor from the signature, leaving the helper, every DB and all other bytes covered.
-  const protectedPath = (name: string) =>
-    !/^git-hooks(?:$|\/events(?:$|\/))/.test(name.replace(/\\/g, "/"))
+function nonEventContentSignature(tree: TreeManifest): string {
+  // Git history is checked separately against its frozen manifest and the admitted replay.
+  const protectedPath = (name: string) => !isGitHistory(name)
   const hash = createHash("sha256").update(JSON.stringify(tree.directories.filter(protectedPath)))
   for (const file of tree.files)
     if (protectedPath(file.name)) hash.update(JSON.stringify([file.name, file.hash]))
   return hash.digest("hex")
 }
 
-async function readReceipt(j: Journal): Promise<TreeManifest> {
+async function readReceiptData(
+  j: Journal
+): Promise<{ tree: TreeManifest; pendingGit?: PendingGitProofs }> {
   const data = JSON.parse(await readFile(receiptPath(j), "utf8"))
   if (
     data.id !== j.id ||
@@ -222,7 +231,11 @@ async function readReceipt(j: Journal): Promise<TreeManifest> {
     !Array.isArray(data.tree?.directories)
   )
     throw new Error("迁移校验清单缺失或损坏")
-  return data.tree as TreeManifest
+  return data
+}
+
+async function readReceipt(j: Journal): Promise<TreeManifest> {
+  return (await readReceiptData(j)).tree
 }
 
 async function resetPayload(j: Journal): Promise<void> {
@@ -258,7 +271,9 @@ async function copyAndValidate(
   checkWorktrees(current)
   // The atomic replacement temporarily coexists with the initial receipt. Account for
   // actual UTF-8 names and conservatively allow longer renamed project-key components.
-  await reserveSpace(getStorageControlDir(), controlReceiptBytes(current))
+  const controlRoot = getStorageControlDir()
+  const receiptBytes = controlReceiptBytes(current)
+  await reserveSpace(controlRoot, receiptBytes, "保存迁移凭据的系统盘")
   let resume = j.phase === "copying" && !!j.payloadId && (await exists(payloadPath(j)))
   if (resume) {
     if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
@@ -270,9 +285,15 @@ async function copyAndValidate(
   const total = current.files.reduce((sum, file) => sum + file.size, 0)
   const largest = current.files.reduce((max, file) => Math.max(max, file.size), 0)
   if (!resume) {
+    const sharesControlVolume =
+      (await lstat(controlRoot, { bigint: true })).dev ===
+      (await lstat(stagePath(j), { bigint: true })).dev
+    await reserveSpace(
+      stagePath(j),
+      total + largest + 32 * 1024 * 1024 + (sharesControlVolume ? receiptBytes : 0)
+    )
     await resetPayload(j)
     await writeJsonAtomic(receiptPath(j), { id: j.id, datasetId: j.datasetId, tree: current })
-    await reserveSpace(stagePath(j), total + largest + 32 * 1024 * 1024)
   }
   progress?.("正在复制并校验 " + current.files.length + " 个文件")
   await copyManifest(j.source, payloadPath(j), current, signal)
@@ -280,14 +301,24 @@ async function copyAndValidate(
   j.phase = "validating"
   await save(j)
   progress?.("正在验证数据库、历史附件和工作区")
-  await validateCopiedDataset(j.source, payloadPath(j), j.target, current, j.id, signal)
+  const previousTransaction = getStorageLocation().lastTransactionId
+  if (j.generation > 1 && !previousTransaction) throw new Error("原数据集缺少上一次迁移的定位凭据")
+  await validateCopiedDataset(
+    j.source,
+    payloadPath(j),
+    j.target,
+    current,
+    j.id,
+    previousTransaction,
+    signal
+  )
   if (JSON.stringify(current) !== JSON.stringify(await scanStorageTree(j.source, signal))) {
     throw new Error("校验期间源数据发生变化，请关闭外部写入后重试")
   }
   await assertSource(j)
   await assertStage(j)
   const targetTree = await scanStorageTree(payloadPath(j), signal)
-  j.publishedHash = contentSignature(targetTree)
+  j.publishedHash = nonEventContentSignature(targetTree)
   const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
   const mappedName = publishedNameResolver(j.source, j.target, current)
   const evidence = current.files
@@ -300,6 +331,7 @@ async function copyAndValidate(
     id: j.id,
     datasetId: j.datasetId,
     tree: current,
+    pendingGit: await collectPendingGitProofs(payloadPath(j), targetTree),
     evidence
   })
   signal?.throwIfAborted()
@@ -327,10 +359,37 @@ async function finishCommit(j: Journal, recovering: boolean): Promise<void> {
       throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
     }
   }
-  if (recovering && j.publishedHash !== contentSignature(await scanStorageTree(j.target))) {
-    throw new Error("恢复校验发现目标数据缺失或改变；未放行业务写入")
+  if (recovering) {
+    const other = await scanStorageTree(
+      j.target,
+      undefined,
+      (name) => name !== join("git-hooks", "events")
+    )
+    if (j.publishedHash !== nonEventContentSignature(other))
+      throw new Error("恢复校验发现目标数据缺失或改变；未放行业务写入")
   }
-  await finishStorageGitBarrier(j.target, () => commitStorageRoot(j.source, j.target, j.id))
+  await finishStorageGitBarrier(j.target, () => commitStorageRoot(j.source, j.target, j.id), {
+    stage: stagePath(j),
+    verify: async (replay) => {
+      if (!recovering && !replay.directories.size && !replay.items.size) return
+      const published = await scanStorageTree(j.target, undefined, isGitHistory)
+      const receipt = j.replayHash
+        ? await readGitReplayReceipt(stagePath(j), j.replayHash)
+        : await readReceiptData(j)
+      await verifyFrozenGitHistory(
+        j.source,
+        j.target,
+        receipt.tree,
+        published,
+        replay,
+        receipt.pendingGit
+      )
+      if (!replay.live && replay.items.size) {
+        j.replayHash = await saveGitReplayReceipt(stagePath(j), j.target, published)
+        await save(j)
+      }
+    }
+  })
   j.phase = "completed"
   delete j.error
   await save(j)
@@ -343,7 +402,10 @@ async function cleanStagingFiles(j: Journal): Promise<void> {
   try {
     await assertStage(j)
     for (const name of await readdir(stagePath(j))) {
-      if (/^[0-9a-f-]{36}\.partial$/i.test(name)) await unlink(join(stagePath(j), name))
+      if (/^(?:[0-9a-f-]{36}\.partial|git-replay-[a-f0-9]{64}\.json)$/i.test(name))
+        await unlink(join(stagePath(j), name))
+      if (name === "git-replay.partial" || name === "git-pending.partial")
+        await rm(join(stagePath(j), name), { recursive: true, force: true })
     }
     await rmdir(stagePath(j))
   } catch {
@@ -438,6 +500,13 @@ function safeToRelease(name: string, hash: string): boolean {
   if (path === "traces/.trace-key-v1.json") return false // Preserve the key for retained/late traces.
   if (path === "subagent-transcript-content/" + hash.slice(0, 2) + "/" + hash + ".json") return true
   if (
+    /^bot-image-inputs\/[a-f0-9-]{36}\/\.bot-deliveries\/[a-f0-9]{64}\/source\.(png|jpe?g|webp)$/i.test(
+      path
+    ) &&
+    path.split("/")[3] === hash
+  )
+    return true
+  if (
     path.includes("/.bot-deliveries/" + hash + "/") &&
     /^(?:projects\/[^/]+\/[^/]+\/attachments\/(?:thread-[a-f0-9]{64}|work-[\w-]+)|bots\/workspaces\/[\w-]+)\/\.bot-deliveries\/[a-f0-9]{64}\/[^/]+$/.test(
       path
@@ -463,13 +532,33 @@ export async function getReleasableStorageCopies(): Promise<
     .map(({ id, source, target, remainingFiles }) => ({ id, source, target, remainingFiles }))
 }
 
+function releaseToken(j: Journal, file: FileEntry): string {
+  const token = createHash("sha256").update(file.name).digest("hex").slice(0, 24)
+  return join(dirname(file.name), ".cmb-release-" + j.id + "-" + token)
+}
+
+async function retainSourceFile(j: Journal, file: FileEntry): Promise<boolean> {
+  const original = join(j.source, file.name)
+  if (await exists(original)) return true
+  const name = releaseToken(j, file)
+  const staged = join(j.source, name)
+  if (!(await exists(staged))) return false
+  // A prior release may have stopped after renaming the source but before unlinking it.
+  // Re-publish only a verified original and never overwrite a late user replacement.
+  const copy = await hashStableFile(j.source, name)
+  if (copy.id === file.id && copy.hash === file.hash) {
+    await link(staged, original)
+    await unlink(staged)
+  }
+  return true
+}
+
 async function releaseVerifiedFile(
   j: Journal,
   file: FileEntry
 ): Promise<"removed" | "absent" | "kept"> {
   const original = join(j.source, file.name)
-  const token = createHash("sha256").update(file.name).digest("hex").slice(0, 24)
-  const tokenName = join(dirname(file.name), ".cmb-release-" + j.id + "-" + token)
+  const tokenName = releaseToken(j, file)
   const staged = join(j.source, tokenName)
   if (!(await exists(staged))) {
     if (!(await exists(original))) return "absent"
@@ -581,9 +670,7 @@ async function targetEvidence(j: Journal, active: string, generation: number, tr
   }
 }
 
-export async function releasePreviousStorage(
-  id?: string
-): Promise<{
+export async function releasePreviousStorage(id?: string): Promise<{
   removedFiles: number
   releasedBytes: number
   preservedFiles: number
@@ -609,7 +696,8 @@ export async function releasePreviousStorage(
     ) {
       throw new Error("活动目录或旧副本身份已改变")
     }
-    await verifyCleanupHistory(loc.root, j.id)
+    if (!loc.lastTransactionId) throw new Error("活动数据集缺少最近迁移的定位凭据")
+    await verifyCleanupHistory(loc.root, j.id, loc.lastTransactionId)
     const tree = await readReceipt(j)
     const canRelease = await targetEvidence(j, loc.root, loc.generation, tree)
     const before = await statfs(j.source, { bigint: true })
@@ -625,7 +713,7 @@ export async function releasePreviousStorage(
       try {
         if ((await directoryIdentity(j.source)) !== j.sourceId) throw new Error("旧副本已改变")
         if (!(await canRelease(file))) {
-          if (await exists(join(j.source, file.name))) {
+          if (await retainSourceFile(j, file)) {
             preservedFiles++
             unverifiedTargetFiles++
           }
