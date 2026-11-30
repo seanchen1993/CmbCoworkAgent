@@ -61,6 +61,11 @@ const MAX_EXTRACTED_IFRAME_LINKS = 100
 // this handshake long enough for the renderer's stabilized viewport syncs.
 const VIEWPORT_SYNC_TIMEOUT_MS = 10_000
 const configuredDownloadSessions = new WeakSet<Session>()
+const activeDownloadPaths = new Set<string>()
+
+export function hasActiveBrowserDownloads(): boolean {
+  return activeDownloadPaths.size > 0
+}
 
 /**
  * Device preview scale is a renderer layout detail, not part of the recorded
@@ -77,6 +82,7 @@ export function deviceViewportMatchesRequested(
 
 function safeDownloadFileName(fileName: string): string {
   const leafName = basename(win32.basename(fileName.trim()))
+  // eslint-disable-next-line no-control-regex -- Windows filenames exclude the C0 control range.
   const sanitized = leafName.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").replace(/[ .]+$/gu, "")
   if (!sanitized || sanitized === "." || sanitized === "..") return "download"
 
@@ -102,22 +108,21 @@ export function resolveAvailableBrowserDownloadPath(
   return candidate
 }
 
-function configureAutomaticBrowserDownloads(
+export function configureAutomaticBrowserDownloads(
   browserSession: Session,
   onDownloadChanged: (record: BrowserDownloadRecord, completed: boolean) => void
 ): void {
   if (configuredDownloadSessions.has(browserSession)) return
   configuredDownloadSessions.add(browserSession)
-  const activePaths = new Set<string>()
 
   browserSession.on("will-download", (_event, item) => {
     const savePath = resolveAvailableBrowserDownloadPath(
       app.getPath("downloads"),
       item.getFilename(),
-      (candidate) => existsSync(candidate) || activePaths.has(candidate)
+      (candidate) => existsSync(candidate) || activeDownloadPaths.has(candidate)
     )
-    activePaths.add(savePath)
     item.setSavePath(savePath)
+    activeDownloadPaths.add(savePath)
     const record: BrowserDownloadRecord = {
       id: `browser-download-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       fileName: item.getFilename(),
@@ -125,9 +130,8 @@ function configureAutomaticBrowserDownloads(
       status: "progressing",
       startedAt: new Date().toISOString()
     }
-    onDownloadChanged(record, false)
     item.once("done", (_doneEvent, state) => {
-      activePaths.delete(savePath)
+      activeDownloadPaths.delete(savePath)
       record.status = state
       record.endedAt = new Date().toISOString()
       onDownloadChanged(record, state === "completed")
@@ -137,6 +141,7 @@ function configureAutomaticBrowserDownloads(
         console.warn(`${BROWSER_SERVICE_LOG_PREFIX} Download ${state}: ${savePath}.`)
       }
     })
+    onDownloadChanged(record, false)
   })
 }
 

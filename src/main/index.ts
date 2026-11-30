@@ -424,7 +424,7 @@ import { closeHarnessEnterpriseProjectionWorker } from "./harness-board/enterpri
 import { closeHarnessJsonCodecWorker } from "./harness-board/json-codec-client"
 import { registerUserInputHandlers } from "./ipc/user-input"
 import { registerBuiltinRobotHandlers } from "./ipc/builtin-robot"
-import { registerBuiltinBrowserIpc } from "./ipc/browser"
+import { getBrowserMigrationBlocker, registerBuiltinBrowserIpc } from "./ipc/browser"
 import {
   beginBuiltinBrowserAppQuitCleanup,
   disposeBuiltinBrowserForMainWindowEvent
@@ -1256,7 +1256,9 @@ if (browserNativeMessagingHostLaunch) {
       ipcMain,
       trustedTaskRenderer,
       () =>
-        hasActiveForegroundRuns() || designWorkActive() ||
+        getBrowserMigrationBlocker() ||
+        (designWorkActive() && "请先完成或取消设计任务。如已录制页面交互，请在浏览器中确认还原或取消。") ||
+        hasActiveForegroundRuns() ||
         hasManagedRunActivity() || storageUpdatePending(),
       () => {
         setAppQuitting(true)

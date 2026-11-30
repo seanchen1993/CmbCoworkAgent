@@ -6,11 +6,15 @@ import { activeRequirementStorageMoves } from "../storage-migration/requirement-
 export function registerStorageManagement(
   ipc: IpcMain,
   trusted: (event: IpcMainInvokeEvent) => boolean,
-  busy: () => boolean,
+  busy: () => boolean | string,
   restart: () => void
 ): void {
   let scanner: AbortController | undefined
   let exclusive = false
+  const requireIdle = (fallback: string) => {
+    const blocker = busy()
+    if (blocker) throw new Error(typeof blocker === "string" ? blocker : fallback)
+  }
   const owner = (event: IpcMainInvokeEvent) => {
     if (!trusted(event)) throw new Error("请在桌面设置窗口管理存储")
     const window = BrowserWindow.fromWebContents(event.sender)
@@ -115,7 +119,7 @@ export function registerStorageManagement(
       if (process.platform !== "win32" || getStorageLocation().source === "environment") {
         throw new Error("当前部署由外部管理数据位置")
       }
-      if (busy()) throw new Error("请先结束正在进行的任务或更新")
+      requireIdle("请先结束正在进行的任务或更新")
       const picked = await dialog.showOpenDialog(owner(event), {
         title: "选择应用数据的父目录",
         properties: ["openDirectory", "createDirectory"]
@@ -150,14 +154,14 @@ export function registerStorageManagement(
       )
         return
       const migration = await import("../storage-migration")
-      if (busy()) throw new Error("有任务正在运行，请稍后重试")
+      requireIdle("有任务正在运行，请稍后重试")
       const { getDb } = await import("../db")
       const { claimRunningMainDatabase } = await import("../db/native-sqlite-adapter")
       await migration.prepareStorageMigration(parent, (root) => claimRunningMainDatabase(getDb(), root))
       try {
         await assertUpdateAllowsStorageMigration()
         owner(event)
-        if (busy()) throw new Error("有新任务开始，请稍后重试")
+        requireIdle("有新任务开始，请稍后重试")
       } catch (error) {
         await migration.cancelStorageMigration()
         throw error

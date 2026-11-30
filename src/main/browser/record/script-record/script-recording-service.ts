@@ -26,7 +26,7 @@ import {
 
 let activeSession: BrowserRecordingSession | null = null
 let lastSession: BrowserRecordingSession | null = null
-let stopRecordingCleanupPromise: Promise<void> | null = null
+const pendingRecorderCleanups = new Set<Promise<void>>()
 const recordingStateListeners = new Set<(session: BrowserRecordingSession) => void>()
 let nextSessionNumber = 0
 let nextActionNumber = 0
@@ -572,8 +572,13 @@ function appendActionAndEmit(
   action: BrowserRecordedAction
 ): void {
   appendAction(session, action)
+  broadcastSession(session)
+}
+
+function broadcastSession(session: BrowserRecordingSession | null): BrowserRecordingSession {
   const view = toView(session)
   for (const listener of recordingStateListeners) listener(view)
+  return view
 }
 
 function cloneAction(action: BrowserRecordedAction): BrowserRecordedAction {
@@ -845,7 +850,7 @@ export function startScriptRecording(
 
   pendingExplicitNavigation = null
   lastSession = null
-  return toView(activeSession)
+  return broadcastSession(activeSession)
 }
 
 export function pauseScriptRecording(): BrowserRecordingSession {
@@ -853,7 +858,7 @@ export function pauseScriptRecording(): BrowserRecordingSession {
     return toView(activeSession ?? lastSession)
   activeSession.status = "paused"
   pendingExplicitNavigation = null
-  return toView(activeSession)
+  return broadcastSession(activeSession)
 }
 
 export function updateScriptRecordingDraft(
@@ -883,7 +888,7 @@ export function resumeScriptRecording(): BrowserRecordingSession {
     return toView(activeSession ?? lastSession)
   activeSession.status = "recording"
   pendingExplicitNavigation = null
-  return toView(activeSession)
+  return broadcastSession(activeSession)
 }
 
 export async function stopScriptRecording(
@@ -902,11 +907,12 @@ export async function stopScriptRecording(
     }
   }
   activeSession.status = "completed"
+  activeSession.hasUnsavedResult = Boolean(activeSession.actions.length || activeSession.scriptPrefix)
   activeSession.stoppedAt = now()
   pendingExplicitNavigation = null
   lastSession = activeSession
   activeSession = null
-  const stoppedSession = toView(lastSession)
+  const stoppedSession = broadcastSession(lastSession)
   const injectionTasks = [...FRAME_INJECTION_PROMISES.values()]
   const recorderFrames = [...new Set(FRAME_CHANNEL_FRAME_CACHE.values())]
   const cleanupPromise = (async () => {
@@ -924,11 +930,9 @@ export async function stopScriptRecording(
       }
     }
   })().finally(() => {
-    if (stopRecordingCleanupPromise === cleanupPromise) {
-      stopRecordingCleanupPromise = null
-    }
+    pendingRecorderCleanups.delete(cleanupPromise)
   })
-  stopRecordingCleanupPromise = cleanupPromise
+  pendingRecorderCleanups.add(cleanupPromise)
   // The completed recording is already immutable. Frame cleanup is best-effort
   // housekeeping and must not keep the renderer's Stop button busy, especially
   // on Windows where a destroyed frame can leave executeJavaScript pending.
@@ -938,6 +942,28 @@ export async function stopScriptRecording(
 
 export function getScriptRecording(): BrowserRecordingSession {
   return toView(activeSession ?? lastSession)
+}
+
+export function getScriptRecordingMigrationBlocker(): string | undefined {
+  if (activeSession) return "请先在浏览器工作台终止录制，再保存或放弃草稿。"
+  if (lastSession?.hasUnsavedResult) return "请在浏览器工作台打开「查看录制」，保存或放弃草稿后再迁移。"
+  if (pendingRecorderCleanups.size) return "浏览器录制正在收尾，请稍后再迁移。"
+  return undefined
+}
+
+export function markScriptRecordingSaved(id?: string): void {
+  if (id && lastSession?.id === id && lastSession.hasUnsavedResult) {
+    lastSession.hasUnsavedResult = false
+    broadcastSession(lastSession)
+  }
+}
+
+export function discardScriptRecording(id: string): BrowserRecordingSession {
+  if (id && lastSession?.id === id && lastSession.hasUnsavedResult) {
+    lastSession = null
+    return broadcastSession(null)
+  }
+  return getScriptRecording()
 }
 
 export function onScriptRecordingChange(
@@ -1080,7 +1106,7 @@ export function resetScriptRecordingForTests(): void {
   nextSessionNumber = 0
   nextActionNumber = 0
   pendingExplicitNavigation = null
-  stopRecordingCleanupPromise = null
+  pendingRecorderCleanups.clear()
   FRAME_ELEMENT_SELECTOR_CACHE.clear()
   FRAME_INJECTION_PROMISES.clear()
   FRAME_DISPOSAL_PROMISES.clear()

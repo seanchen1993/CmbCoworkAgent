@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { EventEmitter } from "node:events"
-import type { IpcMain, IpcMainInvokeEvent } from "electron"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { IpcMain, IpcMainInvokeEvent, Session } from "electron"
+import type { BrowserService } from "../browser/core/browser-service"
 import { registerStorageManagement } from "./storage-management"
 
 const fixture = vi.hoisted(() => ({
@@ -24,6 +28,8 @@ vi.mock("../storage-management/location", () => ({
   getStorageControlDir: () => "control"
 }))
 vi.mock("../updater", () => ({ assertUpdateAllowsStorageMigration: fixture.checkUpdate }))
+vi.mock("../mcp/capability-service", () => ({}))
+vi.mock("../browser/cdp/browser-playwright-mcp-connector", () => ({}))
 vi.mock("../db", () => ({ getDb: vi.fn() }))
 vi.mock("../db/native-sqlite-adapter", () => ({ claimRunningMainDatabase: vi.fn() }))
 vi.mock("../storage-migration/requirement-paths", () => ({
@@ -46,7 +52,7 @@ vi.mock("../storage-migration", () => ({
   releasePreviousStorage: fixture.release
 }))
 
-function setup(trusted = true, busy = () => false) {
+function setup(trusted = true, busy: () => boolean | string = () => false) {
   const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>()
   const restarting = vi.fn()
   const syncHandlers = new Map<string, (event: {returnValue?: unknown}) => void>()
@@ -81,6 +87,84 @@ beforeEach(() => {
 })
 
 describe("storage settings desktop IPC", () => {
+  it.skipIf(process.platform !== "win32")(
+    "protects live browser recordings across pause, failed save, save, and explicit discard",
+    async () => {
+      const { registerBrowserIpcHandlers, getBrowserMigrationBlocker } = await import("./browser")
+      const library = await import("../browser/record/common/browser-script-library-service")
+      const directory = await mkdtemp(join(tmpdir(), "cmb-storage-script-"))
+      library.setBrowserScriptLibraryRootForTests(directory)
+      const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
+      registerBrowserIpcHandlers({
+        ipcMain: {
+          on: vi.fn(),
+          handle: (name: string, cb: Parameters<IpcMain["handle"]>[1]) => handlers.set(name, cb)
+        } as unknown as IpcMain,
+        getMainWindow: () => null,
+        browserService: { getWebContents: () => null } as unknown as BrowserService
+      })
+      const browser = (name: string, argument?: unknown) =>
+        handlers.get("browser:" + name)!({} as IpcMainInvokeEvent, argument)
+      const { invoke, restarting } = setup(true, () => getBrowserMigrationBlocker() || false)
+      try {
+        const session = await browser("startScriptRecording", { currentUrl: "https://example.test/" })
+        await expect(invoke("move")).rejects.toThrow("终止录制")
+        await browser("pauseScriptRecording")
+        await expect(invoke("move")).rejects.toThrow("终止录制")
+        const stopped = await browser("stopScriptRecording")
+        const input = {
+          recordingSessionId: session.id,
+          displayName: "合成录制",
+          recordingSource: "script",
+          script: stopped.script,
+          workspacePath: directory
+        }
+        await expect(browser("saveScriptLibraryEntry", { ...input, displayName: "" })).rejects.toThrow()
+        await expect(invoke("move")).rejects.toThrow("保存或放弃草稿")
+        const entry = await browser("saveScriptLibraryEntry", { ...input, recordingSessionId: "older" })
+        await browser("discardScriptRecording", "older")
+        await expect(invoke("move")).rejects.toThrow("保存或放弃草稿")
+        const saving = browser("updateScriptLibraryEntry", { ...input, fileName: entry.fileName })
+        expect(getBrowserMigrationBlocker()).toContain("写入")
+        await saving
+        expect(await browser("readScriptLibraryScript", { fileName: entry.fileName })).toBe(stopped.script)
+        await invoke("move")
+        expect(restarting).toHaveBeenCalledOnce()
+
+        for (const save of [true, false]) {
+          const next = await browser("startScriptRecording", { currentUrl: "https://example.test/next" })
+          const result = await browser("stopScriptRecording")
+          if (save) await browser("saveScriptLibraryEntry", { ...input, script: result.script, recordingSessionId: next.id })
+          else expect((await browser("discardScriptRecording", next.id)).status).toBe("idle")
+          await vi.waitFor(() => expect(getBrowserMigrationBlocker()).toBeUndefined())
+        }
+        await invoke("move")
+        expect(restarting).toHaveBeenCalledTimes(2)
+      } finally {
+        library.resetBrowserScriptLibraryForTests()
+        await rm(directory, { recursive: true, force: true })
+      }
+    }
+  )
+  it("tracks unfinished downloads across browser sessions until each item settles", async () => {
+    const { configureAutomaticBrowserDownloads, hasActiveBrowserDownloads } =
+      await import("../browser/core/browser-service")
+    const downloads = [new EventEmitter(), new EventEmitter()]
+    const records = vi.fn()
+    for (const download of downloads) {
+      const session = new EventEmitter()
+      configureAutomaticBrowserDownloads(session as unknown as Session, records)
+      session.emit("will-download", {}, Object.assign(download, {
+        getFilename: () => "synthetic.txt",
+        setSavePath: vi.fn()
+      }))
+    }
+    expect(hasActiveBrowserDownloads()).toBe(true)
+    downloads[0].emit("done", {}, "cancelled")
+    expect(hasActiveBrowserDownloads()).toBe(true)
+    downloads[1].emit("done", {}, "interrupted")
+    expect(hasActiveBrowserDownloads()).toBe(false)
+  })
   it("returns only the active location's requirement mappings to the desktop", () => {
     expect(setup(false).readMoves()).toEqual([])
     expect(setup().readMoves()).toEqual([{source: "old", target: "new", legacyRequirementsPromoted: false}])

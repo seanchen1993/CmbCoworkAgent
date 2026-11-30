@@ -41,6 +41,11 @@ let browserProfileImportActiveForSession = false
 let browserProfileImportRuntimeEnabled = false
 let browserProfileImportRuntimeStartPromise: Promise<void> | null = null
 let browserProfileAutoImportPromise: Promise<BrowserProfileImportResult> | null = null
+let runningProfileImports = 0
+
+export function hasRunningBrowserProfileImport(): boolean {
+  return runningProfileImports > 0
+}
 
 function profileImportFailure(
   error: string,
@@ -311,8 +316,13 @@ function runBrowserProfileImport(
   browserService: BrowserService,
   options: BrowserProfileImportOptions
 ): Promise<BrowserProfileImportResult> {
-  if (!options.autoImport) return performBrowserProfileImport(browserService, options)
-  return browserProfileAutoImportPromise ??= performBrowserProfileImport(browserService, options)
+  if (options.autoImport && browserProfileAutoImportPromise) return browserProfileAutoImportPromise
+  runningProfileImports++
+  const importing = performBrowserProfileImport(browserService, options).finally(() => {
+    runningProfileImports--
+  })
+  if (options.autoImport) browserProfileAutoImportPromise = importing
+  return importing
 }
 
 async function performBrowserProfileImport(

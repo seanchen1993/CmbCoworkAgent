@@ -27,6 +27,7 @@ vi.mock("../browser/core/browser-service-registry", () => ({
 }))
 vi.mock("../services/design/url-import-service", () => ({
   DesignUrlImportService: class {
+    hasActiveOperations = () => false
     prepareForEditing = mocks.prepareForEditing
     cancelOwner = mocks.cancelOwner
   }
@@ -35,10 +36,11 @@ vi.mock("../services/design/url-import-service", () => ({
 import { registerDesignUrlImportHandlers } from "./design-url-import"
 
 describe("design browser opening", () => {
+  let hasActivity: () => boolean
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.handlers.clear()
-    registerDesignUrlImportHandlers(() => "/workspace")
+    hasActivity = registerDesignUrlImportHandlers(() => "/workspace")
     mocks.browser.getWebContents.mockReturnValue(mocks.contents)
     mocks.contents.getURL.mockReturnValue("https://example.com/page")
     mocks.contents.executeJavaScript.mockResolvedValue({ recording: true, count: 0 })
@@ -54,6 +56,21 @@ describe("design browser opening", () => {
     destroyed()
     expect(mocks.contents.executeJavaScript.mock.calls.at(-1)![0]).toContain(')("clear")')
     expect(mocks.cancelOwner).toHaveBeenCalledWith(17)
+  })
+
+  it("protects starting and stopped interaction recordings until the preview is cleared", async () => {
+    const sender = { id: 17, once: vi.fn(), on: vi.fn() }
+    const control = mocks.handlers.get("design:control-import-interactions")!
+    expect(hasActivity()).toBe(false)
+    const starting = control({ sender }, "start")
+    expect(hasActivity()).toBe(true)
+    await starting
+    mocks.contents.executeJavaScript.mockResolvedValueOnce({ recording: false, count: 2 })
+    await control({ sender }, "stop")
+    expect(hasActivity()).toBe(true)
+    mocks.contents.executeJavaScript.mockResolvedValueOnce({ recording: false, count: 0 })
+    await control({ sender }, "clear")
+    expect(hasActivity()).toBe(false)
   })
 
   it("does not let an old confirmation clear a newer renderer's recording", async () => {

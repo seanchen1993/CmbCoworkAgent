@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { WebFrameMain } from "electron"
 import type { BrowserLocatorMetadata } from "../../../../src/shared/browser-types"
 import { buildPlaywrightLocator } from "../../../../src/main/browser/record/common/playwright-codegen/projectLocatorAdapter"
@@ -14,6 +14,7 @@ import {
 } from "../../../../src/main/browser/record/script-record/script-recorder-playwright-adapter"
 import {
   getScriptRecording,
+  getScriptRecordingMigrationBlocker,
   installScriptRecorder,
   markNextScriptNavigationExplicit,
   installScriptRecorderForSubtree,
@@ -1205,9 +1206,12 @@ test("recorded script flow", async ({ page }) => {
     const [firstSession, secondSession] = await Promise.all([firstStop, secondStop])
     expect(firstSession.status).toBe("completed")
     expect(secondSession).toEqual(firstSession)
+    expect(firstSession.hasUnsavedResult).toBe(false)
+    expect(getScriptRecordingMigrationBlocker()).toContain("收尾")
 
     releaseInjection?.()
     await injection
+    await vi.waitFor(() => expect(getScriptRecordingMigrationBlocker()).toBeUndefined())
 
     expect(executionCount).toBe(2)
   })

@@ -12,11 +12,13 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): () 
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
   let recordingOwner: number | undefined
-  let recording = false
+  let hasRecording = false
+  let recordingChange = { pending: false }
   const clearRecording = (owner: number) => {
     if (recordingOwner !== owner) return
     recordingOwner = undefined
-    recording = false
+    hasRecording = false
+    recordingChange = { pending: false }
     const contents = getGlobalBrowserService()?.getWebContents()
     if (contents) void controlDesignFrameInteractionRecording(contents, "clear").catch(() => {})
   }
@@ -68,19 +70,36 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): () 
     const contents = getGlobalBrowserService()?.getWebContents()
     if (!contents || !/^https?:\/\//i.test(contents.getURL())) {
       if (action === "clear" || action === "status") {
-        recording = false
+        if (recordingOwner === event.sender.id) {
+          hasRecording = false
+          recordingOwner = undefined
+          recordingChange = { pending: false }
+        }
         return { recording: false, count: 0 }
       }
       throw new Error("请先在内置浏览器打开目标页面")
     }
     if (action === "start") recordingOwner = event.sender.id
-    if (action === "clear") recordingOwner = undefined
-    const status = await controlDesignFrameInteractionRecording(
-      contents,
-      action as "start" | "stop" | "clear" | "status"
-    )
-    recording = status.recording
-    return status
+    const change = action === "status" ? recordingChange : (recordingChange = { pending: true })
+    const canRefresh = action !== "status" || !change.pending
+    try {
+      const status = await controlDesignFrameInteractionRecording(
+        contents,
+        action as "start" | "stop" | "clear" | "status"
+      )
+      if (canRefresh && change === recordingChange && recordingOwner === event.sender.id) {
+        hasRecording = status.recording || status.count > 0
+      }
+      return status
+    } finally {
+      if (action !== "status" && change === recordingChange) {
+        change.pending = false
+        if (action === "clear") {
+          hasRecording = false
+          recordingOwner = undefined
+        }
+      }
+    }
   })
   ipcMain.handle("design:finish-url-import", (event, requestId: string, keep: boolean) =>
     service.finish(event.sender.id, requestId, keep === true)
@@ -110,5 +129,5 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): () 
       }
     }
   })
-  return () => service.hasActiveOperations() || recording
+  return () => service.hasActiveOperations() || recordingChange.pending || hasRecording
 }

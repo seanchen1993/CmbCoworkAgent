@@ -86,6 +86,8 @@ export function createBrowserApi() {
       ) as Promise<BrowserRecordingSession>,
     getScriptRecording: () =>
       ipcRenderer.invoke("browser:getScriptRecording") as Promise<BrowserRecordingSession>,
+    discardScriptRecording: (id: string) =>
+      ipcRenderer.invoke("browser:discardScriptRecording", id) as Promise<BrowserRecordingSession>,
     saveScriptLibraryEntry: (input: BrowserScriptLibrarySaveInput) =>
       ipcRenderer.invoke(
         "browser:saveScriptLibraryEntry",
