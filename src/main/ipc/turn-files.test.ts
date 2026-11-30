@@ -19,9 +19,9 @@ import fs, {
   lstat
 } from "node:fs/promises"
 import { constants, ftruncateSync, renameSync, writeFileSync, writeSync } from "node:fs"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
-import { once } from "node:events"
+import { EventEmitter, once } from "node:events"
 import { Worker } from "node:worker_threads"
 import path from "node:path"
 import { execFileSync } from "node:child_process"
@@ -98,7 +98,8 @@ vi.mock("../services/turn-file-client", async (importOriginal) => ({
 }))
 type Handler = (e: IpcMainInvokeEvent, ...args: unknown[]) => unknown
 const handlers = new Map<string, Handler>()
-const event = {} as IpcMainInvokeEvent
+const sender = Object.assign(new EventEmitter(), { id: 1 })
+const event = { sender } as unknown as IpcMainInvokeEvent
 const itWithBackup = it.skipIf(process.platform === "win32")
 function invoke(action: string, ...args: unknown[]) {
   return Promise.resolve().then(() =>
@@ -254,6 +255,12 @@ it("saves current raw bytes under the selected name and keeps the source untouch
   await expect(invoke("fileAction", action)).resolves.toBe(true)
   expect(await readFile(copy)).toEqual(bytes)
   expect(await readFile(filePath)).toEqual(bytes)
+
+  await writeFile(copy, "previous file")
+  fileActionMocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: copy })
+  await expect(invoke("fileAction", action)).resolves.toBe(true)
+  expect(await readFile(copy)).toEqual(bytes)
+
   const canceled = path.join(root, "canceled.bin")
   fileActionMocks.showSaveDialog.mockResolvedValueOnce({ canceled: true, filePath: canceled })
   await expect(invoke("fileAction", action)).resolves.toBe(false)
@@ -265,6 +272,60 @@ it("saves current raw bytes under the selected name and keeps the source untouch
   await expect(invoke("fileAction", action)).rejects.toThrow("选择其他位置")
   expect((await lstat(alias, { bigint: true })).ino).toEqual((await lstat(filePath, { bigint: true })).ino)
   expect(await readFile(filePath)).toEqual(bytes)
+})
+
+it("saves a new copy on a volume without hard links", async () => {
+  const filePath = path.join(root, "report.txt")
+  const copy = path.join(root, "copy.txt")
+  await writeFile(filePath, "workspace version")
+  fileActionMocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: copy })
+  await vi.mocked(link).withImplementation(async () => {
+    throw Object.assign(new Error("Hard links unavailable"), { code: "ENOTSUP" })
+  }, async () => {
+    await expect(invoke("fileAction", { path: "report.txt", currentPath: filePath, action: "save-as" }))
+      .resolves.toBe(true)
+  })
+  expect(await readFile(copy, "utf8")).toBe("workspace version")
+  expect((await readdir(root)).sort()).toEqual(["copy.txt", "report.txt"])
+})
+
+it.each([
+  { exists: false, noHardLinks: false },
+  { exists: false, noHardLinks: true },
+  { exists: true, noHardLinks: false }
+])("preserves a concurrent destination save (exists=$exists, noHardLinks=$noHardLinks)", async ({ exists, noHardLinks }) => {
+  const filePath = path.join(root, "report.txt")
+  const copy = path.join(root, "copy.txt")
+  const userSave = "independent user save"
+  await writeFile(filePath, "workspace version")
+  if (exists) {
+    await writeFile(copy, "-".repeat(userSave.length))
+    await utimes(copy, 1, 1)
+  }
+  fileActionMocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: copy })
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
+  async function saveCopy() {
+    await vi.mocked(open).withImplementation(async (target, flags, mode) => {
+      const handle = await actual.open(target, flags, mode)
+      if (typeof target === "string" && target.endsWith(".part")) {
+        await writeFile(copy, userSave, { flag: exists ? "w" : "wx" })
+      }
+      return handle
+    }, async () => {
+      await expect(invoke("fileAction", { path: "report.txt", currentPath: filePath, action: "save-as" }))
+        .rejects.toThrow("目标位置的文件已变化")
+    })
+  }
+  if (noHardLinks) {
+    await vi.mocked(link).withImplementation(async () => {
+      throw Object.assign(new Error("Hard links unavailable"), { code: "ENOTSUP" })
+    }, saveCopy)
+  } else {
+    await saveCopy()
+  }
+  expect(await readFile(copy, "utf8")).toBe(userSave)
+  expect(await readFile(filePath, "utf8")).toBe("workspace version")
+  expect((await readdir(root)).sort()).toEqual(["copy.txt", "report.txt"])
 })
 
 it("denies file actions outside the current workspace and rechecks ownership during save", async () => {
@@ -308,6 +369,23 @@ it("marks files with an unmerged Git index as modified", async () => {
   })
 })
 
+it("confirms workspace file spelling without confusing separate names", async () => {
+  const original = path.join(root, "Report.txt")
+  const renamed = path.join(root, "report.txt")
+  await writeFile(original, "tracked spelling")
+  await rename(original, path.join(root, "temporary.txt"))
+  await rename(path.join(root, "temporary.txt"), renamed)
+  const sameEntry = await lstat(original).then(() => true, () => false)
+  const aliases = await invoke("workspaceStatusPathSpellings", ["Report.txt", "report.txt", "absent.txt"])
+  expect(aliases).toEqual(sameEntry && (process.platform === "darwin" || process.platform === "win32")
+    ? { "Report.txt": "report.txt" } : {})
+  if (!sameEntry) {
+    await writeFile(original, "distinct file")
+    expect(await invoke("workspaceStatusPathSpellings", ["Report.txt", "report.txt"])).toEqual({})
+  }
+  await expect(invoke("workspaceStatusPathSpellings", ["../outside.txt"])).rejects.toThrow("无效的文件路径列表")
+})
+
 it("reads workspace Git status for only the literal files requested inside a subdirectory", async () => {
   git("init")
   const workspace = path.join(root, "workspace")
@@ -339,6 +417,15 @@ it("reads workspace Git status for only the literal files requested inside a sub
     .toEqual({ [modified]: "M", [added]: "A", [deleted]: "D", [untracked]: "U",
       ...Object.fromEntries(posixLiteral.map((name) => [name, "U"])) })
   expect(await invoke("workspaceStatus", ["nested", "[目录]"])).toEqual({})
+  expect(await invoke("workspaceStatus", [])).toEqual({})
+  await writeFile(path.join(workspace, ".gitignore"), "ignored.txt\n")
+  await writeFile(path.join(workspace, "ignored.txt"), "ignored")
+  expect(await invoke("workspaceStatus", "changes")).toEqual({
+    [modified.split(path.sep).join("/")]: "M", [added]: "A", [deleted.split(path.sep).join("/")]: "D",
+    [process.platform === "darwin" ? untracked.normalize("NFC") : untracked]: "U",
+    ...Object.fromEntries(posixLiteral.map(name => [name, "U"])),
+    ".gitignore": "U", "ignore-me.txt": "U", "nested/another.txt": "U", "[目录]/deep.txt": "U"
+  })
   expect(await readFile(path.join(root, ".git", "index"))).toEqual(index)
 })
 
@@ -367,7 +454,124 @@ it("reads ordinary side-tree status without starting a named Git clean filter", 
     .toEqual({ "plain.txt": "M", "enabled.txt": "M", "disabled.txt": "M" })
   expect(vi.mocked(runGitProcessTree).mock.calls.slice(gitCalls).map(([args]) => args[2]))
     .toEqual(["rev-parse", "check-attr", "-c"])
+  expect(await invoke("workspaceStatus", "changes")).toEqual(Object.fromEntries(ordinary.map(name => [name, "M"])))
   await expect(lstat(invocations)).rejects.toMatchObject({ code: "ENOENT" })
+
+  await writeFile(path.join(workspace, filtered), "staged edit\n")
+  git("add", "--", "workspace/filtered.txt")
+  await unlink(invocations)
+  await mkdir(path.join(workspace, "nested"))
+  await writeFile(path.join(workspace, "nested", filtered), "new file\n")
+  expect(await invoke("workspaceStatus", "changes")).toEqual({
+    ...Object.fromEntries(ordinary.map(name => [name, "M"])), [filtered]: "M", ["nested/" + filtered]: "U"
+  })
+  await expect(lstat(invocations)).rejects.toMatchObject({ code: "ENOENT" })
+})
+
+it("shows unstaged LFS changes without running a repository filter or listing clean checkouts", async () => {
+  git("init", "--quiet")
+  const workspace = path.join(root, "assets")
+  await mkdir(workspace)
+  const original = Buffer.alloc(8192, 17)
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash("sha256").update(original).digest("hex")}\nsize ${original.length}\n`
+  const tracked = ["changed.bin", "touched.bin", "pointer.bin", "deleted.bin"]
+  for (const name of tracked) await writeFile(path.join(workspace, name), pointer)
+  const withLinks = process.platform !== "win32"
+  if (withLinks) {
+    await mkdir(path.join(workspace, "nested"))
+    await writeFile(path.join(workspace, "nested", "pointer.bin"), pointer)
+    await symlink("pointer.bin", path.join(workspace, "link.bin"))
+    await symlink("pointer.bin", path.join(workspace, "retarget.bin"))
+  }
+  git("add", "assets")
+  await writeFile(path.join(root, ".gitattributes"), "*.bin filter=lfs -text\n")
+  git("add", ".gitattributes")
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base")
+  git("config", "filter.lfs.clean", "printf ran >> filter-invocations && cat")
+  git("config", "filter.lfs.process", "printf ran >> filter-invocations")
+  await writeFile(path.join(workspace, "changed.bin"), Buffer.alloc(original.length, 19))
+  await writeFile(path.join(workspace, "touched.bin"), original)
+  await utimes(path.join(workspace, "pointer.bin"), 10, 10)
+  await unlink(path.join(workspace, "deleted.bin"))
+  await writeFile(path.join(workspace, "new.bin"), "untracked")
+  threadMetadata = { workspacePath: workspace }
+  const index = await readFile(path.join(root, ".git", "index"))
+  expect(await invoke("workspaceStatus", "changes")).toEqual({ "new.bin": "U" })
+  const changes: Record<string, string> = { "changed.bin": "M", "deleted.bin": "D" }
+  if (withLinks) {
+    await rm(path.join(workspace, "nested"), { recursive: true })
+    await symlink(".", path.join(workspace, "nested"))
+    await unlink(path.join(workspace, "link.bin"))
+    await writeFile(path.join(workspace, "link.bin"), original)
+    await unlink(path.join(workspace, "retarget.bin"))
+    await symlink("changed.bin", path.join(workspace, "retarget.bin"))
+    changes["nested/pointer.bin"] = "D"
+    changes["link.bin"] = "M"
+    changes["retarget.bin"] = "M"
+  }
+  expect(await invoke("workspaceStatus", "lfs")).toEqual({
+    values: changes, incomplete: false
+  })
+  // One unreadable asset must not hide the other confirmed results.
+  const openFile = vi.mocked(open)
+  const realOpen = openFile.getMockImplementation()!
+  await openFile.withImplementation(async (...args) => {
+    if (String(args[0]).endsWith("touched.bin")) throw new Error("unavailable asset")
+    return realOpen(...args)
+  }, async () => {
+    expect(await invoke("workspaceStatus", "lfs")).toEqual({
+      values: changes, incomplete: true
+    })
+  })
+  expect(await readFile(path.join(root, ".git", "index"))).toEqual(index)
+  await expect(lstat(path.join(root, "filter-invocations"))).rejects.toMatchObject({ code: "ENOENT" })
+})
+
+it("skips clean LFS content reads for an older same-second stat and verifies racy or coarse timestamps", async () => {
+  git("init", "--quiet")
+  git("config", "filter.lfs.clean", "")
+  git("config", "filter.lfs.process", "")
+  git("config", "filter.lfs.required", "false")
+  const asset = path.join(root, "asset.bin")
+  const index = path.join(root, ".git", "index")
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 8192\n`
+  const seconds = 1_700_000_000
+  const nanosecondsPerSecond = 1_000_000_000n
+  const openFile = vi.mocked(open)
+
+  async function expectStatus(values: Record<string, string>, readAsset: boolean) {
+    openFile.mockClear()
+    await expect(invoke("workspaceStatus", "lfs")).resolves.toEqual({ values, incomplete: false })
+    expect(openFile.mock.calls.some(([file]) => String(file).endsWith("asset.bin"))).toBe(readAsset)
+  }
+
+  await writeFile(asset, pointer)
+  await utimes(asset, seconds + 0.25, seconds + 0.25)
+  git("add", "asset.bin")
+  await writeFile(path.join(root, ".gitattributes"), "*.bin filter=lfs -text\n")
+  await utimes(index, seconds + 0.75, seconds + 0.75)
+  const [fileStat, indexStat] = await Promise.all([lstat(asset, { bigint: true }), lstat(index, { bigint: true })])
+  const debug = git("ls-files", "--debug", "asset.bin")
+  const hasMatchingSubseconds = (label: string, time: bigint) => {
+    const nanos = time % nanosecondsPerSecond
+    return nanos !== 0n && debug.includes(`${label}: ${time / nanosecondsPerSecond}:${nanos}\n`)
+  }
+  const precise = fileStat.dev === indexStat.dev && indexStat.mtimeNs % nanosecondsPerSecond !== 0n &&
+    hasMatchingSubseconds("mtime", fileStat.mtimeNs) && hasMatchingSubseconds("ctime", fileStat.ctimeNs)
+  await expectStatus({}, !precise)
+
+  await utimes(index, seconds + 0.25, seconds + 0.25)
+  await expectStatus({}, true)
+  await writeFile(asset, pointer.replace("size 8192", "size 8193"))
+  await utimes(asset, seconds + 0.25, seconds + 0.25)
+  await utimes(index, seconds + 0.75, seconds + 0.75)
+  await expectStatus({ "asset.bin": "M" }, true)
+
+  await writeFile(asset, pointer)
+  await utimes(asset, seconds, seconds)
+  git("add", "asset.bin")
+  await utimes(index, seconds + 0.75, seconds + 0.75)
+  await expectStatus({}, true)
 })
 
 it("does not run a Git clean filter assigned after checking attributes", async () => {
@@ -409,7 +613,7 @@ it("batches long Windows Git status arguments without splitting any file's paths
   Object.defineProperty(process, "platform", { ...platform, value: "win32" })
   try {
     await readGit.withImplementation(async (args, options) => {
-      if (args[2] === "rev-parse") return ""
+      if (args[2] === "rev-parse") return "true\n\n"
       if (args[2] === "check-attr") return options.input!.split("\0").filter(Boolean)
         .map(file => `${file}\0filter\0unspecified\0`).join("")
       const minCommandLength = ["git", ...args].join(" ").length + 1
@@ -497,7 +701,7 @@ it("leaves history capture available while two workspace Git status queries stal
       filePathGuard(healthy, "capture.txt", false, { verification, deferMarketCheck: true })
     )).resolves.toMatchObject({ file: expect.any(Array) })
     // A Git child may still be in a native filesystem call after cancellation.
-    await expect(statuses).resolves.toEqual([{}, {}])
+    await expect(statuses).resolves.toEqual([null, null])
   } finally {
     release.resolve()
     await statuses
@@ -508,13 +712,39 @@ it("leaves history capture available while two workspace Git status queries stal
 
 it("validates workspace Git status paths and handles workspaces without a repository", async () => {
   await writeFile(path.join(root, "file.txt"), "none\n")
-  expect(await invoke("workspaceStatus", ["file.txt"])).toEqual({})
+  expect(await invoke("workspaceStatus", ["file.txt"])).toBeNull()
   for (const paths of [
-    [], new Array(1), Array(129).fill("file.txt"), [3], ["."], ["../outside.txt"],
+    new Array(1), Array(129).fill("file.txt"), [3], ["."], ["../outside.txt"],
     ["nested//file.txt"], [".git/index"], [path.join(root, "file.txt")], ["nul\0.txt"]
   ]) {
     await expect(invoke("workspaceStatus", paths)).rejects.toThrow("无效的文件路径列表")
   }
+  git("init", "--bare", "--quiet", "bare.git")
+  threadMetadata = { workspacePath: path.join(root, "bare.git") }
+  expect(await invoke("workspaceStatus", [])).toBeNull()
+})
+it("cancels only the matching changed-file query and releases its window listener", async () => {
+  git("init", "--quiet")
+  const entered = Promise.withResolvers<AbortSignal>()
+  const runGit = vi.mocked(runGitProcessTree)
+  const original = runGit.getMockImplementation()!
+  await runGit.withImplementation(async (args, options) => {
+    if (!args.includes("status")) return original(args, options)
+    const signal = options.signal!
+    entered.resolve(signal)
+    return new Promise<string>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+    })
+  }, async () => {
+    const ended = expect(invoke("workspaceStatus", "changes", "active-query")).rejects.toThrow()
+    const signal = await entered.promise
+    await invoke("cancelStatusFilter", "earlier-query")
+    expect(signal.aborted).toBe(false)
+    await invoke("cancelStatusFilter", "active-query")
+    await ended
+    expect(signal.aborted).toBe(true)
+    expect(sender.listenerCount("destroyed")).toBe(0)
+  })
 })
 it("preserves the user's dirty preimage, counts net lines, keeps the historical patch and tolerates a second apply", async () => {
   await record("A.txt", "user\r\n", "user\r\nfirst\r\n")

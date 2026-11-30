@@ -1,5 +1,7 @@
 import { ProjectPluginDevelopmentGuide } from "@/components/customize/ProjectPluginDevelopmentGuide"
 import {
+  createContext,
+  useContext,
   useState,
   useRef,
   useCallback,
@@ -15,6 +17,7 @@ import {
   ListTodo,
   FolderTree,
   GitBranch,
+  GitCommitVertical,
   Code2,
   ChevronRight,
   ChevronDown,
@@ -3007,6 +3010,7 @@ function FilesContent({
           workspaceLabel={workspaceName || workspacePath || "未关联文件夹"}
           onRefresh={workspacePath && scanProgress === null && !continuationLoading ? refresh : undefined}
           emptyState={emptyState}
+          refreshRevision={refreshRevision}
           refreshing={scanProgress !== null}
           preview={preview}
         />
@@ -3043,14 +3047,15 @@ function FilesContent({
 const previewFileTreeRow = "flex h-7 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md border border-transparent pr-1.5 text-left text-sm hover:bg-background-interactive focus-visible:outline-ring"
 const selectedPreviewFileTreeRow = "border-ring/70 bg-background-interactive text-foreground"
 
-function revealPreviewTreeRow(row: HTMLElement | null) {
+function revealPreviewTreeRow(row: HTMLElement | null): boolean {
   const viewport = row?.closest<HTMLElement>("[data-turn-preview-tree-scroll]")
-  if (!row || !viewport) return
+  if (!row || !viewport) return false
   const file = row.getBoundingClientRect()
-  if (!file.height) return
+  if (!file.height) return false
   const area = viewport.getBoundingClientRect()
   if (file.top < area.top) viewport.scrollTop += file.top - area.top
   else if (file.bottom > area.bottom) viewport.scrollTop += file.bottom - area.bottom
+  return true
 }
 
 function PreviewTreeContents({
@@ -3062,6 +3067,7 @@ function PreviewTreeContents({
   onRefresh,
   emptyState,
   refreshing,
+  refreshRevision,
   preview
 }: {
   files: FileInfo[]
@@ -3072,6 +3078,7 @@ function PreviewTreeContents({
   onRefresh?: () => void
   emptyState: React.ReactNode
   refreshing: boolean
+  refreshRevision: number
   preview: FileTreePreviewNavigation
 }): React.JSX.Element {
   const [input, setInput] = useState(() => ({ tree: preview.tree, value: preview.tree.query }))
@@ -3088,7 +3095,6 @@ function PreviewTreeContents({
     paths: string[]
     limited: boolean
   } | null>(null)
-  const result = matches?.files === files && matches.query === search ? matches : null
   const activePath = preview.activePath ? previewTreeRelativePath(preview.activePath) : undefined
   const statusActivePath = useRef(activePath)
   const scheduleStatus = useRef<(() => void) | undefined>(undefined)
@@ -3098,10 +3104,164 @@ function PreviewTreeContents({
     files: FileInfo[]
     values: Record<string, string>
   } | null>(null)
-  const statuses = workspaceStatus?.files === files ? workspaceStatus.values : undefined
+  const [changedOnly, setChangedOnly] = useState(false)
+  const [gitAvailable, setGitAvailable] = useState(false)
+  const [changes, setChanges] = useState<{
+    values: Record<string, string>
+    lfs: Record<string, string>
+    current: () => boolean
+  } | null>(null)
+  const [filterError, setFilterError] = useState("")
+  const [lfsNotice, setLfsNotice] = useState("")
+  const lastLfs = useRef<Record<string, string>>({})
+  const [previewPages] = useState(() => ({
+    all: new Map<string, FileTreePage>(),
+    changed: new Map<string, FileTreePage>()
+  }))
+  const scrollArea = useRef<HTMLDivElement>(null)
+  const scrollBeforeFilter = useRef<{ top: number; query: string } | null>(null)
+  const [filtered, setFiltered] = useState<{
+    files: FileInfo[]
+    statuses: Record<string, string>
+  } | null>(null)
+  const lastFiltered = useRef(filtered)
+  const filteredFiles = filtered?.files ?? null
+  const displayFiles = changedOnly ? filteredFiles : files
+  const result = matches?.files === displayFiles && matches?.query === search ? matches : null
+  const statuses = changedOnly ? filtered?.statuses : workspaceStatus?.files === files ? workspaceStatus.values : undefined
 
   useEffect(() => {
-    if (!search) return
+    if (!changedOnly || !changes?.current()) return
+    const controller = new AbortController()
+    const current = () => !controller.signal.aborted && changes.current()
+    const { values, lfs } = changes
+    async function filterFiles() {
+      const selected: FileInfo[] = []
+      const statuses: Record<string, string> = Object.create(null)
+      const previous = lastFiltered.current
+      let same = !!previous
+      const markAt = (path: string) => {
+        const supplement = previewStatusAt(lfs, path)
+        return supplement === "D" ? supplement : previewStatusAt(values, path) ?? supplement
+      }
+      const add = (file: FileInfo, path: string, mark: string) => {
+        const oldFile = previous?.files[selected.length]
+        if (oldFile?.path !== file.path || oldFile.missingFromDisk !== file.missingFromDisk ||
+            previous?.statuses[path] !== mark) same = false
+        selected.push(file)
+        statuses[path] = mark
+      }
+      const dirs = new Map([["", ""]])
+      const present = new Set<string>()
+      const platform = window.electron.process.platform
+      const mac = platform === "darwin"
+      const verifySpellings = mac || platform === "win32" ? window.api.turnFiles.workspaceStatusPathSpellings : undefined
+      const diskKey = (path: string) => mac ? path.normalize("NFC") : path
+      for (let index = 0; index < files.length; index++) {
+        const file = files[index]
+        const path = previewTreeRelativePath(file.path)
+        if (path) {
+          const key = diskKey(path)
+          if (file.is_dir) dirs.set(key, path)
+          else {
+            const mark = markAt(path)
+            if (mark) {
+              add(file, path, mark)
+              present.add(key)
+            }
+          }
+        }
+        if ((index + 1) % 1024 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0))
+          if (!current()) return
+        }
+      }
+      const fold = (path: string) => path.normalize("NFC").toLowerCase()
+      const folded = new Map<string, Set<string>>()
+      const deleted = new Set<string>()
+      let count = 0
+      for (const source of [values, lfs]) {
+        for (const path in source) {
+          if (!present.has(diskKey(path))) {
+            if (markAt(path) === "D") deleted.add(path)
+            else if (verifySpellings) {
+              const key = fold(path)
+              const variants = folded.get(key)
+              if (variants) variants.add(path)
+              else folded.set(key, new Set([path]))
+            }
+          }
+          if (++count % 1024 === 0) {
+            await new Promise(resolve => setTimeout(resolve, 0))
+            if (!current()) return
+          }
+        }
+      }
+      if (threadId && verifySpellings && folded.size) {
+        const possibleAliases = new Map<string, FileInfo>()
+        const unresolved = new Set<string>()
+        for (let index = 0; index < files.length; index++) {
+          const file = files[index]
+          const path = !file.is_dir && previewTreeRelativePath(file.path)
+          if (path && !Object.hasOwn(statuses, path)) {
+            const variants = folded.get(fold(path))
+            if (variants) {
+              possibleAliases.set(path, file)
+              for (const name of variants) unresolved.add(name)
+            }
+          }
+          if ((index + 1) % 1024 === 0) {
+            await new Promise(resolve => setTimeout(resolve, 0))
+            if (!current()) return
+          }
+        }
+        const paths = [...unresolved]
+        for (let offset = 0; offset < paths.length; offset += 128) {
+          const result = await verifySpellings(threadId, paths.slice(offset, offset + 128)).catch(() => null)
+          if (!current()) return
+          for (const [gitPath, spelling] of Object.entries(result ?? {})) {
+            const file = possibleAliases.get(spelling)
+            const mark = markAt(gitPath)
+            if (file && mark && !Object.hasOwn(statuses, spelling)) add(file, spelling, mark)
+          }
+        }
+      }
+      for (const path of deleted) {
+        const key = diskKey(path)
+        if (!present.has(key) && !dirs.has(key)) {
+          const slash = path.lastIndexOf("/")
+          const name = path.slice(slash + 1)
+          const parent = slash < 0 ? "" : path.slice(0, slash)
+          const folder = dirs.get(diskKey(parent))
+          if (folder !== undefined && !name.startsWith(".")) {
+            const relative = folder ? folder + "/" + name : name
+            add({ path: "/" + relative, missingFromDisk: true }, relative, "D")
+            present.add(key)
+          }
+        }
+        if (++count % 1024 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 0))
+          if (!current()) return
+        }
+      }
+      if (same && previous?.files.length === selected.length) return
+      await buildWorkspaceFileTreeProjection(selected, controller.signal)
+      if (current()) {
+        lastFiltered.current = { files: selected, statuses }
+        setFiltered(lastFiltered.current)
+      }
+    }
+    void filterFiles().catch(error => {
+      if (!current()) return
+      console.error("[PreviewTree] Filter failed", error)
+      setFilterError("无法读取 Git 变更，请刷新重试。")
+    })
+    return () => controller.abort()
+  }, [changedOnly, changes, files, threadId])
+
+  useEffect(() => {
+    if (!search || !displayFiles) { setMatches(null); return }
+    const files = displayFiles
     let current = true
     async function findMatches() {
       const paths: string[] = []
@@ -3118,26 +3278,33 @@ function PreviewTreeContents({
     }
     void findMatches()
     return () => { current = false }
-  }, [files, search])
+  }, [displayFiles, search])
 
+  const badgeFiles = changedOnly ? null : files
+  const badgeSearch = !changedOnly && Boolean(search)
+  const badgeRefreshing = !changedOnly && refreshing
+  const hasTreeRows = !emptyState
   useEffect(() => {
     const readStatus = window.api.turnFiles?.workspaceStatus
-    const rows = search ? searchRows.current : treeRows.current
-    if (!readStatus || !rows || !threadId || !workspacePath || refreshing) return
+    const rows = badgeSearch ? searchRows.current : treeRows.current
+    if (!readStatus || !threadId || !workspacePath || badgeRefreshing) return
 
     const tracked = new Set<HTMLElement>()
     const visible = new Set<HTMLElement>()
     let timer: number | undefined
     let disposed = false
     let queued = false
+    let bulkRequest: string | undefined
+    let verifyingLfs = false
     let revision = 0
     let lastRequest = ""
     const flush = () => {
       if (!queued || disposed) return
-      if (previewStatusPending) { waitingPreviewTrees.add(flush); return }
+      if (changedOnly && bulkRequest) return
+      if (!changedOnly && previewStatusPending) { waitingPreviewTrees.add(flush); return }
       queued = false
       const paths = new Set<string>()
-      if (statusActivePath.current) paths.add(statusActivePath.current)
+      if (!changedOnly && statusActivePath.current) paths.add(statusActivePath.current)
       for (const element of visible) {
         if (paths.size >= 128) break
         const path = element.dataset.turnPreviewPath
@@ -3145,18 +3312,55 @@ function PreviewTreeContents({
       }
       const keys = [...paths].sort()
       const signature = JSON.stringify([revision, keys])
-      if (!keys.length || signature === lastRequest) return
+      if (signature === lastRequest) return
       lastRequest = signature
       const startedRevision = revision
-      previewStatusPending = true
-      void readStatus(threadId, keys).then(
-        (values) => {
-          if (!disposed && startedRevision === revision) setWorkspaceStatus({ files, values })
+      const current = () => !disposed && startedRevision === revision
+      if (changedOnly) bulkRequest = crypto.randomUUID()
+      else previewStatusPending = true
+      void readStatus(threadId, changedOnly ? "changes" : keys, bulkRequest).then(
+        async (values) => {
+          if (!current()) return
+          setGitAvailable(values !== null)
+          if (!values) {
+            setChangedOnly(false)
+            lastFiltered.current = null
+            setFiltered(null)
+          }
+          if (changedOnly) {
+            setChanges(values && { values, lfs: lastLfs.current, current })
+            setFilterError("")
+            if (values && bulkRequest) {
+              verifyingLfs = true
+              setLfsNotice("正在核对 Git LFS 文件…")
+              const lfs = await window.api.turnFiles.workspaceLfsStatus(threadId, bulkRequest).catch(() => null)
+              if (!current()) return
+              setLfsNotice(lfs && !lfs.incomplete ? "" : "部分 Git LFS 文件的状态未能确认。")
+              if (lfs) {
+                const hadLfs = Object.keys(lastLfs.current).length > 0
+                lastLfs.current = lfs.values
+                if (hadLfs || Object.keys(lfs.values).length) {
+                  setChanges({ values, lfs: lfs.values, current })
+                }
+              }
+            }
+          } else if (badgeFiles) {
+            setWorkspaceStatus(values && { files: badgeFiles, values })
+          }
         },
-        () => {
-          if (!disposed && startedRevision === revision) setWorkspaceStatus(null)
+        (error: unknown) => {
+          if (!current()) return
+          if (changedOnly) setFilterError(error instanceof Error && error.message.includes("输出超过大小限制")
+            ? "变更列表过大，请缩小工作区范围或显示全部文件。" : "无法读取 Git 变更，请刷新重试。")
+          else setWorkspaceStatus(null)
         }
       ).finally(() => {
+        if (changedOnly) {
+          verifyingLfs = false
+          bulkRequest = undefined
+          if (queued && !disposed) flush()
+          return
+        }
         previewStatusPending = false
         const waiting = [...waitingPreviewTrees]
         waitingPreviewTrees.clear()
@@ -3172,6 +3376,13 @@ function PreviewTreeContents({
         flush()
       }, 150)
     }
+    const invalidateStatus = () => {
+      revision++
+      if (verifyingLfs && bulkRequest) void window.api.turnFiles.cancelStatusFilter(threadId, bulkRequest).catch(() => {})
+      if (changedOnly) setChanges(null)
+      queueStatus()
+    }
+    if (changedOnly) window.addEventListener("focus", invalidateStatus)
     const unsubscribe = window.api.workspace.onFilesChanged((event) => {
       if (
         !event.threadIds.includes(threadId) ||
@@ -3180,8 +3391,7 @@ function PreviewTreeContents({
       const update = event.update
       if (event.changeType === "file" && update?.kind === "patch" &&
         update.upserts.length === 0 && update.deletes.length === 0) return
-      revision++
-      queueStatus()
+      invalidateStatus()
     })
     const visibility = new IntersectionObserver((entries) => {
       for (const entry of entries) {
@@ -3190,8 +3400,9 @@ function PreviewTreeContents({
         else visible.delete(element)
       }
       queueStatus()
-    }, { root: rows.parentElement })
+    }, { root: rows?.parentElement })
     const updateRows = () => {
+      if (!rows) return
       const current = new Set(rows.querySelectorAll<HTMLElement>("[data-turn-preview-path]"))
       let changed = false
       for (const element of tracked) {
@@ -3208,29 +3419,43 @@ function PreviewTreeContents({
       if (changed) queueStatus()
     }
     const mutations = new MutationObserver(updateRows)
-    mutations.observe(rows, { childList: true, subtree: true })
-    scheduleStatus.current = queueStatus
-    updateRows()
+    if (!changedOnly && rows) {
+      mutations.observe(rows, { childList: true, subtree: true })
+      scheduleStatus.current = queueStatus
+      updateRows()
+    }
     queueStatus()
     return () => {
       disposed = true
       scheduleStatus.current = undefined
       waitingPreviewTrees.delete(flush)
+      if (changedOnly) window.removeEventListener("focus", invalidateStatus)
+      if (bulkRequest) void window.api.turnFiles.cancelStatusFilter(threadId, bulkRequest).catch(() => {})
       window.clearTimeout(timer)
       mutations.disconnect()
       visibility.disconnect()
       unsubscribe()
     }
-  }, [threadId, workspacePath, files, search, refreshing])
+  }, [threadId, workspacePath, changedOnly, badgeFiles, badgeSearch, badgeRefreshing, refreshRevision, hasTreeRows])
 
   useEffect(() => {
     statusActivePath.current = activePath
     scheduleStatus.current?.()
   }, [activePath])
 
+  const previousSearch = useRef(search)
   useLayoutEffect(() => {
-    if (!search) revealPreviewTreeRow(treeRows.current?.querySelector('[aria-current="true"]') ?? null)
+    if (previousSearch.current && !search)
+      revealPreviewTreeRow(treeRows.current?.querySelector('[aria-current="true"]') ?? null)
+    previousSearch.current = search
   }, [search])
+
+  useLayoutEffect(() => {
+    const saved = scrollBeforeFilter.current
+    if (changedOnly || !saved || !scrollArea.current || (search && !result)) return
+    if (saved.query === query) scrollArea.current.scrollTop = saved.top
+    scrollBeforeFilter.current = null
+  }, [changedOnly, search, query, result])
 
   return (
     <>
@@ -3249,6 +3474,27 @@ function PreviewTreeContents({
         <span className="min-w-0 flex-1 truncate pl-0.5 text-sm font-medium text-muted-foreground" title={workspaceTitle}>
           {workspaceLabel}
         </span>
+        {gitAvailable && (
+          <button
+            type="button"
+            aria-pressed={changedOnly}
+            aria-label={changedOnly ? "显示全部文件" : "仅显示变更文件"}
+            title={changedOnly ? "显示全部文件" : "仅显示变更文件。自定义 Git 过滤器可能缺少未暂存状态。"}
+            onClick={() => {
+              if (!changedOnly) scrollBeforeFilter.current = { top: scrollArea.current?.scrollTop ?? 0, query }
+              setChangedOnly(!changedOnly)
+              setChanges(null)
+              lastFiltered.current = null
+              setFiltered(null)
+              setFilterError("")
+              setLfsNotice("")
+              lastLfs.current = {}
+            }}
+            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-background-interactive hover:text-foreground aria-pressed:bg-background-interactive aria-pressed:text-foreground focus-visible:outline-ring"
+          >
+            <GitCommitVertical aria-hidden className="size-3.5" />
+          </button>
+        )}
         <button
           type="button"
           aria-label="刷新文件目录"
@@ -3260,16 +3506,26 @@ function PreviewTreeContents({
           <RotateCcw aria-hidden className="size-3.5" />
         </button>
       </div>
-      <div data-turn-preview-tree-scroll className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-1.5 py-1">
-        {emptyState ? <div className="flex min-h-full flex-col">{emptyState}</div> : (
+      <div ref={scrollArea} data-turn-preview-tree-scroll className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-1.5 py-1">
+        {changedOnly && (filterError || !filteredFiles || !filteredFiles.length) && (
+          <p role="status" className="px-2 py-2 text-xs text-muted-foreground">
+            {filterError || (!filteredFiles ? "正在查找变更文件…" : lfsNotice || "当前文件树中没有可确认的变更")}
+          </p>
+        )}
+        {changedOnly && !filterError && !!filteredFiles?.length && lfsNotice && (
+          <p role="status" className="px-2 py-1 text-xs text-muted-foreground">{lfsNotice}</p>
+        )}
+        {emptyState && !changedOnly ? <div className="flex min-h-full flex-col">{emptyState}</div> : (
           <>
-            <div ref={treeRows} hidden={Boolean(search)}>
-              <FileTree files={files} threadId={threadId} visible preview={preview} statuses={statuses} />
+            <div ref={treeRows} hidden={Boolean(search) || (changedOnly && (!filteredFiles || Boolean(filterError)))}>
+              <PreviewTreePages.Provider value={changedOnly ? previewPages.changed : previewPages.all}>
+                <FileTree files={displayFiles ?? files} threadId={threadId} visible preview={preview} statuses={statuses} />
+              </PreviewTreePages.Provider>
             </div>
-            {search && (
+            {search && (!changedOnly || (filteredFiles?.length && !filterError)) ? (
               <div ref={searchRows}>
                 {result?.paths.map((path) => {
-                  const status = statuses?.[path]
+                  const status = previewStatusAt(statuses, path)
                   return (
                     <button
                       key={path}
@@ -3277,6 +3533,9 @@ function PreviewTreeContents({
                       data-turn-preview-path={path}
                       aria-current={path === activePath ? "true" : undefined}
                       title={path}
+                      disabled={status === "D" && !!filteredFiles && isMissingPreviewFile(
+                        getWorkspaceFileTreeProjection(filteredFiles)?.nodesByPath.get(path)?.file
+                      )}
                       onClick={() => preview.onSelect(path)}
                       className={cn(previewFileTreeRow, "pl-1.5", path === activePath && selectedPreviewFileTreeRow)}
                     >
@@ -3295,12 +3554,22 @@ function PreviewTreeContents({
                   </p>
                 )}
               </div>
-            )}
+            ) : null}
           </>
         )}
       </div>
     </>
   )
+}
+
+function previewStatusAt(statuses: Record<string, string> | undefined, path: string): string | undefined {
+  if (!statuses) return undefined
+  if (Object.hasOwn(statuses, path)) return statuses[path]
+  if (window.electron.process.platform === "darwin") {
+    const normalized = path.normalize("NFC")
+    if (Object.hasOwn(statuses, normalized)) return statuses[normalized]
+  }
+  return undefined
 }
 
 function fileTreeStatusColor(status?: string): string | undefined {
@@ -3855,8 +4124,11 @@ function ResourcePreview({
 
 // ============ File Tree Components ============
 
-interface FileInfo extends WorkspaceFileTreeFile {}
+interface FileInfo extends WorkspaceFileTreeFile { missingFromDisk?: boolean }
 type TreeNode = WorkspaceFileTreeNode
+type FileTreePage = { nodesPageKey: string; requestedPage: number }
+const PreviewTreePages = createContext<Map<string, FileTreePage> | null>(null)
+function isMissingPreviewFile(file?: FileInfo): boolean { return file?.missingFromDisk === true }
 
 const FileTree = memo(function FileTree({
   files,
@@ -3896,8 +4168,11 @@ const FileTree = memo(function FileTree({
   }
   const tree = projectedTree ?? retainedTree
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const previousActiveTreePath = useRef<string | undefined>(undefined)
 
   useEffect(() => {
+    if (previousActiveTreePath.current === activeTreePath) return
+    previousActiveTreePath.current = activeTreePath
     if (!activeTreePath) return
     const parts = activeTreePath.split("/")
     const parents = parts.slice(2).map((_, index) => parts.slice(0, index + 2).join("/"))
@@ -3986,8 +4261,19 @@ function FileTreeNodeList({
   const activeChildIndex = useMemo(() => activeChildPath
     ? nodes.findIndex((node) => node.path === activeChildPath) : -1, [nodes, activeChildPath, nodesPageKey])
   const initialPage = activeChildIndex < 0 ? 0 : Math.floor(activeChildIndex / FILE_TREE_NODE_PAGE_SIZE)
-  const [pageState, setPageState] = useState({ nodesPageKey, requestedPage: initialPage })
-  const requestedPage = pageState.nodesPageKey === nodesPageKey ? pageState.requestedPage : initialPage
+  // A filter can temporarily remove a whole expanded directory and unmount its list.
+  const previewPages = useContext(PreviewTreePages)
+  const [pageState, setPageState] = useState({ nodesPageKey, requestedPage: initialPage, scope: previewPages })
+  const firstPath = nodes[0]?.path ?? ""
+  const folder = firstPath.slice(0, Math.max(0, firstPath.lastIndexOf("/")))
+  const saved = previewPages?.get(folder) ?? (pageState.scope === previewPages ? pageState : undefined)
+  const requestedPage = saved?.nodesPageKey === nodesPageKey ? saved.requestedPage : initialPage
+  const changePage = (requestedPage: number) => {
+    const next = { nodesPageKey, requestedPage }
+    if (requestedPage === initialPage) previewPages?.delete(folder)
+    else previewPages?.set(folder, next)
+    setPageState({ ...next, scope: previewPages })
+  }
   const pageCount = Math.max(1, Math.ceil(nodes.length / FILE_TREE_NODE_PAGE_SIZE))
   const page = Math.min(requestedPage, pageCount - 1)
   const pageStart = page * FILE_TREE_NODE_PAGE_SIZE
@@ -4020,7 +4306,7 @@ function FileTreeNodeList({
             type="button"
             disabled={page === 0}
             className="hover:text-foreground disabled:opacity-35"
-            onClick={() => setPageState({ nodesPageKey, requestedPage: Math.max(0, page - 1) })}
+            onClick={() => changePage(page - 1)}
           >
             上一页
           </button>
@@ -4031,12 +4317,7 @@ function FileTreeNodeList({
             type="button"
             disabled={page >= pageCount - 1}
             className="hover:text-foreground disabled:opacity-35"
-            onClick={() =>
-              setPageState({
-                nodesPageKey,
-                requestedPage: Math.min(pageCount - 1, page + 1)
-              })
-            }
+            onClick={() => changePage(page + 1)}
           >
             下一页
           </button>
@@ -4093,11 +4374,15 @@ const FileTreeNode = memo(
     const paddingLeft = preview ? 5 + depth * 12 : 8 + depth * 16
     const selectionPath = preview ? node.file?.path ?? node.path : node.path
     const previewPath = preview && !node.is_dir ? previewTreeRelativePath(selectionPath) : undefined
-    const status = previewPath ? statuses?.[previewPath] : undefined
+    const status = previewPath ? previewStatusAt(statuses, previewPath) : undefined
     const isCurrent = previewPath !== undefined && previewPath === activePath
     const Row = preview ? "button" : "div"
+    const revealedRow = useRef<HTMLElement | null>(null)
     const revealSelectedFile = useCallback((row: HTMLElement | null) => {
-      if (isCurrent) revealPreviewTreeRow(row)
+      // Reattaching the same selected row after hiding the navigation preserves its scroll.
+      if (!row) return
+      if (!isCurrent) revealedRow.current = null
+      else if (revealedRow.current !== row && revealPreviewTreeRow(row)) revealedRow.current = row
     }, [isCurrent])
 
     const handleClick = (): void => {
@@ -4113,6 +4398,7 @@ const FileTreeNode = memo(
         <Row
           ref={preview ? revealSelectedFile : undefined}
           type={preview ? "button" : undefined}
+          disabled={preview && isMissingPreviewFile(node.file) ? true : undefined}
           onClick={handleClick}
           aria-current={isCurrent ? "true" : undefined}
           aria-expanded={preview && node.is_dir && hasChildren ? isExpanded : undefined}
@@ -4179,7 +4465,9 @@ const FileTreeNode = memo(
     const statusPath = nextProps.preview && !nextProps.node.is_dir && nextProps.statuses !== prevProps.statuses
       ? previewTreeRelativePath(nextProps.node.file?.path ?? nextProps.node.path) : undefined
     return (
-      prevProps.node === nextProps.node &&
+      (prevProps.node === nextProps.node || (nextProps.preview && !prevProps.node.is_dir && !nextProps.node.is_dir &&
+        prevProps.node.path === nextProps.node.path && prevProps.node.file?.path === nextProps.node.file?.path &&
+        isMissingPreviewFile(prevProps.node.file) === isMissingPreviewFile(nextProps.node.file))) &&
       prevProps.revision === nextProps.revision &&
       wasExpanded === isExpanded &&
       // Expanded nodes render children that need the latest Set reference
@@ -4191,7 +4479,7 @@ const FileTreeNode = memo(
       prevProps.activePath === nextProps.activePath &&
       prevProps.activeTreePath === nextProps.activeTreePath &&
       (!isExpanded || prevProps.statuses === nextProps.statuses) &&
-      (!statusPath || prevProps.statuses?.[statusPath] === nextProps.statuses?.[statusPath]) &&
+      (!statusPath || previewStatusAt(prevProps.statuses, statusPath) === previewStatusAt(nextProps.statuses, statusPath)) &&
       prevProps.depth === nextProps.depth
     )
   }

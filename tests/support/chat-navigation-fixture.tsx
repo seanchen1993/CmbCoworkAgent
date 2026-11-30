@@ -36,7 +36,7 @@ declare global {
       mountSearch(kind: SearchCase): void
       mountFileLinks(): void
       mountPreviewDrawer(historical: boolean): void
-      mountTurnTabs(workspacePath?: string): void
+      mountTurnTabs(workspacePath?: string, withDirectory?: boolean): void
       hideRow?: () => void
       tick?: () => void
       finishHydration?: () => void
@@ -326,7 +326,21 @@ function PreviewDrawerFixture({ historical }: { historical: boolean }): React.JS
 }
 
 const twoFileTurn = { turnId: "turn", files: 2, added: 2, removed: 2, unknown: 0, reverted: false }
-function TurnTabsFixture({ workspacePath }: { workspacePath: string }) {
+function PreviewDirectoryFixture() {
+  const [expanded, setExpanded] = useState(false)
+  const [page, setPage] = useState(1)
+  return <>
+    <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>非活动目录</button>
+    {expanded && <>
+      <button type="button" onClick={() => setPage(page + 1)}>下一页</button>
+      <div data-testid="preview-directory-scroll" style={{ height: 100, overflow: "auto" }}>
+        <div style={{ height: 400 }}>第 {page} 页</div>
+      </div>
+    </>}
+  </>
+}
+
+function TurnTabsFixture({ workspacePath, withDirectory }: { workspacePath: string; withDirectory: boolean }) {
   const [owner] = useState(() => ({}))
   const [reloadToken, setReloadToken] = useState(0)
   const [request, setRequest] = useState<OpenResourcePreviewDetail | null>(null)
@@ -339,7 +353,9 @@ function TurnTabsFixture({ workspacePath }: { workspacePath: string }) {
     <div data-testid="preview-width" style={{ width: 680 }}>
       {visible && request && <TurnFilePreview request={request} owner={owner} workspacePath={workspacePath}
         onReload={() => setReloadToken(value => value + 1)} reloadToken={reloadToken}
-        onClose={() => setVisible(false)} onFullscreenChange={setFullscreen} renderNavigation={(_, select) => (
+        onClose={() => setVisible(false)} onFullscreenChange={setFullscreen} renderNavigation={(_, select) => withDirectory ? (
+          <PreviewDirectoryFixture />
+        ) : (
           <button type="button" onClick={() => select("b.txt")}>文件树 b.txt</button>
         )} />}
     </div>
@@ -361,7 +377,9 @@ window.chatNavigationFixture = {
   mountSearch: (kind) => mount(<SearchFixture kind={kind} />),
   mountFileLinks: () => mount(<FileLinkFixture />),
   mountPreviewDrawer: (historical) => mount(<PreviewDrawerFixture historical={historical} />),
-  mountTurnTabs: (workspacePath = "C:/workspace") => mount(<TurnTabsFixture workspacePath={workspacePath} />),
+  mountTurnTabs: (workspacePath = "C:/workspace", withDirectory = false) => mount(
+    <TurnTabsFixture workspacePath={workspacePath} withDirectory={withDirectory} />
+  ),
   async stressSearch() {
     const body = `needle\n\n${"A **formatted** paragraph with `code`.\n\n".repeat(8000)}`
     const blocks = Array.from({ length: 32 }, () => ({ type: "text", text: body }))

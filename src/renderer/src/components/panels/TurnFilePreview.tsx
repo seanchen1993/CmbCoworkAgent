@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Activity, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { ChevronRight, Code2, FileDiff, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Plus, X } from "lucide-react"
 import { PreviewFileIcon, TurnPreviewTabOverview } from "./TurnPreviewTabOverview"
 import { TurnFileOpenButton } from "@/components/ui/turn-file-open-button"
@@ -228,6 +228,8 @@ export function TurnFilePreview({
   const treePreferenceRef = useRef(treePreference)
   treePreferenceRef.current = treePreference
   const treeOpen = treePreference ?? wide
+  const [treeVisited, setTreeVisited] = useState(false)
+  if (treeOpen && !treeVisited) setTreeVisited(true)
   const [full, setFull] = useState(false)
   const trigger = request.turnFile?.trigger ?? request.turnFileSource?.trigger
   const origin = useRef(trigger)
@@ -468,9 +470,11 @@ export function TurnFilePreview({
         )}
       </div>
       <div className="relative flex min-h-0 flex-1">
-        {treeOpen && workspacePath && <PreviewNavigation wide={wide}>
-          {renderNavigation(allowed ? selected.path : null, selectFromTree, selected.tree)}
-        </PreviewNavigation>}
+        {workspacePath && treeVisited && <Activity mode={treeOpen ? "visible" : "hidden"}>
+          <PreviewNavigation wide={wide}>
+            {renderNavigation(allowed ? selected.path : null, selectFromTree, selected.tree)}
+          </PreviewNavigation>
+        </Activity>}
         <div inert={!!workspacePath && !wide && treeOpen} className="flex min-h-0 min-w-0 flex-1 flex-col">
           {patch ? <TurnPatchView key={selected.key} thread={request.threadId} turn={patch.turn} id={patch.id} readPatch={readPatch}
               scrollPosition={selected.reading.scroll} />

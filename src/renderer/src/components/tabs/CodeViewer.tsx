@@ -153,6 +153,7 @@ export function CodeViewer({
           itemHeight={CODE_LINE_HEIGHT}
           items={lines}
           maxHeight="100%"
+          initialViewportHeight={700}
           overscanCount={CODE_OVERSCAN_LINES}
           scrollPosition={scrollPosition}
           renderItem={renderLine}

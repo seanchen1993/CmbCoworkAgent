@@ -66,7 +66,10 @@ export interface TurnFilesApi {
   summaries(thread: string, messageIds: string[]): Promise<TurnFileSummary[]>
   files(thread: string, turn: string): Promise<TurnFileItem[]>
   fileAction(thread: string, request: TurnFileAction): Promise<TurnFileActionResult>
-  workspaceStatus(thread: string, paths: string[]): Promise<Record<string, string>>
+  workspaceStatus(thread: string, paths: string[] | "changes", request?: string): Promise<Record<string, string> | null>
+  workspaceStatusPathSpellings(thread: string, paths: string[]): Promise<Record<string, string> | null>
+  workspaceLfsStatus(thread: string, request: string): Promise<{ values: Record<string, string>; incomplete: boolean } | null>
+  cancelStatusFilter(thread: string, request: string): Promise<void>
   patch(thread: string, turn: string, id: number): Promise<string>
   preview(thread: string, turn: string): Promise<TurnRewindPreview>
   rewind(thread: string, turn: string): Promise<TurnRewindResult>

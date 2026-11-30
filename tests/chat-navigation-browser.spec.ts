@@ -364,6 +364,31 @@ async function main(): Promise<void> {
       await tabs.waitFor({ state: "hidden" })
       await splitStyles.evaluate(node => node.remove())
     })
+    await check("folding file navigation preserves the open directory, page, and scroll", async () => {
+      if (baseline) return { skipped: true }
+      await page.evaluate(() => {
+        Object.defineProperty(window, "api", { configurable: true, value: { turnFiles: {
+          files: async () => [{ id: 1, path: "a.txt", added: 1, removed: 0, reviewable: true }],
+          patch: async () => "--- a.txt\n+++ a.txt\n@@ -0,0 +1 @@\n+saved\n"
+        } } })
+        window.chatNavigationFixture.mountTurnTabs(undefined, true)
+      })
+      await page.getByRole("button", { name: "审查 a.txt", exact: true }).click()
+      const tree = page.getByRole("navigation", { name: "工作区文件" })
+      const folder = tree.getByRole("button", { name: "非活动目录" })
+      const viewport = tree.getByTestId("preview-directory-scroll")
+      await folder.click()
+      await tree.getByRole("button", { name: "下一页" }).click()
+      await viewport.evaluate(node => { node.scrollTop = 115 })
+      assert.equal(await viewport.evaluate(node => node.scrollTop), 115)
+
+      await page.getByRole("button", { name: "收起文件导航" }).click()
+      await tree.waitFor({ state: "hidden" })
+      await page.getByRole("button", { name: "展开文件导航" }).click()
+      await tree.getByText("第 2 页", { exact: true }).waitFor()
+      assert.equal(await folder.getAttribute("aria-expanded"), "true")
+      assert.equal(await viewport.evaluate(node => node.scrollTop), 115)
+    })
     await check("the summary opens current Markdown as a document and its historical edit as a diff", async () => {
       if (baseline) return { skipped: true }
       await page.evaluate(() => {

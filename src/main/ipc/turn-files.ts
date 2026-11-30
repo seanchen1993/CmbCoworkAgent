@@ -1,9 +1,9 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron"
 import { execFile } from "node:child_process"
-import { constants } from "node:fs"
-import { access, link, lstat, open, realpath, rename, stat, unlink } from "node:fs/promises"
+import { constants, realpath as fsRealpath } from "node:fs"
+import { access, copyFile, link, lstat, open, readlink, realpath, rename, stat, unlink } from "node:fs/promises"
 import path from "node:path"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { getDb, getThreadCore } from "../db"
 import {
@@ -43,6 +43,7 @@ import {
   readStableFileHandleBounded,
   type StableFileHandle
 } from "../services/stable-file-handle"
+import { AsyncSemaphore } from "../agent/async-lock"
 import { withWorkspaceFileWrites } from "../agent/file-operation-lock"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import { withoutGitRepositoryOverrides } from "../services/git-environment"
@@ -71,6 +72,7 @@ const CAPTURE_RECOVERY_REASON = "暂时无法验证文件记录"
 const MAX_SAVE_COPY_BYTES = 50 * 1024 * 1024
 const STATUS_FILES_PER_BATCH = 32
 const copyFileMetadata = promisify(execFile)
+const nativeRealpath = promisify(fsRealpath.native)
 
 type FileRow = {
   id: number
@@ -140,11 +142,19 @@ async function saveTurnFileCopy(
 
   const folder = await realpath(path.dirname(selection.filePath))
   const destination = path.join(folder, path.basename(selection.filePath))
-  const originalDestination = await stat(destination, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+  const readDestination = () => lstat(destination, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error
+    return null
   })
+  const originalDestination = await readDestination()
+  const destinationFile = originalDestination?.isSymbolicLink()
+    ? await stat(destination, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error
+      return null
+    })
+    : originalDestination
   if (path.relative(file.filePath, destination) === "" ||
-      (originalDestination?.dev === file.identity.device && originalDestination.ino === file.identity.inode)) {
+      (destinationFile?.dev === file.identity.device && destinationFile.ino === file.identity.inode)) {
     throw new Error("请为副本选择其他位置")
   }
 
@@ -152,20 +162,233 @@ async function saveTurnFileCopy(
   const handle = await open(temporary, "wx", 0o600)
   try {
     try { await handle.writeFile(bytes) } finally { await handle.close() }
-    authorize()
-    await rename(temporary, destination)
+    if (originalDestination) {
+      const current = await readDestination()
+      if (!current || current.dev !== originalDestination.dev || current.ino !== originalDestination.ino ||
+          current.birthtimeNs !== originalDestination.birthtimeNs || current.ctimeNs !== originalDestination.ctimeNs ||
+          current.mtimeNs !== originalDestination.mtimeNs || current.size !== originalDestination.size) {
+        throw new Error("目标位置的文件已变化，请重新选择保存位置")
+      }
+      authorize()
+      await rename(temporary, destination)
+    } else {
+      authorize()
+      try {
+        await link(temporary, destination)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (!code || !["EACCES", "EPERM", "EXDEV", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EMLINK"].includes(code)) {
+          throw error
+        }
+        // Some volumes support files but lack hard links. Keep exclusive creation there too.
+        authorize()
+        await copyFile(temporary, destination, constants.COPYFILE_EXCL)
+      }
+    }
     return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error("目标位置的文件已变化，请重新选择保存位置", { cause: error })
+    }
+    throw error
   } finally {
     await unlink(temporary).catch(() => undefined)
   }
 }
 
+function previewStatusMark(code: string): string | undefined {
+  if (code === "??") return "U"
+  if (code.includes("U") || code === "AA" || code === "DD") return "M"
+  if (code.includes("D")) return "D"
+  if (code[0] === "A") return "A"
+  return /[MT]/.test(code) ? "M" : undefined
+}
+
+// A disconnected volume may outlive cancellation. Keep its in-flight file read
+// under the same permit until the handle actually closes.
+const lfsFileReads = new AsyncSemaphore(1)
+
+async function matchesLfsPointer(workspace: string, relative: string, rawPointer: string, signal: AbortSignal) {
+  const file = await openStableFileHandle(workspace, path.join(workspace, relative), { serialPathResolution: true })
+  try {
+    signal.throwIfAborted()
+    const pointer = rawPointer.replace(/\r\n/g, "\n").trimEnd()
+    // An extension's first digest identifies the original, untransformed bytes.
+    const inputOid = /^ext-\d+-\S+ sha256:([a-f0-9]{64})$/m.exec(pointer)?.[1]
+    const oid = inputOid ?? /^oid sha256:([a-f0-9]{64})$/m.exec(pointer)?.[1]
+    const hash = createHash("sha256")
+    if (file.size <= 1024) {
+      const bytes = await readStableFileHandleBounded(file, 1024)
+      if (bytes.equals(Buffer.from(rawPointer))) return true
+      hash.update(bytes)
+    } else {
+      const size = /^size (\d+)$/m.exec(pointer)?.[1]
+      if (!oid || (!inputOid && Number(size) !== file.size)) return false
+      const buffer = Buffer.allocUnsafe(Math.min(file.size, 256 * 1024))
+      for (let offset = 0; offset < file.size;) {
+        signal.throwIfAborted()
+        const length = Math.min(buffer.length, file.size - offset)
+        const { bytesRead } = await file.handle.read(buffer, 0, length, offset)
+        signal.throwIfAborted()
+        if (!bytesRead) throw new Error("读取 LFS 状态时文件已变化")
+        hash.update(buffer.subarray(0, bytesRead))
+        offset += bytesRead
+      }
+      const stat = await file.handle.stat({ bigint: true })
+      if (stat.mtimeNs !== file.identity.modifiedNs || stat.ctimeNs !== file.identity.changedNs || stat.size !== file.identity.size) {
+        throw new Error("读取 LFS 状态时文件已变化")
+      }
+      await file.assertPathIdentity()
+    }
+    return hash.digest("hex") === oid
+  } finally {
+    await file.handle.close()
+  }
+}
+
+type StatusGit = (args: string[], input?: string, encoding?: BufferEncoding) => Promise<string>
+
+async function readWorkspaceLfsChanges(
+  git: StatusGit, flags: string[], workspace: string, prefix: string, signal: AbortSignal, stopped: Promise<never>
+) {
+  const values: Record<string, string> = Object.create(null)
+  let incomplete = false
+  async function collect() {
+    // diff-files may mmap a whole freshly checked-out LFS asset to verify its
+    // cached timestamp. Read the index metadata instead and stream only candidates.
+    const listing = await git([...flags, "ls-files", "--full-name", "--stage", "--debug", "-v", "-z", "--", ":(attr:filter=lfs)."])
+    if (!listing) return
+    const [gitDir, mode] = await Promise.all([
+      git(["rev-parse", "--absolute-git-dir"]),
+      git(["config", "--type=bool", "--default=true", "--get", "core.filemode"])
+    ])
+    const index = await lfsFileReads.run(() => stat(path.join(gitDir.replace(/\r?\n$/, ""), "index"), { bigint: true }), signal)
+    const nanosecondsPerSecond = 1_000_000_000n
+    const indexSecond = index.mtimeNs / nanosecondsPerSecond
+    const indexHasSubseconds = index.mtimeNs % nanosecondsPerSecond !== 0n
+    const candidates = new Map<string, string[]>()
+    const directories = new Map<string, boolean>([[".", true]])
+    async function isDirectory(dir: string): Promise<boolean> {
+      const cached = directories.get(dir)
+      if (cached !== undefined) return cached
+      signal.throwIfAborted()
+      const present = await isDirectory(path.posix.dirname(dir)) && await lstat(path.join(workspace, dir)).then(
+        entry => entry.isDirectory(), (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT" || error.code === "ENOTDIR") return false
+          throw error
+        }
+      )
+      directories.set(dir, present)
+      return present
+    }
+    let symlinks: boolean | undefined
+    const entry = /([A-Za-z?]) (\d+) ([a-f0-9]+) (\d)\t([^\0]+)\0  ctime: (\d+):(\d+)\n  mtime: (\d+):(\d+)\n  dev: \d+\tino: \d+\n  uid: \d+\tgid: \d+\n  size: (\d+)\tflags: ([a-f0-9]+)\n/y
+    while (entry.lastIndex < listing.length) {
+      const row = entry.exec(listing)
+      if (!row) throw new Error("无法读取 Git 索引中的文件信息")
+      const [, tag, oldMode, indexOid, stage, name, cs, cn, ms, mn, size, cacheFlags] = row
+      const relative = name.slice(prefix.length)
+      if (tag !== "H" || stage !== "0" || (!oldMode.startsWith("100") && oldMode !== "120000") ||
+          !name.startsWith(prefix) || !isWorkspaceStatusPath(relative)) continue
+      signal.throwIfAborted()
+      try {
+        const file = await lfsFileReads.run(async () => await isDirectory(path.posix.dirname(relative))
+          ? lstat(path.join(workspace, relative), { bigint: true }) : null, signal)
+        signal.throwIfAborted()
+        if (!file || file.isDirectory()) { values[relative] = "D"; continue }
+        if (oldMode === "120000") {
+          let target: Buffer
+          if (file.isSymbolicLink()) {
+            target = await lfsFileReads.run(() => readlink(path.join(workspace, relative), { encoding: "buffer" }), signal)
+          } else {
+            symlinks ??= (await git(["config", "--type=bool", "--default=true", "--get", "core.symlinks"])).trim() === "true"
+            // Git for Windows can check links out as short, ordinary text files.
+            if (symlinks || !file.isFile() || file.size > 128n * 1024n) { values[relative] = "M"; continue }
+            target = await lfsFileReads.run(async () => {
+              const link = await openStableFileHandle(workspace, path.join(workspace, relative), { serialPathResolution: true })
+              try { return await readStableFileHandleBounded(link, 128 * 1024) } finally { await link.handle.close() }
+            }, signal)
+          }
+          const blob = createHash(indexOid.length === 64 ? "sha256" : "sha1")
+          if (blob.update(`blob ${target.length}\0`).update(target).digest("hex") !== indexOid) values[relative] = "M"
+          continue
+        }
+        if (!file.isFile() || (mode.trim() === "true" && Boolean(file.mode & 0o100n) !== (oldMode === "100755"))) {
+          values[relative] = "M"
+          continue
+        }
+        if (parseInt(cacheFlags, 16) & 0x20000000) { values[relative] = "A"; continue }
+        const mtimeSecond = BigInt(ms)
+        const mtime = mtimeSecond * nanosecondsPerSecond + BigInt(mn)
+        const ctime = BigInt(cs) * nanosecondsPerSecond + BigInt(cn)
+        // Use same-second ordering only when both sides expose subsecond times
+        // on the same filesystem. Equal timestamps still need a content check.
+        const precedesIndex = mtimeSecond < indexSecond || (indexHasSubseconds && file.dev === index.dev &&
+          mn !== "0" && cn !== "0" && mtime < index.mtimeNs)
+        // Git stores only 32 bits of size, reserving zero for empty or racy entries.
+        const indexSize = BigInt.asUintN(32, file.size) || (file.size ? 0x80000000n : 0n)
+        if (precedesIndex && file.mtimeNs === mtime && file.ctimeNs === ctime && indexSize === BigInt(size)) continue
+        const paths = candidates.get(indexOid) ?? []
+        paths.push(relative)
+        candidates.set(indexOid, paths)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) values[relative] = "D"
+        else incomplete = true
+      }
+    }
+    if (!candidates.size) return
+
+    // Never request the contents of an ordinary, potentially huge Git blob.
+    const sizes = await git(["cat-file", "--batch-check=%(objectname) %(objectsize)"], [...candidates.keys()].join("\n") + "\n")
+    const small = sizes.trimEnd().split("\n").filter(line => Number(line.split(" ")[1]) <= 1024)
+      .map(line => line.split(" ")[0])
+    if (small.length !== candidates.size) incomplete = true
+    if (!small.length) return
+
+    const batch = Buffer.from(await git(["cat-file", "--batch"], small.join("\n") + "\n", "latin1"), "latin1")
+    let offset = 0
+    for (const oid of small) {
+      const end = batch.indexOf(10, offset)
+      const [id, type, length] = batch.toString("ascii", offset, end).split(" ")
+      if (end < offset || id !== oid || type !== "blob") throw new Error("无效的 Git LFS 指针")
+      offset = end + 1
+      const pointer = batch.toString("utf8", offset, offset + Number(length))
+      offset += Number(length) + 1
+      if (pointer && !/^version https:\/\/(?:git-lfs|hawser)\.github\.com\/spec\/v1\r?\n(?:ext-\d+-[^\s]+ sha256:[a-f0-9]{64}\r?\n)*oid sha256:[a-f0-9]{64}\r?\nsize \d+\s*$/.test(pointer)) {
+        incomplete = true
+        continue
+      }
+      for (const relative of candidates.get(oid)!) {
+        signal.throwIfAborted()
+        try {
+          const matches = await lfsFileReads.run(
+            () => matchesLfsPointer(workspace, relative, pointer, signal), signal
+          )
+          signal.throwIfAborted()
+          if (!matches) values[relative] = "M"
+        } catch {
+          signal.throwIfAborted()
+          incomplete = true
+        }
+      }
+    }
+  }
+  try {
+    await Promise.race([collect(), stopped])
+  } catch {
+    incomplete = true
+  }
+  return { values, incomplete }
+}
+
 async function readWorkspaceStatus(
   workspace: string,
-  requestedPaths: string[]
-): Promise<Record<string, string>> {
+  requestedPaths: string[] | "changes" | "lfs",
+  controller = new AbortController()
+) {
   const windows = process.platform === "win32"
-  const paths = new Map([...new Set(requestedPaths)].map((input) => [
+  const paths = new Map([...new Set(Array.isArray(requestedPaths) ? requestedPaths : [])].map((input) => [
     input, windows ? input.replace(/\\/g, "/") : input
   ]))
   const files = new Set(paths.values())
@@ -176,6 +399,7 @@ async function readWorkspaceStatus(
   }
   const env = {
     ...withoutGitRepositoryOverrides(process.env, "workspace"),
+    LC_ALL: "C",
     GIT_OPTIONAL_LOCKS: "0",
     GIT_NO_LAZY_FETCH: "1",
     GIT_TERMINAL_PROMPT: "0",
@@ -184,31 +408,77 @@ async function readWorkspaceStatus(
     GIT_NOGLOB_PATHSPECS: "0",
     GIT_ICASE_PATHSPECS: "0"
   }
-  const controller = new AbortController()
   const expired = Promise.withResolvers<never>()
-  const deadline = setTimeout(() => {
-    const error = new Error("读取文件 Git 状态超时")
-    controller.abort(error)
-    expired.reject(error)
-  }, 2000)
+  const bulk = typeof requestedPaths === "string"
+  const filterByteLimit = 2 * 1024 * 1024
+  const abort = () => expired.reject(controller.signal.reason)
+  controller.signal.addEventListener("abort", abort, { once: true })
+  const deadline = setTimeout(() => controller.abort(new Error("读取文件 Git 状态超时")), bulk ? 8000 : 2000)
   deadline.unref()
   // Let Git enter the workspace after it starts. The main process need not
   // resolve a potentially disconnected volume or wait for a killed child to exit.
-  const git = (args: string[], input?: string) => Promise.race([
+  const git = (args: string[], input?: string, encoding?: BufferEncoding) => Promise.race([
     runGitProcessTree(["-C", workspace, ...args], {
       env,
       signal: controller.signal,
       input,
-      timeout: 1000,
-      maxBuffer: 512 * 1024,
+      encoding,
+      timeout: bulk ? 7000 : 1000,
+      maxBuffer: requestedPaths === "lfs" && args.includes("--debug") ? 8 * 1024 * 1024 : bulk ? filterByteLimit : 512 * 1024,
       operation: "读取文件 Git 状态"
     }),
     expired.promise
   ])
+  let inWorktree = false
   try {
     // NUL-delimited status emits repository-relative paths even in a subdirectory.
-    const prefix = (await git(["rev-parse", "--show-prefix"]))
-      .replace(windows ? /\r?\n$/ : /\n$/, "")
+    const scope = await git(["rev-parse", "--is-inside-work-tree", "--show-prefix"]).catch(error => {
+      if (error.code === 128 && /not a git repository/i.test(error.message)) return ""
+      throw error
+    })
+    if (!scope.startsWith("true\n") && !scope.startsWith("true\r\n")) return null
+    inWorktree = true
+    const prefix = scope.slice(scope.indexOf("\n") + 1).replace(windows ? /\r?\n$/ : /\n$/, "")
+    const flags = ["-c", "core.fsmonitor=false", "-c", "core.preloadIndex=false"]
+    if (requestedPaths === "lfs") {
+      return await readWorkspaceLfsChanges(git, flags, workspace, prefix, controller.signal, expired.promise)
+    }
+    if (requestedPaths === "changes") {
+      // Only working-tree comparisons can run a repository's clean driver.
+      // The index and untracked filenames are safe to read for all paths.
+      const [worktree, staged, untracked] = await Promise.all([
+        git([...flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no",
+          "--ignore-submodules=all", "--", ":(attr:!filter).", ":(attr:-filter).", ":(attr:filter)."]),
+        git([...flags, "diff", "--cached", "--name-status", "-z", "--no-ext-diff", "--no-textconv",
+          "--no-renames", "--no-relative", "--ignore-submodules=all", "--", "."]),
+        git([...flags, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", "."])
+      ])
+      const changed: Record<string, string> = Object.create(null)
+      let resultBytes = 0
+      function record(name: string, mark: string | undefined) {
+        if (!mark || !name.startsWith(prefix)) return
+        const relative = name.slice(prefix.length)
+        if (!changed[relative]) resultBytes += Buffer.byteLength(relative) + 4
+        if (resultBytes > filterByteLimit) throw new Error("读取文件 Git 状态输出超过大小限制")
+        changed[relative] = mark
+      }
+      let count = 0
+      for (const [format, output] of [["staged", staged], ["worktree", worktree], ["untracked", untracked]]) {
+        const fields = output.split("\0")
+        for (let i = 0; i < fields.length - 1; i++) {
+          const entry = fields[i]
+          if (format === "staged") record(fields[++i], previewStatusMark(entry))
+          else if (format === "worktree") record(entry.slice(3), previewStatusMark(entry.slice(0, 2)))
+          else record(entry, "U")
+          if (++count % 1024 === 0) {
+            await new Promise<void>(resolve => setImmediate(resolve))
+            controller.signal.throwIfAborted()
+          }
+        }
+      }
+      return changed
+    }
+    if (!paths.size) return {}
     const attributes = (await git(
       ["check-attr", "-z", "--stdin", "filter"],
       [...files].join("\0") + "\0"
@@ -261,10 +531,7 @@ async function readWorkspaceStatus(
       if (output === undefined) break // Preserve results from completed batches.
       for (const entry of output.split("\0")) {
         if (entry[2] !== " ") continue
-        const code = entry.slice(0, 2)
-        const unmerged = code.includes("U") || code === "AA" || code === "DD"
-        const status = code === "??" ? "U" : unmerged ? "M" : code.includes("D") ? "D"
-          : code[0] === "A" ? "A" : /[MT]/.test(code) ? "M" : undefined
+        const status = previewStatusMark(entry.slice(0, 2))
         if (status) statuses.set(entry.slice(3), status)
       }
     }
@@ -275,10 +542,15 @@ async function readWorkspaceStatus(
         (process.platform === "darwin" ? statuses.get(gitPath.normalize("NFC")) : undefined)
       return status ? [[input, status]] : []
     }))
-  } catch {
-    return {}
+  } catch (error) {
+    if (bulk) {
+      controller.abort(error)
+      throw error
+    }
+    return inWorktree ? {} : null
   } finally {
     clearTimeout(deadline)
+    controller.signal.removeEventListener("abort", abort)
   }
 }
 
@@ -1512,23 +1784,82 @@ export function registerTurnFileHandlers(
     }
   })
 
-  ipc.handle("turnFiles:workspaceStatus", async (event, thread: unknown, paths: unknown) => {
+  const filterReads = new Map<string, AbortController>()
+  ipc.handle("turnFiles:workspaceStatusPathSpellings", async (event, thread: unknown, paths: unknown) => {
     access(event, thread)
-    if (!Array.isArray(paths) || !paths.length || paths.length > MAX_TURN_FILES) {
+    if (!Array.isArray(paths) || paths.length > MAX_TURN_FILES || ![...paths].every(isWorkspaceStatusPath)) {
       throw new Error("无效的文件路径列表")
     }
-    const requested = [...paths]
-    if (!requested.every(isWorkspaceStatusPath)) throw new Error("无效的文件路径列表")
     const row = getThreadCore(thread)
     const workspace = boundWorkspacePath(row?.metadata)
-    if (!row || !workspace) return {}
+    if (!row || !workspace) return null
     const incarnation = captureThreadIncarnation(row)
-    const statuses = await readWorkspaceStatus(workspace, requested)
+    const spellings: Record<string, string> = Object.create(null)
+    if (process.platform === "darwin" || process.platform === "win32") {
+      await verifyTurnFileReads(async ({ read, signal }) => {
+        const root = await read(() => nativeRealpath(workspace))
+        for (const relative of new Set<string>(paths)) {
+          const parts = relative.split("/")
+          try {
+            const absolute = await read(() => nativeRealpath(path.join(workspace, relative)))
+            const spelling = path.relative(root, absolute).split(path.sep).join("/")
+            if (spelling === relative || !safeRelativePath(spelling) ||
+                spelling.normalize("NFC").toLowerCase() !== relative.normalize("NFC").toLowerCase()) continue
+            // A differently spelled symlink is a separate directory entry, even if its target folds to the same name.
+            const actual = spelling.split("/")
+            let entry = workspace
+            let isAlias = true
+            for (let i = 0; i < parts.length; i++) {
+              entry = path.join(entry, parts[i])
+              if (parts[i] !== actual[i] && (await read(() => lstat(entry))).isSymbolicLink()) {
+                isAlias = false
+                break
+              }
+            }
+            if (isAlias) spellings[relative] = spelling
+          } catch {
+            signal.throwIfAborted()
+          }
+        }
+      })
+    }
     access(event, thread)
     const current = getThreadCore(thread)
     return matchesThreadIncarnation(current, incarnation) && boundWorkspacePath(current?.metadata) === workspace
-      ? statuses
-      : {}
+      ? spellings : null
+  })
+  ipc.handle("turnFiles:cancelStatusFilter", (event, thread: unknown, request: unknown) => {
+    if (isId(thread) && isId(request)) filterReads.get(JSON.stringify([event.sender.id, thread, request]))?.abort()
+  })
+  ipc.handle("turnFiles:workspaceStatus", async (event, thread: unknown, paths: unknown, request?: unknown) => {
+    access(event, thread)
+    if (paths !== "changes" && paths !== "lfs" && (!Array.isArray(paths) || paths.length > MAX_TURN_FILES ||
+      ![...paths].every(isWorkspaceStatusPath))) throw new Error("无效的文件路径列表")
+    const row = getThreadCore(thread)
+    const workspace = boundWorkspacePath(row?.metadata)
+    if (!row || !workspace) return null
+    const incarnation = captureThreadIncarnation(row)
+    const key = typeof paths === "string" && isId(request) ? JSON.stringify([event.sender.id, thread, request]) : null
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    if (key) {
+      filterReads.get(key)?.abort()
+      filterReads.set(key, controller)
+      event.sender.once("destroyed", abort)
+    }
+    try {
+      const statuses = await readWorkspaceStatus(workspace, paths, controller)
+      access(event, thread)
+      const current = getThreadCore(thread)
+      return matchesThreadIncarnation(current, incarnation) && boundWorkspacePath(current?.metadata) === workspace
+        ? statuses
+        : null
+    } finally {
+      if (key) {
+        event.sender.removeListener("destroyed", abort)
+        if (filterReads.get(key) === controller) filterReads.delete(key)
+      }
+    }
   })
 
   ipc.handle("turnFiles:patch", async (event, thread: unknown, turn: unknown, key: unknown) => {
