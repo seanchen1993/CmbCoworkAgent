@@ -29,6 +29,8 @@ try {
   await mkdir(snapshot, { recursive: true })
   const meta = join(snapshot, "meta.json")
   await writeFile(meta, "{}")
+  const protectedFile = join(profile, "git-hooks", "retained-ledger.json")
+  await writeFile(protectedFile, "{}")
   const old = new Date(Date.now() - 45 * 86400000)
   await utimes(meta, old, old)
   await utimes(snapshot, old, old)
@@ -55,7 +57,24 @@ try {
   await page.getByText(/本批可清理 1 项/).waitFor()
   await access(meta)
   if (screenshot) await page.screenshot({ path: screenshot, animations: "disabled" })
-  console.log("PASS real Windows settings → storage, deployed root, usage and Git archive preview")
+  // Only automate the native answer. The renderer, main IPC, preview token and deletion are real.
+  await app.evaluate(({ dialog }) => {
+    let response = 0
+    dialog.showMessageBox = async () => ({ response: response++, checkboxChecked: false })
+  })
+  const clean = page.getByRole("button", { name: "清理本批归档" })
+  await clean.click()
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll("button")].some(
+      (button) => button.textContent?.trim() === "清理本批归档" && !button.disabled
+    )
+  )
+  await access(meta)
+  await clean.click()
+  await page.getByRole("status").filter({ hasText: "已移除 1 项" }).waitFor()
+  await assert.rejects(access(meta), { code: "ENOENT" })
+  await access(protectedFile)
+  console.log("PASS real Windows settings, usage, preview, cancel and confirmed archive cleanup")
 } finally {
   if (app) await app.close()
   await rm(fixture, { force: true, recursive: true, maxRetries: 6, retryDelay: 150 })

@@ -46,13 +46,15 @@ export async function checkWindowsReparsePoints(root: string, signal?: AbortSign
   await windowsDirectoryOperation(
     root,
     [
-      "$root = $env:CMB_STORAGE_CHECK_PATH",
+      "[AppContext]::SetSwitch('Switch.System.IO.UseLegacyPathHandling',$false)",
+      "[AppContext]::SetSwitch('Switch.System.IO.BlockLongPaths',$false)",
+      "$root = '\\\\?\\' + $env:CMB_STORAGE_CHECK_PATH",
       "$stack = New-Object 'System.Collections.Generic.Stack[string]'",
       "$stack.Push($root)",
       "while ($stack.Count) {",
       "  $dir = $stack.Pop()",
       "  foreach ($p in [IO.Directory]::EnumerateFileSystemEntries($dir)) {",
-      "    if (($dir -eq $root -and [IO.Path]::GetFileName($p) -eq 'browser-native-host') -or $p -eq $env:CMB_COWORK_TRACES_DIR) { continue }",
+      "    if (($dir -eq $root -and $p.EndsWith('\\browser-native-host',[StringComparison]::OrdinalIgnoreCase)) -or $p.Substring(4) -eq $env:CMB_COWORK_TRACES_DIR) { continue }",
       "    $attr = [IO.File]::GetAttributes($p)",
       "    if ($attr -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported reparse point' }",
       "    if ($attr -band [IO.FileAttributes]::Directory) { $stack.Push($p) }",

@@ -102,8 +102,8 @@ const MENU_GROUPS: MenuGroup[] = [
     label: "基础功能",
     items: [
       { tab: "general", label: "通用", icon: Settings2 },
-      { tab: "storage", label: "存储管理", icon: HardDrive },
       { tab: "appearance", label: "外观", icon: Palette },
+      { tab: "storage", label: "存储管理", icon: HardDrive },
       { tab: "skills", label: "技能", icon: Sparkles },
       { tab: "connectors", label: "MCP 连接器", icon: Plug },
       { tab: "plugins", label: "插件", icon: Puzzle },
