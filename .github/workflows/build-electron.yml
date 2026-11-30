@@ -22,6 +22,78 @@ permissions:
   contents: write
 
 jobs:
+  windows-storage-volume:
+    name: Storage relocation and offline recovery (Windows)
+    if: github.event_name == 'workflow_dispatch' && inputs.platform == 'windows-and-linux'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci --include=optional
+      - run: npm run build
+
+      - name: Create a separate NTFS test disk
+        shell: pwsh
+        run: |
+          $id = [guid]::NewGuid().ToString('N')
+          $directory = Join-Path $env:RUNNER_TEMP "cmb-storage-volume-$id"
+          $image = Join-Path $directory 'target.vhdx'
+          $letter = 'RSTUVWXYZ'.ToCharArray() | Where-Object {
+            !(Get-PSDrive -Name $_ -ErrorAction SilentlyContinue)
+          } | Select-Object -First 1
+          if (!$letter) { throw 'No unused test drive letter available.' }
+          $target = "${letter}:\CmbStorageUat"
+          ./tests/storage-test-volume.ps1 -Action Create -ImagePath $image -MountRoot $target
+          "CMB_STORAGE_TEST_VHD_PATH=$image" >> $env:GITHUB_ENV
+          "CMB_STORAGE_TEST_TARGET_PARENT=$target" >> $env:GITHUB_ENV
+          "CMB_STORAGE_TEST_EVIDENCE=$directory/desktop.json" >> $env:GITHUB_ENV
+
+      - name: Migrate, detach, reconnect and open historical data
+        shell: pwsh
+        run: |
+          $log = Join-Path (Split-Path $env:CMB_STORAGE_TEST_VHD_PATH) 'desktop.log'
+          node tests/storage-migration-windows.spec.mjs 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath $env:CMB_STORAGE_TEST_EVIDENCE -PathType Leaf)) {
+            throw 'The desktop did not produce its cross-volume acceptance evidence.'
+          }
+          $events = Get-Content (Join-Path (Split-Path $log) 'volume.ndjson') |
+            ForEach-Object { $_ | ConvertFrom-Json }
+          if (($events.action -join ',') -ne 'Create,Dismount,Remount' -or
+              $events[1].reachable -or !$events[2].reachable) {
+            throw 'Incomplete Windows volume detach and reconnect evidence.'
+          }
+
+      - name: Detach the test disk
+        if: always() && env.CMB_STORAGE_TEST_VHD_PATH != ''
+        shell: pwsh
+        run: |
+          $image = $env:CMB_STORAGE_TEST_VHD_PATH
+          if ((Get-DiskImage -ImagePath $image).Attached) {
+            ./tests/storage-test-volume.ps1 -Action Dismount -ImagePath $image `
+              -MountRoot $env:CMB_STORAGE_TEST_TARGET_PARENT
+          }
+
+      - name: Upload cross-volume acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-storage-volume-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/cmb-storage-volume-*/volume.ndjson
+            ${{ runner.temp }}/cmb-storage-volume-*/identity.json
+            ${{ runner.temp }}/cmb-storage-volume-*/desktop.log
+            ${{ runner.temp }}/cmb-storage-volume-*/desktop.json
+          if-no-files-found: warn
+
   windows-attachment-regressions:
     name: Attachment regressions (Windows)
     runs-on: windows-2022
