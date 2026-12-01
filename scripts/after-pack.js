@@ -9,6 +9,31 @@ module.exports = async function (context) {
     await installTaskCommitGit(path.join(context.appOutDir, "resources"), Arch[context.arch])
     return
   }
+  if (context?.electronPlatformName === "darwin") {
+    const { Arch } = require("builder-util")
+    const productName = context.packager.appInfo.productFilename
+    const ptyRoot = path.join(
+      context.appOutDir,
+      `${productName}.app`,
+      "Contents",
+      "Resources",
+      "app.asar.unpacked",
+      "node_modules",
+      "node-pty"
+    )
+    const arch = Arch[context.arch]
+    const helpers = [
+      path.join(ptyRoot, "build", "Release", "spawn-helper"),
+      path.join(ptyRoot, "build", "Debug", "spawn-helper"),
+      path.join(ptyRoot, "prebuilds", `darwin-${arch}`, "spawn-helper")
+    ].filter((helper) => fs.existsSync(helper))
+    if (helpers.length === 0) {
+      throw new Error(`after-pack: macOS spawn-helper missing from ${ptyRoot} (${arch})`)
+    }
+    // node-pty publishes prebuilt helpers without executable permission.
+    for (const helper of helpers) fs.chmodSync(helper, 0o755)
+    return
+  }
   try {
     const isLinux = process.platform === "linux" || process.env.FORCE_AFTER_PACK_LINUX === "1"
     if (!isLinux) {

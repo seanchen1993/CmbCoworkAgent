@@ -160,6 +160,8 @@ npm run dist
 
 Windows 打包会下载并校验固定版本的 MinGit，供系统 Git 较旧时执行任务提交。安装包包含完整的 MinGit 及其许可证。使用旧版 Git 进行本地开发或 E2E 测试前，运行 `npm run prepare:task-commit-git` 准备同一份运行时。[Git for Windows 官方发行包](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.1)
 
+macOS ARM64 可通过 **Build Electron App** 构建完整应用 ZIP，并复用应用内“检查更新”完成下载、重启和整包替换。构建凭据、服务器清单和验收步骤见 [macOS 在线更新发布](docs/macos-online-update.md)。
+
 ## 常用脚本
 
 | 命令 | 说明 |

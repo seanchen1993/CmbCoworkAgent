@@ -122,7 +122,13 @@
       "node_modules/@img/**"
     ],
     "mac": {
-      "target": "dmg"
+      "minimumSystemVersion": "13.0",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        }
+      ]
     },
     "win": {
       "target": "nsis",
@@ -258,6 +264,7 @@
     "ws": "^8.19.0",
     "xlsx": "0.18.5",
     "yaml": "^2.8.4",
+    "yauzl": "2.10.0",
     "zustand": "^5.0.3"
   },
   "devDependencies": {
@@ -272,6 +279,7 @@
     "@types/react-dom": "^19.2.3",
     "@types/uuid": "^10.0.0",
     "@types/ws": "^8.18.1",
+    "@types/yauzl": "2.10.3",
     "@vitejs/plugin-react": "^5.1.1",
     "electron": "39.8.10",
     "electron-builder": "^26.8.1",
