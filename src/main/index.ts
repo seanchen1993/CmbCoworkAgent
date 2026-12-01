@@ -438,11 +438,19 @@ import { CloudTraceReporter } from "./agent/trace/cloud-reporter"
 import { setEventReporter, HttpEventReporter } from "./services/event-reporter"
 import { startHarnessStatusReporter } from "./services/harness-status-reporter"
 import {
+  devInclusionEndpoint,
+  startInclusionReporting,
+  stopInclusionReporting
+} from "./services/inclusion/client"
+import { diagnosticError, logInclusion } from "./services/inclusion/diagnostics"
+import {
   startKnowledgeBaseManager,
   stopKnowledgeBaseManager
 } from "./services/knowledge-base-manager"
 import {
+  getGenerationAttribution,
   initializeAdoptionTracker,
+  isCodeFile,
   shutdownAdoptionTrackerAfterWrites
 } from "./services/adoption-tracker"
 import {
@@ -479,6 +487,7 @@ import { registerUpdaterHandlers, startUpdateChecker, stopUpdateChecker } from "
 import { startBuiltinModelCatalogRefresh, stopBuiltinModelCatalogRefresh } from "./models/registry"
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
+  getCachedUserIdentity,
   getGitChangeNoticeEnabled,
   getOpenworkDir,
   getStartupView,
@@ -1200,6 +1209,32 @@ if (browserNativeMessagingHostLaunch) {
     }
     cleanupLegacySkillEvalRecords()
 
+    const inclusionEndpoint = devInclusionEndpoint(
+      import.meta.env.MODE,
+      import.meta.env.MAIN_VITE_INCLUSION_RATE_DEV_URL
+    )
+    if (inclusionEndpoint) {
+      try {
+        getCachedUserIdentity()
+        startInclusionReporting(
+          {
+            endpoint: inclusionEndpoint,
+            dataDir: getOpenworkDir(),
+            devAgentCacheDir: join(app.getPath("home"), ".devagent", "edit-tmp"),
+            version: app.getVersion()
+          },
+          (thread, file) => {
+            if (!isCodeFile(file)) return
+            const user = getCachedUserIdentity()
+            const turn = getGenerationAttribution(thread)
+            return { ...user, ...turn }
+          }
+        )
+      } catch (error) {
+        logInclusion("warn", "disabled", { reason: "startup_error", code: diagnosticError(error) })
+      }
+    }
+
     // Initialize adoption tracker (side-effect only; never blocks startup)
     try {
       await initializeAdoptionTracker()
@@ -1860,6 +1895,7 @@ if (browserNativeMessagingHostLaunch) {
     stopBuiltinModelCatalogRefresh()
     stopUpdateChecker()
     const cleanup = Promise.all([
+      stopInclusionReporting(),
       shutdownAdoptionTrackerAfterWrites().catch((err) =>
         console.warn("[Main] shutdownAdoptionTracker error:", err)
       ),

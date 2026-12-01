@@ -134,6 +134,7 @@ import {
 } from "../services/turn-file-schema"
 import { TurnFileVerificationTimeoutError, verifyTurnFileCapture } from "../services/turn-file-store"
 import { isMemoryStoragePath } from "../memory/paths"
+import { captureInclusion } from "../services/inclusion/client"
 import {
   isCodeFile,
   recordGen as recordAdoptionGen,
@@ -5328,6 +5329,11 @@ export class LocalSandbox
     })
     if (!result.error) {
       recordTrustedToolFilePreviewSource(resolvedPath, "write")
+      captureInclusion(
+        this.runId,
+        { filePath: resolvedPath, before: "", after: effectiveContent },
+        "write_file"
+      )
       this._onFileMutation?.(effectiveFilePath, "write")
       // Adoption tracking (side-effect only, never throws)
       try {
@@ -5572,6 +5578,8 @@ export class LocalSandbox
           }
         }
         let managedCapability: StableWritableFileHandle | null = null
+        let inclusion: ReturnType<typeof captureInclusion>
+        let written = false
         try {
           if (managedWorkflowScriptEdit) {
             if (!this._workflowScriptsDir) {
@@ -5629,6 +5637,19 @@ export class LocalSandbox
           const domainError = this._validateFileWrite?.(resolvedPath, expectedContent)
           if (domainError) return { error: domainError }
 
+          if (!managedWorkflowScriptEdit && !this.isAborted) {
+            inclusion = captureInclusion(
+              this.runId,
+              {
+                filePath: resolvedPath,
+                before: content,
+                after: expectedContent,
+                replacement: effectiveNewString
+              },
+              "edit_file"
+            )
+            if (inclusion) await inclusion.ready
+          }
           if (this.isAborted) {
             return { error: "文件编辑已取消。" }
           }
@@ -5668,6 +5689,7 @@ export class LocalSandbox
               const pending = await this.writeFileEncoded(
                 resolvedPath, encoded, capture, capture ? { ...snapshot, encoding } : undefined
               )
+              written = true
               evidence = pending.evidence
               await this.recordReadTime(resolvedPath, pending.deferredWrite)
             }
@@ -5680,6 +5702,7 @@ export class LocalSandbox
             if (evidence) await evidence
           }
         } finally {
+          inclusion?.finish(written)
           await managedCapability?.handle.close().catch(() => undefined)
         }
       })
@@ -9185,6 +9208,16 @@ export class LocalSandbox
             workspacePath: this.workingDir,
             harnessStagePromise
           })
+          captureInclusion(
+            threadId,
+            {
+              filePath: change.absPath,
+              before: change.before ?? "",
+              after: change.after ?? "",
+              repository: change.repository
+            },
+            "execute"
+          )
         }
       }
     } catch (error) {

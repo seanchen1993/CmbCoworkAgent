@@ -20,7 +20,14 @@ vi.mock("../../harness-board/service", () => ({
 }))
 vi.mock("../../services/adoption-tracker", () => ({
   setAdoptionContext(threadId: string, context: AdoptionContext) {
-    contexts.set(threadId, { ...contexts.get(threadId), ...context })
+    // Keep the per-turn deployment lookup by reference. Each write observes
+    // its own Skill arrays even if a later update changes the attribution.
+    contexts.set(threadId, {
+      ...contexts.get(threadId),
+      ...context,
+      ...(context.usedSkills && { usedSkills: [...context.usedSkills] }),
+      ...(context.skillSource && { skillSource: [...context.skillSource] })
+    })
   },
   clearAdoptionContext(threadId: string, traceId?: string) {
     if (!traceId || contexts.get(threadId)?.traceId === traceId) contexts.delete(threadId)
@@ -108,7 +115,7 @@ async function runChild(options: {
         (async function* () {
           options.beforeFirstWrite?.()
           // The first tool can write before the stream observes any Skill read.
-          firstWriteContext = structuredClone(contexts.get(threadId))
+          firstWriteContext = contexts.get(threadId)
           const messages: AIMessage[] = []
           if (options.readOwnSkill) {
             messages.push(
@@ -130,7 +137,7 @@ async function runChild(options: {
               }
             ]
           }
-          laterWriteContext = structuredClone(contexts.get(threadId))
+          laterWriteContext = contexts.get(threadId)
           messages.push(new AIMessage({ id: "done", content: "done" }))
           yield ["values", { messages }]
         })()

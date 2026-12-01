@@ -2,15 +2,17 @@
 import assert from "node:assert/strict"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import { AIMessage, ToolMessage } from "@langchain/core/messages"
 import { createStageUsageMiddleware } from "../src/main/agent/trace/stage-usage-middleware"
+import { rehydrateTraceContent } from "../src/main/agent/trace/content-refs"
 import { primeHarnessStageAttribution } from "../src/main/services/harness-stage-attribution"
 import type { TraceContext } from "../src/main/agent/trace/types"
 import type { AgentTrace } from "../src/main/agent/trace/types"
 import type { WorkflowSubagentDeps } from "../src/main/agent/workflow/subagent"
 
-async function main(): Promise<void> {
+export async function testWorkflowTraceUsage(): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "child-trace-usage-"))
   const previous = {
     home: process.env.CMB_COWORK_AGENT_HOME,
@@ -59,7 +61,10 @@ async function main(): Promise<void> {
                     id: "a1",
                     content: "",
                     usage_metadata: usage,
-                    tool_calls: [{ id: "tool-1", name: "read_file", args: { path: "x.ts" } }]
+                    tool_calls: [{ id: "tool-1", name: "read_file", args: { path: "x.ts" } }],
+                    invalid_tool_calls: [
+                      { id: "invalid", name: "incomplete", args: "{", error: "invalid arguments" }
+                    ]
                   })
                 })
               ]
@@ -116,12 +121,36 @@ async function main(): Promise<void> {
       assert.equal(trace.totalInputTokens, fails ? 100 : 200)
       assert.equal(trace.totalOutputTokens, fails ? 20 : 40)
       assert.equal(trace.totalToolCalls, 1)
+      const nodes = rehydrateTraceContent(trace).nodes ?? []
+      assert.ok(
+        nodes.some(
+          (node) =>
+            node.type === (fails ? "error" : "message") && node.metadata?.toolCallCount === 1
+        ),
+        "the terminal node should retain the observed tool count"
+      )
+      const tools = nodes.filter((node) => node.type === "tool")
+      assert.equal(tools.length, 1)
+      assert.equal(tools[0].name, "read_file")
+      assert.deepEqual(tools[0].input, { path: "x.ts" })
+      const results = nodes.filter((node) => node.type === "tool_result")
+      assert.equal(results.length, fails ? 0 : 1)
+      if (!fails) {
+        assert.equal(results[0].parentId, tools[0].id)
+        assert.equal(results[0].output, "ok")
+      }
       assert.equal(trace.outcome, fails ? "error" : "success")
       await parent.finish("success")
       console.log(
         `PASS Workflow child ${trace.outcome}: models=${trace.totalModelCalls}, tokens=${trace.totalTokens}, tools=1`
       )
     }
+    // Older workers may supply only the count on the terminal node.
+    const summary = new TraceCollector("summary-only", "delegate", "test", {
+      includeSkillEval: false
+    })
+    summary.addTerminalNode({ type: "error", metadata: { toolCallCount: 3 } })
+    assert.equal((await summary.finish("error")).totalToolCalls, 3)
   } finally {
     await flushTraceWriteQueue()
     setTraceReporter(previousReporter)
@@ -136,7 +165,9 @@ async function main(): Promise<void> {
     await rm(root, { recursive: true, force: true })
   }
 }
-main().catch((error) => {
-  console.error(error)
-  process.exitCode = 1
-})
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  testWorkflowTraceUsage().catch((error) => {
+    console.error(error)
+    process.exitCode = 1
+  })
+}

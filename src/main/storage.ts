@@ -2286,6 +2286,7 @@ function writeCustomModelsRaw(items: StoredCustomModelRecord[]): void {
 
 function writeUserInfoModelsRaw(items: UserInfoConfig): void {
   writeFileSync(USERINFO_MODELS_FILE, JSON.stringify(items, null, 2))
+  cachedUserIdentity = undefined
 }
 
 function slugify(input: string): string {
@@ -2436,6 +2437,19 @@ export function getUserInfo(): UserInfoConfig | null {
   const content = readFileSync(USERINFO_MODELS_FILE, "utf-8")
   const userInfo = JSON.parse(content) as UserInfoConfig
   return userInfo
+}
+
+// Generation side effects only need these identifiers. Never retain login tokens here.
+let cachedUserIdentity: { user_id: string; user_name: string } | undefined
+export function getCachedUserIdentity(): { user_id: string; user_name: string } {
+  if (!cachedUserIdentity) {
+    let info: UserInfoConfig | null = null
+    try { info = getUserInfo() } catch { /* A subsequent login refreshes the cache. */ }
+    cachedUserIdentity = {
+      user_id: info?.sapId?.trim() || info?.ystId?.trim() || "", user_name: info?.userName?.trim() || ""
+    }
+  }
+  return cachedUserIdentity
 }
 
 export function upsertCustomModelConfig(

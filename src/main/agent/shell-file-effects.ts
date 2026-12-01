@@ -14,6 +14,7 @@ import {
 
 export interface ShellFileChange {
   absPath: string
+  repository?: { root: string; branch: string }
   before?: Buffer | string
   after?: Buffer | string
   decision: "counted" | "attributed" | "unattributed"
@@ -59,6 +60,7 @@ interface FileState {
 interface RepoSnapshot {
   root: string
   head: string | null
+  branch: string
   files: Map<string, FileState>
   epoch: number
 }
@@ -263,15 +265,19 @@ async function repositories(
   return [...roots].slice(0, 64)
 }
 
-function statusPaths(raw: Buffer): { head: string | null; paths: string[] } {
+function statusPaths(raw: Buffer): { head: string | null; branch: string; paths: string[] } {
   const records = raw.toString("utf8").split("\0")
   const paths: string[] = []
   let head: string | null = null
+  let branch = ""
   for (let i = 0; i < records.length; i++) {
     const record = records[i]
     if (record.startsWith("# branch.oid ")) {
       const value = record.slice(13).trim()
       if (/^[a-f0-9]{40,64}$/.test(value)) head = value
+    } else if (record.startsWith("# branch.head ")) {
+      const name = record.slice("# branch.head ".length)
+      branch = name === "(detached)" ? "HEAD" : name
     } else if (record.startsWith("? ")) paths.push(record.slice(2))
     else if (record.startsWith("1 ")) paths.push(record.split(" ").slice(8).join(" "))
     else if (record.startsWith("2 ")) {
@@ -279,7 +285,7 @@ function statusPaths(raw: Buffer): { head: string | null; paths: string[] } {
       if (records[i + 1]) paths.push(records[++i])
     } else if (record.startsWith("u ")) paths.push(record.split(" ").slice(10).join(" "))
   }
-  return { head, paths }
+  return { head, branch, paths }
 }
 
 function rememberContent(absPath: string, fingerprint: string, content: Buffer): void {
@@ -396,7 +402,7 @@ async function observe(
       })
       continue
     }
-    const repo: RepoSnapshot = { root, head: parsed.head, files: new Map(), epoch: ++epoch }
+    const repo: RepoSnapshot = { root, head: parsed.head, branch: parsed.branch, files: new Map(), epoch: ++epoch }
     for (const rel of parsed.paths) {
       checkBudget(deadline)
       const absPath = path.resolve(root, rel)
@@ -860,6 +866,7 @@ export async function beginShellFileCapture(options: {
             }
             changes.push({
               absPath,
+              repository: newRepo.branch ? { root: newRepo.root, branch: newRepo.branch } : undefined,
               before: beforeContent,
               after: afterContent,
               decision: "counted"

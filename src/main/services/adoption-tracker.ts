@@ -61,7 +61,7 @@ import {
   TRACE_OBSERVABILITY_SCHEMA_VERSION,
   type TraceObservabilityContext
 } from "../agent/trace/types"
-import { ensureVersionedSkillIdentifier } from "../utils/skill-identifiers"
+import { ensureVersionedSkillIdentifier, parseSkillIdentifier } from "../utils/skill-identifiers"
 import { normalizeSkillSourceRefs } from "../utils/skill-source"
 import { extractShellFileOps } from "../agent/exec-policy"
 import type {
@@ -1022,6 +1022,17 @@ function snapshotContext(threadId: string): AdoptionContext {
     ...ctx,
     ...(ctx.usedSkills ? { usedSkills: [...ctx.usedSkills] } : {}),
     ...(ctx.skillSource ? { skillSource: [...ctx.skillSource] } : {})
+  }
+}
+
+export function getGenerationAttribution(threadId: string) {
+  const ctx = getContext(threadId)
+  return {
+    session_id: ctx.rootThreadId || threadId,
+    model: ctx.modelName || ctx.modelId || "",
+    skills: ctx.usedSkills && [
+      ...new Set(ctx.usedSkills.map((skill) => parseSkillIdentifier(skill).name).filter(Boolean))
+    ]
   }
 }
 

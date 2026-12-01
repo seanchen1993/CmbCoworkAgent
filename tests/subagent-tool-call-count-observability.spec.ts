@@ -11,6 +11,8 @@ import { fileURLToPath } from "url"
 import { tool } from "@langchain/core/tools"
 import { Command } from "@langchain/langgraph"
 import { z } from "zod"
+import { clearAdoptionContext, setAdoptionContext } from "../src/main/services/adoption-tracker.ts"
+import { testWorkflowTraceUsage } from "./subagent-trace-usage.spec.ts"
 import {
   ACTION_STATIONARITY_OWNER_CONFIG_KEY,
   SUBAGENT_OWNER_METADATA_KEY,
@@ -38,10 +40,7 @@ const workflowSubagentSource = readSource("../src/main/agent/workflow/subagent.t
 const traceCollectorSource = readSource("../src/main/agent/trace/collector.ts")
 const soloTaskTraceSource = readSource("../src/main/agent/trace/solo-task.ts")
 const agentIpcSource = readSource("../src/main/ipc/agent.ts")
-const chatContainerSource = readSource(
-  "../src/renderer/src/components/chat/ChatContainer.tsx"
-)
-const adoptionTrackerSource = readSource("../src/main/services/adoption-tracker.ts")
+const chatContainerSource = readSource("../src/renderer/src/components/chat/ChatContainer.tsx")
 
 function testCoordinatorWorkerWritesToolCallCount(): void {
   assertIncludes(
@@ -66,62 +65,6 @@ function testCoordinatorWorkerWritesToolCallCount(): void {
   )
 }
 
-function testWorkflowSubagentWritesToolCallCount(): void {
-  assertIncludes(
-    workflowSubagentSource,
-    "const toolCallCount = extractWorkflowToolCallCount(snapshot)",
-    "workflow subagent should derive tool-call count from the final snapshot"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "return extractWorkflowNormalizedToolCalls(snapshot).length",
-    "workflow subagent should count actionable tool calls rather than invalid/raw artifacts"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "toolCallCount,",
-    "workflow subagent terminal trace nodes should expose toolCallCount metadata"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "latestSnapshot = snapshot",
-    "workflow subagent should retain the latest values snapshot for failure accounting"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "!traceTerminalRecorded && toolCallCount > 0",
-    "workflow subagent should preserve tool-call count when it fails or is cancelled"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "export function extractWorkflowTraceToolDetails",
-    "workflow subagent should recover detailed tool calls from its final snapshot"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "tracer.addToolNode({",
-    "workflow subagent should persist tool names and inputs as trace nodes"
-  )
-  assertIncludes(
-    workflowSubagentSource,
-    "tracer.addToolResultNode({",
-    "workflow subagent should persist matched tool results as trace nodes"
-  )
-}
-
-function testTraceCollectorUsesToolCallCountMetadata(): void {
-  assertIncludes(
-    traceCollectorSource,
-    "const metadataToolCallCounts = this.nodes.reduce",
-    "trace collector should read explicit metadata tool-call counts"
-  )
-  assertIncludes(
-    traceCollectorSource,
-    "metadataToolCalls, metadataToolCallCounts",
-    "trace collector totalToolCalls should include explicit metadata counts"
-  )
-}
-
 function testSubagentAdoptionAttributionWiring(): void {
   assertIncludes(
     runtimeSource,
@@ -135,12 +78,12 @@ function testSubagentAdoptionAttributionWiring(): void {
   )
   assertIncludes(
     runtimeSource,
-    "setAdoptionContext(workerInput.workerThreadId, { usedSkills, skillSource })",
+    "syncWorkerCodeSkills({ usedSkills, skillSource })",
     "coordinator worker should publish observed Skills to adoption context"
   )
   assertIncludes(
     workflowSubagentSource,
-    "setAdoptionContext(threadId, { usedSkills, skillSource })",
+    "syncCodeSkills({ usedSkills, skillSource })",
     "workflow subagent should publish observed Skills to adoption context"
   )
   assertIncludes(
@@ -188,8 +131,8 @@ function testSubagentTraceSidecarIsolation(): void {
   )
   assertIncludes(
     workflowSubagentSource,
-    "recordWorkflowTraceToolDetails(tracerToFinish, traceSnapshot)",
-    "workflow tool-detail extraction should run as background trace preparation"
+    "finishTraceInBackground(",
+    "workflow trace completion should run in the background"
   )
   assertIncludes(
     traceCollectorSource,
@@ -214,10 +157,13 @@ function testSubagentTraceSidecarIsolation(): void {
     "clearAdoptionContext(this.threadId)\n      setAdoptionContext(this.threadId",
     "a new trace should replace stale adoption context before publishing its own fields"
   )
-  assertIncludes(
-    adoptionTrackerSource,
-    "threadContexts.get(threadId)?.traceId !== expectedTraceId",
-    "a stale child trace must not clear a newer continuation context"
+  const thread = "observability-continuation"
+  setAdoptionContext(thread, { traceId: "old" })
+  setAdoptionContext(thread, { traceId: "continued", usedSkills: ["active-v1.0.0"] })
+  clearAdoptionContext(thread, "old")
+  assert(
+    clearAdoptionContext(thread, "continued") === true,
+    "a stale child trace must preserve the continuation's Skill attribution"
   )
 }
 
@@ -476,10 +422,8 @@ function testDetachedRuntimeLoopGuardLifecycle(): void {
 async function run(): Promise<void> {
   testCoordinatorWorkerWritesToolCallCount()
   console.log("PASS coordinator worker toolCallCount wiring")
-  testWorkflowSubagentWritesToolCallCount()
-  console.log("PASS workflow subagent toolCallCount wiring")
-  testTraceCollectorUsesToolCallCountMetadata()
-  console.log("PASS trace collector toolCallCount metadata aggregation")
+  await testWorkflowTraceUsage()
+  console.log("PASS workflow tool calls, results and terminal count fallback")
   testSubagentAdoptionAttributionWiring()
   console.log("PASS subagent adoption attribution wiring")
   testSubagentTraceSidecarIsolation()
