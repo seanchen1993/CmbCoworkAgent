@@ -64,6 +64,10 @@ jobs:
         run: >-
           npx vitest run --maxWorkers=1 src/main/agent/local-sandbox-resource-concurrency.test.ts
           -t "protects files against a hook-rewritten foreground command"
+      - name: Hook setup cancellation with an open input stream
+        run: >-
+          npx vitest run --maxWorkers=1 src/main/hooks/side-thread-lifetime.test.ts
+          -t "does not persist initialization after a closed side"
       - name: Remote approval regression
         run: node --import tsx tests/im-remote-approval.spec.ts
       - name: Approval card regression

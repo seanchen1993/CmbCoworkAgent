@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events"
 import { mkdtemp, rm, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { PassThrough } from "node:stream"
 import { setImmediate as flush } from "node:timers/promises"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { beginSideThreadClose, unregisterSideThread } from "../ipc/btw-chat"
@@ -93,7 +94,7 @@ function commandHook(event: HookEvent, id: string, detached = false): HookConfig
 
 function fakeChild() {
   return Object.assign(new EventEmitter(), {
-    stdin: { end: vi.fn() },
+    stdin: new PassThrough(),
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
     kill: vi.fn()
