@@ -3,21 +3,30 @@ import { ChevronRight } from "lucide-react"
 import { toast } from "sonner"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { UserInputRequestDialog } from "@/components/chat/UserInputRequestDialog"
+import { BotWorkAttention } from "./BotWorkAttention"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { UserInputResponse } from "@/types"
 import { botTaskGroupId, botTaskWorkFamily, type BotClient, type BotTask } from "../../../../shared/bots/contracts"
-import type { BotWorkApproval, BotWorkInteraction, BotWorkQuestion } from "../../../../shared/bots/work"
+import type { BotWorkApproval, BotWorkInteraction, BotWorkQuestion, BotWorkSummary } from "../../../../shared/bots/work"
 
 /** Questions can be answered here. Approvals open their original conversation. */
 export function BotWorkQuestions({
   client,
   botId,
   tasks,
+  groupId,
+  workId,
+  works,
+  onWork,
   onOpenApproval
 }: {
   client: BotClient
   botId: string
   tasks: readonly BotTask[]
+  groupId?: string
+  workId?: string
+  works?: BotWorkSummary[]
+  onWork?(id: string): void
   onOpenApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
 }) {
   const read = client.works?.pendingQuestions
@@ -39,11 +48,11 @@ export function BotWorkQuestions({
   const current = questions.find((item): item is BotWorkQuestion =>
     item.kind === "question" && item.request.requestId === selected?.request.requestId)
 
-  useEffect(() => () => { approvalOpening.current = null }, [botId])
+  useEffect(() => () => { approvalOpening.current = null }, [botId, groupId])
 
   useEffect(() => {
     if (!read || !answer || !tasks.some((task) =>
-      task.state === "waiting_user" && !task.mockSource && !botTaskGroupId(task) &&
+      task.state === "waiting_user" && !botTaskGroupId(task) &&
       botTaskWorkFamily(task) && (task.botId === botId || task.origin.kind === "bot")
     )) {
       setQuestions((previous) => previous.length ? [] : previous)
@@ -51,15 +60,18 @@ export function BotWorkQuestions({
       return
     }
     let active = true
-    void read(botId).then((result) => {
+    void (groupId ? read(botId, groupId) : read(botId)).then((result) => {
       if (!active) return
-      setQuestions(result.filter((item) => item.kind === "approval" || item.request.requestId !== answeredRequest.current))
+      setQuestions(result.filter((item) =>
+        (!workId || (item.workId === workId && item.kind === "question")) &&
+        (item.kind === "approval" || item.request.requestId !== answeredRequest.current)
+      ))
       setLoadError(null)
     }).catch(() => {
       if (active) setLoadError("暂时无法读取待处理事项。")
     })
     return () => { active = false }
-  }, [read, answer, botId, tasks, retry])
+  }, [read, answer, botId, groupId, workId, tasks, retry])
 
   const submit = async (response: UserInputResponse) => {
     if (!answer || !current || loadError || current.request.requestId !== response.requestId || submitting.current) return
@@ -67,7 +79,8 @@ export function BotWorkQuestions({
     setSending(true)
     setError(null)
     try {
-      await answer(botId, current.taskId, response)
+      if (groupId) await answer(botId, current.taskId, response, groupId)
+      else await answer(botId, current.taskId, response)
       answeredRequest.current = response.requestId
       setQuestions((previous) => previous.filter((item) => item.kind === "approval" || item.request.requestId !== response.requestId))
       setSelected(null)
@@ -99,6 +112,7 @@ export function BotWorkQuestions({
   const focusOrigin = questionFocus.current
   return (
     <>
+      {works && onWork && <BotWorkAttention client={client} works={works} onWork={onWork} interactions={questions} />}
       {(questions.length > 0 || loadError) && (
         <section aria-label="待处理事项" className="bot-work-attention">
           {loadError && (
@@ -133,7 +147,7 @@ export function BotWorkQuestions({
                       <span className="bot-work-attention-title" title={item.workTitle}>{item.workTitle}</span>
                       <span className="bot-work-attention-status" title={status}>{status}</span>
                       <span className="bot-work-attention-action">
-                        查看 <ChevronRight size={14} aria-hidden="true" />
+                        {item.kind === "question" ? "回答" : "查看"} <ChevronRight size={14} aria-hidden="true" />
                       </span>
                     </button>
                   </li>
@@ -145,7 +159,7 @@ export function BotWorkQuestions({
       )}
       {selected && (
         <Dialog open onOpenChange={(open) => { if (!open && !sending) setSelected(null) }}>
-          <DialogContent className="max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={(event) => {
+          <DialogContent className="bot-work-question-dialog max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={(event) => {
             if (!focusOrigin || questionFocus.current !== focusOrigin) return
             questionFocus.current = null
             const { trigger, conversation, index } = focusOrigin

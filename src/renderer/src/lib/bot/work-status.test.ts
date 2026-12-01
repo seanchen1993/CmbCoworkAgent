@@ -3,6 +3,7 @@ import type { BotWorkSummary } from "../../../../shared/bots/work"
 import { resolveBotWorkStatus } from "./work-status"
 
 const work: BotWorkSummary = {
+  spaceId: null, projectId: null,
   id: "work",
   botId: "bot",
   threadId: "work-thread",

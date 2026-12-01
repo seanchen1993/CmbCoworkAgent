@@ -78,6 +78,7 @@ export interface BotMockEventReceipt {
   reason: string | null
 }
 export interface BotMockOutbox {
+  fromApp?: true
   id: string
   botId: string
   bindingId: string
@@ -96,6 +97,8 @@ export interface BotMockOutbox {
   createdAt: number
 }
 export interface BotMockFeedEntry {
+  /** A desktop user sent this message to the group through its Bot. */
+  fromApp?: true
   retrying?: true
   files?: import("./file-delivery").BotDeliveredFile[]
   threadId?: string

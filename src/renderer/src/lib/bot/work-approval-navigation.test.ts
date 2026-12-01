@@ -51,6 +51,7 @@ const question: BotWorkQuestion = {
     questions: [{ id: "format", header: "格式", question: "要导出哪种格式？", options: [] }] }
 }
 const work: BotWorkItem = {
+  spaceId: null, projectId: null,
   id: approval.workId, botId: approval.target.botId, threadId: approval.target.threadId,
   parentThreadId: "main-thread", title: approval.workTitle, goal: "核对两张表格",
   state: "active", audienceKey: "desktop", version: 1, createdAt: 1, updatedAt: 2,

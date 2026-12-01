@@ -8,12 +8,13 @@ export interface BotMemoryContext {
 }
 
 export function botMemoryContext(task: BotTask): BotMemoryContext {
+  if (task.spaceId) return { groupId: `space:${task.spaceId}` }
+  if (task.threadContext?.groupScopeId) return { groupId: task.threadContext.groupScopeId }
   const source = task.mockSource
   if (source && (!source.personal || task.threadId.startsWith("im-peer-")))
     return { groupId: source.transport === "im" ? source.bindingId : `mock-${source.bindingId}` }
   const groupId = botTaskGroupId(task)
-  if (groupId) return { groupId }
-  return task.projectId ? { groupId: `project:${task.projectId}` } : {}
+  return groupId ? { groupId } : {}
 }
 
 export function botMemoryVisible(
@@ -36,6 +37,6 @@ export function botMemoryOwnedBy(memory: Pick<BotMemory, "scope">, groupId?: str
 }
 
 export function botMemoryScopeLabel(scope?: BotMemoryScope): string {
-  if (scope?.kind === "group") return scope.groupId.startsWith("project:") ? "项目内" : "群内"
+  if (scope?.kind === "group") return scope.groupId.startsWith("space:") ? "项目内" : "群内"
   return scope?.kind === "shared" ? "Bot 共享" : "仅私聊"
 }

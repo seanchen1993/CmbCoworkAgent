@@ -10,9 +10,13 @@ export type BotWorkWorkspaceRequest =
 export type BotSkillWorkspaceTarget =
   | BotWorkWorkspaceRequest
   | { kind: "work"; workId: string; threadId: string }
-export type BotWorkWorkspace =
+export type BotWorkWorkspace = (
   | { kind: "default" | "directory"; path: string }
   | { kind: "project"; path: string; projectId: string; projectName: string }
+) & {
+  /** This group task uses its original directory, subject to current group access. */
+  originalGroupTaskDirectory?: true
+}
 export interface BotWorkProjectPage {
   items: { projectId: string; name: string; path: string; archived: boolean }[]
   nextCursor: number | null
@@ -20,6 +24,7 @@ export interface BotWorkProjectPage {
 export interface BotWorkWorkspacePort {
   resolve(botId: string, request?: BotWorkWorkspaceRequest): Promise<BotWorkWorkspace>
   projects(query?: string, cursor?: number): Promise<BotWorkProjectPage>
+  projectForDirectory?(canonicalPath: string): Promise<Extract<BotWorkWorkspace, { kind: "project" }> | undefined>
 }
 
 export const BOT_WORK_BOARD_STATUSES = ["todo", "in_progress", "in_review", "blocked", "done", "cancelled"] as const
@@ -45,7 +50,12 @@ export type BotWorkBlockedInfo = {
   actionHint?: string
   sinceAt: number
 }
+export type BotSpaceEntityType = "harness_project" | "product_mode" | (string & {})
+
 export interface BotWorkBoardProjection {
+  readonly spaceId: string | null
+  readonly entityType?: BotSpaceEntityType | null
+  readonly entityId?: string | null
   readonly taskKey: string
   readonly projectId: string | null
   readonly boardStatus: BotWorkBoardStatus
@@ -67,6 +77,7 @@ export interface BotWorkBoardProjection {
   readonly closedAt: number | null
 }
 export type BotProjectConfig = {
+  spaceId: string
   projectId: string
   defaultBotId: string
   mainThreadId: string | null
@@ -76,7 +87,9 @@ export type BotProjectConfig = {
 }
 
 /** A durable conversation for a continuing piece of work; not an execution. */
-export interface BotWorkSummary extends Partial<BotWorkBoardProjection> {
+export interface BotWorkSummary extends Pick<BotWorkBoardProjection, "spaceId" | "projectId">,
+  Partial<Omit<BotWorkBoardProjection, "spaceId" | "projectId">> {
+  threadContext?: import("./im-channel").BotThreadContext
   id: string
   botId: string
   threadId: string
@@ -130,11 +143,25 @@ export interface BotWorkItem extends BotWorkSummary {
   audienceKey: string
   threadInitialized: boolean
 }
+
+export function isDesktopOrSpaceWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "spaceId">): boolean {
+  return !work.source && (
+    work.audienceKey === "desktop" || Boolean(work.spaceId && work.audienceKey === `space:${work.spaceId}`)
+  )
+}
+
+/** A channel switch preserves an existing native thread’s identity. */
+export function nativeBotWorkAudience(work: Pick<BotWorkItem, "audienceKey" | "threadContext">) {
+  return work.threadContext?.nativeWorkAudience ?? work.audienceKey
+}
+
 /** Both desktop and authenticated IM work run locally; simulated channels do not. */
-export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "projectId">): boolean {
+export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "threadContext"> & { spaceId?: string | null }): boolean {
+  if (work.spaceId) return !work.source && work.audienceKey === `space:${work.spaceId}`
+  if (work.threadContext?.groupScopeId && work.audienceKey === `im:${work.threadContext.groupScopeId}`) return true
   return work.source
-    ? !work.projectId && work.source.transport === "im" && work.source.audienceKey === work.audienceKey
-    : work.projectId ? work.audienceKey === `project:${work.projectId}` : work.audienceKey === "desktop"
+    ? work.source.transport === "im" && work.source.audienceKey === work.audienceKey
+    : work.audienceKey === "desktop"
 }
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
@@ -144,12 +171,10 @@ export interface BotResultDelivery {
   allowInterim?: boolean
 }
 /** A later message in the same IM group can have a different event and sender. */
-export function matchesBotWorkAudience(
-  work: Pick<BotWorkItem, "source" | "audienceKey" | "projectId">,
-  source?: BotWorkItem["source"],
-  audience = "desktop"
-): boolean {
-  if (work.projectId) return !source && isLocalBotWork(work) && audience === work.audienceKey
+export function matchesBotWorkAudience(work: Pick<BotWorkItem, "source" | "audienceKey" | "threadContext" | "spaceId">, source?: BotWorkItem["source"], context?: BotWorkItem["threadContext"], spaceId?: string | null): boolean {
+  if (work.spaceId || spaceId) return !!spaceId && work.spaceId === spaceId && !source && isLocalBotWork(work)
+  if (context?.groupScopeId) return work.threadContext?.groupScopeId === context.groupScopeId && work.audienceKey === `im:${context.groupScopeId}`
+  if (work.threadContext?.groupScopeId && !source) return false
   if (!work.source) return work.audienceKey === "desktop" && (!source || (source.transport === "im" && source.personal === true && source.audienceKey === "desktop"))
   return source?.transport === "im" && work.source.transport === "im" &&
     source.audienceKey === work.audienceKey && source.bindingId === work.source.bindingId &&
@@ -315,9 +340,12 @@ export interface BotWorkApproval extends BotWorkInteractionSource {
 }
 export type BotWorkInteraction = BotWorkQuestion | BotWorkApproval
 
+export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
+
 export interface BotWorkClient {
-  pendingQuestions?(botId: string): Promise<BotWorkInteraction[]>
-  answerQuestion?(botId: string, taskId: string, response: UserInputResponse): Promise<void>
+  recentForGroupImport?(botId: string): Promise<string[]>
+  pendingQuestions?(botId: string, groupId?: string): Promise<BotWorkInteraction[]>
+  answerQuestion?(botId: string, taskId: string, response: UserInputResponse, groupId?: string): Promise<void>
   control?(input: BotWorkControlInput): Promise<BotWorkItem>
   controlPending?(botId: string, workId: string, taskId?: string): Promise<BotWorkControlPending>
   associations?(botId: string): Promise<{ items: import("./work-history").BotWorkAssociation[]; hasMore: boolean }>

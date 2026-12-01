@@ -29,9 +29,7 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
   setBotHistoryInputSource } from "./history-input-projection"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
-import {
-  getPendingUserInputForThread, submitUserInputResponse, subscribePendingUserInput, subscribeRemovedUserInput
-} from "../services/user-input"
+import { getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
@@ -293,15 +291,15 @@ export function getLocalBotHost(): LocalBotHost {
           } catch {
             throw new BotError("CONFLICT", "原消息会话元数据无效")
           }
-          const projectId = work?.projectId ?? (threadId.startsWith("bot-project-")
-            ? store.projectConfigForThread(threadId, botId)?.projectId : undefined)
+          const spaceId = work?.spaceId ?? (threadId.startsWith("bot-space-")
+            ? store.projectConfigForThread(threadId, botId)?.spaceId : undefined)
           if (work?.conversation) verifyWorkConversationThread(work, row, metadata)
           else if (
             metadata.botHostId !== "local" ||
             metadata.botId !== botId ||
             metadata.botGroupId != null ||
             (metadata.botWorkId ?? undefined) !== work?.id ||
-            (metadata.botProjectId ?? null) !== (projectId ?? null)
+            (metadata.botSpaceId ?? null) !== (spaceId ?? null)
           )
             throw new BotError("CONFLICT", "原消息会话归属已改变")
           // Identity only: file-only messages are eligible; no transcript text is
@@ -339,18 +337,14 @@ export function getLocalBotHost(): LocalBotHost {
         },
         prepareProjectMainThread: (bot, config, workspace) => {
           prepareBotThread(bot, { threadId: config.mainThreadId!, origin: { kind: "user" } },
-            undefined, undefined, false, { projectId: config.projectId, workspacePath: workspace.path })
-        },
-        subscribeUserInputChanges: (listener) => {
-          const added = subscribePendingUserInput(request => listener(request.threadId))
-          const removed = subscribeRemovedUserInput((_id, threadId) => listener(threadId))
-          return () => { added(); removed() }
+            undefined, undefined, false, { spaceId: config.spaceId, workspacePath: workspace.path })
         },
         validateSkillSelection: async (selection) => {
           const { validateExplicitSkillReference } = await import("../agent/standard-thread-turn")
           const error = await validateExplicitSkillReference(selection, undefined, undefined, true)
           if (error) throw new BotError("CONFLICT", error)
         },
+        subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
         pendingUserInput: (task) => {
           const lease = getLocalThreadRunLease(task.threadId)
           return lease?.owner === "bot" && lease.runId === task.id
@@ -359,6 +353,7 @@ export function getLocalBotHost(): LocalBotHost {
         },
         answerUserInput: (response) => submitUserInputResponse(response, {
           notifyRenderer: true,
+          desktopMainFrame: true,
           reason: "已在原交办对话处理此问题。"
         }),
         scheduleObservationPublication: {
@@ -369,7 +364,7 @@ export function getLocalBotHost(): LocalBotHost {
               const project = store.projectConfigForThread(publication.threadId, bot.id)
               if (project && task.threadId === publication.threadId && task.botId === bot.id && !task.mockSource &&
                   !task.workId && meta.botId === bot.id && meta.botHostId === "local" && !meta.botWorkId &&
-                  !meta.botMockBindingId && !meta.botGroupId && meta.botProjectId === project.projectId)
+                  !meta.botMockBindingId && !meta.botGroupId && meta.botSpaceId === project.spaceId)
                 return persistScheduledBotResultMessage(publication)
               if (task.mockSource?.transport !== "im" || task.mockSource.personal || task.workId ||
                   task.threadId !== publication.threadId || task.botId !== bot.id ||

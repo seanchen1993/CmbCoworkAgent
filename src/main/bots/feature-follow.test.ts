@@ -7,7 +7,7 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import { BotFeatureTurns } from "./feature-turns"
 import type { AgentRunDelivery, AgentRunExecutionContext } from "../agent/agent-run-service"
-import { botInteractionRoutes } from "../services/im/bot-interaction-route"
+import { botFeatureDecisionRoutes, botInteractionRoutes } from "../services/im/bot-interaction-route"
 import {
   addFeatureSession,
   bindManagedFeatureSession,
@@ -18,6 +18,7 @@ import {
   startFeatureTurn
 } from "./feature-service"
 import { LocalBotHost } from "./host"
+import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
 import { runBotFeatureCommand } from "./feature-command"
 import {
   beginHarnessFeatureCatalogRead,
@@ -193,6 +194,8 @@ beforeEach(() => {
   host = {
     featureStore: store.features,
     featureTasks: LocalBotHost.prototype.featureTasks,
+    assertProjectReadable: () => {},
+    assertProjectWritable: () => {},
     featureTurns: new BotFeatureTurns(),
     featureChanged: vi.fn(),
     getBot: () => ({ id: "bot", threadId: "parent" }),
@@ -200,6 +203,7 @@ beforeEach(() => {
     featureToolTask: () => incoming,
     imChannel: { validateSource: vi.fn(), featureNotice: notice, publishFiles: files },
     imGateway: {
+      personalBinding: vi.fn(),
       binding: () => ({
         id: "group-a",
         realm: "test",
@@ -412,9 +416,18 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
   })
   expect(io.create).toHaveBeenCalledTimes(1)
   expect(io.start).toHaveBeenCalledTimes(2)
-  context.onRunTerminated?.({ outcome: "success", code: "normal" })
+  context.onRunTerminated?.({
+    outcome: "error",
+    code: "provider_error",
+    message: "upstream request failed",
+    error: Object.assign(new Error("upstream request failed"), { status: 429 }),
+    errorDetail: { status: 429, statusLabel: "请求速率限制", reason: "模型请求速率超限" }
+  })
   resolveTurn()
   await vi.waitFor(() => expect(notice).toHaveBeenCalledTimes(2))
+  expect(notice.mock.calls[1][0]).toBe(task)
+  expect(notice.mock.calls[1][2]).toContain("429 请求速率限制")
+  expect(notice.mock.calls[1][2]).toContain("错误原因：模型请求速率超限")
 })
 
 it("follows without configuring a workspace and checks current access before a remote history read", async () => {
@@ -440,67 +453,101 @@ it("follows without configuring a workspace and checks current access before a r
   expect(io.page).not.toHaveBeenCalled()
 })
 
-it("projects persisted Feature links to the exact private and group conversations in the desktop picker", () => {
+it("rechecks writable scope for an already followed Feature", async () => {
+  await runBotFeatureCommand(host, "job", { action: "follow", ...feature })
+  vi.spyOn(host, "assertProjectWritable").mockImplementation(() => { throw new Error("无权操作项目") })
+  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature,
+    requestKey: "continue", message: "继续开发已跟进的需求" })).rejects.toThrow("无权操作项目")
+  expect(io.create).not.toHaveBeenCalled()
+})
+
+function spaceFeatureOrigin(kind: "main" | "work") {
+  const bot = store.create({ name: "项目助手", instructions: "", modelRef: null, color: "#168bea" })
+  store.setProjectConfig(feature.projectId, bot.id)
+  const config = store.ensureProjectMainThread(feature.projectId, () => {})
+  const input = { botId: bot.id, requestId: "space-feature", message: "核对报表" }
+  let task
+  if (kind === "main") {
+    task = store.enqueue(input, { kind: "user" }, undefined, config.mainThreadId!)
+  } else {
+    const work = store.insertBoardDraft({ requestKey: "space-work", projectId: feature.projectId,
+      title: "核对导出字段", goal: input.message })
+    new BotWorkBoardLifecycle(store).startWork({ workId: work.id, expectedVersion: work.version, operationId: "space-start" })
+    task = store.enqueue({ ...input, workId: work.id })
+  }
+  rows.set(task.threadId, { thread_id: task.threadId, title: "空间交办", created_at: 1,
+    metadata: JSON.stringify({ botId: bot.id, botSpaceId: config.spaceId, botWorkId: task.workId }) })
+  vi.spyOn(host, "getBot").mockImplementation(store.getBot.bind(store))
+  vi.spyOn(host, "featureTask").mockImplementation(store.getTask.bind(store))
+  vi.spyOn(host, "featureToolTask").mockImplementation(store.getTask.bind(store))
+  host.getWork = store.getWork.bind(store)
+  host.projectConfigForThread = store.projectConfigForThread.bind(store)
+  return { task, scope: { botId: bot.id, audience: `space:${config.spaceId}` } }
+}
+
+it.each(["main", "work"] as const)("starts a Feature session from a Space %s conversation", async (kind) => {
+  const { task, scope } = spaceFeatureOrigin(kind)
+  expect(task.mockSource).toBeUndefined()
+  if (kind === "main") expect(task.threadId).toMatch(/^bot-space-/)
+  else expect(task.threadId).toBe(store.getWork(task.botId, task.workId!).threadId)
+
+  const result = await runBotFeatureCommand(host, task.id, {
+    action: "session", ...feature, requestKey: "session", message: "核对导出字段"
+  })
+  expect(result).toMatchObject({ feature: { sessions: [{ threadId: "child-1", phase: "running" }] } })
+  expect(host.featureStore.list(scope)).toHaveLength(1)
+  expect(host.imGateway.personalBinding).not.toHaveBeenCalled()
+})
+
+it.each(["main", "work"] as const)("keeps a managed decision originating in a Space %s conversation local", (kind) => {
+  const { task, scope } = spaceFeatureOrigin(kind)
+  const owner = host.featureStore.follow(scope, feature)
+  const op = host.featureStore.begin(owner, task.id, "manage", "manage", {}).receipt
+  const runId = "space-managed-run"
+  host.featureStore.active(op.id, undefined, runId)
+  child("space-stage", runId)
+  io.snapshot.mockReturnValue({ snapshot: { runId, botOperationId: op.id, status: "running" } })
+  recoverFeatureOperations(host, host.featureStore.unfinished())
+  expect(host.featureStore.receipt(op.id).state).toBe("active")
+  bindManagedFeatureSession({ projectId: feature.projectId, featureId: feature.slug, runId, nodeId: "prd" },
+    "space-stage", op.id)
+  const binding = host.imGateway.binding("group-a")!
+  vi.mocked(host.imGateway.personalBinding).mockReturnValue({ ...binding,
+    binding: { ...binding.binding, kind: "dm", conversationKey: "global-dm" } })
+
+  const note = notificationService.create({
+    kind: "decision", type: "biz_retry", title: "阶段确认", message: "请确认本阶段输出",
+    targets: ["app_view", "im"],
+    payload: { projectId: feature.projectId, featureId: feature.slug, sourceThreadId: "space-stage", runId }
+  })
+  try {
+    expect(host.featureStore.taskRows(scope)[0]).toMatchObject({ phase: "decision", attentionThreadId: "space-stage" })
+    expect(host.imGateway.personalBinding).not.toHaveBeenCalled()
+    expect(botFeatureDecisionRoutes.get(note.notificationId)).toBeNull()
+    expect(io.save).toHaveBeenCalledWith(task.threadId, [expect.objectContaining({ content: expect.stringContaining(note.message) })])
+  } finally {
+    notificationService.finish(note.notificationId, {
+      status: "resolved", channel: "desktop", reasonCode: "confirmed", result: "通过"
+    })
+  }
+})
+
+it("lists only the project's responsible Bot as a follow target", () => {
   const profile = { name: "项目助手", instructions: "", modelRef: null, color: "#168bea" }
   const bot = store.create(profile)
-  const group = {
-    id: "remote-group",
-    botId: bot.id,
-    kind: "group" as const,
-    state: "active" as const,
-    label: "绑定",
-    peerLabel: "项目群",
-    conversationKey: "room",
-    version: 1,
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    createdAt: new Date().toISOString()
-  }
-  const route = store.imGateway.register("realm", "owner", group)
-  store.im.importImBinding({ ...group, id: route.id, channelKey: group.conversationKey })
-  store.features.follow({ botId: bot.id, audience: "desktop" }, feature)
-  store.features.follow({ botId: bot.id, audience: "im:" + route.id }, feature)
-  expect(store.features.targets(feature)).toMatchObject([
-    { linked: true, groupId: route.id, label: "项目群", botId: bot.id },
-    { linked: true, label: bot.name, botId: bot.id }
-  ])
-  expect(store.features.targets({ ...feature, projectId: "other" }).every((t) => !t.linked)).toBe(
-    true
-  )
-  expect(store.features.targets({ ...feature, slug: "other" }).every((t) => !t.linked)).toBe(true)
-  store.imGateway.register("realm", "owner", { ...group, peerLabel: "新群名" })
-  expect(store.features.targets(feature)[0].label).toBe("新群名")
-  store.im.revoke(bot.id, route.id, 1)
-  expect(store.features.targets(feature).filter((t) => t.groupId)).toEqual([])
-  store.imGateway.register("realm", "owner", { ...group, state: "revoked", version: 2 })
-  // The gateway gives a rebound group a new binding AND conversation key.
-  const rebound = { ...group, id: "replacement", conversationKey: "room-2" }
-  const newRoute = store.imGateway.register("realm", "owner", rebound)
-  store.im.importImBinding({ ...rebound, id: newRoute.id, channelKey: rebound.conversationKey })
-  const newScope = { botId: bot.id, audience: "im:" + newRoute.id }
-  expect(store.features.targets(feature).filter((t) => t.groupId)).toMatchObject([
-    { groupId: newRoute.id, linked: false }
-  ])
-  const first = store.features.follow(newScope, feature)
-  expect(store.features.follow(newScope, feature).id).toBe(first.id)
-  const otherGroup = { ...group, id: "different-room", conversationKey: "room-3" }
-  const otherRoute = store.imGateway.register("realm", "owner", otherGroup)
-  store.im.importImBinding({
-    ...otherGroup,
-    id: otherRoute.id,
-    channelKey: otherGroup.conversationKey
-  })
-  expect(store.features.targets(feature).filter((t) => t.groupId)).toMatchObject([
-    { groupId: newRoute.id, label: "项目群", linked: true },
-    { groupId: otherRoute.id, label: "项目群", linked: false }
-  ])
-  expect(store.features.list({ botId: bot.id, audience: "im:" + route.id })).toHaveLength(1)
-  expect(store.features.list(newScope)).toHaveLength(1)
+  const other = store.create({ ...profile, name: "其他助手" })
+  store.features.follow({ botId: other.id, audience: "desktop" }, feature)
+  store.features.follow({ botId: bot.id, audience: "im:group-a" }, feature)
+  expect(store.features.targets(feature)).toEqual([])
+  const config = store.setProjectConfig(feature.projectId, bot.id)!
+  const scope = { botId: bot.id, audience: `space:${config.spaceId}` }
+  expect(store.features.targets(feature)).toMatchObject([{ botId: bot.id, linked: false }])
+  const owner = store.features.follow(scope, feature)
+  expect(store.features.follow(scope, feature).id).toBe(owner.id)
+  expect(store.features.targets(feature)).toMatchObject([{ botId: bot.id, linked: true }])
+  expect(store.features.targets({ ...feature, projectId: "unbound" })).toEqual([])
   store.update({ ...bot, expectedVersion: bot.version, archived: true })
-  expect(store.features.targets()).toEqual([])
-  expect(store.features.targets(feature).map((t) => t.unavailable)).toEqual([
-    "archived",
-    "archived"
-  ])
+  expect(store.features.targets(feature)).toMatchObject([{ botId: bot.id, linked: true, unavailable: "archived" }])
 })
 
 it("reuses the same group task for concurrent Bot follow requests and desktop retries", async () => {

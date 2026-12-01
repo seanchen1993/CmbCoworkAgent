@@ -9,6 +9,7 @@ import type { CreateAgentRuntimeOptions, RuntimeInteractionWaitHooks } from "./r
 import type { RemoteTurnPolicy, StandardTurnSource } from "./standard-thread-turn"
 import type { LocalThreadRunOwner } from "./thread-run-lease"
 import type { CurrentRunQueuedMessage } from "./current-run-message-queue"
+import type { ApiErrorSummary } from "./failover"
 
 /** Model-facing request text from trusted Bot preparation. The visible transcript is separate. */
 export const BOT_PREPARED_USER_REQUEST_KEY = "cmb_bot_prepared_user_request"
@@ -110,6 +111,8 @@ export interface AgentRunTerminal {
   code: string
   message?: string
   error?: unknown
+  /** Same reason shown by the renderer, including diagnostics captured before SDK normalization. */
+  errorDetail?: ApiErrorSummary
   /** The coordinator notification input was saved; never retry that queue item. */
   coordinatorNotificationDelivered?: boolean
 }

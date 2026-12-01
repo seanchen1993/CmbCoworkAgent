@@ -1,6 +1,7 @@
 import { BotDeliveredFile } from "./BotDeliveredFile"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
+  UserRound,
   ArrowLeft,
   ArrowDown,
   ArrowUpRight,
@@ -28,6 +29,7 @@ import type {
 import type { BotImConversation as Conversation } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { botErrorMessage } from "@/lib/bot-error-message"
+import { ImGroupComposer } from "./ImGroupComposer"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
 import { BotAvatar } from "./BotAvatar"
 import { useBotReadState } from "./use-bot-read-state"
@@ -36,6 +38,8 @@ import type { BotWorkItem } from "../../../../shared/bots/work"
 import { BotWorkPanel } from "./BotWorkPanel"
 import { BotTaskBrowser } from "./BotTaskBrowser"
 import { BotWorkAttention } from "./BotWorkAttention"
+import { BotGroupQuestionBody } from "./BotGroupQuestion"
+import { BotWorkQuestions } from "./BotWorkQuestions"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
 import { BotSchedulePanel } from "./BotSchedulePanel"
 import { BotDetailCard, BotDetailRow, BotDetailTabs } from "./BotDetailsPane"
@@ -46,7 +50,7 @@ import { BotConversationTools } from "./BotConversationTools"
 import { BotMessageFilePreview } from "./BotMessageFilePreview"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
 import { useBotViewStore } from "./view-store"
-import { useThreadStateSelector } from "@/lib/thread-context"
+import { useThreadContext, useThreadStateSelector } from "@/lib/thread-context"
 import "./bot-im-conversation.css"
 
 const stateLabels: Record<string, string> = {
@@ -71,6 +75,15 @@ function GroupAvatar({ small = false }: { small?: boolean }) {
       <UsersRound size={small ? 19 : 30} strokeWidth={1.6} />
     </span>
   )
+}
+
+/** The IM composer sends group messages; free-text answers use the original question's own field. */
+function ImGroupQuestion({ task }: { task: BotTask }) {
+  const context = useThreadContext()
+  useEffect(() => { context.initializeThread(task.threadId) }, [context, task.threadId])
+  const request = useThreadStateSelector(task.threadId, state => state.pendingUserInput)
+  if (!request || request.botTaskId !== task.id || request.threadId !== task.threadId || request.kind === "bot_conversation_action") return null
+  return <div className="bot-im-question"><BotGroupQuestionBody task={task} request={request} useComposerForSingleAnswer={false} /></div>
 }
 
 export function BotImConversation({
@@ -105,6 +118,8 @@ export function BotImConversation({
   const showExecutionDetails = useBotViewStore((state) =>
     Boolean(state.hosts[client.hostId]?.showExecutionDetails)
   )
+  const writableGroup = !!client.im?.sendConversation && conversation.state === "active" &&
+    !bot.archived && !bot.deleting && conversation.contextMode !== "reuse_bot_thread" && (conversation.threadId !== bot.threadId || conversation.contextMode === "connect_current")
   const executionThreadId = showExecutionDetails ? conversation.threadId : undefined
   const executionReady = useThreadStateSelector(
     executionThreadId ?? null,
@@ -128,6 +143,8 @@ export function BotImConversation({
     collaborationPending ||
     (conversation.threadId && backgroundThreads.includes(conversation.threadId))
   )
+  const pendingGroupTask = !executionThreadId && conversation.state === "active"
+    ? activeTasks.find(task => task.state === "waiting_user" && task.threadId === conversation.threadId) : undefined
   const stop = async () => {
     if (stopping) return
     setStopping(true)
@@ -161,7 +178,7 @@ export function BotImConversation({
     if (!source || !client.works?.resolveSource) return
     try {
       const work = await client.works.get(bot.id, source.workId)
-      if (work.source?.bindingId !== conversation.id) throw new Error("此来源不属于当前群聊")
+      if ((work.threadContext?.groupScopeId ?? work.source?.bindingId) !== (conversation.groupScopeId ?? conversation.id)) throw new Error("此来源不属于当前群聊")
       const target = await client.works.resolveSource(bot.id, source)
       if (!mounted.current || currentEpoch !== epoch.current) return
       useChatSourceNavigation.getState().request(target)
@@ -322,7 +339,9 @@ export function BotImConversation({
           {controlError}
         </div>
       )}
-      <BotWorkAttention client={client} works={works} onWork={onWork} />
+      {conversation.state === "revoked" ? <BotWorkAttention client={client} works={works} onWork={onWork} /> :
+        <BotWorkQuestions client={client} botId={bot.id} groupId={conversation.id}
+          tasks={tasks} works={works} onWork={onWork} />}
       {executionThreadId && (
         <div className="bot-conversation-content">
           <BotMessageFilePreview
@@ -346,16 +365,17 @@ export function BotImConversation({
               key={executionThreadId}
               threadId={executionThreadId}
               surface="bot"
-              readOnlyReason="请在招乎群中继续交流；当前审批可在此处理。"
+              readOnlyReason="请使用群消息输入框。当前审批可在这里处理。"
               allowUserInputInReadOnly
               managedTurn={{
                 busy:
                   backgroundBusy || activeTasks.some((task) => task.threadId === executionThreadId),
                 cancel: stop,
+                composerReadOnlyReason: "群消息通过群输入框发送",
                 submit: async () => {
-                  throw new Error("请在招乎群中发送消息")
+                  throw new Error("请使用群消息输入框")
                 },
-                placeholder: "请在招乎群中发送消息"
+                placeholder: `发到「${conversation.title}」`
               }}
             />
           </BotConversationTools>
@@ -403,32 +423,34 @@ export function BotImConversation({
             <p>{loading ? "正在读取群消息…" : "群里的交流，会显示在这里"}</p>
             {!loading && (
               <span className="bot-im-empty-hint">
-                在招乎群中 @机器人发送消息后，记录会自动同步。
+                {writableGroup ? "在这里发消息，或在招乎群里 @Bot。" : "在招乎群中 @机器人发送消息后，记录会自动同步。"}
               </span>
             )}
           </div>
         )}
         {ordered.map((entry, i) => {
           let stateLabel = stateLabels[entry.state]
+          if (entry.fromApp && entry.state === "pending") stateLabel = "等待发送"
+          if (entry.fromApp && entry.state === "sending") stateLabel = "正在发送"
           if (entry.retrying) stateLabel = "正在重试发送"
-          else if (entry.kind === "bot" && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
+          else if ((entry.fromApp || entry.kind === "bot") && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
           const date = new Date(entry.createdAt).toLocaleDateString()
           const newDate =
             i === 0 || new Date(ordered[i - 1].createdAt).toLocaleDateString() !== date
           return (
             <div key={entry.id} data-im-message={entry.id}>
               {newDate && <div className="bot-message-date">{date}</div>}
-              <article className="bot-im-message" data-author={entry.kind}>
+              <article className="bot-im-message" data-author={entry.kind} data-from-app={entry.fromApp || undefined}>
                 <div className="bot-im-message-avatar">
                   {entry.kind === "bot" ? (
                     <BotAvatar color={bot.color} shape={bot.shape} size={26} />
-                  ) : (
+                  ) : entry.fromApp ? <UserRound size={19} strokeWidth={1.6} /> : (
                     <UsersRound size={19} strokeWidth={1.6} />
                   )}
                 </div>
                 <div className="bot-im-message-content">
                   <div className="bot-group-author">
-                    <span>{entry.kind === "bot" ? bot.name : "群成员"}</span>
+                    <span>{entry.fromApp ? "我 · App" : entry.kind === "bot" ? bot.name : "群成员"}</span>
                     <time dateTime={new Date(entry.createdAt).toISOString()}>
                       {new Date(entry.createdAt).toLocaleTimeString([], {
                         hour: "2-digit",
@@ -438,7 +460,7 @@ export function BotImConversation({
                   </div>
                   {entry.text && (
                     <div className="bot-group-bubble bot-im-bubble">
-                      <ReactMarkdown
+                      {entry.fromApp ? <span className="bot-im-app-text">{entry.text}</span> : <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
                         components={{
                           a: ({ href, children }) =>
@@ -461,7 +483,7 @@ export function BotImConversation({
                         }}
                       >
                         {entry.text}
-                      </ReactMarkdown>
+                      </ReactMarkdown>}
                     </div>
                   )}
                   {entry.files?.length && entry.threadId ? (
@@ -500,6 +522,7 @@ export function BotImConversation({
           )
         })}
       </div>
+      {pendingGroupTask && <ImGroupQuestion key={pendingGroupTask.id} task={pendingGroupTask} />}
       {!executionThreadId && !latestVisible && conversation.activity.unread && (
         <button
           className="bot-im-new-messages"
@@ -529,14 +552,16 @@ export function BotImConversation({
           </button>
         </div>
       )}
+      {writableGroup ? <ImGroupComposer client={client} conversation={conversation} /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />
         <span>
           {conversation.state === "revoked"
             ? "接入已解除，历史消息仍可查看"
-            : "请在招乎群内 @机器人继续交流"}
+            : conversation.contextMode === "reuse_bot_thread" ? "切换为独立群聊后，即可在这里发送消息"
+            : bot.archived || bot.deleting ? "此 Bot 已停用，历史消息仍可查看" : "请在招乎群内 @机器人继续交流"}
         </span>
-      </footer>
+      </footer>)}
     </>
   )
 }
@@ -581,7 +606,7 @@ export function BotImConversationDetails({
     setView("details")
     requestAnimationFrame(() => memoryTriggerRef.current?.focus())
   }
-  const mainLabel = workOpen ? "返回群主对话" : "前往私人主对话"
+  const mainLabel = workOpen ? "返回群主对话" : bot.threadContext?.groupScopeId ? "前往 Bot 主对话" : "前往私人主对话"
   return (
     <>
       <div className="bot-detail-actions">
@@ -592,7 +617,7 @@ export function BotImConversationDetails({
       <div className="bot-profile bot-im-profile">
         <GroupAvatar />
         <h2 title={conversation.title}>{conversation.title}</h2>
-        <span className="bot-im-type-label">招乎群聊</span>
+        <span className="bot-im-type-label">招乎群聊 · {conversation.contextMode === "connect_current" ? "已接到 Bot 主对话" : conversation.contextMode === "reuse_bot_thread" ? "与 App 主对话共享" : "群专属对话"}</span>
       </div>
       <Tabs value={view === "memory" ? "details" : view} onValueChange={tab => {
         if (tab === "computer" || tab === "details") setView(tab)
@@ -601,7 +626,7 @@ export function BotImConversationDetails({
           onDetails={view === "memory" ? returnToDetails : undefined} />
         <TabsContent value="details" className="mt-0">
           {view === "memory" ? (
-            <BotMemoryPanel bot={bot} client={client} peers={[]} groupId={conversation.id}
+            <BotMemoryPanel bot={bot} client={client} peers={[]} groupId={conversation.groupScopeId ?? conversation.id}
               groupLabels={memoryGroupLabels} onBack={returnToDetails} />
           ) : (
             <div className="bot-detail-cards">
@@ -613,7 +638,7 @@ export function BotImConversationDetails({
                   onClick={workOpen ? onBack : onMain} />
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
-                <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
+                <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}
                   description={imConversationStatus(conversation)} onClick={onManage} />
               </BotDetailCard>
               <BotWorkPanel
@@ -640,7 +665,7 @@ export function BotImConversationDetails({
                 emptyMessage={conversation.state === "active" && !bot.archived && !bot.deleting
                   ? "在群里安排一项定期工作，或点击 + 创建。" : "暂无历史例行任务"}
                 schedules={schedules.filter(
-                  (item) => item.botId === bot.id && item.audienceKey === `im:${conversation.id}`
+                  (item) => item.botId === bot.id && item.audienceKey === `im:${conversation.groupScopeId ?? conversation.id}`
                 )}
               />
             </div>

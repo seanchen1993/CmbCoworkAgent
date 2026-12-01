@@ -115,7 +115,7 @@ export function BotSkillTargetDialog({
       !work.deletionPending && (!work.conversation || work.conversation.state === "bound"))
   return (
     <Dialog open onOpenChange={(open) => { if (!open) close() }}>
-      <DialogContent className="max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={event => {
+      <DialogContent data-bot-settings className="max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={event => {
         const trigger = origin.current
         // Initial send can disable its button after the draft enters the queue.
         // Keep the fallback in that same original conversation, never another task.

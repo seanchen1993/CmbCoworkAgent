@@ -1,3 +1,4 @@
+import { botTaskAudience } from "../../shared/bots/contracts"
 import { steerFeatureTurn } from "./feature-steering"
 import { randomUUID } from "node:crypto"
 import { withCurrentHarnessFeature } from "../harness-board/feature-catalog-lifecycle"
@@ -52,18 +53,21 @@ export async function runBotFeatureCommand(
   const authorize = () => host.featureToolTask(taskId)
   const task = authorize()
   const store = host.featureStore
-  const scope = { botId: task.botId, audience: task.mockSource?.audienceKey ?? "desktop" }
-  const catalog = task.mockSource ? imFeatureBindingService : desktopFeatureCatalog
+  const scope = { botId: task.botId, audience: botTaskAudience(task) }
+  const catalog = task.mockSource || task.threadContext?.groupScopeId ? imFeatureBindingService : desktopFeatureCatalog
   const readDetail = async (owner: FeatureOwner) => {
     const detail = await featureDetail(host, owner)
     authorize()
     return detail
   }
   if (input.action === "list") {
-    const items = input.projectId
-      ? await catalog.listRemoteFeatures(input.projectId)
+    const projectId = input.projectId
+    if (projectId || scope.audience.startsWith("im:")) host.assertProjectReadable(scope, projectId ?? "")
+    const items = projectId
+      ? await catalog.listRemoteFeatures(projectId)
       : host.featureTasks(scope).map((row) => row.task)
     authorize()
+    if (projectId) host.assertProjectReadable(scope, projectId)
     const query = input.query?.trim().toLowerCase()
     const filtered = query
       ? items.filter((item) => (item.title + " " + item.slug).toLowerCase().includes(query))
@@ -76,7 +80,8 @@ export async function runBotFeatureCommand(
   }
   if (input.action === "read") {
     const owner = store.owner(input.followId, scope)
-    if (task.mockSource) {
+    host.assertProjectReadable(scope, owner.projectId)
+    if (task.mockSource || task.threadContext?.groupScopeId) {
       const access = await catalog.featureAccess(owner.projectId, owner.slug)
       authorize()
       if (!access.valid) throw new Error(access.message)
@@ -104,6 +109,7 @@ export async function runBotFeatureCommand(
     })
     return { detail, stage, history }
   }
+  host.assertProjectWritable(scope, input.projectId)
   if (input.action === "complete" || input.action === "reopen") {
     const item = store.find(scope, input.projectId, input.slug)
     if (!item || !Number.isSafeInteger(input.expectedVersion))
@@ -122,6 +128,8 @@ export async function runBotFeatureCommand(
     if (!followed) throw new Error("当前对话未跟进此 Feature")
     owner = store.owner(followed.id, scope)
   } else {
+    const checkProject = () => host.assertProjectWritable(scope, input.projectId)
+    checkProject()
     owner = await withCurrentHarnessFeature(
       input.projectId,
       input.slug,
@@ -131,6 +139,7 @@ export async function runBotFeatureCommand(
           : catalog.validateFeature(input.projectId, input.slug),
       (feature) => {
         authorize()
+        checkProject()
         if (!feature.valid) throw new Error(feature.message)
         if ("workspacePath" in feature) workspace = String(feature.workspacePath)
         const follow = store.follow(scope, {

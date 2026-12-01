@@ -11,6 +11,8 @@ import { LocalBotHost } from "./host"
 import type { ThreadSummaryRow } from "../db"
 const f = vi.hoisted(() => ({
   rows: new Map<string, ThreadSummaryRow>(),
+  transcript: { message_count: 0, next_ordinal: 0, updated_at: 0 },
+  values: "{}" as string,
   update: vi.fn(),
   busy: false,
   goal: false,
@@ -46,6 +48,8 @@ vi.mock("../agent/runtime", () => ({
 }))
 vi.mock("../db", () => ({
   getThreadCore: (id: string) => f.rows.get(id) ?? null,
+  getThreadTranscriptWatermark: () => f.transcript,
+  getThreadValuesJson: () => f.values,
   updateThread: f.update
 }))
 vi.mock("../agent/workflow/run-manager", () => ({
@@ -75,6 +79,7 @@ import {
   exposeWorkConversation,
   linkExistingConversation,
   resolveWorkConversation,
+  withBotContextTransition,
   unlinkWorkConversation
 } from "./conversation-link-service"
 import {
@@ -111,6 +116,8 @@ afterEach(async () => {
   setWorkConversationLookup(undefined)
   setBotConversationDeletionService(undefined)
   f.rows.clear()
+  f.transcript = { message_count: 0, next_ordinal: 0, updated_at: 0 }
+  f.values = "{}"
   f.busy = false
   f.goal = false
   f.approval = false
@@ -192,6 +199,28 @@ function fixture(desktopTools = false, waitForStop?: () => Promise<void>) {
   return { db, store, host, bot, original, row, input, pending, coordinatorPending, removeWorkBrowser, hasOpenPages }
 }
 describe("trusted local conversation handshake", () => {
+  it("uses the original native incarnation and detects changed transcript, summary, or pending approval", async () => {
+    const x = fixture(),
+      id = x.bot.threadId
+    const row = {
+      ...x.row,
+      thread_id: id,
+      metadata: JSON.stringify({ ...x.original, botId: x.bot.id, botHostId: "local" })
+    }
+    f.rows.set(id, row)
+    const capture = () => withBotContextTransition(x.host, x.bot.id, id, (watermark) => watermark)
+    const original = await capture()
+    f.rows.set(id, { ...row, updated_at: row.updated_at + 1 })
+    expect(await capture()).toBe(original)
+    f.transcript = { message_count: 1, next_ordinal: 1, updated_at: 12 }
+    const withMessage = await capture()
+    expect(withMessage).not.toBe(original)
+    f.values = JSON.stringify({ summary: "本轮新增私人摘要" })
+    expect(await capture()).not.toBe(withMessage)
+    f.approval = true
+    await expect(capture()).rejects.toThrow("审批")
+    expect(getLocalThreadRunLease(id)).toBeFalsy()
+  })
   it.each([false, true])("keeps default protected Fork names out of model work context, explicit new name=%s", async explicit => {
     const x = fixture()
     f.rows.set(x.row.thread_id, { ...x.row, metadata: JSON.stringify({

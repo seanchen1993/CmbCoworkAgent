@@ -43,13 +43,15 @@ function setup() {
   }, Number.POSITIVE_INFINITY)
   close.push(async () => { await host.stop(); db.close() })
   const insert = sqlite.prepare(`INSERT INTO bot_work_items
-    (id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,project_id,board_status,task_key,state)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    (id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,space_id,entity_type,entity_id,board_status,task_key,state)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
   const populate = (status: BotWorkBoardStatus, count: number, projectId: string | null = "one") => {
+    const binding = projectId ? store.getProjectConfig(projectId) ?? store.setProjectConfig(projectId, bot.id) : null
     for (let n = 1; n <= count; n++) {
       const id = `${projectId}-${status}-${n}`
       insert.run(id, bot.id, `thread-${id}`, bot.threadId, `标题 ${status} ${n}`, "说明",
-        projectId ? `project:${projectId}` : "desktop", 1000, 1000, projectId, status, id,
+        binding ? `space:${binding.spaceId}` : "desktop", 1000, 1000, binding?.spaceId ?? null,
+        binding ? "harness_project" : null, projectId, status, id,
         status === "done" || status === "cancelled" ? "completed" : "active")
     }
   }

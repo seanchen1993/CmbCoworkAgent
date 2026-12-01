@@ -364,7 +364,7 @@ describe("user control of Bot work", () => {
   })
 
   it.each(["original", "taking control", "background callback"] as const)(
-    "reports the retained file when stopping the %s reply and leaves unrelated work active", async scenario => {
+    "retains the file locally when stopping the %s reply and leaves unrelated work active", async scenario => {
     const f = await fixture()
     f.host.recordPreparedInput(f.task.id, f.task.id, f.task.message)
     expect(f.host.armWorkResultReview(f.task.id, "original-incarnation")).toBe(true)
@@ -395,8 +395,10 @@ describe("user control of Bot work", () => {
     await vi.waitFor(() => expect(f.starts).toContain(publications()[0]?.id))
     expect(publications()).toHaveLength(1)
     expect(f.host.workResultPublication(publications()[0].id)).toMatchObject({
-      executionTaskId: f.task.id, kind: "blocked", attachments: [{ sourceTaskId: stopped.id, file }]
+      executionTaskId: f.task.id, kind: "blocked", attachments: []
     })
+    const [[evidence]] = f.db.exec("SELECT work_review_evidence_json FROM bot_tasks WHERE id=?", [stopped.id])[0].values
+    expect(JSON.parse(String(evidence))).toMatchObject({ deliveries: [{ sourceTaskId: stopped.id, file }] })
     expect(f.signals.get(other.task.id)?.aborted).toBe(false)
     if (scenario === "taking control")
       await vi.waitFor(() => expect(f.store.getWork(f.bot.id, f.work.id).userControl?.settling).toBe(false))

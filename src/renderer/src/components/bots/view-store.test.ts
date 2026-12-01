@@ -58,7 +58,7 @@ describe("Bots 看板视图状态", () => {
     const { DEFAULT_BOT_VIEW, boardReturnTarget, boardWorkConversation, restoreBoardReturn } = await import("./view-store")
     const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: "A", boardSearch: "进度",
       hideChatOrigin: true, selectedBoardWorkId: "work-1" }
-    const work = boardWork({ projectId: "A" })
+    const work = boardWork({ projectId: "A", spaceId: "space-a", entityType: "harness_project", entityId: "A", audienceKey: "space:space-a" })
     const fromBots = boardReturnTarget(view)
     const fromHarness = { kind: "harness", projectId: "A", tab: "tasks",
       preferences: { search: "文件", hideChatOrigin: false, selectedWorkId: work.id } } as const

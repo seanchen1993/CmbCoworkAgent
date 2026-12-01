@@ -1,4 +1,5 @@
 import { tool } from "langchain"
+import { BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT } from "./work-result-settlement"
 import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
@@ -20,7 +21,7 @@ const workQueries = new Set([
 
 /** Extends the ordinary beta Runtime. Final assistant replies remain normal chat. */
 export function createBotWorkTools(
-  task: Pick<BotTask, "id" | "workId" | "mockSource"> & Partial<Pick<BotTask, "origin">>,
+  task: Pick<BotTask, "id" | "workId" | "mockSource" | "threadContext" | "spaceId"> & Partial<Pick<BotTask, "origin">>,
   getHost: () => LocalBotHost,
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void,
@@ -30,9 +31,10 @@ export function createBotWorkTools(
   const retries = new BotToolRetries()
   // An introduction can receive a live user submission through steering. The
   // Host still checks that authority on invocation, including for introductions.
-  const ordinaryConversationTools = !task.workId && !task.mockSource &&
+  const desktopConversation = !task.spaceId && !task.workId && !task.mockSource &&
     (task.origin?.kind === "user" || task.origin?.kind === "introduction" || task.origin?.kind === "work_result")
-  const workManagement = ordinaryConversationTools || (!task.workId && task.mockSource?.transport === "im" &&
+  const ordinaryConversationTools = desktopConversation && !task.threadContext?.groupScopeId
+  const workManagement = desktopConversation || (!task.workId && task.mockSource?.transport === "im" &&
     (task.origin?.kind === "mock" || task.origin?.kind === "user" || task.origin?.kind === "work_result"))
   const key = z.string().trim().min(1).max(160)
   const id = z.string().trim().min(1).max(160)
@@ -47,8 +49,8 @@ export function createBotWorkTools(
   const delivery = z.object({
     review: z.enum(["independent", "combine"]).optional().describe("Independent second check explicitly requested, or one synthesis across sibling tasks in this dispatch."),
     confirmBeforeSending: z.boolean().optional().describe("The requester wants to approve the output before publication."),
-    requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Explicitly required attachment filenames, without directories."),
-    allowInterim: z.boolean().optional().describe("The user explicitly asked for a draft delivery before the final version.")
+    requiredFiles: z.array(z.string().trim().min(1).max(240)).max(64).optional().describe("Filenames the requester actually needs as deliverables, without directories. Omit for a diagnosis, advice, or a skill's working files."),
+    allowInterim: z.boolean().optional().describe("The user explicitly asked for an early draft. Include the authorized draft filename in requiredFiles.")
   }).strict().optional().describe("Original user's delivery requirements. Ordinary worker self-checks do not need independent review.")
   const remainingRequest = z.string().trim().optional().describe("Only if the user also asked for another immediate answer or destination, copy that separate instruction verbatim from their message. A paraphrase is ignored. Returning the assigned result or attachment to this chat is already included; omit this field.")
   const confirmation = z.object({
@@ -122,7 +124,7 @@ export function createBotWorkTools(
         })
       }
     )] : []),
-    ...(!task.workId && (!task.mockSource || task.mockSource.transport === "im")
+    ...((!task.workId || !!task.spaceId) && (!task.mockSource || task.mockSource.transport === "im")
       ? [
           tool(
             async (input, config) =>
@@ -293,11 +295,9 @@ export function createBotWorkTools(
         name: "bot_work_projects",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'List existing local projects, or filter by the name the user mentioned. Omit query to browse from the desktop main chat; IM must provide a project name. For more results, pass nextCursor as cursor and keep the same query (continue omitting it for unfiltered browsing). For a selected project, create with workspace={kind:"project",projectId:<returned ID>}. The returned path is display-only: do not convert this into a directory target. If multiple projects match, ask which one; never infer a filesystem path from a project name. This only selects a local directory, not a project-mode pipeline or cloud session. Available to authenticated IM conversations; unavailable to local simulations.',
+          'Find eligible projects for this conversation by the request or its earlier context (name, repository code or service). Omit query to see linked projects; an unlinked private IM chat requires a name. Continue with nextCursor. Use a returned projectId only when the assignment needs that project. If several projects fit, ask the user to choose by display name. Use a project code to distinguish identical names. Ordinary work needs no project. For an existing assignment continue its workId. Project-mode Features use the Feature tools.',
         schema: z.object({
-          query: task.mockSource
-            ? z.string().trim().min(1).max(160)
-            : z.string().trim().max(160).optional(),
+          query: z.string().trim().min(1).max(160).optional(),
           cursor: z.number().int().nonnegative().optional()
         })
       }
@@ -323,7 +323,7 @@ export function createBotWorkTools(
             : ""),
         schema: z.object({
           cursor: z.string().max(1024).optional(),
-          query: z.string().max(160).optional(),
+          query: z.string().max(160).optional().describe("Search task titles across this conversation, including older and completed work. For independent tasks all space-separated words must match."),
           ...(workManagement ? { priorOperation: botWorkOperationQuery.optional() } : {})
         })
       }
@@ -392,9 +392,12 @@ export function createBotWorkTools(
           if (projectQuery) {
             if (workspace) throw new Error("请只指定项目名称或工作目录")
             const page = await host.workProjects(taskId, projectQuery)
-            if (page.items.length !== 1 || page.nextCursor != null)
-              throw new Error("无法唯一确定工作项目，请确认项目名称；尚未启动任务。")
-            workspace = { kind: "project", projectId: page.items[0].projectId }
+            const byId = page.items.find(p => p.projectId === projectQuery)
+            const exactNames = page.items.filter(p => p.name === projectQuery)
+            const matches = exactNames.length ? exactNames : page.items
+            const project = byId ?? (page.nextCursor == null && matches.length === 1 ? matches[0] : undefined)
+            if (!project) throw new Error("无法唯一确定工作项目，请确认项目名称；尚未启动任务。")
+            workspace = { kind: "project", projectId: project.projectId }
           }
           signal.throwIfAborted()
           if (schedule) {
@@ -465,7 +468,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          "Start one independent task for a substantive outcome. Call directly when the requested work matches a skill description; put that skill's name in the goal. The host forwards the original input paths and validates a designated workspace on creation. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.",
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For a comparison across projects, resolve all targets first, then dispatch one call per project together with delivery.review="combine" on each for one reply. Call directly when the requested work matches a skill description; put that skill\'s name in the goal. The host forwards the original input paths and validates the workspace. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,
@@ -505,7 +508,7 @@ export function createBotWorkTools(
         name: "bot_work_send",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          "Send a new instruction or file correction to the exact same-audience conversation task in its original workspace. Identify it from the current snapshot or look it up if unclear. For active work with dispatch open omit expectedVersion, even when lastExecution.state is completed. To revise completed or explicitly stopped work at the user's request, send once with its current version as expectedVersion: the host reopens and enqueues atomically. Give a short correction; the host supplies the original request and applied user corrections. Inside the task itself, execute directly. A queued receipt confirms acceptance; results return automatically.",
+          "Send a new instruction or file correction to the exact same-audience conversation task in its original workspace. Identify it from the current snapshot or look it up if unclear. When the user changes direction while the task waits for a Git commit, forward the instruction here even if the user will commit personally. An accepted revision skips the unconfirmed commit; a status inquiry belongs in bot_work_read. For active work with dispatch open omit expectedVersion, even when lastExecution.state is completed. To revise completed or explicitly stopped work at the user's request, send once with its current version as expectedVersion: the host reopens and enqueues atomically. Give a short correction; the host supplies the original request and applied user corrections. Inside the task itself, execute directly. A queued receipt confirms acceptance; results return automatically.",
         schema: z.object({
           requestKey: key,
           remainingRequest,
@@ -609,7 +612,8 @@ export function createBotWorkTools(
       (task.origin?.kind !== "notification" || entry.name !== "bot_work_stop") &&
       (ordinaryConversationTools || !(entry.name.startsWith("bot_thread_") || entry.name === "bot_work_unlink")) &&
       (workManagement || entry.name !== "bot_work_delete") &&
-      (!task.workId || !["bot_work_create", "bot_work_projects", "bot_work_rename", "bot_work_stop"].includes(entry.name)) &&
+      (!task.workId || (task.spaceId && ["bot_work_create", "bot_work_projects"].includes(entry.name)) ||
+        !["bot_work_create", "bot_work_projects", "bot_work_rename", "bot_work_stop"].includes(entry.name)) &&
       (!task.mockSource ||
         task.mockSource.transport === "im" ||
         !["bot_work_read", "bot_work_search"].includes(entry.name))
@@ -675,7 +679,7 @@ export function createBotWorkResultTools(
       tool(async (input, config) => invoke("bot_work_result_select_files", config, () => {
         const access = evidence()
         access.current()
-        const references = input.evidenceIds.map(id => access.reader.reference(id))
+        const references = access.reader.references(input.evidenceIds)
         if (references.some(item => item.kind !== "snapshot") ||
             new Set(references.map(item => item.fileId)).size !== references.length)
           throw new Error("请选择同一成果的一个正式版本。")
@@ -684,8 +688,8 @@ export function createBotWorkResultTools(
         return { selected: references.map(item => ({ id: item.id, name: item.label })) }
       }), {
         name: "bot_work_result_select_files", metadata,
-        description: "Only when the latest admitted request needs a particular retained version or a different file selection: select exact snapshot IDs from this result's catalogue for the normal final report. [] explicitly sends no files. Otherwise the Host forwards current formal attachments automatically. Selection neither rereads nor regenerates files, and does not claim their contents were verified.",
-        schema: z.object({ evidenceIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(8) }).strict()
+        description: "Choose the final attachments the latest user request calls for, by evidenceId from the returned file choices or the catalogue. A selection replaces the previous one. Use [] to explicitly send only the answer. With no selection, only unambiguous final filenames already chosen by the parent at dispatch may be sent. Keep skill working files in the task. Selecting a snapshot does not reread or regenerate it.",
+        schema: z.object({ evidenceIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT) }).strict()
       }),
       tool(async (input, config) => invoke("bot_work_result_keep_service", config, () => {
         const access = evidence()

@@ -267,7 +267,8 @@ describe("Bot operational facts", () => {
       // Text receipts, local simulation and already-sent history are not new attachment sends.
       f.db.run("UPDATE bot_im_outbox SET file_delivery_id=NULL,state='sending' WHERE id='2'")
       f.store.im.delivered("2", "sent")
-      f.db.run("INSERT INTO bot_mock_outbox SELECT * FROM bot_im_outbox")
+      const columns = f.db.exec("PRAGMA table_info(bot_mock_outbox)")[0].values.map(row => String(row[1])).join(",")
+      f.db.run(`INSERT INTO bot_mock_outbox(${columns}) SELECT ${columns} FROM bot_im_outbox`)
       f.db.run("UPDATE bot_mock_outbox SET state='accepted'")
       f.db.run("UPDATE bot_mock_outbox SET state='sent'")
       expect(events()).toHaveLength(2)

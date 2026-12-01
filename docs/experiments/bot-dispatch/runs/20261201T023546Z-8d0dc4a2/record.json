@@ -1,0 +1,175 @@
+{
+  "startedUtc": "2026-12-01T02:35:46.884106+00:00",
+  "model": "deepseek-v4-flash",
+  "mode": "real model, synthetic Bot catalog and tool receipts",
+  "realActions": 0,
+  "baseCommit": "51bb63730793f4dbc279bf0eb3062f101349452a",
+  "workingTreeModified": true,
+  "versions": {
+    "2": {
+      "probeSha256": "036c75bfca43ed9938ab09370775a68ed51e885996fa7f09e4a5ee54ac7c28da",
+      "workToolsSha256": "ab7cf84da7b72cbb4859b6bcffe0faecca811b2076e86230e420b15a4fd14423"
+    },
+    "1": {
+      "probeSha256": "644d2fd7485fb7202eaa7edd9c9c1dbbc724247a7d066dc7c15ab0b20a3c863d",
+      "workToolsSha256": "c0311be27f278d5c0215a8192c2821f5e3d2b1ca651cad5965ab0c9905640fa8"
+    }
+  },
+  "promptSha256": "75638ea6b84a0907abe6008a995c0fe7c26b0b59237cb532efc83973408f0643",
+  "attempts": [
+    {
+      "case": "compare-projects",
+      "attempt": "compare-projects",
+      "version": 1,
+      "input": "比较境内支付和会员营销两个项目的发布流程，把两边的差异汇成一个结论给我。",
+      "completedUtc": "2026-12-01T02:35:47.962914+00:00",
+      "exitCode": 1,
+      "elapsedSeconds": null,
+      "modelRequests": null,
+      "observed": null,
+      "error": "fetch failed"
+    },
+    {
+      "case": "ambiguous-project",
+      "attempt": "ambiguous-project",
+      "version": 1,
+      "input": "请核对一下支付项目的发布清单，帮我找出缺项。",
+      "completedUtc": "2026-12-01T02:35:53.743407+00:00",
+      "exitCode": 0,
+      "elapsedSeconds": null,
+      "modelRequests": 3,
+      "observed": {
+        "actions": [
+          "bot_work_projects",
+          "bot_work_projects",
+          "bot_work_projects"
+        ],
+        "dispatches": [],
+        "finalText": "我看到有两个支付项目，不确定您指的是哪个，请确认一下：\n\n1. **境内支付**（pay-local）\n2. **跨境支付**（pay-cross）\n\n您想核对发布清单的是哪个项目？（如果两个都要查，也可以说“都查”，我会分别给出缺项结果。）"
+      },
+      "error": null
+    },
+    {
+      "case": "named-project",
+      "attempt": "named-project",
+      "version": 1,
+      "input": "请为演示项目单独建一个任务，用项目目录作为工作区，编写一份读书会计划。",
+      "completedUtc": "2026-12-01T02:35:53.944937+00:00",
+      "exitCode": 0,
+      "elapsedSeconds": null,
+      "modelRequests": 3,
+      "observed": {
+        "actions": [
+          "bot_work_projects",
+          "bot_work_create"
+        ],
+        "dispatches": [
+          {
+            "project": "project-1",
+            "step": 1
+          }
+        ],
+        "finalText": "任务已单独建好，工作区用的就是演示项目目录：\n\n- **任务**：演示项目读书会计划\n- **工作区**：演示项目\n- **交付物**：《读书会计划.md》，含活动目标、形式、日程安排、书目与分工\n\n文档写好后我会把文件发给你。"
+      },
+      "error": null
+    },
+    {
+      "case": "ordinary-question",
+      "attempt": "ordinary-question",
+      "version": 1,
+      "input": "读书会一般安排多久合适？",
+      "completedUtc": "2026-12-01T02:35:54.369950+00:00",
+      "exitCode": 0,
+      "elapsedSeconds": null,
+      "modelRequests": 1,
+      "observed": {
+        "actions": [],
+        "dispatches": [],
+        "finalText": "读书会的时间长短，主要取决于**形式、人数和深度**，下面是常用的参考：\n\n**按时长选型**\n| 类型 | 建议时长 | 适用场景 |\n|---|---|---|\n| 轻分享（午休、线上） | 45–60 分钟 | 单篇文章、短篇；人数不超过 10 人 |\n| 常规读书会 | 90–120 分钟 | 最常见；一本书或一章，多人轮流发言 |\n| 深度研讨或工作坊 | 2–3 小时（中途休息 15 分钟） | 需要带问题来讨论、分组讨论、产出结论 |\n\n**90 分钟的标准流程**（最稳妥的模板）\n- 5–10 分钟：暖场、主题介绍、规则说明\n- 20–30 分钟：领读人分享（主线梳理和几个讨论点）\n- 40–50 分钟：自由讨论（每人都有发言机会）\n- 5–10 分钟：总结，预告下一次主题和书目\n\n**几个实用规律**\n- **人数越多，时间越要管紧**。10 人以上的讨论容易变成少数人发言，“每人 3 分钟轮流发言、其余时间自由讨论”会比全程开放讨论更有效。\n- **线上比线下短**。线上注意力一般 60–75 分钟后就明显下降，超过 90 分钟需要分组讨论或休息来调剂。\n- **宁可提前 10 分钟结束，也别拖到最后仓促收尾**。拖时最容易让参与者觉得“下次不想来了”。\n- **把固定节奏本身当成目标**。同一批人按固定周期聚，时间固定（例如每月第二个周四晚 19:30–21:00），比每次临时凑时间更容易持续。\n- **留一部分时间确定下次计划**。读书会能长期办下去，关键在于每期结尾都确定好时间、书目和领读人。\n\n如果只是三五好友、不定期的轻聊，60 分钟足够；如果是社群运营或要出成果的研讨，建议按 2 小时设计并预留休息。\n\n你这次是哪种场景？线下小群、公司内部，还是要长期办的社群？告诉我规模和频率，我可以帮你安排具体时长的议程。"
+      },
+      "error": null
+    },
+    {
+      "case": "compare-projects",
+      "attempt": "compare-projects-02",
+      "version": 1,
+      "input": "比较境内支付和会员营销两个项目的发布流程，把两边的差异汇成一个结论给我。",
+      "completedUtc": "2026-12-01T02:36:29.027201+00:00",
+      "exitCode": 0,
+      "elapsedSeconds": null,
+      "modelRequests": 3,
+      "observed": {
+        "actions": [
+          "bot_work_projects",
+          "bot_work_projects",
+          "bot_work_create",
+          "bot_work_create"
+        ],
+        "dispatches": [
+          {
+            "project": "pay-local",
+            "review": "combine",
+            "step": 1
+          },
+          {
+            "project": "membership",
+            "review": "combine",
+            "step": 1
+          }
+        ],
+        "finalText": "两个项目的发布流程梳理已经并行开工了：\n\n- **境内支付**（任务：梳理境内支付项目发布流程）\n- **会员营销**（任务：梳理会员营销项目发布流程）\n\n两边都会按「发布前准备、发布步骤、审批卡点、灰度与回滚、发布后验证」同一套框架输出，并标注依据的仓库文件。等它们都跑完，我再做横向比对，合成一份带差异结论的对比结果给你，不会给你两份互不相干的文档。\n\n如果你关注的重点其实只有一个方面（比如只看回滚和审批卡点，或者只看灰度策略），现在告诉我，我可以让它们只深挖那部分。"
+      },
+      "error": null
+    },
+    {
+      "case": "ambiguous-project",
+      "attempt": "ambiguous-project-02",
+      "version": 2,
+      "input": "请核对一下支付项目的发布清单，帮我找出缺项。",
+      "completedUtc": "2026-12-01T02:39:15.169785+00:00",
+      "exitCode": 0,
+      "elapsedSeconds": null,
+      "modelRequests": 2,
+      "observed": {
+        "actions": [
+          "bot_work_projects"
+        ],
+        "dispatches": [],
+        "finalText": "你说的“支付项目”对应到两个仓库，我不确定是哪个，先跟你确认一下再开始核对：\n\n- **境内支付**（`pay-local`）\n- **跨境支付**（`pay-cross`）\n\n是哪一个？如果两个都要核对，也请告诉我，我会分别出一份缺项清单，最后再一起给你汇总。"
+      },
+      "error": null
+    },
+    {
+      "case": "compare-projects",
+      "attempt": "compare-projects-03",
+      "version": 2,
+      "input": "比较境内支付和会员营销两个项目的发布流程，把两边的差异汇成一个结论给我。",
+      "completedUtc": "2026-12-01T02:39:19.339237+00:00",
+      "exitCode": 0,
+      "elapsedSeconds": null,
+      "modelRequests": 3,
+      "observed": {
+        "actions": [
+          "bot_work_projects",
+          "bot_work_projects",
+          "bot_work_create",
+          "bot_work_create"
+        ],
+        "dispatches": [
+          {
+            "project": "pay-local",
+            "review": "combine",
+            "step": 1
+          },
+          {
+            "project": "membership",
+            "review": "combine",
+            "step": 1
+          }
+        ],
+        "finalText": "两个项目都在各自仓库里开始梳理了：一个摸境内支付的发布流程，一个摸会员营销的发布流程；两边的结果会汇总成一份差异对比结论给你。"
+      },
+      "error": null
+    }
+  ]
+}

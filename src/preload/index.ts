@@ -2332,7 +2332,7 @@ const api = {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
+      options?: GitPanelOperationOptions & { agentInitiated?: boolean; approvalRequestId?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
     ): Promise<{ success: boolean; error?: string; warning?: string }> => {
       return ipcRenderer.invoke("workspace:commitWorktree", {
         threadId,
@@ -3529,9 +3529,8 @@ const api = {
     }
   },
   userInput: {
-    sendResponse: (response: UserInputResponse): void => {
-      ipcRenderer.send("userInput:response", response)
-    },
+    sendResponse: (response: UserInputResponse): Promise<boolean> =>
+      ipcRenderer.invoke("userInput:response", response),
     getPending: (threadId: string): Promise<UserInputRequest | null> =>
       ipcRenderer.invoke("userInput:getPending", threadId) as Promise<UserInputRequest | null>,
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void): (() => void) => {

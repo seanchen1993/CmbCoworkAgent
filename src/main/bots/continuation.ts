@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { botTaskAcceptsUserInput, type BotTask } from "../../shared/bots/contracts"
+import { botTaskAcceptsUserInput, botTaskAudience, type BotTask } from "../../shared/bots/contracts"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 
 export type BotStoppedTaskContext =
@@ -18,6 +18,47 @@ export type BotStoppedTaskContext =
       commandPreview: string
     }
 
+export function isImWorkReply(task: BotTask): boolean {
+  return Boolean(task.workId && task.origin.kind === "mock" && task.mockSource?.transport === "im")
+}
+
+export function isWorkUserRevision(task: BotTask): boolean {
+  if (!task.workId) return false
+  return (
+    task.origin.kind === "user" ||
+    isImWorkReply(task) ||
+    (task.origin.kind === "work" && task.origin.dispatch === "follow_up")
+  )
+}
+
+/** Separate IM events and locally selected skills normally keep their own turn. */
+export function needsPendingCommitToSteer(source: BotTask, incoming: BotTask): boolean {
+  return Boolean(
+    (incoming.origin.kind === "user" && incoming.origin.explicitSkill) ||
+    isImWorkReply(incoming) ||
+    (incoming.mockSource?.transport === "im" &&
+      incoming.mockSource.eventId !== source.mockSource?.eventId)
+  )
+}
+
+/** A forwarded instruction carries its own IM event receipt, even in the same group. */
+function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
+  const original = source.mockSource
+  const next = incoming.mockSource
+  if (!original || !next) return original === next
+  if (original.transport === "im" && next.transport === "im" && isWorkUserRevision(incoming)) {
+    return (
+      original.bindingId === next.bindingId &&
+      original.grantVersion === next.grantVersion &&
+      original.conversationId === next.conversationId &&
+      original.audienceKey === next.audienceKey &&
+      original.personal === next.personal &&
+      botTaskAudience(source) === botTaskAudience(incoming)
+    )
+  }
+  return JSON.stringify(original) === JSON.stringify(next)
+}
+
 /** Direct or host-forwarded user input may join only its own conversation Runtime. */
 export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
   // Selected skills need their own destination decision. Do not inject them into
@@ -26,18 +67,15 @@ export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
   if (selectedMainBotSkill(source) || selectedMainBotSkill(incoming)) return false
   if (
     source.botId !== incoming.botId ||
-    // Sharing a transcript does not let remote input join a locally privileged run.
-    Boolean(source.mockSource) !== Boolean(incoming.mockSource) ||
-    (source.mockSource &&
-      JSON.stringify(source.mockSource) !== JSON.stringify(incoming.mockSource)) ||
     source.threadId !== incoming.threadId ||
     source.workId !== incoming.workId ||
+    !sameSteeringSource(source, incoming) ||
     (source.workId && source.claimedBoardEpoch != null && incoming.claimedBoardEpoch != null &&
       source.claimedBoardEpoch !== incoming.claimedBoardEpoch)
   )
     return false
-  if (incoming.origin.kind === "user" || (incoming.origin.kind === "work" && incoming.workId))
-    return botTaskAcceptsUserInput(source)
+  if (incoming.origin.kind === "user" || (incoming.origin.kind === "work" && incoming.workId) || isImWorkReply(incoming))
+    return botTaskAcceptsUserInput(source) || isImWorkReply(source)
   return (
     source.origin.kind === "group" &&
     incoming.origin.kind === "group" &&

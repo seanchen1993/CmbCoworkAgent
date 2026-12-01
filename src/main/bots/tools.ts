@@ -1,3 +1,4 @@
+import { botTaskAudience } from "../../shared/bots/contracts"
 import type { BotMemoryContext } from "../../shared/bots/memory-scope"
 import { tool } from "langchain"
 import { z } from "zod"
@@ -53,7 +54,7 @@ export interface BotSelectedLocalFile {
 }
 /** Host-observed publication scope, separate from the retained file identity. */
 export interface BotFileCaptureReceipt {
-  deliveryScope: { kind: "task"; threadId: string; onwardPublication: "pending_review" }
+  deliveryScope: { kind: "task"; threadId: string; onwardPublication: "pending_review" | "retained" }
   deliveryNote: string
 }
 type BotFileCapture = (
@@ -514,8 +515,8 @@ function createBotFileTools(
         description:
           mode === "return"
             ? "Verify existing workspace files and retain their current bytes for the automatic private reply to the delegating Bot. This does not publish attachments or deliver files to the user. Use this for internal drafts and results; the caller owns public delivery. Use bot_deliver_files only for an explicitly authorized public group attachment. Use workspace-relative paths for current files, retaining subdirectories. For a host-verified peer receipt, pass its exact absolute filePath or attachmentPath to privately forward the retained version and its logical identity. The receipt preserves this version but is not proof of content correctness. Never return a directory, another Bot's private file or an unverified path."
-            : desktopWorkDelivery
-            ? "Stage the requested deliverables privately for the host. Keep inputs, logs and supporting evidence in the task unless the requester also asks to receive them. Stage before returning, including when review or approval is required. The host requests release approval once if needed. Use workspace-relative paths or exact retained references. The receipt pins the bytes. Mark an explicitly requested early version with interim."
+            : receiptWorkId && mode === "private"
+            ? "Stage finished files requested as deliverables for selection by the parent Bot. For a diagnosis or advice, return the answer in chat. Keep skill notes, inputs, logs and intermediate files in the task. Stage a requested report before returning, including when review or approval is required. The host requests release approval once if needed. Use workspace-relative paths or exact retained references. The receipt pins the bytes. Mark an explicitly requested early version with interim."
             : "Deliver actual completed or useful partial files as attachments that can be opened and saved. Screenshots and images can be sent by path without a vision model. Use workspace-relative paths, retaining subdirectories; this verifies existence, ownership and metadata. Each public attachment retains its sent bytes separately from the editable workspace original. The host includes verified references in automatic private collaboration replies and verifies declared outputFiles before completion. Never deliver a directory or an unverified path. The receipt confirms local handoff, not delivery confirmation from an external IM platform. If deliveryScope is returned, it identifies where files were retained and whether onward publication is still pending. " +
               (publicGroup
                 ? "This publishes to the current shared group. When the user requested a summary with these files, include it in content so the text and attachments are delivered together. Ordinary assistant text is private and is not published. Set content to an empty string for a file-only delivery. Only current workspace files are eligible; other Bots' private files are rejected. For a host-verified peer receipt, pass its exact absolute filePath or attachmentPath to deliver that retained version without another copy; relative paths select current workspace content."
@@ -915,6 +916,8 @@ export function createBotScheduleTools(
               ...input.priorOperation, ...(input.id ? { targetId: input.id } : {}), kind: "schedule_save"
             }))
           }
+          if (input.projectId && (input.action !== "save" || input.id || input.kind || input.workId || input.workMonitor || task.workId || !config.toolCall?.id))
+            throw new Error("只有新建执行类例行任务时可以指定项目。续办会沿用原任务的项目。")
           if (input.priorOperation !== undefined)
             throw new Error("核对例行回执请使用 recover")
           if (input.afterSeconds !== undefined &&
@@ -931,7 +934,7 @@ export function createBotScheduleTools(
                   (!(item.desktopWork || item.workMonitor || item.fixedReminder) || (task.workId && item.workId === task.workId) ||
                     (scheduleMain &&
                       (imMain || task.origin.kind === "user" || host.hasDirectUserRequest(task.id)))) &&
-                  (item.audienceKey ?? "desktop") === (task.mockSource?.audienceKey ?? "desktop")
+                  (item.audienceKey ?? "desktop") === (botTaskAudience(task))
               ) : []
           if (input.action === "list") return JSON.stringify(schedules.map(receipt))
           if (
@@ -1024,10 +1027,13 @@ export function createBotScheduleTools(
           const skill = skillName ? await (await import("../agent/standard-thread-turn")).resolveNamedBotSkill(
             { name: skillName }, bot.allowedSkillNames ?? undefined) : task.origin.kind === "user" && task.workId ? task.origin.explicitSkill : undefined
           signal.throwIfAborted()
-          return saved(host.saveSchedule(bot.id, schedule, undefined, scopedSource, {
+          const execution = {
             source: { taskId: task.id, callId: callIdForSave, key: input.requestKey ?? callIdForSave },
             workId: input.workId, explicitSkill: skill
-          }))
+          }
+          if (input.projectId)
+            return saved(await host.saveScopedWorkSchedule(schedule, execution, { kind: "project", projectId: input.projectId }))
+          return saved(host.saveSchedule(bot.id, schedule, undefined, scopedSource, execution))
         } catch (cause) {
           // Match the existing Bot memory/browser contract; preserve cancellation
           // and prevent the Runtime compatibility wrapper from marking errors OK.
@@ -1073,6 +1079,7 @@ export function createBotScheduleTools(
             .optional(),
           frequency: z.enum(["once", "daily", "weekly", "interval"]).optional(),
           ...(scheduleMain ? {
+            projectId: z.string().trim().min(1).max(512).optional().describe("Project resolved by bot_work_projects for a new scheduled assignment. Omit for ordinary work, reminders and continuations."),
             afterSeconds: z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
               .describe("For a one-time relative request such as in five minutes, supply 300 here instead of calculating runAt. Measured from this user request; cannot combine with other timing fields.").optional(),
             kind: z.literal("fixed_reminder").describe("Deliver the exact message at each scheduled time without running an agent.").optional(),

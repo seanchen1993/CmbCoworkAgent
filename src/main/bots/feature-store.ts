@@ -117,39 +117,21 @@ export class BotFeatureStore {
       [scope.botId, scope.audience]
     ) as unknown as BotFeatureFollow[]
   }
-  targets(feature?: Pick<BotFeatureFollow, "projectId" | "slug">): BotFeatureTarget[] {
-    // Look up each conversation's follow by the existing (bot, audience, project, slug)
-    // unique key. The project picker needs neither transcripts nor a full Bot snapshot.
-    const rows = this.rows(
-      `WITH conversations(bot_id, audience, group_id, group_name) AS (
-        SELECT id, 'desktop', NULL, NULL FROM bots
-        UNION ALL
-        SELECT r.bot_id, 'im:' || r.id, r.id,
-          COALESCE(NULLIF(json_extract(r.binding_json,'$.peerLabel'), ''), '招乎群聊')
-        FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id AND b.bot_id=r.bot_id
-        WHERE b.kind='group' AND b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
-      )
-      SELECT bot.id AS botId, bot.name AS botName, bot.color, bot.shape, c.group_id AS groupId,
-        COALESCE(c.group_name, bot.name) AS label, f.id IS NOT NULL AS linked,
-        CASE WHEN bot.archived THEN 'archived' END AS unavailable
-      FROM conversations c JOIN bots bot ON bot.id=c.bot_id
-      LEFT JOIN bot_feature_follows f ON f.bot_id=c.bot_id AND f.audience=c.audience
-        AND f.project_id=? AND f.slug=?
-      WHERE bot.deleting=0 AND (f.id IS NOT NULL OR bot.archived=0)
-      ORDER BY f.rowid DESC, label COLLATE NOCASE, bot.id, c.audience`,
-      [feature?.projectId ?? null, feature?.slug ?? null]
-    )
-    return rows.map((row) => ({
-      botId: String(row.botId),
-      botName: String(row.botName),
-      color: String(row.color),
-      shape: row.shape as BotFeatureTarget["shape"],
-      ...(row.groupId ? { groupId: String(row.groupId) } : {}),
-      label: String(row.label),
-      linked: Boolean(row.linked),
-      ...(row.unavailable
-        ? { unavailable: row.unavailable as BotFeatureTarget["unavailable"] }
-        : {})
+  targets(feature?: { projectId: string; slug?: string }): BotFeatureTarget[] {
+    if (!feature) return []
+    return this.rows(
+      `SELECT bot.id AS botId,bot.name AS botName,bot.color,bot.shape,bot.name AS label,
+        f.id IS NOT NULL AS linked,CASE WHEN bot.archived THEN 'archived' END AS unavailable
+      FROM bot_space_entities e JOIN bot_spaces s ON s.id=e.space_id
+      JOIN bots bot ON bot.id=s.default_bot_id
+      LEFT JOIN bot_feature_follows f ON f.bot_id=bot.id AND f.audience='space:'||s.id
+        AND f.project_id=e.entity_id AND f.slug=?
+      WHERE e.entity_type='harness_project' AND e.entity_id=? AND bot.deleting=0`,
+      [feature.slug ?? null, feature.projectId]
+    ).map(row => ({
+      botId: String(row.botId), botName: String(row.botName), color: String(row.color),
+      shape: row.shape as BotFeatureTarget["shape"], label: String(row.label), linked: Boolean(row.linked),
+      ...(row.unavailable ? { unavailable: "archived" as const } : {})
     }))
   }
   owner(id: string, scope?: FeatureScope): FeatureOwner {

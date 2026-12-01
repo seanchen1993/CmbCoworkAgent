@@ -829,7 +829,7 @@ const taskConcurrencyLimiters = new Map<string, AsyncSemaphore>()
 const BOT_WORK_COORDINATION_TOOLS = new Set([
   "bot_work_list", "bot_work_read", "bot_work_search", "bot_work_projects",
   "bot_work_create", "bot_work_send", "bot_work_continue", "bot_work_complete",
-  "bot_thread_list", "bot_thread_read", "bot_thread_rename", "bot_work_rename", "bot_work_stop",
+  "bot_thread_list", "bot_thread_read", "bot_group_chat_history", "bot_thread_rename", "bot_work_rename", "bot_work_stop",
   "bot_thread_link", "bot_work_unlink", "bot_thread_delete", "bot_work_delete",
   "bot_feature_list", "bot_feature_read", "bot_feature_update"
 ])
@@ -5236,6 +5236,8 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** The request is registered and visible to the UI. */
+  onApprovalPending?(request: ApprovalRequest): void
   onWaitStart(event: RuntimeInteractionWaitEvent): void | Promise<void>
   onWaitEnd(event: RuntimeInteractionWaitEvent): void | Promise<void>
 }
@@ -5793,7 +5795,17 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         request: req,
         threadId: approvalThreadId,
         runtimeThreadId: threadId,
-        resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
+        resolve: (decision) => {
+          resolveOnce(decision)
+          if (req.operation === "git_commit") {
+            for (const win of BrowserWindow.getAllWindows()) {
+              if (!win.isDestroyed() && !win.webContents.isDestroyed())
+                win.webContents.send(`approval:resolved:${approvalThreadId}`, {
+                  requestId: req.id, decision: decision.type === "approve" ? "approve" : "reject"
+                })
+            }
+          }
+        }
       })
       signal?.addEventListener("abort", onAbort, { once: true })
       if (signal?.aborted) {
@@ -5848,6 +5860,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       for (const win of BrowserWindow.getAllWindows()) {
         win.webContents.send(`approval:request:${approvalThreadId}`, req)
       }
+      options.interactionWaitHooks?.onApprovalPending?.(req)
     })
     if (!options.abortSignal?.aborted) {
       await options.interactionWaitHooks?.onWaitEnd(waitEvent)

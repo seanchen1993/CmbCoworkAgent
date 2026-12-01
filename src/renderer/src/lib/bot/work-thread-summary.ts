@@ -4,7 +4,7 @@ import { isManagedLocalWorkConversation } from "../thread-classification"
 import type { ThreadActions } from "../thread-context"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { Thread } from "../../types"
-import type { BotWorkItem } from "../../../../shared/bots/work"
+import { nativeBotWorkAudience, type BotWorkItem } from "../../../../shared/bots/work"
 
 export function matchesBoundBotWorkThreadSummary(thread: Thread, work: BotWorkItem): boolean {
   const link = work.conversation, metadata = thread.metadata
@@ -13,7 +13,7 @@ export function matchesBoundBotWorkThreadSummary(thread: Thread, work: BotWorkIt
     new Date(thread.created_at).getTime() === link.ref.incarnation.legacyCreatedAt &&
     metadata?.botLocalConversation === true && metadata.botHostId === "local" &&
     metadata.botId === work.botId && metadata.botWorkId === work.id &&
-    metadata.botAudienceKey === work.audienceKey && (metadata.botMockBindingId ?? null) === (work.source?.bindingId ?? null) &&
+    metadata.botAudienceKey === nativeBotWorkAudience(work) && (metadata.botMockBindingId ?? null) === (work.source?.bindingId ?? null) &&
     (!work.source || (metadata.botMockConversationId === work.source.conversationId && metadata.botMockGrantVersion === work.source.grantVersion)) &&
     metadata.botWorkOrigin === link.origin
 }

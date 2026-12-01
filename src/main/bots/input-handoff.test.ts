@@ -54,7 +54,7 @@ async function fixture(
   const finishes = new Map<string, (state: "completed" | "failed" | "outcome_unknown" | "superseded") => void>()
   const host: LocalBotHost = new LocalBotHost(store, {
     onAvailable: () => () => {},
-    workspaces: useLocalWorkspaces ? localBotWorkspaces :
+    workspaces: useLocalWorkspaces ? { ...localBotWorkspaces, projectForDirectory: async () => undefined } :
       { resolve: async () => ({ kind: "directory", path: project }), projects: async () => ({ items: [], nextCursor: null }) },
     acquire: (_bot, task) => ({
       release() {},

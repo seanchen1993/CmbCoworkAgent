@@ -31,12 +31,12 @@ export const localBotsApi: BotClient = {
   },
   features: {
     targets: (feature) => ipcRenderer.invoke("bots:feature:targets", LOCAL_BOT_HOST_ID, feature),
-    projects: (botId, groupId) =>
-      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId),
+    projects: (botId, groupId, forGroupSetup, summaryIds) =>
+      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId, forGroupSetup, summaryIds),
     catalog: (botId, projectId, groupId) =>
       ipcRenderer.invoke("bots:feature:catalog", LOCAL_BOT_HOST_ID, botId, projectId, groupId),
-    follow: (botId, projectId, slug, groupId) =>
-      ipcRenderer.invoke("bots:feature:follow", LOCAL_BOT_HOST_ID, botId, projectId, slug, groupId),
+    follow: (botId, projectId, slug) =>
+      ipcRenderer.invoke("bots:feature:follow", LOCAL_BOT_HOST_ID, botId, projectId, slug),
     page: (botId, groupId, input) => ipcRenderer.invoke("bots:feature:page", LOCAL_BOT_HOST_ID, botId, groupId, input),
     list: (botId, groupId) =>
       ipcRenderer.invoke("bots:feature:list", LOCAL_BOT_HOST_ID, botId, groupId),
@@ -98,6 +98,8 @@ export const localBotsApi: BotClient = {
     retryFile: (botId, id) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id),
     exportFile: (botId, id, fileId, workId, suggestedName) =>
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
+    sendConversation: (botId, id, requestId, text) =>
+      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text),
     stopConversation: (botId, id) => ipcRenderer.invoke("bots:im:conversation-stop", LOCAL_BOT_HOST_ID, botId, id),
     conversationWorks: (botId, id, cursor, query) =>
       ipcRenderer.invoke("bots:im:conversation-works", LOCAL_BOT_HOST_ID, botId, id, cursor, query),
@@ -106,20 +108,24 @@ export const localBotsApi: BotClient = {
     history: (botId, id, before) =>
       ipcRenderer.invoke("bots:im:history", LOCAL_BOT_HOST_ID, botId, id, before),
     status: () => ipcRenderer.invoke("bots:im:status", LOCAL_BOT_HOST_ID),
+    conversationBinding: (botId, id, receiptId) =>
+      ipcRenderer.invoke("bots:im:conversation-binding", LOCAL_BOT_HOST_ID, botId, id, receiptId),
     list: (botId, before) => ipcRenderer.invoke("bots:im:list", LOCAL_BOT_HOST_ID, botId, before),
     replacementTargets: (kind) =>
       ipcRenderer.invoke("bots:im:replacement-targets", LOCAL_BOT_HOST_ID, kind),
-    create: (botId, kind, operationId, replace) =>
-      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace),
+    create: (botId, kind, operationId, replace, selection, conversationId) =>
+      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection, conversationId),
+    separateShared: (botId, bindingId) => ipcRenderer.invoke("bots:im:separate-shared", LOCAL_BOT_HOST_ID, botId, bindingId),
     remove: (botId, bindingId) =>
       ipcRenderer.invoke("bots:im:remove", LOCAL_BOT_HOST_ID, botId, bindingId),
-    revoke: (botId, bindingId, version) =>
-      ipcRenderer.invoke("bots:im:revoke", LOCAL_BOT_HOST_ID, botId, bindingId, version)
+    revoke: (botId, bindingId, version, conversationId) =>
+      ipcRenderer.invoke("bots:im:revoke", LOCAL_BOT_HOST_ID, botId, bindingId, version, conversationId)
   },
   works: {
-    pendingQuestions: (botId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId),
-    answerQuestion: (botId, taskId, response) =>
-      ipcRenderer.invoke("bots:work:answer-question", LOCAL_BOT_HOST_ID, botId, taskId, response),
+    recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
+    pendingQuestions: (botId, groupId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId),
+    answerQuestion: (botId, taskId, response, groupId) =>
+      ipcRenderer.invoke("bots:work:answer-question", LOCAL_BOT_HOST_ID, botId, taskId, response, groupId),
     control: (input) => ipcRenderer.invoke("bots:work:control", LOCAL_BOT_HOST_ID, input),
     controlPending: (botId, workId, taskId) => ipcRenderer.invoke("bots:work:control-pending", LOCAL_BOT_HOST_ID, botId, workId, taskId),
     associations: (botId) => ipcRenderer.invoke("bots:work:associations", LOCAL_BOT_HOST_ID, botId),

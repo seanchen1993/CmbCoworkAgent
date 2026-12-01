@@ -11,6 +11,7 @@ import { formatBotMessageReply } from "../../shared/bots/message-reply"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "../bots/store"
 import { LocalBotHost } from "../bots/host"
+import { BotWorkBoardLifecycle } from "../bots/work-board-lifecycle"
 import { deleteBotThreadHistory, setBotHistoryInputSource } from "../bots/history-input-projection"
 import { localBotWorkspaces } from "../bots/workspace"
 import { BotMemoryService } from "../bots/memory"
@@ -21,6 +22,11 @@ import {
   assertBotImEvent,
   type BotImBinding
 } from "../../shared/bots/im-channel"
+vi.mock("../harness-board/catalog-client", async importOriginal => ({
+  ...await importOriginal<typeof import("../harness-board/catalog-client")>(),
+  findBotProjectDirectoryInWorker: vi.fn(async () => undefined)
+}))
+
 const fixture = vi.hoisted(() => ({
   getHost: vi.fn(),
   featureStore: { unfinished: () => [], followedProjects: () => [] },
@@ -430,8 +436,11 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.answerWorkQuestion).not.toHaveBeenCalled()
     call("bots:work:pending-questions", "local", "bot")
     call("bots:work:answer-question", "local", "bot", "task", response)
-    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot")
-    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response)
+    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot", undefined)
+    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response, undefined)
+    call("bots:work:answer-question", "local", "bot", "task", response, "group")
+    expect(fixture.answerWorkQuestion).toHaveBeenLastCalledWith("bot", "task", response, "group")
+    expect(() => call("bots:work:pending-questions", "local", "bot", "../group")).toThrow("标识")
   })
   it("accepts typed Bot skill selection only from the desktop frame", () => {
     const frame = {}
@@ -764,6 +773,10 @@ describe("Bot IPC boundaries", () => {
         })
         expect(() => call("bots:im:history", "local", other.id, bindingId)).toThrow("不属于")
         const localId = host.snapshot().imConversations![0].id
+        expect(await call("bots:im:conversation-binding", "local", bot.id, localId)).toMatchObject({ id: bindingId, state: "active" })
+        expect(await call("bots:im:conversation-binding", "local", other.id, localId)).toBeNull()
+        expect(() => call("bots:im:conversation-binding", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-binding", "local", bot.id, localId, "../invalid")).toThrow("标识")
         call("bots:memory:list", "local", bot.id, localId)
         expect(fixture.listMemory).toHaveBeenLastCalledWith(bot.id, { groupId: localId })
         call("bots:memory:list", "local", bot.id)
@@ -796,6 +809,9 @@ describe("Bot IPC boundaries", () => {
           "不存在"
         )
         expect(() => call("bots:im:conversation-works", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "remote", bot.id, localId, "post", "hello")).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "local", other.id, localId, "post", "hello")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad:id", "hello")).toThrow("标识")
         expect(() => call("bots:im:conversation-stop", "remote", bot.id, localId)).toThrow("本机")
         expect(() => call("bots:im:conversation-stop", "local", other.id, localId)).toThrow(
           "不存在"
@@ -827,6 +843,21 @@ describe("Bot IPC boundaries", () => {
         expect(() => call("bots:im:create", "local", bot.id, "group", "operation:invalid")).toThrow(
           "标识"
         )
+        for (const invalid of [
+          { mode: "independent", includeWorkspaceFiles: "/arbitrary" },
+          { mode: "copy_private_history", workIds: [], includeWorkspaceFiles: null },
+          { mode: "copy_private_history", workIds: [], includeTaskWorkspaces: true },
+          { mode: "copy_private_history", workIds: ["work"], includeTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], useOriginalTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], includeTaskWorkspaces: true, useOriginalTaskWorkspaces: true },
+          { mode: "independent", includeTaskWorkspaces: true },
+          { mode: "independent", includeWorkspaceFiles: true, sourcePath: "/arbitrary" },
+          { mode: "reconnect", previousBindingId: bindingId, includeWorkspaceFiles: true }
+        ]) {
+          expect(() => call("bots:im:create", "local", bot.id, "group", "files", undefined, invalid)).toThrow(/选项无效|选择无效/)
+        }
+        expect(() => call("bots:im:create", "local", bot.id, "dm", "files", undefined,
+          { mode: "independent", includeWorkspaceFiles: true })).toThrow(/选择无效/)
         for (const replace of [
           null,
           {},
@@ -1025,6 +1056,42 @@ describe("Bot IPC boundaries", () => {
     )
     expect(fixture.setMessageReaction).not.toHaveBeenCalled()
   })
+
+  it("reads reactions and quotes from the Space work transcript through IPC", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const message = { id: "native:assistant.1", role: "assistant" as const, ordinal: 1, text: "已核对报表" }
+    const readReply = vi.fn((_threadId: string, id: string) => id === message.id ? message : null)
+    const store = new BotStore(db, Date.now, undefined, readReply)
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    try {
+      const bot = store.create({ name: "Space Bot", instructions: "", color: "#123456", modelRef: null })
+      const config = store.setProjectConfig("project", bot.id)!
+      store.ensureProjectMainThread("project", () => {})
+      const draft = store.insertBoardDraft({ requestKey: "space-work", projectId: "project",
+        title: "检查报告", goal: "核对报表" })
+      const work = new BotWorkBoardLifecycle(store).startWork({ workId: draft.id,
+        expectedVersion: draft.version, operationId: "space-start" })
+      expect(work.audienceKey).toBe(`space:${config.spaceId}`)
+      fixture.getHost.mockReturnValue(host)
+      const call = register(), target = { kind: "bot", botId: bot.id, workId: work.id }
+      expect(call("bots:message-reactions", "local", target, [message.id])).toMatchObject({
+        items: [{ messageId: message.id, canReact: false, reactions: [] }]
+      })
+      expect(readReply).toHaveBeenLastCalledWith(work.threadId, message.id)
+      store.changeWorkControl({ botId: bot.id, workId: work.id, expectedVersion: work.version,
+        action: "take", operationId: "space-take" })
+      call("bots:set-message-reaction", "local", target, message.id, "👍", true)
+      expect(call("bots:message-reactions", "local", target, [message.id])).toMatchObject({
+        items: [{ messageId: message.id, canReact: true, reactions: [{ emoji: "👍", count: 1, mine: true }] }]
+      })
+      expect(call("bots:message-reply", "local", bot.id, message.id, work.id)).toEqual(message)
+      expect(readReply).toHaveBeenLastCalledWith(work.threadId, message.id, true)
+    } finally {
+      await host.stop()
+      db.close()
+    }
+  })
+
   it("keeps IM access in the top-level local desktop window", () => {
     const frame = {},
       event = { senderFrame: frame, sender: { mainFrame: frame } }

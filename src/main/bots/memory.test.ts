@@ -28,11 +28,11 @@ describe("Bot private memory", () => {
     const task: BotTask = { id: "task", botId, threadId: "desktop", requestId: "request",
       message: "Sapphire", state: "running", error: null, createdAt: 1, updatedAt: 1, origin: { kind: "user" } }
     const scopes = [
-      botMemoryContext({ ...task, projectId: "alpha" }),
-      botMemoryContext({ ...task, projectId: "beta" }),
+      botMemoryContext({ ...task, spaceId: "alpha" }),
+      botMemoryContext({ ...task, spaceId: "beta" }),
       botMemoryContext(task)
     ]
-    expect(scopes).toEqual([{ groupId: "project:alpha" }, { groupId: "project:beta" }, {}])
+    expect(scopes).toEqual([{ groupId: "space:alpha" }, { groupId: "space:beta" }, {}])
     const shared = memory.write(botId, { name: "Sapphire shared", content: "Sapphire common", scope: { kind: "shared" } })
     const own = scopes.map((context, index) =>
       memory.writeInContext(botId, { name: `Sapphire ${index}`, content: `Sapphire fact ${index}` }, context))
@@ -43,10 +43,10 @@ describe("Bot private memory", () => {
       expect(memory.list(botId, context).map(fact => fact.id).sort()).toEqual(permitted)
       expect((await memory.search(botId, "Sapphire", context)).map(fact => fact.id).sort()).toEqual(permitted)
     }
-    expect(botMemoryContext({ ...task, projectId: "alpha", mockSource: {
+    expect(botMemoryContext({ ...task, spaceId: "alpha", mockSource: {
       transport: "im", bindingId: "im-group", grantVersion: 1, conversationId: "group", audienceKey: "im:group",
       eventId: "event", messageId: "message", senderId: "sender"
-    } })).toEqual({ groupId: "im-group" })
+    } })).toEqual({ groupId: "space:alpha" })
     expect(botMemoryScopeLabel({ kind: "group", groupId: "im-group" })).toBe("群内")
   })
 

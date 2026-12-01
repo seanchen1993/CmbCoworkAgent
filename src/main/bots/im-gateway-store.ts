@@ -1,3 +1,4 @@
+import { usesBotMainThread } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type {
@@ -87,6 +88,11 @@ export class BotImGatewayStore {
         (old.binding.state === "revoked" && binding.state !== "revoked"))
     )
       throw new BotError("CONFLICT", "IM 绑定与本地记录不一致")
+    // A list response may omit the code issued by create. Keep it for this pending
+    // grant only, so reopening its conversation can still show the same instruction.
+    if (binding.kind === "group" && binding.state === "pending" && !binding.instruction && old?.binding.state === "pending" &&
+      binding.version === old.binding.version && old.binding.instruction)
+      binding = { ...binding, instruction: old.binding.instruction }
     if (binding.kind === "dm" && binding.state === "active") {
       const owner = this.rows("SELECT realm,principal FROM bot_im_personal_owners WHERE bot_id=?", [
         binding.botId
@@ -155,14 +161,23 @@ export class BotImGatewayStore {
   }
   /** Capture only a binding already linked when this local turn was accepted. No history backfill. */
   personalBinding(botId: string, acceptedAt: number): StoredBotImBinding | null {
+    return this.findPersonalBinding(botId, acceptedAt, false)
+  }
+  /** Management still needs the old remote grant while a channel switch is settling. */
+  personalGrant(botId: string): StoredBotImBinding | null {
+    return this.findPersonalBinding(botId, Date.now(), true)
+  }
+  private findPersonalBinding(botId: string, acceptedAt: number, management: boolean): StoredBotImBinding | null {
     const rows = this.rows(
       `SELECT r.id FROM bot_im_personal_links l JOIN bot_im_routes r ON r.id=l.binding_id
       JOIN bot_im_bindings b ON b.id=r.id AND b.revoked=0
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
       WHERE l.bot_id=? AND l.activated_at<=? AND json_extract(r.binding_json,'$.kind')='dm'
       AND json_extract(r.binding_json,'$.state')='active'
+      AND (? OR NOT EXISTS(SELECT 1 FROM bot_thread_contexts ctx JOIN bots owner ON owner.thread_id=ctx.thread_id
+        WHERE owner.id=r.bot_id AND ctx.mode='connect_current'))
       AND b.grant_version=json_extract(r.binding_json,'$.version') LIMIT 2`,
-      [botId, acceptedAt]
+      [botId, acceptedAt, Number(management)]
     )
     // A transient conflicting route must never fan private messages out to multiple destinations.
     return rows.length === 1 ? this.binding(String(rows[0].id)) : null
@@ -173,6 +188,8 @@ export class BotImGatewayStore {
       JOIN bot_im_routes r ON r.id=l.binding_id JOIN bot_im_bindings b ON b.id=r.id
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
       WHERE b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
+      AND NOT EXISTS(SELECT 1 FROM bot_thread_contexts ctx JOIN bots owner ON owner.thread_id=ctx.thread_id
+        WHERE owner.id=r.bot_id AND ctx.mode='connect_current')
       GROUP BY r.bot_id HAVING COUNT(*)=1`
     ).map((row) => ({ botId: String(row.bot_id), connected: Boolean(row.online) }))
   }
@@ -181,17 +198,19 @@ export class BotImGatewayStore {
     return this.rows(
       `SELECT r.id,r.bot_id,json_extract(r.binding_json,'$.id') AS binding_id,
         json_extract(r.binding_json,'$.peerLabel') AS title,b.revoked,b.online,b.created_at,
-        a.version,a.updated_at,a.preview,a.attention_version,a.seen_version,c.thread_id
+        a.version,a.updated_at,a.preview,a.attention_version,a.seen_version,c.thread_id,ctx.mode,ctx.scope_id
        FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
        JOIN bots bot ON bot.id=r.bot_id
        LEFT JOIN bot_activity a ON a.kind='im' AND a.id=r.id
-       LEFT JOIN bot_im_conversations c ON c.binding_id=r.id AND c.bot_id=r.bot_id
+       LEFT JOIN bot_im_context_conversations c ON c.binding_id=r.id AND c.bot_id=r.bot_id
+       LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id AND ctx.bot_id=c.bot_id
        WHERE b.kind='group'
        ORDER BY COALESCE(a.updated_at,b.created_at) DESC,r.id`
     ).map((row) => ({
       id: String(row.id),
       botId: String(row.bot_id),
       bindingId: String(row.binding_id),
+      ...(row.mode === "independent" || usesBotMainThread(row.mode) ? { contextMode: row.mode, groupScopeId:String(row.scope_id) } : {}),
       ...(row.thread_id ? { threadId: String(row.thread_id) } : {}),
       title: String(row.title || "招乎群聊"),
       state: row.revoked ? "revoked" : "active",

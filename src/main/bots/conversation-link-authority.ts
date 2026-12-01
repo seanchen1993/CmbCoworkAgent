@@ -1,6 +1,6 @@
 import { BotError } from "../../shared/bots/contracts"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
 import { matchesThreadIncarnation, type ThreadIncarnationRow } from "../services/thread-incarnation"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import type { AgentRunExecutionContext } from "../agent/agent-run-service"
@@ -60,8 +60,8 @@ export function verifyWorkThreadMetadata(
     metadata.botId !== work.botId ||
     metadata.botHostId !== "local" ||
     metadata.botWorkId !== work.id ||
-    metadata.botAudienceKey !== work.audienceKey ||
-    (metadata.botProjectId ?? null) !== (work.projectId ?? null) ||
+    metadata.botAudienceKey !== nativeBotWorkAudience(work) ||
+    (metadata.botSpaceId ?? null) !== (work.spaceId ?? null) ||
     metadata.botGroupId != null ||
     (metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null) ||
     (source &&
@@ -105,7 +105,7 @@ export function verifyWorkDeletionThread(
         !matchesThreadIncarnation(row, link.ref.incarnation)))
   )
     throw new BotError("CONFLICT", "待删除工作与原会话身份不一致。")
-  if (work.source || work.projectId) verifyWorkThreadMetadata(work, metadata)
+  if (work.source || work.spaceId) verifyWorkThreadMetadata(work, metadata)
   if (metadata.botLocalConversation === true) {
     verifyWorkConversationThread(work, row, metadata)
     return
@@ -117,7 +117,7 @@ export function verifyWorkDeletionThread(
     metadata.botId === work.botId &&
     metadata.botWorkId === work.id &&
     metadata.botHostId === "local" &&
-    metadata.botAudienceKey === work.audienceKey &&
+    metadata.botAudienceKey === nativeBotWorkAudience(work) &&
     (metadata.botMockBindingId ?? null) === (work.source?.bindingId ?? null) &&
     metadata.botGroupId == null &&
     metadata.botWorkOrigin == null &&

@@ -5,6 +5,7 @@ import type { BotWorkItem } from "../../../shared/bots/work"
 import { botWorkClient } from "./bot-work-client"
 
 const work: BotWorkItem = {
+  spaceId: null, projectId: null,
   id: "work-a",
   botId: "bot-a",
   threadId: "thread-a",

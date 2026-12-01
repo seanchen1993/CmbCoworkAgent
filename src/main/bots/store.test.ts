@@ -1,7 +1,9 @@
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, expect, it } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { BotWorkResultOrigin } from "../../shared/bots/work-result"
+import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
 import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
 
@@ -75,7 +77,7 @@ it("K03 保守回填旧卡，未首跑独立例行在首次触发前后都保持
   })
 })
 
-it("从工作和项目主会话回填执行的项目标识，普通私聊仍无项目", () => {
+it("持久化工作和主会话的空间标识，普通私聊没有空间归属", () => {
   const f = fixture()
   f.store.setProjectConfig("alpha", f.bot.id)
   const config = f.store.ensureProjectMainThread("alpha", () => {})
@@ -85,13 +87,57 @@ it("从工作和项目主会话回填执行的项目标识，普通私聊仍无�
   const main = f.store.enqueue({ botId: f.bot.id, requestId: "project-main", message: "查看报告" },
     { kind: "user" }, undefined, config.mainThreadId!)
   const direct = f.store.enqueue({ botId: f.bot.id, requestId: "ordinary", message: "查看报告" })
-  expect([execution.projectId, main.projectId, direct.projectId]).toEqual(["alpha", "alpha", undefined])
-  f.db.run("ALTER TABLE bot_tasks DROP COLUMN project_id")
-  const upgraded = new BotStore(f.db, () => time)
-  expect(upgraded.getTask(execution.id).projectId).toBe("alpha")
-  expect(upgraded.getTask(main.id).projectId).toBe("alpha")
-  expect(upgraded.getTask(direct.id).projectId).toBeUndefined()
-  expect(upgraded.recentTasks(true).filter(task => task.projectId === "alpha")).toHaveLength(2)
+  expect([execution.spaceId, main.spaceId, direct.spaceId]).toEqual([config.spaceId, config.spaceId, undefined])
+  const reopened = new BotStore(f.db, () => time)
+  expect(reopened.getTask(execution.id).spaceId).toBe(config.spaceId)
+  expect(reopened.getTask(main.id).spaceId).toBe(config.spaceId)
+  expect(reopened.getTask(direct.id).spaceId).toBeUndefined()
+  expect(reopened.recentTasks(true).filter(task => task.spaceId === config.spaceId)).toHaveLength(2)
+})
+
+it("保留、发送和预览空间任务的桌面输入附件，校验附件属于原消息和原任务", async () => {
+  const f = fixture()
+  const host = new LocalBotHost(f.store, { acquire: () => null, onAvailable: () => () => {} })
+  try {
+    const config = f.store.setProjectConfig("alpha", f.bot.id)!
+    f.store.ensureProjectMainThread("alpha", () => {})
+    const draft = f.store.insertBoardDraft({ requestKey: "space-file", projectId: "alpha", title: "报告", goal: "检查报告" })
+    const work = new BotWorkBoardLifecycle(f.store).startWork({ workId: draft.id,
+      expectedVersion: draft.version, operationId: "start" })
+    const path = "/snapshot/report.txt"
+    const attachment = host.retainInputFile(f.bot.id, {
+      filename: "report.txt", filePath: path, size: 6, truncated: false, content: "report", mimeType: "text/plain"
+    }, path, work.id)
+    const id = attachment.botInputId!
+    expect(host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, work.id)).toMatchObject({ id, workId: work.id })
+
+    const task = f.store.enqueue({ botId: f.bot.id, workId: work.id, requestId: "space-attachment",
+      message: "请检查" + buildAttachmentMessageParts([attachment]).attachmentModelBlocks, inputFileIds: [id] })
+    expect(task).toMatchObject({ spaceId: config.spaceId, threadId: work.threadId, origin: { inputFileIds: [id] } })
+    expect(host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, work.id, task.requestId)).toMatchObject({ id, workId: work.id })
+    expect(() => host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, work.id, "other-message")).toThrow("此消息没有该附件")
+    expect(() => host.desktopAttachmentPreviewInput(f.bot.id, id, undefined, f.work("other-work").work.id))
+      .toThrow("附件不属于此会话")
+  } finally {
+    await host.stop()
+  }
+})
+
+it("保留空空间的绑定身份，并阻止删除已绑定或拥有空间任务的 Bot", () => {
+  const f = fixture()
+  const second = f.store.create({ name: "另一个 Bot", instructions: "", modelRef: null, color: "#123456" })
+  const config = f.store.setProjectConfig("alpha", f.bot.id)!
+  expect(() => f.store.beginDeletion(f.bot.id, f.bot.version)).toThrow("仍绑定项目")
+  const firstThread = f.store.ensureProjectMainThread("alpha", () => {}).mainThreadId
+  expect(f.store.setProjectConfig("alpha", second.id)).toMatchObject({ spaceId: config.spaceId, mainThreadId: null })
+  expect(f.store.ensureProjectMainThread("alpha", () => {}).mainThreadId).not.toBe(firstThread)
+  expect(f.store.setProjectConfig("alpha", null)).toBeNull()
+  expect(f.store.setProjectConfig("alpha", f.bot.id)?.spaceId).toBe(config.spaceId)
+  expect(f.store.ensureProjectMainThread("alpha", () => {}).mainThreadId).toBe(firstThread)
+  f.store.insertBoardDraft({ requestKey: "history", projectId: "alpha", title: "交付", goal: "核对交付" })
+  expect(() => f.store.setProjectConfig("alpha", second.id)).toThrow("任务历史")
+  f.db.run("UPDATE bot_spaces SET default_bot_id=NULL WHERE id=?", [config.spaceId])
+  expect(() => f.store.beginDeletion(f.bot.id, f.bot.version)).toThrow("任务历史")
 })
 
 it("S06 恢复投影中断与丢失的浏览器接管，保留发布与已暂挂的补修", () => {

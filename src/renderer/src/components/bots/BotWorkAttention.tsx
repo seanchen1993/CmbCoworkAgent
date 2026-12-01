@@ -1,6 +1,6 @@
 import { ArrowUpRight } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import { botWorkBrowserScope, type BotWorkSummary } from "../../../../shared/bots/work"
+import { botWorkBrowserScope, type BotWorkSummary, type BotWorkInteraction } from "../../../../shared/bots/work"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { botWorkStatus } from "@/lib/bot-work-status"
 
@@ -8,16 +8,24 @@ import { botWorkStatus } from "@/lib/bot-work-status"
 export function BotWorkAttention({
   client,
   works,
+  interactions = [],
   onWork
 }: {
   client: BotClient
   works: BotWorkSummary[]
+  interactions?: readonly BotWorkInteraction[]
   onWork(id: string): void
 }) {
+  const covered = new Set(interactions.map(item => `${item.workId}:${item.kind}`))
   const waiting = works.filter(
     (work) =>
       work.state !== "completed" &&
-      (work.execution?.waitingFor.length ||
+      (work.execution?.waitingFor.some(wait => {
+        if (wait.kind === "user_input") return !covered.has(`${work.id}:question`)
+        if (wait.kind === "approval") return !covered.has(`${work.id}:approval`)
+        if (wait.kind === "interaction") return !covered.has(`${work.id}:question`) && !covered.has(`${work.id}:approval`)
+        return true
+      }) ||
         ["failed", "interrupted", "outcome_unknown"].includes(work.execution?.phase ?? ""))
   )
   if (!waiting.length) return null

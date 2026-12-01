@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { realpathSync, symlinkSync, unlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
@@ -13,6 +13,8 @@ import {
   HARNESS_CONFIG_CACHE_MAX_ENTRIES,
   HARNESS_PROJECT_STORE_MAX_BYTES,
   HARNESS_PROJECT_STORE_MAX_PROJECTS,
+  readBotProjectPage,
+  findBotProjectDirectory,
   readHarnessCatalogPage,
   readHarnessDialogTips,
   readHarnessProjectContexts,
@@ -111,6 +113,46 @@ async function makeCatalog(size: number): Promise<{ projects: string; plugins: s
 }
 
 describe("Harness catalog reader", () => {
+  it("pages all eligible choices, searches beyond the first page and rechecks adapter compatibility", async () => {
+    const paths = await makeCatalog(100)
+    const page = (input: Partial<Parameters<typeof readBotProjectPage>[2]> = {}) =>
+      readBotProjectPage(paths.projects, paths.plugins, { limit: 24, initialIds: [], ...input })
+    const first = page({ initialIds: ["project-99", "gone"] })
+    expect(first.items).toHaveLength(24)
+    expect(first.total).toBe(81)
+    expect(first.items.slice(0, 2).map(row => row.id).sort()).toEqual(["gone", "project-99"])
+    expect(page({ query: "P99" }).items.map(row => row.id)).toEqual(["project-99"])
+    expect(page({ ids: [], initialIds: undefined }).items).toEqual([])
+    expect(page({ ids: ["project-99"], query: "System 99", initialIds: undefined }).items[0]?.id).toBe("project-99")
+    const config = join(JSON.parse(readFileSync(paths.plugins, "utf8"))[0].path, "board_core", "board_config.json")
+    writeFileSync(config, '{"apiVersion":99}')
+    expect(page().matched).toBe(0)
+    expect(page({ initialIds: ["project-99"] }).items[0]?.unavailable).toBe(true)
+  })
+
+  it("rechecks ordinary roots replaced by links, link retargets, nested roots and archived registrations", async () => {
+    const paths = await makeCatalog(3)
+    const root = realpathSync(join(paths.projects, ".."))
+    const a = join(root, "p-1"), b = join(root, "p-2")
+    const outside = join(root, "outside")
+    for (const path of [a, b, outside]) mkdirSync(path)
+    const find = (path: string) => findBotProjectDirectory(paths.projects, path)
+    expect((await find(a))?.projectId).toBe("project-1")
+    rmSync(a, { recursive: true })
+    symlinkSync(outside, a, "dir")
+    expect((await find(outside))?.projectId).toBe("project-1")
+    unlinkSync(a)
+    symlinkSync(b, a, "dir")
+    expect(await find(outside)).toBeUndefined()
+    await expect(find(b)).rejects.toThrow("多个登记项目")
+    const store = JSON.parse(readFileSync(paths.projects, "utf8"))
+    store.projects = store.projects.filter((row: {projectId: string}) => row.projectId !== "project-1")
+    store.projects[1].lifecycle.status = "archived"
+    writeFileSync(paths.projects, JSON.stringify(store))
+    await expect(find(b)).rejects.toThrow("已归档")
+    await expect(find(root)).rejects.toThrow("包含项目")
+  })
+
   it.each(["owner", "whitelist"] as const)("preserves %s source access in project contexts", async (access) => {
     const paths = await makeCatalog(1)
     const plugins = JSON.parse(readFileSync(paths.plugins, "utf8"))

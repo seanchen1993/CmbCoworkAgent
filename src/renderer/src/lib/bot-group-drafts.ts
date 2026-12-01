@@ -217,6 +217,25 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
       ...(sentMentions.length ? { mentions: sentMentions } : {})
     }
   }
+  return deliverGroupDraft(key, draft, request, () => client.sendGroup(input))
+}
+
+/** Scoped binding IDs keep desktop posts and their retry receipts in the audience that owns them. */
+export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string): Promise<void> {
+  const send = client.im?.sendConversation
+  const key = groupDraftKey(client.hostId, bindingId)
+  const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
+  const text = draft.text.trim()
+  if (!send || !text || draft.sending) return
+  const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
+    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision
+  }
+  return deliverGroupDraft(key, draft, request, () => send(botId, bindingId, request.id, request.text))
+}
+
+async function deliverGroupDraft(
+  key: string, draft: GroupDraft, request: NonNullable<GroupDraft["request"]>, send: () => Promise<unknown>
+): Promise<void> {
   const pending = persistDraft(key, { ...draft, request, sending: true, error: null })
   if (pending.storageError) {
     pending.sending = false
@@ -226,7 +245,7 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
   if (pending.storageError) return
   let error: string | null = null
   try {
-    await client.sendGroup(input)
+    await send()
   } catch (cause) {
     error = botErrorMessage(cause, "发送失败，请重试。")
   }

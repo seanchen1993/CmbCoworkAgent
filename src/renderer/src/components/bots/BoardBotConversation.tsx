@@ -5,22 +5,26 @@ import { botWorkClient } from "@/lib/bot-work-client"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem } from "../../../../shared/bots/work"
 import { BotAvatar } from "./BotAvatar"
+import { ConversationTaskTrail, returnToBotTask } from "./ConversationTaskControls"
 import { BotConversation } from "./BotConversation"
 import { useBots } from "./use-bots"
 import { projectConversationSelection, useBotViewStore, DEFAULT_BOT_VIEW, type BotConversationDestination } from "./view-store"
 import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
 
-export function BoardBotConversation({ client, destination, onOpenWork }: {
+export function BoardBotConversation({ client, destination, onOpenWork, onReturn, returnLabel }: {
   client: BotClient
   destination: BotConversationDestination
   onOpenWork(destination: BotConversationDestination): void
+  onReturn?: () => void
+  returnLabel?: string
 }) {
   const { snapshot, error: snapshotError, retry } = useBots(client)
+  const hasReturnTarget = useBotViewStore(state => Boolean(state.hosts[client.hostId]?.returnTarget))
   const projectId = destination.kind === "project" ? destination.projectId : undefined
   const workId = destination.kind === "work" ? destination.workId : undefined
   const config = useProjectBotConfig(client, projectId)
   const configuredBotId = config.value?.defaultBotId
-  const [thread, setThread] = useState<{ projectId: string; botId: string; threadId: string }>()
+  const [thread, setThread] = useState<{ projectId: string; spaceId: string; botId: string; threadId: string }>()
   const [threadError, setThreadError] = useState<{ botId: string; message: string }>()
   const [attempt, setAttempt] = useState(0)
   const workBotId = destination.kind === "work" ? destination.botId : undefined
@@ -39,7 +43,7 @@ export function BoardBotConversation({ client, destination, onOpenWork }: {
       if (disposed) return
       if (next.defaultBotId !== configuredBotId || !next.mainThreadId)
         throw new Error("项目负责 Bot 已变化，请重新打开项目对话。")
-      setThread({ projectId, botId: configuredBotId, threadId: next.mainThreadId })
+      setThread({ projectId, spaceId: next.spaceId, botId: configuredBotId, threadId: next.mainThreadId })
       setThreadError(undefined)
       const store = useBotViewStore.getState()
       store.update(client.hostId, projectConversationSelection(store.hosts[client.hostId] ?? DEFAULT_BOT_VIEW,
@@ -66,6 +70,7 @@ export function BoardBotConversation({ client, destination, onOpenWork }: {
   if (error || !threadId || !bot || !snapshot) {
     return (
       <div className="bot-empty" role={error ? "alert" : "status"}>
+        {onReturn && <Button size="sm" variant="ghost" onClick={onReturn}>← {returnLabel}</Button>}
         <p>{error || "正在打开对话…"}</p>
         {error && <Button size="sm" variant="outline" onClick={() => {
           work.refresh()
@@ -77,13 +82,28 @@ export function BoardBotConversation({ client, destination, onOpenWork }: {
       </div>
     )
   }
+  const groupId = item?.threadContext?.groupScopeId ?? item?.source?.bindingId
+  const imConversation = groupId ? snapshot.imConversations?.find(conversation =>
+    conversation.groupScopeId === groupId || conversation.bindingId === groupId) : undefined
   return (
     <main className="bots-workspace min-h-0 flex-col">
-      <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
-        <BotAvatar color={bot.color} shape={bot.shape} size={28} />
-        <h1 className="min-w-0 truncate text-sm font-medium">{item?.title ?? "项目主会话"}</h1>
-        <span className="truncate text-xs text-muted-foreground">{bot.name}</span>
-      </header>
+      {item ? (
+        <div className="@container shrink-0 border-b border-border/60 text-muted-foreground" data-bot-task-header="">
+          <ConversationTaskTrail work={item} bot={bot} group={Boolean(item.source)}
+            originName={item.workspace?.kind === "project" ? item.workspace.projectName : bot.name}
+            backLabel={hasReturnTarget && returnLabel ? returnLabel : "返回原对话"}
+            onBack={(hasReturnTarget ? onReturn : undefined) ?? (() => {
+              if (item.projectId) onOpenWork({ kind: "project", projectId: item.projectId })
+              else returnToBotTask({ bot, work: item, workspacePath: item.workspace?.path ?? "", imConversation })
+            })} />
+        </div>
+      ) : (
+        <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
+          <BotAvatar color={bot.color} shape={bot.shape} size={28} />
+          <h1 className="min-w-0 truncate text-sm font-medium">项目主会话</h1>
+          <span className="truncate text-xs text-muted-foreground">{bot.name}</span>
+        </header>
+      )}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <BotConversation key={threadId} bot={bot} work={item} projectConversation={project}
           client={conversationClient} workRevision={snapshot.revision} bots={snapshot.bots}

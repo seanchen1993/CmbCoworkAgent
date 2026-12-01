@@ -75,7 +75,7 @@ describe("任务看板交互", () => {
     mocks.pendingQuestion = question
     try {
       const markup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
-        client, work: boardWork({ projectId, audienceKey: projectId ? `project:${projectId}` : "desktop",
+        client, work: boardWork({ projectId, spaceId: projectId ? "space-a" : null, entityType: projectId ? "harness_project" : null, entityId: projectId, audienceKey: projectId ? "space:space-a" : "desktop",
           boardStatus: "blocked", blockedInfo: { kind: "user_input", requestId: "rq-1", reason: "等待确认检查范围", sinceAt: 1000 } }),
         onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
       }))
@@ -106,7 +106,7 @@ describe("任务看板交互", () => {
     const comment = vi.fn<BotBoardClient["comment"]>(async () => boardWork({
       boardStatus: "blocked", blockedInfo: { kind: "user_input", requestId: "rq-1", reason: "等待回答", sinceAt: 1000 }
     }))
-    const work = boardWork({ projectId: "project-a", audienceKey: "project:project-a" })
+    const work = boardWork({ projectId: "project-a", spaceId: "space-a", entityType: "harness_project", entityId: "project-a", audienceKey: "space:space-a" })
     const current = { board: { answerQuestion, comment } } as unknown as BotClient
     const operation = { workId: work.id, expectedVersion: work.version, operationId: "comment-1" }
     const answer = (response: UserInputResponse) =>

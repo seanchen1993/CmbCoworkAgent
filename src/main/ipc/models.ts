@@ -18,6 +18,7 @@ import { execFile, spawn } from "child_process"
 import { promisify } from "util"
 import { getWindowsSandboxMode } from "../storage"
 import { workflowRunManager } from "../agent/workflow/run-manager"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ModelConfig, Provider, WorkspaceSetParams, WorkspaceLoadParams } from "../types"
 import { isModelAvailable, isModelSelectable } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
@@ -6185,11 +6186,16 @@ export function registerModelHandlers(
         filePaths?: string[]
         options?: GitPanelOperationOptions & {
           agentInitiated?: boolean
+          approvalRequestId?: string
           commitBindingVersion?: string
           commitPreviewRevision?: string
         }
       }
     ) => {
+      const claim = options?.agentInitiated
+        ? approvalDecisionBroker.claimGitCommit(threadId, options.approvalRequestId ?? "")
+        : null
+      if (options?.agentInitiated && !claim) return { success: false, error: "这次提交请求已关闭或正在处理。" }
       const preparation = prepareGitPanelWrite(options?.panelRepository ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
       try {
@@ -6299,6 +6305,7 @@ export function registerModelHandlers(
         ) {
           return { success: false, error: "已选文件的提交范围已变化，请刷新后重新选择" }
         }
+        if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
         const adoptionCaptureTimeMs = Date.now()
         let branch: string | null
         let commitSha: string
@@ -6315,7 +6322,7 @@ export function registerModelHandlers(
                 () => true,
                 () => false
               ),
-            canPublish: () => readCurrentTaskCommitBinding(threadId)?.version === version,
+            canPublish: () => (!claim || claim.isCurrent()) && readCurrentTaskCommitBinding(threadId)?.version === version,
             onPrepared: async (candidate) => {
               if (candidate.parent !== preview.parent || candidate.branch !== preview.branch) {
                 throw new Error("预览的提交分支已变化，请刷新后重试")
@@ -6402,6 +6409,7 @@ export function registerModelHandlers(
           warning = result.warning
         } else {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
+          if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
           await stageFilesForCommit(worktreePath, filesToCommit)
           if (Array.isArray(filePaths) && filePaths.length > 0) {
             await runGitWithLiteralPathspecs(worktreePath, ["commit", "-m", message], filesToCommit)
@@ -6412,6 +6420,7 @@ export function registerModelHandlers(
             await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")
           ).trim()
         }
+        claim?.complete(message)
         // The commit has already succeeded. Failures below must not invite a second commit.
         try {
           await recordPublishedTaskCommit(
@@ -6456,6 +6465,7 @@ export function registerModelHandlers(
         )
         return { success: false, error: e instanceof Error ? e.message : "提交失败" }
       } finally {
+        claim?.release()
         releaseWrite?.()
         preparation.dispose()
       }

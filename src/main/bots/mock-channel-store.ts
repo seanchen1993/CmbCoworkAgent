@@ -1,5 +1,6 @@
+import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody } from "../../shared/bots/im-channel"
 import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
-import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
+import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createHash, randomUUID } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type { BotStore } from "./store"
@@ -170,7 +171,8 @@ export class BotMockChannelStore {
     return (source.transport ?? "mock") === this.transport
   }
   private rows(sql: string, args: readonly unknown[] = []): Record<string, unknown>[] {
-    const q = this.db.prepare(this.sql(sql), args),
+    const readSql = this.sql(sql)
+    const q = this.db.prepare(this.transport === "im" && /^\s*SELECT/i.test(sql) ? readSql.replaceAll("bot_im_conversations", "bot_im_context_conversations") : readSql, args),
       rows: Record<string, unknown>[] = []
     try {
       while (q.step()) rows.push(q.getAsObject())
@@ -463,9 +465,10 @@ export class BotMockChannelStore {
       return source
     }
     if (source.desktopWorkId !== undefined) {
+      const scope = this.owner.contexts.forBinding(botId,source.bindingId)?.groupScopeId
       const receipt = this.rows(
         `SELECT source_json FROM bot_work_items WHERE id=? AND bot_id=? AND parent_thread_id=? AND audience_key=?`,
-        [source.desktopWorkId, botId, convo.thread_id, source.audienceKey]
+        [source.desktopWorkId, botId, convo.thread_id, scope ? `im:${scope}` : source.audienceKey]
       )[0]
       const saved = receipt?.source_json && parseBotMockSource(JSON.parse(String(receipt.source_json)))
       if (binding.kind !== "group" || !saved || JSON.stringify(saved) !== JSON.stringify(source))
@@ -495,7 +498,7 @@ export class BotMockChannelStore {
     if (!task.mockSource) {
       if (
         task.origin.kind === "mock" ||
-        (task.workId && this.owner.getWork(task.botId, task.workId).source)
+        (task.workId && this.owner.getWork(task.botId, task.workId).source && !task.threadContext?.groupScopeId)
       )
         throw new BotError("CONFLICT", "模拟来源证明缺失")
       return undefined
@@ -517,7 +520,7 @@ export class BotMockChannelStore {
     if (this.isContinuation(task)) {
       if (task.workId) {
         const work = this.owner.getWork(task.botId, task.workId)
-        if (work.threadId !== task.threadId || work.audienceKey !== source.audienceKey)
+        if (work.threadId !== task.threadId || work.audienceKey !== (task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : source.audienceKey))
           throw new BotError("CONFLICT", "后台任务与原受众不一致")
       }
       const threadInitialized = task.workId
@@ -538,8 +541,10 @@ export class BotMockChannelStore {
           task.origin.kind !== "mock" &&
           task.origin.kind !== "work" && !(task.origin.kind === "schedule" && !task.origin.sourceTaskId &&
             this.rows("SELECT 1 FROM bot_im_local_execution WHERE task_id=?", [task.id]).length)) ||
-        work.audienceKey !== source.audienceKey ||
-        (source.personal
+        work.audienceKey !== (task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : source.audienceKey) ||
+        (work.threadContext?.groupScopeId
+          ? this.owner.contexts.get(work.botId,this.thread(source))?.groupScopeId !== work.threadContext.groupScopeId
+          : source.personal
           ? Boolean(work.source)
           : !work.source ||
             work.source.bindingId !== source.bindingId ||
@@ -762,7 +767,7 @@ export class BotMockChannelStore {
       return receipt
     })
   }
-  publishHandoff(task: BotTask, text: string): void {
+  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "handoff"): void {
     const source = task.mockSource
     if (this.transport !== "im" || !source?.desktopMessageId)
       throw new BotError("CONFLICT", "群交办来源缺失")
@@ -777,10 +782,10 @@ export class BotMockChannelStore {
         source.conversationId,
         `app-${task.id}`,
         task.id,
-        text,
+        kind === "app_message" ? APP_GROUP_MESSAGE_PREFIX + text : text,
         "pending",
         this.now(),
-        "handoff"
+        kind
       ]
     )
     this.changed()
@@ -927,14 +932,14 @@ export class BotMockChannelStore {
     // An unknown receipt must retain its original delivery identity, not be resent.
     const pendingFiles = files?.map((file, index) => ({ file, callId: review?.callIds[index] }))
       .filter(({ file }) => !review?.previousFiles.some(previous => {
-        if (JSON.stringify(previous.file) !== JSON.stringify(file)) return false
+        if (!sameBotDeliveredFile(previous.file, file)) return false
         const row = this.rows(`SELECT files_json FROM bot_mock_outbox WHERE id=? AND bot_id=?
           AND binding_id=? AND grant_version=? AND conversation_id=?
           AND state IN ('pending','sending','accepted','sent','unknown')
           AND file_delivery_id IS NOT NULL`,
           [previous.outboxId, task.botId, binding.id, binding.grantVersion, String(convo.id)])[0]
         const delivered = row && parseBotFileDelivery(row.files_json)
-        return delivered?.length === 1 && JSON.stringify(delivered[0]) === JSON.stringify(file)
+        return delivered?.length === 1 && sameBotDeliveredFile(delivered[0], file)
       }))
     if (review) {
       // The publication is already acknowledged in the caller's transaction.
@@ -1086,15 +1091,17 @@ ${help.instruction.slice(0, 500)}
     )
     // A resumed review can retry a known failed delivery. The original card
     // must show that latest attempt, not offer a retry for its superseded one.
-    const latest = new Map<string, Record<string, unknown>>()
-    for (const row of rows) {
-      if (!String(row.delivery_kind).startsWith("file:legacy:")) continue
-      const key = String(row.files_json)
-      if (Number(latest.get(key)?.insertion_order ?? -1) < Number(row.insertion_order)) latest.set(key, row)
-    }
-    return rows.filter(row => !String(row.delivery_kind).startsWith("file:legacy:") || latest.get(String(row.files_json)) === row)
-      .map((row) => this.fileStatus(row))
-      .filter((row): row is BotFileDeliveryStatus => Boolean(row))
+    const latest = new Map<string, number>()
+    const attempts = rows.flatMap(row => {
+      const status = this.fileStatus(row)
+      if (!status) return []
+      // fileStatus parses legacy and current JSON into the same field order.
+      const key = String(row.delivery_kind).startsWith("file:legacy:") ? JSON.stringify(status.file) : status.id
+      const order = Number(row.insertion_order)
+      latest.set(key, Math.max(latest.get(key) ?? -1, order))
+      return [{ key, order, status }]
+    })
+    return attempts.filter(item => latest.get(item.key) === item.order).map(item => item.status)
   }
   private retrying(row: Record<string, unknown>): boolean {
     return (row.state === "pending" || row.state === "sending") &&
@@ -1227,6 +1234,7 @@ ${help.instruction.slice(0, 500)}
       conversationId: String(row.conversation_id),
       replyToMessageId: String(row.reply_to_message_id),
       sourceTaskId: String(row.source_task_id),
+      ...(row.delivery_kind === "app_message" ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
       ...(row.file_delivery_id
         ? {
@@ -1392,13 +1400,14 @@ ${help.instruction.slice(0, 500)}
       `SELECT * FROM (
         SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
-        UNION ALL SELECT * FROM (SELECT id,'bot',text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
+        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind='app_message' THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
       ) ORDER BY created_at DESC,id DESC LIMIT 41`,
       [bindingId, time, time, key, bindingId, time, time, key]
     )
     const items: BotMockFeedEntry[] = rows.slice(0, 40).map((row) => ({
       id: String(row.id),
-      kind: row.kind as "user" | "bot",
+      kind: row.kind === "app" ? "user" : row.kind as "user" | "bot",
+      ...(row.kind === "app" ? { fromApp: true as const } : {}),
       ...(row.files_json
         ? {
             files: parseBotFileDelivery(row.files_json) ?? [],
@@ -1406,8 +1415,8 @@ ${help.instruction.slice(0, 500)}
             delivery: this.fileStatus(row)
           }
         : {}),
-      text: String(row.text),
-      senderId: String(row.sender),
+      text: row.kind === "app" ? appGroupMessageBody(String(row.text)) : String(row.text),
+      senderId: row.kind === "app" ? "App" : String(row.sender),
       replyToMessageId: row.reply == null ? null : String(row.reply),
       state: row.state as BotMockFeedEntry["state"],
       ...(this.retrying(row) ? { retrying: true } : {}),

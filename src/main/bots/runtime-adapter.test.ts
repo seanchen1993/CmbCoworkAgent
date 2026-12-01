@@ -34,9 +34,10 @@ import type { BotMockExecution } from "../../shared/bots/mock-channel"
 import type { BotImBinding } from "../../shared/bots/im-channel"
 import type { BotImGatewayClient } from "../services/im/bot-channel-service"
 import type { BotFileCaptureReceipt, BotPeerDeliveryFiles, BotSelectedLocalFile } from "./tools"
-import type { UserInputRequest } from "../types"
+import type { ApprovalRequest, UserInputRequest } from "../types"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { LocalThreadRunLease } from "../agent/thread-run-lease"
-import { botContinuationMessageId, type BotStoppedTaskContext } from "./continuation"
+import { botContinuationMessageId, canSteerBotTask, type BotStoppedTaskContext } from "./continuation"
 import { inputAttachmentHash } from "./input-files"
 import { botAttachmentReceiptKey } from "./attachment-storage"
 import type { BotHistoricalDeliveryReference } from "./delivery-receipt"
@@ -96,6 +97,8 @@ const fixture = vi.hoisted(() => ({
   release: vi.fn(),
   summary: vi.fn(),
   preparedInput: vi.fn(),
+  workStatusContext: vi.fn(() => ({ items: [], hasMore: false })),
+  workRecall: vi.fn(),
   beginInputPreparation: vi.fn(),
   armResultReview: vi.fn(() => true),
   resultReviewActive: vi.fn(() => false),
@@ -145,7 +148,7 @@ const fixture = vi.hoisted(() => ({
   workInputContext: vi.fn(() => ({ messages: [{ index: 0, id: "original", role: "user", text: "Only inspect; never modify files.", offset: 0, length: 33 }], totalMessages: 1 })),
   stoppedTasks: vi.fn<() => BotStoppedTaskContext[]>(() => []),
   checkpointTuple: vi.fn(),
-  workTools: vi.fn<(...args: unknown[]) => string[]>(() => ["works"]),
+  workTools: vi.fn<(...args: unknown[]) => Array<string | {name: string}>>(() => ["works"]),
   profileTools: vi.fn<(...args: unknown[]) => string[]>(() => ["own-profile"]),
   cancelWorkers: vi.fn(),
   waitWorkers: vi.fn(),
@@ -406,6 +409,7 @@ function port(
         imGateway,
         projectConfigForThread,
         imChannel: { openingReply: fixture.imOpening },
+        spaceProjectIds: () => ["alpha"],
         browserHelpNotice: fixture.browserHelpNotice,
         getBot: fixture.getBot,
         getGroupReference: fixture.groupReference,
@@ -445,7 +449,8 @@ function port(
         continuationCommandIds: fixture.commandIds,
         stoppedTaskContext: fixture.stoppedTasks,
         associatedWorks: () => ({ items: [], hasMore: false }),
-        workStatusContext: () => ({ items: [], hasMore: false }),
+        workStatusContext: fixture.workStatusContext,
+        workRecall: fixture.workRecall,
         workInputContext: fixture.workInputContext,
         publishImFiles: fixture.publishImFiles,
         publishGroupFiles: fixture.publishFiles,
@@ -475,6 +480,8 @@ function metadata(groupId?: string) {
 beforeEach(() => {
   fixture.resultContext.mockReset()
   fixture.commitResult.mockReset()
+  fixture.workStatusContext.mockReset().mockReturnValue({ items: [], hasMore: false })
+  fixture.workRecall.mockReset()
   vi.clearAllMocks()
   fixture.browserInputPath.mockReset().mockResolvedValue(undefined)
   fixture.publishFiles.mockReset().mockImplementation((taskId, _callId, _files, _content, prepare) => {
@@ -577,6 +584,41 @@ beforeEach(() => {
   )
 })
 describe("Bot Runtime integration", () => {
+  it("retains the shared main workspace and scopes the owner's runtime to group memory and task tools", async () => {
+    const scope = {
+      threadId: bot.threadId,
+      revision: 1,
+      groupScopeId: "im-original",
+      nativeConversationId: "native-group",
+      mode: "reuse_bot_thread" as const
+    }
+    const { createBotWorkTools } =
+      await vi.importActual<typeof import("./work-tools")>("./work-tools")
+    fixture.workTools.mockImplementationOnce((...args) =>
+      createBotWorkTools(...(args as Parameters<typeof createBotWorkTools>))
+    )
+    const current = { ...task, threadContext: scope }
+    expect(prepareBotThread(bot, current)).toBe(metadata().workspacePath)
+    const lease = port().acquire(bot, current)!
+    try {
+      await lease.execute(new AbortController().signal, vi.fn())
+      const options = fixture.start.mock.calls[0][2]
+      expect(options.remotePolicy).toMatchObject({
+        sharedTaskContext: true,
+        disableMemoryInjection: true
+      })
+      expect(options.remotePolicy?.allowedToolNames).toContain("bot_work_create")
+      expect(options.remotePolicy?.allowedToolNames).not.toContain("bot_thread_read")
+      expect(options.remotePolicy?.allowedToolNames).not.toContain("read_file")
+      expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: "im-original" })
+    } finally {
+      lease.release()
+    }
+    fixture.thread.mockReturnValue({
+      metadata: JSON.stringify({ ...metadata(), workspacePath: "/unrelated" })
+    })
+    expect(() => prepareBotThread(bot, current)).toThrow(/目录/)
+  })
   it("activates only the host-resolved work skill in the worker's own runtime", async () => {
     const skill = { name: "review", path: "/synthetic/skills/review/SKILL.md" }
     fixture.workInputContext.mockReturnValueOnce({ messages: [], totalMessages: 1, explicitSkill: skill } as any)
@@ -687,6 +729,7 @@ describe("Bot Runtime integration", () => {
 
   it("records admitted work schedule input without treating Goal continuation as new scope", async () => {
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "schedule-work", botId: bot.id, threadId: "schedule-work-thread", parentThreadId: bot.threadId,
       title: "Report", goal: "Original goal", audienceKey: "desktop", state: "active", version: 1,
       threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
@@ -723,6 +766,7 @@ describe("Bot Runtime integration", () => {
   ] as const)("arms eligible desktop input before capturing results (detail=$detail, review=$reviewState, internal Goal=$internalGoal)", async ({ detail, reviewState, internalGoal }) => {
     vi.stubEnv("CMB_BOT_WORK_RESULT_REVIEW", "1")
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "work-review", botId: bot.id, threadId: "work-review-thread", parentThreadId: bot.threadId,
       title: "Report", goal: "Raw request", audienceKey: "desktop", state: "active", version: 1,
       threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
@@ -755,7 +799,7 @@ describe("Bot Runtime integration", () => {
         deliveryScope: { kind: "task", threadId: source.threadId, onwardPublication: "pending_review" },
         deliveryNote: expect.stringContaining("confirms local retention")
       })
-      else expect(receipt).toBeUndefined()
+      else expect(receipt).toMatchObject({ deliveryScope: { kind: "task", threadId: source.threadId, onwardPublication: "retained" } })
       context.onFinalAssistant?.({ messageId: "real-final", finalText: "Report exists" })
       expect(context.shouldRaiseCompletionAttention?.()).toBe(!reviewExpected)
       context.onRunTerminated?.({ outcome: "success", code: "done" })
@@ -771,7 +815,7 @@ describe("Bot Runtime integration", () => {
       if (!reviewExpected) {
         expect(fixture.armResultReview).not.toHaveBeenCalled()
         expect(fixture.recordResultEvidence).not.toHaveBeenCalled()
-        expect(fixture.publishImFiles).toHaveBeenCalledWith(source.id, "delivery", [file])
+        expect(fixture.publishImFiles).not.toHaveBeenCalled()
       } else {
         expect(fixture.armResultReview).toHaveBeenCalledWith(source.id, expect.stringMatching(/^[a-f0-9]{64}$/), true)
         expect(fixture.recordResultEvidence).toHaveBeenCalledWith(source.id, { callId: "delivery", files: [file] })
@@ -787,6 +831,7 @@ describe("Bot Runtime integration", () => {
   it.each(["assistant first", "delivery first"])("joins a formal delivery to its original assistant append frame (%s)", async (order) => {
     vi.stubEnv("CMB_BOT_WORK_RESULT_REVIEW", "1")
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "work-review", botId: bot.id, threadId: "work-review-thread", parentThreadId: bot.threadId,
       title: "Report", goal: "Deliver a report", audienceKey: "desktop", state: "active", version: 1,
       threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
@@ -943,6 +988,7 @@ describe("Bot Runtime integration", () => {
   })
   it.each([undefined, "Accepted brief"])("uses the Bot's accepted brief projection (%s), never the raw task goal", async approved => {
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "accepted-work", botId: bot.id, threadId: "accepted-thread", parentThreadId: bot.threadId,
       title: "Work", goal: "RAW_REPLACED_GOAL", audienceKey: "desktop", state: "active", version: 1,
       threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
@@ -1315,6 +1361,7 @@ describe("Bot Runtime integration", () => {
       senderId: "member"
     }
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "group-work",
       botId: bot.id,
       threadId: "group-work-thread",
@@ -1529,24 +1576,28 @@ describe("Bot Runtime integration", () => {
   it.each(["main", "work"] as const)("keeps project %s turns outside the Bot's personal IM route", async kind => {
     const personalBinding = vi.fn()
     const disconnect = botInteractionRoutes.setTransport(() => true)
-    const mainThreadId = "bot-project-alpha"
+    const mainThreadId = "bot-space-01abcd1234567890"
     const work = kind === "work" ? {
       id: "work", botId: bot.id, threadId: "bot-work-alpha", parentThreadId: mainThreadId,
-      audienceKey: "project:alpha", projectId: "alpha", workspace: { kind: "project", projectId: "alpha",
+      audienceKey: "space:alpha-space", projectId: "alpha", spaceId: "alpha-space", workspace: { kind: "project", projectId: "alpha",
         projectName: "Alpha", path: metadata().workspacePath }, state: "active", title: "Alpha work"
     } as BotWorkItem : undefined
     const threadId = work?.threadId ?? mainThreadId
-    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botProjectId: "alpha",
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botSpaceId: "alpha-space", botSpaceKnowledge: [{ projectId: "alpha", name: "Alpha", description: "", knowledgeBases: [{ id: "kb-a", name: "A" }], unavailableKnowledgeBases: 0 }],
       ...(work ? { botWorkId: work.id, botAudienceKey: work.audienceKey } : {}) }) })
-    const run = { ...task, threadId, projectId: "alpha", ...(work ? { workId: work.id } : {}) }
+    const run = { ...task, threadId, spaceId: "alpha-space", ...(work ? { workId: work.id } : {}) }
     const lease = port(work, undefined, { personalBinding } as unknown as LocalBotHost["imGateway"], undefined,
-      id => id === mainThreadId ? { projectId: "alpha", mainThreadId, defaultBotId: bot.id,
+      id => id === mainThreadId ? { projectId: "alpha", spaceId: "alpha-space", mainThreadId, defaultBotId: bot.id,
         hasTaskHistory: Boolean(work), createdAt: 1, updatedAt: 1 } : null).acquire(bot, run, work)!
     try {
       await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
       expect(personalBinding).not.toHaveBeenCalled()
       expect(botInteractionRoutes.get(threadId)).toBeNull()
-      expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: "project:alpha" })
+      const turn = fixture.start.mock.calls.at(-1)?.[2]
+      expect(turn?.additionalTools?.map(tool => tool.name)).toContain("bot_project_knowledge")
+      expect(turn?.botTurnContext?.text).toContain("kb-a")
+      expect(turn?.extraSystemPrompt).not.toContain("kb-a")
+      expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: "space:alpha-space" })
     } finally {
       lease.release()
       disconnect()
@@ -1559,6 +1610,7 @@ describe("Bot Runtime integration", () => {
       const source = { bindingId: "binding", grantVersion: 1, conversationId: "chat", audienceKey: "mock-chat",
         eventId: "event", messageId: "message", senderId: "sender" }
       const work: BotWorkItem = {
+        spaceId: null, projectId: null,
         id: "work", botId: bot.id, threadId: "bot-work-simulation", parentThreadId: bot.threadId,
         title: "Work", goal: "Check progress", audienceKey: source.audienceKey, source, completionPolicy,
         state: "active", version: 1, threadInitialized: false, createdAt: 1, updatedAt: 1,
@@ -1644,6 +1696,7 @@ describe("Bot Runtime integration", () => {
     { checking: true, accepted: false }
   ])("keeps the personal task scope during IM preparation (checking=$checking, accepted=$accepted)", async ({ checking, accepted }) => {
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "shared-work",
       botId: bot.id,
       threadId: "work-thread",
@@ -1751,6 +1804,7 @@ describe("Bot Runtime integration", () => {
 
   it("reports a linked task result in the main conversation without running tools or importing its workspace", async () => {
     const linked: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "linked",
       botId: bot.id,
       threadId: "existing",
@@ -2016,13 +2070,13 @@ describe("Bot Runtime integration", () => {
         await vi.waitFor(
           () => {
             expect(vi.mocked(client.botFileCommand!).mock.calls.filter(([request]) => request.action === "finish")).toHaveLength(16)
+            expect(client.submitReply).toHaveBeenCalledWith(
+              expect.objectContaining({ conversationKey: binding.conversationKey })
+            )
           },
           { timeout: 3000 }
         )
         expect(Buffer.concat(chunks)).toEqual(Buffer.concat(names.map(() => bytes)))
-        expect(client.submitReply).toHaveBeenCalledWith(
-          expect.objectContaining({ conversationKey: binding.conversationKey })
-        )
         expect(errors).toEqual([])
         expect(fixture.publishFiles).not.toHaveBeenCalled()
         // Repeated polling must not resend an accepted attachment.
@@ -2044,6 +2098,7 @@ describe("Bot Runtime integration", () => {
 
   it("captures verified files from an independent task for its result receipt", async () => {
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "w",
       botId: bot.id,
       threadId: "work-thread",
@@ -2203,6 +2258,7 @@ describe("Bot Runtime integration", () => {
     "resolves the delegating task's %s workspace without mutating its thread",
     async (kind) => {
       const work: BotWorkItem = {
+        spaceId: null, projectId: null,
         id: "sender-work",
         botId: "b",
         threadId: "sender-thread",
@@ -3214,6 +3270,7 @@ describe("Bot Runtime integration", () => {
     "executes exposed native work with its own %s policy, not the parent/global setting",
     async (mode) => {
       const work: BotWorkItem = {
+        spaceId: null, projectId: null,
         id: "native-work", botId: bot.id, threadId: "native-thread", parentThreadId: bot.threadId,
         title: "Task", goal: "Continue", audienceKey: "desktop", state: "active", version: 1,
         threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null,
@@ -3261,6 +3318,7 @@ describe("Bot Runtime integration", () => {
     "preserves linked Thread settings/model and shares the real Bot file lock when applicable (%s)",
     async (workspacePath) => {
       const linked: BotWorkItem = {
+        spaceId: null, projectId: null,
         id: "linked",
         botId: bot.id,
         threadId: "existing",
@@ -3404,6 +3462,7 @@ describe("Bot Runtime integration", () => {
     "executes %s tasks in the pinned directory and refuses metadata rebinding",
     async (kind) => {
       const work: BotWorkItem = {
+        spaceId: null, projectId: null,
         id: "w",
         botId: bot.id,
         threadId: "work-thread",
@@ -5185,6 +5244,31 @@ describe("Bot Runtime integration", () => {
     lease.release()
     expect(fixture.release).toHaveBeenCalledWith("t", "bot", "task")
   })
+  it("passes named matches in the current Bot turn only after input admission", async () => {
+    const { formatBotMessageReply } = await import("../../shared/bots/message-reply")
+    const reply = { id: "earlier-result", ordinal: 1, role: "assistant" as const, text: "旧的采购任务" }
+    const authored = "继续支付对账"
+    const message = formatBotMessageReply(authored, reply)
+    fixture.workStatusContext.mockReturnValue({ items: [], hasMore: true })
+    fixture.workRecall.mockReturnValue({ items: [{ workId: "old-only", title: "支付对账" }], hasMore: false })
+    fixture.start.mockImplementation(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      expect(fixture.workRecall).not.toHaveBeenCalled()
+      expect(context.extraSystemPrompt).not.toContain("old-only")
+      const dynamic = context.onUserPromptPrepared!(message)
+      expect(dynamic?.extraSystemPrompt).toContain("old-only")
+      expect(fixture.workRecall).toHaveBeenLastCalledWith(task.id, authored)
+      context.onUserPromptPrepared!("改完的新请求")
+      expect(fixture.workRecall).toHaveBeenLastCalledWith(task.id, "改完的新请求")
+      context.onUserPromptPrepared!("自动续跑", { internalGoalInput: true })
+      expect(fixture.workRecall).toHaveBeenCalledTimes(2)
+      context.onFinalAssistant?.({ messageId: "reply", finalText: "已找到。" })
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, { ...task, message, origin: { kind: "user", replyTo: reply } })!
+    await lease.execute(new AbortController().signal, vi.fn())
+    lease.release()
+  })
   it.each([false, true])(
     "keeps host-verified quoted history out of user evidence: %s",
     async (verified) => {
@@ -5477,6 +5561,7 @@ describe("Bot Runtime integration", () => {
       eventId: "event", messageId: "message", senderId: "sender"
     }
     const work: BotWorkItem = {
+      spaceId: null, projectId: null,
       id: "project-work", botId: bot.id, threadId: "project-thread", parentThreadId: bot.threadId,
       title: "Report", goal: "Use the earlier report", audienceKey: mockSource?.audienceKey ?? "desktop", state: "active", version: 1,
       threadInitialized: !isolated, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
@@ -5628,6 +5713,7 @@ describe("Bot Runtime integration", () => {
       await symlink(legacy.attachmentPath, join(workspace, "unverified.csv"), "file")
       await writeFile(filePath, "name\nnew\n")
       const work: BotWorkItem = {
+        spaceId: null, projectId: null,
         id: "project-work", botId: bot.id, threadId: "project-thread", parentThreadId: bot.threadId,
         title: "Report", goal: "Upload the verified result", audienceKey: "desktop", state: "active", version: 1,
         threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
@@ -5931,6 +6017,53 @@ describe("Bot steering uses the original runtime", () => {
       )
     }
   )
+  it.each(["before", "after", "withdrawn", "answered"] as const)(
+    "only skips the first welcome question for a still-queued message (%s)",
+    async (timing) => {
+      const intro: BotTask = { ...task, origin: { kind: "introduction" } }
+      const lease = port().acquire(bot, intro)!
+      let pending = true
+      const interrupt = vi.fn(() => true)
+      fixture.start.mockImplementationOnce(async (_request, _delivery, context) => {
+        const publish = fixture.subscribeQuestion.mock.calls[0][0]
+        const wait = { id: "welcome-wait", kind: "user_input" as const, threadId: task.threadId }
+        await context.interactionWaitHooks!.onWaitStart(wait)
+        if (timing === "before" || timing === "withdrawn") {
+          expect(lease.skipIntroductionQuestion!(() => pending)).toBe(true)
+          expect(fixture.answerQuestion).not.toHaveBeenCalled()
+        }
+        if (timing === "withdrawn") pending = false
+
+        fixture.pendingQuestion.mockReturnValue(question)
+        publish(question)
+        if (timing === "after") expect(lease.skipIntroductionQuestion!(() => pending)).toBe(true)
+        await context.interactionWaitHooks!.onWaitEnd(wait)
+        const skipped = timing === "before" || timing === "after"
+        if (skipped) {
+          expect(fixture.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+            { requestId: question.requestId, answers: {}, ignored: true },
+            { notifyRenderer: true, reason: "已发送消息，跳过开始引导。" }
+          )
+        } else {
+          const nextQuestion = { ...question, requestId: "follow-up" }
+          fixture.pendingQuestion.mockReturnValue(nextQuestion)
+          publish(nextQuestion)
+          expect(lease.skipIntroductionQuestion!(() => true)).toBe(false)
+          expect(fixture.answerQuestion).not.toHaveBeenCalled()
+        }
+        context.onModelRequestState!(interrupt)
+        expect(interrupt).toHaveBeenCalledTimes(skipped ? 1 : 0)
+        context.onRunTerminated?.({ outcome: "success", code: "normal" })
+        return { completion: Promise.resolve() }
+      })
+
+      expect((await lease.execute(new AbortController().signal, vi.fn())).state).toBe(
+        timing === "before" || timing === "after" ? "superseded" : "completed"
+      )
+      lease.release()
+      expect(fixture.unsubscribeQuestion).toHaveBeenCalledOnce()
+    }
+  )
   it("keeps forwarded work context queued until the existing question is answered", async () => {
     const source: BotTask = { ...task, workId: "work", origin: { kind: "work", sourceTaskId: "main" } }
     const forwarded = { ...source, id: "forwarded", requestId: "forwarded", message: "Additional context" }
@@ -5945,6 +6078,150 @@ describe("Bot steering uses the original runtime", () => {
     expect(fixture.steer).toHaveBeenCalledOnce()
     expect(fixture.answerQuestion).not.toHaveBeenCalled()
   })
+  it("keeps separate IM event receipts within the same bound work and audience", () => {
+    const group = {
+      transport: "im" as const,
+      bindingId: "binding",
+      conversationId: "room",
+      grantVersion: 2,
+      audienceKey: "im:room",
+      eventId: "first",
+      messageId: "m1",
+      senderId: "member"
+    }
+    const source: BotTask = {
+      ...task,
+      workId: "work",
+      mockSource: group,
+      origin: { kind: "work", sourceTaskId: "main" }
+    }
+    const next: BotTask = {
+      ...source,
+      id: "next",
+      origin: { kind: "work", sourceTaskId: "main", dispatch: "follow_up" },
+      mockSource: { ...group, eventId: "second", messageId: "m2" }
+    }
+    expect(canSteerBotTask(source, next)).toBe(true)
+    for (const change of [
+      { bindingId: "other" },
+      { grantVersion: 3 },
+      { conversationId: "other" },
+      { audienceKey: "im:other" },
+      { personal: true as const },
+      { transport: undefined }
+    ]) {
+      expect(canSteerBotTask(source, { ...next, mockSource: { ...group, ...change } })).toBe(false)
+    }
+    expect(canSteerBotTask(source, { ...next, mockSource: undefined })).toBe(false)
+    expect(canSteerBotTask(source, { ...next, workId: "other" })).toBe(false)
+  })
+  it.each([
+    "before",
+    "after",
+    "withdrawn",
+    "blocked",
+    "other-work",
+    "repair",
+    "selected-skill"
+  ] as const)(
+    "skips only this run's commit for a still-admitted work instruction (%s)",
+    async (timing) => {
+      const work: BotTask = {
+        ...task,
+        workId: "original",
+        origin: { kind: "work", sourceTaskId: "parent" }
+      }
+      fixture.activeLease.mockReturnValue({
+        threadId: task.threadId,
+        owner: "bot",
+        runId: task.id,
+        acquiredAt: "now"
+      })
+      let context!: AgentRunExecutionContext, finish!: () => void
+      fixture.start.mockImplementationOnce(async (_req, _delivery, ctx) => {
+        context = ctx
+        return {
+          completion: new Promise<void>((done) => {
+            finish = done
+          })
+        }
+      })
+      const lease = port().acquire(bot, work)!
+      const running = lease.execute(new AbortController().signal, vi.fn())
+      const resolve = vi.fn(),
+        other = vi.fn()
+      const commit: ApprovalRequest = {
+        id: "commit",
+        operation: "git_commit",
+        tool_call: { id: "tool", name: "execute", args: {} },
+        allowed_approval_types: ["approve", "reject"],
+        allowed_decisions: ["approve", "reject"],
+        cwd: "work",
+        safety_level: "needs_approval"
+      }
+      try {
+        await vi.waitFor(() => expect(context).toBeDefined())
+        const request = async (req: ApprovalRequest, settle: typeof resolve) => {
+          await context.interactionWaitHooks!.onWaitStart({
+            kind: "approval",
+            threadId: task.threadId,
+            id: req.id
+          })
+          approvalDecisionBroker.register({
+            request: req,
+            runtimeThreadId: task.threadId,
+            threadId: task.threadId,
+            resolve: settle
+          })
+          context.interactionWaitHooks!.onApprovalPending!(req)
+        }
+        const revision: BotTask = {
+          ...work,
+          id: "revision",
+          requestId: "new-input",
+          ...(timing === "other-work" ? { workId: "other" } : {}),
+          origin:
+            timing === "selected-skill"
+              ? {
+                  kind: "user",
+                  explicitSkill: { name: "review", path: "/catalog/review/SKILL.md" }
+                }
+              : {
+                  kind: "work",
+                  sourceTaskId: "parent",
+                  dispatch: timing === "repair" ? "repair" : "follow_up"
+                }
+        }
+        if (timing !== "before" && timing !== "withdrawn") await request(commit, resolve)
+        let allowed = true
+        fixture.steer.mockResolvedValue(
+          timing === "blocked" ? { queued: false, reason: "hook_blocked" } : { queued: true }
+        )
+        await lease.steer!(
+          revision,
+          () => true,
+          () => allowed
+        )
+        if (timing === "withdrawn") allowed = false
+        if (timing === "before" || timing === "withdrawn") await request(commit, resolve)
+        await request({ ...commit, id: "push", operation: "git_push" }, other)
+        if (["before", "after", "selected-skill"].includes(timing)) {
+          expect(resolve).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ type: "reject" })
+          )
+        } else expect(resolve).not.toHaveBeenCalled()
+        expect(other).not.toHaveBeenCalled()
+        if (timing === "selected-skill")
+          expect(fixture.steer.mock.calls[0][0].message.trustedExplicitSkill?.name).toBe("review")
+      } finally {
+        for (const id of ["commit", "push"]) approvalDecisionBroker.unregister(id)
+        context.onRunTerminated?.({ outcome: "success", code: "done" })
+        finish()
+        await running
+        lease.release()
+      }
+    }
+  )
   it("does not dismiss a question opened while a forwarded work input was being prepared", async () => {
     const source: BotTask = { ...task, workId: "work", origin: { kind: "work", sourceTaskId: "main" } }
     fixture.steer.mockImplementationOnce(async () => {
@@ -6718,6 +6995,7 @@ describe("Bot steering uses the original runtime", () => {
         content: addition.message,
         allowTrustedTransportSkillMarker: false,
         botCanDispatch: expect.any(Function),
+        onDiscarded: expect.any(Function),
         beforeInject: expect.any(Function)
       }
     })

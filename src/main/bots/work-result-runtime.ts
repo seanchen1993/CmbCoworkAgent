@@ -11,7 +11,7 @@ import { verifiedWorkResultThread } from "./work-result-thread"
 import { botHistoryMessageBody } from "./work-history"
 import { announceBotResultMessage, persistBotResultMessage, completeBotResultMessage } from "./work-result-publication"
 import { botSnapshotSourceRoot } from "./attachment-storage"
-import { botPublicationLease, RetryableBotWorkPublicationError, normalWorkResultSummary, hasWorkCommandOutput, workResultMoreAttachmentsLabel, workResultServiceReadAllowance, type BotWorkResultCommandReference, type BotWorkResultAttachmentReference } from "./work-result-settlement"
+import { BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT, botPublicationLease, RetryableBotWorkPublicationError, normalWorkResultSummary, hasWorkCommandOutput, workResultMoreAttachmentsLabel, workResultServiceReadAllowance, type BotWorkResultCommandReference, type BotWorkResultAttachmentReference } from "./work-result-settlement"
 import { isBinaryExtension } from "../ipc/plugin-file-gates"
 
 const MAX_RESULT_TEXT_RECORDS = 3
@@ -151,6 +151,23 @@ export function createWorkResultEvidenceAccess(
           }
         }
       }
+      const memberRoots = new Map<string, string>()
+      for (const delivery of context.combinedFiles ?? []) {
+        const owner = delivery.owner
+        try {
+          let root = memberRoots.get(owner.workId)
+          if (!root) {
+            const member = host.getWork(bot.id, owner.workId)
+            const current = verifiedWorkResultThread(member)
+            if (member.threadId !== owner.threadId || current.incarnation !== owner.incarnation) continue
+            root = current.workspacePath
+            memberRoots.set(owner.workId, root)
+          }
+          snapshots.push({ kind: "snapshot", ...delivery, root: botSnapshotSourceRoot(delivery.file, root) })
+        } catch {
+          // A removed or rebound sibling can no longer supply evidence.
+        }
+      }
       for (const command of context.commands) {
         if (!command.result.output && command.result.exitCode == null) continue
         commandReferences.set(referenceKey(command.sourceTaskId, command.id), {
@@ -281,6 +298,15 @@ export function createWorkResultEvidenceAccess(
     })
     return includeWorkResultAnswers(latest, previous)
   }
+  const fileChoices = [
+    ...(original.defaultAttachments ?? []).map((ref, i) => ({
+      name: original.retainedFiles.names[i], evidenceId: reader.snapshotId(ref)
+    })),
+    ...(original.combinedFiles ?? []).slice(0, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT).map(item => ({
+      name: item.file.name, evidenceId: reader.snapshotId(item),
+      task: original.combinedResults?.find(member => member.workId === item.owner.workId)?.title
+    }))
+  ]
   const selection: { attachments?: BotWorkResultAttachmentReference[] } = {}
   // One small formal output gives an explicitly requested second reviewer first-hand
   // evidence without a catalogue round trip. Other files stay available through the tools.
@@ -304,7 +330,7 @@ export function createWorkResultEvidenceAccess(
   }
   // Historical ready services are not automatically dependencies of this report.
   const serviceIds = new Set<string>()
-  return { current, reader, commandReferences, inspectedCommands, serviceIds, selection, referenceKey, readProcess, readIndependentFile }
+  return { current, reader, fileChoices, commandReferences, inspectedCommands, serviceIds, selection, referenceKey, readProcess, readIndependentFile }
 }
 
 export async function publishWorkResult(
@@ -330,8 +356,8 @@ export async function publishWorkResult(
     publication = (!written || unfinished ? host.workResultPublication(task.id, true) : pending) ?? pending
     work = host.getWork(bot.id, publication.workId)
     identity = verifiedWorkResultThread(work)
-    if ((work.projectId || work.source ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||
-        (work.projectId && host.projectConfigForThread(task.threadId, bot.id)?.projectId !== work.projectId) ||
+    if ((work.spaceId || work.source || work.threadContext?.groupScopeId ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||
+        (work.spaceId && host.projectConfigForThread(task.threadId, bot.id)?.spaceId !== work.spaceId) ||
         work.threadId !== publication.workThreadId || identity.incarnation !== publication.incarnation)
       throw new BotError("CONFLICT", "原任务会话已变化，无法交付。")
   } catch (error) {

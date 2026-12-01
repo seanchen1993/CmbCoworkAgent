@@ -2,8 +2,15 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
-import { LocalBotHost } from "./host"
+import { LocalBotHost, type BotRunPort } from "./host"
 import { createBotWorkTools } from "./work-tools"
+import { runBotFeatureCommand } from "./feature-command"
+
+const listedFeatures = vi.hoisted(() => vi.fn(async (projectId: string) => [{ slug: "today", title: projectId + " Today" }]))
+vi.mock("../services/im/feature-binding-service", () => ({
+  desktopFeatureCatalog: { listRemoteFeatures: listedFeatures },
+  imFeatureBindingService: { listRemoteFeatures: listedFeatures }
+}))
 import type { BotWorkProjectPage, BotWorkWorkspace } from "../../shared/bots/work"
 
 const hosts: LocalBotHost[] = [],
@@ -12,7 +19,7 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((h) => h.stop()))
   dbs.splice(0).forEach((db) => db.close())
 })
-function fixture(running = false) {
+function fixture(running = false, options: Partial<BotRunPort> = {}) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   dbs.push(db)
   const store = new BotStore(db)
@@ -23,6 +30,7 @@ function fixture(running = false) {
   }
   const host = new LocalBotHost(store, {
     workspaces,
+    ...options,
     onAvailable: () => () => {},
     acquire: () =>
       running
@@ -76,8 +84,10 @@ describe("fixed work workspace lifecycle", () => {
     await rejected
     expect(f.store.listWorks(f.bot.id).items).toEqual([])
   })
-  it.each(["dm", "group"] as const)("preserves named IM %s queries without enabling unfiltered browsing", async (kind) => {
-    const f = fixture(true)
+  it.each(["dm", "group"] as const)("allows named discovery and Feature reads in IM private chat while denying unbound groups (%s)", async (kind) => {
+    const availableProjects = vi.fn(async () => [{id:"orders", name:"Orders"}])
+    const f = fixture(true, { availableProjects })
+    f.store.setProjectConfig("orders", f.bot.id)
     const route = f.host.imGateway.register("realm", "owner", {
       id: "binding", botId: f.bot.id, kind, label: "IM", version: 1,
       state: "active", conversationKey: "channel", createdAt: new Date().toISOString(),
@@ -106,18 +116,28 @@ describe("fixed work workspace lifecycle", () => {
     expect(source.mockSource?.personal).toBe(kind === "dm" ? true : undefined)
     const projects = createBotWorkTools(source, () => f.host, new AbortController().signal)
       .find(tool => tool.name === "bot_work_projects")!
-    for (const query of [undefined, "", "  "]) {
-      await expect(f.host.workProjects(source.id, query, 20)).rejects.toThrow("桌面主对话中浏览")
-      await expect(projects.invoke({
-        type: "tool_call", id: "browse", name: projects.name, args: { query, cursor: 20 }
-      })).rejects.toThrow()
+    if (kind === "dm") {
+      await expect(f.host.workProjects(source.id)).rejects.toThrow("按名称查询")
+    } else {
+      expect((await f.host.workProjects(source.id)).items).toEqual([])
     }
-    expect(f.workspaces.projects).not.toHaveBeenCalled()
     const result = await projects.invoke({
-      type: "tool_call", id: "named-project", name: projects.name, args: { query: "Orders", cursor: 20 }
+      type: "tool_call", id: "named-project", name: projects.name, args: { query: "Orders" }
     })
     expect(JSON.stringify(result)).toContain("bot-work-receipt")
-    expect(f.workspaces.projects).toHaveBeenCalledExactlyOnceWith("Orders", 20)
+    expect((await f.host.workProjects(source.id, "Orders")).items.map(p => p.projectId))
+      .toEqual(kind === "dm" ? ["orders"] : [])
+    const read = runBotFeatureCommand(f.host, source.id, { action: "list", projectId: "orders" })
+    if (kind === "dm") await expect(read).resolves.toMatchObject({ items: [{ slug: "today" }] })
+    else await expect(read).rejects.toThrow("无权查看")
+    const guidance = kind === "dm" ? "负责 Bot（Bot）" : "无权操作项目"
+    await expect(runBotFeatureCommand(f.host, source.id, { action: "follow", projectId: "orders", slug: "today" }))
+      .rejects.toThrow(guidance)
+    await expect(f.host.createWork({ ...f.input, workspace: { kind: "project", projectId: "orders" } },
+      { taskId: source.id, callId: "deny", key: "deny" })).rejects.toThrow(guidance)
+    if (kind === "dm") expect(availableProjects).toHaveBeenCalledWith(true, "Orders")
+    else expect(availableProjects).not.toHaveBeenCalled()
+    expect(f.workspaces.projects).not.toHaveBeenCalled()
     expect(f.store.listWorks(f.bot.id).items).toEqual([])
     expect(f.store.recentTasks()).toHaveLength(1)
   })
@@ -190,6 +210,41 @@ describe("fixed work workspace lifecycle", () => {
       f.host.createWork({ ...input, workspace: { kind: "directory", path: "/other" } })
     ).rejects.toThrow("不同内容")
   })
+  it("requires the responsible project's conversation for project and directory workspaces", async () => {
+    const f = fixture(true, {
+      boardProjects: async () => ["pay", "growth"].map(projectId => ({ projectId, name: projectId, archived: false })),
+      prepareProjectMainThread: () => {},
+      availableProjects: async () => [{ id: "pay", name: "支付" }, { id: "growth", name: "营销" }]
+    })
+    const pay = { kind: "project" as const, projectId: "pay", projectName: "支付", path: "/repos/pay" }
+    const input = { ...f.input, workspace: { kind: "project" as const, projectId: "pay" } }
+    await expect(f.host.createWork(input)).rejects.toThrow("请先在项目中指定负责 Bot")
+    const config = await f.host.setProjectConfig("pay", f.bot.id)
+    await f.host.setProjectConfig("growth", f.bot.id)
+    await expect(f.host.createWork(input)).rejects.toThrow("负责 Bot（Bot）")
+    const privateTurn = f.host.send({ botId: f.bot.id, requestId: "private-chat", message: "查看支付项目" })
+    await vi.waitFor(() => expect(f.store.getTask(privateTurn.id).state).toBe("running"))
+    await expect(runBotFeatureCommand(f.host, privateTurn.id, { action: "list", projectId: "pay" }))
+      .resolves.toMatchObject({ items: [{ slug: "today" }] })
+    await expect(runBotFeatureCommand(f.host, privateTurn.id, { action: "follow", projectId: "pay", slug: "today" }))
+      .rejects.toThrow("负责 Bot（Bot）")
+    f.host.cancel(privateTurn.id)
+    const resolve = f.workspaces.resolve.mockImplementation(async () => pay)
+    const source = await f.host.sendProjectMessage("pay", { botId: f.bot.id, requestId: "pay-chat", message: "检查支付项目" })
+    await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+    expect((await f.host.workProjects(source.id)).items.map(project => project.projectId)).toEqual(["pay"])
+    await expect(runBotFeatureCommand(f.host, source.id, { action: "list", projectId: "pay" }))
+      .resolves.toMatchObject({ items: [{ slug: "today" }] })
+    await expect(runBotFeatureCommand(f.host, source.id, { action: "list", projectId: "growth" }))
+      .rejects.toThrow("无权查看")
+    await expect(runBotFeatureCommand(f.host, source.id, { action: "follow", projectId: "growth", slug: "today" }))
+      .rejects.toThrow("不属于当前对话")
+    await expect(f.host.createWork({ ...input, workspace: { kind: "project", projectId: "growth" } },
+      { taskId: source.id, callId: "wrong", key: "wrong" })).rejects.toThrow("不属于当前对话")
+    const receipt = await f.host.createWork(input, { taskId: source.id, callId: "right", key: "right" })
+    expect(receipt.work).toMatchObject({ spaceId: config.spaceId, entityType: "harness_project", entityId: "pay" })
+    expect(resolve).toHaveBeenCalledWith(f.bot.id, input.workspace)
+  })
   it("fails before any persistent work or execution on invalid workspace", async () => {
     const f = fixture()
     f.workspaces.resolve.mockRejectedValue(new Error("missing directory"))
@@ -236,8 +291,8 @@ describe("fixed work workspace lifecycle", () => {
     })
     await tick()
     const source = f.store.recentTasks().find((t) => t.mockSource)!
-    await expect(f.host.workProjects(source.id, "private")).rejects.toThrow("本机主对话")
-    await expect(f.host.workProjects(source.id)).rejects.toThrow("本机主对话")
+    await expect(f.host.workProjects(source.id, "private")).rejects.toThrow("主对话")
+    await expect(f.host.workProjects(source.id)).rejects.toThrow("主对话")
     await expect(
       f.host.createWork(
         {

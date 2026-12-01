@@ -1,0 +1,46 @@
+{
+  "revision": "ef91557e19617374a7f676da50acdcbe5409b76a",
+  "builtAt": "2026-11-26T12:50:29.185Z",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "workspaceHadLocalChanges": true,
+  "bundles": {
+    "main/index.js": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+    "main/application.js": "9602fa262a119fafde3ea686461f880ca9f4de7870a1e8d9459509ae1d4eab37",
+    "preload/index.js": "5339f964489e315bb464ca31de3545e2d910ebb85ed9e5dd3e14e48629eac776",
+    "renderer/index.html": "bd0b3bb30450bf405a82f2620131dd6a87a1c9f2b0fef09853220fa47b978e77",
+    "main/local-service-BB8efirg.js": "e1341b04aee0522c3419a4f95856bb87698199cb07126f9ec3c4720688085f18",
+    "renderer/assets/index-C1rS-PIL.js": "a45c415a1bb5bb7c54c1cc4badd2d3ea2db5751808f167dede3818c024921782",
+    "renderer/assets/index-gif94gFA.js": "c00218ebbb841ad41c4d1899a76da30e27a227913aba0de4284660a0d4824f83",
+    "renderer/assets/index-Cb4apioM.js": "b6ffae554bdfd01eaa1767623ede6131295b9da85953f6cde0461a7961c69048",
+    "renderer/assets/index-nlgvz4fr.js": "d02399630d45933a3e6170a3b133bfa4b0c89f9b2a0e0e7ed243257e7eba1ff0",
+    "renderer/assets/index-BCmmTpXd.css": "3f0e92b42d780415c7845505cce075962c8e6f4abe336c4324f19ffc49949b13"
+  },
+  "replaySha256": "32d6e6231e0718d6c4eada65bc9322195b4846cd35b2069455422fa73c3cc054",
+  "tests": {
+    "im-channel": 193,
+    "im-wire": 2,
+    "runtime-adapter": 483,
+    "ipc/bots": 44,
+    "group-chat-copy": 3
+  },
+  "unitDurationSeconds": 43.04,
+  "exitCodes": {
+    "unitSuites": 0,
+    "nodeTypes": 0,
+    "rendererTypes": 0,
+    "fullAppBuild": 0,
+    "twoGroupDesktopReplay": 0
+  },
+  "ui": {
+    "dialog": [
+      "PASS: binding never reads or edits projects, new group carries only conversation mode, legacy retry preserved, one-time private chat copy, optional scoped tasks, separate project editor",
+      "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"
+    ],
+    "group": [
+      "PASS: Bot editor X, Cancel and Escape dismiss without saving; modal excludes native drag regions",
+      "PASS: revoked-only group deletion, cancellation, state-change guard, no undo, persistence and retained task return without restoring the list entry",
+      "PASS: pinned and unpinned Bot overview read cursors and personal connection status",
+      "PASS: IM group workspace routing, private/work return links, scoped read state, paging, late responses, offline/revoked history, management, retry and light/dark/compact layout"
+    ]
+  }
+}

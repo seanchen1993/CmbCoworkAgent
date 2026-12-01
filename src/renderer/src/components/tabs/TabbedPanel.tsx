@@ -143,7 +143,8 @@ export const TabbedPanel = memo(function TabbedPanel({
   return (
     <div className="relative flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden"
       data-thread-floating-chat={floatingChat && isAgentTab || undefined}>
-      <div data-thread-floating-header>
+      {/* The linked task's breadcrumb owns a row above the scrolling transcript. */}
+      <div className="shrink-0" data-thread-floating-header={linked.value ? undefined : ""}>
       {(linked.value || mayAssociate) && !linked.loading && !linked.error && (
         <ConversationTaskControls
           threadId={threadId}

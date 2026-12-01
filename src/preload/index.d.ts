@@ -1823,7 +1823,7 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
+      options?: GitPanelOperationOptions & { agentInitiated?: boolean; approvalRequestId?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
     ) => Promise<{
       success: boolean
       error?: string
@@ -2435,7 +2435,7 @@ interface CustomAPI {
     onChanged: (callback: () => void) => () => void
   }
   userInput: {
-    sendResponse: (response: UserInputResponse) => void
+    sendResponse: (response: UserInputResponse) => Promise<boolean>
     getPending: (threadId: string) => Promise<UserInputRequest | null>
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void) => () => void
     onCancel: (

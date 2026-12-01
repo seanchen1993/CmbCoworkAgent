@@ -1,5 +1,53 @@
 import { assertRemoteImEventV1, type RemoteImEventV1 } from "../im-gateway-contract"
 
+/** Persisted in the Bot control database. A channel grant identifies a request, not this scope. */
+export interface BotThreadContext {
+  threadId: string
+  revision: number
+  /** Stable memory/work scope. Remains after disconnecting or replacing a grant. */
+  groupScopeId?: string
+  groupLabel?: string
+  connected?: boolean
+  nativeConversationId?: string
+  incarnation?: string
+  /** Earlier legacy history contains both private and group messages. */
+  privateHistoryAfter?: number
+  /** The native task predates the channel switch and retains its original metadata. */
+  nativeWorkAudience?: "desktop"
+  mode?: "independent" | "reuse_bot_thread" | "connect_current"
+}
+export function usesBotMainThread(mode: unknown): mode is "connect_current" | "reuse_bot_thread" {
+  return mode === "connect_current" || mode === "reuse_bot_thread"
+}
+
+export type BotGroupContextSelection =
+  | { mode: "connect_current" }
+  | { mode: "independent"; includeWorkspaceFiles?: true }
+  | {
+      mode: "copy_private_history" | "copy_tasks"
+      workIds: string[]
+      /** Previous clients requested a directory snapshot. Preserve that choice on retry. */
+      includeTaskWorkspaces?: true
+      /** The group task uses the original user-selected directory, with its own execution identity. */
+      useOriginalTaskWorkspaces?: true
+      /** An independent opt-in to the private Bot's full workspace. */
+      includeWorkspaceFiles?: true
+    }
+  /** Read compatibility for binding commands issued before groups got their own chats. */
+  | { mode: "reuse_bot_thread" }
+  | { mode: "reconnect"; previousBindingId: string }
+
+const appGroupMessageHeading = "来自 App 的消息\n"
+export const APP_GROUP_MESSAGE_PREFIX = appGroupMessageHeading + "---\n"
+const legacyAppGroupMessagePrefix = appGroupMessageHeading + "\n"
+
+/** The outbox retains the original wire text, including the separator used when queued. */
+export function appGroupMessageBody(text: string): string {
+  if (text.startsWith(APP_GROUP_MESSAGE_PREFIX)) return text.slice(APP_GROUP_MESSAGE_PREFIX.length)
+  if (text.startsWith(legacyAppGroupMessagePrefix)) return text.slice(legacyAppGroupMessagePrefix.length)
+  return text
+}
+
 /** Negotiated separately from the existing personal IM/project protocol. */
 export const BOT_IM_EXTENSION = "bot-channel-v1"
 export interface BotImRoute {
@@ -28,6 +76,12 @@ export interface BotImBinding {
   peerLabel?: string
   /** App-only import failure; never part of the gateway protocol. */
   localError?: string
+  contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
+  /** Older imports with a work count always included private history. */
+  copiedPrivateHistory?: boolean
+  copiedWorkCount?: number
+  /** Local receipt for the one-time workspace copy. Counts visible working files from the selected directories, excluding retained deliveries. */
+  copiedWorkspaceFileCount?: number
   /** App-only receipt of automatic replacement, not a gateway protocol field. */
   replacedBindingId?: string
 }
@@ -53,8 +107,11 @@ export interface BotImConversation {
   id: string
   botId: string
   bindingId: string
-  /** Native execution thread, present after the first admitted group message. */
+  /** Local stable scope. The visible binding id still identifies this entrance. */
+  groupScopeId?: string
+  /** Native execution thread after the local route becomes ready. */
   threadId?: string
+  contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
   title: string
   state: "active" | "revoked"
   connected: boolean
@@ -176,6 +233,7 @@ export interface BotImClient {
   retryFile?(botId: string, id: string): Promise<void>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string): Promise<void>
   stopConversation(botId: string, conversationId: string): Promise<void>
   conversationWorks?(
     botId: string,
@@ -195,15 +253,20 @@ export interface BotImClient {
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
   status(): Promise<{ connected: boolean; available: boolean; scope?: string }>
+  /** The local conversation identifies the original group and account, including for a reconnect receipt. */
+  conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>
   replacementTargets?(kind: "dm" | "group"): Promise<BotImBinding[]>
   create(
     botId: string,
     kind: "dm" | "group",
     operationId: string,
-    replace?: BotImReplacement
+    replace?: BotImReplacement,
+    selection?: BotGroupContextSelection,
+    conversationId?: string
   ): Promise<BotImBinding>
-  revoke(botId: string, bindingId: string, version: number): Promise<BotImBinding>
+  separateShared?(botId: string, bindingId: string): Promise<void>
+  revoke(botId: string, bindingId: string, version: number, conversationId?: string): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */
   remove(botId: string, bindingId: string): Promise<void>
 }

@@ -190,7 +190,7 @@ import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-
 import { WelcomeSkills } from "./WelcomeSkills"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
-import { AgentGitCommitDialog, type AgentCommitOutcome } from "./AgentGitCommitDialog"
+import { AgentGitCommitDialog } from "./AgentGitCommitDialog"
 import { ContextReminderController, isContextReminderPending } from "./ContextReminderController"
 import { YoloEnableConfirmDialog } from "@/components/YoloEnableConfirmDialog"
 import { uploadChatData } from "@/api"
@@ -987,6 +987,7 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
   .then((module) => ({ default: module.BotPrivateMentionInput })))
 
 export interface ManagedChatTurn {
+  independentWork?: boolean
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
@@ -2514,7 +2515,6 @@ export function ChatContainer({
     clearPendingApprovals,
     removePendingApproval,
     setPendingApproval,
-    setPendingUserInput,
     setUserInputDraft,
     setActiveTurnStartTime,
     clearFinishedWorkflowRun,
@@ -3657,6 +3657,7 @@ export function ChatContainer({
       | (Record<string, unknown> & {
           id?: string
           operation?: string
+          _orchestratorRequestId?: string
           suggestedCommitMessage?: string
           suggestedCommitFilePaths?: string[]
           suggestedCommitFileBasePath?: string
@@ -3673,65 +3674,20 @@ export function ChatContainer({
     return approval?.operation === "git_commit" ? approval : null
   }, [pendingApproval])
 
-  // The renderer already performed the commit via commitWorktree; resolve the agent's
-  // approval with the outcome so the orchestrator returns the result to the agent.
-  const handleAgentCommitCommitted = useCallback(
-    (outcome: AgentCommitOutcome): void => {
-      if (!pendingApproval) return
-      const approvalRecord = pendingApproval as unknown as Record<string, unknown>
-      // Use only the orchestrator's request id — it is the key the main process resolves on.
-      // No fallback: if it is missing the back-end invariant is broken, and silently
-      // substituting another id could ACK the wrong request after the commit already ran.
-      const requestId = approvalRecord._orchestratorRequestId as string | undefined
-      const toolCallId = pendingApproval.tool_call?.id || ""
-      if (!requestId) {
-        console.error("[AgentGitCommit] missing _orchestratorRequestId after commit", {
-          approvalId: pendingApproval.id,
-          toolCallId
-        })
-        setToolCallState(toolCallId, {
-          status: "failed",
-          reason: "提交已执行，但审批回执缺少 requestId，无法通知 Agent。"
-        })
-        return
-      }
-      window.api.sandbox.sendApprovalDecision({
-        requestId,
-        type: "approve",
-        tool_call_id: toolCallId,
-        commitResult: outcome
-      })
-      setToolCallState(toolCallId, { status: "running" })
-      removePendingApproval(pendingApproval.id)
-    },
-    [pendingApproval, setToolCallState, removePendingApproval]
-  )
-
-  const handleAgentCommitCancel = useCallback((): void => {
-    if (!pendingApproval) return
-    const approvalRecord = pendingApproval as unknown as Record<string, unknown>
-    // Only the orchestrator's request id is a valid resolve key — see the commit path above.
-    const requestId = approvalRecord._orchestratorRequestId as string | undefined
-    const toolCallId = pendingApproval.tool_call?.id || ""
-    if (!requestId) {
-      console.error("[AgentGitCommit] missing _orchestratorRequestId while cancelling", {
-        approvalId: pendingApproval.id,
-        toolCallId
-      })
-      setToolCallState(toolCallId, {
-        status: "failed",
-        reason: "取消提交时缺少 requestId，无法通知 Agent。"
-      })
-      return
-    }
+  // Actual commits settle in the main process. The form can also close without writing.
+  const closeAgentCommit = useCallback((emptySelectionError?: string): void => {
+    const requestId = agentCommitApproval?._orchestratorRequestId
+    if (!pendingApproval || !requestId) return
+    const toolCallId = pendingApproval.tool_call.id
     window.api.sandbox.sendApprovalDecision({
       requestId,
-      type: "reject",
-      tool_call_id: toolCallId
+      type: emptySelectionError ? "approve" : "reject",
+      tool_call_id: toolCallId,
+      ...(emptySelectionError ? { commitResult: { success: false, error: emptySelectionError } } : {})
     })
-    setToolCallState(toolCallId, { status: "rejected" })
+    setToolCallState(toolCallId, { status: emptySelectionError ? "running" : "rejected" })
     removePendingApproval(pendingApproval.id)
-  }, [pendingApproval, setToolCallState, removePendingApproval])
+  }, [agentCommitApproval, pendingApproval, setToolCallState, removePendingApproval])
 
   const handleUserInputSubmit = useCallback(
     (response: UserInputResponse): void => {
@@ -3740,11 +3696,13 @@ export function ChatContainer({
         threadContext.getThreadState(threadId).pendingUserInput?.requestId !== response.requestId
       )
         return
-      window.api.userInput.sendResponse(response)
-      setPendingUserInput(null)
-      setUserInputDialogLayout(null)
+      // A successful submission broadcasts the matching cancellation to every open view.
+      void window.api.userInput.sendResponse(response).then(accepted => {
+        if (!accepted && threadContext.getThreadState(threadId).pendingUserInput?.requestId === response.requestId)
+          toast.error("未能提交回答，请重试。")
+      }).catch(() => toast.error("未能提交回答，请重试。"))
     },
-    [setPendingUserInput, surface, threadContext, threadId]
+    [surface, threadContext, threadId]
   )
 
   const agentValues = stream?.values as AgentStreamValues | undefined
@@ -9933,6 +9891,26 @@ export function ChatContainer({
         recomputeKey={searchRecomputeKey}
       />
 
+      {visible && !historyOnly && agentCommitApproval?._orchestratorRequestId && (
+        <AgentGitCommitDialog
+          key={agentCommitApproval._orchestratorRequestId}
+          requestId={agentCommitApproval._orchestratorRequestId}
+          open={!showCustomizeView}
+          independentWork={managedTurn?.independentWork}
+          threadId={threadId}
+          workspacePath={workspacePath}
+          suggestedMessage={agentCommitApproval.suggestedCommitMessage}
+          suggestedFilePaths={agentCommitApproval.suggestedCommitFilePaths}
+          suggestedFileBasePath={agentCommitApproval.suggestedCommitFileBasePath}
+          suggestedGitWorktreePath={agentCommitApproval.suggestedGitWorktreePath}
+          commitBindingVersion={agentCommitApproval.commitBindingVersion}
+          reviewReason={typeof agentCommitApproval.reason === "string" ? agentCommitApproval.reason : undefined}
+          suggestedGitRepositories={agentCommitApproval.suggestedGitRepositories}
+          suggestedFileSelectionSource={agentCommitApproval.suggestedCommitFileSelectionSource}
+          onDismiss={closeAgentCommit}
+        />
+      )}
+
       {/* Skill creation confirmation dialog */}
       <SkillCreateConfirmDialog
         request={skillConfirmRequest}
@@ -11561,37 +11539,14 @@ export function ChatContainer({
 
                     </div>
                     {/* Keep the upward-opening request panel outside the composer's clipped shell. */}
-                    {surface !== "bot" && <>
-                      {agentCommitApproval && <AgentGitCommitDialog
-                        key={agentCommitApproval.id}
-                        // 提交审批通过 Portal 显示，跟随会话可见性，切回后继续处理。
-                        open={visible && !showCustomizeView}
-                        threadId={threadId}
-                        workspacePath={workspacePath}
-                        suggestedMessage={agentCommitApproval.suggestedCommitMessage}
-                        suggestedFilePaths={agentCommitApproval.suggestedCommitFilePaths}
-                        suggestedFileBasePath={agentCommitApproval.suggestedCommitFileBasePath}
-                        suggestedGitWorktreePath={agentCommitApproval.suggestedGitWorktreePath}
-                        commitBindingVersion={agentCommitApproval.commitBindingVersion}
-                        reviewReason={
-                          typeof agentCommitApproval.reason === "string"
-                            ? agentCommitApproval.reason
-                            : undefined
-                        }
-                        suggestedGitRepositories={agentCommitApproval.suggestedGitRepositories}
-                        suggestedFileSelectionSource={
-                          agentCommitApproval.suggestedCommitFileSelectionSource
-                        }
-                        onCommitted={handleAgentCommitCommitted}
-                        onCancel={handleAgentCommitCancel}
-                      />}
+                    {surface !== "bot" && (
                       <UserInputRequestDialog
                         request={pendingUserInput}
                         onSubmit={handleUserInputSubmit}
                         onLayoutChange={handleUserInputDialogLayoutChange}
                         ownsEscape={surface === "default" || surface === "btw" ? ownsEscape : undefined}
                       />
-                    </>}
+                    )}
                   </div>
                 </div>
               </form>

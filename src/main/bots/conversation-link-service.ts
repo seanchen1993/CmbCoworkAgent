@@ -4,14 +4,17 @@ import { pendingNotificationScheduler } from "../agent/pending-notification-sche
 import { goalManager } from "../agent/goals/runtime"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
 import { describeCheckpointForkability } from "../../shared/checkpoint-forkability"
-import { randomUUID } from "node:crypto"
-import { isAbsolute } from "node:path"
+import { createHash, randomUUID } from "node:crypto"
+import { isAbsolute, join } from "node:path"
+import { realpathSync } from "node:fs"
+import { botDirectory } from "./paths"
+import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { BotError } from "../../shared/bots/contracts"
 import type { LinkBotWorkConversationInput } from "../../shared/bots/conversation"
 import type { BotConversationToolSource, BotOrdinaryThreadRef } from "../../shared/bots/thread-history"
 import type { LocalBotHost } from "./host"
 import { localWorkConversationRef } from "./conversation-link-validation"
-import { getThreadCore, updateThread } from "../db"
+import { getThreadCore, getThreadTranscriptWatermark, getThreadValuesJson, updateThread } from "../db"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
 import {
   requireThreadMutationLease,
@@ -23,7 +26,7 @@ import { isExternallyManagedThreadRunBusy } from "../services/thread-external-ru
 import { imRemoteGrantStore } from "../services/im/remote-grant-store"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { verifyWorkConversationThread, verifyWorkThreadMetadata, verifyUnexposedWorkUnlinkThread } from "./conversation-link-authority"
-import { isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
 import { assertBotNonTeamConversation } from "../../shared/bots/team-policy"
 import { inheritBotWorkModelRouting } from "../../shared/bots/model-policy"
 import { botHistoryHidesTitle, protectedBotHistoryTitle } from "./history-input-projection"
@@ -97,7 +100,7 @@ async function mutate<T>(
   threadId: string,
   operation: (
     row: NonNullable<ReturnType<typeof getThreadCore>>,
-    metadata: Record<string, unknown>
+    metadata: Record<string, unknown>, checkpointId: string | null
   ) => Promise<T>,
   deletingWork?: { botId: string; workId: string }
 ): Promise<T> {
@@ -111,7 +114,7 @@ async function mutate<T>(
       if (!claim.acquired) throw new BotError("CONFLICT", "此会话正在执行，请稍后关联。")
       try {
         assertNoConversationApproval(threadId)
-        await withCheckpointer(threadId, async (saver) => {
+        const checkpointId = await withCheckpointer(threadId, async (saver) => {
           const tuple = await saver.getTuple({
             configurable: { thread_id: threadId, checkpoint_ns: "" }
           })
@@ -124,17 +127,91 @@ async function mutate<T>(
               "CONFLICT",
               "原会话还有未结算的执行或审批，请先在原会话处理后再关联。"
             )
+          return tuple?.checkpoint.id ?? null
         })
         await host.assertConversationLinkIdle(threadId, deletingWork)
         const latest = getThreadCore(threadId)
         if (!latest || !matchesThreadIncarnation(latest, lease.incarnation))
           throw new BotError("CONFLICT", "原会话在检查期间已变化，关联已停止。")
-        return await operation(latest, metadataOf(latest.metadata))
+        return await operation(latest, metadataOf(latest.metadata), checkpointId)
       } finally {
         releaseLocalThreadRunLease(threadId, "bot", runId)
       }
     })
   )
+}
+export async function withBotContextTransition<T>(
+  host: LocalBotHost,
+  botId: string,
+  threadId: string,
+  apply: (watermark: string) => T,
+  sharing = false
+) {
+  // A revoked, unused group may legitimately have no native row yet. Never recreate missing history.
+  if (!getThreadCore(threadId) && host.threadContexts.uninitialized(botId, threadId)) {
+    return workflowRunManager.withThreadTransitionLease(threadId, async () => {
+      const runId = "bot-context:" + randomUUID()
+      if (!claimLocalThreadRunLease({ threadId, owner: "bot", runId }).acquired)
+        throw new BotError("CONFLICT", "此群会话正在初始化，请重试。")
+      try {
+        await host.assertConversationLinkIdle(threadId)
+        if (getThreadCore(threadId) || !host.threadContexts.uninitialized(botId, threadId))
+          throw new BotError("CONFLICT", "原群对话已变化，请重新确认。")
+        return apply("uninitialized/" + threadId)
+      } finally {
+        releaseLocalThreadRunLease(threadId, "bot", runId)
+      }
+    })
+  }
+  return mutate(host, threadId, async (row, metadata, checkpointId) => {
+    const childThreads = await host.checkContextChildren(botId, threadId)
+    for (const childId of childThreads) {
+      assertNoConversationApproval(childId)
+      const child = getThreadCore(childId)
+      if (child) assertConversationTransitionIdle(childId, metadataOf(child.metadata))
+    }
+    if (
+      metadata.botId !== botId ||
+      metadata.botHostId !== "local" ||
+      metadata.botWorkId ||
+      metadata.botGroupId ||
+      metadata.scheduledTaskId ||
+      metadata.heartbeat ||
+      metadata.heartbeatSession
+    )
+      throw new BotError("CONFLICT", "原会话与此 Bot 身份不一致，请重新选择。")
+    if (imRemoteGrantStore.getThreadGrant(threadId)?.state === "active")
+      throw new BotError("CONFLICT", "会话已有其他招乎授权，请先处理原授权。")
+    if (sharing) {
+      const expected = botDirectory(
+        join(getCmbCoworkAgentDataRoot(), "bots"),
+        "workspaces",
+        typeof metadata.botMockBindingId === "string" ? "mock-" + metadata.botMockBindingId : botId
+      )
+      if (
+        typeof metadata.workspacePath !== "string" ||
+        realpathSync(metadata.workspacePath) !== expected
+      )
+        throw new BotError("CONFLICT", "原工作目录不符合共享范围，请使用独立上下文。")
+    }
+    const personal = host.imGateway.personalBinding(botId, Date.now())
+    const watermark = createHash("sha256")
+      .update(
+        JSON.stringify([
+          captureThreadIncarnation(row),
+          row.metadata,
+          getThreadTranscriptWatermark(threadId),
+          getThreadValuesJson(threadId),
+          checkpointId,
+          personal?.id,
+          personal?.binding.version
+        ])
+      )
+      .digest("hex")
+    return apply(
+      encodeURIComponent(JSON.stringify(captureThreadIncarnation(row))) + "/" + watermark
+    )
+  })
 }
 function bindMetadata(work: BotWorkItem, metadata: Record<string, unknown>) {
   const next: Record<string, unknown> = {
@@ -142,7 +219,7 @@ function bindMetadata(work: BotWorkItem, metadata: Record<string, unknown>) {
     botId: work.botId,
     botHostId: "local",
     botWorkId: work.id,
-    botAudienceKey: work.audienceKey,
+    botAudienceKey: nativeBotWorkAudience(work),
     ...(work.source?.transport === "im" ? { botMockTransport: "im" } : {}),
     botLocalConversation: true,
     botWorkOrigin: work.conversation!.origin

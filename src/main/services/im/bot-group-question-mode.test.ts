@@ -8,7 +8,8 @@ import { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
 import {
   cancelUserInputsForThread,
   getPendingUserInputForThread,
-  requestUserInput
+  requestUserInput,
+  submitUserInputResponse
 } from "../user-input"
 import { handleBotImInteractionCommand } from "./bot-interaction-command"
 import { botInteractionRoutes } from "./bot-interaction-route"
@@ -160,8 +161,19 @@ it("switches a group task between card and short-code answers through the Bot co
     await send(`/回答 ${current} 其他 最近七天`)
     expect((await textOnly).answers.scope).toMatchObject({ type: "other", text: "最近七天" })
     expect(imConversationStateStore.getReplyMode("group-B")).toBe("text")
-    ask()
+    const answeredOnDesktop = ask()
     await vi.waitFor(() => expect(cards).toHaveLength(2))
+    const desktopId = getPendingUserInputForThread(threadId)!.requestId
+    const response = { requestId: desktopId, answers: {
+      format: { type: "other" as const, questionId: "format", text: "正文" },
+      scope: { type: "other" as const, questionId: "scope", text: "本周" }
+    } }
+    expect(submitUserInputResponse(response, { desktopMainFrame: true, notifyRenderer: true })).toBe(true)
+    await expect(answeredOnDesktop).resolves.toMatchObject(response)
+    await vi.waitFor(() => expect(JSON.stringify(gateway.updateCard.mock.calls)).toContain("已在桌面处理"))
+    expect(await imRemoteUserInputService.resolveCardAnswers({
+      principalId: "owner", conversationKey: group, requestId: desktopId, feedback: []
+    })).toMatch(/不存在|不再/)
   } finally {
     cancelUserInputsForThread(threadId, "测试结束")
     unregister()

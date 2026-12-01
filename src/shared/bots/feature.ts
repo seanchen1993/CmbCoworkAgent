@@ -65,16 +65,15 @@ export interface BotFeatureDetail extends BotFeatureTask {
   }
 }
 
-/** Local desktop picker metadata. A group uses its local IM conversation ID. */
+/** Project picker metadata for its responsible Bot. */
 export interface BotFeatureTarget {
   botId: string
   botName: string
   color: string
   shape?: BotAvatarShape
-  groupId?: string
   label: string
   linked: boolean
-  unavailable?: "archived" | "revoked"
+  unavailable?: "archived"
 }
 
 export interface BotFeaturePage {
@@ -84,20 +83,16 @@ export interface BotFeaturePage {
   nextCursor: string | null
 }
 export interface BotFeaturePageInput { cursor?: string; query?: string; refreshIds?: string[] }
+export interface BotProjectChoice { id: string; name: string; projectCode?: string }
 export interface BotFeatureClient {
-  targets(feature?: Pick<BotFeatureFollow, "projectId" | "slug">): Promise<BotFeatureTarget[]>
-  projects(botId: string, groupId?: string): Promise<{ id: string; name: string }[]>
+  targets(feature?: { projectId: string; slug?: string }): Promise<BotFeatureTarget[]>
+  projects(botId: string, groupId?: string, forGroupSetup?: boolean, summaryIds?: string[]): Promise<BotProjectChoice[]>
   catalog(
     botId: string,
     projectId: string,
     groupId?: string
   ): Promise<{ slug: string; title: string; linked?: boolean }[]>
-  follow(
-    botId: string,
-    projectId: string,
-    slug: string,
-    groupId?: string
-  ): Promise<BotFeatureFollow>
+  follow(botId: string, projectId: string, slug: string): Promise<BotFeatureFollow>
   list(botId: string, groupId?: string): Promise<BotFeatureTask[]>
   page?(botId: string, groupId?: string, input?: BotFeaturePageInput): Promise<BotFeaturePage>
   lifecycle(

@@ -2,7 +2,7 @@ import { Children, createElement, isValidElement, type ReactElement, type ReactN
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, expect, it, vi } from "vitest"
 import type { BotWorkConversationResolution } from "../../../../shared/bots/conversation"
-import { ConversationTaskControls } from "@/components/bots/ConversationTaskControls"
+import { ConversationTaskControls, ConversationTaskTrail } from "@/components/bots/ConversationTaskControls"
 import { bindBotConversationDraft } from "../bot-conversation-draft"
 import type { FileAttachment } from "../../../../shared/file-attachment"
 import type { ThreadDraftSkill } from "../thread-context"
@@ -156,6 +156,45 @@ const boundTask = {
   },
   workspacePath: "/project"
 } as BotWorkConversationResolution
+
+it.each([
+  { executionState: "running", label: "正在处理" },
+  { executionState: "waiting_user", label: "等待你处理" },
+  { executionState: "failed", label: "执行失败" },
+  { executionState: "completed", label: "本轮已结束" }
+] as const)("shows $label for a still-open task with execution state $executionState", ({ executionState, label }) => {
+  vi.stubGlobal("window", { api: { bots: {} } })
+  const html = renderToStaticMarkup(createElement(ConversationTaskControls, {
+    threadId: boundTask.work.threadId,
+    link: { ...boundTask, work: { ...boundTask.work, executionState } },
+    refresh: vi.fn()
+  }))
+  expect(html).toContain(`>${label}</span>`)
+  expect(html).toContain('aria-label="返回「Bot A」的任务"')
+})
+
+it("returns from a cancelled project task through the supplied board action", () => {
+  const onBack = vi.fn()
+  const props = {
+    work: {
+      ...boundTask.work, spaceId: "space-a", entityType: "harness_project",
+      entityId: "project-a", projectId: "project-a", audienceKey: "space:space-a",
+      boardStatus: "cancelled", state: "completed"
+    } as const,
+    bot: boundTask.bot,
+    originName: "项目甲",
+    backLabel: "返回项目模式",
+    onBack
+  }
+  const html = renderToStaticMarkup(createElement(ConversationTaskTrail, props))
+  expect(html).toContain('class="workbench-task-trail"')
+  expect(html).toContain('aria-label="返回项目模式"')
+  expect(html).toContain(">已取消</span>")
+  controlElement<{ "aria-label": string; onClick(): void }>(ConversationTaskTrail(props), element =>
+    element.props["aria-label"] === props.backLabel).onClick()
+  expect(onBack).toHaveBeenCalledOnce()
+  expect(views.update).not.toHaveBeenCalled()
+})
 
 it("opens the linked task's original computer directly from the workbench menu", () => {
   const stop = vi.fn()

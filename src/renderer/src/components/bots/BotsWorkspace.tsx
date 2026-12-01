@@ -83,6 +83,7 @@ import { botGroupBrowserScope, BOT_REQUEST_RECEIPT_LIMIT } from "../../../../sha
 import type {
   BotClient,
   BotDefinition,
+  BotSnapshot,
   BotTask,
   BotGroup,
   CreateBotInput
@@ -122,7 +123,7 @@ import { useBotWorks } from "./use-bot-works"
 import { BotWorkPanel } from "./BotWorkPanel"
 import { BotWorkHeader } from "./BotWorkHeader"
 import { BotTaskBrowser } from "./BotTaskBrowser"
-import { BotWorkAttention } from "./BotWorkAttention"
+import { BotWorkQuestions } from "./BotWorkQuestions"
 import {
   BOT_WORK_DELETION_PENDING_MESSAGE,
   BotWorkPreview,
@@ -320,9 +321,10 @@ export function BotsWorkspace({ client = localBotClient(), returnLabel, onReturn
 }) {
   const workspace = destination && onOpenWork
     ? <BoardBotConversation key={destination.kind === "work" ? destination.workId : destination.projectId}
-        client={client} destination={destination} onOpenWork={onOpenWork} />
+        client={client} destination={destination} onOpenWork={onOpenWork}
+        onReturn={destination.kind === "work" ? onReturn : undefined} returnLabel={returnLabel} />
     : <BotWorkspaceForHost key={client.hostId} client={client} hasReturn={Boolean(onReturn)} />
-  if (!onReturn) return workspace
+  if (!onReturn || destination?.kind === "work") return workspace
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="app-drag-region flex h-10 shrink-0 items-center border-b border-border bg-background pl-24 pr-3">
@@ -373,7 +375,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
     if (snapshot) {
       useBotGroupDrafts.getState().prune(
         client.hostId,
-        snapshot.groups.map((group) => group.id)
+        [...snapshot.groups, ...(snapshot.imConversations ?? [])].map((group) => group.id)
       )
       try {
         pruneBotConversationDrafts(
@@ -384,7 +386,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
         // A future authoritative snapshot retries cleanup; editing remains available.
       }
     }
-  }, [client.hostId, snapshot?.groups, snapshot?.bots])
+  }, [client.hostId, snapshot?.groups, snapshot?.imConversations, snapshot?.bots])
   const view = useBotViewStore((state) => state.hosts[client.hostId] ?? DEFAULT_BOT_VIEW)
   const updateView = useCallback((patch: Partial<typeof view>) =>
     useBotViewStore.getState().update(client.hostId, patch), [client.hostId])
@@ -578,8 +580,11 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   const [renaming, setRenaming] = useState<BotDefinition | null>(null)
   const [editor, setEditor] = useState<BotDefinition | "new" | null>(null)
   const [newBotName, setNewBotName] = useState("")
-  const [imBot, setImBot] = useState<BotDefinition | null>(null)
-  const [imBindingId, setImBindingId] = useState<string | null>(null)
+  const [imEntry, setImEntry] = useState<{ botId: string; groupId?: string } | null>(null)
+  const imBot = imEntry && snapshot?.bots.find(bot => bot.id === imEntry.botId)
+  const imGroup = imEntry?.groupId
+    ? snapshot?.imConversations?.find(group => group.id === imEntry.groupId && group.botId === imEntry.botId)
+    : undefined
   const editorTrigger = useRef<HTMLElement | null>(null)
   const profileMenuTrigger = useRef<HTMLButtonElement | null>(null)
   const newConversationTrigger = useRef<HTMLButtonElement | null>(null)
@@ -818,17 +823,17 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   )
   const loadedWork = activeWorkId && works.selected?.id === activeWorkId ? works.selected : null
   const workDeletionPending = isWorkDeletionPending(loadedWork)
+  const groupScopeId = selectedIm ? selectedIm.groupScopeId ?? selectedIm.id : selected?.threadContext?.groupScopeId
+  const conversationAudience = groupScopeId ? `im:${groupScopeId}` : "desktop"
   const previewDetail = works.preview ?? works.selected
   const previewWork = preview && previewDetail?.id === preview.workId &&
-    previewDetail.audienceKey === (selectedIm ? `im:${selectedIm.id}` : "desktop") ? previewDetail : null
+    previewDetail.audienceKey === conversationAudience ? previewDetail : null
   const selectedWork =
     loadedWork &&
     !loadedWork.deletionCommitted &&
     !loadedWork.deletionPending &&
     loadedWork.conversation?.state !== "detached" &&
-    (selectedIm
-      ? loadedWork.source?.transport === "im" && loadedWork.source.bindingId === selectedIm.id
-      : loadedWork.source?.transport !== "im")
+    loadedWork.audienceKey === conversationAudience
       ? loadedWork
       : null
   const activeWorkTitle = (workDeletionPending ? loadedWork : selectedWork)?.title
@@ -836,8 +841,8 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   const desktopScheduleWork =
     client.hostId === "local" &&
     !selectedIm &&
-    selectedWork?.audienceKey === "desktop" &&
-    !selectedWork.source
+    selectedWork?.audienceKey === conversationAudience &&
+    (!selectedWork.source || selectedWork.threadContext?.mode === "reuse_bot_thread")
       ? selectedWork
       : undefined
   useEffect(() => {
@@ -2386,10 +2391,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               revision={snapshot.revision}
               detailOpen={detailOpen}
               onDetails={() => setDetailOpen(!detailOpen)}
-              onManage={() => {
-                setImBindingId(selectedIm.bindingId)
-                setImBot(selected)
-              }}
+              onManage={() => setImEntry({ botId: selected.id, groupId: selectedIm.id })}
               onMain={() => openPrivateMain(selected.id)}
               onWork={openWork}
             />
@@ -2476,7 +2478,9 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                   </span>
                 </div>
               )}
-              {!activeWorkId && <BotWorkAttention client={client} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]} onWork={id => selectWork(id)} />}
+              {!activeWorkId && <BotWorkQuestions key={selected.id} client={client} botId={selected.id}
+                tasks={snapshot?.tasks ?? []} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
+                onWork={id => selectWork(id)} onOpenApproval={openWorkApproval} />}
               {activeWorkId && !selectedWork ? (
                 <div className="bot-empty" role="status">
                   {workDeletionPending ? (
@@ -2494,8 +2498,6 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                   bot={selected}
                   work={selectedWork}
                   workDirectory={works}
-                  workQuestionTasks={client.hostId === "local" && !activeWorkId && !selectedIm ? snapshot?.tasks : undefined}
-                  onOpenWorkApproval={openWorkApproval}
                   workRevision={snapshot?.revision ?? 0}
                   onConfigureModel={() => openBotEditor(selected)}
                   onOpenWork={openWork}
@@ -2556,6 +2558,9 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                   foreground={foreground}
                   key={JSON.stringify([preview.hostId, preview.botId, preview.audience, preview.workId])}
                   title={preview.title}
+                  pendingQuestion={previewWork && !previewWork.deletionPending && !previewWork.deletionCommitted &&
+                    selectedIm?.state !== "revoked" && <BotWorkQuestions client={client} botId={selected.id}
+                      tasks={snapshot?.tasks ?? []} groupId={selectedIm?.id} workId={preview.workId} />}
                   work={previewWork?.deletionCommitted ? null : previewWork}
                   activeTask={previewWork ? tasksByThread.get(previewWork.threadId)?.findLast((task) =>
                     !task.injectedInto && (task.state === "running" || task.state === "waiting_user")) : undefined}
@@ -2592,10 +2597,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                 memoryGroupLabels={memoryGroupLabels}
                 revision={snapshot?.revision ?? 0}
                 onClose={() => setDetailOpen(false)}
-                onManage={() => {
-                  setImBindingId(selectedIm.bindingId)
-                  setImBot(selected)
-                }}
+                onManage={() => setImEntry({ botId: selected.id, groupId: selectedIm.id })}
                 onMain={() => openPrivateMain(selected.id)}
                 onWork={selectWork}
                 controller={works}
@@ -2713,10 +2715,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                     {client.im && (
                       <button
                         className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                        onClick={() => {
-                          setImBindingId(null)
-                          setImBot(selected)
-                        }}
+                        onClick={() => setImEntry({ botId: selected.id })}
                       >
                         <MessageCircle className="mr-2 size-4" aria-hidden="true" />
                         招乎接入
@@ -2837,7 +2836,8 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                       key={`${client.hostId}:${selected.id}`}
                       bot={selected}
                       client={client}
-                      peers={snapshot?.bots ?? []}
+                      peers={selected.threadContext?.groupScopeId ? [] : snapshot?.bots ?? []}
+                      groupId={selected.threadContext?.groupScopeId}
                       groupLabels={memoryGroupLabels}
                       onBack={() => {
                         setDetailTab("details")
@@ -2852,7 +2852,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                         <BotDetailRow ref={memoryTriggerRef} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}
                           onClick={() => setDetailTab("memory")} />
                         {client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
-                          onClick={() => { setImBindingId(null); setImBot(selected) }} />}
+                          onClick={() => setImEntry({ botId: selected.id })} />}
                       </BotDetailCard>
                       <BotWorkPanel
                         key={`${client.hostId}:${selected.id}`}
@@ -2887,7 +2887,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                           (item) =>
                             item.botId === selected.id &&
                             (item.audienceKey ?? "desktop") ===
-                              (selectedWork?.audienceKey ?? "desktop") &&
+                              (selectedWork?.audienceKey ?? conversationAudience) &&
                             (!desktopScheduleWork ||
                               item.workId === desktopScheduleWork.id ||
                               item.workMonitor?.workId === desktopScheduleWork.id)
@@ -2923,6 +2923,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             }}
           >
             <DialogContent
+              data-bot-settings
               className="sm:max-w-[420px]"
               onCloseAutoFocus={(event) => {
                 if (!deletingIm.trigger?.isConnected) return
@@ -3032,20 +3033,26 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             onSaved={() => setRenaming(null)}
           />
         )}
-        {imBot && client.im && (
+        {imBot && client.im && (!imEntry?.groupId || imGroup) && (
           <BotImChannelDialog
-            key={`${client.hostId}:${imBot.id}`}
+            key={`${client.hostId}:${imBot.id}:${imGroup?.id ?? "setup"}`}
             client={client}
             bot={imBot}
-            initialBindingId={imBindingId}
+            group={imGroup}
             onOpenSettings={() => useAppStore.getState().setShowCustomizeView(true, "robot")}
-            onOpenConversation={(bindingId) => {
-              const group = snapshot?.imConversations?.find(
-                (item) => item.botId === imBot.id && item.bindingId === bindingId
-              )
-              if (group) openImConversation(group.id)
+            onOpenConversation={async (bindingId) => {
+              const matches = (item: NonNullable<BotSnapshot["imConversations"]>[number]) =>
+                item.botId === imBot.id && item.bindingId === bindingId &&
+                (!imGroup || (item.groupScopeId ?? item.id) === (imGroup.groupScopeId ?? imGroup.id))
+              const group = snapshot?.imConversations?.find(matches) ??
+                (await client.snapshot()).imConversations?.find(matches)
+              if (!group) throw new Error("群对话正在同步，请稍后再打开。")
+              retry()
+              closeNewChat()
+              const groupView = group.contextMode === "connect_current" ? undefined : group.id
+              updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], group.botId, groupView))
             }}
-            onClose={() => setImBot(null)}
+            onClose={() => setImEntry(null)}
             onOpenMain={() =>
               updateView({
                 selectedId: imBot.id,

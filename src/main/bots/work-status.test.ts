@@ -6,6 +6,7 @@ import { readBotWorkRuntimeStatus } from "./work-runtime-status"
 import { buildBotWorkStatusPrompt } from "./prompt"
 
 const work: BotWorkSummary = {
+  spaceId: null, projectId: null,
   id: "work", botId: "bot", threadId: "thread", parentThreadId: "parent", title: "PRD",
   state: "active", version: 1, createdAt: 1, updatedAt: 2, executionState: "completed",
   pendingPeers: 0, backgroundBusy: false,

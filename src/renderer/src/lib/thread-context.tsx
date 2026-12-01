@@ -8079,9 +8079,15 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         )
         if (!isCurrentListenerEpoch()) return
         cancelledApprovalRequestIds.add(data.requestId)
-        updateThreadState(threadId, (state) => ({
-          ...removePendingApprovalByRequestId(state, data.requestId)
-        }))
+        updateThreadState(threadId, (state) => {
+          const commit = state.pendingApprovals.find(request =>
+            request.operation === "git_commit" && getPendingApprovalId(request) === data.requestId)
+          return {
+            ...removePendingApprovalByRequestId(state, data.requestId),
+            ...(commit?.tool_call.id ? { toolCallStates: upsertToolCallState(state.toolCallStates,
+              commit.tool_call.id, { status: data.decision === "approve" ? "completed" : "rejected" }) } : {})
+          }
+        })
       })
       const cleanupTimeout = window.api.sandbox.onApprovalTimeout(threadId, (data) => {
         console.warn(
@@ -8194,9 +8200,12 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           )
         })
 
+      // A newer request wins. A cancellation invalidates only the matching restore reply.
+      let cancelledDuringRestore: Set<string> | undefined = new Set()
       const cleanupUserInput = window.api.userInput.onRequest(threadId, (request) => {
         console.log(`[ThreadProvider] User input request for thread ${threadId}:`, request)
         if (!isCurrentListenerEpoch()) return
+        cancelledDuringRestore = undefined
         updateThreadState(threadId, (state) => pendingUserInputPatch(state, request))
       })
       const cleanupUserInputCancel = window.api.userInput.onCancel(threadId, (data) => {
@@ -8204,6 +8213,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           `[ThreadProvider] User input cancelled for thread ${threadId}: requestId=${data.requestId}`
         )
         if (!isCurrentListenerEpoch()) return
+        cancelledDuringRestore?.add(data.requestId)
         updateThreadState(threadId, (state) => {
           if (state.pendingUserInput?.requestId !== data.requestId) return {}
           return pendingUserInputPatch(state, null)
@@ -8213,7 +8223,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       void window.api.userInput
         .getPending(threadId)
         .then((request) => {
-          if (!request || !isCurrentListenerEpoch()) return
+          if (!request || !cancelledDuringRestore || cancelledDuringRestore.has(request.requestId) || !isCurrentListenerEpoch()) return
           updateThreadState(threadId, (state) => pendingUserInputPatch(state, request))
         })
         .catch((error) => {
@@ -8222,6 +8232,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             error
           )
         })
+        .finally(() => { cancelledDuringRestore = undefined })
     },
     [
       loadThreadHistory,

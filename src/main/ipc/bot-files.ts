@@ -20,6 +20,7 @@ import { botDirectory } from "../bots/paths"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import type { LocalBotHost } from "../bots/host"
 import { BotError } from "../../shared/bots/contracts"
+import { isDesktopOrSpaceWork } from "../../shared/bots/work"
 import { botIdentifier } from "../../shared/bots/validation"
 import { getThreadCore } from "../db"
 import { verifyWorkConversationThread } from "../bots/conversation-link-authority"
@@ -505,7 +506,7 @@ export function registerBotFileHandlers(
     const owner = host.getBot(botIdentifier(botId))
     const selectedWork = workId === undefined ? undefined : host.getWork(owner.id, botIdentifier(workId))
     if (typeof threadId !== "string" || threadId !== (selectedWork?.threadId ?? owner.threadId) || owner.archived ||
-        (selectedWork && (selectedWork.source || selectedWork.audienceKey !== "desktop")))
+        (selectedWork && !isDesktopOrSpaceWork(selectedWork)))
       throw new BotError("CONFLICT", "文件不属于当前桌面 Bot 会话")
     assertCanAttachWithoutText(maxChars, [id], true)
     const lease = requireThreadMutationLease(threadId)

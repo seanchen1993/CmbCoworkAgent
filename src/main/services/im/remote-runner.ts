@@ -47,7 +47,7 @@ import {
   mirrorStandardTurnStreamToRenderer,
   notifyRemoteThreadChanged
 } from "../../agent/renderer-stream-mirror"
-import { isRetryableApiError } from "../../agent/failover"
+import { extractErrorDetail, isRetryableApiError } from "../../agent/failover"
 import { runCompletionHooksWithRevision } from "../../agent/skill-lifecycle/completion-hooks"
 import { createSkillUseTracker } from "../../agent/skill-lifecycle/tracker"
 import { TurnAttributionRecorder } from "../../agent/turn-attribution"
@@ -73,6 +73,7 @@ import {
 } from "./capability-guard"
 import { imConversationStateStore, type ImConversationStateStore } from "./conversation-state"
 import { imEventStore, type ImEventRecord, type ImEventStore } from "./event-store"
+import { formatImExecutionFailure } from "./execution-failure-reply"
 import {
   unavailableImGatewayClient,
   type ImExecutionPermitResult,
@@ -254,7 +255,7 @@ function failureReply(
   reasonCode: string,
   retryable: boolean,
   eventId: string,
-  detail?: string
+  error: unknown
 ): string {
   const code = eventShortCode(eventId)
   if (reasonCode === "REMOTE_PROMPT_BLOCKED") return "这条消息被本机 Hook 策略拦截，未执行。"
@@ -266,11 +267,13 @@ function failureReply(
   // (describeTurnCompletionFailure), and a bare short code would hide that the
   // model never produced a valid answer.
   if (reasonCode === "REMOTE_TURN_INCOMPLETE") {
+    const detail = error instanceof ImTurnIncompleteError ? error.message : undefined
     return `${detail ?? "本轮未完成。"}\n事件短码：${code}。请在桌面查看详情。`
   }
-  return retryable
-    ? `处理失败，可稍后重试。事件短码：${code}。`
-    : `处理失败。事件短码：${code}，请在桌面查看详情。`
+  return formatImExecutionFailure(
+    extractErrorDetail(error),
+    retryable ? `可稍后重试。事件短码：${code}。` : `事件短码：${code}，请在 App 查看详情。`
+  )
 }
 
 export async function setRemoteThreadLifecycle(
@@ -1227,12 +1230,7 @@ export class ImRemoteRunner {
       const reply =
         error instanceof ImSkillCommandError
           ? error.publicReply
-          : failureReply(
-              reasonCode,
-              retryable,
-              event.eventId,
-              error instanceof ImTurnIncompleteError ? error.message : undefined
-            )
+          : failureReply(reasonCode, retryable, event.eventId, error)
       const terminal = await this.dependencies.eventStore.finalizeEventWithReplies({
         eventId: event.eventId,
         state: "failed",

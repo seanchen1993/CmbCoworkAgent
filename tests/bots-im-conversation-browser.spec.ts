@@ -6,10 +6,23 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { createRequire } from "node:module"
 import { build } from "esbuild"
-import { _electron, type Page } from "playwright"
+import { _electron, type Locator, type Page } from "playwright"
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { BotStore } from "../src/main/bots/store"
+
+/** Check the rendered paint, including controls mounted outside the workspace. */
+async function assertBotActionColor(control: Locator) {
+  const colors = await control.evaluate(async element => {
+    const surface = document.querySelector<HTMLElement>(".bots-workspace")!
+    const actual = getComputedStyle(element)
+    const expected = getComputedStyle(surface).color
+    void actual.backgroundColor
+    await Promise.all(element.getAnimations().map(animation => animation.finished))
+    return { actual: actual.backgroundColor, expected }
+  })
+  assert.equal(colors.actual, colors.expected)
+}
 
 /** Send the same SQLite projection as Host.snapshot(), including its source fields. */
 function previewTasks(
@@ -141,18 +154,25 @@ async function main() {
                     "./BotStorefrontIcon",
                     "./BotGroupAvatar",
                     "./BotDetailsPane",
+                    "./BotContextBanner",
                     "./BotConversationList",
                     "./BotPanelDivider",
                     "./BotWorkPanel",
                     "./BotEditor",
                     "./BotWorkHeader",
                     "./BotWorkAttention",
+                    "./BotWorkQuestions",
+                    "./BotGroupQuestion",
                     "./BotTaskBrowser",
                     "./BotBrowserHelpCard",
                     "./BotFeaturePanel",
                     "./BotMemoryPanel",
                     "./BotExecutionDetailsToggle",
                     "./BotImChannelDialog",
+                    "./BotImGroupConnection",
+                    "./BotImGroupReceipt",
+                    "./BotGroupChatStart",
+                    "./BotGroupImportWorkPicker",
                     "./BotTaskWorkspaceButton"
                   ].includes(a.path)
                 )
@@ -261,7 +281,22 @@ async function main() {
         (args: any[]) => args[0] === "bot"
       )
     )
-    assert.equal(await page.locator(".bots-conversation textarea").count(), 0)
+    const compose = page.getByRole("textbox", {name:"发到「产品协作群」", exact:true})
+    await compose.fill("产品群的补充")
+    await compose.dispatchEvent("keydown", {key:"Enter", isComposing:true})
+    assert.equal(await page.evaluate(() => (window as any).fixture.groupPosts.length), 0)
+    await compose.press("Shift+Enter")
+    assert((await compose.inputValue()).includes("\n"))
+    await compose.press("Enter")
+    await page.getByRole("alert").getByText("发送回执未收到").waitFor()
+    assert.equal((await compose.inputValue()).trim(), "产品群的补充")
+    await page.getByRole("button",{name:"发送到产品协作群"}).click()
+    await page.waitForFunction(() => (window as any).fixture.groupPosts.length === 2)
+    const [firstPost, secondPost] = await page.evaluate(() => (window as any).fixture.groupPosts)
+    assert.deepEqual(firstPost, secondPost)
+    assert.equal(firstPost.id, "group-a")
+    assert.equal(firstPost.text, "产品群的补充")
+    assert.equal(await compose.inputValue(), "")
     const unread = (id: string) => page.locator(`[data-bot-row-key="im:${id}"] .bot-unread-dot`)
     await unread("group-a").waitFor({ state: "detached" })
     assert.equal(await unread("group-b").count(), 1)
@@ -278,6 +313,7 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "执行详情", exact: true }).count(), 0)
     await page.getByRole("button", { name: "查看执行过程", exact: true }).click()
     assert.equal(await page.getByTestId("native-execution").getAttribute("data-thread"), "im-a")
+    assert.equal(await compose.count(),1)
     assert.equal(await page.getByTestId("execution-tools").getAttribute("data-details"), "true")
     assert.equal(
       await page
@@ -495,7 +531,8 @@ async function main() {
     await page.getByRole("button", { name: "在对话模式打开", exact: true }).click()
     const ordinary = page.getByTestId("ordinary-workbench")
     await ordinary.waitFor()
-    await ordinary.getByText("招乎T · 产品协作群", { exact: true }).waitFor()
+    await ordinary.getByRole("button", { name: "返回「产品协作群」的任务", exact: true }).getByText("产品协作群").waitFor()
+    await ordinary.getByRole("heading", { name: "演示准备清单", exact: true }).waitFor()
     assert.equal(await ordinary.getByRole("button", { name: "任务更多操作" }).count(), 0)
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.opened.at(-1)), ["expose", "bot", "work-a"])
     assert.ok((await page.evaluate(() => (window as any).fixture.calls)).some((c: any[]) => c[0] === "select-thread" && c[1] === "task-a"))
@@ -505,7 +542,7 @@ async function main() {
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     await page.screenshot({ animations: "disabled", path: join(artifacts, "bot-im-task-ordinary-workbench.png") })
-    await ordinary.getByRole("button", { name: "返回群内任务", exact: true }).click()
+    await ordinary.getByRole("button", { name: "返回「产品协作群」的任务", exact: true }).click()
     await page.getByTestId("private-conversation").getByText("任务对话：演示准备清单").waitFor()
     await taskHeader.getByRole("button", { name: "返回群聊「产品协作群」", exact: true }).waitFor()
     assert.equal(await page.locator('[data-bot-row-key="im:group-a"]').getAttribute("data-selected"), "true")
@@ -528,6 +565,8 @@ async function main() {
     await taskHeader.getByRole("button", { name: "返回群聊「产品协作群」", exact: true }).click()
     await page.getByLabel("产品协作群消息记录").waitFor()
     await unread("group-a").waitFor({ state: "detached" })
+    const groupSettings = details.getByRole("region", { name: "群聊设置", exact: true })
+    assert.equal(await groupSettings.getByRole("button", { name: "关联项目", exact: true }).count(), 0)
     await page.evaluate(() => {
       ;(window as any).fixture.holdWork = true
     })
@@ -582,6 +621,9 @@ async function main() {
     await privateDetails.getByText("群内 · 体验优化小组", { exact: true }).waitFor()
     await privateDetails.getByText("群内 · 本地方案讨论组", { exact: true }).waitFor()
     await privateDetails.getByText("群内 · 原群聊（记录不可用）", { exact: true }).waitFor()
+    const memorySwitch = privateDetails.getByRole("switch", { name: "Bot 长期记忆" })
+    assert(await memorySwitch.isChecked())
+    await assertBotActionColor(memorySwitch)
     const memoryReads = await page.evaluate(() => (window as any).fixture.memoryReads.length)
     await page.evaluate(() => {
       const f = (window as any).fixture
@@ -620,6 +662,9 @@ async function main() {
       "Editing a retained group memory must not change its audience"
     )
     await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await assertBotActionColor(memorySwitch)
+    assert.notEqual(await memorySwitch.locator("span").evaluate(el => getComputedStyle(el).backgroundColor),
+      await memorySwitch.evaluate(el => getComputedStyle(el).backgroundColor))
     await privateDetails.screenshot({
       animations: "disabled",
       path: join(artifacts, "bot-memory-provenance-dark.png")
@@ -685,7 +730,7 @@ async function main() {
       path: join(artifacts, "bot-im-menu.png")
     })
     await imMenuEntry.click()
-    await page.getByRole("heading", { name: "招乎接入 · 招乎T", exact: true }).waitFor()
+    await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     const dialog = page.getByRole("dialog")
     await dialog.getByRole("button", { name: "删除已撤销测试群接入记录", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: "撤销", exact: true }).count(), 1)
@@ -703,7 +748,7 @@ async function main() {
       .getByRole("region", { name: "Bot 设置", exact: true })
       .getByRole("button", { name: "招乎接入", exact: true })
       .click()
-    await page.getByRole("heading", { name: "招乎接入 · 招乎T", exact: true }).waitFor()
+    await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     await dialog.getByRole("button", { name: "撤销", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 0)
     await page.keyboard.press("Escape")
@@ -730,13 +775,38 @@ async function main() {
     await details.getByText("体验组约定", { exact: true }).waitFor()
     assert.equal(await details.getByText("私人偏好", { exact: true }).count(), 0)
     await page.getByText("离线 · 保留本地记录", { exact: true }).first().waitFor()
-    await page.evaluate(() => {
-      const f = (window as any).fixture
-      f.groups[1].state = "revoked"
-      f.bump()
-    })
-    await page.getByText("接入已解除，历史消息仍可查看", { exact: true }).waitFor()
     await details.getByRole("button", { name: "返回详情", exact: true }).click()
+    await page.evaluate(() => { (window as any).fixture.gatewayAvailable = false })
+    const listsBefore = await page.evaluate(() => (window as any).fixture.bindingListReads)
+    const groupConnection = page.getByRole("dialog")
+    await details.getByRole("button", { name: /本群招乎连接/ }).click()
+    await groupConnection.getByRole("heading", { name: "「体验优化小组」的招乎连接" }).waitFor()
+    await groupConnection.getByText("暂时离线", { exact: true }).waitFor()
+    await groupConnection.getByRole("button", { name: "去连接招乎" }).waitFor()
+    assert.equal(await groupConnection.getByRole("radio").count(), 0)
+    assert.equal(await groupConnection.getByRole("button", { name: /解除本群接入|重新接入本群/ }).count(), 0)
+    await groupConnection.screenshot({ path: join(artifacts, "group-connection-offline.png"), animations: "disabled" })
+    await page.evaluate(() => { const f = (window as any).fixture; f.gatewayAvailable = true; f.originalAccount = false })
+    await groupConnection.getByRole("button", { name: "刷新本群连接" }).click()
+    await groupConnection.getByText(/当前招乎账号没有连接这个群/).waitFor()
+    assert.equal(await groupConnection.getByRole("button", { name: /解除本群接入|重新接入本群/ }).count(), 0)
+    await page.evaluate(() => { (window as any).fixture.originalAccount = true })
+    await groupConnection.getByRole("button", { name: "刷新本群连接" }).click()
+    await groupConnection.getByRole("button", { name: "解除本群接入" }).waitFor()
+    await page.keyboard.press("Escape")
+    await page.getByRole("textbox", {name:"发到「体验优化小组」"}).fill("离线草稿")
+    assert(await page.getByRole("button", {name:"发送到体验优化小组"}).isDisabled())
+    await details.getByRole("button", { name: /本群招乎连接/ }).click()
+    await groupConnection.getByRole("button", { name: "解除本群接入" }).click()
+    await groupConnection.getByRole("button", { name: "取消", exact: true }).click()
+    await groupConnection.getByRole("button", { name: "解除本群接入" }).click()
+    await groupConnection.getByRole("button", { name: "确认解除" }).click()
+    await groupConnection.getByText("已解除接入", { exact: true }).waitFor()
+    await groupConnection.getByRole("button", { name: "重新接入本群" }).waitFor()
+    await groupConnection.screenshot({ path: join(artifacts, "group-connection-revoked.png"), animations: "disabled" })
+    await page.keyboard.press("Escape")
+    await page.getByText("接入已解除，历史消息仍可查看", { exact: true }).waitFor()
+    assert.equal(await page.getByRole("textbox", {name:"发到「体验优化小组」"}).count(), 0)
     const historicRoutines = details.getByRole("region", { name: "例行任务" })
     await historicRoutines.getByText("暂无历史例行任务", { exact: true }).waitFor()
     await page.evaluate(() => {
@@ -760,8 +830,13 @@ async function main() {
     })
     await page.getByRole("button", { name: "招乎群聊：产品协作群", exact: true }).click()
     await page.getByRole("button", { name: "管理群接入", exact: true }).click()
-    await page.getByRole("button", { name: "打开群会话", exact: true }).waitFor()
-    await page.getByRole("button", { name: "打开群会话", exact: true }).click()
+    await groupConnection.getByRole("heading", { name: "「产品协作群」的招乎连接" }).waitFor()
+    await groupConnection.getByText("已连接招乎", { exact: true }).waitFor()
+    assert.equal(await groupConnection.getByText("本人私聊", { exact: true }).count(), 0)
+    assert.equal(await groupConnection.getByText("已撤销测试群").count(), 0)
+    assert.equal(await page.evaluate(() => (window as any).fixture.bindingListReads), listsBefore)
+    await groupConnection.screenshot({ path: join(artifacts, "group-connection-online-dark.png"), animations: "disabled" })
+    await page.keyboard.press("Escape")
     await page.getByLabel("产品协作群消息记录").waitFor()
     // Recoverable local read failure and retry, without falling back to private chat.
     await page.evaluate(() => {

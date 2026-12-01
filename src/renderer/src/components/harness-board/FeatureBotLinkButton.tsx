@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ArrowUpRight, Bot, ChevronDown, GitBranch, Loader2 } from "lucide-react"
 import { toast } from "sonner"
-import { botMainConversationSelection, useBotViewStore } from "@/components/bots/view-store"
+import { useBotViewStore } from "@/components/bots/view-store"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -24,11 +24,12 @@ import {
 export async function linkFeatureToBot(projectId: string, slug: string, target: BotFeatureTarget) {
   const api = window.api.bots?.features
   if (!api) throw new Error("当前版本不支持关联到 Bot")
-  await api.follow(target.botId, projectId, slug, target.groupId)
+  await api.follow(target.botId, projectId, slug)
 }
 
 type CreateProps = {
   mode: "create"
+  projectId?: string
   target: BotFeatureTarget | null
   onSelect: (value: BotFeatureTarget | null) => void
   disabled?: boolean
@@ -50,7 +51,7 @@ function useTargets(projectId?: string, slug?: string) {
     const seq = ++request.current
     try {
       const next = await client.features!.targets(
-        projectId && slug ? { projectId, slug } : undefined
+        projectId ? { projectId, slug } : undefined
       )
       if (request.current === seq) {
         setRows(next)
@@ -78,13 +79,14 @@ function useTargets(projectId?: string, slug?: string) {
       window.removeEventListener("focus", refresh)
     }
   }, [client, projectId, slug, refresh])
-  const deleted = useBotViewStore((s) => s.hosts[client.hostId]?.deletedImConversationIds)
-  const targets = rows?.filter((t) => !t.groupId || !deleted?.includes(t.groupId))
-  return { targets, loadError, refresh, setRows }
+  return { targets: rows, loadError, refresh, setRows }
 }
 
-function CreateFeatureSelector({ target, onSelect, disabled }: CreateProps) {
-  const { targets, loadError, refresh } = useTargets()
+function CreateFeatureSelector({ projectId, target, onSelect, disabled }: CreateProps) {
+  const { targets, loadError, refresh } = useTargets(projectId)
+  useEffect(() => {
+    if (target && targets && !targets.some(t => targetKey(t) === targetKey(target) && !t.unavailable)) onSelect(null)
+  }, [targets, target, onSelect])
   return (
     <div className="grid justify-items-start gap-1.5">
       <div className="relative max-w-full">
@@ -108,27 +110,17 @@ function CreateFeatureSelector({ target, onSelect, disabled }: CreateProps) {
                 ? "关联到 Bot（可选）"
                 : "暂无可关联的 Bot"}
           </option>
-          {[false, true].map((group) => {
-            const items = targets?.filter((t) => Boolean(t.groupId) === group)
-            return items?.length ? (
-              <optgroup key={String(group)} label={group ? "招乎群聊" : "Bot 私聊"}>
-                {items.map((t) => (
-                  <option key={targetKey(t)} value={targetKey(t)}>
-                    {group ? t.label + " · " + t.botName : t.label}
-                  </option>
-                ))}
-              </optgroup>
-            ) : null
-          })}
+          {targets?.map(t => (
+            <option key={targetKey(t)} value={targetKey(t)} disabled={!!t.unavailable}>
+              {t.label}{t.unavailable && " · " + unavailableLabels[t.unavailable]}
+            </option>
+          ))}
         </select>
         <ChevronDown
           aria-hidden="true"
           className="pointer-events-none absolute right-2 top-2.5 size-3.5 text-muted-foreground"
         />
       </div>
-      {target?.groupId && (
-        <p className="text-xs text-muted-foreground">本群可查看并继续此特性的普通项目会话。</p>
-      )}
       {loadError && (
         <div role="alert" className="text-xs text-status-critical">
           {loadError}{" "}
@@ -157,7 +149,7 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
   const linked = targets?.filter((t) => t.linked) ?? []
   const primary = linked.find((t) => !t.unavailable) ?? linked[0]
   const selected = targets?.find((t) => targetKey(t) === key && !t.linked && !t.unavailable)
-  const canAdd = !disabled && targets?.some((t) => !t.linked)
+  const canAdd = !disabled && targets?.some((t) => !t.linked && !t.unavailable)
   const onOpenChange = (next: boolean) => {
     if (busy) return
     if (next) {
@@ -167,18 +159,15 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
     }
     setOpen(next)
   }
-  function navigate(target: BotFeatureTarget) {
+  function navigate() {
     const hostId = window.api.bots.hostId
-    const views = useBotViewStore.getState()
-    views.update(hostId, {
-      ...botMainConversationSelection(views.hosts[hostId], target.botId, target.groupId),
-      showArchived: false,
-      detailOpen: true,
-      detailTab: "details"
+    useBotViewStore.getState().update(hostId, {
+      surface: "bots",
+      destination: { kind: "project", projectId },
+      returnTarget: null
     })
     useAppStore.getState().setMainView("bots")
   }
-  // The binding may have been revoked or deleted while the project was open.
   async function openLinked(target: BotFeatureTarget) {
     if (busy) return
     setBusy(true)
@@ -186,12 +175,10 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
       const current = await refresh()
       if (!mounted.current) return
       const match = current?.find((t) => targetKey(t) === targetKey(target) && t.linked)
-      const deleted =
-        useBotViewStore.getState().hosts[window.api.bots.hostId]?.deletedImConversationIds
       if (!current) toast.error("无法读取关联对话，请重试")
-      else if (!match || match.unavailable || (match.groupId && deleted?.includes(match.groupId)))
+      else if (!match || match.unavailable)
         toast.error("此关联对话已不可用")
-      else navigate(match)
+      else navigate()
     } finally {
       if (mounted.current) setBusy(false)
     }
@@ -207,7 +194,7 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
         current?.map((t) => (targetKey(t) === key ? { ...t, linked: true } : t))
       )
       setOpen(false)
-      if (andOpen) navigate(selected)
+      if (andOpen) navigate()
       else toast.success("已关联到 " + selected.label)
     } catch (cause) {
       if (mounted.current) setError(botErrorMessage(cause))
@@ -225,7 +212,7 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
             aria-label={
               primary.unavailable
                 ? primary.label + " · " + unavailableLabels[primary.unavailable]
-                : `打开${primary.groupId ? "群聊" : "私聊"} · ${primary.label}`
+                : `打开项目对话 · ${primary.label}`
             }
             title={primary.label}
             onClick={() => void openLinked(primary)}
@@ -253,7 +240,6 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
               disabled={busy}
               className="inline-flex min-w-7 items-center justify-center gap-0.5 border-l border-border px-1.5 text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
-              {linked.length > 1 && <span>+{linked.length - 1}</span>}
               <ChevronDown aria-hidden="true" className="size-3.5" />
             </button>
           </DialogTrigger>
@@ -312,11 +298,6 @@ function DetailFeatureLinks({ projectId, slug, title, disabled }: DetailProps) {
         )}
         {canAdd && (
           <div className="shrink-0 border-t border-border bg-muted/25 px-5 py-3">
-            {selected?.groupId && (
-              <p className="mb-3 text-xs leading-relaxed text-muted-foreground">
-                本群可查看并继续此特性的普通项目会话。
-              </p>
-            )}
             <div className="flex justify-end gap-2">
               <Button
                 type="button"

@@ -50,6 +50,7 @@ beforeEach(() => {
 
 function work(id: string): BotWorkItem {
   return {
+    spaceId: null, projectId: null,
     id, botId: "bot", threadId: `thread-${id}`, parentThreadId: "main", title: id,
     goal: "Original goal", audienceKey: "desktop", state: "active", threadInitialized: true,
     version: 1, createdAt: 0, updatedAt: 0, executionState: "completed", pendingPeers: 0, backgroundBusy: false

@@ -13,10 +13,11 @@ async function main() {
       contents: `
 import {createRoot} from "react-dom/client";
 import {BotWorkPanel} from "./src/renderer/src/components/bots/BotWorkPanel";
+import {FeatureBotTargetList} from "./src/renderer/src/components/harness-board/FeatureBotTargetList";
 import {useState} from "react";
 const root=createRoot(document.getElementById("root"));
 const item={kind:"feature",state:"active",version:1,updatedAt:2,phase:"question",attentionThreadId:"draft",id:"follow",projectId:"p",projectName:"客户服务",slug:"export",title:"报表导出"};
-const scopes=new Map();
+const scopes=new Map([["group-a",[item]]]);
 window.api={};
 window.created=[];
 const client={works:{create:async input=>{window.created.push(input);return {work:{id:"created-"+input.operationId}}}},subscribe:()=>()=>{},features:{
@@ -34,6 +35,12 @@ function Panel({group,revoked}) {
     controller={{query,setQuery,items:!query||w.title.includes(query)?[w]:[],priority:[],cursor:null,current:{current:{botId:"bot",audience:group||"desktop"}},more(){},refresh(){}}}/>
 }
 window.scope=(group,revoked=false)=>root.render(<Panel key={group||"private"} group={group} revoked={revoked}/>);
+window.projectTargets=()=> {
+  const bot={botId:"bot",botName:"小R",color:"#297c73",shape:"circle",linked:false};
+  root.render(<FeatureBotTargetList disabled={false} value="" targets={[
+    {...bot, label:"小R"}
+  ]} onSelect={target=>window.chosenTarget=target?.label} onNavigate={()=>{}}/>)
+};
 window.scope("group-a");`
     },
     bundle: true,
@@ -84,21 +91,10 @@ window.scope("group-a");`
       content: result.outputFiles.find((f) => f.path.endsWith(".js"))!.text
     })
     const addTask = page.getByRole("button", { name: "添加任务" })
-    const followFeature = page.getByRole("button", { name: "项目 Feature", exact: true })
-    await addTask.click()
-    await followFeature.click()
-    await page.getByLabel("选择项目", { exact: true }).selectOption("p")
-    await page.getByLabel("选择 Feature", { exact: true }).selectOption("export")
-    await page.getByRole("button", { name: "跟进", exact: true }).click()
     const follow = page.getByRole("button", { name: /报表导出/ })
     await follow.waitFor()
     await addTask.click()
-    await followFeature.click()
-    await page.getByLabel("选择项目", { exact: true }).selectOption("p")
-    const linkedOption = page.getByRole("option", { name: "报表导出 · 已关联" })
-    await linkedOption.waitFor({ state: "attached", timeout: 3000 })
-    assert.equal(await linkedOption.isDisabled(), true)
-    assert.equal(await page.getByRole("button", { name: "跟进", exact: true }).isEnabled(), false)
+    assert.equal(await page.getByRole("button", { name: "项目 Feature", exact: true }).count(), 0)
     await page.getByRole("button", { name: "取消", exact: true }).click()
     assert.equal(await page.getByRole("textbox", { name: "搜索任务" }).count(), 0)
     await page.getByRole("button", { name: "搜索任务", exact: true }).click()
@@ -129,8 +125,6 @@ window.scope("group-a");`
       await page.evaluate((group) => (window as any).scope(group), scope)
       await follow.waitFor({ state: "detached" })
       await addTask.click()
-      assert.equal(await page.getByRole("button", { name: "普通任务" }).getAttribute("aria-pressed"), "true")
-      assert.equal(await followFeature.isVisible(), true)
       const submit = page.getByRole("button", { name: "交办任务" })
       assert.equal(await submit.isEnabled(), false)
       await page.getByLabel("任务名称").fill("准备评审")
@@ -150,6 +144,10 @@ window.scope("group-a");`
     await page.evaluate(() => (window as any).scope("group-a", true))
     await addTask.waitFor({ state: "detached" })
     await follow.waitFor()
+    await page.evaluate(() => (window as any).projectTargets())
+    assert.equal(await page.getByRole("radio", { name: /支付群/ }).count(), 0)
+    await page.getByRole("radio", { name: "小R", exact: true }).click()
+    assert.equal(await page.evaluate(() => (window as any).chosenTarget), "小R")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: private and group manual task forms, group-scoped creation, read-only revoked group, Feature follow and session navigation"

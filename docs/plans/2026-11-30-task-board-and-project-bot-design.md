@@ -1,8 +1,8 @@
-# 通用任务看板与项目 Bot 架构设计文档（v4 · 与定稿 PRD 对齐）
+# 通用任务看板与项目 Bot 架构设计文档（v5 · 协作空间底座与 IM 融合定稿）
 
-- **编写日期**：2026-11-30（v4 同步更新：2026-12-01）
+- **编写日期**：2026-11-30（v5 同步更新：2026-12-01）
 - **关联产品文档**：[2026-12-01-task-board-product-design.md](file:///Users/sixinjian/CmbCoworkAgent/docs/plans/2026-12-01-task-board-product-design.md)（纯产品视角 PRD，作为产品体验与业务规则唯一准绳）
-- **文档状态**：**技术架构定稿版 v4（在完整保留 v3 源码锚点、项目作用域四元组、任务存储 DDL、状态机与验收体系的基础上，全面对齐最终定稿 PRD、吸收二轮源码评审关键修复与 Prompt Prefix Cache 稳定铁律；文中原始源码行号锚点基于开发基线 `86ac7e1b6`）**
+- **文档状态**：**技术架构定稿版 v5（在 v4 基础上升级底层隔离模型为「协作空间（Space）」：明确 `botId` 为 Bot 模板、`(botId + space)` 为空间内唯一 Bot 实体、任务卡同时记录归属空间 `space_id` 与来源实体 `(entity_type, entity_id)` 以预留产品模式扩展；完成与 `codex/merge-uat-into-bot-beta` `f904a988b` 的融合架构裁决——废弃 `project_ids_json` / `BotContextProject` / 多群 Feature 跟进，保留全部 IM 渠道与 Bot 基础能力，确立私聊只读查看项目 vs 协作空间内操作的权限矩阵与“群聊绑 `(space, bot)`、私聊绑 `botId` 模板复用”的分层 IM 绑定模型；开发阶段对 M1–M4 新增实体与前缀不做历史兼容与旧表迁移）**
   - **章节覆盖**：第 1 章（总览与工程铁律）、第 2 章（作用域四元组契约、项目级记忆隔离与渠道解耦）、第 3 章（通用任务 6 状态模型、`board_epoch` 防冲突、本机审批角标与多源真相映射）、第 4 章（任务与项目模式 Feature 融合与直接切割规则）、第 5 章（双入口复用任务看板与二级 Bot 页面信息架构）、第 6 章（定时唤醒与 Bot 自主跟进）、第 7 章（持久化人工交互与浏览器回归）、第 8 章（招乎私聊/群聊协同与通知边界）、第 9 章（存量回填迁移与 SOP 演进）、第 10 章（4 阶段独立验收路线、架构总账、二期规划与总验收清单）
 - **历史基线与承接说明**：
   - 本设计文档替代并升级历史归档文档 [2026-11-20 项目 Bot 事项跟进需求文档](archive/2026-11-20-project-bot-requirements.md)（原 11-20 一期实施草案已移除）的顶层架构骨架（将原“对话为主、看板后置、排除 Feature、二元状态”升级为“双入口复用任务看板为主、Bot 页面退为二级、通用任务模型、6 状态机、项目作用域解耦、支持 Feature 融合”）。
@@ -29,9 +29,10 @@
 
 | 术语 | 精确含义 |
 | --- | --- |
-| **Bot 定义（`botId`）** | 可复用的 Bot 身份与配置模板（名称、头像、人设 `instructions`、默认模型、Skill 权限上限、`shared` 共享记忆）。 |
-| **一个 Bot（逻辑实例）** | 在**隔离的上下文、任务集合、工作空间、记忆与定时调度**上工作的 `botId` 运行作用域（包括普通私聊、普通群、以及新增的项目作用域）。底层不新增独立的 `bot_instance_id` 实体，直接由 `botId` + 作用域标识决定边界。 |
-| **任务（Task / 扩展 `BotWorkItem`）** | 看板上的一等持久化业务对象，扩展现有 `BotWorkItem` 承载，不另建平行任务引擎。 |
+| **Bot 模板（`botId`）** | 可复用的 Bot 身份与配置模板（名称、头像、人设 `instructions`、默认模型、Skill 权限上限、`shared` 共享记忆，以及招乎侧对应的 Bot 账号与个人私聊 `dm` 连接）。同一个 `botId` 模板可同时加入多个不同的协作空间。 |
+| **协作空间（Space / `spaceId`）** | 底层唯一的业务隔离与协作作用域（`bot_spaces` + `bot_space_entities`）。当前对用户零感知（每个项目模式项目隐式对应 1 个协作空间，UI 仍按「项目绑定负责 Bot」呈现）；未来可挂接多个项目、后续合入的**产品模式**或其他实体，作为任务归属、记忆隔离、知识库聚合、群同步与历史任务召回的唯一锚点。 |
+| **Bot 实体（`botId + spaceId`）** | 某 Bot 模板在指定协作空间内的唯一运行实体（在单个 `spaceId` 内按 `botId` 唯一）。拥有该空间独立的主对话线程 `bot-space-<hash>`、空间记忆 `space:<spaceId>`、以及（M4）专属招乎群聊绑定；普通私聊与未绑空间的普通招乎群沿用原渠道作用域。 |
+| **任务（Task / 扩展 `BotWorkItem`）** | 看板上的一等持久化业务对象，扩展现有 `BotWorkItem` 承载，不另建平行任务引擎。同时记录归属协作空间 `space_id` 与具体来源实体 `(entity_type, entity_id)`（当前 `harness_project`，预留未来 `product_mode` 等）。 |
 | **执行子会话（Work Thread）** | 每个任务关联的独立执行线程（`work.threadId`）与独立浏览器隔离域（`work-<workId>--<botId>`）。主 Bot 会话只做沟通与协调，实际执行（含工具、浏览器、Skill）全部在执行子会话中完成。 |
 | **单次执行轮次（Run / `BotTask`）** | 派发给任务子会话的一次具体执行作业（启动、追问、定时唤醒、审核打回、解阻续跑各产生一条 `BotTask`）。一个任务生命周期内可对应 `0..N` 次 `BotTask`。 |
 
@@ -45,76 +46,118 @@
 
 ---
 
-## 2. 作用域落地契约、记忆隔离与消息渠道解耦模型
+## 2. 协作空间（Space）作用域、权限矩阵、记忆隔离与分层 IM 绑定模型
 
-### 2.1 三类平级作用域与存储/授权落地契约
+### 2.1 三类平级作用域与协作空间底座 DDL（开发阶段零历史兼容）
 
-将**“项目”**抽象为与现有“私聊 / 普通群”平级的新作用域 `scope = project:<projectId>`：
+将**“协作空间（Space）”**抽象为与现有“普通私聊 / 普通群”平级的新作用域 `scope = space:<spaceId>`（产品 UI 阶段对用户零感知，每个项目模式项目首次绑定负责 Bot 时自动创建一个隐式协作空间，并将该项目与负责 Bot 绑定到该空间；开发阶段直接一步到位，**不保留 `project_bot_configs` / `bot-project-*` / `project:*` 旧格式兼容**）：
 
 ```mermaid
 flowchart TD
-    BotDef["Bot 定义 (botId: 如 Mika)\n共享: 名称 / 头像 / 人设 / 默认模型 / Skill 上限 / Bot 共享记忆"]
+    BotTpl["Bot 模板 (botId: 如 Mika)\n共享: 名称 / 头像 / 人设 / 默认模型 / Skill 上限 / shared 记忆 / 招乎个人私聊(dm)"]
 
-    BotDef --> S1["普通私聊作用域 (audience_key = desktop)\n• App 私聊 & 招乎本人私聊\n• 记忆: private + shared / 默认工作区\n• 任务归入看板「无项目」"]
-    BotDef --> S2["普通群作用域 (audience_key = im:<bindingId>)\n• 未绑定项目的招乎群\n• 记忆: group:<bindingId> + shared\n• 任务归入看板「无项目」"]
-    BotDef --> S3["项目作用域 (audience_key = project:<projectId>)\n• 任务 / 工作区 / Feature 按 projectId 隔离（跨项目互不可见）\n• 记忆：桌面项目会话与任务走 project:<projectId> + shared 独立项目记忆空间（跨项目零串扰）；招乎群仍按 group:<bindingId> + shared\n• 三入口共享任务池: 任务看板 / App 项目主会话 / 绑定的招乎通道（私聊或群聊）"]
+    BotTpl --> S1["普通私聊作用域 (audience_key = desktop)\n• App 私聊 & 招乎本人私聊\n• 记忆: private + shared / 默认工作区\n• 项目权限: 仅可只读查看项目列表与 Feature 概况，禁止直接操作项目\n• 任务归入看板「无项目」"]
+    BotTpl --> S2["普通群作用域 (audience_key = im:<groupScopeId>)\n• 未绑定协作空间的招乎群（含独立群 / connect_current / 带入私聊）\n• 记忆: group:<groupScopeId> + shared\n• 项目权限: 禁止查看与操作任何项目\n• 任务归入看板「无项目」"]
+    BotTpl --> S3["协作空间 Bot 实体 (botId + spaceId, audience_key = space:<spaceId>)\n• 空间内按 botId 唯一；可绑定 1..N 个业务实体（当前 1:1 harness_project，预留多项目/产品模式）\n• 记忆: space:<spaceId> + shared（跨空间硬隔离）\n• 知识库: 自动聚合本空间所有绑定项目的 bot_project_knowledge\n• 三入口共享任务池: 任务看板 / App 空间主会话 bot-space-* / 绑定的招乎通道"]
 ```
 
-#### 项目作用域的精确代码落地契约（贯通全调用链，消除运行时断层）
+#### 协作空间核心表结构（替代旧 `project_bot_configs`）
+```sql
+CREATE TABLE IF NOT EXISTS bot_spaces (
+  id TEXT PRIMARY KEY,
+  default_bot_id TEXT,
+  main_thread_id TEXT UNIQUE,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_spaces_bot ON bot_spaces(default_bot_id);
+
+CREATE TABLE IF NOT EXISTS bot_space_entities (
+  space_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL, -- 当前: 'harness_project'；后续可扩展: 'product_mode' 等
+  entity_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (space_id, entity_type, entity_id),
+  UNIQUE (entity_type, entity_id)
+);
+CREATE INDEX IF NOT EXISTS bot_space_entities_lookup ON bot_space_entities(entity_type, entity_id);
+```
+
+- **绑定与实体映射语义**：
+  - 用户在项目侧为项目 `P` 选定负责 Bot `B` 时：若 `('harness_project', P)` 尚未映射空间，事务内自动创建 `bot_spaces(id, default_bot_id = B)` 与 `bot_space_entities(space_id, 'harness_project', P)`；
+  - 若 `P` 已有空间，切换负责 Bot 或清空时保留 `bot_spaces` 与 `bot_space_entities`，仅更新 `default_bot_id`（及重建对应 `(space_id, bot_id)` 主线程）；
+  - 每个空间内 Bot 实体 `(space_id, bot_id)` 的主对话线程固定为 **`bot-space-<sha256(spaceId + ':' + botId).slice(0, 16)>`**。
+
+#### 「查看项目」与「操作项目」的权限矩阵（废弃 `project_ids_json` 与二级页 `BotContextProject`）
+- **明确废弃合入分支的以下会话级绑定机制**：废弃 `bot_thread_contexts.project_ids_json`、二级页右侧详情栏 `BotContextProject` 多选弹窗、`bots:thread:project` IPC、`FeatureBotLinkButton` 中的 `project_unlinked` 校验与多群 Feature 跟进。
+- **保留并升级为基于协作空间的清晰读写分层**：
+
+| 会话上下文 | 查看项目模式情况（只读） | 操作项目（建项目任务 / 进项目目录 / `bot_project_knowledge` / 控制 Feature） |
+| --- | --- | --- |
+| **桌面 Bot 私聊**（无 Space） | **允许**：`bot_work_projects` 浏览/搜索本机项目；`bot_feature_list(projectId)` 查看项目 Feature 列表与概况 | **拦截并引导**：拒绝 `bot_work_create(workspace: project)` 与 `bot_feature_update`，返回可操作提示（未绑 Bot 引导先在项目中指定负责 Bot；已绑 Bot X 引导前往该项目看板或项目对话操作） |
+| **招乎本人私聊**（无 Space） | **允许按名查询**：`bot_work_projects(query)` 按名称查询；`bot_feature_list(projectId)` 查看概况 | **拦截并引导**：同上，禁止在无空间的私聊直接对项目发起写操作 |
+| **协作空间主对话 & 空间内任务**（`space:<spaceId>`） | **允许查看本空间已绑定实体**（严禁跨空间读取其他项目） | **完整允许**：在本空间绑定的项目目录建卡/执行（任务卡同时写入 `space_id` 与 `(entity_type='harness_project', entity_id=projectId)`）、自动聚合读取本空间绑定项目的 **`bot_project_knowledge`**、操控本空间绑定项目的 Feature |
+| **未绑定空间的普通招乎群** | **禁止**（防止普通群暴露本机项目清单） | **禁止**（只能在群自身工作区对话与执行普通任务；需协作项目则走 M4 将群绑定到对应协作空间） |
+
+#### 协作空间作用域的精确代码落地契约（贯通全调用链，消除运行时断层）
 1. **每次调用的 4 个可信服务端不变量（绝不信任客户端或模型透传）**：
-   - **`projectId`**：来自受信任入口（看板参数 / App 项目主会话 `thread.metadata.botProjectId` / 已绑定招乎通道反查 `project_im_channels`）；
-   - **`requestSource`**：区分 `desktop_board`、`desktop_project_chat`、`im:<bindingId>`、`schedule`（一期优先打通核心协同，暂不过度区分招乎与桌面的操作权限）；
-   - **`audienceKey`**：所有项目任务在 `bot_work_items` 中统一写入 **`audience_key = "project:<projectId>"`**；必须扩展 `assertWorkAudience` 与 [matchesBotWorkAudience](file:///Users/sixinjian/CmbCoworkAgent/src/shared/bots/work.ts#L90-L95) 放行同项目内的看板、App 项目主会话与已绑定项目招乎通道；
-   - **`deliveryTarget`**：项目绑了招乎通道（私聊或群聊）时，任务卡上的「同步进展到招乎」（`syncToGroup`）**默认一律开启 (`true`)**，提问（`request_user_input`）与 4 类关键进展同步发往绑定的招乎通道；仅当用户手动关闭时，才只留在桌面看板与 `project_bot_configs.main_thread_id`。
-2. **修复现有源码对项目主会话、本机身份与跨来源入队的 4 处硬拦截**：
-   - **本机身份与执行线程核验（[work.ts#L77](file:///Users/sixinjian/CmbCoworkAgent/src/shared/bots/work.ts#L77)、[work-result-thread.ts#L8-L27](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/work-result-thread.ts#L8-L27)、[store.ts#L9307-L9315](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/store.ts#L9307-L9315)）**：扩展 `isLocalBotWork(work)`、`verifyWorkThreadMetadata` 与定时目标校验 `scopedScheduleWork` 合法放行 `work.projectId != null && work.audienceKey === "project:<projectId>"`（同时确保跨项目或失效绑定仍被严格拒绝）；
-   - **成果发布校验（[work-result-runtime.ts#L333-L335](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/work-result-runtime.ts#L333-L335)）**：修正为当 `work.projectId != null` 或 `work.source != null` 时校验 `work.parentThreadId === task.threadId`（即该项目主会话 `main_thread_id` 或发起通道线程），打通项目任务的私有复核与发布交付；
-   - **招乎通道入队受众校验（[store.ts#L4332-L4343](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/store.ts#L4332-L4343)，M4 必改）**：现状 `enqueue` 直接比较 `targetWork.audienceKey !== mockSource.audienceKey`，会拦截已绑定项目招乎通道（`im:<bindingId>`）向桌面项目卡（`project:<projectId>`）补充交互或跟进。M4 须在 `enqueue` 层查 `project_im_channels` 核验该有效绑定归属当前 `targetWork.projectId` 后放行入队（换绑后的旧通道和其他项目通道仍一律拒绝）；
-   - **线程身份与工作区核验（[runtime-adapter.ts#L289-L340](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/runtime-adapter.ts#L289-L340) & [workspace.ts#L39](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/workspace.ts#L39)）**：桌面建的项目卡在绑定的招乎通道被补充交互时，`prepareBotThread` 识别项目作用域并允许复用同一 `work.threadId`，工作目录统一经现有项目目录登记解析校验；
-   - **跨项目信息隔离**：招乎项目通道仅能访问 `project_im_channels` 映射的当前 `projectId` 下的任务与 Feature，严禁跨项目读取或操作。
+   - **`spaceId`（及实体 `(entityType, entityId)`）**：来自受信任入口（看板参数按 `entity` 解析 `spaceId` / App 空间主会话 `thread.metadata.botSpaceId` / M4 已绑定空间招乎群反查 `space_im_channels`）；
+   - **`requestSource`**：区分 `desktop_board`、`desktop_space_chat`、`im:<bindingId>`、`schedule`；
+   - **`audienceKey`**：所有协作空间任务在 `bot_work_items` 中统一写入 **`audience_key = "space:<spaceId>"`**；`assertWorkAudience` 与 [matchesBotWorkAudience](file:///Users/sixinjian/CmbCoworkAgent/src/shared/bots/work.ts#L90-L95) 放行同空间内的看板、App 空间主会话与已绑定空间招乎群；
+   - **`deliveryTarget`**：空间绑了招乎通道（专属群或订阅私聊）时，任务卡上的「同步进展到招乎」（`syncToGroup`）**默认一律开启 (`true`)**，提问（`request_user_input`）与 4 类关键进展同步发往绑定的招乎通道；仅当用户手动关闭时，才只留在桌面看板与 `bot_spaces.main_thread_id`。
+2. **贯通本机身份、知识库聚合、提问/审批与历史任务召回的关键链路**：
+   - **本机身份与执行线程核验（`work.ts`、`work-result-thread.ts`、`store.ts`）**：`isLocalBotWork(work)`、`verifyWorkThreadMetadata` 与定时目标校验 `scopedScheduleWork` 合法放行 `work.spaceId != null && work.audienceKey === "space:<spaceId>"`（同时确保跨空间或失效绑定仍被严格拒绝）；
+   - **成果发布校验（`work-result-runtime.ts`）**：当 `work.spaceId != null` 或 `work.source != null` 时校验 `work.parentThreadId === task.threadId`，打通空间任务的私有复核与发布交付；
+   - **项目知识库自动聚合（`context-project.ts` + `runtime-adapter.ts`）**：当任务/主对话属于 `spaceId` 时，从 `bot_space_entities` 解析本空间所有绑定且活跃的 `harness_project`（当前为 1 个，未来可为多个），自动注入项目资料快照并挂载 `bot_project_knowledge` 工具；
+   - **提问与 Git 审批合流（`host.ts` + `task-board-service.ts`）**：统一 `workInteraction` 同时支持 `desktop`、`im:<groupScopeId>`（合入分支原会话回答）与 `space:<spaceId>`（本分支抽屉弹窗与单题评论回答）；合入分支的独立任务 Git 提交确认挂起态实时投影到 `pendingApprovalRequestId`（留 `in_progress` 并计入「待我介入」）；
+   - **历史任务按名称召回（`work-recall.ts` + `store.ts`）**：空间会话内 `namedWorksForModel` 按 `space_id` 匹配（覆盖手动卡/对话卡/特性卡且绝不跨空间泄露）；普通私聊与普通招乎群保持原 `(bot_id, audience_key)` 召回；
+   - **`connect_current` 隔离护栏**：合入分支的 `connect_current`（将群接到普通 Bot 私聊主线程 `bot.threadId`）严禁影响 `bot-space-*` 空间主线程；M4 再将 `connect_current` 机制泛化到 `bot-space-*` 实现空间直连群聊与无损换绑群聊；
+   - **招乎通道入队受众校验（M4）**：`enqueue` 层查 `space_im_channels` 核验该有效绑定归属当前 `targetWork.spaceId` 后放行入队（换绑后的旧通道和其他空间通道仍一律拒绝）。
 3. **两类主会话的清晰边界（避免混淆）**：
-   - **App 内项目主会话（每项目 1 条）**：记录在 `project_bot_configs.main_thread_id`（首次建卡或打开对话时惰性创建），`thread.metadata` 显式标记 `botProjectId: <projectId>`（同步在 [local-service.ts#L296-L300](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/local-service.ts#L296-L300)、`prompt.ts` 主会话判定、历史与未读路由中识别并放行 `botProjectId`）；
-   - **招乎项目群主会话（按群独立）**：继续沿用现有 `bot_im_conversations` 维护各群自己的闲聊历史（防跨群串话），入站调度时查 `project_im_channels` 解析出 `project:<projectId>`，共享任务进度与 Feature 摘要，不共享桌面私聊原文。
+   - **App 内协作空间主会话（每空间 Bot 实体 1 条）**：记录在 `bot_spaces.main_thread_id`（格式 `bot-space-<hash>`，惰性创建），`thread.metadata` 显式标记 `botSpaceId: <spaceId>`（同步在 `local-service.ts`、`prompt.ts`、历史与未读路由中识别并放行）；M4 绑定空间专属招乎群后，通过泛化 `connect_current` 将该招乎群直接接到这条 `bot-space-<hash>` 主会话，桌面与群合二为一；
+   - **未绑空间的普通招乎群主会话（按群独立）**：完整保留合入分支 `bot_im_conversations` 与 3 种开群方式（空白 / 带入私聊含沿用原目录 / `connect_current` 接到普通 Bot 私聊），与协作空间互不干扰。
 4. **看板草稿任务（`todo`）的必填身份规则（统一先选 Bot）**：
-   - 满足现表 `bot_id NOT NULL`、`thread_id TEXT UNIQUE NOT NULL`、`parent_thread_id TEXT NOT NULL`（[store.ts#L664-L666](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/store.ts#L664-L666)）：
-     - **一期硬规则**：项目必须**先选定负责 Bot（`default_bot_id`）**，才允许在该项目内新建任务或批量导入 Feature（看板与特性列表在未绑 Bot 时统一提供一键选 Bot 引导，不把 `bot_id` 改可空）；
-     - **`parent_thread_id`**：项目任务指向 `project_bot_configs.main_thread_id`（惰性创建），「无项目」任务指向 `bot.threadId`；
-     - **`thread_id`**：创建 `todo` 草稿卡时预分配唯一 ID（保留 `threadInitialized = false`），首次 `todo → in_progress` 启动时初始化真实执行线程（草稿未启动前 UI 禁用「查看执行对话」并提示“启动后可查看”）。
-5. **`taskKey` 动态编号规则与跨实体生命周期保护（项目 / Bot / 渠道）**：
-   - **`taskKey`（读取时动态计算）**：复用 `bot_work_items.ordinal` 自增主键，在读取投影时基于当前项目最新 `projectCode` 实时拼装 **`<PREFIX>-<ordinal>`**（项目有 `projectCode` 取清洗后前 8 位字母数字，无编号项目用 `PROJ`，无项目及存量用 `TASK`，如 `CMB-12`、`TASK-5`），修改项目编号后旧卡片前缀即时同步；
-   - **删除 Bot 保护（防清空项目历史）**：现有 [store.ts#L3338](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/store.ts#L3338) 删除 Bot 会直接 `DELETE FROM bot_work_items WHERE bot_id=?`。一期必须在删除入口**拦截仍绑定任何项目（`project_bot_configs.default_bot_id`）或名下有项目任务的 Bot**，明确提示影响并要求先解绑/处理项目，绝不静默删光项目历史；
-   - **项目改名 / 归档 / 删除（轻量不越界，默认不做额外自动操作）**：
-     - 项目改名：读取时实时投影最新项目名，不影响 `project_id`；
-     - 项目归档：仅从看板左侧活跃项目栏收起到折叠区，**默认不做额外自动操作**（不自动强杀在途任务、不额外接管或批改定时计划、不强行锁死历史卡片）；
-     - 项目删除：同样不做激进的跨存储批量取消，历史 `bot_work_items` 保留在看板左侧「已归档 / 历史」折叠区供查阅，任务停不停完全交由用户自主控制。
+   - 满足现表 `bot_id NOT NULL`、`thread_id TEXT UNIQUE NOT NULL`、`parent_thread_id TEXT NOT NULL`：
+     - **一期硬规则**：项目必须**先选定负责 Bot（`bot_spaces.default_bot_id`）**，才允许在该项目内新建任务或批量导入 Feature；
+     - **`parent_thread_id`**：空间任务指向 `bot_spaces.main_thread_id`（惰性创建），「无项目」任务指向 `bot.threadId`；
+     - **`thread_id`**：创建 `todo` 草稿卡时预分配唯一 ID（保留 `threadInitialized = false`），首次 `todo → in_progress` 启动时初始化真实执行线程（草稿未启动前 UI 禁用「查看执行对话」）。
+5. **`taskKey` 动态编号规则与跨实体生命周期保护**：
+   - **`taskKey`（读取时动态计算）**：基于 `bot_work_items.ordinal` 与来源实体最新编号（如项目 `projectCode`）实时拼装 **`<PREFIX>-<ordinal>`**（无项目及存量用 `TASK`）；
+   - **删除 Bot 保护**：删除 Bot 入口拦截仍绑定任何协作空间（`bot_spaces.default_bot_id`）或名下有空间任务的 Bot，明确提示先解绑/处理，绝不静默删光历史；
+   - **项目改名 / 归档 / 删除**：默认不做额外自动强杀或批量取消，历史任务卡片保留在「已归档 / 历史」折叠区供查阅。
 
 ### 2.2 关键解耦规则
 
-1. **项目与 Bot 绑定（一期单 Bot，底层预留多 Bot 与换绑）**
-   - **一期约束**：1 个项目绑定 1 个负责 Bot（`project_bot_configs.default_bot_id`）；项目尚无任务与业务历史时允许修改绑定，产生任务历史后一期暂限制换绑。
-   - **演进预留与换绑 `bot_id` 交接规则**：在 `bot_work_items` 中将归属字段 `project_id` 与执行者字段 `bot_id` 分离存储；项目级共享事实（任务进展、活动流、Feature 关联）全部索引到 `project_id / work_id`。二期开放“项目换绑 Bot”时，采用**按终态/非终态分层交接规则**：
-     - **新建任务**：默认写入新的 `bot_id`；
-     - **未结束任务**（`todo / in_progress / in_review / blocked`）：先向旧 Bot 在途执行发送停止信号，再在 SQLite 事务内将 `bot_work_items.bot_id`、`board_epoch = board_epoch + 1` 及名下未执行的 `bot_schedules.bot_id` 一并改派为新 Bot（同步做 `allowedSkillNames` 差集校验，缺口任务标 `blocked(skill_missing)`）；任务执行线程（`work.threadId`）由新 Bot 承接；
-     - **已结束历史任务（`done / cancelled`）与全部历史 `bot_tasks`**：**保持原 `bot_id` 不变**，如实保留审计归属。
-   - **项目级记忆隔离（一期直接落地，复用现有 `groupId` 机制，~20 行改造）**：
-     - 改造 [memory-scope.ts](file:///Users/sixinjian/CmbCoworkAgent/src/shared/bots/memory-scope.ts)（不重写 [memory.ts](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/memory.ts) 核心引擎）：`BotTask` 携带只读可选 `projectId?: string | null`；当非外部 IM 群且 `task.projectId` 非空时，`botMemoryContext(task)` 返回 `{ groupId: "project:" + task.projectId }`；无项目桌面私聊继续返回 `{}`（`private`），IM 群继续返回 `{ groupId: bindingId }`；
-     - `botMemoryScopeLabel` 对 `project:` 前缀友好展示为 `"项目内"`；
-     - **隔离效果**：项目 A 桌面会话、项目 B 桌面会话、普通无项目私聊、以及招乎群各自使用独立记忆空间，彻底杜绝多项目私有记忆串扰；仅用户显式标为 `"shared"` 的通用记忆全 Bot 共享。
+1. **Bot 模板、协作空间与 Bot 实体解耦（模型 1：`1 Bot 模板 : N 协作空间`，空间内 `botId` 唯一）**
+   - **一期约束**：1 个项目隐式对应 1 个协作空间、绑定 1 个负责 Bot（`bot_spaces.default_bot_id`）；项目尚无任务历史时允许换绑或清空，产生任务历史后一期锁定负责 Bot；
+   - **空间级记忆隔离（改造 `memory-scope.ts`，不重写 `memory.ts` 引擎）**：
+     - `BotTask` 携带只读可选 `spaceId?: string | null`；
+     - **优先级规则**：① 若 `task.spaceId` 非空（桌面空间主对话、空间任务、及 M4 绑定到空间的招乎群）→ 返回 **`{ groupId: "space:" + task.spaceId }`**；② 否则若为未绑空间的普通招乎群（`task.threadContext?.groupScopeId` 或群 `mockSource`）→ 返回 `{ groupId: groupScopeId }`；③ 其余普通私聊 → 返回 `{}`（`private`）；
+     - `botMemoryScopeLabel` 对 `space:` 前缀展示为 `"项目内"`（未来多实体空间可展示 `"空间内"`）；
+     - **隔离效果**：同一个 `botId` 模板在空间 A、空间 B、普通私聊与普通招乎群之间记忆完全硬隔离，仅显式标记 `"shared"` 的通用记忆跨空间共享。
 2. **Skill 继承与前缀缓存保护（一期不做任务级技能白名单配置）**
-   - 现有 `prompt.ts` 已将主 Bot 会话限制为沟通协调角色（屏蔽 `workflow / task / bot_browser / bot_request_browser_help`），重操作在独立子会话（`work.threadId`）执行；
-   - **一期精简规则**：任务卡直接继承所属负责 Bot 已配置的可用技能（新建任务与抽屉不暴露单卡级技能白名单配置，也不允许任务启动后中途修改技能清单，彻底避免改写 System Prompt 技能段导致前缀缓存失效）；底层 `allowed_skill_names_json` 列与既有 `skill-policy.ts` 保留兼容，供二期 SOP 模板启用。
-3. **消息渠道与项目实例解耦（新建/编辑一步绑定招乎私聊或群聊，一期 0 网关改造）**
-   - **业务模型与统一复用配置组件**：项目是主体，同时关联负责 Bot 与项目招乎通道（支持 **招乎私聊 `dm` 或招乎群聊 `group`**；本地维护映射表 `project_im_channels(project_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, conversation_key TEXT, is_primary INTEGER NOT NULL DEFAULT 1, label TEXT)`，一期约束 **1 个项目最多绑定 1 个主通道、1 个通道最多属于 1 个项目**）。通过**同一个可复用配置组件 `<ProjectBotBindingSection />`**（直接复用现有 Bots 选择与 [BotImChannelDialog.tsx](file:///Users/sixinjian/CmbCoworkAgent/src/renderer/src/components/bots/BotImChannelDialog.tsx) 的招乎私聊/群聊接入交互）同时嵌入**项目模式「新建项目」「编辑项目」弹窗**与 **Bots 看板项目「概览」**——用户选完负责 Bot 后，可一步选择或新建绑定该 Bot 的招乎私聊或群聊（新建项目保存时一次性落盘项目 + Bot + 招乎映射；招乎绑定 UI 随 M4 路由一并开放）；二级 Bot 页面仅做只读归属展示。
-   - **Bot × 招乎通道前置组合约束**：
-     - **Bot + 招乎（私聊或群聊）都绑**（完整态）：看板、App 项目 Bot 私聊、绑定招乎通道三入口全打通；
-     - **只绑 Bot、未绑招乎**（允许）：桌面看板、建卡、批量导入 Feature、定时唤醒、交互抽屉、App 项目 Bot 私聊全部可用（卡片不显示「同步进展到招乎」开关）；
-     - **只绑招乎、未绑 Bot**（**一期不允许**）：现有网关每条 `BotImBinding` 必须归属 `botId`，未选项目负责 Bot 时招乎绑定区处于禁用引导态；一期无任务历史时切换或清空 `default_bot_id` 时，本地 SQLite 事务内同步清理旧 `project_im_channels` 映射；
-     - **都没绑**（未配置态）：看板与特性列表均先一键引导选择项目负责 Bot，选定后即可建卡与批量导入 Feature。
-   - **新接招乎的 `pending → active` 状态机与网关零改造边界**：
-     - **一期（0 网关改造）**：现有 IM 网关协议（`bot-channel-v1`）无需感知“项目”概念，继续只维护 `BotImBinding (bindingId, botId, kind, conversationKey)`。客户端通过本地 `project_im_channels` 透明桥接；
-     - **激活复核**：复用现有 `BotImChannelDialog` 绑定流程，待绑定变为 `active` 后复核项目存在、负责 Bot 未变更、未重复绑定，才写入 `project_im_channels`；
-     - **二期换绑 Bot 的网关边界**：因现有网关协议中 `BotImBinding.botId` 不可变（[im-gateway-store.ts](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/im-gateway-store.ts#L82-L89)），不改网关时复用现有 `revoke + create`（`replace`）。
-   - **映射、解绑与默认私聊防误发**：解绑或换通道不删除项目任务与历史，但**立即撤销旧通道待发主动消息并将发往旧通道的 `pending` 交互卡标记失效**（绝不误杀桌面待答/已答记录）；同时在 [runtime-adapter.ts#L983-L989](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/runtime-adapter.ts#L983-L989) 显式排除项目作用域自动回退到未绑定的全局 `personalBinding`（项目是否发招乎私聊/群聊，统一只认 `project_im_channels` 与卡片「同步进展到招乎」开关）。
+   - 任务卡直接继承负责 Bot 已配置的可用技能，不在运行中途改写 System Prompt 技能段或工具定义，保护 Prompt Prefix Cache；底层 `allowed_skill_names_json` 列保留供二期 SOP 模板启用。
+3. **分层 IM 通道绑定模型（群聊绑 Bot 实体 `(space_id, bot_id)`，私聊绑 Bot 模板 `botId` 按需复用，0 网关改造，M4 开放）**
+   - **核心表结构 `space_im_channels`**（替代旧 `project_im_channels`）：
+     ```sql
+     CREATE TABLE IF NOT EXISTS space_im_channels (
+       space_id TEXT NOT NULL,
+       bot_id TEXT NOT NULL,
+       channel_type TEXT NOT NULL, -- 'group' | 'dm'
+       binding_id TEXT UNIQUE,     -- group: 专属群 binding_id（全局唯一）；dm: NULL（动态复用 bot_id 模板的活跃 DM binding）
+       conversation_key TEXT,      -- group: 招乎群 ID（禁止同一 conversation_key 跨到不同 space_id，允许同 space_id 下多 Bot 实体通过各自短码共用同群）
+       sync_enabled INTEGER NOT NULL DEFAULT 1,
+       label TEXT,
+       created_at INTEGER NOT NULL,
+       updated_at INTEGER NOT NULL,
+       PRIMARY KEY (space_id, bot_id)
+     );
+     CREATE INDEX IF NOT EXISTS space_im_channels_conv ON space_im_channels(conversation_key) WHERE conversation_key IS NOT NULL;
+     ```
+   - **招乎群聊（`channel_type = 'group'`）**：强绑定在 Bot 实体 `(space_id, bot_id)` 上。① 同一 `botId` 模板可分别在空间 A 绑群 A、空间 B 绑群 B，互不冲突；② 同一 `conversation_key` 严禁跨两个不同 `space_id`，但**原生兼容未来同一空间内 `botId A` 与 `botId B` 通过各自短码绑定到同一个招乎群**；③ M4 复用合入分支 `connect_current` 机制将群直接接到 `bot-space-<hash>` 主线程（支持 App 端 `ImGroupComposer` 群内直发）及群连接管理实现**无损换绑新群**（换群保留空间记忆与看板任务，用历史水位线隔离旧群流水）；④ 空间更换 Bot 模板时，原 `(oldBot, space)` 群绑定自动失效，提示为新 Bot 实体重新接群。
+   - **招乎私聊（`channel_type = 'dm'`）**：物理 DM 连接归属 Bot 模板 `botId` 本身（1 个 `botId` 仅 1 条个人招乎私聊，连一次即可）；空间内 Bot 实体开启 `channel_type = 'dm'` 后订阅复用该 DM 通道推送带 `[项目名]` 前缀的任务里程碑卡片，卡片回复按 `workId` 精准路由回对应空间任务，且不抢占该 Bot 模板的普通私聊主线程。
+   - **默认私聊防误发护栏**：在 `runtime-adapter.ts` 显式排除空间作用域自动回退到未订阅的全局 `personalBinding`（是否推招乎只认 `space_im_channels` 与任务卡 `syncToGroup` 开关）。
+   - **统一配置入口**：继续通过 `<ProjectBotBindingSection />` 嵌入「新建项目」「编辑项目」弹窗与 Bots 项目「概览」（M1 选 Bot，M4 一步开放群聊绑定/换绑与私聊订阅复用；项目侧开群入口锁定「从空白独立接入当前空间主线程」，不暴露普通私聊带入与劫持 `bot.threadId`）。
 
 ---
 
@@ -354,12 +397,20 @@ export interface BotWorkBlockedInfo {
   sinceAt: number
 }
 
+export type BotSpaceEntityType = "harness_project" | "product_mode" | (string & {})
+
 interface BotWorkBoardExtensions {
-  /** 可读任务编号：读取投影时基于最新 projectCode + ordinal 动态计算，如 CMB-12 / PROJ-8 / TASK-5 */
+  /** 可读任务编号：读取投影时基于来源实体最新编号 + ordinal 动态计算，如 CMB-12 / PROJ-8 / TASK-5 */
   taskKey: string
   /** UI 任务来源三分类：聊天交办 / 手动创建 / 特性卡 */
   taskOriginKind: BotWorkOriginKind
-  /** 项目归属；null 表示归入「无项目」（项目任务 audience_key = "project:<projectId>"） */
+  /** 归属协作空间 ID；null 表示归入「无项目」（空间任务 audience_key = "space:<spaceId>"） */
+  spaceId: string | null
+  /** 具体业务来源实体类型（当前 'harness_project'，预留未来 'product_mode' 等） */
+  entityType?: BotSpaceEntityType | null
+  /** 具体业务来源实体 ID（如 projectId 或未来产品 ID） */
+  entityId?: string | null
+  /** 便捷投影：当 entityType === 'harness_project' 时等于 entityId，否则 null */
   projectId: string | null
   /** 6 态看板业务状态 */
   boardStatus: BotWorkBoardStatus
@@ -373,11 +424,11 @@ interface BotWorkBoardExtensions {
   lastCheck?: BotWorkLastCheck | null
   /** 保留列兼容（一期不做单卡级技能白名单配置，直接继承负责 Bot 技能，二期 SOP 模板启用） */
   allowedSkillNames?: string[] | null
-  /** 关联本项目 Feature 的 slug（只存 slug，归属项目即 projectId） */
+  /** 关联本项目 Feature 的 slug（归属项目即 entityId / projectId） */
   featureSlug?: string | null
-  /** 实时本机操作审批投影（不落库，由 Host 内存活动审批集合实时注入；卡片留在 in_progress 并计入「待我介入」） */
+  /** 实时本机操作审批与 Git 提交确认投影（不落库，由 Host 内存活动审批集合实时注入；卡片留在 in_progress 并计入「待我介入」） */
   pendingApprovalRequestId?: string | null
-  /** 是否同步提问与关键进展到已绑定的项目招乎（私聊或群聊），一期默认一律 true */
+  /** 是否同步提问与关键进展到已绑定的空间招乎（专属群或订阅私聊），一期默认一律 true */
   syncToGroup?: boolean
   /** 自主跟进版本代次（用户取消或改期 Bot 预约时递增，防止在途旧轮次写回覆盖） */
   followupEpoch?: number
@@ -395,8 +446,8 @@ interface BotWorkBoardExtensions {
 #### 2. `BotTask`（[src/shared/bots/contracts.ts](file:///Users/sixinjian/CmbCoworkAgent/src/shared/bots/contracts.ts)）
 ```ts
 interface BotTaskBoardBinding {
-  /** 所属项目 ID（用于项目级记忆隔离 project:<projectId>） */
-  projectId?: string | null
+  /** 所属协作空间 ID（用于空间级记忆隔离 space:<spaceId>） */
+  spaceId?: string | null
   /** 派发/接管时锁定的 board_epoch（CAS 依据） */
   claimedBoardEpoch?: number
   /** 派发/接管时锁定的 followup_epoch（M2 防止旧轮次覆盖用户取消/改期） */
@@ -756,26 +807,31 @@ interface BotTaskBoardBinding {
 | B03 | 提交超时不重放与接管重启恢复 | 浏览器提交超时或中断时不自动重试提交，落 `blocked (outcome_unknown)`；浏览器人工接管期间重启，启动后投影为 `blocked (browser_session_lost)` 并给出「重新核查」入口。 |
 | B04 | 内网登录态与业务结果分项验证 | 模拟环境验证多任务共用 Profile 且页签隔离；内网实测分别核验“复用会话”“页面实际账号与项目”“提交唯一回执”。 |
 
-## 8. 招乎通道协同（私聊 / 群聊）与通知边界
+## 8. 招乎通道协同（群聊直连与换绑 / 私聊订阅复用）与通知边界
 
-本章确立招乎 IM 侧与项目任务看板的协同边界：一期优先把核心功能跑顺，**支持项目在创建/编辑时一步绑定招乎私聊或群聊，暂不过度区分招乎与桌面的操作权限**。
+本章确立招乎 IM 侧与协作空间任务看板的协同边界：一期优先把核心功能跑顺，**支持项目在创建/编辑时一步配置招乎专属群（绑定到 Bot 实体 `(space_id, bot_id)`）或开启招乎私聊订阅复用（归属 Bot 模板 `botId`）**。
 
-### 8.1 项目招乎绑定范围（一步绑定私聊或群聊、0 网关改造、随 M4 开放）
+### 8.1 分层绑定模型与无损换绑群聊（0 网关改造、随 M4 开放）
 
-- **一期 UI 规则与统一复用入口**：通过可复用组件 `<ProjectBotBindingSection />`，在 **「新建项目」弹窗、「编辑项目」弹窗、Bots 项目「概览」** 三处，选完负责 Bot 后可一步选择或复用现有 [BotImChannelDialog.tsx](file:///Users/sixinjian/CmbCoworkAgent/src/renderer/src/components/bots/BotImChannelDialog.tsx) 绑定该 Bot 的 **招乎私聊（`dm`）或招乎群聊（`group`）**（新建项目点击保存时一次性完成项目创建、Bot 绑定与招乎通道关联；招乎绑定 UI 随 M4 路由一并开放）；一期限制 **1 个项目最多绑定 1 个主通道**；
-- **底层桥接、激活复核与解绑作废（0 网关改造）**：本地表 `project_im_channels(project_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, conversation_key TEXT, is_primary INTEGER NOT NULL DEFAULT 1, label TEXT)` 透明桥接现有 `BotImBinding`；`pending → active` 激活时复核项目存在、负责 Bot 未变、未重复绑定；解绑或换绑不删除项目任务历史，但**立即撤销旧通道待发主动消息并将旧通道 `pending` 卡片置失效**。
+- **一期 UI 规则与统一复用入口**：通过可复用组件 `<ProjectBotBindingSection />`，在 **「新建项目」弹窗、「编辑项目」弹窗、Bots 项目「概览」** 三处，选完负责 Bot 后可一步配置（随 M4 路由开放）：
+  - **招乎群聊（`channel_type = 'group'`）**：复用 [BotImChannelDialog.tsx](file:///Users/sixinjian/CmbCoworkAgent/src/renderer/src/components/bots/BotImChannelDialog.tsx)，项目入口锁定「从空白独立接入当前空间主线程（泛化 `connect_current` 到 `bot-space-<hash>`）」，不展示普通私聊带入与劫持 `bot.threadId`；绑定后支持 App 内 `ImGroupComposer` 直接往群发言及**无损换绑新群**（保留空间记忆与看板任务，用历史水位线隔离旧群聊天流水）。
+  - **招乎私聊（`channel_type = 'dm'`）**：复用 `botId` 模板已连接的招乎个人私聊（如未连则引导连接一次）；开启后空间推送带 `[项目名]` 前缀的任务里程碑卡片与快捷回复，不抢占该 Bot 模板的普通私聊对话。
+- **底层桥接、唯一约束与解绑作废（0 网关改造）**：
+  - 本地表 `space_im_channels(space_id, bot_id, channel_type, binding_id, conversation_key, sync_enabled, label, created_at, updated_at)` 以 `(space_id, bot_id)` 为主键、`binding_id` 全局唯一；
+  - 同一 `conversation_key` 严禁跨两个不同 `space_id`，但**允许同 `space_id` 内多个 Bot 实体通过各自短码接入同一招乎群**（为二期单空间多 Bot 同群协作预留）；
+  - `pending → active` 激活时复核空间存在、Bot 模板一致、无跨空间群冲突；解绑或换绑不删除空间任务历史，但**立即撤销旧通道待发主动消息并将旧通道 `pending` 卡片置失效**。
 
-### 8.2 招乎内交互与定位（贴合 `bot-channel-v1` 协议，与桌面主会话执行意图统一）
+### 8.2 招乎内交互与定位（贴合 `bot-channel-v1` 协议，与桌面空间主会话一致）
 
 1. **物理平台约束与入站路径**：依据 `bot-channel-v1` 协议，入站包含交互卡片回调（带 `requestId`）与私聊 / 群内 `@Bot` 文本消息。
-2. **与桌面主会话一致的执行意图与定位**：
-   - 无论用户从**桌面项目主会话、招乎私聊还是招乎群聊 `@Bot`** 与项目主 Bot 对话，主 Bot 的意图路由规则完全统一：直接问进展就地回复；要求新建/交办任务时生成 `taskOriginKind = "chat"` 的项目任务，并**由主 Bot 根据意图自主决定初始状态为 `todo` 或直接启动进入 `in_progress`**；
-   - 包含可读编号（如 `CMB-12`）时校验归属当前 `projectId` 精准定位；未写编号时在当前项目范围内结合上下文定位。
+2. **群聊与私聊的清晰交互分流**：
+   - **空间专属招乎群 `@Bot`**：直接接入该空间的 `bot-space-<hash>` 主线程，与桌面空间主会话执行意图完全统一——问进展/查项目知识库就地回复；要求新建/交办任务生成 `taskOriginKind = "chat"` 的空间任务，由主 Bot 自主决定落 `todo` 或直接启动 `in_progress`；按 `taskKey`（如 `CMB-12`）或历史任务名在当前 `space_id` 范围内精准定位。
+   - **Bot 模板招乎私聊（DM）**：交互卡片回调按 `workId` 精准路由回对应空间任务；普通自由打字遵循第 2.1 节权限矩阵（可按名称只读查项目概况，禁止绕过空间直接写项目）。
 
 ### 8.3 主动推送招乎的防刷屏边界（唯一开关「同步进展到招乎」，默认一律开启）
 
-- **唯一任务卡开关 `syncToGroup`（UI 文案：「同步进展到招乎」）**：仅当项目绑定了招乎私聊或群聊时显示，**默认一律开启 (`true`)**；
-  - **开启（默认）**：`request_user_input` 在桌面抽屉与已绑定招乎同步发出（任一端答完另一端锁定，原卡继续跑）；仅对以下 **4 类关键节点** 通过幂等记录发 1 条简洁摘要（防刷屏、重启不重推）：
+- **唯一任务卡开关 `syncToGroup`（UI 文案：「同步进展到招乎」）**：仅当空间配置了专属招乎群或开启了招乎私聊订阅时显示，**默认一律开启 (`true`)**；
+  - **开启（默认）**：`request_user_input` 在桌面抽屉与已配置招乎通道同步发出（任一端答完另一端锁定，原卡继续跑）；仅对以下 **4 类关键节点** 通过幂等记录发 1 条简洁摘要（防刷屏、重启不重推）：
     1. 任务进入 `已阻塞`（含提问卡片或简短提醒）；
     2. 任务进入 `审核中`（待验收提醒）；
     3. 任务流转至 `已完成`（简短最终结论摘要）；
@@ -788,9 +844,9 @@ interface BotTaskBoardBinding {
 
 | 编号 | 验收场景 | 预期可检验结果 |
 | --- | --- | --- |
-| C01 | 一步绑定招乎私聊/群聊、唯一约束与解绑作废 | 新建项目、编辑项目与 Bots 概览均可一步选 Bot 并绑定招乎私聊（`dm`）或群聊（`group`）；同一通道不可绑两项目、一期同一项目限绑一主通道；`pending` 激活时复核项目与 Bot 一致性；解绑或换绑保留任务历史并立即撤销旧通道待发消息与旧卡。 |
-| C02 | 统一对话意图与 `@Bot` 项目定位 | 招乎私聊/群聊与桌面项目主会话执行意图一致：问进展就地回复，要求新建任务由主 Bot 自主决定落 `todo` 或直接启动 `in_progress`（UI 角标为 `聊天交办`）；按 `taskKey` 或上下文精准定位当前项目任务，跨项目请求被拦截。 |
-| C03 | 招乎默认私聊防误发（含 `personalBinding` 排除） | 未绑定招乎的项目任务绝不经全局 `personalBinding` 误发至招乎私聊；仅当项目在 `project_im_channels` 显式绑定了招乎私聊或群聊、且任务未关闭「同步进展到招乎」时才投递。 |
+| C01 | 分层绑定（群绑实体 / 私聊复用模板）、同群约束与无损换群 | 新建项目、编辑项目与 Bots 概览均可一步选 Bot 并绑定空间专属招乎群（直连 `bot-space-*`）或开启 `botId` 私聊订阅；禁止同一 `conversation_key` 跨两个不同 `space_id`，允许同空间多 Bot 实体各自短码同群；换绑新群保留空间记忆与看板任务、隔离旧群流水并立即撤销旧通道待发消息与旧卡。 |
+| C02 | 统一对话意图、群内定位与私聊卡片路由 | 空间专属招乎群与桌面空间主会话执行意图一致（问进展/查知识库/按名召回/建卡）；招乎私聊点击任务卡片精准路由回对应 `workId` 任务，自由打字仅可只读查项目概况不污染空间记忆。 |
+| C03 | 招乎默认私聊防误发（含 `personalBinding` 排除） | 未在 `space_im_channels` 显式配置群或开启私聊订阅的空间任务，绝不经全局 `personalBinding` 误发至招乎私聊。 |
 | C04 | 同步开关与 4 类防刷屏推送幂等 | 「同步进展到招乎」默认开启，仅 4 类节点（阻塞/审核中/已完成/已取消）推送且重启不重复投递，常规无变化巡检静默；手动关闭后提问与进展均只留在桌面看板抽屉。 |
 
 ## 9. 技能继承、二期 SOP 模板演进与存量回填迁移
@@ -833,32 +889,33 @@ interface BotTaskBoardBinding {
 
 | 里程碑 | 核心工程交付（当期可独立闭环） | 当期独立验收项 |
 | --- | --- | --- |
-| **M1（拆 M1a 后端 + M1b 前端）：底座、项目作用域、记忆隔离与双入口桌面闭环** | **M1a 后端**：1. 扩展 `bot_work_items`（`project_id / board_status / board_epoch / task_origin_kind / completion_policy / last_check_json / feature_slug / sync_to_group(默认1) / followup_epoch / review_info_json / blocked_info_json / closed_at` 及二期预留列）与 `bot_tasks`（`project_id / claimed_board_epoch / claimed_followup_epoch / bound_board_status`），执行保守幂等回填；<br>2. 新增 `project_bot_configs`（每项目 1 负责 Bot + 惰性 `main_thread_id`）与项目级记忆隔离（`memory-scope.ts` 复用 `project:<id>`）；修复 `work-result-runtime.ts#L333` 与 `prepareBotThread`，排除项目作用域回退 `personalBinding`，补齐删除 Bot 拦截（归档/删除项目默认不做额外自动操作）；<br>3. 新建 `work-board-lifecycle.ts` 与 `task-board-service.ts`：带幂等回执的草稿/启动/打回/验收/手动与批量完成/取消（防复活）、`in_review` 直接追问自动打回、本机审批实时角标 `pendingApprovalRequestId`（留 `in_progress` 计入 `attention`）、动态 `taskKey`、`store.recover()` 兜底 M1–M3 `blocked(user_input) → blocked(interrupted)`、有界分页与 `hideChatOrigin` 过滤；非 `chat_continuous` 子会话固定注册 `bot_work_report_outcome`。<br>**M1b 前端**：新建 `components/task-board/*`（无壳 `ProjectTaskBoard`、极简 `TaskCreateDialog`、三类来源角标、`隐藏聊天交办` 筛选、超 7 天聊天卡折叠与批量完成、`TaskDetailDrawer`、`ProjectBotBindingSection` 选 Bot）、`BotsHubView`（一级看板 + 二级 `BotsWorkspace` 无损返回栈与回滚开关）、`HarnessBoardView` 浏览器双 Tab（`特性列表 / 任务看板` + 「与项目 Bot 对话」）与新建/编辑项目绑 Bot；**完整回归原聊天能力**。 | 自动化 + 桌面端到端闭环：`S01–S06`、`U01–U05`、`K01–K03` + 原聊天全量回归 |
+| **M1（M1a + M1b + 合入 `f904a988b` 与协作空间底座融合基线）** | **后端**：1. 新增 **`bot_spaces` + `bot_space_entities(space_id, entity_type, entity_id)`**（不背旧 `project_bot_configs` 兼容），扩展 `bot_work_items`（`space_id / entity_type / entity_id / board_status / board_epoch / task_origin_kind / completion_policy / last_check_json / feature_slug / sync_to_group(默认1) / followup_epoch / review_info_json / blocked_info_json / closed_at`）与 `bot_tasks`（`space_id / claimed_board_epoch / claimed_followup_epoch / bound_board_status`）；<br>2. 全链路统一 `bot-space-<hash>` 与 `space:<spaceId>` 记忆隔离（`memory-scope.ts` 优先 `space:<id>` → 普通群 `groupScopeId` → 私聊 `{}`）；接入合入分支的 **`bot_project_knowledge`**（按空间绑定项目自动聚合）；落地「私聊只读查看项目 / 操作必须进已绑定协作空间 / 普通群禁止」权限矩阵，废弃 `project_ids_json` 与 `project_unlinked`；<br>3. 完整融合 `codex/merge-uat-into-bot-beta`（`f904a988b`）全部 IM 与 Bot 基础能力：招乎普通群独立对话 / App 群直发 / `connect_current`（与 `bot-space-*` 严格隔离）/ 带入任务沿用原目录 / 失败脱敏通知 / 默认正文回传 / `work-recall` 按 `space_id` 作用域适配 / 首条消息跳过初始化 / Git 提交确认投影至 `pendingApprovalRequestId` / 统一 `workInteraction` 同时支持原会话问答与看板抽屉问答（含单题评论直答）；<br>**前端**：`components/task-board/*` 双入口看板与抽屉（Markdown 全文交付、行内改标题、`todo` 编辑目标、进度评论框与单题直答）、`BotsHubView` + 二级 `BotsWorkspace`（下线 `BotContextProject` 多选项目入口，保留全部普通 IM 群聊与暗色配色统一）、`ConversationTaskControls` 融合紧凑面包屑与返回看板栈、`HarnessBoardView` 浏览器双 Tab（`FeatureBotLinkButton` M1 过渡期移除 `project_unlinked` 与多群目标，仅保留空间负责 Bot）。 | 自动化 + 桌面端到端闭环：`S01–S06`、`U01–U05`、`K01–K03` + 上游 `im-channel / context-project / workspace-host / work-questions` 完整回归 |
 | **M2：定时唤醒与 Bot 自主跟进** | 1. 扩展 `BotSchedule` 支持 `taskWakeup`（`remind_only / check_in` + `weekdays` 工作日 + 显式 **GMT+8** 计算）并加 `work_id` 索引；<br>2. 任务子会话固定注册且始终可用 `bot_work_set_followup`（受 `followup_epoch / board_epoch` 与 `>= now + 5min` 约束，禁改人类计划）；<br>3. `fireSchedule` 落实状态门禁、禁止旧 `bot_schedule(workId)` 绕过、休眠合并为 1 次、唤醒上下文全部经追加 `User Message` 传入（护前缀缓存）；<br>4. 任务详情抽屉开放随时增改删人类定时计划与取消/改期 Bot 预约。 | 可控时钟 + 非东八区时区 + 休眠恢复实测：`T01–T05` |
 | **M3：Feature 看板融合与全量控制收口** | 1. `bot_work_items` 增加可索引 `deleting` 列并建立 `bot_work_project_feature_active` 活跃态部分唯一索引；<br>2. `feature-store.ts` 统一在 `follow_id` 存 `work:<workId>`，完整保留 `manage / stop / interrupt / session / continue / read / list` 控制能力；升级迁移事务一次性清理旧 `bot_feature_follows / bot_feature_sessions / bot_feature_ops`（不动项目模式 Feature 本体）并展示首次打开迁移提示；<br>3. 解除 `!task.workId` & `MAIN_TURN_ONLY` 限制，`bot_feature_read` 移除 `followId` 统一按 `(projectId, slug)` / `workId`；实现 `batchCreateFromFeatures`、特性列表多选加入、「新建特性」同步建卡、单特性按钮原位切 Tab；重开已占用 Feature 卡直接提示跳转活跃卡（不剥离）；<br>4. 订阅 Harness Board 全量状态事件投影至独立 Feature 徽章（不覆写 `boardStatus`），迁移 `feature-follow.test.ts / feature-steering.test.ts`。 | Feature 集成与界面实测：`F01–F05` + 迁移后的 Feature 控制回归套件 |
-| **M4：招乎私聊/群聊协作、跨重启问答与内网验收** | 1. 新增 `bot_work_user_inputs`（4 态：`pending → answered_pending_resume → resumed \| revoked`，永不自动过期），在 Bot 任务宿主层持久化升级 `request_user_input`（0 Schema 改动）：支持桌面跨重启单事务原子续跑、重启前旧招乎卡明确失效提示、换绑不误杀桌面答案；<br>2. 新增 `project_im_channels`（支持一步绑定招乎私聊 `dm` 或群聊 `group`，复用 `BotImChannelDialog` 交互），在新建项目、编辑项目与 Bots 概览三处开放；<br>3. 统一「同步进展到招乎」（`syncToGroup` 默认 `true`，关闭仅桌面）、4 类防刷屏幂等推送、与桌面一致的主 Bot 对话意图路由；<br>4. 浏览器提交超时不重放、`browser_session_lost` 恢复与内网/真实网关分项验收，跑通跨项目黄金综合案例。 | 模拟网关/夹具 + 真实内网/网关分项验收：`B01–B04`、`C01–C04` + 跨项目黄金综合案例 |
+| **M4：协作空间招乎群直连/换绑、私聊订阅推送、跨重启问答与内网验收** | 1. 新增 `bot_work_user_inputs`（4 态：`pending → answered_pending_resume → resumed \| revoked`，永不自动过期），在 Bot 任务宿主层持久化升级 `request_user_input`（0 Schema 改动）：支持桌面跨重启单事务原子续跑、重启前旧招乎卡明确失效提示、换绑不误杀桌面答案；<br>2. 新增 `space_im_channels(space_id, bot_id, channel_type, binding_id, conversation_key, ...)`：群聊按 Bot 实体 `(space_id, bot_id)` 绑定并泛化 `connect_current` 直连 `bot-space-<hash>`（支持 App 端 `ImGroupComposer` 群内直发、无损换绑新群与同空间多 Bot 短码同群扩展），私聊归属 `botId` 模板由空间按需订阅推送带前缀卡片；在新建项目、编辑项目与 Bots 概览三处一步开放；<br>3. 统一「同步进展到招乎」（`syncToGroup` 默认 `true`，关闭仅桌面）、4 类防刷屏幂等推送、与桌面一致的主 Bot 对话意图路由；<br>4. 浏览器提交超时不重放、`browser_session_lost` 恢复与内网/真实网关分项验收，跑通跨空间黄金综合案例。 | 模拟网关/夹具 + 真实内网/网关分项验收：`B01–B04`、`C01–C04` + 跨空间黄金综合案例 |
 
 ### 10.2 架构总账：新增资产、扩展点与对象关系
 
-- **新增 Bot 工具（2 个，仅对任务子会话固定注册）**：`bot_work_report_outcome`（M1，非 `chat_continuous` 子会话）、`bot_work_set_followup`（M2，任务子会话始终可用）。
-- **扩展现有工具（不新增名称）**：`bot_work_create / list / send`（项目作用域、`todo` 启动、`in_review` 追问自动打回、`cancelled` 防复活）、`bot_feature_list / read / update`（M3 解除 `!task.workId` & `MAIN_TURN_ONLY`、统一 `(projectId, slug)` / `workId`、保留全量操控权）；`request_user_input` **Schema 零改动**（仅在 M4 Bot 任务宿主层持久化拦截）。
-- **新增数据表（3 张）**：`project_bot_configs`（M1）、`project_im_channels`（M4）、`bot_work_user_inputs`（M4）。
-- **增量扩展旧表（3 张）**：`bot_work_items`（含保守幂等回填、`task_origin_kind`、独立 `last_check_json`、M3 `deleting` 列与复合/活跃唯一索引）、`bot_tasks`（`project_id / claimed_board_epoch / claimed_followup_epoch / bound_board_status`）、`bot_schedules`（`taskWakeup` 与 `work_id` 索引）。
-- **轻量扩展 / 明确不改造的现有子系统**：仅扩展 `memory-scope.ts` 复用 `groupId = "project:<id>"` 实现项目级记忆隔离（**不重写 `memory.ts` 引擎**）；明确不改造 IM 网关协议（`bot-channel-v1`）、对话与项目模式 `user-input-tool.ts`、现有浏览器单 Profile Cookie 复用与 `tool-orchestrator.ts` 审批判断规则、普通聊天页 `components/kanban/`。
+- **新增 Bot 工具（2 个，仅对任务子会话固定注册）**：`bot_work_report_outcome`（M1，非 `chat_continuous` 子会话）、`bot_work_set_followup`（M2，任务子会话始终可用）；同时在协作空间会话/任务中复用合入分支的 `bot_project_knowledge`。
+- **扩展现有工具（不新增名称）**：`bot_work_create / list / send / projects`（协作空间作用域、私聊只读发现 vs 空间内写操作、`todo` 启动、`in_review` 追问自动打回、`cancelled` 防复活）、`bot_feature_list / read / update`（M3 解除 `!task.workId` & `MAIN_TURN_ONLY`、统一 `(projectId, slug)` / `workId`、保留全量操控权）；`request_user_input` **Schema 零改动**（仅在 M4 Bot 任务宿主层持久化拦截）。
+- **新增数据表（4 张）**：`bot_spaces`（M1）、`bot_space_entities`（M1）、`space_im_channels`（M4）、`bot_work_user_inputs`（M4）。
+- **增量扩展旧表（3 张）**：`bot_work_items`（`space_id / entity_type / entity_id / task_origin_kind / last_check_json`、M3 `deleting` 列与复合/活跃唯一索引）、`bot_tasks`（`space_id / claimed_board_epoch / claimed_followup_epoch / bound_board_status`）、`bot_schedules`（`taskWakeup` 与 `work_id` 索引）。
+- **轻量扩展 / 明确不改造的现有子系统**：仅扩展 `memory-scope.ts` 复用 `groupId = "space:<id>"` 实现空间级记忆隔离（**不重写 `memory.ts` 引擎**）；明确不改造 IM 网关协议（`bot-channel-v1`）、对话与项目模式 `user-input-tool.ts`、现有浏览器单 Profile Cookie 复用与 `tool-orchestrator.ts` 审批判断规则、普通聊天页 `components/kanban/`。
 
 ```mermaid
 erDiagram
-    Project ||--|| ProjectBotConfig : "一期建卡前须绑 1 个负责 Bot"
-    ProjectBotConfig }o--|| BotDefinition : "default_bot_id (删除前拦截)"
-    ProjectBotConfig ||--o| ProjectMainThread : "App 项目私聊主会话 (metadata.botProjectId)"
+    BotSpace ||--|{ BotSpaceEntity : "1..N 实体 (harness_project / 未来 product_mode)"
+    BotSpace }o--|| BotTemplate : "default_bot_id (Bot模板, 删除前拦截)"
+    BotSpace ||--o| SpaceMainThread : "(spaceId+botId) 空间唯一主会话 bot-space-*"
 
-    Project ||--o| ProjectImChannel : "可选外挂: 一期一步绑招乎私聊或群聊 (M4开放)"
-    ProjectImChannel |o--|| BotImBinding : "binding_id UNIQUE (1通道<=1项目, 属default_bot_id)"
+    BotSpace ||--o{ SpaceImChannel : "(space_id, bot_id) 群聊直连或私聊订阅 (M4开放)"
+    SpaceImChannel |o--o| BotImBinding : "group: binding_id UNIQUE; dm: 复用 botId 模板 DM"
 
-    Project ||--o{ BotWorkItem : "project_id + audience_key=project:<id> (NULL=无项目)"
-    BotWorkItem }o--|| BotDefinition : "bot_id (当前执行者, 继承其技能)"
+    BotSpace ||--o{ BotWorkItem : "space_id + audience_key=space:<id> (NULL=无项目)"
+    BotWorkItem }o--o| BotSpaceEntity : "来源实体 (entity_type, entity_id)"
+    BotWorkItem }o--|| BotTemplate : "bot_id (当前执行者模板, 继承其技能)"
     BotWorkItem ||--|| WorkThread : "预分配 work.threadId (启动时初始化)"
-    BotWorkItem ||--o{ BotTask : "0..N 次 Run (固化 projectId / claimed_board_epoch)"
+    BotWorkItem ||--o{ BotTask : "0..N 次 Run (固化 spaceId / claimed_board_epoch)"
     BotWorkItem |o--o| HarnessFeature : "feature_slug (项目内活跃态 1:1, 终态释放)"
     BotWorkItem ||--o{ BotSchedule : "人类定时计划 0..N (2模式) + bot_followup 0..1"
     BotWorkItem ||--o{ BotWorkUserInput : "持久化交互 (4态生命周期, 永不过期)"

@@ -64,7 +64,7 @@ describe("private Bot reply references", () => {
       const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
       const { work, task } = store.createWork({ botId: bot.id, operationId: "new", title: "Work", goal: "Original" })
       store.transition(task.id, "running")
-      const raw = formatBotMessageReply("Only review the current document", quote)
+      const raw = formatBotMessageReply("Only review the current document", store.messageReply(bot.id, quote.id, work.id))
       const held = store.enqueue({ botId: bot.id, workId: work.id, requestId: "held", replyToId: quote.id, message: raw })
       store.changeWorkControl({ botId: bot.id, workId: work.id, action: "take", operationId: "take", expectedVersion: store.getWork(bot.id, work.id).version })
       store.transition(task.id, "completed")
@@ -85,7 +85,7 @@ describe("private Bot reply references", () => {
       const bot = store.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
       const instruction = "Validate the current rows using the referenced format; keep the CSV local."
       const { work, task } = store.createWork({ botId: bot.id, operationId: mode, title: "Review",
-        goal: formatBotMessageReply(instruction, quoted), explicitSkill: { name: "Review", path: "/skills/review/SKILL.md" } })
+        goal: formatBotMessageReply(instruction, store.messageReply(bot.id, quoted.id)), explicitSkill: { name: "Review", path: "/skills/review/SKILL.md" } })
       store.transition(task.id, "running")
       store.recordPreparedInput(task.id, task.message)
       if (mode === "review") expect(store.armWorkResultReview(task.id, "incarnation")).toBe(true)
@@ -139,7 +139,7 @@ describe("private Bot reply references", () => {
       store.recordPreparedInput(task.id, task.message)
       const instruction = "Use the reference format; keep the CSV local."
       const supplement = store.enqueue({ botId: bot.id, workId: work.id, requestId: "supplement", replyToId: quoted.id,
-        message: formatBotMessageReply(instruction, quoted) })
+        message: formatBotMessageReply(instruction, store.messageReply(bot.id, quoted.id, work.id)) })
       store.recordPreparedInput(supplement.id, supplement.message)
       expect(store.injectIntoRun(supplement.id, task.id)).toBe(true)
       store.settleRun(task.id, [supplement.id], "completed", null, "Done")

@@ -1,5 +1,5 @@
 import { BotError } from "../../shared/bots/contracts"
-import type { BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, type BotWorkItem } from "../../shared/bots/work"
 import { getThreadCore, updateThread } from "../db"
 import {
   requireThreadMutationLease,
@@ -47,7 +47,7 @@ export async function renameBotWorkThread(
       metadata.botWorkId !== latest.id ||
       metadata.botHostId !== "local" ||
       metadata.botGroupId != null ||
-      metadata.botAudienceKey !== latest.audienceKey ||
+      metadata.botAudienceKey !== nativeBotWorkAudience(latest) ||
       (metadata.botMockBindingId ?? null) !== (latest.source?.bindingId ?? null) ||
       (latest.source &&
         (metadata.botMockConversationId !== latest.source.conversationId ||

@@ -1,0 +1,27 @@
+{
+  "name": "小Z · 群聊演示",
+  "seed": "这次彩排定在周五下午三点，地点是海棠会议室。",
+  "question": "这次彩排定在什么时候、在哪里？",
+  "groups": [
+    {
+      "group": "彩排一群 · 专属",
+      "mode": "independent",
+      "sharesAppThread": false,
+      "project": null,
+      "answer": "这个群里还没约定彩排的时间和地点。你想安排在什么时候？"
+    },
+    {
+      "group": "彩排二群 · 共享",
+      "mode": "reuse_bot_thread",
+      "sharesAppThread": true,
+      "project": "发布演示",
+      "answer": "周五下午三点，在海棠会议室。"
+    }
+  ],
+  "priorMessageInModelRequest": [
+    false,
+    true
+  ],
+  "groupDeliveries": 2,
+  "hostErrors": []
+}

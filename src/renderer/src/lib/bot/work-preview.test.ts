@@ -45,6 +45,7 @@ function renderPreview(
   activeTask?: Parameters<typeof BotWorkPreview>[0]["activeTask"]
 ): string {
   const work: BotWorkItem = {
+    spaceId: null, projectId: null,
     id: "work", botId: "bot", threadId: "thread", parentThreadId: "main",
     title: "Report", goal: "Review the data", audienceKey: "desktop", state: "active",
     threadInitialized: true, version: 1, createdAt: 0, updatedAt: 0,

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { homedir } from "node:os"
-import { basename, isAbsolute, join, relative, resolve } from "node:path"
+import { resolveHarnessProjectDirectory } from "../harness-board/project-workspace"
+import { isAbsolute, join } from "node:path"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotWorkWorkspacePort } from "../../shared/bots/work"
 import { parseBotWorkWorkspace } from "../../shared/bots/validation"
@@ -11,18 +12,9 @@ import type { HarnessProjectListItem } from "../../shared/harness-board-types"
 
 /** beta stores the parent workspace and its project folder separately. */
 function projectDirectory(project: HarnessProjectListItem): string {
-  const folder = project.projectDir.trim() || project.projectCode.trim()
-  const parent = project.workspacePath
-  const path = resolve(parent, folder)
-  const part = relative(parent, path)
-  if (
-    !isAbsolute(parent) ||
-    !part ||
-    part.startsWith("..") ||
-    isAbsolute(part) ||
-    basename(path) !== folder
-  )
-    throw new BotError("INVALID_INPUT", "项目登记目录无效，请检查项目配置")
+  const path = isAbsolute(project.workspacePath) && resolveHarnessProjectDirectory(
+    project.workspacePath, project.projectDir.trim() || project.projectCode.trim())
+  if (!path) throw new BotError("INVALID_INPUT", "项目登记目录无效，请检查项目配置")
   return path
 }
 
@@ -37,6 +29,15 @@ async function catalog(input: { query?: string; projectId?: string; projectCurso
 }
 
 export const localBotWorkspaces: BotWorkWorkspacePort = {
+  async projectForDirectory(path) {
+    const { findBotProjectDirectoryInWorker } = await import("../harness-board/catalog-client")
+    try { return await findBotProjectDirectoryInWorker(path) }
+    catch (error) {
+      if (error instanceof Error && (error as NodeJS.ErrnoException).code === "CONFLICT")
+        throw new BotError("CONFLICT", error.message)
+      throw error
+    }
+  },
   async resolve(botId, request) {
     if (!request)
       return {

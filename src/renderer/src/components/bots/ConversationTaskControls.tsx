@@ -6,7 +6,8 @@ import { useAppStore } from "@/lib/store"
 import { useThreadContext } from "@/lib/thread-context"
 import { useBotViewStore } from "./view-store"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
-import { ArrowUpRight, Check, Link2, Monitor, Square, MoreHorizontal, Unlink, RotateCcw } from "lucide-react"
+import { Check, ChevronRight, Link2, Monitor, Square, MoreHorizontal, Unlink, RotateCcw, Users } from "lucide-react"
+import { resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { BotAvatar } from "./BotAvatar"
 import { BotTaskWorkspaceButton } from "./BotTaskWorkspaceButton"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -18,6 +19,7 @@ import {
 } from "@/lib/bot-conversation-transition"
 import { threadDraftIncarnation } from "@/lib/bot-conversation-draft"
 import type { BotWorkConversationResolution } from "../../../../shared/bots/conversation"
+import type { BotWorkSummary } from "../../../../shared/bots/work"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import type { BotOrdinaryThreadRef } from "../../../../shared/bots/thread-history"
 import { assertBotNonTeamConversation } from "../../../../shared/bots/team-policy"
@@ -69,6 +71,44 @@ export function returnToBotMain(botId: string) {
   })
   useAppStore.getState().setMainView("bots")
 }
+export function ConversationTaskTrail({ work, bot, group, originName, backLabel, onBack, children }: {
+  work: BotWorkSummary
+  bot: BotDefinition
+  group?: boolean
+  originName?: string
+  backLabel: string
+  onBack(): void
+  children?: ReactNode
+}) {
+  const status = resolveBotWorkStatus(work)
+  return (
+    <div className="workbench-task-trail">
+      <button
+        type="button"
+        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring @[17rem]:-ml-1 @[17rem]:max-w-[28%]"
+        aria-label={backLabel}
+        title={backLabel}
+        onClick={onBack}
+      >
+        {group
+          ? <Users className="size-4 shrink-0" aria-hidden="true" />
+          : <BotAvatar color={bot.color} shape={bot.shape} size={20} animated={false} />}
+        <span className="hidden truncate @[26rem]:block">{originName}</span>
+      </button>
+      <ChevronRight className="hidden size-3.5 shrink-0 text-muted-foreground/65 @[17rem]:block" aria-hidden="true" />
+      <h2 className="min-w-0 truncate text-sm font-semibold text-foreground" title={work.title}>
+        {work.title}
+      </h2>
+      <span role="status" title={status.label} className="inline-flex shrink-0 items-center justify-self-end gap-1.5 whitespace-nowrap px-1 text-xs">
+        <span aria-hidden="true" data-tone={status.tone}
+          className="size-1.5 rounded-full bg-muted-foreground/65 data-[tone=active]:bg-status-info data-[tone=attention]:bg-status-warning data-[tone=complete]:bg-status-nominal data-[tone=error]:bg-status-critical" />
+        <span className="sr-only @[10rem]:not-sr-only">{status.label}</span>
+      </span>
+      {children}
+    </div>
+  )
+}
+
 export function ConversationTaskControls({
   threadId,
   link,
@@ -259,12 +299,15 @@ export function ConversationTaskControls({
       setSaving(false)
     }
   }
+  const originName = link?.imConversation?.title || (link?.work.source ? "招乎群聊" : link?.bot.name)
+  const returnLabel = `返回「${originName}」的任务`
   const renderMoreMenu = (modelPicker?: ReactNode) =>
     link && (
       <Popover open={menuOpen} onOpenChange={setMenuOpen}>
         <PopoverTrigger asChild>
           <button
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-muted hover:text-foreground"
+            type="button"
+            className="ml-auto inline-flex size-8 shrink-0 items-center justify-center rounded-md hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
             aria-label="更多任务操作"
             title="更多设置"
           >
@@ -306,39 +349,14 @@ export function ConversationTaskControls({
   return (
     <>
       <div
-        className="shrink-0 border-border/60 px-4 py-2 text-xs text-muted-foreground data-[bot-task-header]:border-b"
+        className={link
+          ? "@container border-b border-border/60 bg-background text-muted-foreground"
+          : "shrink-0 px-4 py-2 text-xs text-muted-foreground"}
         data-bot-task-header={link ? "" : undefined}
       >
         {link ? (
-          <div className="flex min-w-0 items-center gap-3">
-            <BotAvatar color={link.bot.color} shape={link.bot.shape} size={30} animated={false} />
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                <h2
-                  className="truncate text-sm font-medium text-foreground"
-                  title={link.work.title}
-                >
-                  {link.work.title}
-                </h2>
-                <span className="shrink-0 text-[11px]">
-                  {link.work.state === "completed" ? "已完成" : "进行中"}
-                </span>
-              </div>
-              <p
-                className="mt-0.5 truncate text-[11px]"
-                title={link.imConversation?.title ?? link.bot.name}
-              >
-                {link.bot.name} ·{" "}
-                {link.imConversation?.title ?? (link.work.source ? "招乎任务" : "独立任务")}
-              </p>
-            </div>
-            <button
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1.5 hover:bg-muted hover:text-foreground"
-              onClick={() => returnToBotTask(link)}
-            >
-              {link.work.source ? "返回群内任务" : "返回 Bot 任务"}{" "}
-              <ArrowUpRight size={14} aria-hidden="true" />
-            </button>
+          <ConversationTaskTrail work={link.work} bot={link.bot} group={Boolean(link.work.source)}
+            originName={originName} backLabel={returnLabel} onBack={() => returnToBotTask(link)}>
             {link.work.conversation?.state === "bound" ? (
               <ModelSwitcher threadId={threadId} variant="menu" onSelect={() => setMenuOpen(false)}>
                 {renderMoreMenu}
@@ -346,7 +364,7 @@ export function ConversationTaskControls({
             ) : (
               renderMoreMenu()
             )}
-          </div>
+          </ConversationTaskTrail>
         ) : (
           <button
             type="button"

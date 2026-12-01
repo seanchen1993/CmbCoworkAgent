@@ -898,7 +898,7 @@ async function main() {
         })
     })
     assert.ok(headerFits, "task controls remain usable in a narrow conversation pane")
-    const backBounds = await page.getByRole("button", { name: "返回 Bot 任务", exact: true }).boundingBox()
+    const backBounds = await page.getByRole("button", { name: `返回「${setup.bot.name}」的任务`, exact: true }).boundingBox()
     const moreBounds = await page.getByRole("button", { name: "更多任务操作", exact: true }).boundingBox()
     assert.ok(backBounds && moreBounds && Math.abs(backBounds.y - moreBounds.y) < 10, "header actions stay together on one line")
     await page.getByRole("button", { name: `工作目录：${defaultLabel}`, exact: true }).click()

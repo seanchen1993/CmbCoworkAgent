@@ -1,0 +1,7 @@
+.bot-context-current, .bot-context-banner { display: flex; align-items: center; gap: 8px; }
+.bot-context-note, .bot-context-banner, .bot-context-current { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
+.bot-context-current { max-width: 60%; min-width: 0; gap: 3px; }
+.bot-context-current span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.bot-context-current svg { flex: none; }
+.bot-context-banner { flex-wrap: wrap; padding: 6px 16px; }
+.bot-context-note { padding: 2px 10px 6px; }

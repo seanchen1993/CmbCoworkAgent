@@ -57,6 +57,27 @@ async function fixture() {
 }
 
 describe("IM existing session and feature creation workspace boundaries", () => {
+  it("includes project codes in the desktop picker while retaining access checks and narrow summary reads", async () => {
+    const project = { projectId: "pay", name: "支付", projectCode: "PAY-101", lifecycle: { status: "active" }, boardCompatibility: { compatible: true } }
+    const listProjects = vi.fn(async () => [
+      project, { ...project, projectId: "archived", lifecycle: { status: "archived" } },
+      { ...project, projectId: "unavailable", boardCompatibility: { compatible: false } }
+    ] as never)
+    let enabled = true
+    const catalog = new ImFeatureBindingService({
+      listProjects, getSettings: () => ({ enabled }) as never, projectModeEnabled: async () => true
+    })
+    expect(await catalog.listRemoteProjects(undefined, { ids: ["pay"] })).toEqual([
+      { id: "pay", name: "支付", projectCode: "PAY-101" }
+    ])
+    expect(listProjects).toHaveBeenCalledWith(["pay"])
+    expect(await catalog.listRemoteProjects()).toEqual([{ id: "pay", name: "支付" }])
+    enabled = false
+    listProjects.mockClear()
+    expect(await catalog.listRemoteProjects(undefined, {})).toEqual([])
+    expect(listProjects).not.toHaveBeenCalled()
+  })
+
   it("uses the latest feature workspace for new sessions only", async () => {
     const f = await fixture()
     expect(await f.service.validateFeature("p", "f")).toMatchObject({

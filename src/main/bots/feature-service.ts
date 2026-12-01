@@ -4,7 +4,7 @@ import { join } from "node:path"
 import type { ManagedRunSummary, ManagedRunIdentity } from "../../shared/harness-board-types"
 import { MANAGED_RUN_STATUS_LABELS } from "../../shared/harness-board-types"
 import type { BotFeatureDetail, BotFeatureSession } from "../../shared/bots/feature"
-import type { BotTask } from "../../shared/bots/contracts"
+import { botTaskAudience, type BotTask } from "../../shared/bots/contracts"
 import type { LocalBotHost } from "./host"
 import type { FeatureOwner, FeatureReceipt } from "./feature-store"
 import { getLocalBotHost } from "./local-service"
@@ -54,6 +54,8 @@ import { notifyRemoteThreadChanged } from "../agent/renderer-stream-mirror"
 import { createBotDeliveryTools } from "./tools"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { botImReplyText } from "../services/im/bot-reply-text"
+import { formatImExecutionFailure } from "../services/im/execution-failure-reply"
+import { extractErrorDetail, isRetryableApiError } from "../agent/failover"
 import { botDirectory } from "./paths"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import {
@@ -329,7 +331,7 @@ function executionOwner(host: LocalBotHost, op: FeatureReceipt) {
     bot.archived ||
     bot.deleting ||
     task.botId !== owner.botId ||
-    (task.mockSource?.audienceKey ?? "desktop") !== owner.audience
+    botTaskAudience(task) !== owner.audience
   )
     throw new Error("原交办会话已失效")
   if (task.mockSource) {
@@ -337,6 +339,20 @@ function executionOwner(host: LocalBotHost, op: FeatureReceipt) {
     host.imChannel.validateSource(task.mockSource, owner.botId)
     if (host.imGateway.binding(task.mockSource.bindingId)?.binding.state !== "active")
       throw new Error("原招乎绑定已解除")
+  } else if (task.spaceId) {
+    if (task.workId) {
+      const work = host.getWork(owner.botId, task.workId)
+      if (
+        work.spaceId !== task.spaceId ||
+        work.threadId !== task.threadId ||
+        work.state !== "active" ||
+        work.deletionPending ||
+        (work.conversation && work.conversation.state !== "bound")
+      )
+        throw new Error("原任务会话已失效")
+    } else if (host.projectConfigForThread(task.threadId, owner.botId)?.spaceId !== task.spaceId) {
+      throw new Error("原交办不属于此项目主对话")
+    }
   } else if (task.threadId !== bot.threadId) throw new Error("原交办不属于此 Bot 主对话")
   return { owner, task }
 }
@@ -413,6 +429,11 @@ export function publishFeatureRun(run: ManagedRunSummary) {
     run.status === "cancelled" ? "stopped" : undefined
   )
 }
+function featureImBinding(host: LocalBotHost, task: BotTask) {
+  if (task.mockSource) return host.imGateway.binding(task.mockSource.bindingId)
+  return task.spaceId ? undefined : host.imGateway.personalBinding(task.botId, task.createdAt)
+}
+
 function featureDecisionRoute(
   host: LocalBotHost,
   op: FeatureReceipt,
@@ -421,9 +442,7 @@ function featureDecisionRoute(
 ): BotInteractionRoute | undefined {
   const { owner, task } = executionOwner(host, op)
   const thread = checkFeatureThread(host, owner, threadId)
-  const registered = task.mockSource
-    ? host.imGateway.binding(task.mockSource.bindingId)
-    : host.imGateway.personalBinding(owner.botId, task.createdAt)
+  const registered = featureImBinding(host, task)
   const event = task.mockSource?.eventId ? host.imGateway.event(task.mockSource.eventId) : undefined
   if (!registered?.binding.conversationKey)
     return
@@ -580,9 +599,7 @@ export async function startFeatureTurn(
   }
   verify()
   if (store.receipt(op.id).state !== "active") throw new Error("原 Feature 操作已结束")
-  const registered = task.mockSource
-    ? host.imGateway.binding(task.mockSource.bindingId)
-    : host.imGateway.personalBinding(owner.botId, task.createdAt)
+  const registered = featureImBinding(host, task)
   const source = task.mockSource
   const event = source?.eventId ? host.imGateway.event(source.eventId) : undefined
   const root = botDirectory(
@@ -797,12 +814,23 @@ export async function startFeatureTurn(
           : terminal?.outcome !== "success"
             ? terminal?.message || "本轮未正常结束"
             : undefined
+      let reply = error || finalText || "本轮会话已结束。"
+      if (!cancelled && terminal?.code === "prompt_blocked") {
+        reply = "输入检查未通过，本轮未执行。"
+      } else if (error && !cancelled) {
+        const cause = terminal?.error ?? failure ?? error
+        reply = formatImExecutionFailure(
+          terminal?.errorDetail ?? extractErrorDetail(cause),
+          isRetryableApiError(cause) ? "可以稍后重试，详情请在 App 查看。" : undefined,
+          thread.workspace
+        )
+      }
       notice(
         host,
         owner,
         task,
         `${op.id}/${request.userMessageId}/result`,
-        error || finalText || "本轮会话已结束。",
+        reply,
         thread.workspace
       )
       if (!op.runId) store.finish(op.id, error, cancelled ? "stopped" : undefined)

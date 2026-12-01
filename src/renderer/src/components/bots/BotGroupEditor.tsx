@@ -75,6 +75,7 @@ export function BotGroupEditor({
       }}
     >
       <DialogContent
+        data-bot-settings
         className="bot-editor flex max-h-[calc(100dvh-3rem)] flex-col sm:max-w-[420px]"
         onCloseAutoFocus={(event) => {
           if (!(trigger.current instanceof HTMLElement) || !trigger.current.isConnected) return

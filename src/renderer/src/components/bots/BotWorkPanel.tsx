@@ -3,7 +3,7 @@ import { Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePaus
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
-import { FeatureRow, FollowPicker, useBotFeatureTasks } from "./BotFeaturePanel"
+import { FeatureRow, useBotFeatureTasks } from "./BotFeaturePanel"
 import type { useBotWorks } from "./use-bot-works"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotDetailCard } from "./BotDetailsPane"
@@ -89,7 +89,6 @@ export function BotWorkPanel({
   }
   const [completedOpen, setCompletedOpen] = useState(false)
   const features = useBotFeatureTasks({ client, botId, groupId, query: controller.query })
-  const [createKind, setCreateKind] = useState<"work" | "feature">("work")
   const createButton = useRef<HTMLButtonElement>(null)
   const closeCreate = () => {
     setEditing(false)
@@ -219,29 +218,7 @@ export function BotWorkPanel({
           )}
         </>
       }>
-      {editing && canAdd && client.features && (
-        <div className="bot-task-picker" role="group" aria-label="任务类型">
-          <button aria-pressed={createKind === "work"} onClick={() => setCreateKind("work")}>
-            普通任务
-          </button>
-          <button aria-pressed={createKind === "feature"} onClick={() => setCreateKind("feature")}>
-            项目 Feature
-          </button>
-        </div>
-      )}
-      {editing && canAdd && createKind === "feature" && client.features && (
-        <FollowPicker
-          api={client.features}
-          botId={botId}
-          groupId={groupId}
-          followed={features.loading || features.error ? undefined : features.items}
-          done={() => {
-            closeCreate()
-            features.refresh()
-          }}
-        />
-      )}
-      {editing && canAdd && createKind === "work" && (
+      {editing && canAdd && (
         <form
           onSubmit={(event) => {
             event.preventDefault()
