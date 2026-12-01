@@ -13,7 +13,7 @@ import { createServer } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { _electron, type ElectronApplication } from "playwright"
+import { _electron, type ElectronApplication, type Page } from "playwright"
 
 type Approval = {
   id: string
@@ -58,6 +58,8 @@ async function main(): Promise<void> {
   const errors: string[] = []
   const modelResults = new Map<number, string>()
   const modelTools = new Map<number, number>()
+  const modelToolResponses = new Map<number, string>()
+  let completionSequence = 0
   const server = createServer(async (request, response) => {
     try {
       assert.equal(request.url, "/v1/chat/completions")
@@ -87,6 +89,8 @@ async function main(): Promise<void> {
             ]
           }
       assert.equal(body.stream, true)
+      const completionId = `shell-review-response-${++completionSequence}`
+      if (!tool) modelToolResponses.set(scenario, completionId)
       response.writeHead(200, { "content-type": "text/event-stream" })
       for (const [value, finish] of [
         [delta, null],
@@ -94,7 +98,7 @@ async function main(): Promise<void> {
       ]) {
         response.write(
           `data: ${JSON.stringify({
-            id: `shell-review-${scenario}`,
+            id: completionId,
             object: "chat.completion.chunk",
             model: "local",
             choices: [{ index: 0, delta: value, finish_reason: finish }]
@@ -128,6 +132,7 @@ async function main(): Promise<void> {
     NO_PROXY: "127.0.0.1,localhost"
   })
   let app: ElectronApplication | undefined
+  let page: Page | undefined
   try {
     app = await _electron.launch({
       executablePath:
@@ -141,7 +146,8 @@ async function main(): Promise<void> {
       stream?.on("data", (data) => appendFileSync(join(artifacts, "electron.log"), data))
     }
     await app.context().route(/^https?:/, (route) => route.abort())
-    const page = await app.firstWindow()
+    page = await app.firstWindow()
+    await page.setViewportSize({ width: 1008, height: 696 })
     await page.waitForFunction(() => Boolean(window.api?.threads))
     await app.evaluate(({ BrowserWindow, ipcMain }) => {
       ipcMain.removeHandler("open-login-page")
@@ -202,7 +208,10 @@ async function main(): Promise<void> {
               }
             },
             "custom:shell-review-local",
-            "normal"
+            "normal",
+            false,
+            // Match the composer's stable user-turn identity used by history replay.
+            `shell-review-user-${scenario}`
           )
           state.cleanup = () => {
             offApproval()
@@ -288,13 +297,77 @@ async function main(): Promise<void> {
     assert.deepEqual(await page.evaluate(() => window.api.sandbox.getApprovalRules()), [])
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText("Shell review E2E", { exact: true }).first().click()
-    await page.getByText("REJECTED", { exact: true }).waitFor({ state: "attached" })
-    assert.equal(await page.getByText("REJECTED", { exact: true }).count(), 1)
-    assert.equal(await page.getByText("OK", { exact: true }).count(), 2)
+    await page.evaluate("globalThis.__name = (value) => value")
+    await page
+      .getByText("SHELL_REVIEW_DONE_3", { exact: true })
+      .last()
+      .waitFor({ state: "visible" })
+    const viewport = page.locator("[data-chat-scroll] [data-radix-scroll-area-viewport]")
+    const persistedBadges = new Map<string, string[]>()
+    // History is virtualized even for short chats. Visit its rows through real
+    // scrolling instead of assuming all three tool calls coexist in the DOM.
+    await viewport.hover()
+    for (let step = 0; step < 50; step++) {
+      // Give the virtualizer its scroll/render turn; this bounded driver timer
+      // also works when Electron's hidden window throttles animation frames.
+      await page.waitForTimeout(100)
+      const snapshot = await viewport.evaluate(
+        (element, command) => ({
+          top: element.scrollTop,
+          height: element.clientHeight,
+          rows: Array.from(element.querySelectorAll<HTMLElement>("[data-chat-message-row]"))
+            .filter(
+              (row) =>
+                row.getAttribute("data-message-role") === "assistant" &&
+                Array.from(row.querySelectorAll("[data-chat-search-text]")).some((summary) =>
+                  summary.textContent?.includes(command)
+                )
+            )
+            .map((row) => ({
+              id: row.getAttribute("data-chat-message-id")!,
+              badges: Array.from(row.querySelectorAll("*"))
+                .filter(
+                  (node) =>
+                    node.childElementCount === 0 &&
+                    /^(?:OK|REJECTED|ERROR|UNKNOWN|BLOCKED|REVIEW|TIMEOUT|APPROVAL|QUEUED|RUNNING|INTERRUPTED)$/.test(
+                      node.textContent ?? ""
+                    )
+                )
+                .map((node) => node.textContent!)
+            }))
+        }),
+        command
+      )
+      for (const row of snapshot.rows) persistedBadges.set(row.id, row.badges)
+      if (snapshot.top <= 1) break
+      await page.mouse.wheel(0, -Math.max(100, snapshot.height * 0.75))
+      await page.waitForFunction((previousTop) => {
+        const element = document.querySelector(
+          "[data-chat-scroll] [data-radix-scroll-area-viewport]"
+        )
+        return element && element.scrollTop < previousTop - 1
+      }, snapshot.top)
+    }
+    console.log("Persisted command badges", [...persistedBadges.entries()])
+    assert.equal(persistedBadges.size, 3, "All persisted command rows are reachable by scrolling")
+    assert.equal(modelToolResponses.size, 3)
+    for (const [scenario, responseId] of modelToolResponses) {
+      assert.deepEqual(persistedBadges.get(responseId), [scenario === 1 ? "REJECTED" : "OK"])
+    }
     await page.screenshot({ path: join(artifacts, "persisted-results.png") })
     console.log(
       `PASS real Electron shell approval, execution, model feedback and persistence. Artifacts: ${artifacts}`
     )
+  } catch (error) {
+    if (page && !page.isClosed()) {
+      await page.screenshot({ path: join(artifacts, "failure.png") }).catch(() => {})
+      const body = await page
+        .locator("body")
+        .innerText()
+        .catch(() => "Unavailable")
+      appendFileSync(join(artifacts, "electron.log"), `\nE2E failure UI:\n${body}\n`)
+    }
+    throw error
   } finally {
     await app?.close()
     server.closeAllConnections()
