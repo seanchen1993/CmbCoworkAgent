@@ -676,7 +676,9 @@ jobs:
   build-macos:
     if: github.event_name != 'workflow_dispatch' || inputs.platform != 'windows-and-linux'
     name: Build (macOS arm64)
-    runs-on: macos-15
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     timeout-minutes: 45
     permissions:
       contents: write
