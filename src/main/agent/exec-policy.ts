@@ -367,28 +367,29 @@ interface ForbiddenPattern {
   matchesInvocation?: (argv: readonly string[]) => boolean
 }
 
-function isDriveRootOrAmbiguousTarget(arg: string): boolean {
+function isDriveRootOrAmbiguousTarget(arg: string, literalPowerShellPath = false): boolean {
   if (!/^[a-z]:[\\/]/i.test(arg)) return false
   const components = arg.slice(2).split(/[\\/]+/).filter(Boolean)
   // Only exempt a literal descendant. Dot segments, expansions and wildcards
   // cannot prove that the target stays below the drive root.
-  return !components.length || components.some(
-    (component) => /[<>:"|?*%$!`^[\]]|[. ]$/u.test(component)
-  )
+  const ambiguous = literalPowerShellPath ? /[<>:"|?*$`]|[. ]$/u : /[<>:"|?*%$!`^[\]]|[. ]$/u
+  return !components.length || components.some((component) => ambiguous.test(component))
 }
 
 function hasDriveDeletionArguments(argv: readonly string[]): boolean {
   return (
     argv.some((arg) => arg.toLowerCase() === "/s") &&
     argv.some((arg) => arg.toLowerCase() === "/q") &&
-    argv.some(isDriveRootOrAmbiguousTarget)
+    argv.some((arg) => isDriveRootOrAmbiguousTarget(arg))
   )
 }
 
 function hasRecursiveDriveArguments(argv: readonly string[]): boolean {
   return (
     argv.some((arg) => arg.toLowerCase() === "-recurse") &&
-    argv.some(isDriveRootOrAmbiguousTarget)
+    argv.some((arg, index) =>
+      isDriveRootOrAmbiguousTarget(arg, argv[index - 1]?.toLowerCase() === "-literalpath")
+    )
   )
 }
 
