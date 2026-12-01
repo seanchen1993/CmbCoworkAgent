@@ -56,6 +56,21 @@ describe("app store thread-directory loading", () => {
     vi.restoreAllMocks()
   })
 
+  it("returns from Bots to the selected ordinary conversation", async () => {
+    const first = createThread("first-chat")
+    const selected = createThread("selected-chat")
+    useAppStore.setState({ threads: [first, selected] })
+    await useAppStore.getState().selectThread(selected.thread_id)
+    useAppStore.getState().setMainView("bots")
+    useAppStore.getState().setMainView("thread")
+    expect(useAppStore.getState().currentThreadId).toBe(selected.thread_id)
+
+    useAppStore.getState().setMainView("bots")
+    useAppStore.setState({ threads: [first] })
+    useAppStore.getState().setMainView("thread")
+    expect(useAppStore.getState().currentThreadId).toBe(first.thread_id)
+  })
+
   it("keeps a project rebind received while the directory reloads and rejects an older incarnation", async () => {
     const thread = { ...createThread("rebind"), metadata: { remoteReadOnly: false } }
     let resolvePage!: (page: ThreadSummaryPage) => void

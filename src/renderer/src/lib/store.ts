@@ -2580,8 +2580,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
 
-    const restored = get().previousThreadId
-    const chatThreadId = resolveChatThreadId(get().threads, restored)
+    const { mainView, previousThreadId, currentThreadId, threads } = get()
+    // Bots leaves the active chat selected while its workspace is open.
+    const restored = previousThreadId ?? (mainView === "bots" ? currentThreadId : null)
+    const chatThreadId = resolveChatThreadId(threads, restored)
     set({
       mainView: "thread",
       showCustomizeView: false,
