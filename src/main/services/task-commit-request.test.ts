@@ -48,7 +48,7 @@ function initializeGitRepository(cwd: string): void {
 }
 
 it("commits only the bound external checkout and replays the same tool-call receipt", async () => {
-  const parent = realpathSync(mkdtempSync(path.join(tmpdir(), "task-commit-flow-")))
+  const parent = realpathSync.native(mkdtempSync(path.join(tmpdir(), "task-commit-flow-")))
   const workspace = path.join(parent, "session")
   const repo = path.join(parent, "billing")
   const other = path.join(parent, "other")
@@ -211,7 +211,7 @@ it("retains the first index receipt when a concurrent candidate has the same SHA
 it.skipIf(process.env.CMB_TASK_COMMIT_PERF !== "1")(
   "measures task-bound commit with durable authorization, edit attribution and receipts",
   async () => {
-    const parent = realpathSync(mkdtempSync(path.join(tmpdir(), "task-commit-request-perf-")))
+    const parent = realpathSync.native(mkdtempSync(path.join(tmpdir(), "task-commit-request-perf-")))
     const workspace = path.join(parent, "session")
     const repo = path.join(parent, "external-code")
     const names = Array.from({ length: 1024 }, (_, i) => `file-${String(i).padStart(4, "0")}.ts`)

@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   writeFileSync
 } from "node:fs"
 import { createServer } from "node:http"
@@ -35,7 +36,9 @@ const root = resolve(__dirname, "..")
 const appOut = resolve(process.env.BOT_TEST_APP_OUT ?? join(root, "out"))
 const requireLocal = createRequire(join(root, "package.json"))
 const binary = requireLocal("electron") as string
-const artifacts = mkdtempSync(join(tmpdir(), "cmb-shell-review-e2e-"))
+const artifacts = realpathSync.native(
+  mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), "cmb-shell-review-e2e-"))
+)
 const dataRoot = join(artifacts, "data")
 const workspace = join(artifacts, "workspace")
 const evidence = join(workspace, "executions.txt")

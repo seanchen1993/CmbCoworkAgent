@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -37,7 +37,7 @@ function httpHook(options: Partial<HookConfig> = {}): HookConfig {
 }
 
 async function fixture(options: Partial<LocalSandboxOptions> = {}, isolateWorktree = false) {
-  const root = await mkdtemp(path.join(tmpdir(), "cmb-shell-hook-policy-"))
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "cmb-shell-hook-policy-")))
   const sandbox = new LocalSandbox({
     rootDir: root,
     runId: root,

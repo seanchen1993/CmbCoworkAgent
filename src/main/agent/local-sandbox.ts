@@ -10138,7 +10138,10 @@ export class LocalSandbox
               env: spawnEnv,
               windowsHide: !allowInteractiveGitAuth,
               pipeInput: isBashOnWin,
-              allowForegroundBreakaway: true
+              // MSYS can use explicit breakaway for ordinary native children.
+              // Keep those children contained before handoff as well; normal
+              // foreground completion still releases deliberately detached jobs.
+              allowForegroundBreakaway: !isBashOnWin
             },
             windowsHandoff
           )

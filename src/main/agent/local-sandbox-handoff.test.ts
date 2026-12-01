@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { ApprovalStore } from "./approval-store"
 import { FailureFuseHaltError } from "./failure-fuse"
 import { LocalSandbox } from "./local-sandbox"
@@ -21,6 +21,13 @@ const windowsGitBash = path.join(
 )
 
 const workspaces: { root: string; sandbox: LocalSandbox }[] = []
+
+function selectShell(executable: string): void {
+  const shell = vi
+    .spyOn(LocalSandbox as unknown as { resolveShell: () => Promise<string> }, "resolveShell")
+    .mockResolvedValue(executable)
+  onTestFinished(() => shell.mockRestore())
+}
 
 async function fixture(hookTurnId?: string) {
   const root = await mkdtemp(path.join(tmpdir(), "cmb-shell-handoff-"))
@@ -148,6 +155,9 @@ describe("LocalSandbox execute handoff", () => {
   it.skipIf(process.platform !== "win32")(
     "keeps explicit child breakaway available until handoff",
     async () => {
+      // This exercises the native Windows shell contract, independent of an
+      // installed MSYS shell's own Job/breakaway behavior.
+      selectShell("powershell.exe")
       const { root, sandbox } = await fixture()
       await writeFile(
         path.join(root, "BreakawayProbe.cs"),
@@ -310,12 +320,23 @@ public static class BreakawayProbe {
     30_000
   )
 
-  it("stops the native runner's whole process tree after handoff", async () => {
+  it.each(
+    process.platform === "win32"
+      ? [
+          { name: "PowerShell", executable: "powershell.exe" },
+          ...(existsSync(windowsGitBash)
+            ? [{ name: "Git Bash", executable: windowsGitBash }]
+            : [])
+        ]
+      : [{ name: "native shell", executable: undefined }]
+  )("stops the $name process tree created before handoff", async ({ executable }) => {
+    if (executable) selectShell(executable)
     const { root, sandbox } = await fixture()
     await writeFile(
       path.join(root, "child.cjs"),
       [
         'const fs = require("node:fs")',
+        'fs.writeFileSync("child-pid", String(process.pid))',
         'setInterval(() => fs.appendFileSync("ticks", "x"), 25)'
       ].join("\n")
     )
@@ -327,10 +348,13 @@ public static class BreakawayProbe {
         "setInterval(() => {}, 200)"
       ].join("\n")
     )
-    const command = await sandbox.executeForTool("node parent.cjs", undefined, {
-      backgroundAfterMs: 80
-    })
-    if (command.status !== "background") throw new Error("expected process handoff")
+    let promoted = false
+    const executing = sandbox
+      .executeForTool("node parent.cjs", undefined, { backgroundAfterMs: 5000 })
+      .then((result) => {
+        promoted = true
+        return result
+      })
     const marker = path.join(root, "ticks")
     await vi.waitFor(
       async () => {
@@ -338,6 +362,9 @@ public static class BreakawayProbe {
       },
       { timeout: 10_000 }
     )
+    expect(promoted).toBe(false)
+    const command = await executing
+    if (command.status !== "background") throw new Error("expected process handoff")
 
     const terminal = sandbox.waitForTaskOutput(command.taskId)
     await LocalSandbox.cancelBackgroundTasksAndWait(sandbox.runId)
@@ -348,6 +375,10 @@ public static class BreakawayProbe {
     const ticksAtCleanup = await readFile(marker, "utf8")
     await delay(200)
     expect(await readFile(marker, "utf8")).toBe(ticksAtCleanup)
+    const childPid = Number(await readFile(path.join(root, "child-pid"), "utf8"))
+    expect(Number.isSafeInteger(childPid) && childPid > 0).toBe(true)
+    // POSIX may retain an exited descendant as an init-owned zombie briefly.
+    if (process.platform === "win32") expect(() => process.kill(childPid, 0)).toThrow("ESRCH")
     expect(LocalSandbox.hasActiveBackgroundTasks(sandbox.runId)).toBe(false)
   }, 30_000)
 
