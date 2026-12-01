@@ -193,6 +193,8 @@ beforeEach(() => {
   host = {
     featureStore: store.features,
     featureTasks: LocalBotHost.prototype.featureTasks,
+    assertNewProject: LocalBotHost.prototype.assertNewProject,
+    projectChoices: () => [feature.projectId],
     featureTurns: new BotFeatureTurns(),
     featureChanged: vi.fn(),
     getBot: () => ({ id: "bot", threadId: "parent" }),
@@ -449,6 +451,19 @@ it("follows without configuring a workspace and checks current access before a r
   expect(io.page).not.toHaveBeenCalled()
 })
 
+it("keeps a followed Feature usable after unlinking while rejecting a new Feature in the same project", async () => {
+  await runBotFeatureCommand(host, "job", { action: "follow", ...feature })
+  const scope = vi.spyOn(host, "projectChoices").mockReturnValue([])
+  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature,
+    slug: "new-feature", requestKey: "new", message: "开始新的开发任务" })).rejects.toThrow("关联项目")
+  expect(io.create).not.toHaveBeenCalled()
+  const continued = await runBotFeatureCommand(host, "job", { action: "session", ...feature,
+    requestKey: "continue", message: "继续开发已跟进的需求" })
+  expect(continued).toMatchObject({ feature: { sessions: [{ threadId: "child-1" }] } })
+  expect(io.validate).toHaveBeenCalledWith(feature.projectId, feature.slug)
+  expect(scope).toHaveBeenCalled()
+})
+
 it("projects persisted Feature links to the exact private and group conversations in the desktop picker", () => {
   const profile = { name: "项目助手", instructions: "", modelRef: null, color: "#168bea" }
   const bot = store.create(profile)
@@ -487,7 +502,7 @@ it("projects persisted Feature links to the exact private and group conversation
   store.im.importImBinding({ ...rebound, id: newRoute.id, channelKey: rebound.conversationKey })
   const newScope = { botId: bot.id, audience: "im:" + newRoute.id }
   expect(store.features.targets(feature).filter((t) => t.groupId)).toMatchObject([
-    { groupId: newRoute.id, linked: false }
+    { groupId: newRoute.id, linked: false, unavailable: "project_unlinked" }
   ])
   const first = store.features.follow(newScope, feature)
   expect(store.features.follow(newScope, feature).id).toBe(first.id)
@@ -500,7 +515,7 @@ it("projects persisted Feature links to the exact private and group conversation
   })
   expect(store.features.targets(feature).filter((t) => t.groupId)).toMatchObject([
     { groupId: newRoute.id, label: "项目群", linked: true },
-    { groupId: otherRoute.id, label: "项目群", linked: false }
+    { groupId: otherRoute.id, label: "项目群", linked: false, unavailable: "project_unlinked" }
   ])
   expect(store.features.list({ botId: bot.id, audience: "im:" + route.id })).toHaveLength(1)
   expect(store.features.list(newScope)).toHaveLength(1)

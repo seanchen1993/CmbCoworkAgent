@@ -1,3 +1,4 @@
+import { pageBotProjects } from "../../src/shared/bots/project-page"
 /** Synthetic transport; render the production workspace and group conversation components. */
 import React from "react"
 import { createRoot } from "react-dom/client"
@@ -36,7 +37,7 @@ const groups = [
     botId: bot.id,
     bindingId: "binding-a",
     threadId: "im-a",
-    projectId: null as string | null,
+    projectIds: [] as string[],
     title: "产品协作群",
     state: "active",
     connected: true,
@@ -186,16 +187,38 @@ const memories: any[] = [
     version: "1"
   }
 ]
+const projectChoices = [
+  { id: "qa", name: "质量项目", projectCode: "QA-204" },
+  { id: "pay", name: "支付平台", projectCode: "PAY-101" },
+  { id: "growth", name: "营销活动", projectCode: "MKT-013" },
+  { id: "secure", name: "安全运营中心", projectCode: "SEC-020" },
+  { id: "report", name: "报表分析平台", projectCode: "BI-032" },
+  { id: "ledger", name: "对账中心", projectCode: "FIN-105" },
+  { id: "member", name: "会员服务", projectCode: "CRM-018" },
+  { id: "mobile", name: "移动工作台", projectCode: "APP-206" },
+  ...Array.from({ length: 2040 }, (_, i) => ({
+    id: `catalog-${i}`, name: `专项研发 ${i + 1}`, projectCode: `DEV-${String(i + 1).padStart(4, "0")}`
+  }))
+]
 const client = {
   features: {
-    projects: async () => [{ id: "qa", name: "质量项目" }],
+    projectPage: async (_bot, _group, input) => {
+      const page = pageBotProjects(projectChoices, input)
+      f.calls.push(["projectPage", page.items.length])
+      return page
+    },
+    projects: async (_id: string, _groupId?: string, setup?: boolean, ids?: string[]) => {
+      if (setup === undefined) return projectChoices.slice(0, 3)
+      f.calls.push(["projectChoices", ids ?? "all"])
+      return ids ? projectChoices.filter(project => ids.includes(project.id)) : projectChoices
+    },
     list: async () => []
   },
-  changeThreadProject: async (botId: string, _version: number, projectId: string | null, threadId: string) => {
+  changeThreadProject: async (botId: string, _version: number, projectIds: string[], threadId: string) => {
     const group = groups.find(item => item.botId === botId && item.threadId === threadId)
     if (!group) throw new Error("找不到群对话")
-    group.projectId = projectId
-    f.calls.push(["changeThreadProject", threadId, projectId])
+    group.projectIds = projectIds
+    f.calls.push(["changeThreadProject", threadId, projectIds])
     f.bump()
   },
   browserPreview: async (scope: string) => {

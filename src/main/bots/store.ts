@@ -2188,11 +2188,8 @@ export class BotStore {
   private insertWorkItem(id: string, botId: string, parentThreadId: string, title: string, goal: string,
     source?: BotMockSource, workspace?: BotWorkWorkspace): void {
     const now = this.now()
-    const parent = this.contexts.get(botId, parentThreadId)
-    const context =
-      workspace?.kind === "project"
-        ? { ...parent, revision: parent?.revision ?? 0, projectId: workspace.projectId }
-        : parent
+    const context = this.contexts.forNewTask(botId, parentThreadId, `bot-work-${id}`,
+      workspace?.kind === "project" ? workspace.projectId : null)
     this.db.run(
       "INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,source_json,workspace_json,thread_context_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       [
@@ -2207,7 +2204,7 @@ export class BotStore {
         now,
         source && !source.personal ? JSON.stringify(source) : null,
         workspace ? JSON.stringify(workspace) : null,
-        context ? JSON.stringify({ ...context, threadId: `bot-work-${id}` }) : null
+        context ? JSON.stringify(context) : null
       ]
     )
   }
@@ -2941,7 +2938,7 @@ export class BotStore {
         ]
       )
       if (input.defaultProjectId != null)
-        this.contexts.setProject(id, this.getBot(id).threadId, input.defaultProjectId)
+        this.contexts.setProjects(id, this.getBot(id).threadId, [input.defaultProjectId])
       this.changed()
       return this.getBot(id)
     })
@@ -3082,7 +3079,7 @@ export class BotStore {
     })
   }
 
-  changeThreadProject(botId: string, version: number, projectId: string | null, threadId: string) {
+  changeThreadProjects(botId: string, version: number, projectIds: string[], threadId: string) {
     return this.transaction(() => {
       const bot = this.getBot(botId)
       if (bot.version !== version || bot.archived || bot.deleting)
@@ -3090,16 +3087,13 @@ export class BotStore {
       const main = bot.threadId === threadId
       if (!main && !this.contexts.groupRoute(botId, threadId))
         throw new BotError("NOT_FOUND", "找不到此 Bot 的群对话。")
-      if (
-        this.contexts.get(botId, threadId)?.projectId === projectId &&
-        (!main || bot.defaultProjectId === projectId)
-      )
-        return bot
-      this.contexts.assertIdle(botId, threadId, true)
-      this.contexts.setProject(botId, threadId, projectId)
+      const single = projectIds.length === 1 ? projectIds[0] : null
+      if (JSON.stringify(this.contexts.get(botId, threadId)?.projectIds ?? []) === JSON.stringify(projectIds) &&
+          (!main || bot.defaultProjectId === single)) return bot
+      this.contexts.setProjects(botId, threadId, projectIds)
       this.db.run(
         "UPDATE bots SET default_project_id=?,version=version+1,updated_at=? WHERE id=?",
-        [main ? projectId : (bot.defaultProjectId ?? null), this.now(), botId]
+        [main ? single : (bot.defaultProjectId ?? null), this.now(), botId]
       )
       this.changed()
       return this.getBot(botId)
@@ -4605,7 +4599,7 @@ export class BotStore {
       const createdThread = this.rows("SELECT thread_id FROM bot_tasks WHERE id=?", [id])[0]
       const context = work
         ? work.threadContext
-        : this.contexts.get(bot.id, String(createdThread.thread_id))
+        : this.contexts.forNewTask(bot.id, String(createdThread.thread_id), String(createdThread.thread_id))
       if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
         throw new BotError("CONFLICT", "请先在 Bot 主对话点击「切换为独立群聊」，再继续聊天。")
       if (
@@ -10201,7 +10195,7 @@ export class BotStore {
       }
       if (!execution && !followUpRequest && !toolEdit) return save()
       const fingerprint = toolEdit?.fingerprint ?? createHash("sha256").update(JSON.stringify(execution
-        ? [execution.workId, input, ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : []),
+        ? [execution.workId, input, ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : toolExecution?.workspace ? [toolExecution.workspace] : []),
           ...(toolExecution?.delivery && Object.keys(toolExecution.delivery).length ? [toolExecution.delivery] : [])]
         : [followUpRequest?.input, existing?.id, input])).digest("hex")
       const command = toolSource ? `tool:${toolSource.taskId}:${toolSource.callId}`

@@ -276,11 +276,9 @@ export function createBotWorkTools(
         name: "bot_work_projects",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'List existing local projects, or filter by the name the user mentioned. Omit query to use the linked conversation project. With no linked project, a private desktop chat may browse; IM and shared conversations require a project name. For another page pass nextCursor and the same query. For a selected project, create with workspace={kind:"project",projectId:<returned ID>}. The returned path is display-only: do not convert this into a directory target. If multiple projects match, ask which one; never infer a filesystem path from a project name. This only selects a local directory, not a project-mode pipeline or cloud session. Available to authenticated IM conversations; unavailable to local simulations.',
+          'Find eligible projects for this conversation by the request or its earlier context (name, repository code or service). Omit query to see linked projects; an unlinked private IM chat requires a name. Continue with nextCursor. Use a returned projectId only when the assignment needs that project. If several projects fit, ask the user to choose by display name. Use a project code to distinguish identical names. Ordinary work needs no project. For an existing assignment continue its workId. Project-mode Features use the Feature tools.',
         schema: z.object({
-          query: (task.mockSource || task.threadContext?.groupScopeId) && !task.threadContext?.projectId
-            ? z.string().trim().min(1).max(160)
-            : z.string().trim().max(160).optional(),
+          query: z.string().trim().min(1).max(160).optional(),
           cursor: z.number().int().nonnegative().optional()
         })
       }
@@ -375,9 +373,12 @@ export function createBotWorkTools(
           if (projectQuery) {
             if (workspace) throw new Error("请只指定项目名称或工作目录")
             const page = await host.workProjects(taskId, projectQuery)
-            if (page.items.length !== 1 || page.nextCursor != null)
-              throw new Error("无法唯一确定工作项目，请确认项目名称；尚未启动任务。")
-            workspace = { kind: "project", projectId: page.items[0].projectId }
+            const byId = page.items.find(p => p.projectId === projectQuery)
+            const exactNames = page.items.filter(p => p.name === projectQuery)
+            const matches = exactNames.length ? exactNames : page.items
+            const project = byId ?? (page.nextCursor == null && matches.length === 1 ? matches[0] : undefined)
+            if (!project) throw new Error("无法唯一确定工作项目，请确认项目名称；尚未启动任务。")
+            workspace = { kind: "project", projectId: project.projectId }
           }
           signal.throwIfAborted()
           if (schedule) {
@@ -448,7 +449,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          "Start one independent task for a substantive outcome. Call directly when the requested work matches a skill description; put that skill's name in the goal. The host forwards the original input paths and validates a designated workspace on creation. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.",
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. For a comparison across projects, resolve all targets first, then dispatch one call per project together with delivery.review="combine" on each for one reply. Call directly when the requested work matches a skill description; put that skill\'s name in the goal. The host forwards the original input paths and validates the workspace. The executor inspects the inputs. Include delivery conditions such as separate review or human approval. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,

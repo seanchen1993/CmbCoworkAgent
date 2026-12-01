@@ -4071,6 +4071,7 @@ function FeatureCreateDialog({
               <div className="min-w-0 sm:mr-auto sm:max-w-[55%]">
                 <FeatureBotLinkButton
                   mode="create"
+                  projectId={project?.projectId}
                   target={botTarget}
                   onSelect={setBotTarget}
                   disabled={creating}

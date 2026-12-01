@@ -209,8 +209,14 @@ describe("private work result settlement", () => {
     const parent = f.store.enqueue({ botId: f.bot.id, requestId: "combine", message: "Give me one combined result" })
     f.store.transition(parent.id, "running")
     f.store.recordPreparedInput(parent.id, parent.message)
-    const children = ["Design", "Data"].map(title => f.store.createWork({ botId: f.bot.id, operationId: title, title, goal: title },
-      { taskId: parent.id, callId: title, key: title, delivery: { review: "combine" } }))
+    const children = ["Design", "Data"].map(title => f.store.createWork(
+      { botId: f.bot.id, operationId: title, title, goal: title, workspace: { kind: "project", projectId: title } },
+      { taskId: parent.id, callId: title, key: title, delivery: { review: "combine" } },
+      { kind: "project", projectId: title, projectName: title, path: "/repos/" + title }
+    ))
+    expect(children.map(child => child.task.threadContext?.projectId)).toEqual(["Design", "Data"])
+    expect(children.map(child => child.work.workspace?.path)).toEqual(["/repos/Design", "/repos/Data"])
+    expect(parent.threadContext?.projectId ?? null).toBeNull()
     f.store.transition(parent.id, "completed")
     for (const [i, child] of children.entries()) {
       f.store.transition(child.task.id, "running")

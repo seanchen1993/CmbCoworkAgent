@@ -667,7 +667,7 @@ export function BotImConversationDetails({
                   icon={<BotAvatar color={bot.color} shape={bot.shape} size={30} />}
                   trailing={workOpen ? <ArrowLeft size={15} aria-hidden="true" /> : <ArrowUpRight size={15} aria-hidden="true" />}
                   onClick={workOpen ? onBack : onMain} />
-                {conversation.threadId && <BotContextProject bot={bot} client={client} conversation={conversation}/>}
+                {conversation.threadId && <BotContextProject key={conversation.threadId} bot={bot} client={client} conversation={conversation}/>}
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
                 <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}

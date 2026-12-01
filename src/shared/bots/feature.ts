@@ -1,3 +1,4 @@
+import type { BotProjectPage, BotProjectPageQuery } from "./project-page"
 import type { BotAvatarShape } from "./contracts"
 
 /** A follow belongs to one Bot conversation. Native project threads and runs retain their own identities. */
@@ -74,7 +75,7 @@ export interface BotFeatureTarget {
   groupId?: string
   label: string
   linked: boolean
-  unavailable?: "archived" | "revoked"
+  unavailable?: "archived" | "revoked" | "project_unlinked"
 }
 
 export interface BotFeaturePage {
@@ -84,9 +85,11 @@ export interface BotFeaturePage {
   nextCursor: string | null
 }
 export interface BotFeaturePageInput { cursor?: string; query?: string; refreshIds?: string[] }
+export interface BotProjectChoice { id: string; name: string; projectCode?: string }
 export interface BotFeatureClient {
-  targets(feature?: Pick<BotFeatureFollow, "projectId" | "slug">): Promise<BotFeatureTarget[]>
-  projects(botId: string, groupId?: string, forGroupSetup?: boolean): Promise<{ id: string; name: string }[]>
+  targets(feature?: { projectId: string; slug?: string }): Promise<BotFeatureTarget[]>
+  projectPage(botId: string, group: boolean, input: BotProjectPageQuery): Promise<BotProjectPage>
+  projects(botId: string, groupId?: string, forGroupSetup?: boolean, summaryIds?: string[]): Promise<BotProjectChoice[]>
   catalog(
     botId: string,
     projectId: string,

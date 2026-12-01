@@ -3295,7 +3295,15 @@ export async function buildHarnessFeatureDialogTips(
   return result.tips
 }
 
-export async function listHarnessProjects(): Promise<HarnessProjectListItem[]> {
+export async function listHarnessProjects(projectIds?: string[]): Promise<HarnessProjectListItem[]> {
+  if (projectIds?.length === 0) return []
+  if (projectIds && projectIds.length > 64) {
+    const projects: HarnessProjectListItem[] = []
+    const unique = [...new Set(projectIds)]
+    for (let i = 0; i < unique.length; i += 64)
+      projects.push(...await listHarnessProjects(unique.slice(i, i + 64)))
+    return projects
+  }
   const scope = makeHarnessDetailScope("harness-project-list")
   const projects: HarnessProjectListItem[] = []
   let cursor: number | undefined
@@ -3304,6 +3312,7 @@ export async function listHarnessProjects(): Promise<HarnessProjectListItem[]> {
       {
         includeRegistry: false,
         projectLimit: 64,
+        projectIds,
         ...(cursor === undefined ? {} : { projectCursor: cursor })
       },
       scope

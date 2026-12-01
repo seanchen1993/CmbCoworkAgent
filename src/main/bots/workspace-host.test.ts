@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
-import { LocalBotHost } from "./host"
+import { LocalBotHost, type BotRunPort } from "./host"
 import { createBotWorkTools } from "./work-tools"
 import type { BotWorkProjectPage, BotWorkWorkspace } from "../../shared/bots/work"
 
@@ -12,7 +12,7 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((h) => h.stop()))
   dbs.splice(0).forEach((db) => db.close())
 })
-function fixture(running = false) {
+function fixture(running = false, options: Partial<BotRunPort> = {}) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   dbs.push(db)
   const store = new BotStore(db)
@@ -23,6 +23,7 @@ function fixture(running = false) {
   }
   const host = new LocalBotHost(store, {
     workspaces,
+    ...options,
     onAvailable: () => () => {},
     acquire: () =>
       running
@@ -76,8 +77,9 @@ describe("fixed work workspace lifecycle", () => {
     await rejected
     expect(f.store.listWorks(f.bot.id).items).toEqual([])
   })
-  it.each(["dm", "group"] as const)("preserves named IM %s queries without enabling unfiltered browsing", async (kind) => {
-    const f = fixture(true)
+  it.each(["dm", "group"] as const)("uses the owner's named projects in IM private and only linked projects in a group (%s)", async (kind) => {
+    const availableProjects = vi.fn(async () => [{id:"orders", name:"Orders"}])
+    const f = fixture(true, { availableProjects })
     const route = f.host.imGateway.register("realm", "owner", {
       id: "binding", botId: f.bot.id, kind, label: "IM", version: 1,
       state: "active", conversationKey: "channel", createdAt: new Date().toISOString(),
@@ -106,18 +108,20 @@ describe("fixed work workspace lifecycle", () => {
     expect(source.mockSource?.personal).toBe(kind === "dm" ? true : undefined)
     const projects = createBotWorkTools(source, () => f.host, new AbortController().signal)
       .find(tool => tool.name === "bot_work_projects")!
-    for (const query of [undefined, "", "  "]) {
-      await expect(f.host.workProjects(source.id, query, 20)).rejects.toThrow("桌面主对话中浏览")
-      await expect(projects.invoke({
-        type: "tool_call", id: "browse", name: projects.name, args: { query, cursor: 20 }
-      })).rejects.toThrow()
+    if (kind === "dm") {
+      await expect(f.host.workProjects(source.id)).rejects.toThrow("按名称查询")
+    } else {
+      expect((await f.host.workProjects(source.id)).items).toEqual([])
     }
-    expect(f.workspaces.projects).not.toHaveBeenCalled()
     const result = await projects.invoke({
-      type: "tool_call", id: "named-project", name: projects.name, args: { query: "Orders", cursor: 20 }
+      type: "tool_call", id: "named-project", name: projects.name, args: { query: "Orders" }
     })
     expect(JSON.stringify(result)).toContain("bot-work-receipt")
-    expect(f.workspaces.projects).toHaveBeenCalledExactlyOnceWith("Orders", 20)
+    expect((await f.host.workProjects(source.id, "Orders")).items.map(p => p.projectId))
+      .toEqual(kind === "dm" ? ["orders"] : [])
+    if (kind === "dm") expect(availableProjects).toHaveBeenCalledWith(true, "Orders")
+    else expect(availableProjects).not.toHaveBeenCalled()
+    expect(f.workspaces.projects).not.toHaveBeenCalled()
     expect(f.store.listWorks(f.bot.id).items).toEqual([])
     expect(f.store.recentTasks()).toHaveLength(1)
   })
@@ -190,6 +194,25 @@ describe("fixed work workspace lifecycle", () => {
       f.host.createWork({ ...input, workspace: { kind: "directory", path: "/other" } })
     ).rejects.toThrow("不同内容")
   })
+  it("uses the owner's named project with no links and rechecks the scope after an asynchronous lookup", async () => {
+    const f = fixture(false, {
+      availableProjects: async () => [{ id: "pay", name: "支付" }, { id: "growth", name: "营销" }],
+      validateContextProject: async () => {}
+    })
+    const pay = { kind: "project" as const, projectId: "pay", projectName: "支付", path: "/repos/pay" }
+    const input = { ...f.input, workspace: { kind: "project" as const, projectId: pay.projectId } }
+    f.workspaces.resolve.mockResolvedValueOnce(pay)
+    const original = await f.host.createWork(input)
+    expect(original.task.threadContext?.projectId).toBe(pay.projectId)
+    const both = await f.host.changeThreadProject(f.bot.id, f.bot.version, ["pay", "growth"])
+    let finish!: (workspace: BotWorkWorkspace) => void
+    f.workspaces.resolve.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = f.host.createWork({ ...input, operationId: "second" })
+    await f.host.changeThreadProject(f.bot.id, both.version, ["growth"])
+    finish(pay)
+    await expect(pending).rejects.toThrow("关联项目")
+    expect(f.store.listWorks(f.bot.id).items.map(item => item.id)).toEqual([original.work.id])
+  })
   it("fails before any persistent work or execution on invalid workspace", async () => {
     const f = fixture()
     f.workspaces.resolve.mockRejectedValue(new Error("missing directory"))
@@ -236,8 +259,8 @@ describe("fixed work workspace lifecycle", () => {
     })
     await tick()
     const source = f.store.recentTasks().find((t) => t.mockSource)!
-    await expect(f.host.workProjects(source.id, "private")).rejects.toThrow("本机主对话")
-    await expect(f.host.workProjects(source.id)).rejects.toThrow("本机主对话")
+    await expect(f.host.workProjects(source.id, "private")).rejects.toThrow("主对话")
+    await expect(f.host.workProjects(source.id)).rejects.toThrow("主对话")
     await expect(
       f.host.createWork(
         {

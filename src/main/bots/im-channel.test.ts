@@ -67,7 +67,7 @@ function fixture(
   concurrency = 2,
   workRuntimeStatus?: BotRunPort["workRuntimeStatus"],
   routinePublisher?: BotRunPort["scheduleObservationPublication"],
-  contexts?: Pick<BotRunPort,"withContextTransition" | "validateContextProject" | "allowedGroupProjects" | "privateChatHistory" | "privateChatBoundary" | "groupWorkspaceCopy">
+  contexts?: Pick<BotRunPort,"withContextTransition" | "validateContextProject" | "availableProjectPage" | "availableProjects" | "privateChatHistory" | "privateChatBoundary" | "groupWorkspaceCopy">
 ) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:")),
     store = new BotStore(db)
@@ -629,7 +629,93 @@ describe("Bot conversation foundation", () => {
       })
     }
   )
-  it("uses the linked project for an unqualified group project query and only searches authorized projects", async () => {
+  it("isolates the private project set from two groups and keeps the original work after unlinking", async () => {
+    const catalog = [{ id: "pay", name: "支付" }, { id: "growth", name: "营销" }]
+    const f = fixture(undefined, undefined, () => false, {
+      projects: async () => ({ items: [], nextCursor: null }),
+      resolve: async (_botId, target) => target?.kind === "project"
+        ? { kind: "project", projectId: target.projectId, projectName: target.projectId, path: "/repos/" + target.projectId }
+        : { kind: "default", path: "/bot/private" }
+    }, undefined, 2, undefined, undefined, {
+      availableProjects: async () => catalog,
+      validateContextProject: async id => { if (!catalog.some(p => p.id === id)) throw new Error("项目不可用") }
+    })
+    const { bot, host, store } = f
+    const set = (ids: string[] | string, thread?: string) =>
+      host.changeThreadProject(bot.id, host.getBot(bot.id).version, ids, thread)
+    await set("pay")
+    f.db.run("UPDATE bot_thread_contexts SET project_ids_json=NULL WHERE thread_id=?", [bot.threadId])
+    expect(new BotStore(f.db).getBot(bot.id).threadContext?.projectIds).toEqual(["pay"])
+    await set(["pay", "growth", "pay"])
+    const first = await f.binding(), second = await f.binding()
+    const group = (id: string) => host.snapshot().imConversations!.find(g => g.bindingId === id)!
+    const a = group(first.id), b = group(second.id)
+    await set(["pay"], a.threadId)
+    await set(["growth"], b.threadId)
+    expect(group(first.id).projectIds).toEqual(["pay"])
+    expect(group(second.id).projectIds).toEqual(["growth"])
+    expect(host.getBot(bot.id).threadContext?.projectIds).toEqual(["growth", "pay"])
+    const create = (operationId: string, imConversationId?: string, projectId?: string) =>
+      host.createWork({ botId: bot.id, imConversationId, operationId, title: "核对清单", goal: "整理清单",
+        workspace: projectId ? { kind: "project", projectId } : undefined })
+    const groupId = (id: string) => botImScopeId("realm", "owner", id)
+    const neutral = await create("ordinary-group", groupId(first.id))
+    const privateTask = await create("ordinary-private")
+    expect(neutral.task.threadContext?.projectId ?? null).toBeNull()
+    expect(privateTask.task.threadContext?.projectId ?? null).toBeNull()
+    await expect(create("wrong-group", groupId(second.id), "pay")).rejects.toThrow("关联项目")
+    const paid = await create("old-work", groupId(first.id), "pay")
+    expect(paid.task.threadContext?.projectId).toBe("pay")
+    const revision = store.contexts.get(bot.id, a.threadId!)?.revision
+    await set([], a.threadId)
+    expect(store.contexts.get(bot.id, a.threadId!)?.revision).toBe(revision)
+    await expect(create("new-work", groupId(first.id), "pay")).rejects.toThrow("关联项目")
+    expect((await create("old-work", groupId(first.id), "pay")).work.id).toBe(paid.work.id)
+    const continuation = host.send({ botId: bot.id, workId: paid.work.id, requestId: "more", message: "接着核对上次的清单" })
+    expect(continuation.threadContext?.projectId).toBe("pay")
+    expect(store.getWork(bot.id, paid.work.id).workspace).toMatchObject({ projectId: "pay", path: "/repos/pay" })
+    expect(group(first.id).projectIds).toEqual([])
+    expect(group(second.id).projectIds).toEqual(["growth"])
+  })
+
+  it("pins a new project routine at creation and fires in its original group after unlinking", async () => {
+    const result = vi.fn()
+    const f = fixture(async (task, host, signal) => {
+      if (task.origin.kind === "mock") {
+        const [tool] = createBotScheduleTools(f.bot, task, () => host, signal)
+        const reply = await tool.invoke({ type: "tool_call", name: tool.name, id: "schedule-project", args: {
+          action: "save", projectId: "pay", name: "支付检查", message: "核对支付项目", frequency: "daily", runAtTime: "09:00"
+        }})
+        result(reply.status, reply.content)
+      }
+      return { state: "completed", result: "核对完成" }
+    }, undefined, () => true, {
+      projects: async () => ({ items: [], nextCursor: null }),
+      resolve: async (_id, target) => {
+        if (target?.kind !== "project") throw new Error("缺少项目")
+        return { kind: "project", projectId: target.projectId, projectName: "支付", path: "/repo/pay" }
+      }
+    }, undefined, 2, undefined, { persist() {}, async announce() {} }, {
+      validateContextProject: async () => {}, availableProjects: async () => [{ id: "pay", name: "支付" }]
+    })
+    const group = await f.binding()
+    const thread = f.host.snapshot().imConversations!.find(g => g.bindingId === group.id)!.threadId!
+    await f.host.changeThreadProject(f.bot.id, f.bot.version, ["pay"], thread)
+    await f.service.receive(f.event(group, "routine", "每天上午九点核对支付项目"))
+    await eventually(() => result.mock.calls.length > 0)
+    expect(result.mock.calls[0][0], result.mock.calls[0][1]).toBe("success")
+    const [schedule] = f.store.schedules()
+    const work = f.store.getWork(f.bot.id, schedule.workId!)
+    expect(work.workspace).toMatchObject({ projectId: "pay", path: "/repo/pay" })
+    await f.host.changeThreadProject(f.bot.id, f.host.getBot(f.bot.id).version, [], thread)
+    f.store.fireSchedule(schedule, new Date(Date.now() + 86_400_000).toISOString())
+    f.host.resume()
+    await eventually(() => f.calls.some(task => task.origin.kind === "schedule"))
+    const fired = f.calls.find(task => task.origin.kind === "schedule")!
+    expect(fired).toMatchObject({ workId: work.id, threadContext: { projectId: "pay", groupScopeId: botImScopeId("realm", "owner", group.id) } })
+    expect(f.store.schedules()[0].enabled).toBe(true)
+  })
+  it("searches only the group's own selection even when another project is available on the host", async () => {
     const results: string[][] = []
     const directory = {resolve:vi.fn(),projects:vi.fn()}
     const f = fixture(async (task,host) => {
@@ -640,7 +726,16 @@ describe("Bot conversation foundation", () => {
       return {state:"completed",result:"项目查询完成"}
     },undefined,()=>true,directory,undefined,2,undefined,undefined,{
       withContextTransition: async (_bot, _thread, apply) => apply("test"),
-      allowedGroupProjects:async()=>[{id:"pay",name:"支付"},{id:"marketing",name:"营销"}],
+      availableProjects: async (_remote, _query, ids) => {
+        expect(ids).toEqual(["pay"])
+        return [{id:"pay",name:"支付"}]
+      },
+      availableProjectPage: async (remote, input) => {
+        expect(remote).toBe(true)
+        expect(input.ids).toEqual(["pay"])
+        const items = !input.query ? [{ id: "pay", name: "支付" }] : []
+        return { items, total: 1, matched: items.length, offset: 0 }
+      },
       validateContextProject:async id=>{if(id!=="pay") throw new Error("无权访问")}
     })
     const pending = await f.service.create(f.bot.id, "group", "independent")
@@ -653,7 +748,7 @@ describe("Bot conversation foundation", () => {
     await f.host.changeThreadProject(f.bot.id, f.bot.version, "pay", group.threadId)
     await f.service.receive(f.event(binding,"list-projects","查一下项目"))
     await eventually(()=>results.length===3)
-    expect(results).toEqual([["pay"],["marketing"],[]])
+    expect(results).toEqual([["pay"],[],[]])
     expect(directory.projects).not.toHaveBeenCalled()
   })
   it("holds new inputs on legacy sharing, then runs App/DM separately from the group and returns each reply to its origin", async () => {

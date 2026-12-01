@@ -1,3 +1,4 @@
+import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/project-page"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { botPublicationLease } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
@@ -91,7 +92,7 @@ import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { BackgroundCommandLifecycle } from "../agent/background-command-lifecycle"
 import type { UserInputRequest, UserInputResponse } from "../types"
-import { parseCreateBotWork } from "../../shared/bots/validation"
+import { botProjectIds, parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
 import type { BotImBinding } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
@@ -170,7 +171,8 @@ export interface BotRunPort {
     sharing?: boolean
   ): Promise<T>
   validateContextProject?(projectId: string, remote: boolean): Promise<void>
-  allowedGroupProjects?(): Promise<{ id: string; name: string }[]>
+  availableProjectPage?(remote: boolean, input: BotProjectPageQuery): Promise<BotProjectPage>
+  availableProjects?(remote: boolean, query?: string, ids?: string[]): Promise<{ id: string; name: string }[]>
   independentResultPublication?: boolean
   workHistory?: BotWorkHistoryPort
   workRuntimeStatus?(work: BotWorkSummary): BotWorkRuntimeState
@@ -1591,7 +1593,7 @@ export class LocalBotHost {
   async changeThreadProject(
     botId: string,
     version: number,
-    projectId: string | null,
+    selection: string[] | string | null,
     targetThreadId?: string
   ) {
     const bot = this.getBot(botId)
@@ -1599,12 +1601,35 @@ export class LocalBotHost {
     const group = this.threadContexts.groupRoute(botId, threadId)
     if (threadId !== bot.threadId && !group)
       throw new BotError("NOT_FOUND", "找不到此 Bot 的群对话。")
-    await this.validateContextProject(projectId, !!group)
-    return this.withContextTransition(bot, threadId, () => {
-      const updated = this.store.changeThreadProject(botId, version, projectId, threadId)
-      this.changed()
-      return updated
-    })
+    const ids = botProjectIds(selection)
+    const previous = this.threadContexts.get(botId, threadId)?.projectIds ?? []
+    const existing = new Set(previous)
+    const added = ids.filter(id => !existing.has(id))
+    if (added.length) {
+      if (this.runtime.availableProjects) {
+        const available = new Set((await this.runtime.availableProjects(!!group, undefined, added)).map(item => item.id))
+        if (added.some(id => !available.has(id))) throw new BotError("CONFLICT", "所选项目已不可用，请刷新后重试。")
+      } else {
+        await Promise.all(added.map(id => this.validateContextProject(id, !!group)))
+      }
+    }
+    const updated = this.store.changeThreadProjects(botId, version, ids, threadId)
+    this.changed({ featureTargetsChanged: true })
+    return updated
+  }
+  /** Undefined means owner discovery is unrestricted. An empty group selection grants no project. */
+  projectChoices(scope: FeatureScope): string[] | undefined {
+    if (scope.audience !== "desktop") {
+      if (!scope.audience.startsWith("im:")) return []
+      return this.threadContexts.forBinding(scope.botId, scope.audience.slice(3))?.projectIds ?? []
+    }
+    const ids = this.getBot(scope.botId).threadContext?.projectIds
+    return ids?.length ? ids : undefined
+  }
+  assertNewProject(scope: FeatureScope, projectId: string) {
+    const choices = this.projectChoices(scope)
+    if (choices && !choices.includes(projectId)) throw new BotError("CONFLICT",
+      "这个项目不在当前对话的关联项目中，可在对话详情里添加。")
   }
   get imChannel() {
     return this.store.im
@@ -1784,7 +1809,26 @@ export class LocalBotHost {
       return
     }
     if (!this.runtime.workspaces) throw new BotError("CONFLICT", "当前主机不支持选择任务工作目录")
-    await this.runtime.workspaces.resolve(botId, target)
+    await this.resolveNewWorkspace(this.featureScope(botId), target, false)
+  }
+
+  private async resolveNewWorkspace(scope: FeatureScope, request: CreateBotWorkInput["workspace"], remote: boolean) {
+    const port = this.runtime.workspaces
+    if (request && !port) throw new BotError("CONFLICT", "当前主机不支持选择任务工作目录")
+    if (request?.kind === "project") this.assertNewProject(scope, request.projectId)
+    let workspace = await port?.resolve(scope.botId, request)
+    if (request?.kind === "project" && (workspace?.kind !== "project" || workspace.projectId !== request.projectId))
+      throw new BotError("CONFLICT", "项目工作目录与所选项目不一致，请重新选择。")
+    if (workspace?.kind === "directory" && port?.projectForDirectory && (remote || this.projectChoices(scope))) {
+      workspace = await port.projectForDirectory(workspace.path) ?? workspace
+    }
+    if (workspace?.kind === "project") {
+      this.assertNewProject(scope, workspace.projectId)
+      if (remote || this.runtime.validateContextProject) await this.validateContextProject(workspace.projectId, remote)
+    } else if (request?.kind === "directory" && scope.audience !== "desktop" && this.projectChoices(scope)?.length) {
+      throw new BotError("CONFLICT", "请选择本群关联的项目，或使用本群的工作目录。")
+    }
+    return workspace
   }
   async createWork(
     input: CreateBotWorkInput,
@@ -1796,41 +1840,15 @@ export class LocalBotHost {
     // Replay before IO: moving a project or deleting a directory must not create a second work.
     const existing = this.store.workCreationReceipt(input, source)
     if (existing) return existing
-    if (input.workspace && !this.runtime.workspaces)
-      throw new BotError("CONFLICT", "当前主机不支持选择任务工作目录")
-    const ctx =
-      task?.threadContext ??
-      (input.imConversationId
-        ? this.threadContexts.forBinding(input.botId, input.imConversationId)
-        : this.getBot(input.botId).threadContext)
-    let workspaceRequest = input.workspace
-    if (ctx?.groupScopeId && input.workspace?.kind === "project")
-      await this.validateContextProject(input.workspace.projectId, true)
-    if (
-      ctx?.groupScopeId &&
-      (ctx.projectId || ctx.mode === "reuse_bot_thread") &&
-      input.workspace?.kind === "directory"
-    ) {
-      if (!ctx.projectId)
-        throw new BotError("CONFLICT", "请为群任务选择已授权的项目或使用群工作目录。")
-      await this.validateContextProject(ctx.projectId, true)
-      const linked = await this.runtime.workspaces!.resolve(input.botId, {
-        kind: "project",
-        projectId: ctx.projectId
-      })
-      const requested = await this.runtime.workspaces!.resolve(input.botId, input.workspace)
-      if (linked.path !== requested.path)
-        throw new BotError("CONFLICT", "所选目录不属于会话关联的项目。")
-      workspaceRequest = { kind: "project", projectId: ctx.projectId }
-    }
-    const groupDefault =
-      !input.workspace &&
-      (ctx?.groupScopeId ||
-        input.imConversationId ||
-        (task?.mockSource && !task.mockSource.personal))
-    const workspace = groupDefault
-      ? undefined
-      : await this.runtime.workspaces?.resolve(input.botId, workspaceRequest)
+    const scope = task ? { botId: task.botId, audience: botTaskAudience(task) }
+      : this.featureScope(input.botId, input.imConversationId)
+    const ctx = input.imConversationId
+      ? this.threadContexts.forBinding(input.botId, input.imConversationId)
+      : task?.threadContext ?? this.getBot(input.botId).threadContext
+    const group = scope.audience !== "desktop"
+    const unrestrictedDirectory = input.workspace?.kind === "directory" && !group && !task?.mockSource && !this.projectChoices(scope)
+    const workspace = !input.workspace && group ? undefined
+      : await this.resolveNewWorkspace(scope, input.workspace, group || !!task?.mockSource)
     this.requireRunning()
     if (source) this.workToolSource(source.taskId)
     if (source && input.inputFileIds?.length) {
@@ -1850,59 +1868,55 @@ export class LocalBotHost {
       : this.getBot(input.botId).threadContext
     if (!source && (ctx?.threadId !== latest?.threadId || ctx?.revision !== latest?.revision))
       throw new BotError("CONFLICT", "会话项目或共享范围已变化，请重新确认任务。")
+    if (workspace?.kind === "project") this.assertNewProject(scope, workspace.projectId)
+    if (workspace?.kind === "directory" && this.projectChoices(scope)?.length && (unrestrictedDirectory || group))
+      throw new BotError("CONFLICT", "请按当前关联项目重新选择工作目录。")
     const receipt = this.store.createWork(input, source, workspace)
     this.changed()
     this.wake()
     return receipt
   }
   async workProjects(taskId: string, query?: string, cursor?: number) {
-    const validate = () => {
-      const task = this.workToolSource(taskId)
-      if (
-        (task.mockSource && task.mockSource.transport !== "im") ||
-        task.workId ||
-        !this.store.hasWorkUserRequest(task.id)
-      )
-        throw new BotError("CONFLICT", "只能在本机主对话的当前用户交办中查找项目")
-      if ((task.mockSource || task.threadContext?.groupScopeId) && !task.threadContext?.projectId && !query?.trim())
-        throw new BotError("CONFLICT", "请在桌面主对话中浏览全部项目；IM 仍可按项目名称查询")
-    }
-    validate()
-    if (!this.runtime.workspaces) throw new BotError("CONFLICT", "当前主机不支持查询项目")
-    const task = this.workToolSource(taskId)
-    const context = task.threadContext
-    if (context?.groupScopeId || (task.mockSource && context?.projectId)) {
-      const allowed = (await this.runtime.allowedGroupProjects?.()) ?? []
-      const filter = query?.trim().toLowerCase()
-      const candidates = allowed.filter((project) =>
-        filter
-          ? project.name.toLowerCase().includes(filter) || project.id === query
-          : project.id === context?.projectId
-      )
+    const task = this.featureToolTask(taskId)
+    const scope = { botId: task.botId, audience: botTaskAudience(task) }
+    const choices = this.projectChoices(scope)
+    const remote = !!task.mockSource || scope.audience !== "desktop"
+    const filter = query?.trim()
+    if (remote && !choices && !filter)
+      throw new BotError("CONFLICT", "请在桌面主对话中浏览全部项目；招乎私聊可按名称查询。")
+    if (choices?.length === 0) return { items: [], nextCursor: null }
+    if (this.runtime.availableProjectPage) {
       const offset = cursor ?? 0
-      validate()
-      if (!filter && !candidates.length) throw new BotError("CONFLICT","关联项目已不可访问，请检查会话项目设置。")
+      const page = await this.runtime.availableProjectPage(remote, { query: filter, ids: choices, offset, limit: 20 })
+      this.featureToolTask(taskId)
+      const current = this.projectChoices(scope)
+      // Offsets only apply to the scope that produced this page.
+      if (choices?.length !== current?.length || choices?.some((id, index) => id !== current?.[index]))
+        throw new BotError("CONFLICT", "关联项目已更新，请重新查询。")
+      const allowed = current && new Set(current)
       return {
-        items: candidates
-          .slice(offset, offset + 20)
-          .map((project) => ({ projectId: project.id, name: project.name, archived: false })),
-        nextCursor: offset + 20 < candidates.length ? offset + 20 : null
+        items: page.items.filter(p => !allowed || allowed.has(p.id)).map(p => ({ projectId: p.id, name: p.name, archived: false })),
+        nextCursor: offset + 20 < page.matched ? offset + 20 : null
       }
     }
-    if (context?.projectId && !query?.trim()) {
-      const selected = await this.runtime.workspaces.resolve(task.botId, {
-        kind: "project",
-        projectId: context.projectId
-      })
-      validate()
-      if (selected.kind !== "project" || selected.projectId !== context.projectId)
-        throw new BotError("CONFLICT", "当前对话的项目目录不可用。")
-      const project = { projectId: selected.projectId, name: selected.projectName, path: selected.path, archived: false }
-      return { items: cursor ? [] : [project], nextCursor: null }
+    if (this.runtime.availableProjects || choices || remote) {
+      const catalog = await this.runtime.availableProjects?.(remote, filter)
+      if (!catalog) throw new BotError("CONFLICT", "项目目录暂时不可用，请稍后重试。")
+      this.featureToolTask(taskId)
+      const current = this.projectChoices(scope)
+      const visible = catalog.filter(project =>
+        (!choices || choices.includes(project.id)) && (!current || current.includes(project.id)))
+      const offset = cursor ?? 0
+      return {
+        items: visible.slice(offset, offset + 20).map(p => ({ projectId: p.id, name: p.name, archived: false })),
+        nextCursor: offset + 20 < visible.length ? offset + 20 : null
+      }
     }
-    const page = await this.runtime.workspaces.projects(query, cursor)
-    validate()
-    return page
+    if (!this.runtime.workspaces) throw new BotError("CONFLICT", "当前主机不支持查询项目")
+    const page = await this.runtime.workspaces.projects(filter, cursor)
+    this.featureToolTask(taskId)
+    const current = this.projectChoices(scope)
+    return current ? { ...page, items: page.items.filter(item => current.includes(item.projectId)) } : page
   }
   private async pendingWork(botId: string, workId: string): Promise<boolean> {
     await this.recovery
@@ -2328,18 +2342,25 @@ export class LocalBotHost {
     return this.saveSchedule(botId, input, undefined, task.mockSource ? task.id : undefined, { workId, source })
   }
 
-  async saveSelectedSkillSchedule(source: BotWorkDispatchSource, input: BotScheduleInput, workId?: string,
+  saveSelectedSkillSchedule(source: BotWorkDispatchSource, input: BotScheduleInput, workId?: string,
     target?: CreateBotWorkInput["workspace"]): Promise<BotSchedule> {
     const task = this.workToolSource(source.taskId)
     const selected = this.skillForDispatch(task, source)
-    if (workId && target) throw new BotError("CONFLICT", "定时续办会沿用原任务的目录")
-    if (target && !this.runtime.workspaces) throw new BotError("CONFLICT", "当前主机不支持指定工作目录")
-    const workspace = target ? await this.runtime.workspaces!.resolve(task.botId, target) : undefined
-    this.workToolSource(source.taskId)
-    return this.saveSchedule(task.botId, input, undefined, task.mockSource ? task.id : undefined, {
-      source, workId, explicitSkill: { name: selected.name, path: selected.path }, workspace,
+    return this.saveScopedWorkSchedule(input, {
+      source, workId, explicitSkill: { name: selected.name, path: selected.path },
       delivery: admittedWorkDelivery(this.store.namedSkillRequest(task).request, source.delivery ?? {})
-    })
+    }, target)
+  }
+
+  async saveScopedWorkSchedule(input: BotScheduleInput, execution: Extract<BotWorkScheduleCreation, { source: BotConversationToolSource }>,
+    target?: CreateBotWorkInput["workspace"]): Promise<BotSchedule> {
+    const task = this.workToolSource(execution.source.taskId)
+    if (execution.workId && target) throw new BotError("CONFLICT", "定时续办会沿用原任务的目录")
+    const scope = { botId: task.botId, audience: botTaskAudience(task) }
+    const workspace = target ? await this.resolveNewWorkspace(scope, target, !!task.mockSource || scope.audience !== "desktop") : undefined
+    this.workToolSource(execution.source.taskId)
+    if (workspace?.kind === "project") this.assertNewProject(scope, workspace.projectId)
+    return this.saveSchedule(task.botId, input, undefined, task.mockSource ? task.id : undefined, { ...execution, workspace })
   }
 
   saveDesktopScheduleFollowUp(

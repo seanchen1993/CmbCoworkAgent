@@ -61,11 +61,13 @@ export async function runBotFeatureCommand(
     return detail
   }
   if (input.action === "list") {
-    const projectId = input.projectId ?? task.threadContext?.projectId
+    const projectId = input.projectId
+    if (projectId) host.assertNewProject(scope, projectId)
     const items = projectId
       ? await catalog.listRemoteFeatures(projectId)
       : host.featureTasks(scope).map((row) => row.task)
     authorize()
+    if (projectId) host.assertNewProject(scope, projectId)
     const query = input.query?.trim().toLowerCase()
     const filtered = query
       ? items.filter((item) => (item.title + " " + item.slug).toLowerCase().includes(query))
@@ -124,6 +126,12 @@ export async function runBotFeatureCommand(
     if (!followed) throw new Error("当前对话未跟进此 Feature")
     owner = store.owner(followed.id, scope)
   } else {
+    // A followed Feature already belongs to this audience. Starting unrelated work
+    // still requires the current conversation's selection, even with an exact slug.
+    const checkProject = () => {
+      if (!store.find(scope, input.projectId, input.slug)) host.assertNewProject(scope, input.projectId)
+    }
+    checkProject()
     owner = await withCurrentHarnessFeature(
       input.projectId,
       input.slug,
@@ -133,6 +141,7 @@ export async function runBotFeatureCommand(
           : catalog.validateFeature(input.projectId, input.slug),
       (feature) => {
         authorize()
+        checkProject()
         if (!feature.valid) throw new Error(feature.message)
         if ("workspacePath" in feature) workspace = String(feature.workspacePath)
         const follow = store.follow(scope, {

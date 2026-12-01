@@ -6,8 +6,10 @@ import type { BotConversationTransitionRequest } from "../shared/bots/conversati
 export const localBotsApi: BotClient = {
   features: {
     targets: (feature) => ipcRenderer.invoke("bots:feature:targets", LOCAL_BOT_HOST_ID, feature),
-    projects: (botId, groupId, forGroupSetup) =>
-      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId, forGroupSetup),
+    projectPage: (botId, group, input) =>
+      ipcRenderer.invoke("bots:feature:project-page", LOCAL_BOT_HOST_ID, botId, group, input),
+    projects: (botId, groupId, forGroupSetup, summaryIds) =>
+      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId, forGroupSetup, summaryIds),
     catalog: (botId, projectId, groupId) =>
       ipcRenderer.invoke("bots:feature:catalog", LOCAL_BOT_HOST_ID, botId, projectId, groupId),
     follow: (botId, projectId, slug, groupId) =>
@@ -30,7 +32,7 @@ export const localBotsApi: BotClient = {
     link: (botId, id, threadId, groupId) =>
       ipcRenderer.invoke("bots:feature:link", LOCAL_BOT_HOST_ID, botId, id, threadId, groupId)
   },
-  changeThreadProject: (botId,version,projectId,threadId) => ipcRenderer.invoke("bots:thread:project", LOCAL_BOT_HOST_ID,botId,version,projectId,threadId),
+  changeThreadProject: (botId,version,projectIds,threadId) => ipcRenderer.invoke("bots:thread:project", LOCAL_BOT_HOST_ID,botId,version,projectIds,threadId),
   hostId: LOCAL_BOT_HOST_ID,
   conversations: {
     onTransition(listener) {

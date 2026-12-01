@@ -576,7 +576,7 @@ export interface WriteBotMemoryInput {
 export type BotGroupHistoryCursor = number | { targetMessageId: string }
 
 export interface BotClient {
-  changeThreadProject?(botId: string, version: number, projectId: string | null, threadId?: string): Promise<BotDefinition>
+  changeThreadProject?(botId: string, version: number, projectIds: string[] | string | null, threadId?: string): Promise<BotDefinition>
   im?: BotImClient
   readonly hostId: string
   readonly filePreview: BotFilePreviewTransport

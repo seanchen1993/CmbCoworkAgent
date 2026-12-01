@@ -16,7 +16,7 @@ async function main() {
         resolveDir: resolve("."),
         loader: "tsx",
         contents: `
-import React from 'react';import {createRoot} from 'react-dom/client';import {BotImChannelDialog} from './src/renderer/src/components/bots/BotImChannelDialog';
+import {pageBotProjects} from './src/shared/bots/project-page';import React from 'react';import {createRoot} from 'react-dom/client';import {BotImChannelDialog} from './src/renderer/src/components/bots/BotImChannelDialog';
 import {BotContextProject,BotContextBanner} from './src/renderer/src/components/bots/BotContextProject';
 import {applyThemePreference} from './src/renderer/src/lib/theme-preference';
 import {BotGroupImportWorkPicker} from './src/renderer/src/components/bots/BotGroupImportWorkPicker';
@@ -55,7 +55,7 @@ const client={hostId:'local',im:api,works:{
     return {priority:[],items:items.slice(start,start+40),nextCursor:start+40<items.length?String(start+40):null}
   },
   summaries:async(_bot,ids)=>choices.filter(w=>w.id!==state.unavailable&&ids.includes(w.id))},
-features:{projects:async()=>{state.projectReads++;return [{id:'pay',name:'支付项目'}]}},changeThreadProject:async(id,version,projectId)=>{state.projectUpdates.push({id,version,projectId});bot.threadContext={...bot.threadContext,projectId}}};
+features:{projectPage:async(id,group,input)=>pageBotProjects(await client.features.projects(id,undefined,group),input),projects:async(_id,_group,_setup,ids)=>{state.projectReads++;const rows=[{id:'pay',name:'支付项目'},{id:'marketing',name:'营销项目'},...(state.extendedProjects?[{id:'ledger-a',name:'对账'},{id:'ledger-b',name:'对账'}]:[])];return ids?rows.filter(row=>ids.includes(row.id)):rows}},changeThreadProject:async(id,version,projectIds)=>{state.projectUpdates.push({id,version,projectIds});bot.threadContext={...bot.threadContext,projectIds}}};
 const root=createRoot(document.getElementById('root'));
 window.showDetails=()=>root.render(<><BotContextBanner bot={bot} client={client}/><BotContextProject bot={bot} client={client}/></>);
 window.showShared=()=>{bot.threadContext={...bot.threadContext,mode:'reuse_bot_thread',groupLabel:'支付研发群',connected:true};window.showDetails()};
@@ -572,16 +572,46 @@ window.showDialog();`
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.projectUpdates), [])
     await page.evaluate(()=>(window as any).showShared())
     await page.getByText("主对话与「支付研发群」共享",{exact:true}).waitFor()
+    await page.getByRole("button", {name:"关联项目", exact:true}).getByText("已关联 1 个", {exact:true}).waitFor()
+    assert.equal(await page.evaluate(() => (window as any).fixture.projectReads), 0)
     await screenshot("bot-context-sharing-active.png", ".bot-context-banner")
     await page.getByRole("button",{name:"关联项目",exact:true}).click()
-    const project = page.getByRole("combobox", { name: "关联项目", exact: true })
-    await project.selectOption("")
+    const pay = page.getByRole("checkbox", {name:"支付项目", exact:true})
+    assert(await pay.isChecked())
+    const projectSearch = page.getByRole("textbox", { name: "搜索项目" })
+    await projectSearch.waitFor()
+    assert.equal(await page.getByRole("checkbox").count(), 2, "Search is always available even with just two projects")
+    await page.evaluate(() => (window as any).setFixtureTheme("codex-dark"))
+    await page.setViewportSize({ width: 320, height: 400 })
+    await projectSearch.fill("找不到的项目")
+    await page.getByText("没有匹配的项目").waitFor()
+    const projectDialog = page.getByRole("dialog", { name: "关联项目", exact: true })
+    const compactBounds = await projectDialog.evaluate(async el => {
+      await Promise.allSettled(el.getAnimations().map(animation => animation.finished))
+      const { left, right, top, bottom } = el.getBoundingClientRect()
+      return {left, right, top, bottom, width: innerWidth, height: innerHeight, scroll: el.scrollWidth, client: el.clientWidth}
+    })
+    assert(compactBounds.left >= 0 && compactBounds.top >= 0 && compactBounds.right <= compactBounds.width &&
+      compactBounds.bottom <= compactBounds.height && compactBounds.scroll <= compactBounds.client, JSON.stringify(compactBounds))
+    await page.getByRole("button", { name: "清除搜索" }).click()
+    await screenshot("bot-project-picker-dark-compact.png", '[role="dialog"]')
+    await page.setViewportSize({ width: 1100, height: 950 })
+    await page.evaluate(() => (window as any).setFixtureTheme("cmbdevclaw-white"))
+    await pay.uncheck()
+    await page.getByText("取消关联只影响新任务，已有任务可以继续。").waitFor()
     await page.getByRole("button",{name:"保存",exact:true}).click()
-    assert.deepEqual(await page.evaluate(()=>(window as any).fixture.projectUpdates),[{id:"bot",version:3,projectId:null}])
+    assert.deepEqual(await page.evaluate(()=>(window as any).fixture.projectUpdates),[{id:"bot",version:3,projectIds:[]}])
+    await page.evaluate(() => { (window as any).fixture.extendedProjects = true })
     await page.getByRole("button",{name:"关联项目",exact:true}).click()
-    await project.selectOption("pay")
+    await pay.check()
+    await projectSearch.fill("营销")
+    await page.getByRole("checkbox",{name:"营销项目"}).check()
+    await projectSearch.fill("对账")
+    await page.getByRole("checkbox", { name: /对账.*ledger-/ }).nth(1).waitFor()
+    assert.equal(await page.getByRole("checkbox", { name: /对账.*ledger-/ }).count(), 2)
+    await page.getByRole("button", { name: "已选 2 个", exact: true }).waitFor()
     await page.getByRole("button",{name:"保存",exact:true}).click()
-    assert.equal(await page.evaluate(()=>(window as any).fixture.projectUpdates.at(-1).projectId),"pay")
+    assert.deepEqual(await page.evaluate(()=>(window as any).fixture.projectUpdates.at(-1).projectIds),["pay","marketing"])
     await page.evaluate(() => {
       const f = (window as any).fixture
       localStorage.setItem(`bot-im-create:local:${f.scope}:bot:group`, JSON.stringify({

@@ -11,6 +11,7 @@ import {
 import {
   botIdentifier,
   botProjectId,
+  botProjectIds,
   botBrowserScopeIdentifier,
   parseCreateBot,
   parseSendBotMessage,
@@ -164,26 +165,53 @@ export function registerBotHandlers(
     return host.featureStore.targets(
       feature === undefined
         ? undefined
-        : { projectId: featureText(feature?.projectId), slug: featureText(feature?.slug) }
+        : { projectId: featureText(feature?.projectId), slug: feature.slug === undefined ? undefined : featureText(feature.slug) }
     )
   })
-  ipcMain.handle("bots:feature:projects", async (event, hostId, botId, groupId, forGroupSetup) => {
-    const scope = featureScope(desktopHost(event, hostId), botId, groupId)
-    return (await featureCatalog(forGroupSetup === true ? "im" : scope.audience)).listRemoteProjects()
+  ipcMain.handle("bots:feature:project-page", async (event, hostId, botId, forGroup, input) => {
+    const host = desktopHost(event, hostId)
+    featureScope(host, botId, undefined)
+    if (typeof forGroup !== "boolean" || !input || !Number.isSafeInteger(input.offset) || input.offset < 0 ||
+        typeof input.query !== "string" || input.query.length > 512 || !Array.isArray(input.initialIds) ||
+        (input.ids !== undefined && !Array.isArray(input.ids)))
+      throw new BotError("INVALID_INPUT", "项目搜索条件无效")
+    const catalog = await featureCatalog(forGroup ? "im" : "desktop")
+    return catalog.projectPage({ query: input.query, offset: input.offset, limit: 24,
+      initialIds: botProjectIds(input.initialIds), ids: input.ids && botProjectIds(input.ids) })
+  })
+  ipcMain.handle("bots:feature:projects", async (event, hostId, botId, groupId, forGroupSetup, summaryIds) => {
+    const host = desktopHost(event, hostId)
+    const scope = featureScope(host, botId, groupId)
+    const catalog = await featureCatalog(forGroupSetup === true ? "im" : scope.audience)
+    if (typeof forGroupSetup === "boolean") {
+      if (summaryIds !== undefined && (!Array.isArray(summaryIds) || summaryIds.length > 2))
+        throw new BotError("INVALID_INPUT", "项目摘要最多显示两个项目。")
+      return catalog.listRemoteProjects(undefined, { ids: summaryIds?.map(botProjectId) })
+    }
+    const choices = host.projectChoices(scope)
+    const projects = await catalog.listRemoteProjects(undefined, choices ? { ids: choices } : undefined)
+    const current = host.projectChoices(scope)
+    const allowed = current && new Set(current)
+    return allowed ? projects.filter(project => allowed.has(project.id)) : projects
   })
   ipcMain.handle("bots:feature:catalog", async (event, hostId, botId, projectId, groupId) => {
     const host = desktopHost(event, hostId)
     const scope = featureScope(host, botId, groupId)
     const id = featureText(projectId)
+    host.assertNewProject(scope, id)
     const linked = host.featureStore.linkedSlugs(scope, id)
-    return (await (await featureCatalog(scope.audience)).listRemoteFeatures(id)).map(feature => ({ ...feature, linked: linked.has(feature.slug) }))
+    const items = await (await featureCatalog(scope.audience)).listRemoteFeatures(id)
+    host.assertNewProject(scope, id)
+    return items.map(feature => ({ ...feature, linked: linked.has(feature.slug) }))
   })
   ipcMain.handle("bots:feature:follow", async (event, hostId, botId, projectId, slug, groupId) => {
     const host = desktopHost(event, hostId)
     const id = featureText(projectId),
       feature = featureText(slug)
     const group = groupId === undefined ? undefined : botIdentifier(groupId)
-    const audience = featureScope(host,botId,group).audience
+    const initial = featureScope(host,botId,group)
+    const audience = initial.audience
+    if (!host.featureStore.find(initial, id, feature)) host.assertNewProject(initial, id)
     const catalog = await featureCatalog(audience)
     return withCurrentHarnessFeature(
       id,
@@ -193,6 +221,7 @@ export function registerBotHandlers(
         if (!entry.valid) throw new BotError("CONFLICT", entry.message)
         const scope = host.featureScope(botIdentifier(botId), group)
         if (scope.audience !== audience) throw new BotError("CONFLICT", "会话范围已变化，请重新选择 Feature。")
+        if (!host.featureStore.find(scope, id, feature)) host.assertNewProject(scope, id)
         const bot = host.getBot(scope.botId)
         if (
           bot.archived ||
@@ -412,9 +441,9 @@ export function registerBotHandlers(
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
     return imChannel().replacementTargets(kind)
   })
-  ipcMain.handle("bots:thread:project", (event,hostId,id,version,projectId,threadId) => {
+  ipcMain.handle("bots:thread:project", (event,hostId,id,version,projects,threadId) => {
     if (!Number.isSafeInteger(version) || version < 1) throw new BotError("INVALID_INPUT","Bot 版本无效")
-    return desktopHost(event,hostId).changeThreadProject(botIdentifier(id),version,projectId === null ? null : botProjectId(projectId),threadId === undefined ? undefined : botIdentifier(threadId))
+    return desktopHost(event,hostId).changeThreadProject(botIdentifier(id),version,botProjectIds(projects),threadId === undefined ? undefined : botIdentifier(threadId))
   })
   ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection, conversationId) => {
     const host = desktopHost(event, hostId)

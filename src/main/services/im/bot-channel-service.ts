@@ -184,7 +184,8 @@ export class BotImChannelService {
         const bot = host.getBot(binding.botId)
         if (bot.archived || bot.deleting)
           throw new BotError("CONFLICT", "请先恢复 Bot，再激活群接入。")
-        await host.validateContextProject(target.projectId, true)
+        const projects = target.projectIds ?? (target.projectId ? [target.projectId] : [])
+        await Promise.all(projects.map(id => host.validateContextProject(id, true)))
         const commit = (watermark?: string) => {
           const current = host.imGateway.binding(route.id)?.binding
           if (

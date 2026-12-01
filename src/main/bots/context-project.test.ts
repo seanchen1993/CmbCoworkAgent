@@ -82,6 +82,7 @@ it("reads the selected project's documents within the approved root, without exp
     "已授权"
   )
   expect(catalog.local).not.toHaveBeenCalled()
+  expect(catalog.remote.mock.calls.every(call => call[1]?.ids?.join() === "p")).toBe(true)
 })
 it("revokes later reads even if a task retains its original authorized project snapshot", async () => {
   const snapshot = await readBotContextProject("p", true)

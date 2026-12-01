@@ -4,7 +4,7 @@ import { BotAvatar } from "@/components/bots/BotAvatar"
 import { cn } from "@/lib/utils"
 import type { BotFeatureTarget } from "../../../../shared/bots/feature"
 
-export const unavailableLabels = { archived: "Bot 已归档", revoked: "群已解绑" }
+export const unavailableLabels = { archived: "Bot 已归档", revoked: "群已解绑", project_unlinked: "对话未关联此项目" }
 
 export function targetKey(target: BotFeatureTarget) {
   return target.groupId ? "group:" + target.groupId : "bot:" + target.botId
@@ -127,6 +127,12 @@ export function FeatureBotTargetList({
                       </button>
                     )
                   }
+                  if (target.unavailable) return (
+                    <div key={key} aria-disabled="true" className={cn(rowClass, "text-muted-foreground")}>
+                      {text}
+                      <span className="max-w-28 text-right text-xs">{unavailableLabels[target.unavailable]}</span>
+                    </div>
+                  )
                   const selected = key === value
                   return (
                     <label

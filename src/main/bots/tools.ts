@@ -916,6 +916,8 @@ export function createBotScheduleTools(
               ...input.priorOperation, ...(input.id ? { targetId: input.id } : {}), kind: "schedule_save"
             }))
           }
+          if (input.projectId && (input.action !== "save" || input.id || input.kind || input.workId || input.workMonitor || task.workId || !config.toolCall?.id))
+            throw new Error("只有新建执行类例行任务时可以指定项目。续办会沿用原任务的项目。")
           if (input.priorOperation !== undefined)
             throw new Error("核对例行回执请使用 recover")
           if (input.afterSeconds !== undefined &&
@@ -1025,10 +1027,13 @@ export function createBotScheduleTools(
           const skill = skillName ? await (await import("../agent/standard-thread-turn")).resolveNamedBotSkill(
             { name: skillName }, bot.allowedSkillNames ?? undefined) : task.origin.kind === "user" && task.workId ? task.origin.explicitSkill : undefined
           signal.throwIfAborted()
-          return saved(host.saveSchedule(bot.id, schedule, undefined, scopedSource, {
+          const execution = {
             source: { taskId: task.id, callId: callIdForSave, key: input.requestKey ?? callIdForSave },
             workId: input.workId, explicitSkill: skill
-          }))
+          }
+          if (input.projectId)
+            return saved(await host.saveScopedWorkSchedule(schedule, execution, { kind: "project", projectId: input.projectId }))
+          return saved(host.saveSchedule(bot.id, schedule, undefined, scopedSource, execution))
         } catch (cause) {
           // Match the existing Bot memory/browser contract; preserve cancellation
           // and prevent the Runtime compatibility wrapper from marking errors OK.
@@ -1074,6 +1079,7 @@ export function createBotScheduleTools(
             .optional(),
           frequency: z.enum(["once", "daily", "weekly", "interval"]).optional(),
           ...(scheduleMain ? {
+            projectId: z.string().trim().min(1).max(512).optional().describe("Project resolved by bot_work_projects for a new scheduled assignment. Omit for ordinary work, reminders and continuations."),
             afterSeconds: z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
               .describe("For a one-time relative request such as in five minutes, supply 300 here instead of calculating runAt. Measured from this user request; cannot combine with other timing fields.").optional(),
             kind: z.literal("fixed_reminder").describe("Deliver the exact message at each scheduled time without running an agent.").optional(),

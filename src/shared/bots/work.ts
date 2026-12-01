@@ -20,6 +20,7 @@ export interface BotWorkProjectPage {
 export interface BotWorkWorkspacePort {
   resolve(botId: string, request?: BotWorkWorkspaceRequest): Promise<BotWorkWorkspace>
   projects(query?: string, cursor?: number): Promise<BotWorkProjectPage>
+  projectForDirectory?(canonicalPath: string): Promise<Extract<BotWorkWorkspace, { kind: "project" }> | undefined>
 }
 
 /** A durable conversation for a continuing piece of work; not an execution. */

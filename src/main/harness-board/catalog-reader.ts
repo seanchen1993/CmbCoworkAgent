@@ -1,5 +1,8 @@
 import { getMarketContentStoredLimit, readContentFileSync } from "../services/market-content"
 import { existsSync, statSync } from "node:fs"
+import { indexBotProjectDirectories } from "./bot-project-directory"
+import type { BotProjectChoice } from "../../shared/bots/feature"
+import { pageBotProjects, type BotProjectPageQuery } from "../../shared/bots/project-page"
 import { join } from "node:path"
 import { serialize } from "node:v8"
 import type { PluginMetadata } from "../types"
@@ -68,7 +71,10 @@ interface FileCache<T> {
 }
 
 let projectCache: FileCache<unknown[]> | null = null
-let projectIndexCache: { rows: unknown[]; byId: Map<string, unknown> } | null = null
+interface ProjectIndex {
+  rows: unknown[]; byId: Map<string, unknown>; position: Map<unknown, number>; active: number; archived: number
+}
+let projectIndexCache: ProjectIndex | null = null
 let pluginCache: FileCache<PluginMetadata[]> | null = null
 let pluginIndexCache: {
   rows: PluginMetadata[]
@@ -107,7 +113,7 @@ function boundedStoredText(value: unknown, max: number, label: string): string {
 function fileSignature(path: string): string {
   if (!existsSync(path)) return "missing"
   const stats = statSync(path)
-  return `${stats.mtimeMs}:${stats.size}`
+  return `${path}:${stats.dev}:${stats.ino}:${stats.ctimeMs}:${stats.mtimeMs}:${stats.size}`
 }
 
 function assertFileWithin(path: string, maxBytes: number, label: string): void {
@@ -154,15 +160,20 @@ function readProjects(path: string): unknown[] {
   return rows
 }
 
-function indexProjects(rows: unknown[]): ReadonlyMap<string, unknown> {
-  if (projectIndexCache?.rows === rows) return projectIndexCache.byId
+function indexProjects(rows: unknown[]): ProjectIndex {
+  if (projectIndexCache?.rows === rows) return projectIndexCache
   const byId = new Map<string, unknown>()
+  const position = new Map<unknown, number>()
+  let active = 0, archived = 0
   for (const row of rows) {
-    if (!isRecord(row) || typeof row.projectId !== "string" || byId.has(row.projectId)) continue
+    if (!isRecord(row)) continue
+    if (projectLifecycle(row) === "archived") archived++
+    else active++
+    if (typeof row.projectId !== "string" || byId.has(row.projectId)) continue
     byId.set(row.projectId, row)
+    position.set(row, position.size)
   }
-  projectIndexCache = { rows, byId }
-  return byId
+  return projectIndexCache = { rows, byId, position, active, archived }
 }
 
 function readPlugins(path: string): PluginMetadata[] {
@@ -811,7 +822,7 @@ export function readHarnessDialogTips(
       }
     }
   }
-  const project = toProjectMetadata(indexProjects(rows).get(normalizedProjectId))
+  const project = toProjectMetadata(indexProjects(rows).byId.get(normalizedProjectId))
   if (!project) throw new Error("Project not found")
 
   const adapter = project["harness-adapter"]
@@ -903,7 +914,7 @@ export function readHarnessProjectContexts(
   }
 
   const rows = readProjects(projectStorePath)
-  const byId = indexProjects(rows)
+  const { byId } = indexProjects(rows)
   const { byId: pluginById, byName: pluginByName } = indexPlugins(readPlugins(pluginStorePath))
   const projects: Record<string, HarnessProjectContextItem | null> = {}
   const leanToken = readLeanToken(leanTokenStorePath)
@@ -1065,6 +1076,85 @@ function isCancelled(cancelFlag?: Int32Array): boolean {
   return Boolean(cancelFlag && Atomics.load(cancelFlag, 0) !== 0)
 }
 
+// Registration data is cached by store revision. Recheck plugin availability and
+// board compatibility on each request, even when the project file is unchanged.
+interface BotProjectIndex {
+  source: unknown[]
+  ids: ReadonlyMap<string, unknown>
+  get(id: string): HarnessProjectMetadata | null
+  directory?: ReturnType<typeof indexBotProjectDirectories>
+}
+let botIndex: BotProjectIndex | undefined
+function botProjectIndex(path: string): BotProjectIndex {
+  const source = readProjects(path)
+  if (botIndex?.source === source) return botIndex
+  const { byId: ids } = indexProjects(source)
+  const normalized = new Map<string, HarnessProjectMetadata | null>()
+  botIndex = { source, ids, get(id) {
+    if (!ids.has(id)) return null
+    if (!normalized.has(id)) normalized.set(id, toProjectMetadata(ids.get(id)))
+    return normalized.get(id) ?? null
+  } }
+  return botIndex
+}
+
+export async function findBotProjectDirectory(path: string, directory: string) {
+  const index = botProjectIndex(path)
+  index.directory ??= indexBotProjectDirectories([...index.ids.keys()].map(id => index.get(id)).filter(p => p !== null))
+  const resolved = await index.directory(directory)
+  if (readProjects(path) !== index.source)
+    throw Object.assign(new Error("项目目录已变更，请重试。"), { code: "CONFLICT" })
+  return resolved
+}
+
+// Match the catalog's last installed adapter by id, then by name. Index metadata
+// once; exact-id lookups must not probe every installed plugin on disk.
+let botPlugins: { source: PluginMetadata[]; ids: Map<string, PluginMetadata[]>; names: Map<string, PluginMetadata[]> } | undefined
+function botAdapterIndex(path: string) {
+  const source = readPlugins(path)
+  if (botPlugins?.source === source) return botPlugins
+  const ids = new Map<string, PluginMetadata[]>(), names = new Map<string, PluginMetadata[]>()
+  for (let i = source.length - 1; i >= 0; i--) {
+    const plugin = source[i]
+    for (const [groups, value] of [[ids, plugin.id], [names, plugin.name]] as const) {
+      const entries = groups.get(value)
+      if (entries) entries.push(plugin)
+      else groups.set(value, [plugin])
+    }
+  }
+  return botPlugins = { source, ids, names }
+}
+
+export function readBotProjectPage(projectPath: string, pluginPath: string, input: BotProjectPageQuery) {
+  const projects = botProjectIndex(projectPath)
+  const plugins = botAdapterIndex(pluginPath)
+  const eligible = new Map<string, boolean>(), installed = new Map<string, boolean>()
+  const hasBoard = (plugin: PluginMetadata) => {
+    if (!installed.has(plugin.path)) installed.set(plugin.path, existsSync(join(plugin.path, BOARD_CONFIG_REL_PATH)))
+    return installed.get(plugin.path)
+  }
+  const rows: BotProjectChoice[] = []
+  const candidates = input.ids && !input.initialIds ? new Set(input.ids) : projects.ids.keys()
+  for (const id of candidates) {
+    const project = projects.get(id)
+    if (!project || project.lifecycle.status !== "active") continue
+    const adapter = project["harness-adapter"]
+    const plugin = plugins.ids.get(adapter.id)?.find(hasBoard) ?? plugins.names.get(adapter.name)?.find(hasBoard)
+    if (!plugin) continue
+    if (!eligible.has(plugin.path)) eligible.set(plugin.path, compatibility(plugin, adapter.name).compatible)
+    if (eligible.get(plugin.path)) rows.push({ id, name: project.name.trim() || id, projectCode: project.projectCode })
+  }
+  const needle = input.query?.trim().toLocaleLowerCase()
+  const page = pageBotProjects(rows, input, needle && !input.initialIds ? id => {
+    const project = projects.get(id)!
+    return [project.projectDir, project.description, project.systemId, project.systemName]
+      .some(field => field?.toLocaleLowerCase().includes(needle))
+  } : undefined)
+  if (serialize(page).byteLength > HARNESS_CATALOG_MAX_RESPONSE_BYTES)
+    throw new Error("项目列表超过单页大小限制")
+  return page
+}
+
 export function readHarnessCatalogPage(
   projectStorePath: string,
   pluginStorePath: string,
@@ -1091,26 +1181,24 @@ export function readHarnessCatalogPage(
   const registryLimit = boundedLimit(input.registryLimit)
   const projectOffset = Math.max(0, Math.trunc(input.projectCursor ?? 0))
   const registryOffset = Math.max(0, Math.trunc(input.registryCursor ?? 0))
-  let activeProjects = 0
-  let archivedProjects = 0
+  const index = indexProjects(rawProjects)
+  const exact = projectId ? [projectId] : [...projectIds]
+  const candidates = exact.length ? exact.map(id => index.byId.get(id)).filter(row => row !== undefined)
+    .sort((a, b) => index.position.get(a)! - index.position.get(b)!) : rawProjects
+  const activeProjects = index.active, archivedProjects = index.archived
   let matchedProjects = 0
-
-  for (let index = 0; index < rawProjects.length; index += 1) {
-    if ((index & 127) === 0 && isCancelled(cancelFlag)) break
-    const row = rawProjects[index]
-    if (!isRecord(row)) continue
-    if (projectLifecycle(row) === "archived") archivedProjects += 1
-    else activeProjects += 1
-    if (projectMatches(row, query, projectId, projectIds)) matchedProjects += 1
+  for (let i = 0; i < candidates.length; i++) {
+    if ((i & 127) === 0 && isCancelled(cancelFlag)) break
+    if (projectMatches(candidates[i], query, projectId, projectIds)) matchedProjects++
   }
 
   const projects: HarnessProjectListItem[] = []
   let nextProjectOffset = projectOffset
   if (input.includeProjects !== false && !isCancelled(cancelFlag)) {
     let seen = 0
-    for (let index = 0; index < rawProjects.length && projects.length < projectLimit; index += 1) {
+    for (let index = 0; index < candidates.length && projects.length < projectLimit; index += 1) {
       if ((index & 31) === 0 && isCancelled(cancelFlag)) break
-      const row = rawProjects[index]
+      const row = candidates[index]
       if (!projectMatches(row, query, projectId, projectIds)) continue
       if (seen < projectOffset) {
         seen += 1
@@ -1186,6 +1274,8 @@ export function readHarnessCatalogPage(
 
 export function resetHarnessCatalogReaderCacheForTests(): void {
   projectCache = null
+  botIndex = undefined
+  botPlugins = undefined
   projectIndexCache = null
   pluginCache = null
   pluginIndexCache = null

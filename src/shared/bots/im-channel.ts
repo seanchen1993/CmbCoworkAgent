@@ -3,7 +3,10 @@ import { assertRemoteImEventV1, type RemoteImEventV1 } from "../im-gateway-contr
 /** Persisted in the Bot control database. A channel grant identifies a request, not this scope. */
 export interface BotThreadContext {
   threadId: string
+  /** Pinned project on a task. On a conversation this is only the legacy single-selection projection. */
   projectId: string | null
+  /** Eligible projects on the conversation. Tasks store only the project they actually use. */
+  projectIds?: string[]
   revision: number
   /** Stable memory/work scope. Remains after disconnecting or replacing a grant. */
   groupScopeId?: string
@@ -107,6 +110,7 @@ export interface BotImConversation {
   threadId?: string
   contextMode?: "independent" | "reuse_bot_thread"
   projectId?: string | null
+  projectIds?: string[]
   title: string
   state: "active" | "revoked"
   connected: boolean

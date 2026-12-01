@@ -9,7 +9,7 @@ async function authorizedProject(projectId: string, remote: boolean) {
   const { imFeatureBindingService, desktopFeatureCatalog } =
     await import("../services/im/feature-binding-service")
   const catalog = remote ? imFeatureBindingService : desktopFeatureCatalog
-  if (!(await catalog.listRemoteProjects()).some((project) => project.id === projectId))
+  if (!(await catalog.listRemoteProjects(undefined, { ids: [projectId] })).some((project) => project.id === projectId))
     throw new BotError("CONFLICT", "关联项目不存在、已归档或当前会话无权访问，请检查项目设置。")
   const { readHarnessProjectContextsInWorker } = await import("../harness-board/catalog-client")
   const { projects } = await readHarnessProjectContextsInWorker(

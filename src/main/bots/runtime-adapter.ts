@@ -462,9 +462,13 @@ export function createLocalBotRunPort(
       const { withBotContextTransition } = await import("./conversation-link-service")
       return withBotContextTransition(getHost(),bot.id,threadId,apply,sharing)
     },
-    async allowedGroupProjects() {
-      const { imFeatureBindingService } = await import("../services/im/feature-binding-service")
-      return imFeatureBindingService.listRemoteProjects()
+    async availableProjectPage(remote, input) {
+      const { desktopFeatureCatalog, imFeatureBindingService } = await import("../services/im/feature-binding-service")
+      return (remote ? imFeatureBindingService : desktopFeatureCatalog).projectPage(input)
+    },
+    async availableProjects(remote, query, ids) {
+      const { desktopFeatureCatalog, imFeatureBindingService } = await import("../services/im/feature-binding-service")
+      return (remote ? imFeatureBindingService : desktopFeatureCatalog).listRemoteProjects(query, ids ? { ids } : undefined)
     },
     async validateContextProject(projectId,remote) { await readBotContextProject(projectId,remote) },
     workspaces: localBotWorkspaces,
@@ -1153,7 +1157,8 @@ export function createLocalBotRunPort(
             return { state: "failed", error: "原任务关联已解除，未回传结果。" }
           const scope = task.threadContext
           const projectRemote = Boolean(scope?.groupScopeId || mock)
-          const contextProject = scope?.projectId ? getHost().threadContexts.pinTaskProject(task.id, await readBotContextProject(scope.projectId,projectRemote)) : undefined
+          const projectId = scope?.projectId ?? (work?.workspace?.kind === "project" ? work.workspace.projectId : undefined)
+          const contextProject = projectId ? getHost().threadContexts.pinTaskProject(task.id, await readBotContextProject(projectId,projectRemote)) : undefined
           const nativeSource = nativeChannelSource(task,work,mock)
           const workspacePath = prepareBotThread(bot, task, work, mock)
           if (work) getHost().initializeWorkThread(bot.id, work.id)
@@ -1717,7 +1722,7 @@ export function createLocalBotRunPort(
               : "") +
             (communication ? buildBotTurnContext(task, promptMemories, undefined, resultContext?.delivery?.review) : "") +
             (resultContext?.selectionReason ? "\n\nThe worker flagged a version choice. Automatic attachment selection is on hold. If the requested version is identifiable, use bot_work_result_select_files with its exact evidenceId before replying. Otherwise explain the outstanding choice; do not describe an attachment as delivered." : "") +
-            (contextProject ? "\n本会话关联项目（已授权的参考资料）：" + JSON.stringify(contextProject) : "") +
+            (contextProject ? "\n本次任务的项目资料：" + JSON.stringify(contextProject) : "") +
             (communication && !sharedMain && !reporting && !resultContext ? `\n\nWorking directory for short local actions: ${JSON.stringify(workspacePath)}` : "") +
             (workInputs ? botWorkInputPrompt(workInputs) : "") +
             (task.origin.kind === "work" && task.origin.delivery?.confirmBeforeSending

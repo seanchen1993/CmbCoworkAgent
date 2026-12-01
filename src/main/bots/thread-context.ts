@@ -34,6 +34,7 @@ export interface GroupIntent {
   mode: Mode
   threadId: string
   projectId: string | null
+  projectIds?: string[]
   revision: number
   watermark?: string
   copiedPrivateHistory?: boolean
@@ -45,6 +46,14 @@ export interface GroupIntent {
 }
 function conflict(message: string): never {
   throw new BotError("CONFLICT", message)
+}
+/** Before multi-select the thread row contained just project_id. Read it as a one-item set. */
+export function storedProjectIds(row: Row): string[] {
+  if (row.project_ids_json == null) return row.project_id == null ? [] : [String(row.project_id)]
+  const ids: unknown = JSON.parse(String(row.project_ids_json))
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === "string" && id.length))
+    conflict("已保存的关联项目无效，请检查项目设置。")
+  return ids
 }
 export function readBotThreadContext(
   json: unknown,
@@ -96,6 +105,8 @@ export class BotThreadContexts {
         FROM bot_im_conversations c LEFT JOIN bot_group_context_intents i ON i.binding_id=c.binding_id AND i.ready=1;`)
     if (!rows("PRAGMA table_info(bot_thread_contexts)").some(r => r.name === "private_history_after"))
       db.run("ALTER TABLE bot_thread_contexts ADD COLUMN private_history_after INTEGER")
+    if (!rows("PRAGMA table_info(bot_thread_contexts)").some(r => r.name === "project_ids_json"))
+      db.run("ALTER TABLE bot_thread_contexts ADD COLUMN project_ids_json TEXT")
     for (const [table, column] of [
       ["bots", "default_project_id"],
       ["bot_tasks", "thread_context_json"],
@@ -117,8 +128,8 @@ export class BotThreadContexts {
       const newThread = "bot-im-" + randomUUID()
       // Preserve the old group's stable audience and distributed grants. Historical native
       // chat stays in place; only already group-owned work changes its parent routing address.
-      this.db.run(`INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,revision,mode,scope_id,group_key,group_label)
-        SELECT ?,bot_id,project_id,revision+1,'independent',scope_id,group_key,group_label
+      this.db.run(`INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,project_ids_json,revision,mode,scope_id,group_key,group_label)
+        SELECT ?,bot_id,project_id,project_ids_json,revision+1,'independent',scope_id,group_key,group_label
         FROM bot_thread_contexts WHERE thread_id=?`, [newThread, bot.threadId])
       this.db.run(`UPDATE bot_im_conversations SET initialized=0 WHERE binding_id IN
         (SELECT binding_id FROM bot_group_context_intents WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?)`,
@@ -159,6 +170,7 @@ export class BotThreadContexts {
     return {
       threadId,
       projectId: row.project_id == null ? null : String(row.project_id),
+      projectIds: storedProjectIds(row),
       revision: Number(row.revision),
       ...(row.private_history_after != null ? { privateHistoryAfter: Number(row.private_history_after) } : {}),
       ...(row.mode
@@ -172,6 +184,12 @@ export class BotThreadContexts {
           }
         : {})
     }
+  }
+  forNewTask(botId: string, parentThreadId: string, threadId: string, projectId: string | null = null): BotThreadContext | undefined {
+    const parent = this.get(botId, parentThreadId)
+    if (!parent) return projectId ? { threadId, projectId, revision: 0 } : undefined
+    const { projectIds: _choices, ...scope } = parent
+    return { ...scope, threadId, projectId }
   }
   pinTaskProject(taskId: string, current: BotContextProject): BotContextProject {
     this.db.run(
@@ -221,15 +239,18 @@ export class BotThreadContexts {
     this.db.run("DELETE FROM bot_group_context_intents WHERE bot_id=?", [botId])
     this.db.run("DELETE FROM bot_thread_contexts WHERE bot_id=?", [botId])
   }
-  setProject(botId: string, threadId: string, projectId: string | null) {
+  setProjects(botId: string, threadId: string, projectIds: string[]) {
     const group = this.groupRoute(botId, threadId)
+    // The revision fences audience changes for routines and reconnections. Editing the
+    // set for future dispatches must not invalidate grants already held by existing work.
     this.db.run(
-      `INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,mode,scope_id,group_key,group_label) VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(thread_id) DO UPDATE SET project_id=excluded.project_id,revision=revision+1 WHERE bot_id=excluded.bot_id`,
+      `INSERT INTO bot_thread_contexts(thread_id,bot_id,project_id,project_ids_json,revision,mode,scope_id,group_key,group_label) VALUES(?,?,?,?,0,?,?,?,?)
+      ON CONFLICT(thread_id) DO UPDATE SET project_id=excluded.project_id,project_ids_json=excluded.project_ids_json WHERE bot_id=excluded.bot_id`,
       [
         threadId,
         botId,
-        projectId,
+        projectIds.length === 1 ? projectIds[0] : null,
+        JSON.stringify(projectIds),
         group ? "independent" : null,
         group?.id ?? null,
         group?.channel_key ?? null,
@@ -359,6 +380,7 @@ export class BotThreadContexts {
             ? selection.mode
             : "independent",
         projectId: current?.projectId ?? null,
+        ...(current?.projectIds?.length ? { projectIds: current.projectIds } : {}),
         revision: current?.revision ?? 0,
         ...("workIds" in selection ? {
           copiedWorkCount: selection.workIds.length,
@@ -494,6 +516,9 @@ export class BotThreadContexts {
         conflict("确认后会话内容或项目已变化，请解除此接入并重新确认。")
       if (t.mode === "reuse_bot_thread" && (bot.threadId !== t.threadId || !watermark))
         conflict("原 Bot 对话身份已变化，请重新确认。")
+      if (t.mode === "reuse_bot_thread" && JSON.stringify(ctx?.projectIds ?? []) !==
+        JSON.stringify(t.projectIds ?? (t.projectId ? [t.projectId] : [])))
+        conflict("确认后主对话的关联项目已变化，请重新确认。")
       const prior = this.rows("SELECT group_key FROM bot_thread_contexts WHERE thread_id=?", [
         t.threadId
       ])[0]

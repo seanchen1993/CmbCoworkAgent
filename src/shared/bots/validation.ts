@@ -411,6 +411,11 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
 export function botProjectId(value: unknown): string {
   return boundedString(value, "项目标识", 512)
 }
+/** Accept the historical single selection on the same desktop IPC. Selections have no priority. */
+export function botProjectIds(value: unknown): string[] {
+  const ids = value === null ? [] : Array.isArray(value) ? value : [value]
+  return [...new Set(ids.map(botProjectId))].sort()
+}
 
 export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkWorkspaceRequest {
   const item = record(input)

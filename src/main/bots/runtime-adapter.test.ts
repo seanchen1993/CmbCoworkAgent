@@ -42,10 +42,12 @@ import { inputAttachmentHash } from "./input-files"
 import { botAttachmentReceiptKey } from "./attachment-storage"
 import type { BotHistoricalDeliveryReference } from "./delivery-receipt"
 import { verifiedWorkResultThread } from "./work-result-thread"
+import type { BotContextProject } from "./context-project"
 import { setBotHistoryInputSource } from "./history-input-projection"
 
 const fixture = vi.hoisted(() => ({
   getBot: vi.fn<(id: string) => BotDefinition>(),
+  pinProject: vi.fn((_id: string, project: BotContextProject) => project),
   groupReference: vi.fn<
     (
       groupId: string,
@@ -406,6 +408,7 @@ function port(
       ({
         imGateway,
         imChannel: { openingReply: fixture.imOpening },
+        threadContexts: { pinTaskProject: fixture.pinProject },
         browserHelpNotice: fixture.browserHelpNotice,
         getBot: fixture.getBot,
         getGroupReference: fixture.groupReference,
@@ -3365,9 +3368,17 @@ describe("Bot Runtime integration", () => {
         workspacePath: "/chosen/project"
       }
       fixture.thread.mockReturnValue({ metadata: JSON.stringify(original) })
-      await port(work)
-        .acquire(bot, { ...task, threadId: work.threadId, workId: "w" }, work)!
-        .execute(new AbortController().signal, vi.fn())
+      const project = { projectId: "p", name: "Project", description: "", knowledgeBases: [], unavailableKnowledgeBases: 0 }
+      const readProject = vi.spyOn(await import("./context-project"), "readBotContextProject").mockResolvedValueOnce(project)
+      try {
+        await port(work)
+          .acquire(bot, { ...task, threadId: work.threadId, workId: "w" }, work)!
+          .execute(new AbortController().signal, vi.fn())
+        if (kind === "project") {
+          expect(readProject).toHaveBeenCalledWith("p", false)
+          expect(fixture.pinProject).toHaveBeenCalledWith(task.id, project)
+        } else expect(readProject).not.toHaveBeenCalled()
+      } finally { readProject.mockRestore() }
       const context = fixture.start.mock.calls.at(-1)![2] as AgentRunExecutionContext
       expect(context.toolConcurrencyQueueId).toBe("workspace:/chosen/project")
       expect(fixture.threadsChanged).toHaveBeenCalledTimes(1) // no reload per subsequent turn
