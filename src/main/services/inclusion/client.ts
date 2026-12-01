@@ -26,9 +26,12 @@ const createWorker: Factory = async (config) => {
   })
 }
 
-export function devInclusionEndpoint(mode: string, configured?: string): string | undefined {
-  if (!["development", "dev"].includes(mode)) {
-    logInclusion("info", "disabled", { reason: "non_dev_build" })
+export function devInclusionEndpoint(
+  enabled: string | undefined,
+  configured?: string
+): string | undefined {
+  if (enabled !== "true") {
+    logInclusion("info", "disabled", { reason: "config_disabled" })
     return
   }
   if (!configured) {

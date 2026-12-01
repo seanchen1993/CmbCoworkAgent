@@ -384,17 +384,17 @@ describe("durable peer delivery", () => {
   })
 })
 
-it("explains when reporting is disabled without echoing the configured endpoint", () => {
+it("enables the DEV receiver from configuration and explains disabled or invalid settings", () => {
   const info = vi.spyOn(console, "info").mockImplementation(() => {})
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
   try {
-    expect(devInclusionEndpoint("development", endpoint)).toBe(endpoint)
-    for (const mode of ["uat", "production", "st"])
-      expect(devInclusionEndpoint(mode, endpoint)).toBeUndefined()
-    expect(devInclusionEndpoint("dev", "")).toBeUndefined()
-    expect(devInclusionEndpoint("dev", "https://user:password@private.invalid")).toBeUndefined()
+    expect(devInclusionEndpoint("true", endpoint)).toBe(endpoint)
+    for (const disabled of [undefined, "", "false"])
+      expect(devInclusionEndpoint(disabled, endpoint)).toBeUndefined()
+    expect(devInclusionEndpoint("true", "")).toBeUndefined()
+    expect(devInclusionEndpoint("true", "https://user:password@private.invalid")).toBeUndefined()
     expect(info.mock.calls).toEqual(
-      Array(3).fill(["[InclusionRate]", "disabled", { reason: "non_dev_build" }])
+      Array(3).fill(["[InclusionRate]", "disabled", { reason: "config_disabled" }])
     )
     expect(warn.mock.calls).toEqual([
       ["[InclusionRate]", "disabled", { reason: "endpoint_missing" }],

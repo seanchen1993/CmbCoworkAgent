@@ -1210,7 +1210,7 @@ if (browserNativeMessagingHostLaunch) {
     cleanupLegacySkillEvalRecords()
 
     const inclusionEndpoint = devInclusionEndpoint(
-      import.meta.env.MODE,
+      import.meta.env.MAIN_VITE_INCLUSION_RATE_DEV_ENABLED,
       import.meta.env.MAIN_VITE_INCLUSION_RATE_DEV_URL
     )
     if (inclusionEndpoint) {
