@@ -47,6 +47,16 @@ async function archive(files: Array<{ path: string; target?: string }>): Promise
 }
 
 describe("macOS full application update archives", () => {
+  it.skipIf(process.platform !== "darwin" || !process.env.CMB_MACOS_UPDATE_ZIP)(
+    "accepts the generated portable application ZIP through the production validator",
+    async () => {
+      await expect(validateMacUpdateArchive(process.env.CMB_MACOS_UPDATE_ZIP!)).resolves.toBe(
+        "CMBDevClaw.app"
+      )
+    },
+    60_000
+  )
+
   it("locates the app root outside signed resources", () => {
     expect(getMacAppBundlePath("/Applications/Claw.app/Contents/Resources")).toBe(
       resolve("/Applications/Claw.app")

@@ -854,6 +854,8 @@ jobs:
           set -euo pipefail
           zip_path="${DMG_PATH%.dmg}-portable.zip"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$zip_path"
+          CMB_MACOS_UPDATE_ZIP="$zip_path" npx vitest run \
+            src/main/updater/macos-app-update.test.ts --maxWorkers=1
 
           unzip_dir="$(mktemp -d "${RUNNER_TEMP}/cmbdevclaw-portable.XXXXXX")"
           ditto -x -k "$zip_path" "$unzip_dir"
