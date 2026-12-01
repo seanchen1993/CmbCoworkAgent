@@ -2904,6 +2904,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             }}
           >
             <DialogContent
+              data-bot-settings
               className="sm:max-w-[420px]"
               onCloseAutoFocus={(event) => {
                 if (!deletingIm.trigger?.isConnected) return

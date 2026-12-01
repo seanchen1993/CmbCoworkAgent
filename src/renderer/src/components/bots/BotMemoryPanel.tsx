@@ -166,6 +166,7 @@ export function BotMemoryPanel({
   const configuration = (
     <BotDetailCard title="Bot 长期记忆" actions={
       <Switch
+        className="bot-memory-switch"
         aria-label="Bot 长期记忆"
         aria-describedby={memoryDescriptionId}
         checked={memoryEnabled}

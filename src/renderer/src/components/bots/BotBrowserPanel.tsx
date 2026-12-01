@@ -542,6 +542,7 @@ export function BotBrowserPanel({ botId, client }: { botId: string; client: BotC
         )}
       </section>
       <DialogContent
+        data-bot-settings
         data-bot-popup
         className="max-w-[min(1100px,96vw)] p-4"
         style={{

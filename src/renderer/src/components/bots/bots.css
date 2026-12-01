@@ -16,6 +16,7 @@
 /* Scoped to the Bots workspace; the existing workbench keeps its theme and layout. */
 /* Surface and base colors follow Grok's sand-light / sand-dark theme tokens. */
 .bots-workspace,
+[data-bot-settings],
 .bot-work-question-dialog {
   --bot-panel: #f5f5f5;
   --bot-canvas: #fcfcfc;
@@ -40,6 +41,7 @@
   color: var(--bot-text);
 }
 .dark .bots-workspace,
+.dark [data-bot-settings],
 .dark .bot-work-question-dialog {
   --bot-panel: #0e0e0e;
   --bot-canvas: #121212;
@@ -51,6 +53,30 @@
   --bot-agent-bubble: #1f1f1f;
   --bot-user-bubble: var(--bot-user-bubble-dark, #4b4b4b);
   --bot-user-text: var(--bot-user-text-dark, var(--bot-text));
+}
+/* Shared controls use the Bot palette here and inside portaled settings dialogs. */
+.bots-workspace:not([data-linked-bot-thread]), [data-bot-settings] {
+  --primary: var(--bot-text);
+  --primary-foreground: var(--bot-canvas);
+  --button: var(--bot-text);
+  --button-foreground: var(--bot-canvas);
+  --ring: var(--bot-text);
+  --muted-foreground: color-mix(in srgb, var(--bot-text) 66%, var(--bot-canvas));
+  --border-emphasis: color-mix(in srgb, var(--bot-text) 24%, var(--bot-canvas));
+}
+[data-bot-settings] {
+  --background: var(--bot-popup-canvas);
+  --background-interactive: var(--bot-hover);
+  --foreground: var(--bot-text);
+  --border: var(--bot-line);
+  --input: var(--border-emphasis);
+  --accent: var(--bot-hover);
+  --accent-foreground: var(--bot-text);
+  color: var(--foreground);
+}
+.bot-memory-switch[data-state="checked"] > span {
+  border-color: var(--primary-foreground);
+  background: var(--primary-foreground);
 }
 .workbench-task-trail {
   display: flex;

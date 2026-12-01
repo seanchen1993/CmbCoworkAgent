@@ -604,6 +604,7 @@ export function BotImChannelDialog({
       }}
     >
       <DialogContent
+        data-bot-settings
         className="bot-im-connect"
         data-group-connection={group ? "" : undefined}
         data-group-receipt={receipt ? "" : undefined}

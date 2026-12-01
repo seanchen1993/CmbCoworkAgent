@@ -131,7 +131,7 @@ function ProjectPicker({ api, botId, group, scopeName, initialIds, save, close, 
   }
 
   return <Dialog open onOpenChange={open => { if (!open && !saving) close() }}>
-    <DialogContent className="bot-project-picker"
+    <DialogContent data-bot-settings className="bot-project-picker"
       onOpenAutoFocus={event => { event.preventDefault(); search.current?.focus() }}
       onCloseAutoFocus={event => { event.preventDefault(); restoreFocus() }}>
       <header className="bot-project-picker-head">

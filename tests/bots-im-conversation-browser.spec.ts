@@ -6,10 +6,23 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { createRequire } from "node:module"
 import { build } from "esbuild"
-import { _electron, type Page } from "playwright"
+import { _electron, type Locator, type Page } from "playwright"
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { BotStore } from "../src/main/bots/store"
+
+/** Check the rendered paint, including controls mounted outside the workspace. */
+async function assertBotActionColor(control: Locator) {
+  const colors = await control.evaluate(async element => {
+    const surface = document.querySelector<HTMLElement>(".bots-workspace")!
+    const actual = getComputedStyle(element)
+    const expected = getComputedStyle(surface).color
+    void actual.backgroundColor
+    await Promise.all(element.getAnimations().map(animation => animation.finished))
+    return { actual: actual.backgroundColor, expected }
+  })
+  assert.equal(colors.actual, colors.expected)
+}
 
 /** Send the same SQLite projection as Host.snapshot(), including its source fields. */
 function previewTasks(
@@ -561,11 +574,18 @@ async function main() {
     const check = (name: string) => picker.getByRole("checkbox", { name, exact: true })
     await picker.getByRole("button", {name: /全部项目.*2,048/}).waitFor()
     assert(await search.evaluate(el => el === document.activeElement))
+    const saveProjects = picker.getByRole("button", { name: "保存", exact: true })
+    assert(await saveProjects.isDisabled())
+    await assertBotActionColor(saveProjects)
     assert.equal(await picker.getByRole("checkbox").count(), 24)
     await picker.getByRole("button", {name: "下一页项目"}).click()
     await picker.getByText("2 / 86", { exact: true }).waitFor()
     await search.fill("dev-2040")
     await check("专项研发 2040 DEV-2040").check()
+    assert(await saveProjects.isEnabled())
+    await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await assertBotActionColor(saveProjects)
+    await page.evaluate(() => document.documentElement.classList.remove("dark"))
     await search.fill("质量项目")
     await check("质量项目 QA-204").check()
     await search.fill("pay-101")
@@ -659,6 +679,9 @@ async function main() {
     await privateDetails.getByText("群内 · 体验优化小组", { exact: true }).waitFor()
     await privateDetails.getByText("群内 · 本地方案讨论组", { exact: true }).waitFor()
     await privateDetails.getByText("群内 · 原群聊（记录不可用）", { exact: true }).waitFor()
+    const memorySwitch = privateDetails.getByRole("switch", { name: "Bot 长期记忆" })
+    assert(await memorySwitch.isChecked())
+    await assertBotActionColor(memorySwitch)
     const memoryReads = await page.evaluate(() => (window as any).fixture.memoryReads.length)
     await page.evaluate(() => {
       const f = (window as any).fixture
@@ -697,6 +720,9 @@ async function main() {
       "Editing a retained group memory must not change its audience"
     )
     await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await assertBotActionColor(memorySwitch)
+    assert.notEqual(await memorySwitch.locator("span").evaluate(el => getComputedStyle(el).backgroundColor),
+      await memorySwitch.evaluate(el => getComputedStyle(el).backgroundColor))
     await privateDetails.screenshot({
       animations: "disabled",
       path: join(artifacts, "bot-memory-provenance-dark.png")

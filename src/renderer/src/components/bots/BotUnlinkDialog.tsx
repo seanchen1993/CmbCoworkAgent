@@ -44,7 +44,7 @@ export function BotUnlinkDialog({
   }
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onCancel() }}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent data-bot-settings className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>解除任务关联</DialogTitle>
           <DialogDescription className="break-words">
