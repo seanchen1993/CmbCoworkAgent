@@ -196,6 +196,12 @@ describe("explicit review of unresolved shell behavior", () => {
     ["powershell", "Remove-Item -Recurse 'C:\\*'"],
     ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\'"],
     ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\app\\..'"],
+    ["powershell", 'Remove-Item -Recurse -LiteralPath "C:\\work\\$postId"'],
+    ["powershell", "Remove-Item -Recurse -LP:'C:\\'"],
+    ["powershell", "Remove-Item -Recurse -Path:'C:\\'"],
+    ["powershell", "Remove-Item -Recurse -Path:'C:\\*'"],
+    ["powershell", "Remove-Item -Recurse -Path 'C:\\[ab]*'"],
+    ["cmd", 'rmdir /s /q "C:\\%TEMP%"'],
     ["powershell", "Remove-Item -Recurse 'C:/'"]
   ] as const)("retains known destructive argv matches in %s: %s", (shellSyntax, command) => {
     expect(assessCommandSafety(command, cwd, { shellSyntax }).level).toBe("forbidden")
@@ -207,6 +213,12 @@ describe("explicit review of unresolved shell behavior", () => {
     ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\复核 A'"],
     ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\demo+ui'"],
     ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\app\\[id]'"],
+    ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\routes\\$postId'"],
+    ["powershell", "Remove-Item -Recurse -LiteralPath:'C:\\[id]\\$version`old'"],
+    ["powershell", "Remove-Item -Recurse -PSPath 'C:\\[id]'"],
+    ["powershell", "Remove-Item -Recurse -Path 'C:\\work\\*.tmp'"],
+    ["powershell", "Remove-Item -Recurse -Path:'C:\\work\\*.tmp'"],
+    ["cmd", 'del /s /q "C:\\[id]\\*.tmp"'],
     ["powershell", "Remove-Item -literalpath 'C:\\100% done!' -Recurse"],
     ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\报告（测试）'"],
     ["cmd", "rmdir /s /q C:\\work\\staff@local"]

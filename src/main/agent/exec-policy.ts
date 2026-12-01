@@ -361,35 +361,58 @@ const PERSISTABLE_EXECUTABLES = new Set([
 // ── Forbidden patterns ───────────────────────────────────────────────────────
 // These are extremely dangerous and should never be auto-approved.
 
+interface InvocationSource {
+  shellSyntax: CommandShellSyntax
+  /** PowerShell expansion/escape syntax outside single quotes, indexed by argv position. */
+  expandingArgs?: readonly boolean[]
+}
+
 interface ForbiddenPattern {
   pattern: RegExp
   reason: string
-  matchesInvocation?: (argv: readonly string[]) => boolean
+  matchesInvocation?: (argv: readonly string[], source?: InvocationSource) => boolean
 }
 
-function isDriveRootOrAmbiguousTarget(arg: string, literalPowerShellPath = false): boolean {
+function isDriveRootOrAmbiguousTarget(
+  arg: string,
+  source: InvocationSource | undefined,
+  index: number,
+  literalPath = false
+): boolean {
   if (!/^[a-z]:[\\/]/i.test(arg)) return false
   const components = arg.slice(2).split(/[\\/]+/).filter(Boolean)
-  // Only exempt a literal descendant. Dot segments, expansions and wildcards
-  // cannot prove that the target stays below the drive root.
-  const ambiguous = literalPowerShellPath ? /[<>:"|?*$`]|[. ]$/u : /[<>:"|?*%$!`^[\]]|[. ]$/u
-  return !components.length || components.some((component) => ambiguous.test(component))
+  if (!components.length || components.some((part) => /[. ]$/u.test(part))) return true
+  // Expansion belongs to the invoking shell. Wildcard interpretation belongs to the
+  // target command and is disabled by PowerShell's LiteralPath parameter.
+  const shell = source?.shellSyntax
+  if (source?.shellSyntax === "powershell") {
+    if (source.expandingArgs?.[index] ?? /[$`]/u.test(arg)) return true
+  } else if (shell === "cmd" ? /[%!]/u.test(arg) : /[$`%!^]/u.test(arg)) {
+    return true
+  }
+  if (literalPath) return false
+  // A wildcard below an established literal directory cannot select the drive root.
+  return shell === "cmd" ? /[?*]/u.test(components[0]) : /[?*[\]]/u.test(components[0])
 }
 
-function hasDriveDeletionArguments(argv: readonly string[]): boolean {
+function hasDriveDeletionArguments(argv: readonly string[], source?: InvocationSource): boolean {
   return (
     argv.some((arg) => arg.toLowerCase() === "/s") &&
     argv.some((arg) => arg.toLowerCase() === "/q") &&
-    argv.some((arg) => isDriveRootOrAmbiguousTarget(arg))
+    argv.some((arg, index) => isDriveRootOrAmbiguousTarget(arg, source, index))
   )
 }
 
-function hasRecursiveDriveArguments(argv: readonly string[]): boolean {
+function hasRecursiveDriveArguments(argv: readonly string[], source?: InvocationSource): boolean {
   return (
     argv.some((arg) => arg.toLowerCase() === "-recurse") &&
-    argv.some((arg, index) =>
-      isDriveRootOrAmbiguousTarget(arg, argv[index - 1]?.toLowerCase() === "-literalpath")
-    )
+    argv.some((arg, index) => {
+      const attached = /^(-(?:path|literalpath|pspath|lp)):/i.exec(arg)
+      const parameter = attached?.[1] ?? argv[index - 1] ?? ""
+      const literal = /^-(?:literalpath|pspath|lp)$/i.test(parameter)
+      const target = arg.slice(attached?.[0].length ?? 0)
+      return isDriveRootOrAmbiguousTarget(target, source, index, literal)
+    })
   )
 }
 
@@ -421,12 +444,12 @@ const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
   {
     pattern: /\bdel\s+\/s\s+\/q\s+[a-zA-Z]:\\/,
     reason: "recursive delete on drive root",
-    matchesInvocation: (argv) => argv[0] === "del" && hasDriveDeletionArguments(argv)
+    matchesInvocation: (argv, source) => argv[0] === "del" && hasDriveDeletionArguments(argv, source)
   },
   {
     pattern: /\brmdir\s+\/s\s+\/q\s+[a-zA-Z]:\\/,
     reason: "recursive rmdir on drive root",
-    matchesInvocation: (argv) => argv[0] === "rmdir" && hasDriveDeletionArguments(argv)
+    matchesInvocation: (argv, source) => argv[0] === "rmdir" && hasDriveDeletionArguments(argv, source)
   },
   { pattern: /\bcurl\s+.*\|\s*(ba)?sh\b/, reason: "piping remote script to shell" },
   { pattern: /\bwget\s+.*\|\s*(ba)?sh\b/, reason: "piping remote script to shell" },
@@ -435,22 +458,22 @@ const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
   {
     pattern: /\bRemove-Item\s+.*-Recurse\b.*[a-zA-Z]:\\\*?/i,
     reason: "PowerShell recursive delete on drive root",
-    matchesInvocation: (argv) => argv[0] === "remove-item" && hasRecursiveDriveArguments(argv)
+    matchesInvocation: (argv, source) => argv[0] === "remove-item" && hasRecursiveDriveArguments(argv, source)
   },
   {
     pattern: /\bRemove-Item\s+.*[a-zA-Z]:\\\*?.*-Recurse\b/i,
     reason: "PowerShell recursive delete on drive root",
-    matchesInvocation: (argv) => argv[0] === "remove-item" && hasRecursiveDriveArguments(argv)
+    matchesInvocation: (argv, source) => argv[0] === "remove-item" && hasRecursiveDriveArguments(argv, source)
   },
   {
     pattern: /\bri\s+.*-Recurse\b.*[a-zA-Z]:\\\*?/i,
     reason: "PowerShell recursive delete on drive root (alias)",
-    matchesInvocation: (argv) => argv[0] === "ri" && hasRecursiveDriveArguments(argv)
+    matchesInvocation: (argv, source) => argv[0] === "ri" && hasRecursiveDriveArguments(argv, source)
   },
   {
     pattern: /\bdel\s+.*-Recurse\b.*[a-zA-Z]:\\\*?/i,
     reason: "PowerShell recursive delete on drive root (alias)",
-    matchesInvocation: (argv) => argv[0] === "del" && hasRecursiveDriveArguments(argv)
+    matchesInvocation: (argv, source) => argv[0] === "del" && hasRecursiveDriveArguments(argv, source)
   },
   // PowerShell — disk format
   { pattern: /^Format-Volume(?=\s|$)/i, reason: "PowerShell formats disk volume" },
@@ -952,7 +975,7 @@ function containsDirectGitSubmitCommand(
 }
 
 type ExecutionPatternEvidence =
-  | { kind: "invocation"; argv: string[] }
+  | { kind: "invocation"; argv: string[]; source?: InvocationSource }
   | { kind: "pipeline" | "forkbomb"; text: string }
 
 /** A known dangerous prefix must not upgrade an unresolved child to known behavior. */
@@ -989,7 +1012,7 @@ function matchesExecutionEvidence(
     if (item.kind === "pipeline" && !pattern.source.includes("\\|")) return false
     if (item.kind === "invocation") {
       if (pattern.source.includes("\\|")) return false
-      if (matchesInvocation) return matchesInvocation(item.argv)
+      if (matchesInvocation) return matchesInvocation(item.argv, item.source)
       // Whitespace inside one argv item cannot create additional flags or operands.
       // Rules that need to inspect such a value use an argv predicate above.
       const text = item.argv.map((arg) => (/\s/.test(arg) ? "__opaque_argument__" : arg)).join(" ")
@@ -1012,13 +1035,22 @@ function collectExecutionPatternEvidence(
     evidence.push(...collectExecutionPatternEvidence(script, shellSyntax, depth + 1))
   }
   for (const segment of splitGitPolicyCommandSegments(command, shellSyntax)) {
-    const tokens = tokenizeCommand(segment, shellSyntax)
+    const expandingArgs: boolean[] | undefined =
+      shellSyntax === "powershell" && /[a-z]:[\\/]/i.test(segment) ? [] : undefined
+    const tokens = tokenizeCommand(segment, shellSyntax, expandingArgs)
     if (!tokens?.length) continue
     for (const child of [tokens, ...getExecutionWrapperSuffixTokens(tokens)]) {
       const invocation = getExecutableInvocationTokens(child)
       const executable = normalizeExecutable(invocation[0] ?? "")
       if (NON_EXECUTING_GIT_TEXT_COMMANDS.has(executable) || executable === "cat") continue
-      evidence.push({ argv: [executable, ...invocation.slice(1)], kind: "invocation" })
+      evidence.push({
+        argv: [executable, ...invocation.slice(1)],
+        kind: "invocation",
+        source: {
+          shellSyntax,
+          expandingArgs: child === tokens ? expandingArgs?.slice(tokens.length - invocation.length) : undefined
+        }
+      })
       const script = getWrappedShellScript(child)
       if (script) {
         evidence.push(
@@ -3896,13 +3928,15 @@ function isReadOnlyTokenizedCommand(tokens: string[]): boolean {
 
 function tokenizeCommand(
   command: string,
-  shellSyntax: CommandShellSyntax = hostShellSyntax()
+  shellSyntax: CommandShellSyntax = hostShellSyntax(),
+  expandingArgs?: boolean[]
 ): string[] | null {
   const tokens: string[] = []
   let current = ""
   let tokenStarted = false
   let quote: "'" | '"' | null = null
   let escaped = false
+  let expanding = false
 
   const pushCurrent = (): void => {
     if (shellSyntax === "cmd" && tokens.length === 0 && /^@+$/.test(current)) {
@@ -3913,6 +3947,8 @@ function tokenizeCommand(
     const token =
       shellSyntax === "cmd" && tokens.length === 0 ? current.replace(/^@+/, "") : current
     tokens.push(token)
+    expandingArgs?.push(expanding)
+    expanding = false
     current = ""
     tokenStarted = false
   }
@@ -3932,6 +3968,7 @@ function tokenizeCommand(
       continue
     }
 
+    if (expandingArgs && quote !== "'" && (ch === "$" || ch === "`")) expanding = true
     if (shellEscapeConsumesNext(ch, command[i + 1], quote, shellSyntax)) {
       escaped = true
       continue
