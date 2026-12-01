@@ -7958,6 +7958,7 @@ export class LocalSandbox
       completed: true,
       output: task.result?.output,
       exitCode: task.result?.exitCode,
+      executionStatus: task.result?.executionStatus,
       elapsedSeconds,
       capReached: task.result?.capReached,
       ...(task.result?.cancelled && { cancelled: task.result.cancelled }),

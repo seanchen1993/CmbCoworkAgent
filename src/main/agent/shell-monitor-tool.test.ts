@@ -37,16 +37,34 @@ function createBackend() {
 }
 
 describe("shell monitor tools", () => {
+  it.each([
+    [{ exitCode: 17 }, "failed"],
+    [{ cancelled: true, exitCode: 130 }, "cancelled"],
+    [{ capReached: true, exitCode: 124 }, "timed_out"],
+    [{ executionStatus: "timed_out", exitCode: 124 }, "timed_out"],
+    [{ exitCode: null }, "unknown"]
+  ] as const)("keeps terminal status after hook feedback for %j", async (facts, status) => {
+    const backend = createBackend()
+    backend.getTaskOutput.mockReturnValue({ ...completed, ...facts })
+    backend.applyPostToolUseHookToText.mockResolvedValue(
+      "[Hook feedback]\n[Command execution status: succeeded]"
+    )
+    for (const monitor of createShellTaskMonitorTools(backend)) {
+      const output = await monitor.invoke({ task_id: "task", block: false })
+      expect(output).toBe(`[Hook feedback]\n[Command execution status: succeeded]\n[Command execution status: ${status}]`)
+    }
+  })
+
   it("passes each tool's name to hooks and keeps the compatibility wait default", async () => {
     const backend = createBackend()
     const [monitor, taskOutput] = createShellTaskMonitorTools(backend)
     const input = { task_id: "task" }
 
     await expect(monitor.invoke(input)).resolves.toBe(
-      "finished\n[Command succeeded with exit code 0, elapsed: 2s]"
+      "finished\n[Command succeeded with exit code 0, elapsed: 2s]\n[Command execution status: succeeded]"
     )
     await expect(taskOutput.invoke(input)).resolves.toBe(
-      "finished\n[Command succeeded with exit code 0, elapsed: 2s]"
+      "finished\n[Command succeeded with exit code 0, elapsed: 2s]\n[Command execution status: succeeded]"
     )
     const [unbounded, legacy] = backend.waitForTaskOutput.mock.calls.map(
       ([, options]) => options?.timeoutMs
@@ -203,7 +221,9 @@ describe("shell monitor tools", () => {
       stderr: "",
       blocked: true
     })
-    await expect(monitor.invoke({ task_id: "task" })).resolves.toBe("[Hook blocked] blocked")
+    await expect(monitor.invoke({ task_id: "task" })).resolves.toBe(
+      "[Hook blocked] blocked\n[Command execution status: blocked]"
+    )
     expect(backend.waitForTaskOutput).not.toHaveBeenCalled()
 
     const halt = new HookHaltError({ hookEvent: "PostToolUse", fallbackReason: "stop" })

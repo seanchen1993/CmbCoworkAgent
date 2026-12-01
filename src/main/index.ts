@@ -351,6 +351,7 @@ import { registerTurnFileHandlers } from "./ipc/turn-files"
 import { onTurnFileCapturesRecovered } from "./services/turn-file-sidecars"
 import { ownsSideHistory } from "./ipc/btw-chat"
 import { registerWorkspaceFilePreviewHandlers } from "./ipc/file-preview"
+import { setShellApprovalWindowProvider } from "./agent/shell-approval-delivery"
 import { trackChatDocumentNavigation, trustedChatDocumentWindow } from "./ipc/chat-attachment-window"
 import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client"
 import { closeFileAttachmentParserWorker } from "./file-attachment-parser/client"
@@ -1185,6 +1186,7 @@ if (browserNativeMessagingHostLaunch) {
         pathToFileURL(join(__dirname, "../renderer/index.html")).href
     )
     const getChatWindow = () => trustedChatDocumentWindow(mainWindow, chatDocumentUrl)
+    setShellApprovalWindowProvider(getChatWindow)
     registerAgentHandlers(ipcMain, getChatWindow)
     registerWorkflowHandlers(ipcMain)
     const deleteThread = registerThreadHandlers(ipcMain)

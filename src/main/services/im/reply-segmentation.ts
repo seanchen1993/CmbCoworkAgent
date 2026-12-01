@@ -37,7 +37,8 @@ function fittingPointCount(
 function takeAtBoundary(
   points: string[],
   maxCharacters: number,
-  maxUtf16Characters: number
+  maxUtf16Characters: number,
+  preserveWhitespace = false
 ): { head: string; tail: string[] } {
   const limit = fittingPointCount(points, maxCharacters, maxUtf16Characters)
   if (limit < 1) throw new Error("Reply segment leaves no room for content")
@@ -57,8 +58,9 @@ function takeAtBoundary(
     }
   }
   const end = boundary > 0 ? boundary : limit
+  const head = points.slice(0, end).join("")
   return {
-    head: points.slice(0, end).join("").trimEnd(),
+    head: preserveWhitespace ? head : head.trimEnd(),
     tail: points.slice(end)
   }
 }
@@ -69,6 +71,7 @@ function visibleSegmentPrefix(prefix: string, index: number, count: number): str
 }
 
 export interface SegmentImReplyOptions {
+  preserveWhitespace?: boolean
   prefix?: string
   maxCharacters?: number
   maxSegments?: number
@@ -162,7 +165,7 @@ export function segmentImReplyText(text: string, options: SegmentImReplyOptions 
   const chunks: string[] = []
   let remaining = codePoints(normalized)
   while (remaining.length > 0 && chunks.length < maxSegments) {
-    const next = takeAtBoundary(remaining, payloadBudget, payloadUtf16Budget)
+    const next = takeAtBoundary(remaining, payloadBudget, payloadUtf16Budget, options.preserveWhitespace)
     chunks.push(next.head)
     remaining = next.tail
   }

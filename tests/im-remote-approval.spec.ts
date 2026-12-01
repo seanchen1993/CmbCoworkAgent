@@ -667,6 +667,51 @@ async function testRemoteCapabilityRequiresReadableRequest(): Promise<void> {
   }
 }
 
+async function testHeadlessTextApprovalRequiresConfirmedDelivery(): Promise<void> {
+  for (const deliver of [true, false]) {
+    const ctx = await createContext()
+    try {
+      const request = approvalRequest({
+        id: "headless-text",
+        operation: "execute",
+        command: "node probe.cjs",
+        cwd: ctx.root
+      })
+      let drained = false
+      let unavailable = false
+      ctx.service.registerReplyDrainer({
+        sendPending: async (key) => {
+          assert.equal(key, ROUTE.conversationKey)
+          for (const record of ctx.events.listOutbox()) {
+            if (deliver) {
+              await ctx.events.markOutboxSending(record.outboxId)
+              await ctx.events.markOutboxSent(record.outboxId, "platform-message")
+            } else {
+              await ctx.events.markOutboxFailed(record.outboxId, "ROUTE_NOT_FOUND")
+            }
+          }
+          drained = true
+          return { sent: Number(deliver), failed: Number(!deliver), deferred: 0, unknown: 0 }
+        }
+      })
+      const untrack = ctx.service.trackHeadlessApproval(request.id, () => {
+        unavailable = true
+        ctx.broker.unregister(request.id)
+      })
+      const decisions = ctx.register(request)
+      await waitFor(() => drained && (deliver || unavailable), "tracked text delivery")
+      assert.equal(unavailable, !deliver)
+      await ctx.service.resolveCode({ code: "A1B2C3", decision: "approve", ...ROUTE })
+      assert.equal(decisions.length, Number(deliver))
+      untrack()
+    } finally {
+      ctx.service.dispose()
+      ctx.database.close()
+      await rm(ctx.root, { recursive: true, force: true })
+    }
+  }
+}
+
 async function testCommandInsideToolArgsIsRecognized(): Promise<void> {
   const context = await createContext()
   try {
@@ -845,6 +890,32 @@ function acceptingCards(sent: string[]): ImCardPublisher {
     } as never,
     warn: () => undefined
   })
+}
+
+async function testMultilineApprovalIsReadableInBothForms(): Promise<void> {
+  const sent: string[] = []
+  const ctx = await createContext({ cards: acceptingCards(sent) })
+  try {
+    const command = "  cat <<'TEXT'\n" + "a line with spaces  \n\n".repeat(205) + "TEXT\n"
+    const request = approvalRequest({ id: "multiline", operation: "execute", command, cwd: ctx.root })
+    ctx.register(request)
+    await waitFor(() => sent.length === 1, "multiline approval card")
+    await settle()
+    const components = JSON.parse(sent[0]) as Array<{ type: string; list?: Array<{ content: string }> }>
+    const contents = components.filter((item) => item.type === "content" && item.list)
+    assert(contents.every((item) => item.list!.length <= 100))
+    const rendered = contents.flatMap((item) => item.list!.map((line) => line.content)).join("\n")
+    assert(rendered.includes(command), "the card must display every command line in order")
+    assert.equal((await ctx.service.resendPendingAsText(ROUTE.conversationKey)).resent, 1)
+    const rows = ctx.events.listOutbox().filter((row) => row.deliveryId === "approval-request:multiline")
+    assert(rows.length > 1)
+    const text = rows.map((row) => row.content.replace(/^\[\d+\/\d+\] /u, "")).join("")
+    assert(text.includes(command), "text segmentation must preserve command whitespace")
+  } finally {
+    ctx.service.dispose()
+    ctx.database.close()
+    await rm(ctx.root, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -1045,6 +1116,8 @@ async function main(): Promise<void> {
   await testDesktopDecisionWinsAuditFlushRace()
   await testCommandsAreInferredWhileUnsupportedOperationsStayDesktopOnly()
   await testRemoteCapabilityRequiresReadableRequest()
+  await testMultilineApprovalIsReadableInBothForms()
+  await testHeadlessTextApprovalRequiresConfirmedDelivery()
   await testCommandInsideToolArgsIsRecognized()
   await testConcurrentCodesPointToExactlyOneRequest()
   await testBrokerPreservesDesktopDecisionSurfaceAndCommandIsExplicit()

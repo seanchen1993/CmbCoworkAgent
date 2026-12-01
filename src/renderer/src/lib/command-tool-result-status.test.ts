@@ -57,8 +57,8 @@ describe("command status in ordinary and Bot conversations", () => {
     ).toBeUndefined()
   })
 
-  it("uses native background polling receipts without marking pending work complete", () => {
-    const task = { name: "task_output" }
+  it.each(["monitor", "task_output"])("maps legacy %s polling receipts", (name) => {
+    const task = { name }
     expect(
       commandToolResultStatus(task, {
         content: "output\n[Command failed with exit code 7, elapsed: 3s]"
@@ -74,6 +74,9 @@ describe("command status in ordinary and Bot conversations", () => {
         content: JSON.stringify({ retrieval_status: "not_ready", elapsed: 1, command: "build" })
       })
     ).toBe("running")
+    expect(commandToolResultStatus(task, {
+      content: "Task monitoring aborted: conversation was cancelled by user."
+    })).toBe("interrupted")
   })
 
   it("honors explicit errors and exact framework cancellation", () => {

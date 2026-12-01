@@ -191,10 +191,36 @@ describe("explicit review of unresolved shell behavior", () => {
     ["posix", "dd if=source of=/dev/example"],
     ["posix", "rm -rf /"],
     ["cmd", "format C: /Q"],
-    ["cmd", "del /s /q C:\\example"],
-    ["powershell", "Remove-Item -Recurse 'C:\\example path'"]
+    ["cmd", "del /s /q C:\\"],
+    ["cmd", "rmdir /s /q C:\\build\\.."],
+    ["powershell", "Remove-Item -Recurse 'C:\\*'"],
+    ["powershell", "Remove-Item -Recurse 'C:/'"]
   ] as const)("retains known destructive argv matches in %s: %s", (shellSyntax, command) => {
     expect(assessCommandSafety(command, cwd, { shellSyntax }).level).toBe("forbidden")
+  })
+
+  it.each([
+    ["cmd", 'del /s /q "C:\\build output"'],
+    ["cmd", "rmdir /s /q C:\\build\\objects"],
+    ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\复核 A'"],
+    ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\demo+ui'"],
+    ["powershell", "Remove-Item -Recurse -LiteralPath 'C:\\work\\报告（测试）'"],
+    ["cmd", "rmdir /s /q C:\\work\\staff@local"]
+  ] as const)("reviews recursive removal of a literal descendant in %s: %s", (shellSyntax, command) => {
+    expect(assessCommandSafety(command, cwd, { shellSyntax }).level).toBe("needs_approval")
+  })
+
+  it.each([
+    ["posix", "shutdown-report --version"],
+    ["posix", "mkfs-report --help"],
+    ["powershell", "Stop-Computer-Report"],
+    ["posix", "chown-report --version"],
+    ["powershell", "Set-Acl-Report -Force"]
+  ] as const)("reviews a different executable sharing a prohibited prefix in %s: %s", (shellSyntax, command) => {
+    expect(assessCommandSafety(command, cwd, { shellSyntax })).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
   })
 
   it.each([
@@ -204,7 +230,9 @@ describe("explicit review of unresolved shell behavior", () => {
     'bash -c "git commit -m test"',
     "sudo mkfs /dev/example",
     'echo "$(mkfs /dev/example)"',
-    "mkfs /dev/example"
+    "mkfs /dev/example",
+    "mkfs.ext4 /dev/example",
+    "shutdown"
   ])("retains specific denial for recognized prohibited operations: %s", (command) => {
     expect(assessCommandSafety(command, cwd, { shellSyntax: "posix" }).level).toBe("forbidden")
   })

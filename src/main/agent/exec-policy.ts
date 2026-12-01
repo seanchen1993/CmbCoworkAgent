@@ -367,18 +367,28 @@ interface ForbiddenPattern {
   matchesInvocation?: (argv: readonly string[]) => boolean
 }
 
+function isDriveRootOrAmbiguousTarget(arg: string): boolean {
+  if (!/^[a-z]:[\\/]/i.test(arg)) return false
+  const components = arg.slice(2).split(/[\\/]+/).filter(Boolean)
+  // Only exempt a literal descendant. Dot segments, expansions and wildcards
+  // cannot prove that the target stays below the drive root.
+  return !components.length || components.some(
+    (component) => /[<>:"|?*%$!`^[\]]|[. ]$/u.test(component)
+  )
+}
+
 function hasDriveDeletionArguments(argv: readonly string[]): boolean {
   return (
     argv.some((arg) => arg.toLowerCase() === "/s") &&
     argv.some((arg) => arg.toLowerCase() === "/q") &&
-    argv.some((arg) => /^[a-z]:\\/i.test(arg))
+    argv.some(isDriveRootOrAmbiguousTarget)
   )
 }
 
 function hasRecursiveDriveArguments(argv: readonly string[]): boolean {
   return (
     argv.some((arg) => arg.toLowerCase() === "-recurse") &&
-    argv.some((arg) => /^[a-z]:\\/i.test(arg))
+    argv.some(isDriveRootOrAmbiguousTarget)
   )
 }
 
@@ -393,7 +403,7 @@ const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
     reason: "rm -rf / is extremely dangerous",
     matchesInvocation: (argv) => argv[0] === "rm" && argv.slice(1).includes("/")
   },
-  { pattern: /\bmkfs\b/, reason: "mkfs formats disk partitions" },
+  { pattern: /^mkfs(?:\.[a-z0-9]+)?(?=\s|$)/, reason: "mkfs formats disk partitions" },
   {
     pattern: /\bdd\s+.*of=\/dev\//,
     reason: "dd to device can destroy data",
@@ -406,7 +416,7 @@ const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
     matchesInvocation: (argv) =>
       argv[0] === "format" && argv.slice(1).some((arg) => /^[a-z]:$/i.test(arg))
   },
-  { pattern: /\b(shutdown|reboot|halt|poweroff)\b/, reason: "system power control" },
+  { pattern: /^(?:shutdown|reboot|halt|poweroff)(?=\s|$)/, reason: "system power control" },
   {
     pattern: /\bdel\s+\/s\s+\/q\s+[a-zA-Z]:\\/,
     reason: "recursive delete on drive root",
@@ -442,28 +452,28 @@ const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
     matchesInvocation: (argv) => argv[0] === "del" && hasRecursiveDriveArguments(argv)
   },
   // PowerShell — disk format
-  { pattern: /\bFormat-Volume\b/i, reason: "PowerShell formats disk volume" },
-  { pattern: /\bClear-Disk\b/i, reason: "PowerShell clears disk" },
+  { pattern: /^Format-Volume(?=\s|$)/i, reason: "PowerShell formats disk volume" },
+  { pattern: /^Clear-Disk(?=\s|$)/i, reason: "PowerShell clears disk" },
   // PowerShell — remote script execution
   {
-    pattern: /\bInvoke-Expression\b.*\bInvoke-WebRequest\b/i,
+    pattern: /^Invoke-Expression(?=\s|$).*\bInvoke-WebRequest\b/i,
     reason: "PowerShell downloads and executes remote script"
   },
   {
-    pattern: /\biex\b.*\biwr\b/i,
+    pattern: /^iex(?=\s|$).*\biwr\b/i,
     reason: "PowerShell downloads and executes remote script (alias)"
   },
   {
-    pattern: /\bInvoke-Expression\b.*\bInvoke-RestMethod\b/i,
+    pattern: /^Invoke-Expression(?=\s|$).*\bInvoke-RestMethod\b/i,
     reason: "PowerShell downloads and executes remote script"
   },
   {
-    pattern: /\biex\b.*\birm\b/i,
+    pattern: /^iex(?=\s|$).*\birm\b/i,
     reason: "PowerShell downloads and executes remote script (alias)"
   },
   // PowerShell — system control
-  { pattern: /\bStop-Computer\b/i, reason: "PowerShell shuts down computer" },
-  { pattern: /\bRestart-Computer\b/i, reason: "PowerShell restarts computer" }
+  { pattern: /^Stop-Computer(?=\s|$)/i, reason: "PowerShell shuts down computer" },
+  { pattern: /^Restart-Computer(?=\s|$)/i, reason: "PowerShell restarts computer" }
 ]
 
 // ── Dangerous indicators ─────────────────────────────────────────────────────
@@ -485,38 +495,38 @@ const DANGEROUS_INDICATORS: DangerousIndicator[] = [
   { pattern: /\bnpm\s+publish\b/, reason: "publishes package to registry" },
   { pattern: /\bcurl\s+.*-X\s*(DELETE|PUT|POST)/, reason: "mutating HTTP request" },
   { pattern: /\bchmod\s+777\b/, reason: "overly permissive file permissions" },
-  { pattern: /\bchown\b/, reason: "changes file ownership" },
+  { pattern: /^chown(?=\s|$)/, reason: "changes file ownership" },
   { pattern: /\bnet\s+user\b/, reason: "Windows user management" },
   { pattern: /\breg\s+(add|delete)\b/i, reason: "Windows registry modification" },
-  { pattern: /\bicacls\b.*\/grant/, reason: "modifies file ACLs" },
-  { pattern: /\btakeown\b/, reason: "takes ownership of files" },
-  { pattern: /\bsudo\b/, reason: "elevated privilege execution" },
+  { pattern: /^icacls(?=\s|$).*\/grant/, reason: "modifies file ACLs" },
+  { pattern: /^takeown(?=\s|$)/, reason: "takes ownership of files" },
+  { pattern: /^sudo(?=\s|$)/, reason: "elevated privilege execution" },
   { pattern: /\bkill\s+-9\b/, reason: "force-kills a process" },
   { pattern: /\bdocker\s+rm\b/, reason: "removes Docker container" },
   { pattern: /\bdocker\s+rmi\b/, reason: "removes Docker image" },
   { pattern: />\s*\/dev\/sd[a-z]/, reason: "writes directly to block device" },
   { pattern: /\bdrop\s+(table|database)\b/i, reason: "SQL destructive operation" },
   // PowerShell — destructive
-  { pattern: /\bRemove-Item\b.*-Recurse\b/i, reason: "PowerShell recursive deletion" },
-  { pattern: /\bRemove-Item\b.*-Force\b/i, reason: "PowerShell forced deletion" },
+  { pattern: /^Remove-Item(?=\s|$).*-Recurse\b/i, reason: "PowerShell recursive deletion" },
+  { pattern: /^Remove-Item(?=\s|$).*-Force\b/i, reason: "PowerShell forced deletion" },
   { pattern: /\bri\s+.*-Recurse\b/i, reason: "PowerShell recursive deletion (alias)" },
-  { pattern: /\bStop-Process\b.*-Force\b/i, reason: "PowerShell force-kills process" },
-  { pattern: /\bSet-ExecutionPolicy\b/i, reason: "changes PowerShell script execution policy" },
+  { pattern: /^Stop-Process(?=\s|$).*-Force\b/i, reason: "PowerShell force-kills process" },
+  { pattern: /^Set-ExecutionPolicy(?=\s|$)/i, reason: "changes PowerShell script execution policy" },
   // PowerShell — user/ACL management
-  { pattern: /\bNew-LocalUser\b/i, reason: "PowerShell creates local user" },
-  { pattern: /\bRemove-LocalUser\b/i, reason: "PowerShell removes local user" },
-  { pattern: /\bSet-Acl\b/i, reason: "PowerShell modifies file ACLs" },
+  { pattern: /^New-LocalUser(?=\s|$)/i, reason: "PowerShell creates local user" },
+  { pattern: /^Remove-LocalUser(?=\s|$)/i, reason: "PowerShell removes local user" },
+  { pattern: /^Set-Acl(?=\s|$)/i, reason: "PowerShell modifies file ACLs" },
   // PowerShell — network/remote
   {
-    pattern: /\bInvoke-WebRequest\b.*-Method\s+(Post|Put|Delete)\b/i,
+    pattern: /^Invoke-WebRequest(?=\s|$).*-Method\s+(Post|Put|Delete)\b/i,
     reason: "PowerShell mutating HTTP request"
   },
   {
-    pattern: /\bInvoke-RestMethod\b.*-Method\s+(Post|Put|Delete)\b/i,
+    pattern: /^Invoke-RestMethod(?=\s|$).*-Method\s+(Post|Put|Delete)\b/i,
     reason: "PowerShell mutating HTTP request"
   },
-  { pattern: /\bInvoke-Expression\b/i, reason: "PowerShell dynamic code execution" },
-  { pattern: /\biex\b/i, reason: "PowerShell dynamic code execution (alias)" },
+  { pattern: /^Invoke-Expression(?=\s|$)/i, reason: "PowerShell dynamic code execution" },
+  { pattern: /^iex(?=\s|$)/i, reason: "PowerShell dynamic code execution (alias)" },
   // Script execution — can contain arbitrary dangerous code
   { pattern: /\bnode\s+-e\b/, reason: "Node.js inline code execution" },
   { pattern: /\bnode\s+--eval\b/, reason: "Node.js inline code execution" },

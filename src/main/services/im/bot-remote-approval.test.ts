@@ -26,7 +26,10 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
   const remove = vi.fn(async () => {})
   const enqueue = vi.fn(async () => [])
   const cards = {
-    publish: vi.fn(async (_input: unknown) => (cardAccepted ? { interactionId: "card" } : null)),
+    canPublishCard: vi.fn(() => true),
+    publish: vi.fn<(input: unknown) => Promise<{ interactionId: string } | null>>(
+      async () => (cardAccepted ? { interactionId: "card" } : null)
+    ),
     interactions: { findByRequestRef: () => ({ interactionId: "card", targetLabel: "Feature" }) },
     resolveDetached: vi.fn()
   }
@@ -34,7 +37,7 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
     broker,
     cards: cards as never,
     audits: { record, remove } as never,
-    events: { enqueueProactiveReplies: enqueue, markOutboxFailed: vi.fn() },
+    events: { enqueueProactiveReplies: enqueue, markOutboxFailed: vi.fn(), isOutboxSent: vi.fn() },
     getSettings: () => ({ enabled: true, remoteApprovalEnabled: enabled }) as never,
     getThread: (id) =>
       id === "stage" ? ({ metadata: JSON.stringify({ workspacePath: tmpdir() }) } as never) : null,
@@ -84,6 +87,7 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
       ...overrides
     })
   return {
+    request,
     service,
     broker,
     register,
@@ -141,6 +145,30 @@ it("keeps an old gateway's rejected group card on desktop without exposing actio
   expect(ctx.broker.get("request")).not.toBeNull()
   expect(await ctx.click()).toContain("不存在")
   expect(ctx.resolve).not.toHaveBeenCalled()
+})
+
+it("declines a headless group approval when the group cannot display cards", () => {
+  const ctx = setup()
+  ctx.cards.canPublishCard.mockReturnValue(false)
+  expect(ctx.service.canPublish("stage__worker", ctx.request)).toBe(false)
+  expect(ctx.cards.publish).not.toHaveBeenCalled()
+})
+
+it.each([true, false])("reports an unavailable group gate only after a refused card (%s)", async (accepted) => {
+  const ctx = setup(accepted)
+  const unavailable = vi.fn()
+  const untrack = ctx.service.trackHeadlessApproval(ctx.request.id, unavailable)
+  expect(ctx.service.canPublish("stage__worker", ctx.request)).toBe(true)
+  ctx.register()
+  await vi.waitFor(() => expect(ctx.cards.publish).toHaveBeenCalledOnce())
+  if (accepted) {
+    expect(await ctx.click()).toContain("一次性批准")
+    expect(unavailable).not.toHaveBeenCalled()
+  } else {
+    await vi.waitFor(() => expect(unavailable).toHaveBeenCalledOnce())
+    expect(await ctx.click()).toContain("不存在")
+  }
+  untrack()
 })
 
 it("preserves the remote approval setting", () => {

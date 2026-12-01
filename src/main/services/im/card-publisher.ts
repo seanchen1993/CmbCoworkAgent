@@ -95,6 +95,10 @@ export class ImCardPublisher {
     return this.dependencies.interactions
   }
 
+  canPublishCard(conversationKey: string): boolean {
+    return this.dependencies.gateway.isAuthenticated() && !this.readsAsText(conversationKey)
+  }
+
   private readsAsText(conversationKey: string): boolean {
     try {
       return this.dependencies.usesTextReplies(conversationKey)

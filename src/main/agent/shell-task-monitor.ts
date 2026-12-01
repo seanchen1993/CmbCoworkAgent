@@ -1,16 +1,16 @@
-export const SHELL_TASK_MONITOR_TOOL_NAME = "monitor"
-export const SHELL_TASK_OUTPUT_TOOL_NAME = "task_output"
-export const SHELL_TASK_MONITOR_TOOL_NAMES = [
-  SHELL_TASK_MONITOR_TOOL_NAME,
+import {
+  type CommandExecutionStatus,
+  isShellTaskMonitorToolName,
+  SHELL_TASK_MONITOR_TOOL_NAMES,
   SHELL_TASK_OUTPUT_TOOL_NAME
-] as const
+} from "../../shared/command-result"
+export {
+  isShellTaskMonitorToolName,
+  SHELL_TASK_MONITOR_TOOL_NAME,
+  SHELL_TASK_MONITOR_TOOL_NAMES,
+  SHELL_TASK_OUTPUT_TOOL_NAME
+} from "../../shared/command-result"
 export const SHELL_TASK_MONITOR_MAX_WAIT_MS = 600_000
-
-export function isShellTaskMonitorToolName(
-  name: string | undefined
-): name is (typeof SHELL_TASK_MONITOR_TOOL_NAMES)[number] {
-  return name === SHELL_TASK_MONITOR_TOOL_NAME || name === SHELL_TASK_OUTPUT_TOOL_NAME
-}
 
 export function canonicalShellTaskMonitorToolName(name: string | undefined): string | undefined {
   return isShellTaskMonitorToolName(name) ? SHELL_TASK_OUTPUT_TOOL_NAME : name
@@ -27,6 +27,7 @@ export interface ShellTaskSnapshot {
   completed: boolean
   output?: string
   exitCode?: number | null
+  executionStatus?: CommandExecutionStatus
   elapsedSeconds?: number
   command?: string
   cwd?: string

@@ -21,6 +21,7 @@ import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 import { getToolLabel } from "@/lib/tool-labels"
 import { commandToolResultStatus } from "@/lib/command-tool-result-status"
+import { isShellTaskMonitorToolName } from "../../../../shared/command-result"
 import type { ToolCall, Todo, ToolCallStatus } from "@/types"
 import { ToolCallErrorBoundary, RenderProbe } from "./ToolCallErrorBoundary"
 
@@ -481,7 +482,7 @@ export function ToolCallRenderer({
   // safeStringify's deep-JSON cost twice for the same non-string result
   // (can matter for large stdout from git log / npm test / etc).
   const executeOutput: string | undefined =
-    toolCall.name === "execute" || toolCall.name === "task_output"
+    toolCall.name === "execute" || isShellTaskMonitorToolName(toolCall.name)
       ? typeof result === "string"
         ? result
         : result === undefined
@@ -623,6 +624,7 @@ export function ToolCallRenderer({
       }
 
       case "execute":
+      case "monitor":
       case "task_output": {
         // When expanded, output is shown in CommandDisplay - just show status
         // When collapsed, show the output preview

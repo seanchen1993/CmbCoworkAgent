@@ -61,11 +61,19 @@ export interface OrchestratedExecuteOptions {
   signal: AbortSignal
 }
 
+export type RuntimeApprovalDecision = ApprovalDecision & { channelUnavailable?: true }
+
+function shellReviewUnavailable() {
+  return commandNotStartedResult("needs_review",
+    "Command needs review: no interactive approval channel is available. The command was not started. Do not automatically retry this unchanged command; request human review."
+  )
+}
+
 /** Function to request interactive approval from the user (renderer). */
 export type RequestApprovalFn = (
   req: ApprovalRequest,
   signal?: AbortSignal
-) => Promise<ApprovalDecision>
+) => Promise<RuntimeApprovalDecision>
 
 /**
  * Generic prompt shown when a sandboxed command fails with output that looks like a
@@ -446,6 +454,7 @@ export class ToolOrchestrator {
           )
         }
         const approval = await this.requestShellApproval(request, execution?.signal)
+        if (approval.channelUnavailable) return shellReviewUnavailable()
         if (approval.type !== "approve" || execution?.signal.aborted) {
           return { output: "Command rejected by user.", exitCode: 1, truncated: false }
         }
@@ -561,6 +570,10 @@ export class ToolOrchestrator {
       }
       const approval = await this.requestShellApproval(request, signal)
       if (signal?.aborted) return "abort"
+      if (approval.channelUnavailable) {
+        reviewUnavailable = true
+        return "denied"
+      }
       // Ignore a stale/malformed persistent decision for a one-shot request.
       if (once) return approval.type === "approve" ? "approved" : "denied"
       return this.mapDecisionToReview(approval.type)
@@ -589,12 +602,7 @@ export class ToolOrchestrator {
         truncated: false,
         executionStatus: "cancelled"
       }
-    if (reviewUnavailable) {
-      return commandNotStartedResult(
-        "needs_review",
-        "Command needs review: no interactive approval channel is available. The command was not started. Do not automatically retry this unchanged command; request human review."
-      )
-    }
+    if (reviewUnavailable) return shellReviewUnavailable()
     if (decision === "denied")
       return commandNotStartedResult("rejected", "Command rejected by user.")
     return undefined
@@ -803,6 +811,7 @@ export class ToolOrchestrator {
       allowed_approval_types: ["approve", "reject"]
     }
     const decision = await this.requestShellApproval(request, signal)
+    if (decision.channelUnavailable) return shellReviewUnavailable()
 
     if (decision.type !== "approve") {
       return {
@@ -873,6 +882,7 @@ export class ToolOrchestrator {
       allowed_approval_types: ["approve", "reject"]
     }
     const decision = await this.requestShellApproval(request, signal)
+    if (decision.channelUnavailable) return shellReviewUnavailable()
 
     const result = decision.pushResult
     if (decision.type !== "approve") {
@@ -988,6 +998,9 @@ export class ToolOrchestrator {
       )
     }
     const approval = await this.requestShellApproval(request, execution?.signal)
+    if (approval.channelUnavailable) {
+      return commandNotStartedResult("needs_review", `${output}\nThe sandbox retry needs review and was not started.`)
+    }
     if (approval.type !== "approve" || execution?.signal.aborted) {
       // Surface the original sandbox failure to the agent so it can adjust its plan.
       console.warn(
@@ -1013,7 +1026,7 @@ export class ToolOrchestrator {
   private requestShellApproval(
     request: ApprovalRequest,
     signal?: AbortSignal
-  ): Promise<ApprovalDecision> {
+  ): Promise<RuntimeApprovalDecision> {
     if (signal?.aborted) {
       return Promise.resolve({ type: "reject", tool_call_id: request.tool_call?.id ?? request.id })
     }

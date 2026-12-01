@@ -140,6 +140,11 @@ export interface ApprovalCardInput {
  * knowing which task asked is exactly the failure the text prefix prevents.
  */
 export function buildApprovalCard(input: ApprovalCardInput): CardComponent[] {
+  const lines = input.detail.split("\n")
+  const details: CardComponent[] = []
+  for (let start = 0; start < lines.length; start += 100) {
+    details.push(contentComponent(lines.slice(start, start + 100)))
+  }
   const buttons: CardComponent[] = []
   if (input.allowedDecisions.includes("approve")) {
     buttons.push({
@@ -171,7 +176,7 @@ export function buildApprovalCard(input: ApprovalCardInput): CardComponent[] {
     ]),
     textModeHintComponent(input.group),
     ...(input.group ? [contentComponent(["仅绑定 Bot 的本人可批准或拒绝本次操作。"], 1)] : []),
-    contentComponent(input.detail.split("\n").filter((line) => line.length > 0))
+    ...details
   ]
   if (buttons.length > 0) {
     components.push({

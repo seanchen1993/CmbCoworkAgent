@@ -91,7 +91,7 @@ interface RemoteApprovalDependencies {
   conversations: ImConversationStateStore
   access: Pick<ImRemoteAccessService, "getThreadGrant">
   grants: ImRemoteGrantStore
-  events: Pick<ImEventStore, "enqueueProactiveReplies" | "markOutboxFailed">
+  events: Pick<ImEventStore, "enqueueProactiveReplies" | "markOutboxFailed" | "isOutboxSent">
   audits: ImRemoteApprovalAuditStore
   cards: ImCardPublisher
   getThread: typeof getThread
@@ -178,12 +178,12 @@ function approvalOperation(request: ApprovalRequest): string {
  * fallback "unknown" / desktop-only notice.
  */
 function toolCallCommand(request: ApprovalRequest): string | null {
-  const command = request.command?.trim()
-  if (command) return command
+  const command = request.command
+  if (command?.trim()) return command
   const args = request.tool_call?.args
   if (!args || typeof args !== "object" || Array.isArray(args)) return null
   const nested = args as Record<string, unknown>
-  return typeof nested.command === "string" && nested.command.trim() ? nested.command.trim() : null
+  return typeof nested.command === "string" && nested.command.trim() ? nested.command : null
 }
 
 /**
@@ -386,6 +386,7 @@ function presentationFor(request: ApprovalRequest, workspacePath: string): Appro
 export class ImRemoteApprovalService {
   private readonly dependencies: RemoteApprovalDependencies
   private readonly codes = new Map<string, RemoteApprovalCode>()
+  private readonly publicationFailures = new Map<string, () => void>()
   private readonly auditListeners = new Set<AuditListener>()
   private replyDrainer: ReplyDrainer | null = null
   private readonly unsubscribePending: () => void
@@ -406,9 +407,17 @@ export class ImRemoteApprovalService {
       warn: dependencies.warn ?? ((message, error) => console.warn(`[IM] ${message}`, error ?? ""))
     }
     this.unsubscribePending = this.dependencies.broker.subscribePending((registration) => {
-      void this.handlePending(registration).catch((error) => {
-        this.dependencies.warn("Failed to publish remote approval request.", error)
-      })
+      const unavailable = this.publicationFailures.get(registration.request.id)
+      void this.handlePending(registration, Boolean(unavailable)).then(
+        (published) => {
+          if (!published && unavailable === this.publicationFailures.get(registration.request.id))
+            unavailable?.()
+        },
+        (error) => {
+          this.dependencies.warn("Failed to publish remote approval request.", error)
+          if (unavailable === this.publicationFailures.get(registration.request.id)) unavailable?.()
+        }
+      )
     })
     this.unsubscribeRemoved = this.dependencies.broker.subscribeRemoved((requestId) => {
       this.removeRequestCodes(requestId)
@@ -431,6 +440,8 @@ export class ImRemoteApprovalService {
     this.unsubscribePending()
     this.unsubscribeRemoved()
     this.codes.clear()
+    for (const unavailable of this.publicationFailures.values()) unavailable()
+    this.publicationFailures.clear()
     this.replyDrainer = null
   }
 
@@ -610,12 +621,24 @@ export class ImRemoteApprovalService {
     }
   }
 
+  trackHeadlessApproval(requestId: string, onUnavailable: () => void): () => void {
+    this.publicationFailures.set(requestId, onUnavailable)
+    return () => {
+      if (this.publicationFailures.get(requestId) === onUnavailable)
+        this.publicationFailures.delete(requestId)
+    }
+  }
+
   canPublish(threadId: string, request?: ApprovalRequest): boolean {
     const settings = this.dependencies.getSettings()
     if (!settings.enabled || !settings.remoteApprovalEnabled) return false
     const route = this.resolveRoute(threadId)
     if (!route) return false
     if (!request) return true
+    if (
+      (!this.replyDrainer || route.kind === "group") &&
+      !this.dependencies.cards.canPublishCard(route.conversationKey)
+    ) return false
     const presentation = presentationFor(request, route.workspacePath)
     if (!presentation.approvable) return false
     // Use the same complete notice as publication, without allocating a live code.
@@ -627,15 +650,19 @@ export class ImRemoteApprovalService {
     return !buildImProactiveReplies({
       deliveryId: `approval-request:${request.id}`,
       conversationKey: route.conversationKey,
+      segmentation: { preserveWhitespace: true },
       text
     }).some((reply) => reply.message.content.includes(IM_REPLY_TRUNCATION_NOTICE))
   }
 
-  private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<void> {
+  private async handlePending(
+    registration: Readonly<ApprovalBrokerRegistration>,
+    verifyDelivery: boolean
+  ): Promise<boolean> {
     const settings = this.dependencies.getSettings()
-    if (!settings.enabled || !settings.remoteApprovalEnabled) return
+    if (!settings.enabled || !settings.remoteApprovalEnabled) return false
     const route = this.resolveRoute(registration.threadId)
-    if (!route) return
+    if (!route) return false
     const presentation = presentationFor(registration.request, route.workspacePath)
     let code: RemoteApprovalCode | null = null
     if (presentation.approvable) {
@@ -654,6 +681,7 @@ export class ImRemoteApprovalService {
     const replies = buildImProactiveReplies({
       deliveryId: `approval-request:${registration.request.id}`,
       conversationKey: route.conversationKey,
+      segmentation: { preserveWhitespace: true },
       text
     })
     if (
@@ -662,7 +690,7 @@ export class ImRemoteApprovalService {
     ) {
       this.codes.delete(code.code)
       code = null
-      return this.publishDesktopOnlyNotice(
+      await this.publishDesktopOnlyNotice(
         registration,
         route,
         [
@@ -670,6 +698,7 @@ export class ImRemoteApprovalService {
           `内容过长（约 ${text.length} 字），无法在招乎里完整展示，因此不提供远程批准。`
         ].join("\n")
       )
+      return false
     }
     // The card goes first so it is the thing the reader acts on, and the notice
     // below it is visibly the fallback rather than the same gate stated twice.
@@ -696,7 +725,7 @@ export class ImRemoteApprovalService {
         // Revokes the code and closes the card it addresses, which is why this
         // is the shared helper rather than a delete plus a close written again.
         this.removeRequestCodes(registration.request.id)
-        return
+        return false
       }
       // Kept for /文字模式: the reader may find the card cut short by the
       // client and ask for this instead.
@@ -709,17 +738,18 @@ export class ImRemoteApprovalService {
       if (this.switchedToText(route.conversationKey)) {
         await this.resendPendingAsText(route.conversationKey)
       }
-      return
+      return true
     }
     if (route.kind === "group" && code) {
       this.codes.delete(code.code)
       if (!this.dependencies.broker.get(registration.request.id) || route.isCurrent?.() === false)
-        return
-      return this.publishDesktopOnlyNotice(
+        return false
+      await this.publishDesktopOnlyNotice(
         registration,
         route,
         "群内审批卡片未能送达，请在 App 确认。若网关尚未升级，请升级后重试。"
       )
+      return false
     }
     try {
       const outbox = await this.dependencies.events.enqueueProactiveReplies(replies)
@@ -730,9 +760,19 @@ export class ImRemoteApprovalService {
             this.dependencies.events.markOutboxFailed(record.outboxId, "APPROVAL_ALREADY_RESOLVED")
           )
         )
-        return
+        return false
+      }
+      if (verifyDelivery && code) {
+        const drainer = this.replyDrainer
+        if (!drainer || !outbox.length) return false
+        await drainer.sendPending(route.conversationKey)
+        return (
+          route.isCurrent?.() !== false &&
+          outbox.every(({ outboxId }) => this.dependencies.events.isOutboxSent(outboxId))
+        )
       }
       this.drainReplies()
+      return Boolean(code)
     } catch (error) {
       if (code) this.codes.delete(code.code)
       throw error

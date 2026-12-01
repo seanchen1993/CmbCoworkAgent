@@ -38,6 +38,10 @@ jobs:
           src/main/agent/posix-read-only-loop.test.ts
           src/main/agent/approval-store.test.ts
           src/main/agent/shell-execution-plan.test.ts
+          src/main/agent/shell-approval-delivery.test.ts
+          src/main/agent/shell-monitor-tool.test.ts
+          src/main/agent/runtime-shell-monitor.test.ts
+          src/main/services/im/bot-remote-approval.test.ts
           src/main/agent/local-sandbox-command-review.test.ts
           src/main/agent/local-sandbox-handoff.test.ts
           src/main/agent/local-sandbox-background-settlement.test.ts
@@ -56,6 +60,8 @@ jobs:
           src/renderer/src/lib/bot-tool-result-status.test.ts
       - name: Remote approval regression
         run: node --import tsx tests/im-remote-approval.spec.ts
+      - name: Approval card regression
+        run: node --import tsx tests/im-card-interaction.spec.ts
       - name: Type check
         env:
           NODE_OPTIONS: --max-old-space-size=4096

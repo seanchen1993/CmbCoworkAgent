@@ -1,5 +1,9 @@
 import type { ToolCall, ToolCallStatus, ToolResult } from "@/types"
-import { hasFailedCommandResult, readCommandExecutionStatus } from "../../../shared/command-result"
+import {
+  hasFailedCommandResult,
+  isShellTaskMonitorToolName,
+  readCommandExecutionStatus
+} from "../../../shared/command-result"
 
 /** Short descriptions for unresolved operations in the compact Bot chat. */
 export function botExecutionIssueLabel(tool: Pick<ToolCall, "name">, interrupted: boolean): string {
@@ -80,7 +84,10 @@ export function botTaskOutputState(
   content: unknown
 ): "succeeded" | "pending" | "failed" | "interrupted" | undefined {
   if (typeof content !== "string") return undefined
-  if (content === "Task polling aborted: conversation was cancelled by user.") return "interrupted"
+  if (
+    content === "Task polling aborted: conversation was cancelled by user." ||
+    content === "Task monitoring aborted: conversation was cancelled by user."
+  ) return "interrupted"
   if (
     content === "Error: Invalid task id." ||
     /^Error: No background task found with id "[\s\S]*"\.$/.test(content) ||
@@ -131,7 +138,7 @@ export function botToolResultStatus(
   result?: Pick<ToolResult, "content" | "is_error">
 ): ToolCallStatus | undefined {
   if (!result) return undefined
-  if (tool.name === "execute" || tool.name === "task_output") {
+  if (tool.name === "execute" || isShellTaskMonitorToolName(tool.name)) {
     const execution = readCommandExecutionStatus(result.content)
     if (execution === "failed") return "failed"
     if (execution === "needs_review") return "needs_review"
@@ -147,7 +154,7 @@ export function botToolResultStatus(
     `Tool call ${tool.name} with id ${tool.id} was cancelled - another message came in before it could be completed.`
   )
     return "interrupted"
-  const outputState = tool.name === "task_output" ? botTaskOutputState(result.content) : undefined
+  const outputState = isShellTaskMonitorToolName(tool.name) ? botTaskOutputState(result.content) : undefined
   if (outputState === "interrupted") return "interrupted"
   return result.is_error ||
     botMcpBridgeState(tool, result.content) === "failed" ||

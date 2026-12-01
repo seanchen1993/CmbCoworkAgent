@@ -395,6 +395,23 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     git(["commit", "-q", "-m", "initial"])
     writeFileSync(path.join(repoPath, "file.txt"), "changed\n")
   }
+  it("returns needs_review if the approval channel disappears before a decision", async () => {
+    const rawExecute = vi.fn<RawExecuteFn>()
+    const orchestrator = new ToolOrchestrator(
+      new ApprovalStore(),
+      rawExecute,
+      async (request) => ({
+        type: "error",
+        tool_call_id: request.tool_call.id,
+        channelUnavailable: true
+      }),
+      () => true
+    )
+    const result = await orchestrator.execute("node probe.cjs", process.cwd(), "none")
+    expect(result.executionStatus).toBe("needs_review")
+    expect(rawExecute).not.toHaveBeenCalled()
+  })
+
   it("runs git merge without an approval prompt in YOLO mode", async () => {
     const rawExecute = vi.fn<RawExecuteFn>().mockResolvedValue({
       output: "merge ok",

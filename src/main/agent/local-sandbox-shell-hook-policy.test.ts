@@ -249,7 +249,7 @@ describe("shell monitor hook policy", () => {
     const [monitor] = createShellTaskMonitorTools(sandbox)
     const waitForOutput = vi.spyOn(sandbox, "waitForTaskOutput")
     const terminal = expect(monitor.invoke({ task_id: taskId })).resolves.toMatch(
-      /^Task cancelled by user\.\n\[Command failed with exit code 130, elapsed: \d+s\]$/
+      /^Task cancelled by user\.\n\[Command failed with exit code 130, elapsed: \d+s\]\n\[Command execution status: cancelled\]$/
     )
     await vi.waitFor(() => expect(waitForOutput).toHaveBeenCalledOnce())
     expect(LocalSandbox.cancelDetachedBackgroundTasks(sandbox.runId)).toBe(true)
@@ -355,7 +355,7 @@ describe("shell monitor hook policy", () => {
     const monitorOutput = await monitor.invoke(input)
     expect(monitorOutput).toMatch(/^shell\n\[Command succeeded with exit code 0/)
     expect(monitorOutput.split("\n\n").at(-1)).toBe(
-      "[Hook context]\nPostToolUse-legacy\nPostToolUse-new\nPostToolUse-both\nPostToolUse-broad"
+      "[Hook context]\nPostToolUse-legacy\nPostToolUse-new\nPostToolUse-both\nPostToolUse-broad\n[Command execution status: succeeded]"
     )
     expect(calls).toEqual([
       { id: "PreToolUse-legacy", tool: "task_output", input },
@@ -375,7 +375,7 @@ describe("shell monitor hook policy", () => {
     const legacyOutput = await taskOutput.invoke(input)
     expect(legacyOutput).toMatch(/^shell\n\[Command succeeded with exit code 0/)
     expect(legacyOutput.split("\n\n").at(-1)).toBe(
-      "[Hook context]\nPostToolUse-legacy\nPostToolUse-both\nPostToolUse-broad"
+      "[Hook context]\nPostToolUse-legacy\nPostToolUse-both\nPostToolUse-broad\n[Command execution status: succeeded]"
     )
     expect(calls).toEqual([
       ...["legacy", "both", "broad"].map((name) => ({
@@ -415,7 +415,7 @@ describe("shell monitor hook policy", () => {
     const tools = createShellTaskMonitorTools(sandbox)
     for (const tool of tools) {
       await expect(tool.invoke({ task_id: taskId })).resolves.toBe(
-        "[Hook blocked] Task output access denied"
+        "[Hook blocked] Task output access denied\n[Command execution status: blocked]"
       )
     }
     expect(
@@ -460,7 +460,7 @@ describe("shell monitor hook policy", () => {
     vi.stubGlobal("fetch", fetchHook)
 
     await expect(monitor.invoke({ task_id: "missing" })).resolves.toBe(
-      "[Hook blocked] blocked monitor"
+      "[Hook blocked] blocked monitor\n[Command execution status: blocked]"
     )
     expect(fetchHook).toHaveBeenCalledTimes(1)
 

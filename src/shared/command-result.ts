@@ -18,8 +18,27 @@ export interface CommandExecutionResult {
   capReached?: boolean
 }
 
+export const SHELL_TASK_MONITOR_TOOL_NAME = "monitor"
+export const SHELL_TASK_OUTPUT_TOOL_NAME = "task_output"
+export const SHELL_TASK_MONITOR_TOOL_NAMES = [
+  SHELL_TASK_MONITOR_TOOL_NAME,
+  SHELL_TASK_OUTPUT_TOOL_NAME
+] as const
+
+export function isShellTaskMonitorToolName(
+  name: string | undefined
+): name is (typeof SHELL_TASK_MONITOR_TOOL_NAMES)[number] {
+  return name === SHELL_TASK_MONITOR_TOOL_NAME || name === SHELL_TASK_OUTPUT_TOOL_NAME
+}
+
+export function appendCommandStatus(output: string, status: CommandExecutionStatus): string {
+  return `${output}\n[Command execution status: ${status}]`
+}
+
 /** Status comes from the executor, before output and hook feedback are serialized. */
-export function commandExecutionStatus(result: CommandExecutionResult): CommandExecutionStatus {
+export function commandExecutionStatus(
+  result: Pick<CommandExecutionResult, "exitCode" | "executionStatus" | "capReached" | "cancelled">
+): CommandExecutionStatus {
   if (result.cancelled) return "cancelled"
   if (result.capReached) return "timed_out"
   if (result.executionStatus && result.executionStatus !== "succeeded")
@@ -44,8 +63,7 @@ export function formatCommandResult(result: CommandExecutionResult): string {
     parts.push(`\n[Command ${outcome} with exit code ${result.exitCode}]`)
   }
   if (result.truncated) parts.push("\n[Output was truncated due to size limits]")
-  parts.push(`\n[Command execution status: ${commandExecutionStatus(result)}]`)
-  return parts.join("")
+  return appendCommandStatus(parts.join(""), commandExecutionStatus(result))
 }
 
 /**

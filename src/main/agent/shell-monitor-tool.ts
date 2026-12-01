@@ -1,6 +1,7 @@
 import type { RunnableConfig } from "@langchain/core/runnables"
 import { tool } from "langchain"
 import { z } from "zod"
+import { appendCommandStatus, commandExecutionStatus } from "../../shared/command-result"
 import { getCurrentHookAgentId, getHookAgentIdFromRequest } from "../hooks/execution-context"
 import { toolFailureSignalFromAbort } from "../hooks/tool-failure"
 import { mergeUpdatedInput } from "../hooks/updated-input"
@@ -108,7 +109,7 @@ export function createShellTaskMonitorTools(sandbox: ShellMonitorBackend) {
       if (signal?.aborted) return abortMessage
       if (preResult?.blocked || preResult?.decision === "block") {
         const reason = preResult.stdout || preResult.reason || `${toolName} was blocked by a hook`
-        return `[Hook blocked] ${reason}`
+        return appendCommandStatus(`[Hook blocked] ${reason}`, "blocked")
       }
 
       const effectiveArgs = mergeUpdatedInput(toolArgs, preResult?.updatedInput)
@@ -151,7 +152,18 @@ export function createShellTaskMonitorTools(sandbox: ShellMonitorBackend) {
         failureSignal,
         { abortSignal: signal, workspaceLockDeadline: deadline }
       )
-      return signal?.aborted ? abortMessage : result
+      if (signal?.aborted) return abortMessage
+      if (snapshot?.completed) {
+        const status = commandExecutionStatus({
+          ...snapshot,
+          exitCode: snapshot.exitCode ?? null
+        })
+        return appendCommandStatus(result, status)
+      }
+      // Keep the original JSON snapshot readable by polling clients. Hook feedback
+      // changes the text shape, so attach the host's status after any feedback.
+      if (result !== resultText) return appendCommandStatus(result, snapshot ? "running" : "failed")
+      return result
     } catch (error) {
       if (signal?.aborted) return abortMessage
       if (!(error instanceof WorkspaceExecutionLockUnavailableError)) throw error

@@ -389,7 +389,8 @@ function prepareLegacyScopedProviderHistory(
   })
 }
 
-import { ToolOrchestrator } from "./tool-orchestrator"
+import { getShellApprovalWindow, prepareShellApprovalDelivery } from "./shell-approval-delivery"
+import { ToolOrchestrator, type RuntimeApprovalDecision } from "./tool-orchestrator"
 import { classifyCommandConcurrency, isReadOnlyShellCommand } from "./exec-policy"
 import type { WindowsShellKind } from "./windows-safe-commands"
 import { readOnlyExecuteBlockMessage } from "./read-only-shell-message"
@@ -5700,7 +5701,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const requestApproval = async (
     req: ApprovalRequest,
     signal = options.abortSignal
-  ): Promise<ApprovalDecision> => {
+  ): Promise<RuntimeApprovalDecision> => {
     // IPC fires immediately; the renderer owns the queue (pendingApprovals[]).
     // Multiple concurrent tool calls each register their own resolver here —
     // the renderer shows them one at a time, but the events are not serialized
@@ -5711,7 +5712,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       threadId: approvalThreadId
     }
     await options.interactionWaitHooks?.onWaitStart(waitEvent)
-    const decision = await new Promise<ApprovalDecision>((resolve) => {
+    const shellRequest = ["execute", "git_commit", "git_push"].includes(req.operation ?? "")
+    const remote = req.operation === "execute"
+      ? (await import("../services/im/remote-approval-service")).imRemoteApprovalService
+      : undefined
+    const decision = await new Promise<RuntimeApprovalDecision>((resolve) => {
+      let delivery: ReturnType<typeof prepareShellApprovalDelivery> | undefined
       let settled = false
       const settlement = createApprovalSettlement(req.operation)
       let attentionRaised = false
@@ -5721,10 +5727,11 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         tool_call_id: req.tool_call?.id ?? req.id
       })
       const cleanup = (): void => {
+        delivery?.dispose()
         if (timeoutId) clearTimeout(timeoutId)
         signal?.removeEventListener("abort", onAbort)
       }
-      const resolveOnce = (decision: ApprovalDecision): void => {
+      const resolveOnce = (decision: RuntimeApprovalDecision): void => {
         if (settled) return
         settled = true
         cleanup()
@@ -5773,6 +5780,11 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         timeoutId = setTimeout(() => rejectPending("timeout"), APPROVAL_TIMEOUT_MS)
       }
 
+      if (shellRequest) {
+        delivery = prepareShellApprovalDelivery(approvalThreadId, req, remote, () => {
+          resolveOnce({ type: "error", tool_call_id: req.tool_call.id, channelUnavailable: true })
+        })
+      }
       pendingApprovals.set(req.id, {
         resolve: (decision: ApprovalDecision) => {
           resolveOnce(decision)
@@ -5784,7 +5796,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         // The runtime's own thread (subagent `__wf_…` for a workflow leaf), so
         // hasPendingWorkflowApproval can tell which workflow run is blocked.
         runtimeThreadId: threadId,
-        targetWebContentsIds: BrowserWindow.getAllWindows().map((w) => w.webContents.id)
+        targetWebContentsIds: delivery?.targetIds ?? BrowserWindow.getAllWindows().map((w) => w.webContents.id)
       })
       approvalDecisionBroker.register({
         request: req,
@@ -5792,6 +5804,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         runtimeThreadId: threadId,
         resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
       })
+      if (settled) return
       signal?.addEventListener("abort", onAbort, { once: true })
       if (signal?.aborted) {
         onAbort()
@@ -5842,6 +5855,10 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         notificationContext,
         onHookResult
       ).catch((e) => console.warn("[Hooks] Notification hook error:", e))
+      if (delivery) {
+        delivery.send()
+        return
+      }
       for (const win of BrowserWindow.getAllWindows()) {
         win.webContents.send(`approval:request:${approvalThreadId}`, req)
       }
@@ -5873,12 +5890,11 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     threadId === approvalThreadId && !options.worktreeIsolation
       ? {
           threadId,
-          canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() &&
-            BrowserWindow.getAllWindows().some(win => !win.isDestroyed())
+          canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() && Boolean(getShellApprovalWindow())
         }
       : undefined,
     async (operation, request) => {
-      if (BrowserWindow.getAllWindows().some(win => !win.isDestroyed())) return true
+      if (getShellApprovalWindow()) return true
       if (operation !== "execute") return false
       const { imRemoteApprovalService } = await import("../services/im/remote-approval-service")
       return imRemoteApprovalService.canPublish(approvalThreadId, request)

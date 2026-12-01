@@ -999,6 +999,11 @@ export class ImEventStore {
       "SELECT 1 FROM im_reply_outbox WHERE outbox_id=? AND state='pending'", [id]))
   }
 
+  isOutboxSent(id: string): boolean {
+    return Boolean(readOne(this.dependencies.getDatabase(),
+      "SELECT 1 FROM im_reply_outbox WHERE outbox_id=? AND state='sent'", [id]))
+  }
+
   headDeliveryOrder(conversationKey: string): number | null {
     return readOne<{ position: number }>(this.dependencies.getDatabase(),
       `SELECT COALESCE(o.delivery_order,o.created_at*1024) AS position FROM im_reply_outbox o

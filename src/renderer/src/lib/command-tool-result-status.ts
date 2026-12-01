@@ -1,5 +1,5 @@
 import type { ToolCall, ToolCallStatus, ToolResult } from "@/types"
-import { readCommandExecutionStatus } from "../../../shared/command-result"
+import { isShellTaskMonitorToolName, readCommandExecutionStatus } from "../../../shared/command-result"
 import { botTaskOutputState } from "./bot-tool-result-status"
 
 /** Native execution receipts take precedence over generic tool-call completion. */
@@ -7,7 +7,7 @@ export function commandToolResultStatus(
   tool: Pick<ToolCall, "name"> & Partial<Pick<ToolCall, "id">>,
   result?: Pick<ToolResult, "content" | "is_error">
 ): ToolCallStatus | undefined {
-  if ((tool.name !== "execute" && tool.name !== "task_output") || !result) return undefined
+  if ((tool.name !== "execute" && !isShellTaskMonitorToolName(tool.name)) || !result) return undefined
   if (
     tool.id &&
     result.content ===
@@ -24,7 +24,7 @@ export function commandToolResultStatus(
   if (result.is_error || state === "failed") return "failed"
   if (state === "running") return "running"
   if (state === "succeeded") return "completed"
-  if (tool.name === "task_output") {
+  if (isShellTaskMonitorToolName(tool.name)) {
     const taskState = botTaskOutputState(result.content)
     if (taskState === "succeeded") return "completed"
     if (taskState === "failed") return "failed"
