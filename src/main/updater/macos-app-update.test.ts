@@ -272,4 +272,40 @@ describe.skipIf(process.platform !== "darwin")("macOS full application swap scri
     }
     expect(await readFile(markerPath, "utf8")).toBe(priorReceipt)
   })
+
+  it("retains the current app and rollback source when rollback restart handoff fails", async () => {
+    const appPath = join(root, "Claw.app")
+    const backupPath = `${appPath}.bak`
+    const workPath = join(root, "rollback")
+    const markerPath = join(root, "update.json")
+    await signedApp(appPath, "1.0.1")
+    await signedApp(backupPath, "1.0.0")
+    await mkdir(workPath)
+    const priorReceipt = JSON.stringify({ status: "ready", backupCdHash: "a".repeat(40) })
+    await writeFile(markerPath, priorReceipt)
+    const script = generateMacAppSwapScript({
+      appPath,
+      candidatePath: backupPath,
+      backupPath: join(workPath, "replaced.app"),
+      workPath,
+      markerPath,
+      parentPid: 2147483647,
+      rollback: true,
+      state: { appPath, backupPath, fromVersion: "1.0.1", toVersion: "1.0.0", status: "rollback" }
+    }).replaceAll("/usr/bin/open -n", "/usr/bin/false")
+
+    expect(() => runSwap(script)).toThrow()
+
+    for (const [bundle, version] of [
+      [appPath, "1.0.1"],
+      [backupPath, "1.0.0"]
+    ]) {
+      execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle])
+      expect(await readFile(join(bundle, "Contents/Info.plist"), "utf8")).toContain(
+        `<string>${version}</string>`
+      )
+    }
+    expect(await readFile(markerPath, "utf8")).toBe(priorReceipt)
+    expect(existsSync(workPath)).toBe(false)
+  })
 })

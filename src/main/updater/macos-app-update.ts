@@ -303,6 +303,7 @@ set -euo pipefail
 umask 077
 APP=${shellQuote(appPath)}
 CANDIDATE=${shellQuote(candidatePath)}
+RECOVERED_CANDIDATE=${shellQuote(rollback ? candidatePath : join(workPath, "failed.app"))}
 BACKUP=${shellQuote(backupPath)}
 WORK=${shellQuote(workPath)}
 MARKER=${shellQuote(markerPath)}
@@ -319,7 +320,11 @@ finish() {
   trap - EXIT
   if [[ "$COMPLETED" != 1 ]]; then
     if [[ "$OLD_MOVED" == 1 ]]; then
-      if [[ "$NEW_MOVED" == 1 && -d "$APP" ]]; then /bin/mv "$APP" "$WORK/failed.app"; fi
+      if [[ "$NEW_MOVED" == 1 && -d "$APP" ]]; then
+        if [[ -e "$RECOVERED_CANDIDATE" ]] || ! /bin/mv "$APP" "$RECOVERED_CANDIDATE"; then
+          echo "Candidate recovery retained at $APP and $WORK"; exit 1
+        fi
+      fi
       if [[ ! -e "$APP" && -d "$BACKUP" ]]; then
         if ! /bin/mv "$BACKUP" "$APP"; then echo "Recovery retained at $BACKUP and $WORK"; exit 1; fi
       fi
