@@ -12,7 +12,7 @@
  * Run with: `npm run test`
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest"
 import http from "http"
 import { mkdtempSync, rmSync } from "fs"
 import type { AddressInfo } from "net"
@@ -91,6 +91,8 @@ afterAll(async () => {
 beforeEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  // Legacy fixtures exercise the Windows ASAR/full-package contract on every CI host.
+  vi.stubGlobal("process", { ...process, platform: "win32", arch: "x64" })
   vi.spyOn(console, "log").mockImplementation(() => {})
   vi.spyOn(console, "warn").mockImplementation(() => {})
   // Reset to a known baseline so a leaky test can't cross-contaminate.
@@ -100,6 +102,10 @@ beforeEach(() => {
   expectedManifestFile = "cmbdevclaw-latest.json"
   splitManifestUtf8 = false
   clearPendingUpdateChain()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
 })
 
 // --- Manifest fixtures -----------------------------------------------------

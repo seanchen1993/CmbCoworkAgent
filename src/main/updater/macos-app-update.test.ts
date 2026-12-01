@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { execFileSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import AdmZip from "adm-zip"
@@ -23,7 +23,7 @@ import {
 let root = ""
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "cmb-macos-updater-"))
+  root = await realpath(await mkdtemp(join(tmpdir(), "cmb-macos-updater-")))
   state.root = root
   await mkdir(join(root, "updates"))
 })
