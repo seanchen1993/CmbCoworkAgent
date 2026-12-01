@@ -122,15 +122,27 @@ export function RequirementSpaceDetailView({
   const [designResetOpen, setDesignResetOpen] = useState(false)
   const [designResetting, setDesignResetting] = useState(false)
   const [htmlUploading, setHtmlUploading] = useState(false)
+  const [prototypeAccessDenied, setPrototypeAccessDenied] = useState(false)
+  const [reauthorizingHtml, setReauthorizingHtml] = useState(false)
   const designBinding = findRequirementDesignEntry(requirement.id)
   const isUploadedHtml = designBinding?.origin === "uploaded"
 
   useEffect(() => {
     let cancelled = false
     const htmlFile = designBinding?.htmlFile?.trim()
-    if (!htmlFile) return
+    if (!htmlFile) {
+      setPrototypeAccessDenied(false)
+      return
+    }
     void window.api.file.readText(htmlFile).then((result) => {
-      if (!cancelled) setPrototypeHtml(result.success ? result.content || "" : "")
+      if (cancelled) return
+      if (result.success) {
+        setPrototypeAccessDenied(false)
+        setPrototypeHtml(result.content || "")
+      } else {
+        setPrototypeAccessDenied(result.errorCode === "ACCESS_DENIED")
+        setPrototypeHtml("")
+      }
     })
     return () => {
       cancelled = true
@@ -455,6 +467,53 @@ export function RequirementSpaceDetailView({
                 fit="fill"
                 className="min-h-0 flex-1"
               />
+            ) : prototypeAccessDenied && designBinding?.htmlFile ? (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-8 text-center">
+                <div className="flex size-14 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-600">
+                  <LockKeyhole className="size-6" />
+                </div>
+                <h4 className="mt-4 text-sm font-semibold">本地 HTML 需要重新授权读取</h4>
+                <p className="mt-1.5 max-w-sm text-xs leading-5 text-muted-foreground">
+                  重新选择一次原本地 HTML 文件即可恢复预览，不会重置或修改当前绑定关系。
+                </p>
+                <div className="mt-4 flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 text-xs"
+                    disabled={reauthorizingHtml}
+                    onClick={() => {
+                      const targetPath = designBinding.htmlFile?.trim()
+                      if (!targetPath) return
+                      setReauthorizingHtml(true)
+                      void window.api.file
+                        .reauthorizePath({ targetPath, kind: "file" })
+                        .then((result) => {
+                          if (result.canceled) return
+                          if (!result.success) {
+                            toast.error(result.error || "重新授权失败")
+                            return
+                          }
+                          setPrototypeAccessDenied(false)
+                          setReloadToken((value) => value + 1)
+                          toast.success("已恢复本地 HTML 预览授权")
+                        })
+                        .catch((err) => {
+                          toast.error(err instanceof Error ? err.message : "重新授权失败")
+                        })
+                        .finally(() => setReauthorizingHtml(false))
+                    }}
+                  >
+                    {reauthorizingHtml ? (
+                      <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                    ) : (
+                      <LockKeyhole className="mr-1.5 size-3.5" />
+                    )}
+                    重新授权预览
+                  </Button>
+                  {prototypeActions}
+                </div>
+              </div>
             ) : (
               <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-8 text-center">
                 <div className="flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">

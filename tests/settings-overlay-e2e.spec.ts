@@ -689,12 +689,27 @@ async function main(): Promise<void> {
 
     await page.getByRole("tab", { name: "项目模式", exact: true }).click()
     await page.getByText("暂无项目", { exact: true }).waitFor()
-    const projectMain = await page.locator("main").elementHandle()
+    assert.equal(await page.locator("#harness-sidebar-portal").count(), 1)
+    await page
+      .locator("#harness-sidebar-portal")
+      .getByRole("button", { name: "项目列表", exact: true })
+      .waitFor()
+    const projectMain = await page.locator("main").first().elementHandle()
+    const projectSettingsButton = await page
+      .getByRole("button", { name: "自定义设置", exact: true })
+      .elementHandle()
     await open()
     await close()
     assert(await projectMain!.evaluate((element) => element.isConnected))
+    assert.equal(await page.locator("#harness-sidebar-portal").count(), 1)
+    assert(
+      await projectSettingsButton!.evaluate(
+        (element) => element.isConnected && document.activeElement === element
+      ),
+      "closing settings in project mode must keep portal host mounted and restore focus to settings button"
+    )
     await page.getByText("暂无项目", { exact: true }).waitFor()
-    pass("project mode exposes settings button and stays mounted after settings")
+    pass("project mode exposes settings button, single portal host, and focus restoration after settings")
     await page.getByRole("tab", { name: "对话模式", exact: true }).click()
 
     const currentThread = page.locator("[data-chat-thread-id]")

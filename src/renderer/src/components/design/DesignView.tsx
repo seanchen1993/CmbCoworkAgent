@@ -1,4 +1,9 @@
-import { prepareDesignPreview, commitPreparedDesignPreview, disposePreparedDesignPreviews } from "@/lib/design-preview-preparation"
+import {
+  prepareDesignPreview,
+  commitPreparedDesignPreview,
+  disposePreparedDesignPreviews,
+  invalidatePreparedDesignPreview
+} from "@/lib/design-preview-preparation"
 import { ensureEditMode } from "../../../../shared/design-legacy-edit-mode"
 import { useDesignUrlImport } from "./use-design-url-import"
 import type { DesignImportResult } from "../../../../shared/design-url-import"
@@ -1267,6 +1272,12 @@ export function DesignView({
   const [sessionReady, setSessionReady] = useState(false)
   const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
+  const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
+  const [reauthorizingPreview, setReauthorizingPreview] = useState(false)
+  const [previewReauthNonce, setPreviewReauthNonce] = useState(0)
+  useEffect(() => {
+    setDeniedPreviewPath(null)
+  }, [currentSessionId])
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([])
   const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [modelDialogSelectedId, setModelDialogSelectedId] = useState<string | undefined>(undefined)
@@ -1951,6 +1962,7 @@ export function DesignView({
     const id = currentSessionId
     setSessionOpening(true)
     setSessionLoadError(null)
+    setDeniedPreviewPath(null)
     const client = getDesignSessionClient()
     let disposed = false
     let appliedSeq = -1
@@ -2011,7 +2023,13 @@ export function DesignView({
         const raw = snapshot.state.html
         const reuseCaptureResources = snapshot.state.sourceInfo?.kind === "import_url" &&
           snapshot.state.appliedPatch?.mode === "live"
-        void prepareDesignPreview(raw, state.artifactPath ?? "", reuseCaptureResources)
+        void prepareDesignPreview(raw, state.artifactPath ?? "", reuseCaptureResources, {
+          onAccessDenied: (deniedPath) => {
+            if (!disposed && currentSessionIdRef.current === id) {
+              setDeniedPreviewPath((prev) => prev ?? deniedPath)
+            }
+          }
+        })
           .then((html) => {
             if (
               disposed ||
@@ -6195,6 +6213,127 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                             if (ts.activeCommentId) updateTs(activeTabId, { activeCommentId: null })
                           }}
                         >
+                          {/* Reauthorization banner for pre-upgrade external workspace files */}
+                          {deniedPreviewPath && (
+                            <div
+                              style={{
+                                position: "relative",
+                                zIndex: 12,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
+                                padding: "8px 16px",
+                                background: "rgba(180, 83, 9, 0.92)",
+                                color: "#ffffff",
+                                fontSize: 12
+                              }}
+                            >
+                              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                需要重新授权外部工作区读取权限以加载设计资源：{getPathName(deniedPreviewPath)}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={reauthorizingPreview}
+                                onClick={() => {
+                                  const target = deniedPreviewPath
+                                  if (!target) return
+                                  const clickedSessionId = currentSessionIdRef.current
+                                  const clickedArtifactPath = ts.artifactPath ?? ""
+                                  setReauthorizingPreview(true)
+                                  void window.api.file
+                                    .reauthorizePath({
+                                      targetPath: target,
+                                      kind: "directory",
+                                      defaultPath: workspacePath || undefined
+                                    })
+                                    .then(async (result) => {
+                                      if (result.canceled) return
+                                      if (!result.success) {
+                                        showToast(result.error || "重新授权工作区读取失败")
+                                        return
+                                      }
+                                      const client = getDesignSessionClient()
+                                      const initialCommitted = clickedSessionId
+                                        ? client.get(clickedSessionId)?.state
+                                        : undefined
+                                      const initialArtifactPath =
+                                        initialCommitted?.artifactPath ?? clickedArtifactPath
+                                      invalidatePreparedDesignPreview(initialArtifactPath || undefined)
+                                      if (currentSessionIdRef.current !== clickedSessionId) {
+                                        showToast("工作区读取授权已恢复")
+                                        return
+                                      }
+                                      setDeniedPreviewPath(null)
+                                      setPreviewReauthNonce((n) => n + 1)
+                                      if (clickedSessionId && initialCommitted) {
+                                        const raw = initialCommitted.html
+                                        if (raw && !initialCommitted.artifactPackage) {
+                                          const reuseCapture =
+                                            initialCommitted.sourceInfo?.kind === "import_url" &&
+                                            initialCommitted.appliedPatch?.mode === "live"
+                                          const hydratedHtml = await prepareDesignPreview(
+                                            raw,
+                                            initialCommitted.artifactPath ?? "",
+                                            reuseCapture,
+                                            {
+                                              onAccessDenied: (p) => {
+                                                if (currentSessionIdRef.current === clickedSessionId) {
+                                                  setDeniedPreviewPath((prev) => prev ?? p)
+                                                }
+                                              }
+                                            }
+                                          )
+                                          const latestCommitted = client.get(clickedSessionId)?.state
+                                          if (
+                                            currentSessionIdRef.current === clickedSessionId &&
+                                            latestCommitted &&
+                                            !latestCommitted.artifactPackage &&
+                                            latestCommitted.html === raw &&
+                                            (latestCommitted.artifactPath ?? "") ===
+                                              (initialCommitted.artifactPath ?? "")
+                                          ) {
+                                            const latestTab = tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ?? makeTabState()
+                                            const nextTab = hydrateTabStateHtml(
+                                              {
+                                                ...latestTab,
+                                                artifactRevision: latestCommitted.artifactRevision,
+                                                appliedPatch: latestCommitted.appliedPatch
+                                              },
+                                              hydratedHtml
+                                            )
+                                            nextTab.draftPreview = latestCommitted.draftPreview ?? null
+                                            nextTab.tweaks = latestCommitted.tweaks
+                                            if (latestCommitted.variations?.length) {
+                                              nextTab.variations = latestCommitted.variations
+                                            }
+                                            tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextTab }
+                                            setTabStates(tabStatesRef.current)
+                                          }
+                                        }
+                                      }
+                                      showToast("工作区读取授权已恢复")
+                                    })
+                                    .catch((err) => {
+                                      showToast(err instanceof Error ? err.message : "重新授权工作区读取失败")
+                                    })
+                                    .finally(() => setReauthorizingPreview(false))
+                                }}
+                                style={{
+                                  padding: "3px 10px",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  background: "rgba(255,255,255,0.18)",
+                                  border: "1px solid rgba(255,255,255,0.35)",
+                                  borderRadius: 6,
+                                  color: "#fff",
+                                  cursor: reauthorizingPreview ? "default" : "pointer",
+                                  flexShrink: 0
+                                }}
+                              >
+                                {reauthorizingPreview ? "授权中…" : "重新授权工作区读取"}
+                              </button>
+                            </div>
+                          )}
                           {/* Iteration in-progress banner */}
                           {isGenerating && (
                             <div
@@ -6283,6 +6422,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                   appliedPatch={ts.appliedPatch}
                                   artifactRevision={ts.artifactRevision ?? 0}
                                   assetPreview={activeAssetPreview}
+                                  reauthNonce={previewReauthNonce}
+                                  onAccessDenied={(deniedPath) => {
+                                    if (currentSessionIdRef.current === currentSessionId) {
+                                      setDeniedPreviewPath((prev) => prev ?? deniedPath)
+                                    }
+                                  }}
                                   onAssetResync={() =>
                                     visibleDraft
                                       ? setDraftTicketNonce((n) => n + 1)

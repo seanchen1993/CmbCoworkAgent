@@ -115,9 +115,14 @@ import {
 } from "../services/stable-file-handle"
 import {
   authorizeRendererPickedFile,
+  doesPickedPathCoverTarget,
   getDurableRendererFileGrants,
   readAuthorizedRendererFile,
-  recordDurableRendererApprovedDirectory
+  recordDurableRendererApprovedDirectory,
+  recordDurableRendererApprovedFile,
+  RendererFileAccessDeniedError,
+  type DurableDirectoryGrant,
+  type DurableFileGrant
 } from "../services/renderer-file-read-auth"
 import { mutateLatestThreadMetadata, parseThreadMetadata } from "../services/thread-metadata"
 import { withThreadRunMutationLock } from "./thread-run-mutation-lock"
@@ -206,6 +211,7 @@ function getDataUrlMimeType(filePath: string): string {
 }
 const GLOBAL_WORKSPACE_MUTATION_KEY = "\0global-workspace"
 const workspaceMutationGate = new LatestRequestGate()
+let recentWorkspaceSelectionEpoch = 0
 
 interface ManualWorktreeCreateResult {
   success: boolean
@@ -4846,6 +4852,7 @@ export function registerModelHandlers(
       const mutationKey = threadId ?? GLOBAL_WORKSPACE_MUTATION_KEY
       const mutationGeneration = workspaceMutationGate.begin(mutationKey)
       let expectedThreadIncarnation: ThreadIncarnation | null = null
+      let recentEpoch = 0
       try {
         const entryThread = threadId ? getThreadCoreSync(threadId) : null
         expectedThreadIncarnation = entryThread ? captureThreadIncarnation(entryThread) : null
@@ -4859,8 +4866,10 @@ export function registerModelHandlers(
               return store.get("workspacePath", null) as string | null
             }
             store.set("workspacePath", newPath)
+            recentWorkspaceSelectionEpoch++
           } else {
             store.delete("workspacePath")
+            recentWorkspaceSelectionEpoch++
           }
           return newPath
         }
@@ -4910,6 +4919,7 @@ export function registerModelHandlers(
               mutateLatestThreadMetadata(threadId, (current) => {
                 bindThreadWorkspace(current, newPath)
               })
+              recentEpoch = ++recentWorkspaceSelectionEpoch
               // Calling startWatching here advances its generation before releasing the lease. The
               // potentially slow worker startup is awaited outside so workspace B can supersede A.
               watcherStart = startWatching(threadId, newPath)
@@ -4929,7 +4939,9 @@ export function registerModelHandlers(
           )
           if (!publication.committed) return publication.currentWorkspacePath
           // Only the still-current selection may become the default for a newly created thread.
-          store.set("workspacePath", newPath)
+          if (recentEpoch > 0 && recentWorkspaceSelectionEpoch === recentEpoch) {
+            store.set("workspacePath", newPath)
+          }
         } else {
           let committed = false
           await workflowRunManager.withThreadTransitionLease(threadId, () =>
@@ -4970,13 +4982,13 @@ export function registerModelHandlers(
 
   // Select workspace folder via dialog (for a specific thread)
   ipcMain.handle("workspace:select", async (event, threadId?: string) => {
+    const parentWindow = assertChatAttachmentWindow(event, getMainWindow)
     const mutationKey = threadId ?? GLOBAL_WORKSPACE_MUTATION_KEY
     const mutationGeneration = workspaceMutationGate.begin(mutationKey)
     let expectedThreadIncarnation: ThreadIncarnation | null = null
     try {
       const entryThread = threadId ? getThreadCoreSync(threadId) : null
       expectedThreadIncarnation = entryThread ? captureThreadIncarnation(entryThread) : null
-      const parentWindow = BrowserWindow.fromWebContents(event.sender)
       // 选择器默认路径优先级：
       // 1) 当前线程已绑定的 workspacePath
       // 2) 全局记录的最近 workspacePath
@@ -5022,18 +5034,20 @@ export function registerModelHandlers(
         }
       }
 
-      const result = await dialog.showOpenDialog({
+      const result = await dialog.showOpenDialog(parentWindow, {
         properties: ["openDirectory", "createDirectory"],
         title: "选择工作区文件夹",
         message: "请选择代理要工作的文件夹",
         defaultPath
       })
+      assertChatAttachmentWindow(event, getMainWindow)
 
       if (result.canceled || result.filePaths.length === 0) {
         return null
       }
 
       const selectedPath = result.filePaths[0]
+      let recentEpoch = 0
 
       if (threadId) {
         const { getThreadCore } = await import("../db")
@@ -5056,7 +5070,26 @@ export function registerModelHandlers(
           if (!isCurrentMutation()) return readCurrentPath()
           const ready = await prepareWorkspaceSelectionSandbox(selectedPath, parentWindow)
           if (!ready) return null
+          assertChatAttachmentWindow(event, getMainWindow)
           if (!isCurrentMutation()) return readCurrentPath()
+
+          let grantSuperseded = false
+          const grantResult = await recordDurableRendererApprovedDirectory(selectedPath, {
+            assertBeforeCommit: () => {
+              assertChatAttachmentWindow(event, getMainWindow)
+              if (!isCurrentMutation()) {
+                grantSuperseded = true
+                throw new Error("工作区选择已被新操作替代")
+              }
+            }
+          })
+          if (!grantResult.ok) {
+            if (grantSuperseded) return readCurrentPath()
+            throw new Error(grantResult.error)
+          }
+          assertChatAttachmentWindow(event, getMainWindow)
+          if (!isCurrentMutation()) return readCurrentPath()
+
           let watcherStart: Promise<"existing" | "started" | "failed" | "superseded"> | undefined
           let committed = false
           await workflowRunManager.withThreadTransitionLease(threadId, () =>
@@ -5082,9 +5115,11 @@ export function registerModelHandlers(
                 selectedPath
               )
               if (!isCurrentMutation()) return
+              assertChatAttachmentWindow(event, getMainWindow)
               mutateLatestThreadMetadata(threadId, (current) => {
                 bindThreadWorkspace(current, selectedPath)
               })
+              recentEpoch = ++recentWorkspaceSelectionEpoch
               watcherStart = startWatching(threadId, selectedPath)
               committed = true
             })
@@ -5092,6 +5127,7 @@ export function registerModelHandlers(
 
           if (!committed) return readCurrentPath()
           await watcherStart
+          assertChatAttachmentWindow(event, getMainWindow)
           const current = getThreadCore(threadId)
           assertThreadIncarnationCurrent(current, workspaceSelectIncarnation)
           const currentMetadata = parseThreadMetadata(current?.metadata)
@@ -5101,26 +5137,41 @@ export function registerModelHandlers(
             selectedPath
           )
           if (!publication.committed) return publication.currentWorkspacePath
-          await recordDurableRendererApprovedDirectory(selectedPath).catch((err) =>
-            console.warn("[Workspace] Failed to persist renderer directory grant:", err)
-          )
-          store.set("workspacePath", selectedPath)
+          if (recentEpoch > 0 && recentWorkspaceSelectionEpoch === recentEpoch) {
+            store.set("workspacePath", selectedPath)
+          }
           return selectedPath
         }
       } else {
         const ready = await prepareWorkspaceSelectionSandbox(selectedPath, parentWindow)
         if (!ready) return null
+        assertChatAttachmentWindow(event, getMainWindow)
         if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
           return store.get("workspacePath", null) as string | null
         }
+        let grantSuperseded = false
+        const grantResult = await recordDurableRendererApprovedDirectory(selectedPath, {
+          assertBeforeCommit: () => {
+            assertChatAttachmentWindow(event, getMainWindow)
+            if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
+              grantSuperseded = true
+              throw new Error("工作区选择已被新操作替代")
+            }
+          }
+        })
+        if (!grantResult.ok) {
+          if (grantSuperseded) {
+            return store.get("workspacePath", null) as string | null
+          }
+          throw new Error(grantResult.error)
+        }
+        assertChatAttachmentWindow(event, getMainWindow)
+        if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
+          return store.get("workspacePath", null) as string | null
+        }
+        store.set("workspacePath", selectedPath)
+        recentWorkspaceSelectionEpoch++
       }
-
-      // Thread-scoped selections publish their recent workspace immediately after
-      // watcher revalidation above. Only the legacy global path reaches here.
-      await recordDurableRendererApprovedDirectory(selectedPath).catch((err) =>
-        console.warn("[Workspace] Failed to persist renderer directory grant:", err)
-      )
-      store.set("workspacePath", selectedPath)
 
       return selectedPath
     } finally {
@@ -7126,10 +7177,13 @@ export function registerModelHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, filePaths: [] }
     }
-    for (const filePath of result.filePaths) {
+    const approvedPaths = result.filePaths.filter((filePath) =>
       authorizeRendererPickedFile(event.sender, filePath)
+    )
+    if (approvedPaths.length === 0) {
+      return { canceled: true, filePaths: [] }
     }
-    return { canceled: false, filePaths: result.filePaths }
+    return { canceled: false, filePaths: approvedPaths }
   })
 
   ipcMain.handle("file:select-prototype-zip", async (event) => {
@@ -7149,28 +7203,112 @@ export function registerModelHandlers(
     return { canceled: false, filePaths: result.filePaths }
   })
 
+  ipcMain.handle(
+    "file:reauthorize-path",
+    async (
+      event,
+      payload: { targetPath: string; kind: "file" | "directory"; defaultPath?: string }
+    ): Promise<{ success: boolean; canceled?: boolean; grantedPath?: string; error?: string }> => {
+      try {
+        const win = assertChatAttachmentWindow(event, getMainWindow)
+        if (
+          !payload ||
+          typeof payload.targetPath !== "string" ||
+          !payload.targetPath.trim() ||
+          !path.isAbsolute(payload.targetPath) ||
+          (payload.kind !== "file" && payload.kind !== "directory")
+        ) {
+          return { success: false, error: "待授权文件路径无效" }
+        }
+        const targetPath = path.resolve(payload.targetPath)
+        const preferredCandidate =
+          typeof payload.defaultPath === "string" &&
+          payload.defaultPath.trim() &&
+          path.isAbsolute(payload.defaultPath)
+            ? path.resolve(payload.defaultPath)
+            : payload.kind === "file"
+              ? path.dirname(targetPath)
+              : targetPath
+        let defaultPath: string | undefined
+        for (const probe of [preferredCandidate, path.dirname(targetPath)]) {
+          try {
+            await fs.access(probe)
+            defaultPath = probe
+            break
+          } catch {
+            // Try fallback parent directory when target path cannot be accessed directly.
+          }
+        }
+        const result = await dialog.showOpenDialog(win, {
+          properties: [payload.kind === "file" ? "openFile" : "openDirectory"],
+          title: payload.kind === "file" ? "重新授权读取文件" : "重新授权读取工作区文件夹",
+          message:
+            payload.kind === "file"
+              ? `请选择原文件「${path.basename(targetPath)}」以恢复本地预览授权`
+              : "请选择包含目标文件的工作区文件夹以恢复本地读取授权",
+          defaultPath
+        })
+        assertChatAttachmentWindow(event, getMainWindow)
+        if (result.canceled || result.filePaths.length === 0) {
+          return { success: true, canceled: true }
+        }
+        const pickedPath = result.filePaths[0]
+        if (!(await doesPickedPathCoverTarget(pickedPath, targetPath, payload.kind))) {
+          return {
+            success: false,
+            error:
+              payload.kind === "file"
+                ? "所选文件与待授权文件位置不一致，请重新选择原文件"
+                : "所选文件夹未包含目标文件，请重新选择对应工作区文件夹"
+          }
+        }
+        const grantResult =
+          payload.kind === "file"
+            ? await recordDurableRendererApprovedFile(pickedPath, {
+                assertBeforeCommit: () => {
+                  assertChatAttachmentWindow(event, getMainWindow)
+                }
+              })
+            : await recordDurableRendererApprovedDirectory(pickedPath, {
+                assertBeforeCommit: () => {
+                  assertChatAttachmentWindow(event, getMainWindow)
+                }
+              })
+        if (!grantResult.ok) {
+          return { success: false, error: grantResult.error }
+        }
+        assertChatAttachmentWindow(event, getMainWindow)
+        return { success: true, grantedPath: grantResult.path }
+      } catch (e) {
+        return { success: false, error: e instanceof Error ? e.message : "重新授权失败" }
+      }
+    }
+  )
+
   async function collectAuthorizedRendererFileScopes(): Promise<{
-    roots: string[]
-    files: string[]
+    fixedRoots: string[]
+    durableDirectories: DurableDirectoryGrant[]
+    durableFiles: DurableFileGrant[]
   }> {
     const openworkDir = getOpenworkDir()
-    const roots = new Set<string>([
+    const fixedRoots = [
       path.join(app.getPath("userData"), ".cmb-design"),
       path.join(openworkDir, "design-template-packages"),
       path.join(openworkDir, "design-system-library"),
       path.join(openworkDir, "design-market-local"),
       path.join(openworkDir, "requirements"),
       path.join(openworkDir, "designworkbench", "requirements")
-    ])
-    const files = new Set<string>()
+    ]
+    let durableDirectories: DurableDirectoryGrant[] = []
+    let durableFiles: DurableFileGrant[] = []
     try {
       const durableGrants = await getDurableRendererFileGrants()
-      for (const root of durableGrants.roots) roots.add(root)
-      for (const file of durableGrants.files) files.add(file)
+      durableDirectories = durableGrants.directories
+      durableFiles = durableGrants.files
     } catch {
       // Keep fixed app-managed roots when durable picker grants cannot be read.
     }
-    return { roots: [...roots], files: [...files] }
+    return { fixedRoots, durableDirectories, durableFiles }
   }
 
   // Read any file as plain UTF-8 text (for code context)
@@ -7179,7 +7317,13 @@ export function registerModelHandlers(
     async (
       event,
       filePath: string
-    ): Promise<{ success: boolean; filename?: string; content?: string; error?: string }> => {
+    ): Promise<{
+      success: boolean
+      filename?: string
+      content?: string
+      error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+    }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
         const scopes = await collectAuthorizedRendererFileScopes()
@@ -7187,15 +7331,24 @@ export function registerModelHandlers(
           senderId: event.sender.id,
           filePath,
           maxBytes: 5 * 1024 * 1024,
-          authorizedRoots: scopes.roots,
-          authorizedFiles: scopes.files
+          authorizedRoots: scopes.fixedRoots,
+          durableDirectoryGrants: scopes.durableDirectories,
+          durableFileGrants: scopes.durableFiles
         })
+        assertChatAttachmentWindow(event, getMainWindow)
         return {
           success: true,
           filename: path.basename(resolvedPath),
           content: buffer.toString("utf-8")
         }
       } catch (e) {
+        if (e instanceof RendererFileAccessDeniedError) {
+          return {
+            success: false,
+            error: e.message,
+            errorCode: e.reason === "protected" ? "PROTECTED" : "ACCESS_DENIED"
+          }
+        }
         if (
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
@@ -7212,7 +7365,14 @@ export function registerModelHandlers(
     async (
       event,
       filePath: string
-    ): Promise<{ success: boolean; filename?: string; dataUrl?: string; size?: number; error?: string }> => {
+    ): Promise<{
+      success: boolean
+      filename?: string
+      dataUrl?: string
+      size?: number
+      error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+    }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
         const scopes = await collectAuthorizedRendererFileScopes()
@@ -7220,9 +7380,11 @@ export function registerModelHandlers(
           senderId: event.sender.id,
           filePath,
           maxBytes: MAX_INLINE_DATA_URL_FILE_SIZE,
-          authorizedRoots: scopes.roots,
-          authorizedFiles: scopes.files
+          authorizedRoots: scopes.fixedRoots,
+          durableDirectoryGrants: scopes.durableDirectories,
+          durableFileGrants: scopes.durableFiles
         })
+        assertChatAttachmentWindow(event, getMainWindow)
         const mimeType = getDataUrlMimeType(resolvedPath)
         return {
           success: true,
@@ -7231,6 +7393,13 @@ export function registerModelHandlers(
           size
         }
       } catch (e) {
+        if (e instanceof RendererFileAccessDeniedError) {
+          return {
+            success: false,
+            error: e.message,
+            errorCode: e.reason === "protected" ? "PROTECTED" : "ACCESS_DENIED"
+          }
+        }
         if (
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")

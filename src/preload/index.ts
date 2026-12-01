@@ -2382,10 +2382,21 @@ const api = {
       ipcRenderer.invoke("file:select-code"),
     selectPrototypeZip: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
       ipcRenderer.invoke("file:select-prototype-zip"),
+    reauthorizePath: (payload: {
+      targetPath: string
+      kind: "file" | "directory"
+      defaultPath?: string
+    }): Promise<{ success: boolean; canceled?: boolean; grantedPath?: string; error?: string }> =>
+      ipcRenderer.invoke("file:reauthorize-path", payload),
     readText: (
       filePath: string
-    ): Promise<{ success: boolean; filename?: string; content?: string; error?: string }> =>
-      ipcRenderer.invoke("file:read-text", filePath),
+    ): Promise<{
+      success: boolean
+      filename?: string
+      content?: string
+      error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+    }> => ipcRenderer.invoke("file:read-text", filePath),
     readDataUrl: (
       filePath: string
     ): Promise<{
@@ -2394,6 +2405,7 @@ const api = {
       dataUrl?: string
       size?: number
       error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
     }> => ipcRenderer.invoke("file:read-data-url", filePath)
   },
   marketSkillShortcut: {

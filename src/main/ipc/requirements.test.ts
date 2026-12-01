@@ -5,7 +5,9 @@ import {
   promises as fsPromises,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync
 } from "fs"
 import { tmpdir } from "os"
@@ -1175,11 +1177,18 @@ describe("requirement source preview", () => {
     })
 
     const grants = await getDurableRendererFileGrants()
-    expect(grants.files).toContain(resolve(pickedHtml))
-    expect(grants.roots).toContain(resolve(pickedWorkDir, "requirements"))
-    expect(grants.files).not.toContain(resolve(unpickedSecret))
-    expect(grants.roots).not.toContain(resolve(unpickedDir))
-    expect(grants.roots).not.toContain(resolve(created.requirement.requirementPath))
+    expect(grants.files.map((item) => item.path)).toContain(realpathSync(pickedHtml))
+    expect(
+      grants.directories.some(
+        (item) =>
+          item.path === realpathSync(pickedWorkDir) && item.subpath === "requirements"
+      )
+    ).toBe(true)
+    expect(grants.files.map((item) => item.path)).not.toContain(realpathSync(unpickedSecret))
+    expect(grants.directories.map((item) => item.path)).not.toContain(realpathSync(unpickedDir))
+    expect(grants.directories.map((item) => item.path)).not.toContain(
+      realpathSync(created.requirement.requirementPath)
+    )
 
     // Fresh senderId with no in-memory session grant can still read natively imported HTML.
     const freshSenderId = 88_001
@@ -1187,8 +1196,9 @@ describe("requirement source preview", () => {
       senderId: freshSenderId,
       filePath: pickedHtml,
       maxBytes: 1024 * 1024,
-      authorizedRoots: grants.roots,
-      authorizedFiles: grants.files
+      authorizedRoots: [],
+      durableDirectoryGrants: grants.directories,
+      durableFileGrants: grants.files
     })
     expect(allowedHtml.buffer.toString("utf-8")).toContain("Picked Preview")
 
@@ -1198,11 +1208,95 @@ describe("requirement source preview", () => {
         senderId: freshSenderId,
         filePath: unpickedSecret,
         maxBytes: 1024 * 1024,
-        authorizedRoots: grants.roots,
-        authorizedFiles: grants.files
+        authorizedRoots: [],
+        durableDirectoryGrants: grants.directories,
+        durableFileGrants: grants.files
       })
     ).rejects.toThrow(/Access denied/)
 
     await remove(null, created.requirement.reqId)
+  })
+
+  it("enforces trusted main-window lifecycle and fails honestly on symlink/invalid grant writes", async () => {
+    const trustedHandlers = new Map<string, Handler>()
+    const mainFrame = { url: "file:///app/index.html" }
+    const senderListeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const mockSender = {
+      id: 4242,
+      isDestroyed: () => false,
+      mainFrame,
+      getURL: () => "file:///app/index.html",
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = senderListeners.get(event) ?? []
+        list.push(listener)
+        senderListeners.set(event, list)
+      }
+    }
+    const mockWindow = {
+      isDestroyed: () => false,
+      webContents: mockSender
+    }
+
+    const { trackChatDocumentNavigation } = await import("./chat-attachment-window")
+    trackChatDocumentNavigation(mockSender as never)
+    requirements.registerRequirementHandlers(
+      { handle: (channel: string, handler: Handler) => trustedHandlers.set(channel, handler) } as never,
+      () => mockWindow as never
+    )
+
+    const importHtml = trustedHandlers.get("requirements:import-html")!
+    const selectWorkDir = trustedHandlers.get("requirements:select-work-dir")!
+    const getWorkDir = trustedHandlers.get("requirements:get-work-dir")!
+    const makeValidEvent = () => ({ sender: mockWindow.webContents, senderFrame: mainFrame })
+
+    // 1. Subframe / non-main-window sender is rejected before dialog opens.
+    openDialog.mockClear()
+    const badFrameResult = (await importHtml(
+      { sender: mockWindow.webContents, senderFrame: { url: "https://evil.test" } },
+      { requirementId: "req-untrusted", title: "恶意iframe" }
+    )) as { success: boolean; error?: string }
+    expect(badFrameResult.success).toBe(false)
+    expect(openDialog).not.toHaveBeenCalled()
+
+    // 2. Navigation while dialog is open invalidates the grant commit and preserves lastWorkDir.
+    const workDirBeforeNav = (await getWorkDir(makeValidEvent())) as string | null
+    const navWorkDir = join(tempHome, "nav-work-dir")
+    mkdirSync(navWorkDir, { recursive: true })
+    openDialog.mockImplementationOnce(async () => {
+      for (const listener of senderListeners.get("did-start-navigation") ?? []) {
+        listener({ isMainFrame: true, isSameDocument: false })
+      }
+      return { canceled: false, filePaths: [navWorkDir] }
+    })
+    const navSelectResult = (await selectWorkDir(makeValidEvent())) as {
+      success: boolean
+      error?: string
+    }
+    expect(navSelectResult.success).toBe(false)
+    expect(await getWorkDir(makeValidEvent())).toBe(workDirBeforeNav)
+
+    // 3. Picking a symlinked HTML fails honestly without recording any grant.
+    const realTarget = join(tempHome, "real-html-target.html")
+    const linkHtml = join(tempHome, "symlink-proto.html")
+    writeFileSync(realTarget, "<p>target</p>", "utf-8")
+    symlinkSync(realTarget, linkHtml)
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [linkHtml] })
+    const symlinkImport = (await importHtml(makeValidEvent(), {
+      requirementId: "req-symlink",
+      title: "软链接"
+    })) as { success: boolean; error?: string }
+    expect(symlinkImport.success).toBe(false)
+    expect(symlinkImport.error).toContain("软链接")
+
+    // 4. Picking a directory whose `requirements` subdir is a symlink fails without updating lastWorkDir.
+    const outsideReqs = join(tempHome, "outside-reqs")
+    mkdirSync(outsideReqs, { recursive: true })
+    const badWorkDir = join(tempHome, "symlinked-req-workdir")
+    mkdirSync(badWorkDir, { recursive: true })
+    symlinkSync(outsideReqs, join(badWorkDir, "requirements"))
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [badWorkDir] })
+    const badSelect = (await selectWorkDir(makeValidEvent())) as { success: boolean; error?: string }
+    expect(badSelect.success).toBe(false)
+    expect(await getWorkDir(makeValidEvent())).toBe(workDirBeforeNav)
   })
 })

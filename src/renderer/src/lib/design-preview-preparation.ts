@@ -8,17 +8,31 @@ interface Preparation {
   worker: Worker | null
   promise: Promise<string>
   html?: string
+  hadAccessDenied?: boolean
   cancel: () => void
 }
 const entries = new Set<Preparation>()
 let active: Preparation | undefined
 let latest: Preparation | undefined
 
-export function prepareDesignPreview(html: string, path = "", reuseCaptureResources = false): Promise<string> {
-  const cached = [...entries].find((entry) => entry.source === html && entry.path === path)
+export function prepareDesignPreview(
+  html: string,
+  path = "",
+  reuseCaptureResources = false,
+  options?: { onAccessDenied?: (deniedPath: string) => void }
+): Promise<string> {
+  const cached = [...entries].find(
+    (entry) => entry.source === html && entry.path === path && !entry.hadAccessDenied
+  )
   if (cached) {
     latest = cached
     return cached.promise
+  }
+  for (const existing of [...entries]) {
+    if (existing.source === html && existing.path === path && existing.hadAccessDenied) {
+      existing.cancel()
+      entries.delete(existing)
+    }
   }
   // Keep the displayed document alive until its replacement has loaded.
   for (const entry of entries)
@@ -70,10 +84,18 @@ export function prepareDesignPreview(html: string, path = "", reuseCaptureResour
               resources,
               readTextFile: async (file) => {
                 const r = await window.api.file.readText(file)
+                if (!r.success && r.errorCode === "ACCESS_DENIED") {
+                  entry.hadAccessDenied = true
+                  options?.onAccessDenied?.(file)
+                }
                 return r.success ? (r.content ?? null) : null
               },
               readDataUrlFile: async (file) => {
                 const r = await window.api.file.readDataUrl(file)
+                if (!r.success && r.errorCode === "ACCESS_DENIED") {
+                  entry.hadAccessDenied = true
+                  options?.onAccessDenied?.(file)
+                }
                 return r.success ? (r.dataUrl ?? null) : null
               }
             })
@@ -92,6 +114,18 @@ export function prepareDesignPreview(html: string, path = "", reuseCaptureResour
   entries.add(entry)
   latest = entry
   return entry.promise
+}
+
+export function invalidatePreparedDesignPreview(targetPath?: string): void {
+  for (const entry of [...entries]) {
+    if (targetPath !== undefined && entry.path !== targetPath && !entry.hadAccessDenied) {
+      continue
+    }
+    entry.cancel()
+    entries.delete(entry)
+    if (active === entry) active = undefined
+    if (latest === entry) latest = undefined
+  }
 }
 
 export function commitPreparedDesignPreview(html: string): void {

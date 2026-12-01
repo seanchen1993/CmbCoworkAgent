@@ -35,6 +35,8 @@ interface Props {
   onVisible: (runId: string, revision: number, html?: string) => void
   assetPreview?: DesignAssetPreviewTicket | null
   onAssetResync?: () => void
+  reauthNonce?: number
+  onAccessDenied?: (deniedPath: string) => void
 }
 
 function createFrameLoad(html: string, draft?: DesignDraftPreview | null, artifactRevision = 0) {
@@ -52,6 +54,8 @@ export function DesignPreviewFrame(props: Props) {
   const assetPreview = props.assetPreview ?? null
   const draftPath = assetPreview ? undefined : props.draft?.draftPath
   const sourceHtml = props.html
+  const onAccessDeniedRef = useRef(props.onAccessDenied)
+  onAccessDeniedRef.current = props.onAccessDenied
   const owners = useRef(new Map<string, DesignPreviewResources>())
   useEffect(() => () => { for (const resource of owners.current.values()) resource.dispose(); owners.current.clear() }, [])
   const [prepared, setPrepared] = useState<{ source: string; path: string; html: string } | null>(
@@ -67,10 +71,16 @@ export function DesignPreviewFrame(props: Props) {
       htmlPath: draftPath,
       readTextFile: async (path) => {
         const result = await window.api.file.readText(path)
+        if (!cancelled && !result.success && result.errorCode === "ACCESS_DENIED") {
+          onAccessDeniedRef.current?.(path)
+        }
         return result.success ? (result.content ?? null) : null
       },
       readDataUrlFile: async (path) => {
         const result = await window.api.file.readDataUrl(path)
+        if (!cancelled && !result.success && result.errorCode === "ACCESS_DENIED") {
+          onAccessDeniedRef.current?.(path)
+        }
         return result.success ? (result.dataUrl ?? null) : null
       }
     })
@@ -82,7 +92,7 @@ export function DesignPreviewFrame(props: Props) {
     return () => {
       cancelled = true
     }
-  }, [sourceHtml, draftPath, assetPreview])
+  }, [sourceHtml, draftPath, assetPreview, props.reauthNonce, props.scopeId])
 
   if (assetPreview) {
     const assetKey = `${props.scopeId}:asset:${assetPreview.token}:${props.draft ? `draft:${props.draft.runId}` : "final"}`

@@ -223,11 +223,13 @@ function WorkerSplitHandle({ onDrag }: WorkerSplitHandleProps): React.JSX.Elemen
 function AnimatedThreadSidebar({
   hidden,
   activeChatSidebar = false,
+  sidebarMode,
   width,
   onResize
 }: {
   hidden: boolean
   activeChatSidebar?: boolean
+  sidebarMode?: "chat" | "project"
   width: number
   onResize: (totalDelta: number) => void
 }): React.JSX.Element {
@@ -235,13 +237,14 @@ function AnimatedThreadSidebar({
     <div
       data-app-route-control
       aria-hidden={hidden}
+      inert={hidden}
       className={`flex shrink-0 overflow-hidden transition-[width,opacity] duration-300 ease-out ${
         hidden ? "pointer-events-none opacity-0" : "opacity-100"
       }`}
       style={{ width: hidden ? 0 : width + LEFT_RESIZE_HANDLE_WIDTH }}
     >
       <div style={{ width }} className="shrink-0">
-        <ThreadSidebar activeChatSidebar={activeChatSidebar && !hidden} />
+        <ThreadSidebar activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} />
       </div>
       <ResizeHandle onDrag={onResize} />
     </div>
@@ -1322,6 +1325,7 @@ function App(): React.JSX.Element {
                 {renderedMainView !== "bots" && !sidebarCollapsed && !isAgentFocusActive && (
                   <AnimatedThreadSidebar
                     hidden={browserFullscreen}
+                    sidebarMode="chat"
                     activeChatSidebar={renderedMainView === "thread" && !showCustomizeView}
                     width={leftWidth}
                     onResize={handleLeftResize}
@@ -1501,7 +1505,7 @@ function App(): React.JSX.Element {
                       style={{ width: leftWidth }}
                       className="relative z-[60] shrink-0"
                     >
-                      <ThreadSidebar />
+                      <ThreadSidebar sidebarMode="chat" />
                     </div>
                     <ResizeHandle onDrag={handleLeftResize} />
                   </>
@@ -1527,19 +1531,12 @@ function App(): React.JSX.Element {
                 className="relative flex flex-1 overflow-hidden bg-grid-subtle"
               >
                 {!sidebarCollapsed && !isHarnessAgentFocusActive && (
-                  <>
-                    <div
-                      id="harness-sidebar-portal"
-                      data-app-route-control
-                      style={{ width: leftWidth }}
-                      className={
-                        browserFullscreen
-                          ? "hidden"
-                          : "relative z-[60] flex h-full min-h-0 shrink-0 flex-col"
-                      }
-                    />
-                    {!browserFullscreen && <ResizeHandle onDrag={handleLeftResize} />}
-                  </>
+                  <AnimatedThreadSidebar
+                    hidden={browserFullscreen}
+                    sidebarMode="project"
+                    width={leftWidth}
+                    onResize={handleLeftResize}
+                  />
                 )}
                 <main
                   ref={isHarnessAgentFocusActive ? undefined : rightPanelMainRef}
@@ -1643,7 +1640,7 @@ function App(): React.JSX.Element {
                       style={{ width: leftWidth }}
                       className="relative z-[60] shrink-0"
                     >
-                      <ThreadSidebar />
+                      <ThreadSidebar sidebarMode="chat" />
                     </div>
                     <ResizeHandle onDrag={handleLeftResize} />
                   </>

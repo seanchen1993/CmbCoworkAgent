@@ -30,8 +30,25 @@ type CreateRequirementSession = (
 ) => string
 
 // 将功能 PRD 转换为设计模式原有的附件结构，复用既有附件展示与上下文同步流程。
-async function readRequirementAttachment(filePath: string): Promise<FileAttachment> {
-  const result = await window.api.file.readText(filePath)
+async function readRequirementAttachment(
+  filePath: string,
+  defaultDirectoryPath?: string
+): Promise<FileAttachment> {
+  let result = await window.api.file.readText(filePath)
+  if (!result.success && result.errorCode === "ACCESS_DENIED") {
+    const reauth = await window.api.file.reauthorizePath({
+      targetPath: filePath,
+      kind: "directory",
+      defaultPath: defaultDirectoryPath
+    })
+    if (reauth.canceled) {
+      throw new Error("已取消目录授权，暂时无法读取需求文档")
+    }
+    if (!reauth.success) {
+      throw new Error(reauth.error || "重新授权需求目录失败")
+    }
+    result = await window.api.file.readText(filePath)
+  }
   if (!result.success || result.content == null) {
     throw new Error(result.error || "读取需求文档失败")
   }
@@ -44,6 +61,17 @@ async function readRequirementAttachment(filePath: string): Promise<FileAttachme
     size: new TextEncoder().encode(result.content).byteLength,
     truncated: result.content.length > REQUIREMENT_ATTACHMENT_MAX_CHARS
   }
+}
+
+async function readRequirementAttachmentsSequentially(
+  filePaths: readonly string[],
+  defaultDirectoryPath?: string
+): Promise<FileAttachment[]> {
+  const attachments: FileAttachment[] = []
+  for (const filePath of filePaths) {
+    attachments.push(await readRequirementAttachment(filePath, defaultDirectoryPath))
+  }
+  return attachments
 }
 
 function createSpaceRequirementAttachment(entry: RequirementDesignEntry): FileAttachment {
@@ -118,8 +146,9 @@ export function useRequirementDesignEntry({
             const requirementAttachments =
               entry.source === "space"
                 ? [createSpaceRequirementAttachment(entry)]
-                : await Promise.all(
-                    getRequirementDesignFilePaths(entry).map(readRequirementAttachment)
+                : await readRequirementAttachmentsSequentially(
+                    getRequirementDesignFilePaths(entry),
+                    entry.workspacePath
                   )
             const sessionId = createSession(
               { title: entry.functionName?.trim() || "需求原型" },

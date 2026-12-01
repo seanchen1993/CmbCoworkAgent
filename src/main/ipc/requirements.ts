@@ -4,8 +4,8 @@ import path from "path"
 import { randomUUID } from "crypto"
 import mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
+import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import {
-  authorizeRendererPickedFile,
   recordDurableRendererApprovedDirectory,
   recordDurableRendererApprovedFile
 } from "../services/renderer-file-read-auth"
@@ -675,21 +675,53 @@ async function resolveRequirementWorkDir(workDir: unknown): Promise<string> {
   return resolvedPath
 }
 
-async function selectRequirementWorkDir(): Promise<string | null> {
+function requireTrustedRequirementWindow(
+  event: Electron.IpcMainInvokeEvent | null | undefined,
+  getMainWindow?: () => BrowserWindow | null
+): BrowserWindow | null {
+  if (getMainWindow) {
+    if (!event) throw new Error("无效的窗口请求")
+    return assertChatAttachmentWindow(event, getMainWindow)
+  }
+  const sender = event?.sender
+  if (sender && (event?.senderFrame !== sender.mainFrame || sender.isDestroyed?.())) {
+    throw new Error("无效的窗口请求")
+  }
+  return sender && typeof BrowserWindow.fromWebContents === "function"
+    ? BrowserWindow.fromWebContents(sender)
+    : null
+}
+
+async function selectRequirementWorkDir(
+  event?: Electron.IpcMainInvokeEvent | null,
+  getMainWindow?: () => BrowserWindow | null
+): Promise<string | null> {
+  const ownerWindow = requireTrustedRequirementWindow(event, getMainWindow)
   const lastWorkDir = await getLastRequirementWorkDir()
-  const result = await dialog.showOpenDialog({
-    properties: ["openDirectory", "createDirectory"],
+  const dialogOptions = {
+    properties: ["openDirectory", "createDirectory"] as Array<"openDirectory" | "createDirectory">,
     title: "选择需求工作目录",
     message: "每个需求会在此目录的 requirements 文件夹中独立归档",
     ...(lastWorkDir ? { defaultPath: lastWorkDir } : {})
-  })
+  }
+  const result = ownerWindow
+    ? await dialog.showOpenDialog(ownerWindow, dialogOptions)
+    : await dialog.showOpenDialog(dialogOptions)
+  requireTrustedRequirementWindow(event, getMainWindow)
   if (result.canceled || result.filePaths.length === 0) return null
 
   const workDir = await resolveRequirementWorkDir(result.filePaths[0])
+  const grantResult = await recordDurableRendererApprovedDirectory(workDir, {
+    subpath: REQUIREMENTS_DIRNAME,
+    assertBeforeCommit: () => {
+      requireTrustedRequirementWindow(event, getMainWindow)
+    }
+  })
+  if (!grantResult.ok) {
+    throw new Error(grantResult.error)
+  }
+  requireTrustedRequirementWindow(event, getMainWindow)
   await saveLastRequirementWorkDir(workDir)
-  await recordDurableRendererApprovedDirectory(path.join(workDir, REQUIREMENTS_DIRNAME)).catch(
-    (error) => console.warn("[Requirements] Failed to persist requirement workDir grant:", error)
-  )
   return workDir
 }
 
@@ -1517,7 +1549,10 @@ function ensureWorkspaceChild(workspacePath: string, childPath: string): string 
   return resolvedChild
 }
 
-export function registerRequirementHandlers(ipcMain: IpcMain): void {
+export function registerRequirementHandlers(
+  ipcMain: IpcMain,
+  getMainWindow?: () => BrowserWindow | null
+): void {
   ipcMain.handle("requirements:list", async () => listRequirements())
   ipcMain.handle("requirements:get-token", async () => {
     try {
@@ -1543,17 +1578,7 @@ export function registerRequirementHandlers(ipcMain: IpcMain): void {
     "requirements:import-html",
     async (event, _payload: { requirementId: string; title: string }) => {
       try {
-        const sender = event?.sender
-        if (
-          sender &&
-          (event.senderFrame !== sender.mainFrame || sender.isDestroyed?.())
-        ) {
-          throw new Error("无效的窗口请求")
-        }
-        const ownerWindow =
-          sender && typeof BrowserWindow.fromWebContents === "function"
-            ? BrowserWindow.fromWebContents(sender)
-            : null
+        const ownerWindow = requireTrustedRequirementWindow(event, getMainWindow)
         const dialogOptions = {
           properties: ["openFile"] as Array<"openFile">,
           title: "上传本地 HTML 原型",
@@ -1562,17 +1587,21 @@ export function registerRequirementHandlers(ipcMain: IpcMain): void {
         const picked = ownerWindow
           ? await dialog.showOpenDialog(ownerWindow, dialogOptions)
           : await dialog.showOpenDialog(dialogOptions)
+        requireTrustedRequirementWindow(event, getMainWindow)
         if (picked.canceled || !picked.filePaths[0]) return { success: true, canceled: true }
         const source = picked.filePaths[0]
         const stats = await fs.stat(source)
         if (!stats.isFile()) throw new Error("所选 HTML 文件无效")
         if (stats.size > MAX_TEXT_BYTES) throw new Error("HTML 文件超过 5MB 限制")
-        await recordDurableRendererApprovedFile(source).catch((error) =>
-          console.warn("[Requirements] Failed to persist imported HTML grant:", error)
-        )
-        if (sender && !sender.isDestroyed?.()) {
-          authorizeRendererPickedFile(sender, source)
+        const grantResult = await recordDurableRendererApprovedFile(source, {
+          assertBeforeCommit: () => {
+            requireTrustedRequirementWindow(event, getMainWindow)
+          }
+        })
+        if (!grantResult.ok) {
+          throw new Error(grantResult.error)
         }
+        requireTrustedRequirementWindow(event, getMainWindow)
         return { success: true, htmlFile: source }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : "上传 HTML 失败" }
@@ -1611,9 +1640,9 @@ export function registerRequirementHandlers(ipcMain: IpcMain): void {
       }
     }
   )
-  ipcMain.handle("requirements:select-work-dir", async () => {
+  ipcMain.handle("requirements:select-work-dir", async (event) => {
     try {
-      return { success: true, workDir: await selectRequirementWorkDir() }
+      return { success: true, workDir: await selectRequirementWorkDir(event, getMainWindow) }
     } catch (error) {
       return {
         success: false,

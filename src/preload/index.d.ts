@@ -1899,15 +1899,27 @@ interface CustomAPI {
     supportedExtensions: () => Promise<string[]>
     selectCode: () => Promise<{ canceled: boolean; filePaths: string[] }>
     selectPrototypeZip: () => Promise<{ canceled: boolean; filePaths: string[] }>
+    reauthorizePath: (payload: {
+      targetPath: string
+      kind: "file" | "directory"
+      defaultPath?: string
+    }) => Promise<{ success: boolean; canceled?: boolean; grantedPath?: string; error?: string }>
     readText: (
       filePath: string
-    ) => Promise<{ success: boolean; filename?: string; content?: string; error?: string }>
+    ) => Promise<{
+      success: boolean
+      filename?: string
+      content?: string
+      error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+    }>
     readDataUrl: (filePath: string) => Promise<{
       success: boolean
       filename?: string
       dataUrl?: string
       size?: number
       error?: string
+      errorCode?: "ACCESS_DENIED" | "PROTECTED"
     }>
   }
   marketSkillShortcut: {

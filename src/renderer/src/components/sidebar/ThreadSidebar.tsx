@@ -944,8 +944,9 @@ const ThreadProjectHeader = memo(function ThreadProjectHeader({
 
 // Settings visibility only changes the footer button, not the task list.
 export const ThreadSidebar = memo(function ThreadSidebar({
-  activeChatSidebar = false
-}: { activeChatSidebar?: boolean }): React.JSX.Element {
+  activeChatSidebar = false,
+  sidebarMode
+}: { activeChatSidebar?: boolean; sidebarMode?: SidebarTab }): React.JSX.Element {
   const {
     threads,
     currentThreadId,
@@ -1074,7 +1075,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const threadStateSummariesRef = useRef(threadStateSummaries)
   threadStateSummariesRef.current = threadStateSummaries
   const activeSidebarTab: SidebarTab =
-    showHarnessBoardView || mainView === "harness" ? "project" : "chat"
+    sidebarMode ?? (showHarnessBoardView || mainView === "harness" ? "project" : "chat")
   const persistUnread = useCallback((ids: Set<string>) => {
     localStorage.setItem("threads:unreadIds", JSON.stringify([...ids]))
   }, [])

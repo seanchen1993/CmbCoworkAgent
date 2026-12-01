@@ -2487,6 +2487,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const chatThreadId = resolveChatThreadId(get().threads, restored)
       set({
         showHarnessBoardView: false,
+        showDesignView: false,
         mainView: "thread",
         currentThreadId: chatThreadId,
         previousThreadId: null
@@ -2560,6 +2561,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (view === "scheduled" || view === "market" || view === "design-market" || view === "bots") {
       set({
         mainView: view,
+        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
