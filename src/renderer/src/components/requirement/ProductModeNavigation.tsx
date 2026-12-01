@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils"
-import { Check, ChevronDown, Search, Sparkles } from "lucide-react"
+import { ArrowUpRight, BookOpen, Check, ChevronDown, Search, Sparkles } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useRequirementStore } from "./requirement-store"
@@ -9,6 +9,8 @@ import {
   readStoredRequirementPersona,
   REQUIREMENT_PERSONA_CHANGED_EVENT
 } from "./requirement-persona"
+
+const REQUIREMENT_GUIDE_URL = import.meta.env.VITE_REQUIREMENT_GUIDE_URL?.trim()
 
 export function ProductModeNavigation({
   activeTab,
@@ -152,6 +154,21 @@ export function ProductModeNavigation({
             <Sparkles className="requirement-quick-start-icon size-3.5" />
             快速开始一个新任务
           </Button>
+          {REQUIREMENT_GUIDE_URL ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void window.electron.openExternal(REQUIREMENT_GUIDE_URL)}
+              className="group h-8 gap-1.5 rounded-lg border-amber-300/60 bg-gradient-to-r from-amber-50 to-orange-50/70 px-2.5 text-xs font-medium text-amber-900 shadow-sm transition-all hover:border-amber-400 hover:from-amber-100 hover:to-orange-100 hover:text-amber-950 hover:shadow-md dark:border-amber-500/30 dark:from-amber-500/10 dark:to-orange-500/10 dark:text-amber-200 dark:hover:border-amber-400/50 dark:hover:from-amber-500/20 dark:hover:to-orange-500/20"
+            >
+              <span className="flex size-5 items-center justify-center rounded-md bg-amber-200/70 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200">
+                <BookOpen className="size-3" />
+              </span>
+              操作指引与案例
+              <ArrowUpRight className="size-3 text-amber-600/70 transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 dark:text-amber-300/70" />
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>
