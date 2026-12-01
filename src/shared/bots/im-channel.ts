@@ -24,8 +24,10 @@ export type BotGroupContextSelection =
   | {
       mode: "copy_private_history" | "copy_tasks"
       workIds: string[]
-      /** Set when tasks are selected in the new picker. Older saved commands retain their original file scope. */
+      /** Previous clients requested a directory snapshot. Preserve that choice on retry. */
       includeTaskWorkspaces?: true
+      /** The group task uses the original user-selected directory, with its own execution identity. */
+      useOriginalTaskWorkspaces?: true
       /** An independent opt-in to the private Bot's full workspace. */
       includeWorkspaceFiles?: true
     }

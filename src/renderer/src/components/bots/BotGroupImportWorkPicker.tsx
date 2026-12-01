@@ -104,9 +104,9 @@ export function BotGroupImportWorkPicker({
         </div>}
       </div>
       <div className="bot-im-work-picker">
-        <p className="bot-im-connect-hint">{legacyTaskRetry ? "这条旧指令会带入任务记录和已交付附件。" : <>
+        <p className="bot-im-connect-hint">{legacyTaskRetry ? "重试会沿用这条旧指令生成时选择的文件范围。" : <>
           {presetHint}
-          专用工作目录随任务复制。{!includePrivateWorkspace && selected.length > 0 && "共用私聊工作区的任务只带入已交付附件。"}
+          有专用目录的任务直接使用原文件夹。{!includePrivateWorkspace && selected.length > 0 && "共用私聊工作区的任务只带入已交付附件。"}
         </>}</p>
         {!selectedView && <label className="bot-im-picker-search">
           <Search size={14} aria-hidden="true" />

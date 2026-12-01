@@ -33,6 +33,8 @@ import {
 import { botHistoryInputProjection } from "./history-input-projection"
 import { localWorkConversationRef } from "./conversation-link-validation"
 import type { ThreadIncarnationRow } from "../services/thread-incarnation"
+import { relative } from "node:path"
+import { groupTaskExternalDirectory } from "./paths"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import type { FileAttachment } from "../../shared/file-attachment"
 import type {
@@ -94,7 +96,7 @@ import type { BackgroundCommandLifecycle } from "../agent/background-command-lif
 import type { UserInputRequest, UserInputResponse } from "../types"
 import { botProjectIds, parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
-import type { BotImBinding } from "../../shared/bots/im-channel"
+import type { BotGroupContextSelection, BotImBinding } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
 import { workTitleCandidates } from "./work-recall"
@@ -1543,9 +1545,11 @@ export class LocalBotHost {
   async preparePrivateHistory(bot: BotDefinition) {
     await this.runtime.preparePrivateHistory?.(bot)
   }
-  groupChatCopy(bot: BotDefinition, workIds: string[], captureDirectories = false) {
+  groupChatCopy(bot: BotDefinition, selection: Extract<BotGroupContextSelection, { workIds: string[] }>) {
+    const directories = selection.useOriginalTaskWorkspaces ? "reference"
+      : selection.includeTaskWorkspaces || selection.includeWorkspaceFiles ? "snapshot" : "deliverables"
     return {
-      works: workIds.map(id => this.store.captureGroupWork(bot, id, captureDirectories)),
+      works: selection.workIds.map(id => this.store.captureGroupWork(bot, id, directories)),
       history: (append: (line: import("./thread-context").BotGroupChatLine) => void) => {
         if (!this.runtime.privateChatHistory) throw new BotError("CONFLICT", "当前设备不能读取私聊记录。")
         if (this.store.contexts.wasShared(bot.id, bot.threadId))
@@ -1810,6 +1814,20 @@ export class LocalBotHost {
     }
     if (!this.runtime.workspaces) throw new BotError("CONFLICT", "当前主机不支持选择任务工作目录")
     await this.resolveNewWorkspace(this.featureScope(botId), target, false)
+  }
+
+  async validateGroupTaskDirectory(work: BotWorkItem) {
+    const saved = work.workspace
+    if (!saved?.originalGroupTaskDirectory) return
+    const scopeId = work.threadContext?.groupScopeId
+    if (!scopeId || saved.kind === "default") throw new BotError("CONFLICT", "群任务的工作目录无效。")
+    const scope = this.featureScope(work.botId, scopeId)
+    if (saved.kind === "project") this.assertNewProject(scope, saved.projectId)
+    const current = await this.resolveNewWorkspace(scope, { kind: "directory", path: saved.path }, true)
+    if (!current || relative(saved.path, current.path) !== "" || !groupTaskExternalDirectory(work.botId, current.path) ||
+        (saved.kind === "project" && (current.kind !== "project" || current.projectId !== saved.projectId)))
+      throw new BotError("CONFLICT", "原任务的工作目录已变更，请检查目录和本群的关联项目。")
+    if (current.kind === "project") this.assertNewProject(scope, current.projectId)
   }
 
   private async resolveNewWorkspace(scope: FeatureScope, request: CreateBotWorkInput["workspace"], remote: boolean) {

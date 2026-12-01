@@ -287,8 +287,11 @@ export function BotImChannelDialog({
     workIds.length > 0 && `${useRecent ? "最近运行的 " : ""}${workIds.length} 项任务`
   ].filter((item): item is string => typeof item === "string")
   const recentFailed = recent?.ids === null
+  const retrySelection = retryOperation?.selection
+  const legacyTaskRetry = !!(retrySelection && "workIds" in retrySelection && retrySelection.workIds.length &&
+    !retrySelection.useOriginalTaskWorkspaces)
   const summary = awaitingRecent ? (recentFailed ? "" : "正在读取最近运行的任务…")
-    : importItems.length ? `${importListFormat.format(importItems)}会复制到群里。之后两边各自聊天。` : ""
+    : importItems.length ? `${importListFormat.format(importItems)}会带入群聊。${workIds.length && !legacyTaskRetry ? "有专用目录的任务沿用原目录，修改会影响原文件。" : "之后两边各自聊天。"}` : ""
   useEffect(() => {
     if (!useRecent || recent || !client.works?.recentForGroupImport) return
     let active = true
@@ -377,7 +380,7 @@ export function BotImChannelDialog({
         ? { mode: "reconnect", previousBindingId: restore }
         : operationKind !== "group" ? undefined : includeHistory || workIds.length
           ? { mode: includeHistory ? "copy_private_history" : "copy_tasks", workIds,
-              ...(workIds.length ? { includeTaskWorkspaces: true as const } : {}), ...workspace }
+              ...(workIds.length ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
           : { mode: "independent", ...workspace }
       const operation = retryOperation ?? {
         operationId: crypto.randomUUID(),
@@ -446,10 +449,7 @@ export function BotImChannelDialog({
   const sharedGroup = bot.threadContext?.mode === "reuse_bot_thread"
     ? bot.threadContext.groupLabel || "原招乎群"
     : null
-  const legacyTaskRetry = retryOperation?.selection?.mode === "copy_private_history" &&
-    !retryOperation.selection.includeTaskWorkspaces && !retryOperation.selection.includeWorkspaceFiles && workIds.length > 0
-  const preparesFiles = kind === "group" && (includeWorkspaceFiles ||
-    (workIds.length > 0 && !legacyTaskRetry))
+  const preparesFiles = kind === "group" && (includeWorkspaceFiles || legacyTaskRetry)
   const sharingNote = !sharedGroup ? "" : bot.threadContext?.connected
     ? `主对话也与「${sharedGroup}」共享。`
     : `主对话保留了与「${sharedGroup}」共享过的记录。`

@@ -29,8 +29,8 @@ async function until(check, label, timeout = 40000) {
 }
 let app, page, peer, gateway, provider, run, copiedCodeTask
 const continueRequest = "请续办排期脚本，沿用草稿生成群内校验结果。"
-const workerRequest = "在任务副本里运行 node src/check.cjs 并报告校验结果。"
-const successMarker = "副本已执行：周五三点"
+const workerRequest = "在原任务目录运行 node src/check.cjs 并报告校验结果。"
+const successMarker = "原目录已执行：私聊后来改成周六"
 const modelCalls = [],
   replies = [],
   bindings = new Map(),
@@ -467,7 +467,7 @@ async function main() {
   const script = join(codeWorkspace, "src/check.cjs"), draft = join(codeWorkspace, "notes/draft.txt")
   await writeFile(script, [
     'const fs = require("node:fs")',
-    'const result = "副本已执行：" + fs.readFileSync("notes/draft.txt", "utf8")',
+    'const result = "原目录已执行：" + fs.readFileSync("notes/draft.txt", "utf8")',
     'fs.writeFileSync("out/check.txt", result)',
     'fs.writeFileSync("notes/draft.txt", result)',
     'console.log(result)'
@@ -537,7 +537,7 @@ async function main() {
     const id = "demo-bind-" + (i + 1),
       record = bindings.get(id)
     assert(record && record.state === "pending")
-    const expectedFileCount = (copyTasks ? 2 : 0) + (copyPrivate ? 2 : 0)
+    const expectedFileCount = copyPrivate ? 2 : 0
     if (expectedFileCount) await dialog.locator("dd").filter({ hasText: expectedFileCount + " 个工作空间文件" }).waitFor()
     const codeText = (await dialog.innerText()).includes(record.instruction)
     assert.ok(codeText)
@@ -632,24 +632,21 @@ async function main() {
     }
     if (copyTasks) {
       const codeRoot = copiedCodeTask.workspace.path
-      assert.equal(await realpath(join(codeRoot, "..")), await realpath(join(packageRoot, "任务工作空间")))
-      assert.equal(await readFile(join(codeRoot, "notes/draft.txt"), "utf8"), "周五三点")
+      assert.equal(await realpath(codeRoot), await realpath(codeWorkspace))
+      assert.equal(await readFile(join(codeRoot, "notes/draft.txt"), "utf8"), "私聊后来改成周六")
       assert.deepEqual(await readdir(join(codeRoot, "out")), [])
       if (process.platform !== "win32") assert.ok((await lstat(join(codeRoot, "src/check.cjs"))).mode & 0o100)
-      const defaultWorkspace = works.find(w => w.title === originalWork.title).workspace.path
-      if (copyPrivate) assert.equal(await realpath(defaultWorkspace), await realpath(imported))
-      else {
-        assert.deepEqual(await readdir(defaultWorkspace), [])
-        const entries = await readdir(packageRoot, { recursive: true })
-        assert.ok(entries.every(entry => ![filename, "附件.bin", "稍后新增.md"].some(name => entry.endsWith(name))))
-      }
-    } else await assert.rejects(lstat(join(packageRoot, "任务工作空间")), {code:"ENOENT"})
-    if (!copyTasks && !copyPrivate) await assert.rejects(lstat(packageRoot), {code:"ENOENT"})
+      const defaultWorkspace = works.find(w => w.title === originalWork.title).workspace
+      if (copyPrivate) assert.equal(await realpath(defaultWorkspace.path), await realpath(imported))
+      else assert.equal(defaultWorkspace, undefined)
+    }
+    await assert.rejects(lstat(join(packageRoot, "任务工作空间")), {code:"ENOENT"})
+    if (!copyPrivate) await assert.rejects(lstat(packageRoot), {code:"ENOENT"})
     else assert.ok((await readdir(packageRoot, {recursive: true})).every(entry => !entry.endsWith(otherFilename)))
     receiptRows[i].unselectedTaskFilesCopied = false
     receiptRows[i].privateWorkspaceSelected = copyPrivate
     receiptRows[i].workspaceFiles = copyPrivate ? ["资料/" + filename, "附件.bin"] : []
-    receiptRows[i].selectedTaskWorkspaceFiles = copyTasks ? ["src/check.cjs", "notes/draft.txt"] : []
+    receiptRows[i].usesOriginalTaskDirectory = copyTasks
     console.log("群接入完成", mode.group, mode.mode, "任务数", works.length)
   }
   const askGroup = (b, eventId, seq, text) => {
@@ -785,14 +782,14 @@ async function main() {
   const native = await page.evaluate(async id => (await window.api.threads.get(id)).metadata.workspacePath, copiedCodeTask.threadId)
   assert.equal(await realpath(native), await realpath(root))
   assert.equal(await readFile(join(root, "notes/draft.txt"), "utf8"), successMarker)
-  assert.equal(await readFile(draft, "utf8"), "私聊后来改成周六")
-  await assert.rejects(lstat(join(codeWorkspace, "out/check.txt")), {code: "ENOENT"})
+  assert.equal(await readFile(draft, "utf8"), successMarker)
+  assert.equal(await readFile(join(codeWorkspace, "out/check.txt"), "utf8"), successMarker)
   assert.equal(modelCalls.filter(row => row.tool === "execute").length, 1)
   assert.ok(modelCalls.some(row => row.reply === successMarker), "模型未收到脚本的真实结果")
   await until(() => replies.some(r => r.conversationKey === group.conversationKey && r.message.content.includes(successMarker)), "原群收到续办结果")
   assert.ok(!replies.some(r => r.conversationKey !== group.conversationKey && r.message.content.includes(successMarker)))
   receiptRows[1].approvedFixtureCommandOnce = true
-  receiptRows[1].continuedInCopiedWorkspace = true
+  receiptRows[1].continuedInOriginalWorkspace = true
   receiptRows[1].groupResult = successMarker
   const privateState = await page.evaluate(
     async ({ botId, workId }) => {

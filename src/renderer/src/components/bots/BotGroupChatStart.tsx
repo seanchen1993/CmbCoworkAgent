@@ -92,7 +92,7 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
                   ? "这个工作区曾与旧群共用，可在新群里单独添加文件。"
                   : draft.includeHistory && !draft.includeWorkspaceFiles
                     ? "聊天记录只保留文字。群里要用到私聊工作区里的原文件，请勾选此项。"
-                    : "复制工作区里的可见文件，供群里的 Bot 使用。"}</span>
+                    : "将私聊 Bot 工作区里的报告等可见文件复制到群工作区。"}</span>
               </span>
             </label>
             {advancedOpen && works && <BotGroupImportWorkPicker works={works} bot={bot} selected={workIds} noRecentRuns={noRecentRuns}

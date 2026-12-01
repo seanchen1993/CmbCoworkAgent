@@ -476,15 +476,19 @@ export function registerBotHandlers(
       const workspace = selection.includeWorkspaceFiles === true ? { includeWorkspaceFiles: true as const } : {}
       if (selection.mode === "independent" && Object.keys(selection).every(k => ["mode","projectId","includeWorkspaceFiles"].includes(k)))
         choice = {mode: "independent", ...(selection.projectId === undefined ? {} : {projectId: selection.projectId === null ? null : botProjectId(selection.projectId)}), ...workspace}
-      else if ((selection.mode === "copy_private_history" || selection.mode === "copy_tasks") && Object.keys(selection).every(k => ["mode","workIds","includeTaskWorkspaces","includeWorkspaceFiles"].includes(k)) && Array.isArray(selection.workIds)) {
+      else if ((selection.mode === "copy_private_history" || selection.mode === "copy_tasks") && Object.keys(selection).every(k => ["mode","workIds","includeTaskWorkspaces","useOriginalTaskWorkspaces","includeWorkspaceFiles"].includes(k)) && Array.isArray(selection.workIds)) {
         const workIds: string[] = selection.workIds.map((id: unknown) => botIdentifier(id))
         if (new Set(workIds).size !== workIds.length) throw new BotError("INVALID_INPUT", "任务选择重复")
         if (selection.includeTaskWorkspaces !== undefined && (selection.includeTaskWorkspaces !== true || !workIds.length))
           throw new BotError("INVALID_INPUT", "任务工作目录选项无效")
-        if (selection.mode === "copy_tasks" && (!workIds.length || !selection.includeTaskWorkspaces))
+        if (selection.useOriginalTaskWorkspaces !== undefined &&
+            (selection.useOriginalTaskWorkspaces !== true || !workIds.length || selection.includeTaskWorkspaces))
+          throw new BotError("INVALID_INPUT", "任务工作目录选项无效")
+        if (selection.mode === "copy_tasks" && !selection.includeTaskWorkspaces && !selection.useOriginalTaskWorkspaces)
           throw new BotError("INVALID_INPUT", "请选择要带入的任务及其工作目录")
         choice = { mode: selection.mode, workIds,
-          ...(selection.includeTaskWorkspaces ? { includeTaskWorkspaces: true as const } : {}), ...workspace }
+          ...(selection.includeTaskWorkspaces ? { includeTaskWorkspaces: true as const } : {}),
+          ...(selection.useOriginalTaskWorkspaces ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
       }
       else if (selection.mode === "reconnect" && Object.keys(selection).length === 2)
         choice = {mode:selection.mode, previousBindingId:botImExternalId(selection.previousBindingId)}

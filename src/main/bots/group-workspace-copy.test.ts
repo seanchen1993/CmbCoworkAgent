@@ -38,6 +38,24 @@ function task(title: string, path?: string): BotGroupCopiedWork {
   return { id: randomUUID(), goal: title, title, completed: false, sourceWorkspace: path }
 }
 
+it("copies only private Bot files when selected tasks reference external folders", async () => {
+  const privateRoot = join(root, "bots", "workspaces", "demo")
+  await mkdir(privateRoot, { recursive: true })
+  const report = "排查报告.md"
+  await writeFile(join(privateRoot, report), "私聊版本")
+  const work = { ...task("续办"), workspaceReference: { kind: "directory" as const, path: join(root, "当前离线的目录"), originalGroupTaskDirectory: true as const } }
+  const copy = await groupWorkspaceCopy.prepare("demo", threadId, [work], true)
+  expect(copy.count).toBe(1)
+  expect(copy.works).toEqual([work])
+  expect(await groupWorkspaceCopy.prepare("demo", threadId, [work], true)).toEqual(copy)
+  const installed = groupWorkspaceCopy.install("demo", threadId, "rehearsal", 1)
+  const groupReport = join(installed, "私聊工作空间", report)
+  expect(await readFile(groupReport, "utf8")).toBe("私聊版本")
+  await writeFile(groupReport, "群聊版本")
+  expect(await readFile(join(privateRoot, report), "utf8")).toBe("私聊版本")
+  expect(await readdir(installed)).not.toContain("任务工作空间")
+})
+
 it("pins shared selected directories only once and keeps acknowledged attachments separate from live drafts", async () => {
   const name = "排期.txt"
   const digest = createHash("sha256").update("published").digest("hex")

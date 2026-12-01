@@ -1156,6 +1156,7 @@ export function createLocalBotRunPort(
           if (!resultStillLinked())
             return { state: "failed", error: "原任务关联已解除，未回传结果。" }
           const scope = task.threadContext
+          if (work?.workspace?.originalGroupTaskDirectory) await getHost().validateGroupTaskDirectory(work)
           const projectRemote = Boolean(scope?.groupScopeId || mock)
           const projectId = scope?.projectId ?? (work?.workspace?.kind === "project" ? work.workspace.projectId : undefined)
           const contextProject = projectId ? getHost().threadContexts.pinTaskProject(task.id, await readBotContextProject(projectId,projectRemote)) : undefined

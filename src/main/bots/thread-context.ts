@@ -14,6 +14,7 @@ export interface BotGroupCopiedWork {
   progress?: string
   files?: string[]
   workspace?: string
+  workspaceReference?: import("../../shared/bots/work").BotWorkWorkspace
   /** Relative to the new group’s file copy, resolved only when the group is activated. */
   workspaceFolder?: string
   /** Host-only, immutable publication receipts; discarded as soon as the private copies are ready. */

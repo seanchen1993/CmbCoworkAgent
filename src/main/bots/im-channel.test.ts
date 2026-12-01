@@ -232,13 +232,13 @@ function fixture(
 }
 
 describe("Bot conversation foundation", () => {
-  function setup(enabled = true, execute?: Parameters<typeof fixture>[0], groupWorkspaceCopy?: BotRunPort["groupWorkspaceCopy"]) {
+  function setup(enabled = true, execute?: Parameters<typeof fixture>[0], groupWorkspaceCopy?: BotRunPort["groupWorkspaceCopy"], workspaces?: BotWorkWorkspacePort) {
     let history = 1
     const f = fixture(
       execute,
       undefined,
       () => enabled,
-      undefined,
+      workspaces,
       undefined,
       2,
       undefined,
@@ -325,7 +325,7 @@ describe("Bot conversation foundation", () => {
     const { work: relocated } = f.store.createWork({
       botId, operationId: "former-default", title: "旧默认目录", goal: "继续处理"
     }, undefined, { kind: "default", path: "/fixture/former-private-workspace" })
-    expect(f.store.captureGroupWork(f.bot, relocated.id, true)).not.toHaveProperty("sourceWorkspace")
+    expect(f.store.captureGroupWork(f.bot, relocated.id, "snapshot")).not.toHaveProperty("sourceWorkspace")
     const oldChoice = { mode: "copy_private_history" as const, workIds: [work.id] }
     const newChoice = { ...oldChoice, includeTaskWorkspaces: true as const }
     const old = await f.service.create(botId, "group", "old", undefined, oldChoice)
@@ -349,6 +349,34 @@ describe("Bot conversation foundation", () => {
     f.remote.set(unused.id, { ...unused, state: "expired", instruction: undefined })
     await f.service.list(botId)
     expect(files.discard).toHaveBeenCalledWith(botId, prepare.mock.calls.at(-1)![1])
+  })
+  it("forks task records without preparing files and checks the group's own project access before continuing", async () => {
+    const workspace = { kind: "project" as const, projectId: "pay", projectName: "支付", path: join(tmpdir(), "pay-qa") }
+    const files = { prepare: vi.fn(), install: vi.fn(), discard: vi.fn() }
+    const directories: BotWorkWorkspacePort = {
+      projects: vi.fn(), resolve: vi.fn(async () => ({ kind: "directory" as const, path: workspace.path })),
+      projectForDirectory: vi.fn(async () => workspace)
+    }
+    const f = setup(false, undefined, files, directories), id = f.bot.id
+    const { work } = f.store.createWork({ botId: id, operationId: "source", title: "支付排查", goal: "继续排查" }, undefined, workspace)
+    const choice = { mode: "copy_tasks" as const, workIds: [work.id], useOriginalTaskWorkspaces: true as const }
+    const pending = await f.service.create(id, "group", "reference", undefined, choice)
+    await f.service.create(id, "group", "reference", undefined, choice)
+    const group = await f.active(pending, "核对群")
+    const scope = botImScopeId("realm", "owner", group.id)
+    const copy = f.host.imConversationWorks(id, scope).items[0]
+    expect(copy.id).not.toBe(work.id)
+    expect(copy.threadId).not.toBe(work.threadId)
+    expect(copy.workspace).toEqual({ ...workspace, originalGroupTaskDirectory: true })
+    expect(group.copiedWorkspaceFileCount).toBeUndefined()
+    expect(files.prepare).not.toHaveBeenCalled()
+    expect(files.install).not.toHaveBeenCalled()
+    const imported = f.host.getWork(id, copy.id)
+    await expect(f.host.validateGroupTaskDirectory(imported)).rejects.toThrow(/关联项目/)
+    const groupThread = f.store.contexts.forBinding(id, scope)!
+    await f.host.changeThreadProject(id, f.bot.version, ["pay"], groupThread.threadId)
+    await expect(f.host.validateGroupTaskDirectory(imported)).resolves.toBeUndefined()
+    expect(directories.projectForDirectory).toHaveBeenCalledWith(workspace.path)
   })
   it("only reads private chat when history is selected, even with task workspaces enabled", async () => {
     const files = { prepare: vi.fn(async (_bot: string, _thread: string, works: any[]) => ({ count: 0, works })),

@@ -104,10 +104,13 @@ async function deliveryFolder(workspace: string) {
 }
 
 function preparedWorks(works: BotGroupCopiedWork[], folders: TaskFolder[]) {
-  if (!Array.isArray(folders) || folders.length !== works.length)
+  const toCopy = works.filter(work => !work.workspaceReference)
+  if (!Array.isArray(folders) || folders.length !== toCopy.length)
     throw new BotError("CONFLICT", "任务文件副本与所选任务不一致。")
-  return works.map(({ retained, retainedWorkspace, sourceWorkspace, ...work }, i) => {
-    const folder = folders[i]
+  let copied = 0
+  return works.map(({ retained, retainedWorkspace, sourceWorkspace, ...work }) => {
+    if (work.workspaceReference) return work
+    const folder = folders[copied++]
     if (folder?.id !== work.id || (folder.workspaceFolder !== privateFolder &&
       !/^任务工作空间\/\d+-[^/\\<>:"|?*\x00-\x1f]+$/u.test(folder.workspaceFolder)))
       throw new BotError("CONFLICT", "找不到所选任务的工作目录副本。")
@@ -138,6 +141,7 @@ export const groupWorkspaceCopy = {
         sources.set(privateRoot, privateFolder)
       }
       for (const [index, work] of works.entries()) {
+        if (work.workspaceReference) continue
         const source = work.sourceWorkspace ? await validateWorkspaceDirectory(work.sourceWorkspace) : privateRoot
         if (work.sourceWorkspace && (await lstat(work.sourceWorkspace)).isSymbolicLink())
           throw new BotError("CONFLICT", `「${work.title}」的工作目录已变化，请重新选择。`)

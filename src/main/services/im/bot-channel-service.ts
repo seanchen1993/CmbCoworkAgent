@@ -324,7 +324,7 @@ export class BotImChannelService {
           return host.threadContexts.reserve(key, current, choice, watermark, prev, {
             operationId,
             label: bot.name.slice(0, 100)
-          }, "workIds" in choice ? () => host.groupChatCopy(current, choice.workIds, choice.includeTaskWorkspaces || choice.includeWorkspaceFiles) : undefined)
+          }, "workIds" in choice ? () => host.groupChatCopy(current, choice) : undefined)
         }
         if (choice.mode !== "reconnect") capture()
         else await host.withContextTransition(bot, threadId, capture, true)

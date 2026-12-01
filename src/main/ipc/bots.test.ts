@@ -768,6 +768,8 @@ describe("Bot IPC boundaries", () => {
           { mode: "copy_private_history", workIds: [], includeWorkspaceFiles: null },
           { mode: "copy_private_history", workIds: [], includeTaskWorkspaces: true },
           { mode: "copy_private_history", workIds: ["work"], includeTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], useOriginalTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], includeTaskWorkspaces: true, useOriginalTaskWorkspaces: true },
           { mode: "independent", includeTaskWorkspaces: true },
           { mode: "independent", includeWorkspaceFiles: true, sourcePath: "/arbitrary" },
           { mode: "reconnect", previousBindingId: bindingId, includeWorkspaceFiles: true }

@@ -10,9 +10,13 @@ export type BotWorkWorkspaceRequest =
 export type BotSkillWorkspaceTarget =
   | BotWorkWorkspaceRequest
   | { kind: "work"; workId: string; threadId: string }
-export type BotWorkWorkspace =
+export type BotWorkWorkspace = (
   | { kind: "default" | "directory"; path: string }
   | { kind: "project"; path: string; projectId: string; projectName: string }
+) & {
+  /** This group task uses its original directory, subject to current group access. */
+  originalGroupTaskDirectory?: true
+}
 export interface BotWorkProjectPage {
   items: { projectId: string; name: string; path: string; archived: boolean }[]
   nextCursor: number | null

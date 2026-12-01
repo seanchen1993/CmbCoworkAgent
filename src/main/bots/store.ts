@@ -22,6 +22,7 @@ import {
   projectWorkInputAttachment
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
+import { groupTaskExternalDirectory } from "./paths"
 import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
 import { BotFeatureStore } from "./feature-store"
@@ -2146,7 +2147,7 @@ export class BotStore {
       throw new BotError("CONFLICT", "只能带入这个 Bot 私聊里现有的任务。")
     return work
   }
-  captureGroupWork(bot: BotDefinition, id: string, captureDirectory = false): BotGroupCopiedWork {
+  captureGroupWork(bot: BotDefinition, id: string, directories: "deliverables" | "snapshot" | "reference"): BotGroupCopiedWork {
     const work = this.privateWorkForGroup(bot, id)
     const packet = this.acknowledgedWorkPacket(work)
     const start = "work-start-" + id
@@ -2155,18 +2156,27 @@ export class BotStore {
       admitted === null ? undefined : this.workPromptGoal(bot.id, id)
     // Combined reviews may mention another task. Only this task's selected formal files travel.
     const retained = packet?.attachments.filter(item => !item.owner || item.owner.workId === work.id).map(item => item.file)
-    const sourceWorkspace = captureDirectory && work.conversation
+    const sourceWorkspace = directories !== "deliverables" && work.conversation
       ? verifiedWorkResultThread(work).workspacePath
       : work.workspace?.path
     // A saved default is still the Bot's private workspace if the App data directory was moved.
     const usesDefault = work.workspace?.kind === "default" && sourceWorkspace === work.workspace.path
-    return {
+    const copy: BotGroupCopiedWork = {
       id: randomUUID(), title: work.title, goal: goal || work.title,
       completed: work.state === "completed",
-      ...(packet ? { progress: work.resultConclusion?.unavailableDependency ? work.resultConclusion.summary : packet.summary } : {}),
-      ...(retained?.length ? { retained, retainedWorkspace: sourceWorkspace } : {}),
-      ...(captureDirectory && sourceWorkspace && !usesDefault ? { sourceWorkspace } : {})
+      ...(packet ? { progress: work.resultConclusion?.unavailableDependency ? work.resultConclusion.summary : packet.summary } : {})
     }
+    if (directories === "reference" && sourceWorkspace && !usesDefault && groupTaskExternalDirectory(bot.id, sourceWorkspace)) {
+      const target = work.workspace?.kind === "project" ? work.workspace : { kind: "directory" as const }
+      copy.workspaceReference = { ...target, path: sourceWorkspace, originalGroupTaskDirectory: true }
+      return copy
+    }
+    if (retained?.length) {
+      copy.retained = retained
+      copy.retainedWorkspace = sourceWorkspace
+    }
+    if (directories === "snapshot" && sourceWorkspace && !usesDefault) copy.sourceWorkspace = sourceWorkspace
+    return copy
   }
   private installCopiedGroupWork(botId: string, bindingId: string, work: BotGroupCopiedWork) {
     const group = this.desktopWorkGroup(botId, bindingId)
@@ -2174,7 +2184,7 @@ export class BotStore {
     const goal = [work.goal, work.progress && "此前已确认的进展：" + work.progress,
       work.files?.length && "已带入的交付物：" + work.files.join("、")].filter(Boolean).join("\n\n")
     this.insertWorkItem(id, botId, group.threadId, work.title, goal, { ...group.scope, desktopWorkId: id },
-      work.workspace ? { kind: "directory", path: work.workspace } : undefined)
+      work.workspaceReference ?? (work.workspace ? { kind: "directory", path: work.workspace } : undefined))
     if (work.completed) this.db.run("UPDATE bot_work_items SET state='completed' WHERE id=?", [id])
   }
   workCreationReceipt(
