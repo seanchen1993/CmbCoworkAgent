@@ -1408,11 +1408,14 @@ test("Windows command execution uses shell-compatible sandbox arguments and UTF-
     /isWindows && !isBashLikeShell \? `chcp 65001 >nul &/,
     "raw PowerShell execution must not reuse cmd.exe's >nul & syntax"
   )
-  assert.doesNotMatch(
-    sandboxArgsSection,
-    /"--full-auto"/,
-    "Node-spawned packaged codex.exe rejects --full-auto in this argument layout; explicit sandbox config should be used instead"
+  const readonlyArgs = sectionBetween(sandboxArgsSection, "} else if (isReadonly)", "} else {")
+  assert.doesNotMatch(readonlyArgs, /"--full-auto"/, "readonly must retain its restricted policy")
+  assert.equal(
+    [...sandboxArgsSection.matchAll(/"sandbox",\s*"windows",\s*"--full-auto",\s*"--"/g)].length,
+    2,
+    "both writable modes must select workspace-write on the packaged Windows subcommand"
   )
+  assert.match(sandboxArgsSection, /service_tier="fast"/, "native CLI must accept desktop configs")
   assert.match(
     sandboxArgsSection,
     /windows\.sandbox="elevated"[\s\S]*sandbox_workspace_write\.network_access=true[\s\S]*windows\.sandbox="unelevated"/,

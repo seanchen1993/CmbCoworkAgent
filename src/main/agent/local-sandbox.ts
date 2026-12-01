@@ -9595,10 +9595,8 @@ export class LocalSandbox
     // elevated: dedicated sandbox user, codex.exe handles the isolation internally
     // readonly + admin: grant full read + cwd write so admin can work in workspace
     // readonly + non-admin: read only, all writes blocked
-    // unelevated/elevated: workdir/cache writes are controlled by explicit
-    // windows.sandbox + sandbox_workspace_write config and ACLs. Do not pass
-    // --full-auto here: Node spawn resolves the packaged codex.exe directly,
-    // where that alias is rejected in this argument layout on Windows.
+    // On codex-cli 0.115, the Windows subcommand selects workspace-write only
+    // with its own --full-auto flag. Config overrides supply its roots and network policy.
     let sandboxArgs: string[]
     if (isElevatedSandbox) {
       // -c is a global flag and must come before the "sandbox" subcommand
@@ -9610,6 +9608,7 @@ export class LocalSandbox
         ...(sandboxCacheWritableRootsOverride ? ["-c", sandboxCacheWritableRootsOverride] : []),
         "sandbox",
         "windows",
+        "--full-auto",
         "--",
         shell,
         ...shellFlags,
@@ -9650,12 +9649,18 @@ export class LocalSandbox
         ...(sandboxCacheWritableRootsOverride ? ["-c", sandboxCacheWritableRootsOverride] : []),
         "sandbox",
         "windows",
+        "--full-auto",
         "--",
         shell,
         ...shellFlags,
         commandWithExecutionCwd
       ]
     }
+
+    // The bundled CLI parses the desktop Codex config even for local commands.
+    // Pin a tier this binary understands: newer clients write "default", which
+    // otherwise aborts sandbox startup. The sandbox subcommand makes no model calls.
+    sandboxArgs.unshift("-c", 'service_tier="fast"')
 
     // Elevated sandbox manages its own ACLs internally — skip manual icacls grants.
     // For other modes: ACL grant/revoke needed for unelevated and readonly+admin.

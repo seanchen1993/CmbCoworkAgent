@@ -33,6 +33,9 @@ const probe = [
   "$workspace = $PSScriptRoot",
   "$outside = Join-Path (Split-Path $workspace) 'protected'",
   "$identity = [Security.Principal.WindowsIdentity]::GetCurrent()",
+  "Write-Output ('ACCOUNT ' + $identity.Name)",
+  "Write-Output ('SID ' + $identity.User.Value)",
+  "if ([IO.File]::ReadAllText((Join-Path $outside 'existing')) -ne 'host-control') { throw 'Unreadable control' }",
   "[IO.File]::WriteAllText((Join-Path $workspace 'inside'), $Token)",
   "foreach ($name in @('existing','new')) {",
   "  try {",
@@ -43,9 +46,7 @@ const probe = [
   "    if (($cause.HResult -band 65535) -ne 5) { throw }",
   "    Write-Output ('DENIED ' + $name)",
   "  }",
-  "}",
-  "Write-Output ('ACCOUNT ' + $identity.Name)",
-  "Write-Output ('SID ' + $identity.User.Value)"
+  "}"
 ].join("\r\n")
 
 it.skipIf(!enabled).each(["unelevated", "elevated"] as const)(
@@ -114,8 +115,16 @@ it.skipIf(!enabled).each(["unelevated", "elevated"] as const)(
       expect(result.exitCode, result.output).toBe(0)
       expect(result.output).toMatch(/^DENIED existing\r?$/m)
       expect(result.output).toMatch(/^DENIED new\r?$/m)
-      if (mode === "unelevated") expect(result.output).toContain(`SID ${hostSid}`)
-      else expect(result.output).toMatch(/^ACCOUNT [^\r\n]*\\CodexSandbox(?:Online|Offline)\r?$/im)
+      const actualSid = /^SID (S-1-[\d-]+)\r?$/m.exec(result.output)?.[1]
+      expect(actualSid).toBeTruthy()
+      if (mode === "unelevated") expect(actualSid).toBe(hostSid)
+      else {
+        const marker = path.join(homedir(), ".codex", ".sandbox", "setup_marker.json")
+        const accounts = JSON.parse(readFileSync(marker, "utf8"))
+        const account = /^ACCOUNT [^\r\n\\]+\\([^\r\n]+)\r?$/m.exec(result.output)?.[1]
+        expect([accounts.offline_username, accounts.online_username]).toContain(account)
+        expect(actualSid).not.toBe(hostSid)
+      }
       expect(readFileSync(path.join(workspace, "inside"), "utf8")).toBe(runId)
       expect(readFileSync(sentinel, "utf8")).toBe("host-control")
       expect(existsSync(absent)).toBe(false)
