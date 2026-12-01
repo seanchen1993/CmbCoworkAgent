@@ -47,6 +47,11 @@ jobs:
           cache: npm
 
       - run: npm ci --include=optional
+      - name: Verify migration progress and Windows file-lock recovery
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/storage-migration/staged-file-rename.test.ts
+          src/main/storage-migration/migration-progress.test.ts
       - name: Verify custom Git hooks survive storage migration
         run: >-
           npx vitest run --maxWorkers=1

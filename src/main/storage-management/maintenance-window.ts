@@ -1,6 +1,9 @@
 import { BrowserWindow, dialog } from "electron"
 
-type Runner = (signal: AbortSignal, progress: (message: string) => void) => Promise<void>
+type Runner = (
+  signal: AbortSignal,
+  progress: (message: string, fraction?: number) => void
+) => Promise<void>
 
 /** Maintenance runs before the normal IPC bridge or business renderer is loaded. */
 export async function showStorageMaintenance(
@@ -63,14 +66,20 @@ progress{width:100%;height:8px}p{overflow-wrap:anywhere}</style><title>数据迁
     win.show()
     win.setProgressBar(2)
     let lastMessage = ""
-    let lastUpdate = 0
-    await run(controller.signal, (message) => {
-      if (win.isDestroyed() || message === lastMessage || Date.now() - lastUpdate < 150) return
+    await run(controller.signal, (message, fraction) => {
+      if (win.isDestroyed() || message === lastMessage) return
       lastMessage = message
-      lastUpdate = Date.now()
+      // The worker limits file count updates. Always show a new phase, even when it follows
+      // the preceding update immediately and will take a long time to finish.
+      win.setProgressBar(fraction ?? 2)
       void win.webContents
         .executeJavaScript(
-          `document.querySelector('[role=status]').textContent = ${JSON.stringify(message)}`
+          `document.querySelector('[role=status]').textContent = ${JSON.stringify(message)}
+          document.querySelector('progress').${
+            fraction === undefined
+              ? 'removeAttribute("value")'
+              : `value = ${JSON.stringify(fraction)}`
+          }`
         )
         .catch(() => undefined)
     }).catch(async (error) => {

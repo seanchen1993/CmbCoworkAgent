@@ -1,5 +1,6 @@
 import { keepAtSource } from "../storage-management/migration-scope"
 import { createPrivateDirectoryScript } from "./windows-private-directory"
+import { renameStagedFile } from "./staged-file-rename"
 import { execFile } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
 import { createReadStream, createWriteStream } from "node:fs"
@@ -231,13 +232,31 @@ export async function restoreReadOnlyFiles(root: string, names: string[], signal
   })
 }
 
+// File counters are shared by the four workers. Skip renderer work between updates, while
+// publishing the latest counts immediately at phase boundaries and on lock transitions.
+function throttleFileProgress(notify: () => void) {
+  let nextUpdate = 0
+  return (immediate = false) => {
+    const now = performance.now()
+    if (immediate || now >= nextUpdate) {
+      nextUpdate = now + 150
+      notify()
+    }
+  }
+}
+
 export async function scanStorageTree(
   root: string,
   signal?: AbortSignal,
-  include?: (relativeName: string) => boolean
+  include?: (relativeName: string) => boolean,
+  progress?: (count: number, total?: number) => void
 ): Promise<TreeManifest> {
   const manifest: TreeManifest = { files: [], directories: [], directoryTimes: Object.create(null) }
   const names: string[] = []
+  let checked = 0
+  const discovered = progress && throttleFileProgress(() => progress(names.length))
+  const verified = progress && throttleFileProgress(() => progress(checked, names.length))
+  discovered?.(true)
   async function visit(parent: string) {
     signal?.throwIfAborted()
     const dir = join(root, parent)
@@ -255,12 +274,16 @@ export async function scanStorageTree(
         await visit(name)
       } else {
         names.push(name)
+        discovered?.()
       }
     }
   }
   await visit("")
+  verified?.(true)
   await boundedFiles(names, async (name, index) => {
     manifest.files[index] = await hashStableFile(root, name, signal)
+    checked++
+    verified?.(checked === names.length)
   })
   return manifest
 }
@@ -288,8 +311,19 @@ export async function copyManifest(
   source: string,
   target: string,
   tree: TreeManifest,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  progress?: (copied: number, reused: number, total: number, waiting: number) => void
 ): Promise<void> {
+  let copied = 0
+  let reused = 0
+  let waiting = 0
+  const total = tree.files.length
+  const report = progress && throttleFileProgress(() => progress(copied, reused, total, waiting))
+  const setWaiting = (locked: boolean) => {
+    waiting += locked ? 1 : -1
+    report?.(true)
+  }
+  report?.(true)
   for (const name of tree.directories) {
     signal?.throwIfAborted()
     const path = join(target, name)
@@ -305,6 +339,8 @@ export async function copyManifest(
       if (existing.hash === file.hash) {
         // A crash may have completed rename but not set the recovery candidate timestamp.
         await utimes(dest, file.modified, file.modified)
+        reused++
+        report?.(copied + reused === total)
         return
       }
       // Only a transaction-owned private destination may be resumed. Existing bytes can be
@@ -330,10 +366,14 @@ export async function copyManifest(
       }
       // The caller hashes the complete, published payload before any database is opened.
       await utimes(temp, file.modified, file.modified)
-      await rename(temp, dest)
+      await renameStagedFile(temp, target, file.name, signal, setWaiting)
       bytesSinceSpaceCheck += file.size
-    } finally {
-      await rm(temp, { force: true })
+      copied++
+      report?.(copied + reused === total)
+    } catch (error) {
+      // The same handle can also block cleanup. Recovery recognizes leftover UUID.partial files.
+      await rm(temp, { force: true }).catch(() => undefined)
+      throw error
     }
   })
   for (const name of [...tree.directories].reverse()) {

@@ -30,6 +30,15 @@ const env = {}
 const started = Date.now()
 const progress = (stage, detail = {}) =>
   console.log("[storage-e2e]", JSON.stringify({ seconds: (Date.now() - started) / 1000, stage, ...detail }))
+
+// Executed in the maintenance renderer so the test observes the text users actually see.
+function observeMaintenanceProgress() {
+  const status = document.querySelector("[role=status]")
+  window.migrationUpdates = []
+  new MutationObserver(() => window.migrationUpdates.push(status.textContent))
+    .observe(status, { childList: true, characterData: true, subtree: true })
+}
+
 let desktop
 let externalTarget
 let externalParent
@@ -119,7 +128,7 @@ try {
   await writeFile(
     main,
     [
-      'const { app, dialog } = require("electron")',
+      'const { app, BrowserWindow, dialog } = require("electron")',
       'const { appendFileSync, existsSync } = require("node:fs")',
       'const note = (name, detail) => appendFileSync(process.env.CMB_TEST_REPORT, JSON.stringify([process.env.CMB_TEST_PHASE, name, detail, Date.now()])+"\\n")',
       'if (["old-desktop", "maintenance"].includes(process.env.CMB_TEST_PHASE)) {',
@@ -147,9 +156,20 @@ try {
       'global.fetch = async () => { throw new Error("External fetch disabled for isolated storage smoke") }',
       'app.relaunch = () => note("relaunch")',
       'app.on("browser-window-created", () => note("browser-window"))',
+      'if (process.env.CMB_TEST_PHASE === "maintenance") {',
+      '  app.on("browser-window-created", (_event, win) => {',
+      `    win.webContents.once("dom-ready", () => win.webContents.executeJavaScript(${JSON.stringify(
+        "(" + observeMaintenanceProgress.toString() + ")()"
+      )}))`,
+      '  })',
+      '}',
       'dialog.showOpenDialog = async () => ({ canceled:false, filePaths:[process.env.CMB_TEST_DEST] })',
       'dialog.showMessageBox = async (...args) => {',
       '  const o = args.at(-1); note("dialog", o.title+" "+o.message+" "+(o.detail||""))',
+      '  if (process.env.CMB_TEST_PHASE === "maintenance" && o.title === "数据迁移已完成") {',
+      '    const [win] = BrowserWindow.getAllWindows()',
+      '    note("visible-progress", await win.webContents.executeJavaScript("window.migrationUpdates"))',
+      '  }',
       '  if (process.env.CMB_TEST_PHASE.startsWith("offline-") && o.title === "数据存储恢复") {',
       '    note("recovery", {detail:o.detail, buttons:o.buttons})',
       '    while (!existsSync(process.env.CMB_TEST_RETRY_SIGNAL)) await new Promise(resolve => setTimeout(resolve, 100))',
@@ -301,6 +321,12 @@ try {
   const dialogs = (await readFile(report, "utf8")).trimEnd().split("\n").map(line => JSON.parse(line))
   assert.ok(dialogs.some(([phase, event, message]) => phase === "maintenance" && event === "dialog" &&
     message.includes("数据迁移已完成") && message.includes(join(hooks, "post-commit"))))
+  const visibleProgress = dialogs.find(([phase, event]) =>
+    phase === "maintenance" && event === "visible-progress")?.[2] ?? []
+  assert.ok(visibleProgress.some(message => /正在核对源文件（[1-9]\d*\/\d+）/.test(message)),
+    "The maintenance window must show source verification counts")
+  assert.ok(visibleProgress.some(message => /已复制 [1-9]\d* 个，已复用 \d+ 个/.test(message)),
+    "The maintenance window must show completed copy and reuse counts")
   const originalSnapshot = await sourceSnapshot(source)
   const location = join(control, "location.json")
   const locator = await readFile(location, "utf8")
@@ -517,6 +543,7 @@ try {
   const evidence = {
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
     historicalDataOpenedWithEntireOldRootUnavailable: true, customGitHooksPreserved: true,
+    migrationProgressVisible: true,
     sentImageStatus: "succeeded", sentImageRequestDigest: sourceRequestDigest,
     outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
     recovery: cold.recovery, runningOutage, sourceTreeBefore: originalSnapshot,

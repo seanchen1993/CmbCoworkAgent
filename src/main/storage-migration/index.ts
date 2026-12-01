@@ -225,8 +225,34 @@ export async function prepareStorageMigration(
   })
 }
 
-async function assertCopied(tree: TreeManifest, dest: string, signal?: AbortSignal): Promise<void> {
-  const copy = await scanStorageTree(dest, signal)
+type MigrationProgress = (message: string, fraction?: number) => void
+
+function scanWithProgress(
+  root: string,
+  label: string,
+  progress?: MigrationProgress,
+  signal?: AbortSignal,
+  include?: (name: string) => boolean
+) {
+  return scanStorageTree(
+    root,
+    signal,
+    include,
+    progress &&
+      ((count, total) => {
+        if (total === undefined) progress(`正在列出${label}，已发现 ${count} 个文件`)
+        else progress(`正在核对${label}（${count}/${total}）`, total ? count / total : undefined)
+      })
+  )
+}
+
+async function assertCopied(
+  tree: TreeManifest,
+  dest: string,
+  signal?: AbortSignal,
+  progress?: MigrationProgress
+): Promise<void> {
+  const copy = await scanWithProgress(dest, "复制后的文件", progress, signal)
   if (
     JSON.stringify(tree.directories) !== JSON.stringify(copy.directories) ||
     tree.files.length !== copy.files.length ||
@@ -313,15 +339,16 @@ async function copyAndValidate(
   j: Journal,
   inspection: WindowsStorageInspection,
   signal?: AbortSignal,
-  progress?: (message: string) => void
+  progress?: MigrationProgress
 ): Promise<void> {
   await assertSource(j)
   await assertStage(j)
   if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
   await beginStorageGitBarrier(j.source, j.target)
-  progress?.("正在核对源文件和可用空间")
+  progress?.("正在检查源文件属性和数据流")
   await inspection.assertTree(j.source, signal)
-  const current = await scanStorageTree(j.source, signal)
+  const current = await scanWithProgress(j.source, "源文件", progress, signal)
+  progress?.("正在核对可用空间和暂存副本")
   checkWorktrees(current)
   // The atomic replacement temporarily coexists with the initial receipt. Account for
   // actual UTF-8 names and conservatively allow longer renamed project-key components.
@@ -352,9 +379,22 @@ async function copyAndValidate(
     await createPayload(j)
     await writeJsonAtomic(receiptPath(j), { id: j.id, datasetId: j.datasetId, tree: current })
   }
-  progress?.("正在复制并校验 " + current.files.length + " 个文件")
-  await copyManifest(j.source, payloadPath(j), current, signal)
-  await assertCopied(current, payloadPath(j), signal)
+  await copyManifest(
+    j.source,
+    payloadPath(j),
+    current,
+    signal,
+    progress &&
+      ((copied, reused, total, waiting) => {
+        const completed = copied + reused
+        const status = `正在复制文件（${completed}/${total}），已复制 ${copied} 个，已复用 ${reused} 个`
+        progress(
+          waiting ? status + `。正在等待 ${waiting} 个文件解除占用后重试。` : status,
+          total ? completed / total : undefined
+        )
+      })
+  )
+  await assertCopied(current, payloadPath(j), signal, progress)
   j.phase = "validating"
   await save(j)
   progress?.("正在验证数据库、历史附件和工作区")
@@ -384,7 +424,7 @@ async function copyAndValidate(
     publishedGitBucketName(mappedName(name), gitBucketMoves)
   )
   await restoreReadOnlyFiles(payloadPath(j), targetReadOnly, signal)
-  const targetTree = await scanStorageTree(payloadPath(j), signal)
+  const targetTree = await scanWithProgress(payloadPath(j), "转换后的目标文件", progress, signal)
   assertReadOnlyFiles(targetReadOnly, readOnlyNames(targetTree))
   j.publishedHash = nonEventContentSignature(targetTree)
   const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
@@ -447,7 +487,8 @@ async function finishCommit(
   j: Journal,
   recovering: boolean,
   inspection: WindowsStorageInspection,
-  watchSignal: AbortSignal
+  watchSignal: AbortSignal,
+  progress?: MigrationProgress
 ): Promise<void> {
   if (!j.payloadId) throw new Error("目标数据集身份缺失")
   if (relative(getActiveRootForMigration(), j.target)) assertOutsideInstallation(j.target)
@@ -469,18 +510,24 @@ async function finishCommit(
     await assertSource(j)
     // Old receipts and ordinary stream hashes cannot prove the source has no NTFS ADS.
     // This also covers a stream added during validation or before a commit-stage restart.
+    progress?.("正在复查源文件属性和数据流")
     const sourceReadOnly = await inspection.assertTree(j.source)
     if (frozen.targetReadOnly === undefined && sourceReadOnly.length)
       throw new Error("旧版迁移未记录只读属性，请撤回此次迁移后重试")
     assertReadOnlyFiles(readOnlyNames(frozen.tree), sourceReadOnly)
-    if (JSON.stringify(frozen.tree) !== JSON.stringify(await scanStorageTree(j.source))) {
+    if (
+      JSON.stringify(frozen.tree) !==
+      JSON.stringify(await scanWithProgress(j.source, "提交前的源文件", progress))
+    ) {
       throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
     }
   }
   let verifiedGitRevision = targetWatch.gitRevision
   // A recovered live route can still write Git history. Its scan waits for admission to close.
-  const publishedTree = await scanStorageTree(
+  const publishedTree = await scanWithProgress(
     j.target,
+    "提交前的目标文件",
+    progress,
     undefined,
     recovering ? (name) => name !== join("git-hooks", "events") : undefined
   )
@@ -525,6 +572,7 @@ async function finishCommit(
       : undefined,
     verify: async (replay) => {
       if (frozen.targetReadOnly !== undefined) {
+        progress?.("正在复查目标文件属性和数据流")
         const observed = await inspection.assertTree(j.target)
         // A legitimate Git promotion can change a pending file's name. The frozen
         // Git verifier below follows that specific move and checks its ReadOnly bit.
@@ -538,7 +586,7 @@ async function finishCommit(
         targetWatch.gitRevision !== verifiedGitRevision
       verifiedGitRevision = targetWatch.gitRevision
       const published = rescanGit
-        ? await scanStorageTree(j.target, undefined, isGitHistory)
+        ? await scanWithProgress(j.target, "Git 历史文件", progress, undefined, isGitHistory)
         : publishedTree
       const receipt = j.replayHash ? await readGitReplayReceipt(stagePath(j), j.replayHash) : frozen
       await verifyFrozenGitHistory(
@@ -584,7 +632,7 @@ async function cleanStagingFiles(j: Journal, requireCleanup = false): Promise<vo
 
 export async function runPendingStorageMigration(
   signal?: AbortSignal,
-  progress?: (message: string) => void
+  progress?: MigrationProgress
 ): Promise<void> {
   await exclusive(async () => {
     const j = readJournal()
@@ -602,7 +650,7 @@ export async function runPendingStorageMigration(
       assertMigrationTargetPlacement(j.source, j.target)
       if (!recovering) await copyAndValidate(j, inspection, signal, progress)
       progress?.("正在提交已校验的数据位置并恢复 Git 写入")
-      await finishCommit(j, recovering, inspection, publicationWatch.signal)
+      await finishCommit(j, recovering, inspection, publicationWatch.signal, progress)
     } catch (error) {
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
       const failure =
