@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -94,7 +94,7 @@ describe("staged file publication", () => {
   })
 
   it("preserves the publication error and earlier copies when cleanup is also locked", async () => {
-    const root = await mkdtemp(join(tmpdir(), "staged-copy-error-"))
+    const root = await realpath(await mkdtemp(join(tmpdir(), "staged-copy-error-")))
     try {
       const source = join(root, "source")
       const dest = join(root, "payload")
@@ -122,7 +122,7 @@ describe("staged file publication", () => {
   it.runIf(platform === "win32")(
     "publishes without restarting the copy after a real Windows sharing handle closes",
     async () => {
-      const root = await mkdtemp(join(tmpdir(), "staged-sharing-handle-"))
+      const root = await realpath(await mkdtemp(join(tmpdir(), "staged-sharing-handle-")))
       try {
         const source = join(root, "source")
         const dest = join(root, "payload")

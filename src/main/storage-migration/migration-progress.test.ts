@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -11,7 +11,7 @@ describe("migration file progress", () => {
   let target: string
 
   beforeEach(async () => {
-    root = await mkdtemp(join(tmpdir(), "cmb-migration-progress-"))
+    root = await realpath(await mkdtemp(join(tmpdir(), "cmb-migration-progress-")))
     source = join(root, "source")
     target = join(root, "payload")
     await Promise.all([mkdir(source), mkdir(target)])
