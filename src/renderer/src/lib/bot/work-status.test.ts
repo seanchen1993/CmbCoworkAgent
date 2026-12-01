@@ -18,6 +18,13 @@ const work: BotWorkSummary = {
 }
 
 describe("resolveBotWorkStatus", () => {
+  it("shows board cancellation ahead of older completion and execution states", () => {
+    for (const state of ["active", "completed"] as const) {
+      expect(resolveBotWorkStatus({ ...work, state, boardStatus: "cancelled", executionState: "running" }))
+        .toEqual({ label: "已取消", tone: "idle", icon: "stopped" })
+    }
+  })
+
   it.each([
     ["<think>Internal assessment</think>Files delivered.", "Files delivered."],
     ["<think>All verified: import.mjs fix present, 44 pass / 0 fail", ""],

@@ -31,7 +31,9 @@ export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
     (source.mockSource &&
       JSON.stringify(source.mockSource) !== JSON.stringify(incoming.mockSource)) ||
     source.threadId !== incoming.threadId ||
-    source.workId !== incoming.workId
+    source.workId !== incoming.workId ||
+    (source.workId && source.claimedBoardEpoch != null && incoming.claimedBoardEpoch != null &&
+      source.claimedBoardEpoch !== incoming.claimedBoardEpoch)
   )
     return false
   if (incoming.origin.kind === "user" || (incoming.origin.kind === "work" && incoming.workId))

@@ -1,5 +1,5 @@
 import { admittedWorkDelivery, botPublicationLease } from "./work-result-settlement"
-import { matchesBotWorkAudience } from "../../shared/bots/work"
+import { isLocalBotWork, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
@@ -284,7 +284,8 @@ export function prepareBotThread(
   task?: Pick<BotTask, "threadId" | "origin">,
   work?: BotWorkItem,
   mock?: BotMockExecution,
-  validateOnly = false
+  validateOnly = false,
+  project?: { projectId: string; workspacePath: string }
 ): string {
   const groupId = task ? (botTaskGroupId(task) ?? null) : null
   const threadId = task?.threadId ?? bot.threadId
@@ -304,6 +305,7 @@ export function prepareBotThread(
     throw new Error("模拟渠道不能绑定本机工作目录")
   const workspacePath =
     work?.workspace?.path ??
+    project?.workspacePath ??
     botDirectory(
       join(getCmbCoworkAgentDataRoot(), "bots"),
       "workspaces",
@@ -318,6 +320,7 @@ export function prepareBotThread(
     if (
       metadata.botId !== bot.id ||
       metadata.botHostId !== "local" ||
+      (metadata.botProjectId ?? null) !== (work?.projectId ?? project?.projectId ?? null) ||
       (metadata.botGroupId ?? null) !== groupId ||
       (metadata.botWorkId ?? null) !== (work?.id ?? null) ||
       (metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null) ||
@@ -372,6 +375,7 @@ export function prepareBotThread(
     createThread(threadId, {
       title: work?.title ?? bot.name,
       ...(work ? { botWorkId: work.id, botAudienceKey: work.audienceKey } : {}),
+      ...(work?.projectId || project ? { botProjectId: work?.projectId ?? project?.projectId } : {}),
       ...(source
         ? {
             botMockBindingId: source.bindingId,
@@ -404,6 +408,14 @@ export function createLocalBotRunPort(
   browser: BotBrowserService,
   summaries: BotMemoryMaintainer
 ): BotRunPort {
+  function projectThread(bot: BotDefinition, threadId: string) {
+    const config = getHost().projectConfigForThread?.(threadId, bot.id)
+    if (!config) return undefined
+    const metadata = JSON.parse(getThreadCore(threadId)?.metadata || "{}")
+    if (typeof metadata.workspacePath !== "string" || !metadata.workspacePath.trim())
+      throw new BotError("CONFLICT", "项目主会话工作目录无效")
+    return { projectId: config.projectId, workspacePath: metadata.workspacePath }
+  }
   async function reconcileOwnedWorkflow(run: BotWorkflowReference) {
     const saved = await loadWorkflowRunAsync(run.workspacePath, run.threadId, run.runId)
     if (saved?.threadId !== run.threadId || saved.startedAt !== run.startedAt || saved.status !== "running")
@@ -938,7 +950,7 @@ export function createLocalBotRunPort(
           signal.throwIfAborted()
           if (task.origin.kind === "work_result" && task.origin.review?.phase === "publish") {
             const { publishWorkResult } = await import("./work-result-runtime")
-            await publishWorkResult(getHost(), bot, task, signal, () => { prepareBotThread(bot, task, undefined, task.mockSource ? getHost().mockExecution(task) : undefined, true) })
+            await publishWorkResult(getHost(), bot, task, signal, () => { prepareBotThread(bot, task, undefined, task.mockSource ? getHost().mockExecution(task) : undefined, true, projectThread(bot, task.threadId)) })
             return { state: "completed" }
           }
           const resultContext = task.origin.kind === "work_result" && task.origin.review?.phase === "review"
@@ -976,14 +988,16 @@ export function createLocalBotRunPort(
             !legacyTeamResult && resolveCoordinatorModeRequest(message, metadata, {
               allowForcedRequests: !simulated && task.origin.kind !== "work_result"
             }).enabled ? BOT_TEAM_UNSUPPORTED : null
-          if (teamRefusal(task.message, JSON.parse(getThreadCore(task.threadId)?.metadata || "{}")))
+          const currentThreadMetadata = JSON.parse(getThreadCore(task.threadId)?.metadata || "{}")
+          if (teamRefusal(task.message, currentThreadMetadata))
             throw new BotError("CONFLICT", BOT_TEAM_UNSUPPORTED)
           const host = getHost()
           const imBinding = !botInteractionRoutes.enabled()
             ? null
             : task.mockSource?.transport === "im"
               ? host.imGateway.binding(task.mockSource.bindingId)
-              : !task.mockSource && !botTaskGroupId(task)
+              : !task.mockSource && !botTaskGroupId(task) && !work?.projectId &&
+                  currentThreadMetadata.botProjectId == null
                 ? host.imGateway.personalBinding(bot.id, task.createdAt)
                 : null
           const imEvent =
@@ -1051,14 +1065,16 @@ export function createLocalBotRunPort(
             if (task.origin.kind !== "work_result") return true
             const source = getHost().getWork(bot.id, task.origin.workId)
             return (
-              matchesBotWorkAudience(source, task.mockSource) && source.parentThreadId === task.threadId &&
+              matchesBotWorkAudience(source, task.mockSource,
+                source.projectId && projectThread(bot, task.threadId)?.projectId === source.projectId
+                  ? `project:${source.projectId}` : "desktop") && source.parentThreadId === task.threadId &&
               source.threadId === task.origin.workThreadId &&
               (!source.conversation || source.conversation.state === "bound")
             )
           }
           if (!resultStillLinked())
             return { state: "failed", error: "原任务关联已解除，未回传结果。" }
-          const workspacePath = prepareBotThread(bot, task, work, mock)
+          const workspacePath = prepareBotThread(bot, task, work, mock, false, work ? undefined : projectThread(bot, task.threadId))
           if (work) getHost().initializeWorkThread(bot.id, work.id)
           else if (mock) getHost().initializeMockThread(task)
           const checkpointId = canDeferBotTask(task) ? getHost().taskCheckpoint(task.id) : undefined
@@ -1169,10 +1185,10 @@ export function createLocalBotRunPort(
             ? createBotInputHistoryResolver(work, getThreadCore(task.threadId), workspacePath,
                 () => getHost().getWork(bot.id, work.id), storageRoot)
             : undefined
-          const desktopWork = work && !mock && !groupId && !work.source && work.audienceKey === "desktop"
+          const desktopWork = work && !mock && !groupId && !work.source && isLocalBotWork(work)
           // The owner's authenticated IM continuation may reuse this same
           // desktop work's formal receipts, not arbitrary desktop input files.
-          const ownWorkDelivery = work && !groupId && !work.source && work.audienceKey === "desktop" &&
+          const ownWorkDelivery = work && !groupId && !work.source && isLocalBotWork(work) &&
             (!mock || (!simulated && mock.source.personal))
           const currentDeliverySnapshots = new Map<string, BotDeliveredFile>()
           const historicalDelivery = ownWorkDelivery ? async (
@@ -1361,6 +1377,7 @@ export function createLocalBotRunPort(
               else reviewDeliveryCalls.set(callId, null)
             }
             else if (!peerResultOwner) getHost().publishImFiles(task.id, callId, files)
+            if (ownWorkDelivery && files.length) getHost().recordBoardDelivery?.(task.id)
             captureReplyFiles(files, true, selectedPaths, selectedPeers)
             if (ownWorkDelivery)
               for (const file of files)
@@ -1552,6 +1569,20 @@ export function createLocalBotRunPort(
             roomReference
           const workInputs = task.origin.kind === "work" && task.origin.sourceContext
             ? host.workInputContext(task.id) : undefined
+          const allowWorkOutcome = Boolean(task.workId && work?.completionPolicy && work.completionPolicy !== "chat_continuous")
+          const channelPolicy = simulated
+              ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome)
+              : {
+                  disableScheduler: true,
+                  ...(reporting ? { disableHooks: true } : {}),
+                  // Hide new workflow launches, including on legacy workflow-mode threads.
+                  // Existing workflow receipts, recovery and cancellation keep their owners.
+                  blockedToolNames: communication ? [...BOT_COMMUNICATION_BLOCKED_TOOLS] : ["workflow"],
+                  ...(communication ? { disableSubagents: true } : {}),
+                  ...(mock?.source.transport === "im" && !mock.source.personal
+                    ? { sharedTaskContext: true }
+                    : {})
+                }
           const originalMessage = profileContinuationRequest
             ? [
                 sourcedMessage,
@@ -1794,7 +1825,8 @@ export function createLocalBotRunPort(
                     acceptedMessage = body
                     const forwardedFollowUp = task.origin.kind === "work" && task.origin.dispatch === "follow_up"
                     const assigned = forwardedFollowUp || (task.origin.kind === "work" && task.origin.dispatch === "create") ||
-                      (task.origin.kind === "user" && (task.requestId === `work-start-${work?.id}` || work?.resultReviewState))
+                      (task.origin.kind === "user" && work?.completionPolicy !== "auto_on_criteria" &&
+                        (task.requestId === `work-start-${work?.id}` || work?.resultReviewState))
                     if (assigned) armParentDelivery()
                     // A Hook rewrite does not carry a verified mapping to the original selection.
                     // Keep selected identities out of the user text, memory, and attachment receipt.
@@ -1927,7 +1959,7 @@ export function createLocalBotRunPort(
                     : undefined,
                 additionalTools: [...resultTools, ...(mock
                     ? [
-                        ...createBotWorkTools(task, getHost, signal, waiting),
+                        ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome),
                         ...scopedMemoryTools(),
                         ...(!simulated
                           ? [
@@ -2037,7 +2069,7 @@ export function createLocalBotRunPort(
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
                             ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []), createBotGroupMessageTool(task, getHost, signal, () => {})]
                             : []),
-                          ...createBotWorkTools(task, getHost, signal, waiting),
+                          ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome),
                           ...createBotDeliveryTools(workspacePath, signal, captureDeliveredFiles, peerDelivery, false,
                             storageRoot, work?.id, desktopWork
                               ? reference => getHost().acceptedDeliveryInputFile?.(task.id, reference, historyStorage)
@@ -2076,22 +2108,7 @@ export function createLocalBotRunPort(
                 // Waiting for a human does not touch shared files; peers must keep working.
                 userInputWithoutToolLock: true,
                 botBrowserToolsOwnFileLock: true,
-                remotePolicy: applyBotSkillSelection(
-                  bot,
-                  simulated
-                      ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput)
-                      : {
-                          disableScheduler: true,
-                          ...(reporting ? { disableHooks: true } : {}),
-                          // Hide new workflow launches, including on legacy workflow-mode threads.
-                          // Existing workflow receipts, recovery and cancellation keep their owners.
-                          blockedToolNames: communication ? [...BOT_COMMUNICATION_BLOCKED_TOOLS] : ["workflow"],
-                          ...(communication ? { disableSubagents: true } : {}),
-                          ...(mock?.source.transport === "im" && !mock.source.personal
-                            ? { sharedTaskContext: true }
-                            : {})
-                        }
-                ),
+                remotePolicy: applyBotSkillSelection(bot, channelPolicy),
                 verifyResolvedThread: (resolved) => {
                   const unsupportedMode = teamRefusal(message, resolved.metadata)
                   if (unsupportedMode) return unsupportedMode

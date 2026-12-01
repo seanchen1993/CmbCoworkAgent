@@ -8,9 +8,17 @@ interface BotWorkStatusPresentation {
   summary?: string
 }
 
+export function getConversationTaskLifecycleAction(
+  work: Pick<BotWorkSummary, "boardStatus" | "state" | "dispatchStopped"> | undefined
+): "continue" | "complete" | null {
+  if (!work || work.boardStatus === "cancelled") return null
+  return work.state === "completed" || work.dispatchStopped ? "continue" : "complete"
+}
+
 export function resolveBotWorkStatus(work: BotWorkSummary): BotWorkStatusPresentation {
   const { executionState, resultReviewState } = work
 
+  if (work.boardStatus === "cancelled") return { label: "已取消", tone: "idle", icon: "stopped" }
   if (work.deletionPending) return { label: "删除待完成", tone: "error", icon: "alert" }
   if (work.state === "completed") return { label: "已完成", tone: "complete", icon: "complete" }
   const live = work.execution

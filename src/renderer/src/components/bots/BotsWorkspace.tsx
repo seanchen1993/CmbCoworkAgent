@@ -1,3 +1,5 @@
+import { BoardBotConversation } from "./BoardBotConversation"
+import type { BotConversationDestination } from "./view-store"
 import { BotEditor } from "./BotEditor"
 import { BotConversation } from "./BotConversation"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
@@ -309,11 +311,29 @@ function GroupFiles({
   )
 }
 
-export function BotsWorkspace({ client = localBotClient() }: { client?: BotClient }) {
-  return <BotWorkspaceForHost key={client.hostId} client={client} />
+export function BotsWorkspace({ client = localBotClient(), returnLabel, onReturn, destination, onOpenWork }: {
+  client?: BotClient
+  returnLabel?: string
+  onReturn?: () => void
+  destination?: BotConversationDestination | null
+  onOpenWork?: (destination: BotConversationDestination) => void
+}) {
+  const workspace = destination && onOpenWork
+    ? <BoardBotConversation key={destination.kind === "work" ? destination.workId : destination.projectId}
+        client={client} destination={destination} onOpenWork={onOpenWork} />
+    : <BotWorkspaceForHost key={client.hostId} client={client} hasReturn={Boolean(onReturn)} />
+  if (!onReturn) return workspace
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="app-drag-region flex h-10 shrink-0 items-center border-b border-border bg-background pl-24 pr-3">
+        <Button size="sm" variant="ghost" className="[-webkit-app-region:no-drag]" onClick={onReturn}>← {returnLabel}</Button>
+      </div>
+      {workspace}
+    </div>
+  )
 }
 
-function BotWorkspaceForHost({ client }: { client: BotClient }) {
+function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasReturn: boolean }) {
   const { snapshot, error, retry } = useBots(client)
   const [profileName, setProfileName] = useState("")
   const [approvalReturn, setApprovalReturn] = useState<{ sourceBotId: string; targetThreadId: string } | null>(null)
@@ -546,11 +566,11 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
     const group = snapshot?.imConversations?.find((item) => item.id === id)
     if (!group) return
     closeNewChat()
-    updateView(botMainConversationSelection(view, group.botId, id))
+    updateView(botMainConversationSelection(view, group.botId, id, false))
   }
   const openPrivateMain = (botId: string) => {
     closeNewChat()
-    updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], botId))
+    updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], botId, undefined, false))
   }
   const [deleting, setDeleting] = useState<BotDefinition | null>(null)
   const [deletingGroup, setDeletingGroup] = useState<BotGroup | null>(null)
@@ -1890,7 +1910,7 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
             if (target) dropSidebar(event, target)
           }}
         >
-          <div className="bot-sidebar-safe-area" aria-hidden="true" />
+          {!hasReturn && <div className="bot-sidebar-safe-area" aria-hidden="true" />}
           <div className="bots-sidebar-toolbar">
             <button
               className="bot-icon-button bot-toolbar-action"

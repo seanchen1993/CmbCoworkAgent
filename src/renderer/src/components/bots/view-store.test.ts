@@ -1,0 +1,80 @@
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { boardWork } from "../task-board/board-test-fixture"
+
+afterEach(() => vi.unstubAllGlobals())
+
+function storageWith(value?: string) {
+  const records = new Map(value ? [["cmb-bots-view-v1", value]] : [])
+  return {
+    getItem: (key: string) => records.get(key) ?? null,
+    setItem: (key: string, entry: string) => { records.set(key, entry) },
+    removeItem: (key: string) => { records.delete(key) }
+  }
+}
+
+describe("Bots 看板视图状态", () => {
+  it("原地迁移 v1 的旧会话选择、宽度和各 Bot 的任务记录", async () => {
+    vi.resetModules()
+    const legacy = {
+      selectedId: "mika", imConversationId: "im-a", sidebarWidth: 315,
+      activeWorkIdByBot: { mika: "work-a" }, pinnedBotIds: ["mika"],
+      sections: [{ id: "section-a", name: "常用", botIds: ["mika"], collapsed: true }]
+    }
+    const storage = storageWith(JSON.stringify({ state: { hosts: { local: legacy } }, version: 0 }))
+    vi.stubGlobal("window", { localStorage: storage })
+    const { useBotViewStore } = await import("./view-store")
+    expect(useBotViewStore.getState().hosts.local).toMatchObject({
+      ...legacy, surface: "board", boardEnabled: true, boardScope: "all", hideChatOrigin: false
+    })
+    expect(JSON.parse(storage.getItem("cmb-bots-view-v1")!).version).toBe(1)
+  })
+
+  it("保留筛选和旧会话，同时支持回滚再恢复看板", async () => {
+    vi.resetModules()
+    const storage = storageWith()
+    vi.stubGlobal("window", { localStorage: storage })
+    const { botHubSurface, restoreBoardReturn, useBotViewStore, DEFAULT_BOT_VIEW } = await import("./view-store")
+    expect(botHubSurface(DEFAULT_BOT_VIEW)).toBe("board")
+    useBotViewStore.getState().update("local", { selectedId: "mika", hideChatOrigin: true, boardEnabled: false })
+    expect(botHubSurface({ ...useBotViewStore.getState().hosts.local, surface: "board" })).toBe("bots")
+    useBotViewStore.getState().update("local", { ...restoreBoardReturn(null), boardEnabled: true })
+    const restored = useBotViewStore.getState().hosts.local
+    expect(botHubSurface(restored)).toBe("board")
+    expect(restored).toMatchObject({ hideChatOrigin: true, selectedId: "mika" })
+    expect(JSON.parse(storage.getItem("cmb-bots-view-v1")!).state.hosts.local.hideChatOrigin).toBe(true)
+  })
+
+  it("同一个 Bot 的项目主会话按项目 ID 独立保留", async () => {
+    const { DEFAULT_BOT_VIEW, projectConversationSelection } = await import("./view-store")
+    const ordinary = { ...DEFAULT_BOT_VIEW, selectedId: "mika", activeWorkIdByBot: { mika: "ordinary-work" } }
+    const a = { ...ordinary, ...projectConversationSelection(ordinary, "A", "a-thread") }
+    const b = { ...a, ...projectConversationSelection(a, "B", "b-thread") }
+    expect(b).toMatchObject({ selectedId: "mika", activeWorkIdByBot: { mika: "ordinary-work" },
+      activeProjectChatId: { A: "a-thread", B: "b-thread" } })
+    expect(projectConversationSelection(b, "A", "a-new-thread").activeProjectChatId).toEqual({ A: "a-new-thread", B: "b-thread" })
+  })
+
+  it("从不同入口进入同一执行会话时，返回目标保留原项目、页签、搜索、筛选和抽屉", async () => {
+    const { DEFAULT_BOT_VIEW, boardReturnTarget, boardWorkConversation, restoreBoardReturn } = await import("./view-store")
+    const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: "A", boardSearch: "进度",
+      hideChatOrigin: true, selectedBoardWorkId: "work-1" }
+    const work = boardWork({ projectId: "A" })
+    const fromBots = boardReturnTarget(view)
+    const fromHarness = { kind: "harness", projectId: "A", tab: "tasks",
+      preferences: { search: "文件", hideChatOrigin: false, selectedWorkId: work.id } } as const
+    for (const source of [fromBots, fromHarness]) {
+      expect(boardWorkConversation(work, "execution", view, source)).toEqual({
+        surface: "bots", returnTarget: source,
+        destination: { kind: "work", workId: work.id, botId: work.botId, projectId: "A" }
+      })
+    }
+    expect(restoreBoardReturn(fromBots)).toMatchObject({
+      surface: "board", boardScope: "project", boardProjectId: "A", boardProjectTab: "tasks",
+      boardSearch: "进度", hideChatOrigin: true, selectedBoardWorkId: "work-1", returnTarget: null, destination: null
+    })
+    expect(restoreBoardReturn(fromHarness)).toEqual({ surface: "board", returnTarget: null, destination: null })
+    expect(boardWorkConversation(work, "parent", view, fromHarness)).toMatchObject({
+      returnTarget: fromHarness, destination: { kind: "project", projectId: "A" }
+    })
+  })
+})

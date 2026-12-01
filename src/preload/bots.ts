@@ -4,6 +4,31 @@ import type { BotConversationTransitionRequest } from "../shared/bots/conversati
 
 /** Narrow named operations only; no generic IPC invocation is exposed to renderer code. */
 export const localBotsApi: BotClient = {
+  projectConfig: {
+    get: (id) => ipcRenderer.invoke("bots:projectConfig:get", LOCAL_BOT_HOST_ID, id),
+    list: () => ipcRenderer.invoke("bots:projectConfig:list", LOCAL_BOT_HOST_ID),
+    set: (id, botId) => ipcRenderer.invoke("bots:projectConfig:set", LOCAL_BOT_HOST_ID, id, botId),
+    clear: (id) => ipcRenderer.invoke("bots:projectConfig:clear", LOCAL_BOT_HOST_ID, id),
+    ensureMainThread: (id) => ipcRenderer.invoke("bots:projectConfig:ensureMainThread", LOCAL_BOT_HOST_ID, id)
+  },
+  board: {
+    sidebar: () => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID),
+    query: (input) => ipcRenderer.invoke("bots:board:query", LOCAL_BOT_HOST_ID, input),
+    get: (id) => ipcRenderer.invoke("bots:board:get", LOCAL_BOT_HOST_ID, id),
+    pendingQuestion: (workId) => ipcRenderer.invoke("bots:board:pendingQuestion", LOCAL_BOT_HOST_ID, workId),
+    answerQuestion: (workId, taskId, response) =>
+      ipcRenderer.invoke("bots:board:answerQuestion", LOCAL_BOT_HOST_ID, workId, taskId, response),
+    createDraft: (input) => ipcRenderer.invoke("bots:board:createDraft", LOCAL_BOT_HOST_ID, input),
+    start: (input) => ipcRenderer.invoke("bots:board:start", LOCAL_BOT_HOST_ID, input),
+    comment: (input) => ipcRenderer.invoke("bots:board:comment", LOCAL_BOT_HOST_ID, input),
+    updateMeta: (input) => ipcRenderer.invoke("bots:board:updateMeta", LOCAL_BOT_HOST_ID, input),
+    complete: (input) => ipcRenderer.invoke("bots:board:complete", LOCAL_BOT_HOST_ID, input),
+    batchComplete: (input) => ipcRenderer.invoke("bots:board:batchComplete", LOCAL_BOT_HOST_ID, input),
+    acceptReview: (input) => ipcRenderer.invoke("bots:board:acceptReview", LOCAL_BOT_HOST_ID, input),
+    rejectReview: (input) => ipcRenderer.invoke("bots:board:rejectReview", LOCAL_BOT_HOST_ID, input),
+    cancel: (input) => ipcRenderer.invoke("bots:board:cancel", LOCAL_BOT_HOST_ID, input),
+    reopen: (input) => ipcRenderer.invoke("bots:board:reopen", LOCAL_BOT_HOST_ID, input)
+  },
   features: {
     targets: (feature) => ipcRenderer.invoke("bots:feature:targets", LOCAL_BOT_HOST_ID, feature),
     projects: (botId, groupId) =>
@@ -258,7 +283,7 @@ export const localBotsApi: BotClient = {
   create: (input) => ipcRenderer.invoke("bots:create", LOCAL_BOT_HOST_ID, input),
   update: (input) => ipcRenderer.invoke("bots:update", LOCAL_BOT_HOST_ID, input),
   remove: (id, version) => ipcRenderer.invoke("bots:remove", LOCAL_BOT_HOST_ID, id, version),
-  send: (input) => ipcRenderer.invoke("bots:send", LOCAL_BOT_HOST_ID, input),
+  send: (input, projectId) => ipcRenderer.invoke("bots:send", LOCAL_BOT_HOST_ID, input, ...(projectId === undefined ? [] : [projectId])),
   stopConversation: (botId, groupId, workId, scope) =>
     ipcRenderer.invoke("bots:stop-conversation", LOCAL_BOT_HOST_ID, botId, groupId, workId, scope),
   stopGroup: (groupId) => ipcRenderer.invoke("bots:stop-group", LOCAL_BOT_HOST_ID, groupId),

@@ -1,0 +1,56 @@
+import { useState, type ReactNode } from "react"
+import { MessageSquare } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotBoardWorkItem } from "../../../../shared/bots/work"
+import { ProjectTaskBoard } from "../task-board/ProjectTaskBoard"
+import { useBoardSidebar, useHistoryProjectCount, useProjectBotConfig } from "../task-board/use-task-board"
+import type { HarnessBoardReturn } from "../bots/view-store"
+import { EMPTY_BOARD_PREFERENCES, type OpenWorkThread } from "../task-board/board-actions"
+
+export function ProjectDetailTabs({ client, projectId, featureCount, initialBoard, onOpenProjectChat, onOpenWork, onBindBot, children }: {
+  client: BotClient
+  projectId: string
+  featureCount: number
+  initialBoard?: HarnessBoardReturn
+  onOpenProjectChat(projectId: string, target: HarnessBoardReturn): void
+  onOpenWork(work: BotBoardWorkItem, target: HarnessBoardReturn, destination: Parameters<OpenWorkThread>[1]): void
+  onBindBot(): void
+  children: ReactNode
+}) {
+  const initial = initialBoard?.projectId === projectId ? initialBoard : undefined
+  const [tab, setTab] = useState<HarnessBoardReturn["tab"]>(initial?.tab ?? "features")
+  const [preferences, setPreferences] = useState(initial?.preferences ?? EMPTY_BOARD_PREFERENCES)
+  const { value: sidebar } = useBoardSidebar(client)
+  const config = useProjectBotConfig(client, projectId)
+  const sidebarCount = sidebar?.projects.find(project => project.projectId === projectId)?.activeCount
+  const historyCount = useHistoryProjectCount(client, sidebar && sidebarCount === undefined ? projectId : undefined)
+  const count = sidebarCount ?? historyCount
+  const returnTarget: HarnessBoardReturn = { kind: "harness", projectId, tab, preferences }
+  const openProjectChat = (id: string) => onOpenProjectChat(id, returnTarget)
+  const tabClass = "h-9 rounded-b-none rounded-t-lg border border-transparent px-4 data-[state=active]:border-border data-[state=active]:border-b-card data-[state=active]:bg-card data-[state=active]:shadow-none"
+  if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{children}</div>
+  return (
+    <Tabs value={tab} onValueChange={next => { if (next === "features" || next === "tasks") setTab(next) }}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-x-2 border-b border-border bg-muted/40 px-2 pt-2">
+        <TabsList aria-label="项目详情" className="-mb-px h-auto justify-start gap-1 rounded-none bg-transparent p-0">
+          <TabsTrigger className={tabClass} value="features">特性列表 ({featureCount})</TabsTrigger>
+          <TabsTrigger className={tabClass} value="tasks">任务看板{count === undefined ? "" : ` (${count})`}</TabsTrigger>
+        </TabsList>
+        <Button size="sm" variant="ghost" className="mb-1" disabled={config.value === undefined}
+          onClick={() => { if (config.value) openProjectChat(projectId); else onBindBot() }}>
+          <MessageSquare className="size-4" />与项目 Bot 对话
+        </Button>
+      </div>
+      <TabsContent value="features" className="mt-0 min-h-0 flex-1 p-4 data-[state=active]:flex data-[state=active]:flex-col">{children}</TabsContent>
+      <TabsContent value="tasks" className="mt-0 min-h-0 min-w-0 flex-1 data-[state=active]:flex">
+        <ProjectTaskBoard client={client} scope="project" projectId={projectId} preferences={preferences}
+          onPreferencesChange={patch => setPreferences(current => ({ ...current, ...patch }))}
+          onOpenWorkThread={(work, destination) => onOpenWork(work, returnTarget, destination)}
+          onOpenProjectChat={openProjectChat} onRequestBindBot={onBindBot} />
+      </TabsContent>
+    </Tabs>
+  )
+}

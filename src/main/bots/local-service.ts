@@ -29,7 +29,9 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
   setBotHistoryInputSource } from "./history-input-projection"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
-import { getPendingUserInputForThread, submitUserInputResponse } from "../services/user-input"
+import {
+  getPendingUserInputForThread, submitUserInputResponse, subscribePendingUserInput, subscribeRemovedUserInput
+} from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
@@ -291,12 +293,15 @@ export function getLocalBotHost(): LocalBotHost {
           } catch {
             throw new BotError("CONFLICT", "原消息会话元数据无效")
           }
+          const projectId = work?.projectId ?? (threadId.startsWith("bot-project-")
+            ? store.projectConfigForThread(threadId, botId)?.projectId : undefined)
           if (work?.conversation) verifyWorkConversationThread(work, row, metadata)
           else if (
             metadata.botHostId !== "local" ||
             metadata.botId !== botId ||
             metadata.botGroupId != null ||
-            (metadata.botWorkId ?? undefined) !== work?.id
+            (metadata.botWorkId ?? undefined) !== work?.id ||
+            (metadata.botProjectId ?? null) !== (projectId ?? null)
           )
             throw new BotError("CONFLICT", "原消息会话归属已改变")
           // Identity only: file-only messages are eligible; no transcript text is
@@ -325,6 +330,22 @@ export function getLocalBotHost(): LocalBotHost {
         ),
         ...botWorkApprovals,
         reclaimImageInputs,
+        boardProjects: async () => {
+          const { listHarnessProjects } = await import("../harness-board/service")
+          return (await listHarnessProjects()).map(project => ({
+            projectId: project.projectId, name: project.name, projectCode: project.projectCode,
+            archived: project.lifecycle.status === "archived"
+          }))
+        },
+        prepareProjectMainThread: (bot, config, workspace) => {
+          prepareBotThread(bot, { threadId: config.mainThreadId!, origin: { kind: "user" } },
+            undefined, undefined, false, { projectId: config.projectId, workspacePath: workspace.path })
+        },
+        subscribeUserInputChanges: (listener) => {
+          const added = subscribePendingUserInput(request => listener(request.threadId))
+          const removed = subscribeRemovedUserInput((_id, threadId) => listener(threadId))
+          return () => { added(); removed() }
+        },
         validateSkillSelection: async (selection) => {
           const { validateExplicitSkillReference } = await import("../agent/standard-thread-turn")
           const error = await validateExplicitSkillReference(selection, undefined, undefined, true)
@@ -345,6 +366,11 @@ export function getLocalBotHost(): LocalBotHost {
             if (bot.threadId !== publication.threadId) {
               const task = store.getTask(publication.taskId)
               const meta = JSON.parse(getThreadCore(publication.threadId)?.metadata || "{}")
+              const project = store.projectConfigForThread(publication.threadId, bot.id)
+              if (project && task.threadId === publication.threadId && task.botId === bot.id && !task.mockSource &&
+                  !task.workId && meta.botId === bot.id && meta.botHostId === "local" && !meta.botWorkId &&
+                  !meta.botMockBindingId && !meta.botGroupId && meta.botProjectId === project.projectId)
+                return persistScheduledBotResultMessage(publication)
               if (task.mockSource?.transport !== "im" || task.mockSource.personal || task.workId ||
                   task.threadId !== publication.threadId || task.botId !== bot.id ||
                   meta.botId !== bot.id || meta.botHostId !== "local" || meta.botWorkId ||

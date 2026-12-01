@@ -1,3 +1,7 @@
+import {
+  DEFAULT_BOT_VIEW, boardWorkConversation, useBotViewStore, type HarnessBoardEntry, type HarnessBoardReturn
+} from "@/components/bots/view-store"
+import type { OpenWorkThread } from "@/components/task-board/board-actions"
 import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
 import { setFullSideView, useBtwChat, useDesktopBtwViewport } from "./lib/btw-chat"
 import { ProjectAgentWorkspaceHost } from "@/components/dashboard/ProjectAgentWorkspaceHost"
@@ -37,7 +41,7 @@ import { useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
 import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
-const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
+const BotsHubView = lazy(() => import("@/components/task-board/BotsHubView").then(m => ({ default: m.BotsHubView })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
 )
@@ -326,6 +330,25 @@ function App(): React.JSX.Element {
   const [isLoading, setIsLoading] = useState(true)
   const [leftWidth, setLeftWidth] = useState(LEFT_DEFAULT)
   const [workerSplitLeftPercent, setWorkerSplitLeftPercent] = useState(50)
+  const [harnessBoardEntry, setHarnessBoardEntry] = useState<HarnessBoardEntry>()
+  const clearHarnessBoardEntry = useCallback(() => setHarnessBoardEntry(undefined), [])
+  const openHarnessBoardEntry = useCallback((entry: HarnessBoardEntry) => {
+    setHarnessBoardEntry(entry)
+    useAppStore.getState().setMainView("harness")
+  }, [])
+  const openHarnessBoardWork = useCallback((work: Parameters<OpenWorkThread>[0], target: HarnessBoardReturn,
+    destination: Parameters<OpenWorkThread>[1]) => {
+    const hostId = window.api.bots.hostId
+    const store = useBotViewStore.getState()
+    store.update(hostId, boardWorkConversation(work, destination, store.hosts[hostId] ?? DEFAULT_BOT_VIEW, target))
+    useAppStore.getState().setMainView("bots")
+  }, [])
+  const openHarnessProjectChat = useCallback((projectId: string, returnTarget: HarnessBoardReturn) => {
+    useBotViewStore.getState().update(window.api.bots.hostId, {
+      surface: "bots", returnTarget, destination: { kind: "project", projectId }
+    })
+    useAppStore.getState().setMainView("bots")
+  }, [])
   const [harnessSessionThreadId, setHarnessSessionThreadId] = useState<string | null>(null)
   // Version and local-IP metadata belong to the application lifetime, not to a
   // ChatContainer. Keeping these listeners here avoids repeating IPC requests
@@ -1235,7 +1258,9 @@ function App(): React.JSX.Element {
                 )}
 
                 {renderedMainView === "bots" ? (
-                  <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsWorkspace /></Suspense>
+                  <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsHubView onReturnToHarness={openHarnessBoardEntry}
+                    onOpenWorkbench={() => useAppStore.getState().setMainView("thread")}
+                    onCreateProject={() => openHarnessBoardEntry({ kind: "create-project" })} /></Suspense>
                 ) : renderedMainView === "kanban" ? (
                   <main className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
                     <Suspense
@@ -1425,6 +1450,10 @@ function App(): React.JSX.Element {
                   >
                     <HarnessBoardView
                       onActiveSessionThreadChange={handleHarnessActiveSessionThreadChange}
+                      initialBoardEntry={harnessBoardEntry}
+                      onBoardEntryHandled={clearHarnessBoardEntry}
+                      onOpenBoardWork={openHarnessBoardWork}
+                      onOpenProjectChat={openHarnessProjectChat}
                     />
                     <PageEntryGuide
                       active={!showCustomizeView}

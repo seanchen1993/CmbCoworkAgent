@@ -3,7 +3,7 @@ import { botWorkBrowserScope, type BotWorkItem } from "../../../shared/bots/work
 import type { BotReactionTarget } from "../../../shared/bots/message-reactions"
 
 /** The original beta client and ChatContainer retain their behavior, bound to one real target. */
-export function botWorkClient(client: BotClient, work: BotWorkItem): BotClient {
+export function botWorkClient(client: BotClient, work: Pick<BotWorkItem, "id" | "botId" | "threadId">): BotClient {
   const owner = (botId: string, groupId?: string) => {
     if (botId !== work.botId || groupId) throw new BotError("INVALID_INPUT", "工作会话目标不一致")
   }

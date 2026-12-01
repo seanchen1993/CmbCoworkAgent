@@ -17,7 +17,7 @@ import {
   botSidebarTime
 } from "./bot-sidebar-view"
 import type { BotImConversation } from "../../../shared/bots/im-channel"
-import type { BotViewState } from "../components/bots/view-store"
+import { DEFAULT_BOT_VIEW, type BotViewState } from "../components/bots/view-store"
 
 it("prioritizes pending questions over drafts and drafts over history, with bounded Unicode previews", () => {
   expect(botSidebarPreview("等待你确认", "未发送", true)).toEqual({
@@ -204,6 +204,7 @@ it("shows bounded local calendar times instead of heartbeat or relative-second c
 })
 
 const sidebarView = (): BotViewState => ({
+  ...DEFAULT_BOT_VIEW,
   selectedId: "current-private-chat",
   activeWorkIdByBot: {},
   groupId: null,

@@ -61,6 +61,7 @@ export function verifyWorkThreadMetadata(
     metadata.botHostId !== "local" ||
     metadata.botWorkId !== work.id ||
     metadata.botAudienceKey !== work.audienceKey ||
+    (metadata.botProjectId ?? null) !== (work.projectId ?? null) ||
     metadata.botGroupId != null ||
     (metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null) ||
     (source &&
@@ -104,7 +105,7 @@ export function verifyWorkDeletionThread(
         !matchesThreadIncarnation(row, link.ref.incarnation)))
   )
     throw new BotError("CONFLICT", "待删除工作与原会话身份不一致。")
-  if (work.source) verifyWorkThreadMetadata(work, metadata)
+  if (work.source || work.projectId) verifyWorkThreadMetadata(work, metadata)
   if (metadata.botLocalConversation === true) {
     verifyWorkConversationThread(work, row, metadata)
     return

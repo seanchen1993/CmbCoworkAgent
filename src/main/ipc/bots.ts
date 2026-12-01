@@ -3,6 +3,7 @@ import { botThreadOwners } from "../bots/work-owners"
 import { BrowserWindow, powerMonitor, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { botImExternalId } from "../../shared/bots/im-channel"
 import { botWorkBrowserScope } from "../../shared/bots/work"
+import type { BotBoardQuery } from "../../shared/bots/work"
 import {
   BotError,
   LOCAL_BOT_HOST_ID,
@@ -76,6 +77,12 @@ function localHost(id: unknown) {
   return getLocalBotHost()
 }
 
+function userInputResponse(response: unknown) {
+  if (!isUserInputResponse(response)) throw new BotError("INVALID_INPUT", "问题答复无效")
+  botIdentifier(response.requestId)
+  return response
+}
+
 export function registerBotHandlers(
   ipcMain: IpcMain,
   deleteThread?: ThreadDeletionService,
@@ -135,6 +142,37 @@ export function registerBotHandlers(
       throw new BotError("CONFLICT", "此操作仅支持本机桌面窗口")
     return hostFor(hostId)
   }
+  ipcMain.handle("bots:projectConfig:get", (event, hostId, projectId) =>
+    desktopHost(event, hostId).getProjectConfig(botIdentifier(projectId)))
+  ipcMain.handle("bots:projectConfig:list", (event, hostId) => desktopHost(event, hostId).listProjectConfigs())
+  ipcMain.handle("bots:projectConfig:set", (event, hostId, projectId, botId) =>
+    desktopHost(event, hostId).setProjectConfig(botIdentifier(projectId), botIdentifier(botId)))
+  ipcMain.handle("bots:projectConfig:clear", (event, hostId, projectId) =>
+    desktopHost(event, hostId).clearProjectConfig(botIdentifier(projectId)))
+  ipcMain.handle("bots:projectConfig:ensureMainThread", (event, hostId, projectId) =>
+    desktopHost(event, hostId).ensureProjectMainThread(botIdentifier(projectId)))
+  ipcMain.handle("bots:board:sidebar", (event, hostId) => desktopHost(event, hostId).board.sidebar())
+  ipcMain.handle("bots:board:query", (event, hostId, input: BotBoardQuery) =>
+    desktopHost(event, hostId).board.query(input))
+  ipcMain.handle("bots:board:get", (event, hostId, workId) =>
+    desktopHost(event, hostId).board.get(botIdentifier(workId)))
+  ipcMain.handle("bots:board:pendingQuestion", (event, hostId, workId) =>
+    desktopHost(event, hostId).boardPendingQuestion(botIdentifier(workId)))
+  ipcMain.handle("bots:board:answerQuestion", (event, hostId, workId, taskId, response: unknown) => {
+    const host = desktopHost(event, hostId)
+    const reply = userInputResponse(response)
+    return host.boardAnswerQuestion(botIdentifier(workId), botIdentifier(taskId), reply)
+  })
+  ipcMain.handle("bots:board:createDraft", (event, hostId, input) => desktopHost(event, hostId).createDraftWork(input))
+  ipcMain.handle("bots:board:start", (event, hostId, input) => desktopHost(event, hostId).startWork(input))
+  ipcMain.handle("bots:board:comment", (event, hostId, input) => desktopHost(event, hostId).commentBoardWork(input))
+  ipcMain.handle("bots:board:updateMeta", (event, hostId, input) => desktopHost(event, hostId).updateBoardWorkMeta(input))
+  ipcMain.handle("bots:board:complete", (event, hostId, input) => desktopHost(event, hostId).completeWorkManually(input))
+  ipcMain.handle("bots:board:batchComplete", (event, hostId, input) => desktopHost(event, hostId).batchComplete(input))
+  ipcMain.handle("bots:board:acceptReview", (event, hostId, input) => desktopHost(event, hostId).acceptWorkReview(input))
+  ipcMain.handle("bots:board:rejectReview", (event, hostId, input) => desktopHost(event, hostId).rejectWorkReview(input))
+  ipcMain.handle("bots:board:cancel", (event, hostId, input) => desktopHost(event, hostId).cancelWork(input))
+  ipcMain.handle("bots:board:reopen", (event, hostId, input) => desktopHost(event, hostId).reopenWork(input))
   const desktopAttachmentHost = (event: IpcMainInvokeEvent, hostId: unknown) => {
     if (getChatWindow) assertChatAttachmentWindow(event, getChatWindow)
     return desktopHost(event, hostId)
@@ -580,9 +618,8 @@ export function registerBotHandlers(
   )
   ipcMain.handle("bots:work:answer-question", (event, hostId, botId, taskId, response: unknown) => {
     const host = desktopHost(event, hostId)
-    if (!isUserInputResponse(response)) throw new BotError("INVALID_INPUT", "问题答复无效")
-    botIdentifier(response.requestId)
-    return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), response)
+    const reply = userInputResponse(response)
+    return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), reply)
   })
   ipcMain.handle("bots:work:source", (event, hostId, botId, source) => {
     if (
@@ -629,7 +666,7 @@ export function registerBotHandlers(
     const host = hostFor(hostId),
       bot = host.getBot(botIdentifier(id)),
       work = workId == null ? undefined : host.getWork(bot.id, botIdentifier(workId))
-    if (work) host.assertWorkNotDeleting(work)
+    if (work) host.assertWorkCanOpen(work)
     prepareBotThread(
       bot,
       work ? { threadId: work.threadId, origin: { kind: "user" } } : undefined,
@@ -808,8 +845,10 @@ export function registerBotHandlers(
   ipcMain.handle("bots:update", (_event, hostId: unknown, input: unknown) =>
     hostFor(hostId).update(parseUpdateBot(input))
   )
-  ipcMain.handle("bots:send", (event, hostId: unknown, input: unknown) => {
+  ipcMain.handle("bots:send", (event, hostId: unknown, input: unknown, projectId?: unknown) => {
     const request = parseSendBotMessage(input)
+    if (projectId !== undefined)
+      return desktopHost(event, hostId).sendProjectMessage(botIdentifier(projectId), request)
     const host = request.inputFileIds?.length ? desktopAttachmentHost(event, hostId)
       : request.explicitSkill || request.workId ? desktopHost(event, hostId) : hostFor(hostId)
     return host.sendDesktopMessage(request)

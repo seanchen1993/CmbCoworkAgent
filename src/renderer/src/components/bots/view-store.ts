@@ -1,6 +1,8 @@
 import { create } from "zustand"
 import { persist } from "zustand/middleware"
 import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
+import type { BotBoardScope, BotBoardWorkItem } from "../../../../shared/bots/work"
+import type { BoardPreferences } from "../task-board/board-actions"
 import type { BotChatRecipient } from "@/lib/bot-chat-recipients"
 import { BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
 
@@ -30,7 +32,37 @@ export interface BotSidebarSection {
   collapsed: boolean
 }
 
+export type HarnessBoardReturn = {
+  kind: "harness"
+  projectId: string
+  tab: "features" | "tasks"
+  preferences: BoardPreferences
+}
+export type HarnessBoardEntry = HarnessBoardReturn | { kind: "create-project" }
+
+export type BotReturnTarget = HarnessBoardReturn | {
+  kind: "bots-board"
+  scope: BotBoardScope
+  projectId: string | null
+  tab: "tasks" | "overview"
+  preferences: BoardPreferences
+}
+export type BotConversationDestination = { kind: "work"; workId: string; botId: string; projectId?: string } |
+  { kind: "project"; projectId: string }
+
 export interface BotViewState {
+  surface: "board" | "bots"
+  boardEnabled?: boolean
+  boardScope: BotBoardScope
+  boardProjectId: string | null
+  boardProjectTab: "tasks" | "overview"
+  expandedBoardProjects: string[]
+  selectedBoardWorkId: string | null
+  boardSearch: string
+  hideChatOrigin: boolean
+  activeProjectChatId: Record<string, string>
+  returnTarget: BotReturnTarget | null
+  destination: BotConversationDestination | null
   activeWorkIdByBot: Record<string, string | null>
   activeImWorkIdByConversation?: Record<string, string | null>
   selectedId: string | null
@@ -62,9 +94,11 @@ export interface BotViewState {
 export function botMainConversationSelection(
   current: BotViewState | undefined,
   botId: string,
-  imConversationId?: string
+  imConversationId?: string,
+  navigateToWorkspace = true
 ): Partial<BotViewState> {
   return {
+    ...(navigateToWorkspace ? { surface: "bots", destination: null, returnTarget: null } : {}),
     selectedId: botId,
     groupId: null,
     imConversationId: imConversationId ?? null,
@@ -83,6 +117,18 @@ export function botMainConversationSelection(
 }
 
 export const DEFAULT_BOT_VIEW: BotViewState = {
+  surface: "board",
+  boardEnabled: true,
+  boardScope: "all",
+  boardProjectId: null,
+  boardProjectTab: "tasks",
+  expandedBoardProjects: [],
+  selectedBoardWorkId: null,
+  boardSearch: "",
+  hideChatOrigin: false,
+  activeProjectChatId: {},
+  returnTarget: null,
+  destination: null,
   activeWorkIdByBot: {},
   activeImWorkIdByConversation: {},
   selectedId: null,
@@ -105,6 +151,70 @@ export const DEFAULT_BOT_VIEW: BotViewState = {
   imHistoryCollapsed: true,
   sections: []
 }
+export function boardWorkConversation(work: BotBoardWorkItem, target: "execution" | "parent" | undefined,
+  view: BotViewState, returnTarget: BotReturnTarget): Partial<BotViewState> {
+  if (target !== "parent") return {
+    surface: "bots", returnTarget, destination: { kind: "work", workId: work.id, botId: work.botId, projectId: work.projectId ?? undefined }
+  }
+  if (work.projectId) return {
+    surface: "bots", returnTarget, destination: { kind: "project", projectId: work.projectId }
+  }
+  const imConversationId = work.source?.transport === "im" && !work.source.personal
+    ? work.source.bindingId : undefined
+  return {
+    ...botMainConversationSelection(view, work.botId, imConversationId, false),
+    surface: "bots", returnTarget, destination: null
+  }
+}
+
+export function boardPreferences(view: BotViewState): BoardPreferences {
+  return { search: view.boardSearch, hideChatOrigin: view.hideChatOrigin, selectedWorkId: view.selectedBoardWorkId }
+}
+
+export function boardPreferencesPatch(patch: Partial<BoardPreferences>): Partial<BotViewState> {
+  return {
+    ...(patch.search === undefined ? {} : { boardSearch: patch.search }),
+    ...(patch.hideChatOrigin === undefined ? {} : { hideChatOrigin: patch.hideChatOrigin }),
+    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId })
+  }
+}
+
+export function boardReturnTarget(view: BotViewState): BotReturnTarget {
+  return {
+    kind: "bots-board", scope: view.boardScope, projectId: view.boardProjectId,
+    tab: view.boardProjectTab, preferences: boardPreferences(view)
+  }
+}
+
+export function restoreBoardReturn(target: BotReturnTarget | null): Partial<BotViewState> {
+  return {
+    surface: "board", destination: null, returnTarget: null,
+    ...(target?.kind === "bots-board" ? {
+      boardScope: target.scope,
+      boardProjectId: target.projectId,
+      boardProjectTab: target.tab,
+      ...boardPreferencesPatch(target.preferences)
+    } : {})
+  }
+}
+
+export function projectConversationSelection(view: BotViewState, projectId: string, threadId: string) {
+  return { activeProjectChatId: { ...view.activeProjectChatId, [projectId]: threadId } }
+}
+
+export function botHubSurface(view: BotViewState): BotViewState["surface"] {
+  return view.boardEnabled === false ? "bots" : view.surface
+}
+
+type PersistedBotViews = { hosts: Record<string, BotViewState> }
+
+export function migrateBotViews(persisted: unknown): PersistedBotViews {
+  const previous = persisted as { hosts?: Record<string, Partial<BotViewState>> } | undefined
+  return { hosts: Object.fromEntries(Object.entries(previous?.hosts ?? {}).map(([id, view]) => [
+    id, { ...DEFAULT_BOT_VIEW, ...view }
+  ])) }
+}
+
 // Leaves room for the native macOS traffic lights, including their hit targets.
 export const BOT_COMPACT_SIDEBAR_WIDTH = 80
 export const clampBotPanelWidth = (kind: "sidebar" | "detail", width: number): number =>
@@ -158,6 +268,11 @@ export const useBotViewStore = create<BotViewStore>()((set, get, api) =>
           }
         }))
     }),
-    { name: "cmb-bots-view-v1", partialize: (state) => ({ hosts: state.hosts }) }
+    {
+      name: "cmb-bots-view-v1",
+      version: 1,
+      migrate: migrateBotViews,
+      partialize: (state) => ({ hosts: state.hosts })
+    }
   )(set, get, api)
 )

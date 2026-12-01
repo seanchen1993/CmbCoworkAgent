@@ -396,13 +396,15 @@ function port(
   linked?: BotWorkItem,
   mock?: BotMockExecution,
   imGateway?: LocalBotHost["imGateway"],
-  promptGoal: () => string | undefined = () => linked?.goal
+  promptGoal: () => string | undefined = () => linked?.goal,
+  projectConfigForThread?: LocalBotHost["projectConfigForThread"]
 ) {
   return createLocalBotRunPort(
     { editVersion: () => 7, forPrompt: fixture.memorySnapshot } as unknown as BotMemoryService,
     () =>
       ({
         imGateway,
+        projectConfigForThread,
         imChannel: { openingReply: fixture.imOpening },
         browserHelpNotice: fixture.browserHelpNotice,
         getBot: fixture.getBot,
@@ -1523,6 +1525,63 @@ describe("Bot Runtime integration", () => {
     expect(fixture.memorySnapshot).toHaveBeenCalled()
     expect(fixture.browserTools).not.toHaveBeenCalled()
   })
+
+  it.each(["main", "work"] as const)("keeps project %s turns outside the Bot's personal IM route", async kind => {
+    const personalBinding = vi.fn()
+    const disconnect = botInteractionRoutes.setTransport(() => true)
+    const mainThreadId = "bot-project-alpha"
+    const work = kind === "work" ? {
+      id: "work", botId: bot.id, threadId: "bot-work-alpha", parentThreadId: mainThreadId,
+      audienceKey: "project:alpha", projectId: "alpha", workspace: { kind: "project", projectId: "alpha",
+        projectName: "Alpha", path: metadata().workspacePath }, state: "active", title: "Alpha work"
+    } as BotWorkItem : undefined
+    const threadId = work?.threadId ?? mainThreadId
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botProjectId: "alpha",
+      ...(work ? { botWorkId: work.id, botAudienceKey: work.audienceKey } : {}) }) })
+    const run = { ...task, threadId, projectId: "alpha", ...(work ? { workId: work.id } : {}) }
+    const lease = port(work, undefined, { personalBinding } as unknown as LocalBotHost["imGateway"], undefined,
+      id => id === mainThreadId ? { projectId: "alpha", mainThreadId, defaultBotId: bot.id,
+        hasTaskHistory: Boolean(work), createdAt: 1, updatedAt: 1 } : null).acquire(bot, run, work)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+      expect(personalBinding).not.toHaveBeenCalled()
+      expect(botInteractionRoutes.get(threadId)).toBeNull()
+      expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: "project:alpha" })
+    } finally {
+      lease.release()
+      disconnect()
+    }
+  })
+
+  it.each(["chat_continuous", "review_required", "auto_on_criteria"] as const)(
+    "keeps outcome-tool registration and the simulated channel allowlist aligned for %s across turns",
+    async completionPolicy => {
+      const source = { bindingId: "binding", grantVersion: 1, conversationId: "chat", audienceKey: "mock-chat",
+        eventId: "event", messageId: "message", senderId: "sender" }
+      const work: BotWorkItem = {
+        id: "work", botId: bot.id, threadId: "bot-work-simulation", parentThreadId: bot.threadId,
+        title: "Work", goal: "Check progress", audienceKey: source.audienceKey, source, completionPolicy,
+        state: "active", version: 1, threadInitialized: false, createdAt: 1, updatedAt: 1,
+        executionState: null, pendingPeers: 0, backgroundBusy: false
+      }
+      fixture.thread.mockReturnValue(undefined)
+      const runtime = port(work, { source, threadId: work.threadId, threadInitialized: false, label: "模拟" })
+      for (const id of ["first", "follow-up"]) {
+        const run: BotTask = { ...task, id, threadId: work.threadId, workId: work.id, mockSource: source,
+          origin: { kind: "work", dispatch: id === "first" ? "create" : "follow_up", sourceTaskId: "parent" } }
+        const lease = runtime.acquire(bot, run, work)!
+        try {
+          await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+          const enabled = completionPolicy !== "chat_continuous"
+          expect(fixture.workTools.mock.lastCall?.[4]).toBe(enabled)
+          expect(fixture.start.mock.lastCall?.[2].remotePolicy?.allowedToolNames?.includes("bot_work_report_outcome"))
+            .toBe(enabled)
+        } finally {
+          lease.release()
+        }
+      }
+    }
+  )
 
   it("exposes the existing question tool only with a negotiated, live Bot route", async () => {
     const source = {

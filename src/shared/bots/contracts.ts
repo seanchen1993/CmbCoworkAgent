@@ -121,6 +121,9 @@ export interface BotTask {
   threadId: string
   requestId: string
   workId?: string
+  readonly projectId?: string | null
+  claimedBoardEpoch?: number
+  boundBoardStatus?: import("./work").BotWorkBoardStatus
   /** Frozen by the host, including when the desktop views/continues an external work. */
   mockSource?: BotMockSource
   message: string
@@ -575,6 +578,8 @@ export interface BotClient {
   readonly filePreview: BotFilePreviewTransport
   readonly features?: import("./feature").BotFeatureClient
   readonly works?: BotWorkClient
+  readonly projectConfig?: import("./work").BotProjectConfigClient
+  readonly board?: import("./work").BotBoardClient
   readonly conversations?: import("./conversation").BotConversationClient
   /** Optional group scope resolves to its shared workspace after validating current membership. */
   listFiles(botId: string, cursor?: string, groupId?: string, workId?: string): Promise<BotFilePage>
@@ -697,7 +702,7 @@ export interface BotClient {
   create(input: CreateBotInput): Promise<BotDefinition>
   update(input: UpdateBotInput): Promise<BotDefinition>
   remove(botId: string, expectedVersion: number): Promise<void>
-  send(input: SendBotMessageInput): Promise<BotTask>
+  send(input: SendBotMessageInput, projectId?: string): Promise<BotTask>
   /** Stops private conversation work from the inbox authority, including unseen accepted requests. */
   stopConversation(botId: string, groupId?: string, workId?: string, scope?: "background"): Promise<void>
   /** Stops this group's work and its peer owners, preserving members' other conversations. */

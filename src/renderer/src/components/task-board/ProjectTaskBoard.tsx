@@ -1,0 +1,190 @@
+import { useEffect, useState } from "react"
+import { Bot, ChevronDown, ChevronRight, Plus, Search } from "lucide-react"
+import { toast } from "sonner"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
+import { cn } from "@/lib/utils"
+import { botErrorMessage } from "@/lib/bot-error-message"
+import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotBoardScope, BotBoardWorkSummary } from "../../../../shared/bots/work"
+import { useBots } from "../bots/use-bots"
+import { BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
+import { TaskCard } from "./TaskCard"
+import { TaskCreateDialog } from "./TaskCreateDialog"
+import { TaskDetailDrawer } from "./TaskDetailDrawer"
+import {
+  boardCreationState,
+  boardOperation,
+  completeAgedBoardWorks,
+  EMPTY_BOARD_PREFERENCES,
+  splitBoardColumn,
+  type BoardPreferences,
+  type OpenWorkThread
+} from "./board-actions"
+import { useProjectBotConfig, useTaskBoard } from "./use-task-board"
+
+export function ProjectTaskBoard({
+  scope, projectId, client, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
+  preferences = EMPTY_BOARD_PREFERENCES, onPreferencesChange, deletedProject = false
+}: {
+  scope: BotBoardScope
+  projectId?: string
+  client: BotClient
+  onOpenWorkThread: OpenWorkThread
+  onOpenProjectChat?: (projectId: string) => void
+  onRequestBindBot: (projectId: string) => void
+  preferences?: BoardPreferences
+  onPreferencesChange?: (patch: Partial<BoardPreferences>) => void
+  deletedProject?: boolean
+}) {
+  const [localPreferences, setLocalPreferences] = useState(preferences)
+  const { search, hideChatOrigin, selectedWorkId } = onPreferencesChange ? preferences : localPreferences
+  const update = (patch: Partial<BoardPreferences>) => {
+    if (onPreferencesChange) onPreferencesChange(patch)
+    else setLocalPreferences(current => ({ ...current, ...patch }))
+  }
+  const { snapshot } = useBots(client)
+  const bots = snapshot?.bots ?? []
+  const botById = new Map(bots.map(bot => [bot.id, bot]))
+  const config = useProjectBotConfig(client, deletedProject ? undefined : projectId)
+  const [settledSearch, setSettledSearch] = useState(search)
+  useEffect(() => {
+    const timer = setTimeout(() => setSettledSearch(search), search.trim() ? 250 : 0)
+    return () => clearTimeout(timer)
+  }, [search])
+  const query = useTaskBoard(client, scope, projectId, search.trim() ? settledSearch : "", hideChatOrigin, selectedWorkId)
+  const { page, error, loadMore, loadingMore, filtersPending, appliedHideChatOrigin, detail } = query
+  const [creating, setCreating] = useState(false)
+  const [showAged, setShowAged] = useState(false)
+  const [batching, setBatching] = useState(false)
+  const [dragged, setDragged] = useState<BotBoardWorkSummary | null>(null)
+  const [starting, setStarting] = useState(false)
+  const board = client.board
+  const creation = boardCreationState(projectId, config.value, deletedProject)
+  const refresh = () => {
+    query.refresh()
+    detail.refresh()
+  }
+  const start = async (work: BotBoardWorkSummary) => {
+    if (!board || starting || work.boardStatus !== "todo") return
+    setStarting(true)
+    try {
+      await board.start(boardOperation(work))
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "无法启动任务。"))
+    } finally {
+      setStarting(false)
+      refresh()
+    }
+  }
+  const completeAged = async (aged: BotBoardWorkSummary[]) => {
+    if (!board || batching || !aged.length) return
+    setBatching(true)
+    try {
+      const result = await completeAgedBoardWorks(board, aged)
+      toast.success(`已完成 ${result.completed} 个任务${result.skipped ? `，跳过 ${result.skipped} 个任务` : ""}`)
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "批量标记完成失败，请核对任务状态。"))
+    } finally {
+      setBatching(false)
+      refresh()
+    }
+  }
+  const renderCard = (work: BotBoardWorkSummary) => (
+    <TaskCard key={work.id} work={work} bot={botById.get(work.botId)}
+      onOpen={() => update({ selectedWorkId: work.id })}
+      onDragStart={work.boardStatus === "todo" && !starting ? event => {
+        event.dataTransfer.effectAllowed = "move"
+        event.dataTransfer.setData("application/x-cmb-board-task", work.id)
+        setDragged(work)
+      } : undefined} onDragEnd={() => setDragged(null)} />
+  )
+
+  if (!board) return <p className="p-5 text-sm text-muted-foreground">当前 Bot 服务未提供任务看板。</p>
+  return (
+    <section aria-label="任务看板" className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
+      <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border px-4 py-3">
+        <div className="relative min-w-32 flex-1 sm:max-w-60">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+          <Input className="h-9 pl-8" aria-label="搜索任务" placeholder="搜索任务" value={search} maxLength={160}
+            onChange={event => update({ search: event.target.value })} />
+        </div>
+        <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+          <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
+          隐藏聊天交办
+        </label>
+        <Button className="ml-auto" size="sm" disabled={creation !== "ready"} onClick={() => setCreating(true)}>
+          <Plus className="size-4" />新建任务
+        </Button>
+      </div>
+      {creation === "bind" && projectId && (
+        <div className="mx-4 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-border bg-muted/25 p-3">
+          <Bot aria-hidden="true" className="size-5 text-muted-foreground" />
+          <p className="flex-1 text-sm">先选一个负责 Bot，即可创建项目任务。</p>
+          <Button size="sm" variant="outline" onClick={() => onRequestBindBot(projectId)}>绑定负责 Bot</Button>
+        </div>
+      )}
+      {config.error && <div role="alert" className="flex items-center gap-2 px-4 pt-3 text-sm text-destructive">
+        {config.error}<Button size="sm" variant="outline" onClick={config.refresh}>重试</Button>
+      </div>}
+      {error && <div role="alert" className="flex items-center gap-2 px-4 pt-3 text-sm text-destructive">
+        {error}<Button size="sm" variant="outline" onClick={query.refresh}>重试</Button>
+      </div>}
+      {!page && !error && <p role="status" className="px-4 pt-3 text-sm text-muted-foreground">正在读取任务…</p>}
+      <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 py-3">
+        {BOARD_COLUMNS.map(status => {
+          const column = page?.[status]
+          const { visible, aged } = splitBoardColumn(column?.items ?? [], appliedHideChatOrigin)
+          const acceptsDrag = status === "in_progress" && dragged !== null
+          return (
+            <section key={status} aria-label={BOARD_LABELS[status]}
+              className={cn("flex w-56 shrink-0 flex-col rounded-xl border border-border bg-muted/30", acceptsDrag && "border-primary bg-primary/5")}
+              onDragOver={acceptsDrag ? event => {
+                event.preventDefault()
+                event.dataTransfer.dropEffect = "move"
+              } : undefined}
+              onDrop={acceptsDrag ? event => {
+                event.preventDefault()
+                if (event.dataTransfer.getData("application/x-cmb-board-task") === dragged.id) void start(dragged)
+                setDragged(null)
+              } : undefined}>
+              <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
+                <h3 className="text-sm font-semibold">{BOARD_LABELS[status]}</h3>
+                {column && <span className="text-xs tabular-nums text-muted-foreground">{visible.length + aged.length}{column.nextCursor ? "+" : ""}</span>}
+              </div>
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-2">
+                {visible.map(renderCard)}
+                {aged.length > 0 && <div className="space-y-2 rounded-lg border border-border p-2">
+                  <button type="button" aria-expanded={showAged} onClick={() => setShowAged(value => !value)}
+                    className="flex w-full items-center gap-1 text-left text-xs font-medium text-muted-foreground hover:text-foreground">
+                    {showAged ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
+                    7 天无活动 · {aged.length}
+                  </button>
+                  {showAged && aged.map(renderCard)}
+                  <Button size="sm" variant="ghost" className="w-full text-xs" disabled={batching}
+                    onClick={() => void completeAged(aged)}>{batching ? "正在标记完成…" : "批量标记完成"}</Button>
+                </div>}
+                {column?.nextCursor && <Button size="sm" variant="ghost" className="w-full text-xs"
+                  disabled={loadingMore !== null || filtersPending} onClick={() => loadMore(status)}>
+                  {loadingMore === status ? "加载中…" : "加载更多"}
+                </Button>}
+              </div>
+            </section>
+          )
+        })}
+      </div>
+      {creating && creation === "ready" && <TaskCreateDialog projectId={projectId} bots={bots} onClose={() => setCreating(false)}
+        onCreate={async input => {
+          await board.createDraft(input)
+          query.refresh()
+        }} />}
+      {selectedWorkId && <TaskDetailDrawer client={client} work={detail.value} error={detail.error}
+        onClose={() => update({ selectedWorkId: null })} onChanged={refresh}
+        onOpenWorkThread={(work, target) => {
+          if (target === "parent" && work.projectId && onOpenProjectChat) onOpenProjectChat(work.projectId)
+          else onOpenWorkThread(work, target)
+        }} />}
+    </section>
+  )
+}

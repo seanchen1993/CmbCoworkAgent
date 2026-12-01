@@ -22,8 +22,61 @@ export interface BotWorkWorkspacePort {
   projects(query?: string, cursor?: number): Promise<BotWorkProjectPage>
 }
 
+export const BOT_WORK_BOARD_STATUSES = ["todo", "in_progress", "in_review", "blocked", "done", "cancelled"] as const
+export type BotWorkBoardStatus = (typeof BOT_WORK_BOARD_STATUSES)[number]
+export type BotWorkActiveBoardStatus = Exclude<BotWorkBoardStatus, "done" | "cancelled">
+export type BotWorkCompletionPolicy = "review_required" | "chat_continuous" | "auto_on_criteria"
+export type BotWorkCompletionRule = { kind: "feature_all_done" | "external_verifier"; verifierId?: string; params?: Record<string, unknown> }
+export type BotWorkLastCheck = {
+  checkedAt: number
+  status: "unchanged" | "progressed" | "waiting_external" | "ready_for_review" | "failed"
+  summary: string
+  evidence?: string
+  waitingOn?: string
+  lastSuccessAt?: number
+}
+export type BotWorkReviewInfo = { kind: "delivery"; requestId?: string; summary?: string; sinceAt: number }
+export type BotWorkOriginKind = "chat" | "manual" | "feature"
+export type BotWorkBlockedInfo = {
+  kind: "user_input" | "user_input_expired" | "legacy_needs_user" | "browser" | "browser_session_lost" |
+    "skill_missing" | "channel_missing" | "execution_failed" | "interrupted" | "outcome_unknown" | "business"
+  requestId?: string
+  reason: string
+  actionHint?: string
+  sinceAt: number
+}
+export interface BotWorkBoardProjection {
+  readonly taskKey: string
+  readonly projectId: string | null
+  readonly boardStatus: BotWorkBoardStatus
+  readonly boardEpoch: number
+  readonly taskOriginKind: BotWorkOriginKind
+  readonly pendingApprovalRequestId?: string | null
+  readonly completionPolicy: BotWorkCompletionPolicy
+  readonly completionRule: BotWorkCompletionRule | null
+  readonly lastCheck: BotWorkLastCheck | null
+  readonly allowedSkillNames: readonly string[] | null
+  readonly featureSlug: string | null
+  readonly allowGroupInput: boolean
+  readonly syncToGroup: boolean
+  readonly allowAutonomousFollowup: boolean
+  readonly followupEpoch: number
+  readonly dueAt: number | null
+  readonly reviewInfo: BotWorkReviewInfo | null
+  readonly blockedInfo: BotWorkBlockedInfo | null
+  readonly closedAt: number | null
+}
+export type BotProjectConfig = {
+  projectId: string
+  defaultBotId: string
+  mainThreadId: string | null
+  hasTaskHistory: boolean
+  createdAt: number
+  updatedAt: number
+}
+
 /** A durable conversation for a continuing piece of work; not an execution. */
-export interface BotWorkSummary {
+export interface BotWorkSummary extends Partial<BotWorkBoardProjection> {
   id: string
   botId: string
   threadId: string
@@ -69,15 +122,19 @@ export interface BotWorkSummary {
   workspace?: BotWorkWorkspace
 }
 export interface BotWorkItem extends BotWorkSummary {
+  resultConclusion?: NonNullable<BotWorkSummary["resultConclusion"]> & {
+    /** Full delivery text when it differs from the preview, included only on detail reads. */
+    detail?: string
+  }
   goal: string
   audienceKey: string
   threadInitialized: boolean
 }
 /** Both desktop and authenticated IM work run locally; simulated channels do not. */
-export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey">): boolean {
+export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "projectId">): boolean {
   return work.source
-    ? work.source.transport === "im" && work.source.audienceKey === work.audienceKey
-    : work.audienceKey === "desktop"
+    ? !work.projectId && work.source.transport === "im" && work.source.audienceKey === work.audienceKey
+    : work.projectId ? work.audienceKey === `project:${work.projectId}` : work.audienceKey === "desktop"
 }
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
@@ -87,11 +144,92 @@ export interface BotResultDelivery {
   allowInterim?: boolean
 }
 /** A later message in the same IM group can have a different event and sender. */
-export function matchesBotWorkAudience(work: Pick<BotWorkItem, "source" | "audienceKey">, source?: BotWorkItem["source"]): boolean {
+export function matchesBotWorkAudience(
+  work: Pick<BotWorkItem, "source" | "audienceKey" | "projectId">,
+  source?: BotWorkItem["source"],
+  audience = "desktop"
+): boolean {
+  if (work.projectId) return !source && isLocalBotWork(work) && audience === work.audienceKey
   if (!work.source) return work.audienceKey === "desktop" && (!source || (source.transport === "im" && source.personal === true && source.audienceKey === "desktop"))
   return source?.transport === "im" && work.source.transport === "im" &&
     source.audienceKey === work.audienceKey && source.bindingId === work.source.bindingId &&
     source.conversationId === work.source.conversationId && source.grantVersion === work.source.grantVersion
+}
+
+export type BotBoardWorkSummary = BotWorkSummary & BotWorkBoardProjection
+export type BotBoardWorkItem = BotWorkItem & BotWorkBoardProjection
+export type BotBoardScope = "all" | "running" | "attention" | "unassigned" | "project" | "archived_history"
+export interface BotBoardQuery {
+  scope: BotBoardScope
+  projectId?: string
+  search?: string
+  hideChatOrigin?: boolean
+  activeCursor?: Partial<Record<BotWorkActiveBoardStatus, string>>
+  doneCursor?: string
+  cancelledCursor?: string
+}
+export type BotBoardPage = Record<BotWorkBoardStatus, { items: BotBoardWorkSummary[]; nextCursor: string | null }>
+export interface BotBoardSidebar {
+  allActiveCount: number
+  runningCount: number
+  attentionCount: number
+  unassignedCount: number
+  projects: Array<{ projectId: string; name: string; activeCount: number; preview: BotBoardWorkSummary[] }>
+  historyProjects: Array<{ projectId: string; name: string; archived: boolean }>
+}
+export interface BotBoardWorkMeta {
+  title?: string
+  goal?: string
+  syncToGroup?: boolean
+}
+export interface CreateBotDraftWorkInput extends BotBoardWorkMeta {
+  requestKey: string
+  projectId?: string | null
+  botId?: string
+  title: string
+  goal: string
+}
+export interface BotBoardWorkOperation {
+  workId: string
+  operationId: string
+  expectedVersion: number
+}
+export type BotBoardUpdateMetaInput = BotBoardWorkOperation & { meta: BotBoardWorkMeta }
+export type BotBoardRejectInput = BotBoardWorkOperation & { feedback: string }
+export type BotBoardBatchCompleteInput = { workIds: string[]; operationId: string }
+export type BotBoardBatchCompleteResult = { completedIds: string[]; skippedIds: string[] }
+export interface BotWorkOutcomeReport {
+  status: "in_progress" | "blocked" | "in_review" | "complete_request"
+  summary: string
+  evidence?: string
+  waitingExternal?: boolean
+  waitingOn?: string
+  blockedReason?: string
+  actionHint?: string
+}
+export interface BotProjectConfigClient {
+  get(projectId: string): Promise<BotProjectConfig | null>
+  list(): Promise<BotProjectConfig[]>
+  set(projectId: string, botId: string): Promise<BotProjectConfig>
+  clear(projectId: string): Promise<void>
+  ensureMainThread(projectId: string): Promise<BotProjectConfig>
+}
+export interface BotBoardClient {
+  sidebar(): Promise<BotBoardSidebar>
+  query(input: BotBoardQuery): Promise<BotBoardPage>
+  get(workId: string): Promise<BotBoardWorkItem>
+  pendingQuestion(workId: string): Promise<Extract<BotWorkInteraction, { kind: "question" }> | null>
+  answerQuestion(workId: string, taskId: string, response: UserInputResponse): Promise<void>
+  createDraft(input: CreateBotDraftWorkInput): Promise<BotBoardWorkItem>
+  start(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
+  comment(input: BotBoardWorkOperation & { message: string }): Promise<BotBoardWorkItem>
+  updateMeta(input: BotBoardUpdateMetaInput): Promise<BotBoardWorkItem>
+  complete(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
+  batchComplete(input: BotBoardBatchCompleteInput): Promise<BotBoardBatchCompleteResult>
+  acceptReview(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
+  rejectReview(input: BotBoardRejectInput): Promise<BotBoardWorkItem>
+  cancel(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
+  reopen(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
 }
 export interface BotWorkDispatchSource {
   taskId: string

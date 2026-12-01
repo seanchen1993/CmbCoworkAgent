@@ -1,0 +1,125 @@
+import { BotError } from "../../shared/bots/contracts"
+import {
+  BOT_WORK_BOARD_STATUSES, type BotBoardPage, type BotBoardQuery, type BotBoardSidebar,
+  type BotWorkActiveBoardStatus, type BotWorkBoardProjection, type BotWorkBoardStatus
+} from "../../shared/bots/work"
+import type { BotStore } from "./store"
+import type { BotBoardProject } from "./work-board-lifecycle"
+
+const activeStatuses = ["todo", "in_progress", "in_review", "blocked"] as const
+const scopes = ["all", "running", "attention", "unassigned", "project", "archived_history"] as const
+type RunningWork = { id: string; projectId: string | null }
+
+function readCursor(cursor: string | undefined, context: readonly string[]): [number, number] | undefined {
+  if (cursor === undefined) return
+  try {
+    if (typeof cursor !== "string" || cursor.length > 4096) throw new Error()
+    const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString())
+    if (!Array.isArray(value) || value.length !== context.length + 2 ||
+        context.some((part, index) => value[index] !== part)) throw new Error()
+    const [time, ordinal] = value.slice(-2)
+    if (!Number.isSafeInteger(time) || time < 0 || !Number.isSafeInteger(ordinal) || ordinal < 1) throw new Error()
+    return [time, ordinal]
+  } catch {
+    throw new BotError("INVALID_INPUT", "看板分页游标无效")
+  }
+}
+
+function terminal(status: BotWorkBoardStatus): status is "done" | "cancelled" {
+  return status === "done" || status === "cancelled"
+}
+
+function projectPrefixes(projects: readonly BotBoardProject[]) {
+  return new Map(projects.map(({ projectId, projectCode }) => [
+    projectId, projectCode?.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "PROJ"
+  ]))
+}
+
+function projectCard<T extends BotWorkBoardProjection & { id: string }>(
+  work: T, ordinal: number, prefixes: ReadonlyMap<string, string>, approvals: ReadonlyMap<string, string>
+): T {
+  const prefix = work.projectId ? prefixes.get(work.projectId) ?? "PROJ" : "TASK"
+  return { ...work, taskKey: `${prefix}-${ordinal}`, pendingApprovalRequestId: approvals.get(work.id) ?? null }
+}
+
+export class TaskBoardService {
+  constructor(
+    private readonly store: BotStore,
+    private readonly projects: () => Promise<readonly BotBoardProject[]>,
+    private readonly running: () => readonly RunningWork[],
+    private readonly pendingApprovals: () => ReadonlyMap<string, string> = () => new Map()
+  ) {}
+
+  async query(input: BotBoardQuery): Promise<BotBoardPage> {
+    if (!input || typeof input !== "object" || !scopes.includes(input.scope) ||
+        (input.projectId !== undefined && (typeof input.projectId !== "string" || !input.projectId.trim() || input.projectId.length > 512)) ||
+        (input.scope === "project" && !input.projectId) ||
+        (input.search !== undefined && (typeof input.search !== "string" || input.search.length > 160)) ||
+        (input.hideChatOrigin !== undefined && typeof input.hideChatOrigin !== "boolean") ||
+        (input.activeCursor !== undefined && (!input.activeCursor || typeof input.activeCursor !== "object" ||
+          Array.isArray(input.activeCursor) || Object.keys(input.activeCursor).some(key => !activeStatuses.includes(key as BotWorkActiveBoardStatus)))))
+      throw new BotError("INVALID_INPUT", "看板查询参数无效")
+    const projects = await this.projects()
+    const prefixes = projectPrefixes(projects)
+    const approvals = this.pendingApprovals()
+    const projectIds = projects.filter(project => !project.archived).map(project => project.projectId)
+    const kind = input.scope === "all" ? "active" : input.scope === "archived_history" ? "history" : input.scope
+    const search = input.search?.trim() ?? ""
+    const scope: Parameters<BotStore["boardPageRows"]>[0] = { kind, projectIds, projectId: input.projectId,
+      runningIds: kind === "running" ? this.running().map(work => work.id) : [],
+      approvalIds: kind === "attention" ? [...approvals.keys()] : [],
+      projectPrefixes: prefixes, hideChatOrigin: input.hideChatOrigin }
+    const columns = BOT_WORK_BOARD_STATUSES.map(status => {
+      const cursor = status === "done" ? input.doneCursor : status === "cancelled" ? input.cancelledCursor : input.activeCursor?.[status]
+      const context = [input.scope, input.projectId ?? "", search, status, input.hideChatOrigin ? "hide-chat" : ""]
+      const before = readCursor(cursor, context)
+      const limit = terminal(status) ? 30 : 50
+      const excluded = (kind === "running" && terminal(status)) ||
+        (kind === "attention" && status !== "in_progress" && status !== "in_review" && status !== "blocked")
+      const rows = excluded ? [] : this.store.boardPageRows(scope, [status], limit + 1, search, before)
+      const last = rows.length > limit ? rows[limit - 1] : undefined
+      return [status, {
+        items: rows.slice(0, limit).map(row => projectCard(row.summary, row.ordinal, prefixes, approvals)),
+        nextCursor: last ? Buffer.from(JSON.stringify([...context, last.summary.updatedAt, last.ordinal])).toString("base64url") : null
+      }] as const
+    })
+    return Object.fromEntries(columns) as BotBoardPage
+  }
+
+  async sidebar(): Promise<BotBoardSidebar> {
+    const projects = await this.projects()
+    const prefixes = projectPrefixes(projects)
+    const approvals = this.pendingApprovals()
+    const active = projects.filter(project => !project.archived)
+    const activeIds = new Set(active.map(project => project.projectId))
+    const names = new Map(projects.map(project => [project.projectId, project.name]))
+    const counts = new Map(this.store.boardActiveCounts([...approvals.keys()]).map(row => [row.projectId, row]))
+    const unassignedCount = counts.get(null)?.active ?? 0
+    const unassignedAttentionCount = counts.get(null)?.attention ?? 0
+    return {
+      allActiveCount: active.reduce((total, project) => total + (counts.get(project.projectId)?.active ?? 0), unassignedCount),
+      runningCount: this.running().filter(work => work.projectId === null || activeIds.has(work.projectId)).length,
+      attentionCount: active.reduce((total, project) => total + (counts.get(project.projectId)?.attention ?? 0), unassignedAttentionCount),
+      unassignedCount,
+      projects: active.map(({ projectId, name }) => ({
+        projectId, name, activeCount: counts.get(projectId)?.active ?? 0,
+        preview: counts.has(projectId)
+          ? this.store.boardPageRows({ kind: "project", projectId, projectIds: [], runningIds: [] },
+            activeStatuses, 5).map(row => projectCard(row.summary, row.ordinal, prefixes, approvals)) : []
+      })),
+      historyProjects: this.store.boardHistoryProjectIds().filter(id => !activeIds.has(id))
+        .map(projectId => ({ projectId, name: names.get(projectId) ?? projectId, archived: names.has(projectId) }))
+    }
+  }
+
+  async projectItem<T extends BotWorkBoardProjection & { id: string }>(work: T): Promise<T> {
+    const prefixes = projectPrefixes(work.projectId ? await this.projects() : [])
+    return projectCard(work, this.store.boardWorkOrdinal(work.id), prefixes, this.pendingApprovals())
+  }
+
+  async get(workId: string) {
+    if (typeof workId !== "string" || !workId.trim() || workId.length > 512)
+      throw new BotError("INVALID_INPUT", "任务标识无效")
+    return this.projectItem(this.store.getBoardWork(workId))
+  }
+}

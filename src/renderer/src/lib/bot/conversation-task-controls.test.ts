@@ -169,6 +169,7 @@ it("opens the linked task's original computer directly from the workbench menu",
     .find(item => Children.toArray(item.props.children).includes("打开原电脑"))
   button!.props.onClick()
   expect(views.update).toHaveBeenCalledExactlyOnceWith("local", {
+    surface: "bots", destination: null, returnTarget: null,
     selectedId: "bot-a", groupId: null, imConversationId: null, showArchived: false, detailOpen: true, detailTab: "computer",
     activeWorkIdByBot: { "bot-a": "work-a", "bot-b": "another-work" }
   })

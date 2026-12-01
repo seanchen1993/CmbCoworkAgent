@@ -23,7 +23,8 @@ export function createBotWorkTools(
   task: Pick<BotTask, "id" | "workId" | "mockSource"> & Partial<Pick<BotTask, "origin">>,
   getHost: () => LocalBotHost,
   signal: AbortSignal,
-  onWaiting?: (waiting: boolean) => void
+  onWaiting?: (waiting: boolean) => void,
+  allowWorkOutcome = false
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const retries = new BotToolRetries()
@@ -186,6 +187,24 @@ export function createBotWorkTools(
           )
         ]
       : []),
+    ...(task.workId && allowWorkOutcome ? [tool(
+      async (input, config) => invoke("bot_work_report_outcome", config, host =>
+        host.reportBoardOutcome(taskId, input)),
+      {
+        name: "bot_work_report_outcome",
+        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        description: "Record this round's progress, external waiting, a blocker needing user action, or a delivery or completion request. Give concrete findings and evidence. The host applies the task's completion policy at settlement.",
+        schema: z.object({
+          status: z.enum(["in_progress", "blocked", "in_review", "complete_request"]),
+          summary: z.string().trim().min(1).max(2000),
+          evidence: z.string().trim().min(1).max(6000).optional(),
+          waitingExternal: z.boolean().optional(),
+          waitingOn: z.string().trim().min(1).max(600).optional(),
+          blockedReason: z.string().trim().min(1).max(1000).optional(),
+          actionHint: z.string().trim().min(1).max(600).optional()
+        }).strict()
+      }
+    )] : []),
     ...(task.workId && !task.mockSource ? [tool(
       async (input, config) => invoke("bot_work_keep_service", config, host =>
         host.retainReadyWorkService(taskId, input.serviceId, input.checkId, input.reason)),

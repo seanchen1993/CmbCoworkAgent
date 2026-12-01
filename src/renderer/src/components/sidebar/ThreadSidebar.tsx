@@ -84,6 +84,8 @@ import type { Thread } from "@/types"
 import type { BotThreadOwner } from "../../../../shared/bots/conversation"
 import { useThreadBotOwners } from "../bots/use-thread-bot-owners"
 import { useLocalBotsUnread } from "../bots/use-bots"
+import { restoreBoardReturn, useBotViewStore } from "../bots/view-store"
+import { useBoardSidebar } from "../task-board/use-task-board"
 import { selectBoundedSidebarWindow } from "./thread-sidebar-window"
 import { revealSidebarThread } from "./sidebar-thread-anchor"
 import { useThreadSearch } from "../../lib/thread-search-navigation"
@@ -110,14 +112,21 @@ const BotWorkspaceEntry = memo(function BotWorkspaceEntry({
   setMainView(view: "bots"): void
 }) {
   const hasUnread = useLocalBotsUnread()
+  const botClient = window.api?.bots
+  const { value: boardSidebar } = useBoardSidebar(botClient)
+  const needsAttention = (boardSidebar?.attentionCount ?? 0) > 0
+  const description = [needsAttention ? "有待我介入的任务" : "", hasUnread ? "有未读消息" : ""].filter(Boolean).join("，")
   return (
     <Button
       variant="ghost"
       size="sm"
       className="w-full justify-start gap-2.5 rounded-lg text-sm font-medium text-foreground/80 transition-colors hover:text-foreground"
       aria-label="Bots 工作区"
-      aria-description={hasUnread ? "有未读消息" : undefined}
-      onClick={() => setMainView("bots")}
+      aria-description={description || undefined}
+      onClick={() => {
+        if (botClient) useBotViewStore.getState().update(botClient.hostId, restoreBoardReturn(null))
+        setMainView("bots")
+      }}
     >
       <Suspense
         fallback={
@@ -137,7 +146,8 @@ const BotWorkspaceEntry = memo(function BotWorkspaceEntry({
         />
       </Suspense>
       <span>Bots</span>
-      {hasUnread && <span aria-hidden="true" className="ml-auto size-2 shrink-0 rounded-full bg-status-info" />}
+      {(hasUnread || needsAttention) && <span aria-hidden="true" className={cn("ml-auto size-2 shrink-0 rounded-full",
+        needsAttention ? "bg-status-warning" : "bg-status-info")} />}
     </Button>
   )
 })

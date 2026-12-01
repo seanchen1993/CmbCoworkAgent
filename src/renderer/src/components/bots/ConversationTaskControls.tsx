@@ -1,3 +1,4 @@
+import { getConversationTaskLifecycleAction } from "@/lib/bot/work-status"
 import { ModelSwitcher } from "@/components/chat/ModelSwitcher"
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
@@ -36,6 +37,9 @@ export function returnToBotTask(link: BotWorkConversationResolution, detailTab?:
     return
   }
   views.update("local", {
+    surface: "bots",
+    destination: null,
+    returnTarget: null,
     selectedId: link.bot.id,
     groupId: null,
     imConversationId: link.imConversation?.id ?? null,
@@ -56,6 +60,9 @@ export function returnToBotTask(link: BotWorkConversationResolution, detailTab?:
 export function returnToBotMain(botId: string) {
   const views = useBotViewStore.getState()
   views.update("local", {
+    surface: "bots",
+    destination: null,
+    returnTarget: null,
     selectedId: botId,
     groupId: null,
     activeWorkIdByBot: { ...views.hosts.local?.activeWorkIdByBot, [botId]: null }
@@ -213,10 +220,9 @@ export function ConversationTaskControls({
       setSaving(false)
     }
   }
-  const lifecycleAction = link?.work.state === "completed" || link?.work.dispatchStopped
-    ? "continue" : "complete"
+  const lifecycleAction = getConversationTaskLifecycleAction(link?.work)
   const lifecycle = async () => {
-    if (!link || saving) return
+    if (!link || saving || !lifecycleAction) return
     setMenuOpen(false)
     setSaving(true)
     try {
@@ -276,14 +282,14 @@ export function ConversationTaskControls({
           {stopWork && <button disabled={saving} className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted" onClick={() => { setMenuOpen(false); void stop() }}><Square size={14} />停止任务</button>}
           <BotTaskWorkspaceButton key={threadId} link={link} />
           <div className="my-1 border-t border-border" />
-          <button
+          {lifecycleAction && <button
             className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted disabled:opacity-50"
             disabled={saving || link.bot.archived}
             onClick={() => void lifecycle()}
           >
             {lifecycleAction === "continue" ? <RotateCcw size={14} /> : <Check size={14} />}
             {lifecycleAction === "continue" ? "继续处理" : "完成任务"}
-          </button>
+          </button>}
           {!link.work.source && (
             <button
               className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted disabled:opacity-50"

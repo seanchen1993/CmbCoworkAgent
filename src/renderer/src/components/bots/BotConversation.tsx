@@ -39,6 +39,7 @@ const active = (task: BotTask) => task.state === "running" || task.state === "wa
 export function BotConversation({
   bot,
   work,
+  projectConversation,
   workRevision = 0,
   bots,
   groups = [],
@@ -63,6 +64,7 @@ export function BotConversation({
 }: {
   bot: BotDefinition
   work?: BotWorkItem | null
+  projectConversation?: { projectId: string; threadId: string }
   workRevision?: number
   bots: BotDefinition[]
   groups?: readonly BotGroup[]
@@ -96,9 +98,18 @@ export function BotConversation({
           description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
     ]
   }, [groups, imGroups, bots, bot.hostId, bot.id])
-  const threadId = work?.threadId ?? bot.threadId
+  const projectId = projectConversation?.projectId
+  const threadId = projectConversation?.threadId ?? work?.threadId ?? bot.threadId
+  const sendMessage = useCallback<BotClient["send"]>(async input => {
+    if (!projectId) return client.send(input)
+    const receipt = await client.send(input, projectId)
+    if (receipt.threadId !== threadId) throw new Error("项目会话的发送回执不一致。")
+    return receipt
+  }, [client, projectId, threadId])
+  const draftClient = useMemo(() => projectId ? { ...client, send: sendMessage } : client,
+    [client, projectId, sendMessage])
   const source = work?.source
-  const schedulesReadOnly = Boolean(bot.archived || bot.deleting || (
+  const schedulesReadOnly = Boolean(projectId || bot.archived || bot.deleting || (
     source?.transport === "im" && !source.personal &&
     !imGroups.some(group => group.id === source.bindingId && group.botId === bot.id && group.state === "active")
   ))
@@ -142,8 +153,11 @@ export function BotConversation({
     state.threads.some(thread => matchesBoundBotWorkThreadSummary(thread, work))))
   const inputBlockedReason = () => {
     const target = currentWork.current
-    if (!target || target.source || target.audienceKey !== "desktop") return null
+    if (target?.boardStatus === "cancelled") return "任务已取消。"
+    if (!target || target.source || (target.audienceKey !== "desktop" && !target.projectId)) return null
     if (target.userControl?.stopping) return "正在停止原任务，草稿已保留。"
+    if (target.boardStatus === "in_review" ||
+      (target.boardStatus === "blocked" && target.blockedInfo?.kind === "user_input")) return null
     if (!target.userControl) return "此任务由 Bot 管理，请先获取控制权，或回主对话补充要求。"
     return null
   }
@@ -155,7 +169,7 @@ export function BotConversation({
   const sender = useMemo(
     () =>
       new BotDraftSender(
-        client,
+        draftClient,
         bot.id,
         queue,
         setError,
@@ -163,7 +177,7 @@ export function BotConversation({
         Date.now,
         work ? { botId: bot.id, workId: work.id } : undefined
       ),
-    [client, bot.id, queue, work?.id]
+    [draftClient, bot.id, queue, work?.id]
   )
   const validateSkill = useCallback(async (selection: BotSkillSelection): Promise<boolean> => {
     const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion).catch(() => {
@@ -342,8 +356,8 @@ export function BotConversation({
     let disposed = false
     let unbindDraft: (() => void) | undefined
     setReady(false)
-    client
-      .open(bot.id)
+    const opened = projectId ? Promise.resolve() : client.open(bot.id)
+    void opened
       .then(async () => {
         await useAppStore.getState().loadThreads()
         if (!disposed && work?.conversation?.state === "bound" && client.hostId === "local") {
@@ -358,7 +372,7 @@ export function BotConversation({
             (message) => {
               if (!disposed) setDraftStorageError(message)
             },
-            workId,
+            projectId ? `project-thread:${threadId}` : workId,
             draftThreadCreatedAt === undefined ? undefined : {
               kind: "local_thread", threadId,
               incarnation: { token: draftThreadToken ?? null, legacyCreatedAt: draftThreadCreatedAt }
@@ -374,7 +388,7 @@ export function BotConversation({
       disposed = true
       unbindDraft?.()
     }
-  }, [bot.id, threadId, bot.modelRef, client, threadContext, workId, draftThreadToken, draftThreadCreatedAt])
+  }, [bot.id, threadId, bot.modelRef, client, projectId, threadContext, workId, draftThreadToken, draftThreadCreatedAt])
   const refreshWorks = workDirectory?.refresh
   useEffect(() => {
     if (!ready || !settingsWorkId || hasBoundWorkSettings) return
@@ -438,13 +452,13 @@ export function BotConversation({
       const requestId = typeof visibleId === "string" ? visibleId : crypto.randomUUID()
       setError(null)
       try {
-        await client.send({ botId: bot.id, requestId, message })
+        await sendMessage({ botId: bot.id, requestId, message })
       } catch (cause) {
         setError(botErrorMessage(cause))
         throw cause
       }
     },
-    [bot.id, threadId, client, threadContext]
+    [bot.id, sendMessage]
   )
   const cancelConversation = useCallback(async () => {
     sender.stopPreparing()
@@ -456,7 +470,7 @@ export function BotConversation({
       await client.cancel(running.id)
       return
     }
-    if ((!workId || userOwnsComposer) && backgroundBusy) {
+    if (!projectId && (!workId || userOwnsComposer) && backgroundBusy) {
       try {
         await client.stopConversation(bot.id, undefined, workId, "background")
       } catch (cause) {
@@ -466,17 +480,18 @@ export function BotConversation({
     }
     if (workId) return cancelConversation()
     throw new Error("任务状态已变化，请根据当前状态重试")
-  }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation])
+  }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation, projectId])
   const readAttachmentImages = useCallback(async (inputId: string) =>
     await client.readAttachmentImages?.(bot.id, inputId) ?? [], [bot.id, client])
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
-      allowedSkillNames: bot.allowedSkillNames,
-      ...(work?.source && work.source.transport !== "im"
-        ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
-        : {}),
+      allowedSkillNames: projectId ? [] : bot.allowedSkillNames,
+      ...(projectId ? { textOnlyReason: "项目主会话目前仅支持文字消息。" }
+        : work?.source && work.source.transport !== "im"
+          ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
+          : {}),
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
-      ...(work && !work.source ? {
+      ...(work && !work.source && work.boardStatus !== "cancelled" ? {
         composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
           onStopReply={running && !work.userControl ? cancel : undefined}
           beforeChange={() => sender.stopPreparing()}
@@ -488,7 +503,7 @@ export function BotConversation({
         userOwnsComposer,
         controlColor: botWorkControlColor(bot.color)
       } : {}),
-      ...(!work
+      ...(!work && !projectId
         ? {
             mentionOptions: {
               bots: bots.filter(
@@ -504,7 +519,7 @@ export function BotConversation({
         : {}),
       submit,
       submitDraft,
-      chooseSkillTarget: !work && workDirectory && client.hostId === "local" ? draft => {
+      chooseSkillTarget: !projectId && !work && workDirectory && client.hostId === "local" ? draft => {
         if (draft.botExplicitSkill && !draft.botSkillTarget && !draft.handoffRequestedAt && !draft.botHandoffTarget && queue.getQueuedMessage(draft.id) === draft) setSkillDraft({ draft })
       } : undefined,
       discardDraft: (draft) => { void sender.discard(draft, visualAdmissions.get(draft.id) === "queued") },
@@ -528,8 +543,8 @@ export function BotConversation({
       } : {}),
       cancel,
       ...(work?.conversation?.state === "bound" ? {} : { configureModel: onConfigureModel }),
-      busy: Boolean(running) || backgroundBusy,
-      ...((!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
+      busy: Boolean(running) || (!projectId && backgroundBusy),
+      ...(!projectId && (!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
       placeholder: `给 ${bot.name} 发消息…`
@@ -565,6 +580,7 @@ export function BotConversation({
       bot.deleting,
       threadId,
       client,
+      projectId,
       onConfigureModel,
       onOpenBot,
       linkControlOwner
@@ -611,18 +627,20 @@ export function BotConversation({
       {collaborationPending && !running && !backgroundBusy && (
         <div className="bot-queue">
           <span>协作任务仍在进行</span>
-          <button
-            onClick={() => void cancel().catch((cause) => toast.error(botErrorMessage(cause)))}
-          >
-            停止协作
-          </button>
+          {!projectId && (
+            <button
+              onClick={() => void cancel().catch((cause) => toast.error(botErrorMessage(cause)))}
+            >
+              停止协作
+            </button>
+          )}
         </div>
       )}
       <BotMessageReactionsProvider
         client={client}
         target={{ kind: "bot", botId: bot.id, ...(work ? { workId: work.id } : {}) }}
         messageIds={reactionIds}
-        enabled={!work?.source}
+        enabled={!projectId && !work?.source}
         readOnly={workReactionsReadOnly}
         refreshKey={`${running?.id ?? ""}:${running?.state ?? "idle"}:${workReactionsReadOnly}`}
       >
@@ -634,8 +652,9 @@ export function BotConversation({
           workRevision={workRevision}
           onOpenWork={onOpenWorkConversation ?? onOpenWork}
           onPreviewWork={onPreviewWork}
-          scheduleAudience={work?.audienceKey}
+          scheduleAudience={projectId ? `project:${projectId}` : work?.audienceKey}
           schedulesReadOnly={schedulesReadOnly}
+          allowReplies={!projectId}
           onOpenBot={onOpenBot}
           onOpenGroup={onOpenGroup}
           groups={mentionGroups}
@@ -670,11 +689,11 @@ export function BotConversation({
               )
             }
             readOnlyReason={
-              bot.archived
-                ? "Bot 已归档，恢复后可以继续对话。"
-                : work?.state === "completed"
-                  ? "任务已完成。打开任务菜单，选择「继续处理」。"
-                  : null
+              work?.boardStatus === "cancelled" ? "任务已取消。"
+                : bot.archived ? "Bot 已归档，恢复后可以继续对话。"
+                : work?.boardStatus === "done" && !workDirectory ? "任务已完成。可在任务看板重新打开。"
+                : work?.state === "completed" ? "任务已完成。打开任务菜单，选择「继续处理」。"
+                : null
             }
           />
         </BotConversationTools>

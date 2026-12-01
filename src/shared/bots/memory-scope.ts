@@ -12,7 +12,8 @@ export function botMemoryContext(task: BotTask): BotMemoryContext {
   if (source && (!source.personal || task.threadId.startsWith("im-peer-")))
     return { groupId: source.transport === "im" ? source.bindingId : `mock-${source.bindingId}` }
   const groupId = botTaskGroupId(task)
-  return groupId ? { groupId } : {}
+  if (groupId) return { groupId }
+  return task.projectId ? { groupId: `project:${task.projectId}` } : {}
 }
 
 export function botMemoryVisible(
@@ -35,5 +36,6 @@ export function botMemoryOwnedBy(memory: Pick<BotMemory, "scope">, groupId?: str
 }
 
 export function botMemoryScopeLabel(scope?: BotMemoryScope): string {
-  return scope?.kind === "shared" ? "Bot 共享" : scope?.kind === "group" ? "群内" : "仅私聊"
+  if (scope?.kind === "group") return scope.groupId.startsWith("project:") ? "项目内" : "群内"
+  return scope?.kind === "shared" ? "Bot 共享" : "仅私聊"
 }

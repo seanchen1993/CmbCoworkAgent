@@ -3,7 +3,7 @@ import { useRef, useState, type CSSProperties } from "react"
 import { Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import type { BotWorkControlInput, BotWorkControlPending, BotWorkItem } from "../../../../shared/bots/work"
+import { isLocalBotWork, type BotWorkControlInput, type BotWorkControlPending, type BotWorkItem } from "../../../../shared/bots/work"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotAvatar } from "./BotAvatar"
 import { Button } from "@/components/ui/button"
@@ -25,7 +25,7 @@ export function BotWorkControl({ bot, work, client, onOpenBot, onStopReply, befo
   const operationPending = useRef(false)
   const controlButton = useRef<HTMLButtonElement>(null)
   const [pending, setPending] = useState<BotWorkControlPending | null>(null)
-  if (!client.works?.control || work.source || work.audienceKey !== "desktop" || work.deletionPending) return null
+  if (!client.works?.control || work.source || !isLocalBotWork(work) || work.deletionPending || work.boardStatus === "cancelled") return null
   const owned = Boolean(work.userControl), stopping = work.userControl?.stopping === true
   const change = async (action: BotWorkControlInput["action"], confirmed?: BotWorkControlPending) => {
     if (operationPending.current || !client.works?.control) return

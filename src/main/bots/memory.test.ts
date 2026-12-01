@@ -2,6 +2,8 @@ import { existsSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import type { BotTask } from "../../shared/bots/contracts"
+import { botMemoryContext, botMemoryScopeLabel } from "../../shared/bots/memory-scope"
 import { BotMemoryService } from "./memory"
 import { botDirectory } from "./paths"
 
@@ -20,6 +22,34 @@ afterEach(async () => {
 })
 
 describe("Bot private memory", () => {
+  it("shares only shared memories across two projects and desktop private chat, preserving IM group scope", async () => {
+    const { memory } = setup()
+    const botId = "bot-a"
+    const task: BotTask = { id: "task", botId, threadId: "desktop", requestId: "request",
+      message: "Sapphire", state: "running", error: null, createdAt: 1, updatedAt: 1, origin: { kind: "user" } }
+    const scopes = [
+      botMemoryContext({ ...task, projectId: "alpha" }),
+      botMemoryContext({ ...task, projectId: "beta" }),
+      botMemoryContext(task)
+    ]
+    expect(scopes).toEqual([{ groupId: "project:alpha" }, { groupId: "project:beta" }, {}])
+    const shared = memory.write(botId, { name: "Sapphire shared", content: "Sapphire common", scope: { kind: "shared" } })
+    const own = scopes.map((context, index) =>
+      memory.writeInContext(botId, { name: `Sapphire ${index}`, content: `Sapphire fact ${index}` }, context))
+    expect(own.map(fact => botMemoryScopeLabel(fact.scope))).toEqual(["项目内", "项目内", "仅私聊"])
+    expect(botMemoryScopeLabel(shared.scope)).toBe("Bot 共享")
+    for (const [index, context] of scopes.entries()) {
+      const permitted = [shared.id, own[index].id].sort()
+      expect(memory.list(botId, context).map(fact => fact.id).sort()).toEqual(permitted)
+      expect((await memory.search(botId, "Sapphire", context)).map(fact => fact.id).sort()).toEqual(permitted)
+    }
+    expect(botMemoryContext({ ...task, projectId: "alpha", mockSource: {
+      transport: "im", bindingId: "im-group", grantVersion: 1, conversationId: "group", audienceKey: "im:group",
+      eventId: "event", messageId: "message", senderId: "sender"
+    } })).toEqual({ groupId: "im-group" })
+    expect(botMemoryScopeLabel({ kind: "group", groupId: "im-group" })).toBe("群内")
+  })
+
   it("filters scope before search ranking and keeps both shared facts and each group's own facts", async () => {
     const { memory } = setup()
     const shared = memory.write("bot-a", {

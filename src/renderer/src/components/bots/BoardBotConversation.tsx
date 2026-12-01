@@ -1,0 +1,99 @@
+import { useEffect, useMemo, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { botErrorMessage } from "@/lib/bot-error-message"
+import { botWorkClient } from "@/lib/bot-work-client"
+import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotWorkItem } from "../../../../shared/bots/work"
+import { BotAvatar } from "./BotAvatar"
+import { BotConversation } from "./BotConversation"
+import { useBots } from "./use-bots"
+import { projectConversationSelection, useBotViewStore, DEFAULT_BOT_VIEW, type BotConversationDestination } from "./view-store"
+import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
+
+export function BoardBotConversation({ client, destination, onOpenWork }: {
+  client: BotClient
+  destination: BotConversationDestination
+  onOpenWork(destination: BotConversationDestination): void
+}) {
+  const { snapshot, error: snapshotError, retry } = useBots(client)
+  const projectId = destination.kind === "project" ? destination.projectId : undefined
+  const workId = destination.kind === "work" ? destination.workId : undefined
+  const config = useProjectBotConfig(client, projectId)
+  const configuredBotId = config.value?.defaultBotId
+  const [thread, setThread] = useState<{ projectId: string; botId: string; threadId: string }>()
+  const [threadError, setThreadError] = useState<{ botId: string; message: string }>()
+  const [attempt, setAttempt] = useState(0)
+  const workBotId = destination.kind === "work" ? destination.botId : undefined
+  const workProjectId = destination.kind === "work" ? destination.projectId : undefined
+  const readWork = useMemo(() => workId && workBotId && client.works ? async () => {
+    const item = await client.works!.get(workBotId, workId)
+    if (workProjectId && item.projectId !== workProjectId)
+      throw new Error("任务会话不属于当前项目。")
+    return item
+  } : null, [client, workId, workBotId, workProjectId])
+  const work = useBoardRead(client, readWork, "无法读取执行对话。")
+  useEffect(() => {
+    if (!projectId || !configuredBotId || !client.projectConfig) return
+    let disposed = false
+    void client.projectConfig.ensureMainThread(projectId).then(next => {
+      if (disposed) return
+      if (next.defaultBotId !== configuredBotId || !next.mainThreadId)
+        throw new Error("项目负责 Bot 已变化，请重新打开项目对话。")
+      setThread({ projectId, botId: configuredBotId, threadId: next.mainThreadId })
+      setThreadError(undefined)
+      const store = useBotViewStore.getState()
+      store.update(client.hostId, projectConversationSelection(store.hosts[client.hostId] ?? DEFAULT_BOT_VIEW,
+        projectId, next.mainThreadId))
+    }).catch(cause => {
+      if (!disposed) setThreadError({ botId: configuredBotId, message: botErrorMessage(cause, "无法打开项目主会话。") })
+    })
+    return () => { disposed = true }
+  }, [client, projectId, configuredBotId, attempt])
+
+  const item: BotWorkItem | undefined = work.value
+  const project = thread?.projectId === projectId && thread?.botId === configuredBotId ? thread : undefined
+  const threadId = item?.threadId ?? project?.threadId
+  const botId = item?.botId ?? project?.botId
+  const bot = snapshot?.bots.find(candidate => candidate.id === botId)
+  const executionThreadId = item?.threadId
+  const conversationClient = useMemo(() => workId && workBotId && executionThreadId
+    ? botWorkClient(client, { id: workId, botId: workBotId, threadId: executionThreadId })
+    : client, [client, workId, workBotId, executionThreadId])
+  const error = (threadError?.botId === configuredBotId ? threadError?.message : undefined) || config.error || work.error || snapshotError ||
+    (item && !item.threadInitialized ? "任务启动后可以查看执行对话。" : "") ||
+    (projectId && config.value === null ? "请先为项目绑定负责 Bot。" : "") ||
+    (botId && snapshot && !bot ? "负责 Bot 已不可用。" : "")
+  if (error || !threadId || !bot || !snapshot) {
+    return (
+      <div className="bot-empty" role={error ? "alert" : "status"}>
+        <p>{error || "正在打开对话…"}</p>
+        {error && <Button size="sm" variant="outline" onClick={() => {
+          work.refresh()
+          config.refresh()
+          retry()
+          setThreadError(undefined)
+          setAttempt(value => value + 1)
+        }}>重试</Button>}
+      </div>
+    )
+  }
+  return (
+    <main className="bots-workspace min-h-0 flex-col">
+      <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
+        <BotAvatar color={bot.color} shape={bot.shape} size={28} />
+        <h1 className="min-w-0 truncate text-sm font-medium">{item?.title ?? "项目主会话"}</h1>
+        <span className="truncate text-xs text-muted-foreground">{bot.name}</span>
+      </header>
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <BotConversation key={threadId} bot={bot} work={item} projectConversation={project}
+          client={conversationClient} workRevision={snapshot.revision} bots={snapshot.bots}
+          schedules={snapshot.schedules} tasks={snapshot.tasks.filter(task => task.threadId === threadId)}
+          backgroundBusy={snapshot.backgroundThreads?.includes(threadId) === true}
+          collaborationPending={snapshot.collaborationThreads?.includes(threadId) === true}
+          onOpenWork={id => onOpenWork({
+            kind: "work", workId: id, botId: bot.id, projectId: projectId ?? workProjectId
+          })} />
+      </div>
+    </main>
+  )
+}

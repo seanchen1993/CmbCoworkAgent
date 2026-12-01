@@ -87,6 +87,7 @@ export function BotConversationTools({
   onPreviewWork,
   scheduleAudience = imConversationId ? `im:${imConversationId}` : "desktop",
   schedulesReadOnly = false,
+  allowReplies = true,
   onOpenBot,
   onOpenGroup,
   groups = [],
@@ -107,6 +108,7 @@ export function BotConversationTools({
   onPreviewWork?(workId: string, trigger: HTMLButtonElement, title: string): void
   scheduleAudience?: string
   schedulesReadOnly?: boolean
+  allowReplies?: boolean
   onOpenBot?(botId: string): void
   onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
   groups?: readonly BotGroupTarget[]
@@ -212,7 +214,7 @@ export function BotConversationTools({
   }, [windowKey, threadId])
   const replySource = useMemo(
     () =>
-      groupId
+      groupId || !allowReplies
         ? null
         : {
             editReady: loadedOriginWindow === originWindow,
@@ -233,7 +235,7 @@ export function BotConversationTools({
                 : undefined
             }
           },
-    [client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
+    [allowReplies, client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
   )
   const presentUserImages = useCallback((message: Message) => {
     const read = client.readAttachmentImages

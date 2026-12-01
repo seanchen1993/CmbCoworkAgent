@@ -1,0 +1,636 @@
+import { DatabaseSync } from "node:sqlite"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { claimLocalThreadRunLease, releaseLocalThreadRunLease } from "../agent/thread-run-lease"
+import type { UserInputRequest } from "../types"
+import { matchesBotWorkAudience, type BotBoardWorkItem, type BotWorkOutcomeReport } from "../../shared/bots/work"
+import type { BotDefinition, BotTask } from "../../shared/bots/contracts"
+import { LocalBotHost, type BotRunLease, type BotRunPort } from "./host"
+import { BotStore } from "./store"
+import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
+import { botPublicationLease } from "./work-result-settlement"
+import { publishWorkResult } from "./work-result-runtime"
+import { verifiedWorkResultThread } from "./work-result-thread"
+import { createBotWorkTools } from "./work-tools"
+import { verifyWorkThreadMetadata } from "./conversation-link-authority"
+
+const native = vi.hoisted(() => ({
+  threads: new Map<string, Record<string, unknown>>(),
+  write: vi.fn(() => 1)
+}))
+vi.mock("../db", () => ({
+  getThreadCore: (id: string) => native.threads.has(id)
+    ? { thread_id: id, created_at: 100, metadata: JSON.stringify(native.threads.get(id)) } : null,
+  getThreadMessagesByIds: () => [],
+  upsertThreadMessages: native.write
+}))
+vi.mock("../agent/renderer-stream-mirror", () => ({ mirrorStandardTurnStreamToRenderer: vi.fn() }))
+vi.mock("../app-attention-events", () => ({ emitAppAttention: vi.fn() }))
+vi.mock("../services/notify", () => ({ notifyIfBackground: vi.fn() }))
+vi.mock("../services/im/remote-grant-store", () => ({ imRemoteGrantStore: { getThreadGrant: vi.fn() } }))
+vi.mock("../pet", () => ({ showPetCompletedTaskNotice: vi.fn() }))
+const now = 1924992000000
+const cleanup: Array<() => Promise<void>> = []
+afterEach(async () => {
+  for (const stop of cleanup.splice(0)) await stop()
+  native.threads.clear()
+  native.write.mockClear()
+})
+
+type LeaseResult = Awaited<ReturnType<BotRunLease["execute"]>>
+type Control = { task: BotTask; waiting: (value: boolean) => void; resolve: (value: LeaseResult) => void }
+const op = (work: { id: string; version: number }, operationId: string) =>
+  ({ workId: work.id, expectedVersion: work.version, operationId })
+
+function fixture(options: { acquire?: boolean; publication?: boolean; pending?: boolean } = {}) {
+  const database = new DatabaseSync(":memory:")
+  const db = new NativeSqliteAdapter(database)
+  let clock = now
+  const store = new BotStore(db, () => ++clock)
+  const bot = store.create({ name: "交付 Bot", instructions: "", color: "#123456", modelRef: null })
+  const projects = [
+    { projectId: "alpha", name: "项目甲", projectCode: "a-长B12345678", archived: false },
+    { projectId: "beta", name: "项目乙", archived: false }
+  ]
+  const controls = new Map<string, Control>()
+  const approvals = new Set<string>()
+  const questions = new Map<string, UserInputRequest>()
+  let approvalChanged: ((id?: string) => void) | undefined
+  const prepare = (target: BotDefinition, task: BotTask, work: BotBoardWorkItem) => {
+    native.threads.set(task.threadId, { botId: target.id, botHostId: "local", botWorkId: work.id,
+      botProjectId: work.projectId, botAudienceKey: work.audienceKey, workspacePath: work.workspace?.path ?? "/workspace" })
+  }
+  const runtime: BotRunPort = {
+    onAvailable: () => () => {},
+    boardProjects: async () => projects,
+    workspaces: {
+      resolve: async (_botId, request) => request?.kind === "project"
+        ? { kind: "project", path: "/workspace", projectId: request.projectId, projectName: request.projectId }
+        : { kind: "default", path: "/workspace" },
+      projects: async () => ({ items: [], nextCursor: null })
+    },
+    prepareProjectMainThread: (bot, config, workspace) => {
+      native.threads.set(config.mainThreadId!, { botId: bot.id, botHostId: "local", botProjectId: config.projectId, workspacePath: workspace.path })
+    },
+    pendingUserInput: task => questions.get(task.id) ?? null,
+    answerUserInput: response => {
+      const task = [...questions].find(([, request]) => request.requestId === response.requestId)?.[0]
+      return task !== undefined && questions.delete(task)
+    },
+    pendingApproval: (_task, ids) => [...ids].find(id => approvals.has(id)),
+    subscribeApprovalChanges: listener => { approvalChanged = listener; return () => {} },
+    hasPendingWork: async () => Boolean(options.pending),
+    acquire: (target, task) => {
+      if (options.acquire === false) return null
+      const thread = botPublicationLease(task)
+      if (!claimLocalThreadRunLease({ threadId: thread, owner: "bot", runId: task.id }).acquired) return null
+      return {
+        approvalRequestIds: new Set(["approval"]),
+        release: () => { releaseLocalThreadRunLease(thread, "bot", task.id) },
+        execute: async (signal, waiting) => {
+          if (task.origin.kind === "work_result") {
+            if (task.origin.review?.phase === "publish") {
+              await publishWorkResult(host, target, task, signal, () => {})
+            } else if (task.origin.review?.phase === "review") {
+              host.commitWorkResultReview(task.id, { kind: "ready", summary: "已核对项目交付和审批号 A-19", evidenceIds: [] }, [])
+            }
+            return { state: "completed", result: "结果已发布" }
+          }
+          if (task.workId) {
+            const work = store.getBoardWork(task.workId)
+            prepare(target, task, work)
+            store.initializeWorkThread(target.id, work.id)
+            if (options.publication) {
+              host.recordPreparedInput(task.id, task.id, task.message)
+              expect(host.armWorkResultReview(task.id, verifiedWorkResultThread(work).incarnation, true)).toBe(true)
+            }
+          }
+          return new Promise<LeaseResult>(resolve => {
+            controls.set(task.id, { task, resolve, waiting })
+            signal.addEventListener("abort", () => resolve({ state: "completed" }), { once: true })
+          })
+        }
+      }
+    }
+  }
+  const errors = vi.fn()
+  const host = new LocalBotHost(store, runtime, 4, errors)
+  cleanup.push(async () => { await host.stop(); db.close() })
+  const draft = (requestKey: string, extra: Record<string, unknown> = {}) =>
+    host.createDraftWork({ requestKey, botId: bot.id, title: "交付检查", goal: "检查审批单 A-19", ...extra })
+  const autoDraft = async (requestKey: string, verifierId: string) => {
+    const work = await draft(requestKey)
+    db.run("UPDATE bot_work_items SET completion_policy='auto_on_criteria',completion_rule_json=? WHERE id=?",
+      [JSON.stringify({ kind: "external_verifier", verifierId }), work.id])
+    return store.getBoardWork(work.id)
+  }
+  const ready = async (work: { id: string }) => {
+    await vi.waitFor(() => expect([...controls.values()].some(control =>
+      control.task.workId === work.id && store.getTask(control.task.id).state === "running")).toBe(true))
+    return [...controls.values()].reverse().find(control =>
+      control.task.workId === work.id && store.getTask(control.task.id).state === "running")!
+  }
+  const settle = async (control: Control, report?: BotWorkOutcomeReport) => {
+    if (report) host.reportBoardOutcome(control.task.id, report)
+    control.resolve({ state: "completed", result: "审批单 A-19 核查结果" })
+    await vi.waitFor(() => expect(store.getTask(control.task.id).state).toBe("completed"))
+  }
+  return { database, db, store, bot, host, projects, controls, approvals, questions, errors, prepare, draft, autoDraft, ready, settle,
+    approvalChanged: () => approvalChanged?.("approval") }
+}
+
+const delivery = { status: "in_review", summary: "审阅报告已交付", evidence: "报告编号 A-19" } as const
+const complete = { status: "complete_request", summary: "审批单 A-19 已通过", evidence: "流程 A-19 返回终态 APPROVED" } as const
+
+describe("M1a 任务看板生命周期", () => {
+  it("看板评论直发项目任务子会话，解除暂停，保留代次并唤醒执行", async () => {
+    const f = fixture()
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    const draft = await f.draft("comment", { projectId: "alpha" })
+    await f.host.startWork(op(draft, "start"))
+    await f.settle(await f.ready(draft), { status: "in_progress", summary: "等待审批" })
+    const paused = f.store.stopWorkDispatch(f.bot.id, draft.id)
+    expect(paused).toMatchObject({ boardStatus: "in_progress", dispatchStopped: true })
+    const input = { ...op(paused, "comment-paused"), message: "  请补查审批单 A-19  " }
+    const result = await f.host.commentBoardWork(input)
+    expect(result).toMatchObject({ boardStatus: "in_progress", boardEpoch: paused.boardEpoch })
+    expect(result.dispatchStopped).toBeUndefined()
+    const run = await f.ready(draft)
+    expect(run.task).toMatchObject({
+      threadId: draft.threadId, workId: draft.id, projectId: "alpha",
+      origin: { kind: "user" }, message: input.message.trim(), claimedBoardEpoch: paused.boardEpoch
+    })
+    expect(run.task.threadId).not.toBe(draft.parentThreadId)
+    expect(await f.host.commentBoardWork(input)).toEqual(result)
+    await expect(f.host.commentBoardWork({ ...input, message: "不同内容" })).rejects.toThrow("不同内容")
+    expect(f.store.recentTasks().filter(task => task.message === input.message.trim())).toHaveLength(1)
+  })
+
+  it.each(["in_review", "execution_failed", "business", "legacy_needs_user"] as const)(
+    "%s 收到看板评论后清空原状态并按新代次入队", async state => {
+      const f = fixture({ acquire: false })
+      const draft = await f.draft("return")
+      const started = await f.host.startWork(op(draft, "start"))
+      if (state === "in_review") {
+        f.store.transitionBoardStatusWithCas(draft.id, started.boardEpoch, "in_progress", "in_review",
+          { review: { kind: "delivery", sinceAt: now } })
+      } else {
+        f.store.transitionBoardStatusWithCas(draft.id, started.boardEpoch, "in_progress", "blocked",
+          { blocked: { kind: state, reason: "需要补充", sinceAt: now } })
+      }
+      const before = f.store.getBoardWork(draft.id)
+      const input = { ...op(before, "follow-up"), message: "请根据这个说明继续" }
+      const result = await f.host.commentBoardWork(input)
+      expect(result).toMatchObject({ boardStatus: "in_progress", boardEpoch: before.boardEpoch + 1,
+        reviewInfo: null, blockedInfo: null })
+      expect(f.store.recentTasks().find(task => task.message === input.message)).toMatchObject({
+        workId: draft.id, threadId: draft.threadId, origin: { kind: "user" }, state: "queued",
+        claimedBoardEpoch: result.boardEpoch, boundBoardStatus: "in_progress"
+      })
+    }
+  )
+
+  it("等待回答时评论只入队，原问题仍可回答", async () => {
+    const f = fixture()
+    const draft = await f.draft("waiting-comment")
+    await f.host.startWork(op(draft, "start"))
+    const run = await f.ready(draft)
+    f.questions.set(run.task.id, {
+      requestId: "question", threadId: draft.threadId, questions: [], createdAt: "2031-01-01 08:00:00"
+    })
+    run.waiting(true)
+    const before = f.store.getBoardWork(draft.id)
+    expect(before.blockedInfo?.kind).toBe("user_input")
+    const input = { ...op(before, "pending-comment"), message: "同时请记录补充信息" }
+    const result = await f.host.commentBoardWork(input)
+    expect(result).toMatchObject({ boardStatus: "blocked", blockedInfo: before.blockedInfo, boardEpoch: before.boardEpoch })
+    const task = f.store.recentTasks().find(task => task.message === input.message)!
+    expect(task).toMatchObject({ workId: draft.id, threadId: draft.threadId, state: "queued" })
+    expect(f.store.workDispatchToken(task.id)).toBeNull()
+    expect(f.questions.get(run.task.id)?.requestId).toBe("question")
+  })
+
+  it.each([null, "alpha"])("按任务读取和回答待答问题（项目 %s）", async projectId => {
+    const f = fixture()
+    if (projectId) await f.host.setProjectConfig(projectId, f.bot.id)
+    const draft = await f.draft("board-question", projectId ? { projectId } : {})
+    const another = await f.draft("other-board-work")
+    await f.host.startWork(op(draft, "start"))
+    const run = await f.ready(draft)
+    expect(f.host.boardPendingQuestion(draft.id)).toBeNull()
+    const request: UserInputRequest = {
+      requestId: "question", threadId: draft.threadId, createdAt: "2031-01-01 08:00:00",
+      questions: [{ id: "target", header: "范围", question: "检查哪个分组？", options: [] }]
+    }
+    f.questions.set(run.task.id, request)
+    run.waiting(true)
+    expect(f.store.getBoardWork(draft.id).boardStatus).toBe("blocked")
+    const question = f.host.boardPendingQuestion(draft.id)
+    expect(question).toMatchObject({ kind: "question", taskId: run.task.id, workId: draft.id, request })
+    expect(f.host.boardPendingQuestion(another.id)).toBeNull()
+    expect(f.host.pendingWorkQuestions(f.bot.id)).toEqual(projectId ? [] : [question])
+    const response = {
+      requestId: request.requestId,
+      answers: { target: { type: "other", questionId: "target", text: "核对全部分组" } }
+    } as const
+    if (projectId) expect(() => f.host.answerWorkQuestion(f.bot.id, run.task.id, response)).toThrow("已处理或已失效")
+    expect(() => f.host.boardAnswerQuestion(another.id, run.task.id, response)).toThrow("已处理或已失效")
+    expect(() => f.host.boardAnswerQuestion(draft.id, run.task.id, { ...response, requestId: "old" }))
+      .toThrow("已处理或已失效")
+    const changed = vi.fn()
+    const unsubscribe = f.host.subscribe(changed)
+    f.host.boardAnswerQuestion(draft.id, run.task.id, response)
+    unsubscribe()
+    expect(changed).toHaveBeenCalledOnce()
+    expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "in_progress", blockedInfo: null })
+    expect(f.host.boardPendingQuestion(draft.id)).toBeNull()
+    expect(() => f.host.boardAnswerQuestion(draft.id, run.task.id, response)).toThrow("已处理或已失效")
+  })
+
+  it.each([
+    ["todo", "先启动任务"], ["done", "先重新打开任务"], ["cancelled", "已取消"], ["blocked", "完成或跳过浏览器接管"]
+  ] as const)("%s 拒绝看板评论且不改动任务或队列", async (state, error) => {
+    const f = fixture({ acquire: false })
+    const draft = await f.draft("unavailable")
+    if (state !== "todo") {
+      const started = await f.host.startWork(op(draft, "start"))
+      f.store.transitionBoardStatusWithCas(draft.id, started.boardEpoch, "in_progress", state, state === "blocked"
+        ? { blocked: { kind: "browser", reason: "等浏览器接管", sinceAt: now } } : {})
+    }
+    const work = f.store.getBoardWork(draft.id)
+    const tasks = f.store.recentTasks()
+    await expect(f.host.commentBoardWork({ ...op(work, "comment"), message: "请继续" })).rejects.toThrow(error)
+    expect(f.store.getBoardWork(draft.id)).toEqual(work)
+    expect(f.store.recentTasks()).toEqual(tasks)
+  })
+
+  it("评论校验拒绝空白、超长文本和过时版本", async () => {
+    const f = fixture({ acquire: false })
+    const draft = await f.draft("validation")
+    const started = await f.host.startWork(op(draft, "start"))
+    for (const message of ["   ", "文".repeat(30_001)]) {
+      expect(() => f.host.commentBoardWork({ ...op(started, "invalid"), message })).toThrow("参数无效")
+    }
+    await expect(f.host.commentBoardWork({ ...op(draft, "stale"), message: "请继续" })).rejects.toThrow("工作状态已变化")
+  })
+
+  it("S01 先绑定项目 Bot，幂等建卡，并沿真实发布路径写入唯一项目主会话", async () => {
+    const f = fixture({ publication: true })
+    await expect(f.draft("project", { projectId: "alpha" })).rejects.toThrow("绑定负责 Bot")
+    let config = await f.host.setProjectConfig("alpha", f.bot.id)
+    expect(config.mainThreadId).toBeNull()
+    await f.host.setProjectConfig("beta", f.bot.id)
+    const other = await f.host.ensureProjectMainThread("beta")
+    const work = await f.draft("project", { projectId: "alpha" })
+    expect(await f.draft("project", { projectId: "alpha" })).toEqual(work)
+    f.db.run("UPDATE bot_work_items SET due_at=? WHERE id=?", [now + 100_000, work.id])
+    await expect(f.draft("project", { projectId: "alpha", title: "不同标题" })).rejects.toThrow("不同内容")
+    config = f.host.getProjectConfig("alpha")!
+    expect(work).toMatchObject({ taskKey: "AB123456-1", boardStatus: "todo", boardEpoch: 1, projectId: "alpha",
+      audienceKey: "project:alpha", parentThreadId: config.mainThreadId, threadInitialized: false,
+      taskOriginKind: "manual", completionPolicy: "review_required", syncToGroup: true })
+    expect(config).toMatchObject({ hasTaskHistory: true })
+    expect(f.store.recentTasks().filter(task => task.workId === work.id)).toHaveLength(0)
+    expect(() => f.host.assertWorkCanOpen(work)).toThrow("先从看板启动")
+    expect(() => f.host.send({ botId: f.bot.id, workId: work.id, requestId: "before-start", message: "提前执行" }))
+      .toThrow("先从看板启动")
+    expect(native.threads.get(config.mainThreadId!)).toMatchObject({ botId: f.bot.id, botHostId: "local", botProjectId: "alpha" })
+    expect(matchesBotWorkAudience(work, undefined, "project:beta")).toBe(false)
+    expect(matchesBotWorkAudience(work, undefined, "project:alpha")).toBe(true)
+    await expect(f.host.clearProjectConfig("alpha")).rejects.toThrow("任务历史")
+    await f.host.startWork(op(work, "start"))
+    const execution = await f.ready(work)
+    expect(execution.task).toMatchObject({ projectId: "alpha", claimedBoardEpoch: 1, boundBoardStatus: "in_progress" })
+    const metadata = native.threads.get(work.threadId)!
+    native.threads.set(work.threadId, { ...metadata, botProjectId: "beta" })
+    expect(() => verifiedWorkResultThread(f.store.getBoardWork(work.id))).toThrow("身份不一致")
+    native.threads.set(work.threadId, { ...metadata, botMockBindingId: "revoked" })
+    expect(() => verifiedWorkResultThread(f.store.getBoardWork(work.id))).toThrow("身份不一致")
+    native.threads.set(work.threadId, metadata)
+    await f.settle(execution, delivery)
+    await vi.waitFor(() => expect(native.write).toHaveBeenCalledWith(config.mainThreadId,
+      [expect.objectContaining({ role: "assistant" })], expect.anything()))
+    expect(native.write).not.toHaveBeenCalledWith(other.mainThreadId, expect.anything(), expect.anything())
+    const review = f.store.getBoardWork(work.id)
+    expect(review).toMatchObject({ boardStatus: "in_review", reviewInfo: { kind: "delivery" } })
+    const closed = await f.host.acceptWorkReview(op(review, "accept"))
+    expect(closed).toMatchObject({ state: "completed", boardStatus: "done", boardEpoch: 2 })
+    const data = f.database.prepare(`SELECT typeof(due_at) AS due,typeof(closed_at) AS closed,
+      typeof(json_extract(last_check_json,'$.checkedAt')) AS checked FROM bot_work_items WHERE id=?`).get(work.id)
+    expect(data).toEqual({ due: "integer", closed: "integer", checked: "integer" })
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it("S02 区分草稿交付、普通聊天继续和无校验器的结单申请", async () => {
+    const f = fixture()
+    const draft = await f.draft("review")
+    expect(draft).toMatchObject({ completionPolicy: "review_required", taskOriginKind: "manual", syncToGroup: true })
+    await f.host.startWork(op(draft, "start"))
+    await f.settle(await f.ready(draft), delivery)
+    const review = f.store.getBoardWork(draft.id)
+    const rejected = await f.host.rejectWorkReview({ ...op(review, "reject"), feedback: "请补齐审批附件" })
+    expect(rejected).toMatchObject({ boardStatus: "in_progress", boardEpoch: 2 })
+    await f.settle(await f.ready(draft), delivery)
+    await f.host.acceptWorkReview(op(f.store.getBoardWork(draft.id), "accept"))
+    const chat = await f.host.createWork({ botId: f.bot.id, operationId: "chat", title: "普通交办", goal: "准备文档" })
+    const chatRun = await f.ready(chat.work)
+    expect(createBotWorkTools(chatRun.task, () => f.host, new AbortController().signal).map(tool => tool.name))
+      .not.toContain("bot_work_report_outcome")
+    f.host.recordBoardDelivery(chatRun.task.id)
+    await f.settle(chatRun)
+    const ordinary = f.store.getBoardWork(chat.work.id)
+    expect(ordinary).toMatchObject({ completionPolicy: "chat_continuous", boardStatus: "in_progress", taskOriginKind: "chat" })
+    expect(await f.host.completeWorkManually(op(ordinary, "manual"))).toMatchObject({ boardStatus: "done", state: "completed" })
+    const auto = await f.autoDraft("auto", "missing")
+    await f.host.startWork(op(auto, "auto"))
+    await f.settle(await f.ready(auto), complete)
+    expect(f.store.getBoardWork(auto.id)).toMatchObject({ boardStatus: "in_review", state: "active" })
+  })
+
+  it("S01 项目主会话交办继承项目身份，请求回执与任务查询隔离", async () => {
+    const f = fixture()
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    await f.host.setProjectConfig("beta", f.bot.id)
+    const input = { botId: f.bot.id, requestId: "same-request", message: "检查本项目的交付" }
+    const main = await f.host.sendProjectMessage("alpha", input)
+    expect(main).toMatchObject({ projectId: "alpha", threadId: f.host.getProjectConfig("alpha")?.mainThreadId })
+    await expect(f.host.sendProjectMessage("beta", input)).rejects.toThrow("请求标识")
+    await vi.waitFor(() => expect(f.controls.has(main.id)).toBe(true))
+    const receipt = await f.host.createWork({
+      botId: f.bot.id, operationId: "chat-assignment", title: "交付检查", goal: "检查审批单"
+    }, { taskId: main.id, callId: "dispatch", key: "dispatch" })
+    expect(receipt.work).toMatchObject({ projectId: "alpha", audienceKey: "project:alpha", taskOriginKind: "chat",
+      parentThreadId: main.threadId, completionPolicy: "chat_continuous" })
+    expect(f.store.getTask(receipt.task.id).projectId).toBe("alpha")
+    const other = await f.host.sendProjectMessage("beta", { ...input, requestId: "other-request" })
+    await vi.waitFor(() => expect(f.controls.has(other.id)).toBe(true))
+    expect(() => f.store.assertWorkAudience(f.store.getTask(other.id), receipt.work.id)).toThrow("受众")
+    expect(f.host.workTargets(other.id).items).toEqual([])
+  })
+
+  it.each(["desktop", "forwarded"] as const)("S02 审核中经 %s 追问自动打回并固定新代次", async (route) => {
+    const f = fixture()
+    const draft = await f.draft("follow-up")
+    await f.host.startWork(op(draft, "start"))
+    const original = await f.ready(draft)
+    await f.settle(original, delivery)
+    const review = f.store.getBoardWork(draft.id)
+    let submit: () => BotTask | Promise<BotTask>
+    if (route === "desktop") {
+      submit = () => f.host.sendDesktopMessage({
+        botId: f.bot.id, workId: draft.id, requestId: "review-follow-up", message: "请补齐附件"
+      })
+    } else {
+      const source = f.host.send({ botId: f.bot.id, requestId: "parent", message: "请转达补齐附件" })
+      await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+      submit = () => f.host.sendWork({ taskId: source.id, callId: "forward", key: "forward" },
+        draft.id, "请补齐附件", review.version)
+    }
+    const queued = await submit()
+    expect(queued).toMatchObject({ claimedBoardEpoch: 2, boundBoardStatus: "in_progress" })
+    expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "in_progress", boardEpoch: 2, reviewInfo: null })
+    if (route === "forwarded") expect((await submit()).id).toBe(queued.id)
+    expect((await f.ready(draft)).task.id).toBe(queued.id)
+    new BotWorkBoardLifecycle(f.store).settle(original.task, "completed", now, delivery)
+    expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "in_progress", boardEpoch: 2, reviewInfo: null })
+  })
+
+  it("未启动草稿可安全读取、取消和删除，活动与未读状态保持为空", async () => {
+    const f = fixture()
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    const draft = await f.draft("never-started", { projectId: "alpha" })
+    expect(native.threads.has(draft.threadId)).toBe(false)
+    expect(await f.host.board.get(draft.id)).toMatchObject({ threadInitialized: false, boardStatus: "todo" })
+    const page = await f.host.board.query({ scope: "project", projectId: "alpha" })
+    expect(page.todo.items).toMatchObject([{ id: draft.id, boardStatus: "todo" }])
+    expect(page.todo.items[0].activity).toBeUndefined()
+    expect(await f.host.board.sidebar()).toMatchObject({ allActiveCount: 1, runningCount: 0, attentionCount: 0 })
+    expect(() => verifiedWorkResultThread(draft)).toThrow("原任务会话已变化")
+    expect(() => verifyWorkThreadMetadata(draft, native.threads.get(draft.parentThreadId)!)).toThrow("身份不一致")
+    const cancelled = await f.host.cancelWork(op(draft, "cancel-draft"))
+    expect(cancelled).toMatchObject({ boardStatus: "cancelled", threadInitialized: false })
+    const deleted = await f.host.removeWork({
+      botId: f.bot.id, workId: cancelled.id, threadId: cancelled.threadId,
+      audienceKey: cancelled.audienceKey, version: cancelled.version, incarnation: null
+    }, async (readWork, ready) => {
+      expect(readWork().threadInitialized).toBe(false)
+      ready()
+      return undefined
+    }, () => {})
+    expect(deleted).toEqual({ botId: f.bot.id, workId: draft.id, state: "deleted" })
+    expect((await f.host.board.query({ scope: "all" })).cancelled.items).toEqual([])
+    expect(f.store.recentTasks().filter(task => task.workId === draft.id)).toEqual([])
+    expect(native.threads.has(draft.threadId)).toBe(false)
+  })
+
+  it("草稿可修改目标，启动后只允许改标题或同步开关", async () => {
+    const f = fixture()
+    const draft = await f.draft("goal")
+    await expect(f.draft("advanced", { allowedSkillNames: [] })).rejects.toThrow("参数无效")
+    const edited = await f.host.updateBoardWorkMeta({ ...op(draft, "edit-goal"), meta: { goal: "更正任务目标" } })
+    expect(edited.goal).toBe("更正任务目标")
+    await f.host.startWork(op(edited, "start"))
+    const current = f.store.getBoardWork(draft.id)
+    await expect(f.host.updateBoardWorkMeta({ ...op(current, "goal"), meta: { goal: "再次更正" } })).rejects.toThrow("新消息")
+    expect(() => f.host.updateBoardWorkMeta({ ...op(current, "skills"), meta: { allowedSkillNames: [] } })).toThrow("参数无效")
+    expect(f.store.getBoardWork(draft.id).goal).toBe("更正任务目标")
+  })
+
+  it.each(["APPROVED", "ACCEPTED", "wrong_project", "stale_success"])("S03 仅结单于本轮确定性证据 %s", async outcome => {
+    const f = fixture()
+    const verifier = vi.fn(() => outcome === "APPROVED"
+      ? { verified: true, evidence: "实时查询确认项目甲审批单 A-19 已批准" }
+      : { verified: false, reason: `实时核验未通过：${outcome}` })
+    f.host.registerCompletionVerifier("approvals", verifier)
+    const work = await f.autoDraft("auto", "approvals")
+    await f.host.startWork(op(work, "start"))
+    let lastSuccessAt: number | undefined
+    if (outcome === "stale_success") {
+      await f.settle(await f.ready(work), { status: "in_progress", summary: "上轮读取审批成功，仍在受理" })
+      lastSuccessAt = f.store.getBoardWork(work.id).lastCheck!.lastSuccessAt
+      f.host.send({ botId: f.bot.id, workId: work.id, requestId: "retry-verification", message: "再次查询" })
+    }
+    await f.settle(await f.ready(work), complete)
+    expect(verifier).toHaveBeenCalledOnce()
+    const current = f.store.getBoardWork(work.id)
+    expect(current.boardStatus).toBe(outcome === "APPROVED" ? "done" : "in_progress")
+    expect(current.boardEpoch).toBe(1)
+    expect(current.lastCheck?.status).toBe(outcome === "APPROVED" ? "ready_for_review" : "failed")
+    if (outcome === "stale_success") expect(current.lastCheck?.lastSuccessAt).toBe(lastSuccessAt)
+  })
+
+  it("S03 校验器确认通过但未返回依据时，使用本轮上报的有效依据结单", async () => {
+    const f = fixture()
+    const verifier = vi.fn(() => ({ verified: true }))
+    f.host.registerCompletionVerifier("approvals", verifier)
+    const work = await f.autoDraft("reported-evidence", "approvals")
+    await f.host.startWork(op(work, "start"))
+    await f.settle(await f.ready(work), complete)
+    expect(verifier).toHaveBeenCalledWith(expect.objectContaining({ reportedEvidence: complete.evidence }))
+    expect(f.store.getBoardWork(work.id)).toMatchObject({
+      boardStatus: "done", state: "completed", lastCheck: { evidence: complete.evidence }
+    })
+  })
+
+  it("S03 存在未完成后台工作时保留核查而不结单", async () => {
+    const f = fixture({ pending: true })
+    f.host.registerCompletionVerifier("approvals", () => ({ verified: true, evidence: "项目甲 A-19 实时终态核验" }))
+    const work = await f.autoDraft("pending", "approvals")
+    await f.host.startWork(op(work, "start"))
+    await f.settle(await f.ready(work), complete)
+    expect(f.store.getBoardWork(work.id)).toMatchObject({ boardStatus: "in_progress", lastCheck: { status: "failed" } })
+  })
+
+  it("S04 改名和同步开关保持代次，取消拒绝迟到结算和旧聊天继续", async () => {
+    const f = fixture()
+    const work = await f.draft("cancel")
+    await f.host.startWork(op(work, "start"))
+    const control = await f.ready(work)
+    const changed = await f.host.updateBoardWorkMeta({ ...op(f.store.getBoardWork(work.id), "meta"),
+      meta: { title: "更新标题", syncToGroup: false } })
+    expect(changed.boardEpoch).toBe(1)
+    await f.settle(control, delivery)
+    const review = f.store.getBoardWork(work.id)
+    expect(review).toMatchObject({ boardEpoch: 1, boardStatus: "in_review", title: "更新标题", syncToGroup: false })
+    const cancelled = await f.host.cancelWork(op(review, "cancel"))
+    expect(await f.host.cancelWork(op(review, "cancel"))).toEqual(cancelled)
+    new BotWorkBoardLifecycle(f.store).settle(control.task, "completed", now, complete)
+    expect(f.store.getBoardWork(work.id)).toMatchObject({ boardStatus: "cancelled", boardEpoch: 2, state: "completed" })
+    expect(() => f.store.changeWork(f.bot.id, work.id, cancelled.version, "continue", "continue")).toThrow("任务已取消")
+    const source = f.host.send({ botId: f.bot.id, requestId: "follow-up", message: "继续" })
+    await vi.waitFor(() => expect(f.store.getTask(source.id).state).toBe("running"))
+    expect(() => f.store.sendWork({ taskId: source.id, callId: "send", key: "send" },
+      work.id, "继续", cancelled.version)).toThrow("任务已取消")
+  })
+
+  it("S04 取消发生在外部校验返回前，迟到的已验证结果保留取消终态", async () => {
+    const f = fixture()
+    let finishVerification!: (result: { verified: boolean; evidence: string }) => void
+    const verifier = vi.fn(() => new Promise<{ verified: boolean; evidence: string }>(resolve => { finishVerification = resolve }))
+    f.host.registerCompletionVerifier("approvals", verifier)
+    const work = await f.autoDraft("late", "approvals")
+    await f.host.startWork(op(work, "start"))
+    const run = await f.ready(work)
+    f.host.reportBoardOutcome(run.task.id, complete)
+    run.resolve({ state: "completed", result: "有待校验的结论" })
+    await vi.waitFor(() => expect(verifier).toHaveBeenCalledOnce())
+    await f.host.cancelWork(op(f.store.getBoardWork(work.id), "cancel"))
+    finishVerification({ verified: true, evidence: "远程审批单 A-19 已批准" })
+    await vi.waitFor(() => expect(f.store.getTask(run.task.id).state).toBe("cancelled"))
+    expect(f.store.getBoardWork(work.id)).toMatchObject({ boardEpoch: 2, boardStatus: "cancelled", lastCheck: null })
+  })
+
+  it.each([true, false])("S05 审批用实时角标，待答问题保留阻塞，先提问=%s", async questionFirst => {
+    const f = fixture()
+    const work = await f.draft("wait")
+    await f.host.startWork(op(work, "start"))
+    const run = await f.ready(work)
+    const question = () => {
+      f.questions.set(run.task.id, {
+        requestId: "question", threadId: run.task.threadId, questions: [], createdAt: "2031-01-01 08:00:00"
+      })
+      run.waiting(true)
+    }
+    const approval = () => { f.approvals.add("approval"); f.approvalChanged(); run.waiting(true) }
+    if (questionFirst) {
+      question()
+      expect(f.store.getBoardWork(work.id).blockedInfo?.kind).toBe("user_input")
+      approval()
+    } else {
+      approval()
+      const attention = await f.host.board.query({ scope: "attention" })
+      expect(attention.in_progress.items).toMatchObject([{ id: work.id, pendingApprovalRequestId: "approval" }])
+      expect(await f.host.board.get(work.id)).toMatchObject({
+        boardStatus: "in_progress", reviewInfo: null, pendingApprovalRequestId: "approval", boardEpoch: 1
+      })
+      expect(await f.host.board.sidebar()).toMatchObject({ attentionCount: 1, runningCount: 0 })
+      question()
+    }
+    expect(await f.host.board.get(work.id)).toMatchObject({
+      boardStatus: "blocked", blockedInfo: { kind: "user_input", requestId: "question" },
+      pendingApprovalRequestId: "approval", boardEpoch: 1
+    })
+    expect((await f.host.board.sidebar()).attentionCount).toBe(1)
+
+    const queued = await f.host.sendDesktopMessage({
+      botId: f.bot.id, workId: work.id, requestId: "while-waiting", message: "另一个补充说明"
+    })
+    expect(f.store.workDispatchToken(queued.id)).toBeNull()
+    expect(f.store.getTask(queued.id).state).toBe("queued")
+    expect(f.questions.get(run.task.id)?.requestId).toBe("question")
+    f.approvals.clear()
+    f.approvalChanged()
+    run.waiting(false)
+    expect(await f.host.board.get(work.id)).toMatchObject({
+      boardStatus: "blocked", blockedInfo: { kind: "user_input", requestId: "question" },
+      pendingApprovalRequestId: null, boardEpoch: 1
+    })
+    f.questions.clear()
+    run.waiting(false)
+    expect(f.store.getBoardWork(work.id)).toMatchObject({ boardStatus: "in_progress", boardEpoch: 1, blockedInfo: null })
+    expect(f.store.workDispatchToken(queued.id)).not.toBeNull()
+    await f.settle(run)
+    const resumed = await f.ready(work)
+    expect(resumed.task).toMatchObject({ id: queued.id, claimedBoardEpoch: 1, boundBoardStatus: "in_progress" })
+    await f.settle(resumed, delivery)
+    expect(f.store.getBoardWork(work.id)).toMatchObject({ boardStatus: "in_review", boardEpoch: 1 })
+  })
+
+  it("S05 等待外部与 unchanged 保留进行中，异常执行落入阻塞", async () => {
+    const f = fixture({ publication: true })
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    const work = await f.draft("external", { projectId: "alpha" })
+    await f.host.startWork(op(work, "start"))
+    const run = await f.ready(work)
+    const tool = createBotWorkTools(run.task, () => f.host, new AbortController().signal, undefined, true)
+      .find(t => t.name === "bot_work_report_outcome")!
+    const response = await tool.invoke({ type: "tool_call", name: tool.name, id: "wait", args: {
+      status: "in_progress", summary: "等待审批人确认", waitingExternal: true, waitingOn: "财务审批"
+    } })
+    expect(JSON.stringify(response)).toContain("recorded")
+    await f.settle(run)
+    expect(f.store.getBoardWork(work.id)).toMatchObject({ boardStatus: "in_progress",
+      lastCheck: { status: "waiting_external", waitingOn: "财务审批" } })
+    expect(f.store.getBoardWork(work.id).resultConclusion).toBeUndefined()
+    expect(native.write).not.toHaveBeenCalled()
+    expect((await f.host.board.sidebar()).attentionCount).toBe(0)
+    const unchanged = await f.draft("unchanged")
+    await f.host.startWork(op(unchanged, "unchanged"))
+    await f.settle(await f.ready(unchanged), { status: "in_progress", summary: "今日无变化" })
+    expect(f.store.getBoardWork(unchanged.id).boardStatus).toBe("in_progress")
+    const failure = await f.draft("failure")
+    await f.host.startWork(op(failure, "failure"))
+    const failed = await f.ready(failure)
+    failed.resolve({ state: "failed", error: "连接超时" })
+    await vi.waitFor(() => expect(f.store.getBoardWork(failure.id)).toMatchObject({
+      boardStatus: "blocked", blockedInfo: { kind: "execution_failed", reason: "连接超时" }
+    }))
+  })
+
+  it("S06 归档与移出项目列表保留调度、队列及任务操作，Bot 删除仍受保护", async () => {
+    const f = fixture({ acquire: false })
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    const work = await f.draft("history", { projectId: "alpha" })
+    await f.host.startWork(op(work, "start"))
+    expect(() => f.store.beginDeletion(f.bot.id, f.bot.version)).toThrow("仍绑定项目")
+    const schedule = { id: "schedule", botId: f.bot.id, workId: work.id, version: 1, enabled: true,
+      nextRunAt: null, frequency: "interval" }
+    f.db.run("INSERT INTO bot_schedules(id,bot_id,payload) VALUES(?,?,?)", [schedule.id, f.bot.id, JSON.stringify(schedule)])
+    f.store.transitionBoardStatusWithCas(work.id, 1, "in_progress", "blocked",
+      { blocked: { kind: "business", reason: "需要确认", sinceAt: now } })
+    expect((await f.host.board.sidebar()).attentionCount).toBe(1)
+    f.projects[0].archived = true
+    expect(f.store.schedules()).toEqual([schedule])
+    expect(await f.host.board.sidebar()).toMatchObject({ attentionCount: 0,
+      historyProjects: [{ projectId: "alpha", archived: true }] })
+    expect((await f.host.board.query({ scope: "project", projectId: "alpha" })).blocked.items[0].id).toBe(work.id)
+    f.projects.shift()
+    const history = await f.host.board.query({ scope: "archived_history", projectId: "alpha" })
+    expect(history.blocked.items[0]).toMatchObject({ id: work.id, taskKey: "PROJ-1" })
+    expect(f.store.recentTasks().find(task => task.workId === work.id)?.state).toBe("queued")
+    expect(f.store.schedules()).toEqual([schedule])
+    const renamed = await f.host.updateBoardWorkMeta({ ...op(f.store.getBoardWork(work.id), "historical"),
+      meta: { title: "历史项目交付" } })
+    expect(renamed).toMatchObject({ title: "历史项目交付", taskKey: "PROJ-1", boardStatus: "blocked" })
+  })
+})

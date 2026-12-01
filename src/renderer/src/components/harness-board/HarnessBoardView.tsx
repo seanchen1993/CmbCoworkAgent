@@ -1,3 +1,8 @@
+import { ProjectDetailTabs } from "./ProjectDetailTabs"
+import { ProjectBotBindingSection } from "../task-board/ProjectBotBindingSection"
+import type { HarnessBoardEntry, HarnessBoardReturn } from "../bots/view-store"
+import type { OpenWorkThread } from "../task-board/board-actions"
+import { botErrorMessage } from "@/lib/bot-error-message"
 import { type EnterpriseProjectCodeVerification, EnterpriseProjectSearchInput, useEnterpriseProjectCodeVerification, harnessProjectCreateInputClassName, harnessProjectPopoverContentClassName, cleanIpcError, ENTERPRISE_PROJECT_SEARCH_DEBOUNCE_MS } from "./EnterpriseProjectSearchInput"
 import {
   cancelThreadSearchNavigation,
@@ -2612,6 +2617,8 @@ function ProjectFormDialog({
   workspaceValidating,
   workspaceError,
   form,
+  defaultBotId,
+  onBotChange,
   registry,
   knowledgeBases,
   installingPluginNames,
@@ -2630,6 +2637,8 @@ function ProjectFormDialog({
   workspaceValidating: boolean
   workspaceError: string | null
   form: ProjectCreateForm
+  defaultBotId: string
+  onBotChange: (botId: string) => void
   registry: ProjectModeAdapterItem[]
   knowledgeBases: KnowledgeBaseListResult | null
   installingPluginNames: Set<string>
@@ -2827,6 +2836,10 @@ function ProjectFormDialog({
                 }}
               />
             </section>
+
+            {open && <ProjectBotBindingSection client={window.api.bots} mode="create"
+              defaultBotId={defaultBotId} onChange={onBotChange} disabled={creating}
+              portalContainer={dialogPortalContainer} variant="harness-card" />}
 
             {error && (
               <div className="rounded-md border border-status-critical/30 bg-status-critical/10 px-3 py-2 text-sm text-status-critical">
@@ -3060,6 +3073,10 @@ function ProjectEditDialog({
                 error={getHarnessNameError("项目文件夹", form.projectDir)}
               />
             </section>
+
+            {project && <ProjectBotBindingSection key={project.projectId} client={window.api.bots}
+              mode="edit" projectId={project.projectId} disabled={saving}
+              portalContainer={dialogPortalContainer} variant="harness-card" />}
 
             {error && (
               <div className="rounded-md border border-status-critical/30 bg-status-critical/10 px-3 py-2 text-sm text-status-critical">
@@ -5633,7 +5650,10 @@ function ProjectDetailPage({
   onEditProject,
   onUpdatePlugin,
   onOpenLeanTokenSettings,
-  onOpenFeature
+  onOpenFeature,
+  initialBoard,
+  onOpenBoardWork,
+  onOpenProjectChat
 }: {
   project: HarnessProjectListItem
   detail?: HarnessProjectDetailViewModel
@@ -5660,6 +5680,9 @@ function ProjectDetailPage({
   onUpdatePlugin: (project: HarnessProjectListItem, updateInfo: MarketPluginUpdateInfo) => void
   onOpenLeanTokenSettings: () => void
   onOpenFeature: (projectId: string, slug: string) => void
+  initialBoard?: HarnessBoardReturn
+  onOpenBoardWork: (work: Parameters<OpenWorkThread>[0], target: HarnessBoardReturn, destination: Parameters<OpenWorkThread>[1]) => void
+  onOpenProjectChat: (projectId: string, target: HarnessBoardReturn) => void
 }): React.JSX.Element {
   const managedScheduleIndex = useManagedRunScheduleIndex(managedScheduleRefreshRevision)
   const runs = detail?.runs ?? []
@@ -5862,15 +5885,10 @@ function ProjectDetailPage({
 
               <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row  mb-1">
                 <div className="flex min-h-0 min-w-0 flex-1 flex-col ">
-                  <div className=" flex min-h-0 flex-1 flex-col rounded-2xl border border-border/80  p-4 shadow-sm bg-background-elevated/80 ">
-                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="mt-1 text-base font-semibold">特性列表</div>
-                      </div>
-                      <div className="rounded-full border border-border/70 bg-muted/40 px-3 py-1 text-xs text-muted-foreground">
-                        {loading || !detail ? "读取中" : `${runs.length} 个特性`}
-                      </div>
-                    </div>
+                  <ProjectDetailTabs key={project.projectId} client={window.api.bots}
+                    projectId={project.projectId} featureCount={runs.length} initialBoard={initialBoard}
+                    onOpenWork={onOpenBoardWork} onOpenProjectChat={onOpenProjectChat}
+                    onBindBot={() => onEditProject(project)}>
                     {loading || !detail ? (
                       <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-dashed border-border/80 text-sm text-muted-foreground">
                         <Loader2 className="mr-2 size-4 animate-spin text-status-info" />
@@ -5942,7 +5960,7 @@ function ProjectDetailPage({
                         </div>
                       </ScrollArea>
                     )}
-                  </div>
+                  </ProjectDetailTabs>
                 </div>
                 <aside className="w-full shrink-0 xl:w-[360px]">
                   <HarnessProjectStageStatusPanel
@@ -8152,6 +8170,10 @@ function ProjectFeatureSidebar({
 
 interface HarnessBoardViewProps {
   onActiveSessionThreadChange?: (threadId: string | null) => void
+  initialBoardEntry?: HarnessBoardEntry
+  onBoardEntryHandled?: () => void
+  onOpenBoardWork?: Parameters<typeof ProjectDetailPage>[0]["onOpenBoardWork"]
+  onOpenProjectChat?: Parameters<typeof ProjectDetailPage>[0]["onOpenProjectChat"]
 }
 
 /** All Board route changes share search ownership, including settings and direct links. */
@@ -8165,8 +8187,14 @@ function useHarnessRouteState<T>(initial: T) {
 }
 
 export function HarnessBoardView({
-  onActiveSessionThreadChange
+  onActiveSessionThreadChange,
+  initialBoardEntry,
+  onBoardEntryHandled,
+  onOpenBoardWork = () => {},
+  onOpenProjectChat = () => {}
 }: HarnessBoardViewProps = {}): React.JSX.Element {
+  const [boardEntry] = useState(initialBoardEntry)
+  const initialBoard = boardEntry?.kind === "harness" ? boardEntry : undefined
   const [initialCatalogSnapshot] = useState(readHarnessBoardCatalogCache)
   const [projects, setProjects] = useState<HarnessProjectListItem[]>(
     () => initialCatalogSnapshot?.projects ?? []
@@ -8190,7 +8218,7 @@ export function HarnessBoardView({
   >({})
   const [projectReviewState, setProjectReviewState] = useState<ProjectReviewState>({ kind: "idle" })
   const [loadingDetailIds, setLoadingDetailIds] = useState<Set<string>>(new Set())
-  const [selectedProjectId, setSelectedProjectId, reconcileSelectedProjectId] = useHarnessRouteState<string | null>(null)
+  const [selectedProjectId, setSelectedProjectId, reconcileSelectedProjectId] = useHarnessRouteState<string | null>(initialBoard?.projectId ?? null)
   const [selectedFeature, setSelectedFeature] = useHarnessRouteState<SelectedFeature | null>(null)
   const [selectedProjectSession, setSelectedProjectSession] =
     useHarnessRouteState<SelectedProjectSession | null>(null)
@@ -8221,6 +8249,7 @@ export function HarnessBoardView({
   const [loadingRun, setLoadingRun] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [createProjectBotId, setCreateProjectBotId] = useState("")
   const [form, setForm] = useState<ProjectCreateForm>(() => createEmptyProjectForm())
   const [formError, setFormError] = useState<string | null>(null)
   const [workspaceValidating, setWorkspaceValidating] = useState(false)
@@ -9099,6 +9128,7 @@ export function HarnessBoardView({
         reconcileSelectedProjectId((current) =>
           current &&
           (items.some((item) => item.projectId === current) ||
+            current === initialBoard?.projectId ||
             (selectedFeatureRef.current?.projectId === current &&
               (selectedFeatureRef.current.deleted || selectedFeatureRef.current.historyOnly ||
                 selectedFeatureRef.current.searchSessionThreadId)) ||
@@ -9117,7 +9147,7 @@ export function HarnessBoardView({
         }
       }
     },
-    [catalogQuery, pluginVersion, projectPageCursor]
+    [catalogQuery, initialBoard?.projectId, pluginVersion, projectPageCursor]
   )
 
   useEffect(() => {
@@ -9593,18 +9623,30 @@ export function HarnessBoardView({
   const visibleProjectCount = catalogSummary.matchedProjects
 
   const resetCreateForm = useCallback(() => {
+    setCreateProjectBotId("")
     setForm(createEmptyProjectForm())
     setFormError(null)
     setWorkspaceError(null)
   }, [])
 
   const openCreateDialog = useCallback(() => {
+    setCreateProjectBotId("")
     setForm(createEmptyProjectForm())
     setFormError(null)
     setWorkspaceError(null)
     openProjectDialogAdapterSession()
     setDialogOpen(true)
   }, [openProjectDialogAdapterSession])
+
+  useEffect(() => {
+    if (!boardEntry) return
+    const frame = window.requestAnimationFrame(() => {
+      if (boardEntry.kind === "create-project") openCreateDialog()
+      else void loadProjectDetail(boardEntry.projectId)
+      onBoardEntryHandled?.()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [boardEntry, loadProjectDetail, openCreateDialog, onBoardEntryHandled])
 
   const handleCreateDialogOpenChange = useCallback(
     (open: boolean) => {
@@ -9676,7 +9718,14 @@ export function HarnessBoardView({
     }
     setCreating(true)
     try {
-      await window.api.harnessBoard.createProject(form)
+      const created = await window.api.harnessBoard.createProject(form)
+      if (createProjectBotId && window.api.bots.projectConfig) {
+        try {
+          await window.api.bots.projectConfig.set(created.projectId, createProjectBotId)
+        } catch (cause) {
+          toast.error(`项目已创建。绑定负责 Bot 失败：${botErrorMessage(cause)}`)
+        }
+      }
       setDialogOpen(false)
       closeProjectDialogAdapterSession()
       resetCreateForm()
@@ -10221,6 +10270,10 @@ export function HarnessBoardView({
 
   useEffect(() => {
     const knownIds = new Set(sidebarProjects.map((project) => project.projectId))
+    if (initialBoard?.projectId === selectedProjectId && selectedProjectId) {
+      enqueueHarnessSidebarProjectLookups([selectedProjectId], knownIds, resolvedSidebarProjectIds,
+        sidebarProjectLookupPendingIdsRef.current, sidebarProjectLookupQueueRef.current)
+    }
     enqueueHarnessSidebarProjectLookups(
       harnessSessionIndex.byProjectSlug.keys(),
       knownIds,
@@ -10239,7 +10292,9 @@ export function HarnessBoardView({
   }, [
     drainSidebarProjectLookupQueue,
     harnessSessionIndex,
+    initialBoard?.projectId,
     resolvedSidebarProjectIds,
+    selectedProjectId,
     sidebarProjects
   ])
   const selectedFeatureSessions = useMemo(
@@ -11718,6 +11773,9 @@ export function HarnessBoardView({
           }}
           onOpenLeanTokenSettings={handleOpenDeployUnitSettings}
           onOpenFeature={openFeatureDetail}
+          initialBoard={initialBoard}
+          onOpenBoardWork={onOpenBoardWork}
+          onOpenProjectChat={onOpenProjectChat}
         />
         <FeatureCreateDialog
           mode={featureDialogMode}
@@ -12092,6 +12150,8 @@ export function HarnessBoardView({
         workspaceValidating={workspaceValidating}
         workspaceError={workspaceError}
         form={form}
+        defaultBotId={createProjectBotId}
+        onBotChange={setCreateProjectBotId}
         registry={projectDialogAdapterRegistry}
         knowledgeBases={knowledgeBaseResult}
         installingPluginNames={updatingPluginNames}

@@ -66,6 +66,10 @@ const fixture = vi.hoisted(() => ({
   groupMessages: vi.fn(),
   listWorks: vi.fn(),
   workSummaries: vi.fn(),
+  batchComplete: vi.fn(),
+  commentBoardWork: vi.fn(),
+  boardPendingQuestion: vi.fn(),
+  boardAnswerQuestion: vi.fn(),
   pendingWorkQuestions: vi.fn(),
   answerWorkQuestion: vi.fn(),
   getWork: vi.fn(),
@@ -151,6 +155,47 @@ function register(
 beforeEach(() => {
   vi.clearAllMocks()
   fixture.getHost.mockImplementation(() => fixture)
+})
+it("forwards batch completion only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workIds: ["work-a", "work-b"], operationId: "batch-completion" }
+  const result = { completedIds: ["work-a"], skippedIds: ["work-b"] }
+  fixture.batchComplete.mockReturnValue(result)
+  expect(() => register()("bots:board:batchComplete", "local", input)).toThrow("本机桌面")
+  expect(call("bots:board:batchComplete", "local", input)).toEqual(result)
+  expect(fixture.batchComplete).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("forwards board comments only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workId: "work-a", operationId: "comment", expectedVersion: 3, message: "补充审批单号" }
+  const result = { id: "work-a", threadId: "work-thread", version: 4 }
+  fixture.commentBoardWork.mockReturnValue(result)
+  expect(() => register()("bots:board:comment", "local", input)).toThrow("本机桌面")
+  expect(fixture.commentBoardWork).not.toHaveBeenCalled()
+  expect(call("bots:board:comment", "local", input)).toEqual(result)
+  expect(fixture.commentBoardWork).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("validates board question identifiers and replies in the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const response = { requestId: "question", answers: { target: { type: "other", questionId: "target", text: "全部" } } }
+  const pending = { kind: "question", workId: "work", taskId: "task" }
+  fixture.boardPendingQuestion.mockReturnValue(pending)
+  expect(() => register()("bots:board:pendingQuestion", "local", "work")).toThrow("本机桌面")
+  expect(() => register()("bots:board:answerQuestion", "local", "work", "task", response)).toThrow("本机桌面")
+  expect(() => call("bots:board:pendingQuestion", "local", "../work")).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "../work", "task", response)).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "work", "../task", response)).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "work", "task", { ...response, requestId: "../question" })).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "work", "task", { ...response, answers: null })).toThrow("答复无效")
+  expect(fixture.boardPendingQuestion).not.toHaveBeenCalled()
+  expect(fixture.boardAnswerQuestion).not.toHaveBeenCalled()
+  expect(call("bots:board:pendingQuestion", "local", "work")).toEqual(pending)
+  call("bots:board:answerQuestion", "local", "work", "task", response)
+  expect(fixture.boardPendingQuestion).toHaveBeenCalledExactlyOnceWith("work")
+  expect(fixture.boardAnswerQuestion).toHaveBeenCalledExactlyOnceWith("work", "task", response)
 })
 it("withdraws visual requests only from the desktop frame with a canonical request receipt", () => {
   const frame = {}

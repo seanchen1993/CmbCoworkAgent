@@ -172,7 +172,9 @@ export class BotWorkConversationJournal {
           fingerprint
         }
       this.db.run(
-        "INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,conversation_json,omit_result_title) VALUES(?,?,?,?,?,?,'desktop',?,?,?,?)",
+        `INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,
+          conversation_json,omit_result_title,task_origin_kind,sync_to_group)
+          VALUES(?,?,?,?,?,?,'desktop',?,?,?,?,'chat',1)`,
         [
           id,
           bot.id,
@@ -186,6 +188,7 @@ export class BotWorkConversationJournal {
           hideDerivedTitle ? OMIT_DERIVED_WORK_TITLE : 0
         ]
       )
+      this.db.run("UPDATE bot_work_items SET task_key='TASK-'||ordinal WHERE id=?", [id])
       this.recordCommand(commandId, fingerprint, id, bot.id, { kind: "thread_link", targetId: ref.threadId, workId: id }, source)
       this.changed()
       return this.owner.getWork(bot.id, id)

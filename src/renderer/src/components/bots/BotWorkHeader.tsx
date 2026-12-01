@@ -65,7 +65,7 @@ export function BotWorkHeader({
     }
   }
   const apply = async () => {
-    if (saving) return
+    if (saving || work.boardStatus === "cancelled") return
     setMenuOpen(false)
     setSaving(true)
     setError(undefined)
@@ -89,7 +89,7 @@ export function BotWorkHeader({
       setSaving(false)
     }
   }
-  const canChange = !disabled && !saving && !busy && work.conversation?.state !== "detached"
+  const canChange = work.boardStatus !== "cancelled" && !disabled && !saving && !busy && work.conversation?.state !== "detached"
   const renderMoreMenu = (modelPicker?: ReactNode) => (
     <Popover open={menuOpen} onOpenChange={setMenuOpen}>
       <PopoverTrigger asChild>
@@ -109,7 +109,7 @@ export function BotWorkHeader({
             在对话模式打开
           </button>
         )}
-        {work.state !== "completed" && work.executionState !== "completed" && (
+        {work.boardStatus !== "cancelled" && work.state !== "completed" && work.executionState !== "completed" && (
           <button
             className="flex w-full items-center gap-2 rounded-md p-2 text-left text-sm hover:bg-accent disabled:opacity-40"
             disabled={!canChange}
@@ -144,7 +144,7 @@ export function BotWorkHeader({
             完成任务
           </button>
         )}
-        {work.state === "completed" && (
+        {work.state === "completed" && work.boardStatus !== "cancelled" && (
           <button
             className="bot-task-finish"
             disabled={!canChange}

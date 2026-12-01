@@ -14,7 +14,10 @@ export interface ManagedSessionPreviewMessage {
   content: string
 }
 
-export function buildManagedSessionPreview(messages: Message[]): ManagedSessionPreviewMessage[] {
+export function buildManagedSessionPreview(
+  messages: Message[],
+  limit = PREVIEW_MESSAGE_LIMIT
+): ManagedSessionPreviewMessage[] {
   const preview: ManagedSessionPreviewMessage[] = []
   for (const message of messages) {
     if (message.role !== "user" && message.role !== "assistant") continue
@@ -42,5 +45,5 @@ export function buildManagedSessionPreview(messages: Message[]): ManagedSessionP
           : content
     })
   }
-  return preview.slice(-PREVIEW_MESSAGE_LIMIT)
+  return limit > 0 ? preview.slice(-limit) : []
 }

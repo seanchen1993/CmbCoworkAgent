@@ -54,7 +54,7 @@ describe("Bot work outside the sidebar first page", () => {
   })
 
   it("refreshes an unbound cached row only with the original task's bound metadata", async () => {
-    const work = { id: "work", botId: "bot", threadId: "older", conversation: {
+    const work = { id: "work", botId: "bot", audienceKey: "desktop", threadId: "older", conversation: {
       origin: "created", state: "bound", ref: {
         kind: "local_thread", threadId: "older", incarnation: { token: "incarnation", legacyCreatedAt: 1 }
       }

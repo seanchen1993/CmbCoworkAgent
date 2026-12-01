@@ -265,7 +265,12 @@ export function parseWriteBotMemory(input: unknown): WriteBotMemoryInput {
 export function parseBotMemoryScope(input: unknown): import("./memory-scope").BotMemoryScope {
   const scope = record(input)
   if (scope.kind === "private" || scope.kind === "shared") return { kind: scope.kind }
-  if (scope.kind === "group") return { kind: "group", groupId: botIdentifier(scope.groupId) }
+  if (scope.kind === "group") {
+    const groupId = scope.groupId
+    if (typeof groupId === "string" && groupId.startsWith("project:"))
+      return { kind: "group", groupId: `project:${botIdentifier(groupId.slice("project:".length))}` }
+    return { kind: "group", groupId: botIdentifier(groupId) }
+  }
   throw new BotError("INVALID_INPUT", "记忆范围无效")
 }
 
