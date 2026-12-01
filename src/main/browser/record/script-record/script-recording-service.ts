@@ -2,7 +2,9 @@ import { webFrameMain } from "electron"
 import type { WebFrameMain } from "electron"
 import type {
   BrowserRecordedAction,
+  BrowserDeviceSize,
   BrowserRecordingSession,
+  BrowserRecordingEnvironment,
   BrowserLocatorMetadata,
   BrowserNavigationSource,
   ScriptRecordingStartOptions,
@@ -10,9 +12,11 @@ import type {
 } from "../../../../shared/browser-types"
 import {
   generateScriptRecording,
-  parseScriptRecordingScript
+  parseScriptRecordingScript,
+  withScriptRecordingDeviceViewport
 } from "../../../../shared/browser-script-recording"
 import {
+  buildPlaywrightScriptRecorderDisposeScript,
   buildPlaywrightScriptRecorderInjectionScript,
   inspectPlaywrightScriptRecorderMessage,
   parsePlaywrightScriptRecorderEvent,
@@ -22,11 +26,29 @@ import {
 
 let activeSession: BrowserRecordingSession | null = null
 let lastSession: BrowserRecordingSession | null = null
+let stopRecordingCleanupPromise: Promise<void> | null = null
+const recordingStateListeners = new Set<(session: BrowserRecordingSession) => void>()
 let nextSessionNumber = 0
 let nextActionNumber = 0
 let pendingExplicitNavigation: { expiresAt: number; url?: string } | null = null
 
 const EXPLICIT_NAVIGATION_TTL_MS = 10_000
+
+function normalizeDeviceViewport(viewport?: BrowserDeviceSize): BrowserDeviceSize | undefined {
+  if (
+    !viewport ||
+    !Number.isFinite(viewport.width) ||
+    viewport.width <= 0 ||
+    !Number.isFinite(viewport.height) ||
+    viewport.height <= 0
+  ) {
+    return undefined
+  }
+  return {
+    width: Math.round(viewport.width),
+    height: Math.round(viewport.height)
+  }
+}
 
 interface ScriptRecorderEventBase {
   type: string
@@ -110,7 +132,21 @@ const CONTAINER_TEST_ID_PATTERN =
 const INTERACTIVE_TAG_NAMES = new Set(["button", "a", "input", "textarea", "select", "option"])
 const FRAME_ELEMENT_SELECTOR_CACHE = new Map<string, string>()
 const FRAME_INJECTION_PROMISES = new Map<string, Promise<void>>()
+const FRAME_DISPOSAL_PROMISES = new Map<string, Promise<void>>()
 const FRAME_CHANNEL_FRAME_CACHE = new Map<string, WebFrameMain>()
+const STOP_RECORDING_CLEANUP_TIMEOUT_MS = 2_000
+
+async function settleRecorderCleanupWithinTimeout(tasks: Promise<unknown>[]): Promise<void> {
+  if (tasks.length === 0) return
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    Promise.allSettled(tasks).then(() => undefined),
+    new Promise<void>((resolve) => {
+      timeout = setTimeout(resolve, STOP_RECORDING_CLEANUP_TIMEOUT_MS)
+    })
+  ])
+  if (timeout) clearTimeout(timeout)
+}
 
 function now(): string {
   return new Date().toISOString()
@@ -142,6 +178,32 @@ async function executeScriptRecorderScriptInIsolatedWorld(
   return frame.executeJavaScriptInIsolatedWorld(PLAYWRIGHT_SCRIPT_RECORDER_ISOLATED_WORLD_ID, [
     { code }
   ])
+}
+
+function disposeScriptRecorder(frame: WebFrameMain): Promise<void> {
+  const key = frameCacheKey(frame)
+  const existing = FRAME_DISPOSAL_PROMISES.get(key)
+  if (existing) return existing
+
+  const disposal = (async () => {
+    if (frame.detached || frame.isDestroyed()) return
+    const script = buildPlaywrightScriptRecorderDisposeScript()
+    let disposed = false
+    try {
+      disposed = (await executeScriptRecorderScriptInIsolatedWorld(frame, script)) === true
+    } catch {
+      // The recorder may have fallen back to the frame's main world.
+    }
+    if (!disposed && !frame.detached && !frame.isDestroyed()) {
+      await frame.executeJavaScript(script).catch(() => undefined)
+    }
+  })().finally(() => {
+    if (FRAME_DISPOSAL_PROMISES.get(key) === disposal) {
+      FRAME_DISPOSAL_PROMISES.delete(key)
+    }
+  })
+  FRAME_DISPOSAL_PROMISES.set(key, disposal)
+  return disposal
 }
 
 function readString(value: unknown): string | undefined {
@@ -505,6 +567,15 @@ function appendAction(session: BrowserRecordingSession, action: BrowserRecordedA
   session.actions.push(action)
 }
 
+function appendActionAndEmit(
+  session: BrowserRecordingSession,
+  action: BrowserRecordedAction
+): void {
+  appendAction(session, action)
+  const view = toView(session)
+  for (const listener of recordingStateListeners) listener(view)
+}
+
 function cloneAction(action: BrowserRecordedAction): BrowserRecordedAction {
   return {
     ...action,
@@ -541,6 +612,7 @@ function toView(session: BrowserRecordingSession | null): BrowserRecordingSessio
         ? session.scriptPrefix
         : generateScriptRecording(session.actions, {
             source: "script",
+            deviceViewport: session.deviceViewport,
             variableActionIds: session.variableActionIds,
             variableActionNames: session.variableActionNames
           })
@@ -757,18 +829,18 @@ export function startScriptRecording(
     scriptPrefixActionCount: seedScript ? seededRecording.actions.length : undefined,
     libraryFileName: readString(options.libraryFileName),
     libraryDisplayName: readString(options.libraryDisplayName),
+    deviceViewport: normalizeDeviceViewport(options.deviceViewport),
     actions: seededRecording.actions,
     variableActionIds: seededRecording.variableActionIds,
     variableActionNames: seededRecording.variableActionNames,
     script: ""
   }
   FRAME_ELEMENT_SELECTOR_CACHE.clear()
-  FRAME_INJECTION_PROMISES.clear()
   FRAME_CHANNEL_FRAME_CACHE.clear()
 
   const currentUrl = readString(options.currentUrl ?? undefined)
   if (!seedScript && currentUrl && currentUrl !== "about:blank") {
-    appendAction(activeSession, buildNavigationAction(currentUrl))
+    appendActionAndEmit(activeSession, buildNavigationAction(currentUrl))
   }
 
   pendingExplicitNavigation = null
@@ -814,20 +886,65 @@ export function resumeScriptRecording(): BrowserRecordingSession {
   return toView(activeSession)
 }
 
-export function stopScriptRecording(): BrowserRecordingSession {
+export async function stopScriptRecording(
+  environment?: BrowserRecordingEnvironment
+): Promise<BrowserRecordingSession> {
   if (!activeSession) return toView(lastSession)
 
+  const deviceViewport = normalizeDeviceViewport(environment?.deviceViewport)
+  if (deviceViewport) {
+    activeSession.deviceViewport = deviceViewport
+    if (activeSession.scriptPrefix) {
+      activeSession.scriptPrefix = withScriptRecordingDeviceViewport(
+        activeSession.scriptPrefix,
+        deviceViewport
+      )
+    }
+  }
   activeSession.status = "completed"
   activeSession.stoppedAt = now()
   pendingExplicitNavigation = null
   lastSession = activeSession
   activeSession = null
-  FRAME_CHANNEL_FRAME_CACHE.clear()
-  return toView(lastSession)
+  const stoppedSession = toView(lastSession)
+  const injectionTasks = [...FRAME_INJECTION_PROMISES.values()]
+  const recorderFrames = [...new Set(FRAME_CHANNEL_FRAME_CACHE.values())]
+  const cleanupPromise = (async () => {
+    try {
+      await settleRecorderCleanupWithinTimeout(injectionTasks)
+      await settleRecorderCleanupWithinTimeout(recorderFrames.map(disposeScriptRecorder))
+    } catch (error) {
+      console.warn("[BrowserScriptRecording] failed to clean up recorder frames", error)
+    } finally {
+      // A new recording may already be installing recorders. Never let cleanup
+      // from the previous session erase its frame bookkeeping.
+      if (!activeSession) {
+        FRAME_ELEMENT_SELECTOR_CACHE.clear()
+        FRAME_CHANNEL_FRAME_CACHE.clear()
+      }
+    }
+  })().finally(() => {
+    if (stopRecordingCleanupPromise === cleanupPromise) {
+      stopRecordingCleanupPromise = null
+    }
+  })
+  stopRecordingCleanupPromise = cleanupPromise
+  // The completed recording is already immutable. Frame cleanup is best-effort
+  // housekeeping and must not keep the renderer's Stop button busy, especially
+  // on Windows where a destroyed frame can leave executeJavaScript pending.
+  void cleanupPromise
+  return stoppedSession
 }
 
 export function getScriptRecording(): BrowserRecordingSession {
   return toView(activeSession ?? lastSession)
+}
+
+export function onScriptRecordingChange(
+  listener: (session: BrowserRecordingSession) => void
+): () => void {
+  recordingStateListeners.add(listener)
+  return () => recordingStateListeners.delete(listener)
 }
 
 export function recordScriptNavigation(
@@ -839,7 +956,7 @@ export function recordScriptNavigation(
   if (!nextUrl || nextUrl === "about:blank") return
   if (source === "implicit" && !takePendingExplicitNavigation(nextUrl)) return
   if (source === "explicit") pendingExplicitNavigation = null
-  appendAction(activeSession, buildNavigationAction(nextUrl))
+  appendActionAndEmit(activeSession, buildNavigationAction(nextUrl))
 }
 
 export function markNextScriptNavigationExplicit(url?: string): void {
@@ -851,8 +968,22 @@ async function installScriptRecorderInternal(frame: WebFrameMain): Promise<void>
   if (!activeSession || activeSession.status !== "recording") return
   if (frame.detached || frame.isDestroyed() || frame.url.startsWith("devtools:")) return
 
+  const currentFrameCacheKey = frameCacheKey(frame)
+  const priorInjections = [...FRAME_INJECTION_PROMISES.entries()]
+    .filter(([key]) => key.endsWith(`:${currentFrameCacheKey}`))
+    .map(([, promise]) => promise)
+  if (priorInjections.length > 0) {
+    await Promise.allSettled(priorInjections)
+  }
+  const pendingDisposal = FRAME_DISPOSAL_PROMISES.get(currentFrameCacheKey)
+  if (pendingDisposal) {
+    await pendingDisposal.catch(() => undefined)
+  }
+  if (!activeSession || activeSession.status !== "recording") return
+
   // 主链路只执行 Playwright 注入脚本；旧脚本保留在仓库里，但不再运行。
-  const channelId = `${activeSession.id}:${frameCacheKey(frame)}`
+  const sessionId = activeSession.id
+  const channelId = `${sessionId}:${currentFrameCacheKey}`
   const script = buildPlaywrightScriptRecorderInjectionScript(channelId)
 
   try {
@@ -870,6 +1001,10 @@ async function installScriptRecorderInternal(frame: WebFrameMain): Promise<void>
       typeof injectionResult === "string" && injectionResult.trim()
         ? injectionResult.trim()
         : channelId
+    if (activeSession?.id !== sessionId || activeSession.status !== "recording") {
+      await disposeScriptRecorder(frame)
+      return
+    }
     FRAME_CHANNEL_FRAME_CACHE.set(resolvedChannelId, frame)
     await cacheFrameElementSelector(frame)
   } catch {
@@ -930,8 +1065,10 @@ export function recordScriptRecorderConsoleMessage(frame: WebFrameMain, message:
   const playwrightEvent = parsePlaywrightScriptRecorderEvent(message, framePath)
   if (playwrightEvent) {
     const action = normalizeScriptEvent(playwrightEvent as ScriptRecorderEvent, framePath)
-    if (action) {
-      appendAction(activeSession, action)
+    // Page transitions caused by a recorded click/press are already reproduced by
+    // that action. Only BrowserService's explicit navigation channel may add goto.
+    if (action && !(action.kind === "navigate" && action.navigationSource === "implicit")) {
+      appendActionAndEmit(activeSession, action)
     }
     return
   }
@@ -943,7 +1080,9 @@ export function resetScriptRecordingForTests(): void {
   nextSessionNumber = 0
   nextActionNumber = 0
   pendingExplicitNavigation = null
+  stopRecordingCleanupPromise = null
   FRAME_ELEMENT_SELECTOR_CACHE.clear()
   FRAME_INJECTION_PROMISES.clear()
+  FRAME_DISPOSAL_PROMISES.clear()
   FRAME_CHANNEL_FRAME_CACHE.clear()
 }

@@ -13,6 +13,17 @@ import type {
   GitBranchMutationResult,
   GitCurrentBranchResult
 } from "../shared/git-branches"
+import type { DesignUrlImportApi } from "../shared/design-url-import"
+import type { DesignSessionApi, DesignSessionSnapshot } from "../shared/managed-design-session"
+import type {
+  DesignArtifactPackageRef,
+  DesignAssetPreviewTicket,
+  DesignPackageCommitParams,
+  DesignPackageStageResult
+} from "../shared/design-package"
+import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
+import type { DesignMarketApi } from "../shared/design-market"
+import type { DesignSystemLibraryApi, DesignSystemInfo } from "../shared/design-system"
 import type { MarketSkillCatalogPage } from "../shared/market-skill-catalog"
 import type { ProjectAgentRunListener } from "../shared/project-agent-run"
 import type { ProjectReportApi } from "../shared/project-analysis-report"
@@ -75,6 +86,7 @@ import type {
 import type { SubagentExportTarget } from "../shared/subagent-session-export"
 import type { UiGuideConfig, UiGuideState } from "../shared/ui-guides"
 import type { UpdateSourceInfo } from "../main/updater/channel-config"
+import type { RequirementsApi } from "./requirements-api-types"
 import type {
   WorkflowWorktreeAction,
   WorkflowWorktreeActionResponse
@@ -269,28 +281,7 @@ import type {
 } from "../shared/file-attachment"
 import type { ParsedAttachment } from "../main/file-parser"
 import type { SkillPreviewGrantRequest, SkillPreviewGrantResult } from "../shared/skill-preview"
-import type {
-  BrowserRecordingSession,
-  BrowserAttachOptions,
-  BrowserBounds,
-  BrowserCdpConfig,
-  BrowserScriptLibraryDeleteInput,
-  BrowserNavigateOptions,
-  BrowserPanelRequest,
-  BrowserProfileImportOptions,
-  BrowserProfileImportResult,
-  BrowserScriptExecutionInput,
-  BrowserScriptExecutionState,
-  BrowserRecordingDraftUpdateInput,
-  BrowserScreenshotResult,
-  ScriptRecordingStartOptions,
-  BrowserScriptLibraryEntry,
-  BrowserScriptLibraryListOptions,
-  BrowserScriptLibraryReadInput,
-  BrowserScriptLibrarySaveInput,
-  BrowserScriptLibraryUpdateInput,
-  BrowserState
-} from "../shared/browser-types"
+import type { BrowserApi } from "./browser"
 import type {
   CloseToTrayPromptAction,
   CloseToTrayPromptEvent,
@@ -1906,6 +1897,18 @@ interface CustomAPI {
       title?: string
     }) => Promise<{ canceled: boolean; filePaths: string[] }>
     supportedExtensions: () => Promise<string[]>
+    selectCode: () => Promise<{ canceled: boolean; filePaths: string[] }>
+    selectPrototypeZip: () => Promise<{ canceled: boolean; filePaths: string[] }>
+    readText: (
+      filePath: string
+    ) => Promise<{ success: boolean; filename?: string; content?: string; error?: string }>
+    readDataUrl: (filePath: string) => Promise<{
+      success: boolean
+      filename?: string
+      dataUrl?: string
+      size?: number
+      error?: string
+    }>
   }
   marketSkillShortcut: {
     get: () => Promise<MarketSkillShortcutResult<MarketSkillShortcutBinding>>
@@ -2153,50 +2156,7 @@ interface CustomAPI {
   taskCards: {
     list: (query?: TaskCardsQuery) => Promise<TaskCardsListResult>
   }
-  browser: {
-    attach: (options?: BrowserAttachOptions) => Promise<BrowserState>
-    detach: () => Promise<BrowserState>
-    setBounds: (bounds: BrowserBounds, visible?: boolean) => Promise<BrowserState>
-    setZoomFactor: (zoomFactor: number) => Promise<BrowserState>
-    navigate: (url: string, options?: BrowserNavigateOptions) => Promise<BrowserState>
-    goBack: () => Promise<BrowserState>
-    goForward: () => Promise<BrowserState>
-    reload: () => Promise<BrowserState>
-    stop: () => Promise<BrowserState>
-    clearConsole: () => Promise<BrowserState>
-    getState: () => Promise<BrowserState>
-    startScriptRecording: (
-      options?: ScriptRecordingStartOptions
-    ) => Promise<BrowserRecordingSession>
-    pauseScriptRecording: () => Promise<BrowserRecordingSession>
-    updateScriptRecordingDraft: (
-      input: BrowserRecordingDraftUpdateInput
-    ) => Promise<BrowserRecordingSession>
-    resumeScriptRecording: () => Promise<BrowserRecordingSession>
-    stopScriptRecording: () => Promise<BrowserRecordingSession>
-    getScriptRecording: () => Promise<BrowserRecordingSession>
-    saveScriptLibraryEntry: (
-      input: BrowserScriptLibrarySaveInput
-    ) => Promise<BrowserScriptLibraryEntry>
-    listScriptLibraryEntries: (
-      options?: BrowserScriptLibraryListOptions
-    ) => Promise<BrowserScriptLibraryEntry[]>
-    readScriptLibraryScript: (input: BrowserScriptLibraryReadInput) => Promise<string>
-    updateScriptLibraryEntry: (input: BrowserScriptLibraryUpdateInput) => Promise<void>
-    deleteScriptLibraryEntry: (input: BrowserScriptLibraryDeleteInput) => Promise<void>
-    executeRecordingScript: (input: BrowserScriptExecutionInput) => Promise<void>
-    getScriptExecutionState: () => Promise<BrowserScriptExecutionState>
-    cancelRecordingScriptExecution: () => Promise<boolean>
-    getCdpConfig: () => Promise<BrowserCdpConfig>
-    isProfileImportRuntimeEnabled: () => Promise<boolean>
-    saveCdpConfig: (updates: Partial<BrowserCdpConfig>) => Promise<BrowserCdpConfig>
-    captureScreenshot: () => Promise<BrowserScreenshotResult>
-    importProfileData: (options: BrowserProfileImportOptions) => Promise<BrowserProfileImportResult>
-    disposeAllForRendererUnload: () => void
-    onState: (callback: (state: BrowserState) => void) => () => void
-    onPanelRequest: (callback: (request: BrowserPanelRequest) => void) => () => void
-    onScriptExecutionState: (callback: (state: BrowserScriptExecutionState) => void) => () => void
-  }
+  browser: BrowserApi
   lsp: {
     getConfig: () => Promise<LspConfig>
     saveConfig: (updates: Partial<LspConfig>) => Promise<void>
@@ -2392,6 +2352,219 @@ interface CustomAPI {
       content: string
     ) => Promise<{ success: boolean; error?: string }>
   }
+  chatx: {
+    getConfig: () => Promise<ChatXConfig>
+    saveConfig: (updates: Partial<ChatXConfig>) => Promise<void>
+    restart: () => Promise<void>
+    cancelByThread: (threadId: string) => Promise<boolean>
+  }
+  design: {
+    importTemplate: DesignTemplateApi["importTemplate"]
+    updateTemplateAssociation: DesignTemplateApi["updateTemplateAssociation"]
+    listImportedTemplates: DesignTemplateApi["listImportedTemplates"]
+    readTemplate: DesignTemplateApi["readTemplate"]
+    readSystem: DesignSystemLibraryApi["readSystem"]
+    saveSystem: DesignSystemLibraryApi["saveSystem"]
+    selectSystemFile: DesignSystemLibraryApi["selectSystemFile"]
+    exportSystem: DesignSystemLibraryApi["exportSystem"]
+    extractSystem: DesignSystemLibraryApi["extractSystem"]
+    cancelSystemExtraction: DesignSystemLibraryApi["cancelSystemExtraction"]
+    onSystemExtractionProgress: DesignSystemLibraryApi["onSystemExtractionProgress"]
+    sessions: DesignSessionApi
+    generate: (
+      sessionId: string,
+      prompt: string,
+      onEvent: (event: {
+        type: string
+        token?: string
+        html?: string
+        error?: string
+        event?: unknown
+        artifactPath?: string
+        metadata?: unknown
+      }) => void,
+      modelId?: string,
+      history?: Array<{ role: "user" | "assistant"; content: string }>,
+      tabId?: string
+    ) => () => void
+    storeHtml: (tabId: string, html: string) => Promise<{ ok: boolean }>
+    saveArtifact: (
+      tabId: string,
+      html: string,
+      workspacePath?: string,
+      metadata?: Record<string, unknown>
+    ) => Promise<{ success: boolean; filePath?: string; error?: string }>
+    saveArtifactFile: (
+      filePath: string,
+      html: string,
+      workspacePath?: string,
+      metadata?: Record<string, unknown>
+    ) => Promise<{ success: boolean; filePath?: string; error?: string }>
+    importFromUrl: DesignUrlImportApi["importFromUrl"]
+    cancelUrlImport: DesignUrlImportApi["cancelUrlImport"]
+    finishUrlImport: DesignUrlImportApi["finishUrlImport"]
+    prepareUrlImportForEditing: DesignUrlImportApi["prepareUrlImportForEditing"]
+    onUrlImportProgress: DesignUrlImportApi["onUrlImportProgress"]
+    openImportBrowser: DesignUrlImportApi["openImportBrowser"]
+    controlImportInteractions: DesignUrlImportApi["controlImportInteractions"]
+    pickImportHtmlOrZip: () => Promise<{
+      canceled: boolean
+      filePath?: string
+      error?: string
+    }>
+    stageImportPackage: (
+      filePath: string,
+      workspacePath?: string
+    ) => Promise<DesignPackageStageResult>
+    cancelImportPackage: (stageId: string) => Promise<{ canceled: boolean }>
+    commitImportPackage: (
+      params: DesignPackageCommitParams
+    ) => Promise<{
+      success: boolean
+      snapshot?: DesignSessionSnapshot
+      artifactPackage?: DesignArtifactPackageRef | null
+      missingAssets?: string[]
+      outOfScopeAssets?: string[]
+      warnings?: string[]
+      error?: string
+    }>
+    acquirePreviewUrl: (
+      sessionId: string,
+      kind: "canvas" | "draft",
+      runId?: string
+    ) => Promise<{
+      success: boolean
+      ticket?: DesignAssetPreviewTicket
+      error?: string
+    }>
+    releasePreviewUrl: (token: string) => Promise<{ released: boolean }>
+    importPrototypeZip: (
+      filePath: string,
+      options?: {
+        workspacePath?: string
+        sessionId?: string | null
+        createNew?: boolean
+        designSystemId?: string | null
+      }
+    ) => Promise<{
+      success: boolean
+      html?: string
+      title?: string
+      imageCount?: number
+      metadataCount?: number
+      snapshot?: DesignSessionSnapshot
+      artifactPackage?: DesignArtifactPackageRef | null
+      error?: string
+    }>
+    syncContextFiles: (params: {
+      workspacePath?: string
+      designSessionId?: string
+      kind: "attachments" | "code"
+      files: Array<{ filename: string; sourcePath?: string; content?: string }>
+    }) => Promise<{
+      success: boolean
+      dirPath?: string
+      files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
+      error?: string
+    }>
+    readArtifact: (
+      tabId: string,
+      workspacePath?: string
+    ) => Promise<{
+      success: boolean
+      filePath?: string
+      html?: string
+      metadata?: unknown
+      error?: string
+    }>
+    readArtifactFile: (
+      filePath: string,
+      workspacePath?: string
+    ) => Promise<{
+      success: boolean
+      filePath?: string
+      html?: string
+      metadata?: unknown
+      error?: string
+    }>
+    getArtifactPackageInfo: (
+      filePath: string,
+      workspacePath?: string,
+      sessionId?: string
+    ) => Promise<{
+      success: boolean
+      filePath?: string
+      dirPath?: string
+      entryRelativePath?: string
+      relatedFileCount?: number
+      isPackage?: boolean
+      error?: string
+    }>
+    exportArtifactPackage: (
+      filePath: string,
+      workspacePath?: string,
+      options?: { sessionId?: string; suggestedName?: string; saveDialog?: boolean }
+    ) => Promise<{
+      success: boolean
+      fileName?: string
+      savedPath?: string
+      canceled?: boolean
+      buffer?: ArrayBuffer
+      relatedFileCount?: number
+      error?: string
+    }>
+    listSystems: () => Promise<DesignSystemInfo[]>
+    listTemplates: () => Promise<DesignTemplateInfo[]>
+    agentGenerate: (
+      sessionId: string,
+      prompt: string,
+      onEvent: (event: {
+        type: string
+        token?: string
+        html?: string
+        error?: string
+        event?: unknown
+        artifactPath?: string
+        metadata?: unknown
+      }) => void,
+      tabId: string,
+      modelId?: string,
+      imageData?: string,
+      mimeType?: string,
+      currentHtml?: string,
+      skill?: { name: string; path: string },
+      workspacePath?: string,
+      artifactId?: string,
+      sourceArtifactPath?: string,
+      designSessionId?: string,
+      designSystemId?: string
+    ) => () => void
+    askQuestions: (
+      sessionId: string,
+      prompt: string,
+      onEvent: (event: {
+        type: string
+        question?: unknown
+        questions?: unknown[]
+        error?: string
+      }) => void,
+      modelId?: string,
+      designSystemId?: string
+    ) => () => void
+    generateFromImage: (
+      sessionId: string,
+      prompt: string,
+      imageData: string,
+      mimeType: string,
+      onEvent: (event: { type: string; token?: string; html?: string; error?: string }) => void,
+      modelId?: string,
+      designSystemId?: string
+    ) => () => void
+    cancel: (sessionId: string) => Promise<void>
+    saveVariant: (variantId: string, html: string) => Promise<{ filePath: string }>
+  }
+  designMarket: DesignMarketApi
+  requirements: RequirementsApi
   sandbox: {
     getMode: () => Promise<"none" | "unelevated" | "readonly" | "elevated">
     setMode: (mode: "none" | "unelevated" | "readonly" | "elevated") => Promise<void>

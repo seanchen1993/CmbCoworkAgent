@@ -5,6 +5,15 @@
 @import "@fontsource/inter/700.css";
 @import "./components/chat/git-branch-menu.css";
 
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.85); }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
@@ -443,6 +452,37 @@
 /* Dark mode uses a quiet, uninterrupted canvas instead of the light-theme grid. */
 .dark .bg-grid-subtle {
   background-image: none;
+}
+
+@keyframes requirement-quick-start-sparkle {
+  0%,
+  100% {
+    transform: rotate(0deg) scale(1);
+    opacity: 0.82;
+  }
+  45% {
+    transform: rotate(-8deg) scale(1.08);
+    opacity: 1;
+  }
+  60% {
+    transform: rotate(7deg) scale(1.18);
+    opacity: 1;
+  }
+}
+
+.requirement-quick-start-icon {
+  transform-origin: center;
+  animation: requirement-quick-start-sparkle 2.4s ease-in-out infinite;
+}
+
+.group:hover .requirement-quick-start-icon {
+  animation-duration: 0.8s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .requirement-quick-start-icon {
+    animation: none;
+  }
 }
 
 /* A literal white surface is legacy light-theme intent, never a dark canvas. */
@@ -1199,6 +1239,23 @@
   }
 }
 
+@keyframes requirement-dot-pulse {
+  0%,
+  100% {
+    transform: scale(0.8);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 1;
+  }
+}
+
+.requirement-pulsating-dot {
+  animation: requirement-dot-pulse 1s ease-in-out infinite;
+  transform-origin: center;
+}
+
 @keyframes harness-phase-flow {
   from {
     transform: translateX(-140%);
@@ -1256,6 +1313,10 @@
   }
   .market-update-bounce {
     animation: none;
+  }
+  .requirement-pulsating-dot {
+    animation: none;
+    opacity: 0.8;
   }
 }
 

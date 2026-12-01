@@ -199,6 +199,7 @@ import { toast } from "sonner"
 import { runChatGitPush } from "@/lib/chat-git-push"
 import { SlashCommandPopover } from "@/features/slash-commands/SlashCommandPopover"
 import { BUILTIN_BROWSER_COMMAND } from "@/features/builtin-browser/builtin-browser"
+import { getSkillDisplayLabel } from "@/features/slash-commands/skill-display-label"
 import { formatHookClockTime, HOOK_TIME_ZONE_LABEL } from "../../../../shared/hook-time"
 import {
   getBuiltinBrowserTitleSource,
@@ -953,7 +954,13 @@ interface AgentStreamValues {
   todos?: Array<{ id?: string; content?: string; status?: string }>
 }
 
-export type ChatSurface = "btw" | "default" | "harness-project" | "harness-feature-session" | "bot"
+export type ChatSurface =
+  | "btw"
+  | "default"
+  | "harness-project"
+  | "harness-feature-session"
+  | "requirement-session"
+  | "bot"
 
 interface ChatSurfaceConfig {
   showWelcomeHeadline: boolean
@@ -964,6 +971,11 @@ interface ChatSurfaceConfig {
 const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
   btw: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
   bot: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
+  "requirement-session": {
+    showWelcomeHeadline: false,
+    showWelcomeSkillTabs: false,
+    showHarnessDialogTips: false
+  },
   default: {
     showWelcomeHeadline: true,
     showWelcomeSkillTabs: true,
@@ -1150,7 +1162,6 @@ const MAX_INPUT_CHARS = 24_000
 type PendingAttachmentInput =
   | ({ kind: "selected" } & SelectedAttachmentFileGrant)
   | { kind: "file"; file: File }
-
 // Distinguishes a live Enter/send that is still preparing its payload from other
 // users of the shared submit lock (notably the queue pump). A second Enter during
 // this preparation window is a duplicate gesture and must be rejected; a genuinely
@@ -6346,7 +6357,10 @@ export function ChatContainer({
   }
 
   const appendVisibleUserMessageWithTime = useCallback(
-    async (content: string, options: { id?: string; hasChatImages?: boolean } = {}): Promise<Message> => {
+    async (
+      content: string,
+      options: { id?: string; hasChatImages?: boolean; contextLabel?: "requirement-workbench" } = {}
+    ): Promise<Message> => {
       const userStartAt = new Date()
       const userMessage: Message = {
         id: options.id ?? crypto.randomUUID(),
@@ -6355,7 +6369,8 @@ export function ChatContainer({
         content,
         created_at: userStartAt,
         start_at: userStartAt,
-        end_at: userStartAt
+        end_at: userStartAt,
+        contextLabel: options.contextLabel
       }
       appendMessage(userMessage)
       return userMessage
@@ -7142,6 +7157,9 @@ export function ChatContainer({
       const composedDraft: QueuedMessage = {
         id: crypto.randomUUID(),
         text: userText,
+        ...(surface === "requirement-session" && isFirstMessage
+          ? { contextLabel: "requirement-workbench" as const }
+          : {}),
         ...(selectedBotMentions.length ? { botMentions: parseBotMessageMentions(userText, selectedBotMentions) } : {}),
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
@@ -7337,7 +7355,12 @@ export function ChatContainer({
       if (shouldAppendVisibleUserMessage && !sideComposer) {
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
-        const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent)
+        const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
+          contextLabel:
+            surface === "requirement-session" && isFirstMessage
+              ? "requirement-workbench"
+              : undefined
+        })
         visibleUserMessage = await visibleUserMessagePromise
       }
       const hookTurnId = sideUserMessageId ?? visibleUserMessage?.id
@@ -8173,7 +8196,10 @@ export function ChatContainer({
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
       // a new orphaned "ghost" user bubble behind every attempt (appendMessage upserts
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
-      await appendVisibleUserMessageWithTime(displayContent, { id: queued.id })
+      await appendVisibleUserMessageWithTime(displayContent, {
+        id: queued.id,
+        contextLabel: queued.contextLabel
+      })
       if (isBtwSubmissionBlocked(threadId)) {
         removeLocalMessage(queued.id)
         prependQueuedMessage(queued)
@@ -11199,7 +11225,7 @@ export function ChatContainer({
                           )}
                         >
                           <SkillChip
-                            label={selectedSkill.name}
+                            label={getSkillDisplayLabel(selectedSkill.name)}
                             onRemove={() => setSelectedSkill(null)}
                           />
                           {restoredSkillUnavailable && (

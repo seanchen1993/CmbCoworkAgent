@@ -108,7 +108,17 @@ import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex
 import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
 import { readCurrentTaskCommitBinding, readTaskCommitBinding } from "../services/task-commit-binding"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
-import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
+import {
+  openStableFileHandle,
+  readStableFileHandleBounded,
+  StableBoundedReadError
+} from "../services/stable-file-handle"
+import {
+  authorizeRendererPickedFile,
+  getDurableRendererFileGrants,
+  readAuthorizedRendererFile,
+  recordDurableRendererApprovedDirectory
+} from "../services/renderer-file-read-auth"
 import { mutateLatestThreadMetadata, parseThreadMetadata } from "../services/thread-metadata"
 import { withThreadRunMutationLock } from "./thread-run-mutation-lock"
 import { LatestRequestGate } from "../services/latest-request-gate"
@@ -147,6 +157,53 @@ import {
 const execFileAsync = promisify(execFile)
 
 const MAX_WORKTREES = 10
+const MAX_INLINE_DATA_URL_FILE_SIZE = 2 * 1024 * 1024
+
+function getDataUrlMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase()
+  switch (ext) {
+    case ".apng":
+      return "image/apng"
+    case ".avif":
+      return "image/avif"
+    case ".bmp":
+      return "image/bmp"
+    case ".gif":
+      return "image/gif"
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg"
+    case ".png":
+      return "image/png"
+    case ".svg":
+    case ".svgz":
+      return "image/svg+xml"
+    case ".webp":
+      return "image/webp"
+    case ".ico":
+      return "image/x-icon"
+    case ".woff":
+      return "font/woff"
+    case ".woff2":
+      return "font/woff2"
+    case ".ttf":
+      return "font/ttf"
+    case ".otf":
+      return "font/otf"
+    case ".eot":
+      return "application/vnd.ms-fontobject"
+    case ".json":
+      return "application/json"
+    case ".txt":
+      return "text/plain"
+    case ".csv":
+      return "text/csv"
+    case ".xml":
+      return "application/xml"
+    default:
+      return "application/octet-stream"
+  }
+}
 const GLOBAL_WORKSPACE_MUTATION_KEY = "\0global-workspace"
 const workspaceMutationGate = new LatestRequestGate()
 
@@ -5044,6 +5101,9 @@ export function registerModelHandlers(
             selectedPath
           )
           if (!publication.committed) return publication.currentWorkspacePath
+          await recordDurableRendererApprovedDirectory(selectedPath).catch((err) =>
+            console.warn("[Workspace] Failed to persist renderer directory grant:", err)
+          )
           store.set("workspacePath", selectedPath)
           return selectedPath
         }
@@ -5057,6 +5117,9 @@ export function registerModelHandlers(
 
       // Thread-scoped selections publish their recent workspace immediately after
       // watcher revalidation above. Only the legacy global path reaches here.
+      await recordDurableRendererApprovedDirectory(selectedPath).catch((err) =>
+        console.warn("[Workspace] Failed to persist renderer directory grant:", err)
+      )
       store.set("workspacePath", selectedPath)
 
       return selectedPath
@@ -7047,6 +7110,140 @@ export function registerModelHandlers(
         : {})
     }
   })
+
+  // Open native file picker for code files (关联代码 modal)
+  ipcMain.handle("file:select-code", async (event) => {
+    const win = assertChatAttachmentWindow(event, getMainWindow)
+    const result = await dialog.showOpenDialog(win, {
+      properties: ["openFile", "multiSelections"],
+      title: "选择代码文件",
+      filters: [
+        { name: "代码文件", extensions: ["ts", "tsx", "js", "jsx", "css", "scss", "less", "py", "vue", "html", "json", "md", "txt", "yaml", "yml", "sh"] },
+        { name: "所有文件", extensions: ["*"] },
+      ]
+    })
+    assertChatAttachmentWindow(event, getMainWindow)
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true, filePaths: [] }
+    }
+    for (const filePath of result.filePaths) {
+      authorizeRendererPickedFile(event.sender, filePath)
+    }
+    return { canceled: false, filePaths: result.filePaths }
+  })
+
+  ipcMain.handle("file:select-prototype-zip", async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win) return { canceled: true, filePaths: [] }
+    const result = await dialog.showOpenDialog(win, {
+      properties: ["openFile"],
+      title: "选择 Pixso 原型图压缩包",
+      filters: [
+        { name: "ZIP 压缩包", extensions: ["zip"] },
+        { name: "所有文件", extensions: ["*"] },
+      ]
+    })
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true, filePaths: [] }
+    }
+    return { canceled: false, filePaths: result.filePaths }
+  })
+
+  async function collectAuthorizedRendererFileScopes(): Promise<{
+    roots: string[]
+    files: string[]
+  }> {
+    const openworkDir = getOpenworkDir()
+    const roots = new Set<string>([
+      path.join(app.getPath("userData"), ".cmb-design"),
+      path.join(openworkDir, "design-template-packages"),
+      path.join(openworkDir, "design-system-library"),
+      path.join(openworkDir, "design-market-local"),
+      path.join(openworkDir, "requirements"),
+      path.join(openworkDir, "designworkbench", "requirements")
+    ])
+    const files = new Set<string>()
+    try {
+      const durableGrants = await getDurableRendererFileGrants()
+      for (const root of durableGrants.roots) roots.add(root)
+      for (const file of durableGrants.files) files.add(file)
+    } catch {
+      // Keep fixed app-managed roots when durable picker grants cannot be read.
+    }
+    return { roots: [...roots], files: [...files] }
+  }
+
+  // Read any file as plain UTF-8 text (for code context)
+  ipcMain.handle(
+    "file:read-text",
+    async (
+      event,
+      filePath: string
+    ): Promise<{ success: boolean; filename?: string; content?: string; error?: string }> => {
+      try {
+        assertChatAttachmentWindow(event, getMainWindow)
+        const scopes = await collectAuthorizedRendererFileScopes()
+        const { filePath: resolvedPath, buffer } = await readAuthorizedRendererFile({
+          senderId: event.sender.id,
+          filePath,
+          maxBytes: 5 * 1024 * 1024,
+          authorizedRoots: scopes.roots,
+          authorizedFiles: scopes.files
+        })
+        return {
+          success: true,
+          filename: path.basename(resolvedPath),
+          content: buffer.toString("utf-8")
+        }
+      } catch (e) {
+        if (
+          e instanceof StableBoundedReadError &&
+          (e.failure === "initial-too-large" || e.failure === "grew-too-large")
+        ) {
+          return { success: false, error: "文件超过 5 MB 限制" }
+        }
+        return { success: false, error: e instanceof Error ? e.message : "读取文件失败" }
+      }
+    }
+  )
+
+  ipcMain.handle(
+    "file:read-data-url",
+    async (
+      event,
+      filePath: string
+    ): Promise<{ success: boolean; filename?: string; dataUrl?: string; size?: number; error?: string }> => {
+      try {
+        assertChatAttachmentWindow(event, getMainWindow)
+        const scopes = await collectAuthorizedRendererFileScopes()
+        const { filePath: resolvedPath, buffer, size } = await readAuthorizedRendererFile({
+          senderId: event.sender.id,
+          filePath,
+          maxBytes: MAX_INLINE_DATA_URL_FILE_SIZE,
+          authorizedRoots: scopes.roots,
+          authorizedFiles: scopes.files
+        })
+        const mimeType = getDataUrlMimeType(resolvedPath)
+        return {
+          success: true,
+          filename: path.basename(resolvedPath),
+          dataUrl: `data:${mimeType};base64,${buffer.toString("base64")}`,
+          size
+        }
+      } catch (e) {
+        if (
+          e instanceof StableBoundedReadError &&
+          (e.failure === "initial-too-large" || e.failure === "grew-too-large")
+        ) {
+          return {
+            success: false,
+            error: `文件超过 ${(MAX_INLINE_DATA_URL_FILE_SIZE / 1024 / 1024).toFixed(0)} MB 内联限制`
+          }
+        }
+        return { success: false, error: e instanceof Error ? e.message : "读取文件失败" }
+      }
+    }
+  )
 
   // Get supported file extensions
   ipcMain.handle("file:supportedExtensions", async () => {

@@ -1,0 +1,1208 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  promises as fsPromises,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from "fs"
+import { tmpdir } from "os"
+import { join, resolve } from "path"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import {
+  getDurableRendererFileGrants,
+  readAuthorizedRendererFile
+} from "../services/renderer-file-read-auth"
+
+const { openDialog, openPath } = vi.hoisted(() => ({
+  openDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })),
+  openPath: vi.fn(async () => "")
+}))
+
+vi.mock("electron", () => ({
+  app: {
+    getPath: () => tmpdir(),
+    getName: () => "cmb-test",
+    getVersion: () => "0.0.0"
+  },
+  BrowserWindow: { getAllWindows: () => [] },
+  dialog: { showOpenDialog: openDialog },
+  shell: { openPath },
+  ipcMain: { handle: () => undefined }
+}))
+
+type Handler = (event: unknown, ...args: unknown[]) => unknown
+const handlers = new Map<string, Handler>()
+const fakeIpcMain = {
+  handle: (channel: string, handler: Handler) => handlers.set(channel, handler)
+}
+
+const previousHome = process.env.HOME
+const previousUserProfile = process.env.USERPROFILE
+let tempHome = ""
+let requirements: typeof import("./requirements")
+
+beforeAll(async () => {
+  tempHome = mkdtempSync(join(tmpdir(), "cmb-requirements-test-"))
+  process.env.HOME = tempHome
+  process.env.USERPROFILE = tempHome
+  requirements = await import("./requirements")
+  requirements.registerRequirementHandlers(fakeIpcMain as never)
+})
+
+afterAll(() => {
+  if (previousHome === undefined) delete process.env.HOME
+  else process.env.HOME = previousHome
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE
+  else process.env.USERPROFILE = previousUserProfile
+  if (tempHome && existsSync(tempHome)) rmSync(tempHome, { recursive: true, force: true })
+})
+
+describe("requirement source preview", () => {
+  it("removes unreferenced PRD assets when saving Markdown", async () => {
+    const workDir = join(tempHome, "asset-cleanup-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const savePrdFile = handlers.get("requirements:save-prd-file")!
+    const remove = handlers.get("requirements:delete")!
+    const created = (await create(null, {
+      systemId: "system-assets",
+      title: "附件清理",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as {
+      success: boolean
+      requirement: { reqId: string; requirementPath: string }
+    }
+    expect(created.success).toBe(true)
+
+    const prdDir = join(created.requirement.requirementPath, "prd")
+    const assetsDir = join(prdDir, "assets")
+    mkdirSync(assetsDir)
+    writeFileSync(join(prdDir, "main.md"), "![保留](assets/keep.png)\n![删除](assets/remove.png)")
+    writeFileSync(join(prdDir, "shared.md"), "[共享附件](ASSETS\\SHARED.HTML)")
+    writeFileSync(join(assetsDir, "keep.png"), "keep")
+    writeFileSync(join(assetsDir, "remove.png"), "remove")
+    writeFileSync(join(assetsDir, "shared.html"), "shared")
+
+    const result = (await savePrdFile(null, {
+      reqId: created.requirement.reqId,
+      filePath: "main.md",
+      content: "![保留](assets/keep.png)"
+    })) as { success: boolean; error?: string }
+
+    expect(result.success, result.error).toBe(true)
+    expect(existsSync(join(assetsDir, "keep.png"))).toBe(true)
+    expect(existsSync(join(assetsDir, "shared.html"))).toBe(true)
+    expect(existsSync(join(assetsDir, "remove.png"))).toBe(false)
+    await remove(null, created.requirement.reqId)
+  })
+
+  it("keeps an uploaded HTML prototype at its original path", async () => {
+    const source = join(tempHome, "external-prototype.html")
+    writeFileSync(source, "<!doctype html><title>Prototype</title>", "utf-8")
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [source] })
+
+    const importHtml = handlers.get("requirements:import-html")!
+    const result = (await importHtml(null, {
+      requirementId: "req-external-html",
+      title: "外部 HTML"
+    })) as { success: boolean; htmlFile?: string }
+
+    expect(result).toEqual({ success: true, htmlFile: source })
+    expect(
+      existsSync(
+        join(tempHome, ".cmbcoworkagent", "requirements", "imported-html", "req-external-html")
+      )
+    ).toBe(false)
+  })
+
+  it("stores background links in one markdown file under source", async () => {
+    const workDir = join(tempHome, "link-requirement-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const getSourcePreview = handlers.get("requirements:get-source-preview")!
+    const remove = handlers.get("requirements:delete")!
+    const url = "https://example.com/requirements/online-source"
+    const backgroundUrl = "https://example.com/background/context"
+    const anotherBackgroundUrl = "https://example.com/background/research"
+
+    const created = (await create(null, {
+      systemId: "system-link",
+      title: "线上需求",
+      workDir,
+      source: {
+        type: "link",
+        fileName: "",
+        url,
+        backgroundUrls: [backgroundUrl, anotherBackgroundUrl]
+      }
+    })) as {
+      success: boolean
+      requirement?: {
+        reqId: string
+        requirementPath: string
+        coreFilesMissing: boolean
+        source: { fileName: string; url?: string | null; backgroundUrls?: string[] }
+      }
+      error?: string
+    }
+
+    expect(created.success, created.error).toBe(true)
+    expect(created.requirement?.source).toMatchObject({
+      fileName: "",
+      url,
+      backgroundUrls: [backgroundUrl, anotherBackgroundUrl]
+    })
+    expect(created.requirement?.coreFilesMissing).toBe(false)
+    const backgroundLinksPath = join(
+      created.requirement!.requirementPath,
+      "source",
+      "background-links.md"
+    )
+    expect(readFileSync(backgroundLinksPath, "utf-8")).toBe(
+      `# 线上背景资料\n\n1. ${backgroundUrl}\n2. ${anotherBackgroundUrl}\n`
+    )
+    expect(existsSync(join(created.requirement!.requirementPath, "source-preview.md"))).toBe(false)
+
+    const preview = (await getSourcePreview(null, created.requirement!.reqId)) as {
+      success: boolean
+      content?: string
+      error?: string
+    }
+    expect(preview.success, preview.error).toBe(true)
+    expect(preview.content).toBe(url)
+    expect(existsSync(join(created.requirement!.requirementPath, "source-preview.md"))).toBe(false)
+    await remove(null, created.requirement!.reqId)
+  })
+
+  it("extracts uploaded DOCX content and returns it from history", async () => {
+    const sourcePath = resolve("node_modules/mammoth/test/test-data/simple-list.docx")
+    const workDir = join(tempHome, "requirement-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")
+    const getWorkDir = handlers.get("requirements:get-work-dir")
+    const list = handlers.get("requirements:list")
+    const getSourcePreview = handlers.get("requirements:get-source-preview")
+    const deleteRequirement = handlers.get("requirements:delete")
+    const openWorkDir = handlers.get("requirements:open-work-dir")
+    const syncManifest = handlers.get("requirements:sync-manifest")
+    const getToken = handlers.get("requirements:get-token")
+    const saveToken = handlers.get("requirements:save-token")
+    expect(create).toBeTypeOf("function")
+    expect(getWorkDir).toBeTypeOf("function")
+    expect(list).toBeTypeOf("function")
+    expect(getSourcePreview).toBeTypeOf("function")
+    expect(deleteRequirement).toBeTypeOf("function")
+    expect(openWorkDir).toBeTypeOf("function")
+    expect(syncManifest).toBeTypeOf("function")
+    expect(getToken).toBeTypeOf("function")
+    expect(saveToken).toBeTypeOf("function")
+
+    const created = (await create!(null, {
+      systemId: "system-a",
+      title: "DOCX 需求",
+      workDir,
+      source: {
+        type: "file",
+        fileName: "requirement.docx",
+        sourcePath,
+        attachments: [
+          {
+            fileName: "reference.txt",
+            bytes: new TextEncoder().encode("supporting material").buffer
+          }
+        ]
+      }
+    })) as {
+      success: boolean
+      requirement?: {
+        reqId: string
+        requirementPath: string
+      }
+      error?: string
+    }
+
+    expect(created.success, created.error).toBe(true)
+    expect(created.requirement?.requirementPath).toMatch(
+      new RegExp(`^${join(workDir, "requirements", "req-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)
+    )
+    expect(await getWorkDir!(null)).toBe(workDir)
+
+    const indexPath = join(tempHome, ".cmbcoworkagent", "requirements", "index.json")
+    const settingsPath = join(tempHome, ".cmbcoworkagent", "requirements", "settings.json")
+    const indexBeforeMigration = JSON.parse(readFileSync(indexPath, "utf-8")) as {
+      list: unknown[]
+    }
+    writeFileSync(indexPath, JSON.stringify({ list: indexBeforeMigration.list }), "utf-8")
+    writeFileSync(settingsPath, JSON.stringify({ lastWorkDir: workDir }), "utf-8")
+    expect(await getWorkDir!(null)).toBe(workDir)
+    expect(existsSync(settingsPath)).toBe(false)
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toMatchObject({ lastWorkDir: workDir })
+
+    const archivedSourcePath = join(
+      created.requirement!.requirementPath,
+      "source",
+      "requirement.docx"
+    )
+    const archivedAttachmentPath = join(
+      created.requirement!.requirementPath,
+      "source",
+      "reference.txt"
+    )
+    expect(readFileSync(archivedAttachmentPath, "utf-8")).toBe("supporting material")
+    const cachedPreviewPath = join(created.requirement!.requirementPath, "source-preview.md")
+    expect(readFileSync(cachedPreviewPath, "utf-8")).toContain("- Apple")
+    const prdDir = join(created.requirement!.requirementPath, "prd")
+    expect(readdirSync(prdDir)).toEqual([])
+
+    const sourcePreview = (await getSourcePreview!(null, created.requirement!.reqId)) as {
+      success: boolean
+      content?: string
+      error?: string
+    }
+    expect(sourcePreview.success, sourcePreview.error).toBe(true)
+    expect(sourcePreview.content).toContain("- Apple")
+    expect(sourcePreview.content).toContain("- Banana")
+
+    const syncResult = (await syncManifest!(null, {
+      reqId: created.requirement!.reqId,
+      manifest: {
+        prd: {
+          name: "DOCX 需求",
+          status: "published",
+          description: "提供基础待办管理与提醒能力",
+          file: "pr-doc.md",
+          prDetailUrl: "https://www.baidu.com",
+          extraField: "ignored"
+        },
+        functions: [
+          {
+            fr: "FR1",
+            name: "模块中文",
+            description: "模块解释",
+            file: "fr-1-doc.md",
+            keywords: ["记事本", "文件"]
+          },
+          {
+            fr: "FR2",
+            name: "第二模块",
+            description: "第二个模块",
+            file: "fr-2-doc.md",
+            keywords: ["提醒", 1]
+          }
+        ],
+        schema_version: "1.0"
+      }
+    })) as { success: boolean; error?: string }
+    expect(syncResult.success, syncResult.error).toBe(true)
+
+    const history = (await list!(null)) as Array<{
+      requirementPath: string
+      coreFilesMissing: boolean
+      prdManifest: {
+        prd: {
+          name: string
+          status: string
+          description: string
+          file: string
+          prDetailUrl?: string
+        }
+        functions: Array<{
+          fr: string
+          name: string
+          description: string
+          file: string
+          keywords: string[]
+        }>
+      }
+    }>
+    expect(history).toHaveLength(1)
+    expect(history[0].requirementPath).toBe(created.requirement?.requirementPath)
+    expect(history[0].coreFilesMissing).toBe(false)
+    expect(history[0].prdManifest).toEqual({
+      prd: {
+        name: "DOCX 需求",
+        status: "published",
+        description: "提供基础待办管理与提醒能力",
+        file: "pr-doc.md",
+        prDetailUrl: "https://www.baidu.com",
+        needDesign: "",
+        htmlFile: "",
+        htmlId: ""
+      },
+      functions: [
+        {
+          fr: "FR1",
+          name: "模块中文",
+          description: "模块解释",
+          file: "fr-1-doc.md",
+          keywords: ["记事本", "文件"],
+          htmlFile: "",
+          htmlId: "",
+          needDesign: ""
+        },
+        {
+          fr: "FR2",
+          name: "第二模块",
+          description: "第二个模块",
+          file: "fr-2-doc.md",
+          keywords: [],
+          htmlFile: "",
+          htmlId: "",
+          needDesign: ""
+        }
+      ]
+    })
+    expect(history[0]).not.toHaveProperty("workspacePath")
+    expect(history[0]).not.toHaveProperty("sourcePath")
+    expect(history[0]).not.toHaveProperty("sourcePreview")
+    expect(history[0]).not.toHaveProperty("prdPath")
+    expect(history[0]).not.toHaveProperty("prdVersion")
+    expect(history[0]).not.toHaveProperty("prdPublished")
+    expect(history[0]).not.toHaveProperty("prdPreviewPath")
+    expect(history[0]).not.toHaveProperty("prdPreviewFileName")
+    expect(history[0]).not.toHaveProperty("prdPreview")
+    expect(history[0]).not.toHaveProperty("moduleCount")
+    expect(history[0]).not.toHaveProperty("modules")
+    expect(history[0]).not.toHaveProperty("status")
+    expect(history[0]).not.toHaveProperty("prdGenerated")
+
+    const index = JSON.parse(readFileSync(indexPath, "utf-8")) as {
+      list: Array<{
+        requirementPath?: string
+        prdManifest?: unknown
+        status?: unknown
+        prdGenerated?: unknown
+        prdVersion?: string | null
+        prdPublished?: boolean
+        prdManifestSynced?: boolean
+      }>
+    }
+    expect(index.list[0].requirementPath).toBe(created.requirement?.requirementPath)
+    expect(index.list[0].prdManifest).toEqual(history[0].prdManifest)
+    expect(index.list[0]).not.toHaveProperty("workDir")
+    expect(index.list[0]).not.toHaveProperty("prdVersion")
+    expect(index.list[0]).not.toHaveProperty("prdPublished")
+    expect(index.list[0]).not.toHaveProperty("prdManifestSynced")
+    expect(index.list[0]).not.toHaveProperty("status")
+    expect(index.list[0]).not.toHaveProperty("prdGenerated")
+
+    const emptyToken = (await getToken!(null)) as {
+      success: boolean
+      token: string
+      error?: string
+    }
+    expect(emptyToken.success, emptyToken.error).toBe(true)
+    expect(emptyToken.token).toBe("")
+    const tokenSaved = (await saveToken!(null, "  leanstar-token  ")) as {
+      success: boolean
+      error?: string
+    }
+    expect(tokenSaved.success, tokenSaved.error).toBe(true)
+    const configuredToken = (await getToken!(null)) as {
+      success: boolean
+      token: string
+      error?: string
+    }
+    expect(configuredToken.success, configuredToken.error).toBe(true)
+    expect(configuredToken.token).toBe("leanstar-token")
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toMatchObject({ token: "leanstar-token" })
+
+    writeFileSync(
+      indexPath,
+      JSON.stringify({
+        list: [
+          {
+            ...index.list[0],
+            status: "normalized",
+            prdGenerated: true,
+            prdVersion: "v1.0"
+          }
+        ]
+      }),
+      "utf-8"
+    )
+    rmSync(join(prdDir, "prd-manifest.json"), { force: true })
+    const historyWithoutDiskManifest = (await list!(null)) as Array<{
+      prdManifest: {
+        prd: { status: string }
+        functions: Array<{ fr: string }>
+      }
+    }>
+    expect(historyWithoutDiskManifest[0].prdManifest.prd.status).toBe("published")
+    expect(historyWithoutDiskManifest[0].prdManifest.functions[0].fr).toBe("FR1")
+    const migratedIndex = JSON.parse(readFileSync(indexPath, "utf-8")) as {
+      list: Array<Record<string, unknown>>
+    }
+    expect(migratedIndex.list[0]).not.toHaveProperty("prdVersion")
+    expect(migratedIndex.list[0]).not.toHaveProperty("status")
+    expect(migratedIndex.list[0]).not.toHaveProperty("prdGenerated")
+
+    const opened = (await openWorkDir!(null, created.requirement!.reqId)) as {
+      success: boolean
+      error?: string
+    }
+    expect(opened.success, opened.error).toBe(true)
+    expect(openPath).toHaveBeenCalledWith(created.requirement!.requirementPath)
+
+    rmSync(archivedSourcePath)
+    const missingCoreFileHistory = (await list!(null)) as Array<{
+      coreFilesMissing: boolean
+      coreFilesMissingReason: string | null
+    }>
+    expect(missingCoreFileHistory[0].coreFilesMissing).toBe(true)
+    expect(missingCoreFileHistory[0].coreFilesMissingReason).toContain("原始需求文件")
+
+    rmSync(created.requirement!.requirementPath, { recursive: true, force: true })
+    const folderDeletedHistory = (await list!(null)) as Array<{
+      workspaceMissing: boolean
+    }>
+    expect(folderDeletedHistory[0].workspaceMissing).toBe(true)
+
+    const missingFolderOpen = (await openWorkDir!(null, created.requirement!.reqId)) as {
+      success: boolean
+      error?: string
+    }
+    expect(missingFolderOpen.success).toBe(false)
+    expect(missingFolderOpen.error).toContain("已被删除")
+    expect(openPath).toHaveBeenCalledTimes(1)
+
+    const deleted = (await deleteRequirement!(null, created.requirement!.reqId)) as {
+      success: boolean
+      error?: string
+    }
+    expect(deleted.success, deleted.error).toBe(true)
+    expect(existsSync(created.requirement!.requirementPath)).toBe(false)
+    expect(await list!(null)).toEqual([])
+
+    const deletedIndex = JSON.parse(
+      readFileSync(join(tempHome, ".cmbcoworkagent", "requirements", "index.json"), "utf-8")
+    ) as { list: unknown[] }
+    expect(deletedIndex.list).toEqual([])
+  })
+
+  it("omits DOCX images and base64 data from the persisted Markdown preview", async () => {
+    const sourcePath = resolve("node_modules/mammoth/test/test-data/tiny-picture.docx")
+    const workDir = join(tempHome, "requirement-image-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const getSourcePreview = handlers.get("requirements:get-source-preview")!
+    const remove = handlers.get("requirements:delete")!
+
+    const created = (await create(null, {
+      systemId: "system-a",
+      title: "带图片的 DOCX 需求",
+      workDir,
+      source: { type: "file", fileName: "images.docx", sourcePath }
+    })) as {
+      success: boolean
+      requirement?: { reqId: string; requirementPath: string }
+      error?: string
+    }
+
+    expect(created.success, created.error).toBe(true)
+    const previewPath = join(created.requirement!.requirementPath, "source-preview.md")
+    const preview = readFileSync(previewPath, "utf-8")
+    expect(preview).not.toMatch(/data:image|base64|!\[[^\]]*\]\(/i)
+
+    // Older app versions may have left embedded image data in the cache. It
+    // must be removed both from the returned preview and the persisted file.
+    writeFileSync(
+      previewPath,
+      '保留前文\n\n!\\[IMG\\_256\\]\\(data:image/png;base64,aGVsbG8=\\)\n\n不规则图片语法 data:image/webp;base64,aGVsbG8=\n\n保留后文\n<img src="data:image/jpeg;base64,aGVsbG8=" alt="legacy">',
+      "utf-8"
+    )
+    const loaded = (await getSourcePreview(null, created.requirement!.reqId)) as {
+      success: boolean
+      content?: string
+    }
+    expect(loaded.success).toBe(true)
+    expect(loaded.content).not.toMatch(/data:image|base64|!\[[^\]]*\]\(/i)
+    expect(loaded.content).toContain("保留前文")
+    expect(loaded.content).toContain("保留后文")
+    expect(readFileSync(previewPath, "utf-8")).not.toMatch(/data:image|base64/i)
+    await remove(null, created.requirement!.reqId)
+  })
+
+  it("stores text requirements without creating a source file", async () => {
+    const workDir = join(tempHome, "blank-requirement-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")
+    const getSourcePreview = handlers.get("requirements:get-source-preview")
+    const deleteRequirement = handlers.get("requirements:delete")
+    expect(create).toBeTypeOf("function")
+    expect(getSourcePreview).toBeTypeOf("function")
+
+    const created = (await create!(null, {
+      systemId: "system-blank",
+      title: "空白需求",
+      workDir,
+      source: {
+        type: "text",
+        fileName: "",
+        initialDescription: "为柜员增加批量导入客户资料的能力"
+      }
+    })) as {
+      success: boolean
+      requirement?: {
+        reqId: string
+        requirementPath: string
+        source: { type: string; initialDescription?: string }
+      }
+      error?: string
+    }
+
+    expect(created.success, created.error).toBe(true)
+    expect(created.requirement?.source).toEqual({
+      type: "text",
+      fileName: "",
+      initialDescription: "为柜员增加批量导入客户资料的能力"
+    })
+    expect(existsSync(join(created.requirement!.requirementPath, "source"))).toBe(false)
+
+    const preview = (await getSourcePreview!(null, created.requirement!.reqId)) as {
+      success: boolean
+      content?: string
+      error?: string
+    }
+    expect(preview.success, preview.error).toBe(true)
+    expect(preview.content).toContain("批量导入客户资料")
+
+    const deleted = (await deleteRequirement!(null, created.requirement!.reqId)) as {
+      success: boolean
+      error?: string
+    }
+    expect(deleted.success, deleted.error).toBe(true)
+  })
+
+  it("keeps multiple conversations and persists requirement renames", async () => {
+    const workDir = join(tempHome, "multi-thread-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")
+    const attach = handlers.get("requirements:attach-thread")
+    const detach = handlers.get("requirements:detach-thread")
+    const rename = handlers.get("requirements:rename")
+    const remove = handlers.get("requirements:delete")
+    const created = (await create!(null, {
+      systemId: "system-multi",
+      title: "多会话需求",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    expect(created.success).toBe(true)
+
+    const first = (await attach!(null, {
+      reqId: created.requirement.reqId,
+      threadId: "thread-a"
+    })) as {
+      requirement: { threadIds: string[] }
+    }
+    expect(first.requirement.threadIds).toEqual(["thread-a"])
+    const second = (await attach!(null, {
+      reqId: created.requirement.reqId,
+      threadId: "thread-b"
+    })) as {
+      requirement: { threadIds: string[] }
+    }
+    expect(second.requirement.threadIds).toEqual(["thread-a", "thread-b"])
+
+    const renamed = (await rename!(null, {
+      reqId: created.requirement.reqId,
+      title: "重命名后的需求"
+    })) as { requirement: { title: string } }
+    expect(renamed.requirement.title).toBe("重命名后的需求")
+    const detached = (await detach!(null, {
+      reqId: created.requirement.reqId,
+      threadId: "thread-a"
+    })) as { requirement: { threadIds: string[] } }
+    expect(detached.requirement.threadIds).toEqual(["thread-b"])
+    await remove!(null, created.requirement.reqId)
+  })
+
+  it("merges prototype design updates and protects missing or invalid manifests", async () => {
+    const workDir = join(tempHome, "design-state-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const saveDesignState = handlers.get("requirements:save-design-state")!
+    const syncManifest = handlers.get("requirements:sync-manifest")!
+    const remove = handlers.get("requirements:delete")!
+    const created = (await create(null, {
+      systemId: "system-design",
+      title: "原型选择",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    const manifestPath = join(created.requirement.requirementPath, "prd", "prd-manifest.json")
+    mkdirSync(join(created.requirement.requirementPath, "prd"), { recursive: true })
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        prd: {
+          name: "原型选择",
+          status: "generated",
+          needDesign: "",
+          custom: "preserved"
+        },
+        functions: [
+          { fr: "FR1", file: "需求3.0文件/fr-1-doc.md", custom: 1 },
+          { fr: "FR2", file: "需求3.0文件/fr-2-doc.md", custom: 2 }
+        ]
+      }),
+      "utf-8"
+    )
+
+    const updated = (await saveDesignState(null, {
+      reqId: created.requirement.reqId,
+      needDesign: "1",
+      functions: [
+        {
+          fr: "FR1",
+          file: "需求3.0文件/fr-1-doc.md",
+          htmlFile: "原型设计/fr-1.html",
+          needDesign: "1"
+        }
+      ]
+    })) as {
+      success: boolean
+      manifestStatus: string
+      manifest: { prd: { needDesign: "" | "0" | "1" } }
+    }
+    expect(updated).toMatchObject({ success: true, manifestStatus: "updated" })
+    expect(updated.manifest.prd.needDesign).toBe("1")
+    expect(existsSync(join(created.requirement.requirementPath, "prd", "原型设计"))).toBe(false)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8"))).toMatchObject({
+      prd: { needDesign: "1", custom: "preserved" },
+      functions: [
+        {
+          fr: "FR1",
+          htmlFile: "原型设计/fr-1.html",
+          needDesign: "1",
+          custom: 1
+        },
+        { fr: "FR2", custom: 2 }
+      ]
+    })
+
+    await saveDesignState(null, {
+      reqId: created.requirement.reqId,
+      needDesign: "1",
+      functions: [
+        {
+          fr: "FR2",
+          file: "需求3.0文件/fr-2-doc.md",
+          htmlFile: "",
+          needDesign: "0"
+        }
+      ]
+    })
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions).toMatchObject([
+      { fr: "FR1", htmlFile: "原型设计/fr-1.html", needDesign: "1" },
+      { fr: "FR2", htmlFile: "", needDesign: "0" }
+    ])
+
+    const manifestBeforeQuery = readFileSync(manifestPath, "utf-8")
+    const queriedManifest = JSON.parse(manifestBeforeQuery)
+    const resynced = (await syncManifest(null, {
+      reqId: created.requirement.reqId,
+      manifest: queriedManifest
+    })) as {
+      success: boolean
+      manifest: { prd: { needDesign: "" | "0" | "1" } }
+    }
+    expect(resynced.success).toBe(true)
+    expect(resynced.manifest.prd).toMatchObject({ needDesign: "1" })
+    expect(readFileSync(manifestPath, "utf-8")).toBe(manifestBeforeQuery)
+
+    const writeFileSpy = vi.spyOn(fsPromises, "writeFile")
+    await syncManifest(null, {
+      reqId: created.requirement.reqId,
+      manifest: queriedManifest
+    })
+    expect(writeFileSpy).not.toHaveBeenCalled()
+    writeFileSpy.mockRestore()
+
+    await saveDesignState(null, {
+      reqId: created.requirement.reqId,
+      needDesign: "1",
+      functions: [
+        {
+          fr: "FR1",
+          file: "需求3.0文件/fr-1-doc.md",
+          htmlFile: "",
+          needDesign: "0"
+        }
+      ]
+    })
+    const manuallyEditedManifest = JSON.parse(readFileSync(manifestPath, "utf-8"))
+    manuallyEditedManifest.functions[0].htmlFile = "原型设计/fr-1.html"
+    manuallyEditedManifest.functions[0].needDesign = "1"
+    writeFileSync(manifestPath, JSON.stringify(manuallyEditedManifest), "utf-8")
+    const manuallyEditedBytes = readFileSync(manifestPath, "utf-8")
+    const manualSync = (await syncManifest(null, {
+      reqId: created.requirement.reqId,
+      manifest: manuallyEditedManifest
+    })) as {
+      success: boolean
+      manifest: { functions: Array<{ htmlFile: string; needDesign: "" | "0" | "1" }> }
+    }
+    expect(manualSync.success).toBe(true)
+    expect(manualSync.manifest.functions[0]).toMatchObject({
+      htmlFile: "原型设计/fr-1.html",
+      needDesign: "1"
+    })
+    expect(readFileSync(manifestPath, "utf-8")).toBe(manuallyEditedBytes)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions[0]).toMatchObject({
+      htmlFile: "原型设计/fr-1.html",
+      needDesign: "1"
+    })
+
+    writeFileSync(manifestPath, "{ invalid", "utf-8")
+    const invalid = (await saveDesignState(null, {
+      reqId: created.requirement.reqId,
+      needDesign: "0",
+      functions: []
+    })) as { success: boolean; manifestStatus: string }
+    expect(invalid).toMatchObject({ success: true, manifestStatus: "invalid" })
+    expect(readFileSync(manifestPath, "utf-8")).toBe("{ invalid")
+
+    rmSync(manifestPath)
+    const missing = (await saveDesignState(null, {
+      reqId: created.requirement.reqId,
+      needDesign: "0",
+      functions: []
+    })) as { success: boolean; manifestStatus: string }
+    expect(missing).toMatchObject({ success: true, manifestStatus: "missing" })
+    expect(existsSync(manifestPath)).toBe(false)
+    await remove(null, created.requirement.reqId)
+  })
+
+  it("resets one function or all prototype design state", async () => {
+    const workDir = join(tempHome, "clear-design-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const clearDesign = handlers.get("requirements:clear-design")!
+    const remove = handlers.get("requirements:delete")!
+    const created = (await create(null, {
+      systemId: "system-clear-design",
+      title: "重置设计",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { requirement: { reqId: string; requirementPath: string } }
+    const manifestPath = join(created.requirement.requirementPath, "prd", "prd-manifest.json")
+    mkdirSync(join(created.requirement.requirementPath, "prd"), { recursive: true })
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        prd: {
+          name: "重置设计",
+          status: "generated",
+          needDesign: "1",
+          htmlFile: "full.html",
+          htmlId: "full-session"
+        },
+        functions: [
+          {
+            fr: "FR1",
+            file: "fr-1.md",
+            htmlFile: "fr-1.html",
+            htmlId: "session-1",
+            needDesign: "1"
+          },
+          {
+            fr: "FR2",
+            file: "fr-2.md",
+            htmlFile: "fr-2.html",
+            htmlId: "session-2",
+            needDesign: "1"
+          }
+        ]
+      }),
+      "utf-8"
+    )
+
+    const single = (await clearDesign(null, {
+      reqId: created.requirement.reqId,
+      function: { fr: "FR1", file: "fr-1.md" }
+    })) as { success: boolean }
+    expect(single.success).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8"))).toMatchObject({
+      prd: { needDesign: "1", htmlFile: "full.html", htmlId: "full-session" },
+      functions: [
+        { fr: "FR1", htmlFile: "", htmlId: "", needDesign: "" },
+        { fr: "FR2", htmlFile: "fr-2.html", htmlId: "session-2", needDesign: "1" }
+      ]
+    })
+
+    const batch = (await clearDesign(null, {
+      reqId: created.requirement.reqId,
+      functions: [
+        { fr: "FR1", file: "fr-1.md" },
+        { fr: "FR2", file: "fr-2.md" }
+      ]
+    })) as { success: boolean }
+    expect(batch.success).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions).toMatchObject([
+      { fr: "FR1", htmlFile: "", htmlId: "", needDesign: "" },
+      { fr: "FR2", htmlFile: "", htmlId: "", needDesign: "" }
+    ])
+
+    const all = (await clearDesign(null, { reqId: created.requirement.reqId })) as {
+      success: boolean
+    }
+    expect(all.success).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8"))).toMatchObject({
+      prd: { needDesign: "", htmlFile: "", htmlId: "" },
+      functions: [
+        { htmlFile: "", htmlId: "", needDesign: "" },
+        { htmlFile: "", htmlId: "", needDesign: "" }
+      ]
+    })
+    await remove(null, created.requirement.reqId)
+  })
+
+  it("binds a generated HTML file and session to exactly one requirement function", async () => {
+    const workDir = join(tempHome, "function-html-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")!
+    const updateFunctionHtml = handlers.get("requirements:update-function-html")!
+    const getFunctionHtml = handlers.get("requirements:get-function-html")!
+    const list = handlers.get("requirements:list")!
+    const remove = handlers.get("requirements:delete")!
+    const created = (await create(null, {
+      systemId: "system-function-html",
+      title: "功能原型绑定",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    const workspacePath = created.requirement.requirementPath
+    const manifestPath = join(workspacePath, "prd", "prd-manifest.json")
+    const requirementFilePath = join(workspacePath, "prd", "需求3.0文件", "fr-1-doc.md")
+    const htmlFile = join(workspacePath, ".cmb-design", "design-a", "index.html")
+    mkdirSync(join(workspacePath, "prd", "需求3.0文件"), { recursive: true })
+    mkdirSync(join(workspacePath, ".cmb-design", "design-a"), { recursive: true })
+    writeFileSync(requirementFilePath, "# FR1", "utf-8")
+    writeFileSync(htmlFile, "<!doctype html><title>FR1</title>", "utf-8")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        prd: { name: "功能原型绑定", status: "generated", needDesign: "1" },
+        functions: [
+          { fr: "FR1", file: "prd/需求3.0文件/fr-1-doc.md", htmlFile: "", needDesign: "1" },
+          { fr: "FR2", file: "prd/其他/fr-1-doc.md", htmlFile: "", needDesign: "1" }
+        ]
+      }),
+      "utf-8"
+    )
+
+    const sessionBound = (await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId,
+      workspacePath,
+      requirementFilePath,
+      htmlId: "ds_first123"
+    })) as { success: boolean; error?: string }
+    expect(sessionBound.success, sessionBound.error).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions[0]).toMatchObject({
+      htmlFile: "",
+      htmlId: "ds_first123",
+      needDesign: "1"
+    })
+
+    const missingHtml = (await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId,
+      workspacePath,
+      requirementFilePath,
+      htmlFile: join(workspacePath, ".cmb-design", "missing", "index.html"),
+      htmlId: "ds_missinghtml"
+    })) as { success: boolean; error?: string }
+    expect(missingHtml).toMatchObject({
+      success: false,
+      error: "HTML 文件不存在或无法访问"
+    })
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions[0]).toMatchObject({
+      htmlFile: "",
+      htmlId: "ds_first123",
+      needDesign: "1"
+    })
+
+    const updated = (await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId,
+      workspacePath,
+      requirementFilePath,
+      htmlFile,
+      htmlId: "ds_abcd1234"
+    })) as { success: boolean; error?: string }
+    expect(updated.success, updated.error).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions[0]).toMatchObject({
+      htmlFile,
+      htmlId: "ds_abcd1234",
+      needDesign: "1"
+    })
+
+    const grouped = (await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId,
+      workspacePath,
+      requirementFilePath,
+      requirementFilePaths: [
+        requirementFilePath,
+        join(workspacePath, "prd", "其他", "fr-1-doc.md")
+      ],
+      htmlFile,
+      htmlId: "ds_grouped1234"
+    })) as { success: boolean; error?: string }
+    expect(grouped.success, grouped.error).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).functions).toMatchObject([
+      { htmlFile, htmlId: "ds_grouped1234", needDesign: "1" },
+      { htmlFile, htmlId: "ds_grouped1234", needDesign: "1" }
+    ])
+
+    const fullPrdUpdated = (await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId,
+      workspacePath,
+      requirementFilePath,
+      htmlFile,
+      htmlId: "ds_fullprd",
+      fullPrd: true
+    })) as { success: boolean; error?: string }
+    expect(fullPrdUpdated.success, fullPrdUpdated.error).toBe(true)
+    expect(JSON.parse(readFileSync(manifestPath, "utf-8")).prd).toMatchObject({
+      htmlFile,
+      htmlId: "ds_fullprd",
+      needDesign: "1"
+    })
+    const binding = (await getFunctionHtml(null, { workspacePath, requirementFilePath })) as {
+      success: boolean
+      htmlFile: string
+      htmlId: string
+    }
+    expect(binding).toMatchObject({ success: true, htmlFile, htmlId: "ds_grouped1234" })
+    const current = (await list(null)) as Array<{
+      reqId: string
+      prdManifest: { functions: Array<{ htmlId: string }> }
+    }>
+    expect(
+      current.find((item) => item.reqId === created.requirement.reqId)?.prdManifest.functions[0]
+        .htmlId
+    ).toBe("ds_grouped1234")
+    await remove(null, created.requirement.reqId)
+  })
+
+  it("rejects stale manifest syncs after a newer conversation request", async () => {
+    const workDir = join(tempHome, "manifest-request-workspace")
+    mkdirSync(workDir)
+    const create = handlers.get("requirements:create")
+    const attach = handlers.get("requirements:attach-thread")
+    const begin = handlers.get("requirements:begin-manifest-sync")
+    const sync = handlers.get("requirements:sync-manifest")
+    const list = handlers.get("requirements:list")
+    const remove = handlers.get("requirements:delete")
+    const created = (await create!(null, {
+      systemId: "system-manifest",
+      title: "Manifest 竞态",
+      workDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; requirement: { reqId: string } }
+    expect(created.success).toBe(true)
+    await attach!(null, { reqId: created.requirement.reqId, threadId: "thread-a" })
+    await attach!(null, { reqId: created.requirement.reqId, threadId: "thread-b" })
+
+    expect(begin && sync && list && remove).toBeTruthy()
+    expect(
+      await begin!(null, {
+        reqId: created.requirement.reqId,
+        threadId: "thread-a",
+        requestId: "request-a-1"
+      })
+    ).toMatchObject({ success: true })
+    expect(
+      await begin!(null, {
+        reqId: created.requirement.reqId,
+        threadId: "thread-b",
+        requestId: "request-b-1"
+      })
+    ).toMatchObject({ success: true })
+
+    expect(
+      await sync!(null, {
+        reqId: created.requirement.reqId,
+        threadId: "thread-a",
+        requestId: "request-a-1",
+        manifest: { prd: { status: "published" } }
+      })
+    ).toMatchObject({ success: false, error: "manifest 请求已过期" })
+    expect(
+      await sync!(null, {
+        reqId: created.requirement.reqId,
+        threadId: "thread-b",
+        requestId: "request-b-1",
+        manifest: { prd: { status: "generated" } }
+      })
+    ).toMatchObject({ success: true })
+
+    const current = (await list!(null)) as Array<{
+      reqId: string
+      prdManifest: { prd: { status: string } }
+    }>
+    expect(
+      current.find((item) => item.reqId === created.requirement.reqId)?.prdManifest.prd.status
+    ).toBe("generated")
+    await remove!(null, created.requirement.reqId)
+  })
+
+  it("normalizes missing threadIds and migrates legacy threadId values", async () => {
+    const indexPath = join(tempHome, ".cmbcoworkagent", "requirements", "index.json")
+    const list = handlers.get("requirements:list")
+    const remove = handlers.get("requirements:delete")
+    expect(list && remove).toBeTruthy()
+
+    const legacyReqId = "req-legacy-thread-id"
+    writeFileSync(
+      indexPath,
+      JSON.stringify({
+        list: [
+          {
+            reqId: legacyReqId,
+            threadId: "legacy-thread",
+            systemId: "system-legacy",
+            title: "旧格式需求",
+            source: { type: "text", fileName: "" },
+            prdManifest: { prd: { status: "generated" }, functions: [] },
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          },
+          {
+            reqId: "req-missing-thread-ids",
+            threadIds: undefined,
+            systemId: "system-missing",
+            title: "缺失会话字段需求",
+            source: { type: "text", fileName: "" },
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }
+        ]
+      }),
+      "utf-8"
+    )
+
+    const current = (await list!(null)) as Array<{
+      reqId: string
+      threadIds: string[]
+      prdManifest: { prd: { status: string } }
+    }>
+    expect(current.find((item) => item.reqId === legacyReqId)?.threadIds).toEqual(["legacy-thread"])
+    expect(current.find((item) => item.reqId === "req-missing-thread-ids")?.threadIds).toEqual([])
+    expect(current.find((item) => item.reqId === legacyReqId)?.prdManifest.prd.status).toBe(
+      "generated"
+    )
+
+    const persisted = JSON.parse(readFileSync(indexPath, "utf-8")) as {
+      list: Array<{
+        reqId: string
+        threadIds: string[]
+        threadId?: unknown
+      }>
+    }
+    expect(persisted.list[0]).toMatchObject({ reqId: legacyReqId, threadIds: ["legacy-thread"] })
+    expect(persisted.list[0]).not.toHaveProperty("threadId")
+    expect(persisted.list[1].threadIds).toEqual([])
+
+    await remove!(null, legacyReqId)
+    await remove!(null, "req-missing-thread-ids")
+  })
+
+  it("persists native picker grants for import-html/select-work-dir while ignoring forged metadata paths", async () => {
+    const pickedWorkDir = join(tempHome, "picked-work-dir")
+    mkdirSync(pickedWorkDir, { recursive: true })
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [pickedWorkDir] })
+
+    const selectWorkDir = handlers.get("requirements:select-work-dir")!
+    const selected = (await selectWorkDir(null)) as { success: boolean; workDir?: string }
+    expect(selected).toEqual({ success: true, workDir: resolve(pickedWorkDir) })
+
+    const pickedHtml = join(tempHome, "picked-preview.html")
+    writeFileSync(pickedHtml, "<!doctype html><h1>Picked Preview</h1>", "utf-8")
+    openDialog.mockResolvedValueOnce({ canceled: false, filePaths: [pickedHtml] })
+    const importHtml = handlers.get("requirements:import-html")!
+    const imported = (await importHtml(null, {
+      requirementId: "req-durable-html",
+      title: "持久化预览"
+    })) as { success: boolean; htmlFile?: string }
+    expect(imported).toEqual({ success: true, htmlFile: pickedHtml })
+
+    // Simulate renderer-forged metadata outside any native picker grant.
+    const unpickedDir = join(tempHome, "unpicked-attacker-dir")
+    mkdirSync(unpickedDir, { recursive: true })
+    const unpickedSecret = join(unpickedDir, "secret-token.txt")
+    writeFileSync(unpickedSecret, "SECRET_MUST_NOT_BE_READ", "utf-8")
+
+    const create = handlers.get("requirements:create")!
+    const saveDesignState = handlers.get("requirements:save-design-state")!
+    const updateFunctionHtml = handlers.get("requirements:update-function-html")!
+    const remove = handlers.get("requirements:delete")!
+    const created = (await create(null, {
+      systemId: "system-forged",
+      title: "未授权目录",
+      workDir: unpickedDir,
+      source: { type: "text", fileName: "" }
+    })) as { success: boolean; requirement: { reqId: string; requirementPath: string } }
+    expect(created.success).toBe(true)
+
+    const manifestPath = join(created.requirement.requirementPath, "prd", "prd-manifest.json")
+    const reqDocPath = join(created.requirement.requirementPath, "prd", "fr-1.md")
+    mkdirSync(join(created.requirement.requirementPath, "prd"), { recursive: true })
+    writeFileSync(reqDocPath, "# FR1", "utf-8")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        prd: { name: "未授权目录", status: "generated", needDesign: "1", htmlFile: "" },
+        functions: [{ fr: "FR1", file: "prd/fr-1.md", htmlFile: "", needDesign: "1" }]
+      }),
+      "utf-8"
+    )
+    await saveDesignState(null, {
+      reqId: created.requirement.reqId,
+      needDesign: "1",
+      functions: [{ fr: "FR1", file: "prd/fr-1.md", htmlFile: unpickedSecret, needDesign: "1" }]
+    })
+    await updateFunctionHtml(null, {
+      reqId: created.requirement.reqId,
+      workspacePath: created.requirement.requirementPath,
+      requirementFilePath: reqDocPath,
+      htmlFile: unpickedSecret,
+      htmlId: "ds_forged"
+    })
+
+    const grants = await getDurableRendererFileGrants()
+    expect(grants.files).toContain(resolve(pickedHtml))
+    expect(grants.roots).toContain(resolve(pickedWorkDir, "requirements"))
+    expect(grants.files).not.toContain(resolve(unpickedSecret))
+    expect(grants.roots).not.toContain(resolve(unpickedDir))
+    expect(grants.roots).not.toContain(resolve(created.requirement.requirementPath))
+
+    // Fresh senderId with no in-memory session grant can still read natively imported HTML.
+    const freshSenderId = 88_001
+    const allowedHtml = await readAuthorizedRendererFile({
+      senderId: freshSenderId,
+      filePath: pickedHtml,
+      maxBytes: 1024 * 1024,
+      authorizedRoots: grants.roots,
+      authorizedFiles: grants.files
+    })
+    expect(allowedHtml.buffer.toString("utf-8")).toContain("Picked Preview")
+
+    // Forged paths cannot be read even after metadata mutation.
+    await expect(
+      readAuthorizedRendererFile({
+        senderId: freshSenderId,
+        filePath: unpickedSecret,
+        maxBytes: 1024 * 1024,
+        authorizedRoots: grants.roots,
+        authorizedFiles: grants.files
+      })
+    ).rejects.toThrow(/Access denied/)
+
+    await remove(null, created.requirement.reqId)
+  })
+})

@@ -1,0 +1,363 @@
+import { isDesignUiPatch } from "../../../../shared/design-ui-patch"
+import {
+  createDesignState,
+  type DesignSessionChange,
+  type DesignSessionApi,
+  type DesignSessionSnapshot,
+  type DesignSessionSeed,
+  type DesignRunRequest,
+  type SessionMeta,
+  type TabState
+} from "../../../../shared/managed-design-session"
+import type { DesignTweakCommand } from "../../../../shared/design-tweaks"
+import type { DesignEditCommand, DesignEditableDocument } from "../../../../shared/design-edit"
+import type { FileAttachment } from "./types"
+import { compareDesignSessionOrder, withDesignSessionOrder } from "../../../../shared/design-session-order"
+import { setRequirementNavigation } from "@/lib/requirement-product-store"
+
+/** One client per renderer, not per DesignView. Sequenced snapshots make reconnect idempotent. */
+export class DesignSessionClient {
+  private readonly snapshots = new Map<string, DesignSessionSnapshot>()
+  private readonly metas = new Map<string, SessionMeta>()
+  private readonly listeners = new Set<() => void>()
+  private readonly pending = new Map<string, Promise<unknown>>()
+  private readonly inputDrafts = new Map<
+    string,
+    {
+      inputValue: string
+      timer: ReturnType<typeof setTimeout>
+      promise: Promise<DesignSessionSnapshot>
+      resolve: (snapshot: DesignSessionSnapshot) => void
+      reject: (error: unknown) => void
+    }
+  >()
+  private readonly opened = new Set<string>()
+  private connected = false
+  private readonly versions = new Map<string, number>()
+  private readonly openVersions = new Map<string, number>()
+
+  constructor(private readonly api: DesignSessionApi) {}
+
+  connect(): void {
+    if (this.connected) return
+    this.connected = true
+    this.api.onChange((change) => this.accept(change))
+  }
+
+  private accept(change: DesignSessionChange): void {
+    if ((this.versions.get(change.id) ?? -1) > change.seq) return
+    // A mutation can arrive through both the change event and its IPC reply.
+    // Still accept a full open reply after a metadata-only event at the same seq.
+    if (
+      this.versions.get(change.id) === change.seq &&
+      !change.deleted &&
+      (!change.snapshot || this.snapshots.get(change.id)?.seq === change.seq)
+    ) return
+    if (change.uiPatch) {
+      const cached = this.snapshots.get(change.id)
+      if (!cached || cached.seq !== change.baseSeq) {
+        if (this.opened.has(change.id)) void this.api.open(change.id).then(snapshot => this.apply(snapshot)).catch(console.error)
+        return
+      }
+      change = { ...change, snapshot: { ...cached, seq: change.seq, meta: change.meta, state: { ...cached.state, ...change.uiPatch } } }
+    }
+    if (change.draftHtmlOmitted && change.snapshot?.state.draftPreview) {
+      const cached = this.snapshots.get(change.id)?.state.draftPreview
+      const draft = change.snapshot.state.draftPreview
+      if (!cached || cached.runId !== draft.runId || cached.revision !== draft.revision) {
+        if (this.opened.has(change.id))
+          void this.api
+            .open(change.id)
+            .then((snapshot) => this.apply(snapshot))
+            .catch(console.error)
+        return
+      }
+      change = {
+        ...change,
+        snapshot: {
+          ...change.snapshot,
+          state: { ...change.snapshot.state, draftPreview: { ...draft, html: cached.html } }
+        }
+      }
+    }
+    this.versions.set(change.id, change.seq)
+    if (change.deleted) {
+      this.snapshots.delete(change.id)
+      this.metas.delete(change.id)
+      this.opened.delete(change.id)
+    } else {
+      const meta = withDesignSessionOrder(change.meta, this.metas.get(change.id)?.lastSubmittedAt)
+      this.metas.set(change.id, meta)
+      if (change.snapshot) this.snapshots.set(change.id, { ...change.snapshot, meta })
+    }
+    this.notify()
+  }
+
+  private apply(snapshot: DesignSessionSnapshot): DesignSessionSnapshot {
+    this.accept({ id: snapshot.id, seq: snapshot.seq, meta: snapshot.meta, snapshot })
+    return this.snapshots.get(snapshot.id)!
+  }
+
+  ingest(snapshot: DesignSessionSnapshot): DesignSessionSnapshot {
+    return this.apply(snapshot)
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) listener()
+  }
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+  get(id: string): DesignSessionSnapshot | undefined {
+    return this.snapshots.get(id)
+  }
+  list(): SessionMeta[] {
+    return [...this.metas.values()].sort(compareDesignSessionOrder)
+  }
+
+  private mergeIndex(index: SessionMeta[], versionsBeforeRequest: Map<string, number>): void {
+    for (const meta of index) {
+      // A live submission or deletion received during the request is newer than its reply.
+      if (this.versions.get(meta.id) !== versionsBeforeRequest.get(meta.id)) continue
+      this.metas.set(meta.id, withDesignSessionOrder(meta, this.metas.get(meta.id)?.lastSubmittedAt))
+    }
+  }
+
+  async initialize(seeds: DesignSessionSeed[]): Promise<void> {
+    this.connect() // Before list/migration/open: live events can race IPC replies.
+    const versionsBeforeList = new Map(this.versions)
+    const index = await this.api.list()
+    this.mergeIndex(index, versionsBeforeList)
+    if (seeds.length) {
+      const versionsBeforeMigration = new Map(this.versions)
+      const migrated = await this.api.migrate(seeds)
+      this.mergeIndex(migrated, versionsBeforeMigration)
+    }
+    this.notify()
+  }
+
+  private enqueue<T>(id: string, action: () => Promise<T>): Promise<T> {
+    this.flushInput(id)
+    const previous = this.pending.get(id) ?? Promise.resolve()
+    // Failure is visible to the caller and keeps subsequent commands from silently starting a run.
+    const next = previous.then(action)
+    this.pending.set(id, next)
+    void next
+      .finally(() => {
+        if (this.pending.get(id) === next) this.pending.delete(id)
+      })
+      .catch(() => undefined)
+    return next
+  }
+
+  create(seed: DesignSessionSeed): Promise<DesignSessionSnapshot> {
+    return this.enqueue(seed.id, async () => this.apply(await this.api.create(seed)))
+  }
+  async waitUntilReady(id: string): Promise<DesignSessionSnapshot> {
+    await this.pending.get(id)
+    const snapshot = this.get(id)
+    if (!snapshot) throw new Error("设计会话创建失败")
+    return snapshot
+  }
+  flush(id: string): Promise<unknown> {
+    this.flushInput(id)
+    return this.pending.get(id) ?? Promise.resolve()
+  }
+
+  private async sendPatch(id: string, patch: Partial<TabState>, meta?: Partial<SessionMeta>): Promise<DesignSessionSnapshot> {
+    if (!meta && this.api.patchUi && isDesignUiPatch(patch)) {
+      const change = await this.api.patchUi(id, patch)
+      this.accept(change)
+      const cached = this.get(id)
+      if (cached && cached.seq >= change.seq) return cached
+      return this.apply(await this.api.open(id))
+    }
+    return this.apply(await (meta === undefined ? this.api.patch(id, patch) : this.api.patch(id, patch, meta)))
+  }
+
+  private flushInput(id: string): void {
+    const draft = this.inputDrafts.get(id)
+    if (!draft) return
+    clearTimeout(draft.timer)
+    this.inputDrafts.delete(id)
+    void this.enqueue(id, async () =>
+      this.sendPatch(id, { inputValue: draft.inputValue })
+    ).then(draft.resolve, draft.reject)
+  }
+  inspectEditable(id: string): Promise<DesignEditableDocument> {
+    return this.enqueue(id, async () => {
+      if (!this.api.inspectEditable) throw new Error("请更新应用以使用直接编辑")
+      return this.api.inspectEditable(id)
+    })
+  }
+  edit(id: string, command: DesignEditCommand): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.edit) throw new Error("请更新应用以使用直接编辑")
+      return this.apply(await this.api.edit(id, command))
+    })
+  }
+  editStyles(
+    id: string,
+    nodeId: string,
+    declarations: Record<string, string>,
+    variationId: string | null
+  ): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.inspectEditable || !this.api.edit) throw new Error("请更新应用以使用直接编辑")
+      const doc = await this.api.inspectEditable(id)
+      const node = doc.nodes.find((n) => n.id === nodeId)
+      if (!node?.canStyle) throw new Error(node?.reason || "此节点无法直接修改样式")
+      return this.apply(
+        await this.api.edit(id, {
+          protocol: "design-edit/1",
+          commandId: crypto.randomUUID(),
+          baseRevision: doc.revision,
+          baseTweakRevision: doc.tweakRevision,
+          variationId,
+          operations: [{ type: "set_style", nodeId, expectedHash: node.hash, declarations }]
+        })
+      )
+    })
+  }
+  patch(
+    id: string,
+    patch: Partial<TabState>,
+    meta?: Partial<SessionMeta>
+  ): Promise<DesignSessionSnapshot> {
+    if (!meta && Object.keys(patch).length === 1 && typeof patch.inputValue === "string") {
+      const draft = this.inputDrafts.get(id)
+      if (draft) {
+        draft.inputValue = patch.inputValue
+        clearTimeout(draft.timer)
+        draft.timer = setTimeout(() => this.flushInput(id), 300)
+        return draft.promise
+      }
+      let resolve!: (snapshot: DesignSessionSnapshot) => void
+      let reject!: (error: unknown) => void
+      const promise = new Promise<DesignSessionSnapshot>((onResolve, onReject) => {
+        resolve = onResolve
+        reject = onReject
+      })
+      this.inputDrafts.set(id, {
+        inputValue: patch.inputValue,
+        timer: setTimeout(() => this.flushInput(id), 300),
+        promise,
+        resolve,
+        reject
+      })
+      return promise
+    }
+    return this.enqueue(id, () => this.sendPatch(id, patch, meta))
+  }
+  tweak(id: string, command: DesignTweakCommand): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.tweak) throw new Error("当前应用不支持新版微调，请更新应用")
+      const snapshot = this.get(id)
+      const finalized =
+        command.scope === "draft" &&
+        command.runId === snapshot?.state.lastCompletedRunId &&
+        !snapshot?.activeRunId
+      const state =
+        command.scope === "draft" && !finalized
+          ? snapshot?.state.draftPreview?.tweaks
+          : snapshot?.state.tweaks
+      if (
+        !state ||
+        (command.scope === "draft" &&
+          !finalized &&
+          snapshot?.state.draftPreview?.runId !== command.runId)
+      )
+        throw new Error("微调目标已变更")
+      return this.apply(await this.api.tweak(id, { ...command, baseRevision: state.revision }))
+    })
+  }
+  previewVisible(id: string, runId: string, revision: number): void {
+    void this.api.previewVisible?.(id, runId, revision).catch(console.error)
+  }
+  patchHistory(id: string, operation: "undo" | "redo"): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => {
+      if (!this.api.patchHistory) throw new Error("当前应用不支持局部修改撤销，请重启应用")
+      const revision = this.get(id)?.state.artifactRevision ?? 0
+      return this.apply(await this.api.patchHistory(id, operation, revision))
+    })
+  }
+  start(request: DesignRunRequest): Promise<DesignSessionSnapshot> {
+    return this.enqueue(request.designSessionId, async () =>
+      this.apply(await this.api.start(request))
+    )
+  }
+  async open(id: string, refresh = false): Promise<DesignSessionSnapshot> {
+    const cached = !refresh && this.opened.has(id) ? this.get(id) : undefined
+    if (cached) return cached
+    this.opened.add(id)
+    const version = (this.openVersions.get(id) ?? 0) + 1
+    this.openVersions.set(id, version)
+    await this.pending.get(id)
+    if (!this.opened.has(id) || this.openVersions.get(id) !== version) throw new Error("会话已切换")
+    const snapshot = await this.api.open(id)
+    if (!this.opened.has(id) || this.openVersions.get(id) !== version) return snapshot
+    return this.apply(snapshot)
+  }
+  close(id: string): void {
+    this.flushInput(id)
+    this.opened.delete(id)
+    this.openVersions.set(id, (this.openVersions.get(id) ?? 0) + 1)
+    void this.api.close(id).catch(console.error)
+  }
+  stop(id: string): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => this.apply(await this.api.stop(id)))
+  }
+  setWorkspace(id: string, path: string): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => this.apply(await this.api.setWorkspace(id, path)))
+  }
+  retry(id: string, requestId: string): Promise<DesignSessionSnapshot> {
+    return this.enqueue(id, async () => this.apply(await this.api.retry(id, requestId)))
+  }
+  async remove(id: string): Promise<void> {
+    await this.enqueue(id, () => this.api.delete(id))
+    this.snapshots.delete(id)
+    this.metas.delete(id)
+    this.notify()
+  }
+  markRead(id: string, seq: number): void {
+    const meta = this.metas.get(id)
+    if (meta) meta.unread = false
+    void this.api.markRead(id, seq).catch(console.error)
+  }
+}
+
+let client: DesignSessionClient | undefined
+export function getDesignSessionClient(): DesignSessionClient {
+  return (client ??= new DesignSessionClient(window.api.design.sessions))
+}
+
+export async function createPromptDesignSession(input: {
+  title: string
+  prompt: string
+  attachment?: FileAttachment
+}): Promise<string> {
+  const id = `ds_${crypto.randomUUID().slice(0, 8)}`
+  const now = Date.now()
+  const state = createDesignState()
+  state.inputValue = input.prompt
+  state.attachedFiles = input.attachment ? [input.attachment] : null
+  await getDesignSessionClient().create({
+    id,
+    meta: {
+      id,
+      title: input.title,
+      createdAt: now,
+      updatedAt: now,
+      kind: "prompt",
+      designSystemId: null,
+      designSystemName: null,
+      designSystemCategory: null
+    },
+    state,
+    workspacePath: null
+  })
+  localStorage.setItem("design_last_session", id)
+  setRequirementNavigation({ target: "design", entries: [] })
+  return id
+}
