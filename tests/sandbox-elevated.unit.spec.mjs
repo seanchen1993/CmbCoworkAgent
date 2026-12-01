@@ -57,8 +57,8 @@ const threadsSource = readFileSync(new URL("../src/main/ipc/threads.ts", import.
 const modelsSource = readFileSync(new URL("../src/main/ipc/models.ts", import.meta.url), "utf8")
 const storageSource = readFileSync(new URL("../src/main/storage.ts", import.meta.url), "utf8")
 const agentIpcSource = readFileSync(new URL("../src/main/ipc/agent.ts", import.meta.url), "utf8")
-const checkpointTranscriptSource = readFileSync(
-  new URL("../src/shared/checkpoint-transcript.ts", import.meta.url),
+const transcriptVisibilitySource = readFileSync(
+  new URL("../src/shared/transcript-visibility.ts", import.meta.url),
   "utf8"
 )
 const workflowToolSource = readFileSync(
@@ -767,18 +767,8 @@ test("orchestrator wraps every sandbox failure in Codex's single retry-without-s
 
   assert.match(
     orchestratorSection,
-    /maybeRetryOutsideSandbox/,
-    "execute() should hand the result to maybeRetryOutsideSandbox"
-  )
-  assert.match(
-    orchestratorSection,
-    /safety\.level === "safe"[\s\S]*rawExecute\(command, sandboxMode, cwd\)[\s\S]*maybeRetryOutsideSandbox\(\s*command,\s*cwd,\s*sandboxMode,\s*result,\s*outsideShellSyntax,\s*execution\s*\)/,
-    "safe commands should also be eligible for Codex-style sandbox bypass prompts after sandbox failure"
-  )
-  assert.match(
-    orchestratorSection,
-    /const yoloMode = this\.readYoloMode\(\)[\s\S]*if \(yoloMode\) \{[\s\S]*rawExecute\(command, sandboxMode, cwd\)[\s\S]*maybeRetryOutsideSandbox\(\s*command,\s*cwd,\s*sandboxMode,\s*result,\s*outsideShellSyntax,\s*execution\s*\)/,
-    "YOLO mode should skip only the initial command approval; sandbox escape must still require the retry approval prompt"
+    /await this\.reviewOrdinaryCommand\([\s\S]*?if \(review\) return review[\s\S]*?await rawExecute\(command, sandboxMode, cwd\)[\s\S]*?if \(!canRetry\(\)\) return result[\s\S]*?this\.maybeRetryOutsideSandbox\(\s*command,\s*cwd,\s*sandboxMode,\s*result,\s*outsideShellSyntax,\s*execution\s*\)/,
+    "approved ordinary commands share the same sandbox execution and one-shot retry gate"
   )
   assert.match(
     toolOrchestratorSource,
@@ -938,7 +928,7 @@ test("background execute() routes results through the orchestrator's bypass chec
 
   assert.match(
     backgroundSection,
-    /this\.orchestrator[\s\S]*maybeRetryOutsideSandbox\(\s*effectiveCommand,\s*effectiveCwd,\s*this\.windowsSandbox,\s*rawResult,\s*outsideShellSyntax,\s*\{\s*signal: taskAbortController\.signal,/,
+    /this\.orchestrator[\s\S]*maybeRetryOutsideSandbox\(\s*effectiveCommand,\s*effectiveCwd,\s*executionSandboxMode,\s*rawResult,\s*outsideShellSyntax,\s*\{\s*signal: taskAbortController\.signal,/,
     "executeBackground must hand the raw result to the orchestrator's bypass check before marking the task complete — otherwise backgrounded `npm run build` skips the approval prompt"
   )
   assert.match(
@@ -998,8 +988,8 @@ test("autoApproveFileEdits waives ONLY file-edit approval, never shell execute",
   )
   assert.match(
     executeSection,
-    /if \(yoloMode\) \{/,
-    "execute() skips approval only in YOLO mode (not via autoApproveFileEdits)"
+    /if \(!once && \(this\.readYoloMode\(\) \|\| safety\.level === "safe"\)\) return undefined/,
+    "YOLO and safe reads may skip ordinary review only when one-shot approval is not required"
   )
 
   // 3) Only workflow subagents enable the flag (it defaults off everywhere else).
@@ -2058,12 +2048,12 @@ test("user-pasted V1 workflow marker is de-weaponized, not swallowed (#5)", () =
   // text — exactly as it already does for the TURN trigger — or the user's pasted
   // text silently vanishes from the UI and exports.
   assert.match(
-    checkpointTranscriptSource,
+    transcriptVisibilitySource,
     /startsWith\(WORKFLOW_NOTIFICATION_MARKER_PREFIX\)/,
     "shared transcript guard neutralizes a user message starting with the V1 marker"
   )
   assert.match(
-    checkpointTranscriptSource,
+    transcriptVisibilitySource,
     /resembles an internal workflow marker\. Treat it as ordinary user input/,
     "the de-weaponized text is relabelled as ordinary user input"
   )

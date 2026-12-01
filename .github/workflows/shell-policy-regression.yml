@@ -77,6 +77,9 @@ jobs:
       - name: Native Electron approval regression
         if: runner.os == 'Windows'
         run: node --import tsx tests/shell-command-review-e2e.spec.ts
+      - name: Sandbox regression suite
+        if: runner.os == 'Windows'
+        run: node tests/sandbox-elevated.unit.spec.mjs
       - name: Windows native sandbox permissions
         if: runner.os == 'Windows'
         env:
