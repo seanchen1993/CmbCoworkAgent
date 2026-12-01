@@ -1,6 +1,6 @@
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery, botPublicationLease } from "./work-result-settlement"
-import { nativeBotWorkAudience, matchesBotWorkAudience } from "../../shared/bots/work"
+import { nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
@@ -300,7 +300,7 @@ function nativeChannelSource(
       audienceKey: `im:${ctx.groupScopeId}`
     }
   }
-  if (work?.threadContext?.groupScopeId) return work.source
+  if (work && (work.threadContext?.groupScopeId || work.threadContext?.nativeWorkAudience)) return nativeBotWorkSource(work)
   return mock?.source.personal && !task?.threadId.startsWith("im-peer-")
     ? undefined
     : (mock?.source ?? work?.source)
@@ -328,12 +328,14 @@ export function prepareBotThread(
   }
   if (source && source.transport !== "im" && work?.workspace)
     throw new Error("模拟渠道不能绑定本机工作目录")
+  const originalAudience = work?.threadContext?.nativeWorkAudience
+  const workspaceScope = originalAudience?.startsWith("im:") ? originalAudience.slice(3) : work?.threadContext?.groupScopeId
   const workspacePath =
     work?.workspace?.path ??
     botDirectory(
       join(getCmbCoworkAgentDataRoot(), "bots"),
       "workspaces",
-      shared || work?.threadContext?.nativeWorkAudience === "desktop" ? bot.id : work?.threadContext?.groupScopeId ? `mock-${work.threadContext.groupScopeId}` : source ? `mock-${source.bindingId}` : groupId ? `group-${groupId}` : bot.id
+      shared || originalAudience === "desktop" ? bot.id : workspaceScope ? `mock-${workspaceScope}` : source ? `mock-${source.bindingId}` : groupId ? `group-${groupId}` : bot.id
     )
   // Model selection must also work without mounting the workbench ModelSwitcher.
   // Keep the Bot binding null: a default-following Bot follows later configuration changes.
@@ -353,7 +355,7 @@ export function prepareBotThread(
         (!botMockMetadataSafe(metadata) ||
           metadata.botMockGrantVersion !== source.grantVersion ||
           metadata.botMockConversationId !== source.conversationId ||
-          metadata.botAudienceKey !== source.audienceKey ||
+          metadata.botAudienceKey !== (work ? nativeBotWorkAudience(work) : source.audienceKey) ||
           metadata.workspacePath !== workspacePath ||
           (source.transport !== "im" && metadata.agentMode !== "normal") ||
           (source.transport !== "im" &&
@@ -407,7 +409,7 @@ export function prepareBotThread(
             botMockBindingId: source.bindingId,
             botMockGrantVersion: source.grantVersion,
             botMockConversationId: source.conversationId,
-            botAudienceKey: source.audienceKey,
+            botAudienceKey: work ? nativeBotWorkAudience(work) : source.audienceKey,
             ...(source.transport === "im"
               ? { botMockTransport: "im" }
               : { disableAgentsPrompt: true, allowedSkills: [], allowedExperts: [] }),

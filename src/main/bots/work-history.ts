@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { BotError } from "../../shared/bots/contracts"
-import { nativeBotWorkAudience, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, nativeBotWorkSource, type BotWorkItem } from "../../shared/bots/work"
 import {
   botWorkHistoryHref,
   type BotWorkHistoryEntry,
@@ -111,11 +111,12 @@ export async function hasUnmigratedConversationHistory(threadId: string): Promis
 export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkHistoryPort {
   function target(work: BotWorkItem) {
     const current = getHost().getWork(work.botId, work.id)
+    const source = nativeBotWorkSource(current)
     const row = getThreadCore(current.threadId)
     if (
       !row ||
-      (current.source && current.source.transport !== "im") ||
-      (!current.source && nativeBotWorkAudience(current) !== "desktop") ||
+      (source && source.transport !== "im") ||
+      (!source && nativeBotWorkAudience(current) !== "desktop") ||
       current.audienceKey !== work.audienceKey ||
       current.threadId !== work.threadId
     )
@@ -129,10 +130,10 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
       metadata.botWorkId !== work.id ||
       metadata.botHostId !== "local" ||
       metadata.botGroupId != null ||
-      (metadata.botMockBindingId ?? null) !== (current.source?.bindingId ?? null) ||
-      (current.source &&
-        (metadata.botMockConversationId !== current.source.conversationId ||
-          metadata.botMockGrantVersion !== current.source.grantVersion ||
+      (metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null) ||
+      (source &&
+        (metadata.botMockConversationId !== source.conversationId ||
+          metadata.botMockGrantVersion !== source.grantVersion ||
           metadata.botAudienceKey !== nativeBotWorkAudience(current)))
     )
       throw invalid()

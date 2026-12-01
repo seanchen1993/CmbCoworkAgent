@@ -93,7 +93,6 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:replacement-targets", LOCAL_BOT_HOST_ID, kind),
     create: (botId, kind, operationId, replace, selection, conversationId) =>
       ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection, conversationId),
-    separateShared: (botId, bindingId) => ipcRenderer.invoke("bots:im:separate-shared", LOCAL_BOT_HOST_ID, botId, bindingId),
     remove: (botId, bindingId) =>
       ipcRenderer.invoke("bots:im:remove", LOCAL_BOT_HOST_ID, botId, bindingId),
     revoke: (botId, bindingId, version, conversationId) =>

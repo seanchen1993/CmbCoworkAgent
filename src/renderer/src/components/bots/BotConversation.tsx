@@ -556,7 +556,7 @@ export function BotConversation({
     )
   return (
     <>
-      {!work && <BotContextBanner client={client} bot={bot}/>}
+      {!work && <BotContextBanner bot={bot}/>}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
         <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}
@@ -627,7 +627,7 @@ export function BotConversation({
                 ? <ImGroupComposer client={client} conversation={destination} />
                 : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
-              {!work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">这里的讨论也会用于回答群成员，本次回复在 App 查看。</div>}
+              {!work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
               {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">
                   <span>

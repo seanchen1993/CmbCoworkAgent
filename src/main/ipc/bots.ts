@@ -499,9 +499,6 @@ export function registerBotHandlers(
     return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
       conversationId === undefined ? undefined : botIdentifier(conversationId))
   })
-  ipcMain.handle("bots:im:separate-shared", (event, hostId, botId, id) => {
-    return desktopHost(event, hostId).separateSharedGroup(botIdentifier(botId), botIdentifier(id))
-  })
   ipcMain.handle("bots:im:remove", (event, hostId, botId, id) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().remove(botId, botImExternalId(id))

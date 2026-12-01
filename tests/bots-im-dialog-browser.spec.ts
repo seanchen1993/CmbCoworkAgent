@@ -305,9 +305,9 @@ window.showDialog();`
       })
     await page.getByRole("button", { name: "打开独立任务" }).click()
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.opened), ["work-one"])
-    await page.getByRole("button", { name: "撤销", exact: true }).click()
+    await page.getByRole("button", { name: "解除本群接入", exact: true }).click()
     await page.getByText("已撤销", { exact: true }).waitFor()
-    assert.equal(await page.getByRole("button", { name: "撤销", exact: true }).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "解除本群接入", exact: true }).count(), 0)
     await page.evaluate(() => {
       ;(window as any).fixture.bindings = [
         {
@@ -646,8 +646,11 @@ window.showDialog();`
     await page.getByRole("button", { name: "关联项目", exact: true }).waitFor()
     await page.evaluate(() => (window as any).showAfterSplit())
     await groupChat.check()
+    assert(await current.isEnabled())
+    await current.check()
+    await page.getByText(/可以参考之前的私聊和群聊记录/).waitFor()
     await bring.check()
-    await page.getByText(/^分开后的私聊记录会带入群聊/).waitFor()
+    await page.getByText(/^恢复私聊后的聊天记录会带入群聊/).waitFor()
     assert(await copyGroup.isEnabled())
     await advanced.click()
     await page.getByText(/近 30 天没有运行过的私聊任务/).waitFor()

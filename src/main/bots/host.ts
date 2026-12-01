@@ -96,6 +96,7 @@ import type { BackgroundCommandLifecycle } from "../agent/background-command-lif
 import type { UserInputRequest, UserInputResponse } from "../types"
 import { botProjectIds, parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
+import { PENDING_PRIVATE_HISTORY_BOUNDARY } from "./thread-context"
 import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
@@ -305,6 +306,7 @@ export class LocalBotHost {
     )
       throw new Error("Invalid Bot concurrency")
     store.recover()
+    for (const id of store.contexts.disconnectedMainBots()) store.contexts.releaseDisconnectedMain(store.getBot(id))
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
     const unsubscribeAvailable = runtime.onAvailable(() => { this.admissionExcluded = undefined; this.wake() })
     const unsubscribeQuestions = runtime.subscribeWorkQuestionChanges?.(threadId => {
@@ -1558,18 +1560,6 @@ export class LocalBotHost {
       }
     }
   }
-  async separateSharedGroup(botId: string, bindingId: string) {
-    const bot = this.getBot(botId)
-    if (this.threadContexts.forBinding(botId, bindingId)?.mode === "independent") return
-    await this.preparePrivateHistory(bot)
-    await this.withContextTransition(bot, bot.threadId, () => {
-      const current = this.getBot(botId)
-      if (current.archived || current.deleting || current.threadContext?.groupScopeId !== bindingId || !this.runtime.privateChatBoundary)
-        throw new BotError("CONFLICT", "接入已变化，请刷新后再试。")
-      this.threadContexts.separateShared(bot, bindingId, this.runtime.privateChatBoundary(bot))
-      this.changed()
-    }, true)
-  }
   get threadContexts() {
     return this.store.contexts
   }
@@ -1659,8 +1649,7 @@ export class LocalBotHost {
   /** Authenticated binding revocation; never stop a whole shared personal thread. */
   revokeImBinding(botId: string, id: string, version: number): void {
     this.requireRunning()
-    const current = this.store.im.get(botId, id)
-    if (!current.revoked) this.store.im.revoke(botId, id, version)
+    this.store.revokeImChannel(botId, id, version)
     this.featureTurns.cancel(botId, id)
     const execution = this.store.suppressRevokedImExecution(botId, id)
     this.cancelWorkflows(execution.workflows)
@@ -3651,6 +3640,15 @@ export class LocalBotHost {
     let consumedCommandIds: string[] | undefined
     let retryPublication = false
     try {
+      if (task.threadContext?.privateHistoryAfter === PENDING_PRIVATE_HISTORY_BOUNDARY && !task.threadContext.groupScopeId &&
+          !task.workId && (task.origin.kind === "user" || task.mockSource?.personal) && this.runtime.privateChatBoundary) {
+        const bot = this.store.getBot(task.botId)
+        if (task.threadId === bot.threadId && bot.threadContext?.privateHistoryAfter === PENDING_PRIVATE_HISTORY_BOUNDARY &&
+            !bot.threadContext.groupScopeId) {
+          await this.preparePrivateHistory(bot)
+          this.threadContexts.startPrivateHistory(bot, this.runtime.privateChatBoundary(bot))
+        }
+      }
       const result = await lease.execute(controller.signal, (waiting) => {
         if (controller.signal.aborted) return
         waitingCount = Math.max(0, waitingCount + (waiting ? 1 : -1))

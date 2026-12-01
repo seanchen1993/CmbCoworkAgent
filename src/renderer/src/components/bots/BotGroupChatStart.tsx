@@ -77,8 +77,8 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
                 onChange={event => onChange({ ...draft, includeHistory: event.target.checked })} />
               <span>
                 <strong id={id + "-history"}>私聊记录</strong>
-                <span id={id + "-history-note"}>{shared ? "请先将旧版共享群切换为独立群聊。" : wasShared
-                  ? "只带入与原群分开后的私聊记录。"
+                <span id={id + "-history-note"}>{shared ? "请先解除当前对话的群接入。" : wasShared
+                  ? "只带入恢复私聊后的聊天记录。"
                   : "群里的 Bot 可以参考生成指令前的全部私聊记录。"}</span>
               </span>
             </label>
@@ -103,12 +103,12 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
         <div className="bot-im-start-row">
           <label className="bot-im-start-choice">
             <input type="radio" name={id} value="current" checked={draft.start === "current"}
-              disabled={shared || wasShared} aria-labelledby={id + "-current"} aria-describedby={id + "-current-note"}
+              disabled={shared} aria-labelledby={id + "-current"} aria-describedby={id + "-current-note"}
               onChange={() => onChange({ ...draft, start: "current" })} />
             <span>
               <strong id={id + "-current"}>将群接到当前 Bot 对话</strong>
-              <span id={id + "-current-note"}>{shared || wasShared ? "这段对话已有群聊记录，可为新群另开对话。" :
-                "群成员可以接着之前的聊天和任务提问。你在 App 发的新消息和 Bot 的回复都会发到这个群。"}
+              <span id={id + "-current-note"}>{shared ? `当前对话已接到「${bot.threadContext?.groupLabel || "招乎群"}」，解除后可换群。` :
+                "在 App 发的新消息和 Bot 的回复都会发到这个群。Bot 可以参考之前的私聊和群聊记录，也能续办已有任务。"}
               </span>
               {draft.start === "current" && <span>接入成功后，原招乎私聊连接会解除。</span>}
             </span>

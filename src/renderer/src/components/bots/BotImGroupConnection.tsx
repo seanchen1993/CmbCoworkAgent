@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { ArrowRight, RefreshCw } from "lucide-react"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
-import type { BotImBinding, BotImConversation } from "../../../../shared/bots/im-channel"
+import { usesBotMainThread, type BotImBinding, type BotImConversation } from "../../../../shared/bots/im-channel"
 
 interface Props {
   group: BotImConversation
@@ -15,12 +15,11 @@ interface Props {
   onSettings?: () => void
   onDisconnect(binding: BotImBinding): void
   onReconnect(): void
-  onSeparate?: () => void
 }
 
 export function BotImGroupConnection({
   group, bot, status, binding, busy, refreshing, waitingReceipt, onRefresh, onSettings,
-  onDisconnect, onReconnect, onSeparate
+  onDisconnect, onReconnect
 }: Props) {
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null)
   const revoked = group.state === "revoked" || binding?.state === "revoked"
@@ -40,8 +39,14 @@ export function BotImGroupConnection({
   const legacy = group.contextMode === "reuse_bot_thread"
   const botAvailable = !bot.archived && !bot.deleting
   if (!botAvailable && revoked && !needsSettings) message = "已有聊天和任务保留在这里。恢复 Bot 后，可以重新接入原群。"
-  const canSeparate = (legacy || group.contextMode === "connect_current") && botAvailable && onSeparate && status?.available && binding
-  const canReconnect = revoked && !legacy && botAvailable && status?.available && binding?.state === "revoked" && !waitingReceipt
+  const main = usesBotMainThread(group.contextMode)
+  const mainInUse = main && !!bot.threadContext?.groupScopeId
+  if (revoked && main && !needsSettings && !waitingReceipt && botAvailable) {
+    if (!mainInUse) message = "你可以在 App 继续私聊。接回本群后，Bot 回答时可以参考这段对话里的私聊和群聊记录。"
+    else if (group.groupScopeId === bot.threadContext?.groupScopeId) message = "这个群已重新接入。打开 Bot 当前对话就能继续聊。"
+    else message = "Bot 当前已接到其他群。解除那个群的接入后，就能接回本群。"
+  }
+  const canReconnect = revoked && !mainInUse && botAvailable && status?.available && binding?.state === "revoked" && !waitingReceipt
   const canDisconnect = !revoked && status?.available && binding?.state === "active"
   const confirming = canDisconnect && confirmVersion === binding.version
 
@@ -62,15 +67,14 @@ export function BotImGroupConnection({
       </div>
     </div>
     <p>{message}</p>
-    {group.contextMode === "connect_current" && <p>本群已接到「{bot.name}」的主对话。在 App 里给它发消息，本群也能收到。</p>}
-    {legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
+    {!revoked && group.contextMode === "connect_current" && <p>本群已接到「{bot.name}」的主对话。在 App 里给它发消息，本群也能收到。</p>}
+    {!revoked && legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
     {needsSettings && onSettings && <button type="button" className="bot-im-connect-button bot-im-connect-primary"
       onClick={onSettings}>{wrongAccount || status.connected ? "查看招乎设置" : "去连接招乎"} <ArrowRight size={14} aria-hidden="true" /></button>}
     {canReconnect && <button type="button" className="bot-im-connect-button bot-im-connect-primary"
-      disabled={busy} onClick={onReconnect}>重新接入本群 <ArrowRight size={14} aria-hidden="true" /></button>}
-    {canSeparate && <button type="button" className="bot-im-connect-link" disabled={busy} onClick={onSeparate}>切换为独立群聊</button>}
+      disabled={busy} onClick={onReconnect}>{main ? "将当前 Bot 对话接回本群" : "重新接入本群"} <ArrowRight size={14} aria-hidden="true" /></button>}
     {canDisconnect && (confirming ? <div className="bot-im-group-disconnect">
-      <p>解除后，Bot 将停止在本群收发消息。已有聊天和任务会保留。</p>
+      <p>{main ? "解除后，你可以在 App 接着私聊，再把这段对话接到原群或其他群。" : "解除后，Bot 将停止在本群收发消息。已有聊天和任务会保留。"}</p>
       <div><button type="button" className="bot-im-connect-button" disabled={busy} onClick={() => setConfirmVersion(null)}>取消</button>
         <button type="button" className="bot-im-connect-button bot-im-group-confirm" disabled={busy}
           onClick={() => onDisconnect(binding)}>确认解除</button></div>

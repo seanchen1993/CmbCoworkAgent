@@ -84,6 +84,11 @@ export function nativeBotWorkAudience(work: Pick<BotWorkItem, "audienceKey" | "t
   return work.threadContext?.nativeWorkAudience ?? work.audienceKey
 }
 
+/** Used only to verify/open the original native thread after its parent chat changes channel. */
+export function nativeBotWorkSource(work: Pick<BotWorkItem, "source" | "threadContext">) {
+  return work.threadContext?.nativeWorkSource ?? work.source
+}
+
 /** Both desktop and authenticated IM work run locally; simulated channels do not. */
 export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "threadContext">): boolean {
   if (work.threadContext?.groupScopeId && work.audienceKey === `im:${work.threadContext.groupScopeId}`) return true

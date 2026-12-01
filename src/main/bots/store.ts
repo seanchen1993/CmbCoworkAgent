@@ -907,6 +907,14 @@ export class BotStore {
     )
   }
 
+  revokeImChannel(botId: string, id: string, version: number) {
+    this.transaction(() => {
+      const current = this.im.get(botId, id)
+      if (!current.revoked) this.im.revoke(botId, id, version)
+      if (current.kind === "group") this.contexts.releaseDisconnectedMain(this.getBot(botId))
+    })
+  }
+
   /** Explicit binding revocation ends its execution authority, unlike a temporary permit/connection loss. */
   suppressRevokedImExecution(botId: string, bindingId: string) {
     return this.transaction(() => {
@@ -4616,7 +4624,7 @@ export class BotStore {
             this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
         throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
       if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
-        throw new BotError("CONFLICT", "请先在 Bot 主对话点击「切换为独立群聊」，再继续聊天。")
+        throw new BotError("CONFLICT", "请先在招乎接入中解除本群接入，再继续私聊。")
       if (
         context?.groupScopeId &&
         !work &&
@@ -10712,7 +10720,7 @@ export class BotStore {
       throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
     const group = this.desktopWorkGroup(target.id, groupId)
     if (direct && group.threadId === target.threadId && target.threadContext?.mode !== "connect_current")
-      throw new BotError("CONFLICT", "请先在群接入设置里切换为独立群聊。")
+      throw new BotError("CONFLICT", "请先解除这个旧版共享连接，再重新接入本群。")
     const id = randomUUID()
     const source = parseBotChannelSource({
       ...group.scope,

@@ -559,7 +559,7 @@ export function BotImConversation({
         <span>
           {conversation.state === "revoked"
             ? "接入已解除，历史消息仍可查看"
-            : conversation.contextMode === "reuse_bot_thread" ? "切换为独立群聊后，即可在这里发送消息"
+            : conversation.contextMode === "reuse_bot_thread" ? "请在本群招乎连接中解除旧连接，再重新接入。"
             : bot.archived || bot.deleting ? "此 Bot 已停用，历史消息仍可查看" : "请在招乎群内 @机器人继续交流"}
         </span>
       </footer>)}
@@ -618,7 +618,7 @@ export function BotImConversationDetails({
       <div className="bot-profile bot-im-profile">
         <GroupAvatar />
         <h2 title={conversation.title}>{conversation.title}</h2>
-        <span className="bot-im-type-label">招乎群聊 · {conversation.contextMode === "connect_current" ? "已接到 Bot 主对话" : conversation.contextMode === "reuse_bot_thread" ? "与 App 主对话共享" : "群专属对话"}</span>
+        <span className="bot-im-type-label">招乎群聊 · {conversation.state === "revoked" ? "已解除接入" : conversation.contextMode === "connect_current" ? "已接到 Bot 主对话" : conversation.contextMode === "reuse_bot_thread" ? "与 App 主对话共享" : "群专属对话"}</span>
       </div>
       <Tabs value={view === "memory" ? "details" : view} onValueChange={tab => {
         if (tab === "computer" || tab === "details") setView(tab)
