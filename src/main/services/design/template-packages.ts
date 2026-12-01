@@ -110,8 +110,34 @@ function entryRank(file: string): number {
 export class DesignTemplatePackages {
   private readonly builtins = new Map<string, { rootDir: string; manifest: DesignTemplateSummary }>()
   private readonly markets = new Map<string, { rootDir: string; manifest: DesignTemplateSummary }>()
+  private lookupPrepared = false
+  private preparingLookup = false
 
-  constructor(readonly storageDir: string) {}
+  constructor(
+    readonly storageDir: string,
+    private readonly onBeforeLookup?: (
+      packages: DesignTemplatePackages,
+      missingMarketId?: string
+    ) => boolean | void
+  ) {}
+
+  private ensureLookupPrepared(missingId?: string): void {
+    const retryMissingMarket =
+      this.lookupPrepared &&
+      !!missingId &&
+      /^mkt_/.test(missingId) &&
+      !this.markets.has(missingId)
+    if ((this.lookupPrepared && !retryMissingMarket) || this.preparingLookup || !this.onBeforeLookup)
+      return
+    this.preparingLookup = true
+    try {
+      if (this.onBeforeLookup(this, retryMissingMarket ? missingId : undefined) !== false) {
+        this.lookupPrepared = true
+      }
+    } finally {
+      this.preparingLookup = false
+    }
+  }
 
   registerMarket(
     id: string,
@@ -137,6 +163,9 @@ export class DesignTemplatePackages {
     }
   ): void {
     if (!/^mkt_[a-zA-Z0-9_-]+$/.test(id)) throw new Error("市场模板 ID 无效")
+    const entryPath = templateRelativePath(meta.entryPath)
+    const pages = Array.isArray(meta.pages) ? meta.pages.map(templateRelativePath) : []
+    if (!pages.length || !pages.includes(entryPath)) throw new Error("市场模板缺少有效入口页面")
     const rootDir = path.resolve(sourceDir)
     this.markets.set(id, {
       rootDir,
@@ -225,6 +254,7 @@ export class DesignTemplatePackages {
   }
 
   read(reference: DesignTemplateReference): DesignTemplatePackage {
+    this.ensureLookupPrepared(reference.id)
     const builtin = this.builtins.get(reference.id)
     const market = this.markets.get(reference.id)
     const manifest = builtin?.manifest ?? market?.manifest ?? this.manifest(reference.id)
@@ -261,6 +291,7 @@ export class DesignTemplatePackages {
     reference: DesignTemplateReference,
     designSystemKey: string | null
   ): DesignTemplatePackage {
+    this.ensureLookupPrepared(reference.id)
     if (this.builtins.has(reference.id)) throw new Error("内置模板的设计系统关联不可修改")
     if (this.markets.has(reference.id) || /^mkt_/.test(reference.id)) {
       throw new Error("市场下载模板的系统归属不可修改，请先另存为本地副本")

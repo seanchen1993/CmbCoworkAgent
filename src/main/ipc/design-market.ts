@@ -87,7 +87,7 @@ async function runAction<T>(fn: () => Promise<T> | T): Promise<DesignMarketActio
 }
 
 export function registerDesignMarketHandlers(deps: {
-  localStore: DesignMarketLocalStore
+  localStore: DesignMarketLocalStore | (() => DesignMarketLocalStore)
   systemLibrary: () => DesignSystemLibrary
   readLocalSystem: (id: string) => { info?: DesignSystemInfo; content?: string; error?: string }
   templatePackages: DesignTemplatePackages
@@ -96,6 +96,8 @@ export function registerDesignMarketHandlers(deps: {
   transport?: DesignMarketBackendTransport
   getActor?: () => DesignMarketActor | null
 }): void {
+  const getLocalStore = (): DesignMarketLocalStore =>
+    typeof deps.localStore === "function" ? deps.localStore() : deps.localStore
   const transport = deps.transport ?? new DesignMarketplaceTransport(
     import.meta.env?.VITE_API_BASE_URL || process.env.VITE_API_BASE_URL,
     new DesignMarketService(path.join(getOpenworkDir(), "design-market-server"), { seedDemo: false }),
@@ -195,7 +197,7 @@ export function registerDesignMarketHandlers(deps: {
 
   ipcMain.handle("design-market:list-downloaded", async (): Promise<LocalMarketAssetsState> => {
     const actor = getActor()
-    if (!actor) return deps.localStore.getLocalState()
+    if (!actor) return getLocalStore().getLocalState()
     try {
       const catalog = await transport.listCatalog({}, actor)
       const sysMap = new Map<string, MarketSystemSummary>(
@@ -206,7 +208,7 @@ export function registerDesignMarketHandlers(deps: {
       for (const s of uploads?.systems ?? []) sysMap.set(s.systemId, s)
       for (const t of uploads?.templates ?? []) tplMap.set(t.templateId, t)
       const uniqueSystemIds = new Set(
-        deps.localStore.getLocalState().templates.map((t) => t.systemId)
+        getLocalStore().getLocalState().templates.map((t) => t.systemId)
       )
       await Promise.all(
         [...uniqueSystemIds].map(async (sid) => {
@@ -217,9 +219,9 @@ export function registerDesignMarketHandlers(deps: {
           }
         })
       )
-      return deps.localStore.getLocalState({ systems: sysMap, templates: tplMap })
+      return getLocalStore().getLocalState({ systems: sysMap, templates: tplMap })
     } catch {
-      return deps.localStore.getLocalState()
+      return getLocalStore().getLocalState()
     }
   })
 
@@ -400,7 +402,7 @@ export function registerDesignMarketHandlers(deps: {
       selectedLocalSystemId?: string | null
     ) =>
       runAction(() =>
-        deps.localStore.planDownload(
+        getLocalStore().planDownload(
           transport,
           getActor(),
           kind,
@@ -415,7 +417,7 @@ export function registerDesignMarketHandlers(deps: {
     "design-market:download-system",
     async (_event, systemId: string, versionId?: string): Promise<DesignMarketDownloadResult> => {
       try {
-        const result = await deps.localStore.downloadSystemVersion({
+        const result = await getLocalStore().downloadSystemVersion({
           transport,
           actor: getActor(),
           systemId,
@@ -439,7 +441,7 @@ export function registerDesignMarketHandlers(deps: {
       selectedLocalSystemId?: string | null
     ): Promise<DesignMarketDownloadResult> => {
       try {
-        const result = await deps.localStore.downloadTemplateVersion({
+        const result = await getLocalStore().downloadTemplateVersion({
           transport,
           actor: getActor(),
           templateId,
@@ -456,40 +458,40 @@ export function registerDesignMarketHandlers(deps: {
   )
 
   ipcMain.handle("design-market:cancel-download", (_event, downloadKey: string) =>
-    deps.localStore.cancelDownload(downloadKey)
+    getLocalStore().cancelDownload(downloadKey)
   )
 
   ipcMain.handle("design-market:count-affected-templates", (_event, localSystemId: string) =>
-    deps.localStore.countAffectedTemplatesForSystemRemoval(localSystemId)
+    getLocalStore().countAffectedTemplatesForSystemRemoval(localSystemId)
   )
 
   ipcMain.handle("design-market:remove-system", (_event, localSystemId: string) => {
-    const next = deps.localStore.removeSystemFromPicker(localSystemId)
+    const next = getLocalStore().removeSystemFromPicker(localSystemId)
     deps.onLocalAssetsChanged?.()
     return next
   })
 
   ipcMain.handle("design-market:restore-system", (_event, localSystemId: string) => {
-    const next = deps.localStore.restoreSystemToPicker(localSystemId)
+    const next = getLocalStore().restoreSystemToPicker(localSystemId)
     deps.onLocalAssetsChanged?.()
     return next
   })
 
   ipcMain.handle("design-market:remove-template", (_event, localTemplateId: string) => {
-    const next = deps.localStore.removeTemplateFromPicker(localTemplateId)
+    const next = getLocalStore().removeTemplateFromPicker(localTemplateId)
     deps.onLocalAssetsChanged?.()
     return next
   })
 
   ipcMain.handle("design-market:restore-template", (_event, localTemplateId: string) => {
-    const next = deps.localStore.restoreTemplateToPicker(localTemplateId)
+    const next = getLocalStore().restoreTemplateToPicker(localTemplateId)
     deps.onLocalAssetsChanged?.()
     return next
   })
 
   ipcMain.handle("design-market:uninstall-system", (_event, localSystemId: string) =>
     runAction(() => {
-      const result = deps.localStore.uninstallSystem(localSystemId)
+      const result = getLocalStore().uninstallSystem(localSystemId)
       deps.onLocalAssetsChanged?.()
       return result
     })
@@ -497,7 +499,7 @@ export function registerDesignMarketHandlers(deps: {
 
   ipcMain.handle("design-market:uninstall-template", (_event, localTemplateId: string) =>
     runAction(() => {
-      const result = deps.localStore.uninstallTemplate(localTemplateId)
+      const result = getLocalStore().uninstallTemplate(localTemplateId)
       deps.templatePackages.unregisterMarket(localTemplateId)
       deps.templatePreview.revoke(localTemplateId)
       deps.onLocalAssetsChanged?.()
@@ -507,7 +509,7 @@ export function registerDesignMarketHandlers(deps: {
 
   ipcMain.handle("design-market:copy-system-local", (_event, localSystemId: string) =>
     runAction(() => {
-      const saved = deps.localStore.copySystemToLocalLibrary(localSystemId, deps.systemLibrary())
+      const saved = getLocalStore().copySystemToLocalLibrary(localSystemId, deps.systemLibrary())
       deps.onLocalAssetsChanged?.()
       return saved
     })
@@ -515,7 +517,7 @@ export function registerDesignMarketHandlers(deps: {
 
   ipcMain.handle("design-market:copy-template-local", (_event, localTemplateId: string) =>
     runAction(() => {
-      const saved = deps.localStore.copyTemplateToLocalPackages(localTemplateId, deps.templatePackages)
+      const saved = getLocalStore().copyTemplateToLocalPackages(localTemplateId, deps.templatePackages)
       deps.onLocalAssetsChanged?.()
       return saved
     })
@@ -525,11 +527,11 @@ export function registerDesignMarketHandlers(deps: {
     "design-market:preview-downloaded-template",
     (_event, localTemplateId: string, entryPath?: string) =>
       runAction(async () => {
-        const entry = deps.localStore.getTemplateEntryByLocalId(localTemplateId)
+        const entry = getLocalStore().getTemplateEntryByLocalId(localTemplateId)
         if (!entry) {
           throw new MarketServiceError(404, "NOT_FOUND", "请先下载该模板后再打开本地交互预览")
         }
-        deps.localStore.listSelectableTemplateInfos(deps.templatePackages)
+        getLocalStore().listSelectableTemplateInfos(deps.templatePackages)
         const targetEntry = entryPath || entry.defaultEntryPath
         const pkg = deps.templatePackages.read({ id: entry.localId, entryPath: targetEntry })
         const previewUrl = await deps.templatePreview.url(pkg)

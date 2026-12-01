@@ -14,17 +14,34 @@ interface BundleManifest {
   }>
 }
 
+export interface RegisteredBuiltinBundle {
+  id: string
+  designSystemKey: string | null
+  manifest: BundleManifest
+}
+
+/** Registers shared files for a builtin template bundle without reading every page preview. */
+export function registerBuiltinTemplateBundle(
+  directory: string,
+  packages: DesignTemplatePackages
+): RegisteredBuiltinBundle | null {
+  const manifestPath = path.join(directory, "templates.json")
+  if (!fs.existsSync(manifestPath)) return null
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as BundleManifest
+  const designSystemKey = normalizeTemplateSystemKey(manifest.designSystemKey)
+  const id = `builtin_${path.basename(directory)}`
+  packages.registerBuiltin(id, directory, designSystemKey)
+  return { id, designSystemKey, manifest }
+}
+
 /** A bundle exposes one catalog card per page while sharing its local framework resources. */
 export function listBuiltinTemplateBundle(
   directory: string,
   packages: DesignTemplatePackages
 ): DesignTemplateInfo[] {
-  const manifestPath = path.join(directory, "templates.json")
-  if (!fs.existsSync(manifestPath)) return []
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as BundleManifest
-  const designSystemKey = normalizeTemplateSystemKey(manifest.designSystemKey)
-  const id = `builtin_${path.basename(directory)}`
-  packages.registerBuiltin(id, directory, designSystemKey)
+  const registered = registerBuiltinTemplateBundle(directory, packages)
+  if (!registered) return []
+  const { id, designSystemKey, manifest } = registered
   return manifest.templates.map((entry) => {
     const reference = { id, entryPath: templateRelativePath(entry.entryPath) }
     const template = packages.read(reference)

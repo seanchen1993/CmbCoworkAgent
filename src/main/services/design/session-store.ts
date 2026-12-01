@@ -26,6 +26,16 @@ export interface DesignEditReceipt {
   hash: string
   revision: number
 }
+export interface DesignSessionSummary {
+  id: string
+  seq: number
+  meta: DesignSessionSnapshot["meta"]
+  workspacePath: string | null
+  activeRunId: string | null
+  lastSeenSeq: number
+  generationState: DesignSessionSnapshot["state"]["generationState"]
+  hasPendingApproval: boolean
+}
 
 /** Separate from model checkpoints: this is the durable, user-visible transcript. */
 export class DesignSessionStore {
@@ -68,7 +78,7 @@ export class DesignSessionStore {
     // Persist the old order before interrupted-run recovery or new output updates updatedAt.
     db.run(`UPDATE design_sessions SET meta = json_set(meta, '$.lastSubmittedAt',
       COALESCE(json_extract(meta, '$.updatedAt'), json_extract(meta, '$.createdAt'), 0))
-      WHERE json_extract(meta, '$.lastSubmittedAt') IS NULL`)
+      WHERE json_valid(meta) AND json_extract(meta, '$.lastSubmittedAt') IS NULL`)
   }
 
   private rows(sql: string, values: unknown[] = []): Record<string, unknown>[] {
@@ -86,6 +96,54 @@ export class DesignSessionStore {
   list(): DesignSessionSnapshot[] {
     return this.rows("SELECT * FROM design_sessions")
       .map((row) => this.decode(row))
+      .sort((left, right) => compareDesignSessionOrder(left.meta, right.meta))
+  }
+
+  listSummaries(): DesignSessionSummary[] {
+    return this.rows(
+      `SELECT id, seq, meta, workspace_path, active_run_id, last_seen_seq,
+        CASE WHEN json_valid(state) THEN json_extract(state, '$.generationState') ELSE NULL END AS generation_state,
+        CASE WHEN json_valid(state) AND json_extract(state, '$.pendingApproval') IS NOT NULL THEN 1 ELSE 0 END AS has_pending_approval
+      FROM design_sessions`
+    )
+      .flatMap((row) => {
+        try {
+          const parsedMeta = JSON.parse(String(row.meta)) as DesignSessionSnapshot["meta"]
+          if (
+            !parsedMeta ||
+            typeof parsedMeta !== "object" ||
+            Array.isArray(parsedMeta) ||
+            typeof parsedMeta.id !== "string" ||
+            !parsedMeta.id ||
+            typeof parsedMeta.createdAt !== "number" ||
+            !Number.isFinite(parsedMeta.createdAt) ||
+            (parsedMeta.updatedAt !== undefined &&
+              (typeof parsedMeta.updatedAt !== "number" || !Number.isFinite(parsedMeta.updatedAt))) ||
+            (parsedMeta.lastSubmittedAt !== undefined &&
+              (typeof parsedMeta.lastSubmittedAt !== "number" ||
+                !Number.isFinite(parsedMeta.lastSubmittedAt)))
+          ) {
+            throw new Error("Invalid design session metadata fields")
+          }
+          return [
+            {
+              id: String(row.id),
+              seq: Number(row.seq),
+              meta: parsedMeta,
+              workspacePath: row.workspace_path == null ? null : String(row.workspace_path),
+              activeRunId: row.active_run_id == null ? null : String(row.active_run_id),
+              lastSeenSeq: Number(row.last_seen_seq),
+              generationState: String(
+                row.generation_state || "idle"
+              ) as DesignSessionSnapshot["state"]["generationState"],
+              hasPendingApproval: Boolean(row.has_pending_approval)
+            }
+          ]
+        } catch (error) {
+          console.warn(`[Design] Failed to decode session summary: ${String(row.id)}`, error)
+          return []
+        }
+      })
       .sort((left, right) => compareDesignSessionOrder(left.meta, right.meta))
   }
 

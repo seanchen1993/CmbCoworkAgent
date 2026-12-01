@@ -21,14 +21,13 @@ import {
 } from "../../../shared/managed-design-session"
 import type { DesignArtifactPackageRef } from "../../../shared/design-package"
 import type { DesignArtifactMetadata, DesignSourceInfo } from "../../../renderer/src/components/design/types"
-import type { DesignSessionStore, DesignPatchJournal, DesignEditReceipt } from "./session-store"
-import {
-  prepareEditableSource,
-  inspectEditableSource,
-  applyDirectEdit,
-  directEditValues,
-  type DirectEditCandidate
-} from "./direct-edit"
+import type {
+  DesignSessionStore,
+  DesignSessionSummary,
+  DesignPatchJournal,
+  DesignEditReceipt
+} from "./session-store"
+import type { DirectEditCandidate } from "./direct-edit"
 import {
   parseDesignEditCommand,
   serializeDesignEditCommand,
@@ -63,8 +62,27 @@ interface ActiveRun {
   annotations?: DesignAnnotationHistoryEntry
 }
 
+export type DirectEditRuntime = Pick<
+  typeof import("./direct-edit"),
+  "prepareEditableSource" | "inspectEditableSource" | "applyDirectEdit"
+>
+
+const MAX_CACHED_SESSIONS = 4
+let directEditModulePromise: Promise<DirectEditRuntime> | null = null
+
+function defaultLoadDirectEdit(): Promise<DirectEditRuntime> {
+  directEditModulePromise ??= import("./direct-edit").catch((error) => {
+    directEditModulePromise = null
+    throw error
+  })
+  return directEditModulePromise
+}
+
 export interface DesignRunDependencies {
   recoverDraft?: (snapshot: DesignSessionSnapshot) => DesignDraftPreview | null
+  loadDirectEdit?: () => Promise<DirectEditRuntime>
+  assertSessionAvailable?: (id: string) => void
+  maxCachedSessions?: number
   validateDirectEdit?: (
     candidate: DirectEditCandidate,
     before: DesignSessionSnapshot
@@ -93,7 +111,11 @@ const busy = (state: TabState): boolean =>
 
 /** Owns runs even with zero subscribers. All mutations are serialized on the main event loop. */
 export class DesignRunManager {
+  private readonly maxCachedSessions: number
+  private readonly summaries = new Map<string, DesignSessionSummary>()
   private readonly sessions = new Map<string, DesignSessionSnapshot>()
+  private readonly committedInSession = new Set<string>()
+  private readonly unpersistedErrorSessions = new Set<string>()
   private readonly active = new Map<string, ActiveRun>()
   private readonly queue: Array<() => void> = []
   private executing = 0
@@ -104,67 +126,161 @@ export class DesignRunManager {
     private readonly store: DesignSessionStore,
     private readonly deps: DesignRunDependencies
   ) {
-    for (const snapshot of store.list()) {
-      this.lastSubmissionTime = Math.max(this.lastSubmissionTime, snapshot.meta.lastSubmittedAt ?? 0)
-      snapshot.state.singleVariant = isSingleDesignVariant(snapshot.state, snapshot.meta)
-      snapshot.state.artifactRevision ??= 0
-      snapshot.state.patchStatus = null
-      snapshot.state.liveOutput = null
-      snapshot.state.draftPreview ??= null
-      snapshot.state.tweaks ??=
-        snapshot.state.artifactMetadata?.tweaks ??
-        reconcileTweaks(readTweakDeclaration(snapshot.state.html))
-      this.sessions.set(snapshot.id, snapshot)
-      if (snapshot.activeRunId || busy(snapshot.state)) {
-        const next = clone(snapshot)
-        const oldRun = next.activeRunId
-        next.activeRunId = null
-        next.state.generationState = "interrupted"
-        next.state.pendingApproval = null
-        if (next.state.draftPreview) {
-          next.state.draftPreview.status = "incomplete"
-          next.state.draftPreview.phase = "sections"
+    this.maxCachedSessions = Math.max(1, deps.maxCachedSessions ?? MAX_CACHED_SESSIONS)
+    for (const summary of store.listSummaries()) {
+      const lastSubmitted = summary.meta.lastSubmittedAt
+      if (typeof lastSubmitted === "number" && Number.isFinite(lastSubmitted)) {
+        this.lastSubmissionTime = Math.max(this.lastSubmissionTime, lastSubmitted)
+      }
+      this.summaries.set(summary.id, summary)
+      if (
+        summary.activeRunId ||
+        summary.generationState === "generating" ||
+        summary.generationState === "asking"
+      ) {
+        try {
+          const snapshot = store.get(summary.id)
+          if (!snapshot) continue
+          const next = this.normalizeLoadedSnapshot(clone(snapshot))
+          const oldRun = next.activeRunId
+          next.activeRunId = null
+          next.state.generationState = "interrupted"
+          next.state.pendingApproval = null
+          if (next.state.draftPreview) {
+            next.state.draftPreview.status = "incomplete"
+            next.state.draftPreview.phase = "sections"
+          }
+          for (const message of next.state.messages) message.isStreaming = false
+          next.state.messages.push({
+            id: randomUUID(),
+            role: "assistant",
+            content: "应用已退出，本次生成已中断。已保留生成记录，可以重试。"
+          })
+          this.commit(
+            next,
+            [{ type: "interrupted" }],
+            undefined,
+            oldRun ? { id: oldRun, status: "interrupted" } : undefined
+          )
+        } catch (error) {
+          console.warn(`[Design] Failed to recover interrupted session: ${summary.id}`, error)
         }
-        for (const message of next.state.messages) message.isStreaming = false
-        next.state.messages.push({
-          id: randomUUID(),
-          role: "assistant",
-          content: "应用已退出，本次生成已中断。已保留生成记录，可以重试。"
-        })
-        this.commit(
-          next,
-          [{ type: "interrupted" }],
-          undefined,
-          oldRun ? { id: oldRun, status: "interrupted" } : undefined
-        )
       }
     }
     this.replayProjections()
   }
 
+  private loadDirectEdit(): Promise<DirectEditRuntime> {
+    return this.deps.loadDirectEdit ? this.deps.loadDirectEdit() : defaultLoadDirectEdit()
+  }
+
+  private normalizeLoadedSnapshot(snapshot: DesignSessionSnapshot): DesignSessionSnapshot {
+    snapshot.state.singleVariant = isSingleDesignVariant(snapshot.state, snapshot.meta)
+    snapshot.state.artifactRevision ??= 0
+    if (!this.committedInSession.has(snapshot.id)) {
+      snapshot.state.patchStatus = null
+      snapshot.state.liveOutput = null
+    }
+    snapshot.state.draftPreview ??= null
+    if (snapshot.state.tweaks === undefined) {
+      snapshot.state.tweaks =
+        snapshot.state.artifactMetadata?.tweaks ??
+        reconcileTweaks(readTweakDeclaration(snapshot.state.html))
+    }
+    return snapshot
+  }
+
+  private updateSummary(snapshot: DesignSessionSnapshot): void {
+    this.summaries.set(snapshot.id, {
+      id: snapshot.id,
+      seq: snapshot.seq,
+      meta: clone(snapshot.meta),
+      workspacePath: snapshot.workspacePath,
+      activeRunId: snapshot.activeRunId,
+      lastSeenSeq: snapshot.lastSeenSeq,
+      generationState: snapshot.state.generationState,
+      hasPendingApproval: Boolean(snapshot.state.pendingApproval)
+    })
+  }
+
+  private touchCachedSession(id: string, snapshot: DesignSessionSnapshot): void {
+    this.sessions.delete(id)
+    this.sessions.set(id, snapshot)
+  }
+
+  private isPinned(id: string, keepPinnedId?: string): boolean {
+    return (
+      keepPinnedId === id ||
+      this.active.has(id) ||
+      this.editing.has(id) ||
+      this.unpersistedErrorSessions.has(id)
+    )
+  }
+
+  private trimCache(keepPinnedId?: string): void {
+    if (this.sessions.size <= this.maxCachedSessions) return
+    for (const candidateId of [...this.sessions.keys()]) {
+      if (this.sessions.size <= this.maxCachedSessions) break
+      if (this.isPinned(candidateId, keepPinnedId)) continue
+      this.sessions.delete(candidateId)
+    }
+  }
+
+  private ensureLoaded(id: string, keepPinnedId?: string): DesignSessionSnapshot {
+    const cached = this.sessions.get(id)
+    if (cached) {
+      this.touchCachedSession(id, cached)
+      return cached
+    }
+    if (!this.summaries.has(id)) throw new Error("设计会话不存在")
+    const loaded = this.store.get(id)
+    if (!loaded) {
+      this.summaries.delete(id)
+      throw new Error("设计会话不存在")
+    }
+    const normalized = this.normalizeLoadedSnapshot(loaded)
+    this.updateSummary(normalized)
+    this.touchCachedSession(id, normalized)
+    this.trimCache(keepPinnedId ?? id)
+    return normalized
+  }
+
   list(): SessionMeta[] {
-    return [...this.sessions.values()]
+    return [...this.summaries.values()]
       .sort((a, b) => compareDesignSessionOrder(a.meta, b.meta))
-      .map((snapshot) => ({
-        ...snapshot.meta,
-        generationState: snapshot.state.pendingApproval
+      .map((summary) => ({
+        ...summary.meta,
+        generationState: summary.hasPendingApproval
           ? "waiting_approval"
-          : snapshot.state.generationState,
-        unread: snapshot.lastSeenSeq < (snapshot.meta.lastActivitySeq ?? 0)
+          : summary.generationState,
+        unread: summary.lastSeenSeq < (summary.meta.lastActivitySeq ?? 0)
       }))
   }
 
+  getSummary(id: string): DesignSessionSummary {
+    const summary = this.summaries.get(id)
+    if (!summary) throw new Error("设计会话不存在")
+    return clone(summary)
+  }
+
   get(id: string): DesignSessionSnapshot {
-    const snapshot = this.sessions.get(id)
-    if (!snapshot) throw new Error("设计会话不存在")
-    return clone(snapshot)
+    return clone(this.ensureLoaded(id))
   }
 
   assertNoPendingEdit(id: string): void {
     if (this.editing.has(id)) throw new Error("直接编辑正在保存，请稍后重试")
   }
 
-  inspectEditable(id: string): DesignEditableDocument {
+  async inspectEditable(id: string): Promise<DesignEditableDocument> {
+    this.deps.assertSessionAvailable?.(id)
+    if (this.deps.isMigrating?.(id)) throw new Error("页面正在修改，请稍后编辑")
+    const initial = this.get(id)
+    if (initial.activeRunId || initial.state.draftPreview || this.editing.has(id))
+      throw new Error("页面正在修改，请稍后编辑")
+    if (!initial.state.html) throw new Error("没有可编辑的页面")
+    const { prepareEditableSource, inspectEditableSource } = await this.loadDirectEdit()
+    this.deps.assertSessionAvailable?.(id)
+    if (this.deps.isMigrating?.(id)) throw new Error("页面正在修改，请稍后编辑")
     const next = this.get(id)
     if (next.activeRunId || next.state.draftPreview || this.editing.has(id))
       throw new Error("页面正在修改，请稍后编辑")
@@ -200,6 +316,27 @@ export class DesignRunManager {
     return config
   }
 
+  private assertEditTargetCurrent(id: string, before: DesignSessionSnapshot): void {
+    this.deps.assertSessionAvailable?.(id)
+    if (this.deps.isMigrating?.(id)) throw new Error("校验期间页面或参数已变化，请重新提交")
+    const current = this.ensureLoaded(id, id)
+    if (
+      current.activeRunId ||
+      current.state.draftPreview ||
+      (current.state.artifactRevision ?? 0) !== (before.state.artifactRevision ?? 0) ||
+      (current.state.tweaks?.revision ?? 0) !== (before.state.tweaks?.revision ?? 0) ||
+      current.state.html !== before.state.html ||
+      current.workspacePath !== before.workspacePath ||
+      (current.state.artifactPath ?? null) !== (before.state.artifactPath ?? null) ||
+      JSON.stringify(current.state.artifactPackage ?? null) !==
+        JSON.stringify(before.state.artifactPackage ?? null) ||
+      JSON.stringify(current.state.sourceInfo ?? null) !==
+        JSON.stringify(before.state.sourceInfo ?? null)
+    ) {
+      throw new Error("校验期间页面或参数已变化，请重新提交")
+    }
+  }
+
   private capturedFrames(snapshot: DesignSessionSnapshot) {
     return readCapturedFrames(snapshot.state.html, snapshot.state.sourceInfo?.kind === "import_url" && snapshot.state.html.includes(CAPTURE_FRAME_ATTRIBUTE)
       ? editableCapturePath(snapshot.workspacePath, snapshot.id, snapshot.state.artifactPath)
@@ -207,6 +344,8 @@ export class DesignRunManager {
   }
 
   async edit(id: string, input: DesignEditCommand): Promise<DesignSessionSnapshot> {
+    this.deps.assertSessionAvailable?.(id)
+    if (this.deps.isMigrating?.(id)) throw new Error("页面正在修改，请稍后重试")
     const command = parseDesignEditCommand(input)
     const hash = sourceHash(serializeDesignEditCommand(command))
     const receipt = this.store.editReceipt(id, command.commandId)
@@ -226,6 +365,8 @@ export class DesignRunManager {
       throw new Error("相关参数已变化，请重新选择文字")
     this.editing.add(id)
     try {
+      const { prepareEditableSource, applyDirectEdit } = await this.loadDirectEdit()
+      this.assertEditTargetCurrent(id, before)
       const frameId = splitFrameNodeId(command.operations[0].nodeId)?.frameId
       if (command.operations.some((op) => splitFrameNodeId(op.nodeId)?.frameId !== frameId))
         throw new Error("请分别编辑各个嵌入页面")
@@ -262,13 +403,8 @@ export class DesignRunManager {
         command.operations.every((op) => op.type === "move_node" || (op.type === "set_style" &&
           Object.keys(op.declarations).length === 1 && Object.hasOwn(op.declarations, "translate")))
       if (!placementOnly) await this.deps.validateDirectEdit?.(candidate, before)
+      this.assertEditTargetCurrent(id, before)
       const next = this.get(id)
-      if (
-        next.activeRunId ||
-        next.state.artifactRevision !== before.state.artifactRevision ||
-        next.state.tweaks?.revision !== before.state.tweaks?.revision
-      )
-        throw new Error("校验期间页面或参数已变化，请重新提交")
       next.state.html = candidate.html
       next.state.tweaks = candidate.tweaks
       next.state.artifactRevision = command.baseRevision + 1
@@ -303,10 +439,12 @@ export class DesignRunManager {
         undefined,
         undefined,
         journal,
-        { commandId: command.commandId, hash, revision: next.state.artifactRevision }
+        { commandId: command.commandId, hash, revision: next.state.artifactRevision },
+        id
       )
     } finally {
       this.editing.delete(id)
+      this.trimCache()
     }
   }
 
@@ -317,7 +455,7 @@ export class DesignRunManager {
   }
 
   create(seed: DesignSessionSeed, migrated = false): DesignSessionSnapshot {
-    if (this.sessions.has(seed.id)) return this.get(seed.id)
+    if (this.summaries.has(seed.id)) return this.get(seed.id)
     if (this.store.wasDeleted(seed.id)) throw new Error("设计会话已删除")
     if (!/^ds_[a-zA-Z0-9_-]+$/.test(seed.id)) throw new Error("设计会话 ID 无效")
     const state = clone(seed.state)
@@ -347,25 +485,46 @@ export class DesignRunManager {
 
   patchUi(id: string, patch: DesignUiPatch): DesignSessionChange {
     if (!isDesignUiPatch(patch)) throw new Error("界面状态更新包含无效字段")
+    const summary = this.summaries.get(id)
+    if (!summary) throw new Error("设计会话不存在")
     const current = this.sessions.get(id)
-    if (!current) throw new Error("设计会话不存在")
-    const next = { ...current, seq: current.seq + 1, meta: { ...current.meta, updatedAt: Date.now() }, state: { ...current.state, ...patch } }
-    this.store.saveUi(id, next.seq, patch, next.meta)
-    this.sessions.set(id, next)
+    const baseSeq = current?.seq ?? summary.seq
+    const baseMeta = current?.meta ?? summary.meta
+    const nextSeq = baseSeq + 1
+    const nextMeta = { ...baseMeta, updatedAt: Date.now() }
+    this.store.saveUi(id, nextSeq, patch, nextMeta)
+    this.summaries.set(id, {
+      ...summary,
+      seq: nextSeq,
+      meta: clone(nextMeta)
+    })
+    if (current) {
+      const next = { ...current, seq: nextSeq, meta: nextMeta, state: { ...current.state, ...patch } }
+      this.touchCachedSession(id, next)
+    }
     // A buffered generation update may already own a snapshot. Merge the UI fields
     // there as well so its later full commit cannot overwrite a newer draft.
     for (const run of this.active.values()) if (run.request.designSessionId === id && run.snapshot) {
       run.snapshot.state = { ...run.snapshot.state, ...patch }
-      run.snapshot.seq = next.seq
-      run.snapshot.meta = { ...run.snapshot.meta, updatedAt: next.meta.updatedAt }
+      run.snapshot.seq = nextSeq
+      run.snapshot.meta = { ...run.snapshot.meta, updatedAt: nextMeta.updatedAt }
     }
-    const change: DesignSessionChange = { id, baseSeq: current.seq, seq: next.seq, meta: next.meta, uiPatch: { ...patch } }
+    const change: DesignSessionChange = { id, baseSeq, seq: nextSeq, meta: nextMeta, uiPatch: { ...patch } }
     this.deps.publish(change)
     return change
   }
 
   patch(id: string, patch: Partial<TabState>, meta?: Partial<SessionMeta>): DesignSessionSnapshot {
-    if (this.editing.has(id) && patch.html !== undefined) throw new Error("直接编辑正在保存")
+    if (
+      this.editing.has(id) &&
+      (patch.html !== undefined ||
+        patch.artifactPath !== undefined ||
+        patch.artifactPackage !== undefined ||
+        patch.artifactMetadata !== undefined ||
+        patch.tweaks !== undefined ||
+        patch.sourceInfo !== undefined)
+    )
+      throw new Error("直接编辑正在保存")
     const next = this.get(id)
     const updates = clone(patch)
     const importingPage =
@@ -678,7 +837,15 @@ export class DesignRunManager {
     })
     if (userInitiated) next.meta.lastSubmittedAt = this.nextSubmissionTime()
     // Commit the user input and placeholder before any model/tool execution.
-    const result = this.commit(next, [{ type: "run_started", runId: run.id }], run.request)
+    const result = this.commit(
+      next,
+      [{ type: "run_started", runId: run.id }],
+      run.request,
+      undefined,
+      undefined,
+      undefined,
+      next.id
+    )
     run.snapshot = clone(result)
     this.active.set(next.id, run)
     this.queue.push(() => this.execute(run))
@@ -770,12 +937,15 @@ export class DesignRunManager {
   }
 
   private persistenceFailed(run: ActiveRun, error: unknown): void {
+    const id = run.request.designSessionId
     if (run.timer) clearTimeout(run.timer)
-    this.active.delete(run.request.designSessionId)
+    this.active.delete(id)
     this.deps.abort(run.id)
     console.error("[Design] Failed to persist background messages", error)
     // Keep the durable snapshot intact, but show an actionable error while storage is unavailable.
-    const next = this.get(run.request.designSessionId)
+    const source = this.sessions.get(id) ?? run.snapshot
+    if (!source) return
+    const next = clone(source)
     next.seq++
     next.activeRunId = null
     next.state.generationState = "error"
@@ -792,7 +962,10 @@ export class DesignRunManager {
       message.modelRetry = null
     }
     next.meta.generationState = "error"
-    this.sessions.set(next.id, clone(next))
+    this.unpersistedErrorSessions.add(id)
+    this.touchCachedSession(id, clone(next))
+    this.updateSummary(next)
+    this.trimCache(id)
     this.deps.publish({ id: next.id, seq: next.seq, meta: next.meta, snapshot: next })
   }
 
@@ -1038,7 +1211,9 @@ export class DesignRunManager {
       events,
       undefined,
       terminal ? { id: run.id, status: state.generationState } : undefined,
-      patchJournal
+      patchJournal,
+      undefined,
+      next.id
     )
     run.pending.splice(0, events.length)
     if (terminal) {
@@ -1054,6 +1229,8 @@ export class DesignRunManager {
           ),
           cleanUserMsg: run.request.prompt
         }, /* userInitiated */ false)
+      } else {
+        this.trimCache()
       }
     }
   }
@@ -1072,8 +1249,8 @@ export class DesignRunManager {
     if (journal.direct) {
       const expectedState = undo ? journal.direct.after : journal.direct.before
       const desiredState = undo ? journal.direct.before : journal.direct.after
-      const currentValues = directEditValues(next.state.tweaks ?? null)
-      const expectedValues = directEditValues(expectedState)
+      const currentValues = next.state.tweaks ? effectiveTweaks(next.state.tweaks) : {}
+      const expectedValues = expectedState ? effectiveTweaks(expectedState) : {}
       for (const key of journal.direct.keys) {
         if (currentValues[key] !== expectedValues[key])
           throw new Error("相关参数之后已调整，不能覆盖后续设置")
@@ -1124,9 +1301,9 @@ export class DesignRunManager {
   private replayProjections(): void {
     if (!this.deps.project) return
     for (const entry of this.store.pendingProjections()) {
-      const snapshot = this.sessions.get(entry.id)
-      if (!snapshot || this.deps.isMigrating?.(entry.id)) continue
+      if (this.deps.isMigrating?.(entry.id) || !this.summaries.has(entry.id)) continue
       try {
+        const snapshot = this.sessions.get(entry.id) ?? this.ensureLoaded(entry.id)
         this.deps.project(clone(snapshot))
         this.store.projectionSaved(entry.id, entry.revision)
       } catch (error) {
@@ -1192,7 +1369,7 @@ export class DesignRunManager {
     ]
 
     if (options.createNew) {
-      if (this.sessions.has(id)) throw new Error("设计会话已存在")
+      if (this.summaries.has(id)) throw new Error("设计会话已存在")
       const now = Date.now()
       const state: TabState = {
         ...createDesignState(),
@@ -1335,6 +1512,7 @@ export class DesignRunManager {
     path: string,
     statePatch?: Partial<Pick<TabState, "artifactPath" | "artifactPackage" | "artifactMetadata">>
   ): DesignSessionSnapshot {
+    this.assertNoPendingEdit(id)
     const next = this.get(id)
     if (!path.trim()) throw new Error("工作目录不能为空")
     if (next.workspacePath === path && !statePatch) return next
@@ -1357,7 +1535,9 @@ export class DesignRunManager {
 
   approval(threadId: string, request: TabState["pendingApproval"]): void {
     for (const run of this.active.values()) {
-      const snapshot = this.sessions.get(run.request.designSessionId)!
+      const snapshot =
+        this.sessions.get(run.request.designSessionId) ??
+        this.ensureLoaded(run.request.designSessionId, run.request.designSessionId)
       const base = makeThreadId(run)
       if (threadId !== base && !threadId.startsWith(`${base}_`)) continue
       if (
@@ -1380,20 +1560,33 @@ export class DesignRunManager {
   }
 
   markRead(id: string, seq: number): void {
+    const summary = this.summaries.get(id)
+    if (!summary) throw new Error("设计会话不存在")
     const current = this.sessions.get(id)
-    if (!current) throw new Error("设计会话不存在")
-    const lastSeenSeq = Math.min(current.seq, Math.max(current.lastSeenSeq, seq))
-    if (lastSeenSeq === current.lastSeenSeq) return
-    const meta = { ...current.meta, unread: lastSeenSeq < (current.meta.lastActivitySeq ?? 0) }
+    const currentSeq = current?.seq ?? summary.seq
+    const currentLastSeenSeq = current?.lastSeenSeq ?? summary.lastSeenSeq
+    const currentMeta = current?.meta ?? summary.meta
+    const lastSeenSeq = Math.min(currentSeq, Math.max(currentLastSeenSeq, seq))
+    if (lastSeenSeq === currentLastSeenSeq) return
+    const meta = { ...currentMeta, unread: lastSeenSeq < (currentMeta.lastActivitySeq ?? 0) }
     this.store.markRead(id, lastSeenSeq, meta.unread)
-    this.sessions.set(id, { ...current, meta, lastSeenSeq })
+    this.summaries.set(id, { ...summary, meta: clone(meta), lastSeenSeq })
+    if (current) {
+      this.touchCachedSession(id, { ...current, meta, lastSeenSeq })
+    }
   }
 
   remove(id: string): void {
-    this.stop(id)
-    const seq = this.get(id).seq + 1
+    const summary = this.summaries.get(id)
+    if (!summary) throw new Error("设计会话不存在")
+    if (this.active.has(id)) this.stop(id)
+    const latestSummary = this.summaries.get(id)
+    const seq = (latestSummary?.seq ?? summary.seq) + 1
     this.store.remove(id)
     this.sessions.delete(id)
+    this.summaries.delete(id)
+    this.committedInSession.delete(id)
+    this.unpersistedErrorSessions.delete(id)
     this.deps.publish({
       id,
       seq,
@@ -1408,15 +1601,19 @@ export class DesignRunManager {
     request?: DesignRunRequest,
     completedRun?: { id: string; status: string },
     patchJournal?: DesignPatchJournal,
-    editReceipt?: DesignEditReceipt
+    editReceipt?: DesignEditReceipt,
+    keepPinnedId?: string
   ): DesignSessionSnapshot {
     const current = this.sessions.get(next.id)
     if (current && next.seq < current.seq) {
       for (const key of DESIGN_LIGHT_UI_FIELDS) Object.assign(next.state, { [key]: current.state[key] })
       next.seq = current.seq
     }
-    const previousDraft = this.sessions.get(next.id)?.state.draftPreview
-    next.state.singleVariant = !!this.sessions.get(next.id)?.state.singleVariant || isSingleDesignVariant(next.state, next.meta)
+    const previousDraft = current?.state.draftPreview
+    next.state.singleVariant =
+      !!current?.state.singleVariant ||
+      !!next.state.singleVariant ||
+      isSingleDesignVariant(next.state, next.meta)
     next.seq++
     next.meta.updatedAt = Date.now()
     next.meta.title =
@@ -1436,7 +1633,11 @@ export class DesignRunManager {
       next.meta.lastActivitySeq = next.seq
     next.meta.unread = next.lastSeenSeq < (next.meta.lastActivitySeq ?? 0)
     this.store.save(next, events, request, completedRun, patchJournal, editReceipt)
-    this.sessions.set(next.id, clone(next))
+    this.committedInSession.add(next.id)
+    this.unpersistedErrorSessions.delete(next.id)
+    this.updateSummary(next)
+    this.touchCachedSession(next.id, clone(next))
+    this.trimCache(keepPinnedId ?? next.id)
     if (patchJournal) this.replayProjections()
     const result = clone(next)
     const draft = result.state.draftPreview

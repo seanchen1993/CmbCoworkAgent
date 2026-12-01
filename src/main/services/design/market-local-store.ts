@@ -492,35 +492,47 @@ export class DesignMarketLocalStore {
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
   }
 
-  registerAllTemplatesInPackages(packages: DesignTemplatePackages): void {
+  registerAllTemplatesInPackages(packages: DesignTemplatePackages): Set<string> {
+    const registeredIds = new Set<string>()
     for (const entry of Object.values(this.index.templates)) {
-      if (!this.isTemplateFilesValid(entry)) continue
-      packages.registerMarket(entry.localId, entry.rootDir, {
-        id: entry.localId,
-        name: entry.name,
-        designSystemKey: `market:${entry.systemId}`,
-        entryPath: entry.defaultEntryPath,
-        pages: entry.pages,
-        files: entry.files,
-        totalBytes: entry.totalBytes,
-        framework: entry.framework,
-        importedAt: entry.downloadedAt,
-        source: "market",
-        marketTemplateId: entry.templateId,
-        marketSystemId: entry.systemId,
-        marketVersion: entry.version,
-        marketVersionId: entry.versionId,
-        marketMinSystemVersion: entry.minSystemVersion,
-        marketOwnerName: entry.ownerName,
-        previewImageDataUrl: entry.coverDataUrl
-      })
+      try {
+        if (!this.isTemplateFilesValid(entry)) continue
+        packages.registerMarket(entry.localId, entry.rootDir, {
+          id: entry.localId,
+          name: entry.name,
+          designSystemKey: `market:${entry.systemId}`,
+          entryPath: entry.defaultEntryPath,
+          pages: entry.pages,
+          files: entry.files,
+          totalBytes: entry.totalBytes,
+          framework: entry.framework,
+          importedAt: entry.downloadedAt,
+          source: "market",
+          marketTemplateId: entry.templateId,
+          marketSystemId: entry.systemId,
+          marketVersion: entry.version,
+          marketVersionId: entry.versionId,
+          marketMinSystemVersion: entry.minSystemVersion,
+          marketOwnerName: entry.ownerName,
+          previewImageDataUrl: entry.coverDataUrl
+        })
+        registeredIds.add(entry.localId)
+      } catch (error) {
+        console.warn(`[Design] Failed to register market template: ${entry.localId}`, error)
+      }
     }
+    return registeredIds
   }
 
   listSelectableTemplateInfos(packages: DesignTemplatePackages): DesignTemplateInfo[] {
-    this.registerAllTemplatesInPackages(packages)
+    const registeredIds = this.registerAllTemplatesInPackages(packages)
     const entries = Object.values(this.index.templates)
-      .filter((entry) => !entry.removedFromPicker && this.isTemplateFilesValid(entry))
+      .filter(
+        (entry) =>
+          !entry.removedFromPicker &&
+          registeredIds.has(entry.localId) &&
+          this.isTemplateFilesValid(entry)
+      )
       .sort((a, b) => b.downloadedAt.localeCompare(a.downloadedAt))
 
     const out: DesignTemplateInfo[] = []

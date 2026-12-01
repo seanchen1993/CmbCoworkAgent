@@ -216,4 +216,31 @@ describe("registerDesignMarketHandlers uninstall & delete IPC", () => {
     })
     errSpy.mockRestore()
   })
+
+  it("defers invoking lazy localStore factory until a market IPC handler runs", async () => {
+    const root = makeTempDir("design-market-lazy-")
+    const preview = new DesignTemplatePreview()
+    cleanups.push(() => preview.close())
+    let localStoreInstance: DesignMarketLocalStore | null = null
+    const localStoreFactory = vi.fn(() => (localStoreInstance ??= new DesignMarketLocalStore(path.join(root, "store"))))
+    const library = new DesignSystemLibrary(path.join(root, "systems"))
+    const packages = new DesignTemplatePackages(path.join(root, "packages"))
+
+    registerDesignMarketHandlers({
+      localStore: localStoreFactory,
+      systemLibrary: () => library,
+      readLocalSystem: (id) => ({ error: `not found: ${id}` }),
+      templatePackages: packages,
+      templatePreview: preview,
+      transport: new DesignMarketHttpClient("http://127.0.0.1:0", () => null),
+      getActor: () => null
+    })
+
+    expect(localStoreFactory).not.toHaveBeenCalled()
+    const listDownloaded = mocks.handlers.get("design-market:list-downloaded")!
+    const state = (await listDownloaded()) as { systems: unknown[]; templates: unknown[] }
+    expect(localStoreFactory).toHaveBeenCalledTimes(1)
+    expect(state.systems).toEqual([])
+    expect(state.templates).toEqual([])
+  })
 })

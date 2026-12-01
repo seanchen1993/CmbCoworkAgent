@@ -1157,3 +1157,252 @@ it("retains newer composer UI while buffered model events finalize", async () =>
   expect(h.store.get("ds_a")?.state.zoom).toBe(80)
   expect(h.store.get("ds_a")?.state.html).toBe(completedHtml)
 })
+
+describe("startup summary loading and bounded LRU cache", () => {
+  it("loads only summaries on startup and recovers busy sessions via targeted reads", async () => {
+    const h = harness()
+    h.create("ds_idle_1")
+    h.create("ds_idle_2")
+    h.create("ds_busy")
+    const emitBusy = await h.start("ds_busy", "req-busy")
+    emitBusy({
+      type: "approval",
+      event: { _orchestratorRequestId: "apr-1", toolName: "write", toolArgs: {} } as never
+    })
+    h.manager.markRead("ds_idle_1", 1)
+
+    const freshStore = new DesignSessionStore(h.db)
+    const listSpy = vi.spyOn(freshStore, "list")
+    const summarySpy = vi.spyOn(freshStore, "listSummaries")
+    const getSpy = vi.spyOn(freshStore, "get")
+    const reopened = new DesignRunManager(freshStore, h.deps)
+
+    expect(summarySpy).toHaveBeenCalledTimes(1)
+    expect(listSpy).not.toHaveBeenCalled()
+    expect(getSpy.mock.calls.map((c) => c[0])).toEqual(["ds_busy"])
+    const items = reopened.list()
+    expect(items.map((i) => i.id)).toEqual(["ds_busy", "ds_idle_2", "ds_idle_1"])
+    expect(items.find((i) => i.id === "ds_busy")?.generationState).toBe("interrupted")
+  })
+
+  it("keeps cold-load normalization cleared across eviction while preserving commits from this session", () => {
+    const h = harness()
+    h.create("ds_old")
+    h.create("ds_other")
+    const stale = h.store.get("ds_old")!
+    stale.seq++
+    stale.state.patchStatus = { phase: "applied", message: "旧补丁提示" }
+    stale.state.liveOutput = { phase: "writing", updatedAt: 1, detail: "old" } as never
+    h.store.save(stale, [{ type: "seeded" }])
+
+    const reopened = new DesignRunManager(new DesignSessionStore(h.db), {
+      ...h.deps,
+      maxCachedSessions: 1
+    })
+    expect(reopened.get("ds_old").state.patchStatus).toBeNull()
+    expect(reopened.get("ds_old").state.liveOutput).toBeNull()
+
+    // Evict ds_old without committing in this session; reloading from DB must re-apply cold normalization.
+    reopened.get("ds_other")
+    expect(reopened.get("ds_old").state.patchStatus).toBeNull()
+    expect(reopened.get("ds_old").state.liveOutput).toBeNull()
+
+    // Now persist a change during this session (committedInSession), evict, and verify state stays intact.
+    reopened.patch("ds_old", { html: "<html><body><h1>已修改</h1></body></html>" })
+    const withStatus = reopened.get("ds_old")
+    withStatus.seq++
+    withStatus.state.patchStatus = { phase: "applied", message: "本轮局部修改" }
+    h.store.save(withStatus, [{ type: "direct_edit", commandId: "cmd-1", summary: "ok" }])
+    reopened.get("ds_other")
+    expect(reopened.get("ds_old").state.patchStatus).toEqual({
+      phase: "applied",
+      message: "本轮局部修改"
+    })
+  })
+
+  it("pins questions->agent handoff across failures without DB reads and trims released pins", async () => {
+    const h = harness({ maxCachedSessions: 1 })
+    h.create("ds_q")
+    h.create("ds_other")
+    h.create("ds_c")
+    h.manager.patch("ds_q", { selectedDesignSystemId: "sys-1" })
+
+    const emitQ = await h.start("ds_q", "req-q", "questions")
+    h.manager.get("ds_other") // Pin on active ds_q must prevent eviction.
+
+    const logSpy = vi.spyOn(console, "error").mockImplementation(() => {})
+    const getSpy = vi.spyOn(h.store, "get")
+    const originalSave = h.store.save.bind(h.store)
+    let saves = 0
+    const saveSpy = vi.spyOn(h.store, "save").mockImplementation((...args) => {
+      saves++
+      if (saves === 1) return originalSave(...args)
+      throw new Error("handoff write failed")
+    })
+    try {
+      emitQ({ type: "done", questions: [] })
+      expect(getSpy).not.toHaveBeenCalled()
+      const failed = h.manager.get("ds_q")
+      expect(failed.state.generationState).toBe("error")
+      expect(failed.state.messages.at(-1)?.content).toContain("handoff write failed")
+      expect(failed.state.generationMetrics?.questionsReadyAt).toBeTypeOf("number")
+
+      // Viewing other sessions with maxCachedSessions=1 must not evict the unpersisted error snapshot.
+      h.manager.get("ds_other")
+      h.manager.get("ds_c")
+      getSpy.mockClear()
+      expect(h.manager.get("ds_q").state.generationState).toBe("error")
+      expect(getSpy).not.toHaveBeenCalled()
+    } finally {
+      saveSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+
+    // Normal terminal completion releases its active pin and trims cache back down to maxCachedSessions=1.
+    // Because ds_q still holds the 1-slot budget in unpersistedErrorSessions, completing ds_c trims ds_c too.
+    const emitC = await h.start("ds_c", "req-c")
+    emitC({ type: "done", html: "<html><body>done</body></html>" })
+    getSpy.mockClear()
+    expect(h.manager.get("ds_q").state.generationState).toBe("error")
+    expect(getSpy).not.toHaveBeenCalled()
+    h.manager.get("ds_c")
+    expect(getSpy).toHaveBeenCalledWith("ds_c")
+
+    // Releasing ds_q's error pin via commit allows ds_c to own the 1-slot cache cleanly while ds_other stays evicted.
+    h.manager.patch("ds_q", { originalPrompt: "恢复正常" })
+    getSpy.mockClear()
+    h.manager.get("ds_c")
+    expect(getSpy).toHaveBeenCalledWith("ds_c")
+    getSpy.mockClear()
+    h.manager.get("ds_c")
+    expect(getSpy).not.toHaveBeenCalled()
+    h.manager.get("ds_q")
+    expect(getSpy).toHaveBeenCalledWith("ds_q")
+  })
+
+  it("uses summary index for duplicate checks and cold patchUi/markRead/remove", async () => {
+    const h = harness({ maxCachedSessions: 1 })
+    h.create("ds_a")
+    h.create("ds_b") // Evicts ds_a from cache (maxCachedSessions=1)
+
+    const existing = h.manager.create({
+      id: "ds_a",
+      meta: { id: "ds_a", title: "new", createdAt: 99, updatedAt: 99 },
+      state: createDesignState(),
+      workspacePath: "/other"
+    })
+    expect(existing.workspacePath).toBe("/workspace")
+
+    h.manager.get("ds_b")
+    expect(() =>
+      h.manager.commitImportedDesign("ds_a", {
+        createNew: true,
+        workspacePath: "/workspace",
+        html: "<p>dup</p>",
+        artifactPath: "/workspace/a.html",
+        artifactPackage: null,
+        artifactMetadata: { artifactId: "x", createdAt: "", updatedAt: "" },
+        sourceInfo: { kind: "import_html", label: "dup" },
+        userMessage: "u",
+        assistantMessage: "a"
+      })
+    ).toThrow("设计会话已存在")
+
+    h.manager.get("ds_b") // Ensure ds_a is cold again.
+    const getSpy = vi.spyOn(h.store, "get")
+    h.manager.patchUi("ds_a", { zoom: 90 })
+    h.manager.markRead("ds_a", 1)
+    const seqBeforeRemove = h.manager.getSummary("ds_a").seq
+    h.manager.remove("ds_a")
+    expect(getSpy).not.toHaveBeenCalled()
+    expect(h.changes.at(-1)).toMatchObject({ id: "ds_a", seq: seqBeforeRemove + 1, deleted: true })
+
+    // Active remove stops the run and uses updated latestSummary.seq after stop().
+    await h.start("ds_b", "req-stop-del")
+    const activeSeq = h.manager.getSummary("ds_b").seq
+    h.manager.remove("ds_b")
+    expect(h.changes.at(-1)).toMatchObject({ id: "ds_b", seq: activeSeq + 2, deleted: true })
+  })
+
+  it("isolates corrupt cold rows during replayProjections while continuing valid projections", () => {
+    const project = vi.fn()
+    const h = harness({ project })
+    h.manager.commitImportedDesign("ds_valid", {
+      createNew: true,
+      workspacePath: "/workspace",
+      html: "<h1>Valid</h1>",
+      artifactPackage: { version: "pkg_v", entryPath: "index.html", assetCount: 0, sourceKind: "html" },
+      artifactPath: "/workspace/valid/index.html",
+      artifactMetadata: { artifactId: "valid", createdAt: "", updatedAt: "" },
+      sourceInfo: { kind: "import_html", label: "Valid" },
+      userMessage: "u",
+      assistantMessage: "a"
+    })
+    h.db.run(
+      "INSERT INTO design_sessions VALUES (?, 1, ?, '{broken-json', '/w', NULL, 0)",
+      ["ds_corrupt", JSON.stringify({ id: "ds_corrupt", title: "broken", createdAt: 1, updatedAt: 1 })]
+    )
+    h.db.run("INSERT INTO design_artifact_outbox VALUES ('ds_corrupt', 1), ('ds_valid', 2)")
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      project.mockClear()
+      new DesignRunManager(new DesignSessionStore(h.db), { ...h.deps, project })
+      expect(project).toHaveBeenCalledTimes(1)
+      expect(project.mock.calls[0][0].id).toBe("ds_valid")
+      expect(h.store.pendingProjections()).toEqual([{ id: "ds_corrupt", revision: 1 }])
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it("isolates malformed meta and interrupted-session message rows during startup", () => {
+    const h = harness()
+    h.create("ds_healthy")
+    h.db.run(
+      "INSERT INTO design_sessions VALUES ('ds_bad_meta', 1, '{bad-meta-json', '{}', '/w', NULL, 0)"
+    )
+    h.db.run("INSERT INTO design_sessions VALUES ('ds_empty_meta', 1, '{}', '{}', '/w', NULL, 0)")
+    h.db.run(
+      "INSERT INTO design_sessions VALUES ('ds_obj_submitted', 1, ?, '{}', '/w', NULL, 0)",
+      [JSON.stringify({ id: "ds_obj_submitted", title: "bad", createdAt: 1, updatedAt: 1, lastSubmittedAt: {} })]
+    )
+    h.db.run(
+      "INSERT INTO design_sessions VALUES (?, 1, ?, ?, '/w', 'run-broken', 0)",
+      [
+        "ds_bad_active",
+        JSON.stringify({ id: "ds_bad_active", title: "broken active", createdAt: 2, updatedAt: 2 }),
+        JSON.stringify({ html: "<p>hi</p>", generationState: "generating" })
+      ]
+    )
+    h.db.run(
+      "INSERT INTO design_messages VALUES ('ds_bad_active', 'm1', 0, '{broken-message-json')"
+    )
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const store = new DesignSessionStore(h.db)
+      const reopened = new DesignRunManager(store, h.deps)
+      expect(reopened.list().map((item) => item.id)).toEqual(["ds_healthy", "ds_bad_active"])
+      expect(reopened.get("ds_healthy").id).toBe("ds_healthy")
+      const created = reopened.create({
+        id: "ds_after_corrupt",
+        meta: { id: "ds_after_corrupt", title: "ok", createdAt: 3, updatedAt: 3 },
+        state: createDesignState(),
+        workspacePath: "/w"
+      })
+      expect(Number.isFinite(created.meta.lastSubmittedAt)).toBe(true)
+      const untouchedBadMeta = h.db.exec("SELECT id FROM design_sessions WHERE id = 'ds_bad_meta'")
+      const untouchedEmptyMeta = h.db.exec("SELECT id FROM design_sessions WHERE id = 'ds_empty_meta'")
+      const untouchedObjSubmitted = h.db.exec("SELECT id FROM design_sessions WHERE id = 'ds_obj_submitted'")
+      const untouchedBadActive = h.db.exec("SELECT id FROM design_sessions WHERE id = 'ds_bad_active'")
+      expect(untouchedBadMeta[0]?.values).toHaveLength(1)
+      expect(untouchedEmptyMeta[0]?.values).toHaveLength(1)
+      expect(untouchedObjSubmitted[0]?.values).toHaveLength(1)
+      expect(untouchedBadActive[0]?.values).toHaveLength(1)
+      expect(warnSpy).toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+})

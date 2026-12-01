@@ -41,7 +41,7 @@ describe("direct design source editing", () => {
       })
       manager.create({ id: "ds_move", meta: { id: "ds_move", title: "move", createdAt: 1, updatedAt: 1 }, workspacePath: null,
         state: { ...createDesignState(), html: page('<main><article>A</article><article>B</article><article>C</article></main><aside><p>outside</p></aside>') } })
-      const doc = manager.inspectEditable("ds_move")
+      const doc = await manager.inspectEditable("ds_move")
       const a = doc.nodes.find((n) => n.tagName === "article" && n.label === "A")!
       const b = doc.nodes.find((n) => n.tagName === "article" && n.label === "B")!
       const c = doc.nodes.find((n) => n.tagName === "article" && n.label === "C")!
@@ -283,7 +283,7 @@ describe("durable direct editor", () => {
           artifactPath: "/workspace/design.html"
         }
       })
-      let doc = manager.inspectEditable("ds_direct")
+      let doc = await manager.inspectEditable("ds_direct")
       const node = doc.nodes.find((n) => n.tagName === "h1")!
       const first = command(node, "set_text", "新标题", doc.revision)
       const edited = await manager.edit("ds_direct", first)
@@ -291,7 +291,7 @@ describe("durable direct editor", () => {
       const { operations, ...rest } = first
       expect((await manager.edit("ds_direct", { operations, ...rest })).seq).toBe(edited.seq)
       await expect(manager.edit("ds_direct", { ...first, operations: [] })).rejects.toThrow()
-      doc = manager.inspectEditable("ds_direct")
+      doc = await manager.inspectEditable("ds_direct")
       const deletion = command(
         doc.nodes.find((n) => n.tagName === "section")!,
         "delete_node",
@@ -347,7 +347,7 @@ describe("durable direct editor", () => {
         workspacePath: "/workspace",
         state: { ...createDesignState(), html: page("<h1>原文</h1>") }
       })
-      const doc = manager.inspectEditable("ds_guard")
+      const doc = await manager.inspectEditable("ds_guard")
       const edit = command(
         doc.nodes.find((n) => n.tagName === "h1")!,
         "set_text",
@@ -369,6 +369,7 @@ describe("durable direct editor", () => {
       expect(() => manager.patch("ds_guard", { html: page("<p>overwrite</p>") })).toThrow(
         "正在保存"
       )
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"))
       release()
       await pending
       expect(manager.get("ds_guard").state.html).toContain("新文案")
@@ -381,6 +382,152 @@ describe("durable direct editor", () => {
           baseTweakRevision: 99
         })
       ).rejects.toThrow("参数已变化")
+    } finally {
+      db.close()
+    }
+  })
+
+  it("enforces edit/migration/availability guards while loadDirectEdit is paused and expands the patch fence", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      let migrating = false
+      let available = true
+      const loadedRuntime = { prepareEditableSource, inspectEditableSource, applyDirectEdit }
+      const pauseNext = () => {
+        let release!: () => void
+        loadDirectEdit.mockImplementationOnce(
+          () =>
+            new Promise<typeof loadedRuntime>((resolve) => {
+              release = () => resolve(loadedRuntime)
+            })
+        )
+        return () => release()
+      }
+      const loadDirectEdit = vi.fn(async () => loadedRuntime)
+      const manager = new DesignRunManager(store, {
+        execute: vi.fn(),
+        abort: vi.fn(),
+        finalize: (event) => event,
+        publish: vi.fn(),
+        loadDirectEdit,
+        isMigrating: () => migrating,
+        assertSessionAvailable: () => {
+          if (!available) throw new Error("设计迁移尚未完成")
+        }
+      })
+      manager.create({
+        id: "ds_lazy",
+        meta: { id: "ds_lazy", title: "lazy", createdAt: 1, updatedAt: 1 },
+        workspacePath: "/workspace",
+        state: { ...createDesignState(), html: page("<h1>原文</h1>") }
+      })
+
+      const releaseInspect = pauseNext()
+      const inspectPromise = manager.inspectEditable("ds_lazy")
+      migrating = true
+      releaseInspect()
+      await expect(inspectPromise).rejects.toThrow("稍后编辑")
+
+      migrating = false
+      const doc = await manager.inspectEditable("ds_lazy")
+      const edit = command(doc.nodes.find((n) => n.tagName === "h1")!, "set_text", "新文案", doc.revision)
+
+      const releaseEditMigration = pauseNext()
+      const pendingEdit = manager.edit("ds_lazy", edit)
+      expect(() => manager.patch("ds_lazy", { artifactPath: "/workspace/other.html" })).toThrow("正在保存")
+      expect(() =>
+        manager.patch("ds_lazy", {
+          artifactPackage: { version: "pkg_2", entryPath: "index.html", assetCount: 0, sourceKind: "html" }
+        })
+      ).toThrow("正在保存")
+      expect(() =>
+        manager.patch("ds_lazy", { artifactMetadata: { artifactId: "x", createdAt: "", updatedAt: "" } })
+      ).toThrow("正在保存")
+      expect(() => manager.patch("ds_lazy", { tweaks: null })).toThrow("正在保存")
+      expect(() => manager.patch("ds_lazy", { sourceInfo: { kind: "import_html", label: "x" } })).toThrow(
+        "正在保存"
+      )
+      expect(() =>
+        manager.start({ designSessionId: "ds_lazy", requestId: "lazy-run", kind: "agent", prompt: "test" })
+      ).toThrow("尚未保存")
+
+      migrating = true
+      releaseEditMigration()
+      await expect(pendingEdit).rejects.toThrow("重新提交")
+
+      migrating = false
+      const releaseEditUnavailable = pauseNext()
+      const retryPromise = manager.edit("ds_lazy", edit)
+      available = false
+      releaseEditUnavailable()
+      await expect(retryPromise).rejects.toThrow("设计迁移尚未完成")
+
+      available = true
+      const saved = await manager.edit("ds_lazy", edit)
+      expect(saved.state.html).toContain("新文案")
+    } finally {
+      db.close()
+    }
+  })
+
+  it("preserves explicit null tweaks across cache eviction so Undo after deleting the last tweaked element still works", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const declaration = {
+        defaults: { label: "原文" },
+        schema: { label: { type: "text" as const, label: "文案" } },
+        bindings: { label: [{ type: "text" as const, selector: "span.badge" }] }
+      }
+      const htmlWithTweak = page(
+        '<h1>标题</h1><span class="badge">原文</span>',
+        `<script type="application/design-tweaks+json">${JSON.stringify(declaration)}</script>`
+      )
+      const manager = new DesignRunManager(new DesignSessionStore(db), {
+        execute: vi.fn(),
+        abort: vi.fn(),
+        finalize: (event) => event,
+        publish: vi.fn(),
+        maxCachedSessions: 1
+      })
+      manager.create({
+        id: "ds_del_tweak",
+        meta: { id: "ds_del_tweak", title: "del-tweak", createdAt: 1, updatedAt: 1 },
+        workspacePath: "/workspace",
+        state: {
+          ...createDesignState(),
+          html: htmlWithTweak,
+          artifactMetadata: {
+            artifactId: "a",
+            createdAt: "",
+            updatedAt: "",
+            tweaks: reconcileTweaks(declaration)
+          }
+        }
+      })
+      manager.create({
+        id: "ds_other",
+        meta: { id: "ds_other", title: "other", createdAt: 2, updatedAt: 2 },
+        workspacePath: "/workspace",
+        state: { ...createDesignState(), html: page("<p>other</p>") }
+      })
+
+      const doc = await manager.inspectEditable("ds_del_tweak")
+      const span = doc.nodes.find((n) => n.tagName === "span")!
+      const edited = await manager.edit(
+        "ds_del_tweak",
+        command(span, "delete_node", "", doc.revision)
+      )
+      expect(edited.state.tweaks).toBeNull()
+
+      // Evict ds_del_tweak from the 1-slot cache and reload from DB.
+      manager.get("ds_other")
+      const reloaded = manager.get("ds_del_tweak")
+      expect(reloaded.state.tweaks).toBeNull()
+
+      const undone = manager.patchHistory("ds_del_tweak", "undo", reloaded.state.artifactRevision!)
+      expect(undone.state.html).toContain("原文")
+      expect(undone.state.tweaks).not.toBeNull()
     } finally {
       db.close()
     }

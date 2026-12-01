@@ -12,7 +12,11 @@ import fs from "fs"
 import path from "path"
 import { ipcMain, BrowserWindow, app, dialog, type WebContents } from "electron"
 import { DesignTemplatePackages, buildTemplatePackageContext } from "../services/design/template-packages"
-import { listBuiltinTemplateBundle, prepareBuiltinTemplatePreview } from "../services/design/builtin-template-bundles"
+import {
+  listBuiltinTemplateBundle,
+  prepareBuiltinTemplatePreview,
+  registerBuiltinTemplateBundle
+} from "../services/design/builtin-template-bundles"
 import { registerDesignUrlImportHandlers } from "./design-url-import"
 import { registerDesignSystemLibraryHandlers } from "./design-system-library"
 import { registerDesignMarketHandlers } from "./design-market"
@@ -816,6 +820,19 @@ function findDesignTemplatePreview(dirPath: string): string | null {
   return null
 }
 
+function registerBuiltinTemplateBundles(packages: DesignTemplatePackages): void {
+  const root = firstExistingDir(candidateRepoResourceDirs(DESIGN_TEMPLATES_DIRNAME))
+  if (!root) return
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    try {
+      registerBuiltinTemplateBundle(path.join(root, entry.name), packages)
+    } catch (error) {
+      console.warn(`[Design] Failed to register builtin template bundle: ${entry.name}`, error)
+    }
+  }
+}
+
 function listDesignTemplates(packages: DesignTemplatePackages): DesignTemplateInfo[] {
   const templates: DesignTemplateInfo[] = []
   const root = firstExistingDir(candidateRepoResourceDirs(DESIGN_TEMPLATES_DIRNAME))
@@ -859,7 +876,11 @@ function listDesignTemplates(packages: DesignTemplatePackages): DesignTemplateIn
       }
     }
   }
-  templates.push(...marketLocalStore().listSelectableTemplateInfos(packages))
+  try {
+    templates.push(...marketLocalStore().listSelectableTemplateInfos(packages))
+  } catch (error) {
+    console.warn("[Design] Failed to list market selectable templates", error)
+  }
   return templates.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"))
 }
 
@@ -2222,9 +2243,30 @@ export function registerDesignHandlers(): void {
     designPackageService.tryCleanupRetired(packageRoot)
   })
 
-  const templatePackages = new DesignTemplatePackages(path.join(getOpenworkDir(), "design-template-packages"))
-  // Register bundled packages before restoring sessions that may reference them.
-  listDesignTemplates(templatePackages)
+  let builtinTemplatesRegistered = false
+  let marketTemplatesRegistered = false
+  const ensureTemplatePackagesRegistered = (
+    packages: DesignTemplatePackages,
+    missingMarketId?: string
+  ): boolean => {
+    if (!builtinTemplatesRegistered) {
+      registerBuiltinTemplateBundles(packages)
+      builtinTemplatesRegistered = true
+    }
+    if (!marketTemplatesRegistered || (missingMarketId && /^mkt_/.test(missingMarketId))) {
+      try {
+        marketLocalStore().registerAllTemplatesInPackages(packages)
+        marketTemplatesRegistered = true
+      } catch (error) {
+        console.warn("[Design] Failed to register market template packages", error)
+      }
+    }
+    return builtinTemplatesRegistered && marketTemplatesRegistered
+  }
+  const templatePackages = new DesignTemplatePackages(
+    path.join(getOpenworkDir(), "design-template-packages"),
+    ensureTemplatePackagesRegistered
+  )
   const templatePreview = new DesignTemplatePreview()
   app.on("will-quit", () => templatePreview.close())
   const readTemplate = async (reference: DesignTemplateReference): Promise<DesignTemplateImportResult> => {
@@ -2282,6 +2324,7 @@ export function registerDesignHandlers(): void {
     }
   }
   const manager = new DesignRunManager(new DesignSessionStore(getDb()), {
+    assertSessionAvailable: (id) => designPackageService.assertSessionAvailable(id),
     validateDirectEdit: async (candidate, before) => {
       const layout = resolveDesignLayout({
         sessionId: before.id,
@@ -2792,8 +2835,8 @@ export function registerDesignHandlers(): void {
   ipcMain.handle("design:session-delete", (_event, id: string) => {
     designPackageService.assertSessionAvailable(id)
     designAssetRegistry.revokeSession(id)
-    const snapshot = manager.get(id)
-    const workspacePath = snapshot.workspacePath?.trim()
+    const summary = manager.getSummary(id)
+    const workspacePath = summary.workspacePath?.trim()
     if (workspacePath) {
       const workspaceRoot = path.resolve(workspacePath)
       const artifactsRoot = path.resolve(workspaceRoot, DESIGN_ARTIFACTS_DIR)
@@ -3634,19 +3677,30 @@ export function registerDesignHandlers(): void {
   ipcMain.handle("design:list-systems", async (): Promise<DesignSystemInfo[]> => listDesignSystems())
   registerDesignSystemLibraryHandlers(personalDesignSystemLibrary, getDesignSystemById, getModel)
   registerDesignMarketHandlers({
-    localStore: marketLocalStore(),
+    localStore: marketLocalStore,
     systemLibrary: personalDesignSystemLibrary,
     readLocalSystem: getDesignSystemById,
     templatePackages,
     templatePreview,
     onLocalAssetsChanged: () => {
       marketLocalStore().registerAllTemplatesInPackages(templatePackages)
+      marketTemplatesRegistered = true
     }
   })
 
-  ipcMain.handle("design:list-templates", async (): Promise<DesignTemplateInfo[]> =>
-    Promise.all(listDesignTemplates(templatePackages).map((item) =>
-      prepareBuiltinTemplatePreview(item, templatePackages, templatePreview))))
+  ipcMain.handle("design:list-templates", async (): Promise<DesignTemplateInfo[]> => {
+    const settled = await Promise.allSettled(
+      listDesignTemplates(templatePackages).map((item) =>
+        prepareBuiltinTemplatePreview(item, templatePackages, templatePreview)
+      )
+    )
+    const ready: DesignTemplateInfo[] = []
+    for (const result of settled) {
+      if (result.status === "fulfilled") ready.push(result.value)
+      else console.warn("[Design] Failed to prepare template preview", result.reason)
+    }
+    return ready
+  })
 
   // ─────────────────────────────────────────────────────────
   // design:agent-generate — routes through the full Agent Runtime so Design
