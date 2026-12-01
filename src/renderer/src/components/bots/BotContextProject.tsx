@@ -13,10 +13,10 @@ export function BotContextBanner({ client, bot }: { client: BotClient; bot: BotD
   const context = bot.threadContext
   const [separating, setSeparating] = useState(false)
   const [error, setError] = useState("")
-  if (context?.mode !== "reuse_bot_thread") return null
+  if (context?.mode !== "reuse_bot_thread" && context?.mode !== "connect_current") return null
   return (
     <div className="bot-context-banner">
-      <span>主对话与「{context.groupLabel}」共享{context.connected ? "" : " · 群连接已断开"}</span>
+      <span>{context.mode === "connect_current" ? `当前对话已接到「${context.groupLabel}」` : `主对话与「${context.groupLabel}」共享`}{context.connected ? "" : " · 群连接已断开"}</span>
       {context.groupScopeId && client.im?.separateShared && (
         <button className="bot-im-connect-link" disabled={separating} onClick={async () => {
           setSeparating(true)

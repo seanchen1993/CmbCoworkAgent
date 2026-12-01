@@ -1,6 +1,6 @@
 import { BotError } from "../../shared/bots/contracts"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
 import { matchesThreadIncarnation, type ThreadIncarnationRow } from "../services/thread-incarnation"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import type { AgentRunExecutionContext } from "../agent/agent-run-service"
@@ -60,7 +60,7 @@ export function verifyWorkThreadMetadata(
     metadata.botId !== work.botId ||
     metadata.botHostId !== "local" ||
     metadata.botWorkId !== work.id ||
-    metadata.botAudienceKey !== work.audienceKey ||
+    metadata.botAudienceKey !== nativeBotWorkAudience(work) ||
     metadata.botGroupId != null ||
     (metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null) ||
     (source &&
@@ -116,7 +116,7 @@ export function verifyWorkDeletionThread(
     metadata.botId === work.botId &&
     metadata.botWorkId === work.id &&
     metadata.botHostId === "local" &&
-    metadata.botAudienceKey === work.audienceKey &&
+    metadata.botAudienceKey === nativeBotWorkAudience(work) &&
     (metadata.botMockBindingId ?? null) === (work.source?.bindingId ?? null) &&
     metadata.botGroupId == null &&
     metadata.botWorkOrigin == null &&

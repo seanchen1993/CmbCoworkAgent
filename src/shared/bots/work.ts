@@ -79,6 +79,11 @@ export interface BotWorkItem extends BotWorkSummary {
   audienceKey: string
   threadInitialized: boolean
 }
+/** A channel switch preserves an existing native thread’s identity. */
+export function nativeBotWorkAudience(work: Pick<BotWorkItem, "audienceKey" | "threadContext">) {
+  return work.threadContext?.nativeWorkAudience ?? work.audienceKey
+}
+
 /** Both desktop and authenticated IM work run locally; simulated channels do not. */
 export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" | "threadContext">): boolean {
   if (work.threadContext?.groupScopeId && work.audienceKey === `im:${work.threadContext.groupScopeId}`) return true

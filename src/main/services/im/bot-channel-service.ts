@@ -6,7 +6,7 @@ import { botInteractionRoutes } from "./bot-interaction-route"
 import { submitFormattedImReply } from "./submit-formatted-reply"
 import { conversationSwitchedToText } from "./withheld-text-notices"
 import type { LocalBotHost } from "../../bots/host"
-import { botImScopeId, type StoredBotImEvent } from "../../bots/im-gateway-store"
+import { botImScopeId, type StoredBotImBinding, type StoredBotImEvent } from "../../bots/im-gateway-store"
 import type {
   BotImBinding,
   BotImBindingPage,
@@ -157,6 +157,23 @@ export class BotImChannelService {
     this.recoveringCommands.set(key, run)
     return run
   }
+  private readonly revokingPersonal = new Map<string, Promise<BotImBinding>>()
+  private retirePersonal(route: StoredBotImBinding): Promise<BotImBinding> {
+    const { binding, principal } = route
+    const key = JSON.stringify([this.epoch, route.id, binding.version])
+    const current = this.revokingPersonal.get(key)
+    if (current) return current
+    const epoch = this.epoch
+    const operation = this.client.botBindingCommand({ action: "revoke", bindingId: binding.id, expectedVersion: binding.version })
+      .then(value => {
+        if ("items" in value || epoch !== this.epoch || principal !== this.identity() || value.kind !== "dm" ||
+            value.id !== binding.id || value.botId !== binding.botId || value.state !== "revoked")
+          throw new BotError("CONFLICT", "未能确认原招乎私聊已解除，请刷新连接。")
+        return this.register(value, principal)
+      }).finally(() => this.revokingPersonal.delete(key))
+    this.revokingPersonal.set(key, operation)
+    return operation
+  }
   private async register(binding: BotImBinding, principal: string): Promise<BotImBinding> {
     const host = this.getHost()
     host.getBot(binding.botId)
@@ -195,7 +212,7 @@ export class BotImChannelService {
             current.conversationKey !== binding.conversationKey
           )
             throw new BotError("CONFLICT", "群授权已变化，请刷新。")
-          host.threadContexts.activate(
+          host.activateImGroup(
             bot,
             route.id,
             channelKey,
@@ -210,6 +227,16 @@ export class BotImChannelService {
         else commit()
       } else {
         install()
+      }
+      // The group only replaces this Bot's personal channel after local activation.
+      // Reconciliation repeats cleanup on retry, including a DM proof consumed out of order.
+      if ((binding.kind === "dm" || intention?.target.mode === "connect_current") &&
+          host.getBot(binding.botId).threadContext?.mode === "connect_current") {
+        const dm = binding.kind === "dm" ? route : host.imGateway.personalGrant(binding.botId)
+        if (dm && dm.realm === this.realm && dm.principal === principal) {
+          const result = await this.retirePersonal(dm)
+          if (binding.kind === "dm") return result
+        }
       }
       host.setImOnline(binding.botId, route.id, true)
     } else if (binding.state === "revoked") {
@@ -300,6 +327,8 @@ export class BotImChannelService {
         throw new Error("连接已变化，请刷新绑定")
     }
     const host = this.getHost()
+    if (kind === "dm" && bot.threadContext?.mode === "connect_current")
+      throw new BotError("CONFLICT", "当前对话已接到招乎群，请先将该群切换为独立群聊。")
     const key = botImScopeId(this.realm, principal, operationId)
     let commandLabel = bot.name.slice(0, 100)
     if (kind === "group") {
@@ -307,6 +336,11 @@ export class BotImChannelService {
       const saved = host.threadContexts.saved(key, bot.id, choice)
       if (saved?.command) commandLabel = saved.command.label
       if (!saved) {
+        if (choice.mode === "connect_current") {
+          const dm = host.imGateway.personalGrant(bot.id)
+          if (dm && (dm.realm !== this.realm || dm.principal !== principal))
+            throw new BotError("CONFLICT", "请使用已接入此 Bot 的招乎账号进行切换。")
+        }
         if (choice.mode === "copy_private_history") await host.preparePrivateHistory(bot)
         if (choice.mode === "reuse_bot_thread")
           throw new BotError("INVALID_INPUT", "新版接群使用独立对话，请重新选择群聊的开始方式。")
@@ -318,7 +352,7 @@ export class BotImChannelService {
         const capture = (watermark?: string) => {
           if (epoch !== this.epoch || principal !== this.identity())
             throw new BotError("CONFLICT", "登录身份已变化，请重试。")
-          if (choice.mode === "reconnect") host.threadContexts.assertIdle(bot.id, threadId, true)
+          if (choice.mode === "reconnect" || choice.mode === "connect_current") host.threadContexts.assertIdle(bot.id, threadId, true)
           const current = host.getBot(bot.id)
           if (current.archived || current.deleting) throw new BotError("CONFLICT", "请先恢复 Bot。")
           return host.threadContexts.reserve(key, current, choice, watermark, prev, {
@@ -326,7 +360,7 @@ export class BotImChannelService {
             label: bot.name.slice(0, 100)
           }, "workIds" in choice ? () => host.groupChatCopy(current, choice) : undefined)
         }
-        if (choice.mode !== "reconnect") capture()
+        if (choice.mode !== "reconnect" && choice.mode !== "connect_current") capture()
         else await host.withContextTransition(bot, threadId, capture, true)
       }
       if ("workIds" in choice || (choice.mode === "independent" && choice.includeWorkspaceFiles)) {
@@ -570,6 +604,10 @@ export class BotImChannelService {
         })
         return
       }
+    }
+    if (payload.route.kind === "dm" && host.getBot(payload.route.botId).threadContext?.mode === "connect_current") {
+      await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
+      return
     }
     const interactionReply = /^\/(?:回答|批准|拒绝|门禁批准|门禁拒绝|文字模式|停止托管运行|在当前会话继续托管|开启新会话继续托管)(?:\s|$)/u.test(wire.message.text.trim())
     if (!receipt.taskId && receipt.state === "received" && !interactionReply) {

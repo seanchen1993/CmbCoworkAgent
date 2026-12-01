@@ -1,11 +1,11 @@
 import { useId, useState } from "react"
 import { ChevronDown } from "lucide-react"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import type { BotGroupContextSelection } from "../../../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupContextSelection } from "../../../../shared/bots/im-channel"
 import { BotGroupImportWorkPicker } from "./BotGroupImportWorkPicker"
 
 export type GroupStartDraft = {
-  start: "blank" | "import"
+  start: "blank" | "import" | "current"
   includeHistory: boolean
   includeWorkspaceFiles: boolean
   /** Undefined uses the recent private runs. An explicit empty list means no tasks. */
@@ -18,7 +18,7 @@ export function groupStartDraft(selection?: BotGroupContextSelection): GroupStar
   const workIds = "workIds" in selection ? selection.workIds : []
   const includeWorkspaceFiles = "includeWorkspaceFiles" in selection && !!selection.includeWorkspaceFiles
   return {
-    start: includeHistory || selection.mode === "copy_tasks" || includeWorkspaceFiles ? "import" : "blank",
+    start: selection.mode === "connect_current" ? "current" : includeHistory || selection.mode === "copy_tasks" || includeWorkspaceFiles ? "import" : "blank",
     includeHistory, workIds, includeWorkspaceFiles
   }
 }
@@ -38,7 +38,7 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
 }) {
   const id = useId()
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const shared = bot.threadContext?.mode === "reuse_bot_thread"
+  const shared = usesBotMainThread(bot.threadContext?.mode)
   const wasShared = bot.threadContext?.privateHistoryAfter !== undefined
   const importing = draft.start === "import"
   return (
@@ -100,6 +100,20 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
               includePrivateWorkspace={draft.includeWorkspaceFiles && !shared && !wasShared} legacyTaskRetry={legacyTaskRetry} />}
           </div>
         </div>}
+        <div className="bot-im-start-row">
+          <label className="bot-im-start-choice">
+            <input type="radio" name={id} value="current" checked={draft.start === "current"}
+              disabled={shared || wasShared} aria-labelledby={id + "-current"} aria-describedby={id + "-current-note"}
+              onChange={() => onChange({ ...draft, start: "current" })} />
+            <span>
+              <strong id={id + "-current"}>将群接到当前 Bot 对话</strong>
+              <span id={id + "-current-note"}>{shared || wasShared ? "这段对话已有群聊记录，可为新群另开对话。" :
+                "群成员可以接着之前的聊天和任务提问。你在 App 发的新消息和 Bot 的回复都会发到这个群。"}
+              </span>
+              {draft.start === "current" && <span>接入成功后，原招乎私聊连接会解除。</span>}
+            </span>
+          </label>
+        </div>
       </div>
     </fieldset>
   )

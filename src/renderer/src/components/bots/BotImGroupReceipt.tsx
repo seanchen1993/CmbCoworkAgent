@@ -61,6 +61,7 @@ export function BotImGroupReceipt({
         {groupName && <div><dt>招乎群聊</dt><dd>{groupName}</dd></div>}
         <div><dt>群内 Bot</dt><dd>{botName}</dd></div>
         {ready && imported && <div><dt>{state === "active" ? "已带入" : "将带入"}</dt><dd>{imported}</dd></div>}
+        {ready && binding.contextMode === "connect_current" && <div><dt>对话方式</dt><dd>{state === "pending" ? "将接到当前 Bot 对话" : "已接到当前 Bot 对话"}</dd></div>}
         {ready && binding.contextMode === "reuse_bot_thread" && <div><dt>对话方式</dt><dd>与 App 主对话共享</dd></div>}
       </dl>
       {ready && binding.copiedWorkspaceFileCount === 0 && !binding.copiedWorkCount && (
@@ -80,7 +81,7 @@ export function BotImGroupReceipt({
         {state === "pending" && <button type="button" className="bot-im-connect-link bot-im-receipt-next"
           disabled={busy || refreshing} onClick={onRefresh}><RefreshCw size={14} aria-hidden="true" />刷新状态</button>}
         {canOpen && <button type="button" className="bot-im-connect-button bot-im-connect-primary bot-im-receipt-next"
-          disabled={busy} onClick={onOpen}>打开群对话 <ArrowUpRight size={15} aria-hidden="true" /></button>}
+          disabled={busy} onClick={onOpen}>{binding.contextMode === "connect_current" ? "打开 Bot 对话" : "打开群对话"} <ArrowUpRight size={15} aria-hidden="true" /></button>}
       </footer>
     </div>
   </>

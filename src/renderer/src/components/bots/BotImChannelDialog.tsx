@@ -11,7 +11,7 @@ import {
 } from "lucide-react"
 import "./bot-im-channel-dialog.css"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import type { BotGroupContextSelection, BotImBinding, BotImConversation, BotImReplacement } from "../../../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImConversation, type BotImReplacement } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { BotGroupChatStart, groupStartDraft } from "./BotGroupChatStart"
@@ -95,7 +95,7 @@ export function BotImChannelDialog({
   const [switchNotice, setSwitchNotice] = useState<string | null>(null)
   const [bindings, setBindings] = useState<BotImBinding[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
-  const [kind, setKind] = useState<"dm" | "group">(group ? "group" : "dm")
+  const [kind, setKind] = useState<"dm" | "group">(group || bot.threadContext?.mode === "connect_current" ? "group" : "dm")
   const [groupStart, setGroupStart] = useState(() => groupStartDraft())
   const [recentWorks, setRecentWorks] = useState<{ key: string; ids: string[] | null }>()
   const [followingGroupId, setFollowingGroupId] = useState<string | null>(savedReceipt)
@@ -271,7 +271,7 @@ export function BotImChannelDialog({
   }
   const createKey = groupKey ?? `bot-im-create:${client.hostId}:${status?.scope ?? "default"}:${bot.id}:${kind}`
   const importing = kind === "group" && groupStart.start === "import"
-  const shared = bot.threadContext?.mode === "reuse_bot_thread"
+  const shared = usesBotMainThread(bot.threadContext?.mode)
   const privateHistoryAfter = bot.threadContext?.privateHistoryAfter
   const includeHistory = importing && groupStart.includeHistory && !shared
   const includeWorkspaceFiles = importing && groupStart.includeWorkspaceFiles && !shared && privateHistoryAfter === undefined
@@ -378,7 +378,7 @@ export function BotImChannelDialog({
       const workspace = includeWorkspaceFiles ? { includeWorkspaceFiles: true as const } : {}
       const groupSelection: BotGroupContextSelection | undefined = restore
         ? { mode: "reconnect", previousBindingId: restore }
-        : operationKind !== "group" ? undefined : includeHistory || workIds.length
+        : operationKind !== "group" ? undefined : groupStart.start === "current" ? { mode: "connect_current" } : includeHistory || workIds.length
           ? { mode: includeHistory ? "copy_private_history" : "copy_tasks", workIds,
               ...(workIds.length ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
           : { mode: "independent", ...workspace }
@@ -460,6 +460,7 @@ export function BotImChannelDialog({
     if (retryOperation?.selection?.mode === "reconnect") createLabel = "重试接入原群"
     else if (retryOperation?.replace) createLabel = "重试换绑"
     else if (target) createLabel = "换绑并复制指令"
+    else if (groupStart.start === "current") createLabel = "确认并复制接入指令"
   }
   let groupInstruction = `复制后，用本人账号在目标群 ${zhaohuBotMention} 并发送指令。`
   if (status && !status.available) groupInstruction = status.connected
@@ -704,7 +705,7 @@ export function BotImChannelDialog({
                       name={`${formId}-kind`}
                       value={value}
                       checked={kind === value}
-                      disabled={busy}
+                      disabled={busy || (value === "dm" && bot.threadContext?.mode === "connect_current")}
                       onChange={() => {
                         closePreviousInstruction()
                         setKind(value)
@@ -902,7 +903,7 @@ export function BotImChannelDialog({
                           <p>{binding.copiedWorkCount !== undefined
                             ? (binding.state === "pending" ? "本次带入 " : "已带入 ") +
                               importSummary(binding.copiedPrivateHistory ?? true, binding.copiedWorkCount, false) + "。"
-                            : binding.contextMode === "reuse_bot_thread" ? "旧版共享对话" : "群专属对话"}</p>
+                            : binding.contextMode === "connect_current" ? "已接到当前 Bot 对话" : binding.contextMode === "reuse_bot_thread" ? "旧版共享对话" : "群专属对话"}</p>
                         )}
                         {binding.copiedWorkspaceFileCount !== undefined && (binding.copiedWorkspaceFileCount > 0 || !binding.copiedWorkCount) && !binding.localError &&
                           (binding.state === "pending" || binding.state === "active") && (

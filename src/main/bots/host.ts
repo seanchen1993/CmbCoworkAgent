@@ -96,7 +96,7 @@ import type { BackgroundCommandLifecycle } from "../agent/background-command-lif
 import type { UserInputRequest, UserInputResponse } from "../types"
 import { botProjectIds, parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
-import type { BotGroupContextSelection, BotImBinding } from "../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
 import { workTitleCandidates } from "./work-recall"
@@ -536,7 +536,7 @@ export class LocalBotHost {
     else if (
       task.origin.kind === "mock" ||
       (task.workId &&
-        task.threadContext?.mode !== "reuse_bot_thread" &&
+        !usesBotMainThread(task.threadContext?.mode) &&
         this.store.getWork(task.botId, task.workId).source)
     )
       throw new BotError("CONFLICT", "模拟来源证明缺失")
@@ -1645,6 +1645,10 @@ export class LocalBotHost {
     return this.store.telemetry
   }
   /** Invalidate the group read model when authenticated binding metadata changes. */
+  activateImGroup(...args: Parameters<BotStore["contexts"]["activate"]>): void {
+    this.requireRunning()
+    this.updateImState(() => this.threadContexts.activate(...args), { featureTargetsChanged: true })
+  }
   registerImBinding(realm: string, principal: string, binding: BotImBinding) {
     this.requireRunning()
     return this.updateImState(

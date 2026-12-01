@@ -779,6 +779,80 @@ describe("Bot conversation foundation", () => {
     expect(results).toEqual([["pay"],[],[]])
     expect(directory.projects).not.toHaveBeenCalled()
   })
+  it("switches a personal channel only on confirmation and forwards App and group turns on the original Bot thread", async () => {
+    let originalWorkId = ""
+    const f = setup(true, async (task, host) => {
+      if (task.message === "继续检查原任务") {
+        host.recordPreparedInput(task.id, task.id, task.message)
+        host.sendWork({ taskId: task.id, callId: "continue", key: "continue" }, originalWorkId, "复核原文件")
+      }
+      return { state: "completed", result: "reply:" + task.message }
+    })
+    const id = f.bot.id
+    const previous = await f.host.createWork({ botId: id, operationId: "existing-work", title: "检查文件", goal: "读原文件" })
+    originalWorkId = previous.work.id
+    await eventually(() => f.store.getTask(previous.task.id).state === "completed" &&
+      f.store.recentTasks().every(t => t.state === "completed"))
+    const dm = await f.binding("dm")
+    const other = await f.binding()
+    const selection = { mode: "connect_current" as const }
+    const pending = await f.service.create(id, "group", "attach-current", undefined, selection)
+    expect(f.remote.get(dm.id)?.state).toBe("active")
+    expect(f.store.getBot(id).threadContext?.groupScopeId).toBeUndefined()
+    const group = await f.active(pending, "支付研发群")
+    expect(group.localError).toBeUndefined()
+    expect(f.remote.get(dm.id)?.state).toBe("revoked")
+    const route = botImScopeId("realm", "owner", group.id)
+    expect(f.store.getBot(id)).toMatchObject({ threadId: f.bot.threadId,
+      threadContext: { mode: "connect_current", groupScopeId: route } })
+    expect(f.host.listWorks(id).items.map(item => item.id)).toContain(originalWorkId)
+    expect(f.host.getWork(id, originalWorkId).threadId).toBe(previous.work.threadId)
+    expect(() => f.host.send({ botId: id, requestId: "old-composer", message: "走旧私聊" })).toThrow(/群消息输入框/)
+    await expect(f.service.create(id, "dm", "new-dm")).rejects.toThrow(/招乎群/)
+    f.host.sendImConversation(id, route, "from-app", "本周安排")
+    f.host.sendImConversation(id, route, "from-app", "本周安排")
+    await eventually(() => f.client.submitReply.mock.calls.some(([r]) => r.message.content === "reply:本周安排"))
+    const posts = f.client.submitReply.mock.calls.map(([r]) => r).filter(r => r.conversationKey === group.conversationKey)
+    expect(posts.map(r => r.message.content)).toEqual(["来自 App 的消息\n---\n本周安排", "reply:本周安排"])
+    await f.service.receive(f.event(group, "from-group", "继续检查原任务"))
+    await eventually(() => f.calls.some(t => t.workId === originalWorkId && t.message === "复核原文件"))
+    for (const message of ["本周安排", "继续检查原任务"]) {
+      const task = f.calls.find(t => t.message === message)!
+      expect(task.threadId).toBe(f.bot.threadId)
+      expect(botMemoryContext(task)).toMatchObject({ groupId: route })
+    }
+    expect(f.calls.find(t => t.message === "复核原文件")?.mockSource?.bindingId).toBe(route)
+    expect(f.host.imConversationHistory(id, botImScopeId("realm", "owner", other.id)).items).toEqual([])
+    await expect(f.service.create(id, "group", "another-current", undefined, selection)).rejects.toThrow()
+    expect(f.errors).toEqual([])
+  })
+  it("reconnects only the original group with its stable task audience", async () => {
+    const f = setup(false), id = f.bot.id
+    const routine = f.store.saveSchedule(id, { name: "私人例行", message: "私人提醒", frequency: "daily", runAtTime: "12:00", enabled: false }, null)
+    const pending = await f.service.create(id, "group", "new-direct", undefined, { mode: "connect_current" })
+    const original = await f.active(pending, "原群")
+    expect(original.localError).toBeUndefined()
+    expect(f.store.getWork(id, routine.workId!).audienceKey).toBe("desktop")
+    const scope = f.host.getBot(id).threadContext!.groupScopeId
+    await f.service.revoke(id, original.id, original.version)
+    expect(() => f.host.sendImConversation(id, scope!, "offline", "离线时发送")).toThrow()
+    const reconnect = { mode: "reconnect" as const, previousBindingId: original.id }
+    const wrong = await f.service.create(id, "group", "wrong-group", undefined, reconnect)
+    expect((await f.active(wrong, "别群")).localError).toMatch(/其他群/)
+    const right = await f.service.create(id, "group", "same-group", undefined, reconnect)
+    expect((await f.active(right, "原群")).localError).toBeUndefined()
+    expect(f.host.getBot(id).threadContext).toMatchObject({ threadId: f.bot.threadId, groupScopeId: scope, connected: true })
+    f.host.sendImConversation(id, botImScopeId("realm", "owner", right.id), "reconnected", "继续")
+  })
+  it("keeps the original personal binding when a direct group instruction goes stale", async () => {
+    const f = setup()
+    const dm = await f.binding("dm")
+    const pending = await f.service.create(f.bot.id, "group", "before-change", undefined, { mode: "connect_current" })
+    f.advance()
+    expect((await f.active(pending, "旧指令群")).localError).toMatch(/重新确认/)
+    expect(f.remote.get(dm.id)?.state).toBe("active")
+    expect(f.store.getBot(f.bot.id).threadContext?.mode).toBeUndefined()
+  })
   it("holds new inputs on legacy sharing, then runs App/DM separately from the group and returns each reply to its origin", async () => {
     let running = 0, peak = 0
     let release!: () => void

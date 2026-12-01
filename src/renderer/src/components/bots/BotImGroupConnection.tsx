@@ -40,7 +40,7 @@ export function BotImGroupConnection({
   const legacy = group.contextMode === "reuse_bot_thread"
   const botAvailable = !bot.archived && !bot.deleting
   if (!botAvailable && revoked && !needsSettings) message = "已有聊天和任务保留在这里。恢复 Bot 后，可以重新接入原群。"
-  const canSeparate = legacy && botAvailable && onSeparate && status?.available && binding
+  const canSeparate = (legacy || group.contextMode === "connect_current") && botAvailable && onSeparate && status?.available && binding
   const canReconnect = revoked && !legacy && botAvailable && status?.available && binding?.state === "revoked" && !waitingReceipt
   const canDisconnect = !revoked && status?.available && binding?.state === "active"
   const confirming = canDisconnect && confirmVersion === binding.version
@@ -62,6 +62,7 @@ export function BotImGroupConnection({
       </div>
     </div>
     <p>{message}</p>
+    {group.contextMode === "connect_current" && <p>本群已接到「{bot.name}」的主对话。在 App 里给它发消息，本群也能收到。</p>}
     {legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
     {needsSettings && onSettings && <button type="button" className="bot-im-connect-button bot-im-connect-primary"
       onClick={onSettings}>{wrongAccount || status.connected ? "查看招乎设置" : "去连接招乎"} <ArrowRight size={14} aria-hidden="true" /></button>}

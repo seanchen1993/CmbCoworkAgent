@@ -1,3 +1,4 @@
+import { usesBotMainThread } from "../../shared/bots/im-channel"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { GROUP_IMPORT_RECENT_WORK, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
@@ -1070,7 +1071,7 @@ export class BotStore {
       [workId]
     )[0]
     if (!row) throw new BotError("NOT_FOUND", "工作活动目标不存在")
-    const shared = row.mode === "reuse_bot_thread"
+    const shared = usesBotMainThread(row.mode)
     const source = shared
       ? requestSource
       : row.source_json == null
@@ -2129,7 +2130,7 @@ export class BotStore {
     return { summary: (work.resultConclusion?.summary ?? packet.summary).slice(0, 400), files, fileCount: packet.attachments.length }
   }
   recentWorksForGroupImport(bot: BotDefinition): string[] {
-    if (bot.threadContext?.mode === "reuse_bot_thread") return []
+    if (usesBotMainThread(bot.threadContext?.mode)) return []
     const since = this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY
     return this.rows(`SELECT w.id FROM bot_work_items w
       WHERE w.bot_id=? AND w.parent_thread_id=? AND w.last_run_at>=? AND w.audience_key='desktop' AND w.detached=0
@@ -4426,7 +4427,7 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务会话正在关联或已解除，不能发送；请返回原对话核对。")
       // A shared task can be continued from the owner's App. Its original group grant
       // is only a reply destination for requests actually admitted from that group.
-      if (targetWork?.threadContext?.mode !== "reuse_bot_thread")
+      if (!usesBotMainThread(targetWork?.threadContext?.mode))
         mockSource = mockSource ?? targetWork?.source
       const explicitSkill = input.explicitSkill
       if (explicitSkill && (origin.kind !== "user" || mockSource ||
@@ -4610,6 +4611,10 @@ export class BotStore {
       const context = work
         ? work.threadContext
         : this.contexts.forNewTask(bot.id, String(createdThread.thread_id), String(createdThread.thread_id))
+      if (!work && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock") &&
+          (mockSource?.transport !== "im" || mockSource.personal ||
+            this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
+        throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
       if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
         throw new BotError("CONFLICT", "请先在 Bot 主对话点击「切换为独立群聊」，再继续聊天。")
       if (
@@ -10706,7 +10711,7 @@ export class BotStore {
     if (!this.im.get(target.id, groupId).online)
       throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
     const group = this.desktopWorkGroup(target.id, groupId)
-    if (direct && group.threadId === target.threadId)
+    if (direct && group.threadId === target.threadId && target.threadContext?.mode !== "connect_current")
       throw new BotError("CONFLICT", "请先在群接入设置里切换为独立群聊。")
     const id = randomUUID()
     const source = parseBotChannelSource({

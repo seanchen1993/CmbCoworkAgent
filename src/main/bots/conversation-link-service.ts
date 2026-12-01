@@ -26,7 +26,7 @@ import { isExternallyManagedThreadRunBusy } from "../services/thread-external-ru
 import { imRemoteGrantStore } from "../services/im/remote-grant-store"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { verifyWorkConversationThread, verifyWorkThreadMetadata, verifyUnexposedWorkUnlinkThread } from "./conversation-link-authority"
-import { isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
 import { assertBotNonTeamConversation } from "../../shared/bots/team-policy"
 import { inheritBotWorkModelRouting } from "../../shared/bots/model-policy"
 import { botHistoryHidesTitle, protectedBotHistoryTitle } from "./history-input-projection"
@@ -219,7 +219,7 @@ function bindMetadata(work: BotWorkItem, metadata: Record<string, unknown>) {
     botId: work.botId,
     botHostId: "local",
     botWorkId: work.id,
-    botAudienceKey: work.audienceKey,
+    botAudienceKey: nativeBotWorkAudience(work),
     ...(work.source?.transport === "im" ? { botMockTransport: "im" } : {}),
     botLocalConversation: true,
     botWorkOrigin: work.conversation!.origin

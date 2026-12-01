@@ -1,3 +1,4 @@
+import { usesBotMainThread } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
 import { storedProjectIds } from "./thread-context"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -161,14 +162,23 @@ export class BotImGatewayStore {
   }
   /** Capture only a binding already linked when this local turn was accepted. No history backfill. */
   personalBinding(botId: string, acceptedAt: number): StoredBotImBinding | null {
+    return this.findPersonalBinding(botId, acceptedAt, false)
+  }
+  /** Management still needs the old remote grant while a channel switch is settling. */
+  personalGrant(botId: string): StoredBotImBinding | null {
+    return this.findPersonalBinding(botId, Date.now(), true)
+  }
+  private findPersonalBinding(botId: string, acceptedAt: number, management: boolean): StoredBotImBinding | null {
     const rows = this.rows(
       `SELECT r.id FROM bot_im_personal_links l JOIN bot_im_routes r ON r.id=l.binding_id
       JOIN bot_im_bindings b ON b.id=r.id AND b.revoked=0
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
       WHERE l.bot_id=? AND l.activated_at<=? AND json_extract(r.binding_json,'$.kind')='dm'
       AND json_extract(r.binding_json,'$.state')='active'
+      AND (? OR NOT EXISTS(SELECT 1 FROM bot_thread_contexts ctx JOIN bots owner ON owner.thread_id=ctx.thread_id
+        WHERE owner.id=r.bot_id AND ctx.mode='connect_current'))
       AND b.grant_version=json_extract(r.binding_json,'$.version') LIMIT 2`,
-      [botId, acceptedAt]
+      [botId, acceptedAt, Number(management)]
     )
     // A transient conflicting route must never fan private messages out to multiple destinations.
     return rows.length === 1 ? this.binding(String(rows[0].id)) : null
@@ -179,6 +189,8 @@ export class BotImGatewayStore {
       JOIN bot_im_routes r ON r.id=l.binding_id JOIN bot_im_bindings b ON b.id=r.id
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
       WHERE b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
+      AND NOT EXISTS(SELECT 1 FROM bot_thread_contexts ctx JOIN bots owner ON owner.thread_id=ctx.thread_id
+        WHERE owner.id=r.bot_id AND ctx.mode='connect_current')
       GROUP BY r.bot_id HAVING COUNT(*)=1`
     ).map((row) => ({ botId: String(row.bot_id), connected: Boolean(row.online) }))
   }
@@ -199,7 +211,7 @@ export class BotImGatewayStore {
       id: String(row.id),
       botId: String(row.bot_id),
       bindingId: String(row.binding_id),
-      ...(row.mode === "independent" || row.mode === "reuse_bot_thread" ? { contextMode: row.mode, groupScopeId:String(row.scope_id), projectId: row.project_id == null ? null : String(row.project_id), projectIds: storedProjectIds(row) } : {}),
+      ...(row.mode === "independent" || usesBotMainThread(row.mode) ? { contextMode: row.mode, groupScopeId:String(row.scope_id), projectId: row.project_id == null ? null : String(row.project_id), projectIds: storedProjectIds(row) } : {}),
       ...(row.thread_id ? { threadId: String(row.thread_id) } : {}),
       title: String(row.title || "招乎群聊"),
       state: row.revoked ? "revoked" : "active",

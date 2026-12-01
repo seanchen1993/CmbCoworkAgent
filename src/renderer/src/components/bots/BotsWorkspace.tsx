@@ -3028,8 +3028,10 @@ function BotWorkspaceForHost({ client }: { client: BotClient }) {
               const group = snapshot?.imConversations?.find(matches) ??
                 (await client.snapshot()).imConversations?.find(matches)
               if (!group) throw new Error("群对话正在同步，请稍后再打开。")
+              retry()
               closeNewChat()
-              updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], group.botId, group.id))
+              const groupView = group.contextMode === "connect_current" ? undefined : group.id
+              updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], group.botId, groupView))
             }}
             onClose={() => setImEntry(null)}
             onOpenMain={() =>

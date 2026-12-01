@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { BotError, type BotDefinition } from "../../shared/bots/contracts"
-import type { BotGroupContextSelection, BotThreadContext } from "../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupContextSelection, type BotThreadContext } from "../../shared/bots/im-channel"
 import type { BotContextProject } from "./context-project"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 
@@ -75,7 +75,7 @@ export function readBotThreadContext(
   return item
 }
 function mode(value: unknown): Mode {
-  if (value !== "independent" && value !== "reuse_bot_thread")
+  if (value !== "independent" && !usesBotMainThread(value))
     conflict("无法识别已保存的群上下文，请检查接入设置。")
   return value
 }
@@ -123,7 +123,7 @@ export class BotThreadContexts {
     this.atomic(() => {
       const old = this.forBinding(bot.id, bindingId)
       if (old?.mode === "independent") return
-      if (old?.mode !== "reuse_bot_thread" || old.threadId !== bot.threadId || !old.groupScopeId)
+      if (!old || !usesBotMainThread(old.mode) || old.threadId !== bot.threadId || !old.groupScopeId)
         conflict("找不到这个 Bot 的旧版共享群。")
       this.assertIdle(bot.id, bot.threadId, true)
       const newThread = "bot-im-" + randomUUID()
@@ -149,7 +149,7 @@ export class BotThreadContexts {
   }
   wasShared(botId: string, threadId: string) {
     return !!this.rows(`SELECT 1 FROM bot_group_context_intents WHERE ready=1 AND bot_id=?
-      AND json_extract(target,'$.threadId')=? AND json_extract(target,'$.mode')='reuse_bot_thread' LIMIT 1`,
+      AND json_extract(target,'$.threadId')=? AND json_extract(target,'$.mode') IN ('reuse_bot_thread','connect_current') LIMIT 1`,
       [botId, threadId]).length
   }
   get(botId: string, threadId: string): BotThreadContext | undefined {
@@ -347,12 +347,14 @@ export class BotThreadContexts {
       const existing = this.saved(key, bot.id, selection)
       if (existing) return existing
       const prior = previousId ? this.prior(bot.id, previousId) : undefined
-      if (prior && prior.threadId === bot.threadId) conflict("请先将旧版共享群切换为独立群聊，再重新接入。")
+      if (prior && prior.threadId === bot.threadId && bot.threadContext?.mode !== "connect_current") conflict("请先将旧版共享群切换为独立群聊，再重新接入。")
       const threadId = prior?.threadId ??
-        (selection.mode === "reuse_bot_thread" ? bot.threadId : "bot-im-" + randomUUID())
+        (usesBotMainThread(selection.mode) ? bot.threadId : "bot-im-" + randomUUID())
       const current = this.get(bot.id, threadId)
+      if (selection.mode === "connect_current" && (current?.groupScopeId || current?.privateHistoryAfter !== undefined))
+        conflict("这段对话已有其他群的聊天记录，请选择群专属对话，或重新接入原群。")
       const includeWorkspace = "includeWorkspaceFiles" in selection && selection.includeWorkspaceFiles === true
-      if (includeWorkspace && (bot.threadContext?.mode === "reuse_bot_thread" || bot.threadContext?.privateHistoryAfter !== undefined || this.wasShared(bot.id, bot.threadId)))
+      if (includeWorkspace && (usesBotMainThread(bot.threadContext?.mode) || bot.threadContext?.privateHistoryAfter !== undefined || this.wasShared(bot.id, bot.threadId)))
         conflict("这个工作空间曾与旧群共用，请在群里单独添加需要的文件。")
       let preparingFiles = includeWorkspace
       if (selection.mode === "copy_private_history" || selection.mode === "copy_tasks") {
@@ -377,7 +379,7 @@ export class BotThreadContexts {
         threadId,
         mode: prior
           ? (current?.mode ?? "independent")
-          : selection.mode === "reuse_bot_thread"
+          : usesBotMainThread(selection.mode)
             ? selection.mode
             : "independent",
         projectId: current?.projectId ?? null,
@@ -515,9 +517,9 @@ export class BotThreadContexts {
       if (t.preparingFiles) conflict("文件副本还在准备，请稍后重试。")
       if ((ctx?.revision ?? 0) !== t.revision || t.watermark !== watermark)
         conflict("确认后会话内容或项目已变化，请解除此接入并重新确认。")
-      if (t.mode === "reuse_bot_thread" && (bot.threadId !== t.threadId || !watermark))
+      if (usesBotMainThread(t.mode) && (bot.threadId !== t.threadId || !watermark))
         conflict("原 Bot 对话身份已变化，请重新确认。")
-      if (t.mode === "reuse_bot_thread" && JSON.stringify(ctx?.projectIds ?? []) !==
+      if (usesBotMainThread(t.mode) && JSON.stringify(ctx?.projectIds ?? []) !==
         JSON.stringify(t.projectIds ?? (t.projectId ? [t.projectId] : [])))
         conflict("确认后主对话的关联项目已变化，请重新确认。")
       const prior = this.rows("SELECT group_key FROM bot_thread_contexts WHERE thread_id=?", [
@@ -536,7 +538,7 @@ export class BotThreadContexts {
         ).length
       )
         conflict("原对话已有有效群接入，请先解除原接入。")
-      if (t.mode === "reuse_bot_thread" || t.expectedGroup)
+      if (usesBotMainThread(t.mode) || t.expectedGroup)
         this.assertIdle(bot.id, t.threadId, true)
       importRoute()
       const legacy = t.expectedGroup
@@ -562,6 +564,23 @@ export class BotThreadContexts {
         ]
       )
       this.db.run("UPDATE bot_group_context_intents SET ready=1 WHERE binding_id=?", [bindingId])
+      this.db.run("UPDATE bot_meta SET revision=revision+1 WHERE id=1")
+      if (t.mode === "connect_current" && !t.expectedGroup) {
+        const active = this.get(bot.id, t.threadId)!
+        // Keep existing task IDs, native threads, project pins and directories. Only tasks
+        // owned by this conversation enter its group audience. Routine targets keep their
+        // original audience; delayed results retain their original request proof.
+        this.db.run(`UPDATE bot_work_items SET audience_key=?,version=version+1,
+          workspace_json=CASE WHEN json_extract(workspace_json,'$.kind') IN ('directory','project')
+            THEN json_set(workspace_json,'$.originalGroupTaskDirectory',json('true')) ELSE workspace_json END,
+          thread_context_json=json_set(COALESCE(thread_context_json,'{}'),'$.threadId',thread_id,
+            '$.projectId',COALESCE(json_extract(thread_context_json,'$.projectId'),json_extract(workspace_json,'$.projectId')),
+            '$.revision',?,'$.mode','connect_current','$.groupScopeId',?,'$.groupLabel',?,'$.nativeConversationId',?,'$.nativeWorkAudience','desktop')
+          WHERE bot_id=? AND parent_thread_id=? AND audience_key='desktop' AND source_json IS NULL AND detached=0
+            AND id NOT IN (SELECT json_extract(payload,'$.workId') FROM bot_schedules WHERE bot_id=?
+              AND json_extract(payload,'$.dedicatedWork')=1 AND json_type(payload,'$.workId')='text')`,
+          ["im:" + scope, active.revision, scope, label, active.nativeConversationId!, bot.id, t.threadId, bot.id])
+      }
       if (t.copiedWorkCount !== undefined || t.copiedWorkspaceFileCount !== undefined) {
         const row = this.rows("SELECT works FROM bot_group_pending_works WHERE thread_id=?", [t.threadId])[0]
         if (!row) conflict("此指令的私聊副本已过期，请生成新指令。")

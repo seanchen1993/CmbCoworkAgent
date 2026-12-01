@@ -1,3 +1,4 @@
+import { usesBotMainThread } from "../../../../shared/bots/im-channel"
 import { useEffect, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Search } from "lucide-react"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
@@ -85,7 +86,7 @@ export function BotGroupImportWorkPicker({
     : []
   const hasNext = selectedView ? (pageIndex + 1) * selectedPageSize < selected.length : Boolean(current?.next)
   let presetHint = ""
-  if (bot.threadContext?.mode !== "reuse_bot_thread") {
+  if (!usesBotMainThread(bot.threadContext?.mode)) {
     if (!works.recentForGroupImport) presetHint = "当前可手动勾选任务。更新并重启 App 后可自动勾选最近任务。"
     else if (noRecentRuns) presetHint = `近 ${GROUP_IMPORT_RECENT_WORK.days} 天没有运行过的私聊任务，可手动勾选。`
     else presetHint = `近 ${GROUP_IMPORT_RECENT_WORK.days} 天运行过的任务默认选最近 ${GROUP_IMPORT_RECENT_WORK.limit} 项。`

@@ -1,10 +1,10 @@
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery, botPublicationLease } from "./work-result-settlement"
-import { matchesBotWorkAudience } from "../../shared/bots/work"
+import { nativeBotWorkAudience, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
-import { botImCardRoute } from "../../shared/bots/im-channel"
+import { usesBotMainThread, botImCardRoute } from "../../shared/bots/im-channel"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { botInteractionRoutes } from "../services/im/bot-interaction-route"
@@ -289,7 +289,7 @@ function nativeChannelSource(
 ) {
   const ctx = task?.threadContext
   if (ctx?.groupScopeId && !work) {
-    if (ctx.mode === "reuse_bot_thread") return undefined
+    if (usesBotMainThread(ctx.mode)) return undefined
     if (ctx.mode !== "independent" || !ctx.nativeConversationId)
       throw new BotError("CONFLICT", "群会话范围不完整，请重新打开接入设置。")
     return {
@@ -319,7 +319,7 @@ export function prepareBotThread(
   // never to persistent thread metadata (which would disable the desktop entrance).
   const source = nativeChannelSource(task,work,mock)
   const mainContext = !work ? task?.threadContext ?? (threadId === bot.threadId ? bot.threadContext : undefined) : undefined
-  const shared = mainContext?.mode === "reuse_bot_thread" ? mainContext : undefined
+  const shared = usesBotMainThread(mainContext?.mode) ? mainContext : undefined
   if (work?.conversation) {
     if (work.threadId !== threadId || work.botId !== bot.id)
       throw new BotError("CONFLICT", "Bot 会话身份不一致，已停止执行")
@@ -333,7 +333,7 @@ export function prepareBotThread(
     botDirectory(
       join(getCmbCoworkAgentDataRoot(), "bots"),
       "workspaces",
-      shared ? bot.id : work?.threadContext?.groupScopeId ? `mock-${work.threadContext.groupScopeId}` : source ? `mock-${source.bindingId}` : groupId ? `group-${groupId}` : bot.id
+      shared || work?.threadContext?.nativeWorkAudience === "desktop" ? bot.id : work?.threadContext?.groupScopeId ? `mock-${work.threadContext.groupScopeId}` : source ? `mock-${source.bindingId}` : groupId ? `group-${groupId}` : bot.id
     )
   // Model selection must also work without mounting the workbench ModelSwitcher.
   // Keep the Bot binding null: a default-following Bot follows later configuration changes.
@@ -365,7 +365,7 @@ export function prepareBotThread(
       (work &&
         (work.threadId !== threadId ||
           work.botId !== bot.id ||
-          metadata.botAudienceKey !== work.audienceKey ||
+          metadata.botAudienceKey !== nativeBotWorkAudience(work) ||
           metadata.workspacePath !== workspacePath))
     )
       throw new Error("Bot 会话身份不一致，已停止执行")
@@ -401,7 +401,7 @@ export function prepareBotThread(
       throw new Error("工作会话记录缺失，已停止以避免丢失历史")
     createThread(threadId, {
       title: work?.title ?? bot.name,
-      ...(work ? { botWorkId: work.id, botAudienceKey: work.audienceKey } : {}),
+      ...(work ? { botWorkId: work.id, botAudienceKey: nativeBotWorkAudience(work) } : {}),
       ...(source
         ? {
             botMockBindingId: source.bindingId,
@@ -2263,7 +2263,7 @@ export function createLocalBotRunPort(
                     (!nativeSource || (botMockMetadataSafe(resolved.metadata) &&
                         resolved.metadata.botMockGrantVersion === nativeSource.grantVersion &&
                         resolved.metadata.botMockConversationId === nativeSource.conversationId)) &&
-                    (!work || resolved.metadata.botAudienceKey === work.audienceKey) &&
+                    (!work || resolved.metadata.botAudienceKey === nativeBotWorkAudience(work)) &&
                     resolved.workspacePath === workspacePath
                     ? null
                     : "Bot 工作目录或会话已改变，请重新打开后重试。"

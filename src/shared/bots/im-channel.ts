@@ -16,9 +16,16 @@ export interface BotThreadContext {
   incarnation?: string
   /** Earlier legacy history contains both private and group messages. */
   privateHistoryAfter?: number
-  mode?: "independent" | "reuse_bot_thread"
+  /** The native task predates the channel switch and retains its original metadata. */
+  nativeWorkAudience?: "desktop"
+  mode?: "independent" | "reuse_bot_thread" | "connect_current"
 }
+export function usesBotMainThread(mode: unknown): mode is "connect_current" | "reuse_bot_thread" {
+  return mode === "connect_current" || mode === "reuse_bot_thread"
+}
+
 export type BotGroupContextSelection =
+  | { mode: "connect_current" }
   // projectId is retained only to recognize a retry of an older binding command.
   | { mode: "independent"; projectId?: string | null; includeWorkspaceFiles?: true }
   | {
@@ -74,7 +81,7 @@ export interface BotImBinding {
   peerLabel?: string
   /** App-only import failure; never part of the gateway protocol. */
   localError?: string
-  contextMode?: "independent" | "reuse_bot_thread"
+  contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
   projectId?: string | null
   /** Older imports with a work count always included private history. */
   copiedPrivateHistory?: boolean
@@ -110,7 +117,7 @@ export interface BotImConversation {
   groupScopeId?: string
   /** Native execution thread after the local route becomes ready. */
   threadId?: string
-  contextMode?: "independent" | "reuse_bot_thread"
+  contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
   projectId?: string | null
   projectIds?: string[]
   title: string

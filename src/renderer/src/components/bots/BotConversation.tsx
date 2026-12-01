@@ -35,6 +35,7 @@ import { BotSkillTargetDialog } from "./BotSkillTargetDialog"
 import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
+import { ImGroupComposer } from "./ImGroupComposer"
 import { BotContextBanner } from "./BotContextProject"
 
 export function BotConversation({
@@ -93,6 +94,9 @@ export function BotConversation({
           description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
     ]
   }, [groups, imGroups, bots, bot.hostId, bot.id])
+  const directGroup = !work && bot.threadContext?.mode === "connect_current"
+  const destination = directGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
+    group.contextMode === "connect_current" && group.state === "active") : undefined
   const threadId = work?.threadId ?? bot.threadId
   const source = work?.source
   const schedulesReadOnly = Boolean(bot.archived || bot.deleting || (
@@ -617,7 +621,11 @@ export function BotConversation({
           <ChatContainer
             threadId={threadId}
             surface="bot"
-            managedTurn={managedTurn}
+            allowUserInputInReadOnly={directGroup}
+            managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
+              composerHeader: destination && !bot.archived && !bot.deleting
+                ? <ImGroupComposer client={client} conversation={destination} />
+                : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
               {!work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">这里的讨论也会用于回答群成员，本次回复在 App 查看。</div>}
               {queued.length > 0 && (
@@ -642,7 +650,7 @@ export function BotConversation({
               )}
             </>}
             readOnlyReason={
-              bot.archived
+              directGroup ? "当前消息会发到招乎群。" : bot.archived
                 ? "Bot 已归档，恢复后可以继续对话。"
                 : work?.state === "completed"
                   ? "任务已完成。打开任务菜单，选择「继续处理」。"

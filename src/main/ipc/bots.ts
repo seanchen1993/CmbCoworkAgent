@@ -490,6 +490,8 @@ export function registerBotHandlers(
           ...(selection.includeTaskWorkspaces ? { includeTaskWorkspaces: true as const } : {}),
           ...(selection.useOriginalTaskWorkspaces ? { useOriginalTaskWorkspaces: true as const } : {}), ...workspace }
       }
+      else if (selection.mode === "connect_current" && Object.keys(selection).length === 1)
+        choice = { mode: "connect_current" }
       else if (selection.mode === "reconnect" && Object.keys(selection).length === 2)
         choice = {mode:selection.mode, previousBindingId:botImExternalId(selection.previousBindingId)}
       else throw new BotError("INVALID_INPUT","群上下文选择无效")

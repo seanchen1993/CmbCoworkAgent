@@ -218,7 +218,8 @@ async function main() {
       const alreadyCalled = sinceUser.some(m => m.tool_calls?.length)
       const resultTurn = /<bot_runtime_context event="task_result/.test(last)
       let call
-      if (resultTurn && last.includes(successMarker)) reply = successMarker
+      if (process.env.BOT_GROUP_DIRECT_CASE === "1" && (last.includes(workerRequest) || resultTurn && last.includes("续办了原清单。"))) reply = "续办了原清单。"
+      else if (resultTurn && last.includes(successMarker)) reply = successMarker
       else if (copiedCodeTask && last.includes(continueRequest) && toolNames.includes("bot_work_send") && !alreadyCalled)
         call = { name: "bot_work_send", args: { requestKey: "resume-copy", workId: copiedCodeTask.id, message: workerRequest, finishTurn: true } }
       else if (last.includes(workerRequest) && !toolNames.includes("bot_work_create") && toolNames.includes("execute")) {
@@ -433,6 +434,51 @@ async function main() {
   console.log("主对话收到彩排约定")
   if (!(await appDetails.isVisible()))
     await page.getByRole("button", { name: "打开详情", exact: true }).click()
+  if (process.env.BOT_GROUP_DIRECT_CASE === "1") {
+    const title = "研发群 · 直连"
+    const original = await page.evaluate(async botId => (await window.api.bots.works.create({
+      botId, operationId: "original", title: "彩排清单", goal: "整理已有清单"
+    })).work, bot.id)
+    await idle()
+    const dialog = page.getByRole("dialog")
+    await appDetails.getByRole("button", { name: "招乎接入", exact: true }).click()
+    await dialog.getByRole("radio", { name: "招乎群聊", exact: true }).check()
+    await dialog.getByRole("radio", { name: "将群接到当前 Bot 对话" }).check()
+    await dialog.getByRole("button", { name: "确认并复制接入指令" }).click()
+    await dialog.getByRole("heading", { name: "在招乎群发送接入指令" }).waitFor()
+    const grant = bindings.get("demo-bind-1")
+    Object.assign(grant, { state: "active", conversationKey: "direct-group", peerLabel: title })
+    delete grant.instruction
+    const bound = await page.evaluate(async id => (await window.api.bots.im.list(id)).items[0], bot.id)
+    assert.equal(bound.localError, undefined)
+    assert.equal(bound.contextMode, "connect_current")
+    await dialog.getByRole("button", { name: "打开 Bot 对话" }).click()
+    await dialog.waitFor({ state: "hidden" })
+    await privateRow.click()
+    const input = page.getByRole("textbox", { name: "发到「" + title + "」", exact: true })
+    await input.fill(question)
+    await input.press("Enter")
+    await until(() => replies.some(r => r.message.content === timed), "原 Bot 对话的回复已送达群")
+    assert.deepEqual(replies.map(r => [r.conversationKey, r.message.content]),
+      [[grant.conversationKey, "来自 App 的消息\n---\n" + question], [grant.conversationKey, timed]])
+    await idle()
+    copiedCodeTask = original
+    askGroup(grant, "direct-continuation", 2, continueRequest)
+    await until(() => modelCalls.some(c => c.reply === "续办了原清单。"), "群成员续办同一项任务")
+    await until(() => replies.some(r => r.message.content.includes("续办了原清单。")), "任务结果回复原群")
+    await idle()
+    const state = await page.evaluate(async ({ botId, workId }) => ({
+      work: await window.api.bots.works.get(botId, workId),
+      bot: (await window.api.bots.snapshot()).bots.find(b => b.id === botId)
+    }), { botId: bot.id, workId: original.id })
+    assert.equal(state.bot.threadId, bot.threadId)
+    assert.equal(state.work.threadId, original.threadId)
+    assert.equal(state.work.threadContext.groupScopeId, state.bot.threadContext.groupScopeId)
+    assert.deepEqual(errors, [])
+    console.log("DIRECT PASS: original Bot entry, previous history, App echo, group reply and original task continuation")
+    await app.close()
+    return
+  }
   const originalWork = await page.evaluate(async (id) => {
     const routine = await window.api.bots.saveSchedule(
       id,
@@ -649,7 +695,7 @@ async function main() {
     receiptRows[i].usesOriginalTaskDirectory = copyTasks
     console.log("群接入完成", mode.group, mode.mode, "任务数", works.length)
   }
-  const askGroup = (b, eventId, seq, text) => {
+  function askGroup(b, eventId, seq, text) {
     sendFrame(peer, "BOT_EVENT", {
       event: {
         schemaVersion: 1,

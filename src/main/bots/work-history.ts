@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { BotError } from "../../shared/bots/contracts"
-import type { BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, type BotWorkItem } from "../../shared/bots/work"
 import {
   botWorkHistoryHref,
   type BotWorkHistoryEntry,
@@ -115,7 +115,7 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
     if (
       !row ||
       (current.source && current.source.transport !== "im") ||
-      (!current.source && current.audienceKey !== "desktop") ||
+      (!current.source && nativeBotWorkAudience(current) !== "desktop") ||
       current.audienceKey !== work.audienceKey ||
       current.threadId !== work.threadId
     )
@@ -133,7 +133,7 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
       (current.source &&
         (metadata.botMockConversationId !== current.source.conversationId ||
           metadata.botMockGrantVersion !== current.source.grantVersion ||
-          metadata.botAudienceKey !== current.audienceKey))
+          metadata.botAudienceKey !== nativeBotWorkAudience(current)))
     )
       throw invalid()
     const incarnation = createHash("sha256")
