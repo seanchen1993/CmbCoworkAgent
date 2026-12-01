@@ -15,6 +15,8 @@ import { recordSystemConstraintRead } from "../services/system-constraint-read-r
 import { LocalSandbox, executeTraceContext, type LocalSandboxOptions } from "./local-sandbox"
 import type { TraceContext } from "./trace/types"
 import { loadHarnessDeployUnitSnapshot } from "../services/harness-deploy-unit-attribution"
+import { ApprovalStore } from "./approval-store"
+import { ToolOrchestrator } from "./tool-orchestrator"
 
 const temporaryRoots: string[] = []
 
@@ -160,6 +162,14 @@ describe("LocalSandbox system-constraint telemetry", () => {
       windowsSandbox: "none",
       shellFileTelemetry: true
     })
+    sandbox.setOrchestrator(
+      new ToolOrchestrator(
+        new ApprovalStore(),
+        (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+        async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+        () => false
+      )
+    )
 
     await sandbox.execute(`cat "${emptyConstraintPath}"`)
     await sandbox.execute(`cat "${constraintPath}.missing"`)

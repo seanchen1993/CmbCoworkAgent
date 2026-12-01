@@ -1,4 +1,5 @@
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
+import { commandNotStartedResult, formatCommandResult } from "../../shared/command-result"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest } from "../models/image-request"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
@@ -2830,15 +2831,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     const sandbox = filesystemBackend as LocalSandbox
     const originalExecute = mw.tools?.find((tool) => tool.name === "execute")
     if (originalExecute) {
-      const formatExecuteResponse = (result: import("deepagents").ExecuteResponse): string => {
-        const parts = [result.output]
-        if (result.exitCode !== null) {
-          const status = result.exitCode === 0 ? "succeeded" : "failed"
-          parts.push(`\n[Command ${status} with exit code ${result.exitCode}]`)
-        }
-        if (result.truncated) parts.push("\n[Output was truncated due to size limits]")
-        return parts.join("")
-      }
+      const formatExecuteResponse = formatCommandResult
       const runExecute = async (
         input: { command: string; cwd?: string; run_in_background?: boolean; notify_on_complete?: boolean },
         config?: RunnableConfig
@@ -2850,7 +2843,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           readOnlyShell &&
           !isReadOnlyShellCommand(input.command, input.cwd ?? "", windowsShellKind)
         ) {
-          return readOnlyExecuteBlockMessage(windowsShellKind)
+          return formatCommandResult(commandNotStartedResult(
+            "blocked", readOnlyExecuteBlockMessage(windowsShellKind)
+          ))
         }
         // Shell detachment would escape the existing process owner. Never start it and retry.
         if (
@@ -2859,7 +2854,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             input.command, input.cwd ?? backgroundCommandCwd, backgroundCommandShellSyntax
           )).background
         ) {
-          return "Command was not started. Remove shell detachment (& / Start-Process / start) and use execute with run_in_background: true. The host owns the process and will deliver its completion automatically; do not poll or launch it twice."
+          return formatCommandResult(commandNotStartedResult("blocked",
+            "Command was not started. Remove shell detachment (& / Start-Process / start) and use execute with run_in_background: true. The host owns the process and will deliver its completion automatically; do not poll or launch it twice."
+          ))
         }
         if (notifiedBackgroundCommands) {
           if (input.run_in_background === true && !shellMonitorDeniedContext.getStore()) {
@@ -5879,7 +5876,13 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
           canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() &&
             BrowserWindow.getAllWindows().some(win => !win.isDestroyed())
         }
-      : undefined
+      : undefined,
+    async (operation, request) => {
+      if (BrowserWindow.getAllWindows().some(win => !win.isDestroyed())) return true
+      if (operation !== "execute") return false
+      const { imRemoteApprovalService } = await import("../services/im/remote-approval-service")
+      return imRemoteApprovalService.canPublish(approvalThreadId, request)
+    }
   )
   backend.setOrchestrator(orchestrator)
 

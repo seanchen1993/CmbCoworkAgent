@@ -126,7 +126,7 @@ describe("Git safety diagnostics", () => {
   })
 
   it.each(["printf ok", "git add -f .env"])(
-    "fails closed honestly at the shell nesting limit: %s",
+    "requires explicit review at the shell nesting limit: %s",
     (innerCommand) => {
       let command = innerCommand
       for (let depth = 0; depth < 6; depth += 1) {
@@ -135,12 +135,20 @@ describe("Git safety diagnostics", () => {
 
       const result = assessCommandSafety(command, CWD, { shellSyntax: "posix" })
 
-      expect(result.level).toBe("forbidden")
-      expect(result.reason).toContain("cannot verify Git operations safely")
+      expect(result).toMatchObject({
+        level: "needs_approval",
+        review: "once",
+        verification: "unknown"
+      })
     }
   )
 
   it.each([
+    { command: 'echo "$(git add -f .env)"', shellSyntax: "posix" as const },
+    { command: "echo `git add -f .env`", shellSyntax: "posix" as const },
+    { command: "cat <(git add -f .env)", shellSyntax: "posix" as const },
+    { command: 'Write-Output "$(git add -f .env)"', shellSyntax: "powershell" as const },
+    { command: "git diff $(git add -f .env)", shellSyntax: "posix" as const },
     { command: "git add -f .env", shellSyntax: "posix" as const },
     { command: "git stage --force .env", shellSyntax: "posix" as const },
     { command: "git add -Af .env", shellSyntax: "posix" as const },
@@ -199,11 +207,6 @@ describe("Git safety diagnostics", () => {
       command: 'python3 <<\'PY\'\ngetattr(__import__("os"), "system")("git add -f .env")\nPY',
       shellSyntax: "posix" as const
     },
-    { command: 'echo "$(git add -f .env)"', shellSyntax: "posix" as const },
-    { command: "echo `git add -f .env`", shellSyntax: "posix" as const },
-    { command: "cat <(git add -f .env)", shellSyntax: "posix" as const },
-    { command: 'Write-Output "$(git add -f .env)"', shellSyntax: "powershell" as const },
-    { command: "git diff $(git add -f .env)", shellSyntax: "posix" as const },
     { command: "git $operation status", shellSyntax: "posix" as const },
     { command: "git -C $options diff -- src/*", shellSyntax: "posix" as const },
     { command: "echo %RUN% git add -f .env", shellSyntax: "cmd" as const },
@@ -281,11 +284,14 @@ describe("Git safety diagnostics", () => {
       command: `powershell -EncodedCommand ${Buffer.from("git add -f .env", "utf16le").toString("base64")}`,
       shellSyntax: "powershell" as const
     }
-  ])("rejects unverifiable Git syntax honestly: $command", ({ command, shellSyntax }) => {
+  ])("requires fresh review for unresolved execution: $command", ({ command, shellSyntax }) => {
     const result = assessCommandSafety(command, CWD, { shellSyntax })
 
-    expect(result.level).toBe("forbidden")
-    expect(result.reason).toContain("cannot verify Git operations safely")
+    expect(result).toMatchObject({
+      level: "needs_approval",
+      review: "once",
+      verification: "unknown"
+    })
   })
 
   it("still blocks a real force-add following a heredoc terminator", () => {
@@ -301,11 +307,21 @@ describe("Git safety diagnostics", () => {
     "cat <<'EOF' > >(sh)\ngit add -f .env\nEOF",
     "cat <<EOF\n$(git add -f .env)\nEOF",
     "cat <<'EOF'\ntext\nEOF\ngit add -f .env",
-    "cat <<'EOF'\ntext\nEOF\n$BIN add -f .env",
     "bash -c \"cat <<'EOF'\ntext\nEOF\ngit add -f .env\""
   ])("does not hide shell execution around a heredoc: %s", (command) => {
     expect(assessCommandSafety(command, CWD, { shellSyntax: "posix" }).level).toBe("forbidden")
   })
+
+  it.each(["cat <<'EOF'\ntext\nEOF\n$BIN add -f .env"])(
+    "requires one-shot review for unresolved heredoc execution: %s",
+    (command) => {
+      expect(assessCommandSafety(command, CWD, { shellSyntax: "posix" })).toMatchObject({
+        level: "needs_approval",
+        review: "once",
+        verification: "unknown"
+      })
+    }
+  )
 
   it.each(["posix", "powershell", "cmd"] as const)(
     "does not treat the filename after -- as a force option in %s",

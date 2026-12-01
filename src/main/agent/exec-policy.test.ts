@@ -193,9 +193,9 @@ describe("dynamic-workflow worktree shell isolation", () => {
       `$env:GIT_WORK_TREE=${SOURCE_ROOT}; ` +
       `git commit --allow-empty -m escaped"`
 
-    expect(
-      getWorktreeShellIsolationViolation(command, WORKTREE_ROOT, WORKTREE_BOUNDARY)
-    ).toContain("GIT_DIR")
+    expect(getWorktreeShellIsolationViolation(command, WORKTREE_ROOT, WORKTREE_BOUNDARY)).toContain(
+      "GIT_DIR"
+    )
   })
 
   it("distinguishes direct push approval from visible wrapper and inline-alias bypasses", () => {
@@ -230,22 +230,10 @@ describe("dynamic-workflow worktree shell isolation", () => {
     expect(containsIndirectGitPush(nestedRead, "posix")).toBe(false)
     expect(containsIndirectGitPush(nestedPush, "posix")).toBe(false)
     expect(
-      getWorktreeShellIsolationViolation(
-        nestedRead,
-        WORKTREE_ROOT,
-        WORKTREE_BOUNDARY,
-        [],
-        "posix"
-      )
+      getWorktreeShellIsolationViolation(nestedRead, WORKTREE_ROOT, WORKTREE_BOUNDARY, [], "posix")
     ).toContain("too deep to verify")
     expect(
-      getWorktreeShellIsolationViolation(
-        nestedPush,
-        WORKTREE_ROOT,
-        WORKTREE_BOUNDARY,
-        [],
-        "posix"
-      )
+      getWorktreeShellIsolationViolation(nestedPush, WORKTREE_ROOT, WORKTREE_BOUNDARY, [], "posix")
     ).toContain("too deep to verify")
   })
 
@@ -368,7 +356,7 @@ describe("git submit commands are no longer forbidden", () => {
     expect(assessCommandSafety("git push --force", CWD).level).toBe("needs_approval")
   })
 
-  it("forbids wrapped git commits because they cannot use the task-card dialog", () => {
+  it("separates known wrapped commits from unresolved shell execution", () => {
     expect(assessCommandSafety("bash -c 'git commit -m x'", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("sh -c 'cd src && git commit -m x'", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("pwsh -c 'git commit -m x'", CWD).level).toBe("forbidden")
@@ -378,17 +366,25 @@ describe("git submit commands are no longer forbidden", () => {
     expect(assessCommandSafety("cmd /c git commit -m x", CWD).level).toBe("forbidden")
     expect(assessCommandSafety('env -S "git commit -m x"', CWD).level).toBe("forbidden")
     expect(assessCommandSafety('env --split-string="git commit -m x"', CWD).level).toBe("forbidden")
-    expect(assessCommandSafety('env --split-s="${RUN_COMMAND}"', CWD).level).toBe("forbidden")
-    expect(assessCommandSafety('env -iS "${RUN_COMMAND}"', CWD).level).toBe("forbidden")
-    expect(assessCommandSafety('command command env -S "${RUN_COMMAND}"', CWD).level).toBe(
-      "forbidden"
-    )
+    expect(assessCommandSafety('env --split-s="${RUN_COMMAND}"', CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety('env -iS "${RUN_COMMAND}"', CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety('command command env -S "${RUN_COMMAND}"', CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(assessCommandSafety("env --chd /tmp sh -c 'git commit -m x'", CWD).level).toBe(
       "forbidden"
     )
-    expect(assessCommandSafety("env --list-signal-handling git commit -m x", CWD).level).toBe(
-      "forbidden"
-    )
+    expect(assessCommandSafety("env --list-signal-handling git commit -m x", CWD)).toMatchObject({
+      level: "needs_approval",
+      route: "git_commit"
+    })
     expect(assessCommandSafety("timeout 30 git commit -am x", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("nice git commit -am x", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("nohup git commit -am x", CWD).level).toBe("forbidden")
@@ -400,7 +396,10 @@ describe("git submit commands are no longer forbidden", () => {
     )
     expect(assessCommandSafety("powershell -co 'git commit -m x'", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("pwsh /Command git commit -m x", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("powershell -EncodedCommand ZgBvAG8A", CWD).level).toBe("forbidden")
+    expect(assessCommandSafety("powershell -EncodedCommand ZgBvAG8A", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(assessCommandSafety("cmd /cgit commit -m x", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("cmd /d/cgit commit -m x", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("bash --init-file /dev/null -c 'git commit -m x'", CWD).level).toBe(
@@ -433,9 +432,12 @@ describe("git submit commands are no longer forbidden", () => {
     )
     expect(assessCommandSafety("dash -c 'git add -f .env'", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("busybox ash -c 'git add -f .env'", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("fish --command='git add -f .env'", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("fish --init-command='git add -f .env' -c true", CWD).level).toBe(
-      "forbidden"
+    expect(assessCommandSafety("fish --command='git add -f .env'", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety("fish --init-command='git add -f .env' -c true", CWD)).toMatchObject(
+      { level: "needs_approval", review: "once" }
     )
     expect(assessCommandSafety("noglob git add -f .env", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("nocorrect git commit -m x -- a.ts", CWD).level).toBe("forbidden")
@@ -468,7 +470,6 @@ describe("isolated worktree native Git safety", () => {
     const nativeOptions = { nativeGitWorktree: true, shellSyntax: "posix" as const }
     for (const command of [
       "bash -lc 'git add src/a.ts && git commit -m native'",
-      "git ci -am native",
       "git add -f generated.fixture",
       "git commit-tree HEAD^{tree} -p HEAD"
     ]) {
@@ -479,7 +480,6 @@ describe("isolated worktree native Git safety", () => {
   it("keeps ordinary task-card grammar unchanged", () => {
     for (const command of [
       "bash -lc 'git add src/a.ts && git commit -m native'",
-      "git ci -am native",
       "git add -f generated.fixture",
       "git commit-tree HEAD^{tree} -p HEAD"
     ]) {
@@ -588,90 +588,100 @@ describe("isChainedShellCommand", () => {
     )
   })
 
-  it("fails closed for compound and opaque Git execution forms", () => {
-    expect(assessCommandSafety("{ git commit -m x -- a.ts; }", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("if git commit -m x -- a.ts; then :; fi", CWD).level).toBe(
-      "forbidden"
-    )
-    expect(assessCommandSafety("& { git commit -m x -- a.ts }", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("(git commit -m x -- a.ts)", CWD).level).toBe("forbidden")
+  it("distinguishes explicitly recognized Git mutations from unresolved execution", () => {
+    expect(assessCommandSafety("{ git commit -m x -- a.ts; }", CWD)).toMatchObject({
+      level: "needs_approval",
+      route: "git_commit"
+    })
+    expect(assessCommandSafety("if git commit -m x -- a.ts; then :; fi", CWD)).toMatchObject({
+      level: "needs_approval",
+      route: "git_commit"
+    })
+    expect(assessCommandSafety("& { git commit -m x -- a.ts }", CWD)).toMatchObject({
+      level: "needs_approval",
+      route: "git_commit"
+    })
+    expect(assessCommandSafety("(git commit -m x -- a.ts)", CWD)).toMatchObject({
+      level: "needs_approval",
+      route: "git_commit"
+    })
     expect(
       assessCommandSafety('& ("g"+"it") commit -m x -- a.ts', CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("Start-Process git -ArgumentList 'commit','-m','x' -Wait", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("$(printf git) commit -m x -- a.ts", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
-      assessCommandSafety("${GIT:-git} add -f .env", CWD, { shellSyntax: "posix" }).level
-    ).toBe("forbidden")
+      assessCommandSafety("${GIT:-git} add -f .env", CWD, { shellSyntax: "posix" })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
-      assessCommandSafety("%GIT% commit -m x -- a.ts", CWD, { shellSyntax: "cmd" }).level
-    ).toBe("forbidden")
-    expect(assessCommandSafety("git$IFS add -f .env", CWD, { shellSyntax: "posix" }).level).toBe(
-      "forbidden"
+      assessCommandSafety("%GIT% commit -m x -- a.ts", CWD, { shellSyntax: "cmd" })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
+    expect(assessCommandSafety("git$IFS add -f .env", CWD, { shellSyntax: "posix" })).toMatchObject(
+      { level: "needs_approval", review: "once" }
     )
     expect(
       assessCommandSafety("git$IFS commit -m x -- a.ts", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("/cmd/g?t.exe add -f .env", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("/cmd/g?t.exe commit -m x -- a.ts", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("try { git add -f .env } catch {}", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("case x in x) git commit -m x -- a.ts ;; esac", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
-    expect(assessCommandSafety(". git add -f .env", CWD, { shellSyntax: "powershell" }).level).toBe(
-      "forbidden"
-    )
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
+    expect(
+      assessCommandSafety(". git add -f .env", CWD, { shellSyntax: "powershell" })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety(". (Get-Command git) commit -m x -- a.ts", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("Write-Output x; & (Get-Command git) add -f .env", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("try { git update-index --add .env } catch {}", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("1 | ForEach-Object { git add -f .env }", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("Measure-Command { git commit -m x -- a.ts }", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("echo $(git add -f .env)", CWD, {
         shellSyntax: "posix"
@@ -690,8 +700,8 @@ describe("isChainedShellCommand", () => {
     expect(
       assessCommandSafety("echo (git add -f .env)", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("Write-Output $(git add -f .env)", CWD, {
         shellSyntax: "powershell"
@@ -700,18 +710,18 @@ describe("isChainedShellCommand", () => {
     expect(
       assessCommandSafety("git add @args", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("git add -$F .env", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("git add !F! .env", CWD, {
         shellSyntax: "cmd"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("git commit -m '$HOME' -- a.ts", CWD, {
         shellSyntax: "posix"
@@ -725,8 +735,8 @@ describe("isChainedShellCommand", () => {
     expect(
       assessCommandSafety("echo (command git add -f .env)", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("find . -exec git add -f .env ;", CWD, {
         shellSyntax: "posix"
@@ -740,13 +750,13 @@ describe("isChainedShellCommand", () => {
     expect(
       assessCommandSafety("coproc git add -f .env", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("f(){ git add -f .env; }; f", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(assessCommandSafety("git apply --cached patch.diff", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("git apply --index patch.diff", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("git apply --intent-to-add patch.diff", CWD).level).toBe("forbidden")
@@ -755,49 +765,60 @@ describe("isChainedShellCommand", () => {
     expect(assessCommandSafety("git apply -N patch.diff", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("git apply -3v patch.diff", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("git apply -vN patch.diff", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("git add -? .env", CWD, { shellSyntax: "posix" }).level).toBe(
-      "forbidden"
-    )
+    expect(assessCommandSafety("git add -? .env", CWD, { shellSyntax: "posix" })).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(
       assessCommandSafety("git add --{f..f}{o..o}{r..r}{c..c}{e..e} .env", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
-    expect(assessCommandSafety("/usr/lib/git-core/git-add -f .env", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("/usr/lib/git-core/git-commit -m x -- a.ts", CWD).level).toBe(
-      "forbidden"
-    )
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
+    expect(assessCommandSafety("/usr/lib/git-core/git-add -f .env", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety("/usr/lib/git-core/git-commit -m x -- a.ts", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(
       assessCommandSafety("Set-Alias g git; g add -f .env", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("Set-Item -Path Alias:g -Value git; g add -f .env", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("New-Item Alias:g -Value git; g commit -m x -- a.ts", CWD, {
         shellSyntax: "powershell"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(
       assessCommandSafety("alias g=git\ng add -f .env", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
     expect(assessCommandSafety("not git add -f .env", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("true; and git add -f .env", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("false; or git commit -m x -- a.ts", CWD).level).toBe("forbidden")
+    expect(assessCommandSafety("true; and git add -f .env", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety("false; or git commit -m x -- a.ts", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(assessCommandSafety("flock .git/cmb.lock git add -f .env", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("taskset 0x1 git commit -m x -- a.ts", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("arch git commit -m x -- a.ts", CWD).level).toBe("forbidden")
     expect(
       assessCommandSafety("rg --pre=/usr/lib/git-core/git-commit x -- -mfoo", CWD, {
         shellSyntax: "posix"
-      }).level
-    ).toBe("forbidden")
+      })
+    ).toMatchObject({ level: "needs_approval", review: "once" })
   })
 })
 
@@ -909,17 +930,26 @@ describe("normalizeGitAddPrefixedGitCommitCommand", () => {
     ).toBeNull()
   })
 
-  it("forbids direct and wrapped Git aliases that could hide a commit", () => {
-    expect(assessCommandSafety("git ci -am bypass", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("git -c alias.ci=commit ci -am bypass", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("git -c alias.STATUS=commit STATUS -am bypass", CWD).level).toBe(
-      "forbidden"
-    )
+  it("requires fresh approval for direct and wrapped Git aliases", () => {
+    expect(assessCommandSafety("git ci -am bypass", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety("git -c alias.ci=commit ci -am bypass", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
+    expect(assessCommandSafety("git -c alias.STATUS=commit STATUS -am bypass", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(
       assessCommandSafety("git -c alias.ci='!git add -f .env && git commit -m bypass' ci", CWD)
-        .level
-    ).toBe("forbidden")
-    expect(assessCommandSafety("bash -c 'git ci -am bypass'", CWD).level).toBe("forbidden")
+    ).toMatchObject({ level: "needs_approval", review: "once" })
+    expect(assessCommandSafety("bash -c 'git ci -am bypass'", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(assessCommandSafety("git status --short", CWD).level).not.toBe("forbidden")
   })
 
@@ -932,7 +962,10 @@ describe("normalizeGitAddPrefixedGitCommitCommand", () => {
     expect(assessCommandSafety("bash -c 'git add -f .env'", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("wsl bash -c 'g\\it add -f .env'", CWD).level).toBe("forbidden")
     expect(assessCommandSafety("timeout 30 bash -c 'git add -f .env'", CWD).level).toBe("forbidden")
-    expect(assessCommandSafety("cmd /c 'if 1==1 git add -f .env'", CWD).level).toBe("forbidden")
+    expect(assessCommandSafety("cmd /c 'if 1==1 git add -f .env'", CWD)).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
     expect(assessCommandSafety("git add -- -f", CWD).level).not.toBe("forbidden")
     expect(
       assessCommandSafety("git update-index --add --cacheinfo 100644,abc123,.env", CWD).level

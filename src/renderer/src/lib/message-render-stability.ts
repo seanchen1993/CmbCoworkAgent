@@ -205,6 +205,7 @@ function areToolCallStatesEqual(
     left.filePath === right.filePath &&
     left.reason === right.reason &&
     left.operation === right.operation &&
+    left.approvalRequest === right.approvalRequest &&
     left.code === right.code &&
     left.timeoutMs === right.timeoutMs &&
     areStructuredValuesEqual(left.args, right.args)

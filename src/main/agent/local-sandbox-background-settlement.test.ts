@@ -13,11 +13,22 @@ vi.mock("node:child_process", async () => {
 })
 
 import { LocalSandbox } from "./local-sandbox"
+import { ApprovalStore } from "./approval-store"
+import { ToolOrchestrator } from "./tool-orchestrator"
 import { ShellTaskMonitor } from "./shell-task-monitor"
 import { claimLocalThreadRunLease, releaseLocalThreadRunLease } from "./thread-run-lease"
 describe("background result publication scope", () => {
   it("cancels exact host-owned command IDs without touching another command in the same peer thread", async () => {
-    const tasks = (LocalSandbox as unknown as { backgroundTasks: Map<string, any> })
+    const tasks = (LocalSandbox as unknown as {
+      backgroundTasks: Map<string, {
+        threadId: string
+        command: string
+        monitor: ShellTaskMonitor
+        completed: boolean
+        abortController: AbortController
+        termination?: Promise<void>
+      }>
+    })
         .backgroundTasks,
       selected = new AbortController(),
       unrelated = new AbortController(),
@@ -350,6 +361,14 @@ describe("LocalSandbox background-task settlement", () => {
         windowsSandbox: "none"
       })
       const revoke = vi.spyOn(aclState, "revokeSandboxWriteAcl").mockResolvedValue(undefined)
+      sandbox.setOrchestrator(
+        new ToolOrchestrator(
+          new ApprovalStore(),
+          (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+          async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+          () => false
+        )
+      )
       aclState._runAclDirs.set(aclOwnerId, new Set(["test-owned-dir"]))
       aclState._runAclDirs.set("different-run", new Set(["other-dir"]))
       const raw = vi

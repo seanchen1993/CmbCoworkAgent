@@ -363,7 +363,7 @@ async function testWorkspaceApprovalIsSingleUseAndAudited(): Promise<void> {
       "approval outbox drain"
     )
     const text = context.deliveryText(request.id)
-    assert(text.includes("写入文件：src/billing.ts"))
+    assert(text.includes(`写入文件：${join("src", "billing.ts")}`))
     assert(text.includes("/批准 A1B2C3"))
     assert(text.includes("/拒绝 A1B2C3"))
     // The prompt is the only thing the person holding it can go on. It must not
@@ -393,7 +393,7 @@ async function testWorkspaceApprovalIsSingleUseAndAudited(): Promise<void> {
     assert(result.includes("一次性批准"))
     assert.deepEqual(decisions, [{ type: "approve", tool_call_id: request.tool_call.id }])
     assert.equal(context.audits.getByRequestId(request.id)?.decision, "approve")
-    assert.deepEqual(context.desktopAuditNotices, ["approve:写入文件 src/billing.ts"])
+    assert.deepEqual(context.desktopAuditNotices, [`approve:写入文件 ${join("src", "billing.ts")}`])
     assert.equal(
       await context.service.resolveCode({ code: "A1B2C3", decision: "approve", ...ROUTE }),
       "审批短码不存在、已使用，或该审批已不在等待中。"
@@ -601,11 +601,16 @@ async function testCommandsAreInferredWhileUnsupportedOperationsStayDesktopOnly(
       cwd: context.root,
       command
     })
+    execute.reason = "本次允许整段脚本及间接 Git 副作用。Shell: posix"
+    execute.retry_reason = "在沙箱外重试，需要本次批准。"
     const executeDecisions = context.register(execute)
     await waitFor(() => context.deliveryText(execute.id).includes("D4E5F6"), "execute approval")
     const executeText = context.deliveryText(execute.id)
     assert(executeText.includes("BEGIN-REMOTE-EXECUTE"))
     assert(executeText.includes("END-REMOTE-EXECUTE"))
+    assert(executeText.includes(`执行目录：${context.root}`))
+    assert(executeText.includes(execute.reason))
+    assert(executeText.includes(execute.retry_reason))
     assert(!executeText.includes(IM_REPLY_TRUNCATION_NOTICE))
     const approvalResult = await context.service.resolveCode({
       code: "D4E5F6",
@@ -614,6 +619,47 @@ async function testCommandsAreInferredWhileUnsupportedOperationsStayDesktopOnly(
     })
     assert(approvalResult.includes("一次性批准"))
     assert.deepEqual(executeDecisions, [{ type: "approve", tool_call_id: execute.tool_call.id }])
+  } finally {
+    context.service.dispose()
+    context.database.close()
+    await rm(context.root, { recursive: true, force: true })
+  }
+}
+
+async function testRemoteCapabilityRequiresReadableRequest(): Promise<void> {
+  const context = await createContext()
+  try {
+    const request = approvalRequest({
+      id: "readable-execute",
+      toolName: "execute",
+      command: "node probe.cjs",
+      cwd: context.root
+    })
+    request.reason = "本次允许整段脚本及间接 Git 副作用。Shell: posix，沙箱模式: none"
+    assert.equal(context.service.canPublish("thread-1", request), true)
+    assert.equal(context.service.canPublish("missing-thread", request), false)
+    assert.equal(
+      context.service.canPublish("thread-1", {
+        ...request,
+        operation: "git_push"
+      }),
+      false
+    )
+    for (const oversized of [
+      { ...request, command: `node -e '${"x".repeat(30_000)}'` },
+      { ...request, reason: "review ".repeat(5_000) },
+      { ...request, cwd: "/long/" + "a".repeat(30_000) },
+      { ...request, retry_reason: "outside sandbox ".repeat(2_000) }
+    ]) {
+      assert.equal(context.service.canPublish("thread-1", oversized), false)
+    }
+    // Capability checks must not allocate codes or send a notification.
+    assert.equal(context.events.listOutbox().length, 0)
+    const decisions = context.register(request)
+    await waitFor(() => context.deliveryText(request.id).includes("A1B2C3"), "readable request")
+    assert(context.deliveryText(request.id).includes(request.reason))
+    await context.service.resolveCode({ code: "A1B2C3", decision: "approve", ...ROUTE })
+    assert.deepEqual(decisions, [{ type: "approve", tool_call_id: request.tool_call.id }])
   } finally {
     context.service.dispose()
     context.database.close()
@@ -844,7 +890,7 @@ async function testAHeldBackApprovalIsResentOnceAsText(): Promise<void> {
       failed: 0
     })
     const text = context.deliveryText(request.id)
-    assert(text.includes("写入文件：src/billing.ts"), text)
+    assert(text.includes(`写入文件：${join("src", "billing.ts")}`), text)
     assert(text.includes("/批准 A1B2C3"), "the resent text carries the card's own code")
     assert(text.includes("短码单次有效"), text)
 
@@ -998,6 +1044,7 @@ async function main(): Promise<void> {
   await testAuditFlushFailureNeverResumesRuntime()
   await testDesktopDecisionWinsAuditFlushRace()
   await testCommandsAreInferredWhileUnsupportedOperationsStayDesktopOnly()
+  await testRemoteCapabilityRequiresReadableRequest()
   await testCommandInsideToolArgsIsRecognized()
   await testConcurrentCodesPointToExactlyOneRequest()
   await testBrokerPreservesDesktopDecisionSurfaceAndCommandIsExplicit()

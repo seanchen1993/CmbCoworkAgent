@@ -167,7 +167,10 @@ async function run(): Promise<void> {
       new ToolOrchestrator(
         new ApprovalStore(),
         (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
-        async () => ({ type: "reject", tool_call_id: "unexpected" }),
+        async (request) => ({
+          type: request.command?.startsWith("git push") ? "reject" : "approve",
+          tool_call_id: request.tool_call.id
+        }),
         () => true,
         false,
         false

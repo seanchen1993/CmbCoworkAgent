@@ -9,6 +9,8 @@ import { FailureFuseHaltError } from "./failure-fuse"
 import { withWorkspaceExecution } from "./file-operation-lock"
 import { LocalSandbox, type LocalSandboxOptions } from "./local-sandbox"
 import { createShellTaskMonitorTools } from "./shell-monitor-tool"
+import { ApprovalStore } from "./approval-store"
+import { ToolOrchestrator } from "./tool-orchestrator"
 
 const cleanup: Array<() => Promise<void>> = []
 
@@ -51,6 +53,15 @@ async function fixture(options: Partial<LocalSandboxOptions> = {}, isolateWorktr
     }),
     ...options
   })
+  // Hook lifecycle probes run only after an explicit one-shot approval.
+  sandbox.setOrchestrator(
+    new ToolOrchestrator(
+      new ApprovalStore(),
+      (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+      async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+      () => false
+    )
+  )
   const entered = Promise.withResolvers<void>()
   const release = Promise.withResolvers<{
     exitCode: number | null

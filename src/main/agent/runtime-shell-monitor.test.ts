@@ -397,7 +397,7 @@ describe("shell monitor runtime dispatch", () => {
       const result = await run
       const output = result.messages.find((message: BaseMessage) => message._getType() === "tool")
       expect(output?.content).toBe(
-        "probe finished\n\n[Hook context]\ncurrent policy\n[Command succeeded with exit code 0]"
+        "probe finished\n\n[Hook context]\ncurrent policy\n[Command succeeded with exit code 0]\n[Command execution status: succeeded]"
       )
       expect(fetchHook).toHaveBeenCalledOnce()
     }

@@ -66,18 +66,23 @@ describe("bounded read-only POSIX for loops", () => {
     'if true; then for c in HEAD; do bash -c "git add -f .env"; done; fi',
     'f(){ for c in HEAD; do bash -c "git add -f .env"; done; }; f',
     'for c; do bash -c "git add -f .env"; done',
-    "for c in add; do git $c -f .env; done",
-    "for c in HEAD; do $BIN add -f .env; done",
     "git add -f .env; for c in HEAD; do git show $c; done",
     "for c in HEAD; do git show $c; done; git add -f .env",
     "for c in HEAD; do git show $c; done | git add -f .env",
     "for c in HEAD; do git update-index --add .env; done",
-    'ls -la .cmbdevclaw && for f in case/result.json; do /bin/cat "$f"; done; git commit -m test',
-    "for c in HEAD; do git commit -m example -- a.ts; done",
     'for c in HEAD; do bash -c "git add -f .env"; done',
     "sh -c 'for c in HEAD; do bash -c \"git add -f .env\"; done'",
     "for c in HEAD; do echo `git add -f .env`; done",
     'for c in HEAD; do echo "${c:-$(git add -f .env)}"; done',
+    "for c in HEAD; do git show $c; # comment\n git add -f .env; done"
+  ])("preserves rejection of identified Git mutations: %s", (command) => {
+    expect(isReadOnlyPosixForLoop(command)).toBe(false)
+    expect(review(command).level).toBe("forbidden")
+  })
+
+  it.each([
+    "for c in add; do git $c -f .env; done",
+    "for c in HEAD; do $BIN add -f .env; done",
     "for c in HEAD; do printf -v c -- --ext-diff; git show $c; done",
     "for c in HEAD; do git show --ext-diff $c; done",
     "for c in HEAD; do git show --pretty --ext-diff $c; done",
@@ -87,11 +92,18 @@ describe("bounded read-only POSIX for loops", () => {
     "for c in HEAD; do git log --output=output.txt $c; done",
     "for c in HEAD; do git show --textconv $c; done",
     'for c in HEAD; do git -c core.pager="git add -f .env" log $c; done',
-    'for c in HEAD; do echo "$(git log -1 $c)"; done; eval "$RUN" add -f .env',
-    "for c in HEAD; do git show $c; # comment\n git add -f .env; done"
-  ])("preserves rejection of mutations and opaque Git execution: %s", (command) => {
+    'for c in HEAD; do echo "$(git log -1 $c)"; done; eval "$RUN" add -f .env'
+  ])("reviews unresolved loop effects explicitly: %s", (command) => {
     expect(isReadOnlyPosixForLoop(command)).toBe(false)
-    expect(review(command).level).toBe("forbidden")
+    expect(review(command)).toMatchObject({ level: "needs_approval", review: "once" })
+  })
+
+  it.each([
+    'ls -la .cmbdevclaw && for f in case/result.json; do /bin/cat "$f"; done; git commit -m test',
+    "for c in HEAD; do git commit -m example -- a.ts; done"
+  ])("routes a visible compound commit to the Git workflow: %s", (command) => {
+    expect(isGitCommitCommand(command, "posix")).toBe(true)
+    expect(isReadOnlyPosixForLoop(command)).toBe(false)
   })
 
   it.each([
@@ -145,7 +157,10 @@ describe("bounded read-only POSIX for loops", () => {
   })
 
   it.each(["powershell", "cmd"] as const)("does not apply POSIX parsing to %s", (shellSyntax) => {
-    expect(assessCommandSafety(originalCommand, "C:/repo", { shellSyntax }).level).toBe("forbidden")
+    expect(assessCommandSafety(originalCommand, "C:/repo", { shellSyntax })).toMatchObject({
+      level: "needs_approval",
+      review: "once"
+    })
   })
 
   it("executes the recognized query structure against real Git without staging ignored files", () => {

@@ -479,6 +479,10 @@ export interface ToolCall {
 }
 
 export type ToolCallStatus =
+  | "unknown"
+  | "blocked"
+  | "needs_review"
+  | "timed_out"
   | "queued"
   | "awaiting_approval"
   | "running"
@@ -493,6 +497,7 @@ export interface ToolCallState {
   name?: string
   args?: Record<string, unknown>
   command?: string
+  approvalRequest?: HITLRequest
   filePath?: string
   reason?: string
   operation?: string
@@ -516,6 +521,7 @@ export interface HITLRequest {
   allowRuntimeRestoredCheckpointResume?: boolean
   operation?: string
   command?: string
+  cwd?: string
   reason?: string
   suggestedCommitMessage?: string
   suggestedCommitFilePaths?: string[]

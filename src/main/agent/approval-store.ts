@@ -21,9 +21,14 @@ export class ApprovalStore {
    *
    * We hash to normalise the key length and avoid storing raw commands.
    */
-  makeKey(command: string, cwd: string, sandboxMode: string): string {
+  makeKey(
+    command: string,
+    cwd: string,
+    sandboxMode: string,
+    context?: { shellSyntax: string; policyVersion: string; capability: string }
+  ): string {
     // Normalise whitespace before hashing
-    const normalised = `${command.trim()}|${cwd}|${sandboxMode}`
+    const normalised = JSON.stringify([command.trim(), cwd, sandboxMode, context ?? null])
     return createHash("sha256").update(normalised).digest("hex").slice(0, 32)
   }
 
@@ -70,11 +75,14 @@ export class ApprovalStore {
       allowPermanentMatch?: boolean
       allowPermanentStore?: boolean
       commandForPatternMatch?: string
+      /** Shell/cwd/policy capability scope. Legacy unscoped rules cannot approve this scope. */
+      scope?: string
     }
   ): Promise<ReviewDecision> {
     const allowPermanentMatch = options?.allowPermanentMatch ?? true
     const allowPermanentStore = options?.allowPermanentStore ?? true
     const commandForPatternMatch = options?.commandForPatternMatch ?? patternKey
+    const scopePrefix = options?.scope ? `scope:${options.scope}:` : ""
 
     // 1. Check session cache
     const sessionHit = this.sessionCache.get(key)
@@ -85,8 +93,10 @@ export class ApprovalStore {
     // 2. Check permanent rules by pattern
     if (allowPermanentMatch) {
       for (const [rulePattern, decision] of this.permanentRules) {
+        if (scopePrefix && !rulePattern.startsWith(scopePrefix)) continue
+        const scopedPattern = scopePrefix ? rulePattern.slice(scopePrefix.length) : rulePattern
         if (
-          matchesApprovalPattern(rulePattern, commandForPatternMatch) &&
+          matchesApprovalPattern(scopedPattern, commandForPatternMatch) &&
           (decision === "approved_permanent" || decision === "approved")
         ) {
           return decision
@@ -101,9 +111,10 @@ export class ApprovalStore {
     if (decision === "approved_session") {
       this.sessionCache.set(key, decision)
     } else if (decision === "approved_permanent" && allowPermanentStore) {
-      this.permanentRules.set(patternKey, decision)
+      const storedPattern = scopePrefix + patternKey
+      this.permanentRules.set(storedPattern, decision)
       // Persist to disk
-      addApprovalRule(patternKey, decision)
+      addApprovalRule(storedPattern, decision)
     }
 
     return decision

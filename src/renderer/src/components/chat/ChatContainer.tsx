@@ -4044,6 +4044,7 @@ export function ChatContainer({
             name: toolCall.name || baseState?.name,
             args: mergedArgs,
             command: getToolCallCommand(mergedArgs) || baseState?.command,
+            approvalRequest: baseState?.approvalRequest,
             filePath: getToolCallFilePath(mergedArgs) || baseState?.filePath,
             reason: baseState?.reason,
             operation: baseState?.operation,
@@ -10473,6 +10474,13 @@ export function ChatContainer({
                                   : "unknown command"}
                           </pre>
                         )}
+                        {operation === "execute" &&
+                          typeof approval.cwd === "string" &&
+                          approval.cwd && (
+                            <div className="text-xs text-muted-foreground break-all" data-approval-cwd>
+                              工作目录 {approval.cwd}
+                            </div>
+                          )}
                         {Boolean(approval._retryReason) && (
                           <div className="text-xs text-amber-600 dark:text-amber-400">
                             {String(approval._retryReason)}

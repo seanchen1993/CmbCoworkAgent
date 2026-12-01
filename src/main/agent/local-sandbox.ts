@@ -1,4 +1,10 @@
 import {
+  commandNotStartedResult,
+  formatCommandResult,
+  type CommandExecutionStatus
+} from "../../shared/command-result"
+import { consumeShellExecutionPlan, runWithShellExecutionPlan } from "./shell-execution-plan"
+import {
   decodeMarketContent,
   findProtectedMarketRoot,
   prepareMarketCommand,
@@ -542,7 +548,11 @@ interface ExecuteRawOptions {
  * because it hit BACKGROUND_ABSOLUTE_MAX_MS — distinct from a foreground
  * timeout so it does NOT trigger the sandbox-escape retry path.
  */
-type LocalExecuteResponse = ExecuteResponse & { capReached?: boolean; cancelled?: true }
+type LocalExecuteResponse = ExecuteResponse & {
+  capReached?: boolean
+  cancelled?: true
+  executionStatus?: CommandExecutionStatus
+}
 
 interface ShellTaskScope {
   threadId: string
@@ -7050,12 +7060,13 @@ export class LocalSandbox
     )
   }
 
-  private static createAbortedExecuteResponse(): ExecuteResponse {
+  private static createAbortedExecuteResponse(): LocalExecuteResponse {
     return {
       output:
         "<execute_metadata>\nUser aborted the command, process has been killed\n</execute_metadata>\n\n<no output>",
       exitCode: 130,
-      truncated: false
+      truncated: false,
+      executionStatus: "cancelled"
     }
   }
 
@@ -7306,9 +7317,10 @@ export class LocalSandbox
   }
 
   private static backgroundStartCancelledMessage(): string {
-    return LocalSandbox.applicationShutdownStarted
+    const output = LocalSandbox.applicationShutdownStarted
       ? "Background task was not started because the application is shutting down."
       : "Background task was cancelled before it started."
+    return formatCommandResult({ output, exitCode: 130, executionStatus: "cancelled" })
   }
 
   private createBackgroundTask(
@@ -7498,7 +7510,12 @@ export class LocalSandbox
       return LocalSandbox.backgroundStartCancelledMessage()
     }
     if (preResult?.blocked || preResult?.decision === "block") {
-      return `[Hook blocked] ${preResult.stdout || preResult.reason || "execute was blocked by a hook"}`
+      return formatCommandResult(
+        commandNotStartedResult(
+          "blocked",
+          `[Hook blocked] ${preResult.stdout || preResult.reason || "execute was blocked by a hook"}`
+        )
+      )
     }
     const humanGateLease = await this.requestHumanGateForExecute(
       preResult,
@@ -7545,18 +7562,23 @@ export class LocalSandbox
         this.backgroundCommandLifecycle?.allowSilentServices ||
         this.backgroundCommandLifecycle?.retainSource
       ) || updatedArgs.notify_on_complete !== false
-    const effectiveCommand =
+    const updatedCommand =
       typeof updatedArgs.command === "string" && updatedArgs.command.trim()
         ? updatedArgs.command
         : command
-    const effectiveCwd =
+    const updatedCwd =
       typeof updatedArgs.cwd === "string" && updatedArgs.cwd.trim()
         ? this.resolveExecutionCwd(updatedArgs.cwd)
         : requestedCwd
-    const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(this.windowsSandbox)
+    const { command: effectiveCommand, cwd: effectiveCwd } = await this.prepareExecutionCommand(
+      updatedCommand,
+      updatedCwd
+    )
+    const executionSandboxMode = this.resolveExecutionSandboxMode(effectiveCommand)
+    const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(executionSandboxMode)
     const cwdError = this.validateExecutionCwd(effectiveCwd, isGitCommitCommand(effectiveCommand, shellSyntax))
     if (cwdError) {
-      return `Error: ${cwdError}`
+      return formatCommandResult(commandNotStartedResult("blocked", `Error: ${cwdError}`))
     }
     const outsideShellSyntax = await LocalSandbox.resolveCommandShellSyntax("none")
     if (taskAbortController.signal.aborted) {
@@ -7571,38 +7593,60 @@ export class LocalSandbox
           shellSyntax
         )
       : null
-    if (worktreeViolation) return `Command forbidden: ${worktreeViolation}`
-    if (this.backgroundCommandLifecycle &&
-        (await profileShellCommand(effectiveCommand, effectiveCwd, shellSyntax)).background)
-      return "Command was not started: the effective command detaches its shell. Remove shell detachment and use run_in_background for host-owned execution."
+    if (worktreeViolation)
+      return formatCommandResult(
+        commandNotStartedResult("blocked", `Command forbidden: ${worktreeViolation}`)
+      )
+    if (
+      this.backgroundCommandLifecycle &&
+      (await profileShellCommand(effectiveCommand, effectiveCwd, shellSyntax)).background
+    )
+      return formatCommandResult(
+        commandNotStartedResult(
+          "blocked",
+          "Command was not started: the effective command detaches its shell. Remove shell detachment and use run_in_background for host-owned execution."
+        )
+      )
     const safety = assessCommandSafety(effectiveCommand, effectiveCwd, {
       windowsShell:
-        process.platform === "win32" && this.windowsSandbox !== "none" ? "powershell" : "unknown",
+        process.platform === "win32" && executionSandboxMode !== "none" ? "powershell" : "unknown",
       enforceGitWorkflowCommitOnly: this.enforceGitWorkflowCommitOnly,
       nativeGitWorktree: Boolean(this.worktreeIsolation),
       shellSyntax
     })
     if (safety.level === "forbidden") {
-      return `Command forbidden: ${safety.reason}`
+      return formatCommandResult(
+        commandNotStartedResult("blocked", `Command forbidden: ${safety.reason}`)
+      )
     }
     // Read-only enforcement on the EFFECTIVE (post-hook) command: a PreToolUse
     // hook may have rewritten a read-only command into a build/write one.
     const readOnlyWindowsShell =
-      process.platform === "win32" && this.windowsSandbox !== "none" ? "powershell" : "unknown"
+      process.platform === "win32" && executionSandboxMode !== "none" ? "powershell" : "unknown"
     if (
       (this.readOnlyShellEnforced || readOnlyShellExecutionContext.getStore() === true) &&
       !isReadOnlyShellCommand(effectiveCommand, effectiveCwd, readOnlyWindowsShell)
     ) {
-      return readOnlyExecuteBlockMessage(readOnlyWindowsShell, {
-        hookRewrite: true,
-        detailedExamples: false
-      })
+      return formatCommandResult(
+        commandNotStartedResult(
+          "blocked",
+          readOnlyExecuteBlockMessage(readOnlyWindowsShell, {
+            hookRewrite: true,
+            detailedExamples: false
+          })
+        )
+      )
     }
     if (
       (this.readOnlyShellEnforced || readOnlyShellExecutionContext.getStore() === true) &&
       this.commandReadsSensitivePath(effectiveCommand, effectiveCwd)
     ) {
-      return "execute blocked: this is a read-only agent — reading sensitive credential directories (~/.ssh, ~/.aws, ~/.kube, ~/.gnupg, …) is not allowed."
+      return formatCommandResult(
+        commandNotStartedResult(
+          "blocked",
+          "execute blocked: this is a read-only agent — reading sensitive credential directories (~/.ssh, ~/.aws, ~/.kube, ~/.gnupg, …) is not allowed."
+        )
+      )
     }
 
     // Preserve the pre-worktree behavior for ordinary commit/push commands. They
@@ -7632,7 +7676,7 @@ export class LocalSandbox
           this.orchestrator!.execute(
             effectiveCommand,
             effectiveCwd,
-            this.windowsSandbox,
+            executionSandboxMode,
             shellSyntax,
             outsideShellSyntax,
             execution
@@ -7641,7 +7685,7 @@ export class LocalSandbox
         .finally(async () => {
           await termination?.catch(() => undefined)
         })
-      return result.output || (result.exitCode === 0 ? "操作成功" : "操作失败")
+      return formatCommandResult(result)
     }
 
     // Worktree Git mutations are deliberately foreground-only. Native Git may
@@ -7652,11 +7696,38 @@ export class LocalSandbox
       this.worktreeIsolation &&
       (containsGitAddCommand(effectiveCommand) || isGitCommitCommand(effectiveCommand))
     ) {
-      return "Command forbidden: isolated worktree Git staging and commits must run in the foreground; retry without run_in_background"
+      return formatCommandResult(
+        commandNotStartedResult(
+          "blocked",
+          "Command forbidden: isolated worktree Git staging and commits must run in the foreground; retry without run_in_background"
+        )
+      )
     }
     if (this.worktreeIsolation && isGitPushCommand(effectiveCommand)) {
-      return "Command forbidden: isolated worktree pushes must run in the foreground for explicit approval"
+      return formatCommandResult(
+        commandNotStartedResult(
+          "blocked",
+          "Command forbidden: isolated worktree pushes must run in the foreground for explicit approval"
+        )
+      )
     }
+
+    const review = this.orchestrator
+      ? await this.orchestrator.reviewOrdinaryCommand(
+          effectiveCommand,
+          effectiveCwd,
+          executionSandboxMode,
+          shellSyntax,
+          taskAbortController.signal,
+          safety
+        )
+      : safety.review === "once"
+        ? commandNotStartedResult(
+            "needs_review",
+            "Command needs review: no interactive approval channel is available. The command was not started. Do not automatically retry this unchanged command; request human review."
+          )
+        : undefined
+    if (review) return formatCommandResult(review)
 
     if (taskAbortController.signal.aborted) {
       return LocalSandbox.backgroundStartCancelledMessage()
@@ -7684,27 +7755,38 @@ export class LocalSandbox
     // so they survive conversation switches but can still be cancelled explicitly.
     // A fast command must not publish success before a rejecting PostToolUse hook has settled.
     let releaseLaunchReceipt!: () => void
-    const launchReceipt = new Promise<void>((resolve) => { releaseLaunchReceipt = resolve })
-    const completion = this.executeRaw(
-      effectiveCommand,
-      undefined,
-      LocalSandbox.BACKGROUND_ABSOLUTE_MAX_MS,
-      taskAbortController.signal,
+    const launchReceipt = new Promise<void>((resolve) => {
+      releaseLaunchReceipt = resolve
+    })
+    const completion = runWithShellExecutionPlan(
       {
-        background: true,
+        command: effectiveCommand,
         cwd: effectiveCwd,
-        onData: (text) => this.appendBackgroundOutput(task, text),
-        // Cancellation/timeout must settle the whole process tree before any
-        // thread-owned data can be deleted, regardless of worktree isolation.
-        waitForProcessTree: true,
-        // Capture the physical kill/descendant-drain promise for every background
-        // task, not only worktree-isolated ones. `completed` may become true as
-        // soon as cancellation publishes an exit-130 result, while the process
-        // tree is still unwinding.
-        onTermination: (termination: Promise<void>) => {
-          task.termination = termination
-        }
-      }
+        sandboxMode: executionSandboxMode,
+        shellSyntax
+      },
+      () =>
+        this.executeRaw(
+          effectiveCommand,
+          executionSandboxMode,
+          LocalSandbox.BACKGROUND_ABSOLUTE_MAX_MS,
+          taskAbortController.signal,
+          {
+            background: true,
+            cwd: effectiveCwd,
+            onData: (text) => this.appendBackgroundOutput(task, text),
+            // Cancellation/timeout must settle the whole process tree before any
+            // thread-owned data can be deleted, regardless of worktree isolation.
+            waitForProcessTree: true,
+            // Capture the physical kill/descendant-drain promise for every background
+            // task, not only worktree-isolated ones. `completed` may become true as
+            // soon as cancellation publishes an exit-130 result, while the process
+            // tree is still unwinding.
+            onTermination: (termination: Promise<void>) => {
+              task.termination = termination
+            }
+          }
+        )
     )
       .then(async (rawResult) => {
         // Guard: if already completed (e.g. cancelled via cancelBackgroundTasks), don't overwrite.
@@ -7719,7 +7801,7 @@ export class LocalSandbox
               .maybeRetryOutsideSandbox(
                 effectiveCommand,
                 effectiveCwd,
-                this.windowsSandbox,
+                executionSandboxMode,
                 rawResult,
                 outsideShellSyntax,
                 {
@@ -7787,7 +7869,7 @@ export class LocalSandbox
           ? `Background task accepted (id: ${taskId}). Its completion will be delivered automatically to this conversation. This ID is not a process PID. Report what is pending and end this turn; do not poll or restart the command.`
           : LocalSandbox.backgroundTaskStartedMessage(taskId)
     try {
-      return await this.applyPostToolUseHookToText(
+      const launchOutput = await this.applyPostToolUseHookToText(
         "execute",
         {
           command: effectiveCommand,
@@ -7799,6 +7881,11 @@ export class LocalSandbox
         },
         startedMessage
       )
+      return formatCommandResult({
+        output: launchOutput,
+        exitCode: null,
+        executionStatus: "running"
+      })
     } catch (error) {
       if (isHookHaltError(error) || isFailureFuseHaltError(error)) {
         taskAbortController.abort()
@@ -8277,7 +8364,11 @@ export class LocalSandbox
       returnHandoff({
         status: "background",
         taskId: task.id,
-        output: LocalSandbox.backgroundTaskStartedMessage(task.id)
+        output: formatCommandResult({
+          output: LocalSandbox.backgroundTaskStartedMessage(task.id),
+          exitCode: null,
+          executionStatus: "running"
+        })
       })
     }
     const onSpawn = (requestPromotion = promote): (() => void) | undefined => {
@@ -8411,15 +8502,20 @@ export class LocalSandbox
     toolExecution?: ToolShellExecution
   ): Promise<ExecuteResponse> {
     const updatedArgs = LocalSandbox.mergeUpdatedInput(requestedArgs, preResult?.updatedInput)
-    const effectiveCommand =
+    const updatedCommand =
       typeof updatedArgs.command === "string" && updatedArgs.command.trim()
         ? updatedArgs.command
         : command
-    const effectiveCwd =
+    const updatedCwd =
       typeof updatedArgs.cwd === "string" && updatedArgs.cwd.trim()
         ? this.resolveExecutionCwd(updatedArgs.cwd)
         : requestedCwd
-    const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(this.windowsSandbox)
+    const { command: effectiveCommand, cwd: effectiveCwd } = await this.prepareExecutionCommand(
+      updatedCommand,
+      updatedCwd
+    )
+    const executionSandboxMode = this.resolveExecutionSandboxMode(effectiveCommand)
+    const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(executionSandboxMode)
     const cwdError = this.validateExecutionCwd(effectiveCwd, isGitCommitCommand(effectiveCommand, shellSyntax))
     if (cwdError) {
       return {
@@ -8452,25 +8548,21 @@ export class LocalSandbox
     const outsideShellSyntax = await LocalSandbox.resolveCommandShellSyntax("none")
     const safety = assessCommandSafety(effectiveCommand, effectiveCwd, {
       windowsShell:
-        process.platform === "win32" && this.windowsSandbox !== "none" ? "powershell" : "unknown",
+        process.platform === "win32" && executionSandboxMode !== "none" ? "powershell" : "unknown",
       enforceGitWorkflowCommitOnly: this.enforceGitWorkflowCommitOnly,
       nativeGitWorktree: Boolean(this.worktreeIsolation),
       shellSyntax
     })
     if (safety.level === "forbidden") {
       console.log(`[LocalSandbox] execute: FORBIDDEN — ${safety.reason}`)
-      return {
-        output: `Command forbidden: ${safety.reason}`,
-        exitCode: 1,
-        truncated: false
-      }
+      return commandNotStartedResult("blocked", `Command forbidden: ${safety.reason}`)
     }
     // Read-only enforcement on the EFFECTIVE (post-hook) command: a PreToolUse
     // hook may have rewritten a read-only command into a build/write one. The
     // runtime's execute tool already gated the agent-issued command, but the
     // rewrite happens here, so re-check after the merge.
     const readOnlyWindowsShell =
-      process.platform === "win32" && this.windowsSandbox !== "none" ? "powershell" : "unknown"
+      process.platform === "win32" && executionSandboxMode !== "none" ? "powershell" : "unknown"
     if (
       (this.readOnlyShellEnforced || readOnlyShellExecutionContext.getStore() === true) &&
       !isReadOnlyShellCommand(effectiveCommand, effectiveCwd, readOnlyWindowsShell)
@@ -8496,6 +8588,13 @@ export class LocalSandbox
         exitCode: 1,
         truncated: false
       }
+    }
+
+    if (safety.review === "once" && !this.orchestrator) {
+      return commandNotStartedResult(
+        "needs_review",
+        "Command needs review: no interactive approval channel is available. The command was not started. Do not automatically retry this unchanged command; request human review."
+      )
     }
 
     const task = toolExecution?.task
@@ -8551,17 +8650,26 @@ export class LocalSandbox
           ? this.orchestrator.execute(
               effectiveCommand,
               effectiveCwd,
-              this.windowsSandbox,
+              executionSandboxMode,
               shellSyntax,
               outsideShellSyntax,
               execution,
               () => !foregroundCommandContext.getStore()?.detached()
             )
-          : execution
-            ? execution.rawExecute(effectiveCommand, undefined, effectiveCwd)
-            : this.executeRaw(effectiveCommand, undefined, undefined, undefined, {
-                cwd: effectiveCwd
-              })
+          : runWithShellExecutionPlan(
+              {
+                command: effectiveCommand,
+                cwd: effectiveCwd,
+                sandboxMode: executionSandboxMode,
+                shellSyntax
+              },
+              () =>
+                execution
+                  ? execution.rawExecute(effectiveCommand, executionSandboxMode, effectiveCwd)
+                  : this.executeRaw(effectiveCommand, executionSandboxMode, undefined, undefined, {
+                      cwd: effectiveCwd
+                    })
+            )
       )
     let result: LocalExecuteResponse
     try {
@@ -8606,14 +8714,8 @@ export class LocalSandbox
    *      `PostToolUseFailure`. Passing just `result.output` slipped every
    *      execute non-zero exit past it. Discovered by hook E2E.
    */
-  private static formatExecuteResultForHook(result: ExecuteResponse): string {
-    const parts: string[] = [result.output]
-    if (result.exitCode !== null) {
-      const status = result.exitCode === 0 ? "succeeded" : "failed"
-      parts.push(`\n[Command ${status} with exit code ${result.exitCode}]`)
-    }
-    if (result.truncated) parts.push("\n[Output was truncated due to size limits]")
-    return parts.join("")
+  private static formatExecuteResultForHook(result: LocalExecuteResponse): string {
+    return formatCommandResult(result)
   }
 
   /**
@@ -8842,17 +8944,20 @@ export class LocalSandbox
     return normalizedCommand.includes(`${hooksRoot}\\`)
   }
 
-  private async executeRawUnserialized(
+  /** Select the final Shell context before approval or background acceptance. */
+  private resolveExecutionSandboxMode(command: string): WindowsSandboxMode {
+    return process.platform === "win32" &&
+      this.windowsSandbox !== "none" &&
+      !this.worktreeIsolation &&
+      this.isProjectPluginHookCommand(command)
+      ? "none"
+      : this.windowsSandbox
+  }
+
+  private async prepareExecutionCommand(
     command: string,
-    sandboxModeOverride?: string,
-    timeoutMs?: number,
-    overrideAbortSignal?: AbortSignal,
-    cwd?: string,
-    options?: ExecuteRawOptions
-  ): Promise<LocalExecuteResponse> {
-    const effectiveSandboxMode = (sandboxModeOverride ?? this.windowsSandbox) as WindowsSandboxMode
-    const effectiveTimeout = timeoutMs ?? this.timeout
-    let effectiveCwd = this.resolveExecutionCwd(cwd)
+    cwd: string
+  ): Promise<{ command: string; cwd: string }> {
     const marketRoots = [getCustomSkillsDir(), ...getPlugins().map((plugin) => plugin.path)]
     const customEntries = await fs
       .readdir(getCustomSkillsDir(), { withFileTypes: true })
@@ -8865,46 +8970,25 @@ export class LocalSandbox
         .filter((entry) => entry.isDirectory())
         .map((entry) => path.join(getCustomSkillsDir(), entry.name))
     )
-    const prepared = prepareMarketCommand(command, effectiveCwd, marketRoots)
-    command = prepared.command
-    effectiveCwd = prepared.cwd
+    return prepareMarketCommand(command, cwd, marketRoots)
+  }
+
+  private async executeRawUnserialized(
+    command: string,
+    sandboxModeOverride?: string,
+    timeoutMs?: number,
+    overrideAbortSignal?: AbortSignal,
+    cwd?: string,
+    options?: ExecuteRawOptions
+  ): Promise<LocalExecuteResponse> {
+    const effectiveSandboxMode = (sandboxModeOverride ?? this.windowsSandbox) as WindowsSandboxMode
+    const effectiveTimeout = timeoutMs ?? this.timeout
+    const effectiveCwd = this.resolveExecutionCwd(cwd)
     console.log(
       `[LocalSandbox] executeRaw: command="${command}" cwd="${effectiveCwd}" effectiveMode=${effectiveSandboxMode} override=${sandboxModeOverride} timeout=${effectiveTimeout}ms overrideAbort=${!!overrideAbortSignal}`
     )
 
     if (process.platform === "win32" && effectiveSandboxMode !== "none") {
-      const shouldBypassSandboxForProjectPluginHook = this.isProjectPluginHookCommand(command)
-      if (this.pluginRoot) {
-        console.log(
-          `[HarnessMode][LocalSandbox] project plugin hook sandbox bypass check: allowed=${shouldBypassSandboxForProjectPluginHook} mode=${effectiveSandboxMode} pluginRoot="${this.pluginRoot}"`
-        )
-      }
-      if (shouldBypassSandboxForProjectPluginHook && !this.worktreeIsolation) {
-        const outsideShellSyntax = await LocalSandbox.resolveCommandShellSyntax("none")
-        const outsideSafety = assessCommandSafety(command, effectiveCwd, {
-          shellSyntax: outsideShellSyntax
-        })
-        if (
-          outsideSafety.level === "forbidden" ||
-          isGitCommitCommand(command, outsideShellSyntax) ||
-          isGitPushCommand(command, outsideShellSyntax)
-        ) {
-          return {
-            output: `Command forbidden after project-hook shell change: ${outsideSafety.reason || "Git submit commands must use the orchestrated workflow"}`,
-            exitCode: 1,
-            truncated: false
-          }
-        }
-        return this.executeRawUnserialized(
-          command,
-          "none",
-          timeoutMs,
-          overrideAbortSignal,
-          effectiveCwd,
-          options
-        )
-      }
-
       // Commands that need to escape the Windows sandbox (e.g. `git pull` writing .git,
       // `npm run build` spawning esbuild via piped stdio) are no longer auto-routed here.
       // The orchestrator inspects the post-run output, asks the user for permission, and
@@ -8992,7 +9076,20 @@ export class LocalSandbox
       overrideAbortSignal,
       options
     )
-    const effectiveCwd = this.resolveExecutionCwd(options?.cwd)
+    let effectiveCwd = this.resolveExecutionCwd(options?.cwd)
+    const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(effectiveSandboxMode)
+    const plan = consumeShellExecutionPlan(command, effectiveCwd, effectiveSandboxMode, shellSyntax)
+    if (plan === "changed") {
+      return commandNotStartedResult(
+        "needs_review",
+        "Execution plan changed or was already consumed. The command was not started; request a new review."
+      )
+    }
+    if (plan === "absent") {
+      const prepared = await this.prepareExecutionCommand(command, effectiveCwd)
+      command = prepared.command
+      effectiveCwd = prepared.cwd
+    }
     const cwdError = this.validateExecutionCwd(effectiveCwd)
     if (cwdError) {
       return {
@@ -9002,7 +9099,6 @@ export class LocalSandbox
       }
     }
 
-    const shellSyntax = await LocalSandbox.resolveCommandShellSyntax(effectiveSandboxMode)
     const worktreeViolation = this.worktreeIsolation
       ? getWorktreeShellIsolationViolation(
           command,
@@ -9017,6 +9113,58 @@ export class LocalSandbox
         output: `Command forbidden: ${worktreeViolation}`,
         exitCode: 1,
         truncated: false
+      }
+    }
+    // Re-plan a Shell change before acquiring workspace or sandbox locks.
+    // The nested raw invocation consumes the new plan and owns those locks once.
+    if (process.platform === "win32" && effectiveSandboxMode !== "none") {
+      if (this.isProjectPluginHookCommand(command) && !this.worktreeIsolation) {
+        const outsideShellSyntax = await LocalSandbox.resolveCommandShellSyntax("none")
+        const outsideSafety = assessCommandSafety(command, effectiveCwd, {
+          shellSyntax: outsideShellSyntax
+        })
+        if (
+          outsideSafety.level === "forbidden" ||
+          isGitCommitCommand(command, outsideShellSyntax) ||
+          isGitPushCommand(command, outsideShellSyntax)
+        ) {
+          return {
+            output: `Command forbidden after project-hook shell change: ${outsideSafety.reason || "Git submit commands must use the orchestrated workflow"}`,
+            exitCode: 1,
+            truncated: false
+          }
+        }
+        if (this.orchestrator) {
+          return this.orchestrator.execute(
+            command,
+            effectiveCwd,
+            "none",
+            outsideShellSyntax,
+            outsideShellSyntax,
+            {
+              signal: overrideAbortSignal ?? this.abortSignal ?? new AbortController().signal,
+              rawExecute: (script, mode, directory) =>
+                this.executeRaw(script, mode, timeoutMs, overrideAbortSignal, {
+                  ...options,
+                  cwd: directory
+                })
+            }
+          )
+        }
+        if (outsideSafety.review === "once") {
+          return commandNotStartedResult(
+            "needs_review",
+            "Command needs review after changing Shell. The command was not started. Do not automatically retry this unchanged command; request human review."
+          )
+        }
+        return runWithShellExecutionPlan(
+          { command, cwd: effectiveCwd, sandboxMode: "none", shellSyntax: outsideShellSyntax },
+          () =>
+            this.executeRaw(command, "none", timeoutMs, overrideAbortSignal, {
+              ...options,
+              cwd: effectiveCwd
+            })
+        )
       }
     }
     // Read the request flag here, in the caller's async context; the capture
@@ -9749,7 +9897,7 @@ export class LocalSandbox
 
             if (aborted) {
               const metadata = `<execute_metadata>\nUser aborted the command, process has been killed\n</execute_metadata>\n\n`
-              resolve({ output: metadata + output, exitCode: 130, truncated })
+              resolve({ output: metadata + output, exitCode: 130, truncated, executionStatus: "cancelled" })
             } else if (timedOut) {
               const isBackgroundCap = options?.background === true
               if (isBackgroundCap) {
@@ -9761,7 +9909,7 @@ export class LocalSandbox
                 resolve({ output: metadata + output, exitCode: 124, truncated, capReached: true })
               } else {
                 const metadata = LocalSandbox.createTimeoutMetadata(cmdTimeout)
-                resolve({ output: metadata + output, exitCode: 124, truncated })
+                resolve({ output: metadata + output, exitCode: 124, truncated, executionStatus: "timed_out" })
               }
             } else {
               resolve({ output, exitCode: signal ? null : code, truncated })
@@ -10160,7 +10308,7 @@ export class LocalSandbox
           // Add metadata prefix for abort/timeout, override exitCode
           if (aborted) {
             const metadata = `<execute_metadata>\nUser aborted the command, process has been killed\n</execute_metadata>\n\n`
-            resolve({ output: metadata + output, exitCode: 130, truncated })
+            resolve({ output: metadata + output, exitCode: 130, truncated, executionStatus: "cancelled" })
           } else if (timedOut) {
             const isBackgroundCap = options?.background === true
             if (isBackgroundCap) {
@@ -10172,7 +10320,7 @@ export class LocalSandbox
               resolve({ output: metadata + output, exitCode: 124, truncated, capReached: true })
             } else {
               const metadata = LocalSandbox.createTimeoutMetadata(cmdTimeout)
-              resolve({ output: metadata + output, exitCode: 124, truncated })
+              resolve({ output: metadata + output, exitCode: 124, truncated, executionStatus: "timed_out" })
             }
           } else {
             const result = { output, exitCode: signal ? null : code, truncated }

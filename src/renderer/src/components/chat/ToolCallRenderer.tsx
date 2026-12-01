@@ -20,6 +20,7 @@ import { useState } from "react"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 import { getToolLabel } from "@/lib/tool-labels"
+import { commandToolResultStatus } from "@/lib/command-tool-result-status"
 import type { ToolCall, Todo, ToolCallStatus } from "@/types"
 import { ToolCallErrorBoundary, RenderProbe } from "./ToolCallErrorBoundary"
 
@@ -55,6 +56,8 @@ interface ToolCallRendererProps {
   ) => void
   /** Sandbox retry context — shown when sandbox blocked the command */
   retryReason?: string
+  approvalReason?: string
+  approvalCwd?: string
   /** Which approval button types to show */
   approvalTypes?: ("approve" | "approve_session" | "approve_permanent" | "reject")[]
   threadId: string
@@ -86,6 +89,14 @@ function getStatusBadge(
   className?: string
 } {
   switch (status) {
+    case "unknown":
+      return { variant: "outline", label: "UNKNOWN" }
+    case "blocked":
+      return { variant: "warning", label: "BLOCKED" }
+    case "needs_review":
+      return { variant: "warning", label: "REVIEW" }
+    case "timed_out":
+      return { variant: "critical", label: "TIMEOUT" }
     case "completed":
       return { variant: "nominal", label: "OK" }
     case "failed":
@@ -404,6 +415,8 @@ export function ToolCallRenderer({
   showApprovalButtons = true,
   onApprovalDecision,
   retryReason,
+  approvalReason,
+  approvalCwd,
   approvalTypes = ["approve", "approve_session", "approve_permanent", "reject"],
   threadId,
   isStreaming = true
@@ -422,16 +435,17 @@ export function ToolCallRenderer({
   const Icon = TOOL_ICONS[toolCall.name] || Terminal
   const label = getToolLabel(toolCall.name, { args: toolCall.args })
   const isPanelSynced = PANEL_SYNCED_TOOLS.has(toolCall.name)
-  const statusBadge = getStatusBadge(
-    status ||
+  const effectiveStatus = commandToolResultStatus(
+    toolCall, result === undefined ? undefined : { content: result, is_error: isError }
+  ) ?? (status ||
       (needsApproval
         ? "awaiting_approval"
         : result !== undefined
           ? "completed"
           : isStreaming
             ? "running"
-            : "interrupted")
-  )
+            : "interrupted"))
+  const statusBadge = getStatusBadge(effectiveStatus)
 
   const handleReject = (e: React.MouseEvent): void => {
     e.stopPropagation()
@@ -467,7 +481,7 @@ export function ToolCallRenderer({
   // safeStringify's deep-JSON cost twice for the same non-string result
   // (can matter for large stdout from git log / npm test / etc).
   const executeOutput: string | undefined =
-    toolCall.name === "execute"
+    toolCall.name === "execute" || toolCall.name === "task_output"
       ? typeof result === "string"
         ? result
         : result === undefined
@@ -524,7 +538,7 @@ export function ToolCallRenderer({
     if (result === undefined) return null
 
     // Handle errors
-    if (isError) {
+    if (isError || effectiveStatus === "failed") {
       return (
         <div className="text-xs text-status-critical flex items-start gap-1.5">
           <XCircle className="size-3 mt-0.5 shrink-0" />
@@ -608,12 +622,32 @@ export function ToolCallRenderer({
         return null
       }
 
-      case "execute": {
+      case "execute":
+      case "task_output": {
         // When expanded, output is shown in CommandDisplay - just show status
         // When collapsed, show the output preview
         // Uses the outer `executeOutput` so we only pay safeStringify once
         // per render (see its declaration above).
         const output = executeOutput ?? ""
+        if (effectiveStatus !== "completed") {
+          const descriptions: Partial<Record<ToolCallStatus, string>> = {
+            unknown: "Execution status unavailable",
+            blocked: "Command blocked before execution",
+            needs_review: "Command awaits review and has not started",
+            rejected: "Command rejected",
+            interrupted: "Command interrupted",
+            timed_out: "Command timed out",
+            running: "Command is running",
+            awaiting_approval: "Command awaits approval",
+            queued: "Command is queued"
+          }
+          return (
+            <div className="text-xs text-status-warning flex items-center gap-1.5">
+              <AlertCircle className="size-3 shrink-0" />
+              <span>{descriptions[effectiveStatus] ?? "Command failed"}</span>
+            </div>
+          )
+        }
 
         // Special handling for git diff commands
         // todo 暂时注释，看后续是否要放开
@@ -873,6 +907,12 @@ export function ToolCallRenderer({
         <div className="border-t border-amber-500/20 px-3 py-3 space-y-3">
           {/* Show formatted content (e.g., command preview) */}
           {formattedContent}
+          {approvalCwd && (
+            <div className="text-xs text-muted-foreground break-all">工作目录 {approvalCwd}</div>
+          )}
+          {approvalReason && (
+            <div className="text-xs text-status-warning whitespace-pre-wrap">{approvalReason}</div>
+          )}
 
           {/* Arguments */}
           <div>
@@ -893,10 +933,7 @@ export function ToolCallRenderer({
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-status-warning bg-status-warning/10 px-2 py-1 rounded-sm">
-                  💡 启用 YOLO 模式可跳过审批
-                </span>
+              <div className="flex items-center justify-end gap-2">
                 <div className="flex items-center gap-2 flex-wrap">
                   {approvalTypes.includes("reject") && (
                     <button

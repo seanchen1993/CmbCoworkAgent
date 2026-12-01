@@ -13,6 +13,11 @@ import { isGitRepositoryOverrideEnvironmentVariable } from "../services/git-envi
 import type { WorkflowWorktreeIsolationBoundary } from "./workflow/types"
 import { isReadOnlyPosixForLoop } from "./posix-read-only-loop"
 import {
+  findPosixHeredocOperator,
+  powerShellExecutionSources,
+  shellSubstitutions
+} from "./shell-substitutions"
+import {
   isKnownSafeWindowsCommand,
   isReadOnlyWindowsCommand,
   type WindowsShellKind
@@ -26,6 +31,25 @@ import {
 export interface SafetyAssessment {
   level: ExecSafetyLevel
   reason?: string
+  /** Unknown execution must receive a fresh, explicit approval, including in YOLO mode. */
+  review?: "once"
+  verification?: "known" | "unknown"
+  effect?: "read" | "write" | "unknown"
+  reasonCode?: string
+  route?: "git_commit" | "git_push"
+}
+
+export const SHELL_POLICY_VERSION = "2"
+
+function unknownCommand(reasonCode: string, reason: string): SafetyAssessment {
+  return {
+    level: "needs_approval",
+    review: "once",
+    verification: "unknown",
+    effect: "unknown",
+    reasonCode,
+    reason
+  }
 }
 
 export type CommandConcurrencyClassification = "parallel_safe" | "exclusive"
@@ -34,6 +58,14 @@ interface GitCommandScanState {
   // Conservative parse failures must not masquerade as a confirmed operation.
   unverifiable: boolean
   requiresApproval?: boolean
+  visits?: number
+}
+
+function exhaustsGitScanBudget(state: GitCommandScanState, depth: number): boolean {
+  state.visits = (state.visits ?? 0) + 1
+  if (depth <= 3 && state.visits <= 256) return false
+  state.unverifiable = true
+  return true
 }
 
 const APPROVAL_PREFIX_RULE_PREFIX = "prefix:"
@@ -332,6 +364,22 @@ const PERSISTABLE_EXECUTABLES = new Set([
 interface ForbiddenPattern {
   pattern: RegExp
   reason: string
+  matchesInvocation?: (argv: readonly string[]) => boolean
+}
+
+function hasDriveDeletionArguments(argv: readonly string[]): boolean {
+  return (
+    argv.some((arg) => arg.toLowerCase() === "/s") &&
+    argv.some((arg) => arg.toLowerCase() === "/q") &&
+    argv.some((arg) => /^[a-z]:\\/i.test(arg))
+  )
+}
+
+function hasRecursiveDriveArguments(argv: readonly string[]): boolean {
+  return (
+    argv.some((arg) => arg.toLowerCase() === "-recurse") &&
+    argv.some((arg) => /^[a-z]:\\/i.test(arg))
+  )
 }
 
 const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
@@ -340,32 +388,58 @@ const FORBIDDEN_PATTERNS: ForbiddenPattern[] = [
   // and routed through the task-card commit dialog, while push/merge fall through to
   // the normal needs_approval flow. Force-push remains gated via DANGEROUS_INDICATORS.
   // Unix
-  { pattern: /\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?\/\s*$/, reason: "rm -rf / is extremely dangerous" },
+  {
+    pattern: /\brm\s+(-[a-zA-Z]*f[a-zA-Z]*\s+)?\/\s*$/,
+    reason: "rm -rf / is extremely dangerous",
+    matchesInvocation: (argv) => argv[0] === "rm" && argv.slice(1).includes("/")
+  },
   { pattern: /\bmkfs\b/, reason: "mkfs formats disk partitions" },
-  { pattern: /\bdd\s+.*of=\/dev\//, reason: "dd to device can destroy data" },
-  { pattern: /\bformat\s+[a-zA-Z]:/, reason: "format erases disk" },
+  {
+    pattern: /\bdd\s+.*of=\/dev\//,
+    reason: "dd to device can destroy data",
+    matchesInvocation: (argv) =>
+      argv[0] === "dd" && argv.slice(1).some((arg) => arg.startsWith("of=/dev/"))
+  },
+  {
+    pattern: /\bformat\s+[a-zA-Z]:/,
+    reason: "format erases disk",
+    matchesInvocation: (argv) =>
+      argv[0] === "format" && argv.slice(1).some((arg) => /^[a-z]:$/i.test(arg))
+  },
   { pattern: /\b(shutdown|reboot|halt|poweroff)\b/, reason: "system power control" },
-  { pattern: /\bdel\s+\/s\s+\/q\s+[a-zA-Z]:\\/, reason: "recursive delete on drive root" },
-  { pattern: /\brmdir\s+\/s\s+\/q\s+[a-zA-Z]:\\/, reason: "recursive rmdir on drive root" },
+  {
+    pattern: /\bdel\s+\/s\s+\/q\s+[a-zA-Z]:\\/,
+    reason: "recursive delete on drive root",
+    matchesInvocation: (argv) => argv[0] === "del" && hasDriveDeletionArguments(argv)
+  },
+  {
+    pattern: /\brmdir\s+\/s\s+\/q\s+[a-zA-Z]:\\/,
+    reason: "recursive rmdir on drive root",
+    matchesInvocation: (argv) => argv[0] === "rmdir" && hasDriveDeletionArguments(argv)
+  },
   { pattern: /\bcurl\s+.*\|\s*(ba)?sh\b/, reason: "piping remote script to shell" },
   { pattern: /\bwget\s+.*\|\s*(ba)?sh\b/, reason: "piping remote script to shell" },
   { pattern: /\b:(){ :\|:& };:/, reason: "fork bomb" },
   // PowerShell — drive root destruction
   {
     pattern: /\bRemove-Item\s+.*-Recurse\b.*[a-zA-Z]:\\\*?/i,
-    reason: "PowerShell recursive delete on drive root"
+    reason: "PowerShell recursive delete on drive root",
+    matchesInvocation: (argv) => argv[0] === "remove-item" && hasRecursiveDriveArguments(argv)
   },
   {
     pattern: /\bRemove-Item\s+.*[a-zA-Z]:\\\*?.*-Recurse\b/i,
-    reason: "PowerShell recursive delete on drive root"
+    reason: "PowerShell recursive delete on drive root",
+    matchesInvocation: (argv) => argv[0] === "remove-item" && hasRecursiveDriveArguments(argv)
   },
   {
     pattern: /\bri\s+.*-Recurse\b.*[a-zA-Z]:\\\*?/i,
-    reason: "PowerShell recursive delete on drive root (alias)"
+    reason: "PowerShell recursive delete on drive root (alias)",
+    matchesInvocation: (argv) => argv[0] === "ri" && hasRecursiveDriveArguments(argv)
   },
   {
     pattern: /\bdel\s+.*-Recurse\b.*[a-zA-Z]:\\\*?/i,
-    reason: "PowerShell recursive delete on drive root (alias)"
+    reason: "PowerShell recursive delete on drive root (alias)",
+    matchesInvocation: (argv) => argv[0] === "del" && hasRecursiveDriveArguments(argv)
   },
   // PowerShell — disk format
   { pattern: /\bFormat-Volume\b/i, reason: "PowerShell formats disk volume" },
@@ -452,13 +526,10 @@ const DANGEROUS_INDICATORS: DangerousIndicator[] = [
 /**
  * Assess whether a command is safe, needs approval, or is forbidden.
  *
- * Order of checks:
- *   1. Forbidden patterns (full string) — always checked first
- *   2. Dangerous indicators (full string) — checked before safe to prevent
- *      chained-command bypass (e.g. "echo ok && git push --force")
- *   3. Provably read-only command — only if no control operators or redirection
- *      are present, to prevent "safe-command && dangerous-command" bypass
- *   4. Default: needs_approval
+ * Bounded, shell-specific execution evidence enforces known Git constraints and
+ * dangerous operations. Literal arguments and stdin data are not executable source.
+ * Proven reads and known ordinary operations retain their existing approval policy;
+ * unsupported syntax or unresolved execution requires a one-time explicit review.
  */
 export function assessCommandSafety(
   command: string,
@@ -478,6 +549,31 @@ export function assessCommandSafety(
   if (!trimmed) {
     return { level: "safe" }
   }
+  if (trimmed.includes("\0")) {
+    return {
+      level: "forbidden",
+      reasonCode: "invalid_command",
+      reason: "命令包含无法执行的 NUL 字符"
+    }
+  }
+  if (trimmed.length > 16_384 || splitShellCommandSegments(trimmed, shellSyntax).length > 512) {
+    return unknownCommand(
+      "analysis_budget",
+      "命令超出分析长度上限，需要本次确认整段脚本的执行及潜在副作用"
+    )
+  }
+  if (
+    shellSyntax !== "cmd" &&
+    !/<<|@['"]/.test(trimmed) &&
+    splitShellCommandSegments(trimmed, shellSyntax).some(
+      (segment) => tokenizeCommand(segment, shellSyntax) === null
+    )
+  ) {
+    return unknownCommand(
+      "unsupported_quoting",
+      "当前分析器无法确认这段引号或转义语法，需要本次确认执行"
+    )
+  }
   const readOnlyLoop = shellSyntax === "posix" && isReadOnlyPosixForLoop(trimmed)
   const inspectGit = !options?.nativeGitWorktree && !readOnlyLoop
 
@@ -493,14 +589,26 @@ export function assessCommandSafety(
     }
   }
 
-  if (inspectGit && containsEnvSplitStringOption(trimmed, shellSyntax)) {
-    return {
-      level: "forbidden",
-      reason: "env split-string execution is not supported because it can hide a git commit"
+  const gitScanState: GitCommandScanState = { unverifiable: false, requiresApproval: readOnlyLoop }
+  if (inspectGit) {
+    for (const segment of splitGitPolicyCommandSegments(trimmed, shellSyntax)) {
+      const tokens = tokenizeCommand(segment, shellSyntax)
+      const invocation = tokens && getGitInvocationTokens(tokens)
+      const subcommand = invocation && findGitSubcommand(invocation)
+      if (
+        !invocation ||
+        !subcommand ||
+        /[$`%!*?()]/.test(invocation.slice(0, subcommand.index + 1).join(" "))
+      )
+        continue
+      if (GIT_INDEX_OR_REF_PLUMBING_SUBCOMMANDS.has(subcommand.subcommand)) {
+        return {
+          level: "forbidden",
+          reason: "direct Git index/ref plumbing must use the task-card workflow"
+        }
+      }
     }
   }
-
-  const gitScanState: GitCommandScanState = { unverifiable: false, requiresApproval: readOnlyLoop }
   if (inspectGit && containsForceGitAddCommand(trimmed, 0, shellSyntax, gitScanState)) {
     return {
       level: "forbidden",
@@ -517,14 +625,6 @@ export function assessCommandSafety(
     }
   }
 
-  if (inspectGit && containsPotentialGitAliasInvocation(trimmed, shellSyntax, 0, gitScanState)) {
-    return {
-      level: "forbidden",
-      reason:
-        "Git aliases cannot be inspected safely and may hide a commit — use an explicit built-in git command"
-    }
-  }
-
   if (inspectGit && containsWrappedGitCommitCommand(trimmed, 0, shellSyntax, gitScanState)) {
     return {
       level: "forbidden",
@@ -533,30 +633,111 @@ export function assessCommandSafety(
     }
   }
 
-  if (gitScanState.unverifiable) {
-    return {
-      level: "forbidden",
-      reason:
-        "unsupported or dynamic shell syntax — cannot verify Git operations safely; use explicit commands"
+  for (const script of executableSubstitutions(trimmed, shellSyntax)) {
+    if (inspectGit && containsForceGitAddCommand(script, 0, shellSyntax)) {
+      return { level: "forbidden", reason: "forced git add inside a command substitution" }
+    }
+    if (inspectGit && containsDirectGitIndexPlumbing(script, shellSyntax)) {
+      return {
+        level: "forbidden",
+        reason: "direct Git index/ref plumbing inside a command substitution"
+      }
+    }
+    if (
+      inspectGit &&
+      (isGitCommitCommand(script, shellSyntax) ||
+        containsWrappedGitCommitCommand(script, 0, shellSyntax))
+    ) {
+      return {
+        level: "forbidden",
+        reason: "git commit inside a command substitution must use the task-card workflow"
+      }
     }
   }
 
+  // Parse executable positions once for both policy tiers, retaining argv boundaries.
+  const executionEvidence = collectExecutionPatternEvidence(trimmed, shellSyntax)
   // 1. Check forbidden patterns first
-  for (const { pattern, reason } of FORBIDDEN_PATTERNS) {
-    if (pattern.test(trimmed)) {
-      return { level: "forbidden", reason }
+  for (const rule of FORBIDDEN_PATTERNS) {
+    if (matchesExecutionEvidence(executionEvidence, rule)) {
+      return { level: "forbidden", reason: rule.reason }
     }
+  }
+
+  if (inspectGit && containsPotentialGitAliasInvocation(trimmed, shellSyntax, 0, gitScanState)) {
+    return unknownCommand(
+      "git_alias",
+      "Git 别名的实际行为尚未确认，需要本次确认整段脚本及潜在 Git 副作用"
+    )
+  }
+  if (inspectGit && containsEnvSplitStringOption(trimmed, shellSyntax)) {
+    return unknownCommand(
+      "env_split_string",
+      "env 会重新解释命令参数，需要本次确认整段脚本及潜在副作用"
+    )
+  }
+  // A visible submit always reaches its business route, even when another part
+  // of a compound script is opaque. The router then rejects unsupported chaining.
+  const submitRoute = isGitCommitCommand(trimmed, shellSyntax)
+    ? "git_commit"
+    : isGitPushCommand(trimmed, shellSyntax)
+      ? "git_push"
+      : undefined
+  if (submitRoute) {
+    return {
+      level: "needs_approval",
+      verification: "known",
+      effect: "write",
+      ...(inspectGit ? { route: submitRoute } : {}),
+      reasonCode: "git_submit",
+      reason: "Git 提交操作需要对应的业务审批"
+    }
+  }
+  if (gitScanState.unverifiable) {
+    return unknownCommand(
+      "unverified_shell",
+      "命令包含尚未确认的执行结构，需要本次确认整段脚本及潜在 Git 副作用"
+    )
+  }
+
+  const invokesProgram = splitGitPolicyCommandSegments(trimmed, shellSyntax).some((segment) => {
+    const tokens = tokenizeCommand(segment, shellSyntax)
+    if (!tokens) return false
+    return [tokens, ...getExecutionWrapperSuffixTokens(tokens)].some((child) => {
+      const executable = normalizeExecutable(getExecutableInvocationTokens(child)[0] ?? "")
+      return /^(?:node|nodejs|python\d?(?:\.\d+)?|pythonw|py|pypy\d?|perl|ruby|php|lua)$/.test(
+        executable
+      )
+    })
+  })
+  if (invokesProgram) {
+    return unknownCommand(
+      "program_execution",
+      "程序代码的实际行为尚未确认，需要本次确认整段程序及潜在副作用"
+    )
   }
 
   // 2. Check for dangerous indicators BEFORE safe prefix
   //    (prevents "safe-prefix && dangerous-command" bypass)
-  for (const { pattern, reason } of DANGEROUS_INDICATORS) {
-    if (pattern.test(trimmed)) {
-      return { level: "needs_approval", reason }
+  for (const rule of DANGEROUS_INDICATORS) {
+    if (matchesExecutionEvidence(executionEvidence, rule)) {
+      if (hasUnresolvedExecutable(trimmed, shellSyntax)) {
+        return unknownCommand(
+          "unresolved_execution",
+          "命令同时包含已知操作和尚未确认的程序，需要本次确认完整执行"
+        )
+      }
+      return { level: "needs_approval", reason: rule.reason }
     }
   }
 
   if (gitScanState.requiresApproval) {
+    if (!readOnlyLoop && hasUnresolvedExecutable(trimmed, shellSyntax)) {
+      return unknownCommand(
+        "unresolved_execution",
+        "命令同时包含已知操作和尚未确认的程序，需要本次确认完整执行"
+      )
+    }
     return {
       level: "needs_approval",
       reason: readOnlyLoop
@@ -575,17 +756,37 @@ export function assessCommandSafety(
   // 3. Check if command is provably read-only. Anything involving shell
   //    control operators or redirection is reviewed instead of auto-approved.
   const hasShellMetacharacters = /&&|\|\||[|;&`<>]|\$\(|\n/.test(trimmed)
-  if (!hasShellMetacharacters && isKnownSafeCommand(trimmed)) {
+  if (!hasShellMetacharacters && isKnownSafeCommand(trimmed, shellSyntax)) {
     return { level: "safe" }
   }
 
-  // 4. Default: needs approval (unknown commands are not auto-approved)
-  return {
-    level: "needs_approval",
-    reason: hasShellMetacharacters
-      ? "complex shell expression — requires review"
-      : "unknown command — requires review"
+  if (!hasShellMetacharacters) {
+    const tokens = tokenizeCommand(trimmed, shellSyntax)
+    const invocation = tokens && getGitInvocationTokens(tokens)
+    const subcommand = invocation && findGitSubcommand(invocation)
+    if (
+      invocation &&
+      subcommand &&
+      GIT_BUILTIN_SUBCOMMANDS.has(subcommand.subcommand) &&
+      !hasOpaqueGitMutationSyntax(trimmed, shellSyntax, { unverifiable: false })
+    ) {
+      return {
+        level: "needs_approval",
+        verification: "known",
+        effect: "write",
+        reasonCode: "git_operation",
+        reason: "Git 操作按当前会话的执行审批策略处理"
+      }
+    }
   }
+
+  // 4. Default: needs approval (unknown commands are not auto-approved)
+  return unknownCommand(
+    hasShellMetacharacters ? "complex_shell" : "unknown_executable",
+    hasShellMetacharacters
+      ? "复杂命令的完整行为尚未确认，需要本次确认整段脚本及潜在副作用"
+      : "程序的实际行为尚未确认，需要本次确认执行及潜在副作用"
+  )
 }
 
 export function classifyCommandConcurrency(command: string): CommandConcurrencyClassification {
@@ -739,9 +940,101 @@ function containsDirectGitSubmitCommand(
   return commandHasGitSubcommand(command, GIT_SUBMIT_SUBCOMMANDS, shellSyntax)
 }
 
+type ExecutionPatternEvidence =
+  | { kind: "invocation"; argv: string[] }
+  | { kind: "pipeline" | "forkbomb"; text: string }
+
+/** A known dangerous prefix must not upgrade an unresolved child to known behavior. */
+function hasUnresolvedExecutable(command: string, shellSyntax: CommandShellSyntax): boolean {
+  return splitGitPolicyCommandSegments(command, shellSyntax).some((segment) => {
+    const tokens = tokenizeCommand(segment, shellSyntax)
+    if (!tokens?.length) return true
+    return [tokens, ...getExecutionWrapperSuffixTokens(tokens)].some((child) => {
+      const invocation = getExecutableInvocationTokens(child)
+      const executable = normalizeExecutable(invocation[0] ?? "")
+      const children = getExecutionWrapperSuffixTokens(child)
+      if (children.length) return false
+      if (GIT_COMMIT_EXECUTION_WRAPPERS.has(executable)) return true
+      if (isKnownSafeInvocation(invocation)) return false
+      const git = getGitInvocationTokens(invocation)
+      const subcommand = git && findGitSubcommand(git)
+      if (subcommand && GIT_BUILTIN_SUBCOMMANDS.has(subcommand.subcommand)) return false
+      const evidence: ExecutionPatternEvidence[] = [
+        {
+          argv: [executable, ...invocation.slice(1)],
+          kind: "invocation"
+        }
+      ]
+      return !DANGEROUS_INDICATORS.some((rule) => matchesExecutionEvidence(evidence, rule))
+    })
+  })
+}
+
+function matchesExecutionEvidence(
+  evidence: ExecutionPatternEvidence[],
+  { pattern, matchesInvocation }: ForbiddenPattern
+): boolean {
+  return evidence.some((item) => {
+    if (item.kind === "pipeline" && !pattern.source.includes("\\|")) return false
+    if (item.kind === "invocation") {
+      if (pattern.source.includes("\\|")) return false
+      if (matchesInvocation) return matchesInvocation(item.argv)
+      // Whitespace inside one argv item cannot create additional flags or operands.
+      // Rules that need to inspect such a value use an argv predicate above.
+      const text = item.argv.map((arg) => (/\s/.test(arg) ? "__opaque_argument__" : arg)).join(" ")
+      return pattern.exec(text)?.index === 0
+    }
+    return pattern.exec(item.text)?.index === 0
+  })
+}
+
+/** Parse executable positions once; wrapper arguments remain argv, never shell source. */
+function collectExecutionPatternEvidence(
+  command: string,
+  shellSyntax: CommandShellSyntax,
+  depth = 0
+): ExecutionPatternEvidence[] {
+  if (depth > 3) return []
+  const evidence: ExecutionPatternEvidence[] = []
+  if (command.startsWith(":(){")) evidence.push({ text: command, kind: "forkbomb" })
+  for (const script of executableSubstitutions(command, shellSyntax)) {
+    evidence.push(...collectExecutionPatternEvidence(script, shellSyntax, depth + 1))
+  }
+  for (const segment of splitGitPolicyCommandSegments(command, shellSyntax)) {
+    const tokens = tokenizeCommand(segment, shellSyntax)
+    if (!tokens?.length) continue
+    for (const child of [tokens, ...getExecutionWrapperSuffixTokens(tokens)]) {
+      const invocation = getExecutableInvocationTokens(child)
+      const executable = normalizeExecutable(invocation[0] ?? "")
+      if (NON_EXECUTING_GIT_TEXT_COMMANDS.has(executable) || executable === "cat") continue
+      evidence.push({ argv: [executable, ...invocation.slice(1)], kind: "invocation" })
+      const script = getWrappedShellScript(child)
+      if (script) {
+        evidence.push(
+          ...collectExecutionPatternEvidence(
+            script,
+            getWrappedShellSyntax(child) ?? shellSyntax,
+            depth + 1
+          )
+        )
+      }
+    }
+  }
+  // Retain actual pipe operators within each execution group. Earlier statements
+  // and literal arguments cannot hide or fabricate a remote-script pipeline.
+  for (const group of splitGitPolicyCommandSegments(command, shellSyntax, undefined, 0, true)) {
+    const pipeline = stripQuotedSpans(group, shellSyntax)
+    for (const match of pipeline.matchAll(/(?:^|\|)\s*((?:curl|wget)\s[^|]*\|\s*(?:ba)?sh\b)/g)) {
+      evidence.push({ text: match[1], kind: "pipeline" })
+    }
+  }
+  return evidence
+}
+
 function splitShellCommandSegments(
   command: string,
-  shellSyntax: CommandShellSyntax = hostShellSyntax()
+  shellSyntax: CommandShellSyntax = hostShellSyntax(),
+  preservePipelines = false
 ): string[] {
   const segments: string[] = []
   let current = ""
@@ -787,6 +1080,16 @@ function splitShellCommandSegments(
       continue
     }
 
+    if (shellSyntax !== "cmd" && ch === "#" && (i === 0 || /\s/.test(command[i - 1]))) {
+      while (i < command.length && command[i] !== "\n") i++
+      pushCurrent()
+      continue
+    }
+
+    if (preservePipelines && ch === "|" && command[i + 1] !== "|") {
+      current += ch
+      continue
+    }
     if (ch === "\r" || ch === "\n" || ch === ";" || ch === "&" || ch === "|") {
       pushCurrent()
       if ((ch === "&" || ch === "|") && command[i + 1] === ch) i += 1
@@ -800,75 +1103,96 @@ function splitShellCommandSegments(
   return segments
 }
 
-/** Literal stdin for a data consumer is not shell source. Only recognize a
- * standalone header with one quoted delimiter; leave shell consumers, pipelines,
- * substitutions and unsupported heredoc forms visible to the conservative scan. */
+/** Literal stdin is data. Parse bounded sequential heredocs, inspecting only actual shell
+ * consumers and substitutions; unsupported forms remain unresolved. */
+function gitPolicyExecutionSources(
+  command: string,
+  shellSyntax: CommandShellSyntax,
+  scanState?: GitCommandScanState,
+  heredocDepth = 0
+): string[] {
+  if (shellSyntax === "powershell") return powerShellExecutionSources(command)
+  const heredocOperator = shellSyntax === "posix" ? findPosixHeredocOperator(command) : -1
+  if (heredocOperator !== -1) {
+    if (heredocDepth >= 32) {
+      if (scanState) scanState.unverifiable = true
+      return ["__unresolved_heredoc__"]
+    }
+    const outerTokens = tokenizeCommand(command, shellSyntax)
+    if (outerTokens && getWrappedShellScript(outerTokens)) return [command]
+    const headerStart = command.lastIndexOf("\n", heredocOperator) + 1
+    const prefix = command.slice(0, headerStart)
+    const lines = command.slice(headerStart).split(/\r?\n/)
+    const header = lines[0]
+    const operatorHeader = header.slice(heredocOperator - headerStart)
+    const match = operatorHeader.match(
+      /^<<(-?)\s*(?:(['"])([A-Za-z_][A-Za-z0-9_]*)\2|([A-Za-z_][A-Za-z0-9_]*))(?=\s|$)/
+    )
+    const executionHeader = splitShellCommandSegments(header, shellSyntax, true).find(
+      (group) => findPosixHeredocOperator(group) !== -1
+    )
+    const tokens = executionHeader && tokenizeCommand(executionHeader, shellSyntax)
+    if (
+      !match ||
+      findPosixHeredocOperator(operatorHeader.slice(match[0].length)) !== -1 ||
+      !tokens?.length
+    ) {
+      if (scanState) scanState.unverifiable = true
+      return ["__unresolved_heredoc__"]
+    }
+    const delimiter = match[3] ?? match[4]
+    const end = lines.findIndex(
+      (line, index) => index > 0 && (match[1] ? line.replace(/^\t+/, "") : line) === delimiter
+    )
+    if (end === -1) {
+      if (scanState) scanState.unverifiable = true
+      return ["__unresolved_heredoc__"]
+    }
+    const body = lines.slice(1, end).join("\n")
+    const executable = normalizeExecutable(tokens[0])
+    const shellConsumer =
+      ["sh", "bash", "zsh", "dash", "ksh"].includes(executable) ||
+      /\|\s*(?:sh|bash|zsh|dash|ksh)\s*$/.test(stripQuotedSpans(executionHeader!, shellSyntax)) ||
+      />\s*>\(\s*(?:sh|bash|zsh|dash|ksh)\s*\)\s*$/.test(
+        stripQuotedSpans(executionHeader!, shellSyntax)
+      )
+    // Heredoc data is never parsed as shell code unless its consumer is a shell.
+    // An unquoted delimiter permits substitutions, but ordinary body text stays data.
+    const substitutions = match[2] ? [] : shellSubstitutions(body, "posix", 0, true)
+    if (scanState && executable !== "cat" && !shellConsumer) scanState.unverifiable = true
+    const sanitizedHeader =
+      header.slice(0, heredocOperator - headerStart) + operatorHeader.slice(match[0].length)
+    return [
+      prefix,
+      sanitizedHeader,
+      ...(shellConsumer ? [body] : substitutions),
+      lines.slice(end + 1).join("\n")
+    ].flatMap((source) =>
+      gitPolicyExecutionSources(source, shellSyntax, scanState, heredocDepth + 1)
+    )
+  }
+  return [command]
+}
+
+function executableSubstitutions(command: string, shellSyntax: CommandShellSyntax): string[] {
+  return gitPolicyExecutionSources(command, shellSyntax).flatMap((source) =>
+    shellSubstitutions(source, shellSyntax)
+  )
+}
+
 function splitGitPolicyCommandSegments(
   command: string,
   shellSyntax: CommandShellSyntax,
-  scanState?: GitCommandScanState
+  scanState?: GitCommandScanState,
+  heredocDepth = 0,
+  preservePipelines = false
 ): string[] {
-  if (shellSyntax === "posix" && command.includes("<<")) {
-    const lines = command.split(/\r?\n/)
-    const header = lines[0]
-    const match = header.match(/<<(-?)\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\2\s*$/)
-    const tokens = tokenizeCommand(header, shellSyntax)
-    if (
-      match &&
-      header.match(/<</g)?.length === 1 &&
-      tokens &&
-      ["cat", "node", "nodejs", "python", "python2", "python3"].includes(
-        normalizeExecutable(tokens[0] || "")
-      ) &&
-      !/[;&|`$(){}]/.test(stripQuotedSpans(header, shellSyntax))
-    ) {
-      const end = lines.findIndex(
-        (line, index) => index > 0 && (match[1] ? line.replace(/^\t+/, "") : line) === match[3]
+  return gitPolicyExecutionSources(command, shellSyntax, scanState, heredocDepth).flatMap(
+    (source) =>
+      splitShellCommandSegments(source, shellSyntax, preservePipelines).map((segment) =>
+        shellSyntax === "posix" ? segment.replace(/^(?:(?:do|then|else)\s+)+/, "") : segment
       )
-      if (end > 0) {
-        const body = lines.slice(1, end).join("\n")
-        const trailingCommands = lines
-          .slice(end + 1)
-          .filter((line) => line.trim() && !line.trim().startsWith("#"))
-          .join("\n")
-        if (
-          scanState &&
-          normalizeExecutable(tokens[0]) === "cat" &&
-          trailingCommands &&
-          /\bgit(?:\.exe)?\b/i.test(body) &&
-          /\b(?:add|stage|commit|commit-tree|read-tree|update-index|update-ref|write-tree)\b/.test(
-            body
-          )
-        ) {
-          // A later command could execute the generated script, including through
-          // a variable or another file. Its contents cannot be dismissed as output.
-          scanState.unverifiable = true
-        }
-        // An interpreter can launch Git itself. Keep visible process/eval calls
-        // involving Git mutations unverifiable. Retain that source for the
-        // conservative scan even if its execution mechanism is unrecognized.
-        if (
-          normalizeExecutable(tokens[0]) !== "cat" &&
-          /\bgit(?:\.exe)?\b/i.test(body) &&
-          /\b(?:add|stage|commit|commit-tree|read-tree|update-index|update-ref|write-tree)\b/.test(
-            body
-          )
-        ) {
-          if (
-            scanState &&
-            /\b(?:exec(?:File)?(?:Sync)?|spawn(?:Sync)?|eval|system|popen|Popen|run|call|check_call|check_output)\s*\(/.test(
-              body
-            )
-          ) {
-            scanState.unverifiable = true
-          }
-          return splitShellCommandSegments(command, shellSyntax)
-        }
-        command = [header, ...lines.slice(end + 1)].join("\n")
-      }
-    }
-  }
-  return splitShellCommandSegments(command, shellSyntax)
+  )
 }
 
 function isShellEnvAssignment(token: string): boolean {
@@ -933,6 +1257,7 @@ function getExecutableInvocationTokens(tokens: string[], depth = 0): string[] {
         lower === "-u" ||
         lower === "--argv0" ||
         lower === "--chdir" ||
+        lower === "--chd" ||
         lower === "--unset" ||
         token === "-S" ||
         lower === "--split-string"
@@ -946,6 +1271,7 @@ function getExecutableInvocationTokens(tokens: string[], depth = 0): string[] {
         lower === "-0" ||
         lower === "--debug" ||
         lower === "--null" ||
+        lower === "--list-signal-handling" ||
         token.startsWith("-C") ||
         token.startsWith("-a") ||
         lower.startsWith("-u") ||
@@ -971,7 +1297,7 @@ function getExecutableInvocationTokens(tokens: string[], depth = 0): string[] {
   const invocation = tokens.slice(index)
   const executable = normalizeExecutable(invocation[0] || "")
   if (
-    depth < 8 &&
+    depth < 256 &&
     invocation.length < tokens.length &&
     (executable === "command" || executable === "env")
   ) {
@@ -1113,9 +1439,7 @@ function hasWrappedShellCommandOption(tokens: string[]): boolean {
       const option = lower.slice(1)
       return Boolean(
         option &&
-          ("command".startsWith(option) ||
-            "commandwithargs".startsWith(option) ||
-            option === "cwa")
+        ("command".startsWith(option) || "commandwithargs".startsWith(option) || option === "cwa")
       )
     })
   }
@@ -1349,6 +1673,7 @@ function hasOpaqueShellExecution(tokens: string[], shellSyntax: CommandShellSynt
 }
 
 const GIT_COMMIT_EXECUTION_WRAPPERS = new Set([
+  "arch",
   "busybox",
   "call",
   "chrt",
@@ -1358,6 +1683,7 @@ const GIT_COMMIT_EXECUTION_WRAPPERS = new Set([
   "env",
   "exec",
   "find",
+  "flock",
   "ionice",
   "nice",
   "nocorrect",
@@ -1368,6 +1694,7 @@ const GIT_COMMIT_EXECUTION_WRAPPERS = new Set([
   "start",
   "stdbuf",
   "sudo",
+  "taskset",
   "time",
   "timeout",
   "wsl",
@@ -1420,13 +1747,6 @@ function collectPotentialGitInvocations(tokens: string[]): string[][] {
   const directInvocation = getGitInvocationTokens(tokens)
   if (directInvocation) return [directInvocation]
 
-  let firstExecutableIndex = 0
-  while (
-    firstExecutableIndex < tokens.length &&
-    isShellEnvAssignment(tokens[firstExecutableIndex])
-  ) {
-    firstExecutableIndex += 1
-  }
   const invocations: string[][] = []
   const shellPrefixes = new Set([
     "&",
@@ -1452,37 +1772,161 @@ function collectPotentialGitInvocations(tokens: string[]): string[][] {
       invocations.push([stripped, ...tokens.slice(index + 1)])
     }
   }
-  const firstExecutable = normalizeExecutable(tokens[firstExecutableIndex] || "")
-  if (!NON_EXECUTING_GIT_TEXT_COMMANDS.has(firstExecutable)) {
-    for (let index = firstExecutableIndex + 1; index < tokens.length; index += 1) {
-      if (normalizeExecutable(tokens[index]) === "git") {
-        invocations.push(tokens.slice(index))
-      }
-    }
-  }
-  if (!GIT_COMMIT_EXECUTION_WRAPPERS.has(firstExecutable)) return invocations
-  for (let index = firstExecutableIndex + 1; index < tokens.length; index += 1) {
-    if (normalizeExecutable(tokens[index]) === "git") {
-      invocations.push(tokens.slice(index))
-    }
+  for (const nested of getExecutionWrapperSuffixTokens(tokens)) {
+    const invocation = getGitInvocationTokens(nested)
+    if (invocation) invocations.push(invocation)
   }
   return invocations
 }
 
-function getExecutionWrapperSuffixTokens(tokens: string[]): string[][] {
-  let firstExecutableIndex = 0
-  while (
-    firstExecutableIndex < tokens.length &&
-    isShellEnvAssignment(tokens[firstExecutableIndex])
-  ) {
-    firstExecutableIndex += 1
-  }
-  const executable = normalizeExecutable(tokens[firstExecutableIndex] || "")
+/** Extract only real child argv positions. Option values and later arguments are data. */
+function getExecutionWrapperSuffixTokens(tokens: string[], depth = 0): string[][] {
+  if (depth > 4) return []
+  const invocation = getExecutableInvocationTokens(tokens)
+  const executable = normalizeExecutable(invocation[0] ?? "")
   if (!GIT_COMMIT_EXECUTION_WRAPPERS.has(executable)) return []
-  return tokens
-    .slice(firstExecutableIndex + 1)
-    .map((_, offset) => tokens.slice(firstExecutableIndex + 1 + offset))
-    .filter((suffix) => suffix.length > 0)
+  const children: string[][] = []
+  let index = 1
+  if (executable === "find") {
+    const valueOptions = new Set([
+      "-name",
+      "-iname",
+      "-path",
+      "-ipath",
+      "-wholename",
+      "-iwholename",
+      "-regex",
+      "-iregex",
+      "-lname",
+      "-ilname",
+      "-type",
+      "-xtype",
+      "-user",
+      "-group",
+      "-uid",
+      "-gid",
+      "-size",
+      "-maxdepth",
+      "-mindepth",
+      "-newer",
+      "-printf",
+      "-fprintf",
+      "-fprint",
+      "-fprint0"
+    ])
+    for (; index < invocation.length; index++) {
+      if (valueOptions.has(invocation[index])) {
+        index++
+        continue
+      }
+      if (!["-exec", "-execdir", "-ok", "-okdir"].includes(invocation[index])) continue
+      const end = invocation.findIndex(
+        (token, offset) => offset > index && (token === ";" || token === "+")
+      )
+      children.push(invocation.slice(index + 1, end === -1 ? undefined : end))
+      index = end === -1 ? invocation.length : end
+    }
+  } else {
+    const values: Record<string, readonly string[]> = {
+      xargs: [
+        "-I",
+        "-n",
+        "-L",
+        "-P",
+        "-s",
+        "-d",
+        "-E",
+        "-a",
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-lines",
+        "--max-procs",
+        "--max-chars",
+        "--eof"
+      ],
+      timeout: ["-s", "-k", "--signal", "--kill-after"],
+      sudo: ["-u", "-g", "-p", "-C", "-T", "-R", "-D"],
+      nice: ["-n", "--adjustment"],
+      stdbuf: ["-i", "-o", "-e"],
+      flock: ["-w", "-E", "--wait", "--timeout", "--conflict-exit-code"],
+      taskset: [],
+      wsl: ["-d", "--distribution", "-u", "--user", "--cd"]
+    }
+    const flags: Record<string, readonly string[]> = {
+      xargs: [
+        "-0",
+        "-r",
+        "-t",
+        "-p",
+        "-x",
+        "--null",
+        "--no-run-if-empty",
+        "--verbose",
+        "--interactive"
+      ],
+      timeout: ["--foreground", "--preserve-status", "--verbose", "-v"],
+      sudo: ["-n", "-H", "-E", "-S", "-k", "-K", "-b"],
+      wsl: ["-e", "--exec", "--"],
+      time: ["-p"]
+    }
+    const transparent = new Set([
+      "exec",
+      "nohup",
+      "coproc",
+      "nocorrect",
+      "noglob",
+      "not",
+      "setsid",
+      "doas",
+      "busybox",
+      "arch",
+      "call",
+      "start",
+      "time"
+    ])
+    if (!(executable in values) && !transparent.has(executable)) return []
+    while (invocation[index]?.startsWith("-")) {
+      const option = invocation[index]
+      if (option === "--") {
+        index++
+        break
+      }
+      if (values[executable]?.includes(option)) {
+        index += 2
+        continue
+      }
+      if (flags[executable]?.includes(option)) {
+        index++
+        continue
+      }
+      if (
+        option.startsWith("--") &&
+        option.includes("=") &&
+        (values[executable]?.includes(option.split("=", 1)[0]) ||
+          (executable === "xargs" && option.startsWith("--replace=")))
+      ) {
+        index++
+        continue
+      }
+      if (
+        values[executable]?.some(
+          (flag) => flag.length === 2 && option.startsWith(flag) && option.length > 2
+        )
+      ) {
+        index++
+        continue
+      }
+      return []
+    }
+    if (executable === "timeout") {
+      if (!/^\d+(?:\.\d+)?[smhd]?$/.test(invocation[index] ?? "")) return []
+      index++
+    }
+    if (executable === "flock" || executable === "taskset") index++
+    if (invocation[index]) children.push(invocation.slice(index))
+  }
+  return children.flatMap((child) => [child, ...getExecutionWrapperSuffixTokens(child, depth + 1)])
 }
 
 function containsDirectGitIndexPlumbing(
@@ -1491,10 +1935,7 @@ function containsDirectGitIndexPlumbing(
   depth = 0,
   scanState: GitCommandScanState = { unverifiable: false }
 ): boolean {
-  if (depth > 3) {
-    scanState.unverifiable = true
-    return false
-  }
+  if (exhaustsGitScanBudget(scanState, depth)) return false
   for (const segment of splitGitPolicyCommandSegments(command, shellSyntax, scanState)) {
     if (hasOpaqueGitMutationSyntax(segment, shellSyntax, scanState)) {
       scanState.unverifiable = true
@@ -1543,11 +1984,6 @@ function containsDirectGitIndexPlumbing(
       ) {
         return true
       }
-      if (
-        containsDirectGitIndexPlumbing(nestedTokens.join(" "), nestedSyntax, depth + 1, scanState)
-      ) {
-        return true
-      }
     }
   }
   return false
@@ -1559,10 +1995,7 @@ function containsForceGitAddCommand(
   shellSyntax: CommandShellSyntax = hostShellSyntax(),
   scanState: GitCommandScanState = { unverifiable: false }
 ): boolean {
-  if (depth > 3) {
-    scanState.unverifiable = true
-    return false
-  }
+  if (exhaustsGitScanBudget(scanState, depth)) return false
   if (
     shellSyntax === "powershell" &&
     /^\s*&\s*(?:\(|\$)/.test(command) &&
@@ -1623,9 +2056,6 @@ function containsForceGitAddCommand(
       ) {
         return true
       }
-      if (containsForceGitAddCommand(nestedTokens.join(" "), depth + 1, nestedSyntax, scanState)) {
-        return true
-      }
     }
   }
   return false
@@ -1637,10 +2067,7 @@ function containsPotentialGitAliasInvocation(
   depth = 0,
   scanState: GitCommandScanState = { unverifiable: false }
 ): boolean {
-  if (depth > 3) {
-    scanState.unverifiable = true
-    return false
-  }
+  if (exhaustsGitScanBudget(scanState, depth)) return false
   for (const segment of splitGitPolicyCommandSegments(command, shellSyntax, scanState)) {
     if (hasOpaqueGitMutationSyntax(segment, shellSyntax, scanState)) {
       scanState.unverifiable = true
@@ -1672,16 +2099,6 @@ function containsPotentialGitAliasInvocation(
       ) {
         return true
       }
-      if (
-        containsPotentialGitAliasInvocation(
-          nestedTokens.join(" "),
-          nestedSyntax,
-          depth + 1,
-          scanState
-        )
-      ) {
-        return true
-      }
     }
   }
   return false
@@ -1689,25 +2106,10 @@ function containsPotentialGitAliasInvocation(
 
 function containsPotentialWrapperGitCommit(tokens: string[]): boolean {
   if (getGitInvocationTokens(tokens)) return false
-  let firstExecutableIndex = 0
-  while (
-    firstExecutableIndex < tokens.length &&
-    isShellEnvAssignment(tokens[firstExecutableIndex])
-  ) {
-    firstExecutableIndex += 1
-  }
-  const firstExecutable = normalizeExecutable(tokens[firstExecutableIndex] || "")
-  if (!GIT_COMMIT_EXECUTION_WRAPPERS.has(firstExecutable)) return false
-  if (tokens.slice(firstExecutableIndex + 1).some((token) => /\bgit\s+commit\b/i.test(token))) {
-    return true
-  }
-
-  for (let i = firstExecutableIndex + 1; i < tokens.length; i++) {
-    if (normalizeExecutable(tokens[i]) !== "git") continue
-    const subcommand = findGitSubcommand(tokens.slice(i))
-    if (subcommand?.subcommand === "commit") return true
-  }
-  return false
+  return getExecutionWrapperSuffixTokens(tokens).some((nested) => {
+    const invocation = getGitInvocationTokens(nested)
+    return invocation !== null && findGitSubcommand(invocation)?.subcommand === "commit"
+  })
 }
 
 function containsWrappedGitCommitCommand(
@@ -1716,10 +2118,7 @@ function containsWrappedGitCommitCommand(
   shellSyntax: CommandShellSyntax = hostShellSyntax(),
   scanState: GitCommandScanState = { unverifiable: false }
 ): boolean {
-  if (depth > 3) {
-    scanState.unverifiable = true
-    return false
-  }
+  if (exhaustsGitScanBudget(scanState, depth)) return false
   if (
     shellSyntax === "powershell" &&
     /^\s*&\s*(?:\(|\$)/.test(command) &&
@@ -1753,8 +2152,7 @@ function containsWrappedGitCommitCommand(
     const childSyntax = getWrappedShellSyntax(tokens) ?? shellSyntax
     if (
       script &&
-      (containsPotentialGitAliasInvocation(script, childSyntax, 0, scanState) ||
-        commandHasGitSubcommand(script, new Set(["commit"]), childSyntax) ||
+      (commandHasGitSubcommand(script, new Set(["commit"]), childSyntax) ||
         containsWrappedGitCommitCommand(script, depth + 1, childSyntax, scanState))
     ) {
       return true
@@ -1766,11 +2164,6 @@ function containsWrappedGitCommitCommand(
         nestedScript &&
         (commandHasGitSubcommand(nestedScript, new Set(["commit"]), nestedSyntax) ||
           containsWrappedGitCommitCommand(nestedScript, depth + 1, nestedSyntax, scanState))
-      ) {
-        return true
-      }
-      if (
-        containsWrappedGitCommitCommand(nestedTokens.join(" "), depth + 1, nestedSyntax, scanState)
       ) {
         return true
       }
@@ -1823,10 +2216,7 @@ function commandHasDirectGitSubcommand(
   return false
 }
 
-function inlineGitAliasInvokesPush(
-  gitTokens: string[],
-  memo: Map<string, boolean>
-): boolean {
+function inlineGitAliasInvokesPush(gitTokens: string[], memo: Map<string, boolean>): boolean {
   const subcommand = findGitSubcommand(gitTokens)
   if (!subcommand) return false
 
@@ -1976,13 +2366,7 @@ function containsIndirectGitPushCommand(
       if (
         nestedScript &&
         (commandHasGitSubcommand(nestedScript, new Set(["push"]), nestedSyntax) ||
-          containsIndirectGitPushCommand(
-            nestedScript,
-            nestedSyntax,
-            depth + 1,
-            memo,
-            scanState
-          ))
+          containsIndirectGitPushCommand(nestedScript, nestedSyntax, depth + 1, memo, scanState))
       ) {
         memo.set(memoKey, true)
         return true
@@ -2806,8 +3190,11 @@ export function extractApprovedGitPushArgs(
   command: string,
   shellSyntax: CommandShellSyntax = hostShellSyntax()
 ): string[] | null {
-  if (hasUnsupportedCommitShellSyntax(command, shellSyntax) ||
-      /[;&|*?[\]{}!`$%<>\r\n]/.test(command)) return null
+  if (
+    hasUnsupportedCommitShellSyntax(command, shellSyntax) ||
+    /[;&|*?[\]{}!`$%<>\r\n]/.test(command)
+  )
+    return null
   const tokens = tokenizeCommand(command.trim(), shellSyntax)
   if (!tokens || !/^git(?:\.exe)?$/i.test(tokens[0])) return null
   let i = 1
@@ -2818,12 +3205,14 @@ export function extractApprovedGitPushArgs(
   if (args[index] === "-u" || args[index] === "--set-upstream") index++
   const [remote, ref, extra] = args.slice(index)
   const namedRemote = /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.-]*$/u
-  const branchRef = /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*(?::[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*)?$/u
+  const branchRef =
+    /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*(?::[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*)?$/u
   if (
     extra !== undefined ||
     (remote !== undefined && !namedRemote.test(remote)) ||
     (ref !== undefined && !branchRef.test(ref))
-  ) return null
+  )
+    return null
   return args
 }
 
@@ -3168,10 +3557,16 @@ export function matchesApprovalPattern(pattern: string, command: string): boolea
   return pattern === command.trim()
 }
 
-function isKnownSafeCommand(command: string): boolean {
-  const tokens = tokenizeCommand(command)
+function isKnownSafeCommand(
+  command: string,
+  shellSyntax: CommandShellSyntax = hostShellSyntax()
+): boolean {
+  const tokens = tokenizeCommand(command, shellSyntax)
   if (!tokens || tokens.length === 0) return false
+  return isKnownSafeInvocation(tokens)
+}
 
+function isKnownSafeInvocation(tokens: string[]): boolean {
   if (
     tokens.some((token) => token.includes("$(") || token.includes("${") || token.includes("@("))
   ) {

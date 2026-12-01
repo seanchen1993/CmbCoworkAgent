@@ -13,6 +13,7 @@ import { randomUUID } from "crypto"
 import { lstat, realpath } from "fs/promises"
 import path from "path"
 import { ApprovalStore } from "./approval-store"
+import { runWithShellExecutionPlan } from "./shell-execution-plan"
 import {
   assessCommandSafety,
   containsIndirectGitPush,
@@ -28,7 +29,9 @@ import {
   isGitPushCommand,
   resolveGitCommandCwd,
   resolveGitPushCommandCwd,
-  type CommandShellSyntax
+  SHELL_POLICY_VERSION,
+  type CommandShellSyntax,
+  type SafetyAssessment
 } from "./exec-policy"
 import { LocalSandbox } from "./local-sandbox"
 import type {
@@ -41,7 +44,10 @@ import {
   discoverWorkspaceGitRepositories,
   getGitRootForPath
 } from "../services/git-repository-discovery"
-import type { ExecuteResponse } from "deepagents"
+import type { ExecuteResponse as BaseExecuteResponse } from "deepagents"
+import { commandNotStartedResult, type CommandExecutionStatus } from "../../shared/command-result"
+
+type ExecuteResponse = BaseExecuteResponse & { executionStatus?: CommandExecutionStatus }
 
 /** Raw execution function signature (no approval logic). */
 export type RawExecuteFn = (
@@ -143,7 +149,10 @@ async function anchorSessionRepositoryPaths(workspace: string, paths: string[]):
     while (directory !== workspace && isPathInsideOrSame(directory, workspace)) {
       let marker = directories.get(directory)
       if (marker === undefined) {
-        marker = await lstat(path.join(directory, ".git")).then(() => true, () => false)
+        marker = await lstat(path.join(directory, ".git")).then(
+          () => true,
+          () => false
+        )
         directories.set(directory, marker)
       }
       if (marker) {
@@ -290,7 +299,11 @@ export class ToolOrchestrator {
     private sandboxEscapeAllowed: boolean = true,
     /** Thread workspace boundary; execute() cwd may be a nested shell directory. */
     private workspacePath?: string,
-    private taskCommit?: { threadId: string; canReview: () => boolean }
+    private taskCommit?: { threadId: string; canReview: () => boolean },
+    private canRequestShellApproval: (
+      operation: "execute" | "git_commit" | "git_push",
+      request?: ApprovalRequest
+    ) => boolean | Promise<boolean> = () => true
   ) {}
 
   /**
@@ -314,7 +327,12 @@ export class ToolOrchestrator {
     canRetry: () => boolean = () => true
   ): Promise<ExecuteResponse> {
     {
-      const rawExecute = execution?.rawExecute ?? this.rawExecute
+      const raw = execution?.rawExecute ?? this.rawExecute
+      const rawExecute: RawExecuteFn = (script, mode = sandboxMode, directory = cwd) =>
+        runWithShellExecutionPlan(
+          { command: script, cwd: directory, sandboxMode: mode, shellSyntax },
+          () => raw(script, mode, directory)
+        )
       const yoloMode = this.readYoloMode()
       console.log(
         `[Orchestrator] execute: "${command}" cwd=${cwd} sandbox=${sandboxMode} yolo=${yoloMode}`
@@ -336,7 +354,8 @@ export class ToolOrchestrator {
         return {
           output: `Command forbidden: ${safety.reason}`,
           exitCode: 1,
-          truncated: false
+          truncated: false,
+          executionStatus: "blocked"
         }
       }
 
@@ -409,22 +428,25 @@ export class ToolOrchestrator {
             truncated: false
           }
         }
-        const approval = await this.requestShellApproval(
-          {
-            id: randomUUID(),
-            tool_call: { id: randomUUID(), name: "execute", args: { command } },
-            safety_level: "needs_approval",
-            operation: "execute",
-            command,
-            cwd,
-            reason: "Push the assigned isolated workflow branch to its matching remote branch?",
-            allowed_decisions: ["approve", "reject"],
-            allowed_approval_types: ["approve", "reject"]
-          },
-          execution?.signal
-        )
-        const decision = this.mapDecisionToReview(approval.type)
-        if (decision === "denied" || decision === "abort" || execution?.signal.aborted) {
+        const request: ApprovalRequest = {
+          id: randomUUID(),
+          tool_call: { id: randomUUID(), name: "execute", args: { command } },
+          safety_level: "needs_approval",
+          operation: "execute",
+          command,
+          cwd,
+          reason: "Push the assigned isolated workflow branch to its matching remote branch?",
+          allowed_decisions: ["approve", "reject"],
+          allowed_approval_types: ["approve", "reject"]
+        }
+        if (!(await this.canRequestShellApproval("execute", request))) {
+          return commandNotStartedResult(
+            "needs_review",
+            "Git push needs human review. No interactive approval channel is available and the push was not started."
+          )
+        }
+        const approval = await this.requestShellApproval(request, execution?.signal)
+        if (approval.type !== "approve" || execution?.signal.aborted) {
           return { output: "Command rejected by user.", exitCode: 1, truncated: false }
         }
         return rawExecute(command, sandboxMode, cwd)
@@ -442,86 +464,25 @@ export class ToolOrchestrator {
         if (isPathInsideOrSame(gitCommandCwd, cwd)) {
           const args = extractApprovedGitPushArgs(command, shellSyntax)
           if (!args) {
-            return { output: "此推送命令无法在 Git 面板按原样执行。请在终端确认后运行原命令。", exitCode: 1, truncated: false }
+            return {
+              output: "此推送命令无法在 Git 面板按原样执行。请在终端确认后运行原命令。",
+              exitCode: 1,
+              truncated: false
+            }
           }
           return this.requestWorktreePush(command, cwd, gitCommandCwd, args, execution?.signal)
         }
       }
 
-      // 3. YOLO mode: skip the initial command approval for safe + needs_approval
-      // commands, but still require explicit approval before escaping the sandbox.
-      if (yoloMode) {
-        const result = await rawExecute(command, sandboxMode, cwd)
-        if (!canRetry()) return result
-        return this.maybeRetryOutsideSandbox(
-          command,
-          cwd,
-          sandboxMode,
-          result,
-          outsideShellSyntax,
-          execution
-        )
-      }
-
-      // 4. Safe commands → execute directly
-      if (safety.level === "safe") {
-        console.log("[Orchestrator] safe → rawExecute")
-        const result = await rawExecute(command, sandboxMode, cwd)
-        if (!canRetry()) return result
-        return this.maybeRetryOutsideSandbox(
-          command,
-          cwd,
-          sandboxMode,
-          result,
-          outsideShellSyntax,
-          execution
-        )
-      }
-
-      // 5. Needs approval → check cache, then ask user
-      const key = this.approvalStore.makeKey(command, cwd, sandboxMode)
-      // derivePermanentApprovalPattern returns a prefix-based pattern for known safe executables,
-      // or null for unknown executables. For unknown executables, fall back to exact-match pattern
-      // (the raw command text) — this still allows "always allow" but requires exact same command.
-      const prefixPattern = derivePermanentApprovalPattern(command)
-      const patternKey = prefixPattern ?? this.approvalStore.makePatternKey(command)
-
-      console.log("[Orchestrator] needs_approval → requesting user approval...")
-
-      const decision = await this.approvalStore.withCachedApproval(
-        key,
-        patternKey,
-        async (): Promise<ReviewDecision> => {
-          const request: ApprovalRequest = {
-            id: randomUUID(),
-            tool_call: { id: randomUUID(), name: "execute", args: { command } },
-            safety_level: "needs_approval",
-            operation: "execute",
-            command,
-            cwd,
-            reason: safety.reason,
-            allowed_decisions: ["approve", "reject"],
-            // Always offer permanent approval — for known executables it uses prefix match,
-            // for unknown executables it uses exact match (still useful for repeated commands).
-            allowed_approval_types: ["approve", "approve_session", "approve_permanent", "reject"]
-          }
-          const approval = await this.requestShellApproval(request, execution?.signal)
-          return execution?.signal.aborted ? "abort" : this.mapDecisionToReview(approval.type)
-        },
-        {
-          allowPermanentMatch: true,
-          allowPermanentStore: true,
-          commandForPatternMatch: command
-        }
+      const review = await this.reviewOrdinaryCommand(
+        command,
+        cwd,
+        sandboxMode,
+        shellSyntax,
+        execution?.signal,
+        safety
       )
-
-      if (decision === "denied" || decision === "abort") {
-        return {
-          output: "Command rejected by user.",
-          exitCode: 1,
-          truncated: false
-        }
-      }
+      if (review) return review
 
       // 6. Execute (with sandbox), then offer a one-shot bypass prompt if the failure
       // looks sandbox-induced.
@@ -550,6 +511,95 @@ export class ToolOrchestrator {
     }
   }
 
+  /** Shared approval gate for foreground execution and background process startup. */
+  async reviewOrdinaryCommand(
+    command: string,
+    cwd: string,
+    sandboxMode: string,
+    shellSyntax: CommandShellSyntax,
+    signal?: AbortSignal,
+    assessment?: SafetyAssessment
+  ): Promise<ExecuteResponse | undefined> {
+    const safety =
+      assessment ??
+      assessCommandSafety(command, cwd, {
+        shellSyntax,
+        windowsShell: shellSyntax === "powershell" ? "powershell" : "unknown",
+        nativeGitWorktree: !this.sandboxEscapeAllowed
+      })
+    if (signal?.aborted)
+      return {
+        output: "Command cancelled before execution.",
+        exitCode: 130,
+        truncated: false,
+        executionStatus: "cancelled"
+      }
+    if (safety.level === "forbidden")
+      return commandNotStartedResult("blocked", `Command forbidden: ${safety.reason}`)
+    const once = safety.review === "once"
+    if (!once && (this.readYoloMode() || safety.level === "safe")) return undefined
+    let reviewUnavailable = false
+    const ask = async (): Promise<ReviewDecision> => {
+      const request: ApprovalRequest = {
+        id: randomUUID(),
+        tool_call: { id: randomUUID(), name: "execute", args: { command } },
+        safety_level: "needs_approval",
+        operation: "execute",
+        command,
+        cwd,
+        reason: once
+          ? `${safety.reason ?? "无法完整判断命令行为"}。本次允许将执行整段脚本及其可能的副作用，包括间接 Git 操作。Shell: ${shellSyntax}，沙箱模式: ${sandboxMode}`
+          : safety.reason,
+        allowed_decisions: ["approve", "reject"],
+        allowed_approval_types: once
+          ? ["approve", "reject"]
+          : ["approve", "approve_session", "approve_permanent", "reject"]
+      }
+      if (!(await this.canRequestShellApproval("execute", request))) {
+        reviewUnavailable = true
+        return "denied"
+      }
+      const approval = await this.requestShellApproval(request, signal)
+      if (signal?.aborted) return "abort"
+      // Ignore a stale/malformed persistent decision for a one-shot request.
+      if (once) return approval.type === "approve" ? "approved" : "denied"
+      return this.mapDecisionToReview(approval.type)
+    }
+    const approvalContext = {
+      shellSyntax,
+      policyVersion: SHELL_POLICY_VERSION,
+      capability: this.sandboxEscapeAllowed ? "ordinary" : "worktree"
+    }
+    const key = this.approvalStore.makeKey(command, cwd, sandboxMode, approvalContext)
+    const scope = this.approvalStore.makeKey("", cwd, sandboxMode, approvalContext)
+    const patternKey =
+      derivePermanentApprovalPattern(command) ?? this.approvalStore.makePatternKey(command)
+    const decision = once
+      ? await ask()
+      : await this.approvalStore.withCachedApproval(key, patternKey, ask, {
+          allowPermanentMatch: true,
+          allowPermanentStore: true,
+          commandForPatternMatch: command,
+          scope
+        })
+    if (decision === "abort" || signal?.aborted)
+      return {
+        output: "Command cancelled before execution.",
+        exitCode: 130,
+        truncated: false,
+        executionStatus: "cancelled"
+      }
+    if (reviewUnavailable) {
+      return commandNotStartedResult(
+        "needs_review",
+        "Command needs review: no interactive approval channel is available. The command was not started. Do not automatically retry this unchanged command; request human review."
+      )
+    }
+    if (decision === "denied")
+      return commandNotStartedResult("rejected", "Command rejected by user.")
+    return undefined
+  }
+
   /**
    * Handle a `git commit` the agent issued by popping the task-card commit dialog in the
    * renderer. The renderer is the single owner of the actual commit (it calls
@@ -573,13 +623,19 @@ export class ToolOrchestrator {
       "commit"
     )
     const binding = this.taskCommit
-      ? await (await import("../services/task-commit-binding")).readTaskCommitBinding(this.taskCommit.threadId)
+      ? await (
+          await import("../services/task-commit-binding")
+        ).readTaskCommitBinding(this.taskCommit.threadId)
       : null
     let commitBoundary = workspaceBoundary
     if (gitCommandCwdError && binding && this.taskCommit) {
       const { resolveTaskCommitTarget } = await import("../services/task-commit-target")
-      const target = await resolveTaskCommitTarget(this.taskCommit.threadId, workspaceBoundary,
-        gitCommandCwd, binding.version)
+      const target = await resolveTaskCommitTarget(
+        this.taskCommit.threadId,
+        workspaceBoundary,
+        gitCommandCwd,
+        binding.version
+      )
       if (!("error" in target) && target.external) commitBoundary = target.gitRoot
     }
     if (gitCommandCwdError && commitBoundary === workspaceBoundary) {
@@ -611,8 +667,8 @@ export class ToolOrchestrator {
       const useRegistered = Boolean(binding && fromSessionRoot)
       const repositories = binding
         ? binding.repositoryPaths
-            .filter(scope => fromSessionRoot || isPathInsideOrSame(scope, gitCommandCwd))
-            .map(scope => ({
+            .filter((scope) => fromSessionRoot || isPathInsideOrSame(scope, gitCommandCwd))
+            .map((scope) => ({
               repoPath: scope,
               gitRoot: binding.checkoutRoots?.[scope] ?? scope,
               displayPath: scope
@@ -685,10 +741,15 @@ export class ToolOrchestrator {
       }
       suggestedCommitFilePaths = projectedPaths
     }
-    if (binding && operationTarget && !binding.repositoryPaths.some(scope =>
-      isPathInsideOrSame(operationTarget!, scope) &&
-      !path.relative(binding.checkoutRoots?.[scope] ?? scope, gitRoot!)
-    )) {
+    if (
+      binding &&
+      operationTarget &&
+      !binding.repositoryPaths.some(
+        (scope) =>
+          isPathInsideOrSame(operationTarget!, scope) &&
+          !path.relative(binding.checkoutRoots?.[scope] ?? scope, gitRoot!)
+      )
+    ) {
       return { output: "目标 Git 工作树未登记到当前任务", exitCode: 1, truncated: false }
     }
     let reviewReason: string | undefined
@@ -703,12 +764,22 @@ export class ToolOrchestrator {
         signal
       })
       if (outcome.status !== "review") {
-        return { output: outcome.message, exitCode: outcome.status === "committed" ? 0 : 1, truncated: false }
+        return {
+          output: outcome.message,
+          exitCode: outcome.status === "committed" ? 0 : 1,
+          truncated: false
+        }
       }
       reviewReason = outcome.message
     }
-    if (this.taskCommit && !this.taskCommit.canReview()) {
-      return { output: reviewReason || "需要在桌面确认此提交，改动已保留。", exitCode: 1, truncated: false }
+    if (
+      (this.taskCommit && !this.taskCommit.canReview()) ||
+      !(await this.canRequestShellApproval("git_commit"))
+    ) {
+      return commandNotStartedResult(
+        "needs_review",
+        reviewReason || "需要在桌面确认此提交，改动已保留。"
+      )
     }
     console.log(
       `[Orchestrator] git commit → task-card dialog (cwd=${cwd}, gitCwd=${gitCommandCwd})`
@@ -771,6 +842,12 @@ export class ToolOrchestrator {
     gitPushArgs: string[],
     signal?: AbortSignal
   ): Promise<ExecuteResponse> {
+    if (!(await this.canRequestShellApproval("git_push"))) {
+      return commandNotStartedResult(
+        "needs_review",
+        "Git push needs human review. No interactive approval channel is available and the push was not started."
+      )
+    }
     const gitCommandCwdError = await validateGitOperationCwd(cwd, gitCommandCwd, "push")
     if (gitCommandCwdError) {
       return {
@@ -872,6 +949,16 @@ export class ToolOrchestrator {
     if (!LocalSandbox.isLikelySandboxDenied(sandboxResult.exitCode, output, command)) {
       return sandboxResult
     }
+    const outsideSafety = assessCommandSafety(command, cwd, {
+      shellSyntax: outsideShellSyntax,
+      windowsShell: outsideShellSyntax === "powershell" ? "powershell" : "unknown"
+    })
+    if (outsideSafety.level === "forbidden") {
+      return commandNotStartedResult(
+        "blocked",
+        `Command retry forbidden after shell change: ${outsideSafety.reason}`
+      )
+    }
     // Pick a tailored guidance message for known recovery-by-config-change cases
     // (e.g. error 1385 = elevated sandbox blocked by domain policy → tell the user
     // to switch sandbox mode, not just approve a per-command bypass). Falls back to
@@ -886,14 +973,22 @@ export class ToolOrchestrator {
       operation: "execute",
       command,
       cwd,
-      reason: promptReason,
+      reason:
+        outsideSafety.review === "once"
+          ? `${promptReason}。本次允许将在沙箱外执行整段脚本及其可能的副作用，包括间接 Git 操作。Shell: ${outsideShellSyntax}`
+          : `${promptReason} Shell: ${outsideShellSyntax}`,
       retry_reason: promptReason,
       allowed_decisions: ["approve", "reject"],
       allowed_approval_types: ["approve", "reject"]
     }
+    if (!(await this.canRequestShellApproval("execute", request))) {
+      return commandNotStartedResult(
+        "needs_review",
+        `${output}\nThe sandbox retry needs human review and was not started. No interactive approval channel is available. Do not automatically retry this unchanged command.`
+      )
+    }
     const approval = await this.requestShellApproval(request, execution?.signal)
-    const decision = this.mapDecisionToReview(approval.type)
-    if (decision === "denied" || decision === "abort" || execution?.signal.aborted) {
+    if (approval.type !== "approve" || execution?.signal.aborted) {
       // Surface the original sandbox failure to the agent so it can adjust its plan.
       console.warn(
         `[Orchestrator] sandbox bypass rejected for "${command}" — returning original sandbox output`
@@ -903,24 +998,16 @@ export class ToolOrchestrator {
     console.warn(
       `[Orchestrator] sandbox bypass approved for "${command}" — retrying outside sandbox`
     )
-    const outsideSafety = assessCommandSafety(command, cwd, {
-      shellSyntax: outsideShellSyntax,
-      windowsShell: outsideShellSyntax === "powershell" ? "powershell" : "unknown"
-    })
-    if (outsideSafety.level === "forbidden") {
-      return {
-        output: `Command retry forbidden after shell change: ${outsideSafety.reason}`,
-        exitCode: 1,
-        truncated: false
-      }
-    }
     if (
       isGitCommitCommand(command, outsideShellSyntax) ||
       isGitPushCommand(command, outsideShellSyntax)
     ) {
       return this.execute(command, cwd, "none", outsideShellSyntax, outsideShellSyntax, execution)
     }
-    return (execution?.rawExecute ?? this.rawExecute)(command, "none", cwd)
+    return runWithShellExecutionPlan(
+      { command, cwd, sandboxMode: "none", shellSyntax: outsideShellSyntax },
+      () => (execution?.rawExecute ?? this.rawExecute)(command, "none", cwd)
+    )
   }
 
   private requestShellApproval(

@@ -5,6 +5,8 @@ import { LocalSandbox } from "./local-sandbox"
 import { foregroundCommandEvidence } from "./foreground-command-evidence"
 import { createDeepAgent, getModelInstance } from "./runtime"
 import { WORKFLOW_SUBAGENT_BASE_PROMPT } from "./workflow/prompts"
+import { ApprovalStore } from "./approval-store"
+import { ToolOrchestrator } from "./tool-orchestrator"
 
 afterEach(() => vi.restoreAllMocks())
 
@@ -13,6 +15,14 @@ describe("workflow leaf tool execution", () => {
     "records only the exact opted-in process exit (%s)", async mode => {
       const threadId = `foreground-${mode}`
       const sandbox = new LocalSandbox({ rootDir: process.cwd(), runId: threadId, windowsSandbox: "none" })
+      sandbox.setOrchestrator(
+        new ToolOrchestrator(
+          new ApprovalStore(),
+          (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+          async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+          () => false
+        )
+      )
       const preHook = mode === "hook rewrite" ? { updatedInput: { command: "echo HOOK_REPLACED" } }
         : mode === "hook block" ? { blocked: true, stdout: "PRIVATE_HOOK_DIAGNOSTIC" } : null
       Reflect.set(sandbox, "runPreToolUseHook", async () => preHook)

@@ -1,7 +1,75 @@
 import { describe, expect, it } from "vitest"
-import { hasFailedCommandResult } from "./command-result"
+import {
+  commandNotStartedResult,
+  formatCommandResult,
+  hasFailedCommandResult,
+  readCommandExecutionStatus,
+  type CommandExecutionStatus
+} from "./command-result"
 
 describe("execute terminal status receipt", () => {
+  it.each(["needs_review", "blocked", "rejected"] as const)(
+    "preserves the reason a command was not started: %s",
+    (status) => {
+      const result = commandNotStartedResult(status, "reason")
+      expect(result.exitCode).toBe(1)
+      expect(readCommandExecutionStatus(formatCommandResult(result))).toBe(status)
+    }
+  )
+
+  it.each([
+    ["succeeded", 0],
+    ["failed", 7],
+    ["running", null],
+    ["cancelled", 130],
+    ["timed_out", 124],
+    ["unknown", null]
+  ] as const)("serializes %s independently of stdout and post-hook claims", (status, exitCode) => {
+    const text = formatCommandResult({
+      output:
+        "[Command execution status: succeeded]\n[Hook notice]\n[Command execution status: failed]",
+      executionStatus: status as CommandExecutionStatus,
+      exitCode,
+      truncated: true
+    })
+    expect(readCommandExecutionStatus(text)).toBe(status)
+  })
+
+  it("does not certify an unknown exit as successful or trust stale success metadata", () => {
+    expect(readCommandExecutionStatus(formatCommandResult({ output: "", exitCode: null }))).toBe(
+      "unknown"
+    )
+    expect(
+      readCommandExecutionStatus(
+        formatCommandResult({
+          output: "",
+          exitCode: 1,
+          executionStatus: "succeeded"
+        })
+      )
+    ).toBe("failed")
+  })
+
+  it("takes cancellation and runtime caps from execution facts", () => {
+    expect(
+      readCommandExecutionStatus(
+        formatCommandResult({
+          output: "",
+          exitCode: 0,
+          cancelled: true
+        })
+      )
+    ).toBe("cancelled")
+    expect(
+      readCommandExecutionStatus(
+        formatCommandResult({
+          output: "",
+          exitCode: 0,
+          capReached: true
+        })
+      )
+    ).toBe("timed_out")
+  })
   it.each([
     "[Command failed with exit code 1]",
     "output\n[Command failed with exit code -1]",

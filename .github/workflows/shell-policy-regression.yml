@@ -1,0 +1,73 @@
+name: Shell policy regression
+
+on:
+  push:
+    branches: [codex/shell-review-uat-new]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Shell (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --include=optional
+      - name: Command policy and actual Shell regression
+        run: >-
+          npx vitest run --maxWorkers=2
+          src/main/agent/command-review-policy.test.ts
+          src/main/agent/exec-policy.test.ts
+          src/main/agent/exec-policy-git-diagnostics.test.ts
+          src/main/agent/exec-policy-push-args.test.ts
+          src/main/agent/posix-read-only-loop.test.ts
+          src/main/agent/approval-store.test.ts
+          src/main/agent/shell-execution-plan.test.ts
+          src/main/agent/local-sandbox-command-review.test.ts
+          src/main/agent/local-sandbox-handoff.test.ts
+          src/main/agent/local-sandbox-background-settlement.test.ts
+          src/main/agent/local-sandbox-shell-hook-policy.test.ts
+          src/main/agent/local-sandbox-system-constraint.test.ts
+          src/main/agent/local-sandbox-shell-file-capture.test.ts
+          src/main/agent/workflow-tool-execution.test.ts
+          src/main/services/task-commit-request.test.ts
+          src/main/ipc/market-content-protection.test.ts
+          src/main/agent/shell-review-integration.test.ts
+          src/main/agent/tool-orchestrator.test.ts
+          src/shared/command-result.test.ts
+          src/renderer/src/lib/command-tool-result-status.test.ts
+          src/renderer/src/lib/command-result-rendering.test.ts
+          src/renderer/src/lib/bot-tool-result-status.test.ts
+      - name: Remote approval regression
+        run: node --import tsx tests/im-remote-approval.spec.ts
+      - name: Type check
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Install browser
+        run: npx playwright install --with-deps chromium
+      - name: Approval and result browser regression
+        run: node --import tsx tests/shell-command-result-browser.spec.ts
+      - name: Native Electron approval regression
+        if: runner.os == 'Windows'
+        run: node --import tsx tests/shell-command-review-e2e.spec.ts
+      - name: Upload Electron regression evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-review-electron-evidence
+          path: |
+            ${{ runner.temp }}/cmb-shell-review-e2e-*/electron.log
+            ${{ runner.temp }}/cmb-shell-review-e2e-*/*.png
+          if-no-files-found: ignore

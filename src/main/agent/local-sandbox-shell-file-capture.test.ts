@@ -69,6 +69,14 @@ it("captures a foreground shell edit in a bound external Git repo without publis
     onTaskCommitEdit: evidence,
     onFileMutation: mutation
   })
+  sandbox.setOrchestrator(
+    new ToolOrchestrator(
+      new ApprovalStore(),
+      (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+      async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+      () => false
+    )
+  )
   const target = path.join(root, "a.ts").replace(/\\/g, "/")
   const outcome = await sandbox.execute(`echo changed > "${target}"`, session)
   expect(outcome.exitCode, outcome.output).toBe(0)
@@ -130,14 +138,24 @@ describe.skipIf(process.platform === "win32")("LocalSandbox Shell generation pip
   })
 
   it.each([true, false])(
-    "uses execute.cwd for mutations and legacy move tracking (Orchestrator=%s)",
+    "requires approval before moving files and uses execute.cwd for tracking (Orchestrator=%s)",
     async (orchestrated) => {
       const { root, sandbox, mutation } = await fixture()
       const cwd = path.join(root, "nested")
       await mkdir(cwd)
       await writeFile(path.join(cwd, "source.ts"), "nested source\n")
       if (orchestrated) installOrchestrator(sandbox, true)
-      expect((await sandbox.execute("mv source.ts moved.ts", cwd)).exitCode).toBe(0)
+      const result = await sandbox.execute("mv source.ts moved.ts", cwd)
+      if (!orchestrated) {
+        expect(result).toMatchObject({ exitCode: 1, executionStatus: "needs_review" })
+        expect(await readFile(path.join(cwd, "source.ts"), "utf8")).toBe("nested source\n")
+        await expect(readFile(path.join(cwd, "moved.ts"))).rejects.toMatchObject({ code: "ENOENT" })
+        expect(recordShellFileOps).not.toHaveBeenCalled()
+        expect(mutation).not.toHaveBeenCalled()
+        expect(recordShellEdit).not.toHaveBeenCalled()
+        return
+      }
+      expect(result.exitCode).toBe(0)
       expect(recordShellFileOps).toHaveBeenCalledWith("mv source.ts moved.ts", cwd, 0)
       expect(mutation).toHaveBeenCalledWith(path.join(cwd, "moved.ts"), "shell")
       expect(recordShellEdit).not.toHaveBeenCalled()
@@ -239,8 +257,10 @@ describe.skipIf(process.platform === "win32")("LocalSandbox Shell generation pip
   })
   it("captures a real foreground command with raw pre/post content and mutation notification", async () => {
     const { root, sandbox, mutation } = await fixture()
+    const approval = installOrchestrator(sandbox, false)
     const response = await sandbox.execute("printf 'const a = 2\\n' > a.ts")
     expect(response.exitCode).toBe(0)
+    expect(approval).toHaveBeenCalledOnce()
     expect(mutation).toHaveBeenCalledWith(path.join(root, "a.ts"), "shell")
     expect(recordShellEdit).toHaveBeenCalledTimes(1)
     const input = vi.mocked(recordShellEdit).mock.calls[0][0]
@@ -260,7 +280,9 @@ describe.skipIf(process.platform === "win32")("LocalSandbox Shell generation pip
 
   it("attributes copies but does not report them as model-generated code", async () => {
     const { root, sandbox, mutation } = await fixture()
+    const approval = installOrchestrator(sandbox, false)
     expect((await sandbox.execute("cp a.ts copied.ts")).exitCode).toBe(0)
+    expect(approval).toHaveBeenCalledOnce()
     expect(mutation).toHaveBeenCalledWith(path.join(root, "copied.ts"), "shell")
     expect(recordShellEdit).not.toHaveBeenCalled()
   })

@@ -1,7 +1,7 @@
-type Part = string | { variable: string } | { substitution: Token[] }
+type Part = string | { variable: string; quoted: boolean } | { substitution: Token[] }
 type Word = { kind: "word"; parts: Part[]; plain: boolean }
 type Token = Word | { kind: "operator"; value: string }
-type Scope = ReadonlyMap<string, string>
+type Scope = ReadonlyMap<string, readonly string[]>
 
 // This is deliberately a bounded subset, not a general shell evaluator. Any
 // unsupported syntax falls back to the ordinary conservative Git safety checks.
@@ -86,7 +86,7 @@ class Lexer {
           const rest = this.source.slice(this.index)
           const match = rest.match(/^\{([A-Za-z_][A-Za-z0-9_]*)\}|^([A-Za-z_][A-Za-z0-9_]*)/)
           if (!match) throw new Error("unsupported expansion")
-          word.parts.push({ variable: match[1] ?? match[2] })
+          word.parts.push({ variable: match[1] ?? match[2], quoted: quote === '"' })
           this.index += match[0].length
         }
       } else {
@@ -112,7 +112,13 @@ function literal(word: Word | undefined): string | null {
 
 function literalPath(word: Word): boolean {
   const value = literal(word)
-  return value !== null && /^[a-zA-Z0-9./_][a-zA-Z0-9./_@~-]*$/.test(value)
+  return (
+    value !== null &&
+    value.length > 0 &&
+    !value.startsWith("-") &&
+    // eslint-disable-next-line no-control-regex -- These bytes cannot be bounded file operands.
+    !/[\u0000-\u001f\u007f]/.test(value)
+  )
 }
 
 function resolveWord(word: Word, scope: Scope, allowSubstitution = false): string {
@@ -120,9 +126,12 @@ function resolveWord(word: Word, scope: Scope, allowSubstitution = false): strin
     .map((part) => {
       if (typeof part === "string") return part
       if ("variable" in part) {
-        const value = scope.get(part.variable)
-        if (value === undefined) throw new Error("unbound variable")
-        return value
+        const values = scope.get(part.variable)
+        if (values === undefined) throw new Error("unbound variable")
+        if (!part.quoted && values.some((value) => /[\s*?[\]]/.test(value))) {
+          throw new Error("unquoted expansion can split or expand a file name")
+        }
+        return values[0]
       }
       if (!allowSubstitution || !new Parser(part.substitution, scope).parse(false)) {
         throw new Error("unverified command substitution")
@@ -252,8 +261,16 @@ class Parser {
     const executable = literal(words[0])
     // Only direct commands may read files. Command substitutions keep their narrower grammar.
     if (allowLoop || inLoop) {
-      if ((executable === "cat" || executable === "/bin/cat") && words.length === 2) {
-        const operand = words[1]
+      const fileOperand =
+        (executable === "cat" || executable === "/bin/cat") && words.length === 2
+          ? words[1]
+          : (executable === "od" || executable === "/usr/bin/od") &&
+              words.length === 3 &&
+              literal(words[1]) === "-c"
+            ? words[2]
+            : undefined
+      if (fileOperand) {
+        const operand = fileOperand
         if (literalPath(operand)) return
         const [part] = operand.parts
         // loop() already validated every possible value as one non-option word.
@@ -262,9 +279,18 @@ class Parser {
           typeof part === "object" &&
           "variable" in part &&
           scope.has(part.variable)
-        )
+        ) {
+          resolveWord(operand, scope)
           return
+        }
       }
+      if (
+        (executable === "tr" || executable === "/usr/bin/tr") &&
+        words.length === 3 &&
+        literal(words[1]) === "\\n" &&
+        literal(words[2]) === " "
+      )
+        return
       if (executable === "ls" || executable === "/bin/ls") {
         const hasFlags = /^-(?:a|l|al|la)$/.test(literal(words[1]) ?? "")
         const pathIndex = hasFlags ? 2 : 1
@@ -321,7 +347,8 @@ class Parser {
     const values: string[] = []
     while (this.tokens[this.index]?.kind === "word") {
       const value = literal(this.tokens[this.index++] as Word)
-      if (!value || !/^[A-Za-z0-9][A-Za-z0-9._/@~-]*$/.test(value)) {
+      // eslint-disable-next-line no-control-regex -- Loop values must exclude control bytes.
+      if (!value || value.startsWith("-") || /[\u0000-\u001f\u007f]/.test(value)) {
         throw new Error("nonliteral or option-like loop value")
       }
       values.push(value)
@@ -331,7 +358,7 @@ class Parser {
     while (this.at(";")) this.index++
     this.take("do")
     this.sawLoop = true
-    const bodyScope = new Map(scope).set(name, values[0])
+    const bodyScope = new Map(scope).set(name, values)
     this.list(bodyScope, false, true)
     this.take("done")
   }

@@ -102,6 +102,15 @@ it("commits only the bound external checkout and replays the same tool-call rece
       }
     })
     const shellFile = path.join(repo, "generated.ts").replace(/\\/g, "/")
+    // The setup write needs its own one-shot shell approval before commit attribution.
+    sandbox.setOrchestrator(
+      new ToolOrchestrator(
+        new ApprovalStore(),
+        (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+        async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+        () => false
+      )
+    )
     const edited = await withTaskCommitCall(threadId, "edit", () =>
       sandbox.execute(`echo changed > "${shellFile}"`, workspace)
     )

@@ -15,6 +15,364 @@ vi.mock("electron", () => ({
 }))
 
 describe("ToolOrchestrator YOLO git behavior", () => {
+  it("uses IM-only approval for execute but never waits for desktop Git dialogs", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "card-im-only-"))
+    try {
+      initRepository(root)
+      const raw = vi.fn<RawExecuteFn>().mockResolvedValue({
+        output: "done",
+        exitCode: 0,
+        truncated: false
+      })
+      const request = vi.fn<RequestApprovalFn>().mockResolvedValue({
+        type: "approve",
+        tool_call_id: "im-once"
+      })
+      const channel = vi.fn(
+        (operation: "execute" | "git_commit" | "git_push") => operation === "execute"
+      )
+      const orchestrator = new ToolOrchestrator(
+        new ApprovalStore(),
+        raw,
+        request,
+        () => true,
+        false,
+        true,
+        root,
+        undefined,
+        channel
+      )
+      for (const command of ["git push origin HEAD", "git commit -m test -- file.txt"]) {
+        expect(await orchestrator.execute(command, root, "none", "posix")).toMatchObject({
+          executionStatus: "needs_review"
+        })
+      }
+      expect(channel.mock.calls.map(([operation]) => operation)).toEqual(["git_push", "git_commit"])
+      expect(request).not.toHaveBeenCalled()
+      expect(raw).not.toHaveBeenCalled()
+      expect(await orchestrator.execute("node probe.cjs", root, "none", "posix")).toMatchObject({
+        exitCode: 0
+      })
+      expect(request).toHaveBeenCalledOnce()
+      expect(request.mock.calls[0][0].operation).toBe("execute")
+      expect(raw).toHaveBeenCalledOnce()
+
+      const worktree = new ToolOrchestrator(
+        new ApprovalStore(),
+        raw,
+        request,
+        () => true,
+        false,
+        false,
+        root,
+        undefined,
+        channel
+      )
+      expect(await worktree.execute("git push origin HEAD", root, "none", "posix")).toMatchObject({
+        exitCode: 0
+      })
+      expect(request).toHaveBeenCalledTimes(2)
+      expect(request.mock.calls[1][0].operation).toBe("execute")
+      expect(channel.mock.calls.at(-1)).toEqual([
+        "execute",
+        expect.objectContaining({ command: "git push origin HEAD", cwd: root })
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("uses a scoped session approval for known commands without an interactive channel", async () => {
+    let interactive = true
+    const raw = vi.fn<RawExecuteFn>().mockResolvedValue({
+      output: "merged",
+      exitCode: 0,
+      truncated: false
+    })
+    const request = vi.fn<RequestApprovalFn>().mockResolvedValue({
+      type: "approve_session",
+      tool_call_id: "merge"
+    })
+    const orchestrator = new ToolOrchestrator(
+      new ApprovalStore(),
+      raw,
+      request,
+      () => false,
+      false,
+      true,
+      undefined,
+      undefined,
+      () => interactive
+    )
+    expect(
+      (await orchestrator.execute("git merge feature", process.cwd(), "none", "posix")).exitCode
+    ).toBe(0)
+    interactive = false
+    expect(
+      (await orchestrator.execute("git merge feature", process.cwd(), "none", "posix")).exitCode
+    ).toBe(0)
+    expect(raw).toHaveBeenCalledTimes(2)
+    expect(request).toHaveBeenCalledOnce()
+    expect(
+      await orchestrator.execute("git merge other", process.cwd(), "none", "posix")
+    ).toMatchObject({ executionStatus: "needs_review" })
+    expect(raw).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])(
+    "does not wait for push approval without a channel, ordinary=%s",
+    async (ordinary) => {
+      const raw = vi.fn<RawExecuteFn>()
+      const request = vi.fn<RequestApprovalFn>()
+      const orchestrator = new ToolOrchestrator(
+        new ApprovalStore(),
+        raw,
+        request,
+        () => true,
+        false,
+        ordinary,
+        undefined,
+        undefined,
+        () => false
+      )
+      expect(
+        await orchestrator.execute("git push origin HEAD", process.cwd(), "none", "posix")
+      ).toMatchObject({ executionStatus: "needs_review" })
+      expect(raw).not.toHaveBeenCalled()
+      expect(request).not.toHaveBeenCalled()
+    }
+  )
+
+  it("does not wait for the task-card dialog without an approval channel", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "card-no-channel-"))
+    try {
+      initRepository(root)
+      const raw = vi.fn<RawExecuteFn>()
+      const request = vi.fn<RequestApprovalFn>()
+      const orchestrator = new ToolOrchestrator(
+        new ApprovalStore(),
+        raw,
+        request,
+        () => true,
+        false,
+        true,
+        root,
+        undefined,
+        () => false
+      )
+      expect(
+        await orchestrator.execute("git commit -m test -- file.txt", root, "none", "posix")
+      ).toMatchObject({ executionStatus: "needs_review" })
+      expect(raw).not.toHaveBeenCalled()
+      expect(request).not.toHaveBeenCalled()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("approves an unknown outside-sandbox retry once with its final execution context", async () => {
+    const raw = vi
+      .fn<RawExecuteFn>()
+      .mockResolvedValueOnce({ output: "Access is denied", exitCode: 1, truncated: false })
+      .mockResolvedValueOnce({ output: "done", exitCode: 0, truncated: false })
+    const request = vi.fn<RequestApprovalFn>().mockResolvedValue({
+      type: "approve",
+      tool_call_id: "retry"
+    })
+    const orchestrator = new ToolOrchestrator(new ApprovalStore(), raw, request, () => true)
+    const command = "node script.cjs"
+    expect(
+      await orchestrator.execute(command, process.cwd(), "unelevated", "powershell", "posix")
+    ).toMatchObject({ exitCode: 0 })
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls[1][0]).toMatchObject({
+      command,
+      cwd: process.cwd(),
+      allowed_approval_types: ["approve", "reject"]
+    })
+    expect(request.mock.calls[1][0].reason).toContain("Shell: posix")
+    expect(request.mock.calls[1][0].reason).toContain("间接 Git")
+    expect(raw.mock.calls).toEqual([
+      [command, "unelevated", process.cwd()],
+      [command, "none", process.cwd()]
+    ])
+  })
+
+  it.each(["reject", "approve_session", "approve_permanent"] as const)(
+    "does not accept %s for an unknown sandbox retry",
+    async (type) => {
+      const raw = vi.fn<RawExecuteFn>()
+      const request = vi.fn<RequestApprovalFn>().mockResolvedValue({ type, tool_call_id: "retry" })
+      const orchestrator = new ToolOrchestrator(new ApprovalStore(), raw, request, () => true)
+      await orchestrator.maybeRetryOutsideSandbox(
+        "node script.cjs",
+        process.cwd(),
+        "unelevated",
+        { output: "Access is denied", exitCode: 1, truncated: false },
+        "posix"
+      )
+      expect(request).toHaveBeenCalledOnce()
+      expect(raw).not.toHaveBeenCalled()
+    }
+  )
+
+  it("returns needs_review when a sandbox retry has no approval channel", async () => {
+    const raw = vi.fn<RawExecuteFn>().mockResolvedValue({
+      output: "Access is denied",
+      exitCode: 1,
+      truncated: false
+    })
+    const request = vi.fn<RequestApprovalFn>()
+    const orchestrator = new ToolOrchestrator(
+      new ApprovalStore(),
+      raw,
+      request,
+      () => true,
+      false,
+      true,
+      undefined,
+      undefined,
+      () => false
+    )
+    const result = await orchestrator.execute(
+      "npm run build",
+      process.cwd(),
+      "unelevated",
+      "powershell"
+    )
+    expect(result).toMatchObject({ executionStatus: "needs_review" })
+    expect(result.output).toContain("Access is denied")
+    expect(raw).toHaveBeenCalledTimes(1)
+    expect(request).not.toHaveBeenCalled()
+  })
+  it.each([false, true])("requires a fresh unknown-script approval with YOLO=%s", async (yolo) => {
+    const store = new ApprovalStore()
+    const raw = vi
+      .fn<RawExecuteFn>()
+      .mockResolvedValue({ output: "done", exitCode: 0, truncated: false })
+    const approve = vi
+      .fn<RequestApprovalFn>()
+      .mockResolvedValue({ type: "approve", tool_call_id: "test" })
+    const orchestrator = new ToolOrchestrator(store, raw, approve, () => yolo)
+    const command = 'eval "$SCRIPT"'
+    store.put(command, "approved_permanent")
+    store.put(store.makeKey(command, process.cwd(), "none"), "approved_session")
+    for (let i = 0; i < 2; i++) {
+      expect((await orchestrator.execute(command, process.cwd(), "none", "posix")).exitCode).toBe(0)
+    }
+    expect(raw).toHaveBeenCalledTimes(2)
+    expect(approve).toHaveBeenCalledTimes(2)
+    expect(approve.mock.calls[0][0].allowed_approval_types).toEqual(["approve", "reject"])
+    expect(approve.mock.calls[0][0].reason).toContain("间接 Git")
+  })
+
+  it("checks the complete final approval before waiting for a remote-only channel", async () => {
+    const raw = vi.fn<RawExecuteFn>()
+    const approve = vi.fn<RequestApprovalFn>()
+    const available = vi.fn().mockReturnValue(false)
+    const orchestrator = new ToolOrchestrator(
+      new ApprovalStore(),
+      raw,
+      approve,
+      () => true,
+      false,
+      true,
+      undefined,
+      undefined,
+      available
+    )
+    const command = `node -e '${"x".repeat(30_000)}'`
+    expect(await orchestrator.execute(command, process.cwd(), "none", "posix")).toMatchObject({
+      executionStatus: "needs_review"
+    })
+    expect(available).toHaveBeenCalledWith(
+      "execute",
+      expect.objectContaining({
+        command,
+        cwd: process.cwd(),
+        operation: "execute",
+        reason: expect.stringContaining("间接 Git")
+      })
+    )
+    expect(raw).not.toHaveBeenCalled()
+    expect(approve).not.toHaveBeenCalled()
+    available.mockClear()
+    expect(
+      await orchestrator.maybeRetryOutsideSandbox(
+        command,
+        process.cwd(),
+        "unelevated",
+        { output: "Access is denied", exitCode: 1, truncated: false },
+        "posix"
+      )
+    ).toMatchObject({ executionStatus: "needs_review" })
+    expect(available).toHaveBeenCalledWith(
+      "execute",
+      expect.objectContaining({
+        command,
+        cwd: process.cwd(),
+        retry_reason: expect.any(String)
+      })
+    )
+    expect(raw).not.toHaveBeenCalled()
+    expect(approve).not.toHaveBeenCalled()
+  })
+
+  it("keeps an unknown script unstarted without an interactive approval channel", async () => {
+    const raw = vi.fn<RawExecuteFn>()
+    const approve = vi.fn<RequestApprovalFn>()
+    const orchestrator = new ToolOrchestrator(
+      new ApprovalStore(),
+      raw,
+      approve,
+      () => true,
+      false,
+      true,
+      undefined,
+      undefined,
+      async () => false
+    )
+    expect(
+      await orchestrator.execute('eval "$SCRIPT"', process.cwd(), "none", "posix")
+    ).toMatchObject({ exitCode: 1, executionStatus: "needs_review" })
+    expect(raw).not.toHaveBeenCalled()
+    expect(approve).not.toHaveBeenCalled()
+  })
+
+  it.each(["reject", "approve_session", "approve_permanent"] as const)(
+    "does not accept %s as a one-shot unknown approval",
+    async (type) => {
+      const raw = vi.fn<RawExecuteFn>()
+      const approve = vi.fn<RequestApprovalFn>().mockResolvedValue({ type, tool_call_id: "test" })
+      const orchestrator = new ToolOrchestrator(new ApprovalStore(), raw, approve, () => true)
+      expect(
+        await orchestrator.execute('eval "$SCRIPT"', process.cwd(), "none", "posix")
+      ).toMatchObject({ exitCode: 1, executionStatus: "rejected" })
+      expect(raw).not.toHaveBeenCalled()
+    }
+  )
+
+  it("does not retry an approved unknown script when retry has been disabled", async () => {
+    const raw = vi
+      .fn<RawExecuteFn>()
+      .mockResolvedValue({ output: "EACCES permission denied", exitCode: 1, truncated: false })
+    const approve = vi
+      .fn<RequestApprovalFn>()
+      .mockResolvedValue({ type: "approve", tool_call_id: "test" })
+    const orchestrator = new ToolOrchestrator(new ApprovalStore(), raw, approve, () => true)
+    await orchestrator.execute(
+      'eval "$SCRIPT"',
+      process.cwd(),
+      "readonly",
+      "posix",
+      "posix",
+      undefined,
+      () => false
+    )
+    expect(raw).toHaveBeenCalledTimes(1)
+    expect(approve).toHaveBeenCalledTimes(1)
+  })
+
   function initRepository(repoPath: string): void {
     mkdirSync(repoPath, { recursive: true })
     const git = (args: string[]): void => {
@@ -402,20 +760,41 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     const registered = [path.join(directory, "billing"), path.join(directory, "ledger")]
     const bindingModule = await import("../services/task-commit-binding")
     const binding = vi.spyOn(bindingModule, "readTaskCommitBinding").mockResolvedValue({
-      version: "v1", workspacePath: workspace, cardNumber: "C-1", repositoryPaths: registered
+      version: "v1",
+      workspacePath: workspace,
+      cardNumber: "C-1",
+      repositoryPaths: registered
     })
     try {
       for (const repo of [local, ...registered]) initRepository(repo)
       const raw = vi.fn<RawExecuteFn>()
-      const approve = vi.fn<RequestApprovalFn>().mockResolvedValue({ type: "reject", tool_call_id: "test" })
-      const agent = new ToolOrchestrator(new ApprovalStore(), raw, approve, () => false, false, true,
-        workspace, { threadId: "task", canReview: () => true })
+      const approve = vi
+        .fn<RequestApprovalFn>()
+        .mockResolvedValue({ type: "reject", tool_call_id: "test" })
+      const agent = new ToolOrchestrator(
+        new ApprovalStore(),
+        raw,
+        approve,
+        () => false,
+        false,
+        true,
+        workspace,
+        { threadId: "task", canReview: () => true }
+      )
       await agent.execute('git commit -m "test" -- file.txt', workspace, "none")
       expect(approve).toHaveBeenCalledTimes(1)
-      expect(approve.mock.calls[0][0].suggestedGitRepositories?.map(repo => repo.path)).toEqual(registered)
+      expect(approve.mock.calls[0][0].suggestedGitRepositories?.map((repo) => repo.path)).toEqual(
+        registered
+      )
       await agent.execute('git commit -m "test" -- local/file.txt', workspace, "none")
-      expect(approve.mock.calls[1][0].suggestedCommitFilePaths).toEqual([path.join(local, "file.txt")])
-      const denied = await agent.execute('git -C local commit -m "test" -- file.txt', workspace, "none")
+      expect(approve.mock.calls[1][0].suggestedCommitFilePaths).toEqual([
+        path.join(local, "file.txt")
+      ])
+      const denied = await agent.execute(
+        'git -C local commit -m "test" -- file.txt',
+        workspace,
+        "none"
+      )
       expect(denied.output).toContain("未登记")
       expect(approve).toHaveBeenCalledTimes(2)
       expect(raw).not.toHaveBeenCalled()
@@ -527,9 +906,11 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     }
   )
 
-  it("never raw-executes a Git alias that can hide a commit in YOLO mode", async () => {
+  it("requires one-shot review of a Git alias in YOLO mode", async () => {
     const rawExecute = vi.fn<RawExecuteFn>()
-    const requestApproval = vi.fn<RequestApprovalFn>()
+    const requestApproval = vi
+      .fn<RequestApprovalFn>()
+      .mockResolvedValue({ type: "reject", tool_call_id: "test" })
     const orchestrator = new ToolOrchestrator(
       new ApprovalStore(),
       rawExecute,
@@ -544,9 +925,10 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     )
 
     expect(result.exitCode).toBe(1)
-    expect(result.output).toContain("Git aliases")
+    expect(result.output).toContain("Command rejected")
     expect(rawExecute).not.toHaveBeenCalled()
-    expect(requestApproval).not.toHaveBeenCalled()
+    expect(requestApproval).toHaveBeenCalledOnce()
+    expect(requestApproval.mock.calls[0][0].allowed_approval_types).toEqual(["approve", "reject"])
   })
 
   it.each([false, true])("preserves Git safety decisions when YOLO is %s", async (yolo) => {
@@ -569,12 +951,12 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     const rewrite = "node <<'EOF'\nconst seenKeys = new Set()\nseenKeys.add('input')\nEOF"
 
     const ordinary = await orchestrator.execute(rewrite, cwd, "none", "posix")
-    expect(ordinary.exitCode).toBe(yolo ? 0 : 1)
-    expect(rawExecute).toHaveBeenCalledTimes(yolo ? 1 : 0)
-    expect(requestApproval).toHaveBeenCalledTimes(yolo ? 0 : 1)
+    expect(ordinary.exitCode).toBe(1)
+    expect(rawExecute).not.toHaveBeenCalled()
+    expect(requestApproval).toHaveBeenCalledOnce()
     rawExecute.mockClear()
     requestApproval.mockClear()
-    for (const command of [
+    for (const [index, command] of [
       "git add -f .env",
       "for c in HEAD; do git add -f .env; done",
       'for c in HEAD; do echo "$(git add -f .env)"; done',
@@ -598,10 +980,12 @@ describe("ToolOrchestrator YOLO git behavior", () => {
       "/cmd/g?t.exe foo.add -f .env",
       "sudo /cmd/g?t.exe foo.add -f .env",
       "( /cmd/g?t.exe foo.add -f .env )"
-    ]) {
+    ].entries()) {
       const blocked = await orchestrator.execute(command, cwd, "none", "posix")
       expect(blocked.exitCode).toBe(1)
-      expect(blocked.output).toContain("Command forbidden:")
+      expect(blocked.output).toContain(
+        index < 5 ? "Command forbidden:" : "Command rejected by user."
+      )
     }
     for (const { command, shellSyntax } of [
       { command: 'rg @options "git add -f" src', shellSyntax: "powershell" as const },
@@ -616,14 +1000,19 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     ]) {
       const blocked = await orchestrator.execute(command, cwd, "none", shellSyntax)
       expect(blocked.exitCode).toBe(1)
-      expect(blocked.output).toContain("Command forbidden:")
+      expect(blocked.output).toContain("Command rejected by user.")
     }
     const denied = await orchestrator.execute("$BIN add = -f .env", cwd, "none", "posix")
     expect(denied.exitCode).toBe(1)
-    expect(denied.output).toContain("cannot verify Git operations safely")
+    expect(denied.output).toContain("Command rejected by user.")
     expect(denied.output).not.toContain("forced git add")
     expect(rawExecute).not.toHaveBeenCalled()
-    expect(requestApproval).not.toHaveBeenCalled()
+    expect(requestApproval).toHaveBeenCalled()
+    expect(
+      requestApproval.mock.calls.every(
+        ([request]) => request.allowed_approval_types?.join(",") === "approve,reject"
+      )
+    ).toBe(true)
   })
 
   it.each([false, true])("executes ordinary Git-text commands when YOLO is %s", async (yolo) => {
@@ -642,16 +1031,18 @@ describe("ToolOrchestrator YOLO git behavior", () => {
       requestApproval,
       () => yolo
     )
-    for (const { command, shellSyntax, needsReview } of [
+    for (const { command, shellSyntax, needsReview, oneShot } of [
       {
         command: "node <<'EOF'\nconst $seen = new Set()\n$seen.add('input')\nEOF",
         shellSyntax: "posix" as const,
-        needsReview: true
+        needsReview: true,
+        oneShot: true
       },
       {
         command: "cat <<'EOF'\ngit add -f .env\ngit commit -m example\nEOF",
         shellSyntax: "posix" as const,
-        needsReview: true
+        needsReview: true,
+        oneShot: true
       },
       {
         command: 'echo "git add -f $file"',
@@ -661,7 +1052,8 @@ describe("ToolOrchestrator YOLO git behavior", () => {
       {
         command: 'Write-Output "git add -f $file"',
         shellSyntax: "powershell" as const,
-        needsReview: true
+        needsReview: true,
+        oneShot: true
       },
       {
         command: "git diff -- src/*",
@@ -693,8 +1085,8 @@ describe("ToolOrchestrator YOLO git behavior", () => {
       const result = await orchestrator.execute(command, process.cwd(), "none", shellSyntax)
       expect(result.exitCode).toBe(0)
       expect(rawExecute).toHaveBeenCalledTimes(1)
-      expect(requestApproval).toHaveBeenCalledTimes(!yolo && needsReview ? 1 : 0)
-      if (!yolo && needsReview) {
+      expect(requestApproval).toHaveBeenCalledTimes(oneShot || (!yolo && needsReview) ? 1 : 0)
+      if (oneShot || (!yolo && needsReview)) {
         expect(requestApproval.mock.calls[0][0].operation).toBe("execute")
       }
     }

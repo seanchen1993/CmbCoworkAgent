@@ -237,6 +237,32 @@ function workflowApprovalArgs(request: ApprovalRequest): {
  */
 const DESKTOP_ONLY_WAIT_NOTICE = "本轮会一直等待，请到桌面确认。"
 
+function approvalNoticeText(
+  route: RemoteApprovalRoute,
+  presentation: ApprovalPresentation,
+  code: Pick<RemoteApprovalCode, "code" | "allowedDecisions"> | null
+): string {
+  if (!code)
+    return [`${route.prefix}需要在桌面确认`, presentation.detail, DESKTOP_ONLY_WAIT_NOTICE].join(
+      "\n"
+    )
+  const decisionCommands = [
+    ...(code.allowedDecisions.includes("approve") ? [`/批准 ${code.code}`] : []),
+    ...(code.allowedDecisions.includes("reject") ? [`/拒绝 ${code.code}`] : [])
+  ].join("   或   ")
+  return [
+    `${route.prefix}需要批准`,
+    presentation.detail,
+    "",
+    route.kind === "group"
+      ? "仅绑定 Bot 的本人可点击审批卡片批准或拒绝；群内文字不用于本机审批。"
+      : decisionCommands,
+    route.kind === "group"
+      ? "处理后会同步更新 App 中的审批状态。"
+      : "短码单次有效，在本轮等待期间一直可用。"
+  ].join("\n")
+}
+
 function presentationFor(request: ApprovalRequest, workspacePath: string): ApprovalPresentation {
   const operation = approvalOperation(request)
   const allowedDecisions = (["approve", "reject"] as const).filter((decision) =>
@@ -294,7 +320,14 @@ function presentationFor(request: ApprovalRequest, workspacePath: string): Appro
       approvable: true,
       operation,
       summary: `执行命令：${command}`,
-      detail: `执行命令：\n${command}`,
+      detail: [
+        request.cwd ? `执行目录：${request.cwd}` : "",
+        request.reason,
+        request.retry_reason !== request.reason ? request.retry_reason : "",
+        `执行命令：\n${command}`
+      ]
+        .filter(Boolean)
+        .join("\n"),
       allowedDecisions
     }
   }
@@ -577,9 +610,25 @@ export class ImRemoteApprovalService {
     }
   }
 
-  canPublish(threadId: string): boolean {
+  canPublish(threadId: string, request?: ApprovalRequest): boolean {
     const settings = this.dependencies.getSettings()
-    return !!(settings.enabled && settings.remoteApprovalEnabled && this.resolveRoute(threadId))
+    if (!settings.enabled || !settings.remoteApprovalEnabled) return false
+    const route = this.resolveRoute(threadId)
+    if (!route) return false
+    if (!request) return true
+    const presentation = presentationFor(request, route.workspacePath)
+    if (!presentation.approvable) return false
+    // Use the same complete notice as publication, without allocating a live code.
+    // A route that can only send a desktop-only notice cannot provide this approval.
+    const text = approvalNoticeText(route, presentation, {
+      code: "000000",
+      allowedDecisions: presentation.allowedDecisions
+    })
+    return !buildImProactiveReplies({
+      deliveryId: `approval-request:${request.id}`,
+      conversationKey: route.conversationKey,
+      text
+    }).some((reply) => reply.message.content.includes(IM_REPLY_TRUNCATION_NOTICE))
   }
 
   private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<void> {
@@ -601,25 +650,7 @@ export class ImRemoteApprovalService {
       }
       this.codes.set(code.code, code)
     }
-    const decisionCommands = code
-      ? [
-          ...(code.allowedDecisions.includes("approve") ? [`/批准 ${code.code}`] : []),
-          ...(code.allowedDecisions.includes("reject") ? [`/拒绝 ${code.code}`] : [])
-        ].join("   或   ")
-      : ""
-    const text = code
-      ? [
-          `${route.prefix}需要批准`,
-          presentation.detail,
-          "",
-          route.kind === "group"
-            ? "仅绑定 Bot 的本人可点击审批卡片批准或拒绝；群内文字不用于本机审批。"
-            : decisionCommands,
-          route.kind === "group"
-            ? "处理后会同步更新 App 中的审批状态。"
-            : "短码单次有效，在本轮等待期间一直可用。"
-        ].join("\n")
-      : [`${route.prefix}需要在桌面确认`, presentation.detail, DESKTOP_ONLY_WAIT_NOTICE].join("\n")
+    const text = approvalNoticeText(route, presentation, code)
     const replies = buildImProactiveReplies({
       deliveryId: `approval-request:${registration.request.id}`,
       conversationKey: route.conversationKey,

@@ -1,5 +1,5 @@
 import type { ToolCall, ToolCallStatus, ToolResult } from "@/types"
-import { hasFailedCommandResult } from "../../../shared/command-result"
+import { hasFailedCommandResult, readCommandExecutionStatus } from "../../../shared/command-result"
 
 /** Short descriptions for unresolved operations in the compact Bot chat. */
 export function botExecutionIssueLabel(tool: Pick<ToolCall, "name">, interrupted: boolean): string {
@@ -131,6 +131,17 @@ export function botToolResultStatus(
   result?: Pick<ToolResult, "content" | "is_error">
 ): ToolCallStatus | undefined {
   if (!result) return undefined
+  if (tool.name === "execute" || tool.name === "task_output") {
+    const execution = readCommandExecutionStatus(result.content)
+    if (execution === "failed") return "failed"
+    if (execution === "needs_review") return "needs_review"
+    if (execution === "blocked") return "blocked"
+    if (execution === "rejected") return "rejected"
+    if (execution === "cancelled") return "interrupted"
+    if (execution === "timed_out") return "timed_out"
+    if (execution === "running") return "running"
+    if (execution === "unknown") return "unknown"
+  }
   if (
     result.content ===
     `Tool call ${tool.name} with id ${tool.id} was cancelled - another message came in before it could be completed.`

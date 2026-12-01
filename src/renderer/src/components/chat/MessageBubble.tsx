@@ -41,6 +41,7 @@ import { BotMessageActions } from "@/components/bots/BotMessageActions"
 import { BotDeliveredFiles } from "@/components/bots/BotDeliveredFile"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-result-status"
+import { commandToolResultStatus } from "@/lib/command-tool-result-status"
 import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
   Reply,
@@ -241,6 +242,10 @@ function hydrateToolCall(
 }
 
 const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
+  unknown: "执行状态未确认",
+  blocked: "执行被拦截",
+  needs_review: "等待审核",
+  timed_out: "执行超时",
   queued: "等待执行",
   awaiting_approval: "等待确认",
   running: "处理中",
@@ -252,6 +257,14 @@ const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
 
 function getToolStatusMeta(status: ToolCallStatus): { label: string; className: string } {
   switch (status) {
+    case "unknown":
+    case "blocked":
+    case "needs_review":
+    case "timed_out":
+      return {
+        label: { unknown: "UNKNOWN", blocked: "BLOCKED", needs_review: "REVIEW", timed_out: "TIMEOUT" }[status],
+        className: "border border-status-warning/25 bg-status-warning/10 text-status-warning"
+      }
     case "completed":
       return {
         label: "OK",
@@ -1265,7 +1278,8 @@ function MessageBubbleImpl({
                           pendingApproval.tool_call.id === toolCall.id
                   )
               const inferredStatus: ToolCallStatus =
-                (presentation === "bot"
+                commandToolResultStatus(resolvedToolCall, result) ??
+                ((presentation === "bot"
                   ? (botToolResultStatus(resolvedToolCall, result) ?? toolState?.status)
                   : toolState?.status) ||
                 (needsApproval
@@ -1276,7 +1290,7 @@ function MessageBubbleImpl({
                       ? "completed"
                       : isStreaming
                         ? "running"
-                        : "interrupted")
+                        : "interrupted"))
               const statusMeta = getToolStatusMeta(inferredStatus)
               const isHtmlTool = isHtmlRenderToolCall(resolvedToolCall)
               const isExpanded = isHtmlTool
@@ -1287,15 +1301,35 @@ function MessageBubbleImpl({
               const isOk =
                 result !== undefined &&
                 !result?.is_error &&
-                (presentation !== "bot" || inferredStatus === "completed")
+                inferredStatus === "completed"
 
               // 如果工具需要审批，使用原来的ToolCallRenderer（批量时隐藏按钮）
               if (needsApproval) {
-                const isBatch = (pendingApproval?.pendingCount ?? 1) > 1
+                const isBatch = Math.max(
+                  pendingApproval?.pendingCount ?? 1,
+                  pendingApproval?.pendingToolCallIds?.length ?? 0
+                ) > 1
+                // A batch head belongs to one call. Each row must show its own final
+                // execution request, which may differ from the model's pre-hook input.
+                const approval = pendingApproval?.tool_call.id === toolCall.id
+                  ? pendingApproval
+                  : toolState?.approvalRequest?.tool_call.id === toolCall.id
+                    ? toolState.approvalRequest
+                    : undefined
+                const approvalToolCall = approval ? {
+                  ...resolvedToolCall,
+                  name: approval.tool_call.name || resolvedToolCall.name,
+                  args: {
+                    ...resolvedToolCall.args,
+                    ...approval.tool_call.args,
+                    ...(approval.command !== undefined ? { command: approval.command } : {}),
+                    ...(approval.cwd !== undefined ? { cwd: approval.cwd } : {})
+                  }
+                } : resolvedToolCall
                 // git commit is approved through the dedicated task-card dialog, so the
                 // inline approve/reject buttons are hidden to avoid a second (card-less) path.
                 const pendingOperation = (
-                  pendingApproval as unknown as {
+                  approval as unknown as {
                     operation?: string
                   } | null
                 )?.operation
@@ -1304,17 +1338,19 @@ function MessageBubbleImpl({
                 return (
                   <ToolCallRenderer
                     key={`${toolId}-${needsApproval ? "pending" : "done"}`}
-                    toolCall={resolvedToolCall}
+                    toolCall={approvalToolCall}
                     result={result?.content}
                     isError={result?.is_error}
                     status={inferredStatus}
                     needsApproval={needsApproval}
-                    searchableSummary={summary}
-                    showApprovalButtons={!isBatch && !isGitCommitApproval && !isAutoGitPushApproval}
+                    approvalReason={approval?.reason}
+                    approvalCwd={approval?.cwd}
+                    searchableSummary={getCollapsedToolCallSummary(approvalToolCall)}
+                    showApprovalButtons={Boolean(approval) && !isBatch && !isGitCommitApproval && !isAutoGitPushApproval}
                     onApprovalDecision={onApprovalDecision}
                     approvalTypes={
                       (
-                        pendingApproval as unknown as {
+                        approval as unknown as {
                           _approvalTypes?: (
                             | "approve"
                             | "approve_session"
@@ -1541,9 +1577,6 @@ function MessageBubbleImpl({
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap">
                       共 {pendingApproval.pendingCount} 个命令待审批
-                    </span>
-                    <span className="text-xs text-status-warning bg-status-warning/10 px-2 py-1 rounded-sm whitespace-nowrap">
-                      💡 启用 YOLO 模式可跳过审批
                     </span>
                   </div>
                   <div className="flex items-center gap-2">

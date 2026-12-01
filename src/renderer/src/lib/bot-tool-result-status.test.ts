@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest"
 import { botMcpBridgeState, botToolResultStatus } from "./bot-tool-result-status"
+import { formatCommandResult } from "../../../shared/command-result"
+
+it.each([
+  ["needs_review", "needs_review"], ["blocked", "blocked"], ["running", "running"],
+  ["rejected", "rejected"], ["unknown", "unknown"], ["timed_out", "timed_out"]
+] as const)("keeps the %s command status in compact Bot views", (executionStatus, expected) => {
+  expect(botToolResultStatus({ id: "x", name: "execute", args: {} }, {
+    content: formatCommandResult({ output: "", exitCode: null, executionStatus })
+  })).toBe(expected)
+})
 
 describe("Bot original MCP bridge receipts", () => {
   const invoke = { id: "deferred", name: "invoke_deferred_tool", args: {} }

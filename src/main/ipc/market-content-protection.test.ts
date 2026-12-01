@@ -702,6 +702,8 @@ if (process.env.PLUGIN_ROOT) fs.copyFileSync(path.join(process.env.PLUGIN_ROOT, 
     "preserves project hook execution after runtime path mapping",
     async () => {
       const { LocalSandbox } = await import("../agent/local-sandbox")
+      const { ApprovalStore } = await import("../agent/approval-store")
+      const { ToolOrchestrator } = await import("../agent/tool-orchestrator")
       const plugin = storage.getPlugins().find((item) => item.name === "hook-protected")!
       const hookPath = join(plugin.path, "hooks", "run.cjs")
       writeFileSync(hookPath, "console.log('protected-project-hook')")
@@ -712,6 +714,14 @@ if (process.env.PLUGIN_ROOT) fs.copyFileSync(path.join(process.env.PLUGIN_ROOT, 
         windowsSandbox: "readonly",
         pluginRoot: plugin.path
       })
+      sandbox.setOrchestrator(
+        new ToolOrchestrator(
+          new ApprovalStore(),
+          (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+          async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+          () => false
+        )
+      )
       const prefix = /(?:pwsh|powershell)(?:\.exe)?$/i.test(LocalSandbox.resolvedShell())
         ? "& "
         : ""

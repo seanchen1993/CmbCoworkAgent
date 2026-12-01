@@ -30,6 +30,16 @@ async function fixture(hookTurnId?: string) {
     hookTurnId,
     windowsSandbox: "none"
   })
+  // Lifecycle fixtures explicitly approve their generated probe scripts once.
+  // Approval-specific tests replace this orchestrator with their own decision gate.
+  sandbox.setOrchestrator(
+    new ToolOrchestrator(
+      new ApprovalStore(),
+      (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+      async (request) => ({ type: "approve", tool_call_id: request.tool_call.id }),
+      () => false
+    )
+  )
   workspaces.push({ root, sandbox })
   return { root, sandbox }
 }
@@ -460,9 +470,11 @@ public static class BreakawayProbe {
       "posix",
       execution
     )
-    expect(approve).toHaveBeenCalledWith(
-      expect.objectContaining({ operation: "execute" }),
-      controller.signal
+    await vi.waitFor(() =>
+      expect(approve).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: "execute" }),
+        controller.signal
+      )
     )
     controller.abort()
     answer({ type: "approve", tool_call_id: "stale-approval" })
@@ -532,7 +544,11 @@ public static class BreakawayProbe {
   it("prevents a stopped explicit task from starting an approved bypass retry", async () => {
     const { sandbox } = await fixture()
     const answer = deferred<ApprovalDecision>()
-    const approve = vi.fn(() => answer.promise)
+    const approve = vi.fn(async (request: ApprovalRequest) =>
+      request.retry_reason
+        ? answer.promise
+        : { type: "approve" as const, tool_call_id: request.tool_call.id }
+    )
     const defaultRaw = vi.fn()
     const orchestrator = new ToolOrchestrator(new ApprovalStore(), defaultRaw, approve, () => true)
     const retry = orchestrator.maybeRetryOutsideSandbox.bind(orchestrator)
@@ -551,7 +567,9 @@ public static class BreakawayProbe {
     const taskId = started.match(/id:\s*([a-f0-9]+)/)?.[1]
     try {
       expect(taskId).toBeTruthy()
-      await vi.waitFor(() => expect(approve).toHaveBeenCalledOnce())
+      await vi.waitFor(() =>
+        expect(approve.mock.calls.some(([request]) => request.retry_reason)).toBe(true)
+      )
       const taskSignal = raw.mock.calls[0]?.[3]
       expect(taskSignal).toBeInstanceOf(AbortSignal)
       const pending = sandbox.waitForTaskOutput(taskId!)
@@ -634,7 +652,9 @@ public static class BreakawayProbe {
         await expect(
           sandbox.waitForTaskOutput(task.taskId, { timeoutMs: 15_000 })
         ).resolves.toMatchObject({ status: "completed", result: { exitCode: 0 } })
-        expect(approve).toHaveBeenCalledOnce()
+        expect(approve).toHaveBeenCalledTimes(2)
+        expect(approve.mock.calls[0][0].retry_reason).toBeUndefined()
+        expect(approve.mock.calls[1][0].retry_reason).toBeTruthy()
         expect(attempts).toHaveBeenCalledTimes(2)
         childPid = Number(await readFile(path.join(root, "retry-child-pid"), "utf8"))
         expect(Number.isSafeInteger(childPid) && childPid > 0).toBe(true)
