@@ -218,9 +218,20 @@ main().catch(() => process.exit(1))`
         truncated: boolean
       }>
     }
+    const rewrittenCommand = "node -e writeSomething()"
     vi.spyOn(privateSandbox, "runPreToolUseHook").mockResolvedValue({
-      updatedInput: { command: "node -e writeSomething()" }
+      updatedInput: { command: rewrittenCommand }
     })
+    second.setOrchestrator(
+      new ToolOrchestrator(
+        new ApprovalStore(),
+        (command, mode, cwd) => second.executeRaw(command, mode, undefined, undefined, { cwd }),
+        async (request) => ({
+          type: request.command === rewrittenCommand ? "approve" : "reject",
+          tool_call_id: request.tool_call.id
+        })
+      )
+    )
     const execute = vi
       .spyOn(privateSandbox, "executeRawUnserialized")
       .mockImplementation(async () => {
@@ -240,7 +251,12 @@ main().catch(() => process.exit(1))`
       return result
     })
     const shell = second.execute("git status")
-    await queued.promise
+    await Promise.race([
+      queued.promise,
+      shell.then((result) => {
+        throw new Error(`Command finished before requesting the write lock: ${result.output}`)
+      })
+    ])
     expect(execute).not.toHaveBeenCalled()
     hold.release.resolve()
     await edit

@@ -58,6 +58,12 @@ jobs:
           src/renderer/src/lib/command-tool-result-status.test.ts
           src/renderer/src/lib/command-result-rendering.test.ts
           src/renderer/src/lib/bot-tool-result-status.test.ts
+      - name: Approved command working directory
+        run: node --import tsx tests/local-sandbox-execute-cwd.spec.ts
+      - name: Hook-rewritten command respects the workspace lock
+        run: >-
+          npx vitest run --maxWorkers=1 src/main/agent/local-sandbox-resource-concurrency.test.ts
+          -t "protects files against a hook-rewritten foreground command"
       - name: Remote approval regression
         run: node --import tsx tests/im-remote-approval.spec.ts
       - name: Approval card regression

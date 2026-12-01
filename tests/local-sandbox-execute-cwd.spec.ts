@@ -9,6 +9,8 @@ import assert from "node:assert"
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { ApprovalStore } from "../src/main/agent/approval-store.ts"
+import { ToolOrchestrator } from "../src/main/agent/tool-orchestrator.ts"
 import { LocalSandbox } from "../src/main/agent/local-sandbox.ts"
 import { SkillLifecycleRegistry } from "../src/main/agent/skill-lifecycle/registry.ts"
 import type { HookConfig } from "../src/main/hooks/types.ts"
@@ -71,18 +73,36 @@ async function run(): Promise<void> {
         })
       ]
     })
-    const result = await sandbox.execute(nodeCommand("console.log(process.cwd())"), skillRoot)
-    assert.equal(result.exitCode, 0)
+    const showCwd = nodeCommand("console.log(process.cwd())")
+    const showEnv = nodeCommand(
+      "console.log(JSON.stringify({name: process.env.HARNESS_NODE_NAME || '', status: process.env.HARNESS_NODE_STATUS || ''}))"
+    )
+    const expectedApprovals = new Map([
+      [showCwd, await realpath(skillRoot)],
+      [showEnv, await realpath(workspace)]
+    ])
+    const approved: string[] = []
+    sandbox.setOrchestrator(
+      new ToolOrchestrator(
+        new ApprovalStore(),
+        (command, mode, cwd) => sandbox.executeRaw(command, mode, undefined, undefined, { cwd }),
+        async (request) => {
+          assert.ok(request.command)
+          assert.equal(request.retry_reason, undefined)
+          assert.ok(request.cwd)
+          assert.equal(await realpath(request.cwd), expectedApprovals.get(request.command))
+          approved.push(request.command)
+          return { type: "approve", tool_call_id: request.tool_call.id }
+        }
+      )
+    )
+    const result = await sandbox.execute(showCwd, skillRoot)
+    assert.equal(result.exitCode, 0, result.output)
     assert.equal(await realpath(result.output.trim()), await realpath(skillRoot))
     assert.equal(await realpath((await readFile(hookOut, "utf8")).trim()), await realpath(workspace))
 
-    const envResult = await sandbox.execute(
-      nodeCommand(
-        "console.log(JSON.stringify({name: process.env.HARNESS_NODE_NAME || '', status: process.env.HARNESS_NODE_STATUS || ''}))"
-      ),
-      workspace
-    )
-    assert.equal(envResult.exitCode, 0)
+    const envResult = await sandbox.execute(showEnv, workspace)
+    assert.equal(envResult.exitCode, 0, envResult.output)
     assert.deepEqual(JSON.parse(envResult.output.trim()), {
       name: "Dev-代码实现",
       status: "进行中"
@@ -138,6 +158,7 @@ async function run(): Promise<void> {
       }
     }
 
+    assert.deepEqual(approved, [showCwd, showEnv])
     console.log("PASS execute cwd runs command from the requested skill directory")
     console.log("PASS execute cwd keeps workspace hooks rooted at the workspace")
     console.log("PASS execute cwd rejects non-skill directories outside the workspace")
