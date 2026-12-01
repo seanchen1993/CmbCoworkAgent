@@ -1163,6 +1163,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     for (const thread of threads) {
       if (
         isBtwThreadId(thread.thread_id) || isHarnessProjectModeThread(thread) ||
+        typeof thread.metadata?.requirementId === "string" ||
         (thread.metadata?.botId && !isLocalWorkConversation(thread))
       )
         continue
