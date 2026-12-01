@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process"
 import { EventEmitter } from "node:events"
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { DatabaseSync } from "node:sqlite"
+import { deserialize } from "node:v8"
 import type { Worker } from "node:worker_threads"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { devInclusionEndpoint, InclusionClient } from "./client"
-import { cachePath, markDevAgentEdit } from "./devagent-cache"
+import { cachePath, cleanDevAgentCache, markDevAgentEdit } from "./devagent-cache"
 import {
   createInclusionLog,
   diagnosticError,
@@ -16,7 +18,7 @@ import {
 import { describeEdit } from "./edit"
 import { InclusionOutbox } from "./outbox"
 import { InclusionProcessor } from "./processor"
-import type { InclusionEvent, WorkerReply } from "./protocol"
+import type { CaptureRequest, InclusionEvent, WorkerReply, WorkerRequest } from "./protocol"
 
 let dir: string
 beforeEach(async () => {
@@ -90,6 +92,34 @@ describe("edit coordinates and plugin cache", () => {
       markDevAgentEdit(folder, target, { change: ["new"], delete: [] })
     ).rejects.toThrow()
     expect(await readFile(file, "utf8")).toBe("{invalid")
+  })
+
+  it("prunes expired and older over-quota cache files while preserving active, recent and unrelated files", async () => {
+    const age = async (name: string, ms: number) => {
+      const file = join(dir, name)
+      await writeFile(file, "{}")
+      const timestamp = new Date(Date.now() - ms)
+      await utimes(file, timestamp, timestamp)
+      return file
+    }
+    const expired = await age("1".repeat(32) + ".json", 900_000)
+    const active = await age("2".repeat(32) + ".json", 900_000)
+    const older = await age("3".repeat(32) + ".json", 300_000)
+    const newer = await age("4".repeat(32) + ".json", 200_000)
+    const recent = await age("5".repeat(32) + ".json", 100)
+    const other = await age("settings.json", 900_000)
+    expect(
+      await cleanDevAgentCache(dir, (file) => file === active, {
+        maxFiles: 3,
+        maxBytes: 1000,
+        graceMs: 60_000,
+        ttlMs: 600_000
+      })
+    ).toBe(2)
+    for (const file of [expired, older])
+      await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" })
+    for (const file of [active, newer, recent, other])
+      expect(await readFile(file, "utf8")).toBe("{}")
   })
 })
 
@@ -294,6 +324,7 @@ describe("durable peer delivery", () => {
     const batches: string[][] = []
     const post = vi.fn<typeof fetch>(async (_url, options) => {
       const batch = JSON.parse(String(options!.body)).inclusion_events as InclusionEvent[]
+      expect(Buffer.byteLength(String(options!.body))).toBeLessThanOrEqual(256 * 1024)
       batches.push(batch.map((event) => event.report_id))
       return batch.some((event) => event.report_id === "2")
         ? new Response("", { status: 422 })
@@ -336,6 +367,39 @@ describe("durable peer delivery", () => {
     } finally {
       await other.close()
       await q.close()
+    }
+  })
+
+  it("does not send an oversized legacy row and continues delivering the entries behind it", async () => {
+    const post = vi.fn<typeof fetch>(async () => ack())
+    const log = vi.fn<InclusionLog>()
+    const q = new InclusionOutbox(endpoint, dir, post, log)
+    await q.close()
+    const folder = join(dir, "inclusion-rate")
+    const file = (await readdir(folder)).find((name) => name.endsWith(".sqlite"))!
+    const oversized = { ...makeEvent(0), snippet: "😀".repeat(150_000) }
+    const db = new DatabaseSync(join(folder, file))
+    db.prepare("INSERT INTO pending(created,payload) VALUES (?,?)").run(
+      Date.now(),
+      JSON.stringify(oversized)
+    )
+    db.close()
+    const reopened = new InclusionOutbox(endpoint, dir, post, log)
+    try {
+      reopened.enqueue([makeEvent(1)])
+      await reopened.flush()
+      expect(post).not.toHaveBeenCalled()
+      expect(log).toHaveBeenCalledWith("warn", "record_rejected", {
+        reason: "payload_too_large",
+        queueIds: [1]
+      })
+      await reopened.flush()
+      expect(post).toHaveBeenCalledOnce()
+      expect(JSON.parse(String(post.mock.calls[0][1]?.body)).inclusion_events[0].report_id).toBe(
+        "1"
+      )
+    } finally {
+      await reopened.close()
     }
   })
 
@@ -406,9 +470,9 @@ it("enables the DEV receiver from configuration and explains disabled or invalid
   }
 })
 
-it("bounds both edit latency and queued memory when the worker stalls", async () => {
+it("holds a burst behind the worker byte limit, preserves disk overflow and does not wait on edits behind it", async () => {
   const worker = Object.assign(new EventEmitter(), {
-    postMessage: vi.fn(),
+    postMessage: vi.fn<(message: WorkerRequest) => void>(),
     terminate: vi.fn(async () => 0),
     unref: vi.fn()
   })
@@ -424,15 +488,39 @@ it("bounds both edit latency and queued memory when the worker stalls", async ()
   const receipt = client.capture("thread", images, "edit_file")!
   await receipt.ready
   receipt.finish(true)
-  for (let i = 0; i < 15; i++) client.capture("thread", images, "write_file")
-  expect(client.capture("thread", images, "write_file")).toBeUndefined()
-  await Promise.resolve()
-  expect(worker.postMessage.mock.calls.filter(([m]) => m.kind === "capture").length).toBeLessThan(
-    10
-  )
-  const closing = client.close()
-  worker.emit("message", { kind: "stopped" })
-  await closing
+  const captures = () =>
+    worker.postMessage.mock.calls.map(([m]) => m).filter((message) => message.kind === "capture")
+  try {
+    for (let i = 0; i < 20; i++)
+      expect(client.capture("thread", images, "write_file")).toBeDefined()
+    const editBehindBurst = client.capture("thread", images, "edit_file")!
+    // The queued edit must proceed without waiting for a worker slot.
+    const continued = vi.fn()
+    void editBehindBurst.ready.then(continued)
+    await Promise.resolve()
+    expect(continued).toHaveBeenCalledOnce()
+    editBehindBurst.finish(true)
+    await vi.waitFor(() => expect(captures()).toHaveLength(8))
+    const received: CaptureRequest[] = []
+    while (received.length < 22) {
+      await vi.waitFor(() => expect(captures().length).toBeGreaterThan(received.length))
+      for (const message of captures().slice(received.length)) {
+        if ("spoolPath" in message)
+          expect(deserialize(await readFile(message.spoolPath)).after).toBe(images.after)
+        received.push(message)
+        worker.emit("message", { kind: "done", id: message.id })
+      }
+    }
+    expect(received.map((message) => message.id)).toEqual(
+      Array.from({ length: 22 }, (_, i) => i + 1)
+    )
+    expect(received.some((message) => "spoolPath" in message)).toBe(true)
+    expect(worker.postMessage).toHaveBeenCalledWith({ kind: "settle", id: 22, success: true })
+  } finally {
+    const closing = client.close()
+    worker.emit("message", { kind: "stopped" })
+    await closing
+  }
 })
 
 it("distinguishes a missing model from an edit whose worker stopped before confirming it", async () => {

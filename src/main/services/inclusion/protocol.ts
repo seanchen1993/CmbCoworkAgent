@@ -1,5 +1,7 @@
 import type { InclusionDiagnostic, InclusionTool } from "./diagnostics"
 
+export const INCLUSION_EDIT_CONCURRENCY = 3
+
 export interface Position {
   line: number
   character: number
@@ -61,8 +63,12 @@ export interface WorkerConfig {
   devAgentCacheDir: string
   version: string
 }
+export type CaptureRequest = { kind: "capture"; id: number; tool: InclusionTool } & (
+  | { edit: CapturedEdit }
+  | { spoolPath: string; filePath: string }
+)
 export type WorkerRequest =
-  | { kind: "capture"; id: number; tool: InclusionTool; edit: CapturedEdit }
+  | CaptureRequest
   | { kind: "settle"; id: number; success: boolean }
   | { kind: "stop" }
 export type WorkerReply =

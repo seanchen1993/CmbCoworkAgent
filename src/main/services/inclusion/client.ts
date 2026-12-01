@@ -1,4 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { setImmediate as yieldToLoop } from "node:timers/promises"
+import { serialize } from "node:v8"
 import type { Worker } from "node:worker_threads"
+import { INCLUSION_EDIT_CONCURRENCY } from "./protocol"
 import {
   diagnosticError,
   diagnosticFile,
@@ -6,15 +11,35 @@ import {
   writeInclusionDiagnostic,
   type InclusionTool
 } from "./diagnostics"
-import type { EditImages, Generation, WorkerConfig, WorkerReply, WorkerRequest } from "./protocol"
+import type {
+  CapturedEdit,
+  CaptureRequest,
+  EditImages,
+  Generation,
+  WorkerConfig,
+  WorkerReply,
+  WorkerRequest
+} from "./protocol"
+
+const MIB = 1024 * 1024
+const MAX_IN_FLIGHT = 32
+const MAX_IN_FLIGHT_BYTES = 16 * MIB
+const MAX_MEMORY_BACKLOG = 128 * MIB
+const SPILL_AT_BYTES = 16 * MIB
+const MAX_SPOOL_BYTES = 256 * MIB
+const MAX_BACKLOG = 32_768
 
 type Receipt = { ready: Promise<void>; finish: (success: boolean) => void }
 interface Pending {
+  id: number
   bytes: number
   tool: InclusionTool
   filePath: string
   ready: () => void
-  awaitingWrite: boolean
+  success?: boolean
+  request?: CaptureRequest
+  spoolPath?: string
+  spoolBytes: number
 }
 type Factory = (config: WorkerConfig) => Promise<Worker>
 const createWorker: Factory = async (config) => {
@@ -52,7 +77,14 @@ export function devInclusionEndpoint(
 /** The tool path only admits bounded snapshots. All diff, Git, cache, SQLite and network work is in the worker. */
 export class InclusionClient {
   private readonly pending = new Map<number, Pending>()
-  private bytes = 0
+  private readonly backlog = new Map<number, Pending>()
+  private inFlightBytes = 0
+  private memoryBytes = 0
+  private spoolBytes = 0
+  private spoolDir?: Promise<string>
+  private spoolWrites = Promise.resolve()
+  private pump?: NodeJS.Immediate
+  private stopSent = false
   private seq = 0
   private worker?: Worker
   private starting?: Promise<Worker | undefined>
@@ -71,19 +103,151 @@ export class InclusionClient {
     void this.connect()
   }
 
-  private complete(id: number): void {
-    const pending = this.pending.get(id)
-    if (!pending) return
-    this.bytes -= pending.bytes
-    this.pending.delete(id)
-    pending.ready()
+  private disposeSpool(entry: Pending): void {
+    if (!entry.spoolPath) return
+    void rm(entry.spoolPath, { force: true })
+      .catch((error) => {
+        logInclusion("warn", "capture_spool_failed", {
+          reason: "cleanup",
+          code: diagnosticError(error)
+        })
+      })
+      .finally(() => {
+        this.spoolBytes -= entry.spoolBytes
+      })
+  }
+
+  private complete(entry: Pending): void {
+    if (this.pending.delete(entry.id)) this.inFlightBytes -= entry.bytes
+    entry.ready()
+    this.disposeSpool(entry)
     this.watchProgress()
+    this.schedulePump()
+  }
+
+  private canSend(entry: Pending): boolean {
+    return (
+      this.pending.size < MAX_IN_FLIGHT && this.inFlightBytes + entry.bytes <= MAX_IN_FLIGHT_BYTES
+    )
+  }
+
+  private schedulePump(): void {
+    if (this.terminated || !this.worker || this.pump) return
+    const next = this.backlog.values().next().value
+    if (!next?.request || !this.canSend(next)) {
+      if (this.stopping && !this.backlog.size && !this.pending.size && !this.stopSent) {
+        this.stopSent = true
+        try {
+          this.worker.postMessage({ kind: "stop" } satisfies WorkerRequest)
+        } catch {
+          this.stopped?.()
+        }
+      }
+      return
+    }
+    this.pump = setImmediate(() => {
+      this.pump = undefined
+      const worker = this.worker
+      if (!worker || this.terminated) return
+      // Structured cloning copies snapshots. Yield between a few messages so a
+      // burst of large files cannot monopolize the App's main event loop.
+      for (let n = 0; n < 4; n++) {
+        const entry = this.backlog.values().next().value
+        if (!entry?.request || !this.canSend(entry)) break
+        const request = entry.request
+        this.backlog.delete(entry.id)
+        entry.request = undefined
+        if ("edit" in request) this.memoryBytes -= entry.bytes
+        this.pending.set(entry.id, entry)
+        this.inFlightBytes += entry.bytes
+        try {
+          worker.postMessage(request)
+          if (entry.tool === "edit_file" && entry.success !== undefined) this.sendSettlement(entry)
+        } catch (error) {
+          this.complete(entry)
+          logInclusion("warn", "capture_skipped", {
+            reason: "worker_send",
+            tool: entry.tool,
+            file: diagnosticFile(entry.filePath),
+            code: diagnosticError(error)
+          })
+        }
+      }
+      if (!this.watchdog) this.watchProgress()
+      this.schedulePump()
+    })
+  }
+
+  private sendSettlement(entry: Pending): void {
+    try {
+      this.worker?.postMessage({
+        kind: "settle",
+        id: entry.id,
+        success: entry.success!
+      } satisfies WorkerRequest)
+    } catch (error) {
+      // Do not release capacity unless the worker confirms it can no longer
+      // retain the message. The watchdog handles a dead message channel.
+      logInclusion("warn", "capture_unconfirmed", {
+        reason: "worker_settle",
+        editId: entry.id,
+        tool: entry.tool,
+        file: diagnosticFile(entry.filePath),
+        code: diagnosticError(error)
+      })
+    }
+    if (!this.watchdog) this.watchProgress()
+  }
+
+  private spill(entry: Pending, edit: CapturedEdit): void {
+    this.spoolWrites = this.spoolWrites.then(async () => {
+      try {
+        if (this.terminated) return
+        await yieldToLoop()
+        const folder = await (this.spoolDir ??= (async () => {
+          // Store pending source snapshots in a private, disposable directory.
+          const parent = join(this.config.dataDir, "inclusion-rate")
+          await mkdir(parent, { recursive: true, mode: 0o700 })
+          return mkdtemp(join(parent, "intake-" + process.pid + "-"))
+        })())
+        if (this.terminated) return
+        const spoolPath = join(folder, String(entry.id))
+        entry.spoolPath = spoolPath
+        await writeFile(spoolPath, serialize(edit), { mode: 0o600, flag: "wx" })
+        entry.request = {
+          kind: "capture",
+          id: entry.id,
+          tool: entry.tool,
+          spoolPath,
+          filePath: entry.filePath
+        }
+      } catch (error) {
+        this.backlog.delete(entry.id)
+        this.disposeSpool(entry)
+        if (!entry.spoolPath) this.spoolBytes -= entry.spoolBytes
+        logInclusion("warn", "capture_spool_failed", {
+          reason: "write",
+          tool: entry.tool,
+          file: diagnosticFile(entry.filePath),
+          code: diagnosticError(error)
+        })
+        // A transient failure creating the directory must not poison future writes.
+        if (!entry.spoolPath) this.spoolDir = undefined
+      } finally {
+        this.memoryBytes -= entry.bytes
+        this.schedulePump()
+      }
+    })
   }
 
   private watchProgress(): void {
     clearTimeout(this.watchdog)
     this.watchdog = undefined
-    if (!this.worker || this.stopping || ![...this.pending.values()].some((p) => !p.awaitingWrite))
+    if (
+      !this.worker ||
+      this.stopping ||
+      ![...this.pending.values()].some((p) => p.tool !== "edit_file" || p.success !== undefined)
+    )
       return
     const worker = this.worker
     this.watchdog = setTimeout(() => {
@@ -100,7 +264,7 @@ export class InclusionClient {
     this.worker = undefined
     const count = this.pending.size
     for (const [editId, pending] of this.pending) {
-      this.complete(editId)
+      this.complete(pending)
       if (!this.stopping)
         logInclusion("warn", "capture_unconfirmed", {
           reason: "worker_interrupted",
@@ -139,7 +303,10 @@ export class InclusionClient {
           else if (reply.kind === "ready") {
             this.pending.get(reply.id)?.ready()
             this.watchProgress()
-          } else this.complete(reply.id)
+          } else {
+            const entry = this.pending.get(reply.id)
+            if (entry) this.complete(entry)
+          }
         })
         worker.on("error", (error) => {
           if (this.worker === worker) this.disconnected("worker_error", diagnosticError(error))
@@ -147,6 +314,7 @@ export class InclusionClient {
         worker.on("exit", (code) => {
           if (this.worker === worker) this.disconnected("worker_exit", String(code))
         })
+        this.schedulePump()
         return worker
       })
       .catch((error) => {
@@ -167,10 +335,6 @@ export class InclusionClient {
         reason,
         code: diagnosticError(error)
       })
-    if (this.retry) {
-      skip("worker_restarting")
-      return
-    }
     const tentative = tool === "edit_file"
     try {
       // String.length * 2 bounds UTF-16 memory without encoding full files on the main thread.
@@ -178,12 +342,18 @@ export class InclusionClient {
       const before = size(images.before),
         after = size(images.after)
       const bytes = before + after + (images.replacement?.length ?? 0) * 2
-      if (Math.max(before, after) > 4 * 1024 * 1024) {
+      if (Math.max(before, after) > 4 * MIB || bytes > MAX_IN_FLIGHT_BYTES) {
         skip("file_too_large")
         return
       }
-      if (this.pending.size >= 32 || this.bytes + bytes > 16 * 1024 * 1024) {
-        skip("capture_capacity")
+      const spill = this.memoryBytes + bytes > SPILL_AT_BYTES
+      const spoolBytes = spill ? bytes + 4096 : 0
+      if (
+        this.backlog.size >= MAX_BACKLOG ||
+        this.memoryBytes + bytes > MAX_MEMORY_BACKLOG ||
+        this.spoolBytes + spoolBytes > MAX_SPOOL_BYTES
+      ) {
+        skip("capture_storage_exhausted")
         return
       }
       const actor = this.context(thread, images.filePath)
@@ -202,13 +372,19 @@ export class InclusionClient {
         return
       }
       const id = ++this.seq
-      this.bytes += bytes
       let release!: () => void
       const ready = new Promise<void>((resolve) => {
         release = resolve
       })
       // Give DevAgent a short head start; unavailable storage must never hold a file write.
-      const wait = tentative && Date.now() >= this.skipWaitUntil
+      const wait =
+        tentative &&
+        !spill &&
+        !!this.worker &&
+        !this.backlog.size &&
+        this.pending.size < INCLUSION_EDIT_CONCURRENCY &&
+        this.inFlightBytes + bytes <= MAX_IN_FLIGHT_BYTES &&
+        Date.now() >= this.skipWaitUntil
       const timeout = wait
         ? setTimeout(() => {
             this.skipWaitUntil = Date.now() + 5000
@@ -221,52 +397,32 @@ export class InclusionClient {
           }, 50)
         : undefined
       if (!wait) release()
-      this.pending.set(id, {
+      const entry: Pending = {
+        id,
         bytes,
         tool,
         filePath: images.filePath,
-        awaitingWrite: tentative,
+        spoolBytes,
         ready: () => {
           clearTimeout(timeout)
           release()
         }
-      })
-      const message: WorkerRequest = {
-        kind: "capture",
-        id,
-        tool,
-        edit: { ...images, ...actor, time: String(Date.now()) }
       }
-      const sent = this.connect()
-        .then((worker) => {
-          if (!worker || !this.pending.has(id)) {
-            this.complete(id)
-            return
-          }
-          worker.postMessage(message)
-          if (!tentative && !this.watchdog) this.watchProgress()
-          return worker
-        })
-        .catch((error) => {
-          this.complete(id)
-          skip("worker_send", error)
-          return undefined
-        })
+      const edit = { ...images, ...actor, time: String(Date.now()) }
+      this.memoryBytes += bytes
+      this.backlog.set(id, entry)
+      if (spill) {
+        this.spoolBytes += spoolBytes
+        this.spill(entry, edit)
+      } else {
+        entry.request = { kind: "capture", id, tool, edit }
+        this.schedulePump()
+      }
       return {
         ready,
         finish: (success) => {
-          void sent
-            .then((worker) => {
-              const pending = this.pending.get(id)
-              if (!pending) return
-              pending.awaitingWrite = false
-              worker?.postMessage({ kind: "settle", id, success } satisfies WorkerRequest)
-              if (!this.watchdog) this.watchProgress()
-            })
-            .catch((error) => {
-              this.complete(id)
-              skip("worker_settle", error)
-            })
+          entry.success = success
+          if (this.pending.has(id)) this.sendSettlement(entry)
         }
       }
     } catch (error) {
@@ -286,11 +442,10 @@ export class InclusionClient {
         timeout = setTimeout(resolve, 1500)
       })
       const connected = this.starting ?? Promise.resolve(this.worker)
-      // Earlier capture callbacks run first, even when quitting during worker startup.
       void connected
         .then((worker) => {
-          if (!worker || this.terminated) this.stopped?.()
-          else worker.postMessage({ kind: "stop" } satisfies WorkerRequest)
+          if (worker) this.schedulePump()
+          else this.stopped?.()
         })
         .catch(() => this.stopped?.())
       await stopped
@@ -299,7 +454,30 @@ export class InclusionClient {
     } finally {
       clearTimeout(timeout)
       this.terminated = true
-      void this.worker?.terminate().catch(() => undefined)
+      clearImmediate(this.pump)
+      if (this.backlog.size || this.pending.size) {
+        logInclusion("warn", "capture_unconfirmed", {
+          reason: "shutdown_deadline",
+          count: this.backlog.size + this.pending.size
+        })
+      }
+      for (const entry of this.backlog.values()) entry.ready()
+      for (const entry of this.pending.values()) entry.ready()
+      this.backlog.clear()
+      this.pending.clear()
+      const terminated = this.worker?.terminate().catch(() => undefined)
+      this.worker = undefined
+      void Promise.all([this.spoolWrites, terminated])
+        .then(async () => {
+          const folder = await this.spoolDir
+          if (folder) await rm(folder, { recursive: true, force: true })
+        })
+        .catch((error) =>
+          logInclusion("warn", "capture_spool_failed", {
+            reason: "cleanup",
+            code: diagnosticError(error)
+          })
+        )
     }
   }
 }

@@ -37,17 +37,20 @@ import {
 import { LocalSandbox } from "../../agent/local-sandbox"
 import { flushLogs, writeMainLog } from "../../logging"
 import * as storage from "../../storage"
-import { startInclusionReporting, stopInclusionReporting } from "./client"
+import { captureInclusion, startInclusionReporting, stopInclusionReporting } from "./client"
 import { repositoryFor } from "./repository"
 
 it("batches real standard and Bash First tool writes directly, preserving independent adoption and DevAgent state", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "inclusion-app-")))
   const batches: InclusionEvent[][] = []
+  const bodySizes: number[] = []
   let unacknowledged: string[] | undefined
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const chunk of req) chunks.push(chunk)
-    const body = JSON.parse(Buffer.concat(chunks).toString())
+    const payload = Buffer.concat(chunks)
+    bodySizes.push(payload.byteLength)
+    const body = JSON.parse(payload.toString())
     if (
       req.url !== "/api/report/inclusion-rate" ||
       req.method !== "POST" ||
@@ -239,6 +242,65 @@ it("batches real standard and Bash First tool writes directly, preserving indepe
     await expect(readFile(cachePath(cacheDir, join(repo, "new.py")))).rejects.toMatchObject({
       code: "ENOENT"
     })
+
+    // Admit a whole burst before the worker can acknowledge any captures.
+    const burst = Array.from({ length: 100 }, (_, n) => "burst-" + n + ".ts")
+    for (const file of burst) {
+      expect(
+        captureInclusion(
+          "thread",
+          {
+            filePath: join(repo, file),
+            before: "",
+            after: "export const value = 1\n"
+          },
+          "write_file"
+        )
+      ).toBeDefined()
+    }
+    const largeLine = "x".repeat(16_383) + "😀" + "\t".repeat(270_000)
+    captureInclusion(
+      "thread",
+      { filePath: join(repo, "large.ts"), before: "", after: largeLine },
+      "write_file"
+    )
+    // Cross the in-memory staging limit with small edits to large existing images.
+    const retained = "//" + "x".repeat(600_000) + "\n"
+    const spilled = Array.from({ length: 10 }, (_, n) => "overflow-" + n + ".ts")
+    for (const file of spilled) {
+      captureInclusion(
+        "thread",
+        {
+          filePath: join(repo, file),
+          before: "const k = 0\n" + retained,
+          after: "const k = 1\n" + retained,
+          repository: { root: repo, branch: "main" }
+        },
+        "execute"
+      )
+    }
+    await vi.waitFor(
+      () => {
+        const received = batches.flat().slice(events.length)
+        expect(new Set(received.map((event) => event.file_name))).toEqual(
+          new Set([...burst, "large.ts", ...spilled].map((file) => "repo/" + file))
+        )
+        const fragments = received.filter((event) => event.file_name === "repo/large.ts")
+        expect(fragments.map((event) => event.changed_text).join("")).toBe(largeLine)
+        expect(fragments[0].code_range.end.character).toBe(16_383)
+        expect(fragments[1].code_range.start).toEqual(fragments[0].code_range.end)
+        expect(
+          received
+            .filter((event) => event.file_name.includes("overflow-"))
+            .every((event) => event.changed_text === "1")
+        ).toBe(true)
+      },
+      { timeout: 15_000 }
+    )
+    expect(Math.max(...bodySizes)).toBeLessThanOrEqual(256 * 1024)
+    expect(fieldsFor("capture_skipped")).not.toContainEqual(
+      expect.objectContaining({ reason: "capture_storage_exhausted" })
+    )
   } finally {
     await stopInclusionReporting()
     info.mockRestore()
@@ -249,7 +311,7 @@ it("batches real standard and Bash First tool writes directly, preserving indepe
     await new Promise<void>((r) => server.close(() => r()))
     await rm(dir, { recursive: true, force: true })
   }
-}, 20_000)
+}, 30_000)
 
 it("uses the nested repository, switches branches immediately, and resolves linked worktrees without an origin", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "inclusion-worktree-")))

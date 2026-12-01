@@ -13,6 +13,9 @@ import type { InclusionEvent } from "./protocol"
 
 const BATCH_COUNT = 32
 const BATCH_BYTES = 256 * 1024
+const BODY_PREFIX = '{"inclusion_events":['
+const BODY_SUFFIX = "]}"
+const BODY_OVERHEAD = BODY_PREFIX.length + BODY_SUFFIX.length
 const FLUSH_MS = 2000
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 interface BatchAttempt {
@@ -98,7 +101,12 @@ export class InclusionOutbox {
     try {
       const insert = this.db.prepare("INSERT INTO pending(created,payload) VALUES (?,?)")
       for (const event of events) {
-        const result = insert.run(Number(event.time), JSON.stringify(event))
+        const payload = JSON.stringify(event)
+        if (Buffer.byteLength(payload) + BODY_OVERHEAD > BATCH_BYTES) {
+          // Normal generation is split before enqueue. Oversized metadata cannot be truncated.
+          throw new Error("inclusion record exceeds payload limit")
+        }
+        const result = insert.run(Number(event.time), payload)
         lastQueueId = Number(result.lastInsertRowid)
         if (!firstQueueId) firstQueueId = lastQueueId
       }
@@ -174,15 +182,26 @@ export class InclusionOutbox {
     this.sweep()
     const ids = attempt.queueIds
     const payloads: string[] = []
-    let bytes = 0
+    let bytes = BODY_OVERHEAD
+    let oversizedId: number | undefined
     for (const row of this.db
       .prepare("SELECT id,payload FROM pending WHERE next_try <= ? ORDER BY next_try,id LIMIT ?")
       .iterate(Date.now(), this.limit)) {
       const payload = row.payload as string
-      bytes += Buffer.byteLength(payload) + 1
-      if (ids.length && bytes > BATCH_BYTES) break
+      const nextBytes = bytes + Buffer.byteLength(payload) + (ids.length ? 1 : 0)
+      if (nextBytes > BATCH_BYTES) {
+        if (!ids.length) oversizedId = Number(row.id)
+        break
+      }
+      bytes = nextBytes
       ids.push(Number(row.id))
       payloads.push(payload)
+    }
+    if (oversizedId !== undefined) {
+      // Older App versions could persist single records larger than one request.
+      this.db.prepare("DELETE FROM pending WHERE id = ?").run(oversizedId)
+      this.log("warn", "record_rejected", { reason: "payload_too_large", queueIds: [oversizedId] })
+      return true
     }
     if (!ids.length) {
       const next = this.db.prepare("SELECT min(next_try) AS next FROM pending").get()?.next
@@ -199,7 +218,7 @@ export class InclusionOutbox {
         headers: { "Content-Type": "application/json" },
         redirect: "error",
         signal,
-        body: '{"inclusion_events":[' + payloads.join(",") + "]}"
+        body: BODY_PREFIX + payloads.join(",") + BODY_SUFFIX
       })
       attempt.httpStatus = response.status
       if (response.ok) {

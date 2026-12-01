@@ -7,9 +7,11 @@ type DiagnosticEvent =
   | "worker_unavailable"
   | "capture_skipped"
   | "capture_unconfirmed"
+  | "capture_spool_failed"
   | "capture_queued"
   | "cache_failed"
   | "cache_wait_timeout"
+  | "cache_cleaned"
   | "queue_recovered"
   | "queue_expired"
   | "queue_open_failed"
@@ -68,6 +70,7 @@ export function createInclusionLog(sink = writeInclusionDiagnostic): InclusionLo
       if (
         event === "capture_skipped" ||
         event === "capture_unconfirmed" ||
+        event === "capture_spool_failed" ||
         event === "cache_failed" ||
         event === "cache_wait_timeout"
       ) {
@@ -109,7 +112,8 @@ const knownErrors = new Set([
   "cache busy",
   "invalid cache",
   "unsupported cache file",
-  "cache changed during read"
+  "cache changed during read",
+  "inclusion record exceeds payload limit"
 ])
 export function diagnosticError(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return

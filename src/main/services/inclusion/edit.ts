@@ -48,13 +48,17 @@ function advance(start: Position, text: string): Position {
   return { line, character: last === -1 ? start.character + text.length : text.length - last - 1 }
 }
 
-function additions(value: string, line: number): Fragment[] {
+const FRAGMENT_CHARS = 16 * 1024
+
+function additions(value: string, start: Position): Fragment[] {
   const fragments: Fragment[] = []
-  let start = { line, character: 0 }
   for (let offset = 0; offset < value.length; ) {
-    // Split large insertions only at real line boundaries, preserving blank lines and CRLF.
-    const newline = value.indexOf("\n", offset + 16_384)
-    const endOffset = newline === -1 ? value.length : newline + 1
+    let endOffset = Math.min(offset + FRAGMENT_CHARS, value.length)
+    if (endOffset < value.length) {
+      const newline = value.slice(offset, endOffset).lastIndexOf("\n")
+      if (newline >= 0) endOffset = offset + newline + 1
+      else if (splitsPair(value, endOffset)) endOffset--
+    }
     const snippet = value.slice(offset, endOffset)
     const end = advance(start, snippet)
     fragments.push({ snippet, changed_text: snippet, code_range: { start, end } })
@@ -64,23 +68,19 @@ function additions(value: string, line: number): Fragment[] {
   return fragments
 }
 
-function replacement(
-  old: string,
-  snippet: string,
-  line: number,
-  deadline: number
-): Fragment | undefined {
+function splitsPair(text: string, offset: number): boolean {
+  const next = text.charCodeAt(offset)
+  return (next >= 0xdc00 && next <= 0xdfff) || (text[offset - 1] === "\r" && text[offset] === "\n")
+}
+
+function replacement(old: string, snippet: string, line: number, deadline: number): Fragment[] {
   // Most edits change a short span inside a much longer line. Trim shared edges
   // before tokenizing characters; never separate a UTF-16 surrogate pair or CRLF.
   let left = 0
   let right = 0
   const min = Math.min(old.length, snippet.length)
   while (left < min && old.charCodeAt(left) === snippet.charCodeAt(left)) left++
-  const splitsPair = (s: string, i: number) =>
-    i > 0 &&
-    ((s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff) ||
-      (s[i - 1] === "\r" && s[i] === "\n"))
-  if (splitsPair(old, left) || splitsPair(snippet, left)) left--
+  if (left && (splitsPair(old, left) || splitsPair(snippet, left))) left--
   while (
     right < min - left &&
     old.charCodeAt(old.length - right - 1) === snippet.charCodeAt(snippet.length - right - 1)
@@ -90,7 +90,7 @@ function replacement(
     right--
   const from = old.slice(left, old.length - right)
   const to = snippet.slice(left, snippet.length - right)
-  if (!to) return
+  if (!to) return []
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw new Error("edit diff budget")
   const chars = !from
@@ -101,25 +101,31 @@ function replacement(
   let start: Position | undefined
   let end = cursor
   const inserted: string[] = []
+  const fragments: Fragment[] = []
   for (const span of chars) {
     if (span.removed) continue
     const next = advance(cursor, span.value)
     if (span.added) {
+      if (snippet.length > FRAGMENT_CHARS) {
+        fragments.push(...additions(span.value, cursor))
+        cursor = next
+        continue
+      }
       start ??= cursor
       end = next
       inserted.push(span.value)
     }
     cursor = next
   }
-  if (start) return { snippet, changed_text: inserted.join(""), code_range: { start, end } }
-  return
+  if (start) return [{ snippet, changed_text: inserted.join(""), code_range: { start, end } }]
+  return fragments
 }
 
 export function describeEdit(edit: EditImages): { fragments: Fragment[]; marker?: CacheMarker } {
   const before = decode(edit.before)
   const after = decode(edit.after)
   if (before === after) return { fragments: [] }
-  if (!before) return { fragments: additions(after, 1) }
+  if (!before) return { fragments: additions(after, { line: 1, character: 0 }) }
 
   const deadline = Date.now() + 250
   const parts = diffLines(before, after, { timeout: 180, maxEditLength: 4096 })
@@ -144,18 +150,16 @@ export function describeEdit(edit: EditImages): { fragments: Fragment[]; marker?
       })
     } else {
       if (!removed) {
-        fragments.push(...additions(added.value, newLine))
+        fragments.push(...additions(added.value, { line: newLine, character: 0 }))
       } else if (added.count === removed.count && added.count > 1) {
         // Adjacent replaceAll matches are one Git hunk but have distinct edit coordinates.
         const oldLines = removed.value.match(/[^\n]*\n|[^\n]+$/g)!
         const newLines = added.value.match(/[^\n]*\n|[^\n]+$/g)!
         for (let n = 0; n < newLines.length; n++) {
-          const fragment = replacement(oldLines[n], newLines[n], newLine + n, deadline)
-          if (fragment) fragments.push(fragment)
+          fragments.push(...replacement(oldLines[n], newLines[n], newLine + n, deadline))
         }
       } else {
-        const fragment = replacement(removed.value, added.value, newLine, deadline)
-        if (fragment) fragments.push(fragment)
+        fragments.push(...replacement(removed.value, added.value, newLine, deadline))
       }
       if (edit.replacement === undefined)
         marker.change.push(added.value.replace(/\r?\n$/, "") + "\n")

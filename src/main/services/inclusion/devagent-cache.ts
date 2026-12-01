@@ -1,11 +1,94 @@
 import { createHash, randomUUID } from "node:crypto"
-import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises"
+import type { BigIntStats } from "node:fs"
+import { lstat, mkdir, open, opendir, rename, unlink, writeFile } from "node:fs/promises"
 import { join, normalize } from "node:path"
 import type { CacheMarker } from "./protocol"
 
 const MAX_CACHE_BYTES = 2 * 1024 * 1024
+const DAY_MS = 24 * 60 * 60 * 1000
+const CLEANUP_POLICY = {
+  maxFiles: 4096,
+  maxBytes: 64 * 1024 * 1024,
+  graceMs: DAY_MS,
+  ttlMs: 7 * DAY_MS
+}
 type Cache = Partial<CacheMarker> & Record<string, unknown>
 const absent = (e: unknown) => (e as NodeJS.ErrnoException)?.code === "ENOENT"
+
+/** The directory is shared with DevAgent. Only remove old, unchanged regular cache files. */
+export async function cleanDevAgentCache(
+  directory: string,
+  isActive: (file: string) => boolean,
+  policy = CLEANUP_POLICY
+): Promise<number> {
+  const dir = await opendir(directory).catch((error) => {
+    if (!absent(error)) throw error
+  })
+  if (!dir) return 0
+  const now = Date.now()
+  let files = 0
+  let bytes = 0
+  let removed = 0
+  const candidates: { file: string; stat: BigIntStats }[] = []
+  async function remove(file: string, stat: BigIntStats): Promise<void> {
+    if (isActive(file)) return
+    const current = await cacheStat(file)
+    if (
+      !current ||
+      current.ino !== stat.ino ||
+      current.dev !== stat.dev ||
+      current.mtimeNs !== stat.mtimeNs ||
+      current.size !== stat.size ||
+      isActive(file)
+    )
+      return
+    try {
+      await unlink(file)
+      removed++
+      files--
+      bytes -= Number(stat.size)
+    } catch (error) {
+      // Another writer may have consumed or locked the shared cache.
+      if (
+        !["ENOENT", "EPERM", "EBUSY", "EACCES"].includes(
+          (error as NodeJS.ErrnoException).code ?? ""
+        )
+      )
+        throw error
+    }
+  }
+  for await (const entry of dir) {
+    if (!entry.isFile() || !/^[a-f0-9]{32}\.json$/.test(entry.name)) continue
+    const file = join(directory, entry.name)
+    const stat = await cacheStat(file)
+    if (!stat) continue
+    files++
+    bytes += Number(stat.size)
+    const age = now - Number(stat.mtimeMs)
+    if (age >= policy.ttlMs) await remove(file, stat)
+    else if (age >= policy.graceMs && candidates.length < 2 * policy.maxFiles) {
+      candidates.push({ file, stat })
+    }
+  }
+  if (files > policy.maxFiles || bytes > policy.maxBytes) {
+    candidates.sort((a, b) => Number(a.stat.mtimeMs - b.stat.mtimeMs))
+    for (const { file, stat } of candidates) {
+      if (files <= policy.maxFiles && bytes <= policy.maxBytes) break
+      await remove(file, stat)
+    }
+  }
+  return removed
+}
+
+async function cacheStat(file: string) {
+  try {
+    const stat = await lstat(file, { bigint: true })
+    if (stat.isFile()) return stat
+  } catch (error) {
+    if (!absent(error)) throw error
+  }
+  return
+}
 
 export function cachePath(directory: string, target: string): string {
   return join(directory, createHash("md5").update(normalize(target)).digest("hex") + ".json")
