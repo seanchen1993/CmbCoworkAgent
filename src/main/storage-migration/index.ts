@@ -1,4 +1,5 @@
 import { activeMainProof } from "../storage-management/main-database-proof"
+import { renameWithSharingRetry } from "./staged-file-rename"
 import { createHash, randomUUID } from "node:crypto"
 import { readFileSync, watch } from "node:fs"
 import { link, lstat, readFile, readdir, rename, rm, rmdir, statfs, unlink } from "node:fs/promises"
@@ -136,7 +137,7 @@ function readJournal(path = journalPath()): Journal | undefined {
 }
 
 function save(j: Journal) {
-  return writeJsonAtomic(journalPath(), j)
+  return writeJsonAtomic(journalPath(), j, renameWithSharingRetry)
 }
 
 export function hasPendingStorageMigration(): boolean {
@@ -364,7 +365,11 @@ async function copyAndValidate(
   }
   // A validation retry discards a transformed, transaction-owned copy. Return its
   // space before checking the copy budget, including when control shares that volume.
-  if (!resume) await discardUnpublishedPayload(j)
+  if (!resume) {
+    if (j.phase === "validating")
+      progress?.("正在清理上次校验的暂存副本，随后将从原数据目录重新复制")
+    await discardUnpublishedPayload(j)
+  }
   await reserveSpace(controlRoot, receiptBytes, "保存迁移凭据的系统盘")
   const total = current.files.reduce((sum, file) => sum + file.size, 0)
   const largest = current.files.reduce((max, file) => Math.max(max, file.size), 0)
@@ -652,6 +657,8 @@ export async function runPendingStorageMigration(
       progress?.("正在提交已校验的数据位置并恢复 Git 写入")
       await finishCommit(j, recovering, inspection, publicationWatch.signal, progress)
     } catch (error) {
+      const fsError = error as (NodeJS.ErrnoException & { dest?: string }) | null
+      if (fsError?.syscall === "rename" && fsError.dest === journalPath()) throw error
       // V8 JSON SyntaxErrors can quote raw credential/configuration bytes in their message.
       const failure =
         error instanceof SyntaxError
@@ -660,7 +667,8 @@ export async function runPendingStorageMigration(
             ? error
             : new Error("迁移未完成")
       j.error = failure.message
-      await save(j)
+      // The old journal is durable if saving this diagnostic fails too.
+      await save(j).catch(() => undefined)
       throw failure
     } finally {
       publicationWatch.abort()

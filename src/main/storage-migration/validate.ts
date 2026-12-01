@@ -21,6 +21,7 @@ import { migrateImEventTargets } from "./im-event-targets"
 import { inputAttachmentHash } from "../bots/input-files"
 import { verifyPublishedHistory, markPublishedHistory } from "./history-proof"
 import { migrateTurnFileHistory } from "./turn-file-history"
+import { convertThreadContextField } from "./thread-context-metadata"
 import {
   isManagedWorkspace,
   managedWorkspaceName as workspaceName
@@ -28,6 +29,7 @@ import {
 import { assertDisabledHooksRemoved } from "../storage-management/windows-git-hooks"
 import { convertBotWorkResult, migrateBotSkillOrigin } from "./bot-work-results"
 import { validateWorkflowHistory } from "./workflow-history"
+import { migrateTrackedFiles } from "./thread-file-tracking"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
@@ -67,6 +69,7 @@ function projectKey(path: string): string {
 
 interface ReferenceMap {
   botSkillPath(value: string): string
+  coordinatorSkillPath(value: string): string
   historyPath(value: string): string
   previewPath(value: string): string | null
   path(input: string, key: string): string
@@ -140,6 +143,16 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       // A completed task can legitimately outlive a removed skill. Exact skill registry
       // admission still checks both name and file before a future execution.
       return /^(?:skills|plugins)\/.+\/SKILL\.md$/i.test(slash(name)) ? join(target, name) : value
+    },
+    coordinatorSkillPath(value) {
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const name = relative(source, value)
+      if (!isManagedWorkspace(name) && !/^(?:skills|plugins)(?:\/|$)/i.test(slash(name))) return value
+      // A resumed coordinator can instruct its worker to open this path directly.
+      if (basename(value).toLowerCase() !== "skill.md" || !files.has(folded(name))) {
+        throw new Error("协调器所选技能缺少可验证的 SKILL.md 文件：" + name + "。请返回原应用重新选择技能。")
+      }
+      return join(target, publishedName(name, renames))
     },
     historyPath(value) {
       // Event labels can outlive the workspace or file they describe. They carry no read grant.
@@ -280,8 +293,19 @@ function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
   const record = JSON.parse(raw) as Record<string, unknown>
   let modified = false
   for (const [key, value] of Object.entries(record)) {
+    const contextChanged = convertThreadContextField(record, key, refs)
+    if (contextChanged !== undefined) {
+      if (contextChanged) modified = true
+      continue
+    }
     if (key === "title" && typeof value === "string") continue
-    if (typeof value === "string" && simplePathFields.has(key)) {
+    if (key === "llmModifiedFiles" || key === "llmRecentlyRevertedFiles" || key === "llmFileHistory") {
+      const updated = migrateTrackedFiles(key, value, refs)
+      if (updated !== value) {
+        record[key] = updated
+        modified = true
+      }
+    } else if (typeof value === "string" && simplePathFields.has(key)) {
       const updated = refs.path(value, key)
       if (updated !== value) {
         record[key] = updated

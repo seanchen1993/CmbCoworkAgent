@@ -475,6 +475,64 @@ describe("offline storage migration", () => {
     }
   }, 60000)
 
+  it("recovers a pending validation of LLM file history from the original database", async () => {
+    const workspace = join("bots", "workspaces", "history")
+    const dbName = "cmbcoworkagent.sqlite"
+    const snapshot = { exists: true, content: "Saved from " + state.source, ts: "2025-01-02" }
+    const metadataAt = (root: string) => {
+      const path = join(root, workspace, "edited.ts")
+      return {
+        workspacePath: join(root, workspace),
+        llmModifiedFiles: [path],
+        llmFileHistory: { [path]: [snapshot] },
+        llmRecentlyRevertedFiles: [path]
+      }
+    }
+    await mkdir(join(state.source, workspace), { recursive: true })
+    await writeFile(join(state.source, workspace, "edited.ts"), "current contents")
+    const original = new DatabaseSync(join(state.source, dbName))
+    try {
+      original.prepare("UPDATE threads SET metadata=? WHERE thread_id='old-1'")
+        .run(JSON.stringify(metadataAt(state.source)))
+    } finally {
+      original.close()
+    }
+    const originalBytes = await readFile(join(state.source, dbName))
+    const { target } = await prepareStorageMigration(parent)
+    const legacyError = "会话元数据含尚未识别的托管路径字段：llmModifiedFiles"
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在验证数据库")) throw new Error(legacyError)
+      })
+    ).rejects.toThrow(legacyError)
+    expect(getStorageMigrationStatus()).toMatchObject({ phase: "validating", error: legacyError })
+    expect(state.active).toBe(state.source)
+
+    // A validator may have changed the staged database before failing on a later row.
+    const stage = (await readdir(parent)).find((name) => name.startsWith(".cmb-migration-"))!
+    const partial = new DatabaseSync(join(parent, stage, "payload", dbName))
+    try {
+      partial.prepare("UPDATE threads SET metadata='{}' WHERE thread_id='old-1'").run()
+    } finally {
+      partial.close()
+    }
+    const retryProgress = vi.fn()
+    await runPendingStorageMigration(undefined, retryProgress)
+    expect(retryProgress).toHaveBeenCalledWith(
+      "正在清理上次校验的暂存副本，随后将从原数据目录重新复制"
+    )
+    expect(getStorageMigrationStatus().phase).toBe("completed")
+    expect(state.active).toBe(target)
+    const restored = new DatabaseSync(join(state.active, dbName), { readOnly: true })
+    try {
+      const row = restored.prepare("SELECT metadata FROM threads WHERE thread_id='old-1'").get()
+      expect(JSON.parse(String(row?.metadata))).toEqual(metadataAt(state.active))
+    } finally {
+      restored.close()
+    }
+    expect(await readFile(join(state.source, dbName))).toEqual(originalBytes)
+  }, 60_000)
+
   it("can withdraw after the staging directory is created but its identity has not been saved", async () => {
     await prepareStorageMigration(parent)
     const stage = join(parent, (await readdir(parent))[0])

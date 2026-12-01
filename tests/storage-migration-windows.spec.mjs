@@ -224,6 +224,26 @@ try {
   }
   let window = await open("seed")
   const historical = await add(window, source, "历史附件", "#950101")
+  const trackedName = join("project-workspaces", "tracked-history", "app.ts")
+  const deletedName = join(dirname(trackedName), "deleted.ts")
+  const oldFile = join(source, trackedName)
+  const externalFile = join(hookRepo, "external.ts")
+  const snapshot = { ts: "2026-01-01T00:00:00Z", exists: true, content: "曾编辑 " + oldFile }
+  const trackedMetadata = root => ({
+    llmModifiedFiles: [join(root, trackedName), "relative.ts", externalFile],
+    llmRecentlyRevertedFiles: [join(root, deletedName)],
+    llmFileHistory: { [join(root, trackedName)]: [snapshot] }
+  })
+  await mkdir(dirname(oldFile), { recursive: true })
+  await writeFile(oldFile, "tracked file contents")
+  const seedDb = new DatabaseSync(join(source, "cmbcoworkagent.sqlite"))
+  try {
+    const row = seedDb.prepare("SELECT metadata FROM threads WHERE thread_id=?").get(historical.id)
+    seedDb.prepare("UPDATE threads SET metadata=? WHERE thread_id=?").run(
+      JSON.stringify({ ...JSON.parse(row.metadata), ...trackedMetadata(source) }), historical.id)
+  } finally {
+    seedDb.close()
+  }
   window = await open("old-desktop")
   await check(window, source, historical)
   const control = join(env.LOCALAPPDATA, "CmbCoworkAgent", "storage")
@@ -338,6 +358,7 @@ try {
   try {
     window = await open("new-desktop")
     assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
+    assert.equal(await readFile(join(target, trackedName), "utf8"), "tracked file contents")
     assert.equal(await readFile(join(target, deepFile), "utf8"), "已保存的附件正文")
     await check(window, target, historical)
     await assert.rejects(access(source), { code: "ENOENT" })
@@ -505,6 +526,11 @@ try {
     const db = openReadOnly(join(dir, "cmbcoworkagent.sqlite"))
     const bots = openReadOnly(join(dir, "bots", "control.sqlite"))
     try {
+      const rowWithHistory = db.prepare("SELECT metadata FROM threads WHERE thread_id=?").get(historical.id)
+      const metadata = JSON.parse(rowWithHistory.metadata)
+      for (const [field, expected] of Object.entries(trackedMetadata(dir))) {
+        assert.deepEqual(metadata[field], expected, "Unexpected migrated " + field)
+      }
       const row = db.prepare("SELECT request_digest, images_json FROM chat_image_messages WHERE thread_id=? AND message_id=?")
         .get(historical.id, historical.messageId)
       const receipt = JSON.parse(row.images_json)
@@ -543,7 +569,7 @@ try {
   const evidence = {
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
     historicalDataOpenedWithEntireOldRootUnavailable: true, customGitHooksPreserved: true,
-    migrationProgressVisible: true,
+    migrationProgressVisible: true, trackedFileHistoryVerified: true,
     sentImageStatus: "succeeded", sentImageRequestDigest: sourceRequestDigest,
     outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
     recovery: cold.recovery, runningOutage, sourceTreeBefore: originalSnapshot,

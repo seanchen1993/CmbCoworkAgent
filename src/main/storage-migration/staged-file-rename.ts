@@ -6,14 +6,19 @@ import { setTimeout as delay } from "node:timers/promises"
 const retryDelaysMs = [100, 250, 500, 1000, 2000, 2000, 2000]
 const sharingErrors = new Set(["EBUSY", "EPERM", "EACCES"])
 
-export async function renameStagedFile(
+function isSharingError(error: unknown): error is { code: string } {
+  return (
+    process.platform === "win32" &&
+    sharingErrors.has((error as NodeJS.ErrnoException | null)?.code ?? "")
+  )
+}
+
+export async function renameWithSharingRetry(
   temp: string,
-  payload: string,
-  name: string,
+  dest: string,
   signal?: AbortSignal,
   setWaiting?: (waiting: boolean) => void
 ): Promise<void> {
-  const dest = join(payload, name)
   let waiting = false
   try {
     for (let attempt = 0; ; attempt++) {
@@ -22,18 +27,7 @@ export async function renameStagedFile(
         await rename(temp, dest)
         return
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code
-        if (process.platform !== "win32" || !code || !sharingErrors.has(code)) throw error
-        if (attempt >= retryDelaysMs.length) {
-          const message =
-            "Windows 仍无法为暂存文件改名（" +
-            code +
-            "）。" +
-            "请关闭可能占用该文件的程序并检查目标目录的写入权限，然后点“重试”。" +
-            "要继续使用原数据，可点“撤回未提交的迁移”。\n文件：" +
-            name
-          throw Object.assign(new Error(message, { cause: error }), { code })
-        }
+        if (!isSharingError(error) || attempt >= retryDelaysMs.length) throw error
         if (!waiting) {
           waiting = true
           setWaiting?.(true)
@@ -43,5 +37,27 @@ export async function renameStagedFile(
     }
   } finally {
     if (waiting) setWaiting?.(false)
+  }
+}
+
+export async function renameStagedFile(
+  temp: string,
+  payload: string,
+  name: string,
+  signal?: AbortSignal,
+  setWaiting?: (waiting: boolean) => void
+): Promise<void> {
+  try {
+    await renameWithSharingRetry(temp, join(payload, name), signal, setWaiting)
+  } catch (error) {
+    if (!isSharingError(error)) throw error
+    const message =
+      "Windows 仍无法为暂存文件改名（" +
+      error.code +
+      "）。" +
+      "请关闭可能占用该文件的程序并检查目标目录的写入权限，然后点“重试”。" +
+      "要继续使用原数据，可点“撤回未提交的迁移”。\n文件：" +
+      name
+    throw Object.assign(new Error(message, { cause: error }), { code: error.code })
   }
 }

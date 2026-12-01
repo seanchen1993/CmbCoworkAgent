@@ -129,7 +129,11 @@ export async function directoryIdentity(path: string): Promise<string> {
   return [info.dev, info.ino].join(":")
 }
 
-export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
+export async function writeJsonAtomic(
+  path: string,
+  value: unknown,
+  publish: (temp: string, dest: string) => Promise<void> = rename
+): Promise<void> {
   const temp = path + "." + randomUUID() + ".tmp"
   const handle = await open(temp, "wx", 0o600)
   try {
@@ -139,9 +143,11 @@ export async function writeJsonAtomic(path: string, value: unknown): Promise<voi
     } finally {
       await handle.close()
     }
-    await rename(temp, path)
-  } finally {
-    await rm(temp, { force: true })
+    await publish(temp, path)
+  } catch (error) {
+    // Cleanup can encounter the same sharing violation. Preserve the publication error.
+    await rm(temp, { force: true }).catch(() => undefined)
+    throw error
   }
   if (process.platform !== "win32") {
     const directory = await open(dirname(path), "r")

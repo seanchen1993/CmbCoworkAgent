@@ -47,9 +47,20 @@ jobs:
           cache: npm
 
       - run: npm ci --include=optional
+      - name: Verify historical thread metadata relocation
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/storage-migration/thread-file-tracking.test.ts
+          src/main/storage-migration/thread-context-metadata.test.ts
+      - name: Recover a migration interrupted by metadata validation
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/storage-migration/migration.test.ts
+          -t "recovers a pending validation of LLM file history"
       - name: Verify migration progress and Windows file-lock recovery
         run: >-
           npx vitest run --maxWorkers=1
+          src/main/storage-migration/atomic-json.test.ts
           src/main/storage-migration/staged-file-rename.test.ts
           src/main/storage-migration/migration-progress.test.ts
       - name: Verify custom Git hooks survive storage migration
