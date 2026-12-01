@@ -57,8 +57,12 @@ jobs:
       - name: Remote approval regression
         run: node --import tsx tests/im-remote-approval.spec.ts
       - name: Type check
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run typecheck
       - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npm run build
       - name: Install browser
         run: npx playwright install --with-deps chromium
