@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: shell-policy-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   shell:
     name: Shell (${{ matrix.os }})
@@ -16,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,6 +47,7 @@ jobs:
           src/main/agent/workflow-tool-execution.test.ts
           src/main/services/task-commit-request.test.ts
           src/main/ipc/market-content-protection.test.ts
+          src/main/hooks/runner-stdin.test.ts
           src/main/agent/shell-review-integration.test.ts
           src/main/agent/tool-orchestrator.test.ts
           src/shared/command-result.test.ts

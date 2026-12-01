@@ -687,12 +687,19 @@ function executeCommandHook(
       cwd
     })
 
+    let stdinError: Error | undefined
+    const onStdinError = (error: NodeJS.ErrnoException): void => {
+      // Hooks may intentionally exit without reading their payload. Stream errors
+      // arrive asynchronously and are not handled by the child process's listener.
+      if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") return
+      stdinError = error
+    }
+    child.stdin?.on("error", onStdinError)
     // Write the Claude Code JSON payload to stdin so hooks can parse structured input.
-    // Wrapped in try/catch — child may already be dead if spawn failed.
     try {
       child.stdin?.end(stdinPayload)
-    } catch {
-      /* ignore — error event will fire */
+    } catch (error) {
+      onStdinError(error instanceof Error ? error : new Error(String(error)))
     }
 
     const stdoutChunks: Buffer[] = []
@@ -716,7 +723,16 @@ function executeCommandHook(
       if (resolved) return
       resolved = true
       clearTimeout(timer)
-      resolve(result)
+      resolve(
+        stdinError
+          ? {
+              ...result,
+              exitCode: result.exitCode === 0 ? 1 : result.exitCode,
+              stdout: "",
+              stderr: `${result.stderr}\nHook stdin error: ${stdinError.message}`.trim()
+            }
+          : result
+      )
     }
 
     child.stdout?.on("data", (chunk: Buffer) => {
