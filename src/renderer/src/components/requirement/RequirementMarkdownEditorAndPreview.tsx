@@ -187,8 +187,8 @@ export function RequirementMarkdownEditorAndPreview({
   }
 
   return (
-    <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-white transition-colors duration-200 hover:border-primary/70">
-      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-slate-100/80 px-3.5">
+    <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background-elevated transition-colors duration-200 hover:border-primary/70">
+      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-interactive px-3.5">
         <span className="text-xs font-semibold text-foreground/75">MD 预览</span>
         <span
           className="min-w-0 flex-1 truncate text-center text-xs text-muted-foreground/80"

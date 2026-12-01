@@ -23,7 +23,7 @@ export function RequirementPrdSummaryCard({
   const canRevealFile = Boolean(prd.file && onRevealFile)
 
   return (
-    <section className="rounded-xl border border-border/80 bg-white p-4">
+    <section className="rounded-xl border border-border/80 bg-background-elevated p-4">
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex w-full items-center justify-between gap-3">

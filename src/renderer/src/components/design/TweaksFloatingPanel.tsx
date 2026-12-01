@@ -134,12 +134,12 @@ export function TweaksFloatingPanel({
             alignItems: "center",
             gap: 8,
             padding: "8px 16px",
-            background: "#1a1a1a",
+            background: "var(--foreground)",
             borderRadius: 999,
             border: "none",
             cursor: "pointer",
             boxShadow: "0 4px 16px rgba(0,0,0,0.18)",
-            color: "#ffffff",
+            color: "var(--background)",
             fontSize: 12,
             fontWeight: 700,
             letterSpacing: "0.06em",
@@ -153,7 +153,7 @@ export function TweaksFloatingPanel({
       ) : (
         <div
           style={{
-            background: "#ffffff",
+            background: "var(--background-elevated)",
             borderRadius: 20,
             boxShadow: "0 8px 40px rgba(0,0,0,0.14), 0 2px 8px rgba(0,0,0,0.06)",
             padding: "20px 22px 18px",
@@ -176,27 +176,27 @@ export function TweaksFloatingPanel({
               touchAction: "none",
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 700, letterSpacing: "0.1em", color: "#1a1a1a", textTransform: "uppercase" }}>
-              <GripVertical size={14} strokeWidth={2} style={{ color: "#a0a0a0", flexShrink: 0 }} />
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 700, letterSpacing: "0.1em", color: "var(--foreground)", textTransform: "uppercase" }}>
+              <GripVertical size={14} strokeWidth={2} style={{ color: "var(--muted-foreground)", flexShrink: 0 }} />
               Tweaks
             </span>
             <button
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => { e.stopPropagation(); setCollapsed(true) }}
-              style={{ background: "none", border: "none", cursor: "pointer", padding: "0 0 0 8px", fontSize: 16, color: "#8a8a8a", lineHeight: 1, fontFamily: "inherit" }}
+              style={{ background: "none", border: "none", cursor: "pointer", padding: "0 0 0 8px", fontSize: 16, color: "var(--muted-foreground)", lineHeight: 1, fontFamily: "inherit" }}
             >
               ×
             </button>
           </div>
 
-          <div style={{ fontSize: 12, color: "#8a8a8a", fontWeight: 500, marginBottom: 10, letterSpacing: "0.02em" }}>
+          <div style={{ fontSize: 12, color: "var(--muted-foreground)", fontWeight: 500, marginBottom: 10, letterSpacing: "0.02em" }}>
             变体选择
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
             {variations.map((v) => {
               const isActive = activeId === v.id
-              const color = VARIATION_COLORS[v.id] ?? "#888"
+              const color = VARIATION_COLORS[v.id] ?? "var(--muted-foreground)"
               return (
                 <button
                   key={v.id}
@@ -209,8 +209,8 @@ export function TweaksFloatingPanel({
                     borderRadius: 12,
                     fontSize: 13,
                     fontWeight: isActive ? 700 : 500,
-                    color: isActive ? "#ffffff" : "#1a1a1a",
-                    background: isActive ? "#1a1a1a" : "#f5f4f0",
+                    color: isActive ? "var(--background-elevated)" : "var(--foreground)",
+                    background: isActive ? "var(--foreground)" : "var(--background-secondary)",
                     border: "none",
                     cursor: "pointer",
                     fontFamily: "inherit",
@@ -223,7 +223,7 @@ export function TweaksFloatingPanel({
                       width: 7,
                       height: 7,
                       borderRadius: "50%",
-                      background: isActive ? color : "#c8c6c0",
+                      background: isActive ? color : "var(--border-emphasis)",
                       flexShrink: 0,
                       transition: "background 0.12s",
                     }}
@@ -239,9 +239,9 @@ export function TweaksFloatingPanel({
               style={{
                 marginTop: 14,
                 paddingTop: 12,
-                borderTop: "1px solid #f0efeb",
+                borderTop: "1px solid var(--background-secondary)",
                 fontSize: 11,
-                color: "#8a8a8a",
+                color: "var(--muted-foreground)",
                 textAlign: "center",
               }}
             >

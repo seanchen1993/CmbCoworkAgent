@@ -156,7 +156,7 @@ function RequirementSourceFilesBox({
   onOpen: (filePath: string) => void
 }): React.JSX.Element {
   return (
-    <section className="rounded-xl border border-border/80 bg-white p-4">
+    <section className="rounded-xl border border-border/80 bg-background-elevated p-4">
       <div className="mb-3 flex items-center justify-between gap-3">
         <h3 className="text-sm font-semibold text-foreground">
           {title}（{files.length + urls.length}）
@@ -170,7 +170,7 @@ function RequirementSourceFilesBox({
               key={file.path}
               type="button"
               onClick={() => onOpen(file.path)}
-              className="flex w-full items-center gap-3 rounded-lg border border-border/70 bg-[#fbfcfe] px-3 py-2.5 text-left transition-colors hover:border-primary/35 hover:bg-primary/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+              className="flex w-full items-center gap-3 rounded-lg border border-border/70 bg-background-elevated px-3 py-2.5 text-left transition-colors hover:border-primary/35 hover:bg-primary/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
             >
               <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                 <FileText className="size-4" />
@@ -181,7 +181,7 @@ function RequirementSourceFilesBox({
                     {getDisplayFileName(file.path)}
                   </span>
                   {tagImageFiles && isImageFile(file.path) ? (
-                    <span className="shrink-0 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700">
+                    <span className="shrink-0 rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
                       需多模态模型识别
                     </span>
                   ) : null}
@@ -198,7 +198,7 @@ function RequirementSourceFilesBox({
               key={url}
               type="button"
               onClick={() => openResourcePanelOverlay("browser", { browserUrl: url })}
-              className="flex w-full items-center gap-3 rounded-lg border border-border/70 bg-[#fbfcfe] px-3 py-2.5 text-left transition-colors hover:border-primary/35 hover:bg-primary/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+              className="flex w-full items-center gap-3 rounded-lg border border-border/70 bg-background-elevated px-3 py-2.5 text-left transition-colors hover:border-primary/35 hover:bg-primary/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
             >
               <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                 <Link className="size-4" />
@@ -293,8 +293,8 @@ function PrototypeScopeBadge({ scope }: { scope: "function" | "full-prd" }): Rea
             className={cn(
               "inline-flex cursor-help items-center rounded-full border px-2 py-1 text-[10px] font-semibold backdrop-blur-sm",
               isFullPrd
-                ? "border-violet-200 bg-violet-50/95 text-violet-700"
-                : "border-blue-200 bg-blue-50/95 text-blue-700"
+                ? "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                : "border-blue-200 dark:border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300"
             )}
           >
             {isFullPrd ? "整个需求原型" : "功能原型"}
@@ -315,8 +315,8 @@ function FullPrdModeFunctionNotice(): React.JSX.Element {
     <TooltipProvider delayDuration={180}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <div className="flex h-full min-h-[88px] w-full cursor-help items-center justify-center bg-violet-50/60 px-3 py-2">
-            <span className="rounded-full border border-violet-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-violet-700">
+          <div className="flex h-full min-h-[88px] w-full cursor-help items-center justify-center bg-violet-500/10 px-3 py-2">
+            <span className="rounded-full border border-violet-500/30 bg-background-elevated px-2.5 py-1.5 text-[11px] font-medium text-violet-700 dark:text-violet-300">
               已包含在整个需求原型中
             </span>
           </div>
@@ -343,15 +343,15 @@ function FullPrdPrototypeCard({
   description: string
 }): React.JSX.Element {
   return (
-    <section className="overflow-hidden rounded-xl border border-violet-200 bg-white shadow-sm">
-      <div className="flex items-center justify-between gap-3 border-b border-violet-100 bg-violet-50/60 px-3.5 py-2.5">
+    <section className="overflow-hidden rounded-xl border border-violet-500/30 bg-background-elevated shadow-sm">
+      <div className="flex items-center justify-between gap-3 border-b border-violet-500/20 bg-violet-500/10 px-3.5 py-2.5">
         <div>
           <h3 className="text-sm font-semibold text-foreground">整个需求原型</h3>
           <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
         </div>
         <PrototypeScopeBadge scope="full-prd" />
       </div>
-      <div className="relative h-64 overflow-hidden bg-white">
+      <div className="relative h-64 overflow-hidden bg-background-elevated">
         <PrototypeHtmlPreview
           filePath={filePath}
           threadId={threadId}
@@ -543,14 +543,14 @@ export function RequirementDetailsPanel({
   return (
     <aside
       className={cn(
-        "flex min-h-0 min-w-0 flex-col overflow-hidden bg-white",
+        "flex min-h-0 min-w-0 flex-col overflow-hidden bg-background-elevated",
         collapsed && "hidden"
       )}
     >
       {requirement.workspaceMissing ? (
         <div
           role="alert"
-          className="flex shrink-0 items-center gap-2 border-b border-[#ead3a1] bg-[#fff9e9] px-4 py-2 text-sm leading-5 text-[#8f6a2a]"
+          className="flex shrink-0 items-center gap-2 border-b border-status-warning/30 bg-amber-500/10 px-4 py-2 text-sm leading-5 text-amber-700 dark:text-amber-300"
         >
           <AlertTriangle className="size-3.5 shrink-0" />
           <span>该需求的工作目录已被删除，当前内容可能不可用。</span>
@@ -581,7 +581,7 @@ export function RequirementDetailsPanel({
         className="flex min-h-0 flex-1 flex-col"
       >
         {!selectedFunction && !fullPrdWorkspaceOpen ? (
-          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-white px-4 py-1.5 shadow-[0_1px_0_rgba(15,23,42,0.02)]">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-background-elevated px-4 py-1.5 shadow-[0_1px_0_rgba(15,23,42,0.02)]">
             <TabsList
               aria-label="需求信息分类"
               className="h-8 min-w-0 justify-start gap-5 rounded-none bg-transparent p-0 -mb-2"
@@ -607,7 +607,7 @@ export function RequirementDetailsPanel({
                   <TabsTrigger
                     value={tab.value}
                     disabled={!tab.enabled}
-                    className="relative -mb-px h-8 rounded-none border-b-2 border-transparent bg-transparent px-0.5 text-xs font-semibold text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-[#c99366] data-[state=active]:bg-transparent data-[state=active]:text-[#b97843] data-[state=active]:shadow-none"
+                    className="relative -mb-px h-8 rounded-none border-b-2 border-transparent bg-transparent px-0.5 text-xs font-semibold text-muted-foreground shadow-none transition-colors hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary data-[state=active]:shadow-none"
                   >
                     {tab.label}
                   </TabsTrigger>
@@ -816,7 +816,7 @@ export function RequirementDetailsPanel({
         <TabsContent
           value="expert-process"
           className={cn(
-            "m-0 min-h-0 flex-1 overflow-hidden",
+            "m-0 min-h-0 flex-1 overflow-hidden bg-background-elevated",
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
@@ -840,7 +840,7 @@ export function RequirementDetailsPanel({
         <TabsContent
           value="source"
           className={cn(
-            "m-0 min-h-0 flex-1 overflow-y-auto",
+            "m-0 min-h-0 flex-1 overflow-y-auto bg-background-elevated",
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
@@ -866,13 +866,13 @@ export function RequirementDetailsPanel({
               </div>
             </div>
           ) : (
-            <div className="space-y-3 bg-[#fbfcfe] p-4">
-              <div className="rounded-xl border border-amber-200/80 bg-amber-50/80 px-4 py-3 text-amber-950">
+            <div className="space-y-3 bg-background-elevated p-4">
+              <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-500/10 px-4 py-3 text-amber-950 dark:text-amber-200">
                 <div className="flex items-start gap-2.5">
-                  <Brain className="mt-0.5 size-4 shrink-0 text-amber-700" />
+                  <Brain className="mt-0.5 size-4 shrink-0 text-amber-700 dark:text-amber-300" />
                   <div>
                     <p className="text-sm font-semibold">温馨提示</p>
-                    <ol className="mt-1 list-decimal space-y-1 pl-4 text-xs leading-5 text-amber-900/80">
+                    <ol className="mt-1 list-decimal space-y-1 pl-4 text-xs leading-5 text-amber-900 dark:text-amber-200/80">
                       <li>
                         推荐使用 DeepSeek V4，以获得更好的需求理解效果；不建议使用 MiniMax M2.5
                         等模型。
@@ -896,7 +896,7 @@ export function RequirementDetailsPanel({
                 </span>
               </div>
 
-              <section className="rounded-xl border border-border/80 bg-white p-4">
+              <section className="rounded-xl border border-border/80 bg-background-elevated p-4">
                 <div className="mb-2 flex items-center justify-between gap-3">
                   <h3 className="text-sm font-semibold text-foreground">
                     {requirement.sourceType === "file"
@@ -921,7 +921,7 @@ export function RequirementDetailsPanel({
                         browserUrl: clickableRequirementUrl
                       })
                     }
-                    className="flex w-full items-center gap-3 rounded-lg border border-border/70 bg-[#fbfcfe] px-3 py-2.5 text-left transition-colors hover:border-primary/35 hover:bg-primary/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
+                    className="flex w-full items-center gap-3 rounded-lg border border-border/70 bg-background-elevated px-3 py-2.5 text-left transition-colors hover:border-primary/35 hover:bg-primary/[0.03] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/35"
                   >
                     <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                       <Link className="size-4" />
@@ -970,7 +970,7 @@ export function RequirementDetailsPanel({
         <TabsContent
           value="prd"
           className={cn(
-            "m-0 min-h-0 flex-1 overflow-y-auto",
+            "m-0 min-h-0 flex-1 overflow-y-auto bg-background-elevated",
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
@@ -1016,7 +1016,7 @@ export function RequirementDetailsPanel({
               </div>
             </div>
           ) : requirementSpaceManifest ? (
-            <div className="space-y-3 bg-[#fbfcfe] p-4">
+            <div className="space-y-3 bg-background-elevated p-4">
               <RequirementPrdSummaryCard
                 prd={requirementSpaceManifest.prd}
                 fallbackName={requirement.title}
@@ -1029,7 +1029,7 @@ export function RequirementDetailsPanel({
                 onOpenDetails={() => setFullPrdWorkspaceOpen(true)}
               >
                 <div className="mt-3 border-t border-border/70 pt-3">
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background px-3 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background-elevated px-3 py-2.5">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <h4 className="text-xs font-semibold text-foreground">原型设计</h4>
@@ -1130,7 +1130,7 @@ export function RequirementDetailsPanel({
                     </div>
                   </div>
                 </div>
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background px-3 py-2.5">
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background-elevated px-3 py-2.5">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <h4 className="text-xs font-semibold text-foreground">需求空间3.0发布</h4>
@@ -1139,7 +1139,7 @@ export function RequirementDetailsPanel({
                           "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
                           isRequirementSpacePublished(requirementSpaceManifest)
                             ? "bg-status-nominal/10 text-status-nominal"
-                            : "bg-[#fff3dc] text-[#d97706]"
+                            : "bg-amber-500/10 text-status-warning"
                         )}
                       >
                         {isRequirementSpacePublished(requirementSpaceManifest)
@@ -1235,7 +1235,7 @@ export function RequirementDetailsPanel({
                     ) : null}
                   </div>
                 </div>
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background px-3 py-2.5">
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background-elevated px-3 py-2.5">
                   <div>
                     <h4 className="text-xs font-semibold text-foreground">需求开发</h4>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
@@ -1293,7 +1293,7 @@ export function RequirementDetailsPanel({
                             hasFullPrdDesignSession ? (
                               <FullPrdModeFunctionNotice />
                             ) : prototypeStatus?.generated && threadId && !selectedFunction ? (
-                              <div className="absolute inset-0 overflow-hidden bg-white">
+                              <div className="absolute inset-0 overflow-hidden bg-background-elevated">
                                 <PrototypeHtmlPreview
                                   filePath={prototypeStatus.prototypePath}
                                   threadId={threadId}
@@ -1321,7 +1321,7 @@ export function RequirementDetailsPanel({
                                     setClearTargetFunction(functionInfo)
                                     setClearDialogOpen(true)
                                   }}
-                                  className="absolute right-1 top-1 z-10 bg-white/90 shadow-sm backdrop-blur-sm"
+                                  className="absolute right-1 top-1 z-10 bg-background-elevated/90 shadow-sm backdrop-blur-sm"
                                 />
                               </div>
                             ) : (
@@ -1358,7 +1358,7 @@ export function RequirementDetailsPanel({
                     })}
                   </div>
                 ) : (
-                  <p className="rounded-xl border border-dashed border-border bg-white py-6 text-center text-sm text-muted-foreground">
+                  <p className="rounded-xl border border-dashed border-border bg-background-elevated py-6 text-center text-sm text-muted-foreground">
                     暂无功能数据
                   </p>
                 )}

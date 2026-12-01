@@ -90,13 +90,13 @@ export function DesignApprovalBar({
         margin: "10px 12px 0",
         padding: 12,
         borderRadius: 10,
-        border: `1px solid ${isFileApproval ? "#9bbcf0" : isCodeApproval ? "#9fd3b2" : "#efcf8b"}`,
-        background: isFileApproval ? "#f2f7ff" : isCodeApproval ? "#f0faf4" : "#fff8e8"
+        border: `1px solid ${isFileApproval ? "var(--status-info)" : isCodeApproval ? "var(--status-nominal)" : "var(--status-warning)"}`,
+        background: `color-mix(in srgb, ${isFileApproval ? "var(--status-info)" : isCodeApproval ? "var(--status-nominal)" : "var(--status-warning)"} 10%, var(--background-elevated))`
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
         <span style={{ fontSize: 14 }}>{isFileApproval ? "✎" : isCodeApproval ? "{}" : "!"}</span>
-        <span style={{ fontSize: 13, fontWeight: 700, color: "#1f2933" }}>
+        <span style={{ fontSize: 13, fontWeight: 700, color: "var(--foreground)" }}>
           {operation === "write_file"
             ? "写入文件需要审批"
             : operation === "edit_file"
@@ -113,8 +113,8 @@ export function DesignApprovalBar({
           overflow: "auto",
           padding: "8px 10px",
           borderRadius: 8,
-          background: "rgba(255,255,255,0.72)",
-          color: "#2f3437",
+          background: "var(--background-elevated)",
+          color: "var(--foreground)",
           fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
           fontSize: 12,
           lineHeight: 1.45,
@@ -125,7 +125,7 @@ export function DesignApprovalBar({
         {detail}
       </pre>
       {(approval.reason || approval._retryReason) && (
-        <div style={{ marginTop: 8, fontSize: 12, lineHeight: 1.45, color: "#6a5a2a" }}>
+        <div style={{ marginTop: 8, fontSize: 12, lineHeight: 1.45, color: "var(--muted-foreground)" }}>
           {approval._retryReason || approval.reason}
         </div>
       )}
@@ -180,11 +180,11 @@ export function RightTabBtn({
         height: 44,
         fontSize: 13,
         fontWeight: active ? 600 : 400,
-        color: active ? "#1a1a1a" : "#6a6a6a",
-        background: active ? "#ffffff" : "transparent",
+        color: active ? "var(--foreground)" : "var(--muted-foreground)",
+        background: active ? "var(--background-elevated)" : "transparent",
         border: "1px solid",
-        borderColor: active ? "#e0ded8" : "transparent",
-        borderBottom: active ? "1px solid #ffffff" : "1px solid transparent",
+        borderColor: active ? "var(--border)" : "transparent",
+        borderBottom: active ? "1px solid var(--background-elevated)" : "1px solid transparent",
         borderRadius: active ? "8px 8px 0 0" : 0,
         cursor: "pointer",
         fontFamily: "inherit",
@@ -194,11 +194,11 @@ export function RightTabBtn({
     >
       {!active && closable && (
         <span
-          style={{ width: 6, height: 6, borderRadius: "50%", background: "#cc785c", flexShrink: 0 }}
+          style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }}
         />
       )}
       {label}
-      {closable && active && <span style={{ fontSize: 12, color: "#aaa", marginLeft: 2 }}>×</span>}
+      {closable && active && <span style={{ fontSize: 12, color: "var(--muted-foreground)", marginLeft: 2 }}>×</span>}
     </button>
   )
 }
@@ -321,13 +321,13 @@ export function ModelSelector({
             display: "inline-flex",
             alignItems: "center",
             gap: 5,
-            background: "#f4f3ef",
-            border: "1px solid #e0ded8",
+            background: "var(--background-secondary)",
+            border: "1px solid var(--border)",
             borderRadius: 8,
             padding: "4px 7px 4px 8px",
             fontSize: 12,
             fontWeight: 500,
-            color: "#4a4a4a",
+            color: "var(--foreground)",
             cursor: "pointer",
             fontFamily: "inherit",
             outline: "none",
@@ -467,9 +467,9 @@ export function TweaksBtn({
         height: 30,
         fontSize: 12,
         fontWeight: 500,
-        color: active ? "#1a1a1a" : "#6a6a6a",
-        background: active ? "#e8e6e0" : "transparent",
-        border: active ? "1px solid #c8c6c0" : "1px solid transparent",
+        color: active ? "var(--foreground)" : "var(--muted-foreground)",
+        background: active ? "var(--border)" : "transparent",
+        border: active ? "1px solid var(--border-emphasis)" : "1px solid transparent",
         borderRadius: 7,
         cursor: "pointer",
         fontFamily: "inherit",
@@ -487,7 +487,7 @@ export function CommentIcon({ active }: { active: boolean }) {
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
       <path
         d="M2 2h12a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H5l-3 2V3a1 1 0 0 1 1-1z"
-        stroke={active ? "#f59e0b" : "#6a6a6a"}
+        stroke={active ? "#f59e0b" : "var(--muted-foreground)"}
         strokeWidth="1.5"
         fill={active ? "rgba(245,158,11,0.12)" : "none"}
         strokeLinejoin="round"
@@ -501,7 +501,7 @@ export function EditIcon({ active }: { active: boolean }) {
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
       <path
         d="M11 2l3 3-8 8H3v-3l8-8z"
-        stroke={active ? "#3b82f6" : "#6a6a6a"}
+        stroke={active ? "#3b82f6" : "var(--muted-foreground)"}
         strokeWidth="1.5"
         fill={active ? "rgba(59,130,246,0.12)" : "none"}
         strokeLinejoin="round"
@@ -512,5 +512,5 @@ export function EditIcon({ active }: { active: boolean }) {
 }
 
 export function DrawIcon({ active }: { active: boolean }) {
-  return <PenLine size={13} strokeWidth={1.8} color={active ? "#cc785c" : "#6a6a6a"} />
+  return <PenLine size={13} strokeWidth={1.8} color={active ? "var(--primary)" : "var(--muted-foreground)"} />
 }

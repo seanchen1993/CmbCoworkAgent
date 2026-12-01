@@ -841,7 +841,11 @@ export class BrowserService {
     throw new Error("设备预览设置未在回放开始前完成同步")
   }
 
-  async navigate(inputUrl: string, options: BrowserNavigateOptions = {}): Promise<BrowserState> {
+  async navigate(
+    inputUrl: string,
+    options: BrowserNavigateOptions = {},
+    recordNavigation = true
+  ): Promise<BrowserState> {
     const sessionId = BROWSER_SESSION_ID
     const session = this.getActiveSession()
     if (!session) {
@@ -871,7 +875,7 @@ export class BrowserService {
       // Record the user-issued navigation before awaiting Chromium. loadURL may
       // reject with ERR_ABORTED for redirects or a superseding navigation even
       // though this is still a real, replayable user action.
-      recordScriptNavigation(url, "explicit")
+      if (recordNavigation) recordScriptNavigation(url, "explicit")
       await session.view.webContents.loadURL(url)
     } catch (error) {
       // A following navigate call or an HTTP redirect can cancel the previous
@@ -1245,7 +1249,9 @@ export class BrowserService {
     webContents.setWindowOpenHandler((details) => {
       const permissionError = getUrlPermissionError(details.url, session.workspacePath)
       if (!permissionError) {
-        void this.navigate(details.url, { workspacePath: session.workspacePath })
+        // A page-opened window is caused by the recorded page action, so its
+        // destination (including later redirects) must not add a goto step.
+        void this.navigate(details.url, { workspacePath: session.workspacePath }, false)
       } else {
         session.error = permissionError
         emit()

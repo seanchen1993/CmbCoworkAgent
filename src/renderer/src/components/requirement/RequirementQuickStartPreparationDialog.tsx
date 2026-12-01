@@ -110,7 +110,7 @@ export function RequirementQuickStartPreparationDialog({
       <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[560px]">
         <DialogHeader className="px-5 pb-4 pt-5 text-left">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <span className="flex size-8 items-center justify-center rounded-lg bg-[#f8eee4] text-[#c48654]">
+            <span className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
               {source === "file" ? <Upload className="size-4" /> : <Link className="size-4" />}
             </span>
             {source === "file" ? "准备需求文件" : "准备需求链接"}
@@ -126,9 +126,9 @@ export function RequirementQuickStartPreparationDialog({
             <button
               type="button"
               onClick={() => void selectFile()}
-              className="flex min-h-36 w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#d8cbbb] bg-[#fdfbf7] px-6 text-center transition-colors hover:border-[#c99366] hover:bg-[#fdf8f3] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-h-36 w-full flex-col items-center justify-center rounded-xl border border-dashed border-border-emphasis bg-background-secondary px-6 text-center transition-colors hover:border-primary hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              <Upload className="mb-2 size-6 text-[#c48654]" />
+              <Upload className="mb-2 size-6 text-primary" />
               <span className="text-sm font-semibold text-foreground">
                 {file?.name || "点击选择需求文件"}
               </span>
@@ -146,21 +146,21 @@ export function RequirementQuickStartPreparationDialog({
                 需求链接
               </label>
               <div className="relative">
-                <Link className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#c48654]" />
+                <Link className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-primary" />
                 <Input
                   id="quick-requirement-link"
                   autoFocus
                   value={url}
                   onChange={(event) => setUrl(event.target.value)}
                   placeholder="https://kb.example.com/requirement/..."
-                  className="h-10 bg-white pl-9"
+                  className="h-10 bg-background-elevated pl-9"
                 />
               </div>
             </div>
           )}
         </div>
 
-        <DialogFooter className="bg-[#fbf8f4] px-5 py-3">
+        <DialogFooter className="bg-background-secondary px-5 py-3">
           <span className="mr-auto text-[11px] text-muted-foreground">
             确认后进入{target === "design" ? "设计会话" : "项目模式会话"}
           </span>

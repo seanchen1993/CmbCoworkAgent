@@ -87,9 +87,9 @@ function avatarToneClass(value: string): string {
 
 function sourceTagClass(origin: RequirementRecord["origin"]): string {
   if (origin === "space") {
-    return "bg-[#f1eaff] text-[#8b5cf6] dark:bg-[#8b5cf6]/16 dark:text-[#b9a0ff]"
+    return "bg-primary/10 text-primary"
   }
-  return "bg-[#edf1ff] text-[#5570f6] dark:bg-[#5570f6]/16 dark:text-[#9eafff]"
+  return "bg-status-info/10 text-status-info"
 }
 
 export function RequirementHistoryList({

@@ -52,25 +52,25 @@ export function DesignGallery({
     <div style={{
       display: "flex", flexDirection: "column", height: "100%",
       fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
-      background: "#f0efeb",
+      background: "var(--background-secondary)",
     }}>
       <div style={{
         display: "flex", alignItems: "center", justifyContent: "space-between",
-        padding: "0 28px", height: 56, background: "#f0efeb", flexShrink: 0,
-        borderBottom: "1px solid #e0ded8",
+        padding: "0 28px", height: 56, background: "var(--background-secondary)", flexShrink: 0,
+        borderBottom: "1px solid var(--border)",
       }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <div style={{
             width: 30, height: 30, borderRadius: "50%",
-            background: "#cc785c",
+            background: "var(--primary)",
             display: "flex", alignItems: "center", justifyContent: "center",
             color: "#fff", fontSize: 15,
           }}>✦</div>
-          <span style={{ fontSize: 17, fontWeight: 600, color: "#1a1a1a" }}>My Designs</span>
+          <span style={{ fontSize: 17, fontWeight: 600, color: "var(--foreground)" }}>My Designs</span>
           {sessionIndex.length > 0 && (
             <span style={{
-              fontSize: 12, color: "#8a8a8a",
-              background: "#e8e6e0", borderRadius: 99,
+              fontSize: 12, color: "var(--muted-foreground)",
+              background: "var(--border)", borderRadius: 99,
               padding: "2px 8px", fontWeight: 500,
             }}>{sessionIndex.length}</span>
           )}
@@ -80,13 +80,13 @@ export function DesignGallery({
             <button
               type="button"
               onClick={onBrowseMarket}
-              style={{ padding: "8px 12px", fontSize: 13, background: "#fff", color: "#1a1a1a", border: "1px solid #d4d2cc", borderRadius: 10, cursor: "pointer", fontFamily: "inherit" }}
+              style={{ padding: "8px 12px", fontSize: 13, background: "var(--background-elevated)", color: "var(--foreground)", border: "1px solid var(--border)", borderRadius: 10, cursor: "pointer", fontFamily: "inherit" }}
             >浏览设计市场</button>
           )}
           <button
             type="button"
             onClick={onManageSystems}
-            style={{ padding: "8px 12px", fontSize: 13, background: "#fff", color: "#1a1a1a", border: "1px solid #d4d2cc", borderRadius: 10, cursor: "pointer", fontFamily: "inherit" }}
+            style={{ padding: "8px 12px", fontSize: 13, background: "var(--background-elevated)", color: "var(--foreground)", border: "1px solid var(--border)", borderRadius: 10, cursor: "pointer", fontFamily: "inherit" }}
           >设计系统库</button>
           <button
             onClick={onSelectWorkspace}
@@ -96,9 +96,9 @@ export function DesignGallery({
               maxWidth: 260,
               padding: "7px 12px",
               fontSize: 12, fontWeight: 600,
-              background: workspacePath ? "#ffffff" : "#fff7e6",
-              color: workspacePath ? "#1a1a1a" : "#9a5b00",
-              border: `1px solid ${workspacePath ? "#d4d2cc" : "#e7bf7a"}`,
+              background: workspacePath ? "var(--background-elevated)" : "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
+              color: workspacePath ? "var(--foreground)" : "var(--status-warning)",
+              border: `1px solid ${workspacePath ? "var(--border)" : "var(--status-warning)"}`,
               borderRadius: 10, cursor: workspaceLoading ? "default" : "pointer",
               fontFamily: "inherit", opacity: workspaceLoading ? 0.7 : 1,
             }}
@@ -114,7 +114,7 @@ export function DesignGallery({
             style={{
               display: "flex", alignItems: "center", gap: 7,
               padding: "8px 20px", fontSize: 14, fontWeight: 600,
-              background: "#1a1a1a", color: "#fff",
+              background: "var(--foreground)", color: "var(--background)",
               border: "none", borderRadius: 10, cursor: "pointer",
               fontFamily: "inherit",
             }}
@@ -132,23 +132,23 @@ export function DesignGallery({
           <div style={{
             display: "flex", flexDirection: "column", alignItems: "center",
             justifyContent: "center", height: "100%", gap: 20,
-            color: "#8a8a8a",
+            color: "var(--muted-foreground)",
           }}>
             <div style={{
               width: 72, height: 72, borderRadius: 20,
-              background: "#ffffff", border: "2px dashed #d4d2cc",
+              background: "var(--background-elevated)", border: "2px dashed var(--border)",
               display: "flex", alignItems: "center", justifyContent: "center",
-              fontSize: 28, color: "#c0beb8",
+              fontSize: 28, color: "var(--muted-foreground)",
             }}>✦</div>
             <div style={{ textAlign: "center" }}>
-              <p style={{ fontSize: 16, fontWeight: 600, color: "#4a4a4a", margin: "0 0 6px" }}>还没有设计记录</p>
-              <p style={{ fontSize: 13, color: "#8a8a8a", margin: 0 }}>点击「新建设计」开始创作</p>
+              <p style={{ fontSize: 16, fontWeight: 600, color: "var(--foreground)", margin: "0 0 6px" }}>还没有设计记录</p>
+              <p style={{ fontSize: 13, color: "var(--muted-foreground)", margin: 0 }}>点击「新建设计」开始创作</p>
             </div>
             <button
               onClick={onNew}
               style={{
                 padding: "10px 28px", fontSize: 14, fontWeight: 600,
-                background: "#cc785c", color: "#fff",
+                background: "var(--primary)", color: "#fff",
                 border: "none", borderRadius: 10, cursor: "pointer",
                 fontFamily: "inherit",
               }}
@@ -166,25 +166,25 @@ export function DesignGallery({
                 aspectRatio: "4/3",
                 display: "flex", flexDirection: "column",
                 alignItems: "center", justifyContent: "center", gap: 10,
-                background: "#ffffff", border: "2px dashed #d4d2cc",
+                background: "var(--background-elevated)", border: "2px dashed var(--border)",
                 borderRadius: 16, cursor: "pointer", fontFamily: "inherit",
                 transition: "border-color 0.15s, box-shadow 0.15s",
-                color: "#8a8a8a",
+                color: "var(--muted-foreground)",
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.borderColor = "#cc785c"
+                e.currentTarget.style.borderColor = "var(--primary)"
                 e.currentTarget.style.boxShadow = "0 4px 20px rgba(204,120,92,0.12)"
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.borderColor = "#d4d2cc"
+                e.currentTarget.style.borderColor = "var(--border)"
                 e.currentTarget.style.boxShadow = "none"
               }}
             >
               <span style={{
                 width: 42, height: 42, borderRadius: "50%",
-                background: "#f5f4f0", border: "1px solid #d4d2cc",
+                background: "var(--background-secondary)", border: "1px solid var(--border)",
                 display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: 22, color: "#8a8a8a",
+                fontSize: 22, color: "var(--muted-foreground)",
               }}>+</span>
               <span style={{ fontSize: 13, fontWeight: 600 }}>新建设计</span>
             </button>
@@ -199,9 +199,9 @@ export function DesignGallery({
                 style={{
                   aspectRatio: "4/3",
                   position: "relative",
-                  background: "#ffffff",
+                  background: "var(--background-elevated)",
                   borderRadius: 16,
-                  border: "1px solid #e8e6e0",
+                  border: "1px solid var(--border)",
                   cursor: "pointer",
                   overflow: "hidden",
                   boxShadow: hoveredId === meta.id
@@ -212,8 +212,8 @@ export function DesignGallery({
                 }}
               >
                 <div style={{
-                  flex: 1, background: "#f8f7f4",
-                  backgroundImage: "radial-gradient(circle, #d4d2cc 1px, transparent 1px)",
+                  flex: 1, background: "var(--background-secondary)",
+                  backgroundImage: "radial-gradient(circle, var(--border) 1px, transparent 1px)",
                   backgroundSize: "18px 18px",
                   display: "flex", alignItems: "center", justifyContent: "center",
                   padding: 14,
@@ -231,11 +231,11 @@ export function DesignGallery({
                       justifyContent: "space-between",
                       overflow: "hidden",
                     }}>
-                      <div style={{ fontSize: 11, lineHeight: 1.45, color: "#4a4a4a", textAlign: "left" }}>
+                      <div style={{ fontSize: 11, lineHeight: 1.45, color: "var(--foreground)", textAlign: "left" }}>
                         {meta.thumbnailText}
                       </div>
                       {meta.designSystemName && (
-                        <div style={{ fontSize: 10, color: "#8a8a8a", marginTop: 8, textAlign: "left" }}>
+                        <div style={{ fontSize: 10, color: "var(--muted-foreground)", marginTop: 8, textAlign: "left" }}>
                           {meta.designSystemCategory ? `${meta.designSystemCategory} · ` : ""}{meta.designSystemName}
                         </div>
                       )}
@@ -247,10 +247,10 @@ export function DesignGallery({
 
                 <div style={{
                   padding: "10px 14px",
-                  borderTop: "1px solid #f0eee8",
-                  background: "#ffffff",
+                  borderTop: "1px solid var(--border)",
+                  background: "var(--background-elevated)",
                 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, marginBottom: 5, color: "#8b5e3c" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, marginBottom: 5, color: "var(--primary)" }}>
                     {meta.generationState === "generating" ? "● 生成中" :
                      meta.generationState === "asking" ? "● 正在整理问题" :
                      meta.generationState === "waiting_approval" ? "● 等待授权" :
@@ -259,7 +259,7 @@ export function DesignGallery({
                      meta.generationState === "error" ? "生成失败" :
                      meta.generationState === "interrupted" ? "已中断" :
                      meta.generationState === "cancelled" ? "已停止" : ""}
-                    {meta.unread && <span style={{ color: "#cc785c" }}>有新动态</span>}
+                    {meta.unread && <span style={{ color: "var(--primary)" }}>有新动态</span>}
                   </div>
                   {meta.kind && meta.kind !== "prompt" && (
                     <div style={{ marginBottom: 6 }}>
@@ -270,22 +270,22 @@ export function DesignGallery({
                         borderRadius: 999,
                         fontSize: 10,
                         fontWeight: 700,
-                        color: meta.kind === "import_url" ? "#7a4300" : "#1d4f91",
-                        background: meta.kind === "import_url" ? "#fff2df" : "#edf4ff",
-                        border: `1px solid ${meta.kind === "import_url" ? "#f0d3a6" : "#cfe0ff"}`,
+                        color: meta.kind === "import_url" ? "var(--status-warning)" : "var(--status-info)",
+                        background: meta.kind === "import_url" ? "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))" : "color-mix(in srgb, var(--status-info) 12%, var(--background-elevated))",
+                        border: `1px solid ${meta.kind === "import_url" ? "color-mix(in srgb, var(--status-warning) 35%, var(--border))" : "color-mix(in srgb, var(--status-info) 35%, var(--border))"}`,
                       }}>
                         {getSessionKindLabel(meta.kind)}
                       </span>
                     </div>
                   )}
                   <div style={{
-                    fontSize: 13, fontWeight: 600, color: "#1a1a1a",
+                    fontSize: 13, fontWeight: 600, color: "var(--foreground)",
                     overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
                     marginBottom: 3,
                   }} title={meta.title}>
                     {meta.title || "无标题设计"}
                   </div>
-                  <div style={{ fontSize: 11, color: "#a0a0a0" }}>
+                  <div style={{ fontSize: 11, color: "var(--muted-foreground)" }}>
                     {fmt(meta.updatedAt)}
                   </div>
                 </div>
@@ -301,9 +301,9 @@ export function DesignGallery({
                       position: "absolute", top: 10, right: 10,
                       width: 28, height: 28, borderRadius: "50%",
                       background: "rgba(255,255,255,0.92)",
-                      border: "1px solid #e0ded8",
+                      border: "1px solid var(--border)",
                       display: "flex", alignItems: "center", justifyContent: "center",
-                      cursor: "pointer", fontSize: 14, color: "#6a6a6a",
+                      cursor: "pointer", fontSize: 14, color: "var(--muted-foreground)",
                       boxShadow: "0 1px 4px rgba(0,0,0,0.1)",
                     }}
                   >🗑</button>
@@ -327,14 +327,14 @@ export function DesignGallery({
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
-              background: "#ffffff", borderRadius: 16,
+              background: "var(--background-elevated)", borderRadius: 16,
               padding: "28px 32px", width: 340,
               boxShadow: "0 12px 48px rgba(0,0,0,0.18)",
               fontFamily: "'Inter', -apple-system, sans-serif",
             }}
           >
-            <h3 style={{ margin: "0 0 10px", fontSize: 16, fontWeight: 600, color: "#1a1a1a" }}>删除这个设计？</h3>
-            <p style={{ margin: "0 0 24px", fontSize: 13, color: "#6a6a6a", lineHeight: 1.6 }}>
+            <h3 style={{ margin: "0 0 10px", fontSize: 16, fontWeight: 600, color: "var(--foreground)" }}>删除这个设计？</h3>
+            <p style={{ margin: "0 0 24px", fontSize: 13, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
               删除后无法恢复。
             </p>
             <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
@@ -342,15 +342,15 @@ export function DesignGallery({
                 onClick={() => setConfirmDeleteId(null)}
                 style={{
                   padding: "8px 20px", fontSize: 13, fontWeight: 500,
-                  background: "#f5f4f0", border: "none", borderRadius: 8,
-                  cursor: "pointer", fontFamily: "inherit", color: "#4a4a4a",
+                  background: "var(--background-secondary)", border: "none", borderRadius: 8,
+                  cursor: "pointer", fontFamily: "inherit", color: "var(--foreground)",
                 }}
               >取消</button>
               <button
                 onClick={() => { onDelete(confirmDeleteId); setConfirmDeleteId(null) }}
                 style={{
                   padding: "8px 20px", fontSize: 13, fontWeight: 600,
-                  background: "#dc2626", color: "#fff",
+                  background: "var(--status-critical)", color: "#fff",
                   border: "none", borderRadius: 8, cursor: "pointer", fontFamily: "inherit",
                 }}
               >删除</button>

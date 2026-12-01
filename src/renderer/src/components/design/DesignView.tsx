@@ -4955,7 +4955,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   // Show gallery when no session is active
   if (!sessionReady || sessionOpening)
     return (
-      <div style={{ padding: 32, color: "#666" }}>
+      <div style={{ padding: 32, color: "var(--muted-foreground)" }}>
         {sessionLoadError ? `设计记录加载失败：${sessionLoadError}` : "正在恢复设计记录…"}
         {sessionLoadError && sessionReady && <button onClick={backToGallery}>返回我的设计</button>}
       </div>
@@ -5282,12 +5282,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               gap: 5,
               padding: "4px 10px 4px 6px",
               background: "none",
-              border: "1px solid #d4d2cc",
+              border: "1px solid var(--border)",
               borderRadius: 8,
               cursor: "pointer",
               fontSize: 12,
               fontWeight: 500,
-              color: "#6a6a6a",
+              color: "var(--muted-foreground)",
               fontFamily: "inherit",
               lineHeight: 1
             }}
@@ -5306,9 +5306,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 700,
-                color: "#7a4300",
-                background: "#fff2df",
-                border: "1px solid #f0d3a6"
+                color: "var(--status-warning)",
+                background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
               }}
             >
               {getSessionKindLabel(ts.sourceInfo.kind)}
@@ -5328,10 +5328,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 maxWidth: 210,
                 height: 30,
                 padding: "0 10px",
-                border: "1px solid #b9d8cc",
+                border: "1px solid color-mix(in srgb, var(--status-nominal) 35%, var(--border))",
                 borderRadius: 8,
-                background: "#eef7f3",
-                color: "#1f5f4a",
+                background: "color-mix(in srgb, var(--status-nominal) 12%, var(--background-elevated))",
+                color: "var(--status-nominal)",
                 fontSize: 12,
                 fontWeight: 700,
                 fontFamily: "inherit",
@@ -5358,9 +5358,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               ...S.workspaceBtn,
               opacity: workspaceLoading ? 0.65 : 1,
               cursor: workspaceLoading || isGenerating ? "default" : "pointer",
-              color: workspacePath ? "#1a1a1a" : "#9a5b00",
-              borderColor: workspacePath ? "#d4d2cc" : "#e7bf7a",
-              background: workspacePath ? "#ffffff" : "#fff7e6"
+              color: workspacePath ? "var(--foreground)" : "var(--status-warning)",
+              borderColor: workspacePath ? "var(--border)" : "var(--status-warning)",
+              background: workspacePath ? "var(--background-elevated)" : "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))"
             }}
             title={
               workspacePath
@@ -5446,7 +5446,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       alignItems: "center",
                       gap: 8,
                       padding: "8px 0",
-                      color: "#8a8a8a",
+                      color: "var(--muted-foreground)",
                       fontSize: 13
                     }}
                   >
@@ -5478,8 +5478,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   bottom: "calc(100% + 4px)",
                   left: 12,
                   right: 12,
-                  background: "#ffffff",
-                  border: "1px solid #e0ded8",
+                  background: "var(--background-elevated)",
+                  border: "1px solid var(--border)",
                   borderRadius: 10,
                   boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
                   maxHeight: 220,
@@ -5491,9 +5491,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   style={{
                     padding: "6px 8px 4px",
                     fontSize: 11,
-                    color: "#a0a0a0",
+                    color: "var(--muted-foreground)",
                     fontWeight: 500,
-                    borderBottom: "1px solid #f0eee8"
+                    borderBottom: "1px solid var(--border)"
                   }}
                 >
                   ▣ 场景模板 / 技能 — ↑↓ 选择，↵ 确认，Esc 取消
@@ -5505,11 +5505,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         padding: "7px 12px 4px",
                         fontSize: 10,
                         fontWeight: 800,
-                        color: "#8a8a8a",
+                        color: "var(--muted-foreground)",
                         textTransform: "uppercase",
                         letterSpacing: 0,
-                        background: "#fafaf8",
-                        borderBottom: "1px solid #f4f3f0"
+                        background: "var(--background-secondary)",
+                        borderBottom: "1px solid var(--border)"
                       }}
                     >
                       {group.label}
@@ -5528,9 +5528,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                           style={{
                             padding: "8px 12px",
                             cursor: "pointer",
-                            background: isActive ? "#f3f2ee" : "transparent",
+                            background: isActive ? "var(--background-interactive)" : "transparent",
                             borderBottom:
-                              i < filteredSkills.length - 1 ? "1px solid #f4f3f0" : "none",
+                              i < filteredSkills.length - 1 ? "1px solid var(--border)" : "none",
                             transition: "background 0.1s"
                           }}
                         >
@@ -5538,7 +5538,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                             <span style={{ fontSize: 14 }}>
                               {skill.source === "template" ? "▣" : "⚡"}
                             </span>
-                            <span style={{ fontSize: 13, fontWeight: 600, color: "#1a1a1a" }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--foreground)" }}>
                               {skill.name}
                             </span>
                             {skill.source === "template" && (
@@ -5546,9 +5546,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 style={{
                                   fontSize: 10,
                                   fontWeight: 700,
-                                  color: "#7a4300",
-                                  background: "#fff2df",
-                                  border: "1px solid #f0d3a6",
+                                  color: "var(--status-warning)",
+                                  background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                                  border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))",
                                   borderRadius: 999,
                                   padding: "1px 6px"
                                 }}
@@ -5560,7 +5560,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                           <div
                             style={{
                               fontSize: 11,
-                              color: "#8a8a8a",
+                              color: "var(--muted-foreground)",
                               marginTop: 2,
                               marginLeft: 20,
                               lineHeight: 1.4
@@ -5583,13 +5583,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   bottom: "calc(100% + 4px)",
                   left: 12,
                   right: 12,
-                  background: "#ffffff",
-                  border: "1px solid #e0ded8",
+                  background: "var(--background-elevated)",
+                  border: "1px solid var(--border)",
                   borderRadius: 10,
                   boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
                   padding: "10px 14px",
                   fontSize: 12,
-                  color: "#a0a0a0",
+                  color: "var(--muted-foreground)",
                   zIndex: 200
                 }}
               >
@@ -5610,7 +5610,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         maxWidth: 120,
                         borderRadius: 8,
                         objectFit: "cover",
-                        border: "1px solid #e8e6e0",
+                        border: "1px solid var(--border)",
                         display: "block"
                       }}
                       alt="截图预览"
@@ -5624,7 +5624,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         width: 18,
                         height: 18,
                         borderRadius: "50%",
-                        background: "#1a1a1a",
+                        background: "var(--foreground)",
                         border: "none",
                         color: "#fff",
                         fontSize: 11,
@@ -5639,7 +5639,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       ×
                     </button>
                   </div>
-                  <span style={{ fontSize: 12, color: "#8a8a8a" }}>截图已附加</span>
+                  <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>截图已附加</span>
                 </div>
               )}
               {/* Context pills row — skill / code / attached files */}
@@ -5686,7 +5686,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       icon="▦"
                       label={selectedDesignSystem.name}
                       badge="DESIGN.md"
-                      color={{ bg: "#eef7f3", border: "#b9d8cc", text: "#1f5f4a", dot: "#4b9b7a" }}
+                      color={{ bg: "color-mix(in srgb, var(--status-nominal) 12%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-nominal) 35%, var(--border))", text: "var(--status-nominal)", dot: "#4b9b7a" }}
                       onClick={openSessionDesignSystem}
                     />
                   )}
@@ -5701,7 +5701,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                             ? "已加载"
                             : undefined
                       }
-                      color={{ bg: "#eff0fb", border: "#c7c9ef", text: "#3a3a8a", dot: "#9090c0" }}
+                      color={{ bg: "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-info) 35%, var(--border))", text: "var(--status-info)", dot: "var(--status-info)" }}
                       onRemove={() => updateTs(activeTabId, { selectedSkill: null })}
                     />
                   )}
@@ -5718,7 +5718,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                           ? `${ts.codeContext[0].content.split("\n").length} 行`
                           : undefined
                       }
-                      color={{ bg: "#f0f8f0", border: "#b8d8b8", text: "#2a5a2a", dot: "#5a9a5a" }}
+                      color={{ bg: "color-mix(in srgb, var(--status-nominal) 10%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-nominal) 35%, var(--border))", text: "var(--status-nominal)", dot: "var(--status-nominal)" }}
                       onRemove={() => updateTs(activeTabId, { codeContext: null })}
                       onClick={() => setCodeModalOpen(true)}
                     />
@@ -5738,10 +5738,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         }
                         badge={f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`}
                         color={{
-                          bg: "#f5f5ff",
-                          border: "#d0d0ef",
-                          text: "#3a3a6a",
-                          dot: "#9090c0"
+                          bg: "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))",
+                          border: "color-mix(in srgb, var(--status-info) 35%, var(--border))",
+                          text: "var(--status-info)",
+                          dot: "var(--status-info)"
                         }}
                         onRemove={() =>
                           updateTs(activeTabId, (prev) => {
@@ -5752,7 +5752,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       />
                     ))}
                   {ts.attachedFiles && ts.attachedFiles.length > 0 && (
-                    <span style={{ fontSize: 11, color: "#aaa", alignSelf: "center" }}>
+                    <span style={{ fontSize: 11, color: "var(--muted-foreground)", alignSelf: "center" }}>
                       {ts.attachedFiles.length}/{DESIGN_MAX_ATTACHMENTS_DISPLAY} 个文件
                     </span>
                   )}
@@ -5781,7 +5781,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 }
                 rows={isWelcome ? 3 : 2}
                 style={{ ...S.textarea, minHeight: isWelcome ? 96 : 48,
-                  fontSize: isWelcome ? 16 : 14, color: "var(--foreground, #1a1a1a)" }}
+                  fontSize: isWelcome ? 16 : 14, color: "var(--foreground)" }}
                 disabled={isBlocked}
               />
               <div style={S.inputToolbar}>
@@ -5835,9 +5835,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       onClick={handleRetry}
                       style={{
                         ...S.cancelBtn,
-                        background: "#fff3e0",
-                        color: "#c05800",
-                        border: "1px solid #f0c070"
+                        background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                        color: "var(--status-warning)",
+                        border: "1px solid var(--status-warning)"
                       }}
                     >
                       {ts.draftPreview?.html.trim() ? "继续生成" : "🔄 重试"}
@@ -5847,7 +5847,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       disabled={!canSend}
                       style={{
                         ...S.sendBtn,
-                        background: canSend ? "#cc785c" : "#e8b9a8",
+                        background: canSend ? "var(--primary)" : "color-mix(in srgb, var(--primary) 35%, var(--background-elevated))",
                         cursor: canSend ? "pointer" : "default"
                       }}
                     >
@@ -5862,8 +5862,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       ...S.sendBtn,
                       background:
                         canSend && !isBlocked
-                          ? "#cc785c"
-                          : "#e8b9a8",
+                          ? "var(--primary)"
+                          : "color-mix(in srgb, var(--primary) 35%, var(--background-elevated))",
                       cursor:
                         canSend && !isBlocked
                           ? "pointer"
@@ -5960,7 +5960,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   active={activeMode === "edit"} onClick={() => setActiveMode(activeMode === "edit" ? null : "edit")} />}
                 {!visibleDraft && !isGenerating && window.api.design.sessions.inspectEditable && <TweaksBtn label="移动" icon={<Move size={13} />}
                   active={activeMode === "move"} onClick={() => setActiveMode(activeMode === "move" ? null : "move")} />}
-                {(activeMode === "edit" || activeMode === "move") && <span style={{ fontSize: 11, color: "#64748b", whiteSpace: "nowrap" }}>
+                {(activeMode === "edit" || activeMode === "move") && <span style={{ fontSize: 11, color: "var(--muted-foreground)", whiteSpace: "nowrap" }}>
                   {directEditor.status || (activeMode === "move" ? "拖到区块之间排序 · Esc 取消" : "单击选中 · 双击改文字 · Delete 删除")}
                 </span>}
                 <div style={S.tweaksDivider} />
@@ -5970,7 +5970,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     style={{
                       fontSize: 13,
                       fontWeight: 500,
-                      color: tweaksOn ? "#1a1a1a" : "#8a8a8a"
+                      color: tweaksOn ? "var(--foreground)" : "var(--muted-foreground)"
                     }}
                   >
                     微调
@@ -5980,7 +5980,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       setTweaksOn((v) => !v)
                       setActiveMode(null)
                     }}
-                    style={{ ...S.toggleTrack, background: tweaksOn ? "#1a1a1a" : "#d4d2cc" }}
+                    style={{ ...S.toggleTrack, background: tweaksOn ? "var(--foreground)" : "var(--border)" }}
                     title={tweaksOn ? "关闭微调" : "开启微调"}
                   >
                     <span
@@ -6054,7 +6054,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     style={{
                       fontSize: 12,
                       fontWeight: 500,
-                      color: "#4a4a4a",
+                      color: "var(--foreground)",
                       minWidth: 36,
                       textAlign: "center"
                     }}
@@ -6078,11 +6078,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             )}
           </div>
 
-          {!!ts.draftPreview && <div role="status" data-testid="design-progress" style={{ padding: "8px 16px", fontSize: 12, color: "#666", background: "#fafafa", borderBottom: "1px solid #e5e5e5", display: "flex", gap: 12, alignItems: "center" }}>
+          {!!ts.draftPreview && <div role="status" data-testid="design-progress" style={{ padding: "8px 16px", fontSize: 12, color: "var(--muted-foreground)", background: "var(--background-secondary)", borderBottom: "1px solid var(--border)", display: "flex", gap: 12, alignItems: "center" }}>
             <span>{ts.draftPreview.status === "incomplete" ? "草稿未完成" : ts.draftPreview.phase === "validating" ? "正在检查页面" : "正在生成页面"}{ts.draftPreview.totalSections > 0 ? ` · ${ts.draftPreview.completedSections.length}/${ts.draftPreview.totalSections} 区块` : ""}</span>
             {!!ts.html && <button onClick={() => setSavedVersionSelection({ sessionId: currentSessionId, runId: ts.draftPreview?.runId, show: !showSavedVersion })}>{showSavedVersion ? "查看生成草稿" : "查看已定稿版本"}</button>}
           </div>}
-          {!!ts.patchStatus && <div role="status" data-testid="design-patch-status" style={{ padding: "8px 16px", fontSize: 12, background: "#fffbeb", color: "#92400e" }}>{ts.patchStatus.message}</div>}
+          {!!ts.patchStatus && <div role="status" data-testid="design-patch-status" style={{ padding: "8px 16px", fontSize: 12, background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))", color: "var(--status-warning)" }}>{ts.patchStatus.message}</div>}
           {annotationHistorySession && annotationHistorySession === currentSessionId && (
             <DesignAnnotationHistory entries={ts.annotationHistory ?? []} onClose={() => setAnnotationHistorySession(null)} />
           )}
@@ -6224,7 +6224,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 gap: 10,
                                 padding: "8px 16px",
                                 background: "rgba(180, 83, 9, 0.92)",
-                                color: "#ffffff",
+                        color: "var(--background)",
                                 fontSize: 12
                               }}
                             >
@@ -6349,7 +6349,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 padding: "8px 16px",
                                 background: "rgba(26,26,26,0.82)",
                                 backdropFilter: "blur(6px)",
-                                color: "#ffffff",
+                                color: "#fff",
                                 fontSize: 13,
                                 fontWeight: 500
                               }}
@@ -6660,7 +6660,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 style={{
                                   fontSize: 12,
                                   fontWeight: 500,
-                                  color: ts.comments.length > 0 ? "#d1d5db" : "#fff"
+                                  color: ts.comments.length > 0 ? "var(--muted-foreground)" : "var(--background-elevated)"
                                 }}
                               >
                                 {ts.comments.length === 0
@@ -6678,7 +6678,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                   style={{
                                     padding: "5px 14px",
                                     borderRadius: 999,
-                                    background: "#cc785c",
+                                    background: "var(--primary)",
                                     border: "none",
                                     fontSize: 12,
                                     fontWeight: 700,

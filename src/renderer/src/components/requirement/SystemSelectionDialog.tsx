@@ -95,7 +95,7 @@ export function SystemSelectionDialog({
                 role="combobox"
                 aria-expanded={systemSelectOpen}
                 aria-label="选择业务系统"
-                className="flex h-10 w-full items-center gap-2 rounded-md border border-input bg-white px-3 text-left text-sm shadow-sm outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex h-10 w-full items-center gap-2 rounded-md border border-input bg-background-elevated px-3 text-left text-sm shadow-sm outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-ring"
               >
                 {loading ? <Loader2 className="size-4 animate-spin text-muted-foreground" /> : null}
                 <span className={cn("min-w-0 flex-1 truncate", !selectedSystem && "text-muted-foreground")}>
@@ -117,7 +117,7 @@ export function SystemSelectionDialog({
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder="搜索系统名称、分类或编号"
                   aria-label="搜索系统"
-                  className="h-9 bg-white pl-8"
+                  className="h-9 bg-background-elevated pl-8"
                   autoFocus
                 />
               </div>
@@ -154,8 +154,8 @@ export function SystemSelectionDialog({
                         )}
                       >
                         <span
-                          className="flex size-8 shrink-0 items-center justify-center rounded-md text-xs font-bold text-white"
-                          style={{ backgroundColor: system.tokens?.accent ?? "#c4956a" }}
+                          className="flex size-8 shrink-0 items-center justify-center rounded-md text-xs font-bold text-primary-foreground"
+                          style={{ backgroundColor: system.tokens?.accent ?? "var(--primary)" }}
                         >
                           {system.name.slice(0, 1)}
                         </span>
@@ -176,7 +176,7 @@ export function SystemSelectionDialog({
             </PopoverContent>
           </Popover>
         </div>
-        <div className="mx-6 mt-4 rounded-xl border border-dashed border-[#d7b899] bg-[#fffaf5] p-4">
+        <div className="mx-6 mt-4 rounded-xl border border-dashed border-primary/40 bg-background-secondary p-4">
           <div className="text-sm font-semibold text-foreground">列表里没有？新增一个系统</div>
           <p className="mt-1 text-xs text-muted-foreground">
             无需先选择上方系统。输入新系统名称后直接选择；系统会保存在本地，主题默认为空，下次可继续选择。
@@ -187,7 +187,7 @@ export function SystemSelectionDialog({
               onChange={(event) => setCustomSystemName(event.target.value)}
               placeholder="输入新的系统名称"
               aria-label="新的系统名称"
-              className="h-9 bg-white"
+              className="h-9 bg-background-elevated"
             />
             <Button
               type="button"
@@ -204,7 +204,7 @@ export function SystemSelectionDialog({
             </Button>
           </div>
         </div>
-        <DialogFooter className="mt-5 items-center gap-3 border-t border-border bg-[#fbf8f4] px-6 py-3">
+        <DialogFooter className="mt-5 items-center gap-3 border-t border-border bg-background-secondary px-6 py-3">
           <Button type="button" variant="outline" onClick={onCancel}>
             取消
           </Button>

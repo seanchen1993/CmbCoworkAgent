@@ -66,7 +66,7 @@ export function ProductModeNavigation({
             className={cn(
               "relative -mb-px flex h-8 items-center border-b-2 px-0.5 text-xs font-semibold transition-colors",
               activeTab === tab.value
-                ? "border-[#c99366] text-[#b97843]"
+                ? "border-primary text-primary"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             )}
           >
@@ -89,7 +89,7 @@ export function ProductModeNavigation({
               aria-expanded={systemSelectOpen}
               aria-controls="requirement-system-options"
               aria-label="需求列表系统筛选"
-              className="ml-4 flex h-8 min-w-[116px] items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium shadow-none transition-colors hover:border-[#c99366] focus:border-[#c99366] focus:outline-none"
+              className="ml-4 flex h-8 min-w-[116px] items-center justify-between gap-2 rounded-md border border-border bg-background-elevated px-2.5 text-xs font-medium shadow-none transition-colors hover:border-primary focus:border-primary focus:outline-none"
             >
               <span className="max-w-[180px] truncate">{selectedSystemName}</span>
               <ChevronDown className="size-3.5 shrink-0 opacity-50" />
@@ -105,7 +105,7 @@ export function ProductModeNavigation({
                 onChange={(event) => setSystemQuery(event.target.value)}
                 placeholder="搜索系统"
                 aria-label="搜索需求系统"
-                className="h-8 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:border-[#c99366]"
+                className="h-8 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:border-primary"
               />
             </div>
             <div
@@ -147,7 +147,7 @@ export function ProductModeNavigation({
             size="sm"
             variant="outline"
             onClick={() => window.dispatchEvent(new Event(REQUIREMENT_QUICK_START_EVENT))}
-            className="group h-8 rounded-lg border-[#e4c8ad] bg-[#fdf8f3] px-3.5 text-xs text-[#a96736] shadow-sm hover:border-[#c99366] hover:bg-[#f8eee4] hover:text-[#92562b]"
+            className="group h-8 rounded-lg border-primary/30 bg-primary/5 px-3.5 text-xs text-primary shadow-sm hover:border-primary hover:bg-primary/10 hover:text-primary"
           >
             <Sparkles className="requirement-quick-start-icon size-3.5" />
             快速开始一个新任务

@@ -306,8 +306,8 @@ export function RequirementSpaceDetailView({
   )
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[#f7f8fa] dark:bg-background">
-      <header className="flex h-8 shrink-0 items-center gap-3 border-b border-border bg-background px-5">
+    <div className="flex min-h-0 flex-1 flex-col bg-background-elevated">
+      <header className="flex h-8 shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-5">
         <Button
           type="button"
           variant="ghost"
@@ -368,7 +368,7 @@ export function RequirementSpaceDetailView({
         </div>
       ) : (
         <main className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-auto p-2 lg:grid-cols-[minmax(0,1.08fr)_minmax(380px,0.92fr)]">
-          <section className="flex min-h-[500px] min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background ">
+          <section className="flex min-h-[500px] min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background-elevated">
             <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border px-4">
               <FileText className="size-4 text-primary" />
               <h3 className="text-sm font-semibold">需求文件预览</h3>
@@ -450,7 +450,7 @@ export function RequirementSpaceDetailView({
             </div>
           </section>
 
-          <section className="flex min-h-[500px] min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background ">
+          <section className="flex min-h-[500px] min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background-elevated">
             <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border px-4 ">
               <PenTool className="size-4 text-primary" />
               <h3 className="text-sm font-semibold">原型预览</h3>

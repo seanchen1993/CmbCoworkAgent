@@ -54,7 +54,7 @@ export function CreateDesignModal({
     >
       <div
         style={{
-          background: "#fff",
+          background: "var(--background-elevated)",
           borderRadius: 16,
           padding: 24,
           width: 640,
@@ -67,7 +67,7 @@ export function CreateDesignModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#1a1a1a" }}>
+          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--foreground)" }}>
             选择新建设计方式
           </h3>
           <button
@@ -77,14 +77,14 @@ export function CreateDesignModal({
               border: "none",
               fontSize: 18,
               cursor: "pointer",
-              color: "#8a8a8a",
+              color: "var(--muted-foreground)",
               lineHeight: 1
             }}
           >
             ×
           </button>
         </div>
-        <p style={{ margin: 0, fontSize: 13, color: "#6a6a6a", lineHeight: 1.7 }}>
+        <p style={{ margin: 0, fontSize: 13, color: "var(--muted-foreground)", lineHeight: 1.7 }}>
           新会话可以从空白需求开始，也可以直接导入已有页面。导入后会立即进入 design 的 Tweaks
           编辑链路，并复用设计产物文件系统。
         </p>
@@ -96,18 +96,18 @@ export function CreateDesignModal({
             gap: 12,
             padding: "10px 12px",
             borderRadius: 12,
-            background: workspacePath ? "#f8faf8" : "#fff7e6",
-            border: `1px solid ${workspacePath ? "#d6e6d6" : "#e7bf7a"}`
+            background: workspacePath ? "color-mix(in srgb, var(--status-nominal) 8%, var(--background-elevated))" : "color-mix(in srgb, var(--status-warning) 8%, var(--background-elevated))",
+            border: `1px solid ${workspacePath ? "var(--status-nominal)" : "var(--status-warning)"}`
           }}
         >
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 12, fontWeight: 700, color: "#1a1a1a", marginBottom: 2 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--foreground)", marginBottom: 2 }}>
               工作目录
             </div>
             <div
               style={{
                 fontSize: 12,
-                color: workspacePath ? "#4f5f4f" : "#9a5b00",
+                color: workspacePath ? "var(--status-nominal)" : "var(--status-warning)",
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -128,8 +128,8 @@ export function CreateDesignModal({
               padding: "7px 12px",
               borderRadius: 8,
               border: "none",
-              background: "#1a1a1a",
-              color: "#fff",
+              background: "var(--foreground)",
+              color: "var(--background)",
               fontSize: 12,
               fontWeight: 600,
               cursor: workspaceLoading ? "default" : "pointer",
@@ -150,15 +150,15 @@ export function CreateDesignModal({
               gap: 14,
               padding: "12px",
               borderRadius: 12,
-              background: "#f5f7fb",
-              border: "1px solid #dce3ee"
+              background: "var(--background-secondary)",
+              border: "1px solid var(--border)"
             }}
           >
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "#1a1a1a", marginBottom: 3 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--foreground)", marginBottom: 3 }}>
                 设计系统
               </div>
-              <div style={{ fontSize: 12, color: "#596273", lineHeight: 1.6 }}>
+              <div style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
                 创建后会固定到本次设计里，进入编辑界面后不再切换。
               </div>
             </div>
@@ -172,10 +172,10 @@ export function CreateDesignModal({
                 width: "100%",
                 height: 34,
                 padding: "0 10px",
-                border: "1px solid #cdd6e4",
+                border: "1px solid var(--border-emphasis)",
                 borderRadius: 9,
-                background: "#ffffff",
-                color: "#1a1a1a",
+                background: "var(--background-elevated)",
+                color: "var(--foreground)",
                 fontSize: 12,
                 fontWeight: 600,
                 fontFamily: "inherit",
@@ -205,16 +205,16 @@ export function CreateDesignModal({
               gap: 8,
               padding: "16px 14px",
               borderRadius: 14,
-              border: "1px solid #e0ded8",
-              background: "#faf9f6",
+              border: "1px solid var(--border)",
+              background: "var(--background)",
               cursor: "pointer",
               textAlign: "left",
               fontFamily: "inherit"
             }}
           >
             <span style={{ fontSize: 20 }}>✦</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "#1a1a1a" }}>从描述开始</span>
-            <span style={{ fontSize: 12, color: "#8a8a8a", lineHeight: 1.6 }}>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>从描述开始</span>
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
               标准的新建设计流程，会先收集问题再生成。
             </span>
           </button>
@@ -228,8 +228,8 @@ export function CreateDesignModal({
               gap: 8,
               padding: "16px 14px",
               borderRadius: 14,
-              border: "1px solid #e0ded8",
-              background: "#fff8ee",
+              border: "1px solid var(--border)",
+              background: "color-mix(in srgb, var(--status-warning) 8%, var(--background-elevated))",
               cursor: loadingKind ? "default" : "pointer",
               textAlign: "left",
               fontFamily: "inherit",
@@ -237,8 +237,8 @@ export function CreateDesignModal({
             }}
           >
             <span style={{ fontSize: 20 }}>{loadingKind === "url" ? "⏳" : "🌐"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "#1a1a1a" }}>通过内置浏览器打开</span>
-            <span style={{ fontSize: 12, color: "#8a8a8a", lineHeight: 1.6 }}>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>通过内置浏览器打开</span>
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
               打开目标网页，选择基于此页编辑或添加为页面参考。
             </span>
           </button>
@@ -252,8 +252,8 @@ export function CreateDesignModal({
               gap: 8,
               padding: "16px 14px",
               borderRadius: 14,
-              border: "1px solid #e0ded8",
-              background: "#f3f7ff",
+              border: "1px solid var(--border)",
+              background: "color-mix(in srgb, var(--status-info) 8%, var(--background-elevated))",
               cursor: loadingKind ? "default" : "pointer",
               textAlign: "left",
               fontFamily: "inherit",
@@ -261,8 +261,8 @@ export function CreateDesignModal({
             }}
           >
             <span style={{ fontSize: 20 }}>{loadingKind === "html" ? "⏳" : "📄"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "#1a1a1a" }}>导入 HTML / ZIP</span>
-            <span style={{ fontSize: 12, color: "#8a8a8a", lineHeight: 1.6 }}>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>导入 HTML / ZIP</span>
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
               读取本地 HTML 或 ZIP 项目包，独立保留图片、字体与脚本资源。
             </span>
           </button>
@@ -276,8 +276,8 @@ export function CreateDesignModal({
               gap: 8,
               padding: "16px 14px",
               borderRadius: 14,
-              border: "1px solid #e0ded8",
-              background: "#f3fbf6",
+              border: "1px solid var(--border)",
+              background: "color-mix(in srgb, var(--status-nominal) 8%, var(--background-elevated))",
               cursor: loadingKind ? "default" : "pointer",
               textAlign: "left",
               fontFamily: "inherit",
@@ -285,8 +285,8 @@ export function CreateDesignModal({
             }}
           >
             <span style={{ fontSize: 20 }}>{loadingKind === "prototype_zip" ? "⏳" : "📦"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "#1a1a1a" }}>原型压缩包</span>
-            <span style={{ fontSize: 12, color: "#8a8a8a", lineHeight: 1.6 }}>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>原型压缩包</span>
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
               解析 Pixso 导出的图片与跳转信息，生成可预览 HTML。
             </span>
           </button>
@@ -344,7 +344,7 @@ export function ImportUrlModal({
     >
       <div
         style={{
-          background: "#fff",
+          background: "var(--background-elevated)",
           borderRadius: 14,
           padding: 24,
           width: 540,
@@ -359,7 +359,7 @@ export function ImportUrlModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "#1a1a1a" }}>{title}</h3>
+          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--foreground)" }}>{title}</h3>
           <button
             onClick={onClose}
             style={{
@@ -367,14 +367,14 @@ export function ImportUrlModal({
               border: "none",
               fontSize: 18,
               cursor: "pointer",
-              color: "#8a8a8a",
+              color: "var(--muted-foreground)",
               lineHeight: 1
             }}
           >
             ×
           </button>
         </div>
-        <p style={{ margin: 0, fontSize: 13, color: "#6a6a6a" }}>{description}</p>
+        <p style={{ margin: 0, fontSize: 13, color: "var(--muted-foreground)" }}>{description}</p>
         <input
           value={url}
           disabled={loading}
@@ -385,7 +385,7 @@ export function ImportUrlModal({
             if (e.key === "Enter" && isValid && !loading) onConfirm()
           }}
           style={{
-            border: `1px solid ${isValid || !url ? "#e0ded8" : "#e8a0a0"}`,
+            border: `1px solid ${isValid || !url ? "var(--border)" : "var(--status-critical)"}`,
             borderRadius: 8,
             padding: "10px 12px",
             fontSize: 13,
@@ -394,7 +394,7 @@ export function ImportUrlModal({
           }}
         />
         {url && !isValid && (
-          <p style={{ margin: 0, fontSize: 12, color: "#c04040" }}>
+          <p style={{ margin: 0, fontSize: 12, color: "var(--status-critical)" }}>
             请输入有效的 URL（以 http:// 或 https:// 开头）
           </p>
         )}
@@ -404,8 +404,8 @@ export function ImportUrlModal({
             style={{
               padding: "8px 18px",
               borderRadius: 8,
-              border: "1px solid #e0ded8",
-              background: "#fff",
+              border: "1px solid var(--border)",
+              background: "var(--background-elevated)",
               fontSize: 13,
               cursor: "pointer",
               fontFamily: "inherit"
@@ -420,8 +420,8 @@ export function ImportUrlModal({
               padding: "8px 18px",
               borderRadius: 8,
               border: "none",
-              background: isValid && !loading ? "#1a1a1a" : "#ccc",
-              color: "#fff",
+              background: isValid && !loading ? "var(--foreground)" : "var(--border-emphasis)",
+              color: isValid && !loading ? "var(--background)" : "var(--muted-foreground)",
               fontSize: 13,
               cursor: isValid && !loading ? "pointer" : "default",
               fontFamily: "inherit",
@@ -493,9 +493,9 @@ export function ExportDesignModal({
     >
       <div
         style={{
-          background: "#fff",
+          background: "var(--background-elevated)",
           borderRadius: 8,
-          border: "1px solid #d9dfe8",
+          border: "1px solid var(--border)",
           padding: 28,
           width: 520,
           maxWidth: "100%",
@@ -508,8 +508,8 @@ export function ExportDesignModal({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#172033" }}>导出设计</h3>
-            <p style={{ margin: "6px 0 0", fontSize: 13, color: "#667085", lineHeight: 1.5 }}>
+            <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "var(--foreground)" }}>导出设计</h3>
+            <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--muted-foreground)", lineHeight: 1.5 }}>
               为文件命名并选择导出格式
             </p>
           </div>
@@ -528,7 +528,7 @@ export function ExportDesignModal({
               borderRadius: 4,
               fontSize: 22,
               cursor: "pointer",
-              color: "#667085",
+              color: "var(--muted-foreground)",
               lineHeight: 1
             }}
           >
@@ -538,7 +538,7 @@ export function ExportDesignModal({
 
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 650, color: "#344054" }}>文件名称</span>
+            <span style={{ fontSize: 13, fontWeight: 650, color: "var(--foreground)" }}>文件名称</span>
             <input
               autoFocus
               value={exportName}
@@ -554,9 +554,9 @@ export function ExportDesignModal({
                 boxSizing: "border-box",
                 padding: "0 14px",
                 borderRadius: 6,
-                border: "1px solid #aeb8c8",
-                background: "#fff",
-                color: "#172033",
+                border: "1px solid var(--border-emphasis)",
+                background: "var(--background-elevated)",
+                color: "var(--foreground)",
                 fontSize: 16,
                 outline: "none",
                 fontFamily: "inherit"
@@ -565,7 +565,7 @@ export function ExportDesignModal({
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 650, color: "#344054" }}>导出格式</span>
+            <span style={{ fontSize: 13, fontWeight: 650, color: "var(--foreground)" }}>导出格式</span>
             <select
               aria-label="导出格式"
               value={format}
@@ -575,9 +575,9 @@ export function ExportDesignModal({
                 boxSizing: "border-box",
                 padding: "0 14px",
                 borderRadius: 6,
-                border: "1px solid #aeb8c8",
-                background: "#fff",
-                color: "#172033",
+                border: "1px solid var(--border-emphasis)",
+                background: "var(--background-elevated)",
+                color: "var(--foreground)",
                 fontSize: 16,
                 outline: "none",
                 fontFamily: "inherit",
@@ -593,7 +593,7 @@ export function ExportDesignModal({
             style={{
               margin: 0,
               fontSize: 12,
-              color: !isPackageExport && relatedFileCount > 0 ? "#b45309" : "#667085",
+              color: !isPackageExport && relatedFileCount > 0 ? "var(--status-warning)" : "var(--muted-foreground)",
               lineHeight: 1.65
             }}
           >
@@ -612,11 +612,11 @@ export function ExportDesignModal({
             style={{
               height: 48,
               padding: "0 18px",
-              background: "#fff",
-              border: "1px solid #c8d0dc",
+              background: "var(--background-elevated)",
+              border: "1px solid var(--border)",
               borderRadius: 6,
               cursor: "pointer",
-              color: "#344054",
+              color: "var(--foreground)",
               fontSize: 14,
               fontWeight: 600,
               fontFamily: "inherit"
@@ -633,7 +633,7 @@ export function ExportDesignModal({
               height: 48,
               borderRadius: 6,
               border: "none",
-              background: trimmedName && !exportingPackage ? "#2f6df6" : "#a9b8d4",
+              background: trimmedName && !exportingPackage ? "var(--status-info)" : "var(--border-emphasis)",
               color: "#fff",
               cursor: trimmedName && !exportingPackage ? "pointer" : "default",
               fontFamily: "inherit",
@@ -693,9 +693,9 @@ export function ImportPackageEntryModal({
     >
       <div
         style={{
-          background: "#fff",
+          background: "var(--background-elevated)",
           borderRadius: 10,
-          border: "1px solid #d9dfe8",
+          border: "1px solid var(--border)",
           padding: 24,
           width: 520,
           maxWidth: "100%",
@@ -709,8 +709,8 @@ export function ImportPackageEntryModal({
       >
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "#172033" }}>选择项目包入口页面</h3>
-            <p style={{ margin: "6px 0 0", fontSize: 12, color: "#667085", lineHeight: 1.5 }}>
+            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "var(--foreground)" }}>选择项目包入口页面</h3>
+            <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.5 }}>
               {stage.label || "ZIP 项目包"} · 共 {stage.fileCount ?? 0} 个文件 · {totalMb} MB
             </p>
           </div>
@@ -723,7 +723,7 @@ export function ImportPackageEntryModal({
               border: "none",
               fontSize: 20,
               cursor: "pointer",
-              color: "#667085"
+              color: "var(--muted-foreground)"
             }}
           >
             ×
@@ -751,11 +751,11 @@ export function ImportPackageEntryModal({
                   gap: 10,
                   padding: "10px 12px",
                   borderRadius: 8,
-                  border: active ? "1px solid #2f6df6" : "1px solid #e2e8f0",
-                  background: active ? "#eff6ff" : "#fff",
+                  border: active ? "1px solid var(--status-info)" : "1px solid var(--border)",
+                  background: active ? "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))" : "var(--background-elevated)",
                   cursor: "pointer",
                   fontSize: 13,
-                  color: "#172033"
+                  color: "var(--foreground)"
                 }}
               >
                 <input
@@ -777,10 +777,10 @@ export function ImportPackageEntryModal({
             style={{
               padding: "10px 12px",
               borderRadius: 8,
-              background: "#fffbeb",
-              border: "1px solid #fde68a",
+              background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
+              border: "1px solid var(--status-warning)",
               fontSize: 12,
-              color: "#92400e",
+              color: "var(--status-warning)",
               lineHeight: 1.55
             }}
           >
@@ -797,11 +797,11 @@ export function ImportPackageEntryModal({
             style={{
               height: 42,
               padding: "0 16px",
-              background: "#fff",
-              border: "1px solid #c8d0dc",
+              background: "var(--background-elevated)",
+              border: "1px solid var(--border)",
               borderRadius: 6,
               cursor: "pointer",
-              color: "#344054",
+              color: "var(--foreground)",
               fontSize: 14,
               fontWeight: 600,
               fontFamily: "inherit"
@@ -818,7 +818,7 @@ export function ImportPackageEntryModal({
               height: 42,
               borderRadius: 6,
               border: "none",
-              background: selectedEntry && !confirming ? "#2f6df6" : "#a9b8d4",
+              background: selectedEntry && !confirming ? "var(--status-info)" : "var(--border-emphasis)",
               color: "#fff",
               cursor: selectedEntry && !confirming ? "pointer" : "default",
               fontSize: 14,

@@ -69,12 +69,12 @@ function BrowserControlTag({
 }): React.JSX.Element {
   if (state === "restart-required") {
     return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 dark:border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
         <Check className="size-3" />
         内置浏览器已帮你开启，需重启
         <button
           type="button"
-          className="ml-0.5 inline-flex items-center gap-1 rounded-full bg-amber-600 px-2 py-0.5 text-white hover:bg-amber-700 disabled:opacity-60"
+          className="ml-0.5 inline-flex items-center gap-1 rounded-full bg-amber-600 px-2 py-0.5 text-primary-foreground hover:bg-amber-700 disabled:opacity-60"
           disabled={restarting}
           onClick={onRestart}
         >
@@ -91,11 +91,11 @@ function BrowserControlTag({
 
   if (state === "disabled" || state === "error") {
     return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 dark:border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
         {state === "error" ? "内置浏览器开启失败" : "内置浏览器未开启"}
         <button
           type="button"
-          className="ml-0.5 inline-flex items-center gap-1 rounded-full bg-amber-600 px-2 py-0.5 text-white hover:bg-amber-700 disabled:opacity-60"
+          className="ml-0.5 inline-flex items-center gap-1 rounded-full bg-amber-600 px-2 py-0.5 text-primary-foreground hover:bg-amber-700 disabled:opacity-60"
           disabled={restarting}
           onClick={onEnableAndRestart}
         >
@@ -115,7 +115,7 @@ function BrowserControlTag({
       className={cn(
         "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium",
         state === "enabled"
-          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+          ? "border-emerald-200 dark:border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
           : "border-border bg-muted/40 text-muted-foreground"
       )}
     >
@@ -531,7 +531,7 @@ export function NewRequirementDialog({
                 disabled={saving}
               />
 
-              <div className="inline-flex w-fit rounded-lg bg-[#f3ede6] p-1">
+              <div className="inline-flex w-fit rounded-lg bg-background-interactive p-1">
                 {[
                   { id: "file" as const, label: "文件", icon: Upload },
                   { id: "text" as const, label: "文本", icon: ArrowRight },
@@ -546,7 +546,7 @@ export function NewRequirementDialog({
                       className={cn(
                         "flex h-8 items-center gap-1.5 rounded px-3 text-sm font-semibold transition-colors",
                         source === item.id
-                          ? "bg-white text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
+                          ? "bg-background-elevated text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
                           : "text-muted-foreground hover:text-foreground"
                       )}
                     >
@@ -572,8 +572,8 @@ export function NewRequirementDialog({
                       仅支持 .docx 格式 · 请将旧版 .doc 文件另存为 .docx 后上传
                     </span>
                     {file ? (
-                      <span className="mt-3 flex w-full items-center gap-2 rounded-lg border border-border bg-[#fbf8f4] px-3 py-2 text-left">
-                        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-[#f8f0df] text-[#8f6a2a]">
+                      <span className="mt-3 flex w-full items-center gap-2 rounded-lg border border-border bg-background-secondary px-3 py-2 text-left">
+                        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-300">
                           <FileText className="size-3.5" />
                         </span>
                         <span className="min-w-0 flex-1">
@@ -589,7 +589,7 @@ export function NewRequirementDialog({
                   </RequirementFileDropzone>
                 </div>
               ) : source === "link" ? (
-                <div className="rounded-xl border-[1.5px] border-border bg-[#fdfbf7] p-5">
+                <div className="rounded-xl border-[1.5px] border-border bg-background-secondary p-5">
                   <div className="mb-2 flex flex-wrap items-center gap-2">
                     <label
                       className="text-sm font-semibold text-foreground"
@@ -606,7 +606,7 @@ export function NewRequirementDialog({
                       value={url}
                       onChange={(event) => setUrl(event.target.value)}
                       placeholder="https://docs.example.com/prd/..."
-                      className="h-10 bg-white pl-9"
+                      className="h-10 bg-background-elevated pl-9"
                     />
                   </div>
                   <p className="mt-3 text-sm leading-5 text-muted-foreground">
@@ -626,7 +626,7 @@ export function NewRequirementDialog({
                     value={initialDescription}
                     onChange={(event) => setInitialDescription(event.target.value)}
                     placeholder="例如：为柜员增加批量导入客户资料的能力，并在失败时展示原因。"
-                    className="min-h-32 w-full resize-y rounded-md border border-input bg-white px-3 py-2 text-sm shadow-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    className="min-h-32 w-full resize-y rounded-md border border-input bg-background-elevated px-3 py-2 text-sm shadow-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     disabled={saving}
                   />
                   <p className="mt-3 text-sm leading-5 text-muted-foreground">
@@ -634,7 +634,7 @@ export function NewRequirementDialog({
                   </p>
                 </div>
               )}
-              <div className="rounded-xl border-[1.5px] border-border bg-[#fdfbf7] p-5">
+              <div className="rounded-xl border-[1.5px] border-border bg-background-secondary p-5">
                 <label
                   className="mb-2 block text-sm font-semibold text-foreground"
                   htmlFor="requirement-title"
@@ -650,7 +650,7 @@ export function NewRequirementDialog({
                       ? "上传文件后会自动回填，也可手动输入"
                       : "例如：支付流程优化需求"
                   }
-                  className="h-10 bg-white"
+                  className="h-10 bg-background-elevated"
                   disabled={saving}
                 />
                 <p className="mt-3 text-sm leading-5 text-muted-foreground">
@@ -685,7 +685,7 @@ export function NewRequirementDialog({
                 onUrlsChange={setBackgroundUrls}
               />
               <div className="space-y-4">
-                <section className="rounded-xl border-[1.5px] border-border bg-[#fdfbf7] p-4">
+                <section className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4">
                   <div className="mb-3 flex items-center gap-2">
                     <BadgeCheck className="size-4 text-primary" />
                     <h3 className="text-sm font-semibold text-foreground">已绑定专家</h3>
@@ -698,7 +698,7 @@ export function NewRequirementDialog({
                     return (
                       <div
                         key={expert.id}
-                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-white px-2.5 py-2 text-sm font-semibold text-foreground"
+                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-background-elevated px-2.5 py-2 text-sm font-semibold text-foreground"
                       >
                         <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
                           <Icon className="size-3.5" />
@@ -711,7 +711,7 @@ export function NewRequirementDialog({
                     )
                   })}
                 </section>
-                <section className="rounded-xl border-[1.5px] border-border bg-[#fdfbf7] p-4">
+                <section className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4">
                   <div className="mb-3 flex items-center gap-2">
                     <Sparkles className="size-4 text-primary" />
                     <h3 className="text-sm font-semibold text-foreground">已绑定技能</h3>
@@ -725,7 +725,7 @@ export function NewRequirementDialog({
                     return (
                       <div
                         key={skill.id}
-                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-white px-2.5 py-2 text-sm font-semibold text-foreground"
+                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-background-elevated px-2.5 py-2 text-sm font-semibold text-foreground"
                       >
                         <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
                           <Icon className="size-3.5" />
@@ -754,7 +754,7 @@ export function NewRequirementDialog({
             </div>
           </div>
         </div>
-        <DialogFooter className="border-t border-border bg-[#fbf8f4] px-6 py-3">
+        <DialogFooter className="border-t border-border bg-background-secondary px-6 py-3">
           <span className="mr-auto text-[12px] text-muted-foreground">
             {source === "file"
               ? "草稿与后续 PRD 会归档到已选需求工作目录"

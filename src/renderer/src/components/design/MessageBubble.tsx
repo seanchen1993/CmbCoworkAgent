@@ -239,14 +239,14 @@ function DesignExecutionPanel({
           gap: 6,
           marginBottom: calls.length > 0 ? 7 : 0,
         }}>
-          <span style={{ fontSize: 12, fontWeight: 700, color: "#6b6259" }}>技能</span>
+          <span style={{ fontSize: 12, fontWeight: 700, color: "var(--muted-foreground)" }}>技能</span>
           {selectedSkills.map((skill) => (
             <span key={skill.name} style={{
               padding: "3px 8px",
               borderRadius: 999,
-              background: skill.status === "error" ? "#fee2e2" : skill.status === "success" ? "#dcfce7" : "#eff0fb",
-              color: skill.status === "error" ? "#991b1b" : skill.status === "success" ? "#166534" : "#3a3a8a",
-              border: `1px solid ${skill.status === "error" ? "#fecaca" : skill.status === "success" ? "#bbf7d0" : "#c7c9ef"}`,
+              background: `color-mix(in srgb, ${skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)"} 15%, var(--background-elevated))`,
+              color: skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)",
+              border: `1px solid ${skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)"}`,
               fontSize: 11,
               fontWeight: 700,
             }}>
@@ -263,8 +263,8 @@ function DesignExecutionPanel({
               border: "none", cursor: "pointer",
               padding: "5px 10px",
               borderRadius: 8,
-              background: "#f4f3ef",
-              color: "#8a8a8a",
+              background: "var(--background-interactive)",
+              color: "var(--muted-foreground)",
               fontSize: 11,
               fontWeight: 600,
               textAlign: "center",
@@ -288,10 +288,10 @@ function DesignExecutionPanel({
                   padding: "7px 10px",
                   borderRadius: 8,
                   border: `1px solid ${
-                    status === "error" ? "#f2c7c7" : status === "success" ? "#cbe4d2" : "#ded8c8"
+                    status === "error" ? "var(--status-critical)" : status === "success" ? "var(--status-nominal)" : "var(--status-warning)"
                   }`,
-                  background: status === "error" ? "#fff1f1" : status === "success" ? "#f1fbf4" : "#fffaf0",
-                  color: status === "error" ? "#9b1c1c" : status === "success" ? "#236238" : "#7a5a12",
+                  background: `color-mix(in srgb, ${status === "error" ? "var(--status-critical)" : status === "success" ? "var(--status-nominal)" : "var(--status-warning)"} 10%, var(--background-elevated))`,
+                  color: status === "error" ? "var(--status-critical)" : status === "success" ? "var(--status-nominal)" : "var(--status-warning)",
                   fontSize: 12,
                   lineHeight: 1.5,
                 }}>
@@ -311,7 +311,7 @@ function DesignExecutionPanel({
               return (
                 <div key={getEventKey(event, index)} style={{
                   padding: "6px 2px 7px 24px",
-                  color: "#4b5563",
+                  color: "var(--muted-foreground)",
                   fontSize: 13,
                   lineHeight: 1.6,
                   whiteSpace: "pre-wrap",
@@ -344,9 +344,9 @@ function DesignExecutionPanel({
             return (
               <div key={key} style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                 <div style={{
-                  border: "1px solid #e2e0da",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
-                  background: "#ffffff",
+                  background: "var(--background-elevated)",
                   overflow: "hidden",
                   boxShadow: "0 1px 2px rgba(0,0,0,0.03)",
                 }}>
@@ -367,11 +367,11 @@ function DesignExecutionPanel({
                     }}
                   >
                     {isOpen ? (
-                      <ChevronDown size={15} color="#8a8a8a" style={{ flexShrink: 0 }} />
+                      <ChevronDown size={15} color="var(--muted-foreground)" style={{ flexShrink: 0 }} />
                     ) : (
-                      <ChevronRight size={15} color="#8a8a8a" style={{ flexShrink: 0 }} />
+                      <ChevronRight size={15} color="var(--muted-foreground)" style={{ flexShrink: 0 }} />
                     )}
-                    <Wrench size={15} color="#2563eb" style={{ flexShrink: 0 }} />
+                    <Wrench size={15} color="var(--status-info)" style={{ flexShrink: 0 }} />
                     <span style={{
                       minWidth: 0,
                       flex: 1,
@@ -380,7 +380,7 @@ function DesignExecutionPanel({
                       whiteSpace: "nowrap",
                       fontSize: 13,
                       fontWeight: 650,
-                      color: "#2f3437",
+                      color: "var(--foreground)",
                     }}>
                       {getDesignToolLabel(call.name || "tool")}{param ? `: ${param}` : ""}
                     </span>
@@ -394,12 +394,12 @@ function DesignExecutionPanel({
                           width: 26,
                           height: 24,
                           borderRadius: 7,
-                          border: "1px solid #e8e6e0",
-                          background: "#f8f7f4",
+                          border: "1px solid var(--border)",
+                          background: "var(--background-secondary)",
                           flexShrink: 0,
                         }}
                       >
-                        <Eye size={13} color="#777" />
+                        <Eye size={13} color="var(--muted-foreground)" />
                       </span>
                     )}
                     <span style={{
@@ -408,9 +408,9 @@ function DesignExecutionPanel({
                       fontSize: 11,
                       fontWeight: 800,
                       letterSpacing: 0,
-                      color: status === "success" ? "#047857" : status === "error" ? "#b91c1c" : "#7c5b12",
-                      background: status === "success" ? "#d1fae5" : status === "error" ? "#fee2e2" : "#fef3c7",
-                      border: `1px solid ${status === "success" ? "#a7f3d0" : status === "error" ? "#fecaca" : "#fde68a"}`,
+                      color: status === "success" ? "var(--status-nominal)" : status === "error" ? "var(--status-critical)" : "var(--status-warning)",
+                      background: status === "success" ? "color-mix(in srgb, var(--status-nominal) 15%, var(--background-elevated))" : status === "error" ? "color-mix(in srgb, var(--status-critical) 15%, var(--background-elevated))" : "color-mix(in srgb, var(--status-warning) 15%, var(--background-elevated))",
+                      border: `1px solid ${status === "success" ? "var(--status-nominal)" : status === "error" ? "var(--status-critical)" : "var(--status-warning)"}`,
                       flexShrink: 0,
                     }}>
                       {status === "success" ? "OK" : status === "error" ? "ERROR" : isStreaming ? "RUNNING" : "WAITING"}
@@ -418,14 +418,14 @@ function DesignExecutionPanel({
                   </button>
 
                   {isOpen && (
-                    <div style={{ borderTop: "1px solid #f0eee8", padding: "8px 10px", background: "#fbfaf7" }}>
+                    <div style={{ borderTop: "1px solid var(--border)", padding: "8px 10px", background: "var(--background-secondary)" }}>
                       <pre style={{
                         margin: 0,
                         maxHeight: 180,
                         overflow: "auto",
                         fontSize: 11,
                         lineHeight: 1.5,
-                        color: "#4b5563",
+                        color: "var(--muted-foreground)",
                         whiteSpace: "pre-wrap",
                         wordBreak: "break-word",
                         fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
@@ -437,7 +437,7 @@ function DesignExecutionPanel({
                 </div>
                 <div style={{
                   padding: "0 2px 1px 24px",
-                  color: "#4b5563",
+                  color: "var(--muted-foreground)",
                   fontSize: 13,
                   lineHeight: 1.6,
                   whiteSpace: "pre-wrap",
@@ -455,9 +455,9 @@ function DesignExecutionPanel({
               gap: 8,
               padding: "7px 10px",
               borderRadius: 8,
-              border: "1px solid #ded8c8",
-              background: "#fffaf0",
-              color: "#7a5a12",
+              border: "1px solid var(--status-warning)",
+              background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
+              color: "var(--status-warning)",
               fontSize: 12,
               lineHeight: 1.5,
             }}>
@@ -488,9 +488,9 @@ function DesignModelRetryNotice({ retry }: { retry: DesignModelRetryState }) {
       marginBottom: 8,
       padding: "7px 9px",
       borderRadius: 9,
-      background: "#fff7ed",
-      border: "1px solid #fed7aa",
-      color: "#9a3412",
+      background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
+      border: "1px solid var(--status-warning)",
+      color: "var(--status-warning)",
       fontSize: 12,
       lineHeight: 1.45,
     }}>
@@ -532,8 +532,8 @@ export const MessageBubble = memo(function MessageBubble({
     return (
       <div style={{ margin: "6px 0 10px" }}>
         <DesignReasoning id={`design-message:${message.id}`} reasoning={message.reasoning} />
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 14px", background: "rgba(204,120,92,0.08)", border: "1px solid rgba(204,120,92,0.25)", borderRadius: 20, fontSize: 13, color: "#cc785c", fontWeight: 500 }}>
-          <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#cc785c", flexShrink: 0 }} />
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 14px", background: "color-mix(in srgb, var(--primary) 8%, transparent)", border: "1px solid color-mix(in srgb, var(--primary) 25%, transparent)", borderRadius: 20, fontSize: 13, color: "var(--primary)", fontWeight: 500 }}>
+          <span style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }} />
           {message.content}
         </div>
       </div>
@@ -550,7 +550,7 @@ export const MessageBubble = memo(function MessageBubble({
         <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
           <img
             src={message.imageUrl}
-            style={{ maxHeight: 120, maxWidth: "70%", borderRadius: 10, objectFit: "cover", border: "1px solid #e8e6e0" }}
+            style={{ maxHeight: 120, maxWidth: "70%", borderRadius: 10, objectFit: "cover", border: "1px solid var(--border)" }}
             alt="截图参考"
           />
         </div>
@@ -558,15 +558,15 @@ export const MessageBubble = memo(function MessageBubble({
       {!isUser && <DesignExecutionPanel events={message.executionEvents} isStreaming={message.isStreaming && !hasLiveOutput} />}
       {shouldRenderBubble && (
         <div style={{ display: "flex", justifyContent: isUser ? "flex-end" : "flex-start" }}>
-          <div style={{ maxWidth: "85%", padding: "9px 13px", borderRadius: isUser ? "16px 16px 4px 16px" : "16px 16px 16px 4px", background: isUser ? "#1a1a1a" : "#f4f3ef", color: isUser ? "#fff" : "#1a1a1a", fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+          <div style={{ maxWidth: "85%", padding: "9px 13px", borderRadius: isUser ? "16px 16px 4px 16px" : "16px 16px 16px 4px", background: isUser ? "color-mix(in srgb, var(--primary) 10%, var(--background-elevated))" : "var(--background-secondary)", color: "var(--foreground)", fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
           {isUser && message.attachments && message.attachments.length > 0 && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginBottom: message.content ? 8 : 0 }}>
               {message.attachments.map((att, i) => (
                 <div key={i} style={{
                   display: "inline-flex", alignItems: "center", gap: 5,
                   padding: "3px 9px", borderRadius: 7,
-                  background: "rgba(255,255,255,0.12)", border: "1px solid rgba(255,255,255,0.18)",
-                  fontSize: 11, color: "rgba(255,255,255,0.92)", fontWeight: 500,
+                  background: "color-mix(in srgb, var(--primary) 10%, var(--background-elevated))", border: "1px solid var(--border)",
+                  fontSize: 11, color: "var(--foreground)", fontWeight: 500,
                   maxWidth: 220, overflow: "hidden",
                 }}>
                   <span style={{ flexShrink: 0 }}>{att.kind === "code" ? "🗂️" : att.kind === "link" ? "🌐" : "📎"}</span>
@@ -592,8 +592,8 @@ export const MessageBubble = memo(function MessageBubble({
           <span style={{
             display: "inline-flex", alignItems: "center", gap: 4,
             padding: "2px 9px", borderRadius: 999,
-            background: "#eff0fb", border: "1px solid #c7c9ef",
-            color: "#3a3a8a", fontSize: 11, fontWeight: 600,
+            background: "color-mix(in srgb, var(--status-info) 12%, var(--background-elevated))", border: "1px solid color-mix(in srgb, var(--status-info) 35%, var(--border))",
+            color: "var(--status-info)", fontSize: 11, fontWeight: 600,
           }}>
             <span style={{ fontSize: 12 }}>⚡</span>
             {message.skillName}
@@ -603,7 +603,7 @@ export const MessageBubble = memo(function MessageBubble({
       {isUser && message.tags && message.tags.length > 0 && (
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
           {message.tags.map((tag, i) => (
-            <span key={i} style={{ padding: "2px 10px", background: "rgba(204,120,92,0.1)", color: "#cc785c", borderRadius: 999, fontSize: 11, fontWeight: 500, border: "1px solid rgba(204,120,92,0.2)" }}>
+            <span key={i} style={{ padding: "2px 10px", background: "color-mix(in srgb, var(--primary) 10%, transparent)", color: "var(--primary)", borderRadius: 999, fontSize: 11, fontWeight: 500, border: "1px solid color-mix(in srgb, var(--primary) 20%, transparent)" }}>
               {tag}
             </span>
           ))}

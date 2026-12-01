@@ -101,7 +101,7 @@ export const RequirementBackgroundMaterialsField = forwardRef<
   useImperativeHandle(ref, () => ({ getUrlsForSubmit: commitUrlDraft }), [commitUrlDraft])
 
   return (
-    <div className="rounded-xl border border-border bg-white p-4">
+    <div className="rounded-xl border border-border bg-background-elevated p-4">
       <div>
         <div className="text-sm font-semibold text-foreground">需求背景补充材料</div>
         <div className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -148,7 +148,7 @@ export const RequirementBackgroundMaterialsField = forwardRef<
                   }}
                   placeholder="https://..."
                   aria-label="线上背景资料链接"
-                  className="h-9 bg-white pl-9"
+                  className="h-9 bg-background-elevated pl-9"
                   disabled={disabled}
                 />
               </div>
@@ -177,7 +177,7 @@ export const RequirementBackgroundMaterialsField = forwardRef<
               <span className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="min-w-0 truncate text-xs text-foreground">{file.name}</span>
                 {isImageFileName(file.name) ? (
-                  <span className="shrink-0 rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700">
+                  <span className="shrink-0 rounded-full border border-violet-200 dark:border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:text-violet-300">
                     需多模态模型识别
                   </span>
                 ) : null}

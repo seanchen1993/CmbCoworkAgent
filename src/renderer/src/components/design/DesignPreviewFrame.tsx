@@ -347,7 +347,7 @@ function AssetDesignPreviewContext({
             bottom: 16,
             padding: 12,
             background: "white",
-            border: "1px solid #ddd",
+            border: "1px solid var(--border)",
             borderRadius: 8
           }}
         >
@@ -631,7 +631,7 @@ function DesignPreviewContext({
             bottom: 16,
             padding: 12,
             background: "white",
-            border: "1px solid #ddd",
+            border: "1px solid var(--border)",
             borderRadius: 8
           }}
         >

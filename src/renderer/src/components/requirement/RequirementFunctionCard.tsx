@@ -54,7 +54,7 @@ export function RequirementPrototypeMenu({
                 disabled={disabled}
                 aria-label="更改原型设计选项"
                 className={cn(
-                  "inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-white/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 disabled:cursor-not-allowed disabled:opacity-50",
+                  "inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background-elevated/90 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 disabled:cursor-not-allowed disabled:opacity-50",
                   className
                 )}
               >
@@ -132,7 +132,7 @@ export function RequirementPrototypeAction({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 gap-1 rounded-md border-border/80 bg-white/90 px-2.5 text-[11px] text-muted-foreground shadow-none"
+                  className="h-7 gap-1 rounded-md border-border/80 bg-background-elevated/90 px-2.5 text-[11px] text-muted-foreground shadow-none"
                   disabled={disabled}
                   onClick={() => onChange("0")}
                 >
@@ -152,14 +152,7 @@ export function RequirementPrototypeAction({
 
   const needsDesign = needDesign === "1"
   return (
-    <div
-      className={cn(
-        "relative flex h-full min-h-[88px] w-full items-center justify-center overflow-hidden px-3 py-2",
-        needsDesign
-          ? "bg-gradient-to-br from-primary/5 via-white to-status-info/10"
-          : "bg-gradient-to-br from-status-nominal/5 via-white to-emerald-50/80"
-      )}
-    >
+    <div className="relative flex h-full min-h-[88px] w-full items-center justify-center overflow-hidden bg-background-elevated px-3 py-2">
       <RequirementPrototypeMenu
         needDesign={needDesign}
         disabled={disabled}
@@ -220,7 +213,7 @@ export function RequirementFunctionCard({
       role={onOpenDetails ? "button" : undefined}
       tabIndex={onOpenDetails ? 0 : undefined}
       className={cn(
-        "overflow-hidden rounded-xl border border-border/80 bg-white transition-colors duration-200",
+        "overflow-hidden rounded-xl border border-border/80 bg-background-elevated transition-colors duration-200",
         onOpenDetails &&
           "cursor-pointer hover:border-primary/70 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
       )}
@@ -299,7 +292,7 @@ export function RequirementFunctionCard({
           </div>
         </div>
         {actions ? (
-          <div className="relative flex w-[208px] shrink-0 self-stretch items-center justify-center overflow-hidden border-l border-border/70 bg-slate-50/70 shadow-[-8px_0_16px_-12px_rgba(15,23,42,0.45)]">
+          <div className="relative flex w-[208px] shrink-0 self-stretch items-center justify-center overflow-hidden border-l border-border/70 bg-background-elevated">
             {actions}
           </div>
         ) : null}

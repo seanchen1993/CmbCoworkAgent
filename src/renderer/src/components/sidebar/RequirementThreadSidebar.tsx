@@ -455,7 +455,7 @@ export function RequirementThreadSidebar({
 
   return (
     <aside className="flex min-h-0 flex-1 flex-col overflow-hidden bg-sidebar">
-      <div className="flex h-[37px] shrink-0 items-center gap-1 border-b border-border/80 bg-[#fffdf9] px-2">
+      <div className="flex h-[37px] shrink-0 items-center gap-1 border-b border-border/80 bg-sidebar px-2">
         <IconPopoverButton
           icon={<ArrowLeft className="size-4" />}
           popoverContent="返回需求历史列表"

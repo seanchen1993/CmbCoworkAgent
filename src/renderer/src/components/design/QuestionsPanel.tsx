@@ -53,7 +53,7 @@ export function QuestionsPanel({
     return (
       <div style={{ ...S.canvasEmpty, flexDirection: "column", gap: 12 }}>
         <PulsingDot />
-        <span style={{ fontSize: 14, color: "#8a8a8a" }}>正在生成问题...</span>
+        <span style={{ fontSize: 14, color: "var(--muted-foreground)" }}>正在生成问题...</span>
       </div>
     )
   }
@@ -61,10 +61,10 @@ export function QuestionsPanel({
   if (questions.length === 0) {
     return (
       <div style={{ ...S.canvasEmpty, flexDirection: "column", gap: 12 }}>
-        <span style={{ fontSize: 14, color: "#8a8a8a" }}>没有生成可用的问题，可以跳过并直接生成。</span>
+        <span style={{ fontSize: 14, color: "var(--muted-foreground)" }}>没有生成可用的问题，可以跳过并直接生成。</span>
         <button
           onClick={onSkip}
-          style={{ ...S.continueBtn, background: "#1a1a1a", color: "#ffffff" }}
+          style={{ ...S.continueBtn, background: "var(--foreground)", color: "var(--background)" }}
         >
           跳过并生成
         </button>
@@ -91,12 +91,12 @@ export function QuestionsPanel({
               <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
                 <label id={labelId} htmlFor={inputId} style={S.questionLabel}>{q.label}</label>
                 {q.type === "chips" && q.multi && options.length > 0 && (
-                  <span style={{ fontSize: 11, color: "#8a8a8a", background: "#f0efeb", padding: "2px 7px", borderRadius: 999, fontWeight: 500 }}>
+                  <span style={{ fontSize: 11, color: "var(--muted-foreground)", background: "var(--background-secondary)", padding: "2px 7px", borderRadius: 999, fontWeight: 500 }}>
                     可多选
                   </span>
                 )}
                 {answered && (
-                  <span style={{ fontSize: 11, color: "#4ade80", marginLeft: "auto" }}>✓</span>
+                  <span style={{ fontSize: 11, color: "var(--status-nominal)", marginLeft: "auto" }}>✓</span>
                 )}
               </div>
               {q.hint && <p style={S.questionHint}>{q.hint}</p>}
@@ -114,8 +114,8 @@ export function QuestionsPanel({
                           textAlign: "left",
                           padding: 12,
                           borderRadius: 10,
-                          border: selected ? "1px solid #1a1a1a" : "1px solid #d4d2cc",
-                          background: selected ? "#fffdf8" : "#ffffff",
+                          border: selected ? "1px solid var(--foreground)" : "1px solid var(--border)",
+                          background: selected ? "var(--background-elevated)" : "var(--background-elevated)",
                           boxShadow: selected ? "0 4px 18px rgba(0,0,0,0.10)" : "none",
                           cursor: "pointer",
                           fontFamily: "inherit",
@@ -132,12 +132,12 @@ export function QuestionsPanel({
                             }} />
                           ))}
                         </div>
-                        <div style={{ fontFamily: card?.displayFont, fontSize: 15, fontWeight: 700, color: "#1a1a1a", marginBottom: 4 }}>
+                        <div style={{ fontFamily: card?.displayFont, fontSize: 15, fontWeight: 700, color: "var(--foreground)", marginBottom: 4 }}>
                           {card?.label ?? q.optionLabels?.[opt] ?? opt}
                         </div>
-                        {card?.mood && <div style={{ fontSize: 12, color: "#6a6a6a", lineHeight: 1.45 }}>{card.mood}</div>}
+                        {card?.mood && <div style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.45 }}>{card.mood}</div>}
                         {card?.references && card.references.length > 0 && (
-                          <div style={{ fontSize: 10, color: "#9a9a9a", marginTop: 8 }}>
+                          <div style={{ fontSize: 10, color: "var(--muted-foreground)", marginTop: 8 }}>
                             {card.references.slice(0, 4).join(" · ")}
                           </div>
                         )}
@@ -155,9 +155,9 @@ export function QuestionsPanel({
                         onClick={() => toggleChip(q.id, opt, q.multi ?? false)}
                         style={{
                           ...S.chip,
-                          background: selected ? "#1a1a1a" : "#ffffff",
-                          color: selected ? "#ffffff" : "#1a1a1a",
-                          border: selected ? "1px solid #1a1a1a" : "1px solid #d4d2cc",
+                          background: selected ? "var(--foreground)" : "var(--background-elevated)",
+                          color: selected ? "var(--background)" : "var(--foreground)",
+                          border: selected ? "1px solid var(--foreground)" : "1px solid var(--border)",
                           paddingLeft: q.multi && selected ? 10 : undefined,
                         }}
                       >
@@ -190,14 +190,14 @@ export function QuestionsPanel({
           )
         })}
         {isLoading && (
-          <div role="status" style={{ display: "flex", alignItems: "center", gap: 8, color: "#8a8a8a", fontSize: 13 }}>
+          <div role="status" style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--muted-foreground)", fontSize: 13 }}>
             <PulsingDot /> 正在补充问题，可以先填写已显示的问题
           </div>
         )}
       </div>
 
       <div style={S.questionsFooter}>
-        <span style={{ fontSize: 13, color: "#8a8a8a" }}>
+        <span style={{ fontSize: 13, color: "var(--muted-foreground)" }}>
           {isLoading ? `已回答 ${answeredCount} 题，正在补充问题` : allAnswered
             ? "可以生成"
             : `已回答 ${answeredCount} / ${questions.length}`}
@@ -207,7 +207,7 @@ export function QuestionsPanel({
           disabled={isLoading || !allAnswered}
           style={{
             ...S.continueBtn,
-            background: !isLoading && allAnswered ? "#1a1a1a" : "#d4d2cc",
+            background: !isLoading && allAnswered ? "var(--foreground)" : "var(--border)",
             cursor: !isLoading && allAnswered ? "pointer" : "default",
           }}
         >

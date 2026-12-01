@@ -47,24 +47,24 @@ const personas: Array<{
     title: "业务人员",
     description: "从 0 到 1 梳理并创建新的业务需求",
     image: businessRoleImage,
-    featureColorLight: "rgba(255, 224, 177, 0.82)",
-    tagClassName: "bg-[#ef941e] text-white shadow-[0_5px_12px_-6px_rgba(239,148,30,0.9)]"
+    featureColorLight: "var(--status-warning)",
+    tagClassName: "bg-status-warning text-primary-foreground shadow-sm"
   },
   {
     value: "development",
     title: "开发人员",
     description: "创建技术需求，原型设计，代码开发",
     image: developerRoleImage,
-    featureColorLight: "rgba(190, 224, 255, 0.82)",
-    tagClassName: "bg-[#3495ed] text-white shadow-[0_5px_12px_-6px_rgba(52,149,237,0.9)]"
+    featureColorLight: "var(--status-info)",
+    tagClassName: "bg-status-info text-primary-foreground shadow-sm"
   },
   {
     value: "design",
     title: "设计人员",
     description: "基于已有特性 需求澄清，UI设计",
     image: designerRoleImage,
-    featureColorLight: "rgba(222, 202, 255, 0.82)",
-    tagClassName: "bg-[#8547ef] text-white shadow-[0_5px_12px_-6px_rgba(133,71,239,0.9)]"
+    featureColorLight: "var(--primary)",
+    tagClassName: "bg-primary text-primary-foreground shadow-sm"
   }
 ]
 
@@ -208,7 +208,7 @@ export function RequirementQuickStartDialog({
                     "--feature-color-light": item.featureColorLight,
                     animationDelay: `${index * 70}ms`,
                     background:
-                      "radial-gradient(circle at 50% 30%, var(--feature-color-light) 0%, transparent 70%)"
+                      "radial-gradient(circle at 50% 30%, color-mix(in srgb, var(--feature-color-light) 35%, var(--background-elevated)) 0%, var(--background-elevated) 70%)"
                   } as React.CSSProperties & { "--feature-color-light": string }
                   return (
                     <button
@@ -219,10 +219,10 @@ export function RequirementQuickStartDialog({
                       className={cn(
                         "group relative h-[410px] overflow-hidden rounded-[24px] border p-6 text-left shadow-[0_3px_10px_rgba(15,23,42,0.08)]",
                         "transition-all duration-300 ease-out hover:-translate-y-2 hover:scale-[1.015] hover:shadow-[0_22px_45px_-18px_rgba(15,23,42,0.28)]",
-                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c48654]/50 focus-visible:ring-offset-2",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2",
                         selected
-                          ? "-translate-y-1 border-[#c48654] ring-2 ring-[#c48654]/20"
-                          : "border-[#dedede] hover:border-[#c7c7c7]"
+                          ? "-translate-y-1 border-primary ring-2 ring-primary/20"
+                          : "border-border hover:border-primary/50"
                       )}
                       style={cardStyle}
                     >
@@ -231,8 +231,8 @@ export function RequirementQuickStartDialog({
                           className={cn(
                             "flex size-6 items-center justify-center rounded-full border transition-all duration-200",
                             selected
-                              ? "scale-100 border-[#c48654] bg-[#c48654] text-white"
-                              : "scale-90 border-border bg-background text-transparent group-hover:scale-100 group-hover:border-[#d9b18e]"
+                              ? "scale-100 border-primary bg-primary text-primary-foreground"
+                              : "scale-90 border-border bg-background text-transparent group-hover:scale-100 group-hover:border-primary/60"
                           )}
                         >
                           <Check className="size-3.5" strokeWidth={3} />
@@ -247,7 +247,7 @@ export function RequirementQuickStartDialog({
                         />
                       </span>
 
-                      <span className="absolute inset-x-6 bottom-6 rounded-[18px] border border-black/10 bg-white/95 p-5 shadow-sm backdrop-blur-sm transition-transform duration-300 group-hover:-translate-y-1">
+                      <span className="absolute inset-x-6 bottom-6 rounded-[18px] border border-border/70 bg-background-elevated/95 p-5 shadow-sm backdrop-blur-sm transition-transform duration-300 group-hover:-translate-y-1">
                         <span
                           className={cn(
                             "inline-flex rounded-full px-4 py-1.5 text-sm font-bold tracking-wide transition-transform duration-300 group-hover:scale-105",
@@ -256,10 +256,10 @@ export function RequirementQuickStartDialog({
                         >
                           {item.title}
                         </span>
-                        <span className="mt-3 block text-base font-semibold leading-6 text-[#171717]">
+                        <span className="mt-3 block text-base font-semibold leading-6 text-foreground">
                           {item.description}
                         </span>
-                        <span className="mt-3 flex items-center gap-1 text-xs font-medium text-[#737373] opacity-0 transition-all duration-300 group-hover:translate-x-1 group-hover:opacity-100">
+                        <span className="mt-3 flex items-center gap-1 text-xs font-medium text-muted-foreground opacity-0 transition-all duration-300 group-hover:translate-x-1 group-hover:opacity-100">
                           选择此角色 <ArrowRight className="size-3.5" />
                         </span>
                       </span>
@@ -273,7 +273,7 @@ export function RequirementQuickStartDialog({
                   <button
                     type="button"
                     onClick={() => changeOpen(false)}
-                    className="min-w-28 rounded-xl border border-border bg-background px-6 py-3 text-sm font-semibold text-muted-foreground transition-all duration-200 hover:-translate-y-0.5 hover:border-[#d9b18e] hover:bg-[#fdf8f3] hover:text-[#a96736]"
+                    className="min-w-28 rounded-xl border border-border bg-background px-6 py-3 text-sm font-semibold text-muted-foreground transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/60 hover:bg-primary/5 hover:text-primary"
                   >
                     关闭
                   </button>
@@ -281,7 +281,7 @@ export function RequirementQuickStartDialog({
                     type="button"
                     disabled={!persona}
                     onClick={continueWithPersona}
-                    className="group flex min-w-40 items-center justify-center gap-2 rounded-xl bg-[#c48654] px-7 py-3 text-sm font-semibold text-white shadow-[0_10px_24px_-12px_rgba(169,103,54,0.8)] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#ad7345] hover:shadow-[0_14px_28px_-12px_rgba(169,103,54,0.9)] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:translate-y-0"
+                    className="group flex min-w-40 items-center justify-center gap-2 rounded-xl bg-primary px-7 py-3 text-sm font-semibold text-primary-foreground shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:bg-primary/90 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:translate-y-0"
                   >
                     下一步
                     <ArrowRight className="size-4 transition-transform group-hover:translate-x-0.5" />
@@ -291,7 +291,7 @@ export function RequirementQuickStartDialog({
                       type="checkbox"
                       checked={skipPersonaSelection}
                       onChange={(event) => setSkipPersonaSelection(event.target.checked)}
-                      className="size-4 rounded border-border accent-[#c48654]"
+                      className="size-4 rounded border-border accent-primary"
                     />
                     <span>下次直接使用此角色，无需展示</span>
                   </label>
@@ -309,7 +309,7 @@ export function RequirementQuickStartDialog({
         <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[520px]">
           <DialogHeader className="border-b border-border/70 px-5 pb-4 pt-5 text-left">
             <div className="flex items-center gap-2">
-              <span className="flex size-8 items-center justify-center rounded-lg bg-[#f8eee4] text-[#c48654]">
+              <span className="flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
                 <Sparkles className="size-4" />
               </span>
               <div>
@@ -339,10 +339,10 @@ export function RequirementQuickStartDialog({
                   key={item.source}
                   className={cn(
                     "group flex w-full items-center gap-3 rounded-xl border border-transparent px-3 py-3 text-left",
-                    "transition-colors hover:border-[#ead7c5] hover:bg-[#fdf8f3]"
+                    "transition-colors hover:border-primary/30 hover:bg-primary/5"
                   )}
                 >
-                  <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-[#f8eee4] text-[#c48654] transition-colors group-hover:bg-[#f4e3d3]">
+                  <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary transition-colors group-hover:bg-primary/15">
                     <Icon className="size-[18px]" strokeWidth={1.8} />
                   </span>
                   <span className="min-w-0 flex-1">
@@ -362,8 +362,8 @@ export function RequirementQuickStartDialog({
                         className={cn(
                           "rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           action.target === "development"
-                            ? "border-border bg-white text-foreground hover:border-[#c99366] hover:text-[#a96736]"
-                            : "border-[#ead7c5] bg-[#f8eee4] text-[#a96736] hover:bg-[#c99366] hover:text-white"
+                            ? "border-border bg-background-elevated text-foreground hover:border-primary hover:text-primary"
+                            : "border-primary/30 bg-primary/10 text-primary hover:bg-primary hover:text-primary-foreground"
                         )}
                       >
                         {action.label}

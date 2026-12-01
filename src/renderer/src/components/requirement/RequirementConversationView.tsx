@@ -259,7 +259,11 @@ function RequirementConversationSession({
   const currentThreadIdRef = useRef(threadId)
   currentThreadIdRef.current = threadId
   const [previewTab, setPreviewTab] = useState<PreviewTab>("source")
+  const previewTabRef = useRef(previewTab)
+  previewTabRef.current = previewTab
   const threadActions = useThreadActions(threadId)
+  const threadActionsRef = useRef(threadActions)
+  threadActionsRef.current = threadActions
   const threadWorkspacePath = useThreadStateSelector(threadId, selectWorkspacePath)
   const workspaceFiles =
     useThreadStateSelector(threadId, selectWorkspaceFiles) ?? EMPTY_WORKSPACE_FILES
@@ -281,12 +285,13 @@ function RequirementConversationSession({
   const conversationLoading = streamLoading || scheduledTaskLoading
   const autoQueuedPrdGenerationThreadIdsRef = useRef(new Set<string>())
   const conversationLoadingObservedRef = useRef(false)
+  const completionCheckThreadRef = useRef<string | null>(threadId)
   const restoredManifestThreadRef = useRef<string | null>(null)
   const manifestRequestRef = useRef(0)
   // The selected conversation renders its own validated manifest snapshot, so
   // "刷新状态" (which syncs the requirement record) must also re-read that file to
   // flip the PRD tabs without switching the conversation away and back.
-  const reloadRequirementManifestRef = useRef<(() => void) | null>(null)
+  const reloadRequirementManifestRef = useRef<(() => Promise<RequirementPrdManifest | null>) | null>(null)
   const publishRequestQueuedRef = useRef(false)
   // A requirement can own multiple conversations. Do not render a requirement-level PRD
   // cache before the selected conversation's manifest has been read and validated.
@@ -1366,6 +1371,10 @@ function RequirementConversationSession({
   ])
 
   useEffect(() => {
+    if (completionCheckThreadRef.current !== threadId) {
+      completionCheckThreadRef.current = threadId
+      conversationLoadingObservedRef.current = false
+    }
     if (conversationLoading) {
       conversationLoadingObservedRef.current = true
       return
@@ -1383,7 +1392,7 @@ function RequirementConversationSession({
     let cancelled = false
 
     const checkPrdCompletion = async (): Promise<void> => {
-      const manifest = await loadRequirementSpaceManifest()
+      const manifest = await reloadRequirementManifestRef.current?.()
       if (cancelled || !manifest || currentThreadIdRef.current !== threadId) return
       // Only consume the loading -> idle transition after the manifest for the
       // active conversation has been handled. This effect can be cleaned up by
@@ -1393,14 +1402,14 @@ function RequirementConversationSession({
       // already advanced to generated.
       conversationLoadingObservedRef.current = false
       const refreshesWorkspaceOnTabChange =
-        isRequirementPrdGenerationCompleted(manifest) && previewTab !== "prd"
+        isRequirementPrdGenerationCompleted(manifest) && previewTabRef.current !== "prd"
       if (refreshesWorkspaceOnTabChange) {
         setPreviewTab("prd")
       }
       if (!refreshesWorkspaceOnTabChange) {
         const workspaceResult = await window.api.workspace.loadFromDisk(threadId)
         if (!cancelled && workspaceResult.success) {
-          threadActions?.setWorkspaceFiles(workspaceResult.files)
+          threadActionsRef.current?.setWorkspaceFiles(workspaceResult.files)
         }
       }
       // Reset publish queue when the conversation ended without a successful publish
@@ -1420,12 +1429,9 @@ function RequirementConversationSession({
   }, [
     conversationLoading,
     hasThreadState,
-    loadRequirementSpaceManifest,
-    previewTab,
     requirement.coreFilesMissing,
     requirement.workspaceMissing,
-    threadId,
-    threadActions
+    threadId
   ])
 
   return (
@@ -1457,7 +1463,7 @@ function RequirementConversationSession({
               functionWorkspaceOpen ? "hidden" : "flex"
             )}
           >
-            <div className="flex h-[37px] shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-[#fffdf9] px-4">
+            <div className="flex h-[37px] shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-elevated px-4">
               <div className="flex min-w-0 items-center gap-2.5 text-sm font-semibold text-foreground">
                 <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                   <Bot className="size-3.5" />

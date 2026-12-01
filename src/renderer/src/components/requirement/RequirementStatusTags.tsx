@@ -51,7 +51,7 @@ function RequirementStatusTag({
           aria-label={`${label}：${active ? activeDescription : inactiveDescription}`}
           className={cn(
             "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-            active ? "bg-[#f8ede4] text-[#b97843]" : "bg-muted text-muted-foreground/60"
+            active ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground/60"
           )}
         >
           <Icon className="size-3" strokeWidth={1.8} />
@@ -72,7 +72,7 @@ function RequirementStatusTag({
           <span
             className={cn(
               "flex size-7 shrink-0 items-center justify-center rounded-full",
-              active ? "bg-[#f8ede4] text-[#b97843]" : "bg-muted text-muted-foreground"
+              active ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"
             )}
           >
             <Icon className="size-3.5" strokeWidth={1.8} />

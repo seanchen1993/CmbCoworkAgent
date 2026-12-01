@@ -1446,7 +1446,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       metadata.workspacePath = currentThreadWorkspacePath
     }
 
-    await createThread(metadata)
+    try {
+      await createThread(metadata)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "新增任务失败，请检查工作区目录")
+    }
   }
 
   const handleNewProjectThread = useCallback(
@@ -1459,6 +1463,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       }, { newWorkspaceProject })
     },
     [createThread, expandProject]
+  )
+
+  const createProjectThreadWithToast = useCallback(
+    async (project: Pick<ThreadProject, "key" | "path" | "isManagedInbox">): Promise<void> => {
+      try {
+        await handleNewProjectThread(project)
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "新增任务失败，请检查工作区目录")
+      }
+    },
+    [handleNewProjectThread]
   )
 
   const handleAddProject = async (): Promise<void> => {
@@ -1884,7 +1899,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                       toggleProject={toggleProject}
                       toggleProjectPin={toggleProjectPin}
                       renameProject={setProjectToRename}
-                      createProjectThread={handleNewProjectThread}
+                      createProjectThread={createProjectThreadWithToast}
                       openProjectDeleteDialog={openProjectDeleteDialog}
                     />
 

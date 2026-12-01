@@ -48,7 +48,7 @@ function PNumInput({
           outline: "none",
           fontSize: 12,
           fontWeight: 500,
-          color: readOnly ? "#aaa" : "#1a1a1a",
+          color: readOnly ? "var(--muted-foreground)" : "var(--foreground)",
           textAlign: "right",
           width: "60px",
           padding: 0,
@@ -56,7 +56,7 @@ function PNumInput({
           cursor: readOnly ? "default" : "text",
         }}
       />
-      {suffix && <span style={{ fontSize: 11, color: "#aaa", flexShrink: 0 }}>{suffix}</span>}
+      {suffix && <span style={{ fontSize: 11, color: "var(--muted-foreground)", flexShrink: 0 }}>{suffix}</span>}
     </div>
   )
 }
@@ -67,13 +67,13 @@ function PropLineRow({ label, children }: { label: string; children: React.React
       style={{
         display: "flex",
         alignItems: "center",
-        borderBottom: "1px solid #f0efeb",
+        borderBottom: "1px solid var(--background-secondary)",
         padding: "0 16px",
         height: 36,
         gap: 8,
       }}
     >
-      <span style={{ fontSize: 12, color: "#8a8a8a", flexShrink: 0, minWidth: 60 }}>{label}</span>
+      <span style={{ fontSize: 12, color: "var(--muted-foreground)", flexShrink: 0, minWidth: 60 }}>{label}</span>
       <div style={{ flex: 1, display: "flex", justifyContent: "flex-end", alignItems: "center" }}>
         {children}
       </div>
@@ -97,13 +97,13 @@ function PropPairRow({
     gap: 6,
   }
   return (
-    <div style={{ display: "flex", borderBottom: "1px solid #f0efeb" }}>
-      <div style={{ ...half, borderRight: "1px solid #f0efeb" }}>
-        <span style={{ fontSize: 12, color: "#8a8a8a", flexShrink: 0, minWidth: 40 }}>{left.label}</span>
+    <div style={{ display: "flex", borderBottom: "1px solid var(--background-secondary)" }}>
+      <div style={{ ...half, borderRight: "1px solid var(--background-secondary)" }}>
+        <span style={{ fontSize: 12, color: "var(--muted-foreground)", flexShrink: 0, minWidth: 40 }}>{left.label}</span>
         <div style={{ flex: 1, display: "flex", justifyContent: "flex-end" }}>{left.children}</div>
       </div>
       <div style={half}>
-        <span style={{ fontSize: 12, color: "#8a8a8a", flexShrink: 0, minWidth: 40 }}>{right.label}</span>
+        <span style={{ fontSize: 12, color: "var(--muted-foreground)", flexShrink: 0, minWidth: 40 }}>{right.label}</span>
         <div style={{ flex: 1, display: "flex", justifyContent: "flex-end" }}>{right.children}</div>
       </div>
     </div>
@@ -118,10 +118,10 @@ function PropSectionHeader({ label }: { label: string }) {
         fontSize: 10,
         fontWeight: 700,
         letterSpacing: "0.1em",
-        color: "#8a8a8a",
+        color: "var(--muted-foreground)",
         textTransform: "uppercase",
-        background: "#f8f7f5",
-        borderBottom: "1px solid #f0efeb",
+        background: "var(--background-secondary)",
+        borderBottom: "1px solid var(--background-secondary)",
       }}
     >
       {label}
@@ -149,7 +149,7 @@ function CompoundRow({
         style={{
           display: "flex",
           alignItems: "center",
-          borderBottom: "1px solid #f0efeb",
+          borderBottom: "1px solid var(--background-secondary)",
           padding: "0 16px",
           height: 36,
           gap: 8,
@@ -157,11 +157,11 @@ function CompoundRow({
           userSelect: "none",
         }}
       >
-        <span style={{ fontSize: 12, color: "#8a8a8a", flex: 1 }}>{label}</span>
-        <span style={{ fontSize: 12, color: "#1a1a1a", fontWeight: 500 }}>{summary}</span>
-        <span style={{ fontSize: 10, color: "#aaa", marginLeft: 4 }}>{expanded ? "^" : "v"}</span>
+        <span style={{ fontSize: 12, color: "var(--muted-foreground)", flex: 1 }}>{label}</span>
+        <span style={{ fontSize: 12, color: "var(--foreground)", fontWeight: 500 }}>{summary}</span>
+        <span style={{ fontSize: 10, color: "var(--muted-foreground)", marginLeft: 4 }}>{expanded ? "^" : "v"}</span>
       </div>
-      {expanded && <div style={{ background: "#f8f7f5" }}>{children}</div>}
+      {expanded && <div style={{ background: "var(--background-secondary)" }}>{children}</div>}
     </>
   )
 }
@@ -175,7 +175,7 @@ function TRBLRows({
 }) {
   return (
     <>
-      <div style={{ display: "flex", borderBottom: "1px solid #f0efeb" }}>
+      <div style={{ display: "flex", borderBottom: "1px solid var(--background-secondary)" }}>
         {(["t", "r"] as const).map((side) => (
           <div
             key={side}
@@ -185,17 +185,17 @@ function TRBLRows({
               alignItems: "center",
               padding: "0 12px",
               height: 32,
-              borderRight: side === "t" ? "1px solid #f0efeb" : "none",
+              borderRight: side === "t" ? "1px solid var(--background-secondary)" : "none",
             }}
           >
-            <span style={{ fontSize: 11, color: "#aaa", minWidth: 10 }}>{side.toUpperCase()}</span>
+            <span style={{ fontSize: 11, color: "var(--muted-foreground)", minWidth: 10 }}>{side.toUpperCase()}</span>
             <div style={{ flex: 1, display: "flex", justifyContent: "flex-end" }}>
               <PNumInput value={values[side]} suffix="px" onChange={(v) => onChange(side, v)} />
             </div>
           </div>
         ))}
       </div>
-      <div style={{ display: "flex", borderBottom: "1px solid #f0efeb" }}>
+      <div style={{ display: "flex", borderBottom: "1px solid var(--background-secondary)" }}>
         {(["b", "l"] as const).map((side) => (
           <div
             key={side}
@@ -205,10 +205,10 @@ function TRBLRows({
               alignItems: "center",
               padding: "0 12px",
               height: 32,
-              borderRight: side === "b" ? "1px solid #f0efeb" : "none",
+              borderRight: side === "b" ? "1px solid var(--background-secondary)" : "none",
             }}
           >
-            <span style={{ fontSize: 11, color: "#aaa", minWidth: 10 }}>{side.toUpperCase()}</span>
+            <span style={{ fontSize: 11, color: "var(--muted-foreground)", minWidth: 10 }}>{side.toUpperCase()}</span>
             <div style={{ flex: 1, display: "flex", justifyContent: "flex-end" }}>
               <PNumInput value={values[side]} suffix="px" onChange={(v) => onChange(side, v)} />
             </div>
@@ -253,8 +253,8 @@ export function ElementPropsPanel({
       style={{
         width: 260,
         flexShrink: 0,
-        background: "#ffffff",
-        borderLeft: "1px solid #e8e6e0",
+        background: "var(--background-elevated)",
+        borderLeft: "1px solid var(--border)",
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
@@ -265,30 +265,30 @@ export function ElementPropsPanel({
         style={{
           padding: "0 16px",
           height: 44,
-          borderBottom: "1px solid #e8e6e0",
+          borderBottom: "1px solid var(--border)",
           display: "flex",
           alignItems: "center",
           flexShrink: 0,
-          background: "#ffffff",
+          background: "var(--background-elevated)",
         }}
       >
-        <span style={{ fontSize: 12, fontWeight: 600, color: "#1a1a1a" }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--foreground)" }}>
           {selectedElement ? `<${selectedElement.tagName}>` : "Properties"}
         </span>
       </div>
 
       {!s ? (
-        <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12, padding: 24, background: "#f8f7f5" }}>
+        <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 12, padding: 24, background: "var(--background-secondary)" }}>
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" opacity={0.3}>
-            <rect x="3" y="3" width="18" height="18" rx="2" stroke="#1a1a1a" strokeWidth="1.5" />
-            <path d="M9 9l6 6M15 9l-6 6" stroke="#1a1a1a" strokeWidth="1.5" strokeLinecap="round" />
+            <rect x="3" y="3" width="18" height="18" rx="2" stroke="var(--foreground)" strokeWidth="1.5" />
+            <path d="M9 9l6 6M15 9l-6 6" stroke="var(--foreground)" strokeWidth="1.5" strokeLinecap="round" />
           </svg>
-          <p style={{ color: "#8a8a8a", fontSize: 12, textAlign: "center", lineHeight: 1.7, margin: 0 }}>
+          <p style={{ color: "var(--muted-foreground)", fontSize: 12, textAlign: "center", lineHeight: 1.7, margin: 0 }}>
             点击设计中的任意元素<br />即可查看并编辑属性
           </p>
         </div>
       ) : (
-        <div style={{ flex: 1, overflowY: "auto", background: "#ffffff" }}>
+        <div style={{ flex: 1, overflowY: "auto", background: "var(--background-elevated)" }}>
           <div style={{ display: "flex", gap: 8, padding: 12 }}>
             <button type="button" onClick={onTextEdit}>修改文字</button>
             <button type="button" onClick={onDelete}>删除元素</button>
@@ -307,7 +307,7 @@ export function ElementPropsPanel({
                   ;(e.target as HTMLInputElement).blur()
                 }
               }}
-              style={{ background: "transparent", border: "none", outline: "none", fontSize: 12, fontWeight: 500, color: "#1a1a1a", textAlign: "right", fontFamily: "inherit", width: "140px" }}
+              style={{ background: "transparent", border: "none", outline: "none", fontSize: 12, fontWeight: 500, color: "var(--foreground)", textAlign: "right", fontFamily: "inherit", width: "140px" }}
             />
           </PropLineRow>
 
@@ -322,13 +322,13 @@ export function ElementPropsPanel({
                 type="color"
                 value={/^#[0-9a-fA-F]{6}$/.test(s.color) ? s.color : "#000000"}
                 onChange={(e) => onStyleChange("color", e.target.value)}
-                style={{ width: 20, height: 20, border: "1px solid #e0ded8", padding: 1, borderRadius: 4, cursor: "pointer", background: "none", flexShrink: 0 }}
+                style={{ width: 20, height: 20, border: "1px solid var(--border)", padding: 1, borderRadius: 4, cursor: "pointer", background: "none", flexShrink: 0 }}
               />
               <input
                 type="text"
                 value={s.color}
                 onChange={(e) => onStyleChange("color", e.target.value)}
-                style={{ background: "transparent", border: "none", outline: "none", fontSize: 12, fontWeight: 500, color: "#1a1a1a", textAlign: "right", fontFamily: "monospace", width: "72px" }}
+                style={{ background: "transparent", border: "none", outline: "none", fontSize: 12, fontWeight: 500, color: "var(--foreground)", textAlign: "right", fontFamily: "monospace", width: "72px" }}
               />
             </div>
           </PropLineRow>
@@ -344,11 +344,11 @@ export function ElementPropsPanel({
                     height: 22,
                     fontSize: 10,
                     fontWeight: 600,
-                    background: s.textAlign === v ? "#1a1a1a" : "#f0efeb",
+                    background: s.textAlign === v ? "var(--foreground)" : "var(--background-secondary)",
                     border: "none",
                     borderRadius: 4,
                     cursor: "pointer",
-                    color: s.textAlign === v ? "#fff" : "#6a6a6a",
+                    color: s.textAlign === v ? "#fff" : "var(--muted-foreground)",
                     fontFamily: "inherit",
                   }}
                 >

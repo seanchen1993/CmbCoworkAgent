@@ -153,7 +153,7 @@ export function CommentPin({
           height: AVATAR_SIZE,
           borderRadius: "50% 50% 50% 0",
           transform: "translate(-50%, -50%) rotate(-45deg)",
-          background: "#f59e0b",
+          background: "var(--status-warning)",
           border: "2px solid #fff",
           boxShadow: isActive
             ? "0 0 0 3px rgba(245,158,11,0.35), 0 4px 12px rgba(0,0,0,0.2)"
@@ -189,7 +189,7 @@ export function CommentPin({
           style={{
             position: "absolute",
             ...popoverStyle,
-            background: "#ffffff",
+            background: "var(--background-elevated)",
             borderRadius: 14,
             boxShadow: "0 8px 32px rgba(0,0,0,0.16), 0 2px 8px rgba(0,0,0,0.08)",
             padding: "14px 14px 12px",
@@ -204,7 +204,7 @@ export function CommentPin({
                 width: 20,
                 height: 20,
                 borderRadius: "50%",
-                background: "#f59e0b",
+                background: "var(--status-warning)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -216,7 +216,7 @@ export function CommentPin({
             >
               {index}
             </span>
-            <span style={{ fontSize: 11, color: "#8a8a8a", flex: 1 }}>
+            <span style={{ fontSize: 11, color: "var(--muted-foreground)", flex: 1 }}>
               {new Date(comment.createdAt).toLocaleTimeString("zh-CN", {
                 hour: "2-digit",
                 minute: "2-digit"
@@ -229,7 +229,7 @@ export function CommentPin({
                 border: "none",
                 cursor: "pointer",
                 fontSize: 15,
-                color: "#aaa",
+                color: "var(--muted-foreground)",
                 padding: "0 2px",
                 lineHeight: 1
               }}
@@ -244,8 +244,8 @@ export function CommentPin({
               marginBottom: 8,
               padding: "2px 8px",
               borderRadius: 5,
-              background: "#fef3c7",
-              color: "#92400e",
+              background: "color-mix(in srgb, var(--status-warning) 15%, var(--background-elevated))",
+              color: "var(--status-warning)",
               fontSize: 11,
               fontFamily: "monospace",
               maxWidth: "100%",
@@ -273,7 +273,7 @@ export function CommentPin({
             rows={3}
             style={{
               width: "100%",
-              border: "1px solid #e0ded8",
+              border: "1px solid var(--border)",
               borderRadius: 8,
               padding: "7px 9px",
               fontSize: 13,
@@ -281,10 +281,10 @@ export function CommentPin({
               resize: "none",
               outline: "none",
               lineHeight: 1.5,
-              color: "#1a1a1a",
+              color: "var(--foreground)",
               boxSizing: "border-box",
               marginBottom: 10,
-              background: "#fafaf8"
+              background: "var(--background-secondary)"
             }}
           />
 
@@ -296,11 +296,11 @@ export function CommentPin({
                 padding: "6px 0",
                 fontSize: 12,
                 fontWeight: 500,
-                background: "#f5f4f0",
+                background: "var(--background-secondary)",
                 border: "none",
                 borderRadius: 8,
                 cursor: "pointer",
-                color: "#6a6a6a",
+                color: "var(--muted-foreground)",
                 fontFamily: "inherit"
               }}
             >
@@ -316,11 +316,11 @@ export function CommentPin({
                 padding: "6px 0",
                 fontSize: 12,
                 fontWeight: 700,
-                background: editText.trim() ? "#cc785c" : "#e0ded8",
+                background: editText.trim() ? "var(--primary)" : "var(--border)",
                 border: "none",
                 borderRadius: 8,
                 cursor: editText.trim() ? "pointer" : "default",
-                color: editText.trim() ? "#fff" : "#aaa",
+                color: editText.trim() ? "#fff" : "var(--muted-foreground)",
                 fontFamily: "inherit",
                 transition: "background 0.12s"
               }}
@@ -380,7 +380,7 @@ export function CommentDraftInput({
         position: "absolute",
         ...popoverStyle,
         zIndex: 25,
-        background: "#ffffff",
+        background: "var(--background-elevated)",
         borderRadius: 14,
         boxShadow: "0 8px 32px rgba(0,0,0,0.16), 0 2px 8px rgba(0,0,0,0.08)",
         padding: "14px 14px 12px",
@@ -393,7 +393,7 @@ export function CommentDraftInput({
             width: 20,
             height: 20,
             borderRadius: "50%",
-            background: "#f59e0b",
+            background: "var(--status-warning)",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
@@ -405,7 +405,7 @@ export function CommentDraftInput({
         >
           +
         </span>
-        <span style={{ fontSize: 12, color: "#8a8a8a", fontWeight: 500 }}>添加批注</span>
+        <span style={{ fontSize: 12, color: "var(--muted-foreground)", fontWeight: 500 }}>添加批注</span>
       </div>
 
       <div
@@ -414,8 +414,8 @@ export function CommentDraftInput({
           marginBottom: 10,
           padding: "3px 10px",
           borderRadius: 6,
-          background: "#fef3c7",
-          color: "#92400e",
+          background: "color-mix(in srgb, var(--status-warning) 15%, var(--background-elevated))",
+          color: "var(--status-warning)",
           fontSize: 11,
           fontFamily: "monospace",
           fontWeight: 500,
@@ -446,7 +446,7 @@ export function CommentDraftInput({
         rows={3}
         style={{
           width: "100%",
-          border: "1px solid #e0ded8",
+          border: "1px solid var(--border)",
           borderRadius: 8,
           padding: "8px 10px",
           fontSize: 13,
@@ -454,7 +454,7 @@ export function CommentDraftInput({
           resize: "none",
           outline: "none",
           lineHeight: 1.5,
-          color: "#1a1a1a",
+          color: "var(--foreground)",
           boxSizing: "border-box"
         }}
       />
@@ -467,11 +467,11 @@ export function CommentDraftInput({
             padding: "6px 0",
             fontSize: 12,
             fontWeight: 500,
-            background: "#f5f4f0",
+            background: "var(--background-secondary)",
             border: "none",
             borderRadius: 8,
             cursor: "pointer",
-            color: "#6a6a6a",
+            color: "var(--muted-foreground)",
             fontFamily: "inherit"
           }}
         >
@@ -487,11 +487,11 @@ export function CommentDraftInput({
             padding: "6px 0",
             fontSize: 12,
             fontWeight: 600,
-            background: canSubmit ? "#f5f4f0" : "#ebebeb",
-            border: canSubmit ? "1px solid #c8c6c0" : "1px solid #e0ded8",
+            background: canSubmit ? "var(--background-secondary)" : "var(--background-interactive)",
+            border: canSubmit ? "1px solid var(--border-emphasis)" : "1px solid var(--border)",
             borderRadius: 8,
             cursor: canSubmit ? "pointer" : "default",
-            color: canSubmit ? "#1a1a1a" : "#aaa",
+            color: canSubmit ? "var(--foreground)" : "var(--muted-foreground)",
             fontFamily: "inherit",
             transition: "all 0.12s"
           }}
@@ -508,11 +508,11 @@ export function CommentDraftInput({
             padding: "6px 0",
             fontSize: 12,
             fontWeight: 700,
-            background: canSubmit ? "#cc785c" : "#e0ded8",
+            background: canSubmit ? "var(--primary)" : "var(--border)",
             border: "none",
             borderRadius: 8,
             cursor: canSubmit ? "pointer" : "default",
-            color: canSubmit ? "#fff" : "#aaa",
+            color: canSubmit ? "#fff" : "var(--muted-foreground)",
             fontFamily: "inherit",
             transition: "background 0.12s"
           }}

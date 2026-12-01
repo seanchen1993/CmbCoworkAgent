@@ -146,8 +146,8 @@ export function RequirementMarkdownEditor({
   }
 
   return (
-    <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-white transition-colors duration-200 hover:border-primary/70">
-      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-slate-100/80 px-3.5">
+    <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background-elevated transition-colors duration-200 hover:border-primary/70">
+      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-interactive px-3.5">
         <span className="text-xs font-semibold text-foreground/75">MD 编辑</span>
         <span
           className="min-w-0 flex-1 truncate text-center text-xs text-muted-foreground/80"
@@ -230,7 +230,7 @@ export function RequirementMarkdownEditor({
           void uploadFiles(files)
         }}
         aria-label={`编辑 ${title} PRD`}
-        className="h-full min-h-[360px] w-full flex-1 resize-none border-0 bg-white p-5 font-mono text-sm leading-6 text-foreground outline-none focus:ring-2 focus:ring-inset focus:ring-primary/20"
+        className="h-full min-h-[360px] w-full flex-1 resize-none border-0 bg-background-elevated p-5 font-mono text-sm leading-6 text-foreground outline-none focus:ring-2 focus:ring-inset focus:ring-primary/20"
         spellCheck={false}
         autoFocus
       />

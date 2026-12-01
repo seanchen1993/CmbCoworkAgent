@@ -95,7 +95,7 @@ export function DrawLayer({
       onStrokeComplete({
         id: uuid(),
         points,
-        color: "#cc785c",
+        color: "var(--primary)",
         width: 5,
         createdAt: Date.now(),
       })
@@ -193,7 +193,7 @@ export function DrawLayer({
           <path
             d={pointsToSvgPath(toScreenDrawPoints(draft, scrollX, scrollY, scale))}
             fill="none"
-            stroke="#cc785c"
+            stroke="var(--primary)"
             strokeWidth={Math.max(2, 5 * scale)}
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -254,8 +254,8 @@ export function DrawActionBar({
         gap: 8,
         padding: "8px 10px",
         borderRadius: 999,
-        background: "rgba(255,255,255,0.94)",
-        border: "1px solid rgba(0,0,0,0.08)",
+        background: "var(--background-elevated)",
+        border: "1px solid var(--border)",
         backdropFilter: "blur(12px)",
         boxShadow: "0 10px 32px rgba(0,0,0,0.18)",
       }}
@@ -266,7 +266,7 @@ export function DrawActionBar({
       <button onClick={onUndo} disabled={disabled} title="撤销" style={drawIconBtnStyle(disabled, "light")}>
         <Undo2 size={15} />
       </button>
-      <div style={{ display: "flex", padding: 3, borderRadius: 12, background: "#f0efeb", gap: 3 }}>
+      <div style={{ display: "flex", padding: 3, borderRadius: 12, background: "var(--background-secondary)", gap: 3 }}>
         <DrawModeButton
           active={mode === "draw"}
           icon={<PenLine size={15} />}
@@ -280,10 +280,10 @@ export function DrawActionBar({
           onClick={() => onModeChange("note")}
         />
       </div>
-      <span style={{ padding: "0 8px", color: "#6a6a6a", fontSize: 13, fontWeight: 500, whiteSpace: "nowrap" }}>
+      <span style={{ padding: "0 8px", color: "var(--muted-foreground)", fontSize: 13, fontWeight: 500, whiteSpace: "nowrap" }}>
         {mode === "note" ? "点击任意位置添加备注" : "拖拽画出修改区域"}
       </span>
-      <span style={{ padding: "0 2px 0 8px", color: "#4a4a4a", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}>
+      <span style={{ padding: "0 2px 0 8px", color: "var(--foreground)", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}>
         队列 {count}
       </span>
       <button onClick={onClear} disabled={disabled} title="清空队列" style={drawIconBtnStyle(disabled, "light")}>
@@ -323,10 +323,10 @@ function DrawModeButton({ active, icon, label, onClick }: {
         height: 34,
         minWidth: 92,
         padding: "0 14px",
-        border: active ? "1px solid rgba(0,0,0,0.08)" : "1px solid transparent",
+        border: active ? "1px solid var(--border)" : "1px solid transparent",
         borderRadius: 10,
-        background: active ? "#ffffff" : "transparent",
-        color: active ? "#1a1a1a" : "#6a6a6a",
+        background: active ? "var(--background-elevated)" : "transparent",
+        color: active ? "var(--foreground)" : "var(--muted-foreground)",
         boxShadow: active ? "0 2px 8px rgba(0,0,0,0.08)" : "none",
         cursor: "pointer",
         display: "inline-flex",
@@ -354,8 +354,8 @@ function drawIconBtnStyle(disabled: boolean, tone: "light" | "accent"): React.CS
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    background: accent ? (disabled ? "#e0ded8" : "#cc785c") : "transparent",
-    color: accent ? (disabled ? "#aaa" : "#fff") : (disabled ? "#b0b0b0" : "#5f5f5f"),
+    background: accent ? (disabled ? "var(--border)" : "var(--primary)") : "transparent",
+    color: accent ? (disabled ? "var(--muted-foreground)" : "#fff") : (disabled ? "var(--muted-foreground)" : "var(--foreground)"),
     cursor: disabled ? "default" : "pointer",
     fontSize: 13,
     fontWeight: 700,
@@ -410,10 +410,10 @@ function DrawNoteBadge({ x, y, text, orphaned, regionIndex }: { x: number; y: nu
         maxWidth: 180,
         padding: "8px 10px",
         borderRadius: 8,
-        background: orphaned ? "#f3f4f6" : "#fff3a3",
-        border: orphaned ? "1px dashed #9ca3af" : "1px solid #e1c84f",
+        background: orphaned ? "var(--background-secondary)" : "color-mix(in srgb, var(--status-warning) 22%, var(--background-elevated))",
+        border: orphaned ? "1px dashed var(--border-emphasis)" : "1px solid var(--status-warning)",
         boxShadow: "0 4px 12px rgba(0,0,0,0.18)",
-        color: orphaned ? "#4b5563" : "#1a1a1a",
+        color: orphaned ? "var(--muted-foreground)" : "var(--foreground)",
         fontSize: 13,
         lineHeight: 1.35,
         fontWeight: 600,
@@ -428,7 +428,7 @@ function DrawNoteBadge({ x, y, text, orphaned, regionIndex }: { x: number; y: nu
             marginRight: 6,
             padding: "1px 6px",
             borderRadius: 999,
-            background: "#cc785c",
+            background: "var(--primary)",
             color: "#fff",
             fontSize: 11,
             fontWeight: 700,
@@ -471,8 +471,8 @@ function DrawNoteDraft({
         width: 190,
         padding: 10,
         borderRadius: 10,
-        background: "#fff3a3",
-        border: "1px solid #e1c84f",
+        background: "color-mix(in srgb, var(--status-warning) 22%, var(--background-elevated))",
+        border: "1px solid var(--status-warning)",
         boxShadow: "0 8px 24px rgba(0,0,0,0.22)",
         pointerEvents: "auto",
       }}
@@ -493,16 +493,16 @@ function DrawNoteDraft({
         }}
         placeholder="添加备注..."
         rows={3}
-        style={{ width: "100%", border: "none", outline: "none", resize: "none", background: "transparent", color: "#1a1a1a", fontSize: 14, lineHeight: 1.4, fontFamily: "inherit", boxSizing: "border-box" }}
+        style={{ width: "100%", border: "none", outline: "none", resize: "none", background: "transparent", color: "var(--foreground)", fontSize: 14, lineHeight: 1.4, fontFamily: "inherit", boxSizing: "border-box" }}
       />
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 8 }}>
-        <button onClick={onCancel} style={{ padding: "5px 8px", border: "none", borderRadius: 7, background: "rgba(0,0,0,0.08)", color: "#4a4a4a", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}>
+        <button onClick={onCancel} style={{ padding: "5px 8px", border: "none", borderRadius: 7, background: "rgba(0,0,0,0.08)", color: "var(--foreground)", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}>
           取消
         </button>
         <button
           onClick={() => onSubmit(text)}
           disabled={!text.trim()}
-          style={{ padding: "5px 10px", border: "none", borderRadius: 7, background: text.trim() ? "#cc785c" : "rgba(0,0,0,0.12)", color: text.trim() ? "#fff" : "#8a8a8a", cursor: text.trim() ? "pointer" : "default", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
+          style={{ padding: "5px 10px", border: "none", borderRadius: 7, background: text.trim() ? "var(--primary)" : "var(--background-interactive)", color: text.trim() ? "#fff" : "var(--muted-foreground)", cursor: text.trim() ? "pointer" : "default", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
         >
           添加
         </button>

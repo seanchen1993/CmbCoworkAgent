@@ -204,7 +204,7 @@ export function DesignCreationPage({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[#fffdfb]">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
       <header className="flex shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-6 py-3 lg:px-8">
         <Button type="button" variant="ghost" size="sm" onClick={onBack} aria-label="返回设计历史">
           <ArrowLeft className="size-4" />

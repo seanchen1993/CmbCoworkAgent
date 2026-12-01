@@ -140,7 +140,7 @@ export function BatchPrototypeDesignDialog({
                     "rounded-lg border px-3.5 py-3 text-left transition-colors",
                     mode === value
                       ? "border-primary bg-primary/[0.06]"
-                      : "border-border hover:bg-slate-50"
+                      : "border-border hover:bg-background-secondary"
                   )}
                 >
                   <span className="block text-sm font-semibold">{label}</span>
@@ -187,12 +187,12 @@ export function BatchPrototypeDesignDialog({
                   <div
                     key={functionKey}
                     className={cn(
-                      "flex min-h-12 items-center gap-3 rounded-lg bg-slate-50 px-3.5 py-2.5 transition-colors hover:bg-slate-100/90",
+                      "flex min-h-12 items-center gap-3 rounded-lg bg-background-secondary px-3.5 py-2.5 transition-colors hover:bg-background-interactive",
                       !selectedForDesign && "text-muted-foreground"
                     )}
                   >
                     {mode === "grouped" ? (
-                      <div className="flex shrink-0 flex-wrap items-center rounded-md border border-border bg-white p-0.5">
+                      <div className="flex shrink-0 flex-wrap items-center rounded-md border border-border bg-background-elevated p-0.5">
                         {[
                           { value: "none", label: "不设计" },
                           { value: "individual", label: "单独" },
@@ -241,7 +241,7 @@ export function BatchPrototypeDesignDialog({
                         }
                         className={cn(
                           "relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors",
-                          checked ? "bg-primary" : "bg-slate-200"
+                          checked ? "bg-primary" : "bg-background-interactive"
                         )}
                       >
                         <span
@@ -276,7 +276,7 @@ export function BatchPrototypeDesignDialog({
                 ? `${mergedFunctionCount} 个功能组成 ${assignedMergeGroups.length} 个合并组 · ${individualFunctions.size} 个功能分别设计 · ${Math.max(0, prototypeStatuses.length - mergedFunctionCount - individualFunctions.size)} 个功能不设计`
                 : `已选 ${selectedFunctions.size} 个功能 · 确认后将创建 ${selectedFunctions.size} 个设计会话`}
           </div>
-          <div className="mt-3 flex gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-5 text-amber-900">
+          <div className="mt-3 flex gap-2 rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-5 text-amber-900 dark:text-amber-200">
             <Info className="mt-0.5 size-3.5 shrink-0" />
             <span>
               温馨提示：如有与设计原型相关的文件（例如模板、参考图或 URL

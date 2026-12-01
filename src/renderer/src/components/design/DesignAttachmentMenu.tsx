@@ -33,7 +33,7 @@ const buttonStyle: CSSProperties = {
   background: "none",
   border: "none",
   borderRadius: 6,
-  color: "#6a6a6a",
+  color: "var(--muted-foreground)",
   fontFamily: "inherit",
   fontSize: 12,
   whiteSpace: "nowrap",

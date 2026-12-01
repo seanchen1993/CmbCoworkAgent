@@ -170,7 +170,7 @@ export function RequirementDesignContextBar({
   }
 
   return (
-    <div className="relative z-10 flex h-[58px] shrink-0 items-center border-y border-b-slate-300 border-t-border/70 bg-slate-50/95 px-3 shadow-[0_3px_10px_rgba(15,23,42,0.10)]">
+    <div className="relative z-10 flex h-[58px] shrink-0 items-center border-y border-b-border border-t-border/70 bg-background-secondary/95 px-3 shadow-[0_3px_10px_rgba(15,23,42,0.10)]">
       <div className="w-52 shrink-0 pr-3">
         <div className="flex items-center gap-1.5">
           <strong className="min-w-0 truncate text-xs font-semibold text-foreground ml-1.5">
@@ -178,7 +178,9 @@ export function RequirementDesignContextBar({
           </strong>
           <span
             className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
-              isFullPrd ? "bg-violet-100 text-violet-700" : "bg-blue-100 text-blue-700"
+              isFullPrd
+                ? "bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                : "bg-blue-500/10 text-blue-700 dark:text-blue-300"
             }`}
           >
             {isFullPrd ? "整个需求设计" : "功能设计"}
@@ -261,7 +263,7 @@ export function RequirementDesignContextBar({
             return (
               <div
                 key={designEntry.htmlId}
-                className={`flex h-8 max-w-80 shrink-0 items-center rounded-md border bg-white shadow-sm transition-colors ${
+                className={`flex h-8 max-w-80 shrink-0 items-center rounded-md border bg-background-elevated shadow-sm transition-colors ${
                   active ? "border-orange-400" : "border-border"
                 }`}
               >
@@ -281,7 +283,7 @@ export function RequirementDesignContextBar({
                           ? "bg-emerald-500"
                           : generating
                             ? "animate-pulse bg-orange-500"
-                            : "bg-slate-400"
+                            : "bg-muted-foreground"
                       }`}
                     />
                   </span>
@@ -350,7 +352,7 @@ export function RequirementDesignContextBar({
         <button
           type="button"
           onClick={() => returnToRequirementConversation(entry.requirementId)}
-          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border bg-white px-2.5 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted"
+          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border bg-background-elevated px-2.5 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted"
         >
           <ArrowLeft className="size-3" />
           返回需求

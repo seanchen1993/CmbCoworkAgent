@@ -37,7 +37,7 @@ export function RequirementFileDropzone({
           if (!disabled) selectFiles(event.dataTransfer.files)
         }}
         className={cn(
-          "flex min-h-44 w-full cursor-pointer flex-col items-center justify-center rounded-xl border-[1.5px] border-dashed border-[#d8cbbb] bg-[#fdfbf7] px-6 text-center transition-colors hover:border-primary/60 hover:bg-primary/5 focus-within:border-primary",
+          "flex min-h-44 w-full cursor-pointer flex-col items-center justify-center rounded-xl border-[1.5px] border-dashed border-border-emphasis bg-background-secondary px-6 text-center transition-colors hover:border-primary/60 hover:bg-primary/5 focus-within:border-primary",
           disabled && "cursor-not-allowed opacity-60",
           className
         )}

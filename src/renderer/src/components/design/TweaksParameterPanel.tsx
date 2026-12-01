@@ -27,7 +27,7 @@ export function TweaksParameterPanel({
   const inputStyle = {
     width: "100%",
     minWidth: 0,
-    border: "1px solid #dedede",
+    border: "1px solid var(--border)",
     borderRadius: 6,
     padding: "5px 7px",
     font: "inherit"
@@ -39,8 +39,8 @@ export function TweaksParameterPanel({
       style={{
         width: 248,
         flexShrink: 0,
-        background: "#fff",
-        borderLeft: "1px solid #e5e5e5",
+        background: "var(--background-elevated)",
+        borderLeft: "1px solid var(--border)",
         padding: 16,
         overflowY: "auto",
         fontSize: 12
@@ -55,7 +55,7 @@ export function TweaksParameterPanel({
         }}
       >
         <strong style={{ fontSize: 14 }}>微调</strong>
-        <span style={{ color: error ? "#b42318" : "#777" }}>
+        <span style={{ color: error ? "var(--status-critical)" : "var(--muted-foreground)" }}>
           {error ? "未保存" : unsaved ? "保存中…" : "已保存"}
         </span>
       </div>
@@ -92,7 +92,7 @@ export function TweaksParameterPanel({
                   aria-label={`重置${schema.label}`}
                   disabled={blocked}
                   onClick={() => onCommand("reset", key)}
-                  style={{ border: 0, background: "none", color: "#777", cursor: "pointer" }}
+                  style={{ border: 0, background: "none", color: "var(--muted-foreground)", cursor: "pointer" }}
                 >
                   重置
                 </button>
@@ -176,10 +176,10 @@ export function TweaksParameterPanel({
         )
       })}
       {!!Object.keys(state.orphaned).length && (
-        <p style={{ color: "#8a6417" }}>部分旧参数已不适用于当前页面，已保留其值。</p>
+        <p style={{ color: "var(--status-warning)" }}>部分旧参数已不适用于当前页面，已保留其值。</p>
       )}
       {!!error && (
-        <div role="alert" style={{ color: "#b42318" }}>
+        <div role="alert" style={{ color: "var(--status-critical)" }}>
           {error}
           <button onClick={onCommit}>重试保存</button>
         </div>

@@ -94,7 +94,7 @@ export function RequirementFunctionWorkspace({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[#fbfcfe] p-4">
+    <div className="flex min-h-0 flex-1 flex-col bg-background-elevated p-4">
       <div className="mb-1.5 flex shrink-0 items-center gap-2">
         <Button
           type="button"
@@ -159,8 +159,8 @@ export function RequirementFunctionWorkspace({
           onOpenAttachment={onOpenAttachment}
         />
 
-        <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-white transition-colors duration-200 hover:border-primary/70">
-          <header className="flex h-10 shrink-0 items-center justify-between border-b border-border/80 bg-slate-100/80 px-3.5">
+        <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background-elevated transition-colors duration-200 hover:border-primary/70">
+          <header className="flex h-10 shrink-0 items-center justify-between border-b border-border/80 bg-background-interactive px-3.5">
             <span className="text-xs font-semibold text-foreground/75">原型预览</span>
             {prototypeGenerated ? (
               <div className="flex items-center gap-1">
@@ -203,20 +203,20 @@ export function RequirementFunctionWorkspace({
               </div>
             ) : null}
           </header>
-          <div className="relative min-h-0 flex-1 bg-slate-50/70">
+          <div className="relative min-h-0 flex-1 bg-background-secondary">
             {prototypeGenerated && prototypePreview ? (
               prototypePreview
             ) : (
               <div className="flex h-full flex-col items-center justify-center px-6 text-center">
                 {prototypeSkipped ? (
-                  <span className="mb-4 inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-800">
+                  <span className="mb-4 inline-flex items-center rounded-full border border-amber-300 dark:border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200">
                     当前状态：无需设计
                   </span>
                 ) : null}
                 <div
-                  className={`mb-3 flex size-12 items-center justify-center rounded-xl border bg-white ${
+                  className={`mb-3 flex size-12 items-center justify-center rounded-xl border bg-background-elevated ${
                     prototypeSkipped
-                      ? "border-amber-300 text-amber-700 shadow-sm"
+                      ? "border-amber-300 dark:border-amber-500/40 text-amber-700 dark:text-amber-300 shadow-sm"
                       : "border-border text-muted-foreground"
                   }`}
                 >

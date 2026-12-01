@@ -42,14 +42,14 @@ export function DesignLiveOutput({ output, questionCount }: { output: LiveOutput
       : "问题正在逐个生成，可先填写已显示的问题。"
   return (
     <section aria-label="生成实时进度" data-testid="design-live-output" style={{
-      marginBottom: 10, border: "1px solid var(--border, #e5e2db)", borderRadius: 12,
-      overflow: "hidden", background: "var(--background, #faf9f6)", minWidth: 0
+      marginBottom: 10, border: "1px solid var(--border)", borderRadius: 12,
+      overflow: "hidden", background: "var(--background, var(--background))", minWidth: 0
     }}>
       <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded} style={{
         display: "flex", alignItems: "center", gap: 8, width: "100%", border: 0,
-        background: "transparent", padding: "9px 12px", textAlign: "left", cursor: "pointer", color: "#676259", fontSize: 12
+        background: "transparent", padding: "9px 12px", textAlign: "left", cursor: "pointer", color: "var(--muted-foreground)", fontSize: 12
       }}>
-        <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: "50%", background: "#bb795a", flexShrink: 0 }} />
+        <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }} />
         <span style={{ flex: 1 }}>{isQuestions && output.phase === "model" ? "正在生成问题" : labels[output.phase]}{output.toolName ? ` · ${toolLabels[output.toolName] || output.toolName}` : ""}</span>
         {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
       </button>
@@ -61,9 +61,9 @@ export function DesignLiveOutput({ output, questionCount }: { output: LiveOutput
         </div>}
         {(output.text || !output.reasoning) && <pre ref={lines} aria-label="模型实时输出" style={{
           margin: "0 12px", height: 72, overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere",
-          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 11, lineHeight: "18px", color: "#80796e"
+          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 11, lineHeight: "18px", color: "var(--muted-foreground)"
         }}>{output.text || (isQuestions ? questionPlaceholder : output.phase === "validation" ? "等待当前页面的检查结果…" : "等待可显示的模型输出…")}</pre>}
-        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 8, padding: "7px 12px 9px", fontSize: 11, color: "#9a9389", fontVariantNumeric: "tabular-nums" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 8, padding: "7px 12px 9px", fontSize: 11, color: "var(--muted-foreground)", fontVariantNumeric: "tabular-nums" }}>
           <span>
             {isQuestions && <>
               <span aria-label="模型响应状态">{responseReceived ? "已收到响应" : "等待模型响应"}</span>
