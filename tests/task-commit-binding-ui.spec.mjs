@@ -65,11 +65,25 @@ try {
     const primary = "C:/code/order-service"
     const external = "C:/code/payment-service"
     let binding = null
+    const card = {
+      taskKey: "PAY-51",
+      taskName:
+        "补全投产前的功能验收记录，逐项核对测试结论、投产时间及本次迭代的回归范围，更新验收清单与负责人",
+      taskTypeName: "特性功能",
+      columnFullName: "投产-投产-doing",
+      taskAssigneeName: "陈晨",
+      taskAssigneeLighted: true,
+      priority: "HIGH",
+      archived: false
+    }
     window.confirmed = []
     window.commits = []
     window.api = {
       taskCards: {
-        list: async () => ({ success: true, cards: [{ taskKey: "PAY-51", taskName: "结算" }] })
+        list: async ({ includeArchived }) => ({
+          success: true,
+          cards: includeArchived ? [card, { ...card, taskKey: "PAY-52", archived: true }] : [card]
+        })
       },
       workspace: {
         getGitPanelDiffs: async () => ({
@@ -162,7 +176,44 @@ try {
   assert.equal(await button("选择或输入任务卡号").isVisible(), true)
   await button("撤销授权").click()
   await button("任务提交设置").waitFor()
-  console.log("Verified repository selection, optional card, manual commit confirmation and revocation.")
+  await page.setViewportSize({ width: 1200, height: 700 })
+  await button("任务提交设置").click()
+  await button("清除预选任务卡").click()
+  await button("选择或输入任务卡号").click()
+  const picker = page.locator('[data-slot="popover-content"]')
+  await picker.getByText("1 张可选", { exact: true }).waitFor()
+  // Click at the rendered position. Locator.click() could scroll a clipping ancestor first.
+  async function clickVisibleCenter(target) {
+    const point = await target.evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      const x = rect.left + rect.width / 2
+      const y = rect.top + rect.height / 2
+      return { x, y, visible: el.contains(document.elementFromPoint(x, y)) }
+    })
+    assert.ok(point.visible, "the control must receive pointer events at its visible position")
+    await page.mouse.click(point.x, point.y)
+  }
+  const manual = picker.getByPlaceholder("手动输入卡号")
+  await clickVisibleCenter(manual)
+  await page.keyboard.type("MANUAL-52")
+  assert.equal(await manual.inputValue(), "MANUAL-52")
+  await button("含归档").click()
+  await picker.getByText("2 张可选", { exact: true }).waitFor()
+  const list = picker.locator(".overflow-y-auto")
+  assert.ok(await list.evaluate((el) => el.scrollHeight > el.clientHeight))
+  await list.hover()
+  await page.mouse.wheel(0, 400)
+  await page.waitForFunction(
+    (el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 1,
+    await list.elementHandle()
+  )
+  await page.screenshot({
+    path: join(output, "task-commit-binding-picker.png"),
+    animations: "disabled"
+  })
+  await clickVisibleCenter(picker.getByRole("button", { name: /PAY-52/ }))
+  await page.getByRole("button", { name: /^PAY-52 ·/ }).waitFor()
+  console.log("Verified repository binding, commit confirmation and task card picker hit targets.")
 } finally {
   await browser?.close()
   await server?.close()

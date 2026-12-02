@@ -106,7 +106,7 @@ export function TaskCommitBindingControl({ threadId }: { threadId: string }): Re
           if (!busy) setOpen(next)
         }}
       >
-        <DialogContent ref={setContainer} className="sm:max-w-lg">
+        <DialogContent ref={setContainer} className="overflow-visible sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>本任务的 Git 提交</DialogTitle>
             <DialogDescription>
