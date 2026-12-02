@@ -5,7 +5,8 @@ import { getAgentAutoCommitWorkspaceCard } from "../storage"
 import { isTrustedRendererUrl } from "../main-log-forwarding"
 import {
   onFeatureRepositoryMappingChange,
-  onHarnessFeatureCatalogChange
+  onHarnessFeatureCatalogChange,
+  onHarnessProjectInactive
 } from "../harness-board/feature-catalog-lifecycle"
 import { discoverWorkspaceGitRepositories } from "../services/git-repository-discovery"
 import {
@@ -15,6 +16,7 @@ import {
   checkoutIdentity,
   invalidateMissingTaskCommitFeatures,
   invalidateRemovedTaskCommitMappings,
+  invalidateTaskCommitProject,
   readTaskCommitBinding,
   readTaskFeatureMappings,
   revokeTaskCommitBinding
@@ -23,7 +25,7 @@ import {
 interface Editor {
   owner: number
   token: string
-  state: ReturnType<typeof beginTaskCommitBindingEdit>
+  state: Awaited<ReturnType<typeof beginTaskCommitBindingEdit>>
   allowed: Map<string, string>
   mapped: Map<string, { id: string; sourcePath: string }>
 }
@@ -56,6 +58,10 @@ export function registerTaskCommitBindingHandlers(
   notifyChanged: (threadId: string) => void
 ): void {
   let editor: Editor | null = null
+  onHarnessProjectInactive((projectId) => {
+    if (editor?.state.identity.projectId === projectId) editor = null
+    for (const id of invalidateTaskCommitProject(projectId)) notifyChanged(id)
+  })
   onHarnessFeatureCatalogChange((id, slugs) => {
     invalidateMissingTaskCommitFeatures(id, slugs).forEach(notifyChanged)
     if (editor?.state.feature?.projectId === id && !slugs.has(editor.state.feature.slug))
@@ -95,7 +101,7 @@ export function registerTaskCommitBindingHandlers(
     async (event, threadId: string): Promise<TaskCommitBindingEditor> => {
       assertOwner(event)
       await readTaskCommitBinding(threadId)
-      const state = beginTaskCommitBindingEdit(threadId)
+      const state = await beginTaskCommitBindingEdit(threadId)
       const { workspacePath } = state.identity
       const token = randomUUID()
       const session: Editor = {
