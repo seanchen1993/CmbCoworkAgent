@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
-import { readFile, rename, utimes } from "node:fs/promises"
+import { lstat, readFile, realpath, rename, utimes } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { openSqliteFile } from "../db/sqlite-file"
@@ -30,8 +30,9 @@ import { assertDisabledHooksRemoved } from "../storage-management/windows-git-ho
 import { convertBotWorkResult, migrateBotSkillOrigin } from "./bot-work-results"
 import { validateWorkflowHistory } from "./workflow-history"
 import { migrateTrackedFiles } from "./thread-file-tracking"
+import { migrateThreadHookScope } from "./thread-hook-scope"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
-import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
+import { exists, isWithin, type FileEntry, type TreeManifest, writeJsonAtomic } from "./filesystem"
 
 const slash = (path: string) => path.replace(/\\/g, "/")
 const folded = (path: string) => (process.platform === "win32" ? slash(path).toLowerCase() : path)
@@ -68,6 +69,7 @@ function projectKey(path: string): string {
 }
 
 interface ReferenceMap {
+  hookActivationMoves(value: string): boolean
   botSkillPath(value: string): string
   coordinatorSkillPath(value: string): string
   historyPath(value: string): string
@@ -96,8 +98,29 @@ function projectHistoryKey(physicalPath: string): string {
   return sanitizeHistoryPathComponent(physicalPath.normalize("NFC"))
 }
 
-function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
+function oldRootPredicate(source: string) {
   const oldRoot = folded(source)
+  return (text: string) => {
+    const normalized = folded(text.replace(/\\+/g, "\\"))
+    for (
+      let pos = normalized.indexOf(oldRoot);
+      pos !== -1;
+      pos = normalized.indexOf(oldRoot, pos + oldRoot.length)
+    ) {
+      const before = normalized[pos - 1]
+      const after = normalized[pos + oldRoot.length]
+      // A component ends at a separator, the end of the value or the end of a quoted
+      // path. Names such as "data-projects" and "data projects" are separate workspaces.
+      if (!after || after < " " || /[/"<>|?:*]/.test(after)) return true
+      if (before === after && (after === "'" || after === "`")) return true
+      // Keep unquoted command arguments detectable (for example "cd C:/data && ...").
+      if (before && !/["'/]/.test(before) && before !== "`" && /[\s;&,()]/.test(after)) return true
+    }
+    return false
+  }
+}
+
+function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
   const names = new Set([...tree.directories, ...tree.files.map((entry) => entry.name)])
   const identities = new Set([...names].map(folded))
   const directoryNames = new Map(tree.directories.map((name) => [folded(name), name]))
@@ -137,6 +160,14 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   return {
     renames,
     memories,
+    hookActivationMoves(value) {
+      if (!isAbsolute(value)) return false
+      if (isWithin(target, value)) return true
+      if (!isWithin(source, value)) return false
+      const name = relative(source, value)
+      return isManagedWorkspace(name) ||
+        /^(?:plugins|skills|enabled-skills(?:-builtin|-custom)?)(?:\/|$)/i.test(slash(name))
+    },
     botSkillPath(value) {
       if (!isAbsolute(value) || !isWithin(source, value)) return value
       const name = relative(source, value)
@@ -166,21 +197,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (!files.has(folded(relative(source, value)))) return null
       return this.path(value, "filePath")
     },
-    hasOldRoot(text) {
-      const normalized = folded(text.replace(/\\+/g, "\\"))
-      for (let pos = normalized.indexOf(oldRoot); pos !== -1; pos = normalized.indexOf(oldRoot, pos + oldRoot.length)) {
-        const before = normalized[pos - 1]
-        const after = normalized[pos + oldRoot.length]
-        // A component ends at a separator, the end of the value or the end of a quoted
-        // path. Names such as "data-projects" and "data projects" are separate workspaces.
-        if (!after || after < " " || /[/"<>|?:*]/.test(after)) return true
-        if (before === after && (after === "'" || after === "`")) return true
-        // Keep unquoted command arguments detectable (for example "cd C:/data && ...").
-        if (before && !/["'/]/.test(before) && before !== "`" &&
-          /[\s;&,()]/.test(after)) return true
-      }
-      return false
-    },
+    hasOldRoot: oldRootPredicate(source),
     verifySnapshot(path, size, owner) {
       if (!isWithin(source, path)) return
       const name = relative(source, path)
@@ -288,31 +305,85 @@ export function publishedNameResolver(
   return (name) => publishedName(name, renames)
 }
 
-function convertThreadMetadata(raw: string, refs: ReferenceMap): string {
-  if (!refs.hasOldRoot(raw)) return raw
-  const record = JSON.parse(raw) as Record<string, unknown>
+// Cap both memory and the size of the recovery dialog. Never include metadata values.
+class UnsupportedThreadFields {
+  private names = new Set<string>()
+  private omitted = false
+
+  add(key: string): void {
+    if (
+      key.length <= 64 &&
+      /^[\p{L}\p{N}_.$-]+$/u.test(key) &&
+      (this.names.size < 12 || this.names.has(key))
+    )
+      this.names.add(key)
+    else this.omitted = true
+  }
+
+  message(): string | undefined {
+    if (!this.names.size && !this.omitted) return
+    const names = [...this.names].sort()
+    if (this.omitted) names.push("其他字段（已省略）")
+    return "会话元数据含尚未识别的托管路径字段：" + names.join("、")
+  }
+}
+
+function convertThreadMetadata(
+  raw: string,
+  refs: ReferenceMap | Pick<ReferenceMap, "hasOldRoot">,
+  unsupported: UnsupportedThreadFields
+): string {
+  const conversion = "path" in refs ? refs : undefined
+  const hasSource = refs.hasOldRoot(raw)
+  if (!conversion && !hasSource) return raw
+  // A stale grant can name only the future destination (e.g. after moving back).
+  // The unit separator in a persisted six-part key is escaped in the outer JSON.
+  if (!hasSource && !raw.includes('"hookScope"') && !/\\u001f/i.test(raw)) return raw
+  let record: Record<string, unknown>
+  try {
+    record = JSON.parse(raw)
+  } catch (error) {
+    if (hasSource) throw error
+    return raw
+  }
   let modified = false
   for (const [key, value] of Object.entries(record)) {
-    const contextChanged = convertThreadContextField(record, key, refs)
+    if (key === "hookScope") {
+      if (!conversion) continue
+      const next = migrateThreadHookScope(value, conversion)
+      if (next !== value) {
+        record[key] = next
+        modified = true
+      }
+      continue
+    }
+    if (!hasSource) continue
+    const contextChanged = convertThreadContextField(record, key, conversion)
     if (contextChanged !== undefined) {
       if (contextChanged) modified = true
       continue
     }
     if (key === "title" && typeof value === "string") continue
-    if (key === "llmModifiedFiles" || key === "llmRecentlyRevertedFiles" || key === "llmFileHistory") {
-      const updated = migrateTrackedFiles(key, value, refs)
+    if (
+      key === "llmModifiedFiles" ||
+      key === "llmRecentlyRevertedFiles" ||
+      key === "llmFileHistory"
+    ) {
+      if (!conversion) continue
+      const updated = migrateTrackedFiles(key, value, conversion)
       if (updated !== value) {
         record[key] = updated
         modified = true
       }
     } else if (typeof value === "string" && simplePathFields.has(key)) {
-      const updated = refs.path(value, key)
+      if (!conversion) continue
+      const updated = conversion.path(value, key)
       if (updated !== value) {
         record[key] = updated
         modified = true
       }
     } else if (value !== null && refs.hasOldRoot(JSON.stringify(value))) {
-      throw new Error("会话元数据含尚未识别的托管路径字段：" + key)
+      unsupported.add(key)
     }
   }
   return modified ? JSON.stringify(record) : raw
@@ -545,6 +616,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
     if (main && tables.some((row) => row.name === "turn_file_changes")) {
       migrateTurnFileHistory(db, refs.path)
     }
+    const unsupported = new UnsupportedThreadFields()
     if (main) convertToolReceipts(db, refs)
     if (main) migrateImEventTargets(db, refs)
     if (adoption) migrateAdoptionHistory(db, refs.historyPath)
@@ -588,11 +660,11 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
           )
           .iterate()) {
           const raw = String(row.v)
-          if (!refs.hasOldRoot(raw)) continue
+          if (!json && !refs.hasOldRoot(raw)) continue
           if (pendingCommit)
             throw new Error("存在仍绑定旧目录的提交记录，请先在原工作区完成或保全相关任务")
           const value = json
-              ? convertThreadMetadata(raw, refs)
+              ? convertThreadMetadata(raw, refs, unsupported)
               : typed
                 ? refs.path(raw, tableName === "workspace_project_defaults" ? "workspace_key" : key)
                 : convertBotField(tableName + "." + key, raw, refs)
@@ -600,6 +672,8 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
         }
       }
     }
+    const unknown = unsupported.message()
+    if (unknown) throw new Error(unknown)
     db.exec("COMMIT")
     if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
       throw new Error("转换后数据库校验失败")
@@ -671,9 +745,72 @@ export type ValidationRequest =
       transaction: string
       previousTransaction?: string
     }
+  | { action: "preflightThreads"; source: string; main: FileEntry }
   | { action: "verifyHistory"; root: string; transaction: string; activeTransaction: string }
 
+// Immutable SQLite must never be used to draw conclusions about committed WAL pages
+// or a hot rollback journal. Check the exact scanned file and sidecars on both sides.
+async function cleanPreflightFile(source: string, main: FileEntry): Promise<boolean> {
+  if (main.name !== "cmbcoworkagent.sqlite" || !main.size) return false
+  const path = join(source, main.name)
+  if (relative(path, await realpath(path))) return false
+  const stat = await lstat(path, { bigint: true })
+  if (
+    !stat.isFile() ||
+    main.id !== [stat.dev, stat.ino].join(":") ||
+    stat.size !== BigInt(main.size) ||
+    String(stat.ctimeNs) !== main.changed
+  )
+    return false
+  for (const suffix of ["-wal", "-journal", "-shm"]) {
+    try {
+      const side = await lstat(path + suffix)
+      if (!side.isFile() || side.size) return false
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+    }
+  }
+  return true
+}
+
+async function preflightThreads(source: string, main: FileEntry): Promise<void> {
+  let issue: string | undefined
+  try {
+    if (!(await cleanPreflightFile(source, main))) return
+    const db = openSqliteFile(join(source, main.name), { readOnly: true }, "immutable=1")
+    try {
+      db.exec("PRAGMA trusted_schema=OFF")
+      const table = db
+        .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='threads'")
+        .get()
+      if (!table || /VIRTUAL TABLE|WITHOUT ROWID/i.test(String(table.sql))) return
+      const ordinaryMetadata = db
+        .prepare("PRAGMA table_info(threads)")
+        .all()
+        .some((col) => col.name === "metadata" && /TEXT|CHAR|CLOB/i.test(String(col.type)))
+      if (!ordinaryMetadata) return
+      const unsupported = new UnsupportedThreadFields()
+      const refs = { hasOldRoot: oldRootPredicate(source) }
+      for (const row of db
+        .prepare("SELECT metadata FROM threads WHERE typeof(metadata)='text'")
+        .iterate())
+        convertThreadMetadata(String(row.metadata), refs, unsupported)
+      issue = unsupported.message()
+      if (!issue || db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") return
+    } finally {
+      db.close()
+    }
+    if (!(await cleanPreflightFile(source, main))) return
+  } catch {
+    // Only confirmed fields may short-circuit the copy. The existing staged recovery
+    // election and full validator handle schema, concurrent changes and damaged backups.
+    return
+  }
+  throw new Error(issue)
+}
+
 export async function performStorageValidation(request: ValidationRequest): Promise<boolean | void> {
+  if (request.action === "preflightThreads") return preflightThreads(request.source, request.main)
   if (request.action === "verifyHistory")
     return verifyPublishedHistory(request.root, request.transaction, request.activeTransaction)
   await validateDataFiles(

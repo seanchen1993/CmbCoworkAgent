@@ -35,12 +35,13 @@ function migrateSelection(value: unknown, field: string, refs: ContextReferences
 export function convertThreadContextField(
   metadata: Record<string, unknown>,
   field: string,
-  refs: ContextReferences
+  refs?: ContextReferences
 ): boolean | undefined {
   const value = metadata[field]
   switch (field) {
     case "gitRoot": {
       if (typeof value !== "string") return undefined
+      if (!refs) return false
       const next = refs.path(value, field)
       if (next === value) return false
       metadata[field] = next
@@ -49,14 +50,14 @@ export function convertThreadContextField(
     case "gitContext":
     case "cachedGitRoot":
     case "cachedGitContextWorkspacePath":
-      if (value === undefined || !refs.hasOldRoot(JSON.stringify(value))) return false
+      if (!refs || value === undefined || !refs.hasOldRoot(JSON.stringify(value))) return false
       clearThreadGitContextCache(metadata)
       return true
     case "coordinatorSelectedSkill":
     case "coordinatorExplicitSelectedSkill":
-      return migrateSelection(value, field, refs)
+      return refs ? migrateSelection(value, field, refs) : false
     case "coordinatorNotificationSelectedSkills": {
-      if (!refs.hasOldRoot(JSON.stringify(value))) return false
+      if (!refs || !refs.hasOldRoot(JSON.stringify(value))) return false
       if (!isRecord(value)) throw new Error("无法核对协调器通知技能选择：" + field)
       let changed = false
       for (const selection of Object.values(value)) {

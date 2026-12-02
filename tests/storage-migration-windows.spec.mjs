@@ -207,13 +207,13 @@ try {
     await closed
     desktop = undefined
   }
-  const add = async (page, root, label, color) => {
+  const add = async (page, root, label, color, skillRoots = []) => {
     const thread = await createTestThread(page, fixture, label, color)
     thread.document = await createDocument(page, thread)
     await quit()
     await execute(process.execPath, [
       "--import", "tsx", join(repo, "tests", "storage-sent-image-fixture.ts"),
-      root, thread.id, thread.messageId, thread.imageId, thread.filename, thread.text
+      root, thread.id, thread.messageId, thread.imageId, thread.filename, thread.text, ...skillRoots
     ], { cwd: repo, env, windowsHide: true, timeout: 90000 })
     thread.text += '\n\n<attachment filename="' + thread.filename + '" media="image" slot="0" />'
     return thread
@@ -223,7 +223,18 @@ try {
     await assertDocumentOpens(page, thread, root)
   }
   let window = await open("seed")
-  const historical = await add(window, source, "历史附件", "#950101")
+  const managedSkill = join("skills", "migration-history")
+  const externalSkill = join(fixture, "external-skill")
+  const hookDefinition = JSON.stringify({
+    hooks: { PostToolUse: [{ hooks: [{ id: "after-edit", type: "command", command: "echo edited",
+      persistAfterInterrupt: true }] }] }
+  })
+  for (const skill of [join(source, managedSkill), externalSkill]) {
+    await mkdir(join(skill, "hooks"), { recursive: true })
+    await writeFile(join(skill, "SKILL.md"), "---\nname: migration-history\ndescription: Migration fixture\n---\n")
+    await writeFile(join(skill, "hooks", "hooks.json"), hookDefinition)
+  }
+  const historical = await add(window, source, "历史附件", "#950101", [join(source, managedSkill), externalSkill])
   const trackedName = join("project-workspaces", "tracked-history", "app.ts")
   const deletedName = join(dirname(trackedName), "deleted.ts")
   const oldFile = join(source, trackedName)
@@ -237,10 +248,18 @@ try {
   await mkdir(dirname(oldFile), { recursive: true })
   await writeFile(oldFile, "tracked file contents")
   const seedDb = new DatabaseSync(join(source, "cmbcoworkagent.sqlite"))
+  let originalHookKeys
+  let externalHookKey
   try {
     const row = seedDb.prepare("SELECT metadata FROM threads WHERE thread_id=?").get(historical.id)
+    const metadata = JSON.parse(row.metadata)
+    originalHookKeys = metadata.hookScope.persistentHookKeys
+    assert.equal(originalHookKeys.length, 2)
+    externalHookKey = originalHookKeys.find(key =>
+      key.split("\u001f")[1] === externalSkill.replaceAll("\\", "/").toLowerCase())
+    assert.ok(externalHookKey)
     seedDb.prepare("UPDATE threads SET metadata=? WHERE thread_id=?").run(
-      JSON.stringify({ ...JSON.parse(row.metadata), ...trackedMetadata(source) }), historical.id)
+      JSON.stringify({ ...metadata, ...trackedMetadata(source) }), historical.id)
   } finally {
     seedDb.close()
   }
@@ -528,6 +547,8 @@ try {
     try {
       const rowWithHistory = db.prepare("SELECT metadata FROM threads WHERE thread_id=?").get(historical.id)
       const metadata = JSON.parse(rowWithHistory.metadata)
+      assert.deepEqual(metadata.hookScope.persistentHookKeys, dir === source ? originalHookKeys : [externalHookKey])
+      assert.equal(await readFile(join(dir, managedSkill, "hooks", "hooks.json"), "utf8"), hookDefinition)
       for (const [field, expected] of Object.entries(trackedMetadata(dir))) {
         assert.deepEqual(metadata[field], expected, "Unexpected migrated " + field)
       }
@@ -569,7 +590,7 @@ try {
   const evidence = {
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
     historicalDataOpenedWithEntireOldRootUnavailable: true, customGitHooksPreserved: true,
-    migrationProgressVisible: true, trackedFileHistoryVerified: true,
+    migrationProgressVisible: true, trackedFileHistoryVerified: true, threadHookScopeVerified: true,
     sentImageStatus: "succeeded", sentImageRequestDigest: sourceRequestDigest,
     outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
     recovery: cold.recovery, runningOutage, sourceTreeBefore: originalSnapshot,

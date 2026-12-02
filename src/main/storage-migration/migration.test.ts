@@ -447,6 +447,26 @@ describe("offline storage migration", () => {
     }
   }, 30000)
 
+  it("reports unknown thread fields before staging any files", async () => {
+    const path = join(state.source, "cmbcoworkagent.sqlite")
+    const db = new DatabaseSync(path)
+    try {
+      db.prepare("UPDATE threads SET metadata=?").run(JSON.stringify({ optionOne: state.source }))
+      db.prepare("INSERT INTO threads VALUES(?,?)").run(
+        "other",
+        JSON.stringify({ optionTwo: state.source })
+      )
+    } finally {
+      db.close()
+    }
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration()).rejects.toThrow("optionOne、optionTwo")
+    const [stage] = await readdir(parent)
+    expect(await readdir(join(parent, stage))).toEqual([])
+    expect(getStorageMigrationStatus().phase).toBe("prepared")
+    expect(state.active).toBe(state.source)
+  }, 60_000)
+
   it("reclaims a verified staging copy before budgeting a validation retry", async () => {
     await prepareStorageMigration(parent)
     await expect(

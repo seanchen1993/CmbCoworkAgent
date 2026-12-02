@@ -52,11 +52,13 @@ jobs:
           npx vitest run --maxWorkers=1
           src/main/storage-migration/thread-file-tracking.test.ts
           src/main/storage-migration/thread-context-metadata.test.ts
-      - name: Recover a migration interrupted by metadata validation
+          src/main/storage-migration/thread-hook-scope.test.ts
+          src/main/storage-migration/thread-metadata-preflight.test.ts
+      - name: Check migration preflight and recover interrupted validation
         run: >-
           npx vitest run --maxWorkers=1
           src/main/storage-migration/migration.test.ts
-          -t "recovers a pending validation of LLM file history"
+          -t "recovers a pending validation of LLM file history|reports unknown thread fields before staging any files"
       - name: Verify migration progress and Windows file-lock recovery
         run: >-
           npx vitest run --maxWorkers=1

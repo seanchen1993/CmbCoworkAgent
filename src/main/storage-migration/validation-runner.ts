@@ -59,6 +59,22 @@ export async function verifyCleanupHistory(
   return result
 }
 
+export async function preflightThreadMetadata(
+  source: string,
+  tree: TreeManifest,
+  signal?: AbortSignal
+) {
+  const main = tree.files.find((entry) => entry.name === "cmbcoworkagent.sqlite")
+  if (
+    !main?.size ||
+    tree.files.some(
+      (entry) => entry.size && /^cmbcoworkagent\.sqlite-(?:wal|shm|journal)$/i.test(entry.name)
+    )
+  )
+    return
+  await runValidation({ action: "preflightThreads", source, main }, signal)
+}
+
 export async function validateCopiedDataset(
   source: string,
   payload: string,

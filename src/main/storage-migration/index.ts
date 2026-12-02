@@ -38,7 +38,7 @@ import {
   rekeyManagedGitBuckets,
   type GitBucketMoves
 } from "./managed-git-buckets"
-import { validateCopiedDataset, verifyCleanupHistory } from "./validation-runner"
+import { preflightThreadMetadata, validateCopiedDataset, verifyCleanupHistory } from "./validation-runner"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { releaseSourceSqliteFamily, sqliteFamilyName } from "./source-sqlite-release"
 import {
@@ -349,6 +349,8 @@ async function copyAndValidate(
   progress?.("正在检查源文件属性和数据流")
   await inspection.assertTree(j.source, signal)
   const current = await scanWithProgress(j.source, "源文件", progress, signal)
+  progress?.("正在预检会话元数据")
+  await preflightThreadMetadata(j.source, current, signal)
   progress?.("正在核对可用空间和暂存副本")
   checkWorktrees(current)
   // The atomic replacement temporarily coexists with the initial receipt. Account for
