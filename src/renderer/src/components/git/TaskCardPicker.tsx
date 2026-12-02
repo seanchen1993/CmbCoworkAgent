@@ -13,7 +13,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { orderTaskCardsByUpdateTime } from "@/lib/task-card-order"
+import { orderTaskCardsForPicker } from "@/lib/task-card-order"
 import { cn } from "@/lib/utils"
 import { preferredTextMatchesTaskKey, type TaskCardItem } from "../../../../shared/task-card-types"
 
@@ -223,7 +223,7 @@ export function TaskCardPicker({
       cards.find((card) => normalizeText(card.taskKey) === normalizeText(selectedValue)) ?? null,
     [cards, selectedValue]
   )
-  const orderedCards = useMemo(() => orderTaskCardsByUpdateTime(cards), [cards])
+  const orderedCards = useMemo(() => orderTaskCardsForPicker(cards), [cards])
 
   useEffect(() => {
     if (selectedValue) {

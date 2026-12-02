@@ -76,6 +76,8 @@ async function main(): Promise<void> {
         const archived = rows.filter({ hasText: "ARCH-01" })
         await archived.getByText("已点亮", { exact: true }).waitFor()
         await archived.getByText("已完成", { exact: true }).waitFor()
+        assert.match(await rows.first().innerText(), /^ARCH-01/)
+        assert.match(await rows.nth(1).innerText(), /^TASK-40/)
         await archived.focus()
         await page.keyboard.press("Enter")
         await page.getByRole("button", { name: /^ARCH-01 ·/ }).click()
