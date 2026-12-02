@@ -1670,7 +1670,8 @@ const api = {
       ipcRenderer.on("turnFiles:recovered", handler)
       return () => { ipcRenderer.removeListener("turnFiles:recovered", handler) }
     },
-    summaries: (thread, messageIds) => ipcRenderer.invoke("turnFiles:summaries", thread, messageIds),
+    summaries: (thread, messageIds, leadingMessageId) =>
+      ipcRenderer.invoke("turnFiles:summaries", thread, messageIds, leadingMessageId),
     files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
     fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
     workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),

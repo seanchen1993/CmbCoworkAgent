@@ -114,6 +114,29 @@ export function resolveChatScrollVirtualRangeSnapshot(
       }
 }
 
+type TurnHeaderCache = {
+  threadId: string
+  sidecarsRecovered: boolean
+  leadingMessageId?: string
+  rows: Map<string, TurnFileSummary | null>
+}
+
+function turnHeadersForWindow(cache: TurnHeaderCache | null, leadingMessageId: string | undefined) {
+  if (!cache) return undefined
+  const previousLeadingId = cache.leadingMessageId
+  if (!previousLeadingId || previousLeadingId === leadingMessageId) return cache.rows
+  const summary = cache.rows.get(previousLeadingId)
+  if (!summary) return cache.rows
+
+  // If the original prompt enters the window, keep the same card and its state
+  // on the first render, before the summary effect reconciles the window.
+  const rows = new Map(cache.rows)
+  rows.delete(previousLeadingId)
+  const userId = summary.anchorUserId ?? summary.turnId
+  if (!rows.has(userId)) rows.set(userId, summary)
+  return rows
+}
+
 export interface ChatMessageVirtualListProps {
   turnFileMode?: "editable" | "readonly"
   turnFileBusy?: boolean
@@ -584,11 +607,6 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
     </div>
   ), [canLoadReleasedHistory, historyPageLoading, onLoadReleasedHistoryWindow, onRestoreLatestHistoryWindow])
 
-  type TurnHeaderCache = {
-    threadId: string
-    sidecarsRecovered: boolean
-    rows: Map<string, TurnFileSummary | null>
-  }
   const [turnHeaders, setTurnHeaders] = useState<TurnHeaderCache | null>(null)
   const turnHeaderCache = useRef<TurnHeaderCache | null>(null)
   const [sidecarsRecovered, setSidecarsRecovered] = useState(false)
@@ -597,11 +615,22 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   const refreshFiles = useCallback((userId: string) => setFileRefresh({ threadId, userId }), [threadId])
   const historyMessages = useRef(messages)
   useLayoutEffect(() => { historyMessages.current = messages }, [messages])
-  const firstHistoryId = messages[0]?.id
+  const firstMessage = messages[0]
+  const firstHistoryId = firstMessage?.id
+  // Only send durable IDs accepted by the summary endpoint. An invalid optional
+  // page lookup must not reject the batch of visible prompts.
+  const leadingMessageId =
+    firstMessage?.ordinal !== undefined &&
+    firstMessage.role !== "user" &&
+    firstMessage.id.length > 0 &&
+    firstMessage.id.length <= 512 &&
+    !firstMessage.id.includes("\0")
+      ? firstMessage.id : undefined
   const lastUserId = messages[lastUserMessageIndex]?.id
   const fileTurnInProgress = isLoading || turnFileBusy
   // A new side-chat prompt enters the transcript after main admits it.
   const tailIncomplete = fileTurnInProgress && (!turnFileAwaitingSidePrompt || turnFilePassiveRun)
+  const canLoadLeadingSummary = !tailIncomplete || lastUserId !== undefined
   const activeUserId = tailIncomplete && !turnFilePassiveRun ? lastUserId : undefined
   const turnFilesEnabled = Boolean(
     turnFileMode && typeof window !== "undefined" && window.api?.turnFiles
@@ -614,8 +643,14 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   }>({})
   const { completedTail, passiveTail } = tailOwnership
   const priorTail = passiveTail ?? (turnFilePassiveRun ? completedTail : undefined)
-  const heldTail = priorTail?.threadId === threadId && priorTail.anchor.userId !== activeUserId
-    ? priorTail : undefined
+  // Once the run settles, an evicted prompt no longer has a card to refresh.
+  // Release it so the next passive run can hold its own completed reply.
+  const heldTail =
+    priorTail?.threadId === threadId &&
+    priorTail.anchor.userId !== activeUserId &&
+    (turnFilePassiveRun || priorTail.anchor.userId === lastUserId ||
+      messages.some(({ id, role }) => role === "user" && id === priorTail.anchor.userId))
+      ? priorTail : undefined
 
   useEffect(() => {
     if (turnFilesEnabled) {
@@ -629,49 +664,82 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
       turnHeaderCache.current = null
       return
     }
-    // Keep measured rows in a hidden side chat and wait to read until it returns.
-    if (!viewportVisible) return
-    let current = true
     const previous = turnHeaderCache.current
-    const cached = previous?.threadId === threadId && previous.sidecarsRecovered === sidecarsRecovered
-      ? previous.rows : undefined
+    let validCache = previous?.threadId === threadId && previous.sidecarsRecovered === sidecarsRecovered
+      ? previous : null
+    const previousLeadingId = validCache?.leadingMessageId
+    if (
+      turnFilePassiveRun && lastUserId && validCache && previousLeadingId &&
+      previousLeadingId !== leadingMessageId && heldTail?.anchor.userId !== lastUserId &&
+      !validCache.rows.has(lastUserId)
+    ) {
+      const summary = validCache.rows.get(previousLeadingId)
+      if (summary && !summary.notificationBoundary && (summary.anchorUserId ?? summary.turnId) === lastUserId) {
+        // Pagination exposed the passive run's prompt before we knew its cutoff.
+        // Invalidate now so a pending lookup or hidden viewport can't retain it.
+        const rows = new Map(validCache.rows)
+        rows.delete(previousLeadingId)
+        validCache = publish(rows)
+      }
+    }
+    // Keep measured rows in a hidden side chat and wait to read until it returns.
+    if (!viewportVisible) {
+      // A run can finish while hidden. Discard its leading summary so the next
+      // visible lookup picks up the settled notification boundary or file count.
+      if (leadingMessageId && !canLoadLeadingSummary && validCache?.rows.has(leadingMessageId)) {
+        const rows = new Map(validCache.rows)
+        rows.delete(leadingMessageId)
+        publish(rows)
+      }
+      return
+    }
+    const cached = turnHeadersForWindow(validCache, leadingMessageId)
+    let current = true
     const refreshUserId = fileRefresh !== lastFileRefresh.current && fileRefresh?.threadId === threadId
       ? fileRefresh.userId : undefined
     // Read the durable cutoff once the passive run has settled.
     const passiveUserId = turnFilePassiveRun ? undefined : heldTail?.anchor.userId
     const rows = new Map<string, TurnFileSummary | null>()
     const pending: string[] = []
-    for (const { id, role } of historyMessages.current) {
-      if (role !== "user") continue
+    function queueSummary(id: string) {
       const summary = cached?.get(id)
-      if (id === activeUserId && !summary?.notificationBoundary) continue
+      if (id === activeUserId && !summary?.notificationBoundary) return
       if (summary !== undefined) rows.set(id, summary)
-      if (summary === undefined || id === refreshUserId ||
+      const refreshId = summary?.anchorUserId ?? summary?.turnId ?? id
+      if (summary === undefined || refreshId === refreshUserId ||
         (id === passiveUserId && !summary?.notificationBoundary)) pending.push(id)
     }
+    // A page boundary is for display only; it never owns an active or passive run.
+    if (leadingMessageId && canLoadLeadingSummary) queueSummary(leadingMessageId)
+    for (const { id, role } of historyMessages.current) {
+      if (role === "user") queueSummary(id)
+    }
     function publish(rows: TurnHeaderCache["rows"]) {
-      const cache = { threadId, sidecarsRecovered, rows }
+      const cache = { threadId, sidecarsRecovered, leadingMessageId, rows }
       turnHeaderCache.current = cache
       for (const summary of rows.values()) {
         if (summary) {
           setTurnHeaders(cache)
-          return
+          return cache
         }
       }
       // Pure conversation history only needs the negative cache, never a second list render.
       setTurnHeaders(null)
+      return cache
     }
     // If work resumed on a previously cached prompt, invalidate its result before later guides arrive.
     if (activeUserId && cached?.has(activeUserId)) publish(new Map(rows))
     async function load() {
       for (let offset = 0; current && offset < pending.length; offset += 256) {
         const ids = pending.slice(offset, offset + 256)
-        const batch = await window.api.turnFiles.summaries(threadId, ids)
+        const batch = leadingMessageId && ids[0] === leadingMessageId
+          ? await window.api.turnFiles.summaries(threadId, ids.slice(1), leadingMessageId)
+          : await window.api.turnFiles.summaries(threadId, ids)
         for (const id of ids) {
           if (!turnFilePassiveRun || id !== lastUserId || rows.has(id)) rows.set(id, null)
         }
         for (const row of batch) {
-          const id = row.anchorUserId ?? row.turnId
+          const id = row.leadingMessageId ?? row.anchorUserId ?? row.turnId
           // A cold view may query before the hidden input has its durable
           // ordinal. Read again at settlement so its reply cannot own the card.
           if (!turnFilePassiveRun || id !== lastUserId || row.notificationBoundary ||
@@ -689,10 +757,14 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
     }
     void load().catch(() => { if (current) publish(rows) })
     return () => { current = false }
-  }, [threadId, turnFilesEnabled, firstHistoryId, lastUserId, activeUserId, historyWindowRevision,
+  }, [threadId, turnFilesEnabled, firstHistoryId, leadingMessageId, canLoadLeadingSummary, lastUserId, activeUserId, historyWindowRevision,
     fileRefresh, turnFilePassiveRun, heldTail, sidecarsRecovered, viewportVisible])
 
-  const turnSummaries = turnFileMode && turnHeaders?.threadId === threadId ? turnHeaders.rows : undefined
+  const turnSummaries = useMemo(
+    () => turnFileMode && turnHeaders?.threadId === threadId
+      ? turnHeadersForWindow(turnHeaders, leadingMessageId) : undefined,
+    [turnFileMode, turnHeaders, threadId, leadingMessageId]
+  )
   const turnFileAnchors = useMemo(() => {
     if (!turnSummaries) return undefined
     return resolveTurnFileAnchors(
@@ -759,7 +831,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
           : undefined
 
       const turnId = turnFileAnchors?.get(messageIndex)
-      const fileSummary = turnId ? turnHeaders?.rows.get(turnId) ?? undefined : undefined
+      const fileSummary = turnId ? turnSummaries?.get(turnId) ?? undefined : undefined
       return (
         <>
           {startsAfterReleasedHistory && releasedHistory}
@@ -808,7 +880,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
       fileTurnInProgress,
       viewportVisible,
       turnFileAnchors,
-      turnHeaders,
+      turnSummaries,
       refreshFiles,
       assistantDurationMsById,
       assistantReplayContent,
