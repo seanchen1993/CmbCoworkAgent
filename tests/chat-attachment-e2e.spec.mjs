@@ -113,6 +113,7 @@ try {
   console.log("HTML, DOCX, XLSX, PNG, workspace mentions, image validation and queue ownership passed through Electron IPC")
   await verifyBotAttachmentPreviews(page, bytes, docx)
   await verifySentImageHistory(page, profile, bytes)
+  await verifyFeatureImageAttachments(page, profile, bytes, docx)
   await verifyImageSendPresentation(app, page, result.threadId, profile, bytes)
   await verifyBotDraftComposerPreview(page, bytes)
   console.log("Attachment previews, image send, cancellation, reload, stop and workspace recovery passed")
@@ -172,11 +173,13 @@ async function verifyBotAttachmentPreviews(page, bytes, docx) {
 async function verifySentImageHistory(page, workspacePath, bytes) {
   const answer = "Image history fixture completed."
   let receivedImage = false
+  const modelRequests = []
   const server = createServer(async (request, response) => {
     try {
       let raw = ""
       for await (const part of request) raw += part
       const body = JSON.parse(raw)
+      modelRequests.push(body)
       receivedImage ||= body.messages?.some(message => Array.isArray(message.content) &&
         message.content.some(part => part.type === "image_url" &&
           part.image_url.url.startsWith("data:image/webp;base64,")))
@@ -273,6 +276,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await openGroup()
     await verifyInlineImage(page, groupMessage, groupFilename)
     console.log("Sent image pixels, lightbox and restored history passed in ordinary, private Bot and group chats")
+    await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
   } catch (error) {
     console.error("Image history fixture failed:", error)
     console.error("Image history fixture UI at failure:", (await page.locator("body").innerText()).slice(-3600))
@@ -304,6 +308,299 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
   }
+}
+
+async function verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests) {
+  const requestOffset = modelRequests.length
+  const docx = visualDocx([bytes, bytes])
+  const alternateWorkspace = join(workspacePath, "project-alternate-workspace")
+  await mkdir(alternateWorkspace)
+  const result = await page.evaluate(
+    async ({ workspacePath, alternateWorkspace, png, docx, xlsx }) => {
+      const api = window.api
+      const model = "custom:image-history"
+      const thread = await api.threads.create({
+        title: "Project multimodal regression",
+        workspacePath,
+        model,
+        agentMode: "normal",
+        harnessProjectSession: { projectId: "image-regression", kind: "chat" }
+      })
+      const threadId = thread.thread_id
+      const upload = async (fileName, bytes) => {
+        const result = await api.file.parseBytes({
+          threadId,
+          workspacePath,
+          fileName,
+          bytes: Uint8Array.from(bytes).buffer
+        })
+        if (!result.success) throw new Error(fileName + ": " + result.error)
+        return result.attachment
+      }
+      const image = await upload("project.png", png)
+      const word = await upload("project.docx", docx)
+      const sheet = await upload("project.xlsx", xlsx)
+      const html = await upload(
+        "project.html",
+        new TextEncoder().encode(
+          "<h1>Project report</h1><table><tr><td>Q2</td><td>317</td></tr></table>" +
+            '<img src="data:image/png;base64,' +
+            btoa(String.fromCharCode(...png)) +
+            '">'
+        )
+      )
+      const mentioned = await api.file.attachWorkspaceImage({
+        threadId,
+        workspacePath,
+        filePath: "word.docx"
+      })
+      const preview = await api.file.readDraftChatImage({
+        threadId,
+        workspacePath,
+        imageId: image.image.id
+      })
+      const incarnation = thread.metadata.cmb_thread_incarnation
+        ? "uuid:" + thread.metadata.cmb_thread_incarnation
+        : "legacy:" + new Date(thread.created_at).getTime()
+      const messages = []
+      for (const [question, attachments] of [
+        ["Describe the project image.", [image.image]],
+        ["Compare the project report figures.", mentioned.embeddedImages]
+      ]) {
+        const images = attachments.map(({ id, filename }, slot) => ({ id, filename, slot }))
+        const messageId = crypto.randomUUID()
+        const message =
+          question +
+          images
+            .map(
+              (image) =>
+                '\n\n<attachment filename="' +
+                image.filename +
+                '" media="image" slot="' +
+                image.slot +
+                '" />'
+            )
+            .join("")
+        await new Promise((resolve, reject) => {
+          let unsubscribe = () => {}
+          const timer = setTimeout(() => {
+            unsubscribe()
+            reject(new Error("Project image turn timed out"))
+          }, 90_000)
+          unsubscribe = api.agent.streamAgent(
+            threadId,
+            message,
+            undefined,
+            (event) => {
+              if (event.type !== "done" && event.type !== "error") return
+              clearTimeout(timer)
+              unsubscribe()
+              if (event.type === "error") reject(new Error(event.error))
+              else resolve()
+            },
+            model,
+            "normal",
+            false,
+            messageId,
+            images
+          )
+        })
+        messages.push({ threadId, workspacePath, incarnation, messageId })
+      }
+      const draftThread = await api.threads.create({
+        title: "Project workspace switch",
+        workspacePath,
+        harnessProjectSession: { projectId: "image-regression", kind: "chat" }
+      })
+      const draft = await api.file.parseBytes({
+        threadId: draftThread.thread_id,
+        workspacePath,
+        fileName: "stale-project.png",
+        bytes: Uint8Array.from(png).buffer
+      })
+      if (!draft.success) throw new Error(draft.error)
+      await api.workspace.set(draftThread.thread_id, alternateWorkspace)
+      const staleDraftRejected = await api.file
+        .readDraftChatImage({
+          threadId: draftThread.thread_id,
+          workspacePath,
+          imageId: draft.attachment.image.id
+        })
+        .then(
+          () => false,
+          () => true
+        )
+      return {
+        threadId,
+        messages,
+        preview,
+        wordCount: word.embeddedImages.length,
+        sheetCount: sheet.embeddedImages.length,
+        html: html.content,
+        htmlCount: html.embeddedImages.length,
+        staleDraftRejected
+      }
+    },
+    {
+      workspacePath,
+      alternateWorkspace,
+      png: Array.from(bytes),
+      docx: Array.from(docx),
+      xlsx: Array.from(visualXlsx(bytes))
+    }
+  )
+  assert.match(result.preview, /^data:image\/webp;base64,/)
+  assert.equal(result.wordCount, 2)
+  assert.equal(result.sheetCount, 1)
+  assert.equal(result.htmlCount, 1)
+  assert.equal(result.staleDraftRejected, true)
+  assert.match(result.html, /Q2\s+317/)
+  for (const [question, expected] of [
+    ["Describe the project image.", 1],
+    ["Compare the project report figures.", 2]
+  ]) {
+    const matched = modelRequests.slice(requestOffset).some((request) => {
+      const last = request.messages?.filter((message) => message.role === "user").at(-1)
+      return (
+        Array.isArray(last?.content) &&
+        last.content.some((part) => part.text?.includes(question)) &&
+        last.content.filter(
+          (part) =>
+            part.type === "image_url" && part.image_url.url.startsWith("data:image/webp;base64,")
+        ).length === expected
+      )
+    })
+    assert.ok(matched, question + " must reach the model with all image pixels")
+  }
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.waitForFunction(() => Boolean(window.api?.file?.readMessageChatImages))
+  const restored = await page.evaluate(async (requests) => {
+    const api = window.api
+    const images = await Promise.all(
+      requests.map((request) => api.file.readMessageChatImages(request))
+    )
+    const foreign = await api.threads.create({
+      title: "Other project images",
+      workspacePath: requests[0].workspacePath,
+      harnessProjectSession: { projectId: "other-project", kind: "chat" }
+    })
+    const foreignImages = await api.file
+      .readMessageChatImages({
+        ...requests[0],
+        threadId: foreign.thread_id,
+        incarnation: "uuid:" + foreign.metadata.cmb_thread_incarnation
+      })
+      .then(
+        (value) => value.length,
+        () => 0
+      )
+    return { counts: images.map((value) => value.length), foreignImages }
+  }, result.messages)
+  assert.deepEqual(restored.counts, [1, 2])
+  assert.equal(restored.foreignImages, 0)
+  console.log(
+    "Project images and document figures reached the model and survived reload with cross-thread isolation"
+  )
+}
+
+async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
+  // This isolated profile has no installed project plugin. Seed a valid persisted
+  // workspace binding to exercise feature attachment authorization independently.
+  await writeFile(
+    join(env.CMB_COWORK_AGENT_HOME, "harness-board-features.v2.json"),
+    JSON.stringify({
+      version: 2,
+      bindings: [
+        {
+          projectId: "feature-image-regression",
+          featureId: "image-feature",
+          selectedDeployUnitMappings: [],
+          sessionContextInjectionSource: "cmbdevclaw",
+          sessionWorkspace: { source: "directory", path: workspacePath }
+        }
+      ]
+    })
+  )
+  const result = await page.evaluate(
+    async ({ workspacePath, png, docx }) => {
+      const api = window.api
+      const thread = await api.threads.create({
+        title: "Feature image regression",
+        workspacePath,
+        harnessFeature: {
+          projectId: "feature-image-regression",
+          slug: "image-feature",
+          source: "harness"
+        }
+      })
+      const threadId = thread.thread_id
+      const upload = async (fileName, bytes) => {
+        const result = await api.file.parseBytes({
+          threadId,
+          workspacePath,
+          fileName,
+          bytes: Uint8Array.from(bytes).buffer
+        })
+        if (!result.success) throw new Error(fileName + ": " + result.error)
+        return result.attachment
+      }
+      const image = await upload("feature.png", png)
+      const document = await upload("feature.docx", docx)
+      const mention = await api.file.attachWorkspaceImage({
+        threadId,
+        workspacePath,
+        filePath: "word.docx"
+      })
+      const draftRequest = { threadId, workspacePath, imageId: image.image.id }
+      const preview = await api.file.readDraftChatImage(draftRequest)
+      const historyRequest = {
+        threadId,
+        workspacePath,
+        messageId: crypto.randomUUID(),
+        incarnation: "uuid:" + thread.metadata.cmb_thread_incarnation
+      }
+      const history = await api.file.readMessageChatImages(historyRequest)
+      const wrongWorkspace = await api.file
+        .readDraftChatImage({ ...draftRequest, workspacePath: null })
+        .then(
+          () => false,
+          () => true
+        )
+      return {
+        draftRequest,
+        historyRequest,
+        preview,
+        history,
+        wrongWorkspace,
+        documentImages: document.embeddedImages.length,
+        mentionImages: mention.embeddedImages.length
+      }
+    },
+    { workspacePath, png: Array.from(bytes), docx: Array.from(docx) }
+  )
+  assert.equal(result.documentImages, 2)
+  assert.equal(result.mentionImages, 2)
+  assert.match(result.preview, /^data:image\/webp;base64,/)
+  assert.deepEqual(
+    result.history,
+    [],
+    "a feature without sent images still has valid history access"
+  )
+  assert.equal(result.wrongWorkspace, true)
+  await page.reload({ waitUntil: "domcontentloaded" })
+  await page.waitForFunction(() => Boolean(window.api?.file?.readDraftChatImage))
+  const restored = await page.evaluate(
+    async ({ draftRequest, historyRequest }) => ({
+      preview: await window.api.file.readDraftChatImage(draftRequest),
+      history: await window.api.file.readMessageChatImages(historyRequest)
+    }),
+    result
+  )
+  assert.match(restored.preview, /^data:image\/webp;base64,/)
+  assert.deepEqual(restored.history, [])
+  console.log(
+    "Feature image and document uploads, workspace mentions, persisted drafts and history authorization passed"
+  )
 }
 
 async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename }) {
@@ -562,7 +859,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }, workspacePath)
   assert.equal(accepted.total, 1)
   assert.deepEqual(accepted.files.map(file => file.filename), ["send-now.png"])
-  assert.match(accepted.message, /使用内置浏览器/)
+  assert.match(accepted.message, /^<builtin-browser-instructions>[\s\S]*devclaw-in-app-browser 技能/)
   assert.ok(accepted.message.includes("</builtin-browser-instructions>\nFirst accepted image"))
   await chat.locator('[data-chat-message-id="' + accepted.id + '"]').waitFor()
   await sending.waitFor({ state: "hidden" })
