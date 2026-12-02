@@ -562,7 +562,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }, workspacePath)
   assert.equal(accepted.total, 1)
   assert.deepEqual(accepted.files.map(file => file.filename), ["send-now.png"])
-  assert.match(accepted.message, /使用内置浏览器/)
+  assert.match(accepted.message, /<builtin-browser-instructions>\s*请使用 devclaw-in-app-browser 技能/)
   assert.ok(accepted.message.includes("</builtin-browser-instructions>\nFirst accepted image"))
   await chat.locator('[data-chat-message-id="' + accepted.id + '"]').waitFor()
   await sending.waitFor({ state: "hidden" })
