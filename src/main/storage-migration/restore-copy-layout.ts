@@ -59,18 +59,24 @@ export async function restoreCopyLayout(
       // A late crash may have already applied the source's read-only attribute. The
       // validator must see writable private copies until the publication phase.
       if (!(stat.mode & 0o200n)) {
-        await assertLocation()
-        const handle = await open(path, "r")
-        try {
-          const opened = await handle.stat({ bigint: true })
-          if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1n) {
-            throw new Error("暂存文件身份已改变：" + name)
-          }
-          await assertLocation()
-          await handle.chmod(0o600)
-        } finally {
-          await handle.close()
-        }
+        await withWindowsSharingRetry(
+          async () => {
+            await assertLocation()
+            const handle = await open(path, "r")
+            try {
+              const opened = await handle.stat({ bigint: true })
+              if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1n) {
+                throw new Error("暂存文件身份已改变：" + name)
+              }
+              await assertLocation()
+              await handle.chmod(0o600)
+            } finally {
+              await handle.close()
+            }
+          },
+          signal,
+          setWaiting
+        )
       }
       if (!files.has(name)) {
         await withWindowsSharingRetry(

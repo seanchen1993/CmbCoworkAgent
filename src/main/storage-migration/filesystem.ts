@@ -1,6 +1,6 @@
 import { keepAtSource } from "../storage-management/migration-scope"
 import { createPrivateDirectoryScript } from "./windows-private-directory"
-import { renameStagedFile } from "./staged-file-rename"
+import { renameStagedFile, withWindowsSharingRetry } from "./staged-file-rename"
 import { execFile } from "node:child_process"
 import { randomUUID, createHash } from "node:crypto"
 import { createReadStream, createWriteStream } from "node:fs"
@@ -344,19 +344,23 @@ export async function copyManifest(
     signal?.throwIfAborted()
     const dest = join(target, file.name)
     if (await exists(dest)) {
-      const existing = await hashStableFile(target, file.name, signal, true)
+      const existing = await withWindowsSharingRetry(
+        () => hashStableFile(target, file.name, signal, true), signal, setWaiting
+      )
       if (existing.hash === file.hash) {
         // A crash may have completed rename but not set the recovery candidate timestamp.
         if (existing.modified !== file.modified) {
-          const handle = await open(dest, "r+")
-          try {
-            const stat = await handle.stat({ bigint: true })
-            if (stat.nlink !== 1n || [stat.dev, stat.ino].join(":") !== existing.id ||
-              String(stat.ctimeNs) !== existing.changed) throw new Error("暂存文件身份已改变：" + file.name)
-            await handle.utimes(file.modified, file.modified)
-          } finally {
-            await handle.close()
-          }
+          await withWindowsSharingRetry(async () => {
+            const handle = await open(dest, "r+")
+            try {
+              const stat = await handle.stat({ bigint: true })
+              if (stat.nlink !== 1n || [stat.dev, stat.ino].join(":") !== existing.id ||
+                String(stat.ctimeNs) !== existing.changed) throw new Error("暂存文件身份已改变：" + file.name)
+              await handle.utimes(file.modified, file.modified)
+            } finally {
+              await handle.close()
+            }
+          }, signal, setWaiting)
         }
         reused++
         report?.(copied + reused === total)

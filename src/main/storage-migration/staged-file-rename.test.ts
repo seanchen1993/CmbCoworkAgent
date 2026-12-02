@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -219,9 +219,9 @@ describe("staged file publication", () => {
     }
   })
 
-  it.runIf(platform === "win32")(
-    "publishes without restarting the copy after a real Windows sharing handle closes",
-    async () => {
+  it.runIf(platform === "win32").each(["replacement", "timestamp", "verification"])(
+    "resumes %s after a real Windows sharing handle closes",
+    async operation => {
       const root = await realpath(await mkdtemp(join(tmpdir(), "staged-sharing-handle-")))
       try {
         const source = join(root, "source")
@@ -230,17 +230,20 @@ describe("staged file publication", () => {
         await mkdir(source)
         await mkdir(dest)
         await writeFile(join(source, name), "verified replacement")
-        await writeFile(join(dest, name), "incomplete earlier copy")
+        await writeFile(join(dest, name), operation === "replacement" ? "incomplete earlier copy" : "verified replacement")
+        await utimes(join(source, name), 1700000000, 1700000000)
+        await utimes(join(dest, name), 1600000000, 1600000000)
         const tree = await scanStorageTree(source)
         const script =
           "$ErrorActionPreference='Stop';" +
-          "$f=[IO.File]::Open($env:CMB_LOCKED_FILE,'Open','Read','Read');" +
+          "$f=[IO.File]::Open($env:CMB_LOCKED_FILE,'Open','Read',$env:CMB_SHARE_MODE);" +
           "try{[Console]::WriteLine('locked');[Console]::ReadLine()|Out-Null}finally{$f.Dispose()}"
         const owner = spawn(
           "powershell.exe",
           ["-NoProfile", "-NonInteractive", "-Command", script],
           {
-            env: { ...process.env, CMB_LOCKED_FILE: join(dest, name) },
+            env: { ...process.env, CMB_LOCKED_FILE: join(dest, name),
+              CMB_SHARE_MODE: operation === "verification" ? "None" : "Read" },
             windowsHide: true
           }
         )
@@ -261,8 +264,13 @@ describe("staged file publication", () => {
           expect(waits).toContain(1)
           expect(waits.at(-1)).toBe(0)
           const calls = vi.mocked(rename).mock.calls
-          expect(calls.length).toBeGreaterThan(1)
-          expect(new Set(calls.map(([temp]) => temp)).size).toBe(1)
+          if (operation === "replacement") {
+            expect(calls.length).toBeGreaterThan(1)
+            expect(new Set(calls.map(([temp]) => temp)).size).toBe(1)
+          } else {
+            expect(calls).toHaveLength(0)
+          }
+          expect((await stat(join(dest, name))).mtimeMs).toBe(1700000000000)
           expect(await readFile(join(dest, name), "utf8")).toBe("verified replacement")
           expect((await readdir(root)).filter((entry) => entry.endsWith(".partial"))).toEqual([])
         } finally {

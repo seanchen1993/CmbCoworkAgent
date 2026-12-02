@@ -13,18 +13,17 @@ function isSharingError(error: unknown): error is { code: string } {
   )
 }
 
-export async function withWindowsSharingRetry(
-  operation: () => Promise<void>,
+export async function withWindowsSharingRetry<T>(
+  operation: () => Promise<T>,
   signal?: AbortSignal,
   setWaiting?: (waiting: boolean) => void
-): Promise<void> {
+): Promise<T> {
   let waiting = false
   try {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted()
       try {
-        await operation()
-        return
+        return await operation()
       } catch (error) {
         if (!isSharingError(error) || attempt >= retryDelaysMs.length) throw error
         if (!waiting) {
