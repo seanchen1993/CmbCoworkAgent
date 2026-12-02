@@ -49,6 +49,12 @@ const configurations = new Set([
   "trusted-workspace-hooks.json"
 ])
 
+// These root-level JSON files have a fixed location and share a field-by-field converter.
+// Grant retirement and Git history lookup keys require the destination identity and tree.
+export const preflightConfigurationNames = [...configurations].filter(
+  (name) => name !== "trusted-workspace-hooks.json" && name !== "git-panel-commit-history.json"
+)
+
 const literalFields = new Set([
   "prompt",
   "description",
@@ -151,61 +157,81 @@ export async function migrateOperationalConfigs(
       if (converted) await writeJsonAtomic(path, converted)
       continue
     }
-    const featureBindings = /^harness-board-features(?:\.v2)?\.json$/.test(name)
-    const deploymentMappings = /^harness-deployUnitId-mapping(?:\.v2)?\.json$/.test(name)
-    const cards = name === "agent-auto-commit-workspace-cards.json"
-    if (name === "plugins.json" && !Array.isArray(config)) throw new Error("插件登记列表格式异常")
-    let changed = false
-    const map = (value: unknown, key: string, depth: number): unknown => {
-      if (typeof value === "string") {
-        if (!refs.hasOldRoot(value) || literalFields.has(key)) return value
-        let next = value
-        if (
-          (["scheduled-tasks.json", "heartbeat-config.json"].includes(name) && key === "workDir") ||
-          (cards && key === "workspacePath") ||
-          ((featureBindings || deploymentMappings) && key === "localRepoPath") ||
-          (name === "settings.json" &&
-            ["workDir", "workspacePath", "workingDirectory", "cwd", "filePath"].includes(key))
-        ) {
-          next = refs.path(value, key === "localRepoPath" ? "workspacePath" : key)
-        } else if (name === "plugins.json" && key === "path" && depth === 2) {
-          if (!isAbsolute(value) || relative(dirname(value), join(source, "plugins"))) {
-            throw new Error("插件登记的安装目录不是应用托管插件，无法确认卸载边界")
-          }
-          next = refs.path(value, "installedPluginPath")
-        } else if (isAbsolute(value) && !isWithin(source, value)) {
-          return value
-        } else {
-          throw new Error("配置 " + name + " 的 " + key + " 仍引用旧数据目录，请先更新对应配置")
-        }
-        changed ||= value !== next
-        return next
-      }
-      if (Array.isArray(value)) return value.map((item) => map(item, key, depth + 1))
-      if (!value || typeof value !== "object") return value
-      const out: Record<string, unknown> = Object.create(null)
-      for (const [field, fieldValue] of Object.entries(value)) {
-        let dest = field
-        if (refs.hasOldRoot(field)) {
-          if (!cards || depth !== 0 || !isAbsolute(field)) {
-            throw new Error("配置 " + name + " 有尚未迁移的路径键，已保全原始配置")
-          }
-          dest = normalizeWorkspacePathKey(refs.path(field, "workspace_key"))
-          changed ||= dest !== field
-        }
-        if (Object.prototype.hasOwnProperty.call(out, dest))
-          throw new Error("配置迁移产生同名路径键：" + name)
-        if (featureBindings && key === "sessionWorkspace" && field === "path" &&
-          "source" in value && value.source === "directory" && typeof fieldValue === "string") {
-          out[dest] = refs.path(fieldValue, "workspacePath")
-          changed ||= out[dest] !== fieldValue
-        } else {
-          out[dest] = map(fieldValue, field, depth + 1)
-        }
-      }
-      return out
-    }
-    const converted = map(config, "", 0)
-    if (changed) await writeJsonAtomic(path, converted)
+    const converted = convertOperationalConfig(name, config, source, refs)
+    if (converted !== undefined) await writeJsonAtomic(path, converted)
   }
+}
+
+function convertOperationalConfig(
+  name: string,
+  config: unknown,
+  source: string,
+  refs: Pick<Paths, "hasOldRoot"> & Partial<Pick<Paths, "path">>
+): unknown {
+  const featureBindings = /^harness-board-features(?:\.v2)?\.json$/.test(name)
+  const deploymentMappings = /^harness-deployUnitId-mapping(?:\.v2)?\.json$/.test(name)
+  const cards = name === "agent-auto-commit-workspace-cards.json"
+  if (name === "plugins.json" && !Array.isArray(config)) throw new Error("插件登记列表格式异常")
+  let changed = false
+  const map = (value: unknown, key: string, depth: number): unknown => {
+    if (typeof value === "string") {
+      if (!refs.hasOldRoot(value) || literalFields.has(key)) return value
+      let next = value
+      if (
+        (["scheduled-tasks.json", "heartbeat-config.json"].includes(name) && key === "workDir") ||
+        (cards && key === "workspacePath") ||
+        ((featureBindings || deploymentMappings) && key === "localRepoPath") ||
+        (name === "settings.json" &&
+          ["workDir", "workspacePath", "workingDirectory", "cwd", "filePath"].includes(key))
+      ) {
+        next = refs.path?.(value, key === "localRepoPath" ? "workspacePath" : key) ?? value
+      } else if (name === "plugins.json" && key === "path" && depth === 2) {
+        if (!isAbsolute(value) || relative(dirname(value), join(source, "plugins"))) {
+          throw new Error("插件登记的安装目录不是应用托管插件，无法确认卸载边界")
+        }
+        next = refs.path?.(value, "installedPluginPath") ?? value
+      } else if (isAbsolute(value) && !isWithin(source, value)) {
+        return value
+      } else {
+        const field = /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(key) ? key : "未识别字段"
+        throw new Error("配置 " + name + " 的 " + field + " 仍引用旧数据目录，请先更新对应配置")
+      }
+      changed ||= value !== next
+      return next
+    }
+    if (Array.isArray(value)) return value.map((item) => map(item, key, depth + 1))
+    if (!value || typeof value !== "object") return value
+    const out: Record<string, unknown> = Object.create(null)
+    for (const [field, fieldValue] of Object.entries(value)) {
+      let dest = field
+      if (refs.hasOldRoot(field)) {
+        if (!cards || depth !== 0 || !isAbsolute(field)) {
+          throw new Error("配置 " + name + " 有尚未迁移的路径键，已保全原始配置")
+        }
+        if (refs.path) dest = normalizeWorkspacePathKey(refs.path(field, "workspace_key"))
+        changed ||= dest !== field
+      }
+      if (Object.prototype.hasOwnProperty.call(out, dest))
+        throw new Error("配置迁移产生同名路径键：" + name)
+      if (featureBindings && key === "sessionWorkspace" && field === "path" &&
+        "source" in value && value.source === "directory" && typeof fieldValue === "string") {
+        out[dest] = refs.path?.(fieldValue, "workspacePath") ?? fieldValue
+        changed ||= out[dest] !== fieldValue
+      } else {
+        out[dest] = map(fieldValue, field, depth + 1)
+      }
+    }
+    return out
+  }
+  const converted = map(config, "", 0)
+  return changed ? converted : undefined
+}
+
+export function checkOperationalConfig(
+  name: string,
+  raw: string,
+  source: string,
+  hasOldRoot: Paths["hasOldRoot"]
+): void {
+  if (hasOldRoot(raw)) convertOperationalConfig(name, JSON.parse(raw), source, { hasOldRoot })
 }

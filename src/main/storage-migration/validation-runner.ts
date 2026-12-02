@@ -1,10 +1,17 @@
 import type { TreeManifest } from "./filesystem"
-import { performStorageValidation, verifyHistoricalTrace, type ValidationRequest } from "./validate"
+import { collectPreflightFiles } from "./preflight-files"
+import type { WindowsStorageInspection } from "./windows-stream-inspection"
+import {
+  performStorageValidation,
+  verifyHistoricalTrace,
+  type ValidationRequest,
+  type ValidationResult
+} from "./validate"
 
 async function runValidation(
   request: ValidationRequest,
   signal?: AbortSignal
-): Promise<boolean | void> {
+): Promise<ValidationResult> {
   signal?.throwIfAborted()
   if (process.versions.electron && process.type === "browser") {
     const factory = await import("./validation-worker?nodeWorker")
@@ -12,7 +19,7 @@ async function runValidation(
       name: "storage-migration-validation",
       workerData: request
     })
-    let result: { ok: boolean; error?: string; mainHistoryConfirmed?: boolean } | undefined
+    let result: { ok: boolean; error?: string; value?: ValidationResult } | undefined
     const cancel = () => {
       void worker.terminate()
     }
@@ -32,7 +39,7 @@ async function runValidation(
         if (signal?.aborted) cancel()
       })
       signal?.throwIfAborted()
-      return result?.mainHistoryConfirmed
+      return result?.value
     } finally {
       signal?.removeEventListener("abort", cancel)
     }
@@ -59,20 +66,16 @@ export async function verifyCleanupHistory(
   return result
 }
 
-export async function preflightThreadMetadata(
+export async function preflightStorageRecords(
   source: string,
-  tree: TreeManifest,
+  inspection: Pick<WindowsStorageInspection, "mustPreserve">,
   signal?: AbortSignal
-) {
-  const main = tree.files.find((entry) => entry.name === "cmbcoworkagent.sqlite")
-  if (
-    !main?.size ||
-    tree.files.some(
-      (entry) => entry.size && /^cmbcoworkagent\.sqlite-(?:wal|shm|journal)$/i.test(entry.name)
-    )
-  )
-    return
-  await runValidation({ action: "preflightThreads", source, main }, signal)
+): Promise<string[]> {
+  const { files, deferred } = await collectPreflightFiles(source, inspection, signal)
+  if (!files.length) return deferred
+  const result = await runValidation({ action: "preflightRecords", source, files }, signal)
+  if (!Array.isArray(result)) throw new Error("业务记录预检未返回检查结果")
+  return [...deferred, ...result]
 }
 
 export async function validateCopiedDataset(

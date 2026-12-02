@@ -1,16 +1,21 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { copyManifest, scanStorageTree } from "./filesystem"
+import * as fileSystem from "./filesystem"
 import { renameStagedFile } from "./staged-file-rename"
+import { restoreCopyLayout } from "./restore-copy-layout"
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>()
-  return { ...fs, rename: vi.fn(fs.rename), rm: vi.fn(fs.rm) }
+  return {
+    ...fs, rename: vi.fn(fs.rename), rm: vi.fn(fs.rm),
+    rmdir: vi.fn(fs.rmdir), unlink: vi.fn(fs.unlink)
+  }
 })
 vi.mock("node:timers/promises", async (importOriginal) => {
   const timers = await importOriginal<typeof import("node:timers/promises")>()
@@ -20,12 +25,107 @@ vi.mock("node:timers/promises", async (importOriginal) => {
 const platform = process.platform
 const fsError = (code: string) => Object.assign(new Error(code), { code })
 
+async function layoutIdentity(payload: string) {
+  const stage = dirname(payload)
+  return {
+    parentId: await fileSystem.directoryIdentity(dirname(stage)),
+    stageId: await fileSystem.directoryIdentity(stage),
+    payloadId: await fileSystem.directoryIdentity(payload)
+  }
+}
+
 afterEach(() => {
   Object.defineProperty(process, "platform", { value: platform })
   vi.resetAllMocks()
 })
 
 describe("staged file publication", () => {
+  it("resumes cleanup of a locked conversion sidecar and its directory", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" })
+    const root = await realpath(await mkdtemp(join(tmpdir(), "staged-cleanup-")))
+    try {
+      const original = await scanStorageTree(root)
+      const extra = join(root, "renamed")
+      await mkdir(extra)
+      await writeFile(join(extra, "history.sqlite-journal"), "interrupted conversion")
+      vi.mocked(unlink).mockRejectedValueOnce(fsError("EBUSY"))
+      vi.mocked(rmdir).mockRejectedValueOnce(fsError("EPERM"))
+      vi.mocked(delay).mockResolvedValue(undefined)
+      const waiting = vi.fn()
+      await restoreCopyLayout(root, original, await layoutIdentity(root), undefined, waiting)
+      expect(waiting.mock.calls).toEqual([[true], [false], [true], [false]])
+      expect(await readdir(root)).toEqual([])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("leaves replacement payload contents and their read-only attribute intact during traversal", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "staged-swap-")))
+    const payload = join(root, "stage", "payload")
+    const bucket = join(payload, "bucket")
+    const replacement = join(root, "replacement")
+    const note = join("bucket", "keep.txt")
+    const marker = join(replacement, note)
+    await mkdir(payload, { recursive: true })
+    const original = await scanStorageTree(payload)
+    const location = await layoutIdentity(payload)
+    const identify = fileSystem.directoryIdentity
+    const spy = vi.spyOn(fileSystem, "directoryIdentity")
+    try {
+      await mkdir(bucket)
+      await mkdir(dirname(marker), { recursive: true })
+      await writeFile(marker, "different data")
+      await chmod(marker, 0o444)
+      let swapped = false
+      spy.mockImplementation(async path => {
+        const id = await identify(path)
+        if (path === bucket && !swapped) {
+          swapped = true
+          await rename(payload, join(root, "offline"))
+          await rename(replacement, payload)
+        }
+        return id
+      })
+      await expect(restoreCopyLayout(payload, original, location)).rejects.toThrow("暂存目录身份已改变")
+      expect(swapped).toBe(true)
+      expect(await readFile(join(payload, note), "utf8")).toBe("different data")
+      expect((await stat(join(payload, note))).mode & 0o200).toBe(0)
+    } finally {
+      spy.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each(["payload", "bucket"])("rechecks a replaced %s after a sharing retry even for the same file ID", async (level) => {
+    Object.defineProperty(process, "platform", { value: "win32" })
+    const root = await realpath(await mkdtemp(join(tmpdir(), "staged-backoff-")))
+    try {
+      const payload = join(root, "stage", "payload")
+      const bucket = join(payload, "bucket")
+      await mkdir(payload, { recursive: true })
+      const original = await scanStorageTree(payload)
+      const location = await layoutIdentity(payload)
+      await mkdir(bucket)
+      const file = join(bucket, "keep.txt")
+      await writeFile(file, "retained")
+      const before = (await stat(file, { bigint: true })).ino
+      vi.mocked(unlink).mockRejectedValueOnce(fsError("EBUSY"))
+      vi.mocked(delay).mockImplementationOnce(async () => {
+        const offline = join(root, "offline")
+        await rename(level === "payload" ? payload : bucket, offline)
+        await mkdir(bucket, { recursive: true })
+        await rename(join(offline, level === "payload" ? "bucket" : "", "keep.txt"), file)
+      })
+      await expect(restoreCopyLayout(payload, original, location)).rejects.toThrow("暂存目录身份已改变")
+      expect(unlink).toHaveBeenCalledTimes(1)
+      expect((await stat(file, { bigint: true })).ino).toBe(before)
+      expect(await readFile(file, "utf8")).toBe("retained")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it("retries Windows sharing errors on the same file and clears the waiting state once", async () => {
     Object.defineProperty(process, "platform", { value: "win32" })
     const waiting = vi.fn()

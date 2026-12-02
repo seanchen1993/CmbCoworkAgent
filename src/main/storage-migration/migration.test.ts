@@ -10,6 +10,7 @@ import {
   appendFile,
   chmod,
   copyFile,
+  link,
   mkdtemp,
   mkdir,
   readFile,
@@ -447,7 +448,7 @@ describe("offline storage migration", () => {
     }
   }, 30000)
 
-  it("reports unknown thread fields before staging any files", async () => {
+  it("reports incompatible records before scanning the source tree or staging any files", async () => {
     const path = join(state.source, "cmbcoworkagent.sqlite")
     const db = new DatabaseSync(path)
     try {
@@ -459,15 +460,24 @@ describe("offline storage migration", () => {
     } finally {
       db.close()
     }
-    await prepareStorageMigration(parent)
-    await expect(runPendingStorageMigration()).rejects.toThrow("optionOne、optionTwo")
+    const scan = vi.spyOn(filesystem, "scanStorageTree")
+    try {
+      await prepareStorageMigration(parent)
+      await expect(runPendingStorageMigration()).rejects.toThrow("optionOne、optionTwo")
+      expect(scan).not.toHaveBeenCalled()
+    } finally {
+      scan.mockRestore()
+    }
     const [stage] = await readdir(parent)
     expect(await readdir(join(parent, stage))).toEqual([])
     expect(getStorageMigrationStatus().phase).toBe("prepared")
     expect(state.active).toBe(state.source)
   }, 60_000)
 
-  it("reclaims a verified staging copy before budgeting a validation retry", async () => {
+  it("reuses verified files without reserving the whole dataset again on a validation retry", async () => {
+    const attachment = join("attachments", "old.bin")
+    await mkdir(join(state.source, "attachments"))
+    await writeFile(join(state.source, attachment), Buffer.alloc(4 * 1024 * 1024, 65))
     await prepareStorageMigration(parent)
     await expect(
       runPendingStorageMigration(undefined, (message) => {
@@ -475,20 +485,30 @@ describe("offline storage migration", () => {
       })
     ).rejects.toThrow("interrupted validation")
     const stage = (await readdir(parent)).find((name) => name.startsWith(".cmb-migration-"))!
-    const copied = join(parent, stage, "payload", "logs", "main.log")
-    expect(await readFile(copied, "utf8")).toBe("old log")
+    const staged = join(parent, stage, "payload")
+    const attachmentId = (await stat(join(staged, attachment), { bigint: true })).ino
+    // Reproduce a validation failure after a bucket rename and before commit. These
+    // extra target files must not survive even if a later source edit changes the receipt.
+    await rename(join(staged, "logs"), join(staged, "renamed-logs"))
+    await writeFile(join(staged, "converted.json"), "{}")
+    await writeFile(join(state.source, "logs", "main.log"), "new log")
     const reserve = filesystem.reserveSpace
     const check = vi
       .spyOn(filesystem, "reserveSpace")
       .mockImplementation(async (path, bytes, label) => {
-        if (path === state.control && (await filesystem.exists(copied))) {
-          throw new Error("insufficient space for two copies")
+        if (path === join(parent, stage)) {
+          throw new Error("must not reserve a second copy of the attachment")
         }
         return reserve(path, bytes, label)
       })
     try {
-      await runPendingStorageMigration()
-      expect(await readFile(join(state.active, "logs", "main.log"), "utf8")).toBe("old log")
+      const progress = vi.fn()
+      await runPendingStorageMigration(undefined, progress)
+      expect(progress.mock.calls.some(([message]) => /已复制 1 个，已复用 [1-9]/.test(message))).toBe(true)
+      expect((await stat(join(state.active, attachment), { bigint: true })).ino).toBe(attachmentId)
+      expect(await readFile(join(state.active, "logs", "main.log"), "utf8")).toBe("new log")
+      expect(await filesystem.exists(join(state.active, "renamed-logs"))).toBe(false)
+      expect(await filesystem.exists(join(state.active, "converted.json"))).toBe(false)
       expect(state.active).not.toBe(state.source)
     } finally {
       check.mockRestore()
@@ -539,7 +559,7 @@ describe("offline storage migration", () => {
     const retryProgress = vi.fn()
     await runPendingStorageMigration(undefined, retryProgress)
     expect(retryProgress).toHaveBeenCalledWith(
-      "正在清理上次校验的暂存副本，随后将从原数据目录重新复制"
+      "正在核对上次的暂存副本，内容一致的文件将直接复用"
     )
     expect(getStorageMigrationStatus().phase).toBe("completed")
     expect(state.active).toBe(target)
@@ -552,6 +572,74 @@ describe("offline storage migration", () => {
     }
     expect(await readFile(join(state.source, dbName))).toEqual(originalBytes)
   }, 60_000)
+
+  it("keeps the original active after a disconnected or replaced validation stage", async () => {
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在验证数据库")) throw new Error("interrupted validation")
+    })).rejects.toThrow("interrupted validation")
+    const stage = (await readdir(parent))[0]
+    const disconnected = join(temp, "offline")
+    await rename(parent, disconnected)
+    await expect(runPendingStorageMigration()).rejects.toThrow()
+    await mkdir(join(parent, stage, "payload"), { recursive: true })
+    const replacement = join(parent, stage, "payload", "other-dataset")
+    await writeFile(replacement, "keep")
+    await expect(runPendingStorageMigration()).rejects.toThrow("目标卷或迁移暂存目录发生变化")
+    expect(await readFile(replacement, "utf8")).toBe("keep")
+    expect(state.active).toBe(state.source)
+    await rename(parent, join(temp, "replacement"))
+    await rename(disconnected, parent)
+    await runPendingStorageMigration()
+    expect(getStorageMigrationStatus().phase).toBe("completed")
+  }, 60_000)
+
+  it("rejects externally linked staged bytes before touching their timestamps or contents", async () => {
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在验证数据库")) throw new Error("interrupted validation")
+    })).rejects.toThrow("interrupted validation")
+    const staged = join(parent, (await readdir(parent))[0], "payload")
+    const external = join(temp, "keep.txt")
+    await writeFile(external, "user content")
+    const candidate = join(staged, "private-note.txt")
+    await rm(candidate)
+    await link(external, candidate)
+    const before = await stat(external, { bigint: true })
+    await expect(runPendingStorageMigration()).rejects.toThrow("非独立普通文件")
+    expect(state.active).toBe(state.source)
+    expect((await stat(external, { bigint: true })).mtimeNs).toBe(before.mtimeNs)
+    expect(await readFile(external, "utf8")).toBe("user content")
+  }, 60_000)
+
+  it.runIf(process.platform === "win32")(
+    "restores read-only files across a late validation retry and rejects staged alternate streams",
+    async () => {
+      const original = join(state.source, "private-note.txt")
+      await chmod(original, 0o444)
+      try {
+        await prepareStorageMigration(parent)
+        await expect(runPendingStorageMigration(undefined, (message) => {
+          if (message.startsWith("正在列出转换后的目标文件")) throw new Error("late interruption")
+        })).rejects.toThrow("late interruption")
+        const payload = join(parent, (await readdir(parent))[0], "payload")
+        const note = join(payload, "private-note.txt")
+        const before = await stat(note, { bigint: true })
+        expect(before.mode & 0o200n).toBe(0n)
+        const stream = join(payload, "logs", "main.log") + ":test-stream"
+        await writeFile(stream, "extra stream")
+        await expect(runPendingStorageMigration()).rejects.toThrow("NTFS 命名数据流")
+        expect(state.active).toBe(state.source)
+        await rm(stream)
+        await runPendingStorageMigration()
+        const after = await stat(join(state.active, "private-note.txt"), { bigint: true })
+        expect(after.ino).toBe(before.ino)
+        expect(after.mode & 0o200n).toBe(0n)
+      } finally {
+        await chmod(original, 0o600)
+      }
+    }, 60_000
+  )
 
   it("can withdraw after the staging directory is created but its identity has not been saved", async () => {
     await prepareStorageMigration(parent)

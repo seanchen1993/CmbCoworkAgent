@@ -186,8 +186,8 @@ export class WindowsStorageInspection {
       .map((name) => Buffer.from(name, "base64").toString())
   }
 
-  async mustPreserve(path: string): Promise<boolean> {
-    const answer = await this.request(path, false)
+  async mustPreserve(path: string, signal?: AbortSignal): Promise<boolean> {
+    const answer = await this.request(path, false, signal)
     return answer !== "0" && Boolean(this.issue(answer))
   }
 

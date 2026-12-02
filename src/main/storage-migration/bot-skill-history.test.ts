@@ -95,8 +95,8 @@ it("replays BotStore skill messages, work commands and schedules after consecuti
     }
     const dispatch = store.continueSkillWork(named, created.work.id, "Check again")
     const scheduleInput = {
-      name: "Routine",
-      message: "Run check",
+      name: "Routine " + oldWorkspace,
+      message: "Check the historical location " + oldWorkspace,
       frequency: "interval" as const,
       intervalMinutes: 60,
       enabled: true
@@ -111,11 +111,14 @@ it("replays BotStore skill messages, work commands and schedules after consecuti
       undefined,
       execution
     )
+    const reminder = store.saveSchedule(bot.id, { ...scheduleInput, enabled: false }, null)
     const fingerprints = () =>
       db!.exec("SELECT command_id,fingerprint FROM bot_work_commands ORDER BY command_id")[0].values
     const original = fingerprints()
     db!.close()
     db = undefined
+    const botDatabase = join("bots", "control.sqlite")
+    await cp(join(source, botDatabase), join(source, botDatabase + ".bak"))
     for (const [from, to] of [
       [source, middle],
       [middle, final]
@@ -140,9 +143,20 @@ it("replays BotStore skill messages, work commands and schedules after consecuti
       task: { origin: { explicitSkill: skill(final) } }
     })
     expect(store.workInputContext(dispatch.task.id)?.explicitSkill).toEqual(skill(final))
-    expect(store.schedules().find((row) => row.id === saved.id)?.explicitSkill).toEqual(
-      skill(final)
-    )
+    expect(store.schedules().find((row) => row.id === saved.id)).toMatchObject({
+      ...scheduleInput, explicitSkill: skill(final)
+    })
+    expect(store.schedules().find((row) => row.id === reminder.id)).toEqual(reminder)
+    const backup = new DatabaseSync(join(final, botDatabase + ".bak"), { readOnly: true })
+    try {
+      const select = backup.prepare("SELECT payload FROM bot_schedules WHERE id=?")
+      expect(JSON.parse(String(select.get(saved.id)?.payload))).toMatchObject({
+        ...scheduleInput, explicitSkill: skill(final)
+      })
+      expect(JSON.parse(String(select.get(reminder.id)?.payload))).toEqual(reminder)
+    } finally {
+      backup.close()
+    }
     if (process.platform === "win32") {
       expect(store.getTask(legacy.id).message).toBe(legacy.message)
       expect(selectedMainBotSkill(store.getTask(legacy.id))).toMatchObject(skill(final))

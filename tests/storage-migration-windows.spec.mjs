@@ -265,6 +265,18 @@ try {
   }
   window = await open("old-desktop")
   await check(window, source, historical)
+  // Exercise the desktop writers, including the normalized project binding and Bot payload.
+  const oldDirectoryLabel = "历史资料 " + source
+  const displayName = oldDirectoryLabel.length <= 120 ? oldDirectoryLabel : "历史资料"
+  const project = { code: "StorageQA", name: displayName, fromLean: false }
+  const schedule = await window.evaluate(async ({ threadId, botId, project, message }) => {
+    await window.api.threads.setChatProject(threadId, project)
+    return window.api.bots.saveSchedule(botId, {
+      name: project.name, message, frequency: "daily", runAtTime: "12:00", enabled: false
+    })
+  }, { threadId: historical.id, botId: historical.document.botId, project, message: oldDirectoryLabel })
+  assert.equal(schedule.name, displayName)
+  assert.equal(schedule.message, oldDirectoryLabel)
   const control = join(env.LOCALAPPDATA, "CmbCoworkAgent", "storage")
   const journal = join(control, "migration.json")
   let eventsSeen = 0
@@ -377,6 +389,18 @@ try {
   try {
     window = await open("new-desktop")
     assert.equal((await window.evaluate(() => window.api.storageManagement.state())).root, target)
+    const migrated = await window.evaluate(async ({ threadId, scheduleId }) => {
+      const row = await window.api.threads.get(threadId)
+      const snapshot = await window.api.bots.snapshot()
+      return {
+        project: row.metadata.chatProject,
+        schedule: snapshot.schedules.find(schedule => schedule.id === scheduleId)
+      }
+    }, { threadId: historical.id, scheduleId: schedule.id })
+    assert.deepEqual(migrated.project, project)
+    assert.equal(migrated.schedule?.name, displayName)
+    assert.equal(migrated.schedule?.message, oldDirectoryLabel)
+    assert.equal(migrated.schedule?.enabled, false)
     assert.equal(await readFile(join(target, trackedName), "utf8"), "tracked file contents")
     assert.equal(await readFile(join(target, deepFile), "utf8"), "已保存的附件正文")
     await check(window, target, historical)
@@ -591,6 +615,7 @@ try {
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
     historicalDataOpenedWithEntireOldRootUnavailable: true, customGitHooksPreserved: true,
     migrationProgressVisible: true, trackedFileHistoryVerified: true, threadHookScopeVerified: true,
+    chatProjectAndBotScheduleVerified: true,
     sentImageStatus: "succeeded", sentImageRequestDigest: sourceRequestDigest,
     outage: imagePath ? "target VHD detached after clean quit" : "fixture directory renamed after clean quit",
     recovery: cold.recovery, runningOutage, sourceTreeBefore: originalSnapshot,

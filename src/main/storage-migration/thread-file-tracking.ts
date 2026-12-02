@@ -1,7 +1,7 @@
 import { isAbsolute, normalize } from "node:path"
 
 interface TrackingReferences {
-  historyPath(path: string): string
+  historyPath?(path: string): string
   hasOldRoot(raw: string): boolean
 }
 
@@ -13,9 +13,9 @@ function trackedPathValue(file: string): string {
   return quoted && isAbsolute(quoted) ? quoted : file
 }
 
-function relocateTrackedPath(file: string, refs: TrackingReferences): string {
+function relocateTrackedPath(file: string, historyPath: (path: string) => string): string {
   const path = trackedPathValue(file)
-  let next = refs.historyPath(path)
+  let next = historyPath(path)
   if (next === path) return file
   if (process.platform === "win32" && !path.includes("\\")) next = next.replaceAll("\\", "/")
   return path === file ? next : file.replace(path, () => next)
@@ -42,7 +42,7 @@ export function migrateTrackedFiles(
         guardUnknown(file)
         return file
       }
-      const next = relocateTrackedPath(file, refs)
+      const next = refs.historyPath ? relocateTrackedPath(file, refs.historyPath) : file
       if (next !== file) changed = true
       return next
     })
@@ -68,7 +68,8 @@ export function migrateTrackedFiles(
         } else guardUnknown(snapshot)
       }
     } else guardUnknown(snapshots)
-    const next = relocateTrackedPath(file, refs)
+    if (!refs.historyPath) continue
+    const next = relocateTrackedPath(file, refs.historyPath)
     // Reject exact overwrites and new aliases while preserving existing distinct spellings.
     const identity = historyKeyIdentity(next)
     const original = historyKeyIdentity(file)

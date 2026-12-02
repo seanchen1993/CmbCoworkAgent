@@ -18,7 +18,7 @@ jobs:
     name: Storage relocation and offline recovery (Windows)
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -47,34 +47,19 @@ jobs:
           cache: npm
 
       - run: npm ci --include=optional
-      - name: Verify historical thread metadata relocation
-        run: >-
-          npx vitest run --maxWorkers=1
-          src/main/storage-migration/thread-file-tracking.test.ts
-          src/main/storage-migration/thread-context-metadata.test.ts
-          src/main/storage-migration/thread-hook-scope.test.ts
-          src/main/storage-migration/thread-metadata-preflight.test.ts
-      - name: Check migration preflight and recover interrupted validation
-        run: >-
-          npx vitest run --maxWorkers=1
-          src/main/storage-migration/migration.test.ts
-          -t "recovers a pending validation of LLM file history|reports unknown thread fields before staging any files"
-      - name: Verify migration progress and Windows file-lock recovery
-        run: >-
-          npx vitest run --maxWorkers=1
-          src/main/storage-migration/atomic-json.test.ts
-          src/main/storage-migration/staged-file-rename.test.ts
-          src/main/storage-migration/migration-progress.test.ts
+      - name: Type-check persisted record contracts
+        run: npm run typecheck:node
+      - name: Verify storage migration, historical formats and retry recovery
+        run: npx vitest run --maxWorkers=1 --hookTimeout=90000 src/main/storage-migration/
+      - name: Verify migration of a project created through Harness
+        run: npx vitest run src/main/harness-board/service-project-create.test.ts -t "relocates the writer"
       - name: Verify custom Git hooks survive storage migration
         run: >-
           npx vitest run --maxWorkers=1
           src/main/storage-management/windows-git-hooks.test.ts
           src/main/services/git-hook-migration.test.ts
-      - name: Verify NTFS directory permissions and Windows SQLite paths
-        run: >-
-          npx vitest run
-          src/main/storage-migration/private-data-directory.windows.test.ts
-          src/main/db/sqlite-file.windows.test.ts
+      - name: Verify Windows SQLite paths
+        run: npx vitest run src/main/db/sqlite-file.windows.test.ts
       - run: npm run build
 
       - name: Migrate, detach, reconnect and open historical data

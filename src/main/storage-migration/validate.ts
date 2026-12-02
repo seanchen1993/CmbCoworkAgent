@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
-import { lstat, readFile, realpath, rename, utimes } from "node:fs/promises"
+import { readFile, rename, utimes } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { openSqliteFile } from "../db/sqlite-file"
@@ -13,7 +13,7 @@ import {
 } from "../db/native-sqlite-adapter"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
-import { migrateOperationalConfigs } from "./configuration"
+import { checkOperationalConfig, migrateOperationalConfigs } from "./configuration"
 import { migrateBrowserScriptLibrary } from "./browser-library"
 import { isAdoptionHistoryColumn, migrateAdoptionHistory } from "./adoption-history"
 import { migratePreviewSources } from "./preview-sources"
@@ -28,11 +28,13 @@ import {
 } from "../storage-management/managed-workspace"
 import { assertDisabledHooksRemoved } from "../storage-management/windows-git-hooks"
 import { convertBotWorkResult, migrateBotSkillOrigin } from "./bot-work-results"
+import { convertBotSchedule, convertHarnessProjects, threadTextReferencesKnown } from "./business-records"
 import { validateWorkflowHistory } from "./workflow-history"
 import { migrateTrackedFiles } from "./thread-file-tracking"
 import { migrateThreadHookScope } from "./thread-hook-scope"
 import { parseBotFileDelivery, type BotDeliveredFile } from "../../shared/bots/file-delivery"
-import { exists, isWithin, type FileEntry, type TreeManifest, writeJsonAtomic } from "./filesystem"
+import { exists, isWithin, type TreeManifest, writeJsonAtomic } from "./filesystem"
+import { isDatabaseKind, preflightStamp, type PreflightFile } from "./preflight-files"
 
 const slash = (path: string) => path.replace(/\\/g, "/")
 const folded = (path: string) => (process.platform === "win32" ? slash(path).toLowerCase() : path)
@@ -328,14 +330,52 @@ class UnsupportedThreadFields {
   }
 }
 
+type ThreadReferences = ReferenceMap | Pick<ReferenceMap, "hasOldRoot">
+
+function convertThreadField(
+  record: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  hasSource: boolean,
+  refs: ThreadReferences,
+  unsupported: UnsupportedThreadFields
+): boolean {
+  let next: unknown
+  if (key === "hookScope") {
+    next = migrateThreadHookScope(value, refs)
+  } else {
+    if (!hasSource) return false
+    const contextChanged = convertThreadContextField(record, key, refs)
+    if (contextChanged !== undefined) return contextChanged
+    if (key === "title" && typeof value === "string") return false
+    const knownText = threadTextReferencesKnown(key, value, refs.hasOldRoot)
+    if (knownText !== undefined) {
+      if (!knownText) unsupported.add(key)
+      return false
+    }
+    if (key === "llmModifiedFiles" || key === "llmRecentlyRevertedFiles" || key === "llmFileHistory") {
+      next = migrateTrackedFiles(key, value, refs)
+    } else if (typeof value === "string" && simplePathFields.has(key)) {
+      if (!("path" in refs)) return false
+      next = refs.path(value, key)
+    } else {
+      if (refs.hasOldRoot(JSON.stringify([key, value]))) unsupported.add(key)
+      return false
+    }
+  }
+  if (next === value) return false
+  record[key] = next
+  return true
+}
+
 function convertThreadMetadata(
   raw: string,
-  refs: ReferenceMap | Pick<ReferenceMap, "hasOldRoot">,
-  unsupported: UnsupportedThreadFields
+  refs: ThreadReferences,
+  unsupported: UnsupportedThreadFields,
+  collectIssue?: (error: unknown) => void
 ): string {
-  const conversion = "path" in refs ? refs : undefined
   const hasSource = refs.hasOldRoot(raw)
-  if (!conversion && !hasSource) return raw
+  if (!("path" in refs) && !hasSource) return raw
   // A stale grant can name only the future destination (e.g. after moving back).
   // The unit separator in a persisted six-part key is escaped in the outer JSON.
   if (!hasSource && !raw.includes('"hookScope"') && !/\\u001f/i.test(raw)) return raw
@@ -348,42 +388,11 @@ function convertThreadMetadata(
   }
   let modified = false
   for (const [key, value] of Object.entries(record)) {
-    if (key === "hookScope") {
-      if (!conversion) continue
-      const next = migrateThreadHookScope(value, conversion)
-      if (next !== value) {
-        record[key] = next
-        modified = true
-      }
-      continue
-    }
-    if (!hasSource) continue
-    const contextChanged = convertThreadContextField(record, key, conversion)
-    if (contextChanged !== undefined) {
-      if (contextChanged) modified = true
-      continue
-    }
-    if (key === "title" && typeof value === "string") continue
-    if (
-      key === "llmModifiedFiles" ||
-      key === "llmRecentlyRevertedFiles" ||
-      key === "llmFileHistory"
-    ) {
-      if (!conversion) continue
-      const updated = migrateTrackedFiles(key, value, conversion)
-      if (updated !== value) {
-        record[key] = updated
-        modified = true
-      }
-    } else if (typeof value === "string" && simplePathFields.has(key)) {
-      if (!conversion) continue
-      const updated = conversion.path(value, key)
-      if (updated !== value) {
-        record[key] = updated
-        modified = true
-      }
-    } else if (value !== null && refs.hasOldRoot(JSON.stringify(value))) {
-      unsupported.add(key)
+    try {
+      if (convertThreadField(record, key, value, hasSource, refs, unsupported)) modified = true
+    } catch (error) {
+      if (!collectIssue) throw error
+      collectIssue(error)
     }
   }
   return modified ? JSON.stringify(record) : raw
@@ -451,12 +460,7 @@ function convertBotField(field: string, raw: string, refs: ReferenceMap): string
     const origin = JSON.parse(raw)
     if (migrateBotSkillOrigin(origin, refs.botSkillPath)) return JSON.stringify(origin)
   }
-  if (field === "bot_schedules.payload") {
-    const schedule = JSON.parse(raw)
-    const origin = { kind: "schedule", explicitSkill: schedule.explicitSkill }
-    if (migrateBotSkillOrigin(origin, refs.botSkillPath))
-      return JSON.stringify(schedule)
-  }
+  if (field === "bot_schedules.payload") return convertBotSchedule(raw, refs)
   if (field === "bot_work_commands.receipt") {
     const value = JSON.parse(raw)
     // Work creation/continuation returns { work, task }, a send returns the task itself.
@@ -745,72 +749,114 @@ export type ValidationRequest =
       transaction: string
       previousTransaction?: string
     }
-  | { action: "preflightThreads"; source: string; main: FileEntry }
+  | { action: "preflightRecords"; source: string; files: PreflightFile[] }
   | { action: "verifyHistory"; root: string; transaction: string; activeTransaction: string }
 
-// Immutable SQLite must never be used to draw conclusions about committed WAL pages
-// or a hot rollback journal. Check the exact scanned file and sidecars on both sides.
-async function cleanPreflightFile(source: string, main: FileEntry): Promise<boolean> {
-  if (main.name !== "cmbcoworkagent.sqlite" || !main.size) return false
-  const path = join(source, main.name)
-  if (relative(path, await realpath(path))) return false
-  const stat = await lstat(path, { bigint: true })
-  if (
-    !stat.isFile() ||
-    main.id !== [stat.dev, stat.ino].join(":") ||
-    stat.size !== BigInt(main.size) ||
-    String(stat.ctimeNs) !== main.changed
-  )
-    return false
-  for (const suffix of ["-wal", "-journal", "-shm"]) {
-    try {
-      const side = await lstat(path + suffix)
-      if (!side.isFile() || side.size) return false
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-    }
-  }
-  return true
+function semanticError(error: unknown): string {
+  // JSON.parse's native SyntaxError can quote private source contents.
+  return error instanceof Error && !(error instanceof SyntaxError)
+    ? error.message
+    : "历史配置 JSON 无法解析"
 }
 
-async function preflightThreads(source: string, main: FileEntry): Promise<void> {
-  let issue: string | undefined
+// undefined is clean for the rules checked here; null defers to final staged validation.
+function preflightDatabase(
+  path: string,
+  kind: "threads" | "schedules",
+  refs: Pick<ReferenceMap, "hasOldRoot">
+): string | null | undefined {
+  const db = openSqliteFile(path, { readOnly: true }, "immutable=1")
   try {
-    if (!(await cleanPreflightFile(source, main))) return
-    const db = openSqliteFile(join(source, main.name), { readOnly: true }, "immutable=1")
-    try {
-      db.exec("PRAGMA trusted_schema=OFF")
-      const table = db
-        .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='threads'")
-        .get()
-      if (!table || /VIRTUAL TABLE|WITHOUT ROWID/i.test(String(table.sql))) return
-      const ordinaryMetadata = db
-        .prepare("PRAGMA table_info(threads)")
-        .all()
-        .some((col) => col.name === "metadata" && /TEXT|CHAR|CLOB/i.test(String(col.type)))
-      if (!ordinaryMetadata) return
-      const unsupported = new UnsupportedThreadFields()
-      const refs = { hasOldRoot: oldRootPredicate(source) }
-      for (const row of db
-        .prepare("SELECT metadata FROM threads WHERE typeof(metadata)='text'")
-        .iterate())
-        convertThreadMetadata(String(row.metadata), refs, unsupported)
-      issue = unsupported.message()
-      if (!issue || db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") return
-    } finally {
-      db.close()
+    db.exec("PRAGMA trusted_schema=OFF")
+    const [table, column] =
+      kind === "threads" ? ["threads", "metadata"] : ["bot_schedules", "payload"]
+    const schema = db
+      .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?")
+      .get(table)
+    if (!schema) return kind === "threads" ? null : undefined
+    if (/VIRTUAL TABLE|WITHOUT ROWID/i.test(String(schema.sql))) return null
+    const readable = db
+      .prepare("PRAGMA table_info(" + table + ")").all()
+      .some((col) => col.name === column && /TEXT|CHAR|CLOB/i.test(String(col.type)))
+    if (!readable) return null
+    const unsupported = new UnsupportedThreadFields()
+    const details = new Set<string>()
+    let omitted = false
+    const collectIssue = (error: unknown) => {
+      const message = semanticError(error)
+      if (details.has(message)) return
+      if (details.size < 12) details.add(message)
+      else omitted = true
     }
-    if (!(await cleanPreflightFile(source, main))) return
-  } catch {
-    // Only confirmed fields may short-circuit the copy. The existing staged recovery
-    // election and full validator handle schema, concurrent changes and damaged backups.
-    return
+    const rows = db
+      .prepare("SELECT " + column + " AS v FROM " + table + " WHERE typeof(" + column + ")='text'")
+      .iterate()
+    for (const row of rows) {
+      const raw = String(row.v)
+      try {
+        if (kind === "threads") convertThreadMetadata(raw, refs, unsupported, collectIssue)
+        else convertBotSchedule(raw, refs)
+      } catch (error) {
+        collectIssue(error)
+      }
+    }
+    const unknown = unsupported.message()
+    if (unknown) details.add(unknown)
+    if (omitted) details.add("其他诊断（已省略）")
+    if (!details.size) return undefined
+    // A damaged non-elected backup can be retained verbatim by the final validator.
+    // Its unreadable pages must never turn a tentative early finding into a rejection.
+    if (db.prepare("PRAGMA quick_check(1)").get()?.quick_check !== "ok") return null
+    return [...details].join("\n")
+  } finally {
+    db.close()
   }
-  throw new Error(issue)
 }
 
-export async function performStorageValidation(request: ValidationRequest): Promise<boolean | void> {
-  if (request.action === "preflightThreads") return preflightThreads(request.source, request.main)
+async function preflightRecords(source: string, files: PreflightFile[]): Promise<string[]> {
+  const deferred: string[] = []
+  const findings: { file: PreflightFile; message: string }[] = []
+  const refs = { hasOldRoot: oldRootPredicate(source) }
+  for (const file of files) {
+    const path = join(source, file.name)
+    const sqlite = isDatabaseKind(file.kind)
+    let issue: string | null | undefined = null
+    if (await preflightStamp(source, file.name, sqlite) === file.stamp) {
+      try {
+        if (file.kind === "harness" || file.kind === "config") {
+          const raw = await readFile(path, "utf8")
+          try {
+            if (file.kind === "harness") convertHarnessProjects(raw, source, refs)
+            else checkOperationalConfig(file.name, raw, source, refs.hasOldRoot)
+            issue = undefined
+          } catch (error) {
+            issue = semanticError(error)
+          }
+        } else issue = preflightDatabase(path, file.kind, refs)
+      } catch {
+        // I/O and SQLite read failures require the final recovery election and full validator.
+      }
+      if (await preflightStamp(source, file.name, sqlite) !== file.stamp) issue = null
+    }
+    if (issue === null) deferred.push(file.name)
+    else if (issue) findings.push({ file, message: issue })
+  }
+  const issues: string[] = []
+  // A later candidate can take time to read. Only report findings that still describe
+  // the same checkpointed data when the whole early check completes.
+  for (const { file, message } of findings) {
+    if (await preflightStamp(source, file.name, isDatabaseKind(file.kind)) === file.stamp)
+      issues.push(file.name + "：" + message)
+    else deferred.push(file.name)
+  }
+  if (issues.length) throw new Error(issues.join("\n"))
+  return deferred
+}
+
+export type ValidationResult = boolean | string[] | void
+
+export async function performStorageValidation(request: ValidationRequest): Promise<ValidationResult> {
+  if (request.action === "preflightRecords") return preflightRecords(request.source, request.files)
   if (request.action === "verifyHistory")
     return verifyPublishedHistory(request.root, request.transaction, request.activeTransaction)
   await validateDataFiles(
@@ -943,32 +989,8 @@ export async function validateDataFiles(
   const harness = join(payload, "harness-board-projects.json")
   if (await exists(harness)) {
     const raw = await readFile(harness, "utf8")
-    if (refs.hasOldRoot(raw)) {
-      const board = JSON.parse(raw)
-      if (board.version !== 1 || !Array.isArray(board.projects))
-        throw new Error("不支持此版本的项目工作区登记")
-      for (const project of board.projects) {
-        if (!project || typeof project.workspacePath !== "string")
-          throw new Error("项目工作区记录不完整")
-        if (
-          isWithin(source, project.workspacePath) &&
-          !isManagedWorkspace(relative(source, project.workspacePath))
-        ) {
-          throw new Error("项目引用的源目录不是应用托管的项目工作区")
-        }
-        project.workspacePath = refs.path(project.workspacePath, "workspacePath")
-        // Legacy sessionWorkspacePath is opaque in the current reader; preserve its existing
-        // scalar path where it is verifiable and reject unknown nested references.
-        if (typeof project.sessionWorkspacePath === "string")
-          project.sessionWorkspacePath = refs.path(
-            project.sessionWorkspacePath,
-            "sessionWorkspacePath"
-          )
-        if (refs.hasOldRoot(JSON.stringify(project)))
-          throw new Error("项目登记仍包含未识别的旧工作区引用")
-      }
-      await writeJsonAtomic(harness, board)
-    }
+    const converted = convertHarnessProjects(raw, source, refs)
+    if (converted !== raw) await writeJsonAtomic(harness, JSON.parse(converted))
   }
   for (const file of tree.files) {
     const name = slash(file.name)

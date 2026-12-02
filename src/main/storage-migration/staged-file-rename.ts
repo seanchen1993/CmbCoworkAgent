@@ -13,9 +13,8 @@ function isSharingError(error: unknown): error is { code: string } {
   )
 }
 
-export async function renameWithSharingRetry(
-  temp: string,
-  dest: string,
+export async function withWindowsSharingRetry(
+  operation: () => Promise<void>,
   signal?: AbortSignal,
   setWaiting?: (waiting: boolean) => void
 ): Promise<void> {
@@ -24,7 +23,7 @@ export async function renameWithSharingRetry(
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted()
       try {
-        await rename(temp, dest)
+        await operation()
         return
       } catch (error) {
         if (!isSharingError(error) || attempt >= retryDelaysMs.length) throw error
@@ -38,6 +37,15 @@ export async function renameWithSharingRetry(
   } finally {
     if (waiting) setWaiting?.(false)
   }
+}
+
+export function renameWithSharingRetry(
+  temp: string,
+  dest: string,
+  signal?: AbortSignal,
+  setWaiting?: (waiting: boolean) => void
+): Promise<void> {
+  return withWindowsSharingRetry(() => rename(temp, dest), signal, setWaiting)
 }
 
 export async function renameStagedFile(

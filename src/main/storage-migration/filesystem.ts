@@ -179,7 +179,8 @@ export interface TreeManifest {
 export async function hashStableFile(
   root: string,
   name: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  privateCopy = false
 ): Promise<FileEntry> {
   signal?.throwIfAborted()
   const path = join(root, name)
@@ -188,6 +189,7 @@ export async function hashStableFile(
   }
   const before = await lstat(path, { bigint: true })
   if (!before.isFile()) throw new Error("迁移仅支持普通文件：" + name)
+  if (privateCopy && before.nlink !== 1n) throw new Error("暂存副本含非独立普通文件：" + name)
   const handle = await open(path, "r")
   try {
     const opened = await handle.stat({ bigint: true })
@@ -200,6 +202,7 @@ export async function hashStableFile(
       before.ino !== opened.ino ||
       after.dev !== opened.dev ||
       after.ino !== opened.ino ||
+      (privateCopy && (opened.nlink !== 1n || after.nlink !== 1n)) ||
       after.size !== before.size ||
       after.ctimeNs !== before.ctimeNs
     ) {
@@ -341,16 +344,26 @@ export async function copyManifest(
     signal?.throwIfAborted()
     const dest = join(target, file.name)
     if (await exists(dest)) {
-      const existing = await hashStableFile(target, file.name, signal)
+      const existing = await hashStableFile(target, file.name, signal, true)
       if (existing.hash === file.hash) {
         // A crash may have completed rename but not set the recovery candidate timestamp.
-        await utimes(dest, file.modified, file.modified)
+        if (existing.modified !== file.modified) {
+          const handle = await open(dest, "r+")
+          try {
+            const stat = await handle.stat({ bigint: true })
+            if (stat.nlink !== 1n || [stat.dev, stat.ino].join(":") !== existing.id ||
+              String(stat.ctimeNs) !== existing.changed) throw new Error("暂存文件身份已改变：" + file.name)
+            await handle.utimes(file.modified, file.modified)
+          } finally {
+            await handle.close()
+          }
+        }
         reused++
         report?.(copied + reused === total)
         return
       }
-      // Only a transaction-owned private destination may be resumed. Existing bytes can be
-      // from an interrupted conversion, so publish a fresh copy for every mismatched file.
+      // Keep the old entry until the replacement is verified and ready to rename.
+      // On Windows its reader may temporarily deny deletion but permit hashing.
     }
     if (bytesSinceSpaceCheck >= 64 * 1024 * 1024) {
       await reserveSpace(target, file.size + 16 * 1024 * 1024)

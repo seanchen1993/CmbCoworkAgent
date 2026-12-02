@@ -1,11 +1,15 @@
-import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { writeThreadGitContextCache } from "../services/workspace-metadata"
+import { readChatProject } from "../../shared/chat-project"
+import { snapshotHarnessFeaturePolicy } from "../../shared/harness-board-types"
+import { buildCoordinatorTurnContextPrompt } from "../agent/coordinator-turn-metadata"
 import { scanStorageTree } from "./filesystem"
 import { validateDataFiles } from "./validate"
+import { preflightStorageRecords } from "./validation-runner"
 
 describe("thread Git context and coordinator skills during relocation", () => {
   let temp: string, source: string, target: string, repo: string, external: string
@@ -52,6 +56,95 @@ describe("thread Git context and coordinator skills during relocation", () => {
     await cp(source, target, { recursive: true })
     await validateDataFiles(source, target, target, tree)
   }
+
+  it("preserves persisted project and policy text and rebuilds stale coordinator prompts", async () => {
+    const message = "Review " + join(repo, "notes.txt")
+    const chatProject = readChatProject({ name: message, code: "project", fromLean: false })
+    expect(chatProject?.name).toBe(message)
+    const harnessFeature = snapshotHarnessFeaturePolicy({ projectId: "project", slug: "feature" }, {
+      allowAutoResolution: true, autoResolutionType: "user_message", userMessage: message
+    }, message)
+    const coordinatorTurnPrompt = buildCoordinatorTurnContextPrompt(message)
+    store("chat", { chatProject })
+    store("harness", { harnessFeature, workspacePath: repo })
+    store("coordinator", { coordinatorTurnPrompt, title: message })
+    store("fresh-prompt", { coordinatorTurnPrompt: buildCoordinatorTurnContextPrompt("Ready") })
+    expect(await preflightStorageRecords(source, { mustPreserve: async () => false })).toEqual([])
+    await migrate()
+    expect(read(target, "chat")).toEqual({ chatProject })
+    expect(read(target, "harness")).toEqual({
+      harnessFeature, workspacePath: join(target, "project-workspaces", "example")
+    })
+    expect(read(target, "coordinator")).toEqual({ title: message })
+    expect(read(source, "coordinator")).toEqual({ coordinatorTurnPrompt, title: message })
+    expect(read(target, "fresh-prompt")).toEqual(read(source, "fresh-prompt"))
+  })
+
+  it("rejects unknown shapes nested under known fields in both validation passes", async () => {
+    store("chat", { chatProject: { code: "p", name: { command: repo } } })
+    store("policy", { harnessFeature: { requestUserInputConfig: { userMessage: "ok", open: repo } } })
+    store("cache", { coordinatorTurnPrompt: { input: repo } })
+    const fields = /chatProject、coordinatorTurnPrompt、harnessFeature/
+    await expect(preflightStorageRecords(source, { mustPreserve: async () => false })).rejects.toThrow(fields)
+    await expect(migrate()).rejects.toThrow(fields)
+  })
+
+  describe.each(["", ".bak"])("static shape checks in the main database family (%s)", suffix => {
+    const unknown = "会话元数据含尚未识别的托管路径字段："
+    it.each([
+      ["hookScope", (p: string) => ({ persistentHookKeys: [{ newKey: p }] }), unknown + "hookScope"],
+      ["llmModifiedFiles", (p: string) => [{ path: p }], unknown + "llmModifiedFiles"],
+      ["llmRecentlyRevertedFiles", (p: string) => ({ cwd: p }), unknown + "llmRecentlyRevertedFiles"],
+      ["llmFileHistory", (p: string) => ({ "a.ts": [{ metadata: { cwd: p } }] }), unknown + "llmFileHistory"],
+      ["coordinatorSelectedSkill", (p: string) => ({ skillName: "s", location: p }), "无法核对协调器技能选择"],
+      ["coordinatorExplicitSelectedSkill", (p: string) => ({
+        skillName: "s", skillPath: "external", command: p
+      }), "协调器技能选择含尚未识别的托管路径字段：coordinatorExplicitSelectedSkill.command"],
+      ["coordinatorNotificationSelectedSkills", (p: string) => [{ cwd: p }], "无法核对协调器通知技能选择"]
+    ] as const)("checks %s structure without resolving or rewriting paths", async (key, value, issue) => {
+      store("existing", { [key]: value(repo) })
+      const dbName = join(source, database)
+      if (suffix) {
+        await cp(dbName, dbName + suffix)
+        const live = new DatabaseSync(dbName)
+        try {
+          live.exec("UPDATE threads SET metadata='{}'")
+        } finally {
+          live.close()
+        }
+      }
+      const before = await readFile(dbName + suffix)
+      const entries = await readdir(source)
+      await expect(preflightStorageRecords(source, { mustPreserve: async () => false }))
+        .rejects.toThrow(database + suffix + "：" + issue)
+      await expect(migrate()).rejects.toThrow(issue)
+      expect(await readFile(dbName + suffix)).toEqual(before)
+      expect(await readdir(source)).toEqual(entries)
+    })
+  })
+
+  it("defers destination-only activation and valid skill resolution to final validation", async () => {
+    const destination = join(target, "skills", "demo")
+    const activation = ["skill", destination, join(destination, "hooks.json"), "", destination, "test"].join("\u001f")
+    const scope = { persistentHookKeys: [activation] }
+    store("future", { hookScope: scope })
+    // This skill is structurally valid. Its physical file will be verified against the manifest.
+    store("missing", { coordinatorSelectedSkill: { skillName: "s", skillPath: join(repo, "SKILL.md") } })
+    expect(await preflightStorageRecords(source, { mustPreserve: async () => false })).toEqual([])
+    expect(read(source, "future").hookScope).toEqual(scope)
+    await expect(migrate()).rejects.toThrow(/协调器.*SKILL\.md/)
+  })
+
+  it("protects unknown path keys without disclosing them when their value has no path", async () => {
+    store("extension", { [join(repo, "operation")]: true })
+    const before = await readFile(join(source, database))
+    for (const action of [() => preflightStorageRecords(source, { mustPreserve: async () => false }), migrate]) {
+      const message = await action().then(() => "", (error: Error) => error.message)
+      expect(message).toContain("其他字段（已省略）")
+      expect(message).not.toContain(source)
+    }
+    expect(await readFile(join(source, database))).toEqual(before)
+  })
 
   it("updates the worktree's authoritative Git root and invalidates only stale context caches", async () => {
     const binding = {

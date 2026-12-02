@@ -1,19 +1,19 @@
 interface ScopeReferences {
-  hookActivationMoves(path: string): boolean
+  hookActivationMoves?(path: string): boolean
   hasOldRoot(value: string): boolean
 }
 
 // getPersistentHookKey in hooks/scope binds an activation to a physical hook identity,
 // not to a digest of its script. Never issue a new activation for a relocated script.
-function retainsHookKey(key: string, refs: ScopeReferences): boolean {
+function retainsHookKey(key: string, moves: (path: string) => boolean): boolean {
   const parts = key.split("\u001f")
   if (parts.length === 6) {
     const [, root, definition, , skill] = parts
-    return ![root, definition, skill].some((path) => refs.hookActivationMoves(path))
+    return ![root, definition, skill].some(moves)
   }
   // Older opaque keys are retained verbatim unless they identify a moved location.
   // An ID containing the separator is ambiguous. Never reassemble it as a new key.
-  return !parts.some((path) => refs.hookActivationMoves(path))
+  return !parts.some(moves)
 }
 
 export function migrateThreadHookScope(value: unknown, refs: ScopeReferences): unknown {
@@ -34,7 +34,7 @@ export function migrateThreadHookScope(value: unknown, refs: ScopeReferences): u
       continue
     }
     const keys = entries.filter((key: unknown) => {
-      if (typeof key === "string") return retainsHookKey(key, refs)
+      if (typeof key === "string") return !refs.hookActivationMoves || retainsHookKey(key, refs.hookActivationMoves)
       checkUnknown(key)
       return true
     })

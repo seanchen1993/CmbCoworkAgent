@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads"
 import { performStorageValidation, type ValidationRequest } from "./validate"
 
 void performStorageValidation(workerData as ValidationRequest).then(
-  (mainHistoryConfirmed) => parentPort!.postMessage({ ok: true, mainHistoryConfirmed }),
+  (value) => parentPort!.postMessage({ ok: true, value }),
   (error: unknown) =>
     parentPort!.postMessage({
       ok: false,

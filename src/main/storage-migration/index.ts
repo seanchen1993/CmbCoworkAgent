@@ -1,5 +1,6 @@
 import { activeMainProof } from "../storage-management/main-database-proof"
 import { renameWithSharingRetry } from "./staged-file-rename"
+import { restoreCopyLayout } from "./restore-copy-layout"
 import { createHash, randomUUID } from "node:crypto"
 import { readFileSync, watch } from "node:fs"
 import { link, lstat, readFile, readdir, rename, rm, rmdir, statfs, unlink } from "node:fs/promises"
@@ -38,7 +39,7 @@ import {
   rekeyManagedGitBuckets,
   type GitBucketMoves
 } from "./managed-git-buckets"
-import { preflightThreadMetadata, validateCopiedDataset, verifyCleanupHistory } from "./validation-runner"
+import { preflightStorageRecords, validateCopiedDataset, verifyCleanupHistory } from "./validation-runner"
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { releaseSourceSqliteFamily, sqliteFamilyName } from "./source-sqlite-release"
 import {
@@ -165,6 +166,12 @@ async function assertStage(j: Journal): Promise<void> {
   ) {
     throw new Error("目标卷或迁移暂存目录发生变化")
   }
+}
+
+async function assertPayload(j: Journal): Promise<void> {
+  await assertStage(j)
+  if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
+    throw new Error("暂存副本已被替换")
 }
 
 async function assertSource(j: Journal): Promise<void> {
@@ -346,36 +353,42 @@ async function copyAndValidate(
   await assertStage(j)
   if (await exists(j.target)) throw new Error("目标目录已存在，未覆盖已有数据")
   await beginStorageGitBarrier(j.source, j.target)
-  progress?.("正在检查源文件属性和数据流")
+  progress?.("正在预检会话、Bot 定时任务、项目登记和应用配置")
+  const deferred = await preflightStorageRecords(j.source, inspection, signal)
+  progress?.(deferred.length
+    ? "部分记录留待副本校验（" + deferred.join("、") + "），正在检查源文件属性和数据流"
+    : "正在检查源文件属性和数据流")
   await inspection.assertTree(j.source, signal)
   const current = await scanWithProgress(j.source, "源文件", progress, signal)
-  progress?.("正在预检会话元数据")
-  await preflightThreadMetadata(j.source, current, signal)
   progress?.("正在核对可用空间和暂存副本")
   checkWorktrees(current)
   // The atomic replacement temporarily coexists with the initial receipt. Account for
   // actual UTF-8 names and conservatively allow longer renamed project-key components.
   const controlRoot = getStorageControlDir()
   const receiptBytes = controlReceiptBytes(current)
-  let resume = j.phase === "copying" && !!j.payloadId && (await exists(payloadPath(j)))
+  const payloadId = j.payloadId
+  const resume =
+    (j.phase === "copying" || j.phase === "validating") &&
+    !!payloadId &&
+    (await exists(payloadPath(j))) &&
+    (await exists(receiptPath(j)))
   if (resume) {
-    if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
-      throw new Error("暂存副本已被替换")
-    resume =
-      (await exists(receiptPath(j))) &&
-      JSON.stringify(current) === JSON.stringify(await readReceipt(j))
-  }
-  // A validation retry discards a transformed, transaction-owned copy. Return its
-  // space before checking the copy budget, including when control shares that volume.
-  if (!resume) {
-    if (j.phase === "validating")
-      progress?.("正在清理上次校验的暂存副本，随后将从原数据目录重新复制")
-    await discardUnpublishedPayload(j)
-  }
+    await assertPayload(j)
+    // Old and new journals both bind the receipt to this transaction and dataset.
+    // Do not trust the old file list for recovery. The source was scanned again above.
+    await readReceipt(j)
+    progress?.("正在核对上次的暂存副本，内容一致的文件将直接复用")
+    await inspection.assertTree(payloadPath(j), signal)
+    await assertPayload(j)
+    await restoreCopyLayout(
+      payloadPath(j), current, { parentId: j.parentId, stageId: j.stageId, payloadId },
+      signal, waiting => progress?.(waiting ? "正在等待暂存文件解除占用后重试" : "正在核对上次的暂存副本")
+    )
+  } else await discardUnpublishedPayload(j)
   await reserveSpace(controlRoot, receiptBytes, "保存迁移凭据的系统盘")
-  const total = current.files.reduce((sum, file) => sum + file.size, 0)
-  const largest = current.files.reduce((max, file) => Math.max(max, file.size), 0)
   if (!resume) {
+    const total = current.files.reduce((sum, file) => sum + file.size, 0)
+    const largest = current.files.reduce((max, file) => Math.max(max, file.size), 0)
     const sharesControlVolume =
       (await lstat(controlRoot, { bigint: true })).dev ===
       (await lstat(stagePath(j), { bigint: true })).dev
@@ -385,6 +398,11 @@ async function copyAndValidate(
     )
     await createPayload(j)
     await writeJsonAtomic(receiptPath(j), { id: j.id, datasetId: j.datasetId, tree: current })
+  } else if (j.phase !== "copying") {
+    // Commit always receives a fresh proof below. Retain the old transaction receipt
+    // until then rather than writing another full manifest just to resume a copy.
+    j.phase = "copying"
+    await save(j)
   }
   await copyManifest(
     j.source,
@@ -402,6 +420,7 @@ async function copyAndValidate(
       })
   )
   await assertCopied(current, payloadPath(j), signal, progress)
+  await assertPayload(j)
   j.phase = "validating"
   await save(j)
   progress?.("正在验证数据库、历史附件和工作区")
