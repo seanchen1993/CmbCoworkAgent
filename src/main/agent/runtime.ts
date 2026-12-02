@@ -441,7 +441,7 @@ import {
   getActionStationarityHaltError
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
-import { createInAppBrowserTools } from "./tools/in-app-browser-tools"
+import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
 import { detectJavaProject } from "../lsp"
 import {
   buildAgentsPromptLoadStatusItems,
@@ -2544,6 +2544,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     skills,
     allowedSkillRootDirs,
     filesystemSystemPrompt,
+    mainFilesystemToolDescriptions,
     summarizationTrigger,
     summarizationKeep,
     toolTokenLimitBeforeEvict,
@@ -2774,7 +2775,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   // Create filesystem middleware and patch upstream tool defaults/descriptions.
   const createFsMiddleware = (
     fsSystemPrompt = filesystemSystemPrompt,
-    fsToolStrategy = toolStrategy
+    fsToolStrategy = toolStrategy,
+    toolDescriptions?: Record<string, string>
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ): any => {
     // For any restricted leaf runtime — coordinator worker (workload) OR registry
@@ -2792,8 +2794,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         : fsSystemPrompt
     const mw = createFilesystemMiddleware({
       backend: filesystemBackend,
-      ...(fsToolStrategy !== "standard" && {
-        customToolDescriptions: SHELL_FIRST_TOOL_DESCRIPTIONS
+      ...((fsToolStrategy !== "standard" || toolDescriptions) && {
+        customToolDescriptions: {
+          ...(fsToolStrategy !== "standard" ? SHELL_FIRST_TOOL_DESCRIPTIONS : {}),
+          ...toolDescriptions
+        }
       }),
       ...(effectiveFsPrompt && { systemPrompt: effectiveFsPrompt }),
       ...(toolTokenLimitBeforeEvict != null && { toolTokenLimitBeforeEvict })
@@ -2803,6 +2808,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       middleware: mw,
       filesystemBackend,
       toolTokenLimitBeforeEvict,
+      description: toolDescriptions?.read_file,
       ...(soloTaskTraceManager
         ? {
             resolveTraceContextForAgent: (agentId: string) =>
@@ -3398,7 +3404,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         : []),
       ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId)] : []),
       ...(mainTodosEnabled ? [todoListMiddleware()] : []),
-      ...(mainFilesystemEnabled ? [createFsMiddleware("\n", mainToolStrategy)] : []),
+      ...(mainFilesystemEnabled
+        ? [createFsMiddleware("\n", mainToolStrategy, mainFilesystemToolDescriptions)]
+        : []),
       ...postFsToolDocStripMiddleware,
       // The filesystem middleware appends execute documentation dynamically;
       // run the transport denylist after it so the docs and tool disappear
@@ -4422,7 +4430,7 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
  * does not poison the next one (avoids the "stuck signal" pitfall that
  * happens when SDK-level timeout aborts the shared signal).
  */
-function createRetryingFetch(
+export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
   capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
@@ -5027,6 +5035,12 @@ export interface CreateAgentRuntimeOptions {
   worktreeIsolation?: WorkflowWorktreeIsolationBoundary
   /** Extra content appended to the system prompt (e.g. HEARTBEAT.md context) */
   extraSystemPrompt?: string
+  /** Domain-owned base instructions, replacing generic coding guidance only. */
+  baseSystemPrompt?: string
+  /** Domain-specific guidance for main-agent file tools; never inherited by Task subagents. */
+  mainFilesystemToolDescriptions?: Record<string, string>
+  /** Domain-specific middleware for the main agent only. */
+  mainMiddleware?: Array<ReturnType<typeof createMiddleware>>
   /** Trusted host main-Bot role; never inherited by independent/project executors. */
   botCommunication?: boolean
   /** Host-only result event gate; preserves the main Bot's model-visible tool definitions. */
@@ -5200,6 +5214,8 @@ export interface CreateAgentRuntimeOptions {
   skillUseTracker?: SkillUseTracker
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
+  /** Optional domain check on effective write_file/edit_file content before any write. */
+  validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Extra tools appended to the runtime tool list (e.g. a workflow subagent's structured_output). */
   additionalTools?: DynamicStructuredTool[]
   /** Main-chat-only foreground admission; never inherited by child runtimes. */
@@ -5641,6 +5657,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
     // it (same snapshot, readonly-sandbox downgrade and role limits); standard
     // keeps the old file-tool-only path.
@@ -5898,7 +5915,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // The prompt must name the directory the agent actually works in, or an isolated
   // agent would be told the host workspace is its root and write outside its
   // worktree (the sandbox would refuse, so it would just fail confusingly).
-  let systemPrompt = getSystemPrompt(fileRoot, windowsSandbox, {
+  let systemPrompt = options.baseSystemPrompt ?? getSystemPrompt(fileRoot, windowsSandbox, {
     botCommunication: options.botCommunication,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     filesystemAccess: options.filesystemAccess,
@@ -6267,7 +6284,7 @@ The workspace root is: ${fileRoot}`
 
   if (!disableMcpTools && !isConstrainedCoordinatorWorker) {
     extraTools.push(
-      ...(await createInAppBrowserTools(allMcpTools, {
+      ...(await createInAppBrowserAgentTools(allMcpTools, {
         workspacePath,
         threadId: options.threadId,
         abortSignal: sideConversationSignal ?? options.abortSignal
@@ -7513,7 +7530,10 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
 
   const inherited = getSideThreadContext(threadId)
   const agent = createDeepAgent({
-    middleware: traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : [],
+    middleware: [
+      ...(traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : []),
+      ...(options.mainMiddleware ?? [])
+    ],
     sideConversationMiddleware: inherited?.length
       ? createSideConversationMiddleware(inherited, mainModelInputBudget)
       : undefined,
@@ -7542,6 +7562,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     onFinalSystemPrompt,
     filesystemSystemPrompt,
+    mainFilesystemToolDescriptions: options.mainFilesystemToolDescriptions,
     subagentExtraSystemPrompt: taskSubagentExtraSystemPrompt,
     subagentExtraSystemPromptForRestrictedRoles: projectModeTaskSubagentsInheritFullContext,
     mainTodosEnabled:

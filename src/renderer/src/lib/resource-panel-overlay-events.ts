@@ -1,21 +1,86 @@
+import type { OpenResourcePreviewRequest } from "./resource-preview-events"
+
 export type ResourcePanelOverlayMode = "preview" | "git" | "browser"
 
-const RESOURCE_PANEL_OVERLAY_OPEN_EVENT = "resource-panel-overlay:open"
+/** Inline text preview (e.g. a remote requirement document without a workspace file). */
+export interface ResourcePanelInlinePreview {
+  title: string
+  content: string
+  error?: string
+}
 
-export function openResourcePanelOverlay(mode: ResourcePanelOverlayMode): void {
+export interface ResourcePanelOverlayOpenOptions {
+  /** Optional URL that the built-in browser should open when the overlay shows. */
+  browserUrl?: string
+  /** Optional inline text rendered by the preview module instead of a file. */
+  inlinePreview?: ResourcePanelInlinePreview
+  /** Workspace file rendered through the paged file preview pipeline. */
+  filePreview?: OpenResourcePreviewRequest
+}
+
+export interface ResourcePanelOverlayOpenDetail {
+  mode: ResourcePanelOverlayMode
+  browserUrl?: string
+  inlinePreview?: ResourcePanelInlinePreview
+  filePreview?: OpenResourcePreviewRequest
+}
+
+const RESOURCE_PANEL_OVERLAY_OPEN_EVENT = "resource-panel-overlay:open"
+const RESOURCE_PANEL_OVERLAY_CLOSE_EVENT = "resource-panel-overlay:close"
+const RESOURCE_PANEL_BROWSER_DESTROY_EVENT = "resource-panel-overlay:destroy-browser"
+
+export function closeResourcePanelOverlay(mode?: ResourcePanelOverlayMode): void {
+  window.dispatchEvent(new CustomEvent(RESOURCE_PANEL_OVERLAY_CLOSE_EVENT, { detail: mode }))
+}
+
+export function onCloseResourcePanelOverlay(
+  callback: (mode?: ResourcePanelOverlayMode) => void
+): () => void {
+  const listener = (event: Event) =>
+    callback((event as CustomEvent<ResourcePanelOverlayMode | undefined>).detail)
+  window.addEventListener(RESOURCE_PANEL_OVERLAY_CLOSE_EVENT, listener)
+  return () => window.removeEventListener(RESOURCE_PANEL_OVERLAY_CLOSE_EVENT, listener)
+}
+
+/**
+ * Close the product-mode Browser panel and dispose its native browser session.
+ * The overlay owning the panel decides whether it is currently open, so callers
+ * cannot accidentally tear down a Browser panel hosted by another surface.
+ */
+export function destroyOpenBrowserResourcePanel(): void {
+  window.dispatchEvent(new Event(RESOURCE_PANEL_BROWSER_DESTROY_EVENT))
+}
+
+export function onDestroyOpenBrowserResourcePanel(callback: () => void): () => void {
+  window.addEventListener(RESOURCE_PANEL_BROWSER_DESTROY_EVENT, callback)
+  return () => window.removeEventListener(RESOURCE_PANEL_BROWSER_DESTROY_EVENT, callback)
+}
+
+export function openResourcePanelOverlay(
+  mode: ResourcePanelOverlayMode,
+  options?: ResourcePanelOverlayOpenOptions
+): void {
+  const detail: ResourcePanelOverlayOpenDetail = {
+    mode,
+    ...(options?.browserUrl ? { browserUrl: options.browserUrl } : {}),
+    ...(options?.inlinePreview ? { inlinePreview: options.inlinePreview } : {}),
+    ...(options?.filePreview ? { filePreview: options.filePreview } : {})
+  }
   window.dispatchEvent(
-    new CustomEvent<ResourcePanelOverlayMode>(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, {
-      detail: mode
+    new CustomEvent<ResourcePanelOverlayOpenDetail>(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, {
+      detail
     })
   )
 }
 
 export function onOpenResourcePanelOverlay(
-  callback: (mode: ResourcePanelOverlayMode) => void
+  callback: (detail: ResourcePanelOverlayOpenDetail) => void
 ): () => void {
   const handleOpen = (event: Event): void => {
-    const mode = (event as CustomEvent<ResourcePanelOverlayMode>).detail
-    if (mode === "preview" || mode === "git" || mode === "browser") callback(mode)
+    const detail = (event as CustomEvent<ResourcePanelOverlayOpenDetail>).detail
+    if (!detail) return
+    const mode = detail.mode
+    if (mode === "preview" || mode === "git" || mode === "browser") callback(detail)
   }
   window.addEventListener(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, handleOpen)
   return () => window.removeEventListener(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, handleOpen)

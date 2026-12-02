@@ -1,0 +1,6784 @@
+import {
+  prepareDesignPreview,
+  commitPreparedDesignPreview,
+  disposePreparedDesignPreviews,
+  invalidatePreparedDesignPreview
+} from "@/lib/design-preview-preparation"
+import { ensureEditMode } from "../../../../shared/design-legacy-edit-mode"
+import { useDesignUrlImport } from "./use-design-url-import"
+import type { DesignImportResult } from "../../../../shared/design-url-import"
+import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
+import {
+  clearBrowserPageConfirmation,
+  getBrowserPageConfirmation,
+  setBrowserPageConfirmation,
+  updateBrowserPageConfirmation
+} from "@/lib/browser-page-confirmation"
+import { isSingleDesignVariant } from "../../../../shared/design-variation-policy"
+import { withDesignSessionOrder } from "../../../../shared/design-session-order"
+import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react"
+import { v4 as uuid } from "uuid"
+import { ChevronDown, LayoutTemplate, Move, Redo2, Undo2, X } from "lucide-react"
+import { DESIGN_PREVIEW_NAVIGATION_SCRIPT } from "@/lib/design-preview-navigation"
+import { buildDesignVariationDocument } from "@/lib/design-variation-document"
+import { getDesignPreviewViewportStyle } from "@/lib/design-preview-viewport"
+import { designElementAtPoint, designRectInPage, previewDocuments } from "@/lib/design-frame-dom"
+import {
+  CAPTURE_FRAME_PREVIEW_ATTRIBUTE, frameNodeId, splitFrameNodeId
+} from "../../../../shared/design-captured-frame"
+import { useAppStore } from "@/lib/store"
+import {
+  loadActiveRequirementDesignEntry
+} from "@/lib/requirement-design-entry"
+import { useRequirementProductStore } from "@/lib/requirement-product-store"
+// 需求详情进入设计模式的适配逻辑集中在独立 Hook，避免侵入设计器主体流程。
+import { useRequirementDesignEntry } from "./use-requirement-design-entry"
+import { usePersistentRequirementDesignEntry } from "./use-persistent-requirement-design-entry"
+import { CodeModal } from "./CodeModal"
+import { CustomModelDialog } from "../chat/CustomModelDialog"
+import {
+  CommentIcon,
+  ContextPill,
+  DesignApprovalBar,
+  DesignStartActions,
+  DrawIcon,
+  EditIcon,
+  EmptyState,
+  ModelSelector,
+  RightTabBtn,
+  TweaksBtn
+} from "./DesignControls"
+import { CommentDraftInput, CommentPin } from "./DesignComments"
+import { DesignAnnotationHistory } from "./DesignAnnotationHistory"
+import {
+  DrawActionBar,
+  DrawLayer,
+  type ResolvedDraftDrawNote,
+  type ResolvedDrawNote,
+  type ResolvedDrawStroke
+} from "./DesignDraw"
+import { DesignGallery } from "./DesignGallery"
+import { DesignAttachmentMenu } from "./DesignAttachmentMenu"
+import { ExportDesignModal, ImportPackageEntryModal, ImportUrlModal } from "./DesignModals"
+import { DesignCreationPage } from "./DesignCreationPage"
+import { DesignSystemLibraryDialog, type DesignSystemLibraryMode } from "./DesignSystemLibraryDialog"
+import { DesignMarketOverlay } from "./market/DesignMarketOverlay"
+import { DesignWorkspaceLayout } from "./DesignWorkspaceLayout"
+import { DesignTemplateDialog } from "./DesignTemplateDialog"
+import { designSystemKey, isTemplateVisible } from "../../../../shared/design-template"
+import type { DesignPageTemplate } from "./use-design-template-selection"
+import { buildDesignCreationContext } from "./creation-context"
+import { RequirementDesignContextBar } from "./RequirementDesignContextBar"
+import { ElementPropsPanel } from "./ElementPropsPanel"
+import { getDrawElementLabel, pickStrokeIdForNotePoint } from "./drawUtils"
+import { PulsingDot } from "./common"
+import { MessageBubble } from "./MessageBubble"
+import { QuestionsPanel } from "./QuestionsPanel"
+import { S } from "./styles"
+import { getDesignSessionClient } from "./session-client"
+import { normalizeDesignModelId } from "../../../../shared/design-model-selection"
+import {
+  buildNewDesignPrompt,
+  shouldSkipDesignQuestions,
+  type DesignRunRequest,
+  type DesignSessionSnapshot
+} from "../../../../shared/managed-design-session"
+import type {
+  DesignAssetPreviewTicket,
+  DesignPackageStageResult
+} from "../../../../shared/design-package"
+import type {
+  DesignCanvasObservationItem,
+  DesignCanvasResolvedAnnotations,
+  DesignCanvasSyncAnnotationsPayload
+} from "../../../../shared/design-canvas-bridge"
+import { TweaksFloatingPanel } from "./TweaksFloatingPanel"
+import { DesignPreviewFrame } from "./DesignPreviewFrame"
+import { DesignGenerationWaiting } from "./DesignGenerationWaiting"
+import { DesignLiveOutput } from "./DesignLiveOutput"
+import { TweaksParameterPanel } from "./TweaksParameterPanel"
+import { useDesignTweaks } from "./use-design-tweaks"
+import { useDesignDirectEdit } from "./use-design-direct-edit"
+import { materializeTweaks, readyTweakKeys } from "../../../../shared/design-tweaks"
+import { stripDesignHostRuntime } from "../../../../shared/design-node-ids"
+import { shouldUseDesignPatch, type DesignPatchTarget } from "../../../../shared/design-patch"
+import type {
+  AnswerValue,
+  ChatTab,
+  CommentItem,
+  DesignApprovalDecision,
+  DesignContextSyncResult,
+  DesignCreationSelection,
+  DesignElementAnchor,
+  DesignArtifactMetadata,
+  DesignSessionKind,
+  DesignSkillReference,
+  DesignSystemInfo,
+  DesignSourceInfo,
+  DrawElementHint,
+  DrawNote,
+  DrawPoint,
+  DrawStroke,
+  DrawToolMode,
+  AnchoredDrawPoint,
+  ElementStyles,
+  FileAttachment,
+  FloatingPanelPosition,
+  Message,
+  MessageAttachment,
+  ModelOption,
+  RightPanelTab,
+  SessionMeta,
+  SkillInfo,
+  TabState,
+  VariationItem
+} from "./types"
+import { SINGLE_DESIGN_TAB_ID, SINGLE_DESIGN_TAB_LABEL } from "./types"
+
+function getPathName(filePath: string | null): string {
+  if (!filePath) return ""
+  return filePath.split(/[\\/]/).filter(Boolean).pop() ?? filePath
+}
+
+function groupByLabel<T>(
+  items: T[],
+  getLabel: (item: T) => string | null | undefined
+): Array<{ label: string; items: T[] }> {
+  const groups = new Map<string, T[]>()
+  for (const item of items) {
+    const label = getLabel(item)?.trim() || "其他"
+    const next = groups.get(label) ?? []
+    next.push(item)
+    groups.set(label, next)
+  }
+  return Array.from(groups.entries())
+    .map(([label, groupItems]) => ({ label, items: groupItems }))
+    .sort((a, b) => {
+      const order = [
+        "核心",
+        "原型",
+        "演示稿",
+        "模板",
+        "设计系统",
+        "技能",
+        "AI 与大模型平台",
+        "效率工具与 SaaS",
+        "设计与创作工具",
+        "开发工具与 IDE",
+        "后端、数据库与 DevOps",
+        "金融科技与加密",
+        "电商与零售",
+        "媒体与消费科技",
+        "汽车",
+        "其他",
+        "Core",
+        "prototype",
+        "deck",
+        "template",
+        "design-system",
+        "skills",
+        "Other"
+      ]
+      const aIndex = order.indexOf(a.label)
+      const bIndex = order.indexOf(b.label)
+      if (aIndex >= 0 || bIndex >= 0) {
+        return (aIndex >= 0 ? aIndex : order.length) - (bIndex >= 0 ? bIndex : order.length)
+      }
+      return a.label.localeCompare(b.label, "zh-CN")
+    })
+}
+
+function getTemplateModeLabel(mode: string | undefined): string {
+  if (mode === "prototype") return "原型"
+  if (mode === "deck") return "演示稿"
+  if (mode === "template") return "模板"
+  if (mode === "design-system") return "设计系统"
+  return mode || "技能"
+}
+
+function getDesignSystemGroupLabel(label: string | null | undefined): string {
+  switch (label) {
+    case "Core":
+      return "核心"
+    case "AI & LLM Platforms":
+      return "AI 与大模型平台"
+    case "Backend, Database & DevOps":
+      return "后端、数据库与 DevOps"
+    case "Design & Creative Tools":
+      return "设计与创作工具"
+    case "Developer Tools & IDEs":
+      return "开发工具与 IDE"
+    case "E-commerce & Retail":
+      return "电商与零售"
+    case "Fintech & Crypto":
+      return "金融科技与加密"
+    case "Media & Consumer Tech":
+      return "媒体与消费科技"
+    case "Productivity & SaaS":
+      return "效率工具与 SaaS"
+    case "Automotive":
+      return "汽车"
+    default:
+      return label?.trim() || "其他"
+  }
+}
+
+const DESIGN_SYSTEM_DISPLAY_ORDER = new Map<string, number>([
+  ["wplus", 0],
+  ["wealth", 1]
+])
+
+function compareDesignSystemsForDisplay(a: DesignSystemInfo, b: DesignSystemInfo): number {
+  const aPinned = DESIGN_SYSTEM_DISPLAY_ORDER.get(a.id)
+  const bPinned = DESIGN_SYSTEM_DISPLAY_ORDER.get(b.id)
+  if (aPinned !== undefined || bPinned !== undefined) {
+    return (aPinned ?? Number.MAX_SAFE_INTEGER) - (bPinned ?? Number.MAX_SAFE_INTEGER)
+  }
+  return a.name.localeCompare(b.name, "zh-CN")
+}
+
+function getDefaultDesignSystemId(systems: DesignSystemInfo[]): string | null {
+  return (
+    systems.find((system) => system.id === "neutral-modern" && !system.removedFromPicker)?.id ??
+    systems.find((system) => !system.removedFromPicker && system.isLatest !== false)?.id ??
+    null
+  )
+}
+
+function getSessionKindLabel(
+  kind: DesignSessionKind | DesignSourceInfo["kind"] | undefined
+): string {
+  switch (kind) {
+    case "import_url":
+      return "网页来源"
+    case "import_html":
+      return "HTML 导入"
+    case "prototype_zip":
+      return "原型导入"
+    default:
+      return "新设计"
+  }
+}
+
+function makeTabState(): TabState {
+  return {
+    messages: [],
+    html: "",
+    sourceInfo: null,
+    generationState: "idle",
+    questions: [],
+    answers: {},
+    originalPrompt: "",
+    rightTab: "design",
+    variations: [],
+    activeVariationId: null,
+    tweaksOn: false,
+    activeMode: null,
+    zoom: 100,
+    inputValue: "",
+    comments: [],
+    annotationHistory: [],
+    draftComment: null,
+    activeCommentId: null,
+    drawStrokes: [],
+    drawElementHints: [],
+    drawNotes: [],
+    draftDrawNote: null,
+    drawToolMode: "draw",
+    iframeScrollX: 0,
+    iframeScrollY: 0,
+    iframeContentWidth: 0,
+    iframeContentHeight: 0,
+    editModeAvailable: false,
+    selectedElement: null,
+    attachedImage: null,
+    selectedModelId: getLastModelId(), // default to last-used model
+    reloadKey: 0,
+    selectedSkill: null,
+    selectedDesignSystemId: null,
+    codeContext: null,
+    designLink: null,
+    attachedFiles: null,
+    retryPrompt: null,
+    retryIsIteration: false,
+    retryCleanMsg: null,
+    retrySkill: null,
+    artifactPath: null,
+    artifactMetadata: null,
+    variationPanelPosition: null,
+    apiHistory: [],
+    pendingApproval: null
+  }
+}
+
+function getCurrentDesignHtml(state: TabState | undefined): string {
+  if (!state) return ""
+  if (state.activeVariationId) {
+    const variationHtml = state.variations.find((v) => v.id === state.activeVariationId)?.html
+    if (variationHtml?.trim()) return materializeTweaks(variationHtml, state.tweaks)
+  }
+  return materializeTweaks(state.html?.trim() ?? "", state.tweaks)
+}
+
+function hasExistingDesignArtifact(state: TabState | undefined): boolean {
+  return Boolean(state?.draftPreview?.html.trim() || state?.html?.trim())
+}
+
+function canChangePageTemplate(state: TabState | undefined): boolean {
+  return (
+    !hasExistingDesignArtifact(state) &&
+    !state?.draftPreview &&
+    !["asking", "generating", "questions_ready"].includes(state?.generationState ?? "idle")
+  )
+}
+
+function canChangeDesignSystem(state: TabState | undefined): boolean {
+  return Boolean(state && state.messages.length === 0 && canChangePageTemplate(state))
+}
+
+type DesignIterationRollbackSnapshot = {
+  html: string
+  variations: VariationItem[]
+  activeVariationId: string | null
+  comments: CommentItem[]
+  draftComment: TabState["draftComment"]
+  activeCommentId: string | null
+  drawStrokes: DrawStroke[]
+  drawElementHints: DrawElementHint[]
+  drawNotes: DrawNote[]
+  draftDrawNote: TabState["draftDrawNote"]
+  inputValue: string
+  artifactMetadata: DesignArtifactMetadata | null
+  apiHistory: Array<{ role: "user" | "assistant"; content: string }>
+}
+
+function makeIterationRollbackSnapshot(
+  state: TabState | undefined,
+  source?: TabState
+): DesignIterationRollbackSnapshot | null {
+  if (!state) return null
+  // Keep this in sync when adding user-editable TabState fields that must survive failed iterations.
+  return {
+    html: source?.html ?? state.html,
+    variations: source?.variations ?? state.variations,
+    activeVariationId: state.activeVariationId,
+    comments: state.comments,
+    draftComment: state.draftComment,
+    activeCommentId: state.activeCommentId,
+    drawStrokes: state.drawStrokes,
+    drawElementHints: state.drawElementHints,
+    drawNotes: state.drawNotes,
+    draftDrawNote: state.draftDrawNote,
+    inputValue: state.inputValue,
+    artifactMetadata: state.artifactMetadata,
+    apiHistory: state.apiHistory ?? []
+  }
+}
+
+function hydrateTabStateHtml(state: TabState, html: string): TabState {
+  if (state.artifactPackage) {
+    return {
+      ...state,
+      html,
+      variations: [],
+      activeVariationId: null,
+      reloadKey: state.reloadKey
+    }
+  }
+  const baseHtml = ensureEditMode(html)
+  const hasDesignSystem = isSingleDesignVariant(state)
+  const patchedHtml = hasDesignSystem ? collapseVariationsToSingleArtifact(baseHtml) : baseHtml
+  const variations = hasDesignSystem ? [] : parseVariations(patchedHtml)
+  return {
+    ...state,
+    html: patchedHtml,
+    variations,
+    activeVariationId:
+      state.activeVariationId && variations.some((v) => v.id === state.activeVariationId)
+        ? state.activeVariationId
+        : (variations[0]?.id ?? null),
+    reloadKey: state.appliedPatch?.mode === "live" ? state.reloadKey : state.reloadKey + 1
+  }
+}
+
+function promptLooksLikeFileOperation(prompt: string): boolean {
+  const text = prompt.trim().toLowerCase()
+  if (!text) return false
+  const patterns = [
+    "write_file",
+    "edit_file",
+    "read_file",
+    "apply_patch",
+    "保存到文件",
+    "写入文件",
+    "修改文件",
+    "编辑文件",
+    "更新文件",
+    "读取文件",
+    "生成代码文件",
+    "写到项目里",
+    "落到代码里",
+    "save to file",
+    "write to file",
+    "edit file",
+    "modify file",
+    "update file",
+    "read file",
+    "apply patch"
+  ]
+  return patterns.some((pattern) => text.includes(pattern))
+}
+
+function getWorkspaceRequirementReason(options: {
+  selectedSkill: SkillInfo | null
+  codeContext: Array<{ filename: string; content: string }> | null
+  prompt: string
+}): string | null {
+  if (options.selectedSkill) return "当前请求使用了 skill"
+  if (options.codeContext && options.codeContext.length > 0) return "当前请求附带了代码上下文"
+  if (promptLooksLikeFileOperation(options.prompt)) return "当前请求涉及文件操作"
+  return null
+}
+
+function saveDesignArtifactForTab(
+  artifactId: string,
+  html: string,
+  workspacePath: string | null,
+  tabId: string,
+  updateTs: (
+    tabId: string,
+    patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>)
+  ) => void,
+  existingArtifactPath?: string | null,
+  metadata?: Partial<DesignArtifactMetadata>
+): void {
+  if (!html.trim()) return
+  if (!workspacePath) return
+  const onSaved = async (filePath: string): Promise<void> => {
+    const id = artifactId.endsWith("_design-main")
+      ? artifactId.slice(0, -"_design-main".length)
+      : null
+    if (id) await getDesignSessionClient().patch(id, { artifactPath: filePath })
+    else updateTs(tabId, { artifactPath: filePath })
+  }
+  const savePromise = existingArtifactPath
+    ? window.api.design.saveArtifactFile(
+        existingArtifactPath,
+        html,
+        workspacePath ?? undefined,
+        metadata as Record<string, unknown>
+      )
+    : window.api.design.saveArtifact(
+        artifactId,
+        html,
+        workspacePath ?? undefined,
+        metadata as Record<string, unknown>
+      )
+  savePromise
+    .then(async (result) => {
+      if (!result.success && existingArtifactPath) {
+        result = await window.api.design.saveArtifact(
+          artifactId,
+          html,
+          workspacePath ?? undefined,
+          metadata as Record<string, unknown>
+        )
+      }
+      if (result.success && result.filePath) {
+        window.api.design.storeHtml(artifactId, html).catch((err) => {
+          console.warn("[Design] storeHtml failed", err)
+        })
+        await onSaved(result.filePath)
+      }
+    })
+    .catch((err) => {
+      console.warn("[Design] saveArtifact failed", err)
+      if (existingArtifactPath) {
+        window.api.design
+          .saveArtifact(
+            artifactId,
+            html,
+            workspacePath ?? undefined,
+            metadata as Record<string, unknown>
+          )
+          .then(async (result) => {
+            if (result.success && result.filePath) {
+              window.api.design.storeHtml(artifactId, html).catch((storeErr) => {
+                console.warn("[Design] storeHtml failed", storeErr)
+              })
+              await onSaved(result.filePath)
+            }
+          })
+          .catch((fallbackErr) => {
+            console.warn("[Design] saveArtifact fallback failed", fallbackErr)
+          })
+      }
+    })
+}
+
+type PendingArtifactSave = {
+  artifactId: string
+  html: string
+  workspacePath: string | null
+  tabId: string
+  existingArtifactPath?: string | null
+  metadata?: Partial<DesignArtifactMetadata>
+}
+
+function flushPendingArtifactSave(
+  pendingSave: PendingArtifactSave | null,
+  updateTs: (
+    tabId: string,
+    patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>)
+  ) => void
+): void {
+  if (!pendingSave) return
+  saveDesignArtifactForTab(
+    pendingSave.artifactId,
+    pendingSave.html,
+    pendingSave.workspacePath,
+    pendingSave.tabId,
+    updateTs,
+    pendingSave.existingArtifactPath,
+    pendingSave.metadata
+  )
+}
+
+function buildDesignArtifactMetadata(input: {
+  artifactId: string
+  title?: string
+  prompt?: string
+  modelId?: string | null
+  skill?: DesignSkillReference | null
+  designSystem?: DesignSystemInfo | null
+  sourceInfo?: DesignSourceInfo | null
+  html: string
+  variations: VariationItem[]
+}): DesignArtifactMetadata {
+  const now = new Date().toISOString()
+  return {
+    artifactId: input.artifactId,
+    title: input.title,
+    prompt: input.prompt,
+    modelId: input.modelId ?? null,
+    skillName: input.skill?.name ?? null,
+    skillPath: input.skill?.path ?? null,
+    designSystemId: input.designSystem?.id ?? null,
+    designSystemName: input.designSystem?.name ?? null,
+    designSystemCategory: input.designSystem?.category ?? null,
+    sourceKind: input.sourceInfo?.kind,
+    sourceLabel: input.sourceInfo?.label,
+    createdAt: now,
+    updatedAt: now,
+    variations: input.variations.map((variation) => ({ id: variation.id, label: variation.label })),
+    preview: {
+      thumbnailText: input.html
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 120)
+    }
+  }
+}
+
+function makeDesignArtifactId(sessionId: string | null, tabId: string): string {
+  return `${sessionId ?? "session"}_${tabId}`
+}
+
+// ─────────────────────────────────────────────────────────
+// Parse A/B/C variations from a full HTML string
+// Looks for elements with id="variation-a/b/c"
+// ─────────────────────────────────────────────────────────
+function parseVariations(fullHtml: string): VariationItem[] {
+  try {
+    const parser = new DOMParser()
+    const doc = parser.parseFromString(fullHtml, "text/html")
+
+    return (["a", "b"] as const).reduce<VariationItem[]>((acc, id) => {
+      const el = doc.getElementById(`variation-${id}`)
+      if (!el) return acc
+
+      // Read descriptive label from data-label attribute; fall back to generic
+      const dataLabel = el.getAttribute("data-label")?.trim()
+      const label = dataLabel || `方案 ${id.toUpperCase()}`
+
+      const html = ensureEditMode(buildDesignVariationDocument(doc, el))
+
+      acc.push({ id, label, html })
+      return acc
+    }, [])
+  } catch {
+    return []
+  }
+}
+
+function collapseVariationsToSingleArtifact(fullHtml: string): string {
+  try {
+    const parser = new DOMParser()
+    const doc = parser.parseFromString(fullHtml, "text/html")
+    const primary = doc.getElementById("variation-a") ?? doc.getElementById("variation-b")
+    if (!primary) return fullHtml
+
+    return ensureEditMode(buildDesignVariationDocument(doc, primary))
+  } catch {
+    return fullHtml
+  }
+}
+
+function escapeCssIdent(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value)
+  }
+  return value.replace(/[^a-zA-Z0-9_-]/g, "\\$&")
+}
+
+function getElementTextSignature(element: Element): string {
+  return (
+    element.getAttribute("aria-label") ||
+    element.getAttribute("alt") ||
+    element.textContent ||
+    ""
+  )
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 48)
+}
+
+function getScreenLabelForElement(element: Element): string | undefined {
+  const screen = element.closest("[data-screen-label],[data-design-anchor],[data-dm-screen]")
+  return (
+    screen?.getAttribute("data-screen-label") ||
+    screen?.getAttribute("data-design-anchor") ||
+    screen?.getAttribute("data-dm-screen") ||
+    undefined
+  )
+}
+
+function attrSelector(element: Element, attr: string, value: string): string {
+  return `${element.tagName.toLowerCase()}[${attr}="${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`
+}
+
+function buildElementSelector(element: Element): string {
+  const preferredAttrs = [
+    "data-design-anchor",
+    "data-screen-label",
+    "data-dm-ref",
+    "data-cc-id",
+    "aria-label",
+    "role"
+  ]
+  for (const attr of preferredAttrs) {
+    const value = element.getAttribute(attr)
+    if (value) {
+      const selector = attrSelector(element, attr, value)
+      if (element.ownerDocument.querySelectorAll(selector).length === 1) return selector
+    }
+  }
+
+  if (element.id) {
+    const selector = `#${escapeCssIdent(element.id)}`
+    if (element.ownerDocument.querySelectorAll(selector).length === 1) return selector
+  }
+
+  const parts: string[] = []
+  let current: Element | null = element
+  while (
+    current &&
+    current !== current.ownerDocument.documentElement &&
+    current !== current.ownerDocument.body
+  ) {
+    let part = current.tagName.toLowerCase()
+    const anchorAttr = ["data-design-anchor", "data-screen-label", "data-dm-ref", "data-cc-id"]
+      .map((attr) => ({ attr, value: current?.getAttribute(attr) || "" }))
+      .find((item) => item.value)
+    if (anchorAttr && current) {
+      parts.unshift(attrSelector(current, anchorAttr.attr, anchorAttr.value))
+      break
+    }
+    if (current.id) {
+      part += `#${escapeCssIdent(current.id)}`
+      parts.unshift(part)
+      break
+    }
+    const className = Array.from(current.classList)
+      .filter((value) => value && !value.startsWith("__"))
+      .slice(0, 2)
+      .map((value) => `.${escapeCssIdent(value)}`)
+      .join("")
+    part += className
+    const parent: Element | null = current.parentElement
+    if (parent) {
+      const siblings = Array.from(parent.children).filter((child) => child.tagName === current?.tagName)
+      if (siblings.length > 1) part += `:nth-of-type(${siblings.indexOf(current) + 1})`
+    }
+    parts.unshift(part)
+    current = parent
+    if (parts.length >= 5) break
+  }
+  return parts.join(" > ")
+}
+
+function getPointAnchor(doc: Document | null, point: DrawPoint): DesignElementAnchor | undefined {
+  if (!doc) return undefined
+  const element = designElementAtPoint(doc, point)
+  if (!element) return undefined
+  const rect = designRectInPage(doc, element.ownerDocument, element.getBoundingClientRect())
+  if (!rect || rect.width <= 0 || rect.height <= 0) return undefined
+  const frameId = element.ownerDocument.defaultView?.frameElement?.getAttribute(CAPTURE_FRAME_PREVIEW_ATTRIBUTE)
+  const nodeId = element.getAttribute("data-design-node")
+  if (frameId && !nodeId) return undefined
+  return {
+    nodeId: nodeId ? (frameId ? frameNodeId(frameId, nodeId) : nodeId) : undefined,
+    sectionId: element.closest("[data-design-section]")?.getAttribute("data-design-section") || undefined,
+    artifactRevision: Number(doc.documentElement.dataset.designArtifactRevision ?? 0),
+    selector: buildElementSelector(element),
+    tagName: element.tagName.toLowerCase(),
+    label: getDrawElementLabel(element),
+    role: element.getAttribute("role") || undefined,
+    text: getElementTextSignature(element) || undefined,
+    screenLabel: getScreenLabelForElement(element),
+    offsetXRatio: Math.min(1, Math.max(0, (point.x - rect.x) / rect.width)),
+    offsetYRatio: Math.min(1, Math.max(0, (point.y - rect.y) / rect.height))
+  }
+}
+
+function getDominantPointAnchor(
+  doc: Document | null,
+  points: DrawPoint[]
+): DesignElementAnchor | undefined {
+  if (!doc || points.length === 0) return undefined
+  const sampleCount = Math.min(8, points.length)
+  const step = Math.max(1, Math.floor(points.length / sampleCount))
+  const anchors = points
+    .filter((_, index) => index % step === 0)
+    .slice(0, sampleCount)
+    .map((point) => getPointAnchor(doc, point))
+    .filter((anchor): anchor is DesignElementAnchor => Boolean(anchor))
+  if (anchors.length === 0) return undefined
+
+  const counts = new Map<string, { anchor: DesignElementAnchor; count: number }>()
+  for (const anchor of anchors) {
+    const key = anchor.nodeId || anchor.selector || anchor.label || `${anchor.tagName}:${anchor.text ?? ""}`
+    const current = counts.get(key)
+    counts.set(key, { anchor, count: (current?.count ?? 0) + 1 })
+  }
+
+  return Array.from(counts.values()).sort((left, right) => right.count - left.count)[0]?.anchor
+}
+
+function resolveAnchorElement(
+  doc: Document | null,
+  anchor: DesignElementAnchor | undefined
+): Element | null {
+  if (!doc?.documentElement || !anchor?.selector) return null
+  if (anchor.artifactRevision !== undefined && anchor.artifactRevision !== Number(doc.documentElement.dataset.designArtifactRevision ?? 0)) return null
+  const scoped = splitFrameNodeId(anchor.nodeId)
+  if (scoped) {
+    const child = previewDocuments(doc).find((entry) => entry.frameId === scoped.frameId)?.doc
+    return child?.querySelector(`[data-design-node="${CSS.escape(scoped.nodeId)}"]`) ?? null
+  }
+  if (anchor.nodeId) {
+    const stable = [...doc.querySelectorAll("[data-design-node]")].find((element) => element.getAttribute("data-design-node") === anchor.nodeId)
+    if (stable) return stable
+  }
+  try {
+    const direct = doc.querySelector(anchor.selector)
+    if (direct) return direct
+  } catch {
+    // Fall through to softer matching below.
+  }
+  const candidates = Array.from(doc.querySelectorAll(anchor.tagName || "*"))
+  const byLabel = anchor.label
+    ? candidates.find((element) => getDrawElementLabel(element) === anchor.label)
+    : null
+  if (byLabel) return byLabel
+  const byText = anchor.text
+    ? candidates.find((element) => getElementTextSignature(element) === anchor.text)
+    : null
+  return byText ?? null
+}
+
+function resolveAnchorPagePoint(
+  doc: Document | null,
+  anchor: DesignElementAnchor | undefined
+): DrawPoint | null {
+  const element = resolveAnchorElement(doc, anchor)
+  if (!element || !doc || !anchor) return null
+  const rect = designRectInPage(doc, element.ownerDocument, element.getBoundingClientRect())
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null
+  return {
+    x: rect.x + rect.width * anchor.offsetXRatio,
+    y: rect.y + rect.height * anchor.offsetYRatio
+  }
+}
+
+function anchorPointsForStroke(
+  doc: Document | null,
+  stroke: DrawStroke
+): AnchoredDrawPoint[] | undefined {
+  const element = resolveAnchorElement(doc, stroke.anchor)
+  if (!element || !doc) return undefined
+  const rect = designRectInPage(doc, element.ownerDocument, element.getBoundingClientRect())
+  if (!rect || rect.width <= 0 || rect.height <= 0) return undefined
+  return stroke.points.map((point) => ({
+    xRatio: (point.x - rect.x) / rect.width,
+    yRatio: (point.y - rect.y) / rect.height
+  }))
+}
+
+function resolveAnchoredStrokePoints(doc: Document | null, stroke: DrawStroke): DrawPoint[] {
+  const element = resolveAnchorElement(doc, stroke.anchor)
+  if (!element || !doc || !stroke.anchoredPoints?.length) return stroke.points
+  const rect = designRectInPage(doc, element.ownerDocument, element.getBoundingClientRect())
+  if (!rect || rect.width <= 0 || rect.height <= 0) return stroke.points
+  return stroke.anchoredPoints.map((point) => ({
+    x: rect.x + rect.width * point.xRatio,
+    y: rect.y + rect.height * point.yRatio
+  }))
+}
+
+/**
+ * Resolve each stroke to its current page coordinates, then apply the pure binding rule
+ * in {@link pickStrokeIdForNotePoint}.
+ */
+function findStrokeForNotePoint(
+  doc: Document | null,
+  strokes: DrawStroke[],
+  point: DrawPoint,
+  anchor: DesignElementAnchor | undefined
+): string | undefined {
+  const anchorElement = resolveAnchorElement(doc, anchor)
+  return pickStrokeIdForNotePoint(
+    strokes.map((stroke) => ({
+      id: stroke.id,
+      points: resolveAnchoredStrokePoints(doc, stroke),
+      anchorElement: resolveAnchorElement(doc, stroke.anchor)
+    })),
+    point,
+    anchorElement
+  )
+}
+
+function getAnchoredElementSummary(anchor: DesignElementAnchor | undefined): string {
+  if (!anchor) return ""
+  return [
+    anchor.label,
+    anchor.screenLabel ? `screen:${anchor.screenLabel}` : "",
+    anchor.selector ? `selector:${anchor.selector}` : ""
+  ]
+    .filter(Boolean)
+    .join("；")
+}
+
+// File attachment limits — mirrors ChatContainer
+const DESIGN_MAX_ATTACHMENTS_DISPLAY = 3
+
+// Last-used model persistence
+const DESIGN_LAST_MODEL_KEY = "design_last_model_id"
+function getLastModelId(): string | null {
+  try {
+    return normalizeDesignModelId(localStorage.getItem(DESIGN_LAST_MODEL_KEY))
+  } catch {
+    return null
+  }
+}
+
+// ─────────────────────────────────────────────────────────
+// Session persistence — localStorage
+// ─────────────────────────────────────────────────────────
+const DESIGN_STORAGE_KEY = "design_session_v2"
+
+type PersistedTabState = {
+  messages: Message[]
+  html: string
+  sourceInfo?: DesignSourceInfo | null
+  variations: Array<{ id: string; label: string; html: string }>
+  activeVariationId: string | null
+  selectedModelId: string | null
+  tweaksOn: boolean
+  zoom: number
+  comments: CommentItem[]
+  drawStrokes?: DrawStroke[]
+  annotationHistory?: TabState["annotationHistory"]
+  drawElementHints?: DrawElementHint[]
+  drawNotes?: DrawNote[]
+  drawToolMode?: DrawToolMode
+  codeContext: Array<{ filename: string; content: string }> | null
+  designLink: string | null
+  selectedDesignSystemId?: string | null
+  rightTab: RightPanelTab
+  apiHistory?: Array<{ role: "user" | "assistant"; content: string }>
+  artifactPath?: string | null
+  artifactMetadata?: DesignArtifactMetadata | null
+  variationPanelPosition?: FloatingPanelPosition | null
+}
+
+interface PersistedSession {
+  chatTabs: ChatTab[]
+  activeTabId: string
+  tabStates: Record<string, PersistedTabState>
+}
+
+function sanitizePersistedMessages(messages: Message[]): Message[] {
+  return messages
+    .filter((message) => {
+      return !(
+        message.role === "assistant" &&
+        message.isStreaming &&
+        !message.content.trim() &&
+        !message.reasoning?.trim() &&
+        !message.executionEvents?.length
+      )
+    })
+    .map((message) => {
+      if (message.role !== "assistant") return message
+      return {
+        ...message,
+        isStreaming: false,
+        modelRetry: null
+      }
+    })
+}
+
+function deserializeTs(p: PersistedTabState): TabState {
+  return {
+    ...makeTabState(),
+    ...p,
+    selectedModelId: normalizeDesignModelId(p.selectedModelId),
+    messages: sanitizePersistedMessages(p.messages ?? []),
+    sourceInfo: p.sourceInfo ?? null,
+    drawStrokes: p.drawStrokes ?? [],
+    drawElementHints: p.drawElementHints ?? [],
+    drawNotes: p.drawNotes ?? [],
+    drawToolMode: p.drawToolMode ?? "draw",
+    selectedDesignSystemId: p.selectedDesignSystemId ?? null,
+    apiHistory: p.apiHistory ?? [],
+    artifactPath: p.artifactPath ?? null,
+    artifactMetadata: p.artifactMetadata ?? null,
+    variationPanelPosition: p.variationPanelPosition ?? null,
+    generationState: "idle", // always reset — never restore mid-stream
+    activeMode: null,
+    inputValue: "",
+    reloadKey: 1 // non-zero so iframe loads on restore
+  }
+}
+
+function defaultSession() {
+  return {
+    chatTabs: [{ id: SINGLE_DESIGN_TAB_ID, label: SINGLE_DESIGN_TAB_LABEL }] as ChatTab[],
+    activeTabId: SINGLE_DESIGN_TAB_ID,
+    tabStates: { [SINGLE_DESIGN_TAB_ID]: makeTabState() } as Record<string, TabState>
+  }
+}
+
+function normalizeSingleTabSession(
+  session: ReturnType<typeof defaultSession>
+): ReturnType<typeof defaultSession> {
+  const preferredId =
+    (session.activeTabId && session.tabStates[session.activeTabId] && session.activeTabId) ||
+    session.chatTabs[0]?.id ||
+    Object.keys(session.tabStates)[0] ||
+    SINGLE_DESIGN_TAB_ID
+  const preferredState = session.tabStates[preferredId] ?? makeTabState()
+  return {
+    chatTabs: [{ id: SINGLE_DESIGN_TAB_ID, label: SINGLE_DESIGN_TAB_LABEL }],
+    activeTabId: SINGLE_DESIGN_TAB_ID,
+    tabStates: { [SINGLE_DESIGN_TAB_ID]: preferredState }
+  }
+}
+
+async function prepareHtmlForSrcDoc(html: string, htmlPath?: string | null): Promise<string> {
+  return prepareDesignPreview(html, htmlPath ?? "")
+}
+
+// ── Per-session storage ───────────────────────────────────
+const SESSION_INDEX_KEY = "design_index_v1"
+const SESSION_LAST_KEY = "design_last_session"
+const sessionDataKey = (id: string) => `design_session_v2_${id}`
+
+function parsePersistedSession(raw: string): ReturnType<typeof defaultSession> {
+  const data: PersistedSession = JSON.parse(raw)
+  if (!Array.isArray(data.chatTabs) || !data.chatTabs.length || !data.activeTabId)
+    return defaultSession()
+  const restoredStates: Record<string, TabState> = {}
+  for (const [id, st] of Object.entries(data.tabStates ?? {})) {
+    restoredStates[id] = deserializeTs(st)
+  }
+  data.chatTabs.forEach((t) => {
+    if (!restoredStates[t.id]) restoredStates[t.id] = makeTabState()
+  })
+  return normalizeSingleTabSession({
+    chatTabs: data.chatTabs,
+    activeTabId: data.activeTabId,
+    tabStates: restoredStates
+  })
+}
+
+function loadSessionById(id: string): ReturnType<typeof defaultSession> {
+  try {
+    const managed = getDesignSessionClient().get(id)
+    if (managed)
+      return {
+        ...defaultSession(),
+        tabStates: { [SINGLE_DESIGN_TAB_ID]: structuredClone(managed.state) }
+      }
+    const raw = localStorage.getItem(sessionDataKey(id))
+    if (!raw) return defaultSession()
+    return parsePersistedSession(raw)
+  } catch {
+    return defaultSession()
+  }
+}
+
+function loadIndex(): SessionMeta[] {
+  try {
+    const raw = localStorage.getItem(SESSION_INDEX_KEY)
+    if (raw) return (JSON.parse(raw) as SessionMeta[]).map((meta) => withDesignSessionOrder(meta))
+
+    // ── One-time migration from old single-session format ──
+    const oldRaw = localStorage.getItem(DESIGN_STORAGE_KEY)
+    if (!oldRaw) return []
+    const data: PersistedSession = JSON.parse(oldRaw)
+    if (!data.chatTabs?.length) return []
+    const firstTabId = data.chatTabs[0]?.id ?? ""
+    const firstState = (data.tabStates ?? {})[firstTabId] as PersistedTabState | undefined
+    const firstMsg = firstState?.messages?.find((m) => m.role === "user")
+    const title = ((firstMsg?.content as string) ?? "").slice(0, 24) || "无标题设计"
+    const id = `ds_${uuid().slice(0, 8)}`
+    localStorage.setItem(sessionDataKey(id), oldRaw)
+    localStorage.setItem(SESSION_LAST_KEY, id)
+    const meta: SessionMeta = { id, title, createdAt: Date.now(), updatedAt: Date.now() }
+    localStorage.setItem(SESSION_INDEX_KEY, JSON.stringify([meta]))
+    return [meta]
+  } catch {
+    return []
+  }
+}
+
+// ─────────────────────────────────────────────────────────
+// Scroll tracker — always injected on iframe load.
+// Sends the iframe's scroll position to the parent whenever it changes.
+// This is separate from comment mode so pins stay aligned even if
+// the user scrolls before/after entering comment mode.
+// ─────────────────────────────────────────────────────────
+
+// ─────────────────────────────────────────────────────────
+// Navigation blocker — always injected on iframe load.
+// Prevents any link click or form submission from navigating
+// the iframe away from the design preview.
+// ─────────────────────────────────────────────────────────
+
+const SCROLL_INJECT = `(function(){
+  if(window.__st_active)return;
+  window.__st_active=true;
+  function report(){
+    var de=document.documentElement,body=document.body;
+    var w=Math.max(de?de.scrollWidth:0,body?body.scrollWidth:0,de?de.offsetWidth:0,body?body.offsetWidth:0,window.innerWidth||0);
+    var h=Math.max(de?de.scrollHeight:0,body?body.scrollHeight:0,de?de.offsetHeight:0,body?body.offsetHeight:0,window.innerHeight||0);
+    window.parent.postMessage({type:'__iframe_scroll',x:window.scrollX,y:window.scrollY,width:w,height:h},'*');
+  }
+  var queued=false;
+  function schedule(){if(queued)return;queued=true;requestAnimationFrame(function(){queued=false;report();});}
+  window.addEventListener('scroll',schedule,{passive:true});
+  window.addEventListener('resize',schedule);
+  if(typeof ResizeObserver!=='undefined'){
+    window.__st_ro=new ResizeObserver(schedule);
+    window.__st_ro.observe(document.documentElement);
+    if(document.body)window.__st_ro.observe(document.body);
+  }
+  report();
+  window.__st_cleanup=function(){
+    window.removeEventListener('scroll',schedule);
+    window.removeEventListener('resize',schedule);
+    if(window.__st_ro){window.__st_ro.disconnect();delete window.__st_ro;}
+    window.__st_active=false;delete window.__st_cleanup;
+  };
+})();`
+
+// ─────────────────────────────────────────────────────────
+// Comment mode injection script (runs inside the iframe)
+// ─────────────────────────────────────────────────────────
+
+const COMMENT_INJECT = `(function(){
+  if(window.__cm_active)return;
+  window.__cm_active=true;
+  var sty=document.createElement('style');
+  sty.id='__cm_sty';
+  sty.textContent='.__cm_h{outline:2px solid rgba(245,158,11,0.7)!important;outline-offset:1px!important;cursor:crosshair!important;transition:outline 0.08s;}';
+  document.head.appendChild(sty);
+  var hov=null;
+  function over(e){
+    if(hov)hov.classList.remove('__cm_h');
+    var t=e.target;
+    if(t&&t!==document.body&&t!==document.documentElement){hov=t;t.classList.add('__cm_h');}
+  }
+  function out(){if(hov){hov.classList.remove('__cm_h');hov=null;}}
+  function label(t){
+    if(t.id)return'#'+t.id;
+    var tag=t.tagName.toLowerCase();
+    var cls=Array.from(t.classList).filter(function(c){return!c.startsWith('__cm')}).slice(0,2).join('.');
+    var txt=(t.textContent||'').trim().replace(/\\s+/g,' ').slice(0,28);
+    return tag+(cls?'.'+cls:'')+(txt?' \\''+txt+'\\'':'');
+  }
+  function click(e){
+    e.preventDefault();e.stopPropagation();
+    // Use pageX/pageY (= clientX + scrollX) so coordinates are document-absolute,
+    // not viewport-relative. This lets pins stay anchored to the content regardless
+    // of the current scroll position.
+    window.parent.postMessage({
+      type:'__comment_click',
+      pageX:e.pageX,pageY:e.pageY,
+      winW:window.innerWidth,winH:window.innerHeight,
+      elementDesc:label(e.target)
+    },'*');
+  }
+  document.addEventListener('mouseover',over,true);
+  document.addEventListener('mouseout',out,true);
+  document.addEventListener('click',click,true);
+  window.__cm_cleanup=function(){
+    document.removeEventListener('mouseover',over,true);
+    document.removeEventListener('mouseout',out,true);
+    document.removeEventListener('click',click,true);
+    var s=document.getElementById('__cm_sty');if(s)s.remove();
+    if(hov)hov.classList.remove('__cm_h');
+    window.__cm_active=false;delete window.__cm_cleanup;
+  };
+})();`
+
+const COMMENT_CLEANUP = `(function(){if(window.__cm_cleanup)window.__cm_cleanup();})();`
+
+// ─────────────────────────────────────────────────────────
+// Edit select mode — injected into the iframe when Edit mode is active.
+// Enables click-to-select with hover highlighting, sends computed styles
+// of selected elements to the parent, and listens for live style change messages.
+// ─────────────────────────────────────────────────────────
+
+const EDIT_SELECT_INJECT = `(function(){
+  if(window.__ed_active)return;window.__ed_active=true;
+  var _ec=0,_sel=null,_hov=null;
+  var _sty=document.createElement('style');_sty.id='__ed_sty';
+  _sty.textContent='.__ed_s{outline:2px solid #3b82f6!important;outline-offset:-1px!important;}'+'.__ed_h{outline:1px dashed rgba(59,130,246,.55)!important;outline-offset:-1px!important;}';
+  document.head.appendChild(_sty);
+  function r2h(c){var m=c.match(/rgb\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)/);if(!m)return c;return'#'+[m[1],m[2],m[3]].map(function(n){return parseInt(n).toString(16).padStart(2,'0')}).join('');}
+  function gs(el){
+    var cs=window.getComputedStyle(el),r=el.getBoundingClientRect();
+    var lh=cs.lineHeight==='normal'?1.2:parseFloat(cs.lineHeight)/parseFloat(cs.fontSize);
+    return{fontFamily:cs.fontFamily.replace(/['"]/g,'').split(',')[0].trim(),fontSize:Math.round(parseFloat(cs.fontSize)*10)/10,fontWeight:cs.fontWeight,color:r2h(cs.color),textAlign:cs.textAlign,lineHeight:Math.round(lh*100)/100,letterSpacing:Math.round(parseFloat(cs.letterSpacing||'0')*10)/10,width:Math.round(r.width*10)/10,height:Math.round(r.height*10)/10,opacity:parseFloat(cs.opacity),paddingTop:Math.round(parseFloat(cs.paddingTop)),paddingRight:Math.round(parseFloat(cs.paddingRight)),paddingBottom:Math.round(parseFloat(cs.paddingBottom)),paddingLeft:Math.round(parseFloat(cs.paddingLeft)),marginTop:Math.round(parseFloat(cs.marginTop)),marginRight:Math.round(parseFloat(cs.marginRight)),marginBottom:Math.round(parseFloat(cs.marginBottom)),marginLeft:Math.round(parseFloat(cs.marginLeft)),borderWidth:Math.round(parseFloat(cs.borderWidth||'0')),borderRadius:Math.round(parseFloat(cs.borderRadius||'0'))};
+  }
+  function over(e){if(_hov&&_hov!==_sel)_hov.classList.remove('__ed_h');var t=e.target;if(t&&t!==document.body&&t!==document.documentElement&&t!==_sel){_hov=t;t.classList.add('__ed_h');}}
+  function out(){if(_hov&&_hov!==_sel){_hov.classList.remove('__ed_h');_hov=null;}}
+  function ck(e){
+    e.preventDefault();e.stopPropagation();
+    if(_sel)_sel.classList.remove('__ed_s');
+    _sel=e.target;
+    if(!_sel.getAttribute('data-ed-id'))_sel.setAttribute('data-ed-id',String(++_ec));
+    _sel.classList.add('__ed_s');
+    if(_hov){_hov.classList.remove('__ed_h');_hov=null;}
+    window.parent.postMessage({type:'__edit_click',edId:_sel.getAttribute('data-ed-id'),tagName:_sel.tagName.toLowerCase(),styles:gs(_sel)},'*');
+  }
+  document.addEventListener('mouseover',over,true);document.addEventListener('mouseout',out,true);document.addEventListener('click',ck,true);
+  var _PX=['fontSize','letterSpacing','paddingTop','paddingRight','paddingBottom','paddingLeft','marginTop','marginRight','marginBottom','marginLeft','borderWidth','borderRadius'];
+  function message(e){
+    if(e.source!==window.parent||!window.__ed_active||!e.data)return;
+    if(e.data.type==='__edit_style'&&_sel){
+      var p=e.data.property,v=e.data.value;
+      _sel.style[p]=_PX.indexOf(p)>-1?v+'px':String(v);
+      window.parent.postMessage({type:'__edit_click',edId:_sel.getAttribute('data-ed-id'),tagName:_sel.tagName.toLowerCase(),styles:gs(_sel)},'*');
+    }
+    if(e.data.type==='__edit_get_html'){
+      window.parent.postMessage({type:'__edit_html',html:'<!DOCTYPE html>'+document.documentElement.outerHTML},'*');
+    }
+  }
+  window.addEventListener('message',message);
+  window.__ed_cleanup=function(){
+    window.removeEventListener('message',message);
+    document.removeEventListener('mouseover',over,true);document.removeEventListener('mouseout',out,true);document.removeEventListener('click',ck,true);
+    var s=document.getElementById('__ed_sty');if(s)s.remove();
+    if(_sel){_sel.classList.remove('__ed_s');_sel=null;}if(_hov){_hov.classList.remove('__ed_h');_hov=null;}
+    window.__ed_active=false;delete window.__ed_cleanup;
+  };
+})();`
+
+const EDIT_SELECT_CLEANUP = `(function(){if(window.__ed_cleanup)window.__ed_cleanup();})();`
+
+// Merge edits into the /*EDITMODE-BEGIN*/.../*EDITMODE-END*/ JSON block in an HTML string
+function mergeEditModeKeys(html: string, edits: Record<string, unknown>): string {
+  return html.replace(/\/\*EDITMODE-BEGIN\*\/([\s\S]*?)\/\*EDITMODE-END\*\//, (_, existing) => {
+    try {
+      const current = JSON.parse(existing.trim()) as Record<string, unknown>
+      const merged = { ...current, ...edits }
+      return `/*EDITMODE-BEGIN*/${JSON.stringify(merged)}/*EDITMODE-END*/`
+    } catch {
+      return `/*EDITMODE-BEGIN*/${existing}/*EDITMODE-END*/`
+    }
+  })
+}
+
+// Send a postMessage into the iframe
+function sendToIframe(iframe: HTMLIFrameElement | null, msg: object) {
+  iframe?.contentWindow?.postMessage(msg, "*")
+}
+
+function injectIntoIframe(iframe: HTMLIFrameElement | null, script: string) {
+  try {
+    const doc = iframe?.contentDocument
+    if (!doc) return
+    const s = doc.createElement("script")
+    s.textContent = script
+    doc.head.appendChild(s)
+    s.remove() // self-remove; the code already ran
+  } catch {
+    /* cross-origin or not yet loaded */
+  }
+}
+
+// ─────────────────────────────────────────────────────────
+// Main Component
+// ─────────────────────────────────────────────────────────
+
+export function DesignView({
+  initialScreen = "restore",
+  onListVisibilityChange
+}: {
+  initialScreen?: "gallery" | "restore"
+  onListVisibilityChange?: (visible: boolean) => void
+}): React.JSX.Element {
+  // ── Session / gallery state ───────────────────────────────
+  const [initialMarketCreate] = useState(() =>
+    useAppStore.getState().consumeDesignMarketPendingCreate()
+  )
+  const designMarketCreateNonce = useAppStore((state) => state.designMarketCreateNonce)
+  const pendingProductNavigation = useRequirementProductStore.getState().navigation
+  const requirementDesignPending =
+    pendingProductNavigation?.target === "design" && pendingProductNavigation.entries.length > 0
+  const [sessionIndex, setSessionIndex] = useState<SessionMeta[]>(() => loadIndex())
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(
+    () =>
+      initialMarketCreate || initialScreen === "gallery" || requirementDesignPending
+        ? null
+        : localStorage.getItem(SESSION_LAST_KEY) ?? null
+  )
+
+  const [_init] = useState<ReturnType<typeof loadSessionById>>(() => {
+    if (initialMarketCreate || initialScreen === "gallery" || requirementDesignPending)
+      return defaultSession()
+    const sid = localStorage.getItem(SESSION_LAST_KEY)
+    return sid ? loadSessionById(sid) : defaultSession()
+  })
+
+  const [tabStates, setTabStates] = useState<Record<string, TabState>>(_init.tabStates)
+  const [sessionReady, setSessionReady] = useState(false)
+  const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
+  const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
+  const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
+  const [reauthorizingPreview, setReauthorizingPreview] = useState(false)
+  const [previewReauthNonce, setPreviewReauthNonce] = useState(0)
+  useEffect(() => {
+    setDeniedPreviewPath(null)
+  }, [currentSessionId])
+  const [availableModels, setAvailableModels] = useState<ModelOption[]>([])
+  const [modelDialogOpen, setModelDialogOpen] = useState(false)
+  const [modelDialogSelectedId, setModelDialogSelectedId] = useState<string | undefined>(undefined)
+  const [allSkills, setAllSkills] = useState<SkillInfo[]>([])
+  const [designSystems, setDesignSystems] = useState<DesignSystemInfo[]>([])
+  const designSystemsLoaded = useRef(false)
+  const [systemLibrary, setSystemLibrary] = useState<{
+    mode: DesignSystemLibraryMode
+    id?: string | null
+    sessionId?: string
+  } | null>(null)
+  const [marketOverlay, setMarketOverlay] = useState<{
+    open: boolean
+    initialSystemId?: string | null
+  }>({ open: false })
+  const [catalogRevision, setCatalogRevision] = useState(0)
+  const [createDesignSystemId, setCreateDesignSystemId] = useState<string | null>(
+    () => initialMarketCreate?.systemLocalId ?? null
+  )
+  const [activeSkillIndex, setActiveSkillIndex] = useState(0)
+  const [workspacePath, setWorkspacePath] = useState<string | null>(null)
+  // 记录当前需求入口，供需求模式顶部栏展示并手动回写 Manifest。
+  const [requirementEntry, setRequirementEntry, removeRequirementEntry] =
+    usePersistentRequirementDesignEntry(currentSessionId)
+  const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  // Open the creation workspace when there is no editor session to restore.
+  const [creationPageOpen, setCreationPageOpen] = useState(
+    () =>
+      Boolean(initialMarketCreate) ||
+      (initialScreen !== "gallery" &&
+        !requirementDesignPending &&
+        !localStorage.getItem(SESSION_LAST_KEY))
+  )
+  useEffect(() => {
+    onListVisibilityChange?.(
+      sessionReady && !sessionOpening && !creationPageOpen && currentSessionId === null
+    )
+  }, [creationPageOpen, currentSessionId, onListVisibilityChange, sessionOpening, sessionReady])
+  const [codeModalOpen, setCodeModalOpen] = useState(false)
+  const [linkModalOpen, setLinkModalOpen] = useState(false)
+  const [linkModalText, setLinkModalText] = useState("")
+  const [templatePickerSessionId, setTemplatePickerSessionId] = useState<string | null>(null)
+  const urlImport = useDesignUrlImport()
+  const browserConfirmationIdRef = useRef<string | null>(null)
+  useEffect(() => () => {
+    if (browserConfirmationIdRef.current) {
+      clearBrowserPageConfirmation(browserConfirmationIdRef.current)
+      closeResourcePanelOverlay("browser")
+    }
+  }, [])
+  useEffect(() => {
+    const id = browserConfirmationIdRef.current
+    if (id && urlImport.progress && getBrowserPageConfirmation()?.phase === "capturing") {
+      updateBrowserPageConfirmation(id, { message: urlImport.progress.message })
+    }
+  }, [urlImport.progress])
+  const [importingSource, setImportingSource] = useState<null | "url" | "html" | "prototype_zip">(
+    null
+  )
+  const [pendingPackageImport, setPendingPackageImport] = useState<{
+    stage: DesignPackageStageResult
+    source: "gallery" | "session"
+    designSystemId: string | null
+  } | null>(null)
+  const [committingPackageImport, setCommittingPackageImport] = useState(false)
+  const [assetPreview, setAssetPreview] = useState<DesignAssetPreviewTicket | null>(null)
+  const [draftAssetPreview, setDraftAssetPreview] = useState<DesignAssetPreviewTicket | null>(null)
+  const [assetTicketNonce, setAssetTicketNonce] = useState(0)
+  const [draftTicketNonce, setDraftTicketNonce] = useState(0)
+  const [resolvedAnnotations, setResolvedAnnotations] = useState<DesignCanvasResolvedAnnotations | null>(
+    null
+  )
+  const resolvedAnnotationsRef = useRef<DesignCanvasResolvedAnnotations | null>(null)
+  resolvedAnnotationsRef.current = resolvedAnnotations
+  const [exportChoice, setExportChoice] = useState<{
+    html: string
+    artifactPath: string | null
+    relatedFileCount: number
+    includesMetadata: boolean
+    defaultName: string
+  } | null>(null)
+  const [exportingPackage, setExportingPackage] = useState(false)
+  const [annotationHistorySession, setAnnotationHistorySession] = useState<string | null>(null)
+  const loadModels = useAppStore((state) => state.loadModels)
+  const loadProviders = useAppStore((state) => state.loadProviders)
+  // Toast notifications
+  const [toast, setToast] = useState<{ msg: string; id: number } | null>(null)
+  const toastTimeoutsRef = useRef<Array<ReturnType<typeof setTimeout>>>([])
+  const showToast = useCallback((msg: string) => {
+    const id = Date.now()
+    setToast({ msg, id })
+    const timeout = setTimeout(() => {
+      setToast((t) => (t?.id === id ? null : t))
+      toastTimeoutsRef.current = toastTimeoutsRef.current.filter((item) => item !== timeout)
+    }, 3000)
+    toastTimeoutsRef.current.push(timeout)
+  }, [])
+  // Canvas refs
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const [previewLoad, setPreviewLoad] = useState(0)
+  const [, refreshFrameAnnotations] = useState(0)
+  const [canvasContainer, setCanvasContainer] = useState<HTMLDivElement | null>(null)
+  const previewScrollRef = useRef<HTMLDivElement>(null)
+  const [previewSize, setPreviewSize] = useState({ width: 800, height: 600 })
+  const iframeInnerScrollRef = useRef({ x: 0, y: 0 })
+  const viewportSizeRef = useRef({ width: 1440, height: 1000 })
+  const canvasRpcRef = useRef(
+    new Map<
+      string,
+      { resolve: (payload: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    >()
+  )
+  const activeTabId = SINGLE_DESIGN_TAB_ID
+  const activeTabIdRef = useRef(activeTabId)
+  const tabStatesRef = useRef(tabStates)
+  const currentSessionIdRef = useRef<string | null>(currentSessionId)
+  const fileInputRef = useRef<HTMLInputElement>(null) // images only (screenshot / 📷)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+  const messageListRef = useRef<HTMLDivElement>(null)
+  const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
+  const pendingArtifactSaveRef = useRef<PendingArtifactSave | null>(null)
+  const artifactSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const ts = tabStates[activeTabId] ?? makeTabState()
+  const [savedVersionSelection, setSavedVersionSelection] = useState<{ sessionId: string | null; runId?: string; show: boolean } | null>(null)
+  const showSavedVersion = savedVersionSelection?.sessionId === currentSessionId && savedVersionSelection?.runId === ts.draftPreview?.runId && savedVersionSelection?.show
+  const visibleDraft = showSavedVersion ? null : ts.draftPreview
+  const visibleHtml = visibleDraft?.html ?? ts.html
+  const hasPreviewContent = Boolean(visibleHtml.trim())
+  const showCanvasPanel = hasPreviewContent || Boolean(currentSessionId && getDesignSessionClient().get(currentSessionId)?.state.html.trim()) || ts.generationState === "generating"
+  const questionsInConversation = !showCanvasPanel && ts.rightTab === "questions"
+  const isWelcome = !hasPreviewContent && !questionsInConversation && ts.messages.length === 0 &&
+    !["asking", "generating", "questions_ready"].includes(ts.generationState)
+  const tweakEditor = useDesignTweaks(currentSessionId, visibleDraft ? visibleDraft.tweaks : ts.tweaks, visibleDraft?.runId)
+  const activeAssetPreview = visibleDraft ? draftAssetPreview : assetPreview
+  const activeAssetPreviewRef = useRef<DesignAssetPreviewTicket | null>(activeAssetPreview)
+  activeAssetPreviewRef.current = activeAssetPreview
+
+  const queryCanvasRpc = useCallback(
+    async <T,>(type: string, payload: Record<string, unknown>, timeoutMs = 1500): Promise<T | null> => {
+      const bridge = activeAssetPreviewRef.current
+      const win = iframeRef.current?.contentWindow
+      if (!bridge || !win) return null
+      const requestId = uuid()
+      return await new Promise<T | null>((resolve) => {
+        const timer = setTimeout(() => {
+          canvasRpcRef.current.delete(requestId)
+          resolve(null)
+        }, timeoutMs)
+        canvasRpcRef.current.set(requestId, {
+          resolve: (data) => resolve(data as T),
+          reject: () => resolve(null),
+          timer
+        })
+        win.postMessage(
+          { type, previewInstanceId: bridge.previewInstanceId, requestId, ...payload },
+          bridge.origin
+        )
+      })
+    },
+    []
+  )
+
+  const packageVersion = ts.artifactPackage?.version ?? null
+  const hasDraftPreview = Boolean(visibleDraft)
+  const hasArtifactHtml = Boolean(ts.html.trim())
+  useEffect(() => {
+    if (!currentSessionId || !sessionReady || !packageVersion || hasDraftPreview || !hasArtifactHtml) {
+      setAssetPreview(null)
+      return
+    }
+    let cancelled = false
+    let acquiredToken: string | null = null
+    setAssetPreview(null)
+    void window.api.design
+      .acquirePreviewUrl(currentSessionId, "canvas")
+      .then((result) => {
+        if (cancelled) {
+          if (result.ticket?.token) {
+            void window.api.design.releasePreviewUrl(result.ticket.token).catch(() => undefined)
+          }
+          return
+        }
+        if (result.success && result.ticket) {
+          acquiredToken = result.ticket.token
+          setAssetPreview(result.ticket)
+        } else {
+          showToast(result.error || "无法加载设计资源预览")
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) showToast(err instanceof Error ? err.message : "无法加载设计资源预览")
+      })
+    return () => {
+      cancelled = true
+      if (acquiredToken) {
+        void window.api.design.releasePreviewUrl(acquiredToken).catch(() => undefined)
+      }
+      setAssetPreview(null)
+    }
+  }, [
+    currentSessionId,
+    sessionReady,
+    packageVersion,
+    ts.reloadKey,
+    workspacePath,
+    hasDraftPreview,
+    hasArtifactHtml,
+    assetTicketNonce,
+    showToast
+  ])
+
+  const draftRunId = visibleDraft?.runId ?? null
+  useEffect(() => {
+    if (!currentSessionId || !sessionReady || !packageVersion || !draftRunId) {
+      setDraftAssetPreview(null)
+      return
+    }
+    let cancelled = false
+    let acquiredToken: string | null = null
+    setDraftAssetPreview(null)
+    void window.api.design
+      .acquirePreviewUrl(currentSessionId, "draft", draftRunId)
+      .then((result) => {
+        if (cancelled) {
+          if (result.ticket?.token) {
+            void window.api.design.releasePreviewUrl(result.ticket.token).catch(() => undefined)
+          }
+          return
+        }
+        if (result.success && result.ticket) {
+          acquiredToken = result.ticket.token
+          setDraftAssetPreview(result.ticket)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+      if (acquiredToken) {
+        void window.api.design.releasePreviewUrl(acquiredToken).catch(() => undefined)
+      }
+      setDraftAssetPreview(null)
+    }
+  }, [currentSessionId, sessionReady, packageVersion, draftRunId, workspacePath, draftTicketNonce])
+
+  useEffect(() => {
+    setResolvedAnnotations(null)
+    for (const [reqId, waiter] of canvasRpcRef.current.entries()) {
+      clearTimeout(waiter.timer)
+      waiter.reject(new Error("preview changed"))
+      canvasRpcRef.current.delete(reqId)
+    }
+  }, [activeAssetPreview?.previewInstanceId])
+
+  // ── Per-tab derived values (all read from ts) ────────────────
+  const inputValue = ts.inputValue
+  const tweaksOn = ts.tweaksOn
+  const activeMode = visibleDraft || ts.generationState === "generating" ? null : ts.activeMode
+  const zoom = ts.zoom
+  useEffect(() => {
+    const container = canvasContainer
+    if (!container) return
+    const measure = () => {
+      const width = container.clientWidth
+      const height = container.clientHeight
+      if (!width || !height) return
+      setPreviewSize((previous) =>
+        previous.width === width && previous.height === height ? previous : { width, height }
+      )
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [canvasContainer])
+  const selectedDesignSystem =
+    designSystems.find((system) => system.id === ts.selectedDesignSystemId) ?? null
+  const orderedDesignSystems = designSystems
+    .filter(
+      (system) =>
+        (!system.removedFromPicker && system.isLatest !== false) ||
+        system.id === createDesignSystemId
+    )
+    .sort(compareDesignSystemsForDisplay)
+  const designSystemGroups = groupByLabel(orderedDesignSystems, (system) =>
+    getDesignSystemGroupLabel(system.category || system.source)
+  )
+
+  const setTweaksOn = (val: boolean | ((v: boolean) => boolean)) =>
+    updateTs(activeTabId, (prev) => ({
+      tweaksOn: typeof val === "function" ? val(prev.tweaksOn) : val
+    }))
+  const setActiveMode = (val: TabState["activeMode"]) => {
+    void directEditor.flush().then(() => updateTs(activeTabId, (prev) => ({
+      activeMode: visibleDraft || prev.generationState === "generating" ? null : val,
+      draftDrawNote: val === "draw" ? prev.draftDrawNote : null
+    }))).catch((error) => showToast(`编辑尚未保存：${String(error)}`))
+  }
+  const setZoom = (val: number | ((v: number) => number)) =>
+    updateTs(activeTabId, (prev) => ({ zoom: typeof val === "function" ? val(prev.zoom) : val }))
+
+  // ── helpers ──────────────────────────────────────────────
+
+  useEffect(() => () => disposePreparedDesignPreviews(), [])
+
+  const updateTs = useCallback(
+    (tabId: string, patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>), meta?: Partial<SessionMeta>, render = true) => {
+      const current = tabStatesRef.current[tabId] ?? makeTabState()
+      const updates = typeof patch === "function" ? patch(current) : patch
+      const next = { ...tabStatesRef.current, [tabId]: { ...current, ...updates } }
+      tabStatesRef.current = next
+      if (render) setTabStates(next)
+      const id = currentSessionIdRef.current
+      if (id)
+        void getDesignSessionClient()
+          .patch(id, updates, meta)
+          .catch((error) => {
+            showToast(`保存设计失败：${error instanceof Error ? error.message : String(error)}`)
+          })
+    },
+    [showToast]
+  )
+
+  const setInputValue = useCallback((value: string) => {
+    const previous = tabStatesRef.current[activeTabId]?.inputValue ?? ""
+    // The native textarea keeps its caret/undo state. Only input-dependent UI
+    // (send availability and slash search) needs a full workspace render.
+    const render = Boolean(previous.trim()) !== Boolean(value.trim()) ||
+      previous.match(/^\/(\S*)$/)?.[1] !== value.match(/^\/(\S*)$/)?.[1]
+    updateTs(activeTabId, { inputValue: value }, undefined, render)
+  }, [activeTabId, updateTs])
+
+  useLayoutEffect(() => {
+    const input = composerRef.current
+    const value = tabStatesRef.current[activeTabId]?.inputValue ?? ""
+    // External updates (send, skill selection, restore or session switch) still
+    // synchronize the field, without assigning .value on ordinary keystrokes.
+    if (input && input.value !== value) input.value = value
+  })
+
+  const scheduleArtifactSave = useCallback(
+    (pendingSave: PendingArtifactSave) => {
+      // 需求设计只自动持久化会话本身；HTML 文件必须由顶部“同步到需求”按钮显式保存。
+      if (requirementEntry) return
+      pendingArtifactSaveRef.current = pendingSave
+      if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
+      artifactSaveTimerRef.current = setTimeout(() => {
+        const save = pendingArtifactSaveRef.current
+        pendingArtifactSaveRef.current = null
+        artifactSaveTimerRef.current = null
+        flushPendingArtifactSave(save, updateTs)
+      }, 350)
+    },
+    [requirementEntry, updateTs]
+  )
+
+  const localUiFrame = useRef<number | null>(null)
+  const localUiTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const localUiPending = useRef<{ id: string; patch: Partial<TabState> } | null>(null)
+  const flushLocalUi = useCallback(() => {
+    if (localUiTimer.current) clearTimeout(localUiTimer.current)
+    localUiTimer.current = null
+    const pending = localUiPending.current
+    localUiPending.current = null
+    if (pending) void getDesignSessionClient().patch(pending.id, pending.patch).catch(error => showToast(String(error)))
+  }, [showToast])
+  const updateLocalUi = useCallback((patch: Partial<TabState>, persist = false) => {
+    const tabId = activeTabIdRef.current
+    const previous = tabStatesRef.current[tabId]
+    if (!previous || Object.entries(patch).every(([key, value]) => previous[key as keyof TabState] === value)) return
+    tabStatesRef.current = { ...tabStatesRef.current, [tabId]: { ...previous, ...patch } }
+    if (localUiFrame.current === null) localUiFrame.current = requestAnimationFrame(() => {
+      localUiFrame.current = null
+      setTabStates(tabStatesRef.current)
+    })
+    const id = currentSessionIdRef.current
+    if (persist && id) {
+      if (localUiPending.current?.id !== id) flushLocalUi()
+      localUiPending.current = { id, patch: { ...localUiPending.current?.patch, ...patch } }
+      if (localUiTimer.current) clearTimeout(localUiTimer.current)
+      localUiTimer.current = setTimeout(flushLocalUi, 500)
+    }
+  }, [flushLocalUi])
+  useEffect(() => {
+    const flush = () => flushLocalUi()
+    window.addEventListener("pagehide", flush)
+    return () => {
+      window.removeEventListener("pagehide", flush)
+      flushLocalUi()
+      if (localUiFrame.current !== null) cancelAnimationFrame(localUiFrame.current)
+      localUiFrame.current = null
+    }
+  }, [currentSessionId, flushLocalUi])
+
+  const directEditor = useDesignDirectEdit({
+    id: currentSessionId,
+    active: (activeMode === "edit" || activeMode === "move") && !sessionOpening,
+    mode: activeMode === "move" ? "move" : "edit",
+    html: ts.html,
+    revision: ts.artifactRevision ?? 0,
+    tweakRevision: ts.tweaks?.revision,
+    variationId: ts.activeVariationId,
+    iframe: iframeRef,
+    crossOriginBridge:
+      !visibleDraft && activeAssetPreview
+        ? { origin: activeAssetPreview.origin, previewInstanceId: activeAssetPreview.previewInstanceId }
+        : null,
+    onSelect: (selectedElement) => updateLocalUi({ selectedElement }),
+    onError: showToast
+  })
+
+  useEffect(() => {
+    return () => {
+      for (const timeout of toastTimeoutsRef.current) clearTimeout(timeout)
+      toastTimeoutsRef.current = []
+      if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
+      artifactSaveTimerRef.current = null
+      flushPendingArtifactSave(pendingArtifactSaveRef.current, () => undefined)
+      pendingArtifactSaveRef.current = null
+    }
+  }, [])
+
+  const updatePreviewScrollState = useCallback(
+    (iframeX?: number, iframeY?: number) => {
+      const state = tabStatesRef.current[activeTabIdRef.current]
+      const scale = Math.max((state?.zoom ?? 100) / 100, 0.25)
+      const wrapperX = (previewScrollRef.current?.scrollLeft ?? 0) / scale
+      const wrapperY = (previewScrollRef.current?.scrollTop ?? 0) / scale
+      const innerX =
+        iframeX ??
+        (activeAssetPreviewRef.current
+          ? iframeInnerScrollRef.current.x
+          : (iframeRef.current?.contentWindow?.scrollX ?? 0))
+      const innerY =
+        iframeY ??
+        (activeAssetPreviewRef.current
+          ? iframeInnerScrollRef.current.y
+          : (iframeRef.current?.contentWindow?.scrollY ?? 0))
+      updateLocalUi({
+        iframeScrollX: wrapperX + innerX,
+        iframeScrollY: wrapperY + innerY
+      }, true)
+    },
+    [updateLocalUi]
+  )
+
+  const updatePreviewContentSize = useCallback(
+    (width: number, height: number) => {
+      const nextWidth = Math.max(0, Math.ceil(width || 0))
+      const nextHeight = Math.max(0, Math.ceil(height || 0))
+      const state = tabStatesRef.current[activeTabIdRef.current]
+      if (
+        state &&
+        Math.abs((state.iframeContentWidth || 0) - nextWidth) < 1 &&
+        Math.abs((state.iframeContentHeight || 0) - nextHeight) < 1
+      ) {
+        return
+      }
+      updateLocalUi({
+        iframeContentWidth: nextWidth,
+        iframeContentHeight: nextHeight
+      })
+    },
+    [updateLocalUi]
+  )
+
+  const loadAvailableSkills = useCallback(async (): Promise<void> => {
+    try {
+      const pluginSkillsPromise =
+        typeof window.api.skills.listPlugins === "function"
+          ? window.api.skills.listPlugins().catch(() => [])
+          : Promise.resolve([])
+
+      const templatesPromise =
+        typeof window.api.design.listTemplates === "function"
+          ? window.api.design.listTemplates().catch(() => [])
+          : Promise.resolve([])
+      const [skills, pluginSkills, disabledList, templates] = await Promise.all([
+        window.api.skills.list(),
+        pluginSkillsPromise,
+        window.api.skills.getDisabled(),
+        templatesPromise
+      ])
+      const disabledSet = new Set(disabledList.map((name) => name.trim().toLowerCase()))
+      const enabledSkills = skills.filter(
+        (skill) =>
+          (skill.source === "project" || skill.source === "user") &&
+          !disabledSet.has(skill.name.trim().toLowerCase())
+      )
+      const seen = new Set(enabledSkills.map((skill) => skill.name))
+      const merged = [...enabledSkills, ...pluginSkills.filter((skill) => !seen.has(skill.name))]
+      setAllSkills(
+        [
+          ...templates.map((template) => ({
+            name: template.name,
+            description: template.description,
+            path: template.path,
+            source: "template" as const,
+            designSystemKey: template.designSystemKey,
+            mode: template.mode,
+            platform: template.platform,
+            scenario: template.scenario
+          })),
+          ...merged
+            .map((skill) => ({
+              name: skill.name,
+              description: skill.description,
+              path: skill.path
+            }))
+            .map((skill) => ({ ...skill, source: "skill" as const }))
+        ].sort((a, b) => a.name.localeCompare(b.name, "zh-CN"))
+      )
+    } catch {
+      setAllSkills([])
+    }
+  }, [])
+
+  const loadDesignSystems = useCallback(async (): Promise<void> => {
+    try {
+      const systems = await window.api.design.listSystems()
+      const initializeSelection = !designSystemsLoaded.current
+      designSystemsLoaded.current = true
+      setDesignSystems(systems)
+      setCreateDesignSystemId((prev) => {
+        if (prev && systems.some((system) => system.id === prev && !system.removedFromPicker)) return prev
+        return initializeSelection ? getDefaultDesignSystemId(systems) : null
+      })
+    } catch {
+      setDesignSystems([])
+      setCreateDesignSystemId(null)
+    }
+  }, [])
+
+  const refreshMarketAssets = useCallback(() => {
+    void loadDesignSystems()
+    void loadAvailableSkills()
+    setCatalogRevision((prev) => prev + 1)
+  }, [loadAvailableSkills, loadDesignSystems])
+
+  useEffect(() => {
+    if (designMarketCreateNonce === 0) return
+    const pending = useAppStore.getState().consumeDesignMarketPendingCreate()
+    if (!pending) return
+    setCurrentSessionId(null)
+    setCreationPageOpen(true)
+    if (pending.systemLocalId) setCreateDesignSystemId(pending.systemLocalId)
+    refreshMarketAssets()
+  }, [designMarketCreateNonce, refreshMarketAssets])
+
+  const loadDesignModels = useCallback(async (): Promise<ModelOption[]> => {
+    const models = await window.api.models.list()
+    const options = models.map((model) => ({
+      id: model.id,
+      name: model.name,
+      model: model.model,
+      available: model.available
+    }))
+    setAvailableModels(options)
+    return options
+  }, [])
+
+  // ── Fetch available model configs on mount ────────────────
+  useEffect(() => {
+    void loadDesignModels()
+    void loadModels()
+    void loadProviders()
+  }, [loadDesignModels, loadModels, loadProviders])
+
+  // ── Fetch available skills on mount ───────────────────────
+  useEffect(() => {
+    void loadAvailableSkills()
+  }, [loadAvailableSkills])
+
+  useEffect(() => {
+    void loadDesignSystems()
+  }, [loadDesignSystems])
+
+  useEffect(() => {
+    let cancelled = false
+    window.api.workspace
+      .get()
+      .then((path) => {
+        if (!cancelled) setWorkspacePath(path)
+      })
+      .catch(() => {
+        if (!cancelled) setWorkspacePath(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const flushBeforeNavigation = useCallback(async () => {
+    try {
+      await directEditor.flush()
+      await tweakEditor.flush()
+      return true
+    } catch (error) {
+      showToast(`编辑尚未保存：${String(error)}`)
+      return false
+    }
+  }, [directEditor.flush, tweakEditor.flush, showToast])
+
+  const handleSelectWorkspace = useCallback(async () => {
+    setWorkspaceLoading(true)
+    try {
+      const id = currentSessionIdRef.current
+      if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== id) return
+      const selectedPath = await window.api.workspace.select()
+      if (selectedPath && currentSessionIdRef.current === id) {
+        if (id) await getDesignSessionClient().setWorkspace(id, selectedPath)
+        if (currentSessionIdRef.current !== id) return
+        setWorkspacePath(selectedPath)
+        if (requirementEntry?.source === "space") {
+          setRequirementEntry({ ...requirementEntry, workspacePath: selectedPath })
+        }
+        showToast(`工作目录已切换：${getPathName(selectedPath)}`)
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "选择工作目录失败")
+    } finally {
+      setWorkspaceLoading(false)
+    }
+  }, [requirementEntry, setRequirementEntry, showToast, flushBeforeNavigation])
+
+  // ── Keep refs in sync ────────────────────────────────────
+  useEffect(() => {
+    activeTabIdRef.current = activeTabId
+  }, [activeTabId])
+  useEffect(() => {
+    const messageList = messageListRef.current
+    if (!messageList) return
+    const frameId = window.requestAnimationFrame(() => {
+      messageList.scrollTop = messageList.scrollHeight
+    })
+    return () => window.cancelAnimationFrame(frameId)
+  }, [ts.messages, ts.generationState])
+  // currentSessionId ref — needed inside startGeneration (which is a stable useCallback)
+  // to produce a stable artifact ID without capturing a stale closure value.
+  useEffect(() => {
+    currentSessionIdRef.current = currentSessionId
+  }, [currentSessionId])
+
+  useEffect(() => {
+    let disposed = false
+    const client = getDesignSessionClient()
+    const unsubscribe = client.subscribe(() => setSessionIndex(client.list()))
+    void (async () => {
+      const migrationWorkspace = await window.api.workspace.get()
+      const legacy = loadIndex().filter(
+        (meta) => !localStorage.getItem(`design_migrated_v1_${meta.id}`)
+      )
+      const seeds = legacy.map((meta) => ({
+        id: meta.id,
+        meta,
+        state: loadSessionById(meta.id).tabStates[SINGLE_DESIGN_TAB_ID],
+        workspacePath: migrationWorkspace
+      }))
+      await client.initialize(seeds)
+      for (const seed of seeds) {
+        try {
+          localStorage.setItem(`design_migrated_v1_${seed.id}`, "1")
+        } catch {
+          /* DB migration is authoritative. */
+        }
+      }
+      if (!disposed) {
+        setSessionIndex(client.list())
+        setSessionReady(true)
+      }
+    })().catch((error) => {
+      if (!disposed) setSessionLoadError(error instanceof Error ? error.message : String(error))
+    })
+    return () => {
+      disposed = true
+      unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!sessionReady || !currentSessionId) return
+    const id = currentSessionId
+    setSessionOpening(true)
+    setSessionLoadError(null)
+    setDeniedPreviewPath(null)
+    const client = getDesignSessionClient()
+    let disposed = false
+    let appliedSeq = -1
+    let sourceHtml: string | undefined
+    let preparedSourceHtml: string | undefined
+    let initial = true
+    const applySnapshot = () => {
+      const snapshot = client.get(id)
+      if (disposed || currentSessionIdRef.current !== id || !snapshot || snapshot.seq <= appliedSeq)
+        return
+      appliedSeq = snapshot.seq
+      const previous = tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ?? makeTabState()
+      let state = { ...makeTabState(), ...snapshot.state }
+      const htmlChanged = sourceHtml !== snapshot.state.html
+      const isPackageSnapshot = Boolean(snapshot.state.artifactPackage)
+      if (!isPackageSnapshot && htmlChanged && state.html) {
+        // Prepare dependencies before mounting the final document: business scripts run once.
+        state.html = initial ? "" : previous.html
+        state.variations = initial ? [] : previous.variations
+        state.reloadKey = previous.reloadKey
+        if (!initial && previous.draftPreview && !snapshot.state.draftPreview) state.draftPreview = previous.draftPreview
+      } else if (!isPackageSnapshot && !initial) {
+        state.html = previous.html
+        state.variations = previous.variations
+        state.reloadKey = previous.reloadKey
+      }
+      if (snapshot.state.html && preparedSourceHtml !== snapshot.state.html) {
+        // A source revision is visible only when its matching prepared document is ready.
+        if (isPackageSnapshot) {
+          preparedSourceHtml = snapshot.state.html
+          state = hydrateTabStateHtml(state, snapshot.state.html)
+          state.draftPreview = snapshot.state.draftPreview ?? null
+          state.tweaks = snapshot.state.tweaks
+        } else {
+          state.artifactRevision = previous.artifactRevision
+          state.appliedPatch = previous.appliedPatch
+        }
+      }
+      if (previous.inputValue) state.inputValue = previous.inputValue
+      if (!initial) {
+        if (!["error", "cancelled", "interrupted"].includes(state.generationState))
+          state.inputValue = previous.inputValue
+        state.zoom = previous.zoom
+        state.activeMode = previous.activeMode
+        state.selectedElement = previous.selectedElement
+        state.iframeScrollX = previous.iframeScrollX
+        state.iframeScrollY = previous.iframeScrollY
+        state.iframeContentWidth = previous.iframeContentWidth
+        state.iframeContentHeight = previous.iframeContentHeight
+      }
+      sourceHtml = snapshot.state.html
+      if (initial) setWorkspacePath(snapshot.workspacePath)
+      initial = false
+      tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: state }
+      setTabStates(tabStatesRef.current)
+      client.markRead(id, snapshot.seq)
+      if (!isPackageSnapshot && htmlChanged && snapshot.state.html) {
+        const raw = snapshot.state.html
+        const reuseCaptureResources = snapshot.state.sourceInfo?.kind === "import_url" &&
+          snapshot.state.appliedPatch?.mode === "live"
+        void prepareDesignPreview(raw, state.artifactPath ?? "", reuseCaptureResources, {
+          onAccessDenied: (deniedPath) => {
+            if (!disposed && currentSessionIdRef.current === id) {
+              setDeniedPreviewPath((prev) => prev ?? deniedPath)
+            }
+          }
+        })
+          .then((html) => {
+            if (
+              disposed ||
+              currentSessionIdRef.current !== id ||
+              client.get(id)?.state.html !== raw
+            )
+              return
+            const latest = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
+            const committed = client.get(id)!.state
+            const hydrated = hydrateTabStateHtml({ ...latest, artifactRevision: committed.artifactRevision, appliedPatch: committed.appliedPatch }, html)
+            preparedSourceHtml = raw
+            hydrated.draftPreview = client.get(id)?.state.draftPreview ?? null
+            hydrated.tweaks = client.get(id)?.state.tweaks
+            const savedVariations = client.get(id)?.state.variations
+            if (savedVariations?.length) hydrated.variations = savedVariations
+            tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: hydrated }
+            setTabStates(tabStatesRef.current)
+          })
+          .catch((error) => {
+            console.warn("[Design] Preview hydration failed", error)
+            if (!disposed && currentSessionIdRef.current === id && client.get(id)?.state.html === raw)
+              setSessionLoadError(error instanceof Error ? error.message : String(error))
+          })
+      }
+    }
+    const unsubscribe = client.subscribe(applySnapshot)
+    void client
+      .open(id)
+      .then(() => {
+        applySnapshot()
+        if (!disposed) setSessionOpening(false)
+      })
+      .catch((error) => {
+        if (!disposed) {
+          setSessionLoadError(error instanceof Error ? error.message : String(error))
+          // 加载失败也必须结束恢复态，否则页面会一直显示“正在恢复设计记录”。
+          setSessionOpening(false)
+        }
+      })
+    return () => {
+      disposed = true
+      unsubscribe()
+      client.close(id)
+    }
+  }, [currentSessionId, sessionReady, showToast])
+
+  const flushArtifactEdits = useCallback(() => {
+    if (artifactSaveTimerRef.current) clearTimeout(artifactSaveTimerRef.current)
+    artifactSaveTimerRef.current = null
+    flushPendingArtifactSave(pendingArtifactSaveRef.current, updateTs)
+    pendingArtifactSaveRef.current = null
+  }, [updateTs])
+
+  const createSession = useCallback(
+    (
+      metaPatch?: Partial<SessionMeta>,
+      options?: {
+        designSystemId?: string | null
+        creationSelection?: DesignCreationSelection
+        /** 从需求入口创建设计时预填需求描述。 */
+        initialInputValue?: string
+        initialAttachedFiles?: FileAttachment[]
+        /** 从需求入口创建设计时绑定需求工作区。 */
+        workspacePath?: string
+      }
+    ): string => {
+      flushArtifactEdits()
+      setCreationPageOpen(false)
+      const id = `ds_${uuid().slice(0, 8)}`
+      const session = defaultSession()
+      const designSystemId = options?.designSystemId ?? null
+      const selectedForSession = designSystemId
+        ? (designSystems.find((system) => system.id === designSystemId) ?? null)
+        : null
+      session.tabStates[SINGLE_DESIGN_TAB_ID] = {
+        ...session.tabStates[SINGLE_DESIGN_TAB_ID],
+        selectedDesignSystemId: selectedForSession?.id ?? null,
+        creationSelection: options?.creationSelection ?? null,
+        attachedFiles:
+          options?.initialAttachedFiles ??
+          (options?.creationSelection?.requirement.attachment
+            ? [options.creationSelection.requirement.attachment]
+            : null),
+        // 普通新建设计保持空输入；需求入口可直接带入设计提示词。
+        inputValue: options?.initialInputValue ?? ""
+      }
+      tabStatesRef.current = session.tabStates
+      setTabStates(session.tabStates)
+      setCurrentSessionId(id)
+      setSessionOpening(true)
+      currentSessionIdRef.current = id
+      localStorage.setItem(SESSION_LAST_KEY, id)
+      const meta: SessionMeta = {
+        id,
+        title: metaPatch?.title ?? "新设计",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        kind: metaPatch?.kind ?? "prompt",
+        sourceLabel: metaPatch?.sourceLabel,
+        designSystemId: selectedForSession?.id ?? null,
+        designSystemName: selectedForSession?.name ?? null,
+        designSystemCategory: selectedForSession?.category ?? null
+      }
+      setSessionIndex((prev) => [meta, ...prev])
+      void getDesignSessionClient()
+        .create({
+          id,
+          meta,
+          state: session.tabStates[SINGLE_DESIGN_TAB_ID],
+          // 需求入口显式指定工作区，普通入口继续沿用当前工作区。
+          workspacePath: options?.workspacePath ?? workspacePath
+        })
+        .catch((error) => showToast(`创建设计失败：${String(error)}`))
+      return id
+    },
+    [designSystems, workspacePath, showToast, flushArtifactEdits]
+  )
+
+  const ensureWorkspaceSelected = useCallback(
+    async (reason: string): Promise<boolean> => {
+      if (workspacePath) return true
+      setWorkspaceLoading(true)
+      try {
+        const selectedPath = await window.api.workspace.select()
+        if (!selectedPath) {
+          showToast(`${reason}前请先选择工作目录。`)
+          return false
+        }
+        setWorkspacePath(selectedPath)
+        showToast(`工作目录已切换：${getPathName(selectedPath)}`)
+        return true
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "选择工作目录失败")
+        return false
+      } finally {
+        setWorkspaceLoading(false)
+      }
+    },
+    [workspacePath, showToast]
+  )
+
+  const syncContextFilesToWorkspace = useCallback(
+    async (options: {
+      codeContext: Array<{ filename: string; content: string }> | null
+      attachedFiles: FileAttachment[] | null
+    }): Promise<DesignContextSyncResult> => {
+      if (!workspacePath || !currentSessionIdRef.current) return {}
+
+      const result: DesignContextSyncResult = {}
+
+      if (options.attachedFiles && options.attachedFiles.length > 0) {
+        const synced = await window.api.design.syncContextFiles({
+          workspacePath,
+          designSessionId: currentSessionIdRef.current,
+          kind: "attachments",
+          files: options.attachedFiles.map((file) => ({
+            filename: file.filename,
+            sourcePath: file.filePath
+          }))
+        })
+        if (!synced.success) {
+          throw new Error(synced.error || "同步附件到工作目录失败")
+        }
+        result.attachmentsDir = synced.dirPath
+        result.attachmentFiles = synced.files
+      }
+
+      if (options.codeContext && options.codeContext.length > 0) {
+        const synced = await window.api.design.syncContextFiles({
+          workspacePath,
+          designSessionId: currentSessionIdRef.current,
+          kind: "code",
+          files: options.codeContext.map((file) => ({
+            filename: getPathName(file.filename) || file.filename,
+            sourcePath: /[\\/]/.test(file.filename) ? file.filename : undefined,
+            content: file.content
+          }))
+        })
+        if (!synced.success) {
+          throw new Error(synced.error || "同步代码上下文到工作目录失败")
+        }
+        result.codeDir = synced.dirPath
+        result.codeFiles = synced.files
+      }
+
+      return result
+    },
+    [workspacePath]
+  )
+
+  const applyImportedDesign = useCallback(
+    async (options: {
+      sessionId: string
+      html: string
+      artifactPath?: string
+      assertCurrent?: () => void
+      onBeforeCommit?: () => Promise<void>
+      createNew?: boolean
+      preserveComposerDraft?: boolean
+      workspacePath?: string
+      warnings?: string[]
+      sourceInfo: DesignSourceInfo
+      userMessage: string
+      designSystemId?: string | null
+    }) => {
+      const tabId = SINGLE_DESIGN_TAB_ID
+      const sessionAtStart = currentSessionIdRef.current
+      const importWorkspace = options.workspacePath ?? workspacePath
+      const storeKey = makeDesignArtifactId(options.sessionId, tabId)
+      const baseImportedHtml = ensureEditMode(options.html)
+      const importedHtml = options.designSystemId
+        ? collapseVariationsToSingleArtifact(baseImportedHtml)
+        : baseImportedHtml
+      const variations = options.designSystemId ? [] : parseVariations(importedHtml)
+      const importedDesignSystem = options.designSystemId
+        ? (designSystems.find((system) => system.id === options.designSystemId) ?? null)
+        : null
+      const artifactMetadata = buildDesignArtifactMetadata({
+        artifactId: storeKey,
+        title: options.sourceInfo.label,
+        prompt: options.userMessage,
+        modelId: null,
+        skill: null,
+        designSystem: importedDesignSystem,
+        sourceInfo: options.sourceInfo,
+        html: importedHtml,
+        variations
+      })
+
+      let artifactPath = options.artifactPath ?? null
+      if (
+        importWorkspace &&
+        (artifactPath || !loadActiveRequirementDesignEntry(options.sessionId))
+      ) {
+        const saved = artifactPath
+          ? await window.api.design.saveArtifactFile(
+              artifactPath,
+              importedHtml,
+              importWorkspace,
+              artifactMetadata as unknown as Record<string, unknown>
+            )
+          : await window.api.design.saveArtifact(
+              storeKey,
+              importedHtml,
+              importWorkspace,
+              artifactMetadata as unknown as Record<string, unknown>
+            )
+        if (!saved.success || !saved.filePath) throw new Error(saved.error || "保存导入页面失败")
+        artifactPath = saved.filePath
+      }
+      const previewHtml = await prepareHtmlForSrcDoc(importedHtml, artifactPath)
+      options.assertCurrent?.()
+      await window.api.design.storeHtml(storeKey, importedHtml)
+      options.assertCurrent?.()
+      await options.onBeforeCommit?.()
+      const prev = tabStatesRef.current[tabId] ?? makeTabState()
+      const composerDraft = options.preserveComposerDraft
+        ? {
+            inputValue: prev.inputValue,
+            attachedFiles: prev.attachedFiles,
+            attachedImage: prev.attachedImage,
+            codeContext: prev.codeContext,
+            selectedSkill: prev.selectedSkill,
+            selectedModelId: prev.selectedModelId
+          }
+        : {}
+      const importedState: Partial<TabState> = {
+        messages: [
+          { role: "user" as const, content: options.userMessage },
+          {
+            role: "assistant" as const,
+            content: "✓ 页面已还原，可直接用 Tweaks 编辑，后续追问会基于当前 HTML 继续迭代。" +
+              (options.warnings?.length ? `\n\n抓取提示：\n${options.warnings.map((message) => `- ${message}`).join("\n")}` : "")
+          }
+        ],
+        html: importedHtml,
+        sourceInfo: options.sourceInfo,
+        generationState: "done",
+        questions: [],
+        answers: {},
+        originalPrompt: options.userMessage,
+        rightTab: "design",
+        variations,
+        activeVariationId: variations[0]?.id ?? null,
+        tweaksOn: true,
+        activeMode: null,
+        zoom: prev.zoom,
+        inputValue: "",
+        comments: [],
+        draftComment: null,
+        activeCommentId: null,
+        drawStrokes: [],
+        drawElementHints: [],
+        drawNotes: [],
+        draftDrawNote: null,
+        drawToolMode: "draw",
+        iframeScrollX: 0,
+        iframeScrollY: 0,
+        editModeAvailable: false,
+        selectedElement: null,
+        attachedImage: null,
+        reloadKey: prev.reloadKey + 1,
+        selectedSkill: null,
+        selectedDesignSystemId: importedDesignSystem?.id ?? null,
+        codeContext: null,
+        designLink: null,
+        attachedFiles: null,
+        retryPrompt: null,
+        retryIsIteration: false,
+        retryCleanMsg: null,
+        retrySkill: null,
+        artifactPath,
+        artifactMetadata,
+        apiHistory: [
+          { role: "user" as const, content: options.userMessage },
+          { role: "assistant" as const, content: "页面已还原，可继续编辑" }
+        ],
+        pendingApproval: null,
+        ...composerDraft
+      }
+
+      const importedMeta = {
+        title: options.sourceInfo.label,
+        kind: options.sourceInfo.kind,
+        sourceLabel: options.sourceInfo.label,
+        updatedAt: Date.now(),
+        designSystemId: importedDesignSystem?.id ?? null,
+        designSystemName: importedDesignSystem?.name ?? null,
+        designSystemCategory: importedDesignSystem?.category ?? null
+      }
+      let committed
+      if (options.createNew) {
+        committed = await getDesignSessionClient().create({
+          id: options.sessionId,
+          meta: { ...importedMeta, id: options.sessionId, createdAt: Date.now() },
+          state: { ...makeTabState(), ...importedState },
+          workspacePath: importWorkspace
+        })
+        if (currentSessionIdRef.current === sessionAtStart) {
+          currentSessionIdRef.current = options.sessionId
+          setCurrentSessionId(options.sessionId)
+          localStorage.setItem(SESSION_LAST_KEY, options.sessionId)
+        }
+      } else {
+        committed = await getDesignSessionClient().patch(
+          options.sessionId,
+          importedState,
+          importedMeta
+        )
+      }
+      if (currentSessionIdRef.current === options.sessionId) {
+        tabStatesRef.current = {
+          ...tabStatesRef.current,
+          [tabId]: { ...prev, ...committed.state, html: previewHtml }
+        }
+        setTabStates(tabStatesRef.current)
+      }
+      setSessionIndex(getDesignSessionClient().list())
+    },
+    [designSystems, workspacePath]
+  )
+
+  const applyServerImportedSnapshot = useCallback((snapshot: DesignSessionSnapshot) => {
+    const client = getDesignSessionClient()
+    client.ingest(snapshot)
+    currentSessionIdRef.current = snapshot.id
+    setCurrentSessionId(snapshot.id)
+    try {
+      localStorage.setItem(SESSION_LAST_KEY, snapshot.id)
+    } catch {
+      /* ignore */
+    }
+    const nextState = snapshot.state.artifactPackage
+      ? hydrateTabStateHtml({ ...makeTabState(), ...snapshot.state }, snapshot.state.html)
+      : { ...makeTabState(), ...snapshot.state }
+    tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextState }
+    setTabStates(tabStatesRef.current)
+    setSessionIndex(client.list())
+    setCreationPageOpen(false)
+  }, [])
+
+  const finalizePackageCommit = useCallback(
+    async (
+      stageId: string,
+      entryPath: string,
+      source: "gallery" | "session",
+      designSystemId: string | null
+    ) => {
+      setCommittingPackageImport(true)
+      try {
+        const createNew = source === "gallery" || !currentSessionIdRef.current
+        const committed = await window.api.design.commitImportPackage({
+          stageId,
+          entryPath,
+          sessionId: createNew ? null : currentSessionIdRef.current,
+          createNew,
+          workspacePath: workspacePath ?? undefined,
+          designSystemId,
+          preserveComposerDraft: source === "session"
+        })
+        if (!committed.success || !committed.snapshot) {
+          throw new Error(committed.error || "导入设计项目包失败")
+        }
+        applyServerImportedSnapshot(committed.snapshot)
+        setPendingPackageImport(null)
+        const issues: string[] = []
+        if (committed.missingAssets?.length) {
+          issues.push(`缺失资源 ${committed.missingAssets.slice(0, 3).join("、")}`)
+        }
+        if (committed.outOfScopeAssets?.length) {
+          issues.push(`超出目录范围 ${committed.outOfScopeAssets.slice(0, 3).join("、")}`)
+        }
+        if (issues.length > 0) {
+          showToast(`已导入（${issues.join("；")}）`)
+        } else {
+          showToast(
+            committed.artifactPackage?.assetCount
+              ? `已导入页面及 ${committed.artifactPackage.assetCount} 个独立资源`
+              : "已导入设计页面"
+          )
+        }
+      } finally {
+        setCommittingPackageImport(false)
+      }
+    },
+    [applyServerImportedSnapshot, showToast, workspacePath]
+  )
+
+  const cancelPendingPackageImport = useCallback(() => {
+    setPendingPackageImport((prev) => {
+      if (prev?.stage.stageId) {
+        void window.api.design.cancelImportPackage(prev.stage.stageId).catch(() => undefined)
+      }
+      return null
+    })
+  }, [])
+
+  const openImportUrlModal = useCallback(async () => {
+    if (importingSource) return
+    const ready = await ensureWorkspaceSelected("导入链接页面")
+    if (!ready) return
+    if (browserConfirmationIdRef.current) {
+      clearBrowserPageConfirmation(browserConfirmationIdRef.current)
+      browserConfirmationIdRef.current = null
+    }
+    urlImport.reset()
+    setLinkModalText("")
+    setLinkModalOpen(true)
+  }, [ensureWorkspaceSelected, importingSource, urlImport])
+
+  const handleImportHtmlFile = useCallback(
+    async (source: "gallery" | "session") => {
+      const ready = await ensureWorkspaceSelected("导入 HTML / ZIP")
+      if (!ready) return
+
+      setImportingSource("html")
+      try {
+        const picked = await window.api.design.pickImportHtmlOrZip()
+        if (picked.canceled || !picked.filePath) return
+
+        const staged = await window.api.design.stageImportPackage(
+          picked.filePath,
+          workspacePath ?? undefined
+        )
+        if (!staged.success || !staged.stageId || !staged.pages?.length) {
+          throw new Error(staged.error || "解析导入文件失败")
+        }
+
+        const designSystemId =
+          source === "gallery"
+            ? createDesignSystemId
+            : (tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.selectedDesignSystemId ?? null)
+
+        if (staged.pages.length === 1) {
+          await finalizePackageCommit(
+            staged.stageId,
+            staged.defaultEntryPath || staged.pages[0],
+            source,
+            designSystemId
+          )
+          return
+        }
+
+        setPendingPackageImport({ stage: staged, source, designSystemId })
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "导入 HTML / ZIP 失败")
+      } finally {
+        setImportingSource(null)
+      }
+    },
+    [
+      createDesignSystemId,
+      ensureWorkspaceSelected,
+      finalizePackageCommit,
+      showToast,
+      workspacePath
+    ]
+  )
+
+  const handleImportPrototypeZip = useCallback(
+    async (source: "gallery" | "session") => {
+      const ready = await ensureWorkspaceSelected("导入原型图压缩包")
+      if (!ready) return
+
+      setImportingSource("prototype_zip")
+      try {
+        const picked = await window.api.file.selectPrototypeZip()
+        if (picked.canceled || picked.filePaths.length === 0) return
+
+        const zipPath = picked.filePaths.find((filePath) => /\.zip$/i.test(filePath))
+        if (!zipPath) {
+          showToast("请选择 .zip 压缩包")
+          return
+        }
+
+        const createNew = source === "gallery" || !currentSessionId
+        const designSystemId =
+          source === "gallery"
+            ? createDesignSystemId
+            : (tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.selectedDesignSystemId ?? null)
+
+        const imported = await window.api.design.importPrototypeZip(zipPath, {
+          workspacePath: workspacePath ?? undefined,
+          sessionId: createNew ? null : currentSessionId,
+          createNew,
+          designSystemId
+        })
+        if (!imported.success || !imported.html) {
+          throw new Error(imported.error || "解析原型图压缩包失败")
+        }
+
+        if (imported.snapshot) {
+          applyServerImportedSnapshot(imported.snapshot)
+          showToast(`已导入原型：${imported.imageCount ?? 0} 个画板（独立文件保存）`)
+          return
+        }
+
+        const label = imported.title || getPathName(zipPath) || "Pixso 原型"
+        const sessionId =
+          source === "gallery"
+            ? createSession(
+                {
+                  title: label,
+                  kind: "prototype_zip",
+                  sourceLabel: label
+                },
+                { designSystemId: createDesignSystemId }
+              )
+            : (currentSessionId ??
+              createSession(
+                {
+                  title: label,
+                  kind: "prototype_zip",
+                  sourceLabel: label
+                },
+                { designSystemId: createDesignSystemId }
+              ))
+
+        await applyImportedDesign({
+          sessionId,
+          html: imported.html,
+          sourceInfo: {
+            kind: "prototype_zip",
+            label,
+            detail: `${zipPath}${imported.imageCount ? ` · ${imported.imageCount} 张图片` : ""}`
+          },
+          userMessage: `导入 Pixso 原型图压缩包：${label}`,
+          designSystemId
+        })
+        setCreationPageOpen(false)
+        showToast(`已生成原型 HTML：${imported.imageCount ?? 0} 张图片`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "导入原型图压缩包失败")
+      } finally {
+        setImportingSource(null)
+      }
+    },
+    [
+      applyImportedDesign,
+      applyServerImportedSnapshot,
+      createDesignSystemId,
+      createSession,
+      currentSessionId,
+      ensureWorkspaceSelected,
+      showToast,
+      workspacePath
+    ]
+  )
+
+  const handleImportUrl = useCallback(
+    async (
+      rawUrl: string,
+      source: "gallery" | "session",
+      purpose: "edit" | "reference",
+      allowRestrictedPage = false
+    ): Promise<{ success: boolean; error?: string; restricted?: boolean }> => {
+      if (importingSource) return { success: false, error: "请等待当前导入完成" }
+      const ready = await ensureWorkspaceSelected("抓取网页")
+      if (!ready) return { success: false, error: "请先选择工作目录" }
+      const workspace = workspacePath || (await window.api.workspace.get())
+      if (!workspace) {
+        showToast("请先选择工作目录")
+        return { success: false, error: "请先选择工作目录" }
+      }
+      setImportingSource("url")
+      let captured: DesignImportResult | null = null
+      let retained = false
+      const expectedSession = currentSessionIdRef.current
+      const sourceRequirementEntry =
+        source === "session" ? loadActiveRequirementDesignEntry(expectedSession) : null
+      try {
+        captured = await urlImport.capture({
+          source: "current-browser",
+          url: rawUrl.trim(),
+          workspacePath: workspace,
+          allowRestrictedPage
+        })
+        if (!captured) return { success: false, error: "页面抓取已取消" }
+        if (!captured.success || !captured.html || !captured.artifactPath) {
+          if (captured.status !== "needs_user_action" && captured.status !== "cancelled")
+            showToast(captured.error || "抓取页面失败")
+          return {
+            success: false,
+            error: captured.error || "抓取页面失败",
+            restricted: captured.status === "needs_user_action"
+          }
+        }
+        const requestId = captured.requestId
+        const assertCurrent = () => {
+          if (!urlImport.isCurrent(requestId) || currentSessionIdRef.current !== expectedSession)
+            throw new Error("页面抓取已取消或会话已切换")
+        }
+        assertCurrent()
+        const sourceUrl = captured.finalUrl || rawUrl
+        const label = captured.title || new URL(sourceUrl).hostname
+        const warnings = captured.warnings.map((item) => item.message)
+        if (purpose === "edit") {
+          const sessionId = `ds_${uuid().slice(0, 8)}`
+          const prepared = await window.api.design.prepareUrlImportForEditing(requestId, sessionId)
+          if (!prepared.success || !prepared.artifactPath)
+            throw new Error(prepared.error || "准备网页编辑失败")
+          assertCurrent()
+          await applyImportedDesign({
+            sessionId,
+            createNew: true,
+            preserveComposerDraft: source === "session",
+            html: captured.html,
+            artifactPath: prepared.artifactPath,
+            workspacePath: workspace,
+            sourceInfo: { kind: "import_url", label, detail: sourceUrl },
+            userMessage: `基于网页编辑：${label}`,
+            warnings,
+            // Keep the captured page's appearance as the editing baseline.
+            designSystemId: null,
+            assertCurrent,
+            onBeforeCommit: async () => {
+              assertCurrent()
+              await urlImport.finish(requestId, true)
+              retained = true
+            }
+          })
+          if (sourceRequirementEntry) {
+            // The imported baseline belongs to the same requirement, but has not
+            // been synchronized yet. Keep the original session's binding intact.
+            setRequirementEntry({
+              ...sourceRequirementEntry,
+              htmlId: sessionId,
+              htmlFile: undefined,
+              bindingReady: true
+            })
+          }
+          setCreationPageOpen(false)
+          showToast("网页已打开，可直接描述要修改的地方")
+          requestAnimationFrame(() => composerRef.current?.focus())
+          return { success: true }
+        }
+        const attachment: FileAttachment = {
+          filename: `${label.replace(/[\\/:*?"<>|]/g, "_").slice(0, 80)}.html`,
+          filePath: captured.artifactPath,
+          sourceUrl,
+          mimeType: "text/html",
+          size: new Blob([captured.html]).size,
+          truncated: false,
+          content: [
+            `参考页面：${sourceUrl}`,
+            `本地页面快照：${captured.artifactPath}`,
+            "以下页面仅作为设计参考，请结合用户本次输入的需求生成或修改设计。页面资源相对于原始快照所在目录解析，使用时请保留资源的有效路径。",
+            ...(warnings.length ? [`抓取提示：${warnings.join("；")}`] : []),
+            captured.html
+          ].join("\n\n")
+        }
+        // Retain the snapshot and its assets once; it is not a conversation turn or canvas result.
+        await urlImport.finish(requestId, true)
+        retained = true
+        if (currentSessionIdRef.current !== expectedSession)
+          throw new Error("设计会话已切换，请重新打开网页")
+        if (source === "gallery" || !expectedSession) {
+          const id = `ds_${uuid().slice(0, 8)}`
+          const system = designSystems.find((item) => item.id === createDesignSystemId)
+          const state = {
+            ...makeTabState(),
+            selectedDesignSystemId: system?.id ?? null,
+            attachedFiles: [attachment]
+          }
+          await getDesignSessionClient().create({
+            id,
+            meta: {
+              id, title: label, kind: "import_url", sourceLabel: label,
+              createdAt: Date.now(), updatedAt: Date.now(),
+              designSystemId: system?.id ?? null,
+              designSystemName: system?.name ?? null,
+              designSystemCategory: system?.category ?? null
+            },
+            state,
+            workspacePath: workspace
+          })
+          if (currentSessionIdRef.current !== expectedSession) return { success: true }
+          tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: state }
+          setTabStates(tabStatesRef.current)
+          currentSessionIdRef.current = id
+          setSessionOpening(true)
+          setCurrentSessionId(id)
+          localStorage.setItem(SESSION_LAST_KEY, id)
+        } else {
+          const previous = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
+          await getDesignSessionClient().patch(expectedSession, {
+            attachedFiles: [...(previous.attachedFiles ?? []), attachment]
+          })
+        }
+        setCreationPageOpen(false)
+        showToast(warnings.length
+          ? `页面参考已添加：${warnings.slice(0, 2).join("；")}`
+          : "页面已添加为参考，可补充需求后发送")
+        requestAnimationFrame(() => composerRef.current?.focus())
+        return { success: true }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "导入链接页面失败"
+        urlImport.fail(message)
+        showToast(message)
+        return { success: false, error: message }
+      } finally {
+        try {
+          if (captured && !retained) await urlImport.finish(captured.requestId, false)
+        } finally {
+          setImportingSource(null)
+        }
+      }
+    },
+    [
+      ensureWorkspaceSelected,
+      workspacePath,
+      importingSource,
+      urlImport,
+      showToast,
+      createDesignSystemId,
+      designSystems,
+      applyImportedDesign,
+      setRequirementEntry
+    ]
+  )
+
+  // Navigation detaches the view; only the explicit Stop action cancels a run.
+  const openSession = useCallback(
+    async (id: string) => {
+      const previous = currentSessionIdRef.current
+      // 重选当前会话不会触发加载 Effect，因此直接复用已打开状态，避免恢复页卡死。
+      if (currentSessionIdRef.current === id) {
+        setCreationPageOpen(false)
+        localStorage.setItem(SESSION_LAST_KEY, id)
+        return true
+      }
+      if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== previous) return false
+      setCreationPageOpen(false)
+      flushArtifactEdits()
+      setSessionOpening(true)
+      const session = loadSessionById(id)
+      tabStatesRef.current = session.tabStates
+      setTabStates(session.tabStates)
+      currentSessionIdRef.current = id
+      setCurrentSessionId(id)
+      localStorage.setItem(SESSION_LAST_KEY, id)
+      return true
+    },
+    [flushArtifactEdits, flushBeforeNavigation]
+  )
+
+  // 消费需求详情页传入的数据：首次创建会话，后续打开已有会话。
+  useRequirementDesignEntry({
+    sessionReady,
+    createSession,
+    openSession,
+    setWorkspacePath,
+    onEntryChange: setRequirementEntry,
+    showToast
+  })
+
+  const backToGallery = useCallback(async () => {
+    const id = currentSessionIdRef.current
+    if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== id) return
+    flushArtifactEdits()
+    currentSessionIdRef.current = null
+    setCurrentSessionId(null)
+    setSessionOpening(false)
+    localStorage.removeItem(SESSION_LAST_KEY)
+    setSessionIndex(getDesignSessionClient().list())
+  }, [flushArtifactEdits, flushBeforeNavigation])
+
+  const deleteSession = useCallback(
+    (id: string) => {
+      void getDesignSessionClient()
+        .remove(id)
+        .then(() => {
+          removeRequirementEntry(id)
+          localStorage.removeItem(sessionDataKey(id))
+          localStorage.setItem(`design_migrated_v1_${id}`, "1")
+          if (currentSessionIdRef.current === id) backToGallery()
+          setSessionIndex(getDesignSessionClient().list())
+        })
+        .catch((error) => showToast(`删除设计失败：${String(error)}`))
+    },
+    [backToGallery, removeRequirementEntry, showToast]
+  )
+
+  // ── Inject / remove mode scripts when activeMode changes ─
+  useEffect(() => {
+    if (!visibleDraft && activeAssetPreview) {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          type: "__design_set_mode",
+          previewInstanceId: activeAssetPreview.previewInstanceId,
+          mode: activeMode
+        },
+        activeAssetPreview.origin
+      )
+      if (activeMode !== "edit") {
+        updateTs(activeTabId, { selectedElement: null })
+      }
+      return () => {
+        iframeRef.current?.contentWindow?.postMessage(
+          {
+            type: "__design_set_mode",
+            previewInstanceId: activeAssetPreview.previewInstanceId,
+            mode: null
+          },
+          activeAssetPreview.origin
+        )
+      }
+    }
+    if (activeMode === "comment") {
+      injectIntoIframe(iframeRef.current, COMMENT_INJECT)
+      injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
+    } else if (activeMode === "edit") {
+      injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
+      if (!window.api.design.sessions.inspectEditable) injectIntoIframe(iframeRef.current, EDIT_SELECT_INJECT)
+    } else if (activeMode === "move") {
+      injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
+      injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
+    } else if (activeMode === "draw") {
+      injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
+      injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
+    } else {
+      injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
+      injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
+      sendToIframe(iframeRef.current, { type: "__deactivate_edit_mode" })
+    }
+    if (activeMode !== "edit") {
+      updateTs(activeTabId, { selectedElement: null })
+    }
+    return () => {
+      injectIntoIframe(iframeRef.current, COMMENT_CLEANUP)
+      injectIntoIframe(iframeRef.current, EDIT_SELECT_CLEANUP)
+      sendToIframe(iframeRef.current, { type: "__deactivate_edit_mode" })
+    }
+  }, [activeMode, activeTabId, activeAssetPreview, visibleDraft, previewLoad, updateTs])
+
+  useEffect(() => {
+    if (visibleDraft || !activeAssetPreview || !iframeRef.current?.contentWindow) return
+    const payload: DesignCanvasSyncAnnotationsPayload = {
+      comments: ts.comments.map((c) => ({
+        id: c.id,
+        pageX: c.pageX,
+        pageY: c.pageY,
+        anchor: c.anchor
+      })),
+      draftComment: ts.draftComment
+        ? {
+            pageX: ts.draftComment.pageX,
+            pageY: ts.draftComment.pageY,
+            anchor: ts.draftComment.anchor
+          }
+        : null,
+      strokes: ts.drawStrokes.map((s) => ({
+        id: s.id,
+        points: s.points,
+        anchor: s.anchor,
+        anchoredPoints: s.anchoredPoints
+      })),
+      notes: ts.drawNotes.map((n) => ({
+        id: n.id,
+        pageX: n.pageX,
+        pageY: n.pageY,
+        anchor: n.anchor
+      })),
+      draftDrawNote: ts.draftDrawNote
+        ? {
+            pageX: ts.draftDrawNote.pageX,
+            pageY: ts.draftDrawNote.pageY,
+            anchor: ts.draftDrawNote.anchor
+          }
+        : null
+    }
+    iframeRef.current.contentWindow.postMessage(
+      {
+        type: "__design_sync_annotations",
+        previewInstanceId: activeAssetPreview.previewInstanceId,
+        annotations: payload
+      },
+      activeAssetPreview.origin
+    )
+  }, [
+    activeAssetPreview,
+    visibleDraft,
+    previewLoad,
+    ts.comments,
+    ts.draftComment,
+    ts.drawStrokes,
+    ts.drawNotes,
+    ts.draftDrawNote
+  ])
+
+  useEffect(() => {
+    if (activeAssetPreview) return
+    const root = iframeRef.current?.contentDocument
+    if (!root || (activeMode !== "comment" && activeMode !== "draw")) return
+    let raf = 0
+    const onScroll = () => {
+      if (raf) return
+      raf = requestAnimationFrame(() => {
+        raf = 0
+        refreshFrameAnnotations((n) => n + 1)
+      })
+    }
+    const cleanup = previewDocuments(root).slice(1).map(({ doc }) => {
+      const win = doc.defaultView
+      win?.addEventListener("scroll", onScroll, true)
+      const style = doc.createElement("style")
+      style.textContent = ".__cm_h{outline:2px solid rgba(245,158,11,.7)!important;cursor:crosshair!important}"
+      let hover: Element | null = null
+      const clearHover = () => {
+        hover?.classList.remove("__cm_h")
+        hover = null
+      }
+      const over = (event: MouseEvent) => {
+        clearHover()
+        const target = event.target as Element | null
+        if (!target?.hasAttribute?.("data-design-node")) return
+        hover = target
+        hover.classList.add("__cm_h")
+      }
+      const click = (event: MouseEvent) => {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        const point = designRectInPage(root, doc, { x: event.clientX, y: event.clientY, width: 0, height: 0 })
+        const anchor = point && getPointAnchor(root, point)
+        if (!point || !anchor || !splitFrameNodeId(anchor.nodeId)) return
+        updateTs(activeTabId, {
+          draftComment: { pageX: point.x, pageY: point.y, elementDesc: anchor.label || "元素", anchor },
+          activeCommentId: null
+        })
+      }
+      if (activeMode === "comment") {
+        style.setAttribute("data-design-host-runtime", "comments")
+        doc.head.appendChild(style)
+        doc.addEventListener("mouseover", over, true)
+        doc.addEventListener("mouseout", clearHover, true)
+        doc.addEventListener("click", click, true)
+      }
+      return () => {
+        win?.removeEventListener("scroll", onScroll, true)
+        doc.removeEventListener("mouseover", over, true)
+        doc.removeEventListener("mouseout", clearHover, true)
+        doc.removeEventListener("click", click, true)
+        clearHover()
+        style.remove()
+      }
+    })
+    return () => {
+      cancelAnimationFrame(raf)
+      cleanup.forEach((dispose) => dispose())
+    }
+  }, [activeMode, activeTabId, activeAssetPreview, previewLoad, updateTs])
+
+  // ── Listen for all postMessages from iframe ───────────────
+  useEffect(() => {
+    const handler = (e: MessageEvent) => {
+      if (e.source !== iframeRef.current?.contentWindow) return
+      const msg = e.data
+      if (!msg?.type) return
+      const bridge = activeAssetPreviewRef.current
+      if (bridge) {
+        if (e.origin !== bridge.origin || msg.previewInstanceId !== bridge.previewInstanceId) return
+      }
+
+      if (
+        msg.type === "__design_point_anchor_reply" ||
+        msg.type === "__design_stroke_anchor_reply" ||
+        msg.type === "__design_observations_reply"
+      ) {
+        const waiter =
+          typeof msg.requestId === "string" ? canvasRpcRef.current.get(msg.requestId) : null
+        if (waiter) {
+          clearTimeout(waiter.timer)
+          canvasRpcRef.current.delete(msg.requestId)
+          waiter.resolve(msg)
+        }
+        return
+      }
+
+      if (msg.type === "__design_annotations_resolved") {
+        if (msg.resolved) setResolvedAnnotations(msg.resolved as DesignCanvasResolvedAnnotations)
+        return
+      }
+
+      if (msg.type === "__design_canvas_ready") {
+        if (typeof msg.viewportW === "number" && typeof msg.viewportH === "number") {
+          viewportSizeRef.current = {
+            width: msg.viewportW || 1440,
+            height: msg.viewportH || 1000
+          }
+        }
+        if (typeof msg.scrollX === "number" || typeof msg.scrollY === "number") {
+          iframeInnerScrollRef.current = {
+            x: Number(msg.scrollX) || 0,
+            y: Number(msg.scrollY) || 0
+          }
+        }
+        return
+      }
+
+      // ── Iframe scroll position update ─────────────────────
+      if (msg.type === "__iframe_scroll") {
+        const { x, y, width, height, viewportW, viewportH } = msg as {
+          x: number
+          y: number
+          width?: number
+          height?: number
+          viewportW?: number
+          viewportH?: number
+        }
+        iframeInnerScrollRef.current = { x: Number(x) || 0, y: Number(y) || 0 }
+        if (typeof viewportW === "number" && typeof viewportH === "number") {
+          viewportSizeRef.current = {
+            width: viewportW || 1440,
+            height: viewportH || 1000
+          }
+        }
+        if (typeof width === "number" || typeof height === "number") {
+          updatePreviewContentSize(width ?? 0, height ?? 0)
+        }
+        updatePreviewScrollState(x, y)
+        return
+      }
+
+      // ── Comment click ──────────────────────────────────────
+      if (msg.type === "__comment_click") {
+        const { pageX, pageY, elementDesc, anchor: bridgeAnchor } = msg as {
+          pageX: number
+          pageY: number
+          elementDesc: string
+          anchor?: DesignElementAnchor
+        }
+        const anchor = bridge
+          ? bridgeAnchor
+          : getPointAnchor(iframeRef.current?.contentDocument ?? null, {
+              x: pageX,
+              y: pageY
+            })
+        updateTs(activeTabIdRef.current, {
+          draftComment: {
+            pageX,
+            pageY,
+            elementDesc: anchor?.label || elementDesc || "元素",
+            anchor
+          },
+          activeCommentId: null
+        })
+        return
+      }
+
+      // ── Edit mode: iframe announces it has a Tweaks panel ──
+      if (msg.type === "__edit_mode_available") {
+        updateTs(activeTabIdRef.current, { editModeAvailable: true })
+        // If we're already in edit mode (e.g. iframe just reloaded), immediately activate
+        // Read current activeMode from the tab state via the ref
+        setTabStates((prev) => {
+          const tabId = activeTabIdRef.current
+          const state = prev[tabId]
+          if (state?.activeMode === "edit") {
+            // Send activation — but we can't call sendToIframe here (side-effect in setState)
+            // Instead, schedule it as a microtask
+            Promise.resolve().then(() =>
+              sendToIframe(iframeRef.current, { type: "__activate_edit_mode" })
+            )
+          }
+          return prev // no state change needed
+        })
+        return
+      }
+
+      // ── Edit select: user clicked an element in the iframe ───
+      if (msg.type === "__edit_click") {
+        const { edId, tagName, styles } = msg as {
+          edId: string
+          tagName: string
+          styles: ElementStyles
+        }
+        updateTs(activeTabIdRef.current, { selectedElement: { edId, tagName, styles } })
+        return
+      }
+
+      // ── Edit select: iframe sent its current outerHTML for saving ─
+      if (msg.type === "__edit_html") {
+        if (window.api.design.sessions.edit) return // New editor persists source commands, never runtime outerHTML.
+        const { html } = msg as { html: string }
+        const tabId = activeTabIdRef.current
+        const state = tabStatesRef.current[tabId]
+        const patchedHtml = ensureEditMode(stripDesignHostRuntime(html))
+        scheduleArtifactSave({
+          artifactId: makeDesignArtifactId(currentSessionIdRef.current, tabId),
+          html: patchedHtml,
+          workspacePath,
+          tabId,
+          existingArtifactPath: state?.artifactPath ?? null
+        })
+        updateTs(tabId, (latest) =>
+          latest.activeVariationId
+            ? {
+                variations: latest.variations.map((variation) =>
+                  variation.id === latest.activeVariationId
+                    ? { ...variation, html: patchedHtml }
+                    : variation
+                )
+              }
+            : { html: patchedHtml }
+        )
+        return
+      }
+
+      // ── Edit mode: user changed a value in the Tweaks panel ─
+      if (msg.type === "__edit_mode_set_keys") {
+        const edits = msg.edits as Record<string, unknown>
+        const tabId = activeTabIdRef.current
+        const state = tabStatesRef.current[tabId]
+        if (!state) return
+        const source = getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state ?? state
+        const sourceVariations = source.variations.length ? source.variations : parseVariations(source.html)
+        const targetHtml = state.activeVariationId
+          ? (sourceVariations.find((v) => v.id === state.activeVariationId)?.html ?? source.html)
+          : source.html
+        const updated = mergeEditModeKeys(targetHtml, edits)
+        scheduleArtifactSave({
+          artifactId: makeDesignArtifactId(currentSessionIdRef.current, tabId),
+          html: updated,
+          workspacePath,
+          tabId,
+          existingArtifactPath: state.artifactPath
+        })
+        updateTs(tabId, (latest) =>
+          latest.activeVariationId
+            ? {
+                variations: sourceVariations.map((variation) =>
+                  variation.id === latest.activeVariationId
+                    ? { ...variation, html: updated }
+                    : variation
+                )
+              }
+            : { html: updated }
+        )
+        return
+      }
+    }
+    window.addEventListener("message", handler)
+    return () => window.removeEventListener("message", handler)
+  }, [
+    scheduleArtifactSave,
+    updatePreviewContentSize,
+    updatePreviewScrollState,
+    updateTs,
+    workspacePath
+  ])
+
+  // ── Generate Design ───────────────────────────────────────
+
+  const startManagedRun = useCallback(
+    async (request: Omit<DesignRunRequest, "requestId" | "designSessionId">) => {
+      const id = currentSessionIdRef.current
+      if (!id) return
+      try { await directEditor.flush() } catch (error) { showToast(`编辑尚未保存：${String(error)}`); return }
+      try { await tweakEditor.flush() } catch (error) { showToast(`微调尚未保存：${error instanceof Error ? error.message : String(error)}`); return }
+      const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
+      tabStatesRef.current = {
+        [SINGLE_DESIGN_TAB_ID]: {
+          ...state,
+          generationState: request.kind === "questions" ? "asking" : "generating"
+        }
+      }
+      setTabStates(tabStatesRef.current)
+      void getDesignSessionClient()
+        .start({ ...request, requestId: uuid(), designSessionId: id })
+        .catch((error) => {
+          showToast(`启动设计失败：${error instanceof Error ? error.message : String(error)}`)
+          if (currentSessionIdRef.current === id) {
+            const latest = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
+            tabStatesRef.current = {
+              [SINGLE_DESIGN_TAB_ID]: { ...latest, generationState: "error" }
+            }
+            setTabStates(tabStatesRef.current)
+          }
+        })
+    },
+    [showToast, tweakEditor.flush, directEditor.flush]
+  )
+
+  const startGeneration = useCallback(
+    (
+      prompt: string,
+      _tabId: string,
+      isIteration = false,
+      modelId?: string,
+      cleanUserMsg?: string,
+      image?: { base64: string; mimeType: string },
+      skill?: DesignSkillReference | null,
+      sourceArtifactPath?: string | null,
+      freshAgentThread = false,
+      rollbackSnapshot?: DesignIterationRollbackSnapshot | null,
+      patchTargets?: DesignPatchTarget[]
+    ) => {
+      const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
+      const hasFrameTarget = patchTargets?.some((target) => splitFrameNodeId(target.nodeId))
+      const local = isIteration && !image && !skill && !state.draftPreview && !state.creationSelection?.template.package && (hasFrameTarget || shouldUseDesignPatch(prompt, !!patchTargets?.length))
+      const bridge = activeAssetPreviewRef.current
+      if (bridge) {
+        const runWithBridgeObservations = async () => {
+          let observations: DesignCanvasObservationItem[] = []
+          if (local && patchTargets?.length) {
+            const nodeIds = patchTargets
+              .map((target) => target.nodeId)
+              .filter((id): id is string => Boolean(id))
+            if (nodeIds.length > 0) {
+              const reply = await queryCanvasRpc<{ observations?: DesignCanvasObservationItem[] }>(
+                "__design_query_observations",
+                { nodeIds }
+              )
+              observations = reply?.observations ?? []
+            }
+          }
+          startManagedRun({
+            kind: local ? "patch" : "agent",
+            prompt,
+            isIteration,
+            modelId,
+            cleanUserMsg,
+            patch: local
+              ? {
+                  targets: patchTargets ?? [],
+                  variationId: state.activeVariationId,
+                  artifactRevision: state.artifactRevision ?? 0,
+                  observations,
+                  viewport: viewportSizeRef.current
+                }
+              : undefined,
+            currentHtml: undefined,
+            imageData: image?.base64,
+            mimeType: image?.mimeType,
+            skill,
+            sourceArtifactPath,
+            freshAgentThread,
+            rollback: rollbackSnapshot
+          })
+        }
+        void runWithBridgeObservations()
+        return
+      }
+      const observations = (patchTargets ?? []).flatMap((target) => {
+        const scoped = splitFrameNodeId(target.nodeId)
+        const root = iframeRef.current?.contentDocument ?? null
+        const doc = scoped ? previewDocuments(root).find((entry) => entry.frameId === scoped.frameId)?.doc : root
+        const el = doc && [...doc.querySelectorAll<HTMLElement>("[data-design-node]")].find((n) => n.dataset.designNode === (scoped?.nodeId ?? target.nodeId))
+        if (!el) return []
+        return [el, el.parentElement].filter((n): n is HTMLElement => !!n?.dataset.designNode).map((n) => {
+          const style = getComputedStyle(n), box = n.getBoundingClientRect()
+          return { nodeId: scoped ? frameNodeId(scoped.frameId, n.dataset.designNode!) : n.dataset.designNode!, box: { width: box.width, height: box.height },
+            computed: Object.fromEntries(["display", "position", "width", "height", "gap", "padding", "margin", "grid-template-columns", "flex-direction", "font-size", "line-height", "color", "background-color"].map((key) => [key, style.getPropertyValue(key)])) }
+        })
+      })
+      startManagedRun({
+        kind: local ? "patch" : "agent",
+        prompt,
+        isIteration,
+        modelId,
+        cleanUserMsg,
+        patch: local ? { targets: patchTargets ?? [], variationId: state.activeVariationId,
+          artifactRevision: state.artifactRevision ?? 0,
+          observations,
+          viewport: { width: iframeRef.current?.contentWindow?.innerWidth ?? 1440, height: iframeRef.current?.contentWindow?.innerHeight ?? 1000 } } : undefined,
+        // The manager supplies durable source, including local frame/asset paths.
+        currentHtml: undefined,
+        imageData: image?.base64,
+        mimeType: image?.mimeType,
+        skill,
+        sourceArtifactPath,
+        freshAgentThread,
+        rollback: rollbackSnapshot
+      })
+    },
+    [startManagedRun, queryCanvasRpc]
+  )
+
+  const startAskQuestions = useCallback(
+    (prompt: string, _tabId: string, modelId?: string, _designSystemId?: string | null) => {
+      void _designSystemId
+      startManagedRun({ kind: "questions", prompt, modelId })
+    },
+    [startManagedRun]
+  )
+
+  const startGenerationFromImage = useCallback(
+    (
+      prompt: string,
+      imageData: string,
+      mimeType: string,
+      _tabId: string,
+      modelId?: string,
+      _designSystemId?: string | null
+    ) => {
+      void _designSystemId
+      startManagedRun({
+        kind: "image",
+        prompt,
+        imageData,
+        mimeType,
+        modelId,
+        cleanUserMsg: prompt || "截图设计"
+      })
+    },
+    [startManagedRun]
+  )
+
+  // ── Handle file input selection (screenshot upload) ───────
+  const handleFileSelect = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0]
+      if (!file) return
+      console.log(
+        `[Design:Image] File selected — name="${file.name}" size=${file.size} type="${file.type}"`
+      )
+      const reader = new FileReader()
+      reader.onload = (ev) => {
+        const dataUrl = ev.target?.result as string
+        const comma = dataUrl.indexOf(",")
+        const header = dataUrl.slice(0, comma)
+        const base64 = dataUrl.slice(comma + 1)
+        const mimeType = header.match(/data:([^;]+)/)?.[1] ?? "image/png"
+        console.log(
+          `[Design:Image] File read as base64 — mimeType="${mimeType}" base64Len=${base64.length}`
+        )
+        updateTs(activeTabId, { attachedImage: { base64, mimeType, previewUrl: dataUrl } })
+      }
+      reader.onerror = (err) => {
+        console.error("[Design:Image] FileReader error:", err)
+      }
+      reader.readAsDataURL(file)
+      // Reset so the same file can be re-selected
+      e.target.value = ""
+    },
+    [activeTabId, updateTs]
+  )
+
+  // ── File attachment constants (same as ChatContainer) ─────
+  const DESIGN_MAX_ATTACHMENTS = 3
+  const DESIGN_MAX_TOTAL_CHARS = 24_000
+
+  const [attachmentLoading, setAttachmentLoading] = useState(false)
+
+  // ── Document attachment — mirrors ChatContainer: uses Electron dialog → file paths ──
+  // This avoids the webUtils.getPathForFile reliability issue.
+  const handleDocAttach = useCallback(async () => {
+    const result = await window.api.file.select()
+    if (result.canceled || result.files.length === 0) return
+
+    setAttachmentLoading(true)
+    try {
+      const currentFiles = tabStates[activeTabId]?.attachedFiles ?? []
+      const currentChars = currentFiles.reduce((s, a) => s + a.content.length, 0)
+      let remaining = DESIGN_MAX_TOTAL_CHARS - currentChars
+      let count = currentFiles.length
+
+      for (const file of result.files) {
+        if (count >= DESIGN_MAX_ATTACHMENTS) {
+          showToast(`最多只能添加 ${DESIGN_MAX_ATTACHMENTS} 个附件`)
+          break
+        }
+        if (remaining <= 0) {
+          showToast(`附件总内容已达上限（${DESIGN_MAX_TOTAL_CHARS.toLocaleString()} 字符）`)
+          break
+        }
+        try {
+          const res = await window.api.file.parseSelected({
+            filePath: file.filePath,
+            grant: file.grant,
+            maxLength: remaining
+          })
+          if (res.success && res.attachment) {
+            if (!res.attachment.content.trim()) {
+              showToast(`"${res.attachment.filename}" 内容为空`)
+            } else {
+              updateTs(activeTabId, (prev) => ({
+                attachedFiles: [...(prev.attachedFiles ?? []), res.attachment!]
+              }))
+              showToast(`已附加：${res.attachment.filename}`)
+              remaining -= res.attachment.content.length
+              count++
+            }
+          } else {
+            showToast(res.error ?? "文件解析失败")
+          }
+        } catch (err) {
+          showToast(`解析失败：${err instanceof Error ? err.message : file.filePath}`)
+        }
+      }
+    } finally {
+      setAttachmentLoading(false)
+    }
+  }, [activeTabId, tabStates, updateTs, showToast])
+
+  // ── Retry last failed generation ─────────────────────────
+  const handleRetry = useCallback(async () => {
+    const id = currentSessionIdRef.current
+    if (!id) return
+    try {
+      await directEditor.flush()
+      await tweakEditor.flush()
+      if (currentSessionIdRef.current !== id) return
+      await getDesignSessionClient().retry(id, uuid())
+    } catch (error) {
+      showToast(`恢复生成失败：${String(error)}`)
+    }
+  }, [showToast, directEditor.flush, tweakEditor.flush])
+
+  // ── Build comment prompt helper ───────────────────────────
+  // Returns both the instruction prompt (no HTML — main process injects via htmlStore)
+  // and the current HTML so the caller can push it to the store.
+  const buildCommentPrompt = useCallback(
+    (
+      comments: {
+        elementDesc: string
+        text: string
+        pageX?: number
+        pageY?: number
+        anchor?: DesignElementAnchor
+      }[],
+      state: TabState
+    ): { prompt: string } => {
+      const activeVarId = state.activeVariationId
+      const variantNote = activeVarId ? `\n[正在迭代变体 ${activeVarId.toUpperCase()}。]` : ""
+      const commentLines = comments
+        .map((c, i) => {
+          const anchorText = getAnchoredElementSummary(c.anchor)
+          const coordText =
+            typeof c.pageX === "number" && typeof c.pageY === "number"
+              ? `；坐标 x:${Math.round(c.pageX)}, y:${Math.round(c.pageY)}`
+              : ""
+          return `[${i + 1}] 元素 (${c.elementDesc}${anchorText ? `；${anchorText}` : ""}${coordText}): ${c.text}`
+        })
+        .join("\n")
+
+      const prompt = `用户通过 Comment 模式在设计上标注了以下修改意见。请严格按照每条批注对对应元素进行修改，其他部分完全保持不变：
+
+${commentLines}${variantNote}`
+
+      return { prompt }
+    },
+    []
+  )
+
+  // ── Send a single comment directly (without saving to list) ─
+  const handleSendDraftComment = useCallback(
+    (text: string, elementDesc: string) => {
+      const tabId = activeTabId
+      const state = tabStates[tabId]
+      if (!state || !text.trim()) return
+
+      const draft = state.draftComment
+      const { prompt } = buildCommentPrompt(
+        [
+          {
+            elementDesc,
+            text,
+            pageX: draft?.pageX,
+            pageY: draft?.pageY,
+            anchor: draft?.anchor
+          }
+        ],
+        state
+      )
+      const cleanMsg = `📝 ${text.trim().slice(0, 60)}`
+      const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+      if (rollbackSnapshot && draft) {
+        rollbackSnapshot.comments = [
+          ...rollbackSnapshot.comments,
+          {
+            id: uuid(),
+            pageX: draft.pageX,
+            pageY: draft.pageY,
+            text: text.trim(),
+            elementDesc,
+            anchor: draft.anchor,
+            createdAt: Date.now()
+          }
+        ]
+        rollbackSnapshot.draftComment = null
+        rollbackSnapshot.activeCommentId = null
+      }
+
+      updateTs(tabId, (prev) => ({
+        draftComment: null,
+        activeCommentId: null,
+        messages: [...prev.messages, { role: "user" as const, content: cleanMsg }]
+      }))
+      startGeneration(
+        prompt,
+        tabId,
+        true,
+        state?.selectedModelId ?? undefined,
+        cleanMsg,
+        undefined,
+        undefined,
+        state.artifactPath,
+        false,
+        rollbackSnapshot,
+        [{ ...draft?.anchor, instruction: text }]
+      )
+    },
+    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt]
+  )
+
+  // ── Send a saved comment pin → model ─────────────────────
+  const handleSendComment = useCallback(
+    (commentId: string, overrideText?: string) => {
+      const tabId = activeTabId
+      const state = tabStates[tabId]
+      if (!state) return
+
+      const comment = state.comments.find((c) => c.id === commentId)
+      if (!comment) return
+
+      const text = overrideText ?? comment.text
+      const { prompt } = buildCommentPrompt(
+        [
+          {
+            elementDesc: comment.elementDesc,
+            text,
+            pageX: comment.pageX,
+            pageY: comment.pageY,
+            anchor: comment.anchor
+          }
+        ],
+        state
+      )
+      const cleanMsg = `📝 ${text.trim().slice(0, 60)}`
+      const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+
+      if (rollbackSnapshot) rollbackSnapshot.comments = rollbackSnapshot.comments.map((item) =>
+        item.id === commentId ? { ...item, text } : item
+      )
+
+      updateTs(tabId, (prev) => ({
+        comments: prev.comments.filter((c) => c.id !== commentId),
+        draftComment: null,
+        activeCommentId: null,
+        messages: [...prev.messages, { role: "user" as const, content: cleanMsg }]
+      }))
+      startGeneration(
+        prompt,
+        tabId,
+        true,
+        state?.selectedModelId ?? undefined,
+        cleanMsg,
+        undefined,
+        undefined,
+        state.artifactPath,
+        false,
+        rollbackSnapshot,
+        [{ ...comment.anchor, instruction: text }]
+      )
+    },
+    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt]
+  )
+
+  // ── Edit a saved comment's text ───────────────────────────
+  const handleEditComment = useCallback(
+    (commentId: string, newText: string) => {
+      updateTs(activeTabId, (prev) => ({
+        comments: prev.comments.map((c) => (c.id === commentId ? { ...c, text: newText } : c))
+      }))
+    },
+    [activeTabId, updateTs]
+  )
+
+  // ── Edit select: apply a style property to the selected element live ─
+  const handleEditStyleChange = useCallback(
+    (property: string, value: unknown) => {
+      if (window.api.design.sessions.edit) {
+        directEditor.changeStyle(property, value)
+        updateTs(activeTabId, (prev) => prev.selectedElement ? { selectedElement: { ...prev.selectedElement,
+          styles: { ...prev.selectedElement.styles, [property]: value } as ElementStyles } } : {})
+        return
+      }
+      sendToIframe(iframeRef.current, { type: "__edit_style", property, value })
+      // Optimistic UI: update panel immediately without waiting for __edit_click echo
+      updateTs(activeTabId, (prev) => {
+        if (!prev.selectedElement) return {}
+        return {
+          selectedElement: {
+            ...prev.selectedElement,
+            styles: { ...prev.selectedElement.styles, [property]: value } as ElementStyles
+          }
+        }
+      })
+    },
+    [activeTabId, updateTs, directEditor.changeStyle]
+  )
+
+  // ── Apply ALL saved comments → send to model ─────────────
+  const handleApplyComments = useCallback(() => {
+    const tabId = activeTabId
+    const state = tabStates[tabId]
+    const pending = state?.comments ?? []
+    if (pending.length === 0) return
+
+    const { prompt } = buildCommentPrompt(
+      pending.map((c) => ({
+        elementDesc: c.elementDesc,
+        text: c.text,
+        pageX: c.pageX,
+        pageY: c.pageY,
+        anchor: c.anchor
+      })),
+      state
+    )
+    const cleanMsg = `📝 发送 ${pending.length} 条批注`
+    const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+
+    updateTs(tabId, (prev) => ({
+      comments: [],
+      draftComment: null,
+      activeCommentId: null,
+      messages: [...prev.messages, { role: "user" as const, content: cleanMsg }]
+    }))
+
+    startGeneration(
+      prompt,
+      tabId,
+      true,
+      state?.selectedModelId ?? undefined,
+      cleanMsg,
+      undefined,
+      undefined,
+      state.artifactPath,
+      false,
+      rollbackSnapshot,
+      pending.map((comment) => ({ ...comment.anchor, instruction: comment.text }))
+    )
+  }, [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt])
+
+  const collectDrawElementLabels = useCallback((points: DrawPoint[]): string[] => {
+    const doc = iframeRef.current?.contentDocument
+    if (!doc || points.length === 0) return []
+
+    const sampleCount = Math.min(6, points.length)
+    const step = Math.max(1, Math.floor(points.length / sampleCount))
+    const sampledPoints = points.filter((_, index) => index % step === 0).slice(0, sampleCount)
+    const seen = new Set<string>()
+    sampledPoints.forEach((point) => {
+      const element = designElementAtPoint(doc, point)
+      const label = getDrawElementLabel(element)
+      if (label) seen.add(label)
+    })
+    return Array.from(seen).slice(0, 8)
+  }, [])
+
+  const collectDrawElementHint = useCallback(
+    (stroke: DrawStroke): DrawElementHint => {
+      return { strokeId: stroke.id, elements: collectDrawElementLabels(stroke.points) }
+    },
+    [collectDrawElementLabels]
+  )
+
+  const handleDrawNoteDraft = useCallback(
+    (point: DrawPoint) => {
+      if (activeAssetPreviewRef.current) {
+        const resolvedMap = new Map(
+          (resolvedAnnotationsRef.current?.strokes ?? []).map((item) => [item.id, item.points])
+        )
+        updateTs(activeTabId, (prev) => ({
+          draftDrawNote: {
+            pageX: point.x,
+            pageY: point.y,
+            elements: [],
+            strokeId: pickStrokeIdForNotePoint(
+              prev.drawStrokes.map((s) => ({
+                id: s.id,
+                points: resolvedMap.get(s.id) ?? s.points,
+                anchorElement: null
+              })),
+              point,
+              null
+            )
+          }
+        }))
+        void queryCanvasRpc<{ anchor?: DesignElementAnchor; elements?: string[] }>(
+          "__design_query_point_anchor",
+          { point }
+        ).then((reply) => {
+          if (!reply) return
+          const latestResolvedMap = new Map(
+            (resolvedAnnotationsRef.current?.strokes ?? []).map((item) => [item.id, item.points])
+          )
+          updateTs(activeTabId, (prev) => {
+            if (
+              !prev.draftDrawNote ||
+              prev.draftDrawNote.pageX !== point.x ||
+              prev.draftDrawNote.pageY !== point.y
+            ) {
+              return {}
+            }
+            const nextAnchor = reply.anchor ?? prev.draftDrawNote.anchor
+            const nextElements =
+              nextAnchor?.label
+                ? [nextAnchor.label]
+                : (reply.elements?.length ? reply.elements : prev.draftDrawNote.elements)
+            const strokeId =
+              prev.draftDrawNote.strokeId ??
+              pickStrokeIdForNotePoint(
+                prev.drawStrokes.map((s) => ({
+                  id: s.id,
+                  points: latestResolvedMap.get(s.id) ?? s.points,
+                  anchorElement: null
+                })),
+                point,
+                null
+              )
+            return {
+              draftDrawNote: {
+                ...prev.draftDrawNote,
+                anchor: nextAnchor,
+                elements: nextElements,
+                strokeId
+              }
+            }
+          })
+        })
+        return
+      }
+
+      const doc = iframeRef.current?.contentDocument ?? null
+      const anchor = getPointAnchor(doc, point)
+      const elements = anchor?.label ? [anchor.label] : collectDrawElementLabels([point])
+      updateTs(activeTabId, (prev) => ({
+        draftDrawNote: {
+          pageX: point.x,
+          pageY: point.y,
+          anchor,
+          elements,
+          strokeId: findStrokeForNotePoint(doc, prev.drawStrokes, point, anchor)
+        }
+      }))
+    },
+    [activeTabId, updateTs, collectDrawElementLabels, queryCanvasRpc]
+  )
+
+  const handleDrawNoteSubmit = useCallback(
+    (text: string) => {
+      const value = text.trim()
+      if (!value) {
+        updateTs(activeTabId, { draftDrawNote: null })
+        return
+      }
+      updateTs(activeTabId, (prev) => {
+        if (!prev.draftDrawNote) return {}
+        const note: DrawNote = {
+          id: uuid(),
+          pageX: prev.draftDrawNote.pageX,
+          pageY: prev.draftDrawNote.pageY,
+          anchor: prev.draftDrawNote.anchor,
+          text: value,
+          elements: prev.draftDrawNote.elements,
+          createdAt: Date.now(),
+          strokeId: prev.draftDrawNote.strokeId
+        }
+        return {
+          drawNotes: [...prev.drawNotes, note],
+          draftDrawNote: null
+        }
+      })
+    },
+    [activeTabId, updateTs]
+  )
+
+  const handleDrawNoteCancel = useCallback(() => {
+    updateTs(activeTabId, { draftDrawNote: null })
+  }, [activeTabId, updateTs])
+
+  const handleDrawToolModeChange = useCallback(
+    (mode: DrawToolMode) => {
+      updateTs(activeTabId, { drawToolMode: mode, draftDrawNote: null })
+    },
+    [activeTabId, updateTs]
+  )
+
+  const handleDrawStrokeComplete = useCallback(
+    (stroke: DrawStroke) => {
+      if (activeAssetPreviewRef.current) {
+        updateTs(activeTabId, (prev) => {
+          const resolvedStrokeMap = new Map(
+            (resolvedAnnotationsRef.current?.strokes ?? []).map((item) => [item.id, item.points])
+          )
+          const resolvedNoteMap = new Map(
+            (resolvedAnnotationsRef.current?.notes ?? []).map((item) => [item.id, item.point])
+          )
+          const nextStrokes = [...prev.drawStrokes, stroke]
+          const strokesInput = nextStrokes.map((s) => ({
+            id: s.id,
+            points: resolvedStrokeMap.get(s.id) ?? s.points,
+            anchorElement: null
+          }))
+          return {
+            drawStrokes: nextStrokes,
+            drawNotes: prev.drawNotes.map((note) => {
+              const notePoint = resolvedNoteMap.get(note.id) ?? { x: note.pageX, y: note.pageY }
+              const strokeId = pickStrokeIdForNotePoint(strokesInput, notePoint, null)
+              return strokeId ? { ...note, strokeId } : { ...note, strokeId: undefined }
+            })
+          }
+        })
+        void queryCanvasRpc<{
+          anchor?: DesignElementAnchor
+          anchoredPoints?: AnchoredDrawPoint[]
+          elements?: string[]
+        }>("__design_query_stroke_anchor", { points: stroke.points }).then((reply) => {
+          if (!reply) return
+          updateTs(activeTabId, (prev) => {
+            if (!prev.drawStrokes.some((s) => s.id === stroke.id)) return {}
+            return {
+              drawStrokes: prev.drawStrokes.map((s) =>
+                s.id === stroke.id
+                  ? {
+                      ...s,
+                      anchor: reply.anchor ?? s.anchor,
+                      anchoredPoints: reply.anchoredPoints ?? s.anchoredPoints
+                    }
+                  : s
+              ),
+              drawElementHints: [
+                ...prev.drawElementHints.filter((item) => item.strokeId !== stroke.id),
+                { strokeId: stroke.id, elements: reply.elements ?? [] }
+              ]
+            }
+          })
+        })
+        return
+      }
+
+      const doc = iframeRef.current?.contentDocument ?? null
+      const anchor = getDominantPointAnchor(doc, stroke.points)
+      const anchoredStroke: DrawStroke = {
+        ...stroke,
+        anchor,
+        anchoredPoints: anchor ? anchorPointsForStroke(doc, { ...stroke, anchor }) : undefined
+      }
+      const hint = collectDrawElementHint(anchoredStroke)
+      updateTs(activeTabId, (prev) => ({
+        drawStrokes: [...prev.drawStrokes, anchoredStroke],
+        drawElementHints: [
+          ...prev.drawElementHints.filter((item) => item.strokeId !== anchoredStroke.id),
+          hint
+        ],
+        // Note-first flow: when a new stroke appears, re-evaluate ALL notes against ALL strokes.
+        // This ensures nested frames obey "smallest area wins" regardless of draw order.
+        drawNotes: prev.drawNotes.map((note) => {
+          const notePoint = resolveAnchorPagePoint(doc, note.anchor) ?? {
+            x: note.pageX,
+            y: note.pageY
+          }
+          const strokeId = findStrokeForNotePoint(
+            doc,
+            [...prev.drawStrokes, anchoredStroke],
+            notePoint,
+            note.anchor
+          )
+          return strokeId ? { ...note, strokeId } : { ...note, strokeId: undefined }
+        })
+      }))
+    },
+    [activeTabId, updateTs, collectDrawElementHint, queryCanvasRpc]
+  )
+
+  const handleUndoDrawStroke = useCallback(() => {
+    updateTs(activeTabId, (prev) => {
+      const removedStroke = prev.drawStrokes[prev.drawStrokes.length - 1]
+      const removedNote = prev.drawNotes[prev.drawNotes.length - 1]
+      if (removedNote && (!removedStroke || removedNote.createdAt > removedStroke.createdAt)) {
+        return {
+          drawNotes: prev.drawNotes.slice(0, -1),
+          draftDrawNote: null
+        }
+      }
+      return {
+        drawStrokes: prev.drawStrokes.slice(0, -1),
+        drawElementHints: removedStroke
+          ? prev.drawElementHints.filter((hint) => hint.strokeId !== removedStroke.id)
+          : prev.drawElementHints,
+        // Keep the note's text, just drop the link — undoing a stroke shouldn't delete what was written.
+        drawNotes: removedStroke
+          ? prev.drawNotes.map((note) =>
+              note.strokeId === removedStroke.id ? { ...note, strokeId: undefined } : note
+            )
+          : prev.drawNotes,
+        draftDrawNote: null
+      }
+    })
+  }, [activeTabId, updateTs])
+
+  const handleClearDrawStrokes = useCallback(() => {
+    updateTs(activeTabId, {
+      drawStrokes: [],
+      drawElementHints: [],
+      drawNotes: [],
+      draftDrawNote: null
+    })
+  }, [activeTabId, updateTs])
+
+  const handleDrawWheel = useCallback(
+    (deltaX: number, deltaY: number) => {
+      const wrapper = previewScrollRef.current
+      const beforeLeft = wrapper?.scrollLeft ?? 0
+      const beforeTop = wrapper?.scrollTop ?? 0
+      wrapper?.scrollBy({ left: deltaX, top: deltaY, behavior: "auto" })
+
+      const usedX = wrapper ? wrapper.scrollLeft - beforeLeft : 0
+      const usedY = wrapper ? wrapper.scrollTop - beforeTop : 0
+      const state = tabStatesRef.current[activeTabIdRef.current]
+      const scale = Math.max((state?.zoom ?? 100) / 100, 0.25)
+      const remainingX = deltaX - usedX
+      const remainingY = deltaY - usedY
+      if (Math.abs(remainingX) > 0.5 || Math.abs(remainingY) > 0.5) {
+        const bridge = activeAssetPreviewRef.current
+        if (bridge) {
+          iframeRef.current?.contentWindow?.postMessage(
+            {
+              type: "__design_scroll_by",
+              previewInstanceId: bridge.previewInstanceId,
+              left: remainingX / scale,
+              top: remainingY / scale
+            },
+            bridge.origin
+          )
+        } else {
+          iframeRef.current?.contentWindow?.scrollBy({
+            left: remainingX / scale,
+            top: remainingY / scale,
+            behavior: "auto"
+          })
+        }
+      } else {
+        updatePreviewScrollState()
+      }
+    },
+    [updatePreviewScrollState]
+  )
+
+  const buildDrawPrompt = useCallback(
+    (state: TabState, userInstruction = ""): { prompt: string } => {
+      const activeVarId = state.activeVariationId
+      const variantNote = activeVarId ? `\n[正在迭代变体 ${activeVarId.toUpperCase()}。]` : ""
+      const hintsByStroke = new Map(
+        state.drawElementHints.map((hint) => [hint.strokeId, hint.elements])
+      )
+      const isCrossOrigin = Boolean(activeAssetPreviewRef.current)
+      const resolvedSnapshot = resolvedAnnotationsRef.current
+      const doc = isCrossOrigin ? null : (iframeRef.current?.contentDocument ?? null)
+      const instruction = userInstruction.trim()
+      const instructionLine = instruction
+        ? `\n适用于全部标记的用户补充说明：${instruction}\n`
+        : "\n用户没有补充整体说明。请以每个标记区域自带的用户说明为准；没有说明的区域，按需要重点优化或修正的 UI 区域处理。\n"
+
+      // Render one note's detail lines, indented under its owning region.
+      const describeNote = (note: DrawNote, label: string, indent: string): string => {
+        const elementText =
+          note.elements.length > 0 ? `；接近元素：${note.elements.join(", ")}` : ""
+        const resolvedPoint = isCrossOrigin
+          ? (resolvedSnapshot?.notes.find((n) => n.id === note.id)?.point ?? null)
+          : resolveAnchorPagePoint(doc, note.anchor)
+        const pageX = resolvedPoint?.x ?? note.pageX
+        const pageY = resolvedPoint?.y ?? note.pageY
+        const anchorText = getAnchoredElementSummary(note.anchor)
+        const orphanText = note.anchor && !resolvedPoint ? "；anchor 未找到，已退回旧坐标" : ""
+        return `${indent}${label}：${note.text}\n${indent}  （note 坐标 x:${Math.round(pageX)}, y:${Math.round(pageY)}${elementText}${anchorText ? `；锚点：${anchorText}` : ""}${orphanText}）`
+      }
+
+      // Only strokes that actually render become regions; notes must bucket against the same
+      // list, otherwise a note owned by a skipped stroke would vanish from the prompt entirely.
+      const regionStrokes = state.drawStrokes.filter((stroke) => stroke.points.length > 0)
+
+      const notesByStroke = new Map<string, DrawNote[]>()
+      const looseNotes: DrawNote[] = []
+      for (const note of state.drawNotes) {
+        const ownerId = note.strokeId
+        const owner = ownerId ? regionStrokes.find((stroke) => stroke.id === ownerId) : undefined
+        if (!owner) {
+          looseNotes.push(note)
+          continue
+        }
+        const bucket = notesByStroke.get(owner.id)
+        if (bucket) bucket.push(note)
+        else notesByStroke.set(owner.id, [note])
+      }
+
+      // Each region + its notes form one self-contained instruction unit.
+      const regionBlocks = regionStrokes
+        .map((stroke, index) => {
+          const resolvedStroke = isCrossOrigin
+            ? resolvedSnapshot?.strokes.find((s) => s.id === stroke.id)
+            : undefined
+          const resolvedPoints = isCrossOrigin
+            ? (resolvedStroke?.points ?? stroke.points)
+            : resolveAnchoredStrokePoints(doc, stroke)
+          const xs = resolvedPoints.map((point) => point.x)
+          const ys = resolvedPoints.map((point) => point.y)
+          const minX = Math.round(Math.min(...xs))
+          const maxX = Math.round(Math.max(...xs))
+          const minY = Math.round(Math.min(...ys))
+          const maxY = Math.round(Math.max(...ys))
+          const elements = hintsByStroke.get(stroke.id)?.filter(Boolean) ?? []
+          const elementText = elements.length > 0 ? `；覆盖/接近元素：${elements.join(", ")}` : ""
+          const anchorText = getAnchoredElementSummary(stroke.anchor)
+          const isOrphaned = isCrossOrigin
+            ? Boolean(stroke.anchor && resolvedStroke?.orphaned)
+            : Boolean(stroke.anchor && resolvedPoints === stroke.points)
+          const orphanText = isOrphaned ? "；anchor 未找到，已退回旧坐标" : ""
+          const header = `[区域 ${index + 1}] 区域 x:${minX}-${maxX}, y:${minY}-${maxY}；${stroke.color} 画笔，粗细 ${stroke.width}px，${resolvedPoints.length} 个点${elementText}${anchorText ? `；锚点：${anchorText}` : ""}${orphanText}`
+          const ownNotes = notesByStroke.get(stroke.id) ?? []
+          const body =
+            ownNotes.length > 0
+              ? ownNotes
+                  .map((note, noteIndex) =>
+                    describeNote(
+                      note,
+                      ownNotes.length > 1 ? `用户说明 ${noteIndex + 1}` : "用户说明",
+                      "  "
+                    )
+                  )
+                  .join("\n")
+              : "  用户没有为该区域写说明，请把它当作需要重点优化或修正的 UI 区域。"
+          return `${header}\n${body}`
+        })
+        .join("\n\n")
+
+      const looseNoteLines = looseNotes
+        .map((note, index) => describeNote(note, `[note ${index + 1}] 内容`, ""))
+        .join("\n")
+
+      const looseSection =
+        looseNotes.length > 0
+          ? `\n\n未绑定到任何绘制区域的独立 note（按坐标/锚点自行定位）：\n${looseNoteLines}`
+          : ""
+
+      const prompt = `用户通过 Draw 模式直接在设计预览上做了标记。红色画线表示视觉指向和编辑意图：线条圈出的、划过的或指向的区域是需要重点调整的区域。每个「区域」及其下方的用户说明属于同一条指令——该说明只描述这个区域要怎么改，不要把它套用到其他区域。有用户说明时优先按说明执行。不要把画线或 note 本身渲染进最终页面。请根据标记位置对当前设计做有针对性的视觉优化，保持未标记区域尽量不变。
+${instructionLine}
+
+标记区域：
+${regionBlocks || "无"}${looseSection}${variantNote}`
+
+      return { prompt }
+    },
+    []
+  )
+
+  const handleSendDrawStrokes = useCallback(() => {
+    const tabId = activeTabId
+    const state = tabStatesRef.current[tabId]
+    const annotationCount = (state?.drawStrokes.length ?? 0) + (state?.drawNotes.length ?? 0)
+    if (!state || annotationCount === 0) return
+
+    const userInstruction = state.inputValue.trim()
+    const { prompt } = buildDrawPrompt(state, userInstruction)
+    const cleanMsg = userInstruction
+      ? `✏️ ${userInstruction.slice(0, 60)}`
+      : `✏️ 发送 ${annotationCount} 条绘制标记`
+    const rollbackSnapshot = makeIterationRollbackSnapshot(state, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+
+    if (activeAssetPreviewRef.current) {
+      const resolvedSnapshot = resolvedAnnotationsRef.current
+      const strokesSnapshot = [...state.drawStrokes]
+      const notesSnapshot = [...state.drawNotes]
+      updateTs(tabId, (prev) => ({
+        inputValue: "",
+        drawStrokes: [],
+        drawElementHints: [],
+        drawNotes: [],
+        draftDrawNote: null,
+        messages: [...prev.messages, { role: "user" as const, content: cleanMsg }]
+      }))
+      void (async () => {
+        const strokeTargets = await Promise.all(
+          strokesSnapshot.map(async (stroke) => {
+            const pts =
+              resolvedSnapshot?.strokes.find((s) => s.id === stroke.id)?.points ?? stroke.points
+            const reply = await queryCanvasRpc<{ sampledAnchors?: DesignElementAnchor[] }>(
+              "__design_query_stroke_anchor",
+              { points: pts }
+            )
+            const list = reply?.sampledAnchors?.length
+              ? reply.sampledAnchors
+              : stroke.anchor
+                ? [stroke.anchor]
+                : []
+            const instruction =
+              notesSnapshot
+                .filter((note) => note.strokeId === stroke.id)
+                .map((note) => note.text)
+                .join("；") || userInstruction
+            return list.map((anchor) => ({ ...anchor, instruction }))
+          })
+        )
+        const patchTargets = [
+          ...strokeTargets.flat(),
+          ...notesSnapshot
+            .filter((note) => !note.strokeId)
+            .map((note) => ({ ...note.anchor, instruction: note.text }))
+        ]
+        startGeneration(
+          prompt,
+          tabId,
+          true,
+          state?.selectedModelId ?? undefined,
+          cleanMsg,
+          undefined,
+          undefined,
+          state.artifactPath,
+          false,
+          rollbackSnapshot,
+          patchTargets
+        )
+      })()
+      return
+    }
+
+    updateTs(tabId, (prev) => ({
+      inputValue: "",
+      drawStrokes: [],
+      drawElementHints: [],
+      drawNotes: [],
+      draftDrawNote: null,
+      messages: [...prev.messages, { role: "user" as const, content: cleanMsg }]
+    }))
+
+    startGeneration(
+      prompt,
+      tabId,
+      true,
+      state?.selectedModelId ?? undefined,
+      cleanMsg,
+      undefined,
+      undefined,
+      state.artifactPath,
+      false,
+      rollbackSnapshot,
+      [...state.drawStrokes.flatMap((stroke) => {
+        const doc = iframeRef.current?.contentDocument ?? null
+        const points = resolveAnchoredStrokePoints(doc, stroke)
+        const step = Math.max(1, Math.floor(points.length / 12))
+        const anchors = points.filter((_p, i) => i % step === 0).slice(0, 12).map((p) => getPointAnchor(doc, p)).filter((a): a is DesignElementAnchor => !!a)
+        const unique = new Map(anchors.map((a) => [a.nodeId || a.selector, a]))
+        if (!unique.size && stroke.anchor) unique.set(stroke.anchor.nodeId || stroke.anchor.selector, stroke.anchor)
+        const instruction = state.drawNotes.filter((note) => note.strokeId === stroke.id).map((note) => note.text).join("；") || userInstruction
+        return [...unique.values()].map((anchor) => ({ ...anchor, instruction }))
+      }),
+        ...state.drawNotes.filter((note) => !note.strokeId).map((note) => ({ ...note.anchor, instruction: note.text }))]
+    )
+  }, [activeTabId, updateTs, startGeneration, buildDrawPrompt, queryCanvasRpc])
+
+  // ── Send message ──────────────────────────────────────────
+
+  const handleSend = useCallback(async () => {
+    const draft = tabStatesRef.current[activeTabId]
+    const attachedImage = draft?.attachedImage ?? null
+    const selectedModelId = draft?.selectedModelId ?? undefined
+    const selectedSkill = draft?.selectedSkill ?? null
+    const codeContext = draft?.codeContext ?? null
+    const attachedFiles = draft?.attachedFiles ?? null
+    const prompt = (draft?.inputValue ?? "").trim() ||
+      (attachedFiles?.some((file) => file.sourceUrl) ? "请参考链接页面，直接生成可编辑设计。" : "")
+    if (!prompt && !attachedImage) return
+    const state = draft?.generationState ?? "idle"
+    if (state === "asking" || state === "generating") return
+
+    const workspaceRequirementReason = getWorkspaceRequirementReason({
+      selectedSkill,
+      codeContext,
+      prompt
+    })
+    if (!workspacePath && workspaceRequirementReason) {
+      showToast(`${workspaceRequirementReason}，请先选择工作目录。`)
+      return
+    }
+
+    let syncedContext: DesignContextSyncResult = {}
+    try {
+      syncedContext = await syncContextFilesToWorkspace({ codeContext, attachedFiles })
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "同步上下文文件到工作目录失败")
+      return
+    }
+
+    // Build the list of file pills to show in the message record before clearing state
+    const messageAttachments: MessageAttachment[] = [
+      ...(codeContext ?? []).map(
+        (f): MessageAttachment => ({
+          filename: f.filename,
+          kind: "code",
+          meta: `${f.content.split("\n").length.toLocaleString()} 行`
+        })
+      ),
+      ...(attachedFiles ?? []).map(
+        (f): MessageAttachment => ({
+          filename: f.filename,
+          kind: f.sourceUrl ? "link" : "doc",
+          meta: f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`
+        })
+      )
+    ]
+
+    // Clear transient context after send — skill, files, and code all clear per-send
+    updateTs(activeTabId, {
+      inputValue: "",
+      selectedSkill: null,
+      attachedFiles: null,
+      codeContext: null
+    })
+
+    const tabId = activeTabId
+    const stateBeforeSend = draft
+    const hasExistingDesign = hasExistingDesignArtifact(stateBeforeSend)
+    const hasDesignProgress = hasExistingDesign || Boolean(stateBeforeSend?.retryPrompt)
+
+    // Build context suffixes — included in generation prompt but not displayed in chat
+    const designOutputConstraint =
+      `IMPORTANT: Regardless of what the skill says about output format, you MUST output a complete standalone ` +
+      `<!DOCTYPE html> … </html> file (not a component file, not a code snippet). ` +
+      `Because this request explicitly uses a skill, output exactly ONE final design page. ` +
+      `Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", ` +
+      `and do NOT present alternative versions. ` +
+      `For new pages include declarative v2 Tweaks JSON (defaults, schema, bindings) as required by the system prompt; the host supplies its panel and runtime. Preserve the existing protocol when iterating legacy pages. ` +
+      `Apply the skill's design tokens and patterns inside that HTML file. ` +
+      `始终使用中文回答。`
+    const skillContext = selectedSkill ? `\n\n---\n${designOutputConstraint}` : ""
+    const inlineCodeSuffix =
+      codeContext && codeContext.length > 0
+        ? "\n\n---\n[Code context — " +
+          codeContext.length +
+          " file(s)]\n" +
+          codeContext
+            .map((f) => {
+              const ext = f.filename.split(".").pop() ?? ""
+              return "```" + ext + "\n// " + f.filename + "\n" + f.content.slice(0, 2000) + "\n```"
+            })
+            .join("\n\n")
+        : ""
+    const workspaceFilesSuffix = (() => {
+      const lines: string[] = []
+      for (const file of attachedFiles ?? []) {
+        if (file.sourceUrl) {
+          lines.push(`参考页面：${file.sourceUrl}\n原始页面快照（含相邻资源）：${file.filePath}\n请结合用户需求使用此页面作为参考，页面资源相对于原始快照所在目录解析。`)
+        }
+      }
+      if (syncedContext.attachmentsDir) {
+        lines.push(`[Workspace attachment directory]\n${syncedContext.attachmentsDir}`)
+        if (syncedContext.attachmentFiles && syncedContext.attachmentFiles.length > 0) {
+          lines.push(
+            ...syncedContext.attachmentFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
+          )
+        }
+      }
+      if (syncedContext.codeDir) {
+        lines.push(`[Workspace code-context directory]\n${syncedContext.codeDir}`)
+        if (syncedContext.codeFiles && syncedContext.codeFiles.length > 0) {
+          lines.push(
+            ...syncedContext.codeFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
+          )
+        }
+      }
+      if (lines.length === 0) return ""
+      return (
+        "\n\n---\n[Workspace-synced context files]\n" +
+        "These files were copied into the current design workspace before this request. " +
+        "If you need to inspect or search the uploaded files, use these workspace paths instead of assuming the originals are present.\n" +
+        lines.join("\n")
+      )
+    })()
+    const workspaceFileSummarySuffix = selectedSkill
+      ? (() => {
+          const lines: string[] = []
+          if (codeContext && codeContext.length > 0) {
+            lines.push(`[Code context summary — ${codeContext.length} file(s)]`)
+            lines.push(
+              ...codeContext.map((file) => `- ${getPathName(file.filename) || file.filename}`)
+            )
+          }
+          if (attachedFiles && attachedFiles.length > 0) {
+            lines.push(`[Attached file summary — ${attachedFiles.length} file(s)]`)
+            lines.push(
+              ...attachedFiles.map(
+                (file) =>
+                  `- ${file.filename}${file.truncated ? " (truncated preview available in UI)" : ""}`
+              )
+            )
+          }
+          if (lines.length === 0) return ""
+          return (
+            "\n\n---\n[Context file summary]\n" +
+            "These files are available in the synced workspace paths above. Prefer reading/searching those files from the workspace instead of relying on inline prompt copies.\n" +
+            lines.join("\n")
+          )
+        })()
+      : ""
+    const inlineFilesSuffix =
+      attachedFiles && attachedFiles.length > 0
+        ? "\n\n---\n[Attached files — " +
+          attachedFiles.length +
+          " file(s)]\n" +
+          attachedFiles
+            .map((f) => `### ${f.filename}${f.truncated ? " (truncated)" : ""}\n${f.content}`)
+            .join("\n\n")
+        : ""
+    const creationContext = !hasDesignProgress
+      ? buildDesignCreationContext(stateBeforeSend?.creationSelection)
+      : ""
+    const contextSuffix =
+      creationContext +
+      skillContext +
+      workspaceFilesSuffix +
+      workspaceFileSummarySuffix +
+      (selectedSkill ? "" : inlineCodeSuffix) +
+      (selectedSkill ? "" : inlineFilesSuffix)
+    const skillReference = selectedSkill
+      ? { name: selectedSkill.name, path: selectedSkill.path }
+      : undefined
+
+    // Existing pages keep their HTML baseline when a screenshot is attached.
+    // New pages without a skill use the lean direct vision path.
+    if (attachedImage) {
+      const userContent = prompt || "请参考截图，生成改进版设计。"
+      updateTs(tabId, (prev) => ({
+        attachedImage: null,
+        messages: [
+          ...prev.messages,
+          {
+            role: "user" as const,
+            content: userContent,
+            skillName: selectedSkill?.name,
+            attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
+            imageUrl: attachedImage.previewUrl
+          }
+        ]
+      }))
+      if (selectedSkill || hasExistingDesign) {
+        startGeneration(
+          (prompt || userContent) + contextSuffix,
+          tabId,
+          hasExistingDesign,
+          selectedModelId,
+          userContent,
+          { base64: attachedImage.base64, mimeType: attachedImage.mimeType },
+          skillReference,
+          stateBeforeSend?.artifactPath ?? null,
+          false,
+          hasExistingDesign ? makeIterationRollbackSnapshot(stateBeforeSend, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state) : undefined
+        )
+      } else {
+        startGenerationFromImage(
+          prompt + contextSuffix,
+          attachedImage.base64,
+          attachedImage.mimeType,
+          tabId,
+          selectedModelId,
+          draft?.selectedDesignSystemId ?? null
+        )
+      }
+      return
+    }
+
+    // Always add user message first (skill shown as pill, not embedded in text)
+    updateTs(tabId, (prev) => ({
+      messages: [
+        ...prev.messages,
+        {
+          role: "user" as const,
+          content: prompt,
+          skillName: selectedSkill?.name,
+          attachments: messageAttachments.length > 0 ? messageAttachments : undefined
+        }
+      ]
+    }))
+
+    // New design requests should use the clarifying-question flow unless a skill
+    // is explicitly selected. Chat history alone is not enough to count as an
+    // iteration because failed or question-only runs may leave messages without HTML.
+    if (!hasExistingDesign) {
+      const activeDesignSystemId = draft?.selectedDesignSystemId ?? null
+      if (selectedSkill || shouldSkipDesignQuestions(prompt)) {
+        const generationPrompt = selectedSkill
+          ? prompt + contextSuffix
+          : buildNewDesignPrompt(prompt + contextSuffix, { designSystemId: activeDesignSystemId, singleVariant: isSingleDesignVariant(stateBeforeSend) })
+        startGeneration(
+          generationPrompt,
+          tabId,
+          false,
+          selectedModelId,
+          prompt,
+          undefined,
+          skillReference
+        )
+      } else {
+        startAskQuestions(prompt + contextSuffix, tabId, selectedModelId, activeDesignSystemId)
+      }
+    } else {
+      // Subsequent messages → iterate on existing design
+      const currentState = draft
+      const activeVarId = currentState?.activeVariationId ?? null
+
+      // ── Multi-turn iteration ──────────────────────────────
+      // LangGraph checkpointing (threadId = tabId) automatically provides full
+      // conversation history to the model — no need to embed HTML or pass history manually.
+      const variantNote = activeVarId
+        ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]`
+        : ""
+
+      const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}\n\n始终使用中文回答。`
+      const artifactPath = currentState?.artifactPath
+      const rollbackSnapshot = makeIterationRollbackSnapshot(currentState, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
+
+      startGeneration(
+        iterationPrompt + contextSuffix,
+        tabId,
+        /* isIteration */ true,
+        selectedModelId,
+        prompt, // clean user message for apiHistory recording
+        undefined,
+        skillReference,
+        artifactPath ?? null,
+        false,
+        rollbackSnapshot
+      )
+    }
+  }, [
+    activeTabId,
+    updateTs,
+    startAskQuestions,
+    startGeneration,
+    startGenerationFromImage,
+    workspacePath,
+    showToast,
+    syncContextFilesToWorkspace
+  ])
+
+  // ── Continue (submit answers) ─────────────────────────────
+
+  const handleContinue = useCallback(() => {
+    const tabId = activeTabId
+    const state = tabStates[tabId]
+    if (!state) return
+
+    const { originalPrompt, answers, questions } = state
+
+    // Build enriched prompt with answers
+    const answerLines = questions
+      .map((q) => {
+        const val = answers[q.id]
+        if (!val || (Array.isArray(val) && val.length === 0)) return null
+        const formatted = Array.isArray(val) ? val.join("、") : val
+        return `- ${q.label}: ${formatted}`
+      })
+      .filter(Boolean)
+      .join("\n")
+
+    const enrichedPrompt = answerLines
+      ? buildNewDesignPrompt(
+          `${originalPrompt}\n\n---\nUser's answers to clarifying questions:\n${answerLines}`,
+          { designSystemId: state.selectedDesignSystemId, singleVariant: isSingleDesignVariant(state) }
+        )
+      : buildNewDesignPrompt(`${originalPrompt}\n\n---\nNo clarifying answers were provided.`, {
+          designSystemId: state.selectedDesignSystemId,
+          singleVariant: isSingleDesignVariant(state)
+        })
+
+    // Build pill tags for the user message update
+    const tags = questions
+      .map((q) => {
+        const val = answers[q.id]
+        if (!val || (Array.isArray(val) && val.length === 0)) return null
+        return Array.isArray(val) ? val.slice(0, 2).join("、") : val
+      })
+      .filter((v): v is string => Boolean(v))
+      .slice(0, 4)
+
+    // Update the first user message to show answer tags
+    updateTs(tabId, (prev) => ({
+      messages: prev.messages.map((m, i) => (i === 0 && m.role === "user" ? { ...m, tags } : m)),
+      answers
+    }))
+
+    // Pass originalPrompt as cleanUserMsg so it's recorded in apiHistory after generation
+    startGeneration(
+      enrichedPrompt,
+      tabId,
+      false,
+      state.selectedModelId ?? undefined,
+      originalPrompt
+    )
+  }, [activeTabId, tabStates, updateTs, startGeneration])
+
+  const handleCancel = useCallback(() => {
+    const id = currentSessionIdRef.current
+    if (id)
+      void getDesignSessionClient()
+        .stop(id)
+        .catch((error) => showToast(`停止失败：${String(error)}`))
+  }, [showToast])
+
+  const handleDesignApprovalDecision = useCallback(
+    (decision: DesignApprovalDecision) => {
+      const pendingApproval = tabStates[activeTabId]?.pendingApproval
+      if (!pendingApproval) return
+
+      if (pendingApproval._orchestratorRequestId) {
+        window.api.sandbox.sendApprovalDecision({
+          requestId: pendingApproval._orchestratorRequestId,
+          type: decision,
+          tool_call_id: pendingApproval.tool_call?.id || ""
+        })
+      }
+
+      updateTs(activeTabId, { pendingApproval: null })
+    },
+    [activeTabId, tabStates, updateTs]
+  )
+
+  // ── Slash-command skill picker ────────────────────────────
+  // Triggered when the input value is just "/" optionally followed by a filter word
+  const slashMatch = inputValue.match(/^\/(\S*)$/)
+  const isSlashMode = !!slashMatch
+  const slashQuery = (slashMatch?.[1] ?? "").toLowerCase()
+  const filteredSkills = isSlashMode
+    ? allSkills.filter(
+        (s) =>
+          (s.source !== "template" || isTemplateVisible(s, designSystemKey(selectedDesignSystem))) && (
+          !slashQuery ||
+          s.name.toLowerCase().includes(slashQuery) ||
+          (s.scenario ?? "").toLowerCase().includes(slashQuery) ||
+          (s.mode ?? "").toLowerCase().includes(slashQuery))
+      )
+    : []
+  const filteredSkillGroups = groupByLabel(filteredSkills, (skill) =>
+    skill.source === "template" ? getTemplateModeLabel(skill.mode) : "技能"
+  )
+
+  useEffect(() => {
+    if (isSlashMode) setActiveSkillIndex(0)
+  }, [isSlashMode, slashQuery])
+
+  useEffect(() => {
+    if (!isSlashMode) return
+    void loadAvailableSkills()
+  }, [isSlashMode, loadAvailableSkills])
+
+  useEffect(() => {
+    if (!isSlashMode || filteredSkills.length === 0) {
+      setActiveSkillIndex(0)
+      return
+    }
+    setActiveSkillIndex((index) => Math.min(index, filteredSkills.length - 1))
+  }, [isSlashMode, filteredSkills.length])
+
+  useEffect(() => {
+    if (!isSlashMode) return
+    skillOptionRefs.current[activeSkillIndex]?.scrollIntoView({ block: "nearest" })
+  }, [activeSkillIndex, filteredSkills.length, isSlashMode])
+
+  const handleSkillSelect = useCallback(
+    async (skill: SkillInfo) => {
+      setInputValue("") // clear "/" from input
+      // Optimistically set skill without content first
+      updateTs(activeTabId, { selectedSkill: { ...skill } })
+      // Try to load the SKILL.md content
+      try {
+        const result = await window.api.skills.read(skill.path)
+        if (result.success && result.content) {
+          updateTs(activeTabId, (prev) => ({
+            selectedSkill:
+              prev.selectedSkill?.name === skill.name && prev.selectedSkill?.path === skill.path
+                ? { ...prev.selectedSkill, content: result.content }
+                : prev.selectedSkill
+          }))
+        }
+      } catch {
+        /* skill content optional */
+      }
+    },
+    [activeTabId, updateTs, setInputValue]
+  )
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (isSlashMode) {
+      if (e.key === "Escape") {
+        e.preventDefault()
+        setInputValue("")
+        return
+      }
+      if (e.key === "ArrowDown" && filteredSkills.length > 0) {
+        e.preventDefault()
+        setActiveSkillIndex((index) => (index + 1) % filteredSkills.length)
+        return
+      }
+      if (e.key === "ArrowUp" && filteredSkills.length > 0) {
+        e.preventDefault()
+        setActiveSkillIndex((index) => (index - 1 + filteredSkills.length) % filteredSkills.length)
+        return
+      }
+      if (e.key === "Enter" && filteredSkills.length > 0) {
+        e.preventDefault()
+        handleSkillSelect(filteredSkills[activeSkillIndex] ?? filteredSkills[0])
+        return
+      }
+      return // let other keys type the filter query
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault()
+      handleSend()
+    }
+  }
+
+  const setAnswer = useCallback(
+    (qId: string, value: AnswerValue) => {
+      updateTs(activeTabId, (prev) => ({ answers: { ...prev.answers, [qId]: value } }))
+    },
+    [activeTabId, updateTs]
+  )
+
+  const isGenerating = ts.generationState === "generating"
+  const isAsking = ts.generationState === "asking"
+  const isBlocked = isGenerating || isAsking || ts.generationState === "questions_ready"
+  const canSend = Boolean(inputValue.trim() || ts.attachedImage ||
+    ts.attachedFiles?.some((file) => file.sourceUrl))
+  const showPageTemplate = !hasExistingDesignArtifact(ts) && !ts.draftPreview
+  const pageTemplate = ts.creationSelection?.template
+  const hasPageTemplate =
+    pageTemplate?.mode !== "none" && Boolean(pageTemplate?.html || pageTemplate?.package)
+  const templateDisabled =
+    isBlocked || Boolean(importingSource) || workspaceLoading || sessionOpening ||
+    Boolean(browserConfirmationIdRef.current)
+  const designSystemEditable = canChangeDesignSystem(ts) && !templateDisabled
+  const openSessionDesignSystem = () => setSystemLibrary({
+    mode: designSystemEditable ? "select" : "inspect",
+    id: ts.selectedDesignSystemId,
+    sessionId: currentSessionId ?? undefined
+  })
+  const templatePickerOpen = Boolean(
+    currentSessionId && templatePickerSessionId === currentSessionId &&
+    showPageTemplate && !templateDisabled
+  )
+
+  useEffect(() => {
+    if (!showPageTemplate || templateDisabled || templatePickerSessionId !== currentSessionId) {
+      setTemplatePickerSessionId(null)
+    }
+  }, [showPageTemplate, templateDisabled, templatePickerSessionId, currentSessionId])
+
+  const applyPageTemplate = (template: DesignPageTemplate, expectedSessionId: string | null): void => {
+    const state = tabStatesRef.current[activeTabId]
+    if (
+      !expectedSessionId || currentSessionIdRef.current !== expectedSessionId ||
+      templateDisabled || !canChangePageTemplate(state)
+    ) return
+    updateTs(activeTabId, (previous) => ({
+      creationSelection: {
+        ...(previous.creationSelection ?? {
+          method: "prompt",
+          workspacePath,
+          requirement: {
+            mode: "none", namespaceId: null, pathName: null, requirement: null,
+            implementationDetails: [], path: null
+          },
+          designSystemId: previous.selectedDesignSystemId ?? null
+        }),
+        template
+      },
+      // A failed first run may contain the previous template in its composed retry prompt.
+      retryPrompt: null,
+      retryIsIteration: false,
+      retryCleanMsg: null,
+      retrySkill: null
+    }))
+    setTemplatePickerSessionId(null)
+  }
+
+  const handleLinkModalConfirm = useCallback(async () => {
+    if (importingSource || browserConfirmationIdRef.current) return
+    const url = linkModalText.trim()
+    try {
+      const parsed = new URL(url)
+      if (!["http:", "https:"].includes(parsed.protocol)) return
+    } catch {
+      return
+    }
+    const id = uuid()
+    const expectedSession = currentSessionIdRef.current
+    const source = creationPageOpen || expectedSession === null ? "gallery" : "session"
+    browserConfirmationIdRef.current = id
+    urlImport.reset()
+    setLinkModalOpen(false)
+    const clearConfirmation = () => {
+      if (browserConfirmationIdRef.current !== id) return
+      browserConfirmationIdRef.current = null
+      clearBrowserPageConfirmation(id)
+    }
+    const cancel = () => {
+      if (browserConfirmationIdRef.current !== id) return
+      urlImport.cancel()
+      clearConfirmation()
+      closeResourcePanelOverlay("browser")
+    }
+    let restrictedPurpose: "edit" | "reference" = "edit"
+    const confirm = async (purpose: "edit" | "reference", allowRestrictedPage = false) => {
+      if (browserConfirmationIdRef.current !== id || getBrowserPageConfirmation()?.phase !== "ready") return
+      if (currentSessionIdRef.current !== expectedSession) {
+        cancel()
+        showToast("设计会话已切换，请重新打开网页")
+        return
+      }
+      updateBrowserPageConfirmation(id, {
+        phase: "capturing", message: "正在抓取内置浏览器当前页面…", error: undefined, restricted: false,
+        activeAction: purpose === "edit" ? "primary" : "secondary",
+        busyLabel: purpose === "edit" ? "正在准备编辑…" : "正在添加参考…"
+      })
+      restrictedPurpose = purpose
+      try {
+        const imported = await handleImportUrl(url, source, purpose, allowRestrictedPage)
+        if (browserConfirmationIdRef.current !== id) return
+        if (imported.success) {
+          clearConfirmation()
+          closeResourcePanelOverlay("browser")
+          setLinkModalText("")
+        } else {
+          updateBrowserPageConfirmation(id, {
+            phase: "ready",
+            message: "请在下方完成登录或调整页面，确认后重新抓取。",
+            error: imported.error,
+            restricted: imported.restricted,
+            restrictedLabel: purpose === "edit" ? "仍然基于此页面编辑" : "仍然添加为页面参考"
+          })
+        }
+      } catch (error) {
+        updateBrowserPageConfirmation(id, {
+          phase: "ready",
+          message: "请确认当前页面后重试。",
+          error: error instanceof Error ? error.message : "页面抓取失败"
+        })
+      }
+    }
+    setBrowserPageConfirmation({
+      id,
+      title: "选择当前网页的用途",
+      confirmLabel: "基于此页面编辑",
+      cancelLabel: "取消抓取",
+      secondaryAction: { label: "添加为页面参考", onConfirm: () => void confirm("reference") },
+      phase: "opening",
+      message: "正在打开链接，请稍候…",
+      onConfirm: () => void confirm("edit"),
+      onConfirmRestricted: () => void confirm(restrictedPurpose, true),
+      onCancel: cancel,
+      onEditUrl: () => {
+        clearConfirmation()
+        setLinkModalOpen(true)
+      }
+    })
+    openResourcePanelOverlay("browser")
+    try {
+      const opened = await window.api.design.openImportBrowser(url)
+      updateBrowserPageConfirmation(id, opened.success ? {
+        phase: "ready",
+        message: "进入目标页面后，可先点“录制交互”，操作需要保留的下拉、折叠或弹窗，再抓取。录制限当前页面的点击变化，跳转后需重新录制。"
+      } : {
+        phase: "ready",
+        message: "请在地址栏重新打开目标页面，或修改链接；确认后选择编辑或添加参考。",
+        error: opened.error || "打开内置浏览器失败"
+      })
+    } catch (error) {
+      updateBrowserPageConfirmation(id, {
+        phase: "ready",
+        message: "请在地址栏重新打开目标页面，或修改链接；确认后选择编辑或添加参考。",
+        error: error instanceof Error ? error.message : "打开内置浏览器失败"
+      })
+    }
+  }, [
+    linkModalText,
+    handleImportUrl,
+    creationPageOpen,
+    importingSource,
+    urlImport,
+    showToast
+  ])
+
+  const downloadCurrentDesignHtml = useCallback(
+    (html: string, metadata?: DesignArtifactMetadata | null, fileName?: string) => {
+      downloadHtml(html, metadata, fileName)
+      setExportChoice(null)
+    },
+    []
+  )
+
+  const downloadCurrentDesignPackage = useCallback(
+    async (artifactPath: string, fileName: string) => {
+      if (exportingPackage) return
+      setExportingPackage(true)
+      try {
+        const result = await window.api.design.exportArtifactPackage(
+          artifactPath,
+          workspacePath ?? undefined,
+          {
+            sessionId: currentSessionIdRef.current ?? undefined,
+            suggestedName: fileName,
+            saveDialog: true
+          }
+        )
+        if (result.canceled) return
+        if (!result.success) {
+          showToast(result.error || "导出项目包失败")
+          return
+        }
+        if (result.savedPath) {
+          setExportChoice(null)
+          showToast(`项目包已导出：${result.fileName ?? ""}`)
+          return
+        }
+        if (!result.buffer) {
+          showToast("导出项目包失败")
+          return
+        }
+        downloadBlob(result.buffer, getExportFileName(fileName, "zip"), "application/zip")
+        setExportChoice(null)
+        showToast("项目包已导出")
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "导出项目包失败")
+      } finally {
+        setExportingPackage(false)
+      }
+    },
+    [exportingPackage, showToast, workspacePath]
+  )
+
+  const handleExportDesign = useCallback(
+    async (state: TabState) => {
+      try { await directEditor.flush() } catch (error) { showToast(`编辑尚未保存：${String(error)}`); return }
+      try { await tweakEditor.flush() } catch (error) { showToast(`微调尚未保存：${error instanceof Error ? error.message : String(error)}`); return }
+      const id = currentSessionIdRef.current
+      const saved = id ? getDesignSessionClient().get(id)?.state : undefined
+      const html = getCurrentDesignHtml({ ...state, html: saved?.html ?? state.html, variations: saved?.html ? parseVariations(saved.html) : state.variations, tweaks: saved?.tweaks ?? state.tweaks })
+      if (!html.trim()) return
+      const defaultName =
+        state.artifactMetadata?.title?.trim() || state.sourceInfo?.label?.trim() || "design"
+
+      if (!state.artifactPath) {
+        setExportChoice({
+          html,
+          artifactPath: null,
+          relatedFileCount: 0,
+          includesMetadata: Boolean(state.artifactMetadata),
+          defaultName
+        })
+        return
+      }
+
+      try {
+        const info = await window.api.design.getArtifactPackageInfo(
+          state.artifactPath,
+          workspacePath ?? undefined,
+          id ?? undefined
+        )
+        setExportChoice({
+          html,
+          artifactPath: info.success ? (info.filePath ?? state.artifactPath) : state.artifactPath,
+          relatedFileCount: info.success ? (info.relatedFileCount ?? 0) : 0,
+          includesMetadata: Boolean(state.artifactMetadata),
+          defaultName
+        })
+      } catch {
+        setExportChoice({
+          html,
+          artifactPath: state.artifactPath,
+          relatedFileCount: 0,
+          includesMetadata: Boolean(state.artifactMetadata),
+          defaultName
+        })
+      }
+    },
+    [workspacePath, tweakEditor.flush, showToast, directEditor.flush]
+  )
+
+  // ── Render ─────────────────────────────────────────────────
+
+  // Show gallery when no session is active
+  if (!sessionReady || sessionOpening)
+    return (
+      <div style={{ padding: 32, color: "var(--muted-foreground)" }}>
+        {sessionLoadError ? `设计记录加载失败：${sessionLoadError}` : "正在恢复设计记录…"}
+        {sessionLoadError && sessionReady && <button onClick={backToGallery}>返回我的设计</button>}
+      </div>
+    )
+
+  const closeLinkModal = () => {
+    setLinkModalOpen(false)
+  }
+
+  const systemLibraryDialog = systemLibrary && (
+    <DesignSystemLibraryDialog
+      systems={designSystems}
+      mode={systemLibrary.mode}
+      initialId={systemLibrary.id}
+      modelId={systemLibrary.sessionId ? ts.selectedModelId : undefined}
+      onChanged={async () => {
+        await loadDesignSystems()
+        setCatalogRevision((prev) => prev + 1)
+      }}
+      onBrowseMarket={() => {
+        setSystemLibrary(null)
+        setMarketOverlay({ open: true, initialSystemId: null })
+      }}
+      onSelect={(system) => {
+        if (systemLibrary.mode !== "select") return
+        if (system) setDesignSystems(previous => previous.some(item => item.id === system.id) ? previous : [...previous, system])
+        if (!systemLibrary.sessionId) {
+          setCreateDesignSystemId(system?.id ?? null)
+          return
+        }
+        const state = tabStatesRef.current[activeTabId]
+        const systemId = system?.id ?? null
+        if (
+          currentSessionIdRef.current !== systemLibrary.sessionId ||
+          !canChangeDesignSystem(state) || templateDisabled ||
+          state.selectedDesignSystemId === systemId
+        ) return
+        updateTs(activeTabId, {
+          selectedDesignSystemId: systemId,
+          creationSelection: state.creationSelection ? {
+            ...state.creationSelection,
+            designSystemId: systemId,
+            template: { mode: "none", name: null, html: null, path: null }
+          } : null
+        }, {
+          designSystemId: systemId,
+          designSystemName: system?.name ?? null,
+          designSystemCategory: system?.category ?? null
+        })
+      }}
+      onClose={() => setSystemLibrary(null)}
+    />
+  )
+
+  const importPackageModal = (
+    <ImportPackageEntryModal
+      open={Boolean(pendingPackageImport)}
+      stage={pendingPackageImport?.stage ?? null}
+      confirming={committingPackageImport}
+      onConfirm={(entryPath) => {
+        if (!pendingPackageImport?.stage.stageId) return
+        void finalizePackageCommit(
+          pendingPackageImport.stage.stageId,
+          entryPath,
+          pendingPackageImport.source,
+          pendingPackageImport.designSystemId
+        ).catch((err) => {
+          showToast(err instanceof Error ? err.message : "导入项目包失败")
+        })
+      }}
+      onClose={cancelPendingPackageImport}
+    />
+  )
+
+  const marketOverlayDialog = (
+    <DesignMarketOverlay
+      open={marketOverlay.open}
+      initialSystemId={marketOverlay.initialSystemId}
+      selectedLocalSystemId={
+        creationPageOpen
+          ? createDesignSystemId
+          : currentSessionId
+            ? ts.selectedDesignSystemId
+            : null
+      }
+      onClose={() => {
+        setMarketOverlay({ open: false })
+        refreshMarketAssets()
+      }}
+      onAssetsChanged={refreshMarketAssets}
+    />
+  )
+
+  if (creationPageOpen) {
+    return (
+      <>
+        <DesignCreationPage
+          onBack={() => setCreationPageOpen(false)}
+          workspacePath={workspacePath}
+          workspaceLoading={workspaceLoading}
+          onSelectWorkspace={() => void handleSelectWorkspace()}
+          designSystemGroups={designSystemGroups}
+          selectedDesignSystemId={createDesignSystemId}
+          onDesignSystemChange={setCreateDesignSystemId}
+          onOpenSystemLibrary={(mode) => setSystemLibrary({ mode, id: createDesignSystemId })}
+          onBrowseMarket={(systemId) =>
+            setMarketOverlay({ open: true, initialSystemId: systemId ?? null })
+          }
+          catalogRevision={catalogRevision}
+          importingSource={importingSource}
+          onEnterDesign={(selection) => {
+            createSession(undefined, {
+              designSystemId: selection.designSystemId,
+              creationSelection: selection
+            })
+            setCreationPageOpen(false)
+          }}
+          onImportUrl={() => void openImportUrlModal()}
+          onImportHtml={() => void handleImportHtmlFile("gallery")}
+          onImportPrototypeZip={() => void handleImportPrototypeZip("gallery")}
+        />
+        {systemLibraryDialog}
+        {marketOverlayDialog}
+        <ImportUrlModal
+          open={linkModalOpen}
+          url={linkModalText}
+          loading={importingSource === "url"}
+          onUrlChange={setLinkModalText}
+          onConfirm={() => void handleLinkModalConfirm()}
+          onClose={closeLinkModal}
+        />
+        {importPackageModal}
+        {toast && (
+          <div
+            role="status"
+            className="fixed bottom-20 left-1/2 z-50 max-w-[90vw] -translate-x-1/2 rounded-lg bg-foreground px-4 py-2 text-sm text-background shadow-lg"
+          >
+            {toast.msg}
+          </div>
+        )}
+      </>
+    )
+  }
+
+  if (currentSessionId === null) {
+    return (
+      <>
+        <DesignGallery
+          sessionIndex={sessionIndex}
+          onOpen={openSession}
+          onNew={() => setCreationPageOpen(true)}
+          onManageSystems={() => setSystemLibrary({ mode: "manage" })}
+          onBrowseMarket={() => setMarketOverlay({ open: true, initialSystemId: null })}
+          onDelete={deleteSession}
+          workspacePath={workspacePath}
+          workspaceLoading={workspaceLoading}
+          onSelectWorkspace={() => {
+            void handleSelectWorkspace()
+          }}
+        />
+        {systemLibraryDialog}
+        {marketOverlayDialog}
+        <ImportUrlModal
+          open={linkModalOpen}
+          url={linkModalText}
+          loading={importingSource === "url"}
+          onUrlChange={setLinkModalText}
+          onConfirm={() => {
+            void handleLinkModalConfirm()
+          }}
+          onClose={closeLinkModal}
+        />
+        {importPackageModal}
+        {toast && (
+          <div
+            style={{
+              position: "fixed",
+              bottom: 120,
+              left: "50%",
+              transform: "translateX(-50%)",
+              background: "rgba(30,30,30,0.92)",
+              color: "#fff",
+              fontSize: 13,
+              fontWeight: 500,
+              padding: "9px 18px",
+              borderRadius: 20,
+              zIndex: 99999,
+              pointerEvents: "none",
+              whiteSpace: "nowrap",
+              boxShadow: "0 4px 20px rgba(0,0,0,0.3)",
+              border: "1px solid rgba(255,255,255,0.08)"
+            }}
+          >
+            {toast.msg}
+          </div>
+        )}
+      </>
+    )
+  }
+
+  return (
+    <div style={S.root}>
+      {systemLibraryDialog}
+      {marketOverlayDialog}
+      {templatePickerOpen && (
+        <DesignTemplateDialog
+          key={templatePickerSessionId}
+          initial={pageTemplate}
+          currentSystem={selectedDesignSystem}
+          systems={designSystems}
+          catalogRevision={catalogRevision}
+          onConfirm={(template) => applyPageTemplate(template, templatePickerSessionId)}
+          onClose={() => setTemplatePickerSessionId(null)}
+          onRestoreFocus={() => composerRef.current?.focus()}
+          onBrowseMarket={(systemId) =>
+            setMarketOverlay({ open: true, initialSystemId: systemId ?? null })
+          }
+        />
+      )}
+      {/* Code & Link modals — rendered at root so they overlay everything */}
+      {codeModalOpen && (
+        <CodeModal
+          initialFiles={ts.codeContext ?? []}
+          onConfirm={(files) => {
+            updateTs(activeTabId, { codeContext: files.length > 0 ? files : null })
+            setCodeModalOpen(false)
+          }}
+          onClose={() => setCodeModalOpen(false)}
+        />
+      )}
+      <ImportUrlModal
+        open={linkModalOpen}
+        url={linkModalText}
+        loading={importingSource === "url"}
+        onUrlChange={setLinkModalText}
+        onConfirm={() => {
+          void handleLinkModalConfirm()
+        }}
+        onClose={closeLinkModal}
+      />
+      {importPackageModal}
+      <ExportDesignModal
+        key={
+          exportChoice
+            ? `${exportChoice.artifactPath ?? "html"}:${exportChoice.defaultName}:${exportChoice.html.length}`
+            : "closed"
+        }
+        open={Boolean(exportChoice)}
+        defaultName={exportChoice?.defaultName ?? "design"}
+        relatedFileCount={exportChoice?.relatedFileCount ?? 0}
+        includesMetadata={exportChoice?.includesMetadata ?? false}
+        packageAvailable={Boolean(exportChoice?.artifactPath)}
+        exportingPackage={exportingPackage}
+        onExport={(format, name) => {
+          if (!exportChoice) return
+          if (format === "package" && exportChoice.artifactPath) {
+            void downloadCurrentDesignPackage(exportChoice.artifactPath, name)
+            return
+          }
+          downloadCurrentDesignHtml(exportChoice.html, ts.artifactMetadata, name)
+        }}
+        onClose={() => {
+          if (!exportingPackage) setExportChoice(null)
+        }}
+      />
+      <CustomModelDialog
+        open={modelDialogOpen}
+        selectedModelId={modelDialogSelectedId}
+        showRoutingTier={false}
+        onModelSaved={(modelId) => {
+          const normalized = normalizeDesignModelId(modelId)
+          updateTs(activeTabId, { selectedModelId: normalized })
+          try {
+            if (normalized) localStorage.setItem(DESIGN_LAST_MODEL_KEY, normalized)
+          } catch {
+            // Ignore storage errors; the selection still applies to this session.
+          }
+        }}
+        onOpenChange={(open) => {
+          setModelDialogOpen(open)
+          if (!open) {
+            setModelDialogSelectedId(undefined)
+            void loadDesignModels()
+            void loadModels()
+            void loadProviders()
+          }
+        }}
+      />
+
+      {/* Toast notification */}
+      {toast && (
+        <div
+          style={{
+            position: "fixed",
+            bottom: 120,
+            left: "50%",
+            transform: "translateX(-50%)",
+            background: "rgba(30,30,30,0.92)",
+            color: "#fff",
+            fontSize: 13,
+            fontWeight: 500,
+            padding: "9px 18px",
+            borderRadius: 20,
+            zIndex: 99999,
+            pointerEvents: "none",
+            whiteSpace: "nowrap",
+            boxShadow: "0 4px 20px rgba(0,0,0,0.3)",
+            border: "1px solid rgba(255,255,255,0.08)"
+          }}
+        >
+          {toast.msg}
+        </div>
+      )}
+
+      {/* Title Bar */}
+      <div style={S.titleBar}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <button
+            type="button"
+            onClick={backToGallery}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              padding: "4px 10px 4px 6px",
+              background: "none",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              cursor: "pointer",
+              fontSize: 12,
+              fontWeight: 500,
+              color: "var(--muted-foreground)",
+              fontFamily: "inherit",
+              lineHeight: 1
+            }}
+            title="返回历史记录"
+          >
+            ← 我的设计
+          </button>
+          <div style={S.logo}>✦</div>
+          <span style={S.titleText}>design</span>
+          {ts.sourceInfo && (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                padding: "3px 8px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 700,
+                color: "var(--status-warning)",
+                background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
+              }}
+            >
+              {getSessionKindLabel(ts.sourceInfo.kind)}
+            </span>
+          )}
+        </div>
+        <div style={S.titleActions}>
+          {(selectedDesignSystem || designSystemEditable) && (
+            <button
+              type="button"
+              aria-label={designSystemEditable
+                ? `更换设计风格：${selectedDesignSystem?.name || "未选择"}`
+                : `查看设计系统：${selectedDesignSystem?.name}`}
+              onClick={openSessionDesignSystem}
+              title={designSystemEditable ? "更换设计风格后将清除已选页面模板" : `设计系统: ${selectedDesignSystem?.path}`}
+              style={{
+                maxWidth: 210,
+                height: 30,
+                padding: "0 10px",
+                border: "1px solid color-mix(in srgb, var(--status-nominal) 35%, var(--border))",
+                borderRadius: 8,
+                background: "color-mix(in srgb, var(--status-nominal) 12%, var(--background-elevated))",
+                color: "var(--status-nominal)",
+                fontSize: 12,
+                fontWeight: 700,
+                fontFamily: "inherit",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis"
+              }}
+            >
+              <span style={{ flexShrink: 0 }}>▦</span>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                {selectedDesignSystem?.name || "选择设计风格"}{selectedDesignSystem?.ownership === "user" ? ` · v${selectedDesignSystem.version || 1}` : ""}
+              </span>
+              {designSystemEditable && <ChevronDown size={12} />}
+            </button>
+          )}
+          <button
+            onClick={handleSelectWorkspace}
+            disabled={workspaceLoading || isGenerating}
+            style={{
+              ...S.workspaceBtn,
+              opacity: workspaceLoading ? 0.65 : 1,
+              cursor: workspaceLoading || isGenerating ? "default" : "pointer",
+              color: workspacePath ? "var(--foreground)" : "var(--status-warning)",
+              borderColor: workspacePath ? "var(--border)" : "var(--status-warning)",
+              background: workspacePath ? "var(--background-elevated)" : "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))"
+            }}
+            title={
+              workspacePath
+                ? `工作目录: ${workspacePath}（点击切换）`
+                : "选择工作目录（用于保存设计产物）"
+            }
+          >
+            <span style={S.workspaceIcon}>📁</span>
+            <span style={S.workspaceText}>
+              {workspaceLoading
+                ? "选择中..."
+                : workspacePath
+                  ? getPathName(workspacePath)
+                  : "选择工作目录"}
+            </span>
+          </button>
+          <button
+            type="button"
+            style={{
+              ...S.shareBtn,
+              cursor: ts.html ? "pointer" : "default",
+              opacity: ts.html ? 1 : 0.5
+            }}
+            onClick={() => {
+              void handleExportDesign(ts)
+            }}
+            disabled={!ts.html}
+            title={ts.html ? "导出设计" : "生成设计后即可导出"}
+          >
+            Share
+          </button>
+        </div>
+      </div>
+
+      {requirementEntry ? (
+        <RequirementDesignContextBar
+          entry={requirementEntry}
+          html={getCurrentDesignHtml(getDesignSessionClient().get(currentSessionId)?.state ?? ts)}
+          htmlId={currentSessionId}
+          artifactPath={ts.artifactPath}
+          artifactMetadata={ts.artifactMetadata as Record<string, unknown> | null}
+          disabledReason={
+            !requirementEntry.bindingReady || requirementEntry.htmlId !== currentSessionId
+              ? "需求关联正在初始化，请稍候"
+              : isGenerating
+                ? "设计正在生成中，完成后才能同步到需求"
+                : !getCurrentDesignHtml(getDesignSessionClient().get(currentSessionId)?.state ?? ts).trim()
+                  ? "当前设计会话尚未生成可同步的原型 HTML，暂时无法同步到关联需求"
+                  : undefined
+          }
+          onEntryChange={setRequirementEntry}
+          onOpenSession={openSession}
+          sessions={sessionIndex}
+          showToast={showToast}
+        />
+      ) : null}
+
+      <DesignWorkspaceLayout showPreview={showCanvasPanel}>
+        {/* ── Left Chat Panel ── */}
+        <div className="design-conversation" data-welcome={isWelcome}>
+          {/* Chat Body */}
+          <div className="design-conversation-body" style={{ ...S.chatBody, flex: isWelcome ? "0 0 auto" : 1 }}>
+            {questionsInConversation ? (
+              <QuestionsPanel
+                questions={ts.questions}
+                answers={ts.answers}
+                isLoading={isAsking}
+                onAnswer={setAnswer}
+                onContinue={handleContinue}
+                onSkip={handleContinue}
+              />
+            ) : isWelcome ? (
+              <EmptyState />
+            ) : (
+              <div ref={messageListRef} className="design-conversation-messages" style={S.messageList}>
+                {ts.messages.map((msg, i) => (
+                  <MessageBubble key={msg.id ?? i} message={msg} hasLiveOutput={Boolean(msg.isStreaming && ts.liveOutput)} />
+                ))}
+                {isAsking && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 0",
+                      color: "var(--muted-foreground)",
+                      fontSize: 13
+                    }}
+                  >
+                    <PulsingDot />
+                    <span>正在生成问题…</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Hidden file input — images only (screenshot) */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            onChange={handleFileSelect}
+            style={{ display: "none" }}
+          />
+
+          {/* Bottom Input */}
+          <div className="design-composer-area">
+            {(isGenerating || isAsking) && ts.liveOutput && <DesignLiveOutput output={ts.liveOutput} questionCount={isAsking ? ts.questions.length : undefined} />}
+            {/* Skill picker popup — shown when input is "/" + optional filter text */}
+            {isSlashMode && filteredSkills.length > 0 && (
+              <div
+                style={{
+                  position: "absolute",
+                  bottom: "calc(100% + 4px)",
+                  left: 12,
+                  right: 12,
+                  background: "var(--background-elevated)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 10,
+                  boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
+                  maxHeight: 220,
+                  overflowY: "auto",
+                  zIndex: 200
+                }}
+              >
+                <div
+                  style={{
+                    padding: "6px 8px 4px",
+                    fontSize: 11,
+                    color: "var(--muted-foreground)",
+                    fontWeight: 500,
+                    borderBottom: "1px solid var(--border)"
+                  }}
+                >
+                  ▣ 场景模板 / 技能 — ↑↓ 选择，↵ 确认，Esc 取消
+                </div>
+                {filteredSkillGroups.map((group) => (
+                  <div key={group.label}>
+                    <div
+                      style={{
+                        padding: "7px 12px 4px",
+                        fontSize: 10,
+                        fontWeight: 800,
+                        color: "var(--muted-foreground)",
+                        textTransform: "uppercase",
+                        letterSpacing: 0,
+                        background: "var(--background-secondary)",
+                        borderBottom: "1px solid var(--border)"
+                      }}
+                    >
+                      {group.label}
+                    </div>
+                    {group.items.map((skill) => {
+                      const i = filteredSkills.indexOf(skill)
+                      const isActive = i === activeSkillIndex
+                      return (
+                        <div
+                          key={`${skill.source ?? "skill"}:${skill.path}`}
+                          ref={(node) => {
+                            skillOptionRefs.current[i] = node
+                          }}
+                          onClick={() => handleSkillSelect(skill)}
+                          onMouseEnter={() => setActiveSkillIndex(i)}
+                          style={{
+                            padding: "8px 12px",
+                            cursor: "pointer",
+                            background: isActive ? "var(--background-interactive)" : "transparent",
+                            borderBottom:
+                              i < filteredSkills.length - 1 ? "1px solid var(--border)" : "none",
+                            transition: "background 0.1s"
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ fontSize: 14 }}>
+                              {skill.source === "template" ? "▣" : "⚡"}
+                            </span>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--foreground)" }}>
+                              {skill.name}
+                            </span>
+                            {skill.source === "template" && (
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 700,
+                                  color: "var(--status-warning)",
+                                  background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                                  border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))",
+                                  borderRadius: 999,
+                                  padding: "1px 6px"
+                                }}
+                              >
+                                {getTemplateModeLabel(skill.mode)}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--muted-foreground)",
+                              marginTop: 2,
+                              marginLeft: 20,
+                              lineHeight: 1.4
+                            }}
+                          >
+                            {skill.description.slice(0, 80)}
+                            {skill.description.length > 80 ? "…" : ""}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
+            {isSlashMode && filteredSkills.length === 0 && slashQuery && (
+              <div
+                style={{
+                  position: "absolute",
+                  bottom: "calc(100% + 4px)",
+                  left: 12,
+                  right: 12,
+                  background: "var(--background-elevated)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 10,
+                  boxShadow: "0 4px 16px rgba(0,0,0,0.10)",
+                  padding: "10px 14px",
+                  fontSize: 12,
+                  color: "var(--muted-foreground)",
+                  zIndex: 200
+                }}
+              >
+                无匹配技能 — 输入 / 不加文字可查看全部
+              </div>
+            )}
+            <div className="design-composer-box">
+              {/* Screenshot preview strip */}
+              {ts.attachedImage && (
+                <div
+                  style={{ padding: "8px 12px 0", display: "flex", alignItems: "center", gap: 8 }}
+                >
+                  <div style={{ position: "relative", display: "inline-block" }}>
+                    <img
+                      src={ts.attachedImage.previewUrl}
+                      style={{
+                        height: 60,
+                        maxWidth: 120,
+                        borderRadius: 8,
+                        objectFit: "cover",
+                        border: "1px solid var(--border)",
+                        display: "block"
+                      }}
+                      alt="截图预览"
+                    />
+                    <button
+                      onClick={() => updateTs(activeTabId, { attachedImage: null })}
+                      style={{
+                        position: "absolute",
+                        top: -6,
+                        right: -6,
+                        width: 18,
+                        height: 18,
+                        borderRadius: "50%",
+                        background: "var(--foreground)",
+                        border: "none",
+                        color: "#fff",
+                        fontSize: 11,
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        lineHeight: 1,
+                        fontFamily: "inherit"
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>截图已附加</span>
+                </div>
+              )}
+              {/* Context pills row — skill / code / attached files */}
+              {(selectedDesignSystem ||
+                (showPageTemplate && hasPageTemplate) ||
+                ts.selectedSkill ||
+                ts.codeContext ||
+                (ts.attachedFiles && ts.attachedFiles.length > 0)) && (
+                <div style={{ padding: "8px 12px 0", display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {showPageTemplate && hasPageTemplate && (
+                    <div
+                      role="group"
+                      aria-label="页面模板"
+                      className="inline-flex max-w-full items-center rounded-md border border-primary/25 bg-primary/5 text-xs text-foreground"
+                    >
+                      <button
+                        type="button"
+                        aria-label={`更换页面模板：${pageTemplate?.name || "已关联模板"}`}
+                        disabled={templateDisabled}
+                        onClick={() => setTemplatePickerSessionId(currentSessionId)}
+                        className="flex min-w-0 items-center gap-1.5 rounded-l-md px-2 py-1.5 hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        <LayoutTemplate size={13} className="shrink-0 text-primary" />
+                        <span className="shrink-0 text-muted-foreground">页面模板 ·</span>
+                        <span className="max-w-40 truncate">{pageTemplate?.name || "已关联模板"}</span>
+                        <ChevronDown size={12} className="shrink-0" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="移除页面模板"
+                        title="移除页面模板"
+                        disabled={templateDisabled}
+                        onClick={() => applyPageTemplate(
+                          { mode: "none", name: null, html: null, path: null }, currentSessionId
+                        )}
+                        className="shrink-0 rounded-r-md p-1.5 text-muted-foreground hover:bg-primary/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+                  {selectedDesignSystem && (
+                    <ContextPill
+                      icon="▦"
+                      label={selectedDesignSystem.name}
+                      badge="DESIGN.md"
+                      color={{ bg: "color-mix(in srgb, var(--status-nominal) 12%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-nominal) 35%, var(--border))", text: "var(--status-nominal)", dot: "#4b9b7a" }}
+                      onClick={openSessionDesignSystem}
+                    />
+                  )}
+                  {ts.selectedSkill && (
+                    <ContextPill
+                      icon={ts.selectedSkill.source === "template" ? "▣" : "⚡"}
+                      label={ts.selectedSkill.name}
+                      badge={
+                        ts.selectedSkill.source === "template"
+                          ? "模板"
+                          : ts.selectedSkill.content
+                            ? "已加载"
+                            : undefined
+                      }
+                      color={{ bg: "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-info) 35%, var(--border))", text: "var(--status-info)", dot: "var(--status-info)" }}
+                      onRemove={() => updateTs(activeTabId, { selectedSkill: null })}
+                    />
+                  )}
+                  {ts.codeContext && ts.codeContext.length > 0 && (
+                    <ContextPill
+                      icon="🗂️"
+                      label={
+                        ts.codeContext.length === 1
+                          ? ts.codeContext[0].filename || "代码"
+                          : `${ts.codeContext.length} 个文件`
+                      }
+                      badge={
+                        ts.codeContext.length === 1
+                          ? `${ts.codeContext[0].content.split("\n").length} 行`
+                          : undefined
+                      }
+                      color={{ bg: "color-mix(in srgb, var(--status-nominal) 10%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-nominal) 35%, var(--border))", text: "var(--status-nominal)", dot: "var(--status-nominal)" }}
+                      onRemove={() => updateTs(activeTabId, { codeContext: null })}
+                      onClick={() => setCodeModalOpen(true)}
+                    />
+                  )}
+                  {ts.attachedFiles &&
+                    ts.attachedFiles.map((f, idx) => (
+                      <ContextPill
+                        key={f.filePath}
+                        icon={f.sourceUrl ? "🌐" : "📄"}
+                        title={f.sourceUrl}
+                        label={
+                          (f.filename.length > 28
+                            ? f.filename.slice(0, 25) +
+                              "…" +
+                              f.filename.slice(f.filename.lastIndexOf("."))
+                            : f.filename) + (f.truncated ? " ⚠️" : "")
+                        }
+                        badge={f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`}
+                        color={{
+                          bg: "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))",
+                          border: "color-mix(in srgb, var(--status-info) 35%, var(--border))",
+                          text: "var(--status-info)",
+                          dot: "var(--status-info)"
+                        }}
+                        onRemove={() =>
+                          updateTs(activeTabId, (prev) => {
+                            const remaining = (prev.attachedFiles ?? []).filter((_, i) => i !== idx)
+                            return { attachedFiles: remaining.length > 0 ? remaining : null }
+                          })
+                        }
+                      />
+                    ))}
+                  {ts.attachedFiles && ts.attachedFiles.length > 0 && (
+                    <span style={{ fontSize: 11, color: "var(--muted-foreground)", alignSelf: "center" }}>
+                      {ts.attachedFiles.length}/{DESIGN_MAX_ATTACHMENTS_DISPLAY} 个文件
+                    </span>
+                  )}
+                </div>
+              )}
+              {ts.pendingApproval && (
+                <DesignApprovalBar
+                  approval={ts.pendingApproval}
+                  onDecision={handleDesignApprovalDecision}
+                />
+              )}
+              <textarea
+                ref={composerRef}
+                defaultValue={inputValue}
+                spellCheck={false}
+                onChange={(e) => setInputValue(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={
+                  ts.attachedImage
+                    ? "补充说明，如「还原这个页面」或「修改颜色为蓝色」…（可选）"
+                    : ts.draftPreview?.html.trim()
+                      ? "补充修改要求，或点击继续生成…"
+                      : hasPreviewContent || ts.retryPrompt
+                        ? "描述需要调整的地方… (输入 / 选择技能)"
+                        : "描述你想创建的页面，或输入 / 选择技能…"
+                }
+                rows={isWelcome ? 3 : 2}
+                style={{ ...S.textarea, minHeight: isWelcome ? 96 : 48,
+                  fontSize: isWelcome ? 16 : 14, color: "var(--foreground)" }}
+                disabled={isBlocked}
+              />
+              <div style={S.inputToolbar}>
+                <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                  <DesignAttachmentMenu
+                    attachmentLoading={attachmentLoading}
+                    importDisabled={Boolean(importingSource) || isBlocked}
+                    showContextActions={ts.messages.length > 0}
+                    onAssociateTemplate={
+                      showPageTemplate && !hasPageTemplate && !isWelcome
+                        ? () => setTemplatePickerSessionId(currentSessionId) : undefined
+                    }
+                    templateDisabled={templateDisabled}
+                    onUploadFile={() => void handleDocAttach()}
+                    onUploadScreenshot={() => fileInputRef.current?.click()}
+                    onImportPrototypeZip={() => void handleImportPrototypeZip("session")}
+                    onImportUrl={() => void openImportUrlModal()}
+                    onImportHtml={() => void handleImportHtmlFile("session")}
+                    onAttachCode={() => setCodeModalOpen(true)}
+                  />
+                  <ModelSelector
+                    models={availableModels}
+                    selectedId={ts.selectedModelId}
+                    onChange={(id) => {
+                      const modelId = normalizeDesignModelId(id)
+                      updateTs(activeTabId, { selectedModelId: modelId })
+                      try {
+                        if (modelId) localStorage.setItem(DESIGN_LAST_MODEL_KEY, modelId)
+                      } catch {
+                        // Ignore storage errors; the selection still applies to this session.
+                      }
+                    }}
+                    onEdit={(id) => {
+                      setModelDialogSelectedId(id ?? ts.selectedModelId ?? undefined)
+                      setModelDialogOpen(true)
+                    }}
+                    onAdd={() => {
+                      setModelDialogSelectedId(undefined)
+                      setModelDialogOpen(true)
+                    }}
+                  />
+                </div>
+                {isGenerating || isAsking ? (
+                  <button onClick={handleCancel} style={S.cancelBtn}>
+                    ■ 停止
+                  </button>
+                ) : (["error", "interrupted", "cancelled"].includes(ts.generationState)) &&
+                  ts.retryPrompt ? (
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      onClick={handleRetry}
+                      style={{
+                        ...S.cancelBtn,
+                        background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                        color: "var(--status-warning)",
+                        border: "1px solid var(--status-warning)"
+                      }}
+                    >
+                      {ts.draftPreview?.html.trim() ? "继续生成" : "🔄 重试"}
+                    </button>
+                    <button
+                      onClick={handleSend}
+                      disabled={!canSend}
+                      style={{
+                        ...S.sendBtn,
+                        background: canSend ? "var(--primary)" : "color-mix(in srgb, var(--primary) 35%, var(--background-elevated))",
+                        cursor: canSend ? "pointer" : "default"
+                      }}
+                    >
+                      ▶ 发送
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={handleSend}
+                    disabled={!canSend || isBlocked}
+                    style={{
+                      ...S.sendBtn,
+                      background:
+                        canSend && !isBlocked
+                          ? "var(--primary)"
+                          : "color-mix(in srgb, var(--primary) 35%, var(--background-elevated))",
+                      cursor:
+                        canSend && !isBlocked
+                          ? "pointer"
+                          : "default"
+                    }}
+                  >
+                    ▶ 发送
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+          {isWelcome && (
+            <DesignStartActions
+              onSelectTemplate={() => setTemplatePickerSessionId(currentSessionId)}
+              templateSelected={hasPageTemplate}
+              templateDisabled={templateDisabled}
+              onAttachCode={() => setCodeModalOpen(true)}
+              onImportUrl={() => void openImportUrlModal()}
+              onImportHtml={() => void handleImportHtmlFile("session")}
+            />
+          )}
+        </div>
+
+        {/* ── Right Canvas Panel ── */}
+        <div style={S.rightPanel}>
+          {/* Canvas Tab Bar */}
+          <div style={{ ...S.canvasBar, overflowX: "auto" }}>
+            <button
+              style={S.navBtn}
+              title="重新加载预览"
+              onClick={() => {
+                if (ts.artifactPackage) {
+                  void directEditor.flush().then(() => {
+                    if (currentSessionIdRef.current !== currentSessionId) return
+                    if (visibleDraft) setDraftTicketNonce((n) => n + 1)
+                    else setAssetTicketNonce((n) => n + 1)
+                  }).catch((error) => showToast(`编辑尚未保存：${String(error)}`))
+                  return
+                }
+                // Force the iframe back to the design HTML even if it navigated away.
+                // Strategy: directly set srcdoc on the DOM element, then bump reloadKey
+                // so React also remounts it cleanly on next render.
+                const iframe = iframeRef.current
+                const state = tabStates[activeTabId]
+                if (iframe && state) {
+                  const displayHtml = state.activeVariationId
+                    ? (state.variations.find((v) => v.id === state.activeVariationId)?.html ??
+                      state.html)
+                    : state.html
+                  if (displayHtml) {
+                    iframe.srcdoc = displayHtml
+                  }
+                }
+                updateTs(activeTabId, (prev) => ({ reloadKey: prev.reloadKey + 1 }))
+              }}
+            >
+              ↻
+            </button>
+
+            {/* Right panel tabs */}
+            <div style={{ display: "flex", gap: 0, marginLeft: 8 }}>
+              <RightTabBtn
+                label={
+                  ts.activeVariationId && ts.variations.length > 0
+                    ? (ts.variations.find((v) => v.id === ts.activeVariationId)?.label ?? "设计")
+                    : "设计"
+                }
+                active={ts.rightTab === "design"}
+                onClick={() => updateTs(activeTabId, { rightTab: "design" })}
+              />
+              {(ts.generationState === "asking" || ts.generationState === "questions_ready") && (
+                <RightTabBtn
+                  label="问题"
+                  active={ts.rightTab === "questions"}
+                  onClick={() => updateTs(activeTabId, { rightTab: "questions" })}
+                  closable
+                />
+              )}
+            </div>
+
+            <div style={{ flex: 1 }} />
+
+            {/* Top-bar tools — tweaks toggle + mode buttons + zoom + export */}
+            {visibleHtml && ts.rightTab === "design" && (
+              <div style={S.tweaksBar}>
+                <TweaksBtn
+                  label="预览"
+                  icon={<span aria-hidden="true">▷</span>}
+                  active={activeMode === null}
+                  onClick={() => setActiveMode(null)}
+                />
+                {!visibleDraft && !isGenerating && <TweaksBtn label="编辑" icon={<EditIcon active={activeMode === "edit"} />}
+                  active={activeMode === "edit"} onClick={() => setActiveMode(activeMode === "edit" ? null : "edit")} />}
+                {!visibleDraft && !isGenerating && window.api.design.sessions.inspectEditable && <TweaksBtn label="移动" icon={<Move size={13} />}
+                  active={activeMode === "move"} onClick={() => setActiveMode(activeMode === "move" ? null : "move")} />}
+                {(activeMode === "edit" || activeMode === "move") && <span style={{ fontSize: 11, color: "var(--muted-foreground)", whiteSpace: "nowrap" }}>
+                  {directEditor.status || (activeMode === "move" ? "拖到区块之间排序 · Esc 取消" : "单击选中 · 双击改文字 · Delete 删除")}
+                </span>}
+                <div style={S.tweaksDivider} />
+                {/* Tweaks toggle */}
+                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                  <span
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 500,
+                      color: tweaksOn ? "var(--foreground)" : "var(--muted-foreground)"
+                    }}
+                  >
+                    微调
+                  </span>
+                  <button
+                    onClick={() => {
+                      setTweaksOn((v) => !v)
+                      setActiveMode(null)
+                    }}
+                    style={{ ...S.toggleTrack, background: tweaksOn ? "var(--foreground)" : "var(--border)" }}
+                    title={tweaksOn ? "关闭微调" : "开启微调"}
+                  >
+                    <span
+                      style={{
+                        ...S.toggleThumb,
+                        transform: tweaksOn ? "translateX(14px)" : "translateX(0)"
+                      }}
+                    />
+                  </button>
+                </div>
+
+                {tweaksOn && !visibleDraft && !isGenerating && (
+                  <>
+                    <div style={S.tweaksDivider} />
+                    <TweaksBtn
+                      label="注释"
+                      icon={<CommentIcon active={activeMode === "comment"} />}
+                      active={activeMode === "comment"}
+                      onClick={() => setActiveMode(activeMode === "comment" ? null : "comment")}
+                    />
+                    <TweaksBtn
+                      label="绘制"
+                      icon={<DrawIcon active={activeMode === "draw"} />}
+                      active={activeMode === "draw"}
+                      onClick={() => setActiveMode(activeMode === "draw" ? null : "draw")}
+                    />
+                  </>
+                )}
+
+                <div style={S.tweaksDivider} />
+                {(ts.canUndoPatch || ts.canRedoPatch) && <>
+                  <div role="group" aria-label="修改历史" style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      style={S.historyBtn}
+                      className="bg-transparent transition-colors enabled:hover:bg-black/5 disabled:cursor-default disabled:opacity-30"
+                      disabled={!ts.canUndoPatch || isGenerating}
+                      title="撤销局部修改"
+                      aria-label="撤销"
+                      onClick={() => {
+                        const id = currentSessionIdRef.current
+                        if (id) void directEditor.flush().then(() => getDesignSessionClient().patchHistory(id, "undo")).catch((error) => showToast(String(error)))
+                      }}
+                    ><Undo2 size={16} strokeWidth={1.8} aria-hidden="true" /></button>
+                    <button
+                      type="button"
+                      style={S.historyBtn}
+                      className="bg-transparent transition-colors enabled:hover:bg-black/5 disabled:cursor-default disabled:opacity-30"
+                      disabled={!ts.canRedoPatch || isGenerating}
+                      title="重做局部修改"
+                      aria-label="重做"
+                      onClick={() => {
+                        const id = currentSessionIdRef.current
+                        if (id) void directEditor.flush().then(() => getDesignSessionClient().patchHistory(id, "redo")).catch((error) => showToast(String(error)))
+                      }}
+                    ><Redo2 size={16} strokeWidth={1.8} aria-hidden="true" /></button>
+                  </div>
+                  <div style={S.tweaksDivider} />
+                </>}
+                <TweaksBtn label={`注释历史${ts.annotationHistory?.length ? ` (${ts.annotationHistory.length})` : ""}`}
+                  icon={<CommentIcon active={false} />}
+                  active={annotationHistorySession === currentSessionId}
+                  onClick={() => setAnnotationHistorySession(currentSessionId)} />
+                <div style={S.tweaksDivider} />
+                {/* Zoom */}
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <button onClick={() => setZoom((z) => Math.max(25, z - 25))} style={S.zoomBtn}>
+                    −
+                  </button>
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 500,
+                      color: "var(--foreground)",
+                      minWidth: 36,
+                      textAlign: "center"
+                    }}
+                  >
+                    {zoom}%
+                  </span>
+                  <button onClick={() => setZoom((z) => Math.min(200, z + 25))} style={S.zoomBtn}>
+                    +
+                  </button>
+                </div>
+                <div style={S.tweaksDivider} />
+                <button
+                  style={S.canvasActionBtn}
+                  onClick={() => {
+                    void handleExportDesign(ts)
+                  }}
+                >
+                  ⬇ 导出
+                </button>
+              </div>
+            )}
+          </div>
+
+          {!!ts.draftPreview && <div role="status" data-testid="design-progress" style={{ padding: "8px 16px", fontSize: 12, color: "var(--muted-foreground)", background: "var(--background-secondary)", borderBottom: "1px solid var(--border)", display: "flex", gap: 12, alignItems: "center" }}>
+            <span>{ts.draftPreview.status === "incomplete" ? "草稿未完成" : ts.draftPreview.phase === "validating" ? "正在检查页面" : "正在生成页面"}{ts.draftPreview.totalSections > 0 ? ` · ${ts.draftPreview.completedSections.length}/${ts.draftPreview.totalSections} 区块` : ""}</span>
+            {!!ts.html && <button onClick={() => setSavedVersionSelection({ sessionId: currentSessionId, runId: ts.draftPreview?.runId, show: !showSavedVersion })}>{showSavedVersion ? "查看生成草稿" : "查看已定稿版本"}</button>}
+          </div>}
+          {!!ts.patchStatus && <div role="status" data-testid="design-patch-status" style={{ padding: "8px 16px", fontSize: 12, background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))", color: "var(--status-warning)" }}>{ts.patchStatus.message}</div>}
+          {annotationHistorySession && annotationHistorySession === currentSessionId && (
+            <DesignAnnotationHistory entries={ts.annotationHistory ?? []} onClose={() => setAnnotationHistorySession(null)} />
+          )}
+          {/* Canvas Content */}
+          <div style={S.canvas}>
+            {ts.rightTab === "questions" && !isGenerating ? (
+              /* ── Questions Form ── */
+              <QuestionsPanel
+                questions={ts.questions}
+                answers={ts.answers}
+                isLoading={ts.generationState === "asking"}
+                onAnswer={setAnswer}
+                onContinue={handleContinue}
+                onSkip={handleContinue}
+              />
+            ) : (
+              /* ── Design Preview ── */
+              <>
+                {isGenerating && !hasPreviewContent ? (
+                  <DesignGenerationWaiting
+                    key={`${currentSessionId}:${ts.generationMetrics?.startedAt ?? ""}`}
+                    metrics={ts.generationMetrics}
+                    pendingApproval={!!ts.pendingApproval}
+                    onCancel={handleCancel}
+                  />
+                ) : visibleHtml ? (
+                  (() => {
+                    // Resolve which HTML to show: active variation or full HTML
+                    const displayHtml = visibleDraft ? visibleDraft.html : ts.activeVariationId
+                      ? (ts.variations.find((v) => v.id === ts.activeVariationId)?.html ?? ts.html)
+                      : ts.html
+                    const activeVar = ts.variations.find((v) => v.id === ts.activeVariationId)
+                    const varColor =
+                      ts.activeVariationId === "a"
+                        ? "#3b82f6"
+                        : ts.activeVariationId === "b"
+                          ? "#8b5cf6"
+                          : ts.activeVariationId === "c"
+                            ? "#f59e0b"
+                            : undefined
+                    const iframeDoc = activeAssetPreview
+                      ? null
+                      : (iframeRef.current?.contentDocument ?? null)
+                    const viewport = getDesignPreviewViewportStyle(zoom)
+                    // Region numbers must match buildDrawPrompt's "[区域 N]" labels, so this uses
+                    // the same filter and ordering the prompt does.
+                    const regionNumberByStroke = new Map<string, number>()
+                    ts.drawStrokes
+                      .filter((stroke) => stroke.points.length > 0)
+                      .forEach((stroke, index) => regionNumberByStroke.set(stroke.id, index + 1))
+                    const resolvedDrawStrokes: ResolvedDrawStroke[] = ts.drawStrokes.map(
+                      (stroke) => {
+                        if (activeAssetPreview) {
+                          const entry = resolvedAnnotations?.strokes.find((s) => s.id === stroke.id)
+                          return {
+                            ...stroke,
+                            resolvedPoints: entry?.points ?? stroke.points,
+                            orphaned: Boolean(stroke.anchor && (entry ? entry.orphaned : false)),
+                            regionIndex: regionNumberByStroke.get(stroke.id)
+                          }
+                        }
+                        const resolvedPoints = resolveAnchoredStrokePoints(iframeDoc, stroke)
+                        return {
+                          ...stroke,
+                          resolvedPoints,
+                          orphaned: Boolean(stroke.anchor && resolvedPoints === stroke.points),
+                          regionIndex: regionNumberByStroke.get(stroke.id)
+                        }
+                      }
+                    )
+                    const resolvedDrawNotes: ResolvedDrawNote[] = ts.drawNotes.map((note) => {
+                      if (activeAssetPreview) {
+                        const entry = resolvedAnnotations?.notes.find((n) => n.id === note.id)
+                        return {
+                          ...note,
+                          resolvedPoint: entry?.point ?? undefined,
+                          orphaned: Boolean(note.anchor && (entry ? entry.orphaned : false)),
+                          regionIndex: note.strokeId
+                            ? regionNumberByStroke.get(note.strokeId)
+                            : undefined
+                        }
+                      }
+                      const resolvedPoint =
+                        resolveAnchorPagePoint(iframeDoc, note.anchor) ?? undefined
+                      return {
+                        ...note,
+                        resolvedPoint,
+                        orphaned: Boolean(note.anchor && !resolvedPoint),
+                        regionIndex: note.strokeId
+                          ? regionNumberByStroke.get(note.strokeId)
+                          : undefined
+                      }
+                    })
+                    const draftDrawEntry = activeAssetPreview
+                      ? resolvedAnnotations?.draftDrawNote
+                      : undefined
+                    const draftDrawPoint = activeAssetPreview
+                      ? (draftDrawEntry?.point ?? null)
+                      : resolveAnchorPagePoint(iframeDoc, ts.draftDrawNote?.anchor)
+                    const resolvedDraftDrawNote: ResolvedDraftDrawNote | null = ts.draftDrawNote
+                      ? {
+                          ...ts.draftDrawNote,
+                          resolvedPoint: draftDrawPoint ?? undefined,
+                          orphaned: Boolean(
+                            ts.draftDrawNote.anchor &&
+                              (activeAssetPreview ? Boolean(draftDrawEntry?.orphaned) : !draftDrawPoint)
+                          ),
+                          regionIndex: ts.draftDrawNote.strokeId
+                            ? regionNumberByStroke.get(ts.draftDrawNote.strokeId)
+                            : undefined
+                        }
+                      : null
+
+                    return (
+                      <div
+                        style={{
+                          position: "absolute",
+                          inset: 0,
+                          display: "flex",
+                          flexDirection: "row"
+                        }}
+                      >
+                        <div
+                          ref={setCanvasContainer}
+                          data-testid="design-preview-viewport"
+                          style={{ position: "relative", flex: 1, minWidth: 0, height: "100%" }}
+                          onClick={() => {
+                            if (ts.activeCommentId) updateTs(activeTabId, { activeCommentId: null })
+                          }}
+                        >
+                          {/* Reauthorization banner for pre-upgrade external workspace files */}
+                          {deniedPreviewPath && (
+                            <div
+                              style={{
+                                position: "relative",
+                                zIndex: 12,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
+                                padding: "8px 16px",
+                                background: "rgba(180, 83, 9, 0.92)",
+                        color: "var(--background)",
+                                fontSize: 12
+                              }}
+                            >
+                              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                需要重新授权外部工作区读取权限以加载设计资源：{getPathName(deniedPreviewPath)}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={reauthorizingPreview}
+                                onClick={() => {
+                                  const target = deniedPreviewPath
+                                  if (!target) return
+                                  const clickedSessionId = currentSessionIdRef.current
+                                  const clickedArtifactPath = ts.artifactPath ?? ""
+                                  setReauthorizingPreview(true)
+                                  void window.api.file
+                                    .reauthorizePath({
+                                      targetPath: target,
+                                      kind: "directory",
+                                      defaultPath: workspacePath || undefined
+                                    })
+                                    .then(async (result) => {
+                                      if (result.canceled) return
+                                      if (!result.success) {
+                                        showToast(result.error || "重新授权工作区读取失败")
+                                        return
+                                      }
+                                      const client = getDesignSessionClient()
+                                      const initialCommitted = clickedSessionId
+                                        ? client.get(clickedSessionId)?.state
+                                        : undefined
+                                      const initialArtifactPath =
+                                        initialCommitted?.artifactPath ?? clickedArtifactPath
+                                      invalidatePreparedDesignPreview(initialArtifactPath || undefined)
+                                      if (currentSessionIdRef.current !== clickedSessionId) {
+                                        showToast("工作区读取授权已恢复")
+                                        return
+                                      }
+                                      setDeniedPreviewPath(null)
+                                      setPreviewReauthNonce((n) => n + 1)
+                                      if (clickedSessionId && initialCommitted) {
+                                        const raw = initialCommitted.html
+                                        if (raw && !initialCommitted.artifactPackage) {
+                                          const reuseCapture =
+                                            initialCommitted.sourceInfo?.kind === "import_url" &&
+                                            initialCommitted.appliedPatch?.mode === "live"
+                                          const hydratedHtml = await prepareDesignPreview(
+                                            raw,
+                                            initialCommitted.artifactPath ?? "",
+                                            reuseCapture,
+                                            {
+                                              onAccessDenied: (p) => {
+                                                if (currentSessionIdRef.current === clickedSessionId) {
+                                                  setDeniedPreviewPath((prev) => prev ?? p)
+                                                }
+                                              }
+                                            }
+                                          )
+                                          const latestCommitted = client.get(clickedSessionId)?.state
+                                          if (
+                                            currentSessionIdRef.current === clickedSessionId &&
+                                            latestCommitted &&
+                                            !latestCommitted.artifactPackage &&
+                                            latestCommitted.html === raw &&
+                                            (latestCommitted.artifactPath ?? "") ===
+                                              (initialCommitted.artifactPath ?? "")
+                                          ) {
+                                            const latestTab = tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ?? makeTabState()
+                                            const nextTab = hydrateTabStateHtml(
+                                              {
+                                                ...latestTab,
+                                                artifactRevision: latestCommitted.artifactRevision,
+                                                appliedPatch: latestCommitted.appliedPatch
+                                              },
+                                              hydratedHtml
+                                            )
+                                            nextTab.draftPreview = latestCommitted.draftPreview ?? null
+                                            nextTab.tweaks = latestCommitted.tweaks
+                                            if (latestCommitted.variations?.length) {
+                                              nextTab.variations = latestCommitted.variations
+                                            }
+                                            tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextTab }
+                                            setTabStates(tabStatesRef.current)
+                                          }
+                                        }
+                                      }
+                                      showToast("工作区读取授权已恢复")
+                                    })
+                                    .catch((err) => {
+                                      showToast(err instanceof Error ? err.message : "重新授权工作区读取失败")
+                                    })
+                                    .finally(() => setReauthorizingPreview(false))
+                                }}
+                                style={{
+                                  padding: "3px 10px",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  background: "rgba(255,255,255,0.18)",
+                                  border: "1px solid rgba(255,255,255,0.35)",
+                                  borderRadius: 6,
+                                  color: "#fff",
+                                  cursor: reauthorizingPreview ? "default" : "pointer",
+                                  flexShrink: 0
+                                }}
+                              >
+                                {reauthorizingPreview ? "授权中…" : "重新授权工作区读取"}
+                              </button>
+                            </div>
+                          )}
+                          {/* Iteration in-progress banner */}
+                          {isGenerating && (
+                            <div
+                              style={{
+                                position: "absolute",
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                zIndex: 10,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "8px 16px",
+                                background: "rgba(26,26,26,0.82)",
+                                backdropFilter: "blur(6px)",
+                                color: "#fff",
+                                fontSize: 13,
+                                fontWeight: 500
+                              }}
+                            >
+                              <PulsingDot />
+                              <span>正在更新设计…下方显示上一版</span>
+                              <button
+                                onClick={handleCancel}
+                                style={{
+                                  marginLeft: "auto",
+                                  padding: "3px 12px",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  background: "rgba(255,255,255,0.15)",
+                                  border: "1px solid rgba(255,255,255,0.25)",
+                                  borderRadius: 6,
+                                  color: "#fff",
+                                  cursor: "pointer"
+                                }}
+                              >
+                                停止
+                              </button>
+                            </div>
+                          )}
+                          {/* Active variation label badge */}
+                          {activeVar && !isGenerating && (
+                            <div
+                              style={{
+                                position: "absolute",
+                                top: 12,
+                                right: 16,
+                                zIndex: 5,
+                                padding: "4px 12px",
+                                borderRadius: 999,
+                                fontSize: 12,
+                                fontWeight: 600,
+                                background: varColor,
+                                color: "#fff",
+                                boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
+                                pointerEvents: "none"
+                              }}
+                            >
+                              {activeVar.label}
+                            </div>
+                          )}
+                          {/* Scroll wrapper — overflow lives here so the iframe's height: 100% resolves
+                        against the canvas container (which has explicit height: "100%") rather than
+                        an overflow:auto ancestor (which breaks CSS % height resolution in Chromium). */}
+                          <div
+                            ref={previewScrollRef}
+                            style={{ position: "absolute", inset: 0, overflow: "auto" }}
+                            onScroll={() => updatePreviewScrollState()}
+                          >
+                            <div
+                              style={{
+                                position: "relative",
+                                width: "100%",
+                                height: "100%",
+                                minWidth: "100%",
+                                minHeight: "100%"
+                              }}
+                            >
+                              {(!ts.artifactPackage || activeAssetPreview) && (
+                                <DesignPreviewFrame
+                                  frameRef={iframeRef}
+                                  scopeId={`${currentSessionId}:${ts.activeVariationId ?? "all"}:${ts.reloadKey}`}
+                                  html={displayHtml}
+                                  draft={visibleDraft}
+                                  tweaks={tweakEditor.state}
+                                  appliedPatch={ts.appliedPatch}
+                                  artifactRevision={ts.artifactRevision ?? 0}
+                                  assetPreview={activeAssetPreview}
+                                  reauthNonce={previewReauthNonce}
+                                  onAccessDenied={(deniedPath) => {
+                                    if (currentSessionIdRef.current === currentSessionId) {
+                                      setDeniedPreviewPath((prev) => prev ?? deniedPath)
+                                    }
+                                  }}
+                                  onAssetResync={() =>
+                                    visibleDraft
+                                      ? setDraftTicketNonce((n) => n + 1)
+                                      : setAssetTicketNonce((n) => n + 1)
+                                  }
+                                  initialScroll={{ x: ts.iframeScrollX, y: ts.iframeScrollY }}
+                                  onVisible={(runId, revision, visibleHtml) => {
+                                    if (!visibleDraft && visibleHtml && !activeAssetPreviewRef.current) {
+                                      commitPreparedDesignPreview(visibleHtml)
+                                    }
+                                    const id = currentSessionIdRef.current
+                                    if (id) getDesignSessionClient().previewVisible(id, runId, revision)
+                                  }}
+                                  style={{
+                                    display: "block",
+                                    position: "absolute",
+                                    left: 0,
+                                    top: 0,
+                                    border: "none",
+                                    transformOrigin: "top left",
+                                    transform: `scale(${zoom / 100})`,
+                                    width: viewport.width,
+                                    height: viewport.height,
+                                    // Comment + Edit modes need pointer events (scripts handle clicks via postMessage)
+                                    pointerEvents:
+                                      activeMode === null ||
+                                      activeMode === "comment" ||
+                                      activeMode === "edit" ||
+                                      activeMode === "move"
+                                        ? "auto"
+                                        : "none"
+                                  }}
+                                  onLoad={(isDraft, loadedHtml) => {
+                                    setPreviewLoad((n) => n + 1)
+                                    if (!isDraft && loadedHtml && !activeAssetPreviewRef.current) {
+                                      commitPreparedDesignPreview(loadedHtml)
+                                    }
+                                    directEditor.onLoad()
+                                    if (activeAssetPreviewRef.current) {
+                                      if (!isDraft) {
+                                        updateLocalUi({ selectedElement: null })
+                                      }
+                                      return
+                                    }
+                                    // Block link/form navigation so clicks inside the preview
+                                    // never navigate the iframe away from the design
+                                    injectIntoIframe(
+                                      iframeRef.current,
+                                      DESIGN_PREVIEW_NAVIGATION_SCRIPT
+                                    )
+                                    // Always inject scroll tracker so pins stay anchored to content
+                                    injectIntoIframe(iframeRef.current, SCROLL_INJECT)
+                                    if (isDraft) return
+                                    // Reset scroll state — new iframe always starts at (0, 0)
+                                    updateLocalUi({
+                                      iframeScrollX: 0,
+                                      iframeScrollY: 0,
+                                      iframeContentWidth: 0,
+                                      iframeContentHeight: 0,
+                                      selectedElement: null
+                                    })
+                                    if (previewScrollRef.current) {
+                                      previewScrollRef.current.scrollLeft = 0
+                                      previewScrollRef.current.scrollTop = 0
+                                    }
+                                    // Re-inject mode scripts after iframe reloads (variation switch, etc.)
+                                    if (activeMode === "comment")
+                                      injectIntoIframe(iframeRef.current, COMMENT_INJECT)
+                                    if (activeMode === "edit" && !window.api.design.sessions.inspectEditable)
+                                      injectIntoIframe(iframeRef.current, EDIT_SELECT_INJECT)
+                                  }}
+                                />
+                              )}
+                            </div>
+                          </div>
+                          {(activeMode === "draw" ||
+                            ts.drawStrokes.length > 0 ||
+                            ts.drawNotes.length > 0) && (
+                            <DrawLayer
+                              key={activeMode === "draw" ? "draw-active" : "draw-idle"}
+                              active={activeMode === "draw"}
+                              mode={ts.drawToolMode}
+                              strokes={resolvedDrawStrokes}
+                              notes={resolvedDrawNotes}
+                              draftNote={resolvedDraftDrawNote}
+                              zoom={zoom}
+                              scrollX={ts.iframeScrollX}
+                              scrollY={ts.iframeScrollY}
+                              onStrokeComplete={handleDrawStrokeComplete}
+                              onNoteDraft={handleDrawNoteDraft}
+                              onNoteSubmit={handleDrawNoteSubmit}
+                              onNoteCancel={handleDrawNoteCancel}
+                              onWheelScroll={handleDrawWheel}
+                            />
+                          )}
+
+                          {activeMode === "draw" && (
+                            <DrawActionBar
+                              mode={ts.drawToolMode}
+                              count={ts.drawStrokes.length + ts.drawNotes.length}
+                              onModeChange={handleDrawToolModeChange}
+                              onClose={() => setActiveMode(null)}
+                              onUndo={handleUndoDrawStroke}
+                              onClear={handleClearDrawStrokes}
+                              onSend={handleSendDrawStrokes}
+                            />
+                          )}
+                          {/* ── Comment layer ── */}
+                          {/* No click overlay needed — iframe script handles clicks via postMessage */}
+
+                          {/* Existing comment pins — always visible while comment mode or there are comments */}
+                          {(activeMode === "comment" || ts.comments.length > 0) &&
+                            (() => {
+                              const zf = zoom / 100
+                              const cw = previewSize.width
+                              const ch = previewSize.height
+                              return ts.comments.map((c, i) => {
+                                const anchoredPoint = activeAssetPreview
+                                  ? (resolvedAnnotations?.comments.find((item) => item.id === c.id)
+                                      ?.point ?? null)
+                                  : resolveAnchorPagePoint(iframeDoc, c.anchor)
+                                const pageX = anchoredPoint?.x ?? c.pageX
+                                const pageY = anchoredPoint?.y ?? c.pageY
+                                // Convert document-absolute coords to current canvas-relative % via scroll offset
+                                const pinLeft = (((pageX - ts.iframeScrollX) * zf) / cw) * 100
+                                const pinTop = (((pageY - ts.iframeScrollY) * zf) / ch) * 100
+                                // Hide pins that have scrolled out of the visible canvas area
+                                const inView =
+                                  pinLeft > -6 && pinLeft < 106 && pinTop > -6 && pinTop < 106
+                                if (!inView) return null
+                                return (
+                                  <CommentPin
+                                    key={c.id}
+                                    comment={c}
+                                    index={i + 1}
+                                    pinLeft={pinLeft}
+                                    pinTop={pinTop}
+                                    viewportWidth={cw}
+                                    viewportHeight={ch}
+                                    isActive={ts.activeCommentId === c.id}
+                                    onToggle={() =>
+                                      updateTs(activeTabId, {
+                                        activeCommentId: ts.activeCommentId === c.id ? null : c.id,
+                                        draftComment: null
+                                      })
+                                    }
+                                    onSend={(text) => handleSendComment(c.id, text)}
+                                    onEdit={(newText) => handleEditComment(c.id, newText)}
+                                  />
+                                )
+                              })
+                            })()}
+
+                          {/* Draft comment input — shown after clicking canvas */}
+                          {ts.draftComment &&
+                            (() => {
+                              const zf = zoom / 100
+                              const cw = previewSize.width
+                              const ch = previewSize.height
+                              const anchoredPoint = activeAssetPreview
+                                ? (resolvedAnnotations?.draftComment?.point ?? null)
+                                : resolveAnchorPagePoint(iframeDoc, ts.draftComment.anchor)
+                              const pageX = anchoredPoint?.x ?? ts.draftComment.pageX
+                              const pageY = anchoredPoint?.y ?? ts.draftComment.pageY
+                              const draftLeft = Math.min(
+                                95,
+                                Math.max(2, (((pageX - ts.iframeScrollX) * zf) / cw) * 100)
+                              )
+                              const draftTop = Math.min(
+                                95,
+                                Math.max(2, (((pageY - ts.iframeScrollY) * zf) / ch) * 100)
+                              )
+                              return (
+                                <CommentDraftInput
+                                  x={draftLeft}
+                                  y={draftTop}
+                                  viewportWidth={cw}
+                                  viewportHeight={ch}
+                                  elementDesc={ts.draftComment.elementDesc}
+                                  onSubmit={(text) => {
+                                    if (!text.trim()) {
+                                      updateTs(activeTabId, { draftComment: null })
+                                      return
+                                    }
+                                    const newComment: CommentItem = {
+                                      id: uuid(),
+                                      pageX: ts.draftComment!.pageX,
+                                      pageY: ts.draftComment!.pageY,
+                                      text: text.trim(),
+                                      elementDesc: ts.draftComment!.elementDesc,
+                                      anchor: ts.draftComment!.anchor,
+                                      createdAt: Date.now()
+                                    }
+                                    updateTs(activeTabId, (prev) => ({
+                                      comments: [...prev.comments, newComment],
+                                      draftComment: null,
+                                      activeCommentId: newComment.id
+                                    }))
+                                  }}
+                                  onSend={(text) => {
+                                    if (!text.trim()) return
+                                    const draft = ts.draftComment!
+                                    handleSendDraftComment(text, draft.elementDesc)
+                                  }}
+                                  onCancel={() => updateTs(activeTabId, { draftComment: null })}
+                                />
+                              )
+                            })()}
+
+                          {/* Comment bottom bar: hint when empty, Apply bar when there are comments */}
+                          {activeMode === "comment" && !ts.draftComment && (
+                            <div
+                              style={{
+                                position: "absolute",
+                                bottom: 20,
+                                left: "50%",
+                                transform: "translateX(-50%)",
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
+                                padding: ts.comments.length > 0 ? "8px 8px 8px 16px" : "6px 16px",
+                                borderRadius: 999,
+                                background: "rgba(26,26,26,0.82)",
+                                backdropFilter: "blur(8px)",
+                                boxShadow: "0 4px 16px rgba(0,0,0,0.2)",
+                                whiteSpace: "nowrap"
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 500,
+                                  color: ts.comments.length > 0 ? "var(--muted-foreground)" : "var(--background-elevated)"
+                                }}
+                              >
+                                {ts.comments.length === 0
+                                  ? "点击元素添加批注"
+                                  : ts.comments.length === 1
+                                    ? "1 条批注已保存"
+                                    : `${ts.comments.length} 条批注已保存`}
+                              </span>
+                              {ts.comments.length > 1 && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    handleApplyComments()
+                                  }}
+                                  style={{
+                                    padding: "5px 14px",
+                                    borderRadius: 999,
+                                    background: "var(--primary)",
+                                    border: "none",
+                                    fontSize: 12,
+                                    fontWeight: 700,
+                                    color: "#fff",
+                                    cursor: "pointer",
+                                    fontFamily: "inherit"
+                                  }}
+                                >
+                                  发送全部 →
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Floating Tweaks Panel — bottom-right variation switcher */}
+                          {ts.variations.length > 0 && !isGenerating && (
+                            <TweaksFloatingPanel
+                              variations={ts.variations}
+                              activeId={ts.activeVariationId}
+                              position={ts.variationPanelPosition}
+                              onPositionChange={(position) =>
+                                updateTs(activeTabId, { variationPanelPosition: position })
+                              }
+                              onSelect={(id) =>
+                                updateTs(activeTabId, { activeVariationId: id, rightTab: "design" })
+                              }
+                            />
+                          )}
+                        </div>
+
+                        {tweaksOn && tweakEditor.state && activeMode !== "edit" && activeMode !== "move" && (
+                          <TweaksParameterPanel state={tweakEditor.state}
+                            disabled={visibleDraft?.phase === "validating" || ts.patchStatus?.phase === "validating" || (isGenerating && !visibleDraft && !ts.patchStatus)}
+                            availableKeys={visibleDraft ? readyTweakKeys(visibleDraft.html, tweakEditor.state.declaration) : undefined}
+                            error={tweakEditor.error} unsaved={tweakEditor.unsaved}
+                            onChange={tweakEditor.change}
+                            onCommit={() => { void tweakEditor.flush().catch(() => undefined) }}
+                            onCommand={(operation, key) => { void tweakEditor.command(operation, key).catch(() => undefined) }} />
+                        )}
+                        {/* ── Right Properties Panel (Edit mode) ── */}
+                        {activeMode === "edit" && (
+                          <ElementPropsPanel
+                            key={ts.selectedElement?.edId ?? "none"}
+                            selectedElement={ts.selectedElement}
+                            onTextEdit={directEditor.editSelected}
+                            onDelete={directEditor.deleteSelected}
+                            onStyleChange={handleEditStyleChange}
+                          />
+                        )}
+                      </div>
+                    )
+                  })()
+                ) : (
+                  <div style={S.canvasEmpty}>
+                    <p style={S.canvasEmptyText}>生成的设计将在此展示</p>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </DesignWorkspaceLayout>
+    </div>
+  )
+}
+
+// ─────────────────────────────────────────────────────────
+// Utility
+// ─────────────────────────────────────────────────────────
+
+function downloadHtml(html: string, metadata?: DesignArtifactMetadata | null, fileName = "design") {
+  const metadataScript = metadata
+    ? `\n<script type="application/design-artifact+json">${JSON.stringify({ ...metadata, exportedAt: new Date().toISOString() }).replace(/<\/script/gi, "<\\/script")}</script>`
+    : ""
+  const output = metadataScript
+    ? /<\/body>/i.test(html)
+      ? html.replace(/<\/body>/i, `${metadataScript}\n</body>`)
+      : `${html}${metadataScript}`
+    : html
+  const blob = new Blob([output], { type: "text/html" })
+  downloadBlob(blob, getExportFileName(fileName, "html"), "text/html")
+}
+
+function getExportFileName(name: string, extension: "html" | "zip"): string {
+  const baseName = name
+    .trim()
+    .replace(/[<>:"/\\|?*]/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/[.]+$/g, "")
+    .slice(0, 80)
+  const safeName = baseName || "design"
+  return safeName.toLowerCase().endsWith(`.${extension}`) ? safeName : `${safeName}.${extension}`
+}
+
+function downloadBlob(data: BlobPart, filename: string, type: string) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}

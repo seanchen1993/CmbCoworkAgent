@@ -16,6 +16,7 @@ interface PlaywrightBrowserTargetService {
   getState(): BrowserState
   prepareTarget(options?: BrowserAttachOptions): Promise<BrowserState>
   requestPanel(threadId?: string): void
+  requestPanelClose?(): void
 }
 
 const BROWSER_TARGET_READY_TIMEOUT_MS = 5_000
@@ -192,12 +193,20 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
   signal?.throwIfAborted()
   const result = await options.invoke(signal)
   signal?.throwIfAborted()
-  requestPlaywrightInAppBrowserPanelAfterInvoke({
-    tool: options.tool,
-    result,
-    threadId: options.threadId,
-    browserService: options.browserService
-  })
+  if (inAppBrowser && options.tool.toolName === "browser_close") {
+    if (!result.isError && !result.fallbackCapabilityId) {
+      const service =
+        options.browserService === undefined ? getGlobalBrowserService() : options.browserService
+      service?.requestPanelClose?.()
+    }
+  } else {
+    requestPlaywrightInAppBrowserPanelAfterInvoke({
+      tool: options.tool,
+      result,
+      threadId: options.threadId,
+      browserService: options.browserService
+    })
+  }
   return result
 }
 

@@ -86,6 +86,7 @@ import {
   type WorkspaceFileTreeNode
 } from "@/lib/workspace-file-tree-projection"
 import { Badge } from "@/components/ui/badge"
+import { RequirementDevelopmentBar } from "@/components/chat/RequirementDevelopmentBar"
 import {
   beginOpenResourcePreviewIntent,
   emitOpenResourcePreview,
@@ -95,6 +96,8 @@ import {
 import { TurnFilePreview, turnFilePreviewSessions } from "./TurnFilePreview"
 import { LazyFileViewer as FileViewer } from "@/components/tabs/lazy-file-viewer"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
+import type { ResourcePanelInlinePreview } from "@/lib/resource-panel-overlay-events"
+import MarkdownPreview from "@/components/ui/MarkdownPreview/MarkdownPreview"
 import { marketApi, type MarketItem } from "@/api/market"
 import type { Todo, SkillMetadata, PluginMetadata, LspConfig, LspStatus } from "@/types"
 import { SubagentCard } from "@/components/panels/SubagentPanel"
@@ -361,6 +364,9 @@ function ResizeHandle({ onDrag }: ResizeHandleProps): React.JSX.Element {
 interface RightPanelProps {
   threadId?: string | null
   moduleMode: RightModule
+  previewOnly?: boolean
+  browserInitialUrl?: string | null
+  inlinePreview?: ResourcePanelInlinePreview | null
   showSystemConstraints?: boolean
   resourcePreviewRequest?: OpenResourcePreviewDetail | null
   onResourcePreviewRequestHandled?: () => void
@@ -548,6 +554,9 @@ const RightPanelStreamEffects = memo(function RightPanelStreamEffects({
 export function RightPanel({
   threadId,
   moduleMode,
+  previewOnly = false,
+  browserInitialUrl = null,
+  inlinePreview = null,
   showSystemConstraints = false,
   resourcePreviewRequest = null,
   onResourcePreviewRequestHandled,
@@ -1429,12 +1438,12 @@ export function RightPanel({
           saved && !saved.dormant && saved.workspacePath === workspacePathRef.current) return
       const shouldUseExternalAuthorization = Boolean(
         authorization &&
-          !resolveResourcePreviewPaths(
-            path,
-            workspacePathRef.current ?? null,
-            window.electron.process.platform,
-            workspacePathKind
-          ).inWorkspace
+        !resolveResourcePreviewPaths(
+          path,
+          workspacePathRef.current ?? null,
+          window.electron.process.platform,
+          workspacePathKind
+        ).inWorkspace
       )
       previewThreadIdRef.current = currentThreadId
       showOrdinaryPreview()
@@ -1455,7 +1464,7 @@ export function RightPanel({
       setPreviewReloadToken((version) => version + 1)
       if (!switchToPreview) return
       if (moduleModeRef.current === "git" || moduleModeRef.current === "browser") return
-      onRequestPreviewMode?.()
+      if (moduleModeRef.current !== "preview") onRequestPreviewMode?.()
     },
     [
       currentThreadId,
@@ -1503,13 +1512,7 @@ export function RightPanel({
       markdownBasePath,
       intentId
     } = request
-    if (
-      !isCurrentOpenResourcePreviewIntent(
-        threadId,
-        intentId,
-        latestPreviewIntentIdRef.current
-      )
-    ) {
+    if (!isCurrentOpenResourcePreviewIntent(threadId, intentId, latestPreviewIntentIdRef.current)) {
       handleResourcePreviewRequestHandled()
       return
     }
@@ -1520,7 +1523,7 @@ export function RightPanel({
       replacePreviewExternalAuthorization(null)
       setPreviewPath(null)
       setTurnPreview({ request, workspace: workspacePath ?? null })
-      onRequestPreviewMode?.()
+      if (moduleModeRef.current !== "preview") onRequestPreviewMode?.()
       handleResourcePreviewRequestHandled()
       return
     }
@@ -1554,7 +1557,7 @@ export function RightPanel({
         : null
     )
     setPreviewReloadToken((v) => v + 1)
-    onRequestPreviewMode?.()
+    if (moduleModeRef.current !== "preview") onRequestPreviewMode?.()
     handleResourcePreviewRequestHandled()
   }, [
     currentThreadId,
@@ -2154,19 +2157,51 @@ export function RightPanel({
           onApplyPreview={applyStreamPreview}
         />
       )}
+      {currentThreadId && <RequirementDevelopmentBar threadId={currentThreadId} />}
       {moduleMode === "browser" && (
         <div className="flex h-full min-h-0 flex-col bg-background">
           <Suspense fallback={<LazySectionFallback label="加载 Browser..." />}>
             <BrowserPanel
               threadId={currentThreadId ?? null}
               workspacePath={workspacePath ?? null}
+              initialUrl={browserInitialUrl}
               onFullscreenChange={onBrowserFullscreenChange}
             />
           </Suspense>
         </div>
       )}
 
-      {moduleMode === "preview" && (
+      {moduleMode === "preview" && inlinePreview && (
+        <div className="flex min-h-0 flex-1 flex-col rounded-2xl bg-background-elevated">
+          <div className="flex min-h-0 flex-1 flex-col bg-background-elevated">
+            <div className="flex h-9 shrink-0 items-center border-b border-border/70 px-3">
+              <span
+                className="truncate text-xs font-semibold text-foreground"
+                title={inlinePreview.title}
+              >
+                {inlinePreview.title}
+              </span>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {inlinePreview.error ? (
+                <p className="p-4 text-xs text-destructive">{inlinePreview.error}</p>
+              ) : inlinePreview.content ? (
+                <MarkdownPreview
+                  content={inlinePreview.content}
+                  showHeader={false}
+                  showModeToggle={false}
+                  whiteBackground
+                  className="text-foreground"
+                />
+              ) : (
+                <p className="p-4 text-xs text-muted-foreground">暂无需求文档内容</p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {moduleMode === "preview" && !inlinePreview && (
         <div className="flex min-h-0 flex-1 flex-col rounded-2xl bg-background-elevated">
           <div
             data-testid="resource-preview-surface"
@@ -2212,7 +2247,7 @@ export function RightPanel({
                 reloadToken={previewReloadToken}
                 onReload={reloadPreview}
                 onFullscreenChange={onPreviewFullscreenChange}
-                onHidePreview={onRequestWorkMode}
+                onHidePreview={previewOnly ? undefined : onRequestWorkMode}
               />
             ) : (
               <div className="flex h-full min-h-0 overflow-y-auto bg-[radial-gradient(circle_at_12%_0%,rgba(234,179,8,0.11),transparent_34%),radial-gradient(circle_at_100%_100%,rgba(14,116,144,0.08),transparent_42%),var(--background)] dark:bg-[radial-gradient(circle_at_12%_0%,rgba(234,179,8,0.10),transparent_34%),radial-gradient(circle_at_100%_100%,rgba(14,116,144,0.10),transparent_42%),var(--background)]">
@@ -3780,7 +3815,7 @@ function PluginRunArtifactsContent({
   )
 }
 
-function ResourcePreview({
+export function ResourcePreview({
   filePath,
   workspacePathKind,
   workspacePath,
@@ -4100,9 +4135,7 @@ function ResourcePreview({
             disabled={!canRevealInFolder}
             className="inline-flex items-center justify-center rounded-md px-1.5 py-1 text-[11px] text-muted-foreground enabled:hover:text-foreground enabled:hover:bg-background-interactive transition-colors disabled:cursor-not-allowed disabled:opacity-40"
             title={canRevealInFolder ? "打开文件所在文件夹" : "外部文件未获得可信来源授权"}
-            aria-label={
-              canRevealInFolder ? "打开文件所在文件夹" : "外部文件未获得可信来源授权"
-            }
+            aria-label={canRevealInFolder ? "打开文件所在文件夹" : "外部文件未获得可信来源授权"}
           >
             <FolderOpen className="size-3.5" />
           </button>}
@@ -4141,18 +4174,24 @@ type FileTreePage = { nodesPageKey: string; requestedPage: number }
 const PreviewTreePages = createContext<Map<string, FileTreePage> | null>(null)
 function isMissingPreviewFile(file?: FileInfo): boolean { return file?.missingFromDisk === true }
 
-const FileTree = memo(function FileTree({
+export const FileTree = memo(function FileTree({
   files,
   threadId,
-  visible,
+  visible = true,
   preview,
-  statuses
+  statuses,
+  selectedPath,
+  onFileSelect,
+  initialExpandedPaths = []
 }: {
   files: FileInfo[]
   threadId: string | null
-  visible: boolean
+  visible?: boolean
   preview?: FileTreePreviewNavigation
   statuses?: Record<string, string>
+  selectedPath?: string | null
+  onFileSelect?: (path: string) => void
+  initialExpandedPaths?: string[]
 }): React.JSX.Element {
   const openWorkspaceTab = useThreadActions(threadId)?.openFile
   const selectPreviewFile = useRef(preview?.onSelect)
@@ -4178,7 +4217,7 @@ const FileTree = memo(function FileTree({
     setDisplayedTree({ threadId, workspacePath, tree: projectedTree })
   }
   const tree = projectedTree ?? retainedTree
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(initialExpandedPaths))
   const previousActiveTreePath = useRef<string | undefined>(undefined)
 
   useEffect(() => {
@@ -4232,6 +4271,8 @@ const FileTree = memo(function FileTree({
         expanded={expanded}
         onToggle={toggleExpand}
         openFile={preview ? openPreviewFile : openWorkspaceTab}
+        selectedPath={selectedPath}
+        onFileSelect={onFileSelect}
         workspacePath={workspacePath}
         preview={Boolean(preview)}
         activePath={activePath}
@@ -4250,6 +4291,8 @@ function FileTreeNodeList({
   expanded,
   onToggle,
   openFile,
+  selectedPath,
+  onFileSelect,
   workspacePath,
   preview,
   activePath,
@@ -4261,6 +4304,8 @@ function FileTreeNodeList({
   expanded: Set<string>
   onToggle: (path: string) => void
   openFile?: (path: string, name: string) => void
+  selectedPath?: string | null
+  onFileSelect?: (path: string) => void
   workspacePath: string
   preview: boolean
   activePath?: string
@@ -4301,6 +4346,8 @@ function FileTreeNodeList({
           expanded={expanded}
           onToggle={onToggle}
           openFile={openFile}
+          selectedPath={selectedPath}
+          onFileSelect={onFileSelect}
           workspacePath={workspacePath}
           preview={preview}
           activePath={node.path === activeChildPath ? activePath : undefined}
@@ -4345,6 +4392,8 @@ const FileTreeNode = memo(
     expanded,
     onToggle,
     openFile,
+    selectedPath,
+    onFileSelect,
     workspacePath,
     preview,
     activePath,
@@ -4357,6 +4406,8 @@ const FileTreeNode = memo(
     expanded: Set<string>
     onToggle: (path: string) => void
     openFile?: (path: string, name: string) => void
+    selectedPath?: string | null
+    onFileSelect?: (path: string) => void
     workspacePath: string
     preview: boolean
     activePath?: string
@@ -4399,6 +4450,8 @@ const FileTreeNode = memo(
     const handleClick = (): void => {
       if (node.is_dir) {
         onToggle(node.path)
+      } else if (onFileSelect) {
+        onFileSelect(node.path)
       } else if (openFile) {
         openFile(selectionPath, node.name)
       }
@@ -4417,7 +4470,8 @@ const FileTreeNode = memo(
           data-turn-preview-path={previewPath}
           className={cn(
             preview ? previewFileTreeRow : "flex items-center gap-1.5 py-1 pr-3 text-xs hover:bg-background-interactive cursor-pointer",
-            isCurrent && selectedPreviewFileTreeRow
+            isCurrent && selectedPreviewFileTreeRow,
+            !preview && selectedPath === node.path && "bg-background-interactive text-foreground"
           )}
           style={{ paddingLeft }}
         >
@@ -4460,6 +4514,8 @@ const FileTreeNode = memo(
             expanded={expanded}
             onToggle={onToggle}
             openFile={openFile}
+            selectedPath={selectedPath}
+            onFileSelect={onFileSelect}
             workspacePath={workspacePath}
             preview={preview}
             activePath={activePath}
@@ -4484,6 +4540,8 @@ const FileTreeNode = memo(
       // Expanded nodes render children that need the latest Set reference
       (!isExpanded || prevProps.expanded === nextProps.expanded) &&
       prevProps.openFile === nextProps.openFile &&
+      prevProps.selectedPath === nextProps.selectedPath &&
+      prevProps.onFileSelect === nextProps.onFileSelect &&
       prevProps.onToggle === nextProps.onToggle &&
       prevProps.workspacePath === nextProps.workspacePath &&
       prevProps.preview === nextProps.preview &&

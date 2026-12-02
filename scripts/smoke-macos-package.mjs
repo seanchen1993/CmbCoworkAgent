@@ -1,12 +1,13 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
-import { constants, existsSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { createHash, randomUUID } from "node:crypto"
+import { constants, existsSync, readdirSync } from "node:fs"
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { basename, join, resolve } from "node:path"
 import process from "node:process"
+import asar from "@electron/asar"
 import { _electron } from "playwright"
 
 const marker = "CMB_MACOS_PTY_OK"
@@ -15,65 +16,263 @@ function run(file, args) {
   return execFileSync(file, args, { encoding: "utf8", timeout: 10_000 }).trim()
 }
 
-function verifyNativeModules(executable, resources, workspace) {
-  const probe = `
-    const assert = require("node:assert/strict")
-    const { createRequire } = require("node:module")
-    const { fork } = require("node:child_process")
-    const path = require("node:path")
-    const resources = process.argv[1]
-    const cwd = process.argv[2]
-    const requireApp = createRequire(path.join(resources, "app.asar", "package.json"))
-    async function main() {
-      const sharp = requireApp("sharp")
-      const pixel = Buffer.from([12, 34, 56])
-      const webp = await sharp(pixel, { raw: { width: 1, height: 1, channels: 3 } })
-        .webp({ lossless: true }).toBuffer()
-      assert.deepEqual(await sharp(webp).raw().toBuffer(), pixel)
-      const hostPath = path.join(resources, "app.asar.unpacked", "out", "main",
-        "git-push-terminal-host.js")
-      await new Promise((resolveHost, rejectHost) => {
-        const host = fork(hostPath, [], {
-          cwd,
-          execPath: process.execPath,
-          execArgv: [],
-          stdio: ["ignore", "ignore", "inherit", "ipc"]
-        })
-        let output = ""
-        const timer = setTimeout(() => {
-          host.kill("SIGKILL")
-          rejectHost(new Error("Packaged Git PTY host timed out"))
-        }, 10_000)
-        host.on("message", message => {
-          if (message.output) output += message.output
-        })
-        host.once("error", rejectHost)
-        host.once("exit", code => {
-          clearTimeout(timer)
-          try {
-            assert.equal(code, 0)
-            assert.ok(output.includes("CMB_GIT_PTY_OK"))
-            resolveHost()
-          } catch (error) {
-            rejectHost(error)
-          }
-        })
-        host.send({
-          executable: "/bin/sh",
-          cwd,
-          args: ["-c", "printf CMB_GIT_PTY_OK"],
-          env: { ...process.env }
-        })
-      })
+async function verifyCodeExecHelper(executable, resources) {
+  const token = randomUUID()
+  const server = createServer((request, response) => {
+    if (
+      request.method !== "POST" ||
+      request.url !== "/meta" ||
+      request.headers.authorization !== `Bearer ${token}`
+    ) {
+      response.writeHead(403).end()
+      return
     }
-    main().catch(error => { console.error(error); process.exitCode = 1 })
-  `
-  execFileSync(executable, ["-e", probe, resources, workspace], {
-    encoding: "utf8",
-    timeout: 20_000,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+    request.resume()
+    response.writeHead(200, { "content-type": "application/json" })
+    response.end(JSON.stringify({ tools: [] }))
   })
-  console.log("PASS packaged sharp WebP codec and Git PTY host")
+
+  await new Promise((resolveServer, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolveServer)
+  })
+
+  try {
+    const port = server.address().port
+    const helperPath = join(resources, "app.asar", "out", "main", "code-exec-helper.js")
+    const result = await new Promise((resolveRun, rejectRun) => {
+      const child = spawn(executable, [helperPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: {
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          TMPDIR: tmpdir(),
+          NO_PROXY: "127.0.0.1,localhost",
+          ELECTRON_RUN_AS_NODE: "1"
+        }
+      })
+      let stdout = ""
+      let stderr = ""
+      let settled = false
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        child.kill("SIGKILL")
+        rejectRun(error)
+      }
+      const timer = setTimeout(
+        () => fail(new Error(`Packaged code-exec helper timed out: ${stderr}`)),
+        15_000
+      )
+      child.stdout.setEncoding("utf8").on("data", (chunk) => {
+        stdout += chunk
+      })
+      child.stderr.setEncoding("utf8").on("data", (chunk) => {
+        stderr += chunk
+      })
+      child.once("error", fail)
+      child.once("close", (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try {
+          assert.equal(code, 0, `code-exec helper exited ${code}: ${stderr}`)
+          resolveRun(JSON.parse(stdout))
+        } catch (error) {
+          rejectRun(error)
+        }
+      })
+      child.stdin.end(
+        JSON.stringify({
+          bridgeUrl: `http://127.0.0.1:${port}`,
+          token,
+          code: "return 21 * 2",
+          timeoutMs: 5000
+        })
+      )
+    })
+
+    assert.equal(result.ok, true, `code-exec helper failed: ${result.error || result.output}`)
+    assert.equal(result.output, "42")
+    console.log("PASS packaged code-exec helper executed JavaScript through node:vm")
+  } finally {
+    await new Promise((resolveServer) => server.close(resolveServer))
+  }
+}
+
+async function verifyRuntimeModules(executable, resources, workspace, claude, isolated, home) {
+  // Run inside the packaged Electron runtime to catch ABI errors and ASAR
+  // resolution failures across sharp, Git PTY host, node-pty, and pty-host.
+  const runtimeScript = join(isolated, "runtime-check.cjs")
+  await writeFile(
+    runtimeScript,
+    String.raw`
+const assert = require("node:assert/strict")
+const { fork } = require("node:child_process")
+const { createRequire } = require("node:module")
+const { join } = require("node:path")
+
+const resources = process.argv[2]
+const workspace = process.argv[3]
+const claude = process.argv[4]
+const load = createRequire(join(resources, "app.asar", "package.json"))
+
+async function main() {
+  assert.equal(process.arch, "arm64")
+
+  const sharp = load("sharp")
+  const pixel = Buffer.from([12, 34, 56])
+  const webp = await sharp(pixel, { raw: { width: 1, height: 1, channels: 3 } })
+    .webp({ lossless: true })
+    .toBuffer()
+  assert.deepEqual(await sharp(webp).raw().toBuffer(), pixel)
+  console.log("PASS packaged sharp WebP codec")
+
+  const gitHostPath = join(resources, "app.asar.unpacked", "out", "main", "git-push-terminal-host.js")
+  await new Promise((resolveHost, rejectHost) => {
+    const host = fork(gitHostPath, [], {
+      cwd: workspace,
+      execPath: process.execPath,
+      execArgv: [],
+      stdio: ["ignore", "ignore", "pipe", "ipc"]
+    })
+    let output = "", errors = "", settled = false
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      host.kill("SIGKILL")
+      rejectHost(error)
+    }
+    const timer = setTimeout(() => fail(new Error("Packaged Git PTY host timed out: " + output + errors)), 10_000)
+    host.stderr.on("data", (data) => { errors = (errors + data).slice(-8192) })
+    host.on("message", (message) => {
+      if (message.output) output += message.output
+    })
+    host.once("error", fail)
+    host.once("exit", (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        assert.equal(code, 0, "Git PTY host exited " + code + ": " + errors)
+        assert.ok(output.includes("CMB_GIT_PTY_OK"), "Missing CMB_GIT_PTY_OK in: " + output)
+        resolveHost()
+      } catch (error) {
+        rejectHost(error)
+      }
+    })
+    host.send({
+      executable: "/bin/sh",
+      cwd: workspace,
+      args: ["-c", "printf CMB_GIT_PTY_OK"],
+      env: { ...process.env }
+    })
+  })
+  console.log("PASS packaged unpacked Git PTY host")
+
+  await new Promise((resolvePty, rejectPty) => {
+    const terminal = load("node-pty").spawn(
+      "/bin/zsh",
+      ["-f", "-c", "test -f sample.txt && printf '%s%s\\n' CMB_NATIVE_ PTY_OK"],
+      { cwd: workspace, env: process.env }
+    )
+    let output = ""
+    const timer = setTimeout(() => {
+      terminal.kill()
+      rejectPty(new Error("Native PTY timed out: " + output))
+    }, 10_000)
+    terminal.onData((data) => { output += data })
+    terminal.onExit(({ exitCode }) => {
+      clearTimeout(timer)
+      try {
+        assert.equal(exitCode, 0)
+        assert.match(output, /CMB_NATIVE_PTY_OK/)
+        resolvePty()
+      } catch (error) {
+        rejectPty(error)
+      }
+    })
+  })
+  console.log("PASS packaged node-pty executed a command in a Unicode path")
+
+  // Exercise the real unpacked PTY host too: resolving node-pty from the wrong
+  // root produces app.asar.unpacked.unpacked and breaks only this forked path.
+  await new Promise((resolveHost, rejectHost) => {
+    const host = fork(
+      join(resources, "app.asar.unpacked", "out", "main", "pty-host.js"),
+      [],
+      { env: process.env, stdio: ["ignore", "ignore", "pipe", "ipc"] }
+    )
+    let output = "", errors = "", passed = false, settled = false
+    const fail = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      host.kill()
+      rejectHost(error)
+    }
+    const timer = setTimeout(() => fail(new Error("Packaged PTY host timed out: " + output + errors)), 10_000)
+    host.stderr.on("data", (data) => { errors = (errors + data).slice(-8192) })
+    host.on("error", fail)
+    host.on("message", (message) => {
+      if (message.type === "ready") {
+        host.send({
+          type: "create",
+          id: "smoke",
+          workDir: workspace,
+          cols: 80,
+          rows: 24,
+          claudePath: claude,
+          args: [],
+          electronPath: process.execPath
+        })
+      }
+      if (message.type === "created") {
+        host.send({
+          type: "write",
+          id: "smoke",
+          data: "test -f sample.txt && printf '%s%s\\n' CMB_HOST_ PTY_OK\r"
+        })
+      }
+      if (message.type === "error") fail(new Error(message.error))
+      if (message.type === "data" && !passed) {
+        output += message.data
+        if (output.includes("CMB_HOST_PTY_OK")) {
+          passed = true
+          host.send({ type: "disposeAll" })
+        }
+      }
+    })
+    host.once("exit", (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (passed && code === 0) resolveHost()
+      else rejectHost(new Error("Packaged PTY host exited " + code + ": " + output + errors))
+    })
+  })
+  console.log("PASS packaged unpacked PTY host created a terminal and executed a command")
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})
+`
+  )
+  const runtimeOutput = execFileSync(executable, [runtimeScript, resources, workspace, claude], {
+    encoding: "utf8",
+    timeout: 30_000,
+    env: {
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+      HOME: home,
+      TMPDIR: tmpdir(),
+      SHELL: "/bin/zsh",
+      ELECTRON_RUN_AS_NODE: "1"
+    }
+  })
+  process.stdout.write(runtimeOutput)
 }
 
 async function verifyApp(executable, isolated, workspace, env) {
@@ -98,11 +297,13 @@ async function verifyApp(executable, isolated, workspace, env) {
     await page.getByRole("button", { name: "自定义设置", exact: true }).waitFor({ timeout: 30_000 })
     const preload = await page.evaluate(() => ({
       threads: typeof window.api?.threads?.create,
-      mods: "mods" in window.api
+      mods: "mods" in window.api,
+      design: typeof window.api?.design?.sessions?.create
     }))
     assert.deepEqual(preload, {
       threads: "function",
-      mods: false
+      mods: false,
+      design: "function"
     })
     console.log("PASS packaged Electron renderer and preload")
 
@@ -200,6 +401,22 @@ async function main() {
   }
   console.log("PASS bundled ARM64 native PTY and executable spawn-helper")
 
+  const archive = join(resources, "app.asar")
+  const entries = new Set(asar.listPackage(archive).map((entry) => entry.replace(/^\//, "")))
+  for (const entry of [
+    "out/main/index.js",
+    "out/main/code-exec-helper.js",
+    "out/preload/index.js",
+    "out/renderer/index.html",
+    "out/skills"
+  ]) {
+    assert.ok(entries.has(entry), `Missing packaged resource: ${entry}`)
+  }
+  for (const directory of ["design-systems", "design-templates", "pets"]) {
+    assert.ok(readdirSync(join(resources, directory)).length > 0, `Empty packaged ${directory}`)
+  }
+  console.log("PASS packaged ASAR entries, skills, design resources and pets")
+
   const isolated = await mkdtemp(join(tmpdir(), "cmb-macos-package-"))
   let updateServer
   try {
@@ -207,7 +424,7 @@ async function main() {
     const home = join(isolated, "home")
     const workspace = join(isolated, "workspace 演示")
     const bin = join(isolated, "bin")
-    await mkdir(workspace)
+    await Promise.all([mkdir(workspace), mkdir(dataRoot), mkdir(home), mkdir(bin)])
     const fixture = join(workspace, "sample.txt")
     await writeFile(fixture, "packaged ripgrep fixture\n")
     assert.equal(
@@ -215,12 +432,15 @@ async function main() {
       "packaged ripgrep fixture"
     )
     console.log("PASS bundled ARM64 ripgrep")
-    verifyNativeModules(executable, resources, workspace)
+
+    // The packaged terminal expects a Claude CLI on PATH. Keep this fixture fully offline.
+    const claude = join(bin, "claude")
+    await writeFile(claude, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+
+    await verifyCodeExecHelper(executable, resources)
+    await verifyRuntimeModules(executable, resources, workspace, claude, isolated, home)
     if (mode === "--bundle-only") return
 
-    await Promise.all([mkdir(dataRoot), mkdir(home), mkdir(bin)])
-    // The packaged terminal expects a Claude CLI on PATH. Its usage is outside this smoke test.
-    await writeFile(join(bin, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
     await writeFile(
       join(dataRoot, "userinfo-models.json"),
       JSON.stringify({ sapId: "localhost-fixture", userName: "Local fixture" })

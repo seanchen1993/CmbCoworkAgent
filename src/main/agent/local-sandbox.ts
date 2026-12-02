@@ -471,6 +471,8 @@ export interface LocalSandboxOptions {
   turnFileObserver?: TurnFileObserver
   onTaskCommitEdit?: (file: string, before: Buffer | string | null, after: Buffer | string | null) => void
   taskCommitRepositoryPaths?: () => readonly string[] | undefined
+  /** Optional domain check on effective file-tool content before any write. */
+  validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Bash First file telemetry only; never changes execution permissions. */
   shellFileTelemetry?: boolean
   /** Detects reads of skill files so skill lifecycle hooks can wrap the load. */
@@ -885,6 +887,7 @@ export class LocalSandbox
   private isTaskCommitPath(file: string): boolean {
     return this.taskCommitRepositoryPaths.some(root => LocalSandbox.isPathInsideDir(file, root))
   }
+  private readonly _validateFileWrite?: (filePath: string, content: string) => string | undefined
   private readonly _shellFileTelemetry: boolean
   private _skillLifecycleRegistry?: SkillLifecycleRegistry
   private _allowedSkillNames?: ReadonlySet<string>
@@ -2225,6 +2228,7 @@ export class LocalSandbox
     this.turnFileObserver = options.turnFileObserver
     this.onTaskCommitEdit = options.onTaskCommitEdit
     this.readTaskCommitRepositories = options.taskCommitRepositoryPaths
+    this._validateFileWrite = options.validateFileWrite
     this._shellFileTelemetry = options.shellFileTelemetry === true
     this._skillLifecycleRegistry = options.skillLifecycleRegistry
     this._skillHooksFired = options.skillHookKeys ?? new Set<string>()
@@ -5254,6 +5258,8 @@ export class LocalSandbox
         ? updatedArgs.filePath
         : filePath
     const effectiveContent = typeof updatedArgs.content === "string" ? updatedArgs.content : content
+    const domainError = this._validateFileWrite?.(this._resolvePath(effectiveFilePath), effectiveContent)
+    if (domainError) return { error: domainError }
     if (this.isBlockedBySandbox(effectiveFilePath)) {
       return {
         error: `Access denied — '${effectiveFilePath}' is restricted by sandbox policy.`
@@ -5619,6 +5625,9 @@ export class LocalSandbox
             expectedContent = r.newContent
             occurrences = r.occurrences
           }
+
+          const domainError = this._validateFileWrite?.(resolvedPath, expectedContent)
+          if (domainError) return { error: domainError }
 
           if (this.isAborted) {
             return { error: "文件编辑已取消。" }

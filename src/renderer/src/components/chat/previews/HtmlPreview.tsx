@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react"
+import { PenLine } from "lucide-react"
 import { CodeViewer } from "@/components/tabs/CodeViewer"
+import { VisualEditLayer } from "@/components/visual-edit/VisualEditLayer"
+import type {
+  ClawVisualAnnotation,
+  ClawVisualFeedbackContext,
+  ClawVisualTargetKind
+} from "@/components/visual-edit/visual-edit-types"
 import { buildHtmlPreviewDocument, type HtmlPreviewDocument } from "@/lib/html-srcdoc"
 import { isHtmlPreviewRuntimeStatus } from "../../../../../shared/html-preview-runtime"
 
@@ -12,6 +19,19 @@ interface HtmlPreviewProps {
   headerActions?: React.ReactNode
   viewMode?: "preview" | "source"
   readDependencyFile?: (resolvedPath: string) => Promise<string | null>
+  visualEdit?: {
+    threadId: string
+    targetKind?: ClawVisualTargetKind
+    targetPath?: string
+    targetUrl?: string
+    submitDisabled?: boolean
+    submitDisabledReason?: string | null
+    annotations: ClawVisualAnnotation[]
+    onAnnotationsChange: (
+      next: ClawVisualAnnotation[] | ((prev: ClawVisualAnnotation[]) => ClawVisualAnnotation[])
+    ) => void
+    onSubmit: (context: ClawVisualFeedbackContext) => Promise<boolean | void> | boolean | void
+  }
 }
 
 function getFileName(path: string): string {
@@ -28,12 +48,15 @@ function HtmlPreviewCanvas({
   content,
   path,
   fillHeight = false,
-  readDependencyFile
+  readDependencyFile,
+  visualEdit
 }: HtmlPreviewProps): React.JSX.Element {
   const iframeRef = useRef<HTMLIFrameElement>(null)
   const [iframeHeight, setIframeHeight] = useState<number>(480)
   const [preview, setPreview] = useState<BuiltPreview | null>(null)
   const [runtimeIssue, setRuntimeIssue] = useState<string | null>(null)
+  const [visualEditActive, setVisualEditActive] = useState(false)
+  const visualEditEnabled = Boolean(visualEdit)
   // Effects clean up asynchronously. Do not display a previous file in the first new-file render.
   const currentPreview =
     preview?.content === content && preview.path === path && preview.reader === readDependencyFile
@@ -77,9 +100,11 @@ function HtmlPreviewCanvas({
       if (!isCancelled) {
         setRuntimeIssue(null)
         setPreview({ ...safeDocument, content, path, reader: readDependencyFile })
-        timer = setTimeout(() => {
-          setRuntimeIssue((previous) => previous ?? "页面未能完成加载，可切换原文检查文件。")
-        }, 10_000)
+        if (!visualEditEnabled) {
+          timer = setTimeout(() => {
+            setRuntimeIssue((previous) => previous ?? "页面未能完成加载，可切换原文检查文件。")
+          }, 10_000)
+        }
       }
     }
 
@@ -94,7 +119,7 @@ function HtmlPreviewCanvas({
       if (timer) clearTimeout(timer)
       window.removeEventListener("message", onMessage)
     }
-  }, [content, path, readDependencyFile])
+  }, [content, path, readDependencyFile, visualEditEnabled])
 
   const syncHeight = useCallback(() => {
     const iframe = iframeRef.current
@@ -142,26 +167,55 @@ function HtmlPreviewCanvas({
             {runtimeIssue ? "可点击右上角“原文”查看文件内容。" : "正在生成 HTML 预览..."}
           </div>
         ) : (
-          <iframe
-            ref={iframeRef}
-            title={path || "html-preview"}
-            srcDoc={currentPreview?.srcDoc}
-            className={`html-preview-light-canvas border-0 ${fillHeight ? "h-full" : ""}`}
-            style={
-              fillHeight
-                ? { height: "100%", minWidth: "1000px", width: "max(100%, 1000px)" }
-                : {
-                    height: `max(${iframeHeight}px, 90vh)`,
-                    minWidth: "1000px",
-                    width: "max(100%, 1000px)"
-                  }
-            }
-            // Opaque origin: scripts can render UI, but cannot read the parent DOM or preload API.
-            sandbox="allow-scripts"
-            referrerPolicy="no-referrer"
-            scrolling={fillHeight ? "auto" : "no"}
-            onLoad={syncHeight}
-          />
+          <div className="relative">
+            <iframe
+              ref={iframeRef}
+              title={path || "html-preview"}
+              srcDoc={currentPreview?.srcDoc}
+              className={`html-preview-light-canvas border-0 ${fillHeight ? "h-full" : ""}`}
+              style={
+                fillHeight
+                  ? { height: "100%", minWidth: "1000px", width: "max(100%, 1000px)" }
+                  : {
+                      height: `max(${iframeHeight}px, 90vh)`,
+                      minWidth: "1000px",
+                      width: "max(100%, 1000px)"
+                    }
+              }
+              // Annotation mode needs DOM access; scripts stay blocked in that mode.
+              sandbox={visualEditEnabled ? "allow-same-origin" : "allow-scripts"}
+              referrerPolicy="no-referrer"
+              scrolling={fillHeight ? "auto" : "no"}
+              onLoad={syncHeight}
+            />
+            {visualEdit && !visualEditActive && (
+              <button
+                type="button"
+                disabled={visualEdit.submitDisabled}
+                title={visualEdit.submitDisabled ? visualEdit.submitDisabledReason || undefined : undefined}
+                className="absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-md border border-border bg-background/95 px-2.5 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-background/95"
+                onClick={() => setVisualEditActive(true)}
+              >
+                <PenLine className="size-3.5" />
+                标注修改
+              </button>
+            )}
+            {visualEdit && visualEditActive && (
+              <VisualEditLayer
+                threadId={visualEdit.threadId}
+                targetKind={visualEdit.targetKind ?? "html-preview"}
+                targetPath={visualEdit.targetPath ?? path}
+                targetUrl={visualEdit.targetUrl}
+                iframeRef={iframeRef}
+                active={visualEditActive}
+                annotations={visualEdit.annotations}
+                submitDisabled={visualEdit.submitDisabled}
+                onClose={() => setVisualEditActive(false)}
+                onAnnotationsChange={visualEdit.onAnnotationsChange}
+                onSubmit={visualEdit.onSubmit}
+              />
+            )}
+          </div>
         )}
       </div>
     </>

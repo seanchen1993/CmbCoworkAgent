@@ -4,10 +4,7 @@ import type {
   McpCapabilityTool,
   McpInvocationResult
 } from "../../../src/main/mcp/capability-types"
-import {
-  BROWSER_SESSION_ID,
-  type BrowserState
-} from "../../../src/shared/browser-types"
+import { BROWSER_SESSION_ID, type BrowserState } from "../../../src/shared/browser-types"
 import { configureBrowserCdpEndpoint } from "../../../src/main/browser/cdp/browser-cdp"
 import {
   autoSelectPlaywrightInAppBrowserTab,
@@ -51,6 +48,13 @@ const inAppBrowserTabsTool: McpCapabilityTool = {
   toolName: "browser_tabs"
 }
 
+const inAppBrowserCloseTool: McpCapabilityTool = {
+  ...inAppBrowserTool,
+  capabilityId: "connector:inAppBrowser:browser_close",
+  toolId: "mcp__inAppBrowser__browser_close",
+  toolName: "browser_close"
+}
+
 function browserState(visible: boolean, created = true): BrowserState {
   return {
     sessionId: BROWSER_SESSION_ID,
@@ -83,14 +87,100 @@ function createCapabilityInvoker(
 
 describe("Playwright MCP in-app browser bridge", () => {
   beforeEach(() => {
-    configureBrowserCdpEndpoint(
-      { appendSwitch: vi.fn() },
-      { enabled: true }
-    )
+    configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
   })
 
   it("matches in-app browser tools by default (CDP enabled)", () => {
     expect(shouldPreparePlaywrightInAppBrowser(inAppBrowserTool)).toBe(true)
+  })
+
+  it("requests closing the Browser drawer after browser_close succeeds", async () => {
+    const requestPanel = vi.fn()
+    const requestPanelClose = vi.fn()
+    const invoke = vi.fn().mockResolvedValue(mcpResult("closed"))
+
+    await invokeMcpToolWithPlaywrightInAppBrowserSupport({
+      tool: inAppBrowserCloseTool,
+      workspacePath: "/workspace",
+      invoke,
+      prepareBeforeInvoke: false,
+      browserService: {
+        getState: vi.fn().mockReturnValue(browserState(true)),
+        prepareTarget: vi.fn(),
+        requestPanel,
+        requestPanelClose
+      }
+    })
+
+    expect(requestPanelClose).toHaveBeenCalledOnce()
+    expect(requestPanel).not.toHaveBeenCalled()
+  })
+
+  it("keeps the Browser drawer open when browser_close fails", async () => {
+    const requestPanel = vi.fn()
+    const requestPanelClose = vi.fn()
+
+    await invokeMcpToolWithPlaywrightInAppBrowserSupport({
+      tool: inAppBrowserCloseTool,
+      workspacePath: "/workspace",
+      invoke: vi.fn().mockResolvedValue(mcpResult("failed", true)),
+      prepareBeforeInvoke: false,
+      browserService: {
+        getState: vi.fn().mockReturnValue(browserState(true)),
+        prepareTarget: vi.fn(),
+        requestPanel,
+        requestPanelClose
+      }
+    })
+
+    expect(requestPanelClose).not.toHaveBeenCalled()
+    expect(requestPanel).not.toHaveBeenCalled()
+  })
+
+  it("does not close or open the Browser drawer for external or aborted browser_close", async () => {
+    const requestPanel = vi.fn()
+    const requestPanelClose = vi.fn()
+
+    await invokeMcpToolWithPlaywrightInAppBrowserSupport({
+      tool: {
+        ...playwrightTool,
+        capabilityId: "connector:playwright:browser_close",
+        toolId: "mcp__playwright__browser_close",
+        toolName: "browser_close"
+      },
+      workspacePath: "/workspace",
+      invoke: vi.fn().mockResolvedValue(mcpResult("closed")),
+      prepareBeforeInvoke: false,
+      browserService: {
+        getState: vi.fn().mockReturnValue(browserState(true)),
+        prepareTarget: vi.fn(),
+        requestPanel,
+        requestPanelClose
+      }
+    })
+
+    const controller = new AbortController()
+    await expect(
+      invokeMcpToolWithPlaywrightInAppBrowserSupport({
+        tool: inAppBrowserCloseTool,
+        workspacePath: "/workspace",
+        signal: controller.signal,
+        invoke: vi.fn(async () => {
+          controller.abort()
+          return mcpResult("closed")
+        }),
+        prepareBeforeInvoke: false,
+        browserService: {
+          getState: vi.fn().mockReturnValue(browserState(true)),
+          prepareTarget: vi.fn(),
+          requestPanel,
+          requestPanelClose
+        }
+      })
+    ).rejects.toMatchObject({ name: "AbortError" })
+
+    expect(requestPanelClose).not.toHaveBeenCalled()
+    expect(requestPanel).not.toHaveBeenCalled()
   })
 
   it("matches in-app browser tools with custom CDP port", () => {

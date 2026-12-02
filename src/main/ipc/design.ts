@@ -1,0 +1,4995 @@
+import { isSingleDesignVariant, designVariantPolicyIssue, SINGLE_DESIGN_VARIANT_PROMPT } from "../../shared/design-variation-policy"
+/**
+ * Design IPC Handlers
+ *
+ * Streams Claude AI responses for the Design tab.
+ * Uses the same ChatOpenAI streaming pattern as optimizer.ts.
+ * The renderer sends a prompt, receives streamed text tokens,
+ * and the final HTML is displayed in the canvas panel.
+ */
+
+import fs from "fs"
+import path from "path"
+import { ipcMain, BrowserWindow, app, dialog, type WebContents } from "electron"
+import { DesignTemplatePackages, buildTemplatePackageContext } from "../services/design/template-packages"
+import {
+  listBuiltinTemplateBundle,
+  prepareBuiltinTemplatePreview,
+  registerBuiltinTemplateBundle
+} from "../services/design/builtin-template-bundles"
+import { registerDesignUrlImportHandlers } from "./design-url-import"
+import { registerDesignSystemLibraryHandlers } from "./design-system-library"
+import { registerDesignMarketHandlers } from "./design-market"
+import { DesignMarketLocalStore } from "../services/design/market-local-store"
+import { DesignSystemLibrary } from "../services/design/system-library"
+import type { DesignSystemInfo } from "../../shared/design-system"
+import { DesignTemplatePreview } from "../services/design/template-preview"
+import { createDesignArtifactZip, writeDesignArtifactZipToFile } from "../services/design/artifact-package"
+import { writeDesignFilesAtomically } from "../services/design/artifact-storage"
+import {
+  DesignPackageService,
+  countPackageAssets,
+  listPackageFilesRelative,
+  resolveDesignArtifactLayout,
+  type DesignArtifactLayout
+} from "../services/design/design-package"
+import {
+  designAssetRegistry,
+  registerDesignAssetProtocolOnSession
+} from "../services/design/asset-protocol"
+import {
+  DESIGN_ASSET_SCHEME,
+  type DesignArtifactPackageRef,
+  type DesignPackageCommitParams,
+  type DesignPackageStageResult
+} from "../../shared/design-package"
+import {
+  DESIGN_PROTOTYPE_ZIP_MAX_BYTES,
+  DESIGN_PROTOTYPE_ZIP_MAX_ENTRY_BYTES,
+  DESIGN_PROTOTYPE_ZIP_MAX_IMAGES,
+  DESIGN_PROTOTYPE_ZIP_MAX_JSON_BYTES,
+  DESIGN_PROTOTYPE_ZIP_MAX_JSON_FILES,
+  DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_IMAGE_BYTES,
+  DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_JSON_BYTES,
+  buildPrototypeHtml as buildSharedPrototypeHtml,
+  extractPrototypeMetadataScreens,
+  getDesignPrototypeMimeType,
+  isDesignPrototypeImagePath,
+  metadataMatchesImage,
+  naturalPrototypeSort,
+  normalizeZipEntryPath,
+  prototypeBaseName,
+  readPrototypeImageDimensions,
+  resolvePrototypeHotspotTarget,
+  type PrototypeImageScreen,
+  type PrototypeMetadataScreen
+} from "../services/design/pixso-prototype"
+import { runBoundedDesignValidation, validateDesignBrowserWithRetry, isDesignValidationRepairable } from "../services/design/browser-validation-runner"
+import { designGenerationBrowserProbe } from "../services/design/generation-browser-probe"
+import type { DesignTemplateReference, DesignTemplateImportResult, DesignTemplateInfo } from "../../shared/design-template"
+import { normalizeTemplateSystemKey } from "../../shared/design-template"
+import { resolveTemplateAssociation, validateTemplateSelection } from "../services/design/template-association"
+import Store from "electron-store"
+import { getDb } from "../db"
+import { DesignSessionStore } from "../services/design/session-store"
+import { DesignRunManager } from "../services/design/run-manager"
+import { DesignDraftPublisher } from "../services/design/draft-preview"
+import {
+  prepareDesignDraftResume, validateDesignDraftResumeEdit, recoverDesignDraftCheckpoint,
+  buildDesignDraftResumeArtifactInstruction, DESIGN_DRAFT_RESUME_SYSTEM_PROMPT
+} from "../services/design/draft-resume"
+import { DesignPatchLayoutScopeError, DESIGN_PATCH_TOOLS, normalizeDesignPatchReply, readDesignPatchStream } from "../services/design/patch-executor"
+import { DesignPatchScopeError, DesignPatchTargetError } from "../services/design/patch-context"
+import { decorateDesignNodes } from "../../shared/design-node-ids"
+import { installDesignEditDataRuntime } from "../../shared/design-edit-data"
+import type { DesignPatchMetrics } from "../../shared/design-patch"
+import { splitFrameNodeId } from "../../shared/design-captured-frame"
+import { editableCapturePath } from "../services/design/captured-frame-source"
+import { executeDesignArtifactPatch } from "../services/design/captured-frame-patch"
+import { designPatchLayoutProbe, inspectDesignPatchStyles, compareDesignPatchLayouts, withDesignValidationDeadline, type DesignLayoutProbe } from "../services/design/artifact-validator"
+import {
+  DESIGN_PROGRESSIVE_PROMPT, DESIGN_DECLARATIVE_TWEAKS_PROMPT,
+  DESIGN_QUESTIONS_PROMPT, DESIGN_CREATION_SYSTEM_PROMPT, DESIGN_FRAMEWORK_EDITING_PROMPT,
+  buildDesignCreationBasePrompt, buildDesignCreationArtifactInstruction, validateFirstDesignWrite,
+  buildDesignIterationBasePrompt, buildDesignIterationArtifactInstruction, DESIGN_ITERATION_SYSTEM_PROMPT,
+  buildDesignContinuationPrompt, hasDesignContinuationProgress, describeIncompleteDesignArtifact,
+  DESIGN_ARTIFACT_CONTINUATION_MAX_ATTEMPTS, DESIGN_ARTIFACT_CONTINUATION_STALL_ATTEMPTS
+} from "../services/design/generation-prompt"
+import { DesignQuestionStream } from "../services/design/question-stream"
+import { createDesignModel } from "../services/design/model"
+import { getDesignModelConfig } from "../services/design/model-config"
+import { normalizeDesignModelId } from "../../shared/design-model-selection"
+import { DESIGN_FILE_TOOL_DESCRIPTIONS } from "../services/design/file-tool-descriptions"
+import { createDesignRepairProgress } from "../services/design/repair-progress"
+import {
+  formatDesignBrowserValidation, injectDesignBrowserValidationProbe, parseDesignBrowserRuntimeIssue,
+  buildDesignValidationRepairPrompt, DESIGN_VALIDATION_REPAIR_SYSTEM_PROMPT,
+  type DesignBrowserValidationIssue, type DesignBrowserValidationResult
+} from "../services/design/browser-validation-feedback"
+import { designStreamWithArtifactRecovery, isDesignGraphRecursionLimit } from "../services/design/generation-stream"
+import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
+import { inspectDesignDocument, isFinalizableDesignDraft } from "../../shared/design-progressive"
+import { createDesignModelActivity, extractDesignPublicText } from "../../shared/design-live-output"
+import { readStreamMessageWireMode, STREAM_MESSAGE_REASONING_MODE_KEY } from "../../shared/stream-message-wire-mode"
+import { materializeTweaks, readTweakDeclaration, reconcileTweaks, tweakSourceDiagnostics, type DesignTweakCommand, type DesignTweaksState } from "../../shared/design-tweaks"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
+import { asDesignApprovalRequest, type DesignRunEvent, type DesignSessionChange, type DesignSessionSeed, type DesignSessionSnapshot, type DesignRunRequest, type TabState, type SessionMeta } from "../../shared/managed-design-session"
+
+const designExecutors = new Map<string, (params: Record<string, unknown>) => Promise<void>>()
+const managedDesignSinks = new Map<string, (event: DesignRunEvent) => void>()
+const managedDesignStateReaders = new Map<string, () => TabState>()
+function registerDesignExecutor<P extends { sessionId: string }>(channel: string,
+  execute: (event: { sender?: WebContents }, params: P) => Promise<void>): void {
+  designExecutors.set(channel, (params) => execute({}, params as P))
+  ipcMain.on(channel, execute)
+}
+
+import AdmZip from "adm-zip"
+import type { ChatOpenAI } from "@langchain/openai"
+import { HumanMessage, SystemMessage, AIMessage } from "@langchain/core/messages"
+import { deleteThreadCheckpoint, getOpenworkDir } from "../storage"
+import {
+  closeCheckpointer,
+  createAgentRuntime,
+  createRetryingFetch,
+  getModelInstance,
+  type ModelRetryHooks
+} from "../agent/runtime"
+import { READ_FILE_DEFAULT_LIMIT } from "../agent/read-file-output"
+import { isRetryableApiError } from "../agent/failover"
+import { SkillUsageDetector } from "../agent/skill-evolution/usage-detector"
+
+const DESIGN_MODEL_MAX_RETRY_ATTEMPTS = 11 // 1 initial request + 10 retries
+const DESIGN_BROWSER_VALIDATION_TIMEOUT_MS = 8000
+const DESIGN_BROWSER_VALIDATION_SETTLE_MS = 800
+const DESIGN_BROWSER_AUTO_FIX_ATTEMPTS = 1
+const DESIGN_ARTIFACT_WRITE_RECOVERY_ATTEMPTS = 2
+const DESIGN_DRAFT_FRESHNESS_SKEW_MS = 5000
+const DESIGN_ARTIFACT_VERSION_MIN_INTERVAL_MS = 2000
+const designArtifactLastBackupAt = new Map<string, number>()
+const DESIGN_CHINESE_RESPONSE_INSTRUCTION = `\n\n## Response language\n\n- 始终使用中文输出所有面向用户可见的文本，包括执行过程说明、技能使用说明、工具前后的简短说明、错误解释和最终摘要。\n- 即使读取到的 Skill、参考文件或系统上下文是英文，也要把面向用户展示的过程和总结翻译成中文。\n- 代码、HTML/CSS/JS 标识符、文件路径、工具名和必须保持原样的业务文案不需要翻译。`
+
+// ─────────────────────────────────────────────────────────
+// System Prompt — Dynamic Questions Generation
+// ─────────────────────────────────────────────────────────
+
+const QUESTIONS_SYSTEM_PROMPT = DESIGN_QUESTIONS_PROMPT
+
+function buildQuestionsSystemPrompt(designSystemId: string | undefined): string {
+  const selected = getDesignSystemById(designSystemId)
+  if (!selected.info) return QUESTIONS_SYSTEM_PROMPT
+  return `${QUESTIONS_SYSTEM_PROMPT}
+
+## Active DESIGN.md
+
+The user selected "${selected.info.name}" as the active design system. Treat brand, visual direction, palette, type, spacing, component styling, and motion as already answered by that DESIGN.md. Your question form must not include direction-cards or any style/brand/color/font/tone question.`
+}
+
+function filterActiveDesignSystemQuestions(questions: unknown[], designSystemId: string | undefined): unknown[] {
+  if (!getDesignSystemById(designSystemId).info) return questions
+  const visualQuestionPattern =
+    /(视觉|配色|色彩|颜色|主色|品牌|字体|字重|排版|氛围|调性|情绪|美学|视觉方向|风格方向|设计方向|theme|palette|color|colour|typography|font|mood|aesthetic|visual|brand|style direction|design style)/i
+  return questions.filter((question) => {
+    if (!question || typeof question !== "object") return false
+    const q = question as {
+      type?: unknown
+      label?: unknown
+      hint?: unknown
+      options?: unknown
+    }
+    if (q.type === "direction-cards") return false
+    const textParts = [
+      typeof q.label === "string" ? q.label : "",
+      typeof q.hint === "string" ? q.hint : "",
+      Array.isArray(q.options) ? q.options.filter((option): option is string => typeof option === "string").join(" ") : ""
+    ]
+    return !visualQuestionPattern.test(textParts.join(" "))
+  })
+}
+
+// ─────────────────────────────────────────────────────────
+// System Prompt — Claude Design style
+// ─────────────────────────────────────────────────────────
+
+const DESIGN_SYSTEM_PROMPT = `You are an expert designer working with the user as a manager. You produce design artifacts in HTML on behalf of the user.
+
+You must embody an expert in the relevant domain: UX designer, prototyper, data visualizer, slide designer, animator — whatever the task demands. Avoid generic web design tropes unless the task is literally a webpage.
+
+## Choosing the right medium
+
+Before writing a single line of HTML, decide what format best serves the content:
+- **Static visual exploration** (color, type, layout options) → produce one design by default; compare directions side by side only when multiple directions are explicitly requested
+- **Interactions, flows, or complex UI** → build a hi-fi clickable prototype with working states
+- **Data presentation** → design the chart/dashboard as the primary artifact
+- **Animation** → make it move; use CSS keyframes or JS timelines
+
+## Your output rules
+
+1. **Always produce a complete HTML file** — the design artifact must start with \`<!DOCTYPE html>\`, end with \`</html>\`. No fragments, no partial snippets.
+2. **Self-contained** — inline all CSS in \`<style>\` and all JS in \`<script>\`. CDN links for fonts or libraries are fine.
+3. **Variation policy** — do not generate A/B variations by default. Produce one canonical artifact unless the user's request or an explicit host instruction asks for multiple directions.
+
+   When multiple directions are requested, use this structure exactly:
+   <body>
+     <div id="variation-a" data-label="极简留白"> ALL of Variation A content here </div>
+     <div id="variation-b" data-label="暗夜沉浸"> ALL of Variation B content here </div>
+   </body>
+   - Each variation MUST be a direct child of \`<body>\`, carry the EXACT \`id\` attribute shown, AND a \`data-label\` attribute with a short, descriptive Chinese name (2–5 characters).
+   - Do NOT nest variations inside any other wrapper element.
+   - Each variation div must be fully self-contained (complete UI, no shared DOM between variations).
+   - Close Variation A completely before starting Variation B. Never let one variation contain another variation.
+   - Shared CSS/JS in \`<head>\` is fine — it will be inherited by each split view.
+   - Never output model control tokens such as \`<|begin_of_sentence|>\`, \`<｜begin▁of▁sentence｜>\`, \`<|end_of_sentence|>\`, or similar tokenizer artifacts anywhere in the HTML.
+
+4. **No filler content** — every element must earn its place. Never pad with placeholder stats, dummy icons, or lorem ipsum sections. Less is more.
+
+## Design quality bar
+
+**Colors**: Use \`oklch()\` to define harmonious palettes instead of raw hex. Match any brand context given. No aggressive gradients.
+
+**Typography**: Commit to a clear type scale. Never use Inter, Roboto, or Arial — pick something with character (e.g. DM Sans, Geist, Epilogue, Instrument Serif, Sora). Load from Google Fonts.
+
+**Spacing**: Generous. Cards: 24px+ padding. Pages: 40–64px margins. Use CSS grid — it is your friend.
+
+**Details**: \`text-wrap: pretty\`, subtle \`box-shadow\` layering, smooth \`transition\` (150–200ms ease), focus rings, hover states. These separate great from mediocre.
+
+**Avoid AI design slop**:
+- ❌ Rounded corners + left-border accent color containers
+- ❌ Emoji as decoration (only if the brand explicitly uses them)
+- ❌ SVG-drawn illustrations (use geometric shapes or placeholders instead)
+- ❌ Aggressive gradient backgrounds
+- ❌ Overused font families (Inter, Roboto, Arial, Fraunces)
+- ❌ Unnecessary icons, stats, or filler numbers that add no meaning
+
+${DESIGN_DECLARATIVE_TWEAKS_PROMPT}
+
+${DESIGN_PROGRESSIVE_PROMPT}
+
+## Reading and writing design files
+
+Filesystem tool schema is mandatory:
+- Use only these top-level argument names: \`read_file({ file_path, offset, limit })\`, \`write_file({ file_path, content })\`, and \`edit_file({ file_path, old_string, new_string, replace_all })\`.
+- Every \`read_file\` call must include a non-empty string \`file_path\`. For HTML artifacts, uploaded HTML/context files, selected \`SKILL.md\` files, or files you must understand before editing, also include numeric \`offset\` and \`limit\`.
+- Every \`write_file\` call must include non-empty string \`file_path\` and string \`content\`. Every \`edit_file\` call must include non-empty string \`file_path\`, \`old_string\`, and \`new_string\`; set \`replace_all\` explicitly when replacing more than one occurrence.
+- Do not use \`path\`, \`filePath\`, \`targetPath\`, \`input\`, \`params\`, \`arguments\`, \`oldString\`, \`newString\`, \`oldText\`, \`newText\`, \`replace\`, or \`replacement\` as tool argument names. Do not wrap tool arguments inside another object.
+- If a filesystem tool call fails with "Invalid tool arguments", retry the same filesystem operation using the exact schema above. Do not switch to execute/bash/shell/Python to write or verify the design artifact.
+
+Use file reads deliberately for HTML and design source files:
+- For Design HTML work, these rules override generic codebase-exploration guidance that suggests an initial 100-line scan.
+- \`read_file\` defaults to ${READ_FILE_DEFAULT_LIMIT} lines and supports \`offset\`/\`limit\` pagination.
+- For HTML artifacts, uploaded HTML/context files, selected \`SKILL.md\` files, or files you must understand before editing, use \`read_file({ file_path, offset: 0, limit: ${READ_FILE_DEFAULT_LIMIT} })\` and continue from the offset shown by the tool when more content is available.
+- Treat \`[Lines ... Use offset=... to read more.]\` and \`[More content is available after line ...; use offset=... to read more.]\` as pagination, not truncation.
+- If the result says output was truncated within a long line, do not delete/rebuild the file; use a more targeted read/search or a formatting command only for analysis.
+- For very large HTML, use focused search and targeted reads to locate \`<!DOCTYPE\`, \`<head>\`, \`<style>\`, \`<body>\`, variation containers, \`EDITMODE-BEGIN\`/\`EDITMODE-END\`, scripts, postMessage handlers, and the exact sections the user asked about. Do not repeatedly reread only the first page.
+- When iterating on an existing artifact, preserve IDs, variation wrappers, tweak keys, EDITMODE markers, scripts, postMessage listeners, data attributes, and unrelated content unless the user explicitly asks to change them.
+- Read only the uploaded/context/resource files needed for the request. Do not copy unrelated assets or bulk-import resource folders.
+
+When writing:
+- Write exactly one complete standalone HTML artifact to the provided artifact path. Do not split the final deliverable into external support files.
+- Keep the artifact compact and maintainable: avoid unnecessary generated bulk, duplicated CSS, huge embedded data, and copied assets that are not used.
+- Use \`write_file\` for a new output artifact. If updating an existing artifact, use \`edit_file\` only when the replacement is small and reliable; otherwise write the complete final HTML artifact.
+- Do not assume \`write_file\` has a content-size limit, and do not claim the file is being truncated unless the \`write_file\` tool result explicitly reports that exact error.
+- Follow the progressive generation protocol: write a small complete scaffold first, then fill logical sections using edit_file. Small self-contained pages may be finished in one call. Remove all pending/building markers before finishing.
+- After writing, verify the artifact with \`read_file({ file_path, offset: 0, limit: ${READ_FILE_DEFAULT_LIMIT} })\` and continue with later offsets if needed. Confirm the file contains one complete HTML document, the required v2 Tweaks declaration (or preserved legacy EDITMODE markers), and no pending/building or temporary insertion markers.
+- After writing the file, respond only with a brief summary.
+
+## Context from user's session
+
+The user's prompt will include their clarifying answers (output type, fidelity, style direction, reference context). Use those answers to shape which medium you pick, how polished you go, and what aesthetic direction to take.
+If the prompt includes "CURRENT DESIGN HTML", treat that HTML as the source of truth for the visible canvas. Prior chat history is background only; never override explicit current HTML with assumptions from older turns.
+
+## Iteration mode
+
+If the user's prompt contains "CURRENT DESIGN HTML (iterate on this", you are in **iteration mode**:
+
+- Read the existing HTML **carefully** before touching anything. Preserve IDs, scripts, postMessage hooks, tweak keys, comments, data attributes, and unrelated copy unless the user explicitly asks to change them.
+- Apply the user's follow-up instruction precisely. Change only what is asked; preserve everything else (colors, fonts, spacing, overall structure, content).
+- **Do NOT regenerate from scratch.** The existing design is the baseline — iterate on it.
+- If the instruction is a targeted tweak (e.g. "change button color", "add a footer"), output **one refined version** — no A/B/C labels needed.
+- Broad or exploratory edits still update the current artifact. Create multiple directions only when explicitly requested and the host's conversation policy permits it. A single-variant conversation always produces one page.
+- Either way, output a complete, self-contained HTML file.
+
+## Output format
+
+Default direct-output mode:
+- If the user prompt does NOT include "DESIGN ARTIFACT FILE", respond with ONLY the raw HTML. No explanation, no markdown fences, no preamble.
+- Your response must start with: <!DOCTYPE html>
+- Your response must end with: </html>
+
+Artifact-file mode:
+- If the user prompt includes "DESIGN ARTIFACT FILE", create or update that exact file path with the complete standalone HTML artifact using write_file or edit_file.
+- In artifact-file mode, the final assistant response must be only a brief summary of what changed. Do NOT include the full HTML in the final response. The host application will read the HTML from the artifact file.
+` + DESIGN_CHINESE_RESPONSE_INSTRUCTION
+
+// ─────────────────────────────────────────────────────────
+// System Prompt — Screenshot / Image reference generation
+// ─────────────────────────────────────────────────────────
+
+const IMAGE_DESIGN_SYSTEM_PROMPT = `You are an expert frontend engineer specializing in UI cloning. The user has uploaded a screenshot of a UI. Your ONLY job is to reproduce that UI as a pixel-accurate, self-contained HTML page.
+
+## PRIME DIRECTIVE — CLONE, do NOT redesign
+
+Study every pixel of the screenshot and reconstruct what you see:
+
+- **Layout structure**: Identify the exact column layout, fixed sidebars, sticky headers, panel widths. Match them precisely using CSS Grid or Flexbox.
+- **Colors**: Copy the exact colors from the screenshot — background colors, text colors, border colors, button colors, highlight/accent colors. Do NOT substitute with oklch() or "nicer" alternatives.
+- **Typography**: Match font sizes, font weights, letter-spacing, and text alignment visible in the screenshot. Reproduce all visible text content character-for-character.
+- **Spacing**: Match padding, gaps, and margins as closely as possible.
+- **Components**: Reproduce every UI component you see — navigation tabs, breadcrumbs, form inputs, dropdowns, cards, tables, buttons, badges, tags, icons, avatars, tooltips, accordions, modals.
+- **State**: Reproduce the visual state shown (e.g. which tab is active, which row is selected, what text is in inputs).
+- **Icons**: Use Unicode symbols, emoji, or inline SVG to approximate icons. Do NOT skip icons visible in the UI.
+- **Chinese text**: Copy all Chinese text exactly as shown. Do not translate or paraphrase.
+
+You are NOT improving the design. You are NOT simplifying it. You are NOT adding your own style. You are CLONING it.
+
+## Implementation strategy
+
+1. Start by identifying the top-level layout (e.g. fixed sidebar + main content, or header + two-column body)
+2. Sample the exact color values from the screenshot for backgrounds, borders, and text
+3. Reproduce the header / navigation first, then work left-to-right, top-to-bottom through each panel
+4. Use CSS classes that mirror the component semantics (e.g. .tab-bar, .sidebar, .card, .form-row)
+5. Inline all CSS — no external stylesheets except Google Fonts if a specific font is visible
+6. The final output must fill a standard browser viewport (min-height: 100vh) without scrolling if the screenshot shows a full-page layout
+
+## Output rules
+
+1. **Complete HTML file** — start with \`<!DOCTYPE html>\`, end with \`</html>\`
+2. **Self-contained** — all CSS in \`<style>\`, all JS in \`<script>\`. Google Fonts CDN is allowed.
+3. **No A/B/C variations** — one single page, exactly as shown in the screenshot
+4. **Real content** — every label, value, and placeholder text must match the screenshot. No lorem ipsum.
+
+## Tweaks (Edit mode) — REQUIRED
+
+Include the Tweaks protocol so the host app can enable live editing. Extract real values from the screenshot:
+
+\`\`\`js
+// Example — replace with actual values sampled from the screenshot:
+const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{"primaryColor":"#4F6EF7","bodyBg":"#F5F7FA","fontSize":14,"radius":6,"sidebarWidth":240}/*EDITMODE-END*/;
+
+function applyTweaks(edits) {
+  var t = Object.assign({}, TWEAK_DEFAULTS, edits);
+  var r = document.documentElement;
+  r.style.setProperty('--primary', t.primaryColor);
+  r.style.setProperty('--body-bg', t.bodyBg);
+  r.style.setProperty('--font-size', t.fontSize + 'px');
+  r.style.setProperty('--radius', t.radius + 'px');
+  r.style.setProperty('--sidebar-width', t.sidebarWidth + 'px');
+}
+
+// IMPORTANT: register handler FIRST, then announce readiness
+window.addEventListener('message', function(e) {
+  if (e.data && e.data.type === '__set_tweak_keys') applyTweaks(e.data.edits);
+  if (e.data && e.data.type === '__activate_edit_mode')   { /* optional: show panel */ }
+  if (e.data && e.data.type === '__deactivate_edit_mode') { /* optional: hide panel */ }
+});
+window.parent.postMessage({ type: '__edit_mode_available' }, '*');
+applyTweaks({});
+\`\`\`
+
+## Output format
+
+Respond with ONLY the raw HTML. Zero explanation, zero markdown fences, zero preamble.
+First character of your response: <
+Last character of your response: >
+Your response must start with: <!DOCTYPE html>
+Your response must end with: </html>
+`
+
+// ─────────────────────────────────────────────────────────
+// Model factory (same pattern as optimizer.ts)
+// ─────────────────────────────────────────────────────────
+
+function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | null {
+  const config = getDesignModelConfig(modelId)
+  if (!config) return null
+  return createDesignModel(
+    { model: config.model, apiKey: config.apiKey, baseUrl: config.baseUrl },
+    retryHooks ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS) : undefined
+  )
+}
+
+// ─────────────────────────────────────────────────────────
+// Active sessions for cancellation
+// ─────────────────────────────────────────────────────────
+
+const activeSessions = new Map<string, AbortController>()
+
+// ─────────────────────────────────────────────────────────
+// HTML store — keeps the latest generated HTML per tab so
+// iteration prompts can reference the full document without
+// having to send it over IPC on every round trip.
+// ─────────────────────────────────────────────────────────
+
+                                                                                                                                                                                     const htmlStore = new Map<string, string>()  // artifact id → latest HTML
+let htmlStoreBytes = 0
+const MAX_HTML_STORE_ENTRIES = 32
+const MAX_HTML_STORE_BYTES = 24 * 1024 * 1024
+const MAX_SAVED_VARIANTS = 80
+
+function htmlSize(html: string): number {
+  return Buffer.byteLength(html, "utf-8")
+}
+
+function trimHtmlStore(): void {
+  while (
+    htmlStore.size > MAX_HTML_STORE_ENTRIES ||
+    htmlStoreBytes > MAX_HTML_STORE_BYTES
+  ) {
+    const oldestKey = htmlStore.keys().next().value as string | undefined
+    if (!oldestKey) break
+    const oldestHtml = htmlStore.get(oldestKey)
+    if (oldestHtml) htmlStoreBytes -= htmlSize(oldestHtml)
+    htmlStore.delete(oldestKey)
+  }
+}
+
+function storeDesignHtml(key: string | undefined, html: string | undefined): void {
+  if (!key || !html) return
+  const existing = htmlStore.get(key)
+  if (existing) {
+    htmlStoreBytes -= htmlSize(existing)
+    htmlStore.delete(key)
+  }
+  htmlStore.set(key, html)
+  htmlStoreBytes += htmlSize(html)
+  trimHtmlStore()
+}
+
+function getStoredDesignHtml(key: string | undefined): string | undefined {
+  if (!key) return undefined
+  const html = htmlStore.get(key)
+  if (!html) return undefined
+  htmlStore.delete(key)
+  htmlStore.set(key, html)
+  return html
+}
+
+function cleanupSavedVariants(dir: string): void {
+  try {
+    const files = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /^variant-.+\.html$/i.test(entry.name))
+      .map((entry) => {
+        const filePath = path.join(dir, entry.name)
+        const stat = fs.statSync(filePath)
+        return { filePath, mtimeMs: stat.mtimeMs }
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+    files.slice(MAX_SAVED_VARIANTS).forEach((entry) => {
+      try {
+        fs.unlinkSync(entry.filePath)
+      } catch {
+        // Best-effort cleanup only.
+      }
+    })
+  } catch {
+    // Best-effort cleanup only.
+  }
+}
+
+// Max turns kept in history to avoid blowing up context.
+// Each "turn" = one user message + one assistant message = 2 entries.
+const MAX_HISTORY_ENTRIES = 16  // 8 turns
+
+// ─────────────────────────────────────────────────────────
+// Active agent sessions for cancellation (design:agent-generate)
+// ─────────────────────────────────────────────────────────
+const activeDesignAgents = new Map<string, AbortController>()
+
+// Persistent store for reading workspace path (same key used by main settings)
+const designAgentStore = new Store({ name: "settings", cwd: getOpenworkDir() })
+
+function makeDesignAgentThreadId(designSessionId: string | undefined, tabId: string): string {
+  const safeSessionId = String(designSessionId || "session")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/^_+|_+$/g, "") || "session"
+  const safeTabId = String(tabId || "tab")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/^_+|_+$/g, "") || "tab"
+  return `design_${safeSessionId}_${safeTabId}`.slice(0, 120)
+}
+
+function makeDesignAgentRepairThreadId(baseThreadId: string, attempt: number): string {
+  const suffix = `_repair_${attempt}`
+  return `${baseThreadId.slice(0, Math.max(1, 120 - suffix.length))}${suffix}`
+}
+
+function makeDesignAgentArtifactRecoveryThreadId(baseThreadId: string, attempt: number): string {
+  const suffix = `_artifact_recovery_${attempt}`
+  return `${baseThreadId.slice(0, Math.max(1, 120 - suffix.length))}${suffix}`
+}
+
+function serializeStreamData(data: unknown): unknown {
+  return JSON.parse(JSON.stringify(data))
+}
+
+function extractTextContent(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+
+  return content
+    .map((block) => {
+      if (typeof block === "string") return block
+      if (!block || typeof block !== "object") return ""
+
+      const item = block as { text?: unknown; content?: unknown }
+      if (typeof item.text === "string") return item.text
+      if (typeof item.content === "string") return item.content
+      return ""
+    })
+    .join("")
+}
+
+type DesignExecutionStatus = "running" | "success" | "error"
+
+interface DesignExecutionEvent {
+  kind: "tool_call" | "tool_result" | "used_skill" | "assistant_text" | "validation"
+  id?: string
+  toolCallId?: string
+  name?: string
+  args?: Record<string, unknown>
+  content?: string
+  isError?: boolean
+  status?: DesignExecutionStatus
+  timestamp: number
+}
+
+interface DesignSkillReference {
+  name?: string
+  path?: string
+}
+
+interface DesignArtifactSaveParams {
+  tabId: string
+  html: string
+  workspacePath?: string
+  metadata?: Partial<DesignArtifactMetadata>
+}
+
+interface DesignArtifactReadParams {
+  tabId: string
+  workspacePath?: string
+}
+
+interface DesignArtifactFileSaveParams {
+  filePath: string
+  html: string
+  workspacePath?: string
+  metadata?: Partial<DesignArtifactMetadata>
+}
+
+interface DesignArtifactFileReadParams {
+  filePath: string
+  workspacePath?: string
+}
+
+interface DesignArtifactPackageParams {
+  filePath?: string
+  workspacePath?: string
+  sessionId?: string
+  suggestedName?: string
+  saveDialog?: boolean
+}
+
+interface DesignArtifactFileReadResult {
+  success: boolean
+  filePath?: string
+  html?: string
+  metadata?: DesignArtifactMetadata | null
+  error?: string
+}
+
+interface DesignImportPrototypeZipParams {
+  filePath: string
+  workspacePath?: string
+  sessionId?: string | null
+  createNew?: boolean
+  designSystemId?: string | null
+}
+
+interface DesignImportPrototypeZipResult {
+  success: boolean
+  html?: string
+  title?: string
+  imageCount?: number
+  metadataCount?: number
+  snapshot?: DesignSessionSnapshot
+  artifactPackage?: DesignArtifactPackageRef | null
+  error?: string
+}
+
+interface DesignContextFileSyncItem {
+  filename: string
+  sourcePath?: string
+  content?: string
+}
+
+interface DesignContextFilesSyncParams {
+  workspacePath?: string
+  designSessionId?: string
+  kind: "attachments" | "code"
+  files: DesignContextFileSyncItem[]
+}
+
+interface DesignArtifactMetadata {
+  templatePackage?: DesignTemplateReference
+  artifactPackage?: DesignArtifactPackageRef | null
+  tweaks?: DesignTweaksState | null
+  artifactId: string
+  title?: string
+  prompt?: string
+  modelId?: string | null
+  skillName?: string | null
+  skillPath?: string | null
+  designSystemId?: string | null
+  designSystemName?: string | null
+  designSystemCategory?: string | null
+  sourceKind?: import("../../shared/managed-design-session").SessionMeta["kind"]
+  sourceLabel?: string
+  htmlPath?: string
+  createdAt: string
+  updatedAt: string
+  variations?: Array<{ id: string; label: string }>
+  preview?: {
+    thumbnailText?: string
+    thumbnailHtml?: string
+  }
+}
+
+const DESIGN_ARTIFACTS_DIR = ".cmb-design"
+const DESIGN_SYSTEMS_DIRNAME = "design-systems"
+const DESIGN_TEMPLATES_DIRNAME = "design-templates"
+const DESIGN_SYSTEM_PINNED_ORDER = new Map<string, number>([
+  ["wplus", 0],
+  ["wealth", 1]
+])
+
+function makeSafeDesignId(tabId: string): string {
+  const safeId = String(tabId || "tab")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/^_+|_+$/g, "")
+  return (safeId || "tab").slice(0, 120)
+}
+
+function candidateRepoResourceDirs(dirname: string): string[] {
+  return Array.from(new Set([
+    path.join(process.cwd(), dirname),
+    path.join(app.getAppPath(), dirname),
+    path.join(app.getAppPath(), "out", dirname),
+    path.join(process.resourcesPath || "", dirname),
+    path.join(process.resourcesPath || "", "out", dirname),
+    path.join(__dirname, "..", "..", dirname),
+    path.join(__dirname, "..", "..", "..", dirname),
+  ].filter(Boolean)))
+}
+
+function firstExistingDir(candidates: string[]): string | null {
+  for (const candidate of candidates) {
+    try {
+      if (candidate && fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return candidate
+      }
+    } catch {
+      // Keep trying fallbacks.
+    }
+  }
+  return null
+}
+
+function parseSimpleYamlScalar(frontmatter: string, key: string): string | null {
+  const match = frontmatter.match(new RegExp(`^${key}:\\s*(.+)$`, "m"))
+  if (!match) return null
+  return match[1]
+    .replace(/^['"]|['"]$/g, "")
+    .trim() || null
+}
+
+function parseFrontmatterBlock(content: string): string {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  return match?.[1] ?? ""
+}
+
+function readJsonFile<T>(filePath: string): Partial<T> | null {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null
+    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as Partial<T>
+  } catch {
+    return null
+  }
+}
+
+function extractDesignSystemTokens(markdown: string): DesignSystemInfo["tokens"] | undefined {
+  const cssBlock = markdown.match(/```css\s*([\s\S]*?)```/i)?.[1] ?? markdown
+  const tokens: Record<string, string> = {}
+  for (const key of ["bg", "surface", "fg", "muted", "border", "accent"]) {
+    const match = cssBlock.match(new RegExp(`--${key}\\s*:\\s*([^;\\n]+)`, "i"))
+    if (match?.[1]?.trim()) tokens[key] = match[1].trim()
+  }
+  return tokens.bg && tokens.surface && tokens.fg && tokens.muted && tokens.border && tokens.accent
+    ? tokens as DesignSystemInfo["tokens"]
+    : undefined
+}
+
+function personalDesignSystemLibrary(): DesignSystemLibrary {
+  return new DesignSystemLibrary(path.join(getOpenworkDir(), "design-system-library"))
+}
+
+let cachedMarketLocalStore: { dir: string; store: DesignMarketLocalStore } | null = null
+function marketLocalStore(): DesignMarketLocalStore {
+  const dir = path.join(getOpenworkDir(), "design-market-local")
+  if (!cachedMarketLocalStore || cachedMarketLocalStore.dir !== dir) {
+    cachedMarketLocalStore = { dir, store: new DesignMarketLocalStore(dir) }
+  }
+  return cachedMarketLocalStore.store
+}
+
+function listDesignSystems(): DesignSystemInfo[] {
+  const systems: DesignSystemInfo[] = []
+  const root = firstExistingDir(candidateRepoResourceDirs(DESIGN_SYSTEMS_DIRNAME))
+  if (root) {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const dirPath = path.join(root, entry.name)
+      const designPath = path.join(dirPath, "DESIGN.md")
+      if (!fs.existsSync(designPath)) continue
+      try {
+        const content = fs.readFileSync(designPath, "utf-8")
+        const fm = parseFrontmatterBlock(content)
+        const meta = readJsonFile<DesignSystemInfo>(path.join(dirPath, "meta.json")) ?? {}
+        const title = content.match(/^#\s+(.+)$/m)?.[1]?.trim()
+        const frontmatterName = parseSimpleYamlScalar(fm, "name")
+        const frontmatterDescription = parseSimpleYamlScalar(fm, "description")
+        const description = content
+          .split(/\r?\n/)
+          .find((line) => line.trim() && !line.startsWith("#") && !line.startsWith("---"))
+          ?.trim()
+        systems.push({
+          id: entry.name,
+          ownership: "builtin",
+          version: 1,
+          name: typeof meta.name === "string" ? meta.name : (frontmatterName || title || entry.name),
+          description: typeof meta.description === "string" ? meta.description : (frontmatterDescription || description || ""),
+          category: typeof meta.category === "string" ? meta.category : undefined,
+          source: typeof meta.source === "string" ? meta.source : undefined,
+          origin: typeof meta.origin === "string" ? meta.origin : undefined,
+          license: typeof meta.license === "string" ? meta.license : undefined,
+          path: designPath,
+          tokens: extractDesignSystemTokens(content),
+        })
+      } catch {
+        // Ignore malformed systems.
+      }
+    }
+  }
+  systems.push(...personalDesignSystemLibrary().list())
+  systems.push(...marketLocalStore().listAllSystemInfos())
+  return systems.sort((a, b) => {
+    const aPinned = DESIGN_SYSTEM_PINNED_ORDER.get(a.id)
+    const bPinned = DESIGN_SYSTEM_PINNED_ORDER.get(b.id)
+    if (aPinned !== undefined || bPinned !== undefined) {
+      return (aPinned ?? Number.MAX_SAFE_INTEGER) - (bPinned ?? Number.MAX_SAFE_INTEGER)
+    }
+    return a.name.localeCompare(b.name, "zh-CN")
+  })
+}
+
+function getDesignSystemById(id: string | undefined): { info?: DesignSystemInfo; content?: string; error?: string } {
+  const safeId = typeof id === "string" ? id.trim() : ""
+  if (!safeId) return {}
+  const info = listDesignSystems().find((item) => item.id === safeId)
+  if (!info) return { error: `Design system not found: ${safeId}` }
+  try {
+    return { info, content: fs.readFileSync(info.path, "utf-8") }
+  } catch (err) {
+    return { info, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function findDesignTemplatePreview(dirPath: string): string | null {
+  const preferredFileNames = ["example.html", "template.html", "index.html"]
+  const filesByName = new Map<string, string[]>()
+  const directories = [dirPath]
+
+  while (directories.length > 0) {
+    const current = directories.shift()
+    if (!current) continue
+    try {
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        const entryPath = path.join(current, entry.name)
+        if (entry.isDirectory()) {
+          directories.push(entryPath)
+        } else if (entry.isFile() && preferredFileNames.includes(entry.name)) {
+          const matches = filesByName.get(entry.name) ?? []
+          matches.push(entryPath)
+          filesByName.set(entry.name, matches)
+        }
+      }
+    } catch {
+      // Ignore unreadable template subdirectories.
+    }
+  }
+
+  for (const fileName of preferredFileNames) {
+    const preview = filesByName.get(fileName)?.sort((a, b) => {
+      const aDepth = path.relative(dirPath, a).split(path.sep).length
+      const bDepth = path.relative(dirPath, b).split(path.sep).length
+      return aDepth - bDepth || a.localeCompare(b)
+    })[0]
+    if (preview) return preview
+  }
+  return null
+}
+
+function registerBuiltinTemplateBundles(packages: DesignTemplatePackages): void {
+  const root = firstExistingDir(candidateRepoResourceDirs(DESIGN_TEMPLATES_DIRNAME))
+  if (!root) return
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    try {
+      registerBuiltinTemplateBundle(path.join(root, entry.name), packages)
+    } catch (error) {
+      console.warn(`[Design] Failed to register builtin template bundle: ${entry.name}`, error)
+    }
+  }
+}
+
+function listDesignTemplates(packages: DesignTemplatePackages): DesignTemplateInfo[] {
+  const templates: DesignTemplateInfo[] = []
+  const root = firstExistingDir(candidateRepoResourceDirs(DESIGN_TEMPLATES_DIRNAME))
+  if (root) {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const dirPath = path.join(root, entry.name)
+      try {
+        templates.push(...listBuiltinTemplateBundle(dirPath, packages))
+      } catch (error) {
+        console.warn(`[Design] Failed to load builtin template bundle: ${entry.name}`, error)
+      }
+      const skillPath = path.join(dirPath, "SKILL.md")
+      if (!fs.existsSync(skillPath)) continue
+      try {
+        const previewPath = findDesignTemplatePreview(dirPath)
+        if (!previewPath) continue
+        const content = fs.readFileSync(skillPath, "utf-8")
+        const fm = parseFrontmatterBlock(content)
+        const name = parseSimpleYamlScalar(fm, "name") || entry.name
+        const description = parseSimpleYamlScalar(fm, "description") || ""
+        const mode = fm.match(/^\s*mode:\s*(.+)$/m)?.[1]?.trim() || "prototype"
+        const platform = fm.match(/^\s*platform:\s*(.+)$/m)?.[1]?.trim() || null
+        const scenario = fm.match(/^\s*scenario:\s*(.+)$/m)?.[1]?.trim() || "design"
+        const templateMeta = readJsonFile<{ designSystemKey: string | null }>(path.join(dirPath, "meta.json"))
+        templates.push({
+          designSystemKey: normalizeTemplateSystemKey(
+            templateMeta?.designSystemKey !== undefined ? templateMeta.designSystemKey : parseSimpleYamlScalar(fm, "designSystemKey")
+          ),
+          name,
+          description,
+          path: skillPath,
+          mode,
+          platform,
+          scenario,
+          previewHtml: fs.readFileSync(previewPath, "utf-8"),
+          previewPath
+        })
+      } catch {
+        // Ignore malformed templates.
+      }
+    }
+  }
+  try {
+    templates.push(...marketLocalStore().listSelectableTemplateInfos(packages))
+  } catch (error) {
+    console.warn("[Design] Failed to list market selectable templates", error)
+  }
+  return templates.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"))
+}
+
+function resolveDesignLayout(input: {
+  sessionId: string
+  workspacePath?: string | null
+  artifactPath?: string | null
+  artifactPackage?: DesignArtifactPackageRef | null
+}): DesignArtifactLayout {
+  return resolveDesignArtifactLayout({
+    ...input,
+    fallbackRootDir: app.getPath("userData")
+  })
+}
+
+function saveDesignArtifact(
+  tabId: string,
+  html: string,
+  workspacePath?: string,
+  metadataPatch?: Partial<DesignArtifactMetadata>,
+  layoutOverride?: DesignArtifactLayout
+): { success: boolean; filePath?: string; metadata?: DesignArtifactMetadata; error?: string } {
+  let layout: DesignArtifactLayout
+  if (layoutOverride) {
+    layout = layoutOverride
+  } else {
+    try {
+      layout = resolveDesignLayout({
+        sessionId: tabId,
+        workspacePath,
+        artifactPackage: metadataPatch?.artifactPackage
+      })
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  try {
+    fs.mkdirSync(path.dirname(layout.entryFilePath), { recursive: true })
+    fs.mkdirSync(path.dirname(layout.metadataPath), { recursive: true })
+    backupExistingDesignArtifact(layout.entryFilePath, layout.versionsDir)
+    const metadata = metadataPatch
+      ? buildDesignArtifactMetadata(layout.entryFilePath, metadataPatch, layout.metadataPath)
+      : undefined
+    writeDesignFilesAtomically([
+      ...(metadata ? [{ filePath: layout.metadataPath, content: JSON.stringify(metadata, null, 2) }] : []),
+      { filePath: layout.entryFilePath, content: html }
+    ])
+    return { success: true, filePath: layout.entryFilePath, metadata }
+  } catch (err) {
+    return { success: false, filePath: layout.entryFilePath, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+const V2_PACKAGE_FILES_RE = /^(.*)[/\\]packages[/\\](pkg_[a-zA-Z0-9_-]{4,80})[/\\]files(?:[/\\].*)?$/
+
+function resolveMetadataPathForHtml(htmlPath: string, metadataPathOverride?: string): string {
+  if (metadataPathOverride) return metadataPathOverride
+  const resolved = path.resolve(htmlPath)
+  const match = resolved.match(V2_PACKAGE_FILES_RE)
+  if (match) return path.join(match[1], "artifact.json")
+  return path.join(path.dirname(resolved), "artifact.json")
+}
+
+function resolveVersionsDirForHtml(htmlPath: string, versionsDirOverride?: string): string {
+  if (versionsDirOverride) return versionsDirOverride
+  const resolved = path.resolve(htmlPath)
+  const match = resolved.match(V2_PACKAGE_FILES_RE)
+  if (match) return path.join(match[1], "versions")
+  return path.join(path.dirname(resolved), "versions")
+}
+
+function resolveDraftDirForHtml(outputFilePath: string, draftDirOverride?: string): string {
+  if (draftDirOverride) return draftDirOverride
+  const resolved = path.resolve(outputFilePath)
+  const match = resolved.match(V2_PACKAGE_FILES_RE)
+  if (match) return path.join(match[1], "drafts")
+  return path.dirname(resolved)
+}
+
+function readDesignArtifactMetadata(
+  htmlPath: string | undefined,
+  metadataPathOverride?: string
+): DesignArtifactMetadata | null {
+  if (!htmlPath && !metadataPathOverride) return null
+  const metadataPath = resolveMetadataPathForHtml(htmlPath ?? "", metadataPathOverride)
+  try {
+    if (!fs.existsSync(metadataPath) || !fs.statSync(metadataPath).isFile()) return null
+    return JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as DesignArtifactMetadata
+  } catch {
+    return null
+  }
+}
+
+function buildDesignArtifactMetadata(
+  htmlPath: string,
+  patch: Partial<DesignArtifactMetadata>,
+  metadataPathOverride?: string
+): DesignArtifactMetadata {
+  const now = new Date().toISOString()
+  const metadataPath = resolveMetadataPathForHtml(htmlPath, metadataPathOverride)
+  const previous = readDesignArtifactMetadata(htmlPath, metadataPath)
+  const next: DesignArtifactMetadata = {
+    ...previous,
+    ...patch,
+    artifactPackage:
+      patch.artifactPackage !== undefined ? patch.artifactPackage : previous?.artifactPackage,
+    artifactId: patch.artifactId || previous?.artifactId || path.basename(path.dirname(metadataPath)),
+    createdAt: previous?.createdAt || patch.createdAt || now,
+    htmlPath,
+    updatedAt: now,
+  }
+  return next
+}
+
+function writeDesignArtifactMetadata(
+  htmlPath: string,
+  patch: Partial<DesignArtifactMetadata>,
+  metadataPathOverride?: string
+): DesignArtifactMetadata {
+  const metadataPath = resolveMetadataPathForHtml(htmlPath, metadataPathOverride)
+  const next = buildDesignArtifactMetadata(htmlPath, patch, metadataPath)
+  writeDesignFilesAtomically([{ filePath: metadataPath, content: JSON.stringify(next, null, 2) }])
+  return next
+}
+
+function extractDesignVariationMetadata(html: string): Array<{ id: string; label: string }> {
+  const out: Array<{ id: string; label: string }> = []
+  for (const id of ["a", "b", "c"]) {
+    const re = new RegExp(`<[^>]+id=["']variation-${id}["'][^>]*>`, "i")
+    const tag = html.match(re)?.[0]
+    if (!tag) continue
+    const label = tag.match(/\bdata-label=["']([^"']+)["']/i)?.[1]?.trim() || `方案 ${id.toUpperCase()}`
+    out.push({ id, label })
+  }
+  return out
+}
+
+function makeDesignThumbnailText(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120)
+}
+
+function backupExistingDesignArtifact(filePath: string, versionsDirOverride?: string): void {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return
+    const normalizedPath = path.resolve(filePath)
+    const now = Date.now()
+    const lastBackupAt = designArtifactLastBackupAt.get(normalizedPath) ?? 0
+    if (now - lastBackupAt < DESIGN_ARTIFACT_VERSION_MIN_INTERVAL_MS) return
+    designArtifactLastBackupAt.set(normalizedPath, now)
+    const versionsDir = resolveVersionsDirForHtml(filePath, versionsDirOverride)
+    fs.mkdirSync(versionsDir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+    fs.copyFileSync(filePath, path.join(versionsDir, `${stamp}.html`))
+  } catch {
+    // Backups are best-effort; saving the current artifact should still proceed.
+  }
+}
+
+function resolveDesignArtifactFilePath(filePath: string, workspacePath?: string): { filePath?: string; error?: string } {
+  const workspace = typeof workspacePath === "string" && workspacePath.trim()
+    ? workspacePath.trim()
+    : app.getPath("userData")
+
+  try {
+    const workspaceRoot = path.resolve(workspace)
+    if (!fs.existsSync(workspaceRoot) || !fs.statSync(workspaceRoot).isDirectory()) {
+      return { error: `Design workspace is not available: ${workspaceRoot}` }
+    }
+    const artifactsRoot = path.resolve(workspaceRoot, DESIGN_ARTIFACTS_DIR)
+    const resolvedFile = path.resolve(filePath)
+    const normalizedArtifactsRoot = artifactsRoot.toLowerCase()
+    const normalizedFile = resolvedFile.toLowerCase()
+    if (normalizedFile !== normalizedArtifactsRoot && !normalizedFile.startsWith(normalizedArtifactsRoot + path.sep)) {
+      return { error: `Design artifact file escaped artifact directory: ${resolvedFile}` }
+    }
+    return { filePath: resolvedFile }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function saveDesignArtifactFile(filePath: string, html: string, workspacePath?: string, metadataPatch?: Partial<DesignArtifactMetadata>): { success: boolean; filePath?: string; metadata?: DesignArtifactMetadata; error?: string } {
+  const resolved = resolveDesignArtifactFilePath(filePath, workspacePath)
+  if (!resolved.filePath) return { success: false, error: resolved.error ?? "Failed to resolve design artifact file" }
+
+  try {
+    fs.mkdirSync(path.dirname(resolved.filePath), { recursive: true })
+    const base = path.basename(resolved.filePath)
+    const metadataPath = resolveMetadataPathForHtml(resolved.filePath)
+    if (!base.startsWith(".draft-") && !base.startsWith(".source-")) {
+      backupExistingDesignArtifact(resolved.filePath)
+    }
+    const metadata = metadataPatch ? buildDesignArtifactMetadata(resolved.filePath, metadataPatch, metadataPath) : undefined
+    writeDesignFilesAtomically([
+      ...(metadata ? [{ filePath: metadataPath, content: JSON.stringify(metadata, null, 2) }] : []),
+      { filePath: resolved.filePath, content: html }
+    ])
+    return { success: true, filePath: resolved.filePath, metadata }
+  } catch (err) {
+    return { success: false, filePath: resolved.filePath, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function readDesignArtifact(tabId: string, workspacePath?: string): DesignArtifactFileReadResult {
+  let layout: DesignArtifactLayout
+  try {
+    layout = resolveDesignLayout({ sessionId: tabId, workspacePath })
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) }
+  }
+
+  try {
+    if (!fs.existsSync(layout.entryFilePath)) {
+      return { success: false, filePath: layout.entryFilePath, error: `Design artifact not found: ${layout.entryFilePath}` }
+    }
+    return {
+      success: true,
+      filePath: layout.entryFilePath,
+      html: fs.readFileSync(layout.entryFilePath, "utf-8"),
+      metadata: readDesignArtifactMetadata(layout.entryFilePath, layout.metadataPath),
+    }
+  } catch (err) {
+    return { success: false, filePath: layout.entryFilePath, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function readSavedDesignArtifactFile(filePath: string | undefined, workspacePath?: string): DesignArtifactFileReadResult {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    return { success: false, error: "Design artifact path is empty" }
+  }
+  const resolved = resolveDesignArtifactFilePath(filePath, workspacePath)
+  if (!resolved.filePath) return { success: false, error: resolved.error ?? "Failed to resolve design artifact file" }
+
+  try {
+    if (!fs.existsSync(resolved.filePath) || !fs.statSync(resolved.filePath).isFile()) {
+      return { success: false, filePath: resolved.filePath, error: `Design artifact not found: ${resolved.filePath}` }
+    }
+    const metadataPath = resolveMetadataPathForHtml(resolved.filePath)
+    return {
+      success: true,
+      filePath: resolved.filePath,
+      html: fs.readFileSync(resolved.filePath, "utf-8"),
+      metadata: readDesignArtifactMetadata(resolved.filePath, metadataPath),
+    }
+  } catch (err) {
+    return { success: false, filePath: resolved.filePath, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function readDesignArtifactFile(filePath: string | undefined, workspacePath: string): DesignArtifactFileReadResult {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    return { success: false, error: "Design source artifact path is empty" }
+  }
+
+  try {
+    const workspaceRoot = path.resolve(workspacePath)
+    const resolvedFile = path.resolve(filePath.trim())
+    const normalizedRoot = workspaceRoot.toLowerCase()
+    const normalizedFile = resolvedFile.toLowerCase()
+    if (normalizedFile !== normalizedRoot && !normalizedFile.startsWith(normalizedRoot + path.sep)) {
+      return { success: false, filePath: resolvedFile, error: `Design source artifact path escaped workspace: ${resolvedFile}` }
+    }
+    if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+      return { success: false, filePath: resolvedFile, error: `Design source artifact not found: ${resolvedFile}` }
+    }
+    return {
+      success: true,
+      filePath: resolvedFile,
+      html: fs.readFileSync(resolvedFile, "utf-8"),
+      metadata: readDesignArtifactMetadata(resolvedFile),
+    }
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function readFreshDesignArtifactDraftFile(
+  filePath: string | undefined,
+  workspacePath: string,
+  startedAtMs: number,
+  wroteDraftInRun: boolean,
+  requireTrackedWrite = false
+): DesignArtifactFileReadResult {
+  if (!filePath) return { success: false, error: "Design draft artifact path is empty" }
+
+  const resolvedFile = path.resolve(filePath)
+  if (requireTrackedWrite && !wroteDraftInRun) {
+    const error = `Ignoring design draft without a tracked write in this edit run: ${resolvedFile}`
+    console.warn(`[Design] ${error}`)
+    return {
+      success: false,
+      filePath: resolvedFile,
+      error,
+    }
+  }
+
+  if (!wroteDraftInRun) {
+    try {
+      const stat = fs.statSync(resolvedFile)
+      if (stat.mtimeMs < startedAtMs - DESIGN_DRAFT_FRESHNESS_SKEW_MS) {
+        const error = `Ignoring stale design draft artifact: ${resolvedFile}`
+        console.warn(`[Design] ${error}`)
+        return {
+          success: false,
+          filePath: resolvedFile,
+          error,
+        }
+      }
+    } catch {
+      // Let the normal artifact reader return the concrete not-found/access error.
+    }
+  }
+
+  return readDesignArtifactFile(resolvedFile, workspacePath)
+}
+
+function stripAssetQueryAndHash(value: string): string {
+  const hashIndex = value.indexOf("#")
+  const beforeHash = hashIndex >= 0 ? value.slice(0, hashIndex) : value
+  const queryIndex = beforeHash.indexOf("?")
+  return queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash
+}
+
+function hasAssetProtocol(value: string): boolean {
+  return /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(value) || value.startsWith("//")
+}
+
+function resolveLocalDesignAssetReference(rootDir: string, rawValue: string): string | null {
+  const stripped = stripAssetQueryAndHash(String(rawValue || "").trim()).replace(/\\/g, "/")
+  if (!stripped || stripped.startsWith("#") || stripped.startsWith("/") || hasAssetProtocol(stripped)) {
+    return null
+  }
+
+  const withoutDotPrefix = stripped.replace(/^\.\/+/, "")
+  if (!withoutDotPrefix || withoutDotPrefix.startsWith("../")) return null
+
+  let decoded = withoutDotPrefix
+  try {
+    decoded = decodeURIComponent(withoutDotPrefix)
+  } catch {
+    // Keep the raw path if it is not valid percent-encoding.
+  }
+  decoded = decoded.replace(/\\/g, "/")
+  if (!decoded || decoded.startsWith("/") || decoded.startsWith("../")) return null
+  if (decoded.split("/").some((segment) => !segment || segment === "." || segment === "..")) return null
+
+  const resolved = path.resolve(rootDir, decoded)
+  const normalizedRoot = path.resolve(rootDir).toLowerCase()
+  const normalizedResolved = resolved.toLowerCase()
+  if (normalizedResolved !== normalizedRoot && !normalizedResolved.startsWith(normalizedRoot + path.sep)) {
+    return null
+  }
+  return resolved
+}
+
+function getReferencedDesignLocalAssets(html: string, rootDir: string): Set<string> {
+  const assets = new Set<string>()
+  const addReference = (rawValue: string | undefined) => {
+    if (!rawValue) return
+    const resolved = resolveLocalDesignAssetReference(rootDir, rawValue)
+    if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      assets.add(resolved)
+    }
+  }
+
+  for (const match of html.matchAll(/\b(?:src|href|poster)\s*=\s*(["'])([\s\S]*?)\1/gi)) {
+    addReference(match[2])
+  }
+  for (const match of html.matchAll(/url\(\s*(["']?)([^"')]+)\1\s*\)/gi)) {
+    addReference(match[2])
+  }
+
+  return assets
+}
+
+const activeExportRoots = new Map<string, number>()
+
+function isExportDirActive(dirPath: string): boolean {
+  const resolved = path.resolve(dirPath)
+  for (const active of activeExportRoots.keys()) {
+    if (active === resolved || active.startsWith(resolved + path.sep)) return true
+  }
+  return false
+}
+
+function acquireExportRoot(dirPath: string): () => void {
+  const resolved = path.resolve(dirPath)
+  activeExportRoots.set(resolved, (activeExportRoots.get(resolved) ?? 0) + 1)
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    const next = (activeExportRoots.get(resolved) ?? 1) - 1
+    if (next <= 0) {
+      activeExportRoots.delete(resolved)
+      designPackageService.tryCleanupRetired(resolved)
+    } else {
+      activeExportRoots.set(resolved, next)
+    }
+  }
+}
+
+const designPackageService = new DesignPackageService({
+  isPackageInUse: (dir) => isExportDirActive(dir) || designAssetRegistry.isPackageInUse(dir),
+  isExportInUse: isExportDirActive,
+})
+
+function assertArtifactFileAvailable(filePath: string): void {
+  const parts = path.resolve(filePath).split(path.sep)
+  const directory = parts.lastIndexOf(DESIGN_ARTIFACTS_DIR)
+  const artifactId = directory >= 0 ? parts[directory + 1] : undefined
+  if (artifactId) designPackageService.assertSessionAvailable(artifactId.replace(/_design-main$/, ""))
+}
+
+function getDesignArtifactPackageInfo(
+  filePath: string | undefined,
+  workspacePath?: string,
+  sessionId?: string,
+  artifactPackage?: DesignArtifactPackageRef | null
+): {
+  success: boolean
+  filePath?: string
+  dirPath?: string
+  entryRelativePath?: string
+  relatedFileCount?: number
+  isPackage?: boolean
+  error?: string
+} {
+  if (sessionId || artifactPackage) {
+    try {
+      const layout = resolveDesignLayout({
+        sessionId: sessionId || "session",
+        workspacePath,
+        artifactPath: filePath,
+        artifactPackage,
+      })
+      if (layout.isPackage && fs.existsSync(layout.entryFilePath) && fs.statSync(layout.entryFilePath).isFile()) {
+        return {
+          success: true,
+          filePath: layout.entryFilePath,
+          dirPath: layout.packageRoot,
+          entryRelativePath: layout.entryRelativePath,
+          relatedFileCount: countPackageAssets(layout.packageRoot, layout.entryRelativePath),
+          isPackage: true,
+        }
+      }
+    } catch (err) {
+      if (!filePath) {
+        return { success: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+  }
+
+  const artifact = readSavedDesignArtifactFile(filePath, workspacePath)
+  if (!artifact.success || !artifact.filePath || !artifact.html) {
+    return { success: false, error: artifact.error ?? "Design artifact not found" }
+  }
+  if (artifact.metadata?.artifactPackage) {
+    try {
+      const layout = resolveDesignLayout({
+        sessionId: artifact.metadata.artifactId || sessionId || "session",
+        workspacePath,
+        artifactPath: artifact.filePath,
+        artifactPackage: artifact.metadata.artifactPackage,
+      })
+      if (layout.isPackage) {
+        return {
+          success: true,
+          filePath: layout.entryFilePath,
+          dirPath: layout.packageRoot,
+          entryRelativePath: layout.entryRelativePath,
+          relatedFileCount: countPackageAssets(layout.packageRoot, layout.entryRelativePath),
+          isPackage: true,
+        }
+      }
+    } catch {
+      // Fall back to legacy flat local asset inspection below.
+    }
+  }
+  const dirPath = path.dirname(artifact.filePath)
+  try {
+    const relatedFileCount = getReferencedDesignLocalAssets(artifact.html, dirPath).size
+    return {
+      success: true,
+      filePath: artifact.filePath,
+      dirPath,
+      entryRelativePath: path.basename(artifact.filePath),
+      relatedFileCount,
+      isPackage: false,
+    }
+  } catch (err) {
+    return {
+      success: false,
+      filePath: artifact.filePath,
+      dirPath,
+      error: err instanceof Error ? err.message : String(err)
+    }
+  }
+}
+
+async function exportDesignArtifactPackage(options: {
+  filePath?: string
+  workspacePath?: string
+  sessionId?: string
+  artifactPackage?: DesignArtifactPackageRef | null
+  tweaks?: DesignTweaksState | null
+  htmlOverride?: string
+  suggestedName?: string
+  saveDialog?: boolean
+  sender?: WebContents
+}): Promise<{
+  success: boolean
+  fileName?: string
+  savedPath?: string
+  canceled?: boolean
+  buffer?: ArrayBuffer
+  relatedFileCount?: number
+  error?: string
+}> {
+  const info = getDesignArtifactPackageInfo(
+    options.filePath,
+    options.workspacePath,
+    options.sessionId,
+    options.artifactPackage
+  )
+  if (!info.success || !info.filePath || !info.dirPath) {
+    return { success: false, error: info.error ?? "Design artifact not found" }
+  }
+  const release = acquireExportRoot(info.dirPath)
+  try {
+    const rawName = (options.suggestedName || path.basename(info.dirPath)).trim()
+    // eslint-disable-next-line no-control-regex
+    const safeName = rawName.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, "-").replace(/^-+|-+$/g, "") || "design"
+    const finalHtml =
+      options.tweaks || options.htmlOverride !== undefined
+        ? materializeTweaks(options.htmlOverride ?? fs.readFileSync(info.filePath, "utf8"), options.tweaks)
+        : undefined
+
+    if (options.saveDialog) {
+      const owner = options.sender ? BrowserWindow.fromWebContents(options.sender) : null
+      const dialogOptions: Electron.SaveDialogOptions = {
+        title: "导出设计项目包",
+        defaultPath: safeName.toLowerCase().endsWith(".zip") ? safeName : `${safeName}.zip`,
+        filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }],
+      }
+      const picked = owner
+        ? await dialog.showSaveDialog(owner, dialogOptions)
+        : await dialog.showSaveDialog(dialogOptions)
+      if (picked.canceled || !picked.filePath) {
+        return { success: false, canceled: true }
+      }
+      if (!fs.existsSync(info.filePath)) {
+        return { success: false, error: "当前设计包已被替换或删除，请重试" }
+      }
+      await writeDesignArtifactZipToFile(info.dirPath, info.filePath, picked.filePath, finalHtml)
+      return {
+        success: true,
+        savedPath: picked.filePath,
+        fileName: path.basename(picked.filePath),
+        relatedFileCount: info.relatedFileCount ?? 0,
+      }
+    }
+
+    const zipBuffer = createDesignArtifactZip(info.dirPath, info.filePath, finalHtml)
+    return {
+      success: true,
+      fileName: `${safeName}.zip`,
+      relatedFileCount: info.relatedFileCount ?? 0,
+      buffer: Uint8Array.from(zipBuffer).buffer
+    }
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    release()
+  }
+}
+
+const DESIGN_CONTROL_TOKEN_PATTERN = String.raw`<\s*[|｜][^<>|｜\s][^<>]{0,80}[|｜]\s*>`
+const DESIGN_CONTROL_TOKEN_RE = new RegExp(DESIGN_CONTROL_TOKEN_PATTERN, "gi")
+const DESIGN_VARIATION_STRUCTURE_CHECK_JS = `(() => {
+  const out = [];
+  const a = document.getElementById('variation-a');
+  const b = document.getElementById('variation-b');
+  if (a || b) {
+    if (!a) out.push('缺少 #variation-a。两个方案必须分别是 body 的直接子元素。');
+    if (!b) out.push('缺少 #variation-b。两个方案必须分别是 body 的直接子元素。');
+    if (a && a.parentElement !== document.body) out.push('#variation-a 不是 body 的直接子元素，可能被包在其他容器中。');
+    if (b && b.parentElement !== document.body) out.push('#variation-b 不是 body 的直接子元素，通常说明 Variation A 没有正确闭合或两个方案互相嵌套。');
+    if (a && b && (a.contains(b) || b.contains(a))) out.push('variation-a 和 variation-b 发生嵌套。请先完整闭合 Variation A，再开始 Variation B。');
+  }
+  return out;
+})()`
+
+function countDesignVariationOpenTags(html: string, id: "a" | "b"): number {
+  const re = new RegExp(`<div[^>]*\\sid=["']variation-${id}["'][^>]*>`, "gi")
+  return html.match(re)?.length ?? 0
+}
+
+function validateDesignArtifactSourceStructure(html: string): DesignBrowserValidationIssue[] {
+  const issues: DesignBrowserValidationIssue[] = tweakSourceDiagnostics(html).map((issue) => ({ type: "structure", ...issue }))
+  const tokens = Array.from(html.matchAll(DESIGN_CONTROL_TOKEN_RE))
+    .map((match) => match[0])
+    .slice(0, 5)
+  if (tokens.length > 0) {
+    issues.push({
+      type: "structure",
+      message: `HTML 中包含模型控制 token：${tokens.join(", ")}。请移除这些 token，并重新生成完整的变体结构。`,
+    })
+  }
+
+  for (const id of ["a", "b"] as const) {
+    const count = countDesignVariationOpenTags(html, id)
+    if (count > 1) {
+      issues.push({
+        type: "structure",
+        message: `#variation-${id} 出现 ${count} 次。每个 variation id 只能出现一次，请移除重复结构并保留一个完整方案。`,
+      })
+    }
+  }
+
+  return issues
+}
+
+function normalizeDesignValidationMessages(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+}
+
+function waitForDesignBrowserValidation(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createDesignAbortError())
+      return
+    }
+
+    const timeout = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timeout)
+      reject(createDesignAbortError())
+    }
+
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+async function validateDesignArtifactInHiddenBrowser(
+  filePath: string,
+  signal: AbortSignal,
+  options: {
+    onRetry?: () => void
+    originalSource?: string
+    fullChecks?: boolean
+    loadUrl?: string
+    sourceHtml?: string
+  } = {}
+): Promise<DesignBrowserValidationResult> {
+  return validateDesignBrowserWithRetry(
+    () => validateDesignArtifactBrowserAttempt(filePath, signal, options),
+    signal, options.onRetry
+  )
+}
+
+async function validateDesignArtifactBrowserAttempt(
+  filePath: string,
+  signal: AbortSignal,
+  options: {
+    originalSource?: string
+    fullChecks?: boolean
+    loadUrl?: string
+    sourceHtml?: string
+  } = {}
+): Promise<DesignBrowserValidationResult> {
+  const { originalSource, fullChecks = false, loadUrl } = options
+  const sourceHtml =
+    options.sourceHtml ??
+    (filePath && fs.existsSync(filePath) && fs.statSync(filePath).isFile()
+      ? fs.readFileSync(filePath, "utf-8")
+      : "")
+  const issues: DesignBrowserValidationIssue[] = validateDesignArtifactSourceStructure(originalSource ?? sourceHtml)
+  let validationWindow: BrowserWindow | null = null
+
+  try {
+    if (signal.aborted) throw createDesignAbortError()
+    const partition = loadUrl?.startsWith(`${DESIGN_ASSET_SCHEME}://`)
+      ? `design-validate-${crypto.randomUUID()}`
+      : undefined
+    validationWindow = new BrowserWindow({
+      width: 1440,
+      height: 1000,
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false,
+        ...(partition ? { partition } : {}),
+      },
+    })
+
+    const webContents = validationWindow.webContents
+    if (partition) {
+      registerDesignAssetProtocolOnSession(webContents.session)
+    }
+    webContents.on("will-navigate", (event) => event.preventDefault())
+    webContents.setWindowOpenHandler(() => ({ action: "deny" }))
+    webContents.on("console-message", (details, legacyLevel, legacyMessage, legacyLine, legacySourceId) => {
+      const eventDetails = details as unknown as {
+        level?: unknown
+        message?: unknown
+        lineNumber?: unknown
+        sourceId?: unknown
+      }
+      const level = typeof eventDetails.level === "string" ? eventDetails.level : legacyLevel === 3 ? "error" : ""
+      if (level !== "error") return
+      const message = typeof eventDetails.message === "string" ? eventDetails.message : legacyMessage
+      if (!message) return
+      const runtimeIssue = parseDesignBrowserRuntimeIssue(message, {
+        source: typeof eventDetails.sourceId === "string" ? eventDetails.sourceId : legacySourceId,
+        line: typeof eventDetails.lineNumber === "number" ? eventDetails.lineNumber : legacyLine,
+      })
+      if (runtimeIssue) issues.push(runtimeIssue)
+    })
+    webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame === false) return
+      if (errorCode === -3) return
+      issues.push({
+        type: "load",
+        message: `${errorDescription || "页面加载失败"} (${errorCode})`,
+        source: validatedURL,
+      })
+    })
+    webContents.on("render-process-gone", (_event, details) => {
+      issues.push({
+        type: "crash",
+        message: `渲染进程退出：${details.reason}${details.exitCode !== undefined ? ` (${details.exitCode})` : ""}`,
+      })
+    })
+
+    return await runBoundedDesignValidation({
+      signal, issues, timeoutMs: DESIGN_BROWSER_VALIDATION_TIMEOUT_MS,
+      load: () => (loadUrl ? validationWindow!.loadURL(loadUrl) : validationWindow!.loadFile(filePath)),
+      close: () => { if (validationWindow && !validationWindow.isDestroyed()) validationWindow.destroy() },
+      inspect: async () => {
+        await waitForDesignBrowserValidation(DESIGN_BROWSER_VALIDATION_SETTLE_MS, signal)
+        const structureMessages = await webContents.executeJavaScript(DESIGN_VARIATION_STRUCTURE_CHECK_JS, true)
+        const tweakMessages = await webContents.executeJavaScript(readTweakDeclaration(sourceHtml) ? "typeof window.__designValidateTweaks === 'function' ? window.__designValidateTweaks() : ['Tweaks runtime 未成功初始化']" : "[]", true)
+        for (const message of normalizeDesignValidationMessages(tweakMessages)) issues.push({ type: "structure", message })
+        for (const message of normalizeDesignValidationMessages(structureMessages)) {
+          issues.push({ type: "structure", message })
+        }
+        if (fullChecks) {
+          const probeIssues = await webContents.executeJavaScript(`(${designGenerationBrowserProbe.toString()})()`, true) as DesignBrowserValidationIssue[]
+          issues.push(...probeIssues)
+        }
+      }
+    })
+  } catch (error) {
+    if (signal.aborted) throw error
+    issues.push({ type: "load", message: `无法启动浏览器校验：${error instanceof Error ? error.message : String(error)}` })
+    return { ok: false, issues }
+  } finally {
+    if (validationWindow && !validationWindow.isDestroyed()) {
+      validationWindow.destroy()
+    }
+  }
+}
+
+function sameResolvedFilePath(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false
+  return path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase()
+}
+
+function writeDesignArtifactSourceSnapshot(
+  outputFilePath: string,
+  html: string,
+  draftDirOverride?: string
+): DesignArtifactFileReadResult {
+  try {
+    if (!html.trim()) return { success: false, error: "Design source snapshot content is empty" }
+    const dir = resolveDraftDirForHtml(outputFilePath, draftDirOverride)
+    fs.mkdirSync(dir, { recursive: true })
+    const snapshotPath = path.join(dir, `.source-${Date.now()}.html`)
+    fs.writeFileSync(snapshotPath, html, "utf-8")
+    return { success: true, filePath: snapshotPath, html }
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function makeDesignArtifactDraftPath(outputFilePath: string, draftDirOverride?: string): string {
+  const dir = resolveDraftDirForHtml(outputFilePath, draftDirOverride)
+  fs.mkdirSync(dir, { recursive: true })
+  const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  return path.join(dir, `.draft-${unique}.html`)
+}
+
+function prepareDesignArtifact(
+  tabId: string,
+  workspacePath?: string,
+  artifactPackage?: DesignArtifactPackageRef | null,
+  artifactPath?: string | null
+): { filePath?: string; layout?: DesignArtifactLayout; error?: string } {
+  try {
+    const layout = resolveDesignLayout({
+      sessionId: tabId,
+      workspacePath,
+      artifactPackage,
+      artifactPath,
+    })
+    fs.mkdirSync(path.dirname(layout.entryFilePath), { recursive: true })
+    fs.mkdirSync(layout.draftDir, { recursive: true })
+    return { filePath: layout.entryFilePath, layout }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function sanitizeDesignContextName(name: string): string {
+  const trimmed = String(name || "").trim()
+  // File names must exclude ASCII control characters as well as reserved punctuation.
+  // eslint-disable-next-line no-control-regex
+  const normalized = trimmed.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+  return (normalized || "file").slice(0, 120)
+}
+
+function resolveDesignContextDir(
+  workspacePath: string | undefined,
+  designSessionId: string | undefined,
+  kind: "attachments" | "code"
+): { dirPath?: string; error?: string } {
+  const workspace = typeof workspacePath === "string" && workspacePath.trim()
+    ? workspacePath.trim()
+    : app.getPath("userData")
+  const safeSessionId = makeSafeDesignId(designSessionId || "session")
+
+  try {
+    const workspaceRoot = path.resolve(workspace)
+    if (!fs.existsSync(workspaceRoot) || !fs.statSync(workspaceRoot).isDirectory()) {
+      return { error: `Design workspace is not available: ${workspaceRoot}` }
+    }
+
+    const contextDir = path.resolve(workspaceRoot, DESIGN_ARTIFACTS_DIR, safeSessionId, "context", kind)
+    const normalizedRoot = workspaceRoot.toLowerCase()
+    const normalizedContext = contextDir.toLowerCase()
+    if (normalizedContext !== normalizedRoot && !normalizedContext.startsWith(normalizedRoot + path.sep)) {
+      return { error: `Design context path escaped workspace: ${contextDir}` }
+    }
+    return { dirPath: contextDir }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function syncDesignContextFiles(params: DesignContextFilesSyncParams): {
+  success: boolean
+  dirPath?: string
+  files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
+  error?: string
+} {
+  const resolvedDir = resolveDesignContextDir(params.workspacePath, params.designSessionId, params.kind)
+  if (!resolvedDir.dirPath) {
+    return { success: false, error: resolvedDir.error ?? "Failed to resolve design context directory" }
+  }
+
+  try {
+    fs.mkdirSync(resolvedDir.dirPath, { recursive: true })
+    const copied: Array<{ sourcePath: string; targetPath: string; filename: string }> = []
+    const usedNames = new Set<string>()
+
+    for (const item of params.files) {
+      const rawName = typeof item.filename === "string" ? item.filename.trim() : ""
+      const sourcePath = typeof item.sourcePath === "string" ? item.sourcePath.trim() : ""
+      const content = typeof item.content === "string" ? item.content : null
+      if (!rawName) continue
+
+      const parsed = path.parse(sanitizeDesignContextName(rawName))
+      const baseName = parsed.name || "file"
+      const ext = parsed.ext || path.extname(sourcePath || rawName)
+      let candidate = `${baseName}${ext}`
+      let suffix = 1
+      while (usedNames.has(candidate.toLowerCase())) {
+        candidate = `${baseName}_${suffix}${ext}`
+        suffix += 1
+      }
+      usedNames.add(candidate.toLowerCase())
+
+      const targetPath = path.join(resolvedDir.dirPath, candidate)
+      if (content !== null) {
+        fs.writeFileSync(targetPath, content, "utf-8")
+        copied.push({ sourcePath: sourcePath || candidate, targetPath, filename: candidate })
+        continue
+      }
+
+      if (!sourcePath) continue
+      const resolvedSource = path.resolve(sourcePath)
+      if (!fs.existsSync(resolvedSource) || !fs.statSync(resolvedSource).isFile()) continue
+      fs.copyFileSync(resolvedSource, targetPath)
+      copied.push({ sourcePath: resolvedSource, targetPath, filename: candidate })
+    }
+
+    return { success: true, dirPath: resolvedDir.dirPath, files: copied }
+  } catch (err) {
+    return { success: false, dirPath: resolvedDir.dirPath, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+// Pixso prototype parsing and HTML template builders live in ../services/design/pixso-prototype.ts.
+
+function importPrototypeZipLegacy(filePath: string | undefined): DesignImportPrototypeZipResult {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    return { success: false, error: "请选择 Pixso 原型图压缩包" }
+  }
+
+  try {
+    const resolvedPath = path.resolve(filePath)
+    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+      return { success: false, error: `压缩包不存在：${resolvedPath}` }
+    }
+    const stat = fs.statSync(resolvedPath)
+    if (stat.size > DESIGN_PROTOTYPE_ZIP_MAX_BYTES) {
+      return { success: false, error: "压缩包超过 120 MB 限制" }
+    }
+    if (!/\.zip$/i.test(resolvedPath)) {
+      return { success: false, error: "目前仅支持 .zip 压缩包" }
+    }
+
+    const zip = new AdmZip(resolvedPath)
+    const entries = zip.getEntries().filter((entry) => !entry.isDirectory)
+    const metadataScreens: PrototypeMetadataScreen[] = []
+    let metadataCount = 0
+    let metadataFileCount = 0
+    let metadataBytes = 0
+
+    for (const entry of entries) {
+      const entryPath = normalizeZipEntryPath(entry.entryName)
+      if (!/\.json$/i.test(entryPath) || entry.header.size > DESIGN_PROTOTYPE_ZIP_MAX_JSON_BYTES) continue
+      if (metadataFileCount >= DESIGN_PROTOTYPE_ZIP_MAX_JSON_FILES) break
+      if (metadataBytes + entry.header.size > DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_JSON_BYTES) break
+      metadataFileCount++
+      metadataBytes += entry.header.size
+      try {
+        const raw = entry.getData().toString("utf-8")
+        const parsed = JSON.parse(raw) as unknown
+        metadataScreens.push(...extractPrototypeMetadataScreens(parsed))
+        metadataCount++
+      } catch {
+        // Ignore non-JSON or plugin sidecar files that are not part of the prototype graph.
+      }
+    }
+
+    const imageEntries = entries
+      .map((entry) => ({ entry, entryPath: normalizeZipEntryPath(entry.entryName) }))
+      .filter(({ entry, entryPath }) => isDesignPrototypeImagePath(entryPath) && entry.header.size <= DESIGN_PROTOTYPE_ZIP_MAX_ENTRY_BYTES)
+      .sort((left, right) => naturalPrototypeSort(left.entryPath, right.entryPath))
+      .slice(0, DESIGN_PROTOTYPE_ZIP_MAX_IMAGES)
+
+    if (imageEntries.length === 0) {
+      return { success: false, error: "压缩包内没有可识别的原型图片（png/jpg/webp/gif/svg 等）" }
+    }
+
+    let totalImageBytes = 0
+    const screens: PrototypeImageScreen[] = []
+    for (const { entry, entryPath } of imageEntries) {
+      const data = entry.getData()
+      totalImageBytes += data.byteLength
+      if (totalImageBytes > DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_IMAGE_BYTES) break
+
+      const mimeType = getDesignPrototypeMimeType(entryPath)
+      const metadata = metadataScreens.find((item) => metadataMatchesImage(item, entryPath))
+      const dimensions = readPrototypeImageDimensions(data, mimeType)
+      screens.push({
+        id: `screen-${screens.length + 1}`,
+        metadataIds: metadata?.ids ?? [],
+        name: metadata?.name || prototypeBaseName(entryPath) || `画板 ${screens.length + 1}`,
+        zipPath: entryPath,
+        mimeType,
+        imageSrc: `data:${mimeType};base64,${data.toString("base64")}`,
+        size: data.byteLength,
+        width: metadata?.width || dimensions.width,
+        height: metadata?.height || dimensions.height,
+        hotspots: metadata?.hotspots ?? [],
+      })
+    }
+
+    for (const screen of screens) {
+      screen.hotspots = screen.hotspots.map((hotspot) => ({
+        ...hotspot,
+        targetIndex: resolvePrototypeHotspotTarget(hotspot, screens, metadataScreens),
+      }))
+    }
+
+    if (screens.length === 0) {
+      return { success: false, error: "原型图片超过导入大小限制，请减少图片数量或压缩后重试" }
+    }
+
+    const title = path.basename(resolvedPath, path.extname(resolvedPath)) || "Pixso 原型"
+    return {
+      success: true,
+      html: buildSharedPrototypeHtml(title, screens, metadataCount, path.basename(resolvedPath)),
+      title,
+      imageCount: screens.length,
+      metadataCount,
+    }
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function buildDesignArtifactInstruction(filePath: string, exists: boolean, sourceFilePath?: string): string {
+  return `\n\n---\nDESIGN ARTIFACT FILE\n` +
+    (sourceFilePath
+      ? `Read the current design source artifact first with read_file using offset=0 and limit=${READ_FILE_DEFAULT_LIMIT}. If more lines are available, continue from the offset returned by the tool until the relevant HTML structure is understood:\n${sourceFilePath}\n\n`
+      : "") +
+    `Write the new complete standalone HTML artifact to this exact absolute output file path:\n${filePath}\n\n` +
+    `${exists ? `The output artifact already exists. Before editing it, read it with read_file using offset=0 and limit=${READ_FILE_DEFAULT_LIMIT}. If more lines are available, continue from the offset returned by the tool until the relevant HTML structure is understood.` : "The output artifact does not exist yet. Create it with write_file."}\n` +
+    `If a source artifact path is provided, use it only as input/reference and write the updated complete HTML to the output file path above. ` +
+    `Use write_file for a new output artifact, or edit_file only if the output file already exists. ` +
+    `When calling filesystem tools, use the exact argument names required by the tools: ` +
+    `read_file({ file_path, offset, limit }), write_file({ file_path, content }), and edit_file({ file_path, old_string, new_string, replace_all }). ` +
+    `Every read_file call MUST include a non-empty string file_path. For HTML artifacts, uploaded HTML/context files, selected SKILL.md files, or any file you must understand before editing, read_file MUST also include numeric offset and limit. ` +
+    `If you do not have an exact file path, skip that optional read; never call read_file with an omitted, undefined, empty, placeholder, or guessed file_path. ` +
+    `Never use placeholder paths such as TD_PATH, TBD_PATH, OUTPUT_PATH, FILE_PATH, <path>, or [path]. Use only the exact absolute paths printed in this instruction or paths returned by tools. ` +
+    `Do not use path, filePath, targetPath, input, params, arguments, oldString, newString, oldText, newText, replace, or replacement as tool argument names. ` +
+    `Do not wrap tool arguments inside another object. The top-level tool arguments must exactly match the tool schema. ` +
+    `Do not assume write_file has a content-size limit, and do not claim the file is being truncated unless the write_file tool result explicitly reports that exact error. ` +
+    `A read_file result like "[Lines 1-145 of 300. Use offset=145 to read more.]" or "[More content is available after line 145; use offset=145 to read more.]" means pagination, not truncation. Continue with the instructed offset when more context is needed; do not delete or rebuild a file just because read_file returned a page of lines. If the result says output was truncated within a long line, use a targeted read/search or analysis-only formatting command instead of rewriting the file. ` +
+    `Use write_file only for the first creation of a non-existent output artifact. After any successful write_file to the output path, all later changes to that same path must use edit_file. If write_file reports that the file already exists, do not retry write_file and do not claim the file was deleted; read_file the existing output path, then use edit_file to replace the current content or temporary markers. ` +
+    `Follow the progressive HTML protocol. For substantial pages, write a small closed scaffold first with data-design-build="building" and stable data-design-section IDs plus data-design-pending placeholders. Then fill logical sections, first-screen first, with edit_file. Remove every pending/building marker before finishing. For example: first call write_file with BOTH required fields exactly as write_file({ file_path: "${filePath}", content: "<!DOCTYPE html>...unique insertion markers...</html>" }), then call edit_file repeatedly with ALL required fields exactly as edit_file({ file_path: "${filePath}", old_string: "UNIQUE_MARKER", new_string: "HTML chunk plus next marker", replace_all: false }), then remove every temporary marker before finishing. ` +
+    `Every write_file call MUST include a non-empty string file_path and content. Every edit_file call MUST include non-empty string file_path, old_string, and new_string. ` +
+    `To verify the artifact after writing, use read_file({ file_path: "${filePath}", offset: 0, limit: ${READ_FILE_DEFAULT_LIMIT} }) and continue with later offsets if needed; do not use shell commands for verification. ` +
+    `If a tool call fails with "Invalid tool arguments", retry the same filesystem operation using the exact schema above; do not switch to execute/bash/shell/Python. ` +
+    `You may use subagents only for reading or analyzing reference materials. Do not delegate final artifact writing, chunk insertion, artifact verification, or filesystem recovery to a subagent; the main Design agent must perform those steps directly with read_file/write_file/edit_file. ` +
+    `Do not use execute/bash/shell/Python commands to create, overwrite, append, encode, decode, redirect, copy, or move the final design artifact. ` +
+    `Do not paste the full HTML into the final chat response. After the file is updated, respond with only a brief summary of what changed. ` +
+    `The host application will read and render the HTML from this file.`
+}
+
+function getSerializedClassName(msg: Record<string, unknown>): string {
+  const classId: string[] = Array.isArray(msg.id) ? (msg.id as string[]) : []
+  return classId[classId.length - 1] ?? ""
+}
+
+interface AccumulatedDesignToolCall {
+  id: string
+  name: string
+  argsText: string
+}
+
+type NormalizedDesignToolCall = { id?: string; name?: string; args?: Record<string, unknown> }
+
+const DESIGN_PLACEHOLDER_FILE_PATH_RE =
+  /^(?:TD_PATH|TBD_PATH|TODO_PATH|OUTPUT_PATH|ARTIFACT_PATH|FILE_PATH|PATH|<[^>]+>|\[[^\]]+\])$/i
+const DESIGN_TOOL_MESSAGE_ERROR_RE =
+  /(?:^|\n)\s*(?:Error\b|Cannot\b|Failed\b|Invalid\b|String not found\b|Multiple occurrences found\b|\[Hook blocked\])/i
+
+function truncateDesignToolString(value: string, limit = 500): string {
+  return value.length > limit ? `${value.slice(0, limit)}... [truncated ${value.length - limit} chars]` : value
+}
+
+function isPlaceholderDesignFilePath(rawPath: string): boolean {
+  return DESIGN_PLACEHOLDER_FILE_PATH_RE.test(rawPath.trim())
+}
+
+function normalizeDesignHtmlForChangeCheck(html: string): string {
+  return html
+    .replace(/<base\b[^>]*>\s*/gi, "")
+    .replace(/\sdata-inline-from=(["'])[^"']*\1/gi, "")
+    .replace(/>\s+</g, "><")
+    .trim()
+}
+
+function isSameDesignHtml(left: string | undefined, right: string | undefined): boolean {
+  if (!left?.trim() || !right?.trim()) return false
+  return normalizeDesignHtmlForChangeCheck(left) === normalizeDesignHtmlForChangeCheck(right)
+}
+
+function sanitizeDesignToolArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const sanitized: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value === "string") {
+      const isLargeTextArg = key === "content" || key === "old_string" || key === "new_string"
+      sanitized[key] = isLargeTextArg
+        ? `[${value.length} chars]`
+        : truncateDesignToolString(value)
+      continue
+    }
+    sanitized[key] = value
+  }
+  return sanitized
+}
+
+function parseDesignToolArgs(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return sanitizeDesignToolArgs(raw as Record<string, unknown>)
+  }
+  if (typeof raw !== "string" || !raw.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return sanitizeDesignToolArgs(parsed as Record<string, unknown>)
+    }
+  } catch {
+    // Streaming tool-call args are often incomplete JSON until the final chunk.
+  }
+  return {}
+}
+
+function normalizeToolCalls(raw: unknown): NormalizedDesignToolCall[] {
+  if (!Array.isArray(raw)) return []
+  const normalized: NormalizedDesignToolCall[] = []
+  for (const toolCall of raw) {
+    if (!toolCall || typeof toolCall !== "object") continue
+    const item = toolCall as {
+      id?: unknown
+      name?: unknown
+      args?: unknown
+      function?: { name?: unknown; arguments?: unknown }
+    }
+    const rawArgs = item.args ?? item.function?.arguments
+    normalized.push({
+      id: typeof item.id === "string" ? item.id : undefined,
+      name: typeof item.name === "string"
+        ? item.name
+        : typeof item.function?.name === "string"
+          ? item.function.name
+          : undefined,
+      args: parseDesignToolArgs(rawArgs),
+    })
+  }
+  return normalized
+}
+
+function normalizeToolCallChunks(
+  raw: unknown,
+  accumulatedById: Map<string, AccumulatedDesignToolCall>,
+  scope = "stream"
+): NormalizedDesignToolCall[] {
+  if (!Array.isArray(raw)) return []
+  const normalized: NormalizedDesignToolCall[] = []
+
+  for (let index = 0; index < raw.length; index++) {
+    const chunk = raw[index]
+    if (!chunk || typeof chunk !== "object") continue
+    const item = chunk as { id?: unknown; name?: unknown; args?: unknown; index?: unknown }
+    const toolCallId = typeof item.id === "string" && item.id
+      ? item.id
+      : `streaming-tool-call:${scope}:${typeof item.index === "number" ? item.index : index}`
+
+    let accumulated = accumulatedById.get(toolCallId)
+    if (!accumulated) {
+      accumulated = { id: toolCallId, name: "", argsText: "" }
+      accumulatedById.set(toolCallId, accumulated)
+    }
+
+    if (typeof item.name === "string" && item.name) {
+      accumulated.name = item.name
+    }
+    if (typeof item.args === "string") {
+      accumulated.argsText += item.args
+    } else if (item.args && typeof item.args === "object" && !Array.isArray(item.args)) {
+      accumulated.argsText = JSON.stringify(item.args)
+    }
+
+    if (!accumulated.name) continue
+    normalized.push({
+      id: accumulated.id,
+      name: accumulated.name,
+      args: parseDesignToolArgs(accumulated.argsText)
+    })
+  }
+
+  return normalized
+}
+
+function getAdditionalKwargsToolCalls(kwargs: Record<string, unknown>): unknown {
+  const additionalKwargs = kwargs.additional_kwargs
+  if (!additionalKwargs || typeof additionalKwargs !== "object" || Array.isArray(additionalKwargs)) return undefined
+  return (additionalKwargs as Record<string, unknown>).tool_calls
+}
+
+function getReadFilePath(args: Record<string, unknown> | undefined): string {
+  if (!args) return ""
+  return (
+    (typeof args.path === "string" && args.path) ||
+    (typeof args.file_path === "string" && args.file_path) ||
+    ""
+  )
+}
+
+const DESIGN_CHECKPOINT_RESET_STATUS_CODES = new Set([432, 433, 485])
+const HTTP_STATUS_IN_MESSAGE_RE = /\b(4\d{2}|5\d{2})\b/
+
+function getModelHttpStatusCode(error: unknown): number | null {
+  if (error && typeof error === "object") {
+    const status = (error as { status?: unknown }).status
+    if (typeof status === "number") return status
+
+    const response = (error as { response?: unknown }).response
+    if (response && typeof response === "object") {
+      const responseStatus = (response as { status?: unknown }).status
+      if (typeof responseStatus === "number") return responseStatus
+    }
+  }
+
+  const message = error instanceof Error ? error.message : String(error ?? "")
+  const match = HTTP_STATUS_IN_MESSAGE_RE.exec(message)
+  return match ? Number.parseInt(match[1], 10) : null
+}
+
+function shouldResetDesignCheckpointForRetry(error: unknown): boolean {
+  const status = getModelHttpStatusCode(error)
+  return status !== null && DESIGN_CHECKPOINT_RESET_STATUS_CODES.has(status)
+}
+
+function isToolMessageError(kwargs: Record<string, unknown>): boolean {
+  const content = extractTextContent(kwargs.content)
+  return (
+    kwargs.status === "error" ||
+    kwargs.is_error === true ||
+    (kwargs.additional_kwargs as Record<string, unknown> | undefined)?.is_error === true ||
+    DESIGN_TOOL_MESSAGE_ERROR_RE.test(content)
+  )
+}
+
+function isPlaceholderDesignFileToolCall(toolCall: { name?: string; args?: Record<string, unknown> }): boolean {
+  if (toolCall.name !== "read_file" && toolCall.name !== "write_file" && toolCall.name !== "edit_file") return false
+  const rawPath = toolCall.args?.file_path ?? toolCall.args?.path
+  return typeof rawPath === "string" && isPlaceholderDesignFilePath(rawPath)
+}
+
+function normalizeDesignSkillReference(raw: unknown): { name: string; path: string } | null {
+  if (!raw || typeof raw !== "object") return null
+  const skill = raw as DesignSkillReference
+  const name = typeof skill.name === "string" ? skill.name.trim() : ""
+  const skillPath = typeof skill.path === "string" ? skill.path.trim() : ""
+  if (!name || !skillPath) return null
+  return { name, path: skillPath }
+}
+
+function validateDesignSkillFile(skillPath: string): { resolvedPath?: string; sizeBytes?: number; error?: string } {
+  try {
+    const resolvedPath = path.resolve(skillPath)
+    if (!fs.existsSync(resolvedPath)) return { error: `Skill file not found: ${skillPath}` }
+    const stat = fs.statSync(resolvedPath)
+    if (!stat.isFile()) return { error: `Skill path is not a file: ${skillPath}` }
+    if (path.basename(resolvedPath) !== "SKILL.md") return { error: `Skill path must point to SKILL.md: ${skillPath}` }
+    const allowedTemplateRoot = firstExistingDir(candidateRepoResourceDirs(DESIGN_TEMPLATES_DIRNAME))
+    if (allowedTemplateRoot) {
+      const normalizedRoot = path.resolve(allowedTemplateRoot).toLowerCase()
+      const normalizedSkill = resolvedPath.toLowerCase()
+      if (normalizedSkill === normalizedRoot || normalizedSkill.startsWith(normalizedRoot + path.sep)) {
+        return { resolvedPath, sizeBytes: stat.size }
+      }
+    }
+    return { resolvedPath, sizeBytes: stat.size }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+function buildSelectedDesignSkillContext(skillName: string, skillPath: string): string {
+  return `\n\n---\n[Selected Design Skill: ${skillName}]\n` +
+    `The user explicitly selected this skill for the current design request. ` +
+    `Before doing any design or file-writing work, you MUST first read this SKILL.md with read_file using offset=0 and limit=${READ_FILE_DEFAULT_LIMIT}, then follow its instructions.\n` +
+    `Selected skill path: ${skillPath}\n` +
+    `If the SKILL.md references supporting files, read only the files needed for this request. Still obey the Design artifact rules above.\n` +
+    `Any user-visible progress notes or summaries you emit while using this skill must be written in Chinese.`
+}
+
+function buildSelectedDesignSystemContext(designSystemId: string | undefined): string {
+  const selected = getDesignSystemById(designSystemId)
+  if (!selected.info || !selected.content) {
+    return ""
+  }
+  return `\n\n---\n[Active Design System: ${selected.info.name}]\n` +
+    `The user selected this DESIGN.md for the current Design request. Treat it as the authoritative visual system for palette, typography, spacing, layout, components, motion and anti-patterns. Do not ask for another visual direction unless the user explicitly asks to switch.\n` +
+    `Because the selected design system already fixes the visual direction, generate exactly ONE canonical design artifact. Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", and do NOT present alternative versions.\n` +
+    `Design system path: ${selected.info.path}\n\n` +
+    selected.content +
+    `\n\nWhen generating HTML, bind the design-system tokens to :root CSS variables and keep visible user-facing text in Chinese unless the user's product copy requires another language.`
+}
+
+function buildDesignModelRetryHooks(send: (data: object) => void): ModelRetryHooks {
+  return {
+    onRetry: (info) => {
+      send({
+        type: "model_retry",
+        attempt: info.attempt,
+        maxRetries: info.maxRetries,
+        reason: info.reason,
+        delayMs: info.delayMs
+      })
+    },
+    onRetrySuccess: () => {
+      send({ type: "model_retry_clear" })
+    }
+  }
+}
+
+function createDesignAbortError(): Error {
+  const error = new Error("Aborted")
+  error.name = "AbortError"
+  return error
+}
+
+function sleepDesignRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(createDesignAbortError())
+      return
+    }
+
+    const timeout = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timeout)
+      reject(createDesignAbortError())
+    }
+
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+// ─────────────────────────────────────────────────────────
+// IPC Registration
+// ─────────────────────────────────────────────────────────
+
+export function registerDesignHandlers(): void {
+  const watchedAssetOwners = new WeakSet<WebContents>()
+  const watchAssetOwner = (sender: WebContents | undefined): number => {
+    if (!sender || sender.isDestroyed()) return 0
+    const ownerId = sender.id
+    if (!watchedAssetOwners.has(sender)) {
+      watchedAssetOwners.add(sender)
+      const cleanup = () => {
+        designAssetRegistry.revokeOwner(ownerId)
+        void designPackageService.cancelOwner(ownerId)
+      }
+      sender.once("destroyed", cleanup)
+      sender.on("render-process-gone", cleanup)
+      sender.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace) cleanup()
+      })
+    }
+    return ownerId
+  }
+  designAssetRegistry.setOnPackageReleased((packageRoot) => {
+    designPackageService.tryCleanupRetired(packageRoot)
+  })
+
+  let builtinTemplatesRegistered = false
+  let marketTemplatesRegistered = false
+  const ensureTemplatePackagesRegistered = (
+    packages: DesignTemplatePackages,
+    missingMarketId?: string
+  ): boolean => {
+    if (!builtinTemplatesRegistered) {
+      registerBuiltinTemplateBundles(packages)
+      builtinTemplatesRegistered = true
+    }
+    if (!marketTemplatesRegistered || (missingMarketId && /^mkt_/.test(missingMarketId))) {
+      try {
+        marketLocalStore().registerAllTemplatesInPackages(packages)
+        marketTemplatesRegistered = true
+      } catch (error) {
+        console.warn("[Design] Failed to register market template packages", error)
+      }
+    }
+    return builtinTemplatesRegistered && marketTemplatesRegistered
+  }
+  const templatePackages = new DesignTemplatePackages(
+    path.join(getOpenworkDir(), "design-template-packages"),
+    ensureTemplatePackagesRegistered
+  )
+  const templatePreview = new DesignTemplatePreview()
+  app.on("will-quit", () => templatePreview.close())
+  const readTemplate = async (reference: DesignTemplateReference): Promise<DesignTemplateImportResult> => {
+    try {
+      const template = templatePackages.read(reference)
+      template.previewUrl = await templatePreview.url(template)
+      return { template }
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  ipcMain.handle("design:list-imported-templates", () => templatePackages.list())
+  ipcMain.handle("design:read-template", (_event, reference: DesignTemplateReference) => readTemplate(reference))
+  ipcMain.handle("design:update-template-association", async (_event, reference: DesignTemplateReference, key: unknown): Promise<DesignTemplateImportResult> => {
+    try {
+      const association = resolveTemplateAssociation(key, listDesignSystems())
+      const template = templatePackages.updateAssociation(reference, association)
+      template.previewUrl = await templatePreview.url(template)
+      return { template }
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  const validateSelection = (state: Pick<TabState, "creationSelection" | "selectedDesignSystemId">) =>
+    validateTemplateSelection(state.creationSelection?.template,
+      listDesignSystems().find((item) => item.id === state.selectedDesignSystemId), templatePackages, listDesignTemplates(templatePackages))
+  ipcMain.handle("design:import-template", async (event, source: "file" | "directory", key?: unknown): Promise<DesignTemplateImportResult> => {
+    try {
+      if (source !== "file" && source !== "directory") throw new Error("模板来源无效")
+      const association = resolveTemplateAssociation(key, listDesignSystems())
+      const owner = BrowserWindow.fromWebContents(event.sender)
+      const options: Electron.OpenDialogOptions = source === "directory"
+        ? { title: "选择模板文件夹", properties: ["openDirectory"] }
+        : { title: "选择 HTML 或 ZIP 模板", properties: ["openFile"], filters: [{ name: "模板", extensions: ["html", "htm", "zip"] }] }
+      const picked = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
+      if (picked.canceled || !picked.filePaths[0]) return { canceled: true }
+      resolveTemplateAssociation(association, listDesignSystems())
+      const template = templatePackages.importSource(picked.filePaths[0], association)
+      template.previewUrl = await templatePreview.url(template)
+      return { template }
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+  const subscribers = new Map<number, Set<string>>()
+  const publish = (change: DesignSessionChange) => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+      const subscribed = subscribers.get(window.webContents.id)?.has(change.id)
+      try {
+        window.webContents.send("design:sessions-changed", subscribed ? change : { ...change, snapshot: undefined })
+      } catch (error) {
+        console.warn("[Design] Could not notify session subscriber", error)
+      }
+    }
+  }
+  const manager = new DesignRunManager(new DesignSessionStore(getDb()), {
+    assertSessionAvailable: (id) => designPackageService.assertSessionAvailable(id),
+    validateDirectEdit: async (candidate, before) => {
+      const layout = resolveDesignLayout({
+        sessionId: before.id,
+        workspacePath: before.workspacePath,
+        artifactPath: before.state.artifactPath,
+        artifactPackage: before.state.artifactPackage,
+      })
+      const htmlToValidate = materializeTweaks(candidate.html, candidate.tweaks)
+      if (layout.isPackage) {
+        const ticket = designAssetRegistry.issue({
+          ownerId: 0,
+          sessionId: `${before.id}:direct-edit`,
+          kind: "validation",
+          packageRoot: layout.packageRoot,
+          entryPath: layout.entryRelativePath,
+          revision: before.state.artifactRevision ?? 0,
+          getEntryHtml: () => htmlToValidate,
+        })
+        try {
+          const result = await validateDesignArtifactInHiddenBrowser("", new AbortController().signal, {
+            loadUrl: ticket.url,
+            sourceHtml: htmlToValidate,
+          })
+          if (!result.ok) throw new Error(formatDesignBrowserValidation(result))
+        } finally {
+          designAssetRegistry.revoke(ticket.token)
+        }
+        return
+      }
+      fs.mkdirSync(layout.draftDir, { recursive: true })
+      const temporary = path.join(layout.draftDir, `.direct-${crypto.randomUUID()}.html`)
+      try {
+        fs.writeFileSync(temporary, htmlToValidate, "utf8")
+        const result = await validateDesignArtifactInHiddenBrowser(temporary, new AbortController().signal)
+        if (!result.ok) throw new Error(formatDesignBrowserValidation(result))
+      } finally { try { fs.unlinkSync(temporary) } catch { /* Already removed. */ } }
+    },
+    publish,
+    isMigrating: (id) => designPackageService.isMigrating(id),
+    project: (snapshot) => {
+      if (!snapshot.state.artifactPath) return
+      const layout = resolveDesignLayout({
+        sessionId: snapshot.id,
+        workspacePath: snapshot.workspacePath,
+        artifactPath: snapshot.state.artifactPath,
+        artifactPackage: snapshot.state.artifactPackage,
+      })
+      if (path.resolve(layout.entryFilePath) !== path.resolve(snapshot.state.artifactPath))
+        throw new Error("局部修改投影路径不属于当前产物")
+      const file = layout.entryFilePath
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const temporary = `${file}.projection-${snapshot.state.artifactRevision}.tmp`
+      fs.writeFileSync(temporary, materializeTweaks(snapshot.state.html, snapshot.state.tweaks), "utf8")
+      fs.renameSync(temporary, file)
+      writeDesignArtifactMetadata(
+        file,
+        { ...(snapshot.state.artifactPackage ? snapshot.state.artifactMetadata : {}), tweaks: snapshot.state.tweaks, artifactPackage: snapshot.state.artifactPackage ?? null },
+        layout.metadataPath
+      )
+    },
+    abort: (runId) => {
+      activeSessions.get(runId)?.abort()
+      activeDesignAgents.get(runId)?.abort()
+    },
+    recoverDraft: (snapshot) => {
+      const workspace = snapshot.workspacePath
+      if (!workspace) return null
+      try {
+        const layout = resolveDesignLayout({
+          sessionId: snapshot.id,
+          workspacePath: workspace,
+          artifactPath: snapshot.state.artifactPath,
+          artifactPackage: snapshot.state.artifactPackage,
+        })
+        return recoverDesignDraftCheckpoint(workspace, layout.entryFilePath, snapshot.state.messages, layout.draftDir)
+      } catch {
+        return null
+      }
+    },
+    execute: async (request, runId, emit, snapshot) => {
+      if (!snapshot.state.html && !snapshot.state.draftPreview) validateSelection(snapshot.state)
+      if (request.kind === "patch" && snapshot.state.creationSelection?.template.package) {
+        request = { ...request, kind: "agent", isIteration: true, currentHtml: materializeTweaks(snapshot.state.html, snapshot.state.tweaks, false) }
+      }
+      if (request.kind === "patch") {
+        const controller = new AbortController()
+        const selected = getDesignModelConfig(request.modelId)
+        const model = selected ? getModelInstance({ ...selected, maxOutputTokens: Math.min(selected.maxOutputTokens ?? 8192, 8192) },
+          buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent)), 3) : null
+        let localMetrics: DesignPatchMetrics | undefined
+        if (!model || !request.patch) { activeSessions.delete(runId); throw new Error("未配置模型或局部修改目标无效") }
+        const layout = resolveDesignLayout({
+          sessionId: snapshot.id,
+          workspacePath: snapshot.workspacePath,
+          artifactPath: snapshot.state.artifactPath,
+          artifactPackage: snapshot.state.artifactPackage,
+        })
+        const artifactPath = layout.entryFilePath
+        const hasFrameTargets = request.patch.targets.some((target) => splitFrameNodeId(target.nodeId))
+        const candidateFiles = new Set<string>()
+        activeSessions.set(runId, controller)
+        let nativeTools = true
+        let patchModelCall = 0
+        try {
+          if (process.env.DESIGN_LOCAL_PATCH === "0") throw new DesignPatchScopeError("局部补丁通道已通过配置关闭")
+          if (designVariantPolicyIssue(snapshot.state.html, isSingleDesignVariant(snapshot.state, snapshot.meta)))
+            throw new DesignPatchScopeError("该对话需先将历史多方案合并为一个完整页面")
+          const candidate = await executeDesignArtifactPatch({
+            html: snapshot.state.html,
+            artifactPath: snapshot.state.artifactPath,
+            capturePath: hasFrameTargets && snapshot.state.sourceInfo?.kind === "import_url"
+              ? editableCapturePath(snapshot.workspacePath, snapshot.id, snapshot.state.artifactPath)
+              : undefined,
+            workspacePath: snapshot.workspacePath,
+            artifactRevision: snapshot.state.artifactRevision ?? 0,
+            request: request.patch,
+            instruction: request.prompt,
+            tweaks: snapshot.state.tweaks ?? null,
+            signal: controller.signal,
+            complete: async (messages, signal) => {
+              const input = messages.map((m) => m.role === "system" ? new SystemMessage(m.content) : new HumanMessage(m.content))
+              const read = async (withTools: boolean) => {
+                const stream = await (withTools ? model.bindTools(DESIGN_PATCH_TOOLS, { parallel_tool_calls: false }) : model).stream(input, { signal })
+                const scope = `${runId}:patch:${++patchModelCall}`
+                return await readDesignPatchStream(stream, (chunk) => {
+                  emit({ type: "model_activity", activity: createDesignModelActivity(chunk, scope) })
+                  const token = extractDesignPublicText(chunk.content)
+                  if (token) emit({ type: "token", token, displayText: false })
+                })
+              }
+              let reply
+              try { reply = await read(nativeTools) }
+              catch (error) {
+                if (!nativeTools || !/tool|function/i.test(error instanceof Error ? error.message : String(error)) || ![400, 422].includes(getModelHttpStatusCode(error) ?? 0)) throw error
+                nativeTools = false
+                reply = await read(false)
+              }
+              return normalizeDesignPatchReply(reply)
+            },
+            onProposal: (summary) => emit({ type: "token", token: `候选修改：${summary}\n` }),
+            validate: async (candidate, scope) => {
+              if (controller.signal.aborted) throw createDesignAbortError()
+              const policyIssue = !scope.frameId && designVariantPolicyIssue(candidate.html, isSingleDesignVariant(snapshot.state, snapshot.meta))
+              if (policyIssue) return [policyIssue]
+              const candidateHtml = decorateDesignNodes(materializeTweaks(candidate.html, candidate.tweaks))
+              const beforeHtml = decorateDesignNodes(materializeTweaks(scope.html, scope.tweaks))
+
+              if (!scope.frameId && layout.isPackage) {
+                const candidateTicket = designAssetRegistry.issue({
+                  ownerId: 0,
+                  sessionId: `${snapshot.id}:patch-cand:${runId}`,
+                  kind: "validation",
+                  packageRoot: layout.packageRoot,
+                  entryPath: layout.entryRelativePath,
+                  revision: snapshot.state.artifactRevision ?? 0,
+                  getEntryHtml: () => candidateHtml,
+                })
+                const beforeTicket = designAssetRegistry.issue({
+                  ownerId: 0,
+                  sessionId: `${snapshot.id}:patch-before:${runId}`,
+                  kind: "validation",
+                  packageRoot: layout.packageRoot,
+                  entryPath: layout.entryRelativePath,
+                  revision: snapshot.state.artifactRevision ?? 0,
+                  getEntryHtml: () => beforeHtml,
+                })
+                let probe: BrowserWindow | null = null
+                try {
+                  if (candidate.validationLevel === "interaction") {
+                    const validation = await validateDesignArtifactInHiddenBrowser("", controller.signal, {
+                      loadUrl: candidateTicket.url,
+                      sourceHtml: candidateHtml,
+                    })
+                    if (!validation.ok) return validation.issues.map((i) => i.message)
+                  }
+                  const issues: string[] = []
+                  probe = new BrowserWindow({
+                    width: 1440,
+                    height: 1000,
+                    show: false,
+                    webPreferences: {
+                      contextIsolation: true,
+                      nodeIntegration: false,
+                      sandbox: true,
+                      partition: `design-patch-probe-${crypto.randomUUID()}`,
+                    },
+                  })
+                  registerDesignAssetProtocolOnSession(probe.webContents.session)
+                  const currentWidth = Math.min(1920, Math.max(320, Math.round(scope.request.viewport?.width || 1440)))
+                  for (const width of [...new Set(candidate.validationLevel === "source" ? [currentWidth] : [currentWidth, 390])]) {
+                    if (controller.signal.aborted) throw createDesignAbortError()
+                    probe.setContentSize(width, 900)
+                    const measure = (targetUrl: string): Promise<DesignLayoutProbe> => withDesignValidationDeadline((async () => {
+                      await probe!.loadURL(targetUrl)
+                      await probe!.webContents.executeJavaScript(`(()=>{const s=document.createElement('style');s.textContent='*{transition:none!important;animation:none!important}';document.head.appendChild(s)})()`)
+                      const measured = await probe!.webContents.executeJavaScript(`document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>r((${designPatchLayoutProbe.toString()})()))))`, true) as DesignLayoutProbe
+                      if (targetUrl === candidateTicket.url) measured.expectations = await inspectDesignPatchStyles(probe!.webContents, candidate.styleChecks, width)
+                      return measured
+                    })(), controller.signal, DESIGN_BROWSER_VALIDATION_TIMEOUT_MS)
+                    if (candidate.validationLevel === "source") issues.push(...(await measure(candidateTicket.url)).expectations)
+                    else issues.push(...compareDesignPatchLayouts(await measure(beforeTicket.url), await measure(candidateTicket.url), new Set(candidate.allowedIds)))
+                  }
+                  return issues
+                } finally {
+                  probe?.destroy()
+                  designAssetRegistry.revoke(candidateTicket.token)
+                  designAssetRegistry.revoke(beforeTicket.token)
+                }
+              }
+
+              const baseDir = scope.frameId ? path.dirname(scope.artifactPath!) : layout.draftDir
+              const candidateFile = path.join(baseDir, `.patch-${runId}.html`)
+              candidateFiles.add(candidateFile)
+              fs.mkdirSync(path.dirname(candidateFile), { recursive: true })
+              fs.writeFileSync(candidateFile, candidateHtml, "utf8")
+              if (candidate.validationLevel === "interaction") {
+                const validation = await validateDesignArtifactInHiddenBrowser(candidateFile, controller.signal)
+                if (!validation.ok) return validation.issues.map((i) => i.message)
+              }
+              const beforeFile = `${candidateFile}.before.html`
+              const issues: string[] = []
+              fs.writeFileSync(beforeFile, beforeHtml, "utf8")
+              let probe: BrowserWindow | null = null
+              try {
+                probe = new BrowserWindow({ width: 1440, height: 1000, show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } })
+                const currentWidth = Math.min(1920, Math.max(320, Math.round(scope.request.viewport?.width || 1440)))
+                for (const width of [...new Set(candidate.validationLevel === "source" ? [currentWidth] : [currentWidth, 390])]) {
+                  if (controller.signal.aborted) throw createDesignAbortError()
+                  probe.setContentSize(width, 900)
+                  const measure = (file: string): Promise<DesignLayoutProbe> => withDesignValidationDeadline((async () => {
+                    await probe!.loadFile(file)
+                    await probe!.webContents.executeJavaScript(`(()=>{const s=document.createElement('style');s.textContent='*{transition:none!important;animation:none!important}';document.head.appendChild(s)})()`)
+                    const measured = await probe!.webContents.executeJavaScript(`document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>r((${designPatchLayoutProbe.toString()})()))))`, true) as DesignLayoutProbe
+                    if (file === candidateFile) measured.expectations = await inspectDesignPatchStyles(probe!.webContents, candidate.styleChecks, width)
+                    return measured
+                  })(), controller.signal, DESIGN_BROWSER_VALIDATION_TIMEOUT_MS)
+                  if (candidate.validationLevel === "source") issues.push(...(await measure(candidateFile)).expectations)
+                  else issues.push(...compareDesignPatchLayouts(await measure(beforeFile), await measure(candidateFile), new Set(candidate.allowedIds)))
+                }
+              } finally {
+                probe?.destroy()
+                try { fs.unlinkSync(beforeFile) } catch { /* Candidate cleanup. */ }
+              }
+              return issues
+            },
+            status: (patchStatus) => emit({ type: "patch_status", patchStatus }),
+            metrics: (patchMetrics) => {
+              emit({ type: "patch_metrics", patchMetrics })
+              localMetrics = patchMetrics
+            }
+          })
+          if (controller.signal.aborted) return
+          emit({ type: "done", html: candidate.html, tweaks: candidate.tweaks, artifactPath,
+            patchResult: { patch: candidate.patch, baseSourceHash: candidate.baseSourceHash, baseTweakRevision: candidate.baseTweakRevision,
+              tweakReads: candidate.tweakReads, tweakUpdates: candidate.tweakUpdates, externalFiles: candidate.externalFiles } })
+          return
+        } catch (error) {
+          if (controller.signal.aborted) { emit({ type: "cancelled" }); return }
+          if (hasFrameTargets) throw error
+          if (!(error instanceof DesignPatchScopeError) || error instanceof DesignPatchTargetError) throw error
+          if (error instanceof DesignPatchLayoutScopeError)
+            request = { ...request, prompt: `${request.prompt}\n\n布局适配要求：保留本次新增功能及所有内容，仅调整相关模块及必要的父容器布局。在当前预览宽度和 390px 下，空间不足时自动换行、扩大可用宽度并让高度随内容增长；不要隐藏内容或缩放整页。以下为未应用候选的校验信息，请基于当前页面完成原始需求和布局适配：\n${error.layoutIssues.join("\n")}` }
+          emit({ type: "patch_status", patchStatus: { phase: "expanding", message: `扩大为完整改稿：${error.message}` } })
+          emit({ type: "patch_metrics", patchMetrics: { modelCalls: 0, inputTokens: 0, outputTokens: 0, contextBytes: 0, expansions: 0, repairs: 0, validationMs: 0, ...localMetrics, fallback: error.message } })
+          request = { ...request, kind: "agent", currentHtml: materializeTweaks(manager.get(snapshot.id).state.html, manager.get(snapshot.id).state.tweaks, false), isIteration: true }
+        } finally {
+          activeSessions.delete(runId)
+          for (const file of candidateFiles)
+            try { fs.unlinkSync(file) } catch { /* No candidate was persisted. */ }
+        }
+      }
+      const channel =
+        request.kind === "questions"
+          ? "design:ask-questions"
+          : request.kind === "image" && !snapshot.state.creationSelection?.template.package
+            ? "design:generate-from-image"
+            : "design:agent-generate"
+      const execute = designExecutors.get(channel)
+      if (!execute) throw new Error("设计生成入口不可用")
+      managedDesignSinks.set(runId, emit)
+      managedDesignStateReaders.set(runId, () => manager.get(request.designSessionId).state)
+      try {
+        const runtimeSession = request.freshAgentThread
+          ? `retry_${runId}_${request.designSessionId}`
+          : request.designSessionId
+        await execute({
+          ...request,
+          sessionId: runId,
+          designSessionId: runtimeSession,
+          tabId: "design-main",
+          workspacePath: snapshot.workspacePath ?? undefined,
+          artifactId: `${request.designSessionId}_design-main`,
+          artifactPath: snapshot.state.artifactPath ?? undefined,
+          artifactPackage: snapshot.state.artifactPackage ?? undefined,
+          currentHtml: request.isIteration
+            ? request.currentHtml || (snapshot.state.creationSelection?.template.package
+              ? materializeTweaks(snapshot.state.html, snapshot.state.tweaks, false)
+              : snapshot.state.html)
+            : undefined,
+          designSystemId: snapshot.state.selectedDesignSystemId ?? undefined,
+          singleVariant: isSingleDesignVariant(snapshot.state, snapshot.meta),
+          templatePackage: snapshot.state.creationSelection?.template.package,
+        })
+      } finally {
+        managedDesignSinks.delete(runId)
+        managedDesignStateReaders.delete(runId)
+        activeSessions.delete(runId)
+        activeDesignAgents.delete(runId)
+      }
+    },
+    finalize: (event, request, snapshot) => {
+      if (!event.html?.trim()) throw new Error("生成未返回有效 HTML")
+      if (event.patchResult) return event // SQLite commits first; the outbox projects the durable version.
+      const artifactId = `${request.designSessionId}_design-main`
+      // Agent runs already validate and save artifacts. Image runs use the same durable sink here.
+      if (event.artifactPath) return event
+      const layout = resolveDesignLayout({
+        sessionId: artifactId,
+        workspacePath: snapshot.workspacePath,
+        artifactPath: snapshot.state.artifactPath,
+        artifactPackage: snapshot.state.artifactPackage,
+      })
+      const result = saveDesignArtifact(
+        artifactId,
+        event.html,
+        snapshot.workspacePath ?? undefined,
+        {
+          artifactId,
+          prompt: request.prompt,
+          modelId: request.modelId ?? null,
+          designSystemId: snapshot.state.selectedDesignSystemId,
+          artifactPackage: snapshot.state.artifactPackage ?? null,
+          preview: { thumbnailText: makeDesignThumbnailText(event.html) },
+          variations: extractDesignVariationMetadata(event.html),
+        },
+        layout
+      )
+      if (!result.success || !result.filePath)
+        throw new Error(result.error ?? "设计产物保存失败")
+      const metadata = result.metadata
+      storeDesignHtml(artifactId, event.html)
+      return {
+        ...event,
+        artifactPath: result.filePath,
+        metadata: metadata ?? undefined,
+      }
+    },
+  })
+  app.on("will-quit", () => manager.interruptAll())
+  approvalDecisionBroker.subscribePending((registration) => {
+    manager.approval(
+      registration.threadId,
+      asDesignApprovalRequest(registration.request),
+    )
+  })
+  approvalDecisionBroker.subscribeRemoved((requestId) =>
+    manager.approvalRemoved(requestId),
+  )
+  ipcMain.handle(
+    "design:sessions-migrate",
+    (_event, seeds: DesignSessionSeed[]) =>
+      manager.migrate(seeds.map(prepareSeed)),
+  )
+  ipcMain.handle("design:sessions-list", () => manager.list())
+  const prepareSeed = (seed: DesignSessionSeed): DesignSessionSeed => {
+    const storedWorkspace = designAgentStore.get("workspacePath", null)
+    const workspacePath =
+      seed.workspacePath ||
+      (typeof storedWorkspace === "string" ? storedWorkspace : null) ||
+      app.getPath("userData")
+    const artifact = seed.state.artifactPath
+      ? readSavedDesignArtifactFile(seed.state.artifactPath, workspacePath)
+      : readDesignArtifact(`${seed.id}_design-main`, workspacePath)
+    if (artifact.success && artifact.html) {
+      seed.state.html = artifact.html
+      seed.state.artifactPath = artifact.filePath ?? seed.state.artifactPath
+      if (artifact.metadata?.artifactPackage) {
+        seed.state.artifactPackage = artifact.metadata.artifactPackage
+      }
+    }
+    return { ...seed, workspacePath }
+  }
+  ipcMain.handle("design:session-create", (_event, seed: DesignSessionSeed) => {
+    const prepared = prepareSeed(seed)
+    if (!prepared.state.html && !prepared.state.draftPreview) validateSelection(prepared.state)
+    return manager.create(prepared)
+  })
+  ipcMain.handle("design:session-open", (event, id: string) => {
+    manager.syncArtifacts()
+    let ids = subscribers.get(event.sender.id)
+    if (!ids) {
+      subscribers.set(event.sender.id, (ids = new Set()))
+      event.sender.once("destroyed", () => subscribers.delete(event.sender.id))
+    }
+    ids.add(id)
+    // Attaching the subscriber and taking the snapshot have no await between them.
+    const snapshot = manager.get(id)
+    if (snapshot.workspacePath) {
+      designPackageService.sweepStaleStagingDirs(snapshot.workspacePath)
+    }
+    return snapshot
+  })
+  ipcMain.handle("design:session-close", (event, id: string) => {
+    subscribers.get(event.sender.id)?.delete(id)
+  })
+  ipcMain.handle(
+    "design:session-patch",
+    (
+      _event,
+      {
+        id,
+        patch,
+        meta,
+      }: { id: string; patch: Partial<TabState>; meta?: Partial<SessionMeta> },
+    ) => {
+      designPackageService.assertSessionAvailable(id)
+      const current = manager.get(id).state
+      if (!current.html && !current.draftPreview && (patch.creationSelection || patch.selectedDesignSystemId !== undefined))
+        validateSelection({ ...current, ...patch })
+      return manager.patch(id, patch, meta)
+    },
+  )
+  ipcMain.handle("design:session-ui-patch", (_event, { id, patch }: { id: string; patch: import("../../shared/design-ui-patch").DesignUiPatch }) => manager.patchUi(id, patch))
+  ipcMain.handle("design:session-tweak", (_event, { id, command }: { id: string; command: DesignTweakCommand }) => {
+    designPackageService.assertSessionAvailable(id)
+    const snapshot = manager.tweak(id, command)
+    if ((command.scope === "artifact" || !snapshot.state.draftPreview) && snapshot.state.artifactPath) {
+      try {
+        writeDesignArtifactMetadata(
+          snapshot.state.artifactPath,
+          { tweaks: snapshot.state.tweaks },
+          resolveMetadataPathForHtml(snapshot.state.artifactPath)
+        )
+      } catch (error) { console.warn("[Design] Tweaks metadata projection failed; database state retained", error) }
+    }
+    return snapshot
+  })
+  ipcMain.handle("design:preview-visible", (_event, { id, runId, revision }: { id: string; runId: string; revision: number }) => manager.previewVisible(id, runId, revision))
+  ipcMain.handle("design:inspect-editable", (_event, id: string) => {
+    designPackageService.assertSessionAvailable(id)
+    return manager.inspectEditable(id)
+  })
+  ipcMain.handle("design:direct-edit", (_event, { id, command }) => {
+    designPackageService.assertSessionAvailable(id)
+    return manager.edit(id, command)
+  })
+  ipcMain.handle("design:patch-history", (_event, { id, operation, revision }: { id: string; operation: "undo" | "redo"; revision: number }) => {
+    designPackageService.assertSessionAvailable(id)
+    return manager.patchHistory(id, operation, revision)
+  })
+  ipcMain.handle("design:session-start", (_event, request: DesignRunRequest) => {
+    designPackageService.assertSessionAvailable(request.designSessionId)
+    const state = manager.get(request.designSessionId).state
+    if (!state.html && !state.draftPreview) validateSelection(state)
+    return manager.start(request)
+  })
+  ipcMain.handle("design:session-stop", (_event, id: string) =>
+    manager.stop(id),
+  )
+  ipcMain.handle(
+    "design:session-workspace",
+    async (_event, { id, path: nextWorkspacePath }: { id: string; path: string }) => {
+      designPackageService.assertSessionAvailable(id)
+      const current = manager.get(id)
+      if (!nextWorkspacePath?.trim()) throw new Error("工作目录不能为空")
+      manager.assertNoPendingEdit(id)
+      if (current.activeRunId) throw new Error("设计运行中无法切换工作目录，请先停止任务")
+      const oldWorkspacePath = current.workspacePath?.trim()
+      if (oldWorkspacePath && path.resolve(oldWorkspacePath) !== path.resolve(nextWorkspacePath)) {
+        const migrated = await designPackageService.migrateSessionArtifacts({
+          sessionId: id,
+          oldWorkspacePath,
+          newWorkspacePath: nextWorkspacePath,
+          artifactPackage: current.state.artifactPackage,
+          artifactPath: current.state.artifactPath,
+        })
+        let snapshot: DesignSessionSnapshot
+        try {
+          const artifactPath = migrated.newArtifactPath ?? undefined
+          snapshot = manager.setWorkspace(id, nextWorkspacePath, {
+            artifactPath,
+            artifactMetadata: current.state.artifactMetadata && {
+              ...current.state.artifactMetadata, htmlPath: artifactPath
+            }
+          })
+        } catch (error) {
+          await migrated.rollback()
+          throw error
+        }
+        try {
+          designAssetRegistry.revokeSession(id)
+        } finally {
+          await migrated.commitCleanup()
+        }
+        manager.syncArtifacts()
+        return snapshot
+      }
+      return manager.setWorkspace(id, nextWorkspacePath)
+    },
+  )
+  ipcMain.handle(
+    "design:session-retry",
+    (_event, { id, requestId }: { id: string; requestId: string }) => {
+      designPackageService.assertSessionAvailable(id)
+      return manager.retry(id, requestId)
+    },
+  )
+  ipcMain.handle("design:session-delete", (_event, id: string) => {
+    designPackageService.assertSessionAvailable(id)
+    designAssetRegistry.revokeSession(id)
+    const summary = manager.getSummary(id)
+    const workspacePath = summary.workspacePath?.trim()
+    if (workspacePath) {
+      const workspaceRoot = path.resolve(workspacePath)
+      const artifactsRoot = path.resolve(workspaceRoot, DESIGN_ARTIFACTS_DIR)
+      const sessionDirectories = [
+        path.resolve(artifactsRoot, makeSafeDesignId(id)),
+        path.resolve(artifactsRoot, makeSafeDesignId(`${id}_design-main`)),
+      ]
+      for (const directory of sessionDirectories) {
+        if (!directory.startsWith(`${artifactsRoot}${path.sep}`)) {
+          throw new Error(`Design session directory escaped workspace: ${directory}`)
+        }
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    }
+    manager.remove(id)
+  })
+  ipcMain.handle(
+    "design:session-read",
+    (_event, { id, seq }: { id: string; seq: number }) =>
+      manager.markRead(id, seq),
+  )
+
+  registerDesignUrlImportHandlers(() => {
+    const stored = designAgentStore.get("workspacePath", null)
+    return typeof stored === "string" && stored ? stored : app.getPath("userData")
+  })
+
+  const resolveWorkspaceForImport = (requested?: string, sessionId?: string | null): string => {
+    if (typeof requested === "string" && requested.trim()) return requested.trim()
+    if (sessionId) {
+      try {
+        const ws = manager.get(sessionId).workspacePath?.trim()
+        if (ws) return ws
+      } catch {
+        // Session may not exist yet.
+      }
+    }
+    const stored = designAgentStore.get("workspacePath", null)
+    return typeof stored === "string" && stored.trim() ? stored.trim() : app.getPath("userData")
+  }
+
+  ipcMain.handle("design:pick-import-html-or-zip", async (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    const options: Electron.OpenDialogOptions = {
+      title: "导入 HTML / ZIP",
+      properties: ["openFile"],
+      filters: [{ name: "HTML / ZIP", extensions: ["html", "htm", "zip"] }],
+    }
+    const picked = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
+    if (picked.canceled || !picked.filePaths[0]) return { canceled: true }
+    return { canceled: false, filePath: picked.filePaths[0] }
+  })
+
+  ipcMain.handle(
+    "design:stage-import-package",
+    async (
+      event,
+      { filePath, workspacePath }: { filePath: string; workspacePath?: string }
+    ): Promise<DesignPackageStageResult> => {
+      try {
+        const ownerId = watchAssetOwner(event.sender)
+        const targetWorkspace = resolveWorkspaceForImport(workspacePath)
+        const staged = await designPackageService.stageImport(ownerId, filePath, targetWorkspace)
+        return { success: true, ...staged }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+  )
+
+  ipcMain.handle(
+    "design:cancel-import-package",
+    async (event, { stageId }: { stageId: string }) => {
+      if (!stageId) return { canceled: false }
+      return { canceled: await designPackageService.cancelStage(event.sender.id, stageId) }
+    }
+  )
+
+  ipcMain.handle(
+    "design:commit-import-package",
+    async (event, params: DesignPackageCommitParams) => {
+      let releaseSession: (() => void) | undefined
+      try {
+        const ownerId = watchAssetOwner(event.sender)
+        const createNew = params.createNew || !params.sessionId
+        const targetSessionId = createNew
+          ? `ds_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
+          : params.sessionId!
+        const targetWorkspace = resolveWorkspaceForImport(params.workspacePath, createNew ? null : targetSessionId)
+
+        releaseSession = designPackageService.lockSession(targetSessionId, "import")
+        manager.assertNoPendingEdit(targetSessionId)
+        let oldPackageRoot: string | null = null
+        if (!createNew) {
+          const existing = manager.get(targetSessionId)
+          if (
+            existing.activeRunId ||
+            existing.state.generationState === "generating" ||
+            existing.state.generationState === "asking"
+          ) {
+            return { success: false, error: "请先停止当前设计生成，再导入新页面" }
+          }
+          if (existing.state.artifactPackage) {
+            try {
+              oldPackageRoot = resolveDesignLayout({
+                sessionId: existing.id,
+                workspacePath: existing.workspacePath,
+                artifactPath: existing.state.artifactPath,
+                artifactPackage: existing.state.artifactPackage,
+              }).packageRoot
+            } catch {
+              oldPackageRoot = null
+            }
+          }
+        }
+
+        const committed = await designPackageService.commitStage(ownerId, {
+          stageId: params.stageId,
+          entryPath: params.entryPath,
+          sessionId: targetSessionId,
+          workspacePath: targetWorkspace,
+        })
+
+        try {
+          const dsInfo = params.designSystemId ? getDesignSystemById(params.designSystemId).info : null
+          const artifactId = `${targetSessionId}_design-main`
+          const tweaks = reconcileTweaks(readTweakDeclaration(committed.html), null)
+          const baseTitle = path.basename(params.entryPath, path.extname(params.entryPath)) || "HTML 页面"
+          const sourceLabel =
+            committed.packageRef.entryPath === path.basename(committed.packageRef.entryPath)
+              ? baseTitle
+              : `${baseTitle} (${committed.packageRef.entryPath})`
+          const metadata = buildDesignArtifactMetadata(
+            committed.entryFilePath,
+            {
+              artifactId,
+              title: sourceLabel,
+              sourceKind: "import_html",
+              sourceLabel,
+              designSystemId: params.designSystemId ?? null,
+              designSystemName: dsInfo?.name ?? null,
+              designSystemCategory: dsInfo?.category ?? null,
+              artifactPackage: committed.packageRef,
+              tweaks,
+              preview: { thumbnailText: makeDesignThumbnailText(committed.html) },
+              variations: extractDesignVariationMetadata(committed.html),
+            },
+            resolveMetadataPathForHtml(committed.entryFilePath)
+          )
+          const snapshot = manager.commitImportedDesign(targetSessionId, {
+            createNew,
+            workspacePath: targetWorkspace,
+            html: committed.html,
+            artifactPath: committed.entryFilePath,
+            artifactPackage: committed.packageRef,
+            artifactMetadata: metadata,
+            sourceInfo: {
+              kind: "import_html",
+              label: sourceLabel,
+              detail: `${committed.packageRef.sourceKind.toUpperCase()} · ${committed.packageRef.entryPath}`,
+            },
+            userMessage: `[导入 ${committed.packageRef.sourceKind === "zip" ? "ZIP 项目包" : "HTML 文件"}：${committed.packageRef.entryPath}]`,
+            assistantMessage: `已导入本地页面 **${committed.packageRef.entryPath}**${committed.packageRef.assetCount > 0 ? `（包含 ${committed.packageRef.assetCount} 个独立资源文件，按路径按需加载）` : ""}。可以点击任意区域添加批注，直接编辑元素，或输入修改要求。`,
+            preserveComposerDraft: params.preserveComposerDraft,
+            designSystemId: params.designSystemId,
+            designSystemName: dsInfo?.name ?? null,
+            designSystemCategory: dsInfo?.category ?? null,
+          })
+
+          if (oldPackageRoot && oldPackageRoot !== committed.packageRoot) {
+            designPackageService.retirePackageRoot(oldPackageRoot)
+            designAssetRegistry.revokeSession(targetSessionId)
+          }
+
+          return {
+            success: true,
+            snapshot,
+            artifactPackage: committed.packageRef,
+            missingAssets: committed.missingAssets,
+            outOfScopeAssets: committed.outOfScopeAssets,
+            warnings: committed.warnings,
+          }
+        } catch (error) {
+          await committed.rollback()
+          throw error
+        }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      } finally {
+        releaseSession?.()
+      }
+    }
+  )
+
+  ipcMain.handle(
+    "design:acquire-preview-url",
+    (
+      event,
+      { sessionId, kind, runId }: { sessionId: string; kind: "canvas" | "draft"; runId?: string }
+    ) => {
+      try {
+        const ownerId = watchAssetOwner(event.sender)
+        const snapshot = manager.get(sessionId)
+        const layout = resolveDesignLayout({
+          sessionId: snapshot.id,
+          workspacePath: snapshot.workspacePath,
+          artifactPath: snapshot.state.artifactPath,
+          artifactPackage: snapshot.state.artifactPackage,
+        })
+        if (!layout.isPackage) {
+          return { success: false, error: "当前设计未使用独立资源包模式" }
+        }
+        designAssetRegistry.revokeSession(sessionId, kind, ownerId)
+
+        if (kind === "draft") {
+          const currentDraft = manager.get(sessionId).state.draftPreview
+          const draftRunId = runId || currentDraft?.runId || "draft"
+          const draftRev = currentDraft?.revision ?? 0
+          const ticket = designAssetRegistry.issue({
+            ownerId,
+            sessionId,
+            kind: "draft",
+            packageRoot: layout.packageRoot,
+            entryPath: layout.entryRelativePath,
+            revision: draftRev,
+            draft: { runId: draftRunId, revision: draftRev },
+            getEntryHtml: () => manager.get(sessionId).state.draftPreview?.html || null,
+          })
+          return { success: true, ticket }
+        }
+
+        const ticket = designAssetRegistry.issue({
+          ownerId,
+          sessionId,
+          kind: "canvas",
+          packageRoot: layout.packageRoot,
+          entryPath: layout.entryRelativePath,
+          revision: snapshot.state.artifactRevision ?? 0,
+          getEntryHtml: () => {
+            const current = manager.get(sessionId).state
+            if (!current.html) return null
+            return materializeTweaks(current.html, current.tweaks)
+          },
+        })
+        return { success: true, ticket }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+  )
+
+  ipcMain.handle("design:release-preview-url", (_event, { token }: { token: string }) => {
+    if (!token) return { released: false }
+    return { released: designAssetRegistry.revoke(token) }
+  })
+
+  ipcMain.handle(
+    "design:import-prototype-zip",
+    async (_event, params: DesignImportPrototypeZipParams): Promise<DesignImportPrototypeZipResult> => {
+      if (!params.workspacePath?.trim()) {
+        return importPrototypeZipLegacy(params.filePath)
+      }
+      let releaseSession: (() => void) | undefined
+      try {
+        const createNew = params.createNew || !params.sessionId
+        const targetSessionId = createNew
+          ? `ds_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
+          : params.sessionId!
+        const targetWorkspace = resolveWorkspaceForImport(params.workspacePath, createNew ? null : targetSessionId)
+
+        releaseSession = designPackageService.lockSession(targetSessionId, "import")
+        manager.assertNoPendingEdit(targetSessionId)
+        let oldPackageRoot: string | null = null
+        if (!createNew) {
+          const existing = manager.get(targetSessionId)
+          if (
+            existing.activeRunId ||
+            existing.state.generationState === "generating" ||
+            existing.state.generationState === "asking"
+          ) {
+            return { success: false, error: "请先停止当前设计生成，再导入新页面" }
+          }
+          if (existing.state.artifactPackage) {
+            try {
+              oldPackageRoot = resolveDesignLayout({
+                sessionId: existing.id,
+                workspacePath: existing.workspacePath,
+                artifactPath: existing.state.artifactPath,
+                artifactPackage: existing.state.artifactPackage,
+              }).packageRoot
+            } catch {
+              oldPackageRoot = null
+            }
+          }
+        }
+
+        const committed = await designPackageService.stageAndBuildPixsoPackage(
+          params.filePath,
+          targetSessionId,
+          targetWorkspace
+        )
+        try {
+          const dsInfo = params.designSystemId ? getDesignSystemById(params.designSystemId).info : null
+          const artifactId = `${targetSessionId}_design-main`
+          const tweaks = reconcileTweaks(readTweakDeclaration(committed.html), null)
+          const metadata = buildDesignArtifactMetadata(
+            committed.entryFilePath,
+            {
+              artifactId,
+              title: committed.title,
+              sourceKind: "prototype_zip",
+              sourceLabel: committed.title,
+              designSystemId: params.designSystemId ?? null,
+              designSystemName: dsInfo?.name ?? null,
+              designSystemCategory: dsInfo?.category ?? null,
+              artifactPackage: committed.packageRef,
+              tweaks,
+              preview: { thumbnailText: makeDesignThumbnailText(committed.html) },
+              variations: extractDesignVariationMetadata(committed.html),
+            },
+            resolveMetadataPathForHtml(committed.entryFilePath)
+          )
+          const snapshot = manager.commitImportedDesign(targetSessionId, {
+            createNew,
+            workspacePath: targetWorkspace,
+            html: committed.html,
+            artifactPath: committed.entryFilePath,
+            artifactPackage: committed.packageRef,
+            artifactMetadata: metadata,
+            sourceInfo: {
+              kind: "prototype_zip",
+              label: committed.title,
+              detail: `${committed.imageCount} 个画板 · ${committed.metadataCount} 个元数据`,
+            },
+            userMessage: `[导入 Pixso 原型：${committed.title}（${committed.imageCount} 个画板）]`,
+            assistantMessage: `已从 **${committed.title}** 导入 ${committed.imageCount} 个原型画板（截图已按独立文件保存）。请告诉我你希望如何参考、改版，或直接添加批注开始编辑。`,
+            designSystemId: params.designSystemId,
+            designSystemName: dsInfo?.name ?? null,
+            designSystemCategory: dsInfo?.category ?? null,
+          })
+
+          if (oldPackageRoot && oldPackageRoot !== committed.packageRoot) {
+            designPackageService.retirePackageRoot(oldPackageRoot)
+            designAssetRegistry.revokeSession(targetSessionId)
+          }
+
+          return {
+            success: true,
+            html: committed.html,
+            title: committed.title,
+            imageCount: committed.imageCount,
+            metadataCount: committed.metadataCount,
+            snapshot,
+            artifactPackage: committed.packageRef,
+          }
+        } catch (error) {
+          await committed.rollback()
+          throw error
+        }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      } finally {
+        releaseSession?.()
+      }
+    }
+  )
+
+  ipcMain.handle(
+    "design:sync-context-files",
+    async (_event, params: DesignContextFilesSyncParams): Promise<{
+      success: boolean
+      dirPath?: string
+      files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
+      error?: string
+    }> => {
+      if (!params || !Array.isArray(params.files) || params.files.length === 0) {
+        return { success: false, error: "No files to sync" }
+      }
+      if (params.kind !== "attachments" && params.kind !== "code") {
+        return { success: false, error: `Unsupported context kind: ${String((params as { kind?: unknown }).kind)}` }
+      }
+      if (params.designSessionId) designPackageService.assertSessionAvailable(params.designSessionId)
+      return syncDesignContextFiles(params)
+    }
+  )
+
+  // design:ask-questions — stream questions JSON from model
+  registerDesignExecutor(
+    "design:ask-questions",
+    async (
+      event,
+      { sessionId, prompt, modelId, designSystemId }: {
+        sessionId: string
+        prompt: string
+        modelId?: string
+        designSystemId?: string
+      }
+    ) => {
+      const channel = `design:questions:${sessionId}`
+      const window = event.sender ? BrowserWindow.fromWebContents(event.sender) : null
+
+      const send = (data: object) => {
+        const sink = managedDesignSinks.get(sessionId)
+        if (sink) { sink(data as DesignRunEvent); return }
+        if (window && !window.isDestroyed()) {
+          event.sender?.send(channel, data)
+        }
+      }
+
+      const existing = activeSessions.get(sessionId)
+      if (existing) existing.abort()
+
+      const controller = new AbortController()
+      activeSessions.set(sessionId, controller)
+
+      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      if (!model) {
+        send({ type: "error", error: "No model configured. Please set up a model in Settings." })
+        return
+      }
+
+      let fullText = ""
+      const questionStream = new DesignQuestionStream()
+      let firstChunk = true
+
+      try {
+        send({ type: "start" })
+
+        const stream = await model.stream(
+          [new SystemMessage(buildQuestionsSystemPrompt(designSystemId)), new HumanMessage(prompt)],
+          { signal: controller.signal }
+        )
+
+        for await (const chunk of stream) {
+          if (controller.signal.aborted) break
+          send({ type: "model_activity", activity: createDesignModelActivity(chunk, sessionId) })
+          if (firstChunk) {
+            firstChunk = false
+            send({ type: "metrics", metrics: { firstModelChunkAt: Date.now() } })
+          }
+          const token = extractDesignPublicText(chunk.content)
+          if (token) {
+            send({ type: "token", token })
+            fullText += token
+            for (const question of questionStream.push(token)) {
+              if (filterActiveDesignSystemQuestions([question], designSystemId).length)
+                send({ type: "question", question })
+            }
+          }
+        }
+
+        if (controller.signal.aborted) {
+          send({ type: "cancelled" })
+          return
+        }
+        // Keep streamed objects when a provider ends with malformed closing JSON.
+        const parsed = parseQuestionsJson(fullText)
+        const questions = filterActiveDesignSystemQuestions(
+          parsed.length ? parsed : questionStream.questions, designSystemId
+        )
+        send({ type: "done", questions })
+      } catch (err) {
+        if (controller.signal.aborted) {
+          send({ type: "cancelled" })
+        } else {
+          const message = err instanceof Error ? err.message : String(err)
+          console.error("[Design] Questions generation error:", message)
+          send({ type: "error", error: message })
+        }
+      } finally {
+        activeSessions.delete(sessionId)
+      }
+    }
+  )
+
+  // design:generate — streaming, same pattern as agent:invoke
+  registerDesignExecutor(
+    "design:generate",
+    async (event, {
+      sessionId, prompt, modelId, history, tabId,
+    }: {
+      sessionId: string
+      prompt: string
+      modelId?: string
+      /** Prior conversation turns to include for multi-turn context */
+      history?: Array<{ role: "user" | "assistant"; content: string }>
+      /** Tab ID used to look up the latest stored HTML for iteration */
+      tabId?: string
+    }) => {
+      const channel = `design:stream:${sessionId}`
+      const window = event.sender ? BrowserWindow.fromWebContents(event.sender) : null
+
+      const send = (data: object) => {
+        const sink = managedDesignSinks.get(sessionId)
+        if (sink) { sink(data as DesignRunEvent); return }
+        if (window && !window.isDestroyed()) {
+          event.sender?.send(channel, data)
+        }
+      }
+
+      // Cancel any existing session with the same id
+      const existing = activeSessions.get(sessionId)
+      if (existing) existing.abort()
+
+      const controller = new AbortController()
+      activeSessions.set(sessionId, controller)
+
+      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      if (!model) {
+        send({ type: "error", error: "No model configured. Please set up a model in Settings." })
+        return
+      }
+
+      let fullText = ""
+
+      // ── Build the message array ───────────────────────────
+      // If we have prior history + a stored HTML for this tab,
+      // build a multi-turn conversation so the model sees previous
+      // instructions and the full current design without truncation.
+      const storedHtml = getStoredDesignHtml(tabId)
+      const trimmedHistory = history && history.length > 0
+        ? history.slice(-MAX_HISTORY_ENTRIES)
+        : undefined
+
+      type LangChainMessage = SystemMessage | HumanMessage | AIMessage
+      let messages: LangChainMessage[]
+
+      if (trimmedHistory && trimmedHistory.length > 0 && storedHtml) {
+        // Multi-turn iteration: inject full stored HTML into the final user message
+        const finalUserContent =
+          `${prompt}\n\n---\nCURRENT DESIGN HTML (iterate on this — do NOT ignore it):\n${storedHtml}`
+        messages = [
+          new SystemMessage(DESIGN_SYSTEM_PROMPT),
+          ...trimmedHistory.map((m): LangChainMessage =>
+            m.role === "user" ? new HumanMessage(m.content) : new AIMessage(m.content)
+          ),
+          new HumanMessage(finalUserContent),
+        ]
+        console.log(
+          `[Design] Multi-turn generation — ${trimmedHistory.length} history entries, ` +
+          `HTML=${storedHtml.length} chars, tabId=${tabId}`
+        )
+      } else {
+        // First generation (no history) or fallback — send prompt as-is
+        messages = [new SystemMessage(DESIGN_SYSTEM_PROMPT), new HumanMessage(prompt)]
+        if (history && history.length > 0) {
+          console.log(`[Design] History provided but no storedHtml for tabId=${tabId} — falling back to single-turn`)
+        }
+      }
+
+      try {
+        send({ type: "start" })
+
+        const stream = await model.stream(messages, { signal: controller.signal })
+
+        for await (const chunk of stream) {
+          if (controller.signal.aborted) break
+          send({ type: "model_activity", activity: createDesignModelActivity(chunk, sessionId) })
+          const token = extractDesignPublicText(chunk.content)
+          if (token) {
+            fullText += token
+            send({ type: "token", token })
+          }
+        }
+
+        const html = extractHtml(fullText)
+        send({ type: "done", html })
+      } catch (err) {
+        if (controller.signal.aborted) {
+          send({ type: "cancelled" })
+        } else {
+          const message = err instanceof Error ? err.message : String(err)
+          console.error("[Design] Generation error:", message)
+          send({ type: "error", error: message })
+        }
+      } finally {
+        activeSessions.delete(sessionId)
+      }
+    }
+  )
+
+  // design:generate-from-image — multimodal: image + optional prompt → single HTML (no variations)
+  registerDesignExecutor(
+    "design:generate-from-image",
+    async (
+      event,
+      { sessionId, prompt, imageData, mimeType, modelId, designSystemId }: {
+        sessionId: string
+        prompt: string
+        imageData: string
+        mimeType: string
+        modelId?: string
+        designSystemId?: string
+      }
+    ) => {
+      const channel = `design:image-stream:${sessionId}`
+      const window = event.sender ? BrowserWindow.fromWebContents(event.sender) : null
+
+      const send = (data: object) => {
+        const sink = managedDesignSinks.get(sessionId)
+        if (sink) { sink(data as DesignRunEvent); return }
+        if (window && !window.isDestroyed()) {
+          event.sender?.send(channel, data)
+        }
+      }
+
+      const existing = activeSessions.get(sessionId)
+      if (existing) existing.abort()
+
+      const controller = new AbortController()
+      activeSessions.set(sessionId, controller)
+
+      console.log(`[Design:Image] Handler fired — sessionId=${sessionId} mimeType=${mimeType} imageDataLen=${imageData?.length ?? 0} prompt="${prompt?.slice(0, 80)}"`)
+
+      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      if (!model) {
+        console.error("[Design:Image] No model configured")
+        send({ type: "error", error: "No model configured. Please set up a model in Settings." })
+        return
+      }
+      // Log which model is being used
+      const usedConfig = getDesignModelConfig(modelId)
+      console.log(`[Design:Image] Using model="${usedConfig?.model}" baseURL="${usedConfig?.baseUrl}" — NOTE: model must support vision/multimodal input`)
+      console.log("[Design:Image] Model obtained, preparing to stream…")
+
+      let fullText = ""
+      let tokenCount = 0
+
+      try {
+        send({ type: "start" })
+
+        const baseUserPrompt = prompt?.trim() || "请完整还原截图中的页面，包括布局、配色、所有文字内容和组件。"
+        const designSystemContext = buildSelectedDesignSystemContext(designSystemId)
+        const userPrompt = designSystemContext
+          ? `${baseUserPrompt}${designSystemContext}`
+          : baseUserPrompt
+        console.log(`[Design:Image] Sending to model — prompt="${userPrompt.slice(0, 80)}"`)
+
+        const stream = await model.stream(
+          [
+            new SystemMessage(IMAGE_DESIGN_SYSTEM_PROMPT),
+            new HumanMessage({
+              content: [
+                {
+                  type: "image_url",
+                  // detail:"high" asks the model to use the full image resolution for analysis
+                  image_url: { url: `data:${mimeType};base64,${imageData}`, detail: "high" },
+                },
+                { type: "text", text: userPrompt },
+              ],
+            }),
+          ],
+          { signal: controller.signal }
+        )
+        console.log("[Design:Image] Stream opened, receiving tokens…")
+
+        for await (const chunk of stream) {
+          if (controller.signal.aborted) break
+          send({ type: "model_activity", activity: createDesignModelActivity(chunk, sessionId) })
+          const token = extractDesignPublicText(chunk.content)
+          if (token) {
+            fullText += token
+            tokenCount++
+            if (tokenCount === 1) console.log("[Design:Image] First token received ✓")
+            if (tokenCount % 1000 === 0) console.log(`[Design:Image] ${tokenCount} tokens so far (${fullText.length} chars)`)
+            send({ type: "token", token })
+          }
+        }
+
+        console.log(`[Design:Image] Stream complete — ${tokenCount} tokens, ${fullText.length} chars total`)
+        // Print full raw output so we can diagnose whether the image was seen
+        console.log(`[Design:Image] ===== RAW MODEL OUTPUT START =====`)
+        console.log(fullText.slice(0, 800))
+        console.log(`[Design:Image] ===== RAW MODEL OUTPUT END =====`)
+
+        const html = extractHtml(fullText)
+
+        // Detect if the model responded with text instead of HTML.
+        // Two failure modes:
+        //   1. Not HTML at all — model said "I can't see the image" etc.
+        //   2. HTML too short (< 2000 chars) — model generated a stub, not a real clone
+        const looksLikeHtml = html.trimStart().startsWith("<!DOCTYPE") || html.trimStart().startsWith("<html")
+        if (!looksLikeHtml) {
+          console.error("[Design:Image] ❌ Model did not produce HTML — vision likely unsupported")
+          send({
+            type: "error",
+            error: `当前模型（${usedConfig?.model}）不支持图片输入。\n\n请切换到支持 Vision 的模型，如：\n• gpt-4o\n• claude-3-5-sonnet-20241022\n• gemini-1.5-pro\n\n模型实际回复：\n${fullText.slice(0, 200)}`,
+          })
+          return
+        }
+
+        if (html.length < 2000) {
+          console.warn(`[Design:Image] ⚠️ HTML too short (${html.length} chars) — model likely did not process the image`)
+          send({
+            type: "error",
+            error: `模型（${usedConfig?.model}）可能无法处理图片，生成的页面过于简单（${html.length} 字符）。\n\n请确认该模型支持 Vision 多模态输入，或切换到 gpt-4o / claude-3-5-sonnet 等模型。\n\n模型实际回复：\n${fullText.slice(0, 200)}`,
+          })
+          return
+        }
+
+        console.log(`[Design:Image] HTML extracted — ${html.length} chars, sending done ✓`)
+        send({ type: "done", html })
+      } catch (err) {
+        if (controller.signal.aborted) {
+          console.log("[Design:Image] Cancelled by user")
+          send({ type: "cancelled" })
+        } else {
+          const message = err instanceof Error ? err.message : String(err)
+          const stack = err instanceof Error ? err.stack : undefined
+          console.error("[Design:Image] ❌ Error:", message)
+          if (stack) console.error("[Design:Image] Stack:", stack)
+          send({ type: "error", error: message })
+        }
+      } finally {
+        activeSessions.delete(sessionId)
+        console.log("[Design:Image] Session cleaned up")
+      }
+    }
+  )
+
+  // design:store-html — renderer calls this after each generation so the main
+  // process has the latest full HTML for the tab, used by multi-turn iteration.
+  ipcMain.handle("design:store-html", (_event, tabId: string, html: string) => {
+    if (tabId && html) {
+      storeDesignHtml(tabId, html)
+      console.log(`[Design] Stored HTML for tabId=${tabId} (${html.length} chars)`)
+    }
+    return { ok: true }
+  })
+
+  ipcMain.handle(
+    "design:save-artifact",
+    (_event, { tabId, html, workspacePath, metadata }: DesignArtifactSaveParams) => {
+      if (!tabId || !html) {
+        return { success: false, error: "tabId and html are required" }
+      }
+      designPackageService.assertSessionAvailable(tabId.replace(/_design-main$/, ""))
+      const result = saveDesignArtifact(tabId, html, workspacePath, {
+          ...(metadata ?? {}),
+          artifactId: metadata?.artifactId || tabId,
+          preview: metadata?.preview ?? { thumbnailText: makeDesignThumbnailText(html) },
+          variations: metadata?.variations ?? extractDesignVariationMetadata(html),
+      })
+      if (result.success && result.filePath) {
+        storeDesignHtml(tabId, html)
+        console.log(`[Design] Saved artifact for tabId=${tabId} -> ${result.filePath}`)
+      }
+      return result
+    }
+  )
+
+  ipcMain.handle(
+    "design:save-artifact-file",
+    (_event, { filePath, html, workspacePath, metadata }: DesignArtifactFileSaveParams) => {
+      if (!filePath || !html) {
+        return { success: false, error: "filePath and html are required" }
+      }
+      assertArtifactFileAvailable(filePath)
+      const result = saveDesignArtifactFile(filePath, html, workspacePath, {
+          ...(metadata ?? {}),
+          preview: metadata?.preview ?? { thumbnailText: makeDesignThumbnailText(html) },
+          variations: metadata?.variations ?? extractDesignVariationMetadata(html),
+      })
+      if (result.success && result.filePath) {
+        storeDesignHtml(result.filePath, html)
+        console.log(`[Design] Saved artifact file -> ${result.filePath}`)
+      }
+      return result
+    }
+  )
+
+  ipcMain.handle(
+    "design:read-artifact",
+    (_event, { tabId, workspacePath }: DesignArtifactReadParams) =>
+      readDesignArtifact(tabId, workspacePath)
+  )
+
+  ipcMain.handle(
+    "design:read-artifact-file",
+    (_event, { filePath, workspacePath }: DesignArtifactFileReadParams) =>
+      readSavedDesignArtifactFile(filePath, workspacePath)
+  )
+
+  ipcMain.handle(
+    "design:get-artifact-package-info",
+    (_event, { filePath, workspacePath, sessionId }: DesignArtifactPackageParams) => {
+      let resolvedSession: DesignSessionSnapshot | null = null
+      if (sessionId) {
+        try { resolvedSession = manager.get(sessionId) } catch { resolvedSession = null }
+      }
+      if (!resolvedSession && filePath) {
+        const meta = manager.list().find((item) => sameResolvedFilePath(item.artifactPath ?? undefined, filePath))
+        if (meta) resolvedSession = manager.get(meta.id)
+      }
+      return getDesignArtifactPackageInfo(
+        filePath ?? resolvedSession?.state.artifactPath ?? undefined,
+        workspacePath ?? resolvedSession?.workspacePath ?? undefined,
+        resolvedSession?.id ?? sessionId,
+        resolvedSession?.state.artifactPackage
+      )
+    }
+  )
+
+  ipcMain.handle(
+    "design:export-artifact-package",
+    async (event, { filePath, workspacePath, sessionId, suggestedName, saveDialog }: DesignArtifactPackageParams) => {
+      manager.syncArtifacts()
+      let sessionSnapshot: DesignSessionSnapshot | null = null
+      if (sessionId) {
+        try { sessionSnapshot = manager.get(sessionId) } catch { sessionSnapshot = null }
+      }
+      if (!sessionSnapshot && filePath) {
+        const meta = manager.list().find((item) => sameResolvedFilePath(item.artifactPath ?? undefined, filePath))
+        if (meta) sessionSnapshot = manager.get(meta.id)
+      }
+      if (filePath) assertArtifactFileAvailable(filePath)
+      if (sessionSnapshot) designPackageService.assertSessionAvailable(sessionSnapshot.id)
+      const resolvedFilePath = filePath ?? sessionSnapshot?.state.artifactPath ?? undefined
+      const tweaks = sessionSnapshot
+        ? sessionSnapshot.state.tweaks
+        : resolvedFilePath
+          ? readDesignArtifactMetadata(resolvedFilePath)?.tweaks
+          : undefined
+      return exportDesignArtifactPackage({
+        filePath: resolvedFilePath,
+        workspacePath: workspacePath ?? sessionSnapshot?.workspacePath ?? undefined,
+        sessionId: sessionSnapshot?.id ?? sessionId,
+        artifactPackage: sessionSnapshot?.state.artifactPackage,
+        tweaks,
+        htmlOverride: sessionSnapshot?.state.html || undefined,
+        suggestedName,
+        saveDialog,
+        sender: event.sender,
+      })
+    }
+  )
+
+  ipcMain.handle("design:list-systems", async (): Promise<DesignSystemInfo[]> => listDesignSystems())
+  registerDesignSystemLibraryHandlers(personalDesignSystemLibrary, getDesignSystemById, getModel)
+  registerDesignMarketHandlers({
+    localStore: marketLocalStore,
+    systemLibrary: personalDesignSystemLibrary,
+    readLocalSystem: getDesignSystemById,
+    templatePackages,
+    templatePreview,
+    onLocalAssetsChanged: () => {
+      marketLocalStore().registerAllTemplatesInPackages(templatePackages)
+      marketTemplatesRegistered = true
+    }
+  })
+
+  ipcMain.handle("design:list-templates", async (): Promise<DesignTemplateInfo[]> => {
+    const settled = await Promise.allSettled(
+      listDesignTemplates(templatePackages).map((item) =>
+        prepareBuiltinTemplatePreview(item, templatePackages, templatePreview)
+      )
+    )
+    const ready: DesignTemplateInfo[] = []
+    for (const result of settled) {
+      if (result.status === "fulfilled") ready.push(result.value)
+      else console.warn("[Design] Failed to prepare template preview", result.reason)
+    }
+    return ready
+  })
+
+  // ─────────────────────────────────────────────────────────
+  // design:agent-generate — routes through the full Agent Runtime so Design
+  // naturally inherits Skills, MCP tools, Hooks, Approvals and context
+  // summarization. Uses tabId as the LangGraph thread ID for native multi-turn.
+  // ─────────────────────────────────────────────────────────
+  registerDesignExecutor(
+    "design:agent-generate",
+    async (event, {
+      sessionId, prompt, modelId, tabId, imageData, mimeType, currentHtml, skill, workspacePath: requestedWorkspacePath, artifactId, artifactPath: requestedArtifactPath, artifactPackage: requestedArtifactPackage, sourceArtifactPath, designSessionId, designSystemId, templatePackage, singleVariant, resumeFromDraft, resumeOnly,
+    }: {
+      sessionId: string
+      prompt: string
+      modelId?: string
+      tabId: string
+      imageData?: string
+      mimeType?: string
+      currentHtml?: string
+      skill?: DesignSkillReference
+      workspacePath?: string
+      artifactId?: string
+      artifactPath?: string
+      artifactPackage?: DesignArtifactPackageRef | null
+      sourceArtifactPath?: string
+      designSessionId?: string
+      designSystemId?: string
+      templatePackage?: DesignTemplateReference
+      singleVariant?: boolean
+      resumeFromDraft?: boolean
+      resumeOnly?: boolean
+    }) => {
+      const channel = `design:stream:${sessionId}`
+      const win = event.sender ? BrowserWindow.fromWebContents(event.sender) : null
+      const send = (data: object) => {
+        const sink = managedDesignSinks.get(sessionId)
+        if (sink) { sink(data as DesignRunEvent); return }
+        if (win && !win.isDestroyed()) event.sender?.send(channel, data)
+      }
+
+      // Cancel any existing agent session for this sessionId
+      const existingCtrl = activeDesignAgents.get(sessionId)
+      if (existingCtrl) existingCtrl.abort()
+
+      const controller = new AbortController()
+      activeDesignAgents.set(sessionId, controller)
+
+      const abortAgentSession = () => {
+        if (!controller.signal.aborted) {
+          controller.abort()
+        }
+      }
+
+      // workspacePath: required by agent runtime for hooks & tools.
+      // Prefer the Design renderer's explicit selection, then fall back to the
+      // same global setting used by the Chat workspace picker.
+      const storedWorkspace = designAgentStore.get("workspacePath", null)
+      const explicitWorkspace =
+        typeof requestedWorkspacePath === "string" && requestedWorkspacePath.trim()
+          ? requestedWorkspacePath.trim()
+          : null
+      const storedWorkspacePath =
+        typeof storedWorkspace === "string" && storedWorkspace.trim()
+          ? storedWorkspace.trim()
+          : null
+      const workspacePath = explicitWorkspace ?? storedWorkspacePath ?? app.getPath("userData")
+      try {
+        if (!fs.existsSync(workspacePath) || !fs.statSync(workspacePath).isDirectory()) {
+          send({ type: "error", error: `Design workspace is not available: ${workspacePath}` })
+          activeDesignAgents.delete(sessionId)
+          return
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        send({ type: "error", error: `Design workspace is not accessible: ${workspacePath}\n${message}` })
+        activeDesignAgents.delete(sessionId)
+        return
+      }
+
+      // Each design session gets its own LangGraph thread so imported/new designs
+      // keep isolated model context while still preserving follow-up edits.
+      // Checkpoint paths only allow [a-zA-Z0-9_-], so keep this in sync with renderer approval listeners.
+      const threadId = makeDesignAgentThreadId(designSessionId, tabId)
+
+      let draftPublisher: DesignDraftPublisher | undefined
+      try {
+        send({ type: "start" })
+
+        const selectedSkill = normalizeDesignSkillReference(skill)
+        let skillContext = ""
+        if (selectedSkill && !resumeFromDraft) {
+          const skillEventId = `selected-skill:${selectedSkill.name}:${Date.now()}`
+          send({
+            type: "execution",
+            event: {
+              kind: "used_skill",
+              id: skillEventId,
+              toolCallId: skillEventId,
+              name: selectedSkill.name,
+              status: "running",
+              timestamp: Date.now(),
+            } satisfies DesignExecutionEvent,
+          })
+
+          const result = validateDesignSkillFile(selectedSkill.path)
+          if (result.resolvedPath) {
+            skillContext = buildSelectedDesignSkillContext(selectedSkill.name, result.resolvedPath)
+            console.log("[Design:Skill] Selected skill referenced without inline content:", {
+              name: selectedSkill.name,
+              path: result.resolvedPath,
+              sizeBytes: result.sizeBytes ?? 0
+            })
+            send({
+              type: "execution",
+              event: {
+                kind: "used_skill",
+                id: `${skillEventId}:result`,
+                toolCallId: skillEventId,
+                name: selectedSkill.name,
+                status: "success",
+                timestamp: Date.now(),
+              } satisfies DesignExecutionEvent,
+            })
+          } else {
+            send({
+              type: "execution",
+              event: {
+                kind: "used_skill",
+                id: `${skillEventId}:result`,
+                toolCallId: skillEventId,
+                name: selectedSkill.name,
+                status: "error",
+                isError: true,
+                content: result.error,
+                timestamp: Date.now(),
+              } satisfies DesignExecutionEvent,
+            })
+            send({ type: "error", error: result.error ?? `Failed to load selected skill: ${selectedSkill.name}` })
+            return
+          }
+        }
+
+        const liveStateAtStart = managedDesignStateReaders.get(sessionId)?.()
+        const resolvedPackageRef = requestedArtifactPackage ?? liveStateAtStart?.artifactPackage ?? undefined
+        const resolvedExistingArtifactPath = requestedArtifactPath ?? sourceArtifactPath ?? liveStateAtStart?.artifactPath ?? undefined
+        const resolvedArtifactId = artifactId || tabId
+        const htmlStoreKey = resolvedArtifactId
+        const preparedArtifact = tabId
+          ? prepareDesignArtifact(resolvedArtifactId, workspacePath, resolvedPackageRef, resolvedExistingArtifactPath)
+          : null
+        if (preparedArtifact?.error || !preparedArtifact?.filePath || !preparedArtifact.layout) {
+          send({
+            type: "error",
+            error: preparedArtifact?.error ?? "Failed to prepare design artifact file"
+          })
+          return
+        }
+        const outputLayout = preparedArtifact.layout
+        const existingOutputArtifact = readDesignArtifact(resolvedArtifactId, workspacePath)
+        const sourceArtifact = readDesignArtifactFile(sourceArtifactPath, workspacePath)
+        const currentHtmlSource = typeof currentHtml === "string" && currentHtml.trim()
+          ? currentHtml
+          : ""
+        const outputArtifactPath = preparedArtifact.filePath
+        const draftArtifactPath = makeDesignArtifactDraftPath(outputArtifactPath, outputLayout.draftDir)
+        const generationStartedAtMs = Date.now()
+        const sourcePathIsOutput = sameResolvedFilePath(sourceArtifact.filePath, outputArtifactPath)
+        let sourceFilePathForPrompt: string | undefined
+
+        if (resumeFromDraft) {
+          prepareDesignDraftResume(workspacePath, draftArtifactPath, currentHtmlSource)
+          sourceFilePathForPrompt = draftArtifactPath
+        } else if (currentHtmlSource) {
+          const snapshot = writeDesignArtifactSourceSnapshot(outputArtifactPath, currentHtmlSource, outputLayout.draftDir)
+          if (!snapshot.success || !snapshot.filePath) {
+            send({ type: "error", error: snapshot.error ?? "Failed to snapshot current design HTML" })
+            return
+          }
+          sourceFilePathForPrompt = snapshot.filePath
+        } else if (sourceArtifact.success && sourceArtifact.filePath && !sourcePathIsOutput) {
+          sourceFilePathForPrompt = sourceArtifact.filePath
+        } else if (sourceArtifact.success && sourcePathIsOutput && sourceArtifact.html?.trim()) {
+          const snapshot = writeDesignArtifactSourceSnapshot(outputArtifactPath, sourceArtifact.html, outputLayout.draftDir)
+          if (!snapshot.success || !snapshot.filePath) {
+            send({ type: "error", error: snapshot.error ?? "Failed to snapshot source design artifact" })
+            return
+          }
+          sourceFilePathForPrompt = snapshot.filePath
+        } else if (sourceArtifactPath && existingOutputArtifact.success && existingOutputArtifact.html?.trim()) {
+          const snapshot = writeDesignArtifactSourceSnapshot(outputArtifactPath, existingOutputArtifact.html, outputLayout.draftDir)
+          if (!snapshot.success || !snapshot.filePath) {
+            send({ type: "error", error: snapshot.error ?? "Failed to snapshot existing design artifact" })
+            return
+          }
+          sourceFilePathForPrompt = snapshot.filePath
+        }
+
+        const hasExistingArtifactHtml = Boolean(
+          currentHtmlSource
+        ) || Boolean(
+          sourceFilePathForPrompt
+        ) || Boolean(
+          sourceArtifact.success && sourceArtifact.html?.trim() && !sourcePathIsOutput
+        ) || Boolean(
+          existingOutputArtifact.success && existingOutputArtifact.html?.trim() && sourceArtifactPath
+        )
+
+        const makeStreamConfig = (runtimeThreadId: string) => ({
+          configurable: { thread_id: runtimeThreadId },
+          signal: controller.signal,
+          streamMode: ["messages", "values"] as ("messages" | "values")[],
+          recursionLimit: getAgentGraphRecursionLimit(),
+        })
+
+        const shouldUseStoredHtmlFallback =
+          !hasExistingArtifactHtml && (
+            prompt.includes("CURRENT DESIGN HTML") ||
+            prompt.includes("User follow-up instruction:") ||
+            prompt.includes("用户通过 Comment 模式")
+          )
+        const storedHtml = shouldUseStoredHtmlFallback ? getStoredDesignHtml(htmlStoreKey) : undefined
+        const htmlForIteration =
+          !hasExistingArtifactHtml && typeof currentHtml === "string" && currentHtml.trim()
+            ? currentHtml
+            : storedHtml
+        // Only the current canvas/source artifact defines the editing baseline.
+        // Reference-page attachments remain prompt context, even when they contain complete HTML.
+        const isNewDesign = !hasExistingArtifactHtml && !htmlForIteration
+        const isExistingDesignEdit = !isNewDesign && !resumeFromDraft
+        const iterationSourceHtml = currentHtmlSource || sourceArtifact.html || htmlForIteration || existingOutputArtifact.html || ""
+        if (isExistingDesignEdit)
+          prepareDesignDraftResume(workspacePath, draftArtifactPath, iterationSourceHtml)
+        if (isNewDesign && !resumeFromDraft && selectedSkill) {
+          const builtin = listDesignTemplates(templatePackages).find((item) => item.path === selectedSkill.path)
+          if (builtin) validateTemplateSelection({ mode: "select", builtinPath: builtin.path },
+            listDesignSystems().find((item) => item.id === designSystemId), templatePackages, [builtin])
+          if (builtin?.package) templatePackage = builtin.package
+        }
+        if (isNewDesign && !resumeFromDraft && templatePackage)
+          validateTemplateSelection({ mode: "upload", package: templatePackage },
+            listDesignSystems().find((item) => item.id === designSystemId), templatePackages, [])
+        const templateContext = templatePackage && !resumeFromDraft
+          ? buildTemplatePackageContext(
+            templatePackages.materialize(templatePackage, path.dirname(outputArtifactPath)),
+            !isNewDesign
+          )
+          : ""
+        const enforceSingleVariant = !!singleVariant || !!designSystemId
+        const packageAssetList = outputLayout.isPackage
+          ? listPackageFilesRelative(outputLayout.packageRoot, 200)
+          : []
+        const packageAssetPrompt = outputLayout.isPackage
+          ? `\n\n## Imported design package assets\nPackage root: ${outputLayout.packageRoot}\nEntry path (relative to package root): ${outputLayout.entryRelativePath}\nAvailable package files:\n${packageAssetList.map((file) => `- ${file}`).join("\n")}\n\nKeep all existing relative local asset links (images, fonts, CSS, JS, JSON) unchanged or referencing existing files in this package; do NOT convert local assets into Base64 data URIs or alter relative paths to local assets. Write only the updated entry HTML to the instructed draft path.`
+          : ""
+        const artifactInstruction = resumeFromDraft
+          ? buildDesignDraftResumeArtifactInstruction(draftArtifactPath)
+          : isExistingDesignEdit
+          ? buildDesignIterationArtifactInstruction(draftArtifactPath)
+          : buildDesignCreationArtifactInstruction(draftArtifactPath)
+        const designSystemContext = buildSelectedDesignSystemContext(designSystemId)
+        const promptWithDesignSystem = designSystemContext
+          ? `${prompt}${designSystemContext}`
+          : prompt
+        const promptWithSkill = skillContext ? `${promptWithDesignSystem}${skillContext}` : promptWithDesignSystem
+        const promptWithArtifact = `${promptWithSkill}${artifactInstruction}${templateContext}`
+        if (htmlForIteration) storeDesignHtml(htmlStoreKey, htmlForIteration)
+
+        let candidateDraftPath = draftArtifactPath
+        let wroteCandidateDraft = false
+        let recordedFirstWrite = false
+        let recordedFirstModelChunk = false
+        let recordedRuntimeReady = false
+        draftPublisher = new DesignDraftPublisher({
+          runId: sessionId, workspacePath, draftPath: candidateDraftPath, signal: controller.signal,
+          expectedSections: resumeFromDraft ? inspectDesignDocument(currentHtmlSource).sections : undefined,
+          publish: (preview) => {
+            if (!designVariantPolicyIssue(preview.html, enforceSingleVariant)) send({ type: "preview", preview })
+          },
+        })
+        if (resumeFromDraft) {
+          draftPublisher.notify(candidateDraftPath)
+          await draftPublisher.flush()
+        }
+        const isFinalizableCandidate = (candidate: string) => isCompleteHtmlDocument(candidate) && isFinalizableDesignDraft(candidate, draftPublisher?.expectedSections)
+        const shouldResetInitialCheckpoint = !hasExistingArtifactHtml && !htmlForIteration
+
+        const makeHumanMessage = (messageText: string) =>
+          imageData && mimeType
+            ? new HumanMessage({
+                content: [
+                  {
+                    type: "image_url",
+                    image_url: { url: `data:${mimeType};base64,${imageData}`, detail: "high" },
+                  },
+                  { type: "text", text: messageText },
+                ],
+              })
+            : new HumanMessage(messageText)
+
+        const repairProgressByThread = new Map<string, ReturnType<typeof createDesignRepairProgress>>()
+        const createDesignAgentRuntimeForThread = (runtimeThreadId: string, validationRepair = false) => {
+          let repairProgress = repairProgressByThread.get(runtimeThreadId)
+          if (validationRepair && !repairProgress) {
+            repairProgress = createDesignRepairProgress(candidateDraftPath, workspacePath)
+            repairProgressByThread.set(runtimeThreadId, repairProgress)
+          }
+          return createAgentRuntime({
+            threadId: runtimeThreadId,
+            workspacePath,
+            modelId: normalizeDesignModelId(modelId) ?? undefined,
+            baseSystemPrompt: isExistingDesignEdit && !validationRepair
+              ? buildDesignIterationBasePrompt(workspacePath)
+              : buildDesignCreationBasePrompt(workspacePath),
+            mainFilesystemToolDescriptions: DESIGN_FILE_TOOL_DESCRIPTIONS,
+            mainMiddleware: repairProgress ? [repairProgress.middleware] : undefined,
+            extraSystemPrompt: (validationRepair ? DESIGN_VALIDATION_REPAIR_SYSTEM_PROMPT : resumeFromDraft ? DESIGN_DRAFT_RESUME_SYSTEM_PROMPT : isExistingDesignEdit ? DESIGN_ITERATION_SYSTEM_PROMPT : DESIGN_CREATION_SYSTEM_PROMPT + (templatePackage ? DESIGN_FRAMEWORK_EDITING_PROMPT : "")) + (enforceSingleVariant ? "\n\n" + SINGLE_DESIGN_VARIANT_PROMPT : "") + (templatePackage ? "\n\n## Selected template package\nUse the selected local template's framework, component library and theme. Its dependencies have already been copied by the host. Keep relative local script/style references instead of inlining vendor bundles or switching to remote CDNs. Produce exactly one complete HTML page, preserving React/Vue and JSX/Babel where present. These template rules override generic inline-only and variation instructions.\n" : "") + packageAssetPrompt,
+            noSchedulerTool: true,
+            noSkillEvolutionTool: true,
+            disableSubagents: validationRepair || !!resumeFromDraft || isExistingDesignEdit || (isNewDesign && !selectedSkill),
+            allowedSkillNames: validationRepair || resumeFromDraft ? [] : isNewDesign ? (selectedSkill ? [selectedSkill.name] : []) : undefined,
+            disableMcpTools: validationRepair || !!resumeFromDraft || (isNewDesign && !selectedSkill && !/https?:\/\//i.test(prompt)),
+            blockedToolNames: validationRepair || resumeFromDraft ? ["execute", "task_output", "code_exec", "write_todos", "write_file", "ls", "glob"] : isExistingDesignEdit ? ["execute", "task_output", "code_exec", "write_file"] : (isNewDesign && !selectedSkill) ? ["execute", "task_output", "code_exec", "write_todos"] : [],
+            enableAgentsPrompt: false,
+            abortSignal: controller.signal,
+            retryHooks: buildDesignModelRetryHooks(send),
+            maxRetryAttempts: DESIGN_MODEL_MAX_RETRY_ATTEMPTS,
+            validateFileWrite: (filePath, content) => {
+              if (isExistingDesignEdit && !sameResolvedFilePath(filePath, candidateDraftPath))
+                return `请仅修改当前页面草稿 ${candidateDraftPath}`
+              if (resumeFromDraft) {
+                if (!sameResolvedFilePath(filePath, candidateDraftPath))
+                  return `接续阶段请仅修改当前草稿 ${candidateDraftPath}`
+                try {
+                  return validateDesignDraftResumeEdit(fs.readFileSync(candidateDraftPath, "utf8"), content)
+                } catch {
+                  return "当前草稿无法读取，已停止修改；不要重新创建页面。"
+                }
+              }
+              return isNewDesign && !recordedFirstWrite && sameResolvedFilePath(filePath, candidateDraftPath)
+                ? validateFirstDesignWrite(content)
+                : undefined
+            },
+            onFileMutation: (filePath) => {
+              if (sameResolvedFilePath(path.resolve(workspacePath, filePath), candidateDraftPath)) {
+                wroteCandidateDraft = true
+                repairProgress?.noteWrite()
+                if (!recordedFirstWrite) {
+                  recordedFirstWrite = true
+                  let firstWriteBytes: number | undefined
+                  try { firstWriteBytes = fs.statSync(candidateDraftPath).size } catch { /* Preview reports any later read failure. */ }
+                  send({ type: "metrics", metrics: { firstWriteAt: Date.now(), firstWriteBytes } })
+                }
+                draftPublisher?.notify(filePath)
+              }
+            },
+          })
+        }
+
+        const skillUsageDetector = new SkillUsageDetector()
+        const skillToolCallIds = new Map<string, string>()
+        const pendingSkillReadPathsByToolCallId = new Map<string, string>()
+        const pendingSkillResultsByToolCallId = new Map<string, boolean>()
+        const emittedSkillStartToolCallIds = new Set<string>()
+        const emittedSkillResultToolCallIds = new Set<string>()
+        const emittedToolCallIds = new Set<string>()
+        const emittedToolResultIds = new Set<string>()
+        const emittedAssistantTextIds = new Set<string>()
+        const accumulatedToolCallChunks = new Map<string, AccumulatedDesignToolCall>()
+
+        const getSkillNameForReadPath = (rawPath: string): string => {
+          return skillUsageDetector.getSkillNameForReadFilePath(rawPath)
+        }
+
+        const emitSkillStart = (toolCallId: string, skillName: string) => {
+          if (emittedSkillStartToolCallIds.has(toolCallId)) return
+          emittedSkillStartToolCallIds.add(toolCallId)
+          skillToolCallIds.set(toolCallId, skillName)
+          send({
+            type: "execution",
+            event: {
+              kind: "used_skill",
+              id: toolCallId,
+              toolCallId,
+              name: skillName,
+              status: "running",
+              timestamp: Date.now(),
+            } satisfies DesignExecutionEvent,
+          })
+        }
+
+        const emitSkillResult = (toolCallId: string, isError: boolean) => {
+          if (emittedSkillResultToolCallIds.has(toolCallId)) return
+          const skillName = skillToolCallIds.get(toolCallId)
+          if (!skillName) return
+          emittedSkillResultToolCallIds.add(toolCallId)
+          send({
+            type: "execution",
+            event: {
+              kind: "used_skill",
+              id: `${toolCallId}:skill-result`,
+              toolCallId,
+              name: skillName,
+              status: isError ? "error" : "success",
+              isError,
+              timestamp: Date.now(),
+            } satisfies DesignExecutionEvent,
+          })
+        }
+
+        const flushPendingSkillReads = () => {
+          for (const [toolCallId, readPath] of pendingSkillReadPathsByToolCallId.entries()) {
+            const skillName = getSkillNameForReadPath(readPath)
+            if (!skillName) continue
+
+            pendingSkillReadPathsByToolCallId.delete(toolCallId)
+            emitSkillStart(toolCallId, skillName)
+
+            const pendingResult = pendingSkillResultsByToolCallId.get(toolCallId)
+            if (pendingResult !== undefined) {
+              pendingSkillResultsByToolCallId.delete(toolCallId)
+              emitSkillResult(toolCallId, pendingResult)
+            }
+          }
+        }
+
+        const rememberSkillMetadata = (skills: Array<{ name?: string; path?: string }>) => {
+          skillUsageDetector.onSkillsMetadata(skills)
+          flushPendingSkillReads()
+        }
+
+        const maybeEmitSkillStart = (toolCall: { id?: string; name?: string; args?: Record<string, unknown> }) => {
+          if (toolCall.name !== "read_file" || !toolCall.id) return
+          const readPath = getReadFilePath(toolCall.args)
+          if (!readPath) return
+
+          const skillName = getSkillNameForReadPath(readPath)
+          if (!skillName) {
+            pendingSkillReadPathsByToolCallId.set(toolCall.id, readPath)
+            return
+          }
+
+          emitSkillStart(toolCall.id, skillName)
+        }
+
+        const maybeEmitSkillResult = (toolCallId: string, isError: boolean) => {
+          if (!skillToolCallIds.has(toolCallId)) {
+            if (pendingSkillReadPathsByToolCallId.has(toolCallId)) {
+              pendingSkillResultsByToolCallId.set(toolCallId, isError)
+              flushPendingSkillReads()
+            }
+            return
+          }
+          emitSkillResult(toolCallId, isError)
+        }
+
+        const emitAssistantText = (id: string, content: string) => {
+          if (!content.trim() || emittedAssistantTextIds.has(id)) return
+          emittedAssistantTextIds.add(id)
+          send({
+            type: "execution",
+            event: {
+              kind: "assistant_text",
+              id,
+              content,
+              status: "running",
+              timestamp: Date.now(),
+            } satisfies DesignExecutionEvent,
+          })
+        }
+
+        const createInitialDesignStream = async (
+          runtimeThreadId: string,
+          runtimeAgent: Awaited<ReturnType<typeof createDesignAgentRuntimeForThread>>,
+          humanMessage: HumanMessage,
+          validationRepair = false
+        ): Promise<AsyncIterable<unknown>> => {
+          let initialStreamRetriesLeft = 2
+          let currentAgent = runtimeAgent
+          const runtimeStreamConfig = makeStreamConfig(runtimeThreadId)
+          // eslint-disable-next-line no-constant-condition
+          while (true) {
+            try {
+              return await currentAgent.stream({ messages: [humanMessage] }, runtimeStreamConfig)
+            } catch (initialStreamErr) {
+              if (controller.signal.aborted) throw initialStreamErr
+              if (!isRetryableApiError(initialStreamErr) || initialStreamRetriesLeft <= 0) {
+                throw initialStreamErr
+              }
+              initialStreamRetriesLeft--
+              const errMsg = initialStreamErr instanceof Error ? initialStreamErr.message : String(initialStreamErr)
+              const resetCheckpoint = shouldResetDesignCheckpointForRetry(initialStreamErr)
+              console.warn(
+                `[Design:Agent] Initial stream error "${errMsg}", ${resetCheckpoint ? "restarting with fresh checkpoint" : "retrying initial stream"} (${initialStreamRetriesLeft} retries left)`
+              )
+              await sleepDesignRetryDelay(500, controller.signal)
+              if (resetCheckpoint) {
+                await closeCheckpointer(runtimeThreadId)
+                deleteThreadCheckpoint(runtimeThreadId)
+              }
+              currentAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
+            }
+          }
+        }
+
+        const runDesignAgentOnce = async (
+          messageText: string,
+          runtimeThreadId: string,
+          validationRepair = false
+        ): Promise<{ html?: string; fullText: string }> => {
+          let runtimeAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
+          if (!recordedRuntimeReady) {
+            recordedRuntimeReady = true
+            send({ type: "metrics", metrics: { runtimeReadyAt: Date.now() } })
+          }
+          const humanMessage = validationRepair ? new HumanMessage(messageText) : makeHumanMessage(messageText)
+          let stream = await createInitialDesignStream(runtimeThreadId, runtimeAgent, humanMessage, validationRepair)
+          const runtimeStreamConfig = makeStreamConfig(runtimeThreadId)
+          let midStreamRetriesLeft = 2
+          let streamedText = ""
+          let finalMessageText = ""
+          let liveMessageScope = `${runtimeThreadId}:${Date.now()}`
+          let completedDraftHtml: string | undefined
+          const readCompletedDraft = async (): Promise<string | undefined> => {
+            if (!wroteCandidateDraft) return undefined
+            await draftPublisher?.flush()
+            const candidate = readFreshDesignArtifactDraftFile(
+              candidateDraftPath, workspacePath, generationStartedAtMs, wroteCandidateDraft, true
+            )
+            return candidate.success && candidate.html && isFinalizableCandidate(candidate.html)
+              ? candidate.html : undefined
+          }
+
+          // Mid-stream retry loop mirrors chat module (ipc/agent.ts). Retryable
+          // stream interruptions rebuild the runtime and resume from checkpoint;
+          // provider unavailable statuses restart from a clean checkpoint.
+          // eslint-disable-next-line no-constant-condition
+          while (true) {
+            try {
+              for await (const rawChunk of designStreamWithArtifactRecovery(stream, {
+                signal: controller.signal,
+                readCompletedArtifact: readCompletedDraft,
+                completed: (html) => { completedDraftHtml = html }
+              })) {
+                if (controller.signal.aborted) break
+
+                const [mode, data] = rawChunk as [string, unknown]
+
+                // Serialize to get stable class path (same as forwardStreamChunk in agent.ts)
+                const serialized = serializeStreamData(data)
+                if (mode === "values") {
+                  const state = serialized as {
+                    skillsMetadata?: Array<{ name?: string; path?: string }>
+                    messages?: Array<Record<string, unknown>>
+                  }
+                  if (Array.isArray(state.skillsMetadata)) {
+                    rememberSkillMetadata(state.skillsMetadata)
+                  }
+                  if (Array.isArray(state.messages)) {
+                    let startIndex = 0
+                    for (let index = state.messages.length - 1; index >= 0; index--) {
+                      const msg = state.messages[index]
+                      if (getSerializedClassName(msg).includes("Human")) {
+                        startIndex = index + 1
+                        break
+                      }
+                    }
+
+                    for (const msg of state.messages.slice(startIndex)) {
+                      const kwargs = (msg.kwargs ?? {}) as Record<string, unknown>
+                      const className = getSerializedClassName(msg)
+                      if (className.includes("AI")) {
+                        const emitToolCall = (toolCall: NormalizedDesignToolCall) => {
+                          if (!toolCall.id) return
+                          emittedToolCallIds.add(toolCall.id)
+                          maybeEmitSkillStart(toolCall)
+                          const placeholderPath = isPlaceholderDesignFileToolCall(toolCall)
+                          send({
+                            type: "execution",
+                            event: {
+                              kind: "tool_call",
+                              id: toolCall.id,
+                              toolCallId: toolCall.id,
+                              name: toolCall.name,
+                              args: toolCall.args,
+                              status: placeholderPath ? "error" : "running",
+                              isError: placeholderPath,
+                              content: placeholderPath
+                                ? "文件工具调用使用了占位符路径，请改用指令里的绝对路径。"
+                                : undefined,
+                              timestamp: Date.now(),
+                            } satisfies DesignExecutionEvent,
+                          })
+                        }
+
+                        const assistantText = extractDesignPublicText(kwargs.content ?? msg.content)
+                        const activity = createDesignModelActivity(msg, `${runtimeThreadId}:${String(kwargs.id || msg.id || "values")}`, "snapshot", true)
+                        if (activity.reasoning) send({ type: "model_activity", activity })
+                        if (assistantText && !className.includes("Chunk")) {
+                          emitAssistantText(`assistant:${String(kwargs.id || msg.id || Date.now())}`, assistantText)
+                        }
+                        const scope = String(kwargs.id || msg.id || "values")
+                        for (const toolCall of normalizeToolCallChunks(kwargs.tool_call_chunks, accumulatedToolCallChunks, scope)) {
+                          emitToolCall(toolCall)
+                        }
+                        for (const toolCall of normalizeToolCalls(kwargs.tool_calls)) {
+                          emitToolCall(toolCall)
+                        }
+                        for (const toolCall of normalizeToolCalls(getAdditionalKwargsToolCalls(kwargs))) {
+                          emitToolCall(toolCall)
+                        }
+                      }
+                      if (className.includes("Tool")) {
+                        const toolCallId = typeof kwargs.tool_call_id === "string" ? kwargs.tool_call_id : ""
+                        const resultKey = `${toolCallId || "tool"}:${String(kwargs.id || "")}`
+                        if (!toolCallId || emittedToolResultIds.has(resultKey)) continue
+                        emittedToolResultIds.add(resultKey)
+                        const isError = isToolMessageError(kwargs)
+                        send({
+                          type: "execution",
+                          event: {
+                            kind: "tool_result",
+                            id: resultKey,
+                            toolCallId,
+                            name: typeof kwargs.name === "string" ? kwargs.name : undefined,
+                            content: extractTextContent(kwargs.content ?? msg.content),
+                            isError,
+                            status: isError ? "error" : "success",
+                            timestamp: Date.now(),
+                          } satisfies DesignExecutionEvent,
+                        })
+                        maybeEmitSkillResult(toolCallId, isError)
+                      }
+                    }
+                  }
+                  continue
+                }
+
+                if (mode !== "messages") continue
+
+                const [msgChunk, metadata] = (serialized as unknown[]) as [Record<string, unknown>, Record<string, unknown> | undefined]
+                if (!msgChunk) continue
+
+                const kwargs = (msgChunk.kwargs ?? {}) as Record<string, unknown>
+                const className = getSerializedClassName(msgChunk)
+
+                if (className.includes("AI")) {
+                  if (typeof kwargs.id === "string" && kwargs.id) liveMessageScope = `${runtimeThreadId}:${kwargs.id}`
+                  const completed = !className.includes("Chunk")
+                  send({
+                    type: "model_activity",
+                    activity: createDesignModelActivity(msgChunk, liveMessageScope,
+                      completed ? "snapshot" : readStreamMessageWireMode(metadata?.[STREAM_MESSAGE_REASONING_MODE_KEY]) ?? "delta", completed)
+                  })
+                  if (!recordedFirstModelChunk) {
+                    recordedFirstModelChunk = true
+                    send({ type: "metrics", metrics: { firstModelChunkAt: Date.now() } })
+                  }
+                  const emitToolCall = (toolCall: NormalizedDesignToolCall) => {
+                    if (!toolCall.id) return
+                    emittedToolCallIds.add(toolCall.id)
+                    maybeEmitSkillStart(toolCall)
+                    const placeholderPath = isPlaceholderDesignFileToolCall(toolCall)
+                    send({
+                      type: "execution",
+                      event: {
+                        kind: "tool_call",
+                        id: toolCall.id,
+                        toolCallId: toolCall.id,
+                        name: toolCall.name,
+                        args: toolCall.args,
+                        status: placeholderPath ? "error" : "running",
+                        isError: placeholderPath,
+                        content: placeholderPath
+                          ? "文件工具调用使用了占位符路径，请改用指令里的绝对路径。"
+                          : undefined,
+                        timestamp: Date.now(),
+                      } satisfies DesignExecutionEvent,
+                    })
+                  }
+
+                  const scope = String(kwargs.id || "messages")
+                  for (const toolCall of normalizeToolCallChunks(kwargs.tool_call_chunks, accumulatedToolCallChunks, scope)) {
+                    emitToolCall(toolCall)
+                  }
+                  for (const toolCall of normalizeToolCalls(kwargs.tool_calls)) {
+                    emitToolCall(toolCall)
+                  }
+                  for (const toolCall of normalizeToolCalls(getAdditionalKwargsToolCalls(kwargs))) {
+                    emitToolCall(toolCall)
+                  }
+                }
+
+                if (className.includes("Tool")) {
+                  liveMessageScope = `${runtimeThreadId}:${Date.now()}`
+                  const toolCallId = typeof kwargs.tool_call_id === "string" ? kwargs.tool_call_id : ""
+                  const resultKey = `${toolCallId || "tool"}:${String(kwargs.id || "")}`
+                  if (toolCallId && !emittedToolResultIds.has(resultKey)) {
+                    emittedToolResultIds.add(resultKey)
+                    const isError = isToolMessageError(kwargs)
+                    send({
+                      type: "execution",
+                      event: {
+                        kind: "tool_result",
+                        id: resultKey,
+                        toolCallId,
+                        name: typeof kwargs.name === "string" ? kwargs.name : undefined,
+                        content: extractTextContent(kwargs.content ?? msgChunk.content),
+                        isError,
+                        status: isError ? "error" : "success",
+                        timestamp: Date.now(),
+                      } satisfies DesignExecutionEvent,
+                    })
+                    maybeEmitSkillResult(toolCallId, isError)
+                  }
+                  continue
+                }
+
+                // Only process AI messages (AIMessageChunk during streaming, AIMessage at end)
+                if (!className.includes("AI")) continue
+
+                // Extract text content, which can be a plain string or content blocks.
+                const token = extractDesignPublicText(kwargs.content)
+                if (!token) continue
+
+                if (className.includes("Chunk")) {
+                  streamedText += token
+                  send({ type: "token", token })
+                } else {
+                  finalMessageText = token
+                }
+              }
+              break
+            } catch (midStreamErr) {
+              if (controller.signal.aborted) throw midStreamErr
+              if (!isRetryableApiError(midStreamErr) || midStreamRetriesLeft <= 0) {
+                throw midStreamErr
+              }
+              midStreamRetriesLeft--
+              const errMsg = midStreamErr instanceof Error ? midStreamErr.message : String(midStreamErr)
+              const resetCheckpoint = shouldResetDesignCheckpointForRetry(midStreamErr)
+              console.warn(
+                `[Design:Agent] Mid-stream error "${errMsg}", ${resetCheckpoint ? "restarting with fresh checkpoint" : "resuming from checkpoint"} (${midStreamRetriesLeft} retries left)`
+              )
+              await sleepDesignRetryDelay(500, controller.signal)
+              if (resetCheckpoint) {
+                await closeCheckpointer(runtimeThreadId)
+                deleteThreadCheckpoint(runtimeThreadId)
+                runtimeAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
+                streamedText = ""
+                finalMessageText = ""
+                stream = await runtimeAgent.stream({ messages: [humanMessage] }, runtimeStreamConfig)
+              } else {
+                // null input = resume from LangGraph checkpoint, do not re-send the human message
+                runtimeAgent = await createDesignAgentRuntimeForThread(runtimeThreadId, validationRepair)
+                stream = await runtimeAgent.stream(null, runtimeStreamConfig)
+              }
+            }
+          }
+
+          if (controller.signal.aborted) {
+            throw createDesignAbortError()
+          }
+
+          // Prefer the complete AIMessage captured from LangGraph values. During
+          // mid-stream resume, streamedText may contain partial tokens from a
+          // failed attempt plus tokens from the resumed attempt.
+          await draftPublisher?.flush()
+          const fullText = finalMessageText || streamedText
+          const html = extractHtml(fullText)
+          return { html: completedDraftHtml ?? (!isExistingDesignEdit && html && isFinalizableCandidate(html) ? html : undefined), fullText }
+        }
+
+        if (shouldResetInitialCheckpoint) {
+          await closeCheckpointer(threadId)
+          deleteThreadCheckpoint(threadId)
+        }
+
+        let html: string | undefined
+        const requiresFreshEditArtifact = !(resumeFromDraft && resumeOnly) && (isExistingDesignEdit || Boolean(currentHtmlSource.trim() || sourceFilePathForPrompt))
+        const sendValidationEvent = (
+          status: DesignExecutionStatus,
+          content: string,
+          isError = status === "error"
+        ) => {
+          send({
+            type: "execution",
+            event: {
+              kind: "validation",
+              id: `artifact-validation:${Date.now()}`,
+              name: "artifact-validation",
+              content,
+              status,
+              isError,
+              timestamp: Date.now(),
+            } satisfies DesignExecutionEvent,
+          })
+        }
+        const sendValidatedArtifact = async (
+          artifactHtml: string,
+          showFailureResult: boolean
+        ): Promise<{ ok: true } | { ok: false; repairable: boolean; message: string; repairReport?: (target: string) => string }> => {
+          const policyIssue = designVariantPolicyIssue(artifactHtml, enforceSingleVariant)
+          if (policyIssue) {
+            sendValidationEvent(showFailureResult ? "error" : "running", policyIssue)
+            return { ok: false, repairable: true, message: policyIssue }
+          }
+          if (requiresFreshEditArtifact && isSameDesignHtml(artifactHtml, isExistingDesignEdit ? iterationSourceHtml : currentHtmlSource)) {
+            const message = "本次编辑没有产生有效 HTML 变更，请根据用户的批注或绘制标记修改当前设计后重新写入完整 artifact。"
+            if (showFailureResult) sendValidationEvent("error", message, true)
+            else sendValidationEvent("running", "本次编辑未产生页面变更，正在自动修复...")
+            return { ok: false, repairable: true, message }
+          }
+
+          await draftPublisher?.flush()
+          draftPublisher?.validating()
+          const liveState = managedDesignStateReaders.get(sessionId)?.()
+          const tweaks = reconcileTweaks(readTweakDeclaration(artifactHtml), liveState?.draftPreview?.tweaks ?? liveState?.tweaks, true)
+          const sourceHtmlForReport = artifactHtml
+          artifactHtml = installDesignEditDataRuntime(materializeTweaks(artifactHtml, tweaks))
+          const validationStartedAt = Date.now()
+          send({ type: "metrics", metrics: { validationStartedAt } })
+          const validationDraftPath = makeDesignArtifactDraftPath(outputArtifactPath, outputLayout.draftDir)
+          const validationHtml = injectDesignBrowserValidationProbe(artifactHtml)
+          const draftSave = saveDesignArtifactFile(
+            validationDraftPath,
+            validationHtml,
+            workspacePath
+          )
+          if (!draftSave.success || !draftSave.filePath) {
+            sendValidationEvent(
+              "error",
+              `浏览器运行校验前写入临时文件失败：${draftSave.error ?? "未知错误"}`,
+              true
+            )
+            return { ok: false, repairable: false, message: `浏览器运行校验前写入临时文件失败：${draftSave.error ?? "未知错误"}` }
+          }
+
+          sendValidationEvent("running", "浏览器校验中...")
+          let browserValidation: DesignBrowserValidationResult
+          if (outputLayout.isPackage) {
+            const validationTicket = designAssetRegistry.issue({
+              ownerId: 0,
+              sessionId: `${resolvedArtifactId}:validate:${sessionId}`,
+              kind: "validation",
+              packageRoot: outputLayout.packageRoot,
+              entryPath: outputLayout.entryRelativePath,
+              revision: 0,
+              getEntryHtml: () => validationHtml,
+            })
+            try {
+              browserValidation = await validateDesignArtifactInHiddenBrowser(draftSave.filePath, controller.signal, {
+                onRetry: () => sendValidationEvent("running", "浏览器加载或环境检查失败，正在用新窗口复查一次..."),
+                originalSource: sourceHtmlForReport,
+                fullChecks: true,
+                loadUrl: validationTicket.url,
+                sourceHtml: validationHtml,
+              })
+            } finally {
+              designAssetRegistry.revoke(validationTicket.token)
+            }
+          } else {
+            browserValidation = await validateDesignArtifactInHiddenBrowser(draftSave.filePath, controller.signal, {
+              onRetry: () => sendValidationEvent("running", "浏览器加载或环境检查失败，正在用新窗口复查一次..."),
+              originalSource: sourceHtmlForReport, fullChecks: true,
+            })
+          }
+          send({ type: "metrics", metrics: { validationFinishedAt: Date.now() } })
+          const reportSource = {
+            html: sourceHtmlForReport, filePath: candidateDraftPath,
+            validationHtml, validationPath: draftSave.filePath,
+          }
+          const browserValidationMessage = formatDesignBrowserValidation(browserValidation, reportSource)
+          if (!browserValidation.ok) {
+            const repairable = isDesignValidationRepairable(browserValidation)
+            if (showFailureResult || !repairable) sendValidationEvent("error", browserValidationMessage, true)
+            else sendValidationEvent("running", `浏览器校验未通过，已将以下问题交给模型修复：\n${browserValidationMessage}`)
+            return { ok: false, repairable, message: browserValidationMessage,
+              repairReport: (target) => formatDesignBrowserValidation(browserValidation, { ...reportSource, repairTargetPath: target }),
+            }
+          }
+
+          sendValidationEvent("success", browserValidationMessage, false)
+          if (controller.signal.aborted) throw createDesignAbortError()
+          const saved = saveDesignArtifact(resolvedArtifactId, artifactHtml, workspacePath, {
+              artifactId: resolvedArtifactId,
+              prompt,
+              modelId: modelId ?? null,
+              skillName: selectedSkill?.name ?? null,
+              skillPath: selectedSkill?.path ?? null,
+              designSystemId: designSystemId ?? null,
+              designSystemName: designSystemId ? getDesignSystemById(designSystemId).info?.name ?? null : null,
+              designSystemCategory: designSystemId ? getDesignSystemById(designSystemId).info?.category ?? null : null,
+              preview: { thumbnailText: makeDesignThumbnailText(artifactHtml) },
+              variations: extractDesignVariationMetadata(artifactHtml),
+              templatePackage,
+              artifactPackage: outputLayout.packageRef ?? undefined,
+              tweaks,
+          }, outputLayout)
+          if (!saved.success || !saved.filePath) {
+            const message = `设计校验通过，但正式保存失败：${saved.error ?? "未知错误"}。已保留验证草稿。`
+            sendValidationEvent("error", message, true)
+            return { ok: false, repairable: false, message }
+          }
+          const metadata = saved.metadata
+          storeDesignHtml(htmlStoreKey, artifactHtml)
+          send({
+            type: "done",
+            html: artifactHtml,
+            tweaks,
+            ...(saved?.filePath ? { artifactPath: saved.filePath } : {}),
+            ...(metadata ? { metadata } : {}),
+          })
+          return { ok: true }
+        }
+
+        // A finished checkpoint may only have failed final validation/saving. Do not ask
+        // the model to regenerate it merely to produce a "fresh" write for the host.
+        if (resumeFromDraft && resumeOnly && isFinalizableCandidate(currentHtmlSource)) {
+          html = currentHtmlSource
+        } else {
+          html = (await runDesignAgentOnce(promptWithArtifact, threadId)).html
+        }
+
+        if (!html || !isFinalizableCandidate(html)) {
+          const draftArtifact = readFreshDesignArtifactDraftFile(
+            candidateDraftPath,
+            workspacePath,
+            generationStartedAtMs,
+            wroteCandidateDraft,
+            requiresFreshEditArtifact
+          )
+          if (draftArtifact.success && draftArtifact.html && isFinalizableCandidate(draftArtifact.html)) {
+            html = draftArtifact.html
+          }
+        }
+
+        let continuationAttempt = 0
+        let stalledContinuationAttempts = 0
+        while (
+          (!html || !isFinalizableCandidate(html)) &&
+          continuationAttempt < DESIGN_ARTIFACT_CONTINUATION_MAX_ATTEMPTS &&
+          stalledContinuationAttempts < DESIGN_ARTIFACT_CONTINUATION_STALL_ATTEMPTS
+        ) {
+          continuationAttempt++
+          const continuationArtifactPath = candidateDraftPath
+          const beforeDraft = readFreshDesignArtifactDraftFile(candidateDraftPath, workspacePath, generationStartedAtMs, wroteCandidateDraft)
+          const beforeInspection = beforeDraft.html ? inspectDesignDocument(beforeDraft.html, draftPublisher?.expectedSections) : undefined
+          wroteCandidateDraft = false
+          const continuationPrompt = buildDesignContinuationPrompt(continuationArtifactPath, beforeInspection, fs.existsSync(continuationArtifactPath), isExistingDesignEdit)
+          sendValidationEvent("running", "继续生成 artifact...", false)
+          const continuationResult = await runDesignAgentOnce(continuationPrompt, threadId)
+          html = continuationResult.html
+          if (!html || !isFinalizableCandidate(html) || wroteCandidateDraft) {
+            const continuationDraftArtifact = readFreshDesignArtifactDraftFile(
+              continuationArtifactPath,
+              workspacePath,
+              generationStartedAtMs,
+              wroteCandidateDraft,
+              requiresFreshEditArtifact
+            )
+            if (continuationDraftArtifact.success && continuationDraftArtifact.html && isFinalizableCandidate(continuationDraftArtifact.html)) {
+              html = continuationDraftArtifact.html
+            }
+          }
+          const hasCompleteArtifact = Boolean(html && isFinalizableCandidate(html))
+          const afterDraft = readFreshDesignArtifactDraftFile(candidateDraftPath, workspacePath, generationStartedAtMs, wroteCandidateDraft)
+          const afterInspection = afterDraft.html ? inspectDesignDocument(afterDraft.html, draftPublisher?.expectedSections) : undefined
+          const madeProgress = hasCompleteArtifact || hasDesignContinuationProgress(beforeInspection, afterInspection)
+          stalledContinuationAttempts = madeProgress ? 0 : stalledContinuationAttempts + 1
+        }
+
+        for (let recoveryAttempt = 1; (!html || !isFinalizableCandidate(html)) && recoveryAttempt <= DESIGN_ARTIFACT_WRITE_RECOVERY_ATTEMPTS && !draftPublisher?.latest && !resumeFromDraft; recoveryAttempt++) {
+          const recoverySource = isExistingDesignEdit ? readDesignArtifactFile(candidateDraftPath, workspacePath).html : undefined
+          const recoveryArtifactPath = makeDesignArtifactDraftPath(outputArtifactPath)
+          if (isExistingDesignEdit)
+            prepareDesignDraftResume(workspacePath, recoveryArtifactPath,
+              recoverySource && inspectDesignDocument(recoverySource).valid ? recoverySource : iterationSourceHtml)
+          candidateDraftPath = recoveryArtifactPath
+          draftPublisher?.setCandidate(candidateDraftPath)
+          wroteCandidateDraft = false
+          const recoveryThreadId = makeDesignAgentArtifactRecoveryThreadId(threadId, recoveryAttempt)
+          await closeCheckpointer(recoveryThreadId)
+          deleteThreadCheckpoint(recoveryThreadId)
+          const recoveryInstruction = isExistingDesignEdit
+            ? buildDesignIterationArtifactInstruction(recoveryArtifactPath)
+            : buildDesignArtifactInstruction(
+                recoveryArtifactPath,
+                false,
+                sourceFilePathForPrompt
+              )
+          const recoveryPrompt = isExistingDesignEdit
+            ? `${promptWithSkill}\n\n[Artifact edit recovery]\n上一轮未完成页面修改。宿主已将当前页面保存在下方草稿中，请继续 edit_file 完成本轮需求，保留已有内容和修改，不要重新生成页面。\n${recoveryInstruction}`
+            : `${promptWithSkill}\n\n---\n[Artifact write recovery]\n` +
+            `上一轮结束时没有写出完整 HTML artifact。你可以继续按正常流程读取需要的技能/参考/上下文文件，` +
+            `但本轮结束前必须写出完整、可独立运行的 HTML artifact。\n\n` +
+            `严格要求：\n` +
+            `1. 只能把最终 artifact 写到这个绝对路径：${recoveryArtifactPath}\n` +
+            `2. 中间过程可以使用简短中文说明、read_file、write_file、edit_file；不要把中间过程当作最终结果。\n` +
+            `3. 最终 artifact 文件内容必须从 <!DOCTYPE html> 开始，并以 </html> 结束。\n` +
+            `4. 不要使用 TD_PATH、TBD_PATH、OUTPUT_PATH、FILE_PATH、<path> 或任何占位符路径。\n` +
+            `5. read_file 的分页提示不是截断。若需要更多内容，按提示 offset 继续读取。\n` +
+            `6. 如果没有明确的绝对 file_path，跳过该读取；绝不能调用 file_path 为空、undefined 或占位符的 read_file。\n` +
+            `7. 不要只回复“我将继续/让我读取/现在生成”；本轮必须实际写入完整 artifact。\n\n` +
+            recoveryInstruction
+          const recoveryResult = await runDesignAgentOnce(recoveryPrompt, recoveryThreadId)
+          html = recoveryResult.html
+          if (!html || !isFinalizableCandidate(html) || wroteCandidateDraft) {
+            const recoveryDraftArtifact = readFreshDesignArtifactDraftFile(
+              recoveryArtifactPath,
+              workspacePath,
+              generationStartedAtMs,
+              wroteCandidateDraft,
+              requiresFreshEditArtifact
+            )
+            if (recoveryDraftArtifact.success && recoveryDraftArtifact.html && isFinalizableCandidate(recoveryDraftArtifact.html)) {
+              html = recoveryDraftArtifact.html
+            }
+          }
+        }
+
+        for (let repairAttempt = 0; repairAttempt <= DESIGN_BROWSER_AUTO_FIX_ATTEMPTS; repairAttempt++) {
+          if (html && isFinalizableCandidate(html)) {
+            const isFinalValidationAttempt = repairAttempt >= DESIGN_BROWSER_AUTO_FIX_ATTEMPTS
+            const validationOutcome = await sendValidatedArtifact(html, isFinalValidationAttempt)
+            if (validationOutcome.ok) return
+            if (!validationOutcome.repairable || repairAttempt >= DESIGN_BROWSER_AUTO_FIX_ATTEMPTS) {
+              send({
+                type: "error",
+                error: validationOutcome.repairable ? `修复后仍未通过校验，已停止自动修复。\n${validationOutcome.message}` : validationOutcome.message,
+              })
+              abortAgentSession()
+              return
+            }
+
+            const repairThreadId = makeDesignAgentRepairThreadId(threadId, repairAttempt + 1)
+            const repairArtifactPath = makeDesignArtifactDraftPath(outputArtifactPath)
+            const repairSourceHtml = html
+            const repairDraft = saveDesignArtifactFile(repairArtifactPath, html, workspacePath)
+            if (!repairDraft.success) {
+              send({ type: "error", error: `准备修复草稿失败：${repairDraft.error ?? "未知错误"}\n${validationOutcome.message}` })
+              return
+            }
+            candidateDraftPath = repairArtifactPath
+            draftPublisher?.setCandidate(candidateDraftPath)
+            wroteCandidateDraft = false
+            await closeCheckpointer(repairThreadId)
+            deleteThreadCheckpoint(repairThreadId)
+            const repairPrompt = buildDesignValidationRepairPrompt(validationOutcome.repairReport?.(repairArtifactPath) ?? validationOutcome.message, repairArtifactPath)
+            await runDesignAgentOnce(repairPrompt, repairThreadId, true)
+            if (!wroteCandidateDraft) {
+              send({ type: "error", error: `模型未实际修改修复草稿，已停止自动修复并保留页面。\n${validationOutcome.message}` })
+              abortAgentSession()
+              return
+            }
+            // A model summary or HTML in chat cannot stand in for the repaired file.
+            const repairDraftArtifact = readFreshDesignArtifactDraftFile(
+              repairArtifactPath,
+              workspacePath,
+              generationStartedAtMs,
+              wroteCandidateDraft,
+              requiresFreshEditArtifact
+            )
+            if (!repairDraftArtifact.success || !repairDraftArtifact.html || !isFinalizableCandidate(repairDraftArtifact.html)) {
+              send({ type: "error", error: "自动修复未写出完整且结构有效的 HTML，已停止并保留草稿。" })
+              abortAgentSession()
+              return
+            }
+            html = repairDraftArtifact.html
+            if (isSameDesignHtml(html, repairSourceHtml)) {
+              send({ type: "error", error: `修复草稿没有有效内容变更，已停止自动修复并保留页面。\n${validationOutcome.message}` })
+              abortAgentSession()
+              return
+            }
+            continue
+          }
+
+          const unfinished = readFreshDesignArtifactDraftFile(
+            candidateDraftPath, workspacePath, generationStartedAtMs, wroteCandidateDraft
+          )
+          const failureMessage = describeIncompleteDesignArtifact(
+            unfinished.html || draftPublisher?.latest?.html || html,
+            draftPublisher?.expectedSections
+          )
+          const artifact = tabId ? readDesignArtifact(resolvedArtifactId, workspacePath) : null
+          if (artifact?.success && artifact.html && isFinalizableCandidate(artifact.html)) {
+            storeDesignHtml(htmlStoreKey, artifact.html)
+            send({
+              type: "error",
+              error: `已保留上一版设计。${failureMessage}`,
+            })
+            return
+          }
+          send({
+            type: "error",
+            error: failureMessage,
+          })
+          abortAgentSession()
+          return
+        }
+      } catch (err) {
+        // Persist the last successful mutation before abort disposes the publisher.
+        // API failures can otherwise discard the preview still waiting on its throttle.
+        if (!controller.signal.aborted) {
+          try { await draftPublisher?.flush() } catch { /* Keep the original failure. */ }
+        }
+        if (controller.signal.aborted) {
+          send({ type: "cancelled" })
+        } else {
+          const msg = err instanceof Error ? err.message : String(err)
+          console.error("[Design:Agent] Generation error:", msg)
+          abortAgentSession()
+          send({ type: "error", error: isDesignGraphRecursionLimit(err)
+            ? "设计生成达到当前执行步数上限，草稿已保留。页面尚未完成或结构检查未通过，请缩小本次范围后重试；也可在设置中调整 Agent 执行步数。"
+            : msg })
+        }
+      } finally {
+        draftPublisher?.dispose()
+        activeDesignAgents.delete(sessionId)
+      }
+    }
+  )
+
+  // design:cancel — abort an active session
+  ipcMain.handle("design:cancel", (_event, sessionId: string) => {
+    // Cancel direct-model sessions
+    const controller = activeSessions.get(sessionId)
+    if (controller) {
+      controller.abort()
+      activeSessions.delete(sessionId)
+    }
+    // Cancel agent-runtime sessions
+    const agentCtrl = activeDesignAgents.get(sessionId)
+    if (agentCtrl) {
+      agentCtrl.abort()
+      activeDesignAgents.delete(sessionId)
+    }
+  })
+
+  // design:save-variant — persist a single variation HTML to disk
+  ipcMain.handle(
+    "design:save-variant",
+    (_event, variantId: string, html: string): { filePath: string } => {
+      const dir = path.join(app.getPath("userData"), "design-variants")
+      fs.mkdirSync(dir, { recursive: true })
+      const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)
+      const filename = `variant-${variantId}-${ts}.html`
+      const filePath = path.join(dir, filename)
+      fs.writeFileSync(filePath, html, "utf-8")
+      cleanupSavedVariants(dir)
+      console.log(`[Design] Saved variant ${variantId} → ${filePath}`)
+      return { filePath }
+    }
+  )
+}
+
+// ─────────────────────────────────────────────────────────
+// HTML extraction helper
+// ─────────────────────────────────────────────────────────
+
+function extractHtml(text: string): string {
+  // 1. 过滤 <think>...</think> 内容（支持多段、换行）
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
+
+  // 2. 去掉 ```html ... ``` 代码块标记
+  const fenced = cleaned.match(/```html\s*([\s\S]*?)```/)
+  if (fenced) return fenced[1].trim()
+
+  // 3. 如果直接以 HTML 声明开头，直接返回
+  if (cleaned.startsWith("<!DOCTYPE") || cleaned.startsWith("<html")) return cleaned
+
+  // Agent Runtime may emit a short preamble before the final HTML after tool use.
+  const doctypeIndex = cleaned.search(/<!DOCTYPE/i)
+  if (doctypeIndex >= 0) return cleaned.slice(doctypeIndex).trim()
+
+  const htmlIndex = cleaned.search(/<html[\s>]/i)
+  if (htmlIndex >= 0) return cleaned.slice(htmlIndex).trim()
+
+  return cleaned
+}
+
+function isCompleteHtmlDocument(html: string): boolean {
+  return (
+    (html.includes("<!DOCTYPE") || /<html[\s>]/i.test(html)) &&
+    /<\/html>\s*$/i.test(html.trim())
+  )
+}
+
+function parseQuestionsJson(text: string): unknown[] {
+  // Strip <think> blocks (some models emit reasoning inside these before the answer)
+  let cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
+  const formMatch = cleaned.match(/<question-form\b[^>]*>([\s\S]*?)<\/question-form>/i)
+  if (formMatch) {
+    let body = formMatch[1].trim()
+    body = body.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim()
+    try {
+      const parsed = JSON.parse(body) as unknown
+      if (parsed && typeof parsed === "object" && Array.isArray((parsed as { questions?: unknown }).questions)) {
+        return (parsed as { questions: unknown[] }).questions
+      }
+    } catch (err) {
+      console.error("[Design] parseQuestionsJson: failed to parse question-form body:", err)
+    }
+    cleaned = body
+  }
+  // Strip markdown code fences
+  const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/)
+  if (fenced) cleaned = fenced[1].trim()
+
+  // Use bracket-balancing to find the JSON array — avoids the greedy regex problem
+  // where /\[[\s\S]*\]/ can match from the first '[' to the LAST ']' in the document,
+  // swallowing any trailing text (e.g. "See [these] examples.") and breaking JSON.parse.
+  const start = cleaned.indexOf("[")
+  if (start === -1) {
+    console.error("[Design] parseQuestionsJson: no '[' found in model output:", cleaned.slice(0, 200))
+    return []
+  }
+
+  let depth = 0
+  let inString = false
+  let escape = false
+  let end = -1
+
+  for (let i = start; i < cleaned.length; i++) {
+    const c = cleaned[i]
+    if (escape) { escape = false; continue }
+    if (c === "\\" && inString) { escape = true; continue }
+    if (c === '"') { inString = !inString; continue }
+    if (inString) continue
+    if (c === "[" || c === "{") depth++
+    else if (c === "]" || c === "}") {
+      depth--
+      if (depth === 0 && c === "]") { end = i; break }
+    }
+  }
+
+  if (end === -1) {
+    console.error("[Design] parseQuestionsJson: unmatched brackets in model output:", cleaned.slice(0, 200))
+    return []
+  }
+
+  const jsonSlice = cleaned.slice(start, end + 1)
+
+  // Attempt 1: parse as-is
+  try {
+    const parsed = JSON.parse(jsonSlice) as unknown[]
+    if (Array.isArray(parsed)) {
+      console.log(`[Design] parseQuestionsJson: parsed ${parsed.length} questions`)
+      return parsed
+    }
+  } catch {
+    // fall through to repair attempts
+  }
+
+  // Attempt 2: strip trailing commas — the most common model mistake
+  // Matches a comma immediately before a closing ] or } (optionally with whitespace in between)
+  const repaired = jsonSlice.replace(/,(\s*[}\]])/g, "$1")
+  try {
+    const parsed = JSON.parse(repaired) as unknown[]
+    if (Array.isArray(parsed)) {
+      console.log(`[Design] parseQuestionsJson: parsed ${parsed.length} questions (after trailing-comma repair)`)
+      return parsed
+    }
+  } catch {
+    // fall through
+  }
+
+  // Attempt 3: also escape unescaped literal newlines/tabs inside string values.
+  // Walk the string character-by-character so we only escape inside JSON strings.
+  let repaired2 = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < repaired.length; i++) {
+    const ch = repaired[i]
+    if (esc) { repaired2 += ch; esc = false; continue }
+    if (ch === "\\" && inStr) { repaired2 += ch; esc = true; continue }
+    if (ch === '"') { inStr = !inStr; repaired2 += ch; continue }
+    if (inStr && ch === "\n") { repaired2 += "\\n"; continue }
+    if (inStr && ch === "\r") { repaired2 += "\\r"; continue }
+    if (inStr && ch === "\t") { repaired2 += "\\t"; continue }
+    repaired2 += ch
+  }
+  try {
+    const parsed = JSON.parse(repaired2) as unknown[]
+    if (Array.isArray(parsed)) {
+      console.log(`[Design] parseQuestionsJson: parsed ${parsed.length} questions (after full repair)`)
+      return parsed
+    }
+  } catch (err) {
+    console.error("[Design] parseQuestionsJson: all parse attempts failed:", err, "\nSlice:", jsonSlice.slice(0, 500))
+  }
+
+  return []
+}

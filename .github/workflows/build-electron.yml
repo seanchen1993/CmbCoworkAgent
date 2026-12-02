@@ -30,7 +30,7 @@ on:
         type: string
 
 concurrency:
-  group: build-electron-${{ github.ref }}
+  group: build-electron-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.platform || 'release' }}
   cancel-in-progress: true
 
 permissions:
@@ -660,7 +660,7 @@ jobs:
           compression-level: 0
 
       - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -714,6 +714,7 @@ jobs:
         run: |
           test "$(node -p process.arch)" = arm64
           npm ci --include=optional
+          test "$(node -p "require('./package.json').build.electronVersion")" = "$(node -p "require('./node_modules/electron/package.json').version")"
 
       - name: Verify macOS updater regressions
         run: >-
@@ -722,6 +723,9 @@ jobs:
           src/main/updater/channel-selector.test.ts
           src/main/updater/gray-release.test.ts
           src/main/updater/e2e-gray-release.test.ts
+
+      - name: Check packaging hook
+        run: npm run test:packaging
 
       - name: Decrypt .env for build
         if: github.event_name != 'workflow_dispatch' || inputs.macos_configuration == 'uat'
@@ -853,7 +857,7 @@ jobs:
         run: |
           set -euo pipefail
           zip_path="${DMG_PATH%.dmg}-portable.zip"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$zip_path"
+          ditto -c -k --norsrc --keepParent "$APP_PATH" "$zip_path"
           CMB_MACOS_UPDATE_ZIP="$zip_path" npx vitest run \
             src/main/updater/macos-app-update.test.ts --maxWorkers=1
 
@@ -951,7 +955,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload macOS packages to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |

@@ -21,7 +21,9 @@ import { join, basename } from "path"
 import { execSync } from "child_process"
 
 const appRoot = join(__dirname, "..", "..")
-// Resolve through ASAR so node-pty appends the helper's .unpacked suffix once.
+// node-pty replaces `app.asar` with `app.asar.unpacked` for its macOS helper.
+// Resolve from the archive when this host is forked from app.asar.unpacked,
+// otherwise the resulting helper path contains `.unpacked` twice.
 const requirePty = createRequire(
   platform() === "darwin" && basename(appRoot) === "app.asar.unpacked"
     ? join(appRoot, "..", "app.asar", "package.json")

@@ -68,7 +68,7 @@ function isPathInside(parent: string, child: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
 }
 
-function isProtectedPath(filePath: string): boolean {
+export function isProtectedPath(filePath: string): boolean {
   return SENSITIVE_DENY_PATTERNS.some((pattern) => pattern.test(filePath))
 }
 
