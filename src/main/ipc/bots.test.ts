@@ -31,7 +31,7 @@ const fixture = vi.hoisted(() => ({
   removeBot: vi.fn(),
   removeGroup: vi.fn(),
   removeBrowserGroup: vi.fn(),
-  getBot: vi.fn((id: string) => ({ id, archived: id === "archived" })),
+  getBot: vi.fn((id: string) => ({ id, threadId: `bot-${id}`, archived: id === "archived" })),
   subscribe: vi.fn(),
   share: vi.fn(),
   remove: vi.fn(),
@@ -121,6 +121,7 @@ vi.mock("../bots/conversation-transition", () => ({
 vi.mock("../services/im/withheld-text-notices", () => ({ conversationSwitchedToText: () => false }))
 vi.mock("../db", () => ({
   getThreadCore: fixture.getThread,
+  getThreadHydrationCore: fixture.getThread,
   getThreadMessagesByIds: fixture.getThreadMessagesByIds,
   getDb: vi.fn(),
   saveToDisk: vi.fn(),
@@ -1104,7 +1105,15 @@ describe("Bot IPC boundaries", () => {
     expect(() => call("bots:open", "remote", "a")).toThrow()
     expect(() => call("bots:open", "local", "../a")).toThrow()
     expect(fixture.introduce).not.toHaveBeenCalled()
-    call("bots:open", "local", "a")
+    fixture.getThread.mockReturnValueOnce({
+      thread_id: "bot-a", created_at: 1, updated_at: 2, status: "idle",
+      title: "Bot", metadata: JSON.stringify({ botId: "a", unused: "x".repeat(4000) })
+    })
+    const receipt = call("bots:open", "local", "a")
+    expect(receipt).toMatchObject({ threadId: "bot-a", threadSummary: {
+      thread_id: "bot-a", status: "idle", metadata: { botId: "a", unused: "x".repeat(512) }
+    } })
+    expect(receipt).not.toHaveProperty("threadSummary.thread_values")
     expect(fixture.introduce).toHaveBeenCalledExactlyOnceWith("a")
   })
   it("validates the host and private conversation identity before stopping work", () => {

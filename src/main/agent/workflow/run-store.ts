@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync
 } from "fs"
-import { mkdir, open, opendir, rename, rm, stat, unlink, writeFile } from "fs/promises"
+import { access, mkdir, open, opendir, rename, rm, stat, unlink, writeFile } from "fs/promises"
 import { dirname, join, resolve } from "path"
 import { Worker, type ResourceLimits } from "worker_threads"
 import { getCmbCoworkAgentDataRoot } from "../../app-data-root"
@@ -15,7 +15,9 @@ import {
   readStableFileHandleBounded
 } from "../../services/stable-file-handle"
 import {
+  canonicalizeWorkspacePath,
   dedupePathsByRealLocation,
+  projectThreadDataDirectories,
   getProjectThreadDataDirectoryReadCandidates,
   getProjectThreadDataDirectoryReadCandidatesSync,
   getProjectThreadDataDirectorySync
@@ -3080,6 +3082,31 @@ export function findUndeliveredTerminalRun(
   }
 }
 
+// Most Bot task threads have never run a workflow. Avoid constructing (and persisting)
+// an empty index during restart recovery. An absence is never cached: the next notice
+// must see a run created after this probe, including one under a legacy root.
+async function mayHaveWorkflowHistory(workspacePath: string, threadId: string): Promise<boolean> {
+  const cached = workflowRunsDirCandidateCache.get(workflowRunsDirCandidateKey(workspacePath, threadId))
+  if (cached && workflowRunIndexCaches.has(join(cached.managed, "runs.index"))) return true
+
+  const legacy = getLegacyWorkflowRunsDir(workspacePath, threadId)
+  const dirs = cached?.readDirs ?? [
+    ...projectThreadDataDirectories(await canonicalizeWorkspacePath(workspacePath), threadId)
+      .map(dir => join(dir, "workflows")),
+    legacy
+  ]
+  const present = await Promise.all(dirs.map(async dir => {
+    try {
+      await access(dir)
+      return true
+    } catch (error) {
+      // Let normal discovery handle permission and transient I/O errors.
+      return (error as NodeJS.ErrnoException).code !== "ENOENT"
+    }
+  }))
+  return present.some(Boolean)
+}
+
 /** Async main-process notification lookup. Discovery/revalidation is shared with
  * the compact runs.index cache; after that, only ids in its pending set are
  * point-read, newest first. Delivered history therefore never gets JSON-parsed
@@ -3092,6 +3119,7 @@ export async function findUndeliveredTerminalRunAsync(
   isEligible?: (run: PersistedWorkflowRun) => boolean
 ): Promise<PersistedWorkflowRun | null> {
   try {
+    if (!await mayHaveWorkflowHistory(workspacePath, threadId)) return null
     const cache = await ensureWorkflowRunIndexDiscovered(workspacePath, threadId)
     const pending = cache.pendingNotificationRunIds
     if (!pending || pending.size === 0) return null

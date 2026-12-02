@@ -211,7 +211,7 @@ export interface BotRunPort {
   cancelWorkflowInstances?(runs: readonly BotWorkflowReference[]): Promise<void>
   reconcileWorkflows?(runs: readonly BotWorkflowReference[]): Promise<void>
   acknowledgeWorkflowNotification?(task: BotTask, run?: WorkflowRunReference): Promise<void>
-  recover?(threadIds: string[], signal: AbortSignal): Promise<void>
+  recover?(threadIds: string[], signal: AbortSignal, workflowThreads: ReadonlySet<string>): Promise<void>
   /** Claim the existing runtime's thread lease before changing durable task state. */
   acquire(bot: BotDefinition, task: BotTask, work?: BotWorkItem): BotRunLease | null
   onAvailable(listener: () => void): () => void
@@ -337,7 +337,7 @@ export class LocalBotHost {
     if (runtime.recover) {
       this.recoveryReady = false
       this.recovery = Promise.resolve()
-        .then(() => runtime.recover!(store.notificationThreadIds(), this.lifecycle.signal))
+        .then(() => runtime.recover!(store.notificationThreadIds(), this.lifecycle.signal, new Set(store.workflowThreadIds())))
         .then(() => { this.recoveryReady = true; this.wake() })
         .catch((error) => {
           if (!this.lifecycle.signal.aborted) this.reportError(error)
@@ -443,7 +443,7 @@ export class LocalBotHost {
       imConversations: this.store.imGateway.groupConversations(),
       backgroundThreads: [...new Set([
         ...this.store.activeCommandThreads(true),
-        ...this.store.workflowReferences().map(run => run.threadId)
+        ...this.store.workflowThreadIds()
       ])],
       collaborationThreads: this.store.stoppableCollaborationThreads()
     }

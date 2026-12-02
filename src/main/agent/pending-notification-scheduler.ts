@@ -5,7 +5,7 @@ import {
   isCoordinatorModeForcedForMetadata,
   isProjectModeAgentTeamEnabled
 } from "../../shared/project-mode-agent-team"
-import { getThreadCore } from "../db"
+import { getThreadMetadataRow } from "../db"
 import { isCoordinatorModeForcedByEnvironment } from "./coordinator-mode"
 import { parseStandardThreadMetadata } from "./standard-thread-turn"
 import { startAgentRun, type AgentRunDelivery, type AgentRunTerminal } from "./agent-run-service"
@@ -89,7 +89,7 @@ export interface PendingNotificationOutcome {
 }
 
 interface SchedulerDependencies {
-  getThread: typeof getThreadCore
+  getThread: typeof getThreadMetadataRow
   startRun: typeof startAgentRun
   getDelivery: () => AgentRunDelivery
   createRunId: () => string
@@ -100,7 +100,7 @@ interface SchedulerDependencies {
 }
 
 const defaultDependencies: SchedulerDependencies = {
-  getThread: getThreadCore,
+  getThread: getThreadMetadataRow,
   startRun: startAgentRun,
   getDelivery: createManagedTransportAgentRunDelivery,
   createRunId: () => randomUUID(),

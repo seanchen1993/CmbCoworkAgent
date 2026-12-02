@@ -203,6 +203,7 @@ vi.mock("./file-copy", async (importOriginal) => ({
 }))
 vi.mock("../db", () => ({
   getThreadCore: fixture.thread,
+  getThreadMetadataRow: fixture.thread,
   updateThread: fixture.update,
   createThread: fixture.create
 }))
@@ -5817,7 +5818,8 @@ describe("Bot Runtime integration", () => {
       })
     }))
     const abort = new AbortController()
-    await port().recover!(["coordinator", "workflow"], abort.signal)
+    await port().recover!(["coordinator", "workflow"], abort.signal, new Set(["workflow"]))
+    expect(fixture.refreshWorkflows.mock.calls).toEqual([["workflow"]])
     expect(fixture.restore).toHaveBeenCalledTimes(1)
     expect(fixture.restore).toHaveBeenCalledWith(
       expect.objectContaining({ parentThreadId: "coordinator", signal: abort.signal })
@@ -5826,7 +5828,7 @@ describe("Bot Runtime integration", () => {
     expect(fixture.start).not.toHaveBeenCalled()
     abort.abort()
     fixture.check.mockClear()
-    await port().recover!(["workflow"], abort.signal)
+    await port().recover!(["workflow"], abort.signal, new Set(["workflow"]))
     expect(fixture.check).not.toHaveBeenCalled()
   })
   it("reports a provider failure even when the original runtime resolves its completion promise", async () => {
@@ -8386,7 +8388,8 @@ it("queries existing Team runtime states synchronously for archive without chang
 
 it("recovery discovers later threads without waiting for a queued notification summary", async () => {
   fixture.check.mockImplementationOnce(() => new Promise(() => {}))
-  await port().recover!(["first", "second"], new AbortController().signal)
+  await port().recover!(["first", "second"], new AbortController().signal, new Set())
+  expect(fixture.refreshWorkflows).not.toHaveBeenCalled()
   expect(fixture.check).toHaveBeenCalledWith("first")
   expect(fixture.check).toHaveBeenCalledWith("second")
 })

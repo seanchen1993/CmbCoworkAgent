@@ -60,6 +60,19 @@ describe("app store thread-directory loading", () => {
     expect(adopted.metadata).toEqual({ llmFileHistory: ["file"], remoteReadOnly: true })
   })
 
+  it("applies an opened Bot's row without paging or adopting stale receipts", () => {
+    const existing = { ...createThread("bot"), metadata: { cmb_thread_incarnation: "live", model: "old" } }
+    const unrelated = createThread("ordinary")
+    useAppStore.setState({ threads: [unrelated, existing], mainView: "bots" })
+    const opened = { ...existing, updated_at: new Date(4), metadata: { ...existing.metadata, model: "new" } }
+    const apply = useAppStore.getState().adoptThreadSummary
+    expect(apply(opened)).toBe(true)
+    expect(apply(existing)).toBe(true)
+    expect(apply({ ...opened, metadata: { cmb_thread_incarnation: "previous" } })).toBe(false)
+    expect(useAppStore.getState().threads).toEqual([unrelated, opened])
+    expect(useAppStore.getState().mainView).toBe("bots")
+  })
+
   it("refreshes the directory without navigating away from project mode", async () => {
     const chatThread = createThread("chat-thread")
     const listPage = vi.fn().mockResolvedValue(createPage([chatThread]))

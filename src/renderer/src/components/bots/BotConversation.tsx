@@ -343,8 +343,13 @@ export function BotConversation({
     setReady(false)
     client
       .open(bot.id)
-      .then(async () => {
-        await useAppStore.getState().loadThreads()
+      .then(async (receipt) => {
+        if (disposed) return
+        const summary = receipt?.threadSummary
+        // Older hosts do not include a summary. A changed incarnation also needs an authoritative refresh.
+        const directory = useAppStore.getState()
+        if (client.hostId !== "local" || summary?.thread_id !== threadId || !directory.adoptThreadSummary(summary))
+          await directory.loadThreads()
         if (!disposed && work?.conversation?.state === "bound" && client.hostId === "local") {
           await ensureBotWorkThreadSummary(threadId, () => !disposed)
         }

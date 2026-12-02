@@ -41,7 +41,8 @@ import {
   getBotMemoryService,
   getBotBrowserService
 } from "../bots/local-service"
-import { getThreadCore, getThreadMessagesByIds } from "../db"
+import { getThreadCore, getThreadHydrationCore, getThreadMessagesByIds } from "../db"
+import { toThreadDirectorySummary } from "../thread-metadata-hydration/reader"
 import { botHistoryInputProjection } from "../bots/history-input-projection"
 import { matchesThreadIncarnation } from "../services/thread-incarnation"
 import { cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
@@ -706,7 +707,9 @@ export function registerBotHandlers(
     )
     if (work) host.initializeWorkThread(bot.id, work.id)
     else host.introduce(bot.id)
-    return { threadId: work?.threadId ?? bot.threadId }
+    const threadId = work?.threadId ?? bot.threadId
+    const row = getThreadHydrationCore(threadId)
+    return { threadId, threadSummary: row ? toThreadDirectorySummary(row) ?? undefined : undefined }
   })
   ipcMain.handle("bots:snapshot", (_event, hostId: unknown) => hostFor(hostId).snapshot())
   ipcMain.handle("bots:workspace-catalog", (_event, hostId: unknown) => hostFor(hostId).workspaceCatalog())

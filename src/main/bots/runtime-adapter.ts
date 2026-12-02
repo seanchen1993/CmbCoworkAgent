@@ -19,7 +19,7 @@ import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { lstatSync, realpathSync } from "node:fs"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
-import { createThread, getThreadCore, updateThread } from "../db"
+import { createThread, getThreadCore, getThreadMetadataRow, updateThread } from "../db"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import {
@@ -607,12 +607,12 @@ export function createLocalBotRunPort(
       }
       return false
     },
-    async recover(threadIds, signal) {
+    async recover(threadIds, signal, workflowThreads) {
       for (const threadId of threadIds) {
         if (signal.aborted) return
         try {
-          await getHost().refreshWorkflows(threadId)
-          const thread = getThreadCore(threadId)
+          if (workflowThreads.has(threadId)) await getHost().refreshWorkflows(threadId)
+          const thread = getThreadMetadataRow(threadId)
           if (!thread) continue
           const metadata = JSON.parse(thread.metadata || "{}") as Record<string, unknown>
           if (typeof metadata.botId !== "string" || metadata.botHostId !== "local") continue

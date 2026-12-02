@@ -6232,6 +6232,11 @@ export class BotStore {
     })
   }
 
+  workflowThreadIds(): string[] {
+    return this.rows("SELECT DISTINCT thread_id FROM bot_workflow_refs WHERE retired_at IS NULL")
+      .map(row => String(row.thread_id))
+  }
+
   workflowReferences(threadId?: string): BotWorkflowReference[] {
     return this.rows(`SELECT * FROM bot_workflow_refs WHERE retired_at IS NULL${threadId ? " AND thread_id=?" : ""}`,
       threadId ? [threadId] : []).map((row) => this.workflowReferenceRow(row))

@@ -75,6 +75,9 @@ describe("thread database narrow projections", () => {
       expect(summaries).toHaveLength(THREAD_COUNT)
       expect(summaries.every((row) => !("thread_values" in row))).toBe(true)
 
+      expect(threadDb.getThreadMetadataRow(TARGET_THREAD_ID)).toEqual({ metadata: JSON.stringify({ ordinal: THREAD_COUNT - 1 }) })
+      expect(threadDb.getThreadMetadataRow("missing")).toBeNull()
+
       const core = threadDb.getThreadCore(TARGET_THREAD_ID)
       expect(core?.title).toBe(`Thread ${THREAD_COUNT - 1}`)
       expect(core && !("thread_values" in core)).toBe(true)
