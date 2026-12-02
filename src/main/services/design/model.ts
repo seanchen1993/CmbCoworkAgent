@@ -1,15 +1,19 @@
 import { ChatOpenAI } from "@langchain/openai"
 import { ReasoningDisplayChatOpenAICompletions } from "../../agent/interleaved-thinking-completions"
+import { getModelConnection } from "../../models/connection"
+import type { CustomModelConfig } from "../../storage"
 
 /** Preserve provider-visible reasoning for Design's direct model calls. */
 export function createDesignModel(
-  config: { model: string; apiKey: string; baseUrl: string },
+  config: Pick<CustomModelConfig, "model" | "baseUrl" | "transport" | "idleModelEnvironment"> & {
+    apiKey: string
+  },
   fetch?: typeof globalThis.fetch
 ): ChatOpenAI {
   const fields = {
     model: config.model,
     apiKey: config.apiKey,
-    configuration: { baseURL: config.baseUrl, fetch },
+    configuration: getModelConnection(config, { fetch }),
     maxRetries: 0,
     maxTokens: 8192,
     temperature: 0.7,

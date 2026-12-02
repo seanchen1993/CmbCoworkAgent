@@ -476,7 +476,7 @@ import { makeBroadcastHookResultCallback } from "./hooks/result-callback"
 import { fireSessionEndAll, hasActiveSessions } from "./hooks/session-lifecycle"
 import { hasRunningSideHooks, waitForSideHooksOnQuit } from "./side-thread-registry"
 import { registerUpdaterHandlers, startUpdateChecker, stopUpdateChecker } from "./updater"
-import { startBuiltinModelCatalogRefresh, stopBuiltinModelCatalogRefresh } from "./models/registry"
+import { startBuiltinModelAvailabilityRefresh, stopBuiltinModelAvailabilityRefresh } from "./models/registry"
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
   getGitChangeNoticeEnabled,
@@ -1664,7 +1664,7 @@ if (browserNativeMessagingHostLaunch) {
     // Expose result to renderer — renderer polls this on mount to show update toast
     ipcMain.handle("update:get-startup-result", () => selfCheckResult)
 
-    const initialModelCatalogLoad = startBuiltinModelCatalogRefresh()
+    startBuiltinModelAvailabilityRefresh()
     createWindow()
     mainWindowStartupReady = true
     if (harnessConfigAvailable) {
@@ -1712,11 +1712,6 @@ if (browserNativeMessagingHostLaunch) {
         applyMacDockIcon()
       }
     })
-    // Background services can execute immediately on startup. Wait for the
-    // initial catalog request so due work never runs against a temporary
-    // fallback merely because the remote manifest was still loading.
-    await initialModelCatalogLoad
-
     // Start scheduled task scheduler and heartbeat service
     await builtinRobotManager.start(app.getVersion())
     startScheduler(harnessConfigAvailable ? (now) => managedRunScheduler.tick(now) : undefined)
@@ -1857,7 +1852,7 @@ if (browserNativeMessagingHostLaunch) {
     stopChatProjectReporter()
     stopRegisteredGitHookEventSync()
     stopKnowledgeBaseManager()
-    stopBuiltinModelCatalogRefresh()
+    stopBuiltinModelAvailabilityRefresh()
     stopUpdateChecker()
     const cleanup = Promise.all([
       shutdownAdoptionTrackerAfterWrites().catch((err) =>

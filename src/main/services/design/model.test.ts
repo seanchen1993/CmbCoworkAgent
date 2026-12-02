@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   createDesignModelActivity,
   extractDesignPublicText,
@@ -7,7 +7,9 @@ import {
 import { createDesignModel } from "./model"
 import { DesignQuestionStream } from "./question-stream"
 
-function questionModel(deltas: Record<string, unknown>[]) {
+vi.mock("../../storage", () => ({ getUserInfo: () => ({ sapId: "TESTABCD" }) }))
+
+function questionResponse(deltas: Record<string, unknown>[]) {
   const body =
     [...deltas, {}]
       .map(
@@ -21,11 +23,43 @@ function questionModel(deltas: Record<string, unknown>[]) {
           })}\n\n`
       )
       .join("") + "data: [DONE]\n\n"
+  return new Response(body, { headers: { "content-type": "text/event-stream" } })
+}
+
+function questionModel(deltas: Record<string, unknown>[]) {
   return createDesignModel(
     { model: "test-model", apiKey: "local-test", baseUrl: "http://mock.invalid/v1" },
-    async () => new Response(body, { headers: { "content-type": "text/event-stream" } })
+    async () => questionResponse(deltas)
   )
 }
+
+describe("Design direct model gateway", () => {
+  it.each(["pro", "ultra"])("uses the Maodou transport for %s", async (mode) => {
+    const send = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("http://mock.invalid/v1/chat/completions")
+      const headers = new Headers(init?.headers)
+      expect(headers.get("authorization")).toBeNull()
+      expect(headers.get("x-gateway-key")).toBe("gateway-test")
+      expect(headers.get("x-spaid")).toBe("TESTABCD")
+      expect(JSON.parse(String(init?.body)).model).toBe(mode)
+      return questionResponse([{ role: "assistant", content: "[]" }])
+    })
+    const model = createDesignModel({
+      model: mode,
+      apiKey: "gateway-test",
+      baseUrl: "http://mock.invalid/v1",
+      transport: "idle-gateway",
+      idleModelEnvironment: "uat"
+    }, send)
+
+    let text = ""
+    for await (const chunk of await model.stream("创建页面")) {
+      text += extractDesignPublicText(chunk.content)
+    }
+    expect(text).toBe("[]")
+    expect(send).toHaveBeenCalledOnce()
+  })
+})
 
 describe("Design direct model reasoning", () => {
   it.each([

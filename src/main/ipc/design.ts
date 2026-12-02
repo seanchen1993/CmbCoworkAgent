@@ -98,6 +98,7 @@ import {
 import { DesignQuestionStream } from "../services/design/question-stream"
 import { createDesignModel } from "../services/design/model"
 import { getDesignModelConfig } from "../services/design/model-config"
+import { getIdleModelServiceHoursRejection } from "../models/connection"
 import { normalizeDesignModelId } from "../../shared/design-model-selection"
 import { DESIGN_FILE_TOOL_DESCRIPTIONS } from "../services/design/file-tool-descriptions"
 import { createDesignRepairProgress } from "../services/design/repair-progress"
@@ -382,9 +383,14 @@ Your response must end with: </html>
 function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | null {
   const config = getDesignModelConfig(modelId)
   if (!config) return null
+  const beforeAttempt = config.transport === "idle-gateway"
+    ? () => getIdleModelServiceHoursRejection(config)
+    : undefined
   return createDesignModel(
-    { model: config.model, apiKey: config.apiKey, baseUrl: config.baseUrl },
-    retryHooks ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS) : undefined
+    config,
+    retryHooks
+      ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS, undefined, beforeAttempt)
+      : undefined
   )
 }
 

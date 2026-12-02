@@ -1,4 +1,5 @@
 import { normalizeDesignModelId } from "../../../shared/design-model-selection"
+import { isModelSelectable } from "../../../shared/model-catalog"
 import {
   getAvailableModelConfigOrDefault,
   getModelConfigByRef,
@@ -11,5 +12,5 @@ export function getDesignModelConfig(
 ): (ResolvedModelConfig & { apiKey: string }) | null {
   const ref = normalizeDesignModelId(modelId)
   const config = ref ? getModelConfigByRef(ref) : getAvailableModelConfigOrDefault()
-  return config?.apiKey ? { ...config, apiKey: config.apiKey } : null
+  return config?.apiKey && isModelSelectable(config) ? { ...config, apiKey: config.apiKey } : null
 }

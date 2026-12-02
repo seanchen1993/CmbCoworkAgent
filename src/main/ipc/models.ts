@@ -4470,7 +4470,6 @@ import {
   getModelConfigByRef,
   getModelConfigs,
   normalizeModelRef,
-  refreshBuiltinModelCatalog,
   resetBuiltinModelOverride,
   setDefaultModelRef,
   toModelRef,
@@ -4536,15 +4535,12 @@ export function registerModelHandlers(
   trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
 ): void {
   const workspaceScanCleanupOwners = new Set<number>()
-  // List all effective models. The first call waits for the remote manifest so
-  // the renderer does not briefly show fallback entries and then replace them.
-  ipcMain.handle("models:list", async () => {
-    await refreshBuiltinModelCatalog()
+  // List all effective models.
+  ipcMain.handle("models:list", () => {
     return getModelConfigs().map(toRendererModelConfig)
   })
 
-  ipcMain.handle("models:getCatalog", async () => {
-    await refreshBuiltinModelCatalog()
+  ipcMain.handle("models:getCatalog", () => {
     const configs = getModelConfigs()
     const models = configs.map(toRendererModelConfig)
     return {
@@ -4567,8 +4563,7 @@ export function registerModelHandlers(
     return all[0] || null
   })
 
-  ipcMain.handle("models:getBuiltinConfigs", async () => {
-    await refreshBuiltinModelCatalog()
+  ipcMain.handle("models:getBuiltinConfigs", () => {
     return getBuiltinModelPublicConfigs()
   })
 
@@ -4630,8 +4625,7 @@ export function registerModelHandlers(
   })
 
   // Get default model
-  ipcMain.handle("models:getDefault", async () => {
-    await refreshBuiltinModelCatalog()
+  ipcMain.handle("models:getDefault", () => {
     return getResolvedStoredDefaultModelId()
   })
 
@@ -4641,8 +4635,7 @@ export function registerModelHandlers(
   })
 
   // List providers with whether any model has a key configured.
-  ipcMain.handle("models:listProviders", async () => {
-    await refreshBuiltinModelCatalog()
+  ipcMain.handle("models:listProviders", () => {
     return modelProvidersFromConfigs(getModelConfigs())
   })
 
