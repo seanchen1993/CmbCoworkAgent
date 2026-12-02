@@ -1349,15 +1349,16 @@ export class LocalBotHost {
   ) {
     const owner = this.featureStore.owner(id, scope)
     const bot = this.getBot(scope.botId)
-    if (
-      bot.archived ||
-      bot.deleting ||
-      (scope.audience !== "desktop" &&
-        bot.threadContext?.groupScopeId !== scope.audience.slice(3) &&
-        this.threadContexts.forBinding(scope.botId, scope.audience.slice(3))?.connected !== true &&
-        this.imGateway.binding(scope.audience.slice(3))?.binding.state !== "active")
-    )
-      throw new BotError("CONFLICT", "Bot 或群绑定当前不可用")
+    if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "Bot 当前不可用")
+    if (scope.audience.startsWith("im:")) {
+      const groupId = scope.audience.slice(3)
+      if (bot.threadContext?.groupScopeId !== groupId &&
+          this.threadContexts.forBinding(scope.botId, groupId)?.connected !== true &&
+          this.imGateway.binding(groupId)?.binding.state !== "active")
+        throw new BotError("CONFLICT", "招乎群绑定当前不可用")
+    } else if (scope.audience !== "desktop") {
+      this.assertProjectWritable(scope, owner.projectId)
+    }
     if (action === "complete" && this.featureTurns.activity(owner.id))
       throw new BotError("CONFLICT", "任务仍在执行")
     this.featureStore.lifecycle(owner, action, version)
@@ -1726,7 +1727,7 @@ export class LocalBotHost {
     return { botId, audience: `space:${config.spaceId}` }
   }
 
-  spaceProjectIds(spaceId: string): string[] { return this.store.spaceProjectIds(spaceId) }
+  projectKnowledgeIds(taskId: string, projectId?: string) { return this.store.projectKnowledgeIds(taskId, projectId) }
 
   get imChannel() {
     return this.store.im
@@ -3408,6 +3409,8 @@ export class LocalBotHost {
       run.preparingSteers.has(task.id)
     )
       return
+    const sharesProjectGrant = () => this.store.canShareProjectSteeringGrant(run.task, task)
+    if (!sharesProjectGrant()) return
     run.preparingSteers.add(task.id)
     // Hooks may take time. The runtime rechecks the exact lease after preparation,
     // and this callback commits ownership just before transcript/model injection.
@@ -3429,7 +3432,7 @@ export class LocalBotHost {
         this.changed()
         if (this.store.hasPendingCommandNotifications()) this.wake()
         return true
-      }, stillAllowed)
+      }, () => stillAllowed() && sharesProjectGrant())
       .then((result) => {
         // Runtime admission can precede injection by a long tool call. Retain
         // the exact-run marker so a receipt replay does not run Hooks again.
@@ -3441,7 +3444,7 @@ export class LocalBotHost {
           typeof result === "boolean" ||
           this.stopping || this.faulted || run.controller.signal.aborted ||
           this.active.get(run.task.id) !== run ||
-          this.store.getTask(task.id).state !== "queued"
+          this.store.getTask(task.id).state !== "queued" || !sharesProjectGrant()
         ) return
         // Hook diagnostics stay in the existing local Hook events/logs, never
         // in a public group, external-channel or result-summary receipt.

@@ -485,6 +485,62 @@ function spaceFeatureOrigin(kind: "main" | "work") {
   return { task, scope: { botId: bot.id, audience: `space:${config.spaceId}` } }
 }
 
+it("completes and reopens a project Feature from its responsible Bot conversation without a group binding", async () => {
+  const { task, scope } = spaceFeatureOrigin("main")
+  const local = new LocalBotHost(store, {
+    onAvailable: () => () => {},
+    acquire: () => ({
+      execute: signal => new Promise(resolve => {
+        signal.addEventListener("abort", () => resolve({ state: "completed" }), { once: true })
+      }),
+      release: () => {}
+    })
+  })
+  try {
+    await vi.waitFor(() => expect(local.featureToolTask(task.id).id).toBe(task.id))
+    const follow = store.features.follow(scope, feature)
+    await expect(runBotFeatureCommand(local, task.id, {
+      action: "complete", ...feature, expectedVersion: 1
+    })).resolves.toMatchObject({ id: follow.id, state: "completed", version: 2 })
+    await expect(runBotFeatureCommand(local, task.id, {
+      action: "reopen", ...feature, expectedVersion: 2
+    })).resolves.toMatchObject({ id: follow.id, state: "active", version: 3 })
+
+    store.setProjectConfig("other-project", scope.botId)
+    const otherProject = local.projectFeatureScope(scope.botId, "other-project")
+    expect(() => local.changeFeatureState(otherProject, follow.id, "complete", 3)).toThrow("当前对话未跟进")
+    const replacement = store.create({ name: "新负责人", instructions: "", modelRef: null, color: "#168bea" })
+    store.setProjectConfig(feature.projectId, replacement.id)
+    expect(() => local.changeFeatureState(scope, follow.id, "complete", 3)).toThrow("此项目不属于当前对话")
+    expect(store.features.taskRows(scope)[0]).toMatchObject({ id: follow.id, state: "active", version: 3 })
+  } finally {
+    await local.stop()
+  }
+})
+
+it("keeps a legacy group follow gated by its Bot and its live group binding", async () => {
+  const bot = store.create({ name: "旧群助手", instructions: "", modelRef: null, color: "#168bea" })
+  const local = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+  try {
+    const now = new Date().toISOString()
+    const route = store.imGateway.register("realm", "member", {
+      id: "old-group", botId: bot.id, kind: "group", label: "旧群", version: 1, state: "active",
+      conversationKey: "legacy", createdAt: now, expiresAt: now
+    })
+    const scope = local.featureScope(bot.id, route.id)
+    const follow = store.features.follow(scope, feature)
+    local.changeFeatureState(scope, follow.id, "complete", 1)
+    const archived = store.update({ ...bot, expectedVersion: bot.version, archived: true })
+    expect(() => local.changeFeatureState(scope, follow.id, "reopen", 2)).toThrow("Bot 当前不可用")
+    store.update({ ...archived, expectedVersion: archived.version, archived: false })
+    store.imGateway.register(route.realm, route.principal, { ...route.binding, version: 2, state: "revoked" })
+    expect(() => local.changeFeatureState(scope, follow.id, "reopen", 2)).toThrow("群绑定当前不可用")
+    expect(store.features.taskRows(scope)[0]).toMatchObject({ id: follow.id, state: "completed", version: 2 })
+  } finally {
+    await local.stop()
+  }
+})
+
 it.each(["main", "work"] as const)("starts a Feature session from a Space %s conversation", async (kind) => {
   const { task, scope } = spaceFeatureOrigin(kind)
   expect(task.mockSource).toBeUndefined()

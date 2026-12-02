@@ -16,6 +16,8 @@ async function main() {
         resolveDir: resolve("."),
         loader: "tsx",
         contents: `
+import {createRoot} from 'react-dom/client';
+import {BotImChannelDialog} from './src/renderer/src/components/bots/BotImChannelDialog';
 import {BotContextBanner} from './src/renderer/src/components/bots/BotContextBanner';
 import {applyThemePreference} from './src/renderer/src/lib/theme-preference';
 import {BotGroupImportWorkPicker} from './src/renderer/src/components/bots/BotGroupImportWorkPicker';
@@ -618,6 +620,7 @@ window.showDialog();`
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.selections.at(-1)),
       { mode: "copy_private_history", workIds: [] })
     await page.evaluate(() => (window as any).showDetails())
+    await page.getByRole("dialog").waitFor({state:"hidden"})
     await page.evaluate(() => (window as any).showOlderDesktop())
     await groupChat.check()
     await bring.check()

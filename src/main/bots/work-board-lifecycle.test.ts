@@ -55,6 +55,7 @@ function fixture(options: { acquire?: boolean; publication?: boolean; pending?: 
     { projectId: "beta", name: "项目乙", archived: false }
   ]
   const controls = new Map<string, Control>()
+  const resultKnowledge = new Map<string, string[]>()
   const approvals = new Set<string>()
   const questions = new Map<string, UserInputRequest>()
   let approvalChanged: ((id?: string) => void) | undefined
@@ -93,6 +94,7 @@ function fixture(options: { acquire?: boolean; publication?: boolean; pending?: 
         release: () => { releaseLocalThreadRunLease(thread, "bot", task.id) },
         execute: async (signal, waiting) => {
           if (task.origin.kind === "work_result") {
+            if (task.spaceId && task.origin.review) resultKnowledge.set(task.origin.review.phase, host.projectKnowledgeIds(task.id))
             if (task.origin.review?.phase === "publish") {
               await publishWorkResult(host, target, task, signal, () => {})
             } else if (task.origin.review?.phase === "review") {
@@ -139,7 +141,7 @@ function fixture(options: { acquire?: boolean; publication?: boolean; pending?: 
     control.resolve({ state: "completed", result: "审批单 A-19 核查结果" })
     await vi.waitFor(() => expect(store.getTask(control.task.id).state).toBe("completed"))
   }
-  return { database, db, store, bot, host, projects, controls, approvals, questions, errors, prepare, draft, autoDraft, ready, settle,
+  return { database, db, store, bot, host, projects, controls, resultKnowledge, approvals, questions, errors, prepare, draft, autoDraft, ready, settle,
     approvalChanged: () => approvalChanged?.("approval") }
 }
 
@@ -312,6 +314,8 @@ describe("M1a 任务看板生命周期", () => {
     await f.host.startWork(op(work, "start"))
     const execution = await f.ready(work)
     expect(execution.task).toMatchObject({ spaceId: config.spaceId, claimedBoardEpoch: 1, boundBoardStatus: "in_progress" })
+    expect(f.host.projectKnowledgeIds(execution.task.id)).toEqual(["alpha"])
+    expect(f.host.projectKnowledgeIds(execution.task.id, "beta")).toEqual([])
     const metadata = native.threads.get(work.threadId)!
     native.threads.set(work.threadId, { ...metadata, botSpaceId: other.spaceId })
     expect(() => verifiedWorkResultThread(f.store.getBoardWork(work.id))).toThrow("身份不一致")
@@ -322,6 +326,7 @@ describe("M1a 任务看板生命周期", () => {
     await vi.waitFor(() => expect(native.write).toHaveBeenCalledWith(config.mainThreadId,
       [expect.objectContaining({ role: "assistant" })], expect.anything()))
     expect(native.write).not.toHaveBeenCalledWith(other.mainThreadId, expect.anything(), expect.anything())
+    expect(f.resultKnowledge.get("review")).toEqual(["alpha"])
     const review = f.store.getBoardWork(work.id)
     expect(review).toMatchObject({ boardStatus: "in_review", reviewInfo: { kind: "delivery" } })
     const closed = await f.host.acceptWorkReview(op(review, "accept"))

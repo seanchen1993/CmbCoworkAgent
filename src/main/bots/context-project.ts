@@ -95,10 +95,9 @@ export function createBotProjectKnowledgeTool(
         const { resolveProjectKnowledgeBases } = await import("../services/knowledge-base-manager")
         const [resource] = await resolveProjectKnowledgeBases([knowledgeBaseId])
         if (!resource) throw new BotError("CONFLICT", "项目资料当前不可用，请检查同步状态。")
-        checkRequest(owner)
-        return realpath(resource.path)
+        return { owner, root: await realpath(resource.path) }
       }
-      const root = await check()
+      const { owner, root } = await check()
       if (
         isAbsolute(path) ||
         path.includes("\0") ||
@@ -109,6 +108,7 @@ export function createBotProjectKnowledgeTool(
       const part = relative(root, target)
       if (isAbsolute(part) || part.split(sep).some((segment) => segment.startsWith(".")))
         throw new BotError("INVALID_INPUT", "资料路径不属于此项目资料库。")
+      checkRequest(owner)
       let result
       if (action === "list") {
         const entries: { name: string; directory: boolean }[] = []
@@ -136,8 +136,10 @@ export function createBotProjectKnowledgeTool(
         )
         result = { content: page.office ?? page.content, nextOffset: page.nextOffset }
       }
-      if ((await check()) !== root || (await realpath(target)) !== target)
+      const current = await check()
+      if (current.root !== root || (await realpath(target)) !== target)
         throw new BotError("CONFLICT", "项目资料已变化，请重新打开。")
+      checkRequest(current.owner)
       return JSON.stringify(result)
     },
     {

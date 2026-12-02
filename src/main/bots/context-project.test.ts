@@ -11,6 +11,7 @@ const catalog = vi.hoisted(() => ({
   local: vi.fn(),
   contexts: vi.fn(),
   resources: vi.fn(),
+  afterPreviewRead: vi.fn(),
   metadata: new Map<string, string>()
 }))
 vi.mock("../db", () => ({
@@ -32,8 +33,11 @@ vi.mock("../services/knowledge-base-manager", () => ({
 }))
 vi.mock("../workspace-file-preview/client", () => ({
   getWorkspaceFilePreviewClient: () => ({
-    readText: (source: WorkspaceFilePreviewWorkerSource, _root: undefined, offset: number) =>
-      readPreviewTextPage(source, undefined, offset, new Int32Array(new SharedArrayBuffer(4)))
+    readText: async (source: WorkspaceFilePreviewWorkerSource, _root: undefined, offset: number) => {
+      const page = await readPreviewTextPage(source, undefined, offset, new Int32Array(new SharedArrayBuffer(4)))
+      catalog.afterPreviewRead()
+      return page
+    }
   })
 }))
 
@@ -112,6 +116,17 @@ it("revokes later reads even if a task retains its original authorized project s
     "无权访问"
   )
   expect((await readBotContextProject("p", false)).name).toBe("支付")
+})
+
+it("withholds a completed file read when the caller lost its project grant during the read", async () => {
+  let granted = true
+  const snapshot = await readBotContextProject("p", false)
+  const tool = createBotProjectKnowledgeTool(snapshot, false, () => {
+    if (!granted) throw new Error("项目已换绑")
+  })
+  catalog.afterPreviewRead.mockImplementationOnce(() => { granted = false })
+  await expect(tool.invoke({ knowledgeBaseId: "rules", action: "read", path: "规则.md" })).rejects.toThrow("项目已换绑")
+  expect(catalog.afterPreviewRead).toHaveBeenCalledOnce()
 })
 
 it("pins the tool registration for a thread and checks each resource against its own bound project", async () => {

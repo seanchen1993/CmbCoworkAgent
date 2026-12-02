@@ -1077,6 +1077,8 @@ export class BotStore {
     if (!taskColumns.has("claimed_board_epoch")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN claimed_board_epoch INTEGER")
     if (!taskColumns.has("bound_board_status")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN bound_board_status TEXT")
     if (!taskColumns.has("space_id")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN space_id TEXT")
+    if (!taskColumns.has("project_knowledge_revoked"))
+      this.db.run("ALTER TABLE bot_tasks ADD COLUMN project_knowledge_revoked INTEGER NOT NULL DEFAULT 0")
     this.db.run(`CREATE INDEX IF NOT EXISTS bot_work_space_board
         ON bot_work_items(space_id,board_status,updated_at DESC);
       CREATE INDEX IF NOT EXISTS bot_work_entity_board
@@ -1156,6 +1158,23 @@ export class BotStore {
       WHERE space_id=? AND entity_type='harness_project' ORDER BY entity_id`, [spaceId]).map(row => String(row.entity_id))
   }
 
+  /** Authorize the physical thread of this live request, including independent project work. */
+  projectKnowledgeIds(taskId: string, projectId?: string): string[] {
+    return this.rows(`SELECT e.entity_id FROM bot_tasks t
+      JOIN bot_spaces s ON s.id=t.space_id AND s.default_bot_id=t.bot_id
+      JOIN bot_space_entities e ON e.space_id=s.id AND e.entity_type='harness_project'
+      WHERE t.id=? AND t.project_knowledge_revoked=0 AND t.state IN ('running','waiting_user') AND t.mock_source_json IS NULL
+        AND json_extract(t.thread_context_json,'$.groupScopeId') IS NULL AND json_extract(t.origin_json,'$.groupId') IS NULL
+        AND ((t.work_id IS NULL AND t.thread_id=s.main_thread_id) OR EXISTS (
+          SELECT 1 FROM bot_work_items w WHERE w.id=t.work_id AND w.bot_id=t.bot_id
+            AND w.space_id=s.id AND w.thread_id=t.thread_id AND w.parent_thread_id=s.main_thread_id
+            AND w.audience_key='space:'||s.id AND ${VISIBLE_BOARD_WORK}
+            AND (w.conversation_json IS NULL OR json_extract(w.conversation_json,'$.state')='bound')))
+        ${projectId === undefined ? "" : "AND e.entity_id=?"} ORDER BY e.entity_id`,
+      projectId === undefined ? [taskId] : [taskId, projectId])
+      .map(row => String(row.entity_id))
+  }
+
   private setEntityBot(entityType: BotSpaceEntityType, entityId: string, botId: string | null): void {
     this.transaction(() => {
       const current = this.rows(`SELECT s.* FROM bot_space_entities e JOIN bot_spaces s ON s.id=e.space_id
@@ -1166,6 +1185,11 @@ export class BotStore {
       if (botId !== null && this.getBot(botId).deleting) throw new BotError("CONFLICT", "Bot 正在删除")
       const now = this.now()
       if (current) {
+        // A later rebind to the same Bot reopens the same physical main thread. Old requests
+        // must not regain knowledge access, even if they were still queued when the owner changed.
+        if (current.main_thread_id) this.db.run(`UPDATE bot_tasks SET project_knowledge_revoked=1
+          WHERE thread_id=? AND state IN ('queued','running','waiting_user') AND space_id=? AND bot_id=?`,
+          [String(current.main_thread_id), String(current.id), String(current.default_bot_id)])
         this.db.run("UPDATE bot_spaces SET default_bot_id=?,main_thread_id=NULL,updated_at=? WHERE id=?",
           [botId, now, String(current.id)])
       } else {
@@ -7573,6 +7597,17 @@ export class BotStore {
     })
   }
 
+  canShareProjectSteeringGrant(source: BotTask, incoming: BotTask): boolean {
+    if (source.workId || (!source.spaceId && !incoming.spaceId)) return true
+    // Reassigning a project to the same Bot reuses its main thread. A new
+    // request must never borrow a running turn from a previous assignment.
+    return source.spaceId === incoming.spaceId && this.rows(
+      `SELECT 1 FROM bot_tasks a JOIN bot_tasks b ON b.id=?
+       WHERE a.id=? AND a.project_knowledge_revoked=b.project_knowledge_revoked`,
+      [incoming.id, source.id]
+    ).length > 0
+  }
+
   injectIntoRun(id: string, parentId: string): boolean {
     return this.transaction(() => {
       const source = this.getTask(parentId),
@@ -7598,6 +7633,7 @@ export class BotStore {
         child.state !== "queued"
       )
         throw new BotError("CONFLICT", "补充消息不属于当前执行轮次")
+      if (!this.canShareProjectSteeringGrant(source, child)) return false
       this.db.run(
         "UPDATE bot_tasks SET state='running', injected_into=?, updated_at=? WHERE id=?",
         [parentId, this.now(), id]

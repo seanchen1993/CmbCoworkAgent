@@ -1192,8 +1192,14 @@ export function createLocalBotRunPort(
           const nativeSource = nativeChannelSource(task, work, mock)
           const workspacePath = prepareBotThread(bot, task, work, mock, false,
             !work && task.spaceId ? projectThread(bot, task.threadId) : undefined)
-          const contextProjects = task.spaceId
-            ? await spaceKnowledgeForThread(task.threadId, getHost().spaceProjectIds(task.spaceId))
+          const projectIds = task.spaceId ? host.projectKnowledgeIds(task.id) : []
+          const checkKnowledgeGrant = (projectId: string) => {
+            signal.throwIfAborted()
+            if (!host.projectKnowledgeIds(task.id, projectId).length)
+              throw new BotError("CONFLICT", "当前对话已无权读取该项目的资料。")
+          }
+          const contextProjects = projectIds.length
+            ? (await spaceKnowledgeForThread(task.threadId, projectIds)).filter(project => projectIds.includes(project.projectId))
             : []
           if (work) getHost().initializeWorkThread(bot.id, work.id)
           else if (mock) getHost().initializeMockThread(task)
@@ -1269,11 +1275,7 @@ export function createLocalBotRunPort(
           // and direct file access belong to scoped work, which has its own directory and grant.
           const sharedMain = scope?.mode === "reuse_bot_thread" && !work && task.threadId === bot.threadId
           const knowledgeTools = contextProjects.some(project => project.knowledgeBases.length)
-            ? [createBotProjectKnowledgeTool(contextProjects, false, (projectId) => {
-                signal.throwIfAborted()
-                if (!task.spaceId || !getHost().spaceProjectIds(task.spaceId).includes(projectId))
-                  throw new BotError("CONFLICT", "项目已从当前协作范围移除。")
-              })]
+            ? [createBotProjectKnowledgeTool(contextProjects, false, checkKnowledgeGrant)]
             : []
           const sharedMainTools = sharedMain
             ? [
@@ -1859,6 +1861,8 @@ export function createLocalBotRunPort(
               }
             }
           } : undefined
+          // Context discovery and input preparation can both yield before the model sees project metadata.
+          for (const project of contextProjects) checkKnowledgeGrant(project.projectId)
           const handle = await AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
             foregroundCommandEvidence.run(capture, () =>
             startAgentRun(

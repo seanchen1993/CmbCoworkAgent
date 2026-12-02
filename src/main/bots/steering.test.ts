@@ -79,6 +79,39 @@ async function running(f: ReturnType<typeof fixture>) {
   return root
 }
 
+it("keeps project messages on their own knowledge grant when the same Bot returns as owner", async () => {
+  const f = fixture()
+  const replacement = f.store.create({ name: "Replacement", instructions: "", modelRef: null, color: "#ea2845" })
+  f.store.setProjectConfig("pay", f.bot.id)
+  const threadId = f.store.ensureProjectMainThread("pay", () => {}).mainThreadId!
+  const enqueue = (requestId: string) => f.store.enqueue({ botId: f.bot.id, requestId, message: requestId },
+    { kind: "user" }, undefined, threadId)
+  const old = enqueue("old")
+  f.host.resume()
+  await vi.waitFor(() => expect(f.store.getTask(old.id).state).toBe("running"))
+  const oldQueued = enqueue("old-queued")
+  f.host.onSteeringReady(old.id)
+  expect(f.injections.has(oldQueued.id)).toBe(true)
+
+  f.store.setProjectConfig("pay", replacement.id)
+  f.store.setProjectConfig("pay", f.bot.id)
+  expect(f.store.ensureProjectMainThread("pay", () => {}).mainThreadId).toBe(threadId)
+  const fresh = enqueue("fresh")
+  f.host.onSteeringReady(old.id)
+  expect(f.injections.has(fresh.id)).toBe(false)
+  expect(f.store.injectIntoRun(fresh.id, old.id)).toBe(false)
+  expect(f.store.getTask(fresh.id)).toMatchObject({ state: "queued" })
+
+  f.finish({ state: "completed", result: "Old turn finished" })
+  await vi.waitFor(() => expect(f.store.getTask(old.id).state).toBe("completed"))
+  f.store.transition(fresh.id, "running")
+  expect(f.store.injectIntoRun(oldQueued.id, fresh.id)).toBe(false)
+  expect(f.store.getTask(oldQueued.id).state).toBe("queued")
+  const supplement = enqueue("fresh-supplement")
+  expect(f.store.injectIntoRun(supplement.id, fresh.id)).toBe(true)
+  expect(f.store.getTask(supplement.id).injectedInto).toBe(fresh.id)
+})
+
 describe("independent work uses beta's interactive inbox", () => {
   it.each(["running", "waiting", "cancelled"] as const)(
     "keeps forwarded input behind an owned command receipt (%s), without yielding or replaying",

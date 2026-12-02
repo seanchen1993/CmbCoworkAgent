@@ -401,7 +401,8 @@ function port(
   mock?: BotMockExecution,
   imGateway?: LocalBotHost["imGateway"],
   promptGoal: () => string | undefined = () => linked?.goal,
-  projectConfigForThread?: LocalBotHost["projectConfigForThread"]
+  projectConfigForThread?: LocalBotHost["projectConfigForThread"],
+  projectKnowledgeIds?: LocalBotHost["projectKnowledgeIds"]
 ) {
   return createLocalBotRunPort(
     { editVersion: () => 7, forPrompt: fixture.memorySnapshot } as unknown as BotMemoryService,
@@ -410,7 +411,7 @@ function port(
         imGateway,
         projectConfigForThread,
         imChannel: { openingReply: fixture.imOpening },
-        spaceProjectIds: () => ["alpha"],
+        projectKnowledgeIds,
         browserHelpNotice: fixture.browserHelpNotice,
         getBot: fixture.getBot,
         getGroupReference: fixture.groupReference,
@@ -1589,7 +1590,8 @@ describe("Bot Runtime integration", () => {
     const run = { ...task, threadId, spaceId: "alpha-space", ...(work ? { workId: work.id } : {}) }
     const lease = port(work, undefined, { personalBinding } as unknown as LocalBotHost["imGateway"], undefined,
       id => id === mainThreadId ? { projectId: "alpha", spaceId: "alpha-space", mainThreadId, defaultBotId: bot.id,
-        hasTaskHistory: Boolean(work), createdAt: 1, updatedAt: 1 } : null).acquire(bot, run, work)!
+        hasTaskHistory: Boolean(work), createdAt: 1, updatedAt: 1 } : null,
+      () => ["alpha"]).acquire(bot, run, work)!
     try {
       await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
       expect(personalBinding).not.toHaveBeenCalled()
@@ -1603,6 +1605,53 @@ describe("Bot Runtime integration", () => {
       lease.release()
       disconnect()
     }
+  })
+
+  it("revokes the running project's knowledge tool after a change of owner, including rebinding to the same Bot", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    let store = new BotStore(db, () => 1000)
+    const createBot = (name: string) => store.create({ name, instructions: "", color: "#123456", modelRef: null })
+    const first = createBot("First"), second = createBot("Second")
+    store.setProjectConfig("alpha", first.id)
+    const config = store.ensureProjectMainThread("alpha", () => {})
+    const run = store.enqueue({ botId: first.id, requestId: "read", message: "Read the project rules" },
+      { kind: "user" }, undefined, config.mainThreadId!)
+    const queued = store.enqueue({ botId: first.id, requestId: "queued", message: "Read later" },
+      { kind: "user" }, undefined, config.mainThreadId!)
+    // Open a pre-revocation schema with existing requests, just as on an App upgrade.
+    db.run("ALTER TABLE bot_tasks DROP COLUMN project_knowledge_revoked")
+    store = new BotStore(db, () => 1000)
+    store.transition(run.id, "running")
+    expect(store.projectKnowledgeIds(run.id)).toEqual(["alpha"])
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify({
+      ...metadata(), botId: first.id, botSpaceId: config.spaceId,
+      botSpaceKnowledge: [{ projectId: "alpha", name: "Alpha", knowledgeBases: [{ id: "kb-a", name: "A" }] }]
+    }) })
+    const grants = store.projectKnowledgeIds.bind(store)
+    const lease = port(undefined, undefined, undefined, undefined, store.projectConfigForThread.bind(store), grants)
+      .acquire(first, run)!
+    try {
+      fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+        const knowledge = context.additionalTools!.find(entry => entry.name === "bot_project_knowledge")!
+        for (const next of [second.id, null, first.id]) {
+          store.setProjectConfig("alpha", next)
+          if (next) store.ensureProjectMainThread("alpha", () => {})
+          await expect(knowledge.invoke({ knowledgeBaseId: "kb-a", action: "list" })).rejects.toThrow("无权读取")
+        }
+        context.onFinalAssistant?.({ messageId: "end", finalText: "Done" })
+        context.onRunTerminated?.({ outcome: "success", code: "done" })
+        return { completion: Promise.resolve() }
+      })
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+      store.settle(run.id, "completed", null, "Done")
+      store.transition(queued.id, "running")
+      expect(store.projectKnowledgeIds(queued.id)).toEqual([])
+      store.settle(queued.id, "completed", null, "Done")
+      const fresh = store.enqueue({ botId: first.id, requestId: "fresh", message: "Read again" },
+        { kind: "user" }, undefined, config.mainThreadId!)
+      store.transition(fresh.id, "running")
+      expect(store.projectKnowledgeIds(fresh.id)).toEqual(["alpha"])
+    } finally { lease.release(); db.close() }
   })
 
   it.each(["chat_continuous", "review_required", "auto_on_criteria"] as const)(

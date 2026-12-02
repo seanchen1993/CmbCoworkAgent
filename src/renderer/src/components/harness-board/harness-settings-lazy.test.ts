@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
+import { HARNESS_DEPLOY_UNIT_MAPPING_MAX_ENTRIES } from "../../../../main/harness-board/context-integrity"
+import { HARNESS_CONFIG_V2_STORE_MAX_BYTES } from "../../../../main/harness-board/store-limits"
 
 const boardSource = readFileSync(new URL("./HarnessBoardView.tsx", import.meta.url), "utf8")
 const serviceSource = readFileSync(
@@ -30,13 +32,14 @@ describe("Harness settings lazy loading", () => {
   })
 
   it("hard-bounds deploy-unit mapping storage before parsing or writing", () => {
-    expect(serviceSource).toContain("HARNESS_DEPLOY_UNIT_MAPPING_MAX_ENTRIES = 512")
-    expect(serviceSource).toContain("HARNESS_DEPLOY_UNIT_MAPPING_MAX_BYTES = 2 * 1024 * 1024")
+    expect(HARNESS_DEPLOY_UNIT_MAPPING_MAX_ENTRIES).toBe(512)
+    expect(HARNESS_CONFIG_V2_STORE_MAX_BYTES).toBe(2 * 1024 * 1024)
+    expect(serviceSource).toContain("mappings.length > HARNESS_DEPLOY_UNIT_MAPPING_MAX_ENTRIES")
+    expect(serviceSource).toContain("readHarnessConfigV2File(HARNESS_DEPLOY_UNIT_MAPPING_FILE)")
+    const configSource = readFileSync(new URL("../../../../main/harness-board/config-v2.ts", import.meta.url), "utf8")
+    expect(configSource).toMatch(/readHarnessJsonFileBounded\(\s*path,\s*HARNESS_CONFIG_V2_STORE_MAX_BYTES/)
     expect(serviceSource).toMatch(
-      /readHarnessJsonFileBounded\(\s*HARNESS_DEPLOY_UNIT_MAPPING_FILE,\s*HARNESS_DEPLOY_UNIT_MAPPING_MAX_BYTES/
-    )
-    expect(serviceSource).toMatch(
-      /writeHarnessJsonFileAtomic\(\s*HARNESS_DEPLOY_UNIT_MAPPING_FILE,[\s\S]*?HARNESS_DEPLOY_UNIT_MAPPING_MAX_BYTES/
+      /writeHarnessJsonFileAtomic\(\s*HARNESS_DEPLOY_UNIT_MAPPING_FILE,[^)]*HARNESS_CONFIG_V2_STORE_MAX_BYTES/
     )
     expect(asyncStoreSource).toContain("initialSize > maxBytes")
     expect(asyncStoreSource).toContain("final.size > BigInt(maxBytes)")

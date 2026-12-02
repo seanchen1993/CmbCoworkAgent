@@ -402,6 +402,7 @@ async function main() {
     { name, proj, baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1" }
   )
   await page.getByText("Bots", { exact: true }).first().click()
+  await page.getByRole("button", { name: "Bot 会话与管理" }).click()
   const sidebar = page.locator(".bots-sidebar"),
     privateRow = sidebar.locator('[data-bot-row-key="bot:' + bot.id + '"]').first()
   await privateRow.click()
