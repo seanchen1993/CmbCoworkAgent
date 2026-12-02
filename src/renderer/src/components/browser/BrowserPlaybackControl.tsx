@@ -86,7 +86,9 @@ export function BrowserPlaybackControl({
     : shouldShowPlaybackSummary(playbackState, preferFallbackStatusWhenPlaybackInactive)
   const playbackStatusActive = playbackState.status === "running"
   const playbackDetailLabel = getPlaybackStatusDetail(playbackState)
-  const playbackStepLabel = `${Math.max(0, playbackState.completedSteps ?? 0)}/${Math.max(0, playbackState.totalSteps ?? 0)} 步`
+  const playbackStepLabel = playbackState.totalSteps === undefined
+    ? ""
+    : ` - 执行步骤 ${Math.max(0, playbackState.completedSteps ?? 0)}/${Math.max(0, playbackState.totalSteps)} 步`
   const playbackScriptLabel =
     playbackLabelOverride?.trim() || playbackState.label?.trim() || playbackState.fileName?.trim()
   const startedAtMs = playbackState.startedAt ? Date.parse(playbackState.startedAt) : Number.NaN
@@ -114,7 +116,7 @@ export function BrowserPlaybackControl({
   const statusDotClassName = playbackHasOutput
     ? getPlaybackStatusDotClassName(playbackState.status)
     : fallbackDotClassName
-  const playbackStatusDetail = `${getPlaybackStatusText(playbackState)} - ${playbackDetailLabel} - 执行步骤 ${playbackStepLabel} - 耗时 ${formatPlaybackDuration(playbackDurationMs)}`
+  const playbackStatusDetail = `${getPlaybackStatusText(playbackState)} - ${playbackDetailLabel}${playbackStepLabel} - 耗时 ${formatPlaybackDuration(playbackDurationMs)}`
   const statusLine = playbackHasOutput
     ? playbackModeActive && playbackScriptLabel
       ? `“${playbackScriptLabel}”操作 - ${playbackStatusDetail}`

@@ -19,11 +19,7 @@ import {
   BROWSER_SESSION_ID
 } from "../../../shared/browser-types"
 import {
-  getScriptRecording,
-  installScriptRecorderForFrameById,
-  installScriptRecorderForSubtree,
   markNextScriptNavigationExplicit,
-  recordScriptRecorderConsoleMessage,
   recordScriptNavigation
 } from "../record/script-record/script-recording-service"
 import type {
@@ -1150,10 +1146,6 @@ export class BrowserService {
   private bindWebContentsEvents(session: BrowserSession): void {
     const webContents = session.view.webContents
     const emit = (): void => this.emitState(session.id)
-    const ensureScriptRecorder = (): void => {
-      if (getScriptRecording().status !== "recording") return
-      void installScriptRecorderForSubtree(webContents.mainFrame)
-    }
 
     webContents.on("did-start-loading", () => {
       session.error = undefined
@@ -1162,36 +1154,12 @@ export class BrowserService {
     })
     webContents.on("did-stop-loading", () => {
       this.invalidateSession(session)
-      ensureScriptRecorder()
       emit()
     })
-    webContents.on("dom-ready", () => {
-      ensureScriptRecorder()
-    })
-    webContents.on("frame-created", (_event, details) => {
-      const createdFrame = details.frame
-      if (!createdFrame) return
-      // The frame tree entry can exist before the child document is ready.
-      // Wait for the frame's own dom-ready so we don't initialize against a
-      // transient document and accidentally block later retries.
-      createdFrame.once("dom-ready", () => {
-        if (getScriptRecording().status !== "recording") return
-        if (createdFrame.detached || createdFrame.isDestroyed()) return
-        void installScriptRecorderForSubtree(createdFrame)
-      })
-    })
-    webContents.on(
-      "did-frame-finish-load",
-      (_event, _isMainFrame, frameProcessId, frameRoutingId) => {
-        if (getScriptRecording().status !== "recording") return
-        void installScriptRecorderForFrameById(frameProcessId, frameRoutingId)
-      }
-    )
     webContents.on("page-title-updated", () => {
       emit()
     })
     webContents.on("console-message", (details, level, message, line, sourceId) => {
-      recordScriptRecorderConsoleMessage(details.frame, details.message)
       session.consoleEntries = appendBrowserConsoleEntry(session.consoleEntries, {
         id: `${session.id}:${session.nextConsoleEntryId++}`,
         timestamp: new Date().toISOString(),

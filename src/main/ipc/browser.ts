@@ -43,11 +43,11 @@ import {
 } from "../browser/record/common/browser-script-library-service"
 import {
   getScriptRecording,
-  installScriptRecorderForSubtree,
   onScriptRecordingChange,
   pauseScriptRecording,
   resumeScriptRecording,
   startScriptRecording,
+  startUpstreamScriptRecording,
   stopScriptRecording,
   updateScriptRecordingDraft
 } from "../browser/record/script-record/script-recording-service"
@@ -145,18 +145,17 @@ function registerBrowserControlIpc({ browserService, ipcMain }: BrowserIpcContex
   )
 }
 
-async function installScriptRecorderOnActiveBrowser(browserService: BrowserService): Promise<void> {
-  const webContents = browserService.getWebContents()
-  if (!webContents) return
-  await installScriptRecorderForSubtree(webContents.mainFrame)
-}
-
-function registerBrowserScriptRecordingIpc({ browserService, ipcMain }: BrowserIpcContext): void {
+function registerBrowserScriptRecordingIpc({ ipcMain }: BrowserIpcContext): void {
   ipcMain.handle(
     "browser:startScriptRecording",
     async (_event, options?: ScriptRecordingStartOptions): Promise<BrowserRecordingSession> => {
       const session = startScriptRecording(options)
-      await installScriptRecorderOnActiveBrowser(browserService)
+      try {
+        await startUpstreamScriptRecording()
+      } catch (error) {
+        await stopScriptRecording()
+        throw error
+      }
       return session
     }
   )
@@ -174,7 +173,6 @@ function registerBrowserScriptRecordingIpc({ browserService, ipcMain }: BrowserI
 
   ipcMain.handle("browser:resumeScriptRecording", async (): Promise<BrowserRecordingSession> => {
     const session = resumeScriptRecording()
-    await installScriptRecorderOnActiveBrowser(browserService)
     return session
   })
 

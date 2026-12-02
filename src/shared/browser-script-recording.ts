@@ -1516,31 +1516,6 @@ export function stabilizeDynamicElementUiOverlayLocators(script: string): string
   )
 }
 
-export function buildScriptExecutableScript(script: string): string {
-  const normalizedScript = stabilizeDynamicElementUiOverlayLocators(script).replace(
-    /^(\s*const\s+变量_[\p{L}\p{N}_]+)\s*:\s*string\[\](\s*=\s*.+;\s*\/\/\s*变量[-_].*)$/gmu,
-    "$1$2"
-  )
-  const lines = normalizedScript.split(/\r?\n/u).filter((line) => !/^\s*import\s+/u.test(line))
-  const testStartIndex = lines.findIndex((line) => /^\s*test\s*\(/u.test(line))
-  if (testStartIndex === -1) {
-    return collapseRedundantChoiceClickLines(lines.join("\n")).trimStart().trimEnd()
-  }
-
-  let testEndIndex = -1
-  for (let index = lines.length - 1; index > testStartIndex; index -= 1) {
-    if (/^\s*\}\);\s*$/u.test(lines[index]!)) {
-      testEndIndex = index
-      break
-    }
-  }
-
-  if (testEndIndex === -1) {
-    return collapseRedundantChoiceClickLines(lines.join("\n")).trimStart().trimEnd()
-  }
-  return collapseRedundantChoiceClickLines(
-    [...lines.slice(0, testStartIndex), ...lines.slice(testStartIndex + 1, testEndIndex)].join("\n")
-  )
-    .trimStart()
-    .trimEnd()
+export function normalizeScriptForPlaywrightTest(script: string): string {
+  return collapseRedundantChoiceClickLines(stabilizeDynamicElementUiOverlayLocators(script))
 }

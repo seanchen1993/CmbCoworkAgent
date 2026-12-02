@@ -1,629 +1,171 @@
-import { parse, type Node } from "acorn"
+import { spawn, type ChildProcess } from "node:child_process"
+import fs from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
+import { createRequire } from "node:module"
 import { getCurrentBrowserCdpPort } from "../../cdp/browser-cdp"
-import { getGlobalBrowserService } from "../../core/browser-service-registry"
-import {
-  applyScriptRecordingVariableValues,
-  buildScriptExecutableScript,
-  extractScriptRecordingDeviceViewport
-} from "../../../../shared/browser-script-recording"
-import type {
-  BrowserScriptExecutionInput,
-  BrowserScriptExecutionState,
-  BrowserState,
-  BrowserDeviceSize
-} from "../../../../shared/browser-types"
+import { BrowserScriptExecutionCancelledError, connectInAppBrowser } from "./browser-connection-service"
+export { disposeSharedBrowserScriptExecutionConnection } from "./browser-connection-service"
+import { applyScriptRecordingVariableValues, extractScriptRecordingDeviceViewport, normalizeScriptForPlaywrightTest } from "../../../../shared/browser-script-recording"
+import type { BrowserScriptExecutionInput, BrowserScriptExecutionState } from "../../../../shared/browser-types"
 
-const BROWSER_SCRIPT_EXECUTION_LOG_PREFIX = "[内置浏览器][BrowserScriptExecution]"
-const TARGET_DISCOVERY_TIMEOUT_MS = 5_000
-const TARGET_DISCOVERY_POLL_MS = 50
-
-type PlaywrightBrowser = import("playwright").Browser
-type PlaywrightBrowserContext = import("playwright").BrowserContext
-type PlaywrightPage = import("playwright").Page
-
-interface AcornNode extends Node {
-  start: number
-  end: number
-  body?: unknown
+const require = createRequire(import.meta.url)
+const listeners = new Set<(state: BrowserScriptExecutionState) => void>()
+let state: BrowserScriptExecutionState = { status: "idle" }
+let active: { cancelled: boolean; child?: ChildProcess } | null = null
+function emit(next: BrowserScriptExecutionState): void {
+  state = { ...next }
+  for (const listener of listeners) listener({ ...state })
 }
-
-type AsyncFunctionType = (
-  page: PlaywrightPage,
-  browser: PlaywrightBrowser,
-  context: PlaywrightBrowserContext,
-  expect: unknown,
-  __updatePlaybackProgress: (completedSteps: number) => Promise<void>
-) => Promise<void>
-
-const AsyncFunction = Object.getPrototypeOf(async function () {
-  return undefined
-}).constructor as new (...args: string[]) => AsyncFunctionType
-
-class BrowserScriptExecutionCancelledError extends Error {
-  constructor() {
-    super("回放已终止")
-    this.name = "BrowserScriptExecutionCancelledError"
-  }
+export function getBrowserScriptExecutionState(): BrowserScriptExecutionState { return { ...state } }
+export function onBrowserScriptExecutionStateChange(listener: (state: BrowserScriptExecutionState) => void): () => void {
+  listeners.add(listener)
+  listener(getBrowserScriptExecutionState())
+  return () => { listeners.delete(listener) }
 }
-
-interface ActiveBrowserScriptExecution {
-  cancelled: boolean
-  cancel: () => Promise<boolean>
-}
-
-const EMPTY_BROWSER_SCRIPT_EXECUTION_STATE: BrowserScriptExecutionState = {
-  status: "idle"
-}
-
-const browserScriptExecutionStateListeners = new Set<(state: BrowserScriptExecutionState) => void>()
-
-let browserScriptExecutionState: BrowserScriptExecutionState = EMPTY_BROWSER_SCRIPT_EXECUTION_STATE
-let activeBrowserScriptExecution: ActiveBrowserScriptExecution | null = null
-let sharedBrowserConnection: { cdpPort: number; browser: PlaywrightBrowser } | null = null
-let sharedBrowserConnectionDisposal: Promise<void> = Promise.resolve()
-
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function cloneBrowserScriptExecutionState(
-  state: BrowserScriptExecutionState
-): BrowserScriptExecutionState {
-  return { ...state }
-}
-
-function emitBrowserScriptExecutionState(state: BrowserScriptExecutionState): void {
-  browserScriptExecutionState = cloneBrowserScriptExecutionState(state)
-  for (const listener of browserScriptExecutionStateListeners) {
-    listener(cloneBrowserScriptExecutionState(state))
-  }
-}
-
-function getExecutionLabel(input: BrowserScriptExecutionInput): string {
-  const label = input.label?.trim()
-  if (label) return label
-  const fileName = input.fileName?.trim()
-  if (fileName) return fileName
-  return "当前脚本"
-}
-
-function getExecutionFileName(input: BrowserScriptExecutionInput): string {
-  const fileName = input.fileName?.trim()
-  if (fileName) return fileName
-  return getExecutionLabel(input)
-}
-
-function createExecutionState(
-  input: BrowserScriptExecutionInput,
-  status: BrowserScriptExecutionState["status"],
-  options?: {
-    error?: string
-    startedAt?: string
-    endedAt?: string
-    progressPercent?: number
-    completedSteps?: number
-    totalSteps?: number
-  }
-): BrowserScriptExecutionState {
-  return {
-    status,
-    fileName: getExecutionFileName(input),
-    label: getExecutionLabel(input),
-    threadId: input.threadId ?? null,
-    startedAt: options?.startedAt,
-    endedAt: options?.endedAt,
-    error: options?.error,
-    progressPercent: options?.progressPercent,
-    completedSteps: options?.completedSteps,
-    totalSteps: options?.totalSteps
-  }
-}
-
 export function isBrowserScriptExecutionCancelledError(error: unknown): boolean {
   return error instanceof BrowserScriptExecutionCancelledError
 }
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function clampProgressPercent(completedSteps: number, totalSteps: number): number {
-  if (totalSteps <= 0) return completedSteps <= 0 ? 0 : 100
-  return Math.max(0, Math.min(100, Math.round((completedSteps / totalSteps) * 100)))
-}
-
-function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
-  return Boolean(
-    value &&
-    (typeof value === "object" || typeof value === "function") &&
-    typeof (value as { then?: unknown }).then === "function"
-  )
-}
-
-function resolveUploadPath(pathValue: string, workspacePath?: string | null): string {
-  const normalizedWorkspacePath = workspacePath?.trim()
-  const trimmedPathValue = pathValue.trim()
-  if (!normalizedWorkspacePath || !trimmedPathValue || path.isAbsolute(trimmedPathValue)) {
-    return trimmedPathValue || pathValue
-  }
-
-  return path.resolve(normalizedWorkspacePath, trimmedPathValue)
-}
-
-function resolveUploadArgument<T>(value: T, workspacePath?: string | null): T {
-  if (typeof value === "string") {
-    return resolveUploadPath(value, workspacePath) as T
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) =>
-      typeof item === "string" ? resolveUploadPath(item, workspacePath) : item
-    ) as T
-  }
-
-  return value
-}
-
-function createUploadAwarePlaybackWrapper(workspacePath?: string | null): <T>(value: T) => T {
-  const cache = new WeakMap<object, unknown>()
-
-  const wrap = <T>(value: T): T => {
-    if (isPromiseLike(value)) return value
-    if ((typeof value !== "object" && typeof value !== "function") || value === null) return value
-
-    const cached = cache.get(value as object)
-    if (cached) return cached as T
-
-    const proxy = new Proxy(value as object, {
-      get(target, property) {
-        const nextValue = Reflect.get(target, property, target)
-        if (typeof nextValue !== "function") return wrap(nextValue)
-
-        return (...args: unknown[]) => {
-          const nextArgs =
-            property === "setInputFiles" || property === "setFiles"
-              ? [resolveUploadArgument(args[0], workspacePath), ...args.slice(1)]
-              : args
-          const result = Reflect.apply(nextValue, target, nextArgs)
-          return isPromiseLike(result) ? result.then((resolved) => wrap(resolved)) : wrap(result)
-        }
-      }
-    })
-
-    cache.set(value as object, proxy)
-    return proxy as T
-  }
-
-  return wrap
-}
-
-function buildInstrumentedExecutionScript(source: string): { source: string; totalSteps: number } {
-  let program: AcornNode
-  try {
-    program = parse(source, {
-      ecmaVersion: "latest",
-      sourceType: "module",
-      allowAwaitOutsideFunction: true,
-      allowReturnOutsideFunction: true,
-      allowHashBang: false
-    }) as unknown as AcornNode
-  } catch {
-    return { source, totalSteps: 0 }
-  }
-
-  const statements = Array.isArray(program.body) ? (program.body as AcornNode[]) : []
-  if (statements.length === 0) {
-    return { source, totalSteps: 0 }
-  }
-
-  const pieces: string[] = []
-  let cursor = 0
-  let completedStepIndex = 0
-  for (const statement of statements) {
-    const statementSource = source.slice(statement.start, statement.end)
-    pieces.push(source.slice(cursor, statement.end))
-    const isPlaybackStep =
-      statement.type !== "VariableDeclaration" ||
-      /\b(?:page|browser|context)\s*(?:\.|\[)/u.test(statementSource)
-    if (isPlaybackStep) {
-      completedStepIndex += 1
-      pieces.push(`\nawait __updatePlaybackProgress(${completedStepIndex});`)
-    }
-    cursor = statement.end
-  }
-  pieces.push(source.slice(cursor))
-
-  return {
-    source: pieces.join(""),
-    totalSteps: completedStepIndex
-  }
-}
-
-function formatBrowserTarget(state: BrowserState): string {
-  return `url=${state.url || "(empty)"} title=${state.title || "(empty)"}`
-}
-
-function findLastMatchingPage(
-  browser: PlaywrightBrowser,
-  predicate: (page: PlaywrightPage) => boolean
-): { context: PlaywrightBrowserContext; page: PlaywrightPage } | null {
-  let match: { context: PlaywrightBrowserContext; page: PlaywrightPage } | null = null
-  for (const context of browser.contexts()) {
-    for (const page of context.pages()) {
-      if (predicate(page)) match = { context, page }
-    }
-  }
-  return match
-}
-
-async function findBrowserPanelPage(
-  browser: PlaywrightBrowser,
-  state: BrowserState,
-  isCancelled: () => boolean
-): Promise<{ context: PlaywrightBrowserContext; page: PlaywrightPage } | null> {
-  if (isCancelled()) return null
-
-  const targetUrl = state.url.trim()
-  if (targetUrl) {
-    const urlMatch = findLastMatchingPage(browser, (page) => page.url() === targetUrl)
-    if (urlMatch) return urlMatch
-  }
-
-  const targetTitle = state.title.trim()
-  if (targetTitle) {
-    const pages = browser
-      .contexts()
-      .flatMap((context) => context.pages().map((page) => ({ context, page })))
-    const titles = await Promise.all(
-      pages.map(async ({ page }) => {
-        try {
-          return await page.title()
-        } catch {
-          return ""
-        }
-      })
-    )
-    for (let index = pages.length - 1; index >= 0; index -= 1) {
-      if (titles[index] === targetTitle) return pages[index] ?? null
-    }
-  }
-
-  if (!targetUrl || targetUrl === "about:blank") {
-    return findLastMatchingPage(browser, (page) => page.url() === "about:blank")
-  }
-
-  return null
-}
-
-async function waitForBrowserPanelPage(
-  browser: PlaywrightBrowser,
-  state: BrowserState,
-  isCancelled: () => boolean
-): Promise<{ context: PlaywrightBrowserContext; page: PlaywrightPage }> {
-  const deadline = Date.now() + TARGET_DISCOVERY_TIMEOUT_MS
-  while (true) {
-    if (isCancelled()) {
-      throw new BrowserScriptExecutionCancelledError()
-    }
-
-    const target = await findBrowserPanelPage(browser, state, isCancelled)
-    if (target) return target
-
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) {
-      throw new Error(`未找到 BrowserPanel 对应的 CDP target（${formatBrowserTarget(state)}）`)
-    }
-    await delay(Math.min(TARGET_DISCOVERY_POLL_MS, remaining))
-  }
-}
-
-async function connectInAppBrowser(options: {
-  threadId?: string | null
-  workspacePath?: string | null
-  deviceViewport?: BrowserDeviceSize
-  isCancelled: () => boolean
-}): Promise<{
-  browser: PlaywrightBrowser
-  context: PlaywrightBrowserContext
-  page: PlaywrightPage
-}> {
-  const browserService = getGlobalBrowserService()
-  if (!browserService) {
-    throw new Error("In-app browser service is unavailable")
-  }
-
-  const cdpPort = getCurrentBrowserCdpPort()
-  if (cdpPort === null) {
-    throw new Error("Browser CDP endpoint is not configured")
-  }
-
-  browserService.requestPanel(
-    options.threadId ?? undefined,
-    undefined,
-    true,
-    options.deviceViewport
-  )
-  const targetState = await browserService.prepareTarget({
-    workspacePath: options.workspacePath ?? undefined,
-    visible: true
-  })
-  await browserService.waitForDeviceViewport(options.deviceViewport, options.isCancelled)
-  if (options.isCancelled()) {
-    throw new BrowserScriptExecutionCancelledError()
-  }
-
-  const browser = await getSharedBrowserConnection(cdpPort, options.isCancelled)
-  try {
-    const { context, page } = await waitForBrowserPanelPage(
-      browser,
-      targetState,
-      options.isCancelled
-    )
-    return { browser, context, page }
-  } catch (error) {
-    await invalidateSharedBrowserConnection(browser)
-    throw error
-  }
-}
-
-async function getSharedBrowserConnection(
-  cdpPort: number,
-  isCancelled?: () => boolean
-): Promise<PlaywrightBrowser> {
-  await sharedBrowserConnectionDisposal
-  if (isCancelled?.()) {
-    throw new BrowserScriptExecutionCancelledError()
-  }
-  const current = sharedBrowserConnection
-  if (
-    current?.cdpPort === cdpPort &&
-    typeof current.browser.isConnected === "function" &&
-    current.browser.isConnected()
-  ) {
-    return current.browser
-  }
-
-  if (current) {
-    sharedBrowserConnection = null
-    await closeBrowserConnection(current.browser)
-    if (isCancelled?.()) {
-      throw new BrowserScriptExecutionCancelledError()
-    }
-  }
-
-  const { chromium } = await import("playwright")
-  if (isCancelled?.()) {
-    throw new BrowserScriptExecutionCancelledError()
-  }
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`)
-  if (isCancelled?.()) {
-    await closeBrowserConnection(browser)
-    throw new BrowserScriptExecutionCancelledError()
-  }
-  sharedBrowserConnection = { cdpPort, browser }
-  if (typeof browser.once === "function") {
-    browser.once("disconnected", () => {
-      if (sharedBrowserConnection?.browser === browser) {
-        sharedBrowserConnection = null
-      }
-    })
-  }
-  return browser
-}
-
-async function invalidateSharedBrowserConnection(browser: PlaywrightBrowser): Promise<void> {
-  if (sharedBrowserConnection?.browser === browser) {
-    sharedBrowserConnection = null
-  }
-  await closeBrowserConnection(browser)
-}
-
-export async function disposeSharedBrowserScriptExecutionConnection(): Promise<void> {
-  const current = sharedBrowserConnection
-  if (!current) {
-    await sharedBrowserConnectionDisposal
+function stopChild(child?: ChildProcess): void {
+  if (!child?.pid) return
+  if (process.platform === "win32") {
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
     return
   }
-  sharedBrowserConnection = null
-  sharedBrowserConnectionDisposal = closeBrowserConnection(current.browser).catch((error) => {
-    console.warn(`${BROWSER_SCRIPT_EXECUTION_LOG_PREFIX} failed to close shared connection`, error)
-  })
-  await sharedBrowserConnectionDisposal
+  try {
+    process.kill(-child.pid, "SIGTERM")
+  } catch { child.kill("SIGTERM") }
 }
-
-function buildExecutionScript(
-  script: string,
-  variableValues?: BrowserScriptExecutionInput["variableValues"]
-): { source: string; totalSteps: number } {
-  const executableSource = buildScriptExecutableScript(
-    applyScriptRecordingVariableValues(script, variableValues)
-  )
-  const instrumented = buildInstrumentedExecutionScript(executableSource)
-  return {
-    source: ["const test = { step: async (_name, fn) => await fn() };", instrumented.source].join(
-      "\n"
-    ),
-    totalSteps: instrumented.totalSteps
-  }
-}
-
-async function closeBrowserConnection(browser: PlaywrightBrowser): Promise<void> {
-  const disconnectableBrowser = browser as PlaywrightBrowser & {
-    disconnect?: () => void
-  }
-  if (typeof disconnectableBrowser.disconnect === "function") {
-    disconnectableBrowser.disconnect()
-    return
-  }
-
-  await browser.close()
-}
-
-export function getBrowserScriptExecutionState(): BrowserScriptExecutionState {
-  return cloneBrowserScriptExecutionState(browserScriptExecutionState)
-}
-
-export function onBrowserScriptExecutionStateChange(
-  listener: (state: BrowserScriptExecutionState) => void
-): () => void {
-  browserScriptExecutionStateListeners.add(listener)
-  listener(getBrowserScriptExecutionState())
-  return () => {
-    browserScriptExecutionStateListeners.delete(listener)
-  }
-}
-
 export async function cancelRecordingScriptExecutionInBuiltinBrowser(): Promise<boolean> {
-  if (!activeBrowserScriptExecution) return false
-  return activeBrowserScriptExecution.cancel()
-}
-
-export async function executeRecordingScriptInBuiltinBrowser(
-  input: BrowserScriptExecutionInput
-): Promise<void> {
-  const script = typeof input.script === "string" ? input.script.trim() : ""
-  if (!script) {
-    throw new Error("当前没有可执行的脚本内容")
-  }
-  if (activeBrowserScriptExecution) {
-    throw new Error("当前已有回放正在执行")
-  }
-
-  const { source: executionScriptSource, totalSteps } = buildExecutionScript(
-    script,
-    input.variableValues
-  )
-  const startedAt = new Date().toISOString()
-  let completedSteps = 0
-  const runningState = createExecutionState(input, "running", {
-    startedAt,
-    progressPercent: clampProgressPercent(completedSteps, totalSteps),
-    completedSteps,
-    totalSteps
-  })
-  emitBrowserScriptExecutionState(runningState)
-
-  let browserConnection: PlaywrightBrowser | null = null
-  let rejectCancellation: ((error: BrowserScriptExecutionCancelledError) => void) | null = null
-  const abortPromise = new Promise<never>((_, reject) => {
-    rejectCancellation = reject
-  })
-  void abortPromise.catch(() => undefined)
-
-  const executionController: ActiveBrowserScriptExecution = {
-    cancelled: false,
-    cancel: async () => {
-      if (executionController.cancelled) return false
-      executionController.cancelled = true
-      rejectCancellation?.(new BrowserScriptExecutionCancelledError())
-      return true
-    }
-  }
-  activeBrowserScriptExecution = executionController
-
-  const updatePlaybackProgress = async (nextCompletedSteps: number): Promise<void> => {
-    if (executionController.cancelled) {
-      throw new BrowserScriptExecutionCancelledError()
-    }
-    if (!Number.isFinite(nextCompletedSteps)) return
-    completedSteps = Math.max(completedSteps, Math.trunc(nextCompletedSteps))
-    emitBrowserScriptExecutionState(
-      createExecutionState(input, "running", {
-        startedAt,
-        progressPercent: clampProgressPercent(completedSteps, totalSteps),
-        completedSteps,
-        totalSteps
-      })
-    )
-  }
-
-  try {
-    const deviceViewport = extractScriptRecordingDeviceViewport(script)
-    const { browser, context, page } = await connectInAppBrowser({
-      threadId: input.threadId,
-      workspacePath: input.workspacePath,
-      deviceViewport,
-      isCancelled: () => executionController.cancelled
+  if (!active || active.cancelled) return false
+  active.cancelled = true
+  const child = active.child
+  stopChild(child)
+  if (child && child.exitCode === null && child.signalCode === null) {
+    await new Promise<void>((resolve) => {
+      const timeout = setTimeout(() => {
+        try {
+          if (process.platform === "win32") stopChild(child)
+          else if (child.pid) process.kill(-child.pid, "SIGKILL")
+        } catch { /* The process may have exited already. */ }
+        resolve()
+      }, 3_000)
+      child.once("exit", () => { clearTimeout(timeout); resolve() })
     })
-    const wrapPlaybackValue = createUploadAwarePlaybackWrapper(input.workspacePath)
-    browserConnection = browser
-    if (executionController.cancelled) {
-      throw new BrowserScriptExecutionCancelledError()
+  }
+  return true
+}
+function makeTestSource(script: string, fixturePath: string): string {
+  const replacement = `from ${JSON.stringify(fixturePath)}`
+  const pattern = /from\s*(['"])@playwright\/test\1/gu
+  if (pattern.test(script)) return script.replace(pattern, replacement)
+  if (/\btest\s*\(/u.test(script)) throw new Error("测试脚本需要从 @playwright/test 导入 test")
+  return `import { test, expect } ${replacement};\ntest("recorded script flow", async ({ page }) => {\n${script}\n});\n`
+}
+function failureFromReport(report: unknown): string | undefined {
+  const visit = (item: unknown): string | undefined => {
+    if (!item || typeof item !== "object") return undefined
+    const node = item as { errors?: Array<{ message?: string }>; suites?: unknown[]; specs?: Array<{ tests?: Array<{ results?: Array<{ errors?: Array<{ message?: string }> }> }> }> }
+    const own = node.errors?.find((error) => error.message)?.message
+    if (own) return own
+    for (const spec of node.specs ?? []) for (const test of spec.tests ?? []) for (const result of test.results ?? []) {
+      const message = result.errors?.find((error) => error.message)?.message
+      if (message) return message
     }
-
-    const { expect } = await import("playwright/test")
-    if (executionController.cancelled) {
-      throw new BrowserScriptExecutionCancelledError()
+    for (const suite of node.suites ?? []) { const message = visit(suite); if (message) return message }
+    return undefined
+  }
+  return visit(report)
+}
+async function runTestRunner(directory: string, cdpPort: number, targetId: string, workspacePath: string | null | undefined, execution: NonNullable<typeof active>): Promise<void> {
+  const cli = path.join(path.dirname(require.resolve("playwright/package.json")), "cli.js")
+  const child = spawn(process.execPath, [cli, "test", "--config", path.join(directory, "playwright.config.cjs")], {
+    cwd: workspacePath?.trim() || directory,
+    detached: process.platform !== "win32",
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CMB_PLAYBACK_CDP_PORT: String(cdpPort), CMB_PLAYBACK_TARGET_ID: targetId },
+    stdio: ["ignore", "pipe", "pipe"]
+  })
+  execution.child = child
+  if (execution.cancelled) stopChild(child)
+  let output = ""
+  const append = (chunk: Buffer): void => { output = (output + chunk.toString()).slice(-32_000) }
+  child.stdout?.on("data", append)
+  child.stderr?.on("data", append)
+  const exitCode = await new Promise<number>((resolve, reject) => {
+    child.once("error", reject)
+    child.once("exit", (code) => resolve(code ?? 1))
+  })
+  if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
+  if (exitCode === 0) return
+  let message: string | undefined
+  try { message = failureFromReport(JSON.parse(await fs.readFile(path.join(directory, "report.json"), "utf8"))) } catch { /* No report on startup failure. */ }
+  throw new Error(message || output.trim() || `Playwright Test 退出码 ${exitCode}`)
+}
+export async function executeRecordingScriptInBuiltinBrowser(input: BrowserScriptExecutionInput): Promise<void> {
+  const script = input.script?.trim()
+  if (!script) throw new Error("当前没有可执行的脚本内容")
+  if (active) throw new Error("当前已有回放正在执行")
+  const execution = { cancelled: false } as NonNullable<typeof active>
+  active = execution
+  const startedAt = new Date().toISOString()
+  const base: BrowserScriptExecutionState = {
+    status: "running", fileName: input.fileName?.trim() || input.label?.trim() || "当前脚本",
+    label: input.label?.trim() || input.fileName?.trim() || "当前脚本", threadId: input.threadId ?? null, startedAt
+  }
+  emit(base)
+  let directory: string | undefined
+  try {
+    const { context, page } = await connectInAppBrowser({
+      threadId: input.threadId, workspacePath: input.workspacePath,
+      deviceViewport: extractScriptRecordingDeviceViewport(script), isCancelled: () => execution.cancelled
+    })
+    if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
+    const session = await context.newCDPSession(page)
+    let targetId: string
+    try { targetId = (await session.send("Target.getTargetInfo")).targetInfo.targetId }
+    finally { await session.detach() }
+    if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
+    const cdpPort = getCurrentBrowserCdpPort()
+    if (cdpPort === null) throw new Error("Browser CDP endpoint is not configured")
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "cmb-browser-playback-"))
+    const fixturePath = path.join(directory, "fixture.cjs")
+    await fs.writeFile(fixturePath, `const { test: base, expect } = require(${JSON.stringify(require.resolve("playwright/test"))});
+const { chromium } = require(${JSON.stringify(require.resolve("playwright"))});
+const test = base.extend({ page: async ({}, use) => {
+  const browser = await chromium.connectOverCDP('http://127.0.0.1:' + process.env.CMB_PLAYBACK_CDP_PORT);
+  try {
+    let target;
+    for (const context of browser.contexts()) for (const page of context.pages()) {
+      try {
+        const session = await context.newCDPSession(page);
+        try { if ((await session.send('Target.getTargetInfo')).targetInfo.targetId === process.env.CMB_PLAYBACK_TARGET_ID) target = page; }
+        finally { await session.detach(); }
+      } catch { /* A tab may close while the target list is being scanned. */ }
     }
-    const runner = new AsyncFunction(
-      "page",
-      "browser",
-      "context",
-      "expect",
-      "__updatePlaybackProgress",
-      executionScriptSource
-    )
-    const executionPromise = runner(
-      wrapPlaybackValue(page),
-      wrapPlaybackValue(browser),
-      wrapPlaybackValue(context),
-      expect,
-      updatePlaybackProgress
-    )
-    await Promise.race([executionPromise, abortPromise])
-
-    if (executionController.cancelled) {
-      throw new BrowserScriptExecutionCancelledError()
-    }
-
-    emitBrowserScriptExecutionState(
-      createExecutionState(input, "completed", {
-        startedAt,
-        endedAt: new Date().toISOString(),
-        progressPercent: clampProgressPercent(totalSteps || completedSteps || 1, totalSteps),
-        completedSteps: totalSteps || completedSteps,
-        totalSteps
-      })
-    )
+    if (!target) throw new Error('未找到内置浏览器的 CDP 页面');
+    await use(target);
+  } finally { await browser.close(); }
+} });
+module.exports = { test, expect };
+`)
+    await fs.writeFile(path.join(directory, "recorded.spec.ts"), makeTestSource(normalizeScriptForPlaywrightTest(applyScriptRecordingVariableValues(script, input.variableValues)), fixturePath))
+    await fs.writeFile(path.join(directory, "playwright.config.cjs"), `module.exports = { testDir: __dirname, testMatch: 'recorded.spec.ts', outputDir: ${JSON.stringify(path.join(directory, "test-results"))}, workers: 1, reporter: [['json', { outputFile: ${JSON.stringify(path.join(directory, "report.json"))} }]], use: { trace: 'off', screenshot: 'off', video: 'off' } };\n`)
+    if (execution.cancelled) throw new BrowserScriptExecutionCancelledError()
+    await runTestRunner(directory, cdpPort, targetId, input.workspacePath, execution)
+    emit({ ...base, status: "completed", endedAt: new Date().toISOString(), progressPercent: 100 })
   } catch (error) {
-    if (isBrowserScriptExecutionCancelledError(error) || executionController.cancelled) {
-      emitBrowserScriptExecutionState(
-        createExecutionState(input, "cancelled", {
-          startedAt,
-          endedAt: new Date().toISOString(),
-          progressPercent: clampProgressPercent(completedSteps, totalSteps),
-          completedSteps,
-          totalSteps
-        })
-      )
+    if (execution.cancelled || isBrowserScriptExecutionCancelledError(error)) {
+      emit({ ...base, status: "cancelled", endedAt: new Date().toISOString() })
       throw new BrowserScriptExecutionCancelledError()
     }
-
-    const message = formatError(error)
-    emitBrowserScriptExecutionState(
-      createExecutionState(input, "error", {
-        error: message,
-        startedAt,
-        endedAt: new Date().toISOString(),
-        progressPercent: clampProgressPercent(completedSteps, totalSteps),
-        completedSteps,
-        totalSteps
-      })
-    )
-    console.error(
-      `${BROWSER_SCRIPT_EXECUTION_LOG_PREFIX} Failed to execute recorded script: ${message}`
-    )
+    const message = error instanceof Error ? error.message : String(error)
+    emit({ ...base, status: "error", error: message, endedAt: new Date().toISOString() })
     throw error
   } finally {
-    // Cancelling must also abort any Playwright operation still in flight. Successful
-    // replays keep the CDP connection alive so the target does not accumulate a new
-    // Playwright utility world for every run.
-    if (browserConnection && executionController.cancelled) {
-      await invalidateSharedBrowserConnection(browserConnection)
-    }
-    if (activeBrowserScriptExecution === executionController) {
-      activeBrowserScriptExecution = null
+    try {
+      if (directory) await fs.rm(directory, { recursive: true, force: true })
+    } finally {
+      if (active === execution) active = null
     }
   }
 }

@@ -15,6 +15,7 @@
 - 修复方式：点击 radio/checkbox 的 label 内容时，如果 input 的 `type`、`name`、`value` 组合可以唯一定位 label，则录制为 `label:has(input[...])`，避免与页面其他同名文本冲突。
 - 回归测试：`npx tsx tests/browser/record/script-record/recorded-text-selector.browser.spec.ts`；`npx vitest run tests/browser/record/script-record/recorded-text-selector.test.ts tests/browser/record/script-record/script-recording-service.test.ts`。
 - 相关文件：`src/main/browser/record/script-record/script-recorder-playwright-adapter.ts`、`tests/browser/record/script-record/recorded-text-selector.browser.spec.ts`。
+- 当前状态：上述适配器及测试已随上游 recorder 接入删除；该定制 selector 修复不再生效。需要在实际页面重新验证上游录制结果，出现同名文本冲突时应修改生成的 locator。
 
 ### 2026-10-20：录制脚本点击重复同名按钮时发生 strict mode 冲突
 
@@ -23,6 +24,7 @@
 - 修复方式：点击、选中或取消选中动作的 selector 命中多个元素时，确认鼠标实际悬停元素属于该匹配集合，并改用悬停目标的 Playwright 生成 selector；因此可录制为 `getByLabel("缺少主题").getByRole("button", { name: "发送" })` 等带作用域的 locator。
 - 回归测试：`node node_modules/vite-node/vite-node.mjs --script tests/browser/record/script-record/recorded-text-selector.browser.spec.ts`；`npx vitest run tests/browser/record/script-record/recorded-text-selector.test.ts tests/browser/record/script-record/script-recording-service.test.ts`。
 - 相关文件：`src/main/browser/record/script-record/script-recorder-playwright-adapter.ts`、`tests/browser/record/script-record/recorded-text-selector.browser.spec.ts`。
+- 当前状态：上述适配器及测试已删除；上游 recorder 对重复同名按钮的定位结果尚未完成实际页面回归验证。
 
 ### 2026-10-22：Element UI 动态浮层 ID 导致回放无法点击菜单项
 
@@ -31,3 +33,45 @@
 - 修复方式：新录制的 click/check/uncheck 在确认文本唯一对应鼠标实际目标后，不再保存末尾为 `popover/tooltip/dropdown/popper-数字` 的动态浮层 ID；回放已有脚本时，将具体数字 ID 转换为同类可见浮层的稳定 ID 前缀 selector，既兼容存量脚本，也保留浮层作用域。普通 selector、重复同名元素和既有作用域 locator 继续沿用原逻辑。
 - 回归测试：`node node_modules/vite-node/vite-node.mjs --script tests/browser/record/script-record/recorded-text-selector.browser.spec.ts`；`npx vitest run tests/browser/record/script-record/recorded-text-selector.test.ts tests/browser/record/script-record/script-recording-service.test.ts tests/browser/shared/browser-script-recording-utils.test.ts`。
 - 相关文件：`src/main/browser/record/script-record/script-recorder-playwright-adapter.ts`、`src/shared/browser-script-recording.ts`、`tests/browser/record/script-record/recorded-text-selector.test.ts`、`tests/browser/record/script-record/recorded-text-selector.browser.spec.ts`、`tests/browser/shared/browser-script-recording-utils.test.ts`。
+- 当前状态：新录制时避开动态浮层 ID 的定制逻辑及其测试已删除；存量脚本回放时的 ID 稳定化仍由 `src/shared/browser-script-recording.ts` 处理，并由 `tests/browser/shared/browser-script-recording-utils.test.ts` 覆盖。
+
+### 2026-12-02：上游录制脚本使用 `page1` 导致回放变量未定义
+
+- 问题表现：生成的测试仅声明 `async ({ page })`，后续录制动作却调用 `page1.getByRole(...)`，回放报 `page1 is not defined`。
+- 根因：Playwright 在同一浏览器上下文中按页面分配 `page`、`page1` 等别名；内置浏览器录制服务只保留当前页面的动作代码，并将其放入仅提供 `page` 的测试模板，没有衔接上游页面别名。
+- 修复方式：保留 Playwright 程序化 recorder 的动作数据，交由上游 Codegen 的 `generateCode` 与 `JavaScriptLanguageGenerator` 生成完整测试脚本；仅当前选中页面的动作进入生成器，因此页面别名从 `page` 开始，不再自行套测试模板或补写 `pageN` 声明。续录时保留已有脚本并追加上游生成的动作片段。
+- 回归测试：`npx vitest run tests/browser/record/script-record/upstream-script-recording.test.ts tests/browser/shared/browser-script-recording-utils.test.ts tests/browser/record/common/playwright-vendored.test.ts`；`npx tsc --noEmit`。
+- 相关文件：`src/main/browser/record/script-record/script-recording-service.ts`、`tests/browser/record/script-record/upstream-script-recording.test.ts`。
+
+### 2026-12-02：完整录制脚本改由 Playwright Codegen 生成
+
+- 问题表现：程序化 recorder 仅回传动作片段，项目自行构造测试头尾并拼接片段，造成 `page1` 等上下文变量与模板不匹配。
+- 根因：录制服务只使用了上游动作回调，没有调用已经复制的 Playwright Codegen `generateCode` 完整脚本生成流程。
+- 修复方式：保留 npm 包程序化 recorder 的动作数据，用上游源码 `generateCode` 和 `JavaScriptLanguageGenerator` 生成完整 Playwright Test 脚本。只将当前选中页面的动作交给生成器；已有脚本续录保留原脚本并追加由上游生成的动作代码。移除自行构造的录制测试模板和别名补丁。
+- 回归测试：`npx vitest run tests/browser/record/script-record/upstream-script-recording.test.ts tests/browser/shared/browser-script-recording-utils.test.ts tests/browser/record/common/playwright-vendored.test.ts`；`npx tsc --noEmit`；`node node_modules/vite-node/vite-node.mjs --script tests/browser/record/script-record/upstream-script-recording.browser.spec.ts`。
+- 相关文件：`src/main/browser/record/script-record/script-recording-service.ts`、`src/main/browser/record/common/playwright-codegen/codegen/language.ts`、`src/main/browser/record/common/playwright-codegen/codegen/javascript.ts`、`tests/browser/record/script-record/upstream-script-recording.test.ts`。
+
+### 2026-12-02：录制和回放共用 CDP 连接并修复暂停后动作更新
+
+- 问题表现：录制服务依赖回放执行服务获取 CDP 页面；暂停时若上游继续发送动作更新，恢复后可能覆盖暂停前的最后一步。
+- 根因：共享连接逻辑放在回放执行模块；暂停仅修改会话状态，未清除最后动作索引。
+- 修复方式：将 CDP 连接池和内置浏览器目标查找移到独立模块，录制与回放的目标发现复用该模块及连接；暂停时清除最后动作索引；上游录制启动或停止失败时使共享连接失效，避免遗留底层录制会话。Playwright Test Runner 的 worker 在每次回放时另建 CDP 连接，结束后断开。
+- 回归测试：Node 22 运行 `tests/browser/browser-script-execution-service.test.ts`、`tests/browser/record/script-record/upstream-script-recording.test.ts`、`tests/browser/shared/browser-script-recording-utils.test.ts`、`tests/browser/record/common/playwright-vendored.test.ts`，共 42 项通过，覆盖连续回放、连续三次录制停止和停止失败清理；`npx tsc --noEmit`。300 与 1000 步动作生成及解析临时基准分别约 0.37 秒和 3.54 秒；每次回放确实会启动 Runner worker 并新建 CDP 连接，尚无长期内存基准。
+- 相关文件：`src/main/browser/record/common/browser-connection-service.ts`、`src/main/browser/record/common/browser-script-execution-service.ts`、`src/main/browser/record/script-record/script-recording-service.ts`、`tests/browser/record/script-record/upstream-script-recording.test.ts`。
+
+### 2026-12-02：内置浏览器回放改用 Playwright Test Runner
+
+- 问题表现：项目把完整 Playwright Test 脚本拆出函数体，用 `AsyncFunction` 自行执行；录制脚本与回放入口并非同一个测试运行模型。
+- 根因：此前仅复用 Playwright 的 `page` 操作 API，测试启动、执行和结果管理由项目自建。
+- 修复方式：回放时生成临时测试文件及 `page` fixture；fixture 通过 `chromium.connectOverCDP()` 和 CDP `targetId` 取得当前内置浏览器页面；由 Playwright Test Runner 执行完整测试文件。原有变量替换及动态浮层、旧版重复选择动作兼容处理继续用于脚本文本预处理。Runner 结束后断开 CDP 连接，取消时终止 Runner 进程组，保留内置浏览器页面。运行状态显示 Runner 的最终结果；Runner 未提供的逐步进度不再显示为 `0/0`。
+- 回归测试：`npx vitest run tests/browser/browser-script-execution-service.test.ts tests/browser/shared/browser-script-recording-utils.test.ts tests/browser/record/script-record/upstream-script-recording.test.ts`，覆盖连续两次回放、文件上传、断言失败、运行中取消与浏览器页面存活；`npx tsc --noEmit`。
+- 限制：Recorder 输出的相对文件上传路径仍按回放工作目录解析；原始脚本中针对不可见 input 的错误定位器不会因更换 Runner 自动修复。
+- 相关文件：`src/main/browser/record/common/browser-script-execution-service.ts`、`src/shared/browser-script-recording.ts`、`src/renderer/src/components/browser/BrowserPlaybackControl.tsx`、`tests/browser/browser-script-execution-service.test.ts`。
+
+### 2026-12-02：代码检视修复回放产物路径与 Windows 取消清理
+
+- 问题表现：Playwright Test Runner 的默认 `test-results` 目录可能写入用户工作区；Windows 上取消只结束 Runner 主进程，worker 可能继续运行。
+- 根因：临时配置未指定 `outputDir`；Windows 取消流程未终止进程树。
+- 修复方式：将 `outputDir` 指向回放临时目录，随回放清理；Windows 使用 `taskkill /T /F` 结束 Runner 进程树。
+- 回归测试：`npx vitest run tests/browser/browser-script-execution-service.test.ts`；`npx tsc --noEmit`。Windows 进程树行为仍需 Windows 环境实测。
+- 相关文件：`src/main/browser/record/common/browser-script-execution-service.ts`、`tests/browser/browser-script-execution-service.test.ts`。
