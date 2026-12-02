@@ -89,7 +89,9 @@ import {
   MAX_ATTACHMENT_PICKER_FILES,
   type AttachmentBytesParseRequest,
   type AttachmentFileSelectionResult,
-  type AttachmentGrantParseRequest
+  type AttachmentGrantParseRequest,
+  type ParsedInlineImage,
+  type SelectedImageGrantParseRequest
 } from "../../shared/file-attachment"
 import type { ParsedAttachment } from "../file-parser"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
@@ -7064,6 +7066,89 @@ export function registerModelHandlers(
         return {
           success: false,
           error: e instanceof Error ? e.message : "文件解析失败"
+        }
+      }
+    }
+  )
+
+  // Decode and normalize a picker-selected image for non-chat flows (e.g. Design mode)
+  // without requiring an ordinary SQLite chat threadId.
+  ipcMain.handle(
+    "file:parseSelectedImage",
+    async (
+      event,
+      request: SelectedImageGrantParseRequest
+    ): Promise<{
+      success: boolean
+      image?: ParsedInlineImage
+      error?: string
+    }> => {
+      try {
+        const assertSender = () => { assertChatAttachmentWindow(event, getMainWindow) }
+        assertSender()
+        if (
+          !request ||
+          typeof request.grant !== "string" ||
+          !request.grant ||
+          request.grant.length > 256 ||
+          typeof request.filePath !== "string" ||
+          !request.filePath ||
+          request.filePath.length > 32_768
+        ) {
+          return { success: false, error: "无效的图片解析请求" }
+        }
+        const resolved = await resolveExternalFileReadGrant(
+          request.grant,
+          event.sender.id,
+          request.filePath,
+          { requiredScopePrefix: "attachment-picker:" }
+        )
+        if ("error" in resolved) return { success: false, error: resolved.error }
+        if (!chatImageExtensions.includes(path.extname(resolved.filePath).toLowerCase())) {
+          return { success: false, error: "不支持的图片类型，仅支持 png、jpg、jpeg、webp" }
+        }
+        const opened = await openStableFileHandle(resolved.rootPath, resolved.filePath)
+        let openedFilePath: string
+        let bytes: Buffer
+        try {
+          if (!chatImageExtensions.includes(path.extname(opened.filePath).toLowerCase())) {
+            return { success: false, error: "不支持的图片类型，仅支持 png、jpg、jpeg、webp" }
+          }
+          openedFilePath = opened.filePath
+          bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+        } finally {
+          await opened.handle.close().catch(() => undefined)
+        }
+        const payload = Uint8Array.from(bytes).buffer
+        const { decodeInlineChatImage } = await import("../chat-image-decoder")
+        const decoded = await decodeInlineChatImage(path.basename(openedFilePath), payload)
+        if (!decoded.data || decoded.data.byteLength === 0) {
+          return { success: false, error: "图片解码失败" }
+        }
+        assertSender()
+        const base64 = Buffer.from(decoded.data).toString("base64")
+        return {
+          success: true,
+          image: {
+            filename: path.basename(openedFilePath),
+            base64,
+            mimeType: "image/webp",
+            previewUrl: `data:image/webp;base64,${base64}`,
+            width: decoded.width,
+            height: decoded.height,
+            size: bytes.byteLength
+          }
+        }
+      } catch (e) {
+        if (
+          e instanceof StableBoundedReadError &&
+          (e.failure === "initial-too-large" || e.failure === "grew-too-large")
+        ) {
+          return { success: false, error: "文件过大，单文件不超过 5MB" }
+        }
+        return {
+          success: false,
+          error: e instanceof Error ? e.message : "图片解析失败"
         }
       }
     }

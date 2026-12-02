@@ -89,6 +89,23 @@ describe("design view reconnect", () => {
     expect(vi.mocked(h.api.patch).mock.calls.map((call) => call[1].inputValue)).toEqual(["发送内容", ""])
   })
 
+  it("abandons an unsent start when navigation invalidates its queued origin", async () => {
+    const h = fixture()
+    await h.client.initialize([])
+    const blockedPatch = Promise.withResolvers<DesignSessionSnapshot>()
+    vi.mocked(h.api.patch).mockReturnValueOnce(blockedPatch.promise)
+    const draft = h.client.patch("ds_a", { inputValue: "留在原会话" })
+    let current = true
+    const start = h.client.start({ designSessionId: "ds_a", requestId: "request", kind: "agent",
+      prompt: "留在原会话", clearComposerOnStart: true }, () => current)
+    current = false
+    blockedPatch.resolve(snapshot(2, "留在原会话"))
+    await draft
+    await expect(start).resolves.toBeUndefined()
+    expect(h.api.start).not.toHaveBeenCalled()
+    expect(h.api.patch).toHaveBeenCalledExactlyOnceWith("ds_a", { inputValue: "留在原会话" })
+  })
+
   it("notifies once for an IPC reply matching an event and accepts same-seq full open replies", async () => {
     const h = fixture()
     await h.client.initialize([])

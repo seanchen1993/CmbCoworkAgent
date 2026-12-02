@@ -276,6 +276,8 @@ import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
   AttachmentGrantParseRequest,
+  ParsedInlineImage,
+  SelectedImageGrantParseRequest,
   WorkspaceChatImageRequest, ChatImageOwnerRequest, ChatImageStatusRequest, ChatImageSubmissionStatus,
   DraftAttachmentImage, DraftChatImageRequest
 } from "../shared/file-attachment"
@@ -1885,6 +1887,11 @@ interface CustomAPI {
     parseSelected: (request: AttachmentGrantParseRequest) => Promise<{
       success: boolean
       attachment?: ParsedAttachment
+      error?: string
+    }>
+    parseSelectedImage: (request: SelectedImageGrantParseRequest) => Promise<{
+      success: boolean
+      image?: ParsedInlineImage
       error?: string
     }>
     parseBytes: (request: AttachmentBytesParseRequest) => Promise<{

@@ -11,6 +11,7 @@ import {
   Plus
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { findDesignCatalogModel } from "../../../../shared/design-model-selection"
 import { S } from "./styles"
 import type { DesignApprovalDecision, DesignApprovalRequest, ModelOption } from "./types"
 
@@ -304,9 +305,9 @@ export function ModelSelector({
   onAdd: () => void
 }) {
   const [open, setOpen] = React.useState(false)
-  const selected = models.find((model) => model.id === selectedId) ?? null
+  const selected = findDesignCatalogModel(models, selectedId)
   const selectedLabel = selected
-    ? selected.name || selected.model
+    ? `${selected.name || selected.model}${selected.inputModalities?.includes("image") ? "（支持图片）" : ""}`
     : selectedId
       ? "模型不可用"
       : "选择模型"
@@ -351,8 +352,8 @@ export function ModelSelector({
         <div className="max-h-56 space-y-0.5 overflow-y-auto">
           {models.length > 0 ? (
             models.map((model) => {
-              const active = selectedId === model.id
-              const available = model.available !== false
+              const active = selected === model
+              const available = model.selectable ?? model.available !== false
               return (
                 <button
                   key={model.id}
@@ -373,6 +374,7 @@ export function ModelSelector({
                   <Key className="size-3.5 shrink-0" />
                   <span className="min-w-0 flex-1 truncate">
                     {model.name || model.model}
+                    {model.inputModalities?.includes("image") ? "（支持图片）" : ""}
                     {!available ? "（未配置密钥）" : ""}
                   </span>
                   {active && <Check className="size-3.5 shrink-0" />}

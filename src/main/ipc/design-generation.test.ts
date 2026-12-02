@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { AIMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DesignRunDependencies } from "../services/design/run-manager"
 import type {
@@ -10,7 +10,7 @@ import type {
   DesignSessionSnapshot,
   TabState
 } from "../../shared/managed-design-session"
-import type { createAgentRuntime } from "../agent/runtime"
+import { getModelInstance, type createAgentRuntime } from "../agent/runtime"
 import { LocalSandbox } from "../agent/local-sandbox"
 import { DesignPatchScopeError } from "../services/design/patch-context"
 import { DesignPatchLayoutScopeError, type PatchExecutorOptions } from "../services/design/patch-executor"
@@ -20,6 +20,8 @@ import {
 } from "../services/design/generation-prompt"
 
 type RuntimeOptions = Parameters<typeof createAgentRuntime>[0]
+const referenceImageData = "UklGRhIAAABXRUJQVlA4TAUAAAAvAAAAAAA="
+const modelConfig = { id: "test", name: "自定义测试模型", model: "test", apiKey: "test", baseUrl: "http://mock.invalid/v1", maxOutputTokens: 4096 }
 const mocks = vi.hoisted(() => ({
   root: "",
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -47,20 +49,28 @@ vi.mock("electron-store", () => ({
     }
   }
 }))
-vi.mock("../storage", () => ({
+vi.mock("../storage", async (original) => ({
+  ...(await original<typeof import("../storage")>()),
   getOpenworkDir: () => mocks.root,
   deleteThreadCheckpoint: vi.fn(),
   getCustomModelConfigs: () => [{ id: "test", apiKey: "test" }]
 }))
-vi.mock("../db", () => ({ getDb: vi.fn() }))
-vi.mock("../agent/runtime", () => ({
-  createAgentRuntime: mocks.runtime,
-  closeCheckpointer: vi.fn(),
-  getModelInstance: () => ({}),
-  createRetryingFetch: vi.fn()
-}))
+vi.mock("../db", async (original) => ({ ...(await original<typeof import("../db")>()), getDb: vi.fn() }))
+vi.mock("../agent/runtime", async (original) => {
+  const actual = await original<typeof import("../agent/runtime")>()
+  return {
+    createAgentRuntime: mocks.runtime,
+    closeCheckpointer: vi.fn(),
+    getModelInstance: (...args: Parameters<typeof actual.getModelInstance>) =>
+      args[0].id === modelConfig.id ? actual.getModelInstance(...args) : {},
+    createRetryingFetch: actual.createRetryingFetch
+  }
+})
 vi.mock("../services/design/model-config", () => ({
-  getDesignModelConfig: () => ({ model: "test", apiKey: "test", baseUrl: "http://mock.invalid/v1" })
+  getDesignModelConfig: (modelId?: string) => ({ ...modelConfig,
+    ref: modelId === "custom:vision-alias" ? "custom:vision-id" : modelId,
+    inputModalities: modelId === "custom:vision-alias" ? ["text", "image"] : ["text"]
+  })
 }))
 vi.mock("../agent/approval-decision-broker", () => ({
   approvalDecisionBroker: { subscribePending: vi.fn(), subscribeRemoved: vi.fn() }
@@ -131,6 +141,7 @@ beforeEach(() => {
   registerDesignHandlers()
 })
 afterEach(() => {
+  vi.unstubAllGlobals()
   for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -180,6 +191,150 @@ async function executeRealPatch(options: PatchExecutorOptions) {
   )
   return actual.executeDesignPatch(options)
 }
+
+function captureModelRequests() {
+  const bodies: Array<{
+    max_tokens?: number
+    max_completion_tokens?: number
+    messages: Array<{ role: string; content: unknown }>
+  }> = []
+  vi.stubGlobal("fetch", vi.fn(async (_input, init?: RequestInit) => {
+    const body: (typeof bodies)[number] = JSON.parse(String(init?.body))
+    bodies.push(body)
+    for (const { content } of body.messages) {
+      if (!Array.isArray(content) || !content.some((block) => block.type === "image_url")) continue
+      if (content[0]?.type !== "text" || !content[0]?.text ||
+        content.some((block) => block.type === "image_url" && "detail" in block.image_url) ||
+        (body.max_completion_tokens ?? body.max_tokens) !== modelConfig.maxOutputTokens) {
+        return Response.json({ error: { message: "Unsupported vision request shape" } }, { status: 400 })
+      }
+    }
+    const chunk = { id: "test", object: "chat.completion.chunk", model: "test", created: 1,
+      choices: [{ index: 0, delta: { role: "assistant", content: baseline.replace("原页面", "测试".repeat(1400)) }, finish_reason: "stop" }]
+    }
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" }
+    })
+  }))
+  const images = () => (bodies.at(-1)?.messages ?? []).flatMap((message) =>
+    Array.isArray(message.content) ? message.content.filter((block) => block.type === "image_url") : []
+  )
+  return { bodies, images }
+}
+
+async function sendAgentFixture(options: RuntimeOptions, checkpoint: BaseMessage[], allowImages: boolean) {
+  const middleware = options.mainMiddleware?.find((entry) => entry.name === "designReferenceImage")
+  if (!middleware?.wrapModelCall) throw new Error("Missing screenshot middleware")
+  const client = getModelInstance({ ...modelConfig, inputModalities: allowImages ? ["text", "image"] : ["text"] }, undefined, 1)
+  await middleware.wrapModelCall({
+    model: client,
+    messages: checkpoint,
+    systemPrompt: "",
+    systemMessage: new SystemMessage(""),
+    tools: [],
+    state: { messages: checkpoint },
+    runtime: { writer: vi.fn(), interrupt: vi.fn(), signal: new AbortController().signal }
+  }, async ({ messages }) => {
+    for await (const chunk of await client.stream(messages)) expect(chunk).toBeDefined()
+    return new AIMessage("")
+  })
+}
+
+describe("design screenshot delivery", () => {
+  it("identifies the selected endpoint after an upstream 400 without retrying or disclosing the response", async () => {
+    const fetch = vi.fn(async () => Response.json({
+      error: { type: "invalid_request_error", message: `invalid param, echoed image: ${referenceImageData}` }
+    }, { status: 400 }))
+    vi.stubGlobal("fetch", fetch)
+
+    const events = await run({ kind: "image", imageData: referenceImageData, mimeType: "image/webp",
+      prompt: "参照截图", modelId: "custom:vision-alias" }, "")
+
+    const error = events.find((event) => event.type === "error")?.error
+    expect(error).toContain("自定义测试模型（test）")
+    expect(error).toContain("接口拒绝了图片请求（HTTP 400）")
+    expect(error).toContain("点「重试」")
+    expect(error).not.toContain(referenceImageData)
+    expect(error).not.toContain("invalid param")
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it("passes the real direct OpenAI image gate only for an image-capable model", async () => {
+    const { bodies, images } = captureModelRequests()
+    const request = { kind: "image" as const, imageData: referenceImageData, mimeType: "image/webp", prompt: "参照截图" }
+    expect(() => mocks.deps!.validateRequest!({ ...request, requestId: "image", designSessionId: "ds_iteration", modelId: "custom:text" }))
+      .toThrow("当前模型不支持图片输入")
+    const rejected = await run({ ...request, modelId: "custom:text" }, "")
+    expect(rejected).toContainEqual(expect.objectContaining({ type: "error", error: expect.stringContaining("当前模型不支持图片输入") }))
+    expect(bodies).toHaveLength(0)
+
+    const accepted = await run({ ...request, modelId: "custom:vision-alias" }, "")
+    expect(accepted).toContainEqual(expect.objectContaining({ type: "done" }))
+    expect(bodies).toHaveLength(1)
+    expect(images()).toEqual([{ type: "image_url", image_url: {
+      url: `data:image/webp;base64,${referenceImageData}`
+    } }])
+    const abort = vi.spyOn(AbortController.prototype, "abort")
+    try {
+      mocks.handlers.get("design:cancel")!(undefined, "iteration-run")
+      expect(abort).not.toHaveBeenCalled()
+    } finally {
+      abort.mockRestore()
+    }
+  })
+
+  it("sends only the current agent screenshot and keeps checkpoint messages text-only", async () => {
+    const { bodies, images } = captureModelRequests()
+    const oldImage = { type: "image_url", image_url: { url: "data:image/png;base64,b2xk" } }
+    const history: BaseMessage[] = [new HumanMessage([oldImage]), new HumanMessage([
+      { type: "text", text: "保留旧要求" }, oldImage
+    ])]
+    onTurn = async (turn) => {
+      expect(turn.options.modelId).toBe("custom:vision-id")
+      const current = new HumanMessage(turn.message)
+      for (const checkpoint of [[...history, current], [current]]) {
+        await sendAgentFixture(turn.options, checkpoint, true)
+        expect(images()).toHaveLength(1)
+        expect(images()[0].image_url.url).toMatch(/^data:image\/webp;base64,/)
+      }
+      expect(bodies[0].messages).toContainEqual(expect.objectContaining({ content: "[历史参考截图已省略]" }))
+      expect(bodies[0].messages).toContainEqual(expect.objectContaining({ content: "保留旧要求" }))
+      expect(history[0].content).toEqual([oldImage])
+      expect(typeof current.content).toBe("string")
+      history.push(current)
+      await edit(turn, "原页面", "新页面")
+    }
+    for (let turn = 0; turn < 4; turn++) {
+      const result = await run({ modelId: "custom:vision-alias", imageData: referenceImageData, mimeType: "image/webp" })
+      expect(result).toContainEqual(expect.objectContaining({ type: "done" }))
+    }
+    onTurn = async (turn) => {
+      expect(turn.options.modelId).toBe("custom:text")
+      await sendAgentFixture(turn.options, [...history, new HumanMessage(turn.message)], false)
+      expect(images()).toHaveLength(0)
+      await edit(turn, "原页面", "仅修改文字")
+    }
+    expect(await run({ modelId: "custom:text" })).toContainEqual(expect.objectContaining({ type: "done" }))
+  })
+
+  it("keeps the current screenshot in fresh artifact recovery but omits it for browser validation repair", async () => {
+    const { images } = captureModelRequests()
+    mocks.validate.mockResolvedValueOnce({ ok: false, issues: [{ type: "interaction", message: "测试按钮需要修复" }] })
+    const imageCounts: number[] = []
+    onTurn = async (turn) => {
+      await sendAgentFixture(turn.options, [new HumanMessage(turn.message)], true)
+      imageCounts.push(images().length)
+      if (turn.options.threadId.endsWith("_artifact_recovery_1")) await edit(turn, "原页面", "恢复页面")
+      if (turn.options.threadId.endsWith("_repair_1")) await edit(turn, "恢复页面", "已修复页面")
+    }
+    const result = await run({ modelId: "custom:vision-alias", imageData: referenceImageData, mimeType: "image/webp" })
+    expect(result).toContainEqual(expect.objectContaining({ type: "done", html: expect.stringContaining("已修复页面") }))
+    expect(imageCounts.slice(0, -1).every((count) => count === 1)).toBe(true)
+    expect(turns.some(({ options }) => options.threadId.includes("_artifact_recovery_"))).toBe(true)
+    expect(turns.at(-1)?.options.threadId).toMatch(/_repair_\d+$/)
+    expect(imageCounts.at(-1)).toBe(0)
+  })
+})
 
 describe("existing page generation", () => {
   it("shows the model's candidate summary before local patch validation", async () => {

@@ -194,6 +194,8 @@ import type {
   AttachmentBytesParseRequest,
   AttachmentFileSelectionResult,
   AttachmentGrantParseRequest,
+  ParsedInlineImage,
+  SelectedImageGrantParseRequest,
   WorkspaceChatImageRequest, ChatImageOwnerRequest, ChatImageStatusRequest, ChatImageSubmissionStatus,
   DraftAttachmentImage, DraftChatImageRequest
 } from "../shared/file-attachment"
@@ -2358,6 +2360,15 @@ const api = {
       error?: string
     }> => {
       return ipcRenderer.invoke("file:parseSelected", request)
+    },
+    parseSelectedImage: (
+      request: SelectedImageGrantParseRequest
+    ): Promise<{
+      success: boolean
+      image?: ParsedInlineImage
+      error?: string
+    }> => {
+      return ipcRenderer.invoke("file:parseSelectedImage", request)
     },
     parseBytes: (
       request: AttachmentBytesParseRequest

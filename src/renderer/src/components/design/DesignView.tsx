@@ -76,7 +76,12 @@ import { MessageBubble } from "./MessageBubble"
 import { QuestionsPanel } from "./QuestionsPanel"
 import { S } from "./styles"
 import { getDesignSessionClient } from "./session-client"
-import { normalizeDesignModelId } from "../../../../shared/design-model-selection"
+import {
+  DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR,
+  findDesignCatalogModel,
+  normalizeDesignModelId
+} from "../../../../shared/design-model-selection"
+import { isChatImagePath } from "../../../../shared/file-attachment"
 import {
   buildNewDesignPrompt,
   shouldSkipDesignQuestions,
@@ -525,6 +530,12 @@ type PendingArtifactSave = {
   metadata?: Partial<DesignArtifactMetadata>
 }
 
+type DesignRunOrigin = {
+  sessionId: string
+  isCurrent: () => boolean
+  composerRequest?: Pick<DesignRunRequest, "requestId" | "submittedUserMessage">
+}
+
 function flushPendingArtifactSave(
   pendingSave: PendingArtifactSave | null,
   updateTs: (
@@ -874,6 +885,7 @@ function getAnchoredElementSummary(anchor: DesignElementAnchor | undefined): str
 
 // File attachment limits — mirrors ChatContainer
 const DESIGN_MAX_ATTACHMENTS_DISPLAY = 3
+const DESIGN_MAX_TOTAL_ATTACHMENT_CHARS = 24_000
 
 // Last-used model persistence
 const DESIGN_LAST_MODEL_KEY = "design_last_model_id"
@@ -1254,7 +1266,7 @@ export function DesignView({
   const requirementDesignPending =
     pendingProductNavigation?.target === "design" && pendingProductNavigation.entries.length > 0
   const [sessionIndex, setSessionIndex] = useState<SessionMeta[]>(() => loadIndex())
-  const [currentSessionId, setCurrentSessionId] = useState<string | null>(
+  const [currentSessionId, setSessionId] = useState<string | null>(
     () =>
       initialMarketCreate || initialScreen === "gallery" || requirementDesignPending
         ? null
@@ -1394,7 +1406,28 @@ export function DesignView({
   const activeTabIdRef = useRef(activeTabId)
   const tabStatesRef = useRef(tabStates)
   const currentSessionIdRef = useRef<string | null>(currentSessionId)
-  const fileInputRef = useRef<HTMLInputElement>(null) // images only (screenshot / 📷)
+  const sessionEpochRef = useRef(0)
+  const attachmentOpIdRef = useRef(0)
+  const attachmentLoadingRef = useRef(false)
+  const [attachmentLoading, setAttachmentLoading] = useState(false)
+  const composerRevisionRef = useRef(0)
+  const pendingSendRef = useRef<{ sessionId: string; requestId: string; inputValue: string } | null>(null)
+  const setCurrentSessionId = useCallback((id: string | null) => {
+    if (currentSessionIdRef.current === id) return
+    currentSessionIdRef.current = id
+    sessionEpochRef.current++
+    attachmentOpIdRef.current++
+    attachmentLoadingRef.current = false
+    pendingSendRef.current = null
+    setAttachmentLoading(false)
+    setSessionId(id)
+  }, [])
+  useLayoutEffect(() => () => {
+    sessionEpochRef.current++
+    attachmentOpIdRef.current++
+    attachmentLoadingRef.current = false
+    pendingSendRef.current = null
+  }, [])
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const messageListRef = useRef<HTMLDivElement>(null)
   const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
@@ -1587,6 +1620,8 @@ export function DesignView({
     (tabId: string, patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>), meta?: Partial<SessionMeta>, render = true) => {
       const current = tabStatesRef.current[tabId] ?? makeTabState()
       const updates = typeof patch === "function" ? patch(current) : patch
+      if ((["inputValue", "attachedImage", "attachedFiles", "codeContext", "selectedSkill", "selectedModelId"] as const)
+        .some((key) => key in updates && updates[key] !== current[key])) composerRevisionRef.current++
       const next = { ...tabStatesRef.current, [tabId]: { ...current, ...updates } }
       tabStatesRef.current = next
       if (render) setTabStates(next)
@@ -1825,7 +1860,7 @@ export function DesignView({
     setCreationPageOpen(true)
     if (pending.systemLocalId) setCreateDesignSystemId(pending.systemLocalId)
     refreshMarketAssets()
-  }, [designMarketCreateNonce, refreshMarketAssets])
+  }, [designMarketCreateNonce, refreshMarketAssets, setCurrentSessionId])
 
   const loadDesignModels = useCallback(async (): Promise<ModelOption[]> => {
     const models = await window.api.models.list()
@@ -1833,7 +1868,9 @@ export function DesignView({
       id: model.id,
       name: model.name,
       model: model.model,
-      available: model.available
+      available: model.available,
+      selectable: model.selectable,
+      inputModalities: model.inputModalities
     }))
     setAvailableModels(options)
     return options
@@ -1844,6 +1881,7 @@ export function DesignView({
     void loadDesignModels()
     void loadModels()
     void loadProviders()
+    return window.api.models.onChanged?.(() => void loadDesignModels())
   }, [loadDesignModels, loadModels, loadProviders])
 
   // ── Fetch available skills on mount ───────────────────────
@@ -1915,12 +1953,6 @@ export function DesignView({
     })
     return () => window.cancelAnimationFrame(frameId)
   }, [ts.messages, ts.generationState])
-  // currentSessionId ref — needed inside startGeneration (which is a stable useCallback)
-  // to produce a stable artifact ID without capturing a stale closure value.
-  useEffect(() => {
-    currentSessionIdRef.current = currentSessionId
-  }, [currentSessionId])
-
   useEffect(() => {
     let disposed = false
     const client = getDesignSessionClient()
@@ -2001,9 +2033,13 @@ export function DesignView({
           state.appliedPatch = previous.appliedPatch
         }
       }
-      if (previous.inputValue) state.inputValue = previous.inputValue
+      const submission = pendingSendRef.current
+      const composerCleared = submission?.sessionId === id &&
+        previous.inputValue === submission.inputValue && !snapshot.state.inputValue &&
+        snapshot.state.messages.some((message) => message.id === submission.requestId)
+      if (previous.inputValue && !composerCleared) state.inputValue = previous.inputValue
       if (!initial) {
-        if (!["error", "cancelled", "interrupted"].includes(state.generationState))
+        if (!composerCleared && !["error", "cancelled", "interrupted"].includes(state.generationState))
           state.inputValue = previous.inputValue
         state.zoom = previous.zoom
         state.activeMode = previous.activeMode
@@ -2120,7 +2156,6 @@ export function DesignView({
       setTabStates(session.tabStates)
       setCurrentSessionId(id)
       setSessionOpening(true)
-      currentSessionIdRef.current = id
       localStorage.setItem(SESSION_LAST_KEY, id)
       const meta: SessionMeta = {
         id,
@@ -2145,7 +2180,7 @@ export function DesignView({
         .catch((error) => showToast(`创建设计失败：${String(error)}`))
       return id
     },
-    [designSystems, workspacePath, showToast, flushArtifactEdits]
+    [designSystems, workspacePath, showToast, flushArtifactEdits, setCurrentSessionId]
   )
 
   const ensureWorkspaceSelected = useCallback(
@@ -2175,21 +2210,22 @@ export function DesignView({
     async (options: {
       codeContext: Array<{ filename: string; content: string }> | null
       attachedFiles: FileAttachment[] | null
-    }): Promise<DesignContextSyncResult> => {
-      if (!workspacePath || !currentSessionIdRef.current) return {}
+    }, originSessionId: string, isCurrent: () => boolean): Promise<DesignContextSyncResult> => {
+      if (!workspacePath || !isCurrent()) return {}
 
       const result: DesignContextSyncResult = {}
 
       if (options.attachedFiles && options.attachedFiles.length > 0) {
         const synced = await window.api.design.syncContextFiles({
           workspacePath,
-          designSessionId: currentSessionIdRef.current,
+          designSessionId: originSessionId,
           kind: "attachments",
           files: options.attachedFiles.map((file) => ({
             filename: file.filename,
             sourcePath: file.filePath
           }))
         })
+        if (!isCurrent()) return {}
         if (!synced.success) {
           throw new Error(synced.error || "同步附件到工作目录失败")
         }
@@ -2200,7 +2236,7 @@ export function DesignView({
       if (options.codeContext && options.codeContext.length > 0) {
         const synced = await window.api.design.syncContextFiles({
           workspacePath,
-          designSessionId: currentSessionIdRef.current,
+          designSessionId: originSessionId,
           kind: "code",
           files: options.codeContext.map((file) => ({
             filename: getPathName(file.filename) || file.filename,
@@ -2208,6 +2244,7 @@ export function DesignView({
             content: file.content
           }))
         })
+        if (!isCurrent()) return {}
         if (!synced.success) {
           throw new Error(synced.error || "同步代码上下文到工作目录失败")
         }
@@ -2369,7 +2406,6 @@ export function DesignView({
           workspacePath: importWorkspace
         })
         if (currentSessionIdRef.current === sessionAtStart) {
-          currentSessionIdRef.current = options.sessionId
           setCurrentSessionId(options.sessionId)
           localStorage.setItem(SESSION_LAST_KEY, options.sessionId)
         }
@@ -2389,13 +2425,12 @@ export function DesignView({
       }
       setSessionIndex(getDesignSessionClient().list())
     },
-    [designSystems, workspacePath]
+    [designSystems, workspacePath, setCurrentSessionId]
   )
 
   const applyServerImportedSnapshot = useCallback((snapshot: DesignSessionSnapshot) => {
     const client = getDesignSessionClient()
     client.ingest(snapshot)
-    currentSessionIdRef.current = snapshot.id
     setCurrentSessionId(snapshot.id)
     try {
       localStorage.setItem(SESSION_LAST_KEY, snapshot.id)
@@ -2409,7 +2444,7 @@ export function DesignView({
     setTabStates(tabStatesRef.current)
     setSessionIndex(client.list())
     setCreationPageOpen(false)
-  }, [])
+  }, [setCurrentSessionId])
 
   const finalizePackageCommit = useCallback(
     async (
@@ -2749,7 +2784,6 @@ export function DesignView({
           if (currentSessionIdRef.current !== expectedSession) return { success: true }
           tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: state }
           setTabStates(tabStatesRef.current)
-          currentSessionIdRef.current = id
           setSessionOpening(true)
           setCurrentSessionId(id)
           localStorage.setItem(SESSION_LAST_KEY, id)
@@ -2787,7 +2821,8 @@ export function DesignView({
       createDesignSystemId,
       designSystems,
       applyImportedDesign,
-      setRequirementEntry
+      setRequirementEntry,
+      setCurrentSessionId
     ]
   )
 
@@ -2808,12 +2843,11 @@ export function DesignView({
       const session = loadSessionById(id)
       tabStatesRef.current = session.tabStates
       setTabStates(session.tabStates)
-      currentSessionIdRef.current = id
       setCurrentSessionId(id)
       localStorage.setItem(SESSION_LAST_KEY, id)
       return true
     },
-    [flushArtifactEdits, flushBeforeNavigation]
+    [flushArtifactEdits, flushBeforeNavigation, setCurrentSessionId]
   )
 
   // 消费需求详情页传入的数据：首次创建会话，后续打开已有会话。
@@ -2830,12 +2864,11 @@ export function DesignView({
     const id = currentSessionIdRef.current
     if (!(await flushBeforeNavigation()) || currentSessionIdRef.current !== id) return
     flushArtifactEdits()
-    currentSessionIdRef.current = null
     setCurrentSessionId(null)
     setSessionOpening(false)
     localStorage.removeItem(SESSION_LAST_KEY)
     setSessionIndex(getDesignSessionClient().list())
-  }, [flushArtifactEdits, flushBeforeNavigation])
+  }, [flushArtifactEdits, flushBeforeNavigation, setCurrentSessionId])
 
   const deleteSession = useCallback(
     (id: string) => {
@@ -3223,38 +3256,55 @@ export function DesignView({
 
   // ── Generate Design ───────────────────────────────────────
 
+  const captureRunOrigin = useCallback((): DesignRunOrigin | undefined => {
+    const sessionId = currentSessionIdRef.current
+    const epoch = sessionEpochRef.current
+    if (!sessionId) return undefined
+    return { sessionId, isCurrent: () => sessionEpochRef.current === epoch }
+  }, [])
+
+  const flushRunEditors = useCallback(async (isCurrent: () => boolean): Promise<boolean> => {
+    let editing = "编辑"
+    try {
+      await directEditor.flush()
+      if (!isCurrent()) return false
+      editing = "微调"
+      await tweakEditor.flush()
+      return isCurrent()
+    } catch (error) {
+      if (isCurrent()) showToast(`${editing}尚未保存：${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+  }, [directEditor.flush, tweakEditor.flush, showToast])
+
   const startManagedRun = useCallback(
-    async (request: Omit<DesignRunRequest, "requestId" | "designSessionId">) => {
-      const id = currentSessionIdRef.current
-      if (!id) return
-      try { await directEditor.flush() } catch (error) { showToast(`编辑尚未保存：${String(error)}`); return }
-      try { await tweakEditor.flush() } catch (error) { showToast(`微调尚未保存：${error instanceof Error ? error.message : String(error)}`); return }
-      const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
-      tabStatesRef.current = {
-        [SINGLE_DESIGN_TAB_ID]: {
-          ...state,
-          generationState: request.kind === "questions" ? "asking" : "generating"
-        }
+    async (request: Omit<DesignRunRequest, "requestId" | "designSessionId">, origin: DesignRunOrigin) => {
+      if (!origin.isCurrent()) return
+      if (attachmentLoadingRef.current) {
+        showToast("正在读取附件，请稍候再发送")
+        return
       }
-      setTabStates(tabStatesRef.current)
-      void getDesignSessionClient()
-        .start({ ...request, requestId: uuid(), designSessionId: id })
-        .catch((error) => {
-          showToast(`启动设计失败：${error instanceof Error ? error.message : String(error)}`)
-          if (currentSessionIdRef.current === id) {
-            const latest = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
-            tabStatesRef.current = {
-              [SINGLE_DESIGN_TAB_ID]: { ...latest, generationState: "error" }
-            }
-            setTabStates(tabStatesRef.current)
-          }
-        })
+      if (!origin.composerRequest && !(await flushRunEditors(origin.isCurrent))) return
+      if (!origin.isCurrent()) return
+      try {
+        await getDesignSessionClient().start({
+          ...request,
+          requestId: origin.composerRequest?.requestId ?? uuid(),
+          designSessionId: origin.sessionId,
+          ...(origin.composerRequest && {
+            submittedUserMessage: origin.composerRequest.submittedUserMessage,
+            clearComposerOnStart: true
+          })
+        }, () => origin.isCurrent() && !attachmentLoadingRef.current)
+      } catch (error) {
+        if (origin.isCurrent()) showToast(`启动设计失败：${error instanceof Error ? error.message : String(error)}`)
+      }
     },
-    [showToast, tweakEditor.flush, directEditor.flush]
+    [flushRunEditors, showToast]
   )
 
   const startGeneration = useCallback(
-    (
+    async (
       prompt: string,
       _tabId: string,
       isIteration = false,
@@ -3265,219 +3315,167 @@ export function DesignView({
       sourceArtifactPath?: string | null,
       freshAgentThread = false,
       rollbackSnapshot?: DesignIterationRollbackSnapshot | null,
-      patchTargets?: DesignPatchTarget[]
+      patchTargets?: DesignPatchTarget[],
+      origin = captureRunOrigin()
     ) => {
+      if (!origin?.isCurrent()) return
       const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
       const hasFrameTarget = patchTargets?.some((target) => splitFrameNodeId(target.nodeId))
       const local = isIteration && !image && !skill && !state.draftPreview && !state.creationSelection?.template.package && (hasFrameTarget || shouldUseDesignPatch(prompt, !!patchTargets?.length))
       const bridge = activeAssetPreviewRef.current
-      if (bridge) {
-        const runWithBridgeObservations = async () => {
-          let observations: DesignCanvasObservationItem[] = []
-          if (local && patchTargets?.length) {
-            const nodeIds = patchTargets
-              .map((target) => target.nodeId)
-              .filter((id): id is string => Boolean(id))
-            if (nodeIds.length > 0) {
-              const reply = await queryCanvasRpc<{ observations?: DesignCanvasObservationItem[] }>(
-                "__design_query_observations",
-                { nodeIds }
-              )
-              observations = reply?.observations ?? []
-            }
+      let patch: DesignRunRequest["patch"]
+      if (local) {
+        const targets = patchTargets ?? []
+        let observations: DesignCanvasObservationItem[] = []
+        if (bridge) {
+          const nodeIds = targets.map((target) => target.nodeId).filter((id): id is string => Boolean(id))
+          if (nodeIds.length) {
+            const reply = await queryCanvasRpc<{ observations?: DesignCanvasObservationItem[] }>(
+              "__design_query_observations", { nodeIds }
+            )
+            if (!origin.isCurrent()) return
+            observations = reply?.observations ?? []
           }
-          startManagedRun({
-            kind: local ? "patch" : "agent",
-            prompt,
-            isIteration,
-            modelId,
-            cleanUserMsg,
-            patch: local
-              ? {
-                  targets: patchTargets ?? [],
-                  variationId: state.activeVariationId,
-                  artifactRevision: state.artifactRevision ?? 0,
-                  observations,
-                  viewport: viewportSizeRef.current
-                }
-              : undefined,
-            currentHtml: undefined,
-            imageData: image?.base64,
-            mimeType: image?.mimeType,
-            skill,
-            sourceArtifactPath,
-            freshAgentThread,
-            rollback: rollbackSnapshot
+        } else {
+          observations = targets.flatMap((target) => {
+            const scoped = splitFrameNodeId(target.nodeId)
+            const root = iframeRef.current?.contentDocument ?? null
+            const doc = scoped ? previewDocuments(root).find((entry) => entry.frameId === scoped.frameId)?.doc : root
+            const element = doc && [...doc.querySelectorAll<HTMLElement>("[data-design-node]")]
+              .find((candidate) => candidate.dataset.designNode === (scoped?.nodeId ?? target.nodeId))
+            if (!element) return []
+            return [element, element.parentElement].filter((node): node is HTMLElement => !!node?.dataset.designNode).map((node) => {
+              const style = getComputedStyle(node), box = node.getBoundingClientRect()
+              return { nodeId: scoped ? frameNodeId(scoped.frameId, node.dataset.designNode!) : node.dataset.designNode!,
+                box: { width: box.width, height: box.height },
+                computed: Object.fromEntries(["display", "position", "width", "height", "gap", "padding", "margin", "grid-template-columns", "flex-direction", "font-size", "line-height", "color", "background-color"].map((key) => [key, style.getPropertyValue(key)])) }
+            })
           })
         }
-        void runWithBridgeObservations()
-        return
+        patch = {
+          targets,
+          variationId: state.activeVariationId,
+          artifactRevision: state.artifactRevision ?? 0,
+          observations,
+          viewport: bridge ? viewportSizeRef.current : {
+            width: iframeRef.current?.contentWindow?.innerWidth ?? 1440,
+            height: iframeRef.current?.contentWindow?.innerHeight ?? 1000
+          }
+        }
       }
-      const observations = (patchTargets ?? []).flatMap((target) => {
-        const scoped = splitFrameNodeId(target.nodeId)
-        const root = iframeRef.current?.contentDocument ?? null
-        const doc = scoped ? previewDocuments(root).find((entry) => entry.frameId === scoped.frameId)?.doc : root
-        const el = doc && [...doc.querySelectorAll<HTMLElement>("[data-design-node]")].find((n) => n.dataset.designNode === (scoped?.nodeId ?? target.nodeId))
-        if (!el) return []
-        return [el, el.parentElement].filter((n): n is HTMLElement => !!n?.dataset.designNode).map((n) => {
-          const style = getComputedStyle(n), box = n.getBoundingClientRect()
-          return { nodeId: scoped ? frameNodeId(scoped.frameId, n.dataset.designNode!) : n.dataset.designNode!, box: { width: box.width, height: box.height },
-            computed: Object.fromEntries(["display", "position", "width", "height", "gap", "padding", "margin", "grid-template-columns", "flex-direction", "font-size", "line-height", "color", "background-color"].map((key) => [key, style.getPropertyValue(key)])) }
-        })
-      })
-      startManagedRun({
+      return startManagedRun({
         kind: local ? "patch" : "agent",
         prompt,
         isIteration,
         modelId,
         cleanUserMsg,
-        patch: local ? { targets: patchTargets ?? [], variationId: state.activeVariationId,
-          artifactRevision: state.artifactRevision ?? 0,
-          observations,
-          viewport: { width: iframeRef.current?.contentWindow?.innerWidth ?? 1440, height: iframeRef.current?.contentWindow?.innerHeight ?? 1000 } } : undefined,
-        // The manager supplies durable source, including local frame/asset paths.
-        currentHtml: undefined,
+        patch,
         imageData: image?.base64,
         mimeType: image?.mimeType,
         skill,
         sourceArtifactPath,
         freshAgentThread,
         rollback: rollbackSnapshot
-      })
+      }, origin)
     },
-    [startManagedRun, queryCanvasRpc]
+    [startManagedRun, queryCanvasRpc, captureRunOrigin]
   )
 
-  const startAskQuestions = useCallback(
-    (prompt: string, _tabId: string, modelId?: string, _designSystemId?: string | null) => {
-      void _designSystemId
-      startManagedRun({ kind: "questions", prompt, modelId })
-    },
-    [startManagedRun]
-  )
-
-  const startGenerationFromImage = useCallback(
-    (
-      prompt: string,
-      imageData: string,
-      mimeType: string,
-      _tabId: string,
-      modelId?: string,
-      _designSystemId?: string | null
-    ) => {
-      void _designSystemId
-      startManagedRun({
-        kind: "image",
-        prompt,
-        imageData,
-        mimeType,
-        modelId,
-        cleanUserMsg: prompt || "截图设计"
-      })
-    },
-    [startManagedRun]
-  )
-
-  // ── Handle file input selection (screenshot upload) ───────
-  const handleFileSelect = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const file = e.target.files?.[0]
-      if (!file) return
-      console.log(
-        `[Design:Image] File selected — name="${file.name}" size=${file.size} type="${file.type}"`
-      )
-      const reader = new FileReader()
-      reader.onload = (ev) => {
-        const dataUrl = ev.target?.result as string
-        const comma = dataUrl.indexOf(",")
-        const header = dataUrl.slice(0, comma)
-        const base64 = dataUrl.slice(comma + 1)
-        const mimeType = header.match(/data:([^;]+)/)?.[1] ?? "image/png"
-        console.log(
-          `[Design:Image] File read as base64 — mimeType="${mimeType}" base64Len=${base64.length}`
-        )
-        updateTs(activeTabId, { attachedImage: { base64, mimeType, previewUrl: dataUrl } })
-      }
-      reader.onerror = (err) => {
-        console.error("[Design:Image] FileReader error:", err)
-      }
-      reader.readAsDataURL(file)
-      // Reset so the same file can be re-selected
-      e.target.value = ""
-    },
-    [activeTabId, updateTs]
-  )
-
-  // ── File attachment constants (same as ChatContainer) ─────
-  const DESIGN_MAX_ATTACHMENTS = 3
-  const DESIGN_MAX_TOTAL_CHARS = 24_000
-
-  const [attachmentLoading, setAttachmentLoading] = useState(false)
-
-  // ── Document attachment — mirrors ChatContainer: uses Electron dialog → file paths ──
-  // This avoids the webUtils.getPathForFile reliability issue.
   const handleDocAttach = useCallback(async () => {
-    const result = await window.api.file.select()
-    if (result.canceled || result.files.length === 0) return
-
+    const sessionId = currentSessionIdRef.current
+    if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
+    const opId = ++attachmentOpIdRef.current
+    const isCurrent = () => attachmentOpIdRef.current === opId && currentSessionIdRef.current === sessionId
+    attachmentLoadingRef.current = true
     setAttachmentLoading(true)
     try {
-      const currentFiles = tabStates[activeTabId]?.attachedFiles ?? []
-      const currentChars = currentFiles.reduce((s, a) => s + a.content.length, 0)
-      let remaining = DESIGN_MAX_TOTAL_CHARS - currentChars
-      let count = currentFiles.length
+      const result = await window.api.file.select()
+      if (!isCurrent() || result.canceled) return
+      const addedFiles: FileAttachment[] = []
+      let attachedImage: NonNullable<TabState["attachedImage"]> | undefined
+      let selectedImage = false
+      const notices = new Set<string>()
+      if (result.error) notices.add(result.error)
 
       for (const file of result.files) {
-        if (count >= DESIGN_MAX_ATTACHMENTS) {
-          showToast(`最多只能添加 ${DESIGN_MAX_ATTACHMENTS} 个附件`)
-          break
-        }
-        if (remaining <= 0) {
-          showToast(`附件总内容已达上限（${DESIGN_MAX_TOTAL_CHARS.toLocaleString()} 字符）`)
-          break
-        }
         try {
-          const res = await window.api.file.parseSelected({
-            filePath: file.filePath,
-            grant: file.grant,
-            maxLength: remaining
-          })
+          if (isChatImagePath(file.filePath)) {
+            if (selectedImage) {
+              notices.add("每次只能附加一张参考图，已跳过其余图片")
+              continue
+            }
+            selectedImage = true
+            const res = await window.api.file.parseSelectedImage({ filePath: file.filePath, grant: file.grant })
+            if (!isCurrent()) return
+            if (res.success && res.image) {
+              const { base64, mimeType, previewUrl } = res.image
+              attachedImage = { base64, mimeType, previewUrl }
+              notices.add(`已附加：${res.image.filename}`)
+            } else {
+              notices.add(res.error ?? "图片解析失败")
+            }
+            continue
+          }
+
+          const currentFiles = [...(tabStatesRef.current[activeTabId]?.attachedFiles ?? []), ...addedFiles]
+          const remaining = DESIGN_MAX_TOTAL_ATTACHMENT_CHARS -
+            currentFiles.reduce((total, attachment) => total + attachment.content.length, 0)
+          if (currentFiles.length >= DESIGN_MAX_ATTACHMENTS_DISPLAY) {
+            notices.add(`最多只能添加 ${DESIGN_MAX_ATTACHMENTS_DISPLAY} 个文档附件`)
+            continue
+          }
+          if (remaining <= 0) {
+            notices.add(`附件总内容已达上限（${DESIGN_MAX_TOTAL_ATTACHMENT_CHARS.toLocaleString()} 字符）`)
+            continue
+          }
+          const res = await window.api.file.parseSelected({ filePath: file.filePath, grant: file.grant, maxLength: remaining })
+          if (!isCurrent()) return
           if (res.success && res.attachment) {
             if (!res.attachment.content.trim()) {
-              showToast(`"${res.attachment.filename}" 内容为空`)
+              notices.add(`"${res.attachment.filename}" 内容为空`)
             } else {
-              updateTs(activeTabId, (prev) => ({
-                attachedFiles: [...(prev.attachedFiles ?? []), res.attachment!]
-              }))
-              showToast(`已附加：${res.attachment.filename}`)
-              remaining -= res.attachment.content.length
-              count++
+              addedFiles.push(res.attachment)
+              notices.add(`已附加：${res.attachment.filename}`)
             }
           } else {
-            showToast(res.error ?? "文件解析失败")
+            notices.add(res.error ?? "文件解析失败")
           }
-        } catch (err) {
-          showToast(`解析失败：${err instanceof Error ? err.message : file.filePath}`)
+        } catch (error) {
+          if (!isCurrent()) return
+          notices.add(`解析失败：${error instanceof Error ? error.message : file.filePath}`)
         }
       }
-    } finally {
-      setAttachmentLoading(false)
-    }
-  }, [activeTabId, tabStates, updateTs, showToast])
-
-  // ── Retry last failed generation ─────────────────────────
-  const handleRetry = useCallback(async () => {
-    const id = currentSessionIdRef.current
-    if (!id) return
-    try {
-      await directEditor.flush()
-      await tweakEditor.flush()
-      if (currentSessionIdRef.current !== id) return
-      await getDesignSessionClient().retry(id, uuid())
+      if (attachedImage || addedFiles.length) {
+        updateTs(activeTabId, (prev) => ({
+          ...(attachedImage && { attachedImage }),
+          ...(addedFiles.length && { attachedFiles: [...(prev.attachedFiles ?? []), ...addedFiles] })
+        }))
+      }
+      if (notices.size) showToast([...notices].join("；"))
     } catch (error) {
-      showToast(`恢复生成失败：${String(error)}`)
+      if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
+    } finally {
+      if (isCurrent()) {
+        attachmentLoadingRef.current = false
+        setAttachmentLoading(false)
+      }
     }
-  }, [showToast, directEditor.flush, tweakEditor.flush])
+  }, [activeTabId, updateTs, showToast])
+
+  const handleRetry = useCallback(async () => {
+    const origin = captureRunOrigin()
+    if (!origin || pendingSendRef.current) return
+    if (attachmentLoadingRef.current) {
+      showToast("正在读取附件，请稍候再重试")
+      return
+    }
+    try {
+      if (!(await flushRunEditors(origin.isCurrent))) return
+      await getDesignSessionClient().retry(origin.sessionId, uuid())
+    } catch (error) {
+      if (origin.isCurrent()) showToast(`恢复生成失败：${String(error)}`)
+    }
+  }, [captureRunOrigin, flushRunEditors, showToast])
 
   // ── Build comment prompt helper ───────────────────────────
   // Returns both the instruction prompt (no HTML — main process injects via htmlStore)
@@ -4225,9 +4223,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   // ── Send message ──────────────────────────────────────────
 
   const handleSend = useCallback(async () => {
+    const origin = captureRunOrigin()
+    if (!origin || pendingSendRef.current) return
+    if (attachmentLoadingRef.current) {
+      showToast("正在读取附件，请稍候再发送")
+      return
+    }
     const draft = tabStatesRef.current[activeTabId]
     const attachedImage = draft?.attachedImage ?? null
-    const selectedModelId = draft?.selectedModelId ?? undefined
+    const selectedModelId = normalizeDesignModelId(draft?.selectedModelId) ?? undefined
     const selectedSkill = draft?.selectedSkill ?? null
     const codeContext = draft?.codeContext ?? null
     const attachedFiles = draft?.attachedFiles ?? null
@@ -4237,274 +4241,220 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const state = draft?.generationState ?? "idle"
     if (state === "asking" || state === "generating") return
 
-    const workspaceRequirementReason = getWorkspaceRequirementReason({
-      selectedSkill,
-      codeContext,
-      prompt
-    })
+    const selectedModel = selectedModelId
+      ? findDesignCatalogModel(availableModels, selectedModelId)
+      : availableModels.find((model) => model.available === true)
+    if (!selectedModel || !(selectedModel.selectable ?? selectedModel.available !== false)) {
+      showToast("当前没有可用的模型，请先在设置中配置或重新选择模型")
+      return
+    }
+    if (attachedImage && !selectedModel.inputModalities?.includes("image")) {
+      showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+      return
+    }
+
+    const workspaceRequirementReason = getWorkspaceRequirementReason({ selectedSkill, codeContext, prompt })
     if (!workspacePath && workspaceRequirementReason) {
       showToast(`${workspaceRequirementReason}，请先选择工作目录。`)
       return
     }
 
-    let syncedContext: DesignContextSyncResult = {}
+    const submission = { sessionId: origin.sessionId, requestId: uuid(), inputValue: draft?.inputValue ?? "" }
+    const composerRevision = composerRevisionRef.current
+    pendingSendRef.current = submission
+    const isCurrent = () => origin.isCurrent() && pendingSendRef.current === submission &&
+      composerRevisionRef.current === composerRevision
     try {
-      syncedContext = await syncContextFilesToWorkspace({ codeContext, attachedFiles })
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "同步上下文文件到工作目录失败")
-      return
-    }
+      if (!(await flushRunEditors(isCurrent))) return
+      const syncedContext = await syncContextFilesToWorkspace({ codeContext, attachedFiles }, origin.sessionId, isCurrent)
+      if (!isCurrent()) return
 
-    // Build the list of file pills to show in the message record before clearing state
-    const messageAttachments: MessageAttachment[] = [
-      ...(codeContext ?? []).map(
-        (f): MessageAttachment => ({
-          filename: f.filename,
+      const messageAttachments: MessageAttachment[] = [
+        ...(codeContext ?? []).map((file): MessageAttachment => ({
+          filename: file.filename,
           kind: "code",
-          meta: `${f.content.split("\n").length.toLocaleString()} 行`
-        })
-      ),
-      ...(attachedFiles ?? []).map(
-        (f): MessageAttachment => ({
-          filename: f.filename,
-          kind: f.sourceUrl ? "link" : "doc",
-          meta: f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`
-        })
-      )
-    ]
-
-    // Clear transient context after send — skill, files, and code all clear per-send
-    updateTs(activeTabId, {
-      inputValue: "",
-      selectedSkill: null,
-      attachedFiles: null,
-      codeContext: null
-    })
-
-    const tabId = activeTabId
-    const stateBeforeSend = draft
-    const hasExistingDesign = hasExistingDesignArtifact(stateBeforeSend)
-    const hasDesignProgress = hasExistingDesign || Boolean(stateBeforeSend?.retryPrompt)
-
-    // Build context suffixes — included in generation prompt but not displayed in chat
-    const designOutputConstraint =
-      `IMPORTANT: Regardless of what the skill says about output format, you MUST output a complete standalone ` +
-      `<!DOCTYPE html> … </html> file (not a component file, not a code snippet). ` +
-      `Because this request explicitly uses a skill, output exactly ONE final design page. ` +
-      `Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", ` +
-      `and do NOT present alternative versions. ` +
-      `For new pages include declarative v2 Tweaks JSON (defaults, schema, bindings) as required by the system prompt; the host supplies its panel and runtime. Preserve the existing protocol when iterating legacy pages. ` +
-      `Apply the skill's design tokens and patterns inside that HTML file. ` +
-      `始终使用中文回答。`
-    const skillContext = selectedSkill ? `\n\n---\n${designOutputConstraint}` : ""
-    const inlineCodeSuffix =
-      codeContext && codeContext.length > 0
-        ? "\n\n---\n[Code context — " +
-          codeContext.length +
-          " file(s)]\n" +
-          codeContext
-            .map((f) => {
-              const ext = f.filename.split(".").pop() ?? ""
-              return "```" + ext + "\n// " + f.filename + "\n" + f.content.slice(0, 2000) + "\n```"
-            })
-            .join("\n\n")
-        : ""
-    const workspaceFilesSuffix = (() => {
-      const lines: string[] = []
-      for (const file of attachedFiles ?? []) {
-        if (file.sourceUrl) {
-          lines.push(`参考页面：${file.sourceUrl}\n原始页面快照（含相邻资源）：${file.filePath}\n请结合用户需求使用此页面作为参考，页面资源相对于原始快照所在目录解析。`)
+          meta: `${file.content.split("\n").length.toLocaleString()} 行`
+        })),
+        ...(attachedFiles ?? []).map((file): MessageAttachment => ({
+          filename: file.filename,
+          kind: file.sourceUrl ? "link" : "doc",
+          meta: file.sourceUrl ? "页面参考" : `${file.content.length.toLocaleString()} 字符`
+        }))
+      ]
+      const stateBeforeSend = tabStatesRef.current[activeTabId]
+      const hasExistingDesign = hasExistingDesignArtifact(stateBeforeSend)
+      const hasDesignProgress = hasExistingDesign || Boolean(stateBeforeSend?.retryPrompt)
+      // Build context suffixes — included in generation prompt but not displayed in chat
+      const designOutputConstraint =
+        `IMPORTANT: Regardless of what the skill says about output format, you MUST output a complete standalone ` +
+        `<!DOCTYPE html> … </html> file (not a component file, not a code snippet). ` +
+        `Because this request explicitly uses a skill, output exactly ONE final design page. ` +
+        `Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", ` +
+        `and do NOT present alternative versions. ` +
+        `For new pages include declarative v2 Tweaks JSON (defaults, schema, bindings) as required by the system prompt; the host supplies its panel and runtime. Preserve the existing protocol when iterating legacy pages. ` +
+        `Apply the skill's design tokens and patterns inside that HTML file. ` +
+        `始终使用中文回答。`
+      const skillContext = selectedSkill ? `\n\n---\n${designOutputConstraint}` : ""
+      const inlineCodeSuffix =
+        codeContext && codeContext.length > 0
+          ? "\n\n---\n[Code context — " +
+            codeContext.length +
+            " file(s)]\n" +
+            codeContext
+              .map((f) => {
+                const ext = f.filename.split(".").pop() ?? ""
+                return "```" + ext + "\n// " + f.filename + "\n" + f.content.slice(0, 2000) + "\n```"
+              })
+              .join("\n\n")
+          : ""
+      const workspaceFilesSuffix = (() => {
+        const lines: string[] = []
+        for (const file of attachedFiles ?? []) {
+          if (file.sourceUrl) {
+            lines.push(`参考页面：${file.sourceUrl}\n原始页面快照（含相邻资源）：${file.filePath}\n请结合用户需求使用此页面作为参考，页面资源相对于原始快照所在目录解析。`)
+          }
         }
-      }
-      if (syncedContext.attachmentsDir) {
-        lines.push(`[Workspace attachment directory]\n${syncedContext.attachmentsDir}`)
-        if (syncedContext.attachmentFiles && syncedContext.attachmentFiles.length > 0) {
-          lines.push(
-            ...syncedContext.attachmentFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
-          )
-        }
-      }
-      if (syncedContext.codeDir) {
-        lines.push(`[Workspace code-context directory]\n${syncedContext.codeDir}`)
-        if (syncedContext.codeFiles && syncedContext.codeFiles.length > 0) {
-          lines.push(
-            ...syncedContext.codeFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
-          )
-        }
-      }
-      if (lines.length === 0) return ""
-      return (
-        "\n\n---\n[Workspace-synced context files]\n" +
-        "These files were copied into the current design workspace before this request. " +
-        "If you need to inspect or search the uploaded files, use these workspace paths instead of assuming the originals are present.\n" +
-        lines.join("\n")
-      )
-    })()
-    const workspaceFileSummarySuffix = selectedSkill
-      ? (() => {
-          const lines: string[] = []
-          if (codeContext && codeContext.length > 0) {
-            lines.push(`[Code context summary — ${codeContext.length} file(s)]`)
+        if (syncedContext.attachmentsDir) {
+          lines.push(`[Workspace attachment directory]\n${syncedContext.attachmentsDir}`)
+          if (syncedContext.attachmentFiles && syncedContext.attachmentFiles.length > 0) {
             lines.push(
-              ...codeContext.map((file) => `- ${getPathName(file.filename) || file.filename}`)
+              ...syncedContext.attachmentFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
             )
           }
-          if (attachedFiles && attachedFiles.length > 0) {
-            lines.push(`[Attached file summary — ${attachedFiles.length} file(s)]`)
+        }
+        if (syncedContext.codeDir) {
+          lines.push(`[Workspace code-context directory]\n${syncedContext.codeDir}`)
+          if (syncedContext.codeFiles && syncedContext.codeFiles.length > 0) {
             lines.push(
-              ...attachedFiles.map(
-                (file) =>
-                  `- ${file.filename}${file.truncated ? " (truncated preview available in UI)" : ""}`
+              ...syncedContext.codeFiles.map((file) => `- ${file.filename}: ${file.targetPath}`)
+            )
+          }
+        }
+        if (lines.length === 0) return ""
+        return (
+          "\n\n---\n[Workspace-synced context files]\n" +
+          "These files were copied into the current design workspace before this request. " +
+          "If you need to inspect or search the uploaded files, use these workspace paths instead of assuming the originals are present.\n" +
+          lines.join("\n")
+        )
+      })()
+      const workspaceFileSummarySuffix = selectedSkill
+        ? (() => {
+            const lines: string[] = []
+            if (codeContext && codeContext.length > 0) {
+              lines.push(`[Code context summary — ${codeContext.length} file(s)]`)
+              lines.push(
+                ...codeContext.map((file) => `- ${getPathName(file.filename) || file.filename}`)
               )
+            }
+            if (attachedFiles && attachedFiles.length > 0) {
+              lines.push(`[Attached file summary — ${attachedFiles.length} file(s)]`)
+              lines.push(
+                ...attachedFiles.map(
+                  (file) =>
+                    `- ${file.filename}${file.truncated ? " (truncated preview available in UI)" : ""}`
+                )
+              )
+            }
+            if (lines.length === 0) return ""
+            return (
+              "\n\n---\n[Context file summary]\n" +
+              "These files are available in the synced workspace paths above. Prefer reading/searching those files from the workspace instead of relying on inline prompt copies.\n" +
+              lines.join("\n")
             )
-          }
-          if (lines.length === 0) return ""
-          return (
-            "\n\n---\n[Context file summary]\n" +
-            "These files are available in the synced workspace paths above. Prefer reading/searching those files from the workspace instead of relying on inline prompt copies.\n" +
-            lines.join("\n")
-          )
-        })()
-      : ""
-    const inlineFilesSuffix =
-      attachedFiles && attachedFiles.length > 0
-        ? "\n\n---\n[Attached files — " +
-          attachedFiles.length +
-          " file(s)]\n" +
-          attachedFiles
-            .map((f) => `### ${f.filename}${f.truncated ? " (truncated)" : ""}\n${f.content}`)
-            .join("\n\n")
+          })()
         : ""
-    const creationContext = !hasDesignProgress
-      ? buildDesignCreationContext(stateBeforeSend?.creationSelection)
-      : ""
-    const contextSuffix =
-      creationContext +
-      skillContext +
-      workspaceFilesSuffix +
-      workspaceFileSummarySuffix +
-      (selectedSkill ? "" : inlineCodeSuffix) +
-      (selectedSkill ? "" : inlineFilesSuffix)
-    const skillReference = selectedSkill
-      ? { name: selectedSkill.name, path: selectedSkill.path }
-      : undefined
+      const inlineFilesSuffix =
+        attachedFiles && attachedFiles.length > 0
+          ? "\n\n---\n[Attached files — " +
+            attachedFiles.length +
+            " file(s)]\n" +
+            attachedFiles
+              .map((f) => `### ${f.filename}${f.truncated ? " (truncated)" : ""}\n${f.content}`)
+              .join("\n\n")
+          : ""
+      const creationContext = !hasDesignProgress
+        ? buildDesignCreationContext(stateBeforeSend?.creationSelection)
+        : ""
+      const contextSuffix =
+        creationContext +
+        skillContext +
+        workspaceFilesSuffix +
+        workspaceFileSummarySuffix +
+        (selectedSkill ? "" : inlineCodeSuffix) +
+        (selectedSkill ? "" : inlineFilesSuffix)
+      const skillReference = selectedSkill
+        ? { name: selectedSkill.name, path: selectedSkill.path }
+        : undefined
 
-    // Existing pages keep their HTML baseline when a screenshot is attached.
-    // New pages without a skill use the lean direct vision path.
-    if (attachedImage) {
       const userContent = prompt || "请参考截图，生成改进版设计。"
-      updateTs(tabId, (prev) => ({
-        attachedImage: null,
-        messages: [
-          ...prev.messages,
-          {
-            role: "user" as const,
+      const runOrigin: DesignRunOrigin = {
+        ...origin,
+        isCurrent,
+        composerRequest: {
+          requestId: submission.requestId,
+          submittedUserMessage: {
+            id: submission.requestId,
+            role: "user",
             content: userContent,
             skillName: selectedSkill?.name,
             attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
-            imageUrl: attachedImage.previewUrl
+            imageUrl: attachedImage?.previewUrl
           }
-        ]
-      }))
-      if (selectedSkill || hasExistingDesign) {
-        startGeneration(
-          (prompt || userContent) + contextSuffix,
-          tabId,
-          hasExistingDesign,
-          selectedModelId,
-          userContent,
-          { base64: attachedImage.base64, mimeType: attachedImage.mimeType },
-          skillReference,
-          stateBeforeSend?.artifactPath ?? null,
-          false,
-          hasExistingDesign ? makeIterationRollbackSnapshot(stateBeforeSend, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state) : undefined
-        )
-      } else {
-        startGenerationFromImage(
-          prompt + contextSuffix,
-          attachedImage.base64,
-          attachedImage.mimeType,
-          tabId,
-          selectedModelId,
-          draft?.selectedDesignSystemId ?? null
-        )
-      }
-      return
-    }
-
-    // Always add user message first (skill shown as pill, not embedded in text)
-    updateTs(tabId, (prev) => ({
-      messages: [
-        ...prev.messages,
-        {
-          role: "user" as const,
-          content: prompt,
-          skillName: selectedSkill?.name,
-          attachments: messageAttachments.length > 0 ? messageAttachments : undefined
         }
-      ]
-    }))
-
-    // New design requests should use the clarifying-question flow unless a skill
-    // is explicitly selected. Chat history alone is not enough to count as an
-    // iteration because failed or question-only runs may leave messages without HTML.
-    if (!hasExistingDesign) {
-      const activeDesignSystemId = draft?.selectedDesignSystemId ?? null
-      if (selectedSkill || shouldSkipDesignQuestions(prompt)) {
-        const generationPrompt = selectedSkill
-          ? prompt + contextSuffix
-          : buildNewDesignPrompt(prompt + contextSuffix, { designSystemId: activeDesignSystemId, singleVariant: isSingleDesignVariant(stateBeforeSend) })
-        startGeneration(
-          generationPrompt,
-          tabId,
-          false,
-          selectedModelId,
-          prompt,
-          undefined,
-          skillReference
-        )
-      } else {
-        startAskQuestions(prompt + contextSuffix, tabId, selectedModelId, activeDesignSystemId)
       }
-    } else {
-      // Subsequent messages → iterate on existing design
-      const currentState = draft
-      const activeVarId = currentState?.activeVariationId ?? null
+      const rollbackSnapshot = hasExistingDesign
+        ? makeIterationRollbackSnapshot(stateBeforeSend, getDesignSessionClient().get(origin.sessionId)?.state)
+        : undefined
 
-      // ── Multi-turn iteration ──────────────────────────────
-      // LangGraph checkpointing (threadId = tabId) automatically provides full
-      // conversation history to the model — no need to embed HTML or pass history manually.
-      const variantNote = activeVarId
-        ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]`
-        : ""
-
-      const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}\n\n始终使用中文回答。`
-      const artifactPath = currentState?.artifactPath
-      const rollbackSnapshot = makeIterationRollbackSnapshot(currentState, getDesignSessionClient().get(currentSessionIdRef.current ?? "")?.state)
-
-      startGeneration(
-        iterationPrompt + contextSuffix,
-        tabId,
-        /* isIteration */ true,
-        selectedModelId,
-        prompt, // clean user message for apiHistory recording
-        undefined,
-        skillReference,
-        artifactPath ?? null,
-        false,
-        rollbackSnapshot
-      )
+      if (attachedImage) {
+        if (selectedSkill || hasExistingDesign) {
+          await startGeneration(
+            userContent + contextSuffix, activeTabId, hasExistingDesign, selectedModelId, userContent,
+            attachedImage, skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
+            undefined, runOrigin
+          )
+        } else {
+          await startManagedRun({
+            kind: "image",
+            prompt: userContent + contextSuffix,
+            modelId: selectedModelId,
+            imageData: attachedImage.base64,
+            mimeType: attachedImage.mimeType,
+            cleanUserMsg: userContent
+          }, runOrigin)
+        }
+      } else if (!hasExistingDesign) {
+        if (selectedSkill || shouldSkipDesignQuestions(prompt)) {
+          const generationPrompt = selectedSkill
+            ? prompt + contextSuffix
+            : buildNewDesignPrompt(prompt + contextSuffix, {
+                designSystemId: draft?.selectedDesignSystemId ?? null,
+                singleVariant: isSingleDesignVariant(stateBeforeSend)
+              })
+          await startGeneration(
+            generationPrompt, activeTabId, false, selectedModelId, prompt, undefined, skillReference,
+            undefined, false, undefined, undefined, runOrigin
+          )
+        } else {
+          await startManagedRun({ kind: "questions", prompt: prompt + contextSuffix, modelId: selectedModelId }, runOrigin)
+        }
+      } else {
+        const activeVarId = stateBeforeSend?.activeVariationId
+        const variantNote = activeVarId ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]` : ""
+        const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}\n\n始终使用中文回答。`
+        await startGeneration(
+          iterationPrompt + contextSuffix, activeTabId, true, selectedModelId, prompt, undefined,
+          skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot, undefined, runOrigin
+        )
+      }
+    } catch (error) {
+      if (isCurrent()) showToast(error instanceof Error ? error.message : "同步上下文文件到工作目录失败")
+    } finally {
+      if (pendingSendRef.current === submission) pendingSendRef.current = null
     }
-  }, [
-    activeTabId,
-    updateTs,
-    startAskQuestions,
-    startGeneration,
-    startGenerationFromImage,
-    workspacePath,
-    showToast,
-    syncContextFilesToWorkspace
-  ])
+  }, [activeTabId, availableModels, captureRunOrigin, flushRunEditors, startGeneration, startManagedRun,
+    workspacePath, showToast, syncContextFilesToWorkspace])
 
   // ── Continue (submit answers) ─────────────────────────────
 
@@ -5458,15 +5408,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             )}
           </div>
 
-          {/* Hidden file input — images only (screenshot) */}
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleFileSelect}
-            style={{ display: "none" }}
-          />
-
           {/* Bottom Input */}
           <div className="design-composer-area">
             {(isGenerating || isAsking) && ts.liveOutput && <DesignLiveOutput output={ts.liveOutput} questionCount={isAsking ? ts.questions.length : undefined} />}
@@ -5796,7 +5737,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     }
                     templateDisabled={templateDisabled}
                     onUploadFile={() => void handleDocAttach()}
-                    onUploadScreenshot={() => fileInputRef.current?.click()}
                     onImportPrototypeZip={() => void handleImportPrototypeZip("session")}
                     onImportUrl={() => void openImportUrlModal()}
                     onImportHtml={() => void handleImportHtmlFile("session")}
