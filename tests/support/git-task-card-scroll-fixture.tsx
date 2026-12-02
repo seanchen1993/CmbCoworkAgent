@@ -5,13 +5,37 @@ import { GitCommitDialog } from "../../src/renderer/src/components/panels/GitCom
 
 const cards = Array.from({ length: 40 }, (_, index) => ({
   taskKey: `TASK-${String(index + 1).padStart(2, "0")}`,
-  taskName: `Task card ${index + 1}`,
+  taskName: index === 39 ? "补全投产前的功能验收记录" : `Task card ${index + 1}`,
+  ...(index === 39 && {
+    columnFullName: "投产-投产-doing",
+    columnName: "doing",
+    taskTypeName: "特性功能",
+    archived: false,
+    taskAssigneeName: "陈晨",
+    taskAssigneeLighted: false
+  }),
   updatedTime: new Date(Date.UTC(2026, 5, 4, 0, 0, index)).toISOString()
 }))
 
 Object.assign(window, {
   api: {
-    taskCards: { list: async () => ({ success: true, cards }) },
+    taskCards: {
+      list: async ({ includeArchived }: { includeArchived: boolean }) => ({
+        success: true,
+        cards: includeArchived
+          ? [
+              ...cards,
+              {
+                taskKey: "ARCH-01",
+                taskName: "复核上一批次的投产记录",
+                archived: true,
+                taskAssigneeLighted: true,
+                columnName: "已完成"
+              }
+            ]
+          : cards
+      })
+    },
     workspace: {
       getGitPanelDiffs: async () => ({
         success: true,

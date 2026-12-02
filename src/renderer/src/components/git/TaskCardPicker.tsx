@@ -1,5 +1,15 @@
 import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { AlertTriangle, Check, ChevronDown, ClipboardList, Loader2, RefreshCw } from "lucide-react"
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ClipboardList,
+  Columns3,
+  Lightbulb,
+  UserRound,
+  Loader2,
+  RefreshCw
+} from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -59,10 +69,92 @@ function getSecondaryLabel(card: TaskCardItem): string {
   return [card.boardName, card.taskGroupName, getColumnLabel(card)].filter(Boolean).join(" / ")
 }
 
-/** First-line meta after the task key, e.g. "需求 · 高". */
-function getRowMeta(card: TaskCardItem): string {
+function TaskCardOption({
+  card,
+  selected,
+  onSelect
+}: {
+  card: TaskCardItem
+  selected: boolean
+  onSelect: (card: TaskCardItem) => void
+}): React.JSX.Element {
+  const hasAssignee = Boolean(card.taskAssigneeName) || card.taskAssigneeLighted !== undefined
+  const column = getColumnLabel(card)
   const priority = getPriorityLabel(card.priority)
-  return [card.taskTypeName, priority].filter(Boolean).join(" · ")
+
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={() => onSelect(card)}
+      className={cn(
+        "block w-full rounded-lg border px-3 py-2.5 text-left transition-colors",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        selected
+          ? "border-primary/35 bg-primary/5"
+          : "border-border/60 hover:border-border hover:bg-muted/50"
+      )}
+    >
+      <span className="flex items-center gap-2 text-[11px] leading-4">
+        <span className="min-w-0 break-all font-mono text-muted-foreground">{card.taskKey}</span>
+        {card.taskTypeName && (
+          <span className="min-w-0 rounded bg-primary/10 px-1.5 py-0.5 text-secondary-foreground [overflow-wrap:anywhere]">
+            {card.taskTypeName}
+          </span>
+        )}
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 text-muted-foreground">
+          {card.archived !== undefined && (card.archived ? "已归档" : "未归档")}
+          {selected && <Check className="size-3.5 text-primary" />}
+        </span>
+      </span>
+      <span className="mt-1 block text-sm font-medium leading-5 [overflow-wrap:anywhere]">
+        {card.taskName}
+      </span>
+      {column && (
+        <span className="mt-1.5 flex items-start gap-1.5 text-xs leading-4 text-muted-foreground">
+          <Columns3 aria-hidden="true" className="mt-px size-3.5 shrink-0" />
+          <span className="shrink-0">价值列</span>
+          <span className="min-w-0 text-foreground [overflow-wrap:anywhere]">{column}</span>
+        </span>
+      )}
+      {(hasAssignee || priority) && (
+        <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs leading-4 text-muted-foreground">
+          {hasAssignee && (
+            <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+              <span className="inline-flex items-center gap-1.5">
+                <UserRound aria-hidden="true" className="size-3.5" />
+                经办人
+              </span>
+              {card.taskAssigneeName && (
+                <span className="text-foreground [overflow-wrap:anywhere]">
+                  {card.taskAssigneeName}
+                </span>
+              )}
+              {card.taskAssigneeLighted !== undefined && (
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded px-1.5 text-[11px]",
+                    card.taskAssigneeLighted
+                      ? "bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                      : "bg-muted text-muted-foreground"
+                  )}
+                >
+                  {card.taskAssigneeLighted && <Lightbulb aria-hidden="true" className="size-3" />}
+                  {card.taskAssigneeLighted ? "已点亮" : "未点亮"}
+                </span>
+              )}
+            </span>
+          )}
+          {priority && (
+            <span className="ml-auto inline-flex max-w-full items-center gap-1.5">
+              <span className={cn("size-1.5 shrink-0 rounded-full", getPriorityDotClass(card))} />
+              <span className="[overflow-wrap:anywhere]">{priority}优先级</span>
+            </span>
+          )}
+        </span>
+      )}
+    </button>
+  )
 }
 
 export function TaskCardPicker({
@@ -240,8 +332,8 @@ export function TaskCardPicker({
         collisionPadding={12}
         className={cn(
           popoverWidth === "panel"
-            ? "w-80 max-w-[calc(100vw-32px)]"
-            : "w-[var(--radix-popover-trigger-width)] min-w-72 max-w-[calc(100vw-32px)]",
+            ? "w-96 max-w-[calc(100vw-32px)]"
+            : "w-[var(--radix-popover-trigger-width)] min-w-[min(24rem,calc(100vw-32px))] max-w-[calc(100vw-32px)]",
           "overflow-hidden rounded-lg p-0"
         )}
       >
@@ -278,6 +370,7 @@ export function TaskCardPicker({
                   ? "border-primary/40 bg-primary/10 text-primary"
                   : "border-border text-muted-foreground hover:bg-muted/50"
               )}
+              aria-pressed={includeArchived}
               title="是否包含已归档任务卡"
             >
               含归档
@@ -287,7 +380,7 @@ export function TaskCardPicker({
 
         {/* Card list */}
         <div
-          className="overflow-y-auto p-1.5"
+          className="overflow-y-auto overscroll-contain p-1.5"
           style={{
             maxHeight: "min(320px, calc(var(--radix-popover-content-available-height) - 116px))"
           }}
@@ -315,52 +408,15 @@ export function TaskCardPicker({
           ) : cards.length === 0 ? (
             <div className="px-3 py-6 text-center text-sm text-muted-foreground">暂无任务卡片</div>
           ) : (
-            <div className="space-y-0.5">
-              {orderedCards.map((card) => {
-                const selected = normalizeText(card.taskKey) === normalizeText(selectedValue)
-                const meta = getRowMeta(card)
-                return (
-                  <button
-                    key={card.taskKey}
-                    type="button"
-                    onClick={() => handleSelectCard(card)}
-                    className={cn(
-                      "flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors",
-                      selected ? "bg-primary/10" : "hover:bg-muted/60"
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "mt-[5px] size-2 shrink-0 rounded-full",
-                        getPriorityDotClass(card)
-                      )}
-                    />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-2">
-                        <span
-                          className={cn(
-                            "truncate font-mono text-xs font-medium",
-                            selected ? "text-primary" : "text-foreground"
-                          )}
-                        >
-                          {card.taskKey}
-                        </span>
-                        {meta && (
-                          <span className="shrink-0 text-[11px] text-muted-foreground">{meta}</span>
-                        )}
-                        <span className="flex-1" />
-                        {card.archived && !selected && (
-                          <span className="shrink-0 text-[10px] text-muted-foreground">归档</span>
-                        )}
-                        {selected && <Check className="size-3.5 shrink-0 text-primary" />}
-                      </span>
-                      <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                        {card.taskName}
-                      </span>
-                    </span>
-                  </button>
-                )
-              })}
+            <div className="space-y-1.5">
+              {orderedCards.map((card) => (
+                <TaskCardOption
+                  key={card.taskKey}
+                  card={card}
+                  selected={normalizeText(card.taskKey) === normalizeText(selectedValue)}
+                  onSelect={handleSelectCard}
+                />
+              ))}
             </div>
           )}
         </div>

@@ -47,7 +47,12 @@ async function main(): Promise<void> {
         const popover = page.locator('[data-slot="popover-content"]')
         const list = popover.locator(".overflow-y-auto")
         const rows = list.getByRole("button")
-        assert.match(await rows.first().innerText(), /^TASK-40/)
+        const first = rows.first()
+        assert.match(await first.innerText(), /^TASK-40/)
+        for (const label of ["投产-投产-doing", "特性功能", "未归档", "陈晨", "未点亮"]) {
+          assert.equal(await first.getByText(label, { exact: true }).count(), 1)
+        }
+        assert.doesNotMatch(await rows.nth(1).innerText(), /归档|点亮/)
         assert(await list.evaluate((node) => node.scrollHeight > node.clientHeight))
 
         await list.hover()
@@ -58,7 +63,7 @@ async function main(): Promise<void> {
         await page.mouse.wheel(0, -500)
         await page.waitForFunction((node) => node.scrollTop === 0, listHandle, { timeout: 3000 })
 
-        await page.mouse.wheel(0, 3000)
+        await page.mouse.wheel(0, await list.evaluate((node) => node.scrollHeight))
         await page.waitForFunction(
           (node) => node.scrollTop + node.clientHeight >= node.scrollHeight - 1,
           listHandle,
@@ -66,6 +71,16 @@ async function main(): Promise<void> {
         )
         await rows.last().click()
         await page.getByRole("button", { name: /^TASK-01 ·/ }).waitFor()
+        await page.getByRole("button", { name: /^TASK-01 ·/ }).click()
+        await popover.getByRole("button", { name: "含归档" }).click()
+        const archived = rows.filter({ hasText: "ARCH-01" })
+        await archived.getByText("已点亮", { exact: true }).waitFor()
+        await archived.getByText("已完成", { exact: true }).waitFor()
+        await archived.focus()
+        await page.keyboard.press("Enter")
+        await page.getByRole("button", { name: /^ARCH-01 ·/ }).click()
+        assert.equal(await archived.getAttribute("aria-pressed"), "true")
+        assert.match(await archived.innerText(), /已归档/)
         assert.deepEqual(errors, [])
         console.log(
           `PASS ${mode} Git commit task cards scroll with the wheel and remain selectable`
