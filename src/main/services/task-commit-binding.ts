@@ -2,7 +2,14 @@ import { randomUUID } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import path from "node:path"
-import { isValidTaskCommitCard, type TaskCommitBinding } from "../../shared/task-commit-binding"
+import {
+  isOrdinaryTaskCommitThread,
+  isValidTaskCommitCard,
+  type TaskCommitBinding
+} from "../../shared/task-commit-binding"
+import { findBotWorkThreadOwner } from "../bots/conversation-link-authority"
+import { getProjectThreadSearchRoute, isBotThread } from "../../shared/thread-search-scope"
+import { isBtwThreadId } from "../../shared/btw-chat"
 import { getDb, getThreadCore } from "../db"
 import { captureThreadIncarnation } from "./thread-incarnation"
 import { getGitRootForPath } from "./git-repository-discovery"
@@ -72,9 +79,51 @@ export function checkoutIdentity(root: string): string {
   ])
 }
 
-function mappingRevision(): string {
-  const info = statSync(path.join(getOpenworkDir(), FEATURE_V2_FILE), { bigint: true })
+function storeRevision(file: string): string {
+  const info = statSync(path.join(getOpenworkDir(), file), { bigint: true })
   return [info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].join(":")
+}
+
+const projectStore = "harness-board-projects.json"
+let checkedProjects: { revision: string; directories: Map<string, string> } | undefined
+let pendingProjects: { revision: string; read: Promise<Map<string, string>> } | undefined
+
+function currentProjectIsActive(projectId: string): boolean {
+  const directory = checkedProjects?.directories.get(projectId)
+  try {
+    return (
+      !!directory &&
+      checkedProjects?.revision === storeRevision(projectStore) &&
+      statSync(directory).isDirectory()
+    )
+  } catch {
+    return false
+  }
+}
+
+async function requireActiveProject(projectId: string): Promise<void> {
+  const revision = storeRevision(projectStore)
+  if (checkedProjects?.revision !== revision) {
+    if (pendingProjects?.revision !== revision) {
+      const read = import("../harness-board/service").then((service) =>
+        service.readActiveTaskCommitProjectDirectories()
+      )
+      pendingProjects = { revision, read }
+    }
+    const pending = pendingProjects
+    try {
+      const directories = await pending.read
+      if (revision !== storeRevision(projectStore)) throw new Error("项目列表已更改，请重试")
+      checkedProjects = { revision, directories }
+    } finally {
+      if (pendingProjects === pending) pendingProjects = undefined
+    }
+  }
+  if (!checkedProjects.directories.has(projectId)) {
+    invalidateTaskCommitProject(projectId)
+    throw new Error("项目已归档或删除，无法设置提交授权")
+  }
+  if (!currentProjectIsActive(projectId)) throw new Error("项目目录不可用，无法设置提交授权")
 }
 
 // A synchronous last check is allowed only for a mapping already verified against this file revision.
@@ -88,7 +137,7 @@ export async function readTaskFeatureMappings(feature: { projectId: string; slug
 }
 
 async function validateMapping(feature: MappingGuard): Promise<string> {
-  const revision = mappingRevision()
+  const revision = storeRevision(FEATURE_V2_FILE)
   const binding = await readTaskFeatureMappings(feature)
   if (
     !binding ||
@@ -98,7 +147,7 @@ async function validateMapping(feature: MappingGuard): Promise<string> {
           mapping.deployUnitIdMapping === id && path.relative(mapping.localRepoPath, root) === ""
       )
     ) ||
-    mappingRevision() !== revision
+    storeRevision(FEATURE_V2_FILE) !== revision
   ) {
     throw new Error("项目的发布单元仓库已更改，请重新确认提交授权")
   }
@@ -112,6 +161,7 @@ interface CommitAuthorization extends TaskCommitBinding {
 
 export interface CommitBindingIdentity {
   threadId: string
+  projectId: string | null
   workspacePath: string
   incarnation: string
   version: string
@@ -130,7 +180,23 @@ function loadTask(threadId: string) {
     return null
   }
   const incarnation = JSON.stringify(captureThreadIncarnation(row))
-  return { workspacePath: metadata.workspacePath as string, incarnation, metadata }
+  const route = getProjectThreadSearchRoute(metadata)
+  const project = route?.kind === "ordinary" ? null : route
+  if (
+    threadId.includes("__wf_") ||
+    isBtwThreadId(threadId) ||
+    isBotThread({ metadata }) ||
+    (!project && !isOrdinaryTaskCommitThread(threadId, metadata)) ||
+    findBotWorkThreadOwner(threadId)
+  )
+    return null
+  return {
+    workspacePath: metadata.workspacePath as string,
+    incarnation,
+    isIsolated: metadata.isWorktree === true,
+    project,
+    projectId: project?.projectId ?? null
+  }
 }
 
 function storedVersion(threadId: string, incarnation: string, workspacePath: string) {
@@ -161,7 +227,7 @@ function bindingRecord(threadId: string) {
     dirtyAtSelection: typeof row[3] === "string" ? JSON.parse(row[3]) : undefined,
     checkoutRoots: guards.checkoutRoots
   }
-  return { guards, binding }
+  return { guards, binding, projectId: task.projectId }
 }
 
 export function readCurrentTaskCommitBinding(threadId: string): CommitAuthorization | null {
@@ -169,7 +235,9 @@ export function readCurrentTaskCommitBinding(threadId: string): CommitAuthorizat
   if (!record) return null
   const { binding, guards } = record
   try {
-    if (guards.feature && checkedMappings.get(binding.version) !== mappingRevision()) return null
+    if (record.projectId && !currentProjectIsActive(record.projectId)) return null
+    if (guards.feature && checkedMappings.get(binding.version) !== storeRevision(FEATURE_V2_FILE))
+      return null
     if (directoryIdentity(binding.workspacePath) !== guards.workspace) return null
     return binding.repositoryPaths.every(
       (root) =>
@@ -186,23 +254,34 @@ export function readCurrentTaskCommitBinding(threadId: string): CommitAuthorizat
 export async function readTaskCommitBinding(threadId: string): Promise<CommitAuthorization | null> {
   const record = bindingRecord(threadId)
   if (!record) return null
-  if (record.guards.feature) {
-    try {
-      if (checkedMappings.get(record.binding.version) !== mappingRevision()) {
+  try {
+    if (record.projectId) await requireActiveProject(record.projectId)
+    if (record.guards.feature) {
+      if (checkedMappings.get(record.binding.version) !== storeRevision(FEATURE_V2_FILE)) {
         checkedMappings.set(record.binding.version, await validateMapping(record.guards.feature))
       }
-    } catch {
-      return null
     }
+  } catch {
+    return null
   }
   const current = readCurrentTaskCommitBinding(threadId)
   return current?.version === record.binding.version ? current : null
 }
 
-export function beginTaskCommitBindingEdit(threadId: string) {
+export async function beginTaskCommitBindingEdit(threadId: string) {
   if (threadId.includes("__wf_")) throw new Error("隔离工作流使用已分配的原生 Git 工作树。")
-  const task = loadTask(threadId)
-  if (!task) throw new Error("请先为当前任务选择工作目录")
+  const initial = loadTask(threadId)
+  if (!initial) throw new Error("请在已选择工作目录的本地对话或项目任务中设置提交授权")
+  if (initial.projectId) await requireActiveProject(initial.projectId)
+  const task = initial.projectId ? loadTask(threadId) : initial
+  if (
+    !task ||
+    task.projectId !== initial.projectId ||
+    task.incarnation !== initial.incarnation ||
+    (task.projectId && !currentProjectIsActive(task.projectId))
+  ) {
+    throw new Error("项目或任务已变更，请重新打开设置")
+  }
   getDb().run(
     `INSERT INTO task_commit_bindings(thread_id, incarnation, workspace, version)
      VALUES (?, ?, ?, ?)
@@ -216,18 +295,18 @@ export function beginTaskCommitBindingEdit(threadId: string) {
   const version = String(stored[0])
   const identity = {
     threadId,
+    projectId: task.projectId,
     incarnation: task.incarnation,
     workspacePath: task.workspacePath,
     version
   }
-  const feature = task.metadata.harnessFeature
   return {
     identity,
     configured: typeof stored[1] === "string",
-    isIsolated: task.metadata.isWorktree === true,
+    isIsolated: task.isIsolated,
     feature:
-      typeof feature?.projectId === "string" && typeof feature.slug === "string"
-        ? { projectId: feature.projectId as string, slug: feature.slug as string }
+      task.project?.kind === "featureSession"
+        ? { projectId: task.project.projectId, slug: task.project.slug }
         : null,
     binding: readCurrentTaskCommitBinding(threadId)
   }
@@ -272,6 +351,9 @@ function replaceBinding(
   guards: Guards | null
 ) {
   const { threadId, incarnation, workspacePath, version } = identity
+  if (loadTask(threadId)?.projectId !== identity.projectId) {
+    throw new Error("当前任务或提交授权已更改，请重新打开设置")
+  }
   const next = randomUUID()
   getDb().run(
     `UPDATE task_commit_bindings SET version = ?, card = ?, repositories = ?, dirty_at_selection = ?, guards = ?
@@ -321,8 +403,10 @@ export async function authorizeTaskCommitBinding(
   }
   const baseline = await captureTaskCommitBaselines(repositoryPaths)
   const revision = feature ? await validateMapping(feature) : null
+  if (identity.projectId) await requireActiveProject(identity.projectId)
   checkEditor?.()
   if (
+    (identity.projectId && !currentProjectIsActive(identity.projectId)) ||
     guards.workspace !== directoryIdentity(identity.workspacePath) ||
     repositoryPaths.some((root) => guards.checkouts[root] !== checkoutIdentity(root))
   ) {
@@ -335,6 +419,25 @@ export async function authorizeTaskCommitBinding(
 
 export function revokeTaskCommitBinding(identity: CommitBindingIdentity): void {
   replaceBinding(identity, null, null, null, null)
+}
+
+/** Revoke project-level and feature-level grants, including unsaved editor versions. */
+export function invalidateTaskCommitProject(projectId: string): string[] {
+  checkedProjects?.directories.delete(projectId)
+  const db = getDb()
+  const rows =
+    db.exec(
+      `DELETE FROM task_commit_bindings WHERE thread_id IN (
+       SELECT b.thread_id FROM task_commit_bindings b JOIN threads t ON t.thread_id = b.thread_id
+       WHERE trim(json_extract(t.metadata, '$.harnessFeature.projectId')) = ?
+          OR trim(json_extract(t.metadata, '$.harnessProjectSession.projectId')) = ?
+     ) RETURNING thread_id, version`,
+      [projectId, projectId]
+    )[0]?.values ?? []
+  return rows.map(([id, version]) => {
+    checkedMappings.delete(String(version))
+    return String(id)
+  })
 }
 
 /** A removed deployment unit must not regain an old authorization if it is later re-added. */

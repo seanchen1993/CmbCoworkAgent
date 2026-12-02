@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { createPortal } from "react-dom"
 import { GitCommitHorizontal, Loader2, FolderPlus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -10,20 +11,73 @@ import {
   DialogTitle
 } from "@/components/ui/dialog"
 import { TaskCardPicker } from "./TaskCardPicker"
-import type {
-  TaskCommitBinding,
-  TaskCommitBindingEditor
+import type { ChatSurface } from "../chat/ChatContainer"
+import {
+  isOrdinaryTaskCommitThread,
+  type TaskCommitBinding,
+  type TaskCommitBindingEditor
 } from "../../../../shared/task-commit-binding"
 
-export function TaskCommitBindingControl({ threadId }: { threadId: string }): React.JSX.Element {
+interface ConversationSettings {
+  container: HTMLElement | null
+  trigger: React.RefObject<HTMLButtonElement | null>
+  close: () => void
+}
+
+interface TaskCommitBindingControlProps {
+  surface: ChatSurface
+  threadId: string
+  workspacePath: string | null
+  readOnly: boolean
+  metadata?: Record<string, unknown>
+  conversationSettings?: ConversationSettings
+}
+
+export function TaskCommitBindingControl({
+  surface,
+  threadId,
+  workspacePath,
+  readOnly,
+  metadata,
+  conversationSettings
+}: TaskCommitBindingControlProps): React.JSX.Element | null {
+  const projectSurface = surface === "harness-project" || surface === "harness-feature-session"
+  if (readOnly || !workspacePath || threadId.includes("__wf_")) return null
+  if (
+    !projectSurface &&
+    !(
+      surface === "default" &&
+      conversationSettings &&
+      isOrdinaryTaskCommitThread(threadId, metadata ?? {})
+    )
+  )
+    return null
+  return (
+    <TaskCommitBindingButton
+      key={JSON.stringify([threadId, workspacePath, projectSurface])}
+      threadId={threadId}
+      conversationSettings={projectSurface ? undefined : conversationSettings}
+    />
+  )
+}
+
+function TaskCommitBindingButton({
+  threadId,
+  conversationSettings
+}: {
+  threadId: string
+  conversationSettings?: ConversationSettings
+}): React.JSX.Element {
   const [binding, setBinding] = useState<TaskCommitBinding | null>(null)
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState<TaskCommitBindingEditor | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
+  const inSettings = Boolean(conversationSettings)
 
   useEffect(() => {
+    if (inSettings) return
     let active = true
     window.api.taskCommitBinding
       .read(threadId)
@@ -34,10 +88,11 @@ export function TaskCommitBindingControl({ threadId }: { threadId: string }): Re
     return () => {
       active = false
     }
-  }, [threadId])
+  }, [threadId, inSettings])
 
   async function load() {
     setOpen(true)
+    conversationSettings?.close()
     setBusy(true)
     setError("")
     setDraft(null)
@@ -83,30 +138,49 @@ export function TaskCommitBindingControl({ threadId }: { threadId: string }): Re
     }
   }
 
+  const trigger = (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className={
+        inSettings
+          ? "h-9 w-full justify-start gap-1.5 rounded-lg px-2 text-xs"
+          : "h-7 shrink-0 gap-1.5 px-2 text-xs"
+      }
+      onClick={() => void load()}
+      title={
+        binding
+          ? [binding.cardNumber || "提交时选择任务卡", ...binding.repositoryPaths].join("\n")
+          : "设置本任务的提交卡号和仓库"
+      }
+    >
+      <GitCommitHorizontal className="size-3.5" />
+      {inSettings || !binding ? "任务提交设置" : binding.cardNumber || "提交时选卡"}
+    </Button>
+  )
+
   return (
     <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className="h-7 shrink-0 gap-1.5 px-2 text-xs"
-        onClick={() => void load()}
-        title={
-          binding
-            ? [binding.cardNumber || "提交时选择任务卡", ...binding.repositoryPaths].join("\n")
-            : "设置本任务的提交卡号和仓库"
-        }
-      >
-        <GitCommitHorizontal className="size-3.5" />
-        {binding ? binding.cardNumber || "提交时选卡" : "任务提交设置"}
-      </Button>
+      {conversationSettings
+        ? conversationSettings.container && createPortal(trigger, conversationSettings.container)
+        : trigger}
       <Dialog
         open={open}
         onOpenChange={(next) => {
           if (!busy) setOpen(next)
         }}
       >
-        <DialogContent ref={setContainer} className="overflow-visible sm:max-w-lg">
+        <DialogContent
+          ref={setContainer}
+          className="overflow-visible sm:max-w-lg"
+          onCloseAutoFocus={(event) => {
+            if (conversationSettings?.trigger.current) {
+              event.preventDefault()
+              conversationSettings.trigger.current.focus()
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle>本任务的 Git 提交</DialogTitle>
             <DialogDescription>
