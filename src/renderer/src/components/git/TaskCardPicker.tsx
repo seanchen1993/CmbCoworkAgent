@@ -17,6 +17,8 @@ import { orderTaskCardsForPicker } from "@/lib/task-card-order"
 import { cn } from "@/lib/utils"
 import { preferredTextMatchesTaskKey, type TaskCardItem } from "../../../../shared/task-card-types"
 
+const EMPTY_CARDS: TaskCardItem[] = []
+
 interface TaskCardPickerProps {
   value: string
   onValueChange: (value: string, card?: TaskCardItem | null) => void
@@ -37,27 +39,24 @@ function normalizeText(value: string | undefined): string {
   return (value || "").trim().toLowerCase()
 }
 
-function getPriorityLabel(priority?: string): string | null {
-  const value = normalizeText(priority).toUpperCase()
-  if (!value) return null
-  if (value === "HIGH") return "高"
-  if (value === "MEDIUM") return "中"
-  if (value === "LOW") return "低"
-  return priority || null
-}
-
-/** Linear-style status dot: priority drives the color, archived cards read as muted. */
-function getPriorityDotClass(card: TaskCardItem): string {
-  if (card.archived) return "bg-muted-foreground/30"
-  switch (normalizeText(card.priority).toUpperCase()) {
+function getPriorityBadge(priority?: string): { label: string; dotClass: string } | null {
+  const label = priority?.trim()
+  if (!label) return null
+  switch (label.toUpperCase()) {
     case "HIGH":
-      return "bg-rose-500"
+    case "高":
+    case "高优先级":
+      return { label: "高优先级", dotClass: "bg-rose-500" }
     case "MEDIUM":
-      return "bg-amber-500"
+    case "中":
+    case "中优先级":
+      return { label: "中优先级", dotClass: "bg-amber-500" }
     case "LOW":
-      return "bg-slate-400"
+    case "低":
+    case "低优先级":
+      return { label: "低优先级", dotClass: "bg-muted-foreground/70" }
     default:
-      return "bg-muted-foreground/40"
+      return { label, dotClass: "bg-muted-foreground/40" }
   }
 }
 
@@ -80,7 +79,7 @@ function TaskCardOption({
 }): React.JSX.Element {
   const hasAssignee = Boolean(card.taskAssigneeName) || card.taskAssigneeLighted !== undefined
   const column = getColumnLabel(card)
-  const priority = getPriorityLabel(card.priority)
+  const priority = getPriorityBadge(card.priority)
 
   return (
     <button
@@ -96,13 +95,15 @@ function TaskCardOption({
       )}
     >
       <span className="flex items-center gap-2 text-[11px] leading-4">
-        <span className="min-w-0 break-all font-mono text-muted-foreground">{card.taskKey}</span>
+        <span className="min-w-0 break-all font-mono text-secondary-foreground">
+          {card.taskKey}
+        </span>
         {card.taskTypeName && (
           <span className="min-w-0 rounded bg-primary/10 px-1.5 py-0.5 text-secondary-foreground [overflow-wrap:anywhere]">
             {card.taskTypeName}
           </span>
         )}
-        <span className="ml-auto flex shrink-0 items-center gap-1.5 text-muted-foreground">
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 text-secondary-foreground">
           {card.archived !== undefined && (card.archived ? "已归档" : "未归档")}
           {selected && <Check className="size-3.5 text-primary" />}
         </span>
@@ -111,14 +112,14 @@ function TaskCardOption({
         {card.taskName}
       </span>
       {column && (
-        <span className="mt-1.5 flex items-start gap-1.5 text-xs leading-4 text-muted-foreground">
+        <span className="mt-1.5 flex items-start gap-1.5 text-xs leading-4 text-secondary-foreground">
           <Columns3 aria-hidden="true" className="mt-px size-3.5 shrink-0" />
           <span className="shrink-0">价值列</span>
           <span className="min-w-0 text-foreground [overflow-wrap:anywhere]">{column}</span>
         </span>
       )}
       {(hasAssignee || priority) && (
-        <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs leading-4 text-muted-foreground">
+        <span className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs leading-4 text-secondary-foreground">
           {hasAssignee && (
             <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
               <span className="inline-flex items-center gap-1.5">
@@ -136,7 +137,7 @@ function TaskCardOption({
                     "inline-flex items-center gap-1 rounded px-1.5 text-[11px]",
                     card.taskAssigneeLighted
                       ? "bg-amber-500/10 text-amber-800 dark:text-amber-300"
-                      : "bg-muted text-muted-foreground"
+                      : "bg-muted text-secondary-foreground"
                   )}
                 >
                   {card.taskAssigneeLighted && <Lightbulb aria-hidden="true" className="size-3" />}
@@ -146,9 +147,15 @@ function TaskCardOption({
             </span>
           )}
           {priority && (
-            <span className="ml-auto inline-flex max-w-full items-center gap-1.5">
-              <span className={cn("size-1.5 shrink-0 rounded-full", getPriorityDotClass(card))} />
-              <span className="[overflow-wrap:anywhere]">{priority}优先级</span>
+            <span title="优先级" className="ml-auto inline-flex max-w-full items-center gap-1.5">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  card.archived ? "bg-muted-foreground/30" : priority.dotClass
+                )}
+              />
+              <span className="[overflow-wrap:anywhere]">{priority.label}</span>
             </span>
           )}
         </span>
@@ -173,7 +180,11 @@ export function TaskCardPicker({
 }: TaskCardPickerProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const [includeArchived, setIncludeArchived] = useState(false)
-  const [cards, setCards] = useState<TaskCardItem[]>([])
+  const [loadedList, setLoadedList] = useState<{
+    includeArchived: boolean
+    cards: TaskCardItem[]
+  } | null>(null)
+  const cards = loadedList?.includeArchived === includeArchived ? loadedList.cards : EMPTY_CARDS
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const requestIdRef = useRef(0)
@@ -195,14 +206,14 @@ export function TaskCardPicker({
         })
         if (requestId !== requestIdRef.current) return
         if (!result.success) {
-          setCards([])
+          setLoadedList(null)
           setError(result.error || "任务卡加载失败")
           return
         }
-        setCards(result.cards)
+        setLoadedList({ includeArchived, cards: result.cards })
       } catch (e) {
         if (requestId !== requestIdRef.current) return
-        setCards([])
+        setLoadedList(null)
         setError(e instanceof Error ? e.message : "任务卡加载失败")
       } finally {
         if (requestId === requestIdRef.current) {
@@ -220,8 +231,10 @@ export function TaskCardPicker({
 
   const selectedCard = useMemo(
     () =>
-      cards.find((card) => normalizeText(card.taskKey) === normalizeText(selectedValue)) ?? null,
-    [cards, selectedValue]
+      loadedList?.cards.find(
+        (card) => normalizeText(card.taskKey) === normalizeText(selectedValue)
+      ) ?? null,
+    [loadedList, selectedValue]
   )
   const orderedCards = useMemo(() => orderTaskCardsForPicker(cards), [cards])
 

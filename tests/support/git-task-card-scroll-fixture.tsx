@@ -6,6 +6,7 @@ import { GitCommitDialog } from "../../src/renderer/src/components/panels/GitCom
 const cards = Array.from({ length: 40 }, (_, index) => ({
   taskKey: `TASK-${String(index + 1).padStart(2, "0")}`,
   taskName: index === 39 ? "补全投产前的功能验收记录" : `Task card ${index + 1}`,
+  priority: index === 39 ? "高优先级" : "HIGH",
   ...(index === 39 && {
     columnFullName: "投产-投产-doing",
     columnName: "doing",
