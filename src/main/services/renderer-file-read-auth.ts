@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { constants, lstatSync, realpathSync, statSync } from "node:fs"
+import { constants, lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs"
 import {
   link,
   lstat,
@@ -31,6 +31,8 @@ const MAX_PATH_CHARS = 32_768
 const MAX_GRANT_STORE_BYTES = 2 * 1024 * 1024
 const MAX_RETIRED_GRANT_STORE_IDENTITIES = 64
 const MAX_IN_MEMORY_RETIRED_IDENTITIES = 256
+const WINDOWS_FS_MAX_RETRIES = 5
+const WINDOWS_FS_BASE_DELAY_MS = 10
 const RENDERER_FILE_GRANTS_V2_FILENAME = "renderer-file-grants.v2.json"
 const LEGACY_RENDERER_FILE_GRANTS_FILENAME = "renderer-file-grants.json"
 
@@ -99,6 +101,8 @@ const pickedFilesBySender = new Map<number, Map<string, DurableFileGrant>>()
 const trackedSenderLifecycles = new Set<number>()
 const retiredGrantStoreIdentities = new Map<string, FileIdentity>()
 const unscrubbedRetiredStoreIdentities = new Map<string, FileIdentity>()
+const pendingRetiringStoreIdentities = new Map<string, number>()
+const scrubbedRetiredStoreIdentities = new Set<string>()
 let durableGrantWriteQueue: Promise<void> = Promise.resolve()
 
 function normalizePathKey(filePath: string): string {
@@ -174,6 +178,43 @@ function sameIdentity(a: FileIdentity | null, b: FileIdentity | null): boolean {
   return Boolean(a && b && a.dev === b.dev && a.ino === b.ino)
 }
 
+function toStoreFileIdentity(st: BigIntStats): StoreFileIdentity {
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs
+  }
+}
+
+function isRetryableWindowsFsError(error: unknown): boolean {
+  if (process.platform !== "win32") return false
+  const code = (error as NodeJS.ErrnoException)?.code
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES"
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function withWindowsFsRetry<T>(
+  operation: () => Promise<T>,
+  maxRetries = WINDOWS_FS_MAX_RETRIES
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (isRetryableWindowsFsError(error) && attempt < maxRetries) {
+        await delayMs(WINDOWS_FS_BASE_DELAY_MS * 2 ** attempt)
+        continue
+      }
+      throw error
+    }
+  }
+}
+
 function getDefaultRendererFileGrantsPath(): string {
   return path.join(getCmbCoworkAgentDataRoot(), RENDERER_FILE_GRANTS_V2_FILENAME)
 }
@@ -235,8 +276,12 @@ async function collectAncestorIdentities(targetPath: string): Promise<FileIdenti
   return results
 }
 
+function toIdentityKey(identity: FileIdentity): string {
+  return `${identity.dev.toString()}:${identity.ino.toString()}`
+}
+
 function rememberRetiredStoreIdentity(identity: FileIdentity): void {
-  const key = `${identity.dev.toString()}:${identity.ino.toString()}`
+  const key = toIdentityKey(identity)
   retiredGrantStoreIdentities.delete(key)
   retiredGrantStoreIdentities.set(key, identity)
   while (retiredGrantStoreIdentities.size > MAX_IN_MEMORY_RETIRED_IDENTITIES) {
@@ -247,14 +292,48 @@ function rememberRetiredStoreIdentity(identity: FileIdentity): void {
 }
 
 function rememberUnscrubbedRetiredStoreIdentity(identity: FileIdentity): void {
-  const key = `${identity.dev.toString()}:${identity.ino.toString()}`
+  const key = toIdentityKey(identity)
   unscrubbedRetiredStoreIdentities.set(key, identity)
+}
+
+function markRetiredStoreIdentityScrubbed(identity: FileIdentity): void {
+  const key = toIdentityKey(identity)
+  unscrubbedRetiredStoreIdentities.delete(key)
+  scrubbedRetiredStoreIdentities.delete(key)
+  scrubbedRetiredStoreIdentities.add(key)
+  while (scrubbedRetiredStoreIdentities.size > MAX_IN_MEMORY_RETIRED_IDENTITIES) {
+    const oldest = scrubbedRetiredStoreIdentities.values().next().value
+    if (oldest === undefined) break
+    scrubbedRetiredStoreIdentities.delete(oldest)
+  }
+}
+
+async function withPendingRetiringStoreIdentity<T>(
+  identity: FileIdentity,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = toIdentityKey(identity)
+  pendingRetiringStoreIdentities.set(key, (pendingRetiringStoreIdentities.get(key) ?? 0) + 1)
+  try {
+    return await fn()
+  } finally {
+    const remaining = (pendingRetiringStoreIdentities.get(key) ?? 1) - 1
+    if (remaining <= 0) {
+      pendingRetiringStoreIdentities.delete(key)
+    } else {
+      pendingRetiringStoreIdentities.set(key, remaining)
+    }
+  }
 }
 
 function isRetiredStoreIdentity(candidateIdentity: FileIdentity | null | undefined): boolean {
   if (!candidateIdentity) return false
-  const key = `${candidateIdentity.dev.toString()}:${candidateIdentity.ino.toString()}`
-  return retiredGrantStoreIdentities.has(key) || unscrubbedRetiredStoreIdentities.has(key)
+  const key = toIdentityKey(candidateIdentity)
+  return (
+    retiredGrantStoreIdentities.has(key) ||
+    unscrubbedRetiredStoreIdentities.has(key) ||
+    pendingRetiringStoreIdentities.has(key)
+  )
 }
 
 function isGrantStoreTargetSync(
@@ -284,74 +363,250 @@ function isGrantStoreTargetSync(
   return false
 }
 
-async function hydrateRetiredIdentitiesFromStorePath(targetPath: string): Promise<void> {
+type HydrateRetiredIdentitiesResult =
+  | { status: "hydrated"; storeIdentity: FileIdentity }
+  | { status: "missing" }
+  | { status: "unreadable" }
+
+interface ValidatedV2GrantStoreRecord {
+  version: 2
+  files: DurableFileGrant[]
+  directories: DurableDirectoryGrant[]
+  retiredStoreIdentities?: DurableStoreRetiredIdentity[]
+  unscrubbedRetiredStoreIdentities?: DurableStoreRetiredIdentity[]
+}
+
+function hydrateRetiredRecordIdentities(record: ValidatedV2GrantStoreRecord): void {
+  if (Array.isArray(record.retiredStoreIdentities)) {
+    for (const entry of record.retiredStoreIdentities) {
+      const id = parseGrantIdentity(entry.device, entry.inode)
+      if (id) rememberRetiredStoreIdentity(id)
+    }
+  }
+  if (Array.isArray(record.unscrubbedRetiredStoreIdentities)) {
+    for (const entry of record.unscrubbedRetiredStoreIdentities) {
+      const id = parseGrantIdentity(entry.device, entry.inode)
+      if (id && !scrubbedRetiredStoreIdentities.has(toIdentityKey(id))) {
+        rememberUnscrubbedRetiredStoreIdentity(id)
+      }
+    }
+  }
+}
+
+async function hydrateRetiredIdentitiesFromStorePath(
+  targetPath: string
+): Promise<HydrateRetiredIdentitiesResult> {
   const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0)
   const nonBlocking = process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0)
-  let handle: FileHandle | null = null
-  try {
-    handle = await open(targetPath, constants.O_RDONLY | noFollow | nonBlocking)
-    const st = await handle.stat({ bigint: true })
-    if (!st.isFile() || st.size > BigInt(MAX_GRANT_STORE_BYTES)) return
-    const size = Number(st.size)
-    const buf = Buffer.allocUnsafe(size + 1)
-    let total = 0
-    while (total < buf.byteLength) {
-      const { bytesRead } = await handle.read(buf, total, buf.byteLength - total, total)
-      if (bytesRead === 0) break
-      total += bytesRead
+  let observedExisting = false
+
+  for (let attempt = 0; attempt <= WINDOWS_FS_MAX_RETRIES; attempt++) {
+    if (attempt > 0) {
+      await delayMs(WINDOWS_FS_BASE_DELAY_MS * 2 ** (attempt - 1))
     }
-    const endStat = await handle.stat({ bigint: true })
-    if (!endStat.isFile() || BigInt(total) !== st.size || endStat.ino !== st.ino || endStat.dev !== st.dev) {
-      return
-    }
-    const parsed = JSON.parse(buf.subarray(0, total).toString("utf-8")) as unknown
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
-    const record = parsed as Record<string, unknown>
-    if (Array.isArray(record.retiredStoreIdentities)) {
-      for (const entry of record.retiredStoreIdentities) {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
-        const rec = entry as Record<string, unknown>
-        if (!isBigIntString(rec.device) || !isBigIntString(rec.inode)) continue
-        const id = parseGrantIdentity(rec.device, rec.inode)
-        if (id) rememberRetiredStoreIdentity(id)
+
+    let handle: FileHandle | null = null
+    try {
+      let preLs: BigIntStats
+      try {
+        preLs = await lstat(targetPath, { bigint: true })
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          if (!observedExisting) {
+            return { status: "missing" }
+          }
+          if (attempt < WINDOWS_FS_MAX_RETRIES) continue
+          return { status: "unreadable" }
+        }
+        if (isRetryableWindowsFsError(error) && attempt < WINDOWS_FS_MAX_RETRIES) {
+          continue
+        }
+        return { status: "unreadable" }
       }
-    }
-    if (Array.isArray(record.unscrubbedRetiredStoreIdentities)) {
-      for (const entry of record.unscrubbedRetiredStoreIdentities) {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
-        const rec = entry as Record<string, unknown>
-        if (!isBigIntString(rec.device) || !isBigIntString(rec.inode)) continue
-        const id = parseGrantIdentity(rec.device, rec.inode)
-        if (id) rememberUnscrubbedRetiredStoreIdentity(id)
+
+      observedExisting = true
+      if (preLs.isSymbolicLink() || !preLs.isFile()) {
+        return { status: "unreadable" }
       }
+
+      try {
+        handle = await open(targetPath, constants.O_RDONLY | noFollow | nonBlocking)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === "ENOENT") {
+          // Concurrent replacement or removal right after lstat observed the store is unstable.
+          if (attempt < WINDOWS_FS_MAX_RETRIES) continue
+          return { status: "unreadable" }
+        }
+        if (isRetryableWindowsFsError(error) && attempt < WINDOWS_FS_MAX_RETRIES) {
+          continue
+        }
+        return { status: "unreadable" }
+      }
+
+      const st = await handle.stat({ bigint: true })
+      if (!st.isFile() || st.size > BigInt(MAX_GRANT_STORE_BYTES)) {
+        return { status: "unreadable" }
+      }
+      const size = Number(st.size)
+      const buf = Buffer.allocUnsafe(size + 1)
+      let total = 0
+      while (total < buf.byteLength) {
+        const { bytesRead } = await handle.read(buf, total, buf.byteLength - total, total)
+        if (bytesRead === 0) break
+        total += bytesRead
+      }
+      const endStat = await handle.stat({ bigint: true })
+      let postLs: BigIntStats | null = null
+      try {
+        postLs = await withWindowsFsRetry(() => lstat(targetPath, { bigint: true }))
+      } catch {
+        postLs = null
+      }
+      if (
+        !endStat.isFile() ||
+        BigInt(total) !== st.size ||
+        !sameStoreFileIdentity(toStoreFileIdentity(endStat), toStoreFileIdentity(st)) ||
+        !postLs ||
+        postLs.isSymbolicLink() ||
+        !postLs.isFile() ||
+        !sameStoreFileIdentity(toStoreFileIdentity(postLs), toStoreFileIdentity(st))
+      ) {
+        if (attempt < WINDOWS_FS_MAX_RETRIES) continue
+        return { status: "unreadable" }
+      }
+
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(buf.subarray(0, total).toString("utf-8")) as unknown
+      } catch {
+        return { status: "unreadable" }
+      }
+      if (!isValidV2GrantStoreRecord(parsed)) {
+        return { status: "unreadable" }
+      }
+      hydrateRetiredRecordIdentities(parsed)
+      return {
+        status: "hydrated",
+        storeIdentity: { dev: st.dev, ino: st.ino }
+      }
+    } catch (error) {
+      if (isRetryableWindowsFsError(error) && attempt < WINDOWS_FS_MAX_RETRIES) {
+        continue
+      }
+      return { status: "unreadable" }
+    } finally {
+      await handle?.close().catch(() => undefined)
     }
-  } catch {
-    // Ignore missing/unreadable stores during best-effort retired-inode hydration.
-  } finally {
-    await handle?.close().catch(() => undefined)
   }
+
+  return { status: "unreadable" }
+}
+
+function getUniqueProtectedGrantStorePaths(grantStorePath: string): string[] {
+  const unique = new Map<string, string>()
+  for (const target of getProtectedGrantStorePaths(grantStorePath)) {
+    const key = normalizePathKey(target)
+    if (!unique.has(key)) {
+      unique.set(key, target)
+    }
+  }
+  return [...unique.values()]
 }
 
 async function isGrantStoreTarget(
   candidatePath: string,
   grantStorePath: string,
-  candidateIdentity?: FileIdentity
+  candidateIdentity?: FileIdentity,
+  options?: { waitForWriteQueue?: boolean }
 ): Promise<boolean> {
   if (isGrantStoreTargetSync(candidatePath, grantStorePath, candidateIdentity)) {
     return true
   }
-  const resolvedIdentity = candidateIdentity ?? (await getStatIdentity(candidatePath))
-  if (!resolvedIdentity) return false
-  for (const target of getProtectedGrantStorePaths(grantStorePath)) {
-    const targetId = await getStatIdentity(target)
-    if (sameIdentity(resolvedIdentity, targetId)) {
+  let resolvedIdentity: FileIdentity
+  let candidateIsDirectory = false
+  if (candidateIdentity) {
+    resolvedIdentity = candidateIdentity
+  } else {
+    let candidateStat: BigIntStats
+    try {
+      candidateStat = await stat(candidatePath, { bigint: true })
+    } catch {
+      return false
+    }
+    resolvedIdentity = { dev: candidateStat.dev, ino: candidateStat.ino }
+    candidateIsDirectory = candidateStat.isDirectory()
+  }
+  if (options?.waitForWriteQueue !== false) {
+    await durableGrantWriteQueue
+    if (isRetiredStoreIdentity(resolvedIdentity)) {
       return true
     }
-    if (targetId) {
-      await hydrateRetiredIdentitiesFromStorePath(target)
-      if (isRetiredStoreIdentity(resolvedIdentity)) {
+  }
+  const legacyStoreKey = normalizePathKey(getLegacyRendererFileGrantsPath())
+  for (const target of getUniqueProtectedGrantStorePaths(grantStorePath)) {
+    const isLegacyStore = normalizePathKey(target) === legacyStoreKey
+    if (candidateIsDirectory) {
+      // Directories cannot be hardlink aliases of regular-file retired store inodes. Still block
+      // any path or live target matching a protected directory/symlink store path without failing
+      // directory authorization if a store file is corrupt JSON (let inspectGrantStoreFile report it).
+      try {
+        const ls = await withWindowsFsRetry(() => lstat(target, { bigint: true }))
+        if (!ls.isSymbolicLink() && sameIdentity(resolvedIdentity, { dev: ls.dev, ino: ls.ino })) {
+          return true
+        }
+        if (ls.isSymbolicLink()) {
+          const linkedId = await getStatIdentity(target)
+          if (sameIdentity(resolvedIdentity, linkedId)) {
+            return true
+          }
+        }
+      } catch {
+        // Ignore absent/unreadable store paths when validating directory candidates.
+      }
+      continue
+    }
+
+    let ls: BigIntStats
+    try {
+      ls = await withWindowsFsRetry(() => lstat(target, { bigint: true }))
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        continue
+      }
+      return true
+    }
+
+    if (ls.isSymbolicLink() || !ls.isFile()) {
+      if (!isLegacyStore) {
         return true
       }
+      const legacyTargetId = await getStatIdentity(target)
+      if (sameIdentity(resolvedIdentity, legacyTargetId)) {
+        return true
+      }
+      continue
+    }
+
+    if (sameIdentity(resolvedIdentity, { dev: ls.dev, ino: ls.ino })) {
+      return true
+    }
+    if (isLegacyStore) {
+      continue
+    }
+
+    const hydrated = await hydrateRetiredIdentitiesFromStorePath(target)
+    if (hydrated.status !== "hydrated") {
+      // Fail closed whenever an existing v2 store cannot be hydrated or disappears mid-check.
+      return true
+    }
+    if (
+      sameIdentity(resolvedIdentity, hydrated.storeIdentity) ||
+      isRetiredStoreIdentity(resolvedIdentity)
+    ) {
+      return true
     }
   }
   return false
@@ -359,7 +614,8 @@ async function isGrantStoreTarget(
 
 async function isProtectedDirectory(
   candidatePath: string,
-  grantStorePath: string
+  grantStorePath: string,
+  options?: { waitForWriteQueue?: boolean }
 ): Promise<boolean> {
   if (!isValidPathSyntax(candidatePath)) return true
   const resolved = path.resolve(candidatePath)
@@ -367,7 +623,7 @@ async function isProtectedDirectory(
   if (
     isProtectedPath(resolved) ||
     findProtectedMarketRoot(resolved) ||
-    (await isGrantStoreTarget(resolved, grantStorePath))
+    (await isGrantStoreTarget(resolved, grantStorePath, undefined, options))
   ) {
     return true
   }
@@ -454,6 +710,38 @@ function isValidRetiredStoreIdentityShape(value: unknown): value is DurableStore
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
   const record = value as Record<string, unknown>
   return isBigIntString(record.device) && isBigIntString(record.inode)
+}
+
+function isValidV2GrantStoreRecord(parsed: unknown): parsed is ValidatedV2GrantStoreRecord {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false
+  }
+  const record = parsed as Record<string, unknown>
+  return (
+    record.version === 2 &&
+    Array.isArray(record.files) &&
+    Array.isArray(record.directories) &&
+    record.files.every(isValidFileGrantShape) &&
+    record.directories.every(isValidDirectoryGrantShape) &&
+    (record.retiredStoreIdentities === undefined ||
+      (Array.isArray(record.retiredStoreIdentities) &&
+        record.retiredStoreIdentities.every(isValidRetiredStoreIdentityShape))) &&
+    (record.unscrubbedRetiredStoreIdentities === undefined ||
+      (Array.isArray(record.unscrubbedRetiredStoreIdentities) &&
+        record.unscrubbedRetiredStoreIdentities.every(isValidRetiredStoreIdentityShape)))
+  )
+}
+
+function serializeGrantStorePayload(payload: DurableRendererFileGrantsPayloadV2): Buffer {
+  const pretty = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf-8")
+  if (pretty.byteLength <= MAX_GRANT_STORE_BYTES) {
+    return pretty
+  }
+  const compact = Buffer.from(`${JSON.stringify(payload)}\n`, "utf-8")
+  if (compact.byteLength <= MAX_GRANT_STORE_BYTES) {
+    return compact
+  }
+  throw new Error("渲染进程文件授权记录体积超出限制，已拒绝更新")
 }
 
 function normalizeRetiredStoreIdentities(
@@ -569,8 +857,31 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
 
   let handle: FileHandle | null = null
   try {
+    if (process.platform === "win32") {
+      // Defense in depth against pre-existing symlinks/reparse points and dangling symlinks on
+      // Windows where O_NOFOLLOW is unavailable; post-open identity checks remain the primary guard.
+      let preLs: BigIntStats
+      try {
+        preLs = await withWindowsFsRetry(() => lstat(storePath, { bigint: true }))
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        if (code === "ENOENT") {
+          return { kind: "missing" }
+        }
+        if (code === "ENOTDIR") {
+          return { kind: "invalid", error: "渲染进程文件授权存储路径不是普通文件，已拒绝覆写" }
+        }
+        return { kind: "invalid", error: "无法访问渲染进程文件授权记录，已拒绝覆写" }
+      }
+      if (preLs.isSymbolicLink() || !preLs.isFile()) {
+        return { kind: "invalid", error: "渲染进程文件授权存储路径不是普通文件，已拒绝覆写" }
+      }
+    }
+
     try {
-      handle = await open(storePath, constants.O_RDONLY | noFollow | nonBlocking)
+      handle = await withWindowsFsRetry(() =>
+        open(storePath, constants.O_RDONLY | noFollow | nonBlocking)
+      )
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code
       if (code === "ENOENT") {
@@ -600,21 +911,9 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
     }
 
     const finalStat = await handle.stat({ bigint: true })
-    const postLs = await lstat(storePath, { bigint: true }).catch(() => null)
-    const initialIdentity: StoreFileIdentity = {
-      dev: initialStat.dev,
-      ino: initialStat.ino,
-      size: initialStat.size,
-      mtimeNs: initialStat.mtimeNs,
-      ctimeNs: initialStat.ctimeNs
-    }
-    const finalIdentity: StoreFileIdentity = {
-      dev: finalStat.dev,
-      ino: finalStat.ino,
-      size: finalStat.size,
-      mtimeNs: finalStat.mtimeNs,
-      ctimeNs: finalStat.ctimeNs
-    }
+    const postLs = await withWindowsFsRetry(() => lstat(storePath, { bigint: true })).catch(() => null)
+    const initialIdentity = toStoreFileIdentity(initialStat)
+    const finalIdentity = toStoreFileIdentity(finalStat)
     if (
       !finalStat.isFile() ||
       BigInt(total) !== initialStat.size ||
@@ -622,8 +921,7 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
       !postLs ||
       postLs.isSymbolicLink() ||
       !postLs.isFile() ||
-      postLs.dev !== initialStat.dev ||
-      postLs.ino !== initialStat.ino
+      !sameStoreFileIdentity(toStoreFileIdentity(postLs), initialIdentity)
     ) {
       return { kind: "invalid", error: "渲染进程文件授权记录在读取过程中发生变化，已拒绝覆写" }
     }
@@ -638,24 +936,11 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { kind: "invalid", error: "渲染进程文件授权记录格式无效，已拒绝覆写" }
     }
-    const record = parsed as Record<string, unknown>
-    if (
-      record.version !== 2 ||
-      !Array.isArray(record.files) ||
-      !Array.isArray(record.directories) ||
-      !record.files.every(isValidFileGrantShape) ||
-      !record.directories.every(isValidDirectoryGrantShape) ||
-      (record.retiredStoreIdentities !== undefined &&
-        (!Array.isArray(record.retiredStoreIdentities) ||
-          !record.retiredStoreIdentities.every(isValidRetiredStoreIdentityShape))) ||
-      (record.unscrubbedRetiredStoreIdentities !== undefined &&
-        (!Array.isArray(record.unscrubbedRetiredStoreIdentities) ||
-          !record.unscrubbedRetiredStoreIdentities.every(isValidRetiredStoreIdentityShape)))
-    ) {
+    if (!isValidV2GrantStoreRecord(parsed)) {
       return { kind: "invalid", error: "渲染进程文件授权记录结构或版本不受支持，已拒绝覆写" }
     }
 
-    const retiredStoreIdentities = normalizeRetiredStoreIdentities(record.retiredStoreIdentities)
+    const retiredStoreIdentities = normalizeRetiredStoreIdentities(parsed.retiredStoreIdentities)
     if (retiredStoreIdentities) {
       for (const entry of retiredStoreIdentities) {
         const parsedId = parseGrantIdentity(entry.device, entry.inode)
@@ -663,12 +948,14 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
       }
     }
     const unscrubbedRetiredStoreIdentities = normalizeUnscrubbedRetiredStoreIdentities(
-      record.unscrubbedRetiredStoreIdentities
+      parsed.unscrubbedRetiredStoreIdentities
     )
     if (unscrubbedRetiredStoreIdentities) {
       for (const entry of unscrubbedRetiredStoreIdentities) {
         const parsedId = parseGrantIdentity(entry.device, entry.inode)
-        if (parsedId) rememberUnscrubbedRetiredStoreIdentity(parsedId)
+        if (parsedId && !scrubbedRetiredStoreIdentities.has(toIdentityKey(parsedId))) {
+          rememberUnscrubbedRetiredStoreIdentity(parsedId)
+        }
       }
     }
 
@@ -676,8 +963,8 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
       kind: "ok",
       payload: {
         version: 2,
-        files: normalizeFileGrants(record.files, storePath),
-        directories: normalizeDirectoryGrants(record.directories),
+        files: normalizeFileGrants(parsed.files, storePath),
+        directories: normalizeDirectoryGrants(parsed.directories),
         ...(retiredStoreIdentities ? { retiredStoreIdentities } : {}),
         ...(unscrubbedRetiredStoreIdentities ? { unscrubbedRetiredStoreIdentities } : {})
       },
@@ -689,10 +976,17 @@ async function inspectGrantStoreFile(storePath: string): Promise<InspectGrantSto
 }
 
 async function writeExclusiveFile(targetPath: string, content: Buffer): Promise<void> {
+  // O_EXCL prevents clobbering a competing creator. Failure cleanup is best-effort and only
+  // unlinks the file we created if its (dev, ino) still matches; this fallback is not atomic
+  // publication if another reader opens the file before writing completes.
   const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0)
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow
   const handle = await open(targetPath, flags, 0o600)
+  let createdIdentity: FileIdentity | null = null
+  let completed = false
   try {
+    const st = await handle.stat({ bigint: true })
+    createdIdentity = { dev: st.dev, ino: st.ino }
     let written = 0
     while (written < content.byteLength) {
       const { bytesWritten } = await handle.write(content, written, content.byteLength - written, written)
@@ -701,8 +995,26 @@ async function writeExclusiveFile(targetPath: string, content: Buffer): Promise<
       }
       written += bytesWritten
     }
+    completed = true
   } finally {
     await handle.close().catch(() => undefined)
+    if (!completed && createdIdentity) {
+      try {
+        await withWindowsFsRetry(async () => {
+          const ls = await lstat(targetPath, { bigint: true })
+          if (
+            !ls.isSymbolicLink() &&
+            ls.isFile() &&
+            ls.dev === createdIdentity!.dev &&
+            ls.ino === createdIdentity!.ino
+          ) {
+            await rm(targetPath, { force: true })
+          }
+        })
+      } catch {
+        // Best-effort partial cleanup only.
+      }
+    }
   }
 }
 
@@ -740,18 +1052,36 @@ async function writeExclusiveTempFile(
     }
     return {
       handle,
-      identity: {
-        dev: st.dev,
-        ino: st.ino,
-        size: st.size,
-        mtimeNs: st.mtimeNs,
-        ctimeNs: st.ctimeNs
-      }
+      identity: toStoreFileIdentity(st)
     }
   } catch (error) {
     await handle.close().catch(() => undefined)
     throw error
   }
+}
+
+async function verifyExpectedLstat(
+  targetPath: string,
+  expected: StoreFileIdentity,
+  errorMessage: string
+): Promise<BigIntStats> {
+  let ls: BigIntStats
+  try {
+    ls = await lstat(targetPath, { bigint: true })
+  } catch (error) {
+    if (isRetryableWindowsFsError(error)) {
+      throw error
+    }
+    throw new Error(errorMessage)
+  }
+  if (
+    ls.isSymbolicLink() ||
+    !ls.isFile() ||
+    !sameStoreFileIdentity(toStoreFileIdentity(ls), expected)
+  ) {
+    throw new Error(errorMessage)
+  }
+  return ls
 }
 
 async function verifyUnchangedTempFile(
@@ -760,40 +1090,131 @@ async function verifyUnchangedTempFile(
   expected: StoreFileIdentity
 ): Promise<void> {
   const currentStat = await tempHandle.stat({ bigint: true })
-  const currentIdentity: StoreFileIdentity = {
-    dev: currentStat.dev,
-    ino: currentStat.ino,
-    size: currentStat.size,
-    mtimeNs: currentStat.mtimeNs,
-    ctimeNs: currentStat.ctimeNs
+  const currentIdentity = toStoreFileIdentity(currentStat)
+  let ls: BigIntStats
+  try {
+    ls = await withWindowsFsRetry(() => lstat(temporaryPath, { bigint: true }))
+  } catch (error) {
+    if (isRetryableWindowsFsError(error)) {
+      throw error
+    }
+    throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
   }
-  const ls = await lstat(temporaryPath, { bigint: true }).catch(() => null)
   if (
     !currentStat.isFile() ||
     !sameStoreFileIdentity(currentIdentity, expected) ||
-    !ls ||
     ls.isSymbolicLink() ||
     !ls.isFile() ||
-    !sameStoreFileIdentity(
-      {
-        dev: ls.dev,
-        ino: ls.ino,
-        size: ls.size,
-        mtimeNs: ls.mtimeNs,
-        ctimeNs: ls.ctimeNs
-      },
-      expected
-    )
+    !sameStoreFileIdentity(toStoreFileIdentity(ls), expected)
   ) {
     throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
   }
+}
+
+async function closeAndVerifyTempFileOnWindows(
+  temporaryPath: string,
+  temp: { handle: FileHandle; identity: StoreFileIdentity },
+  expectedContent: Buffer
+): Promise<StoreFileIdentity> {
+  let writerClosed = false
+  try {
+    await verifyUnchangedTempFile(temporaryPath, temp.handle, temp.identity)
+    await temp.handle.close()
+    writerClosed = true
+  } finally {
+    if (!writerClosed) {
+      await temp.handle.close().catch(() => undefined)
+    }
+  }
+
+  // NTFS can defer LastWriteTime/ChangeTime updates until writer handle close (IRP_MJ_CLEANUP).
+  // Re-open read-only to verify exact bytes and capture settled post-close mtimeNs/ctimeNs.
+  const expectedSize = BigInt(expectedContent.byteLength)
+  return withWindowsFsRetry(async () => {
+    let preLs: BigIntStats
+    try {
+      preLs = await lstat(temporaryPath, { bigint: true })
+    } catch (error) {
+      if (isRetryableWindowsFsError(error)) {
+        throw error
+      }
+      throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
+    }
+    if (
+      preLs.isSymbolicLink() ||
+      !preLs.isFile() ||
+      preLs.dev !== temp.identity.dev ||
+      preLs.ino !== temp.identity.ino ||
+      preLs.size !== expectedSize
+    ) {
+      throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
+    }
+
+    const verifyHandle = await open(temporaryPath, constants.O_RDONLY)
+    let startStat: BigIntStats
+    let endStat: BigIntStats
+    let total = 0
+    const buf = Buffer.allocUnsafe(expectedContent.byteLength + 1)
+    try {
+      startStat = await verifyHandle.stat({ bigint: true })
+      if (
+        !startStat.isFile() ||
+        startStat.dev !== temp.identity.dev ||
+        startStat.ino !== temp.identity.ino ||
+        startStat.size !== expectedSize
+      ) {
+        throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
+      }
+      while (total < buf.byteLength) {
+        const { bytesRead } = await verifyHandle.read(buf, total, buf.byteLength - total, total)
+        if (bytesRead === 0) break
+        total += bytesRead
+      }
+      endStat = await verifyHandle.stat({ bigint: true })
+    } finally {
+      await verifyHandle.close().catch(() => undefined)
+    }
+
+    let endLs: BigIntStats
+    try {
+      endLs = await lstat(temporaryPath, { bigint: true })
+    } catch (error) {
+      if (isRetryableWindowsFsError(error)) {
+        throw error
+      }
+      throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
+    }
+    const endIdentity = toStoreFileIdentity(endStat)
+    if (
+      total !== expectedContent.byteLength ||
+      !buf.subarray(0, total).equals(expectedContent) ||
+      !endStat.isFile() ||
+      !sameStoreFileIdentity(toStoreFileIdentity(startStat), endIdentity) ||
+      endLs.isSymbolicLink() ||
+      !endLs.isFile() ||
+      !sameStoreFileIdentity(toStoreFileIdentity(endLs), endIdentity)
+    ) {
+      throw new Error("渲染进程文件授权临时文件被外部修改，已拒绝提交")
+    }
+    return endIdentity
+  })
 }
 
 async function openExistingStoreForUpdate(storePath: string): Promise<FileHandle> {
   const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0)
   const nonBlocking = process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0)
   try {
-    return await open(storePath, constants.O_RDWR | noFollow | nonBlocking)
+    return await withWindowsFsRetry(async () => {
+      if (process.platform === "win32") {
+        // Defense in depth against pre-existing symlinks/reparse points on Windows where
+        // O_NOFOLLOW is 0; callers still verify handle + pathname identity before modifying anything.
+        const preLs = await lstat(storePath, { bigint: true })
+        if (preLs.isSymbolicLink() || !preLs.isFile()) {
+          throw new Error("渲染进程文件授权存储路径不是普通文件，已拒绝覆写")
+        }
+      }
+      return open(storePath, constants.O_RDWR | noFollow | nonBlocking)
+    })
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code
     if (code === "EACCES" || code === "EROFS" || code === "EPERM") {
@@ -803,68 +1224,50 @@ async function openExistingStoreForUpdate(storePath: string): Promise<FileHandle
   }
 }
 
-async function persistUnscrubbedRetiredIdentityBestEffort(
-  storePath: string,
-  identity: FileIdentity
-): Promise<void> {
-  const temporaryPath = `${storePath}.${randomUUID()}.tmp`
-  let oldHandle: FileHandle | null = null
-  let temp: { handle: FileHandle; identity: StoreFileIdentity } | null = null
-  try {
-    const inspected = await inspectGrantStoreFile(storePath)
-    if (inspected.kind !== "ok") return
-    const devStr = identity.dev.toString()
-    const inoStr = identity.ino.toString()
-    if (
-      inspected.payload.unscrubbedRetiredStoreIdentities?.some(
-        (item) => item.device === devStr && item.inode === inoStr
-      )
-    ) {
+async function renameGrantStoreFile(params: {
+  temporaryPath: string
+  storePath: string
+  expectedTarget: StoreFileIdentity
+  expectedTemp: StoreFileIdentity
+  assertBeforeCommit?: () => void
+}): Promise<void> {
+  if (process.platform !== "win32") {
+    params.assertBeforeCommit?.()
+    await rename(params.temporaryPath, params.storePath)
+    return
+  }
+
+  // On Windows, NTFS MoveFileExW fails with EPERM while either file has an open handle, so both
+  // handles must be closed beforehand. MoveFileExW replaces by pathname rather than an
+  // expected-inode atomic compare-and-swap; validating both pathnames in parallel immediately
+  // before synchronous assertBeforeCommit + rename narrows the race window (relying on trusted
+  // app-data directory ownership) but cannot prevent cross-process swaps after the final lstat.
+  for (let attempt = 0; attempt <= WINDOWS_FS_MAX_RETRIES; attempt++) {
+    if (attempt > 0) {
+      await delayMs(WINDOWS_FS_BASE_DELAY_MS * 2 ** (attempt - 1))
+    }
+    try {
+      await Promise.all([
+        verifyExpectedLstat(
+          params.storePath,
+          params.expectedTarget,
+          "渲染进程文件授权记录已被外部修改，已拒绝覆写"
+        ),
+        verifyExpectedLstat(
+          params.temporaryPath,
+          params.expectedTemp,
+          "渲染进程文件授权临时文件被外部修改，已拒绝提交"
+        )
+      ])
+      params.assertBeforeCommit?.()
+      await rename(params.temporaryPath, params.storePath)
       return
+    } catch (error) {
+      if (isRetryableWindowsFsError(error) && attempt < WINDOWS_FS_MAX_RETRIES) {
+        continue
+      }
+      throw error
     }
-    const nextUnscrubbed = normalizeUnscrubbedRetiredStoreIdentities([
-      ...(inspected.payload.unscrubbedRetiredStoreIdentities ?? []),
-      { device: devStr, inode: inoStr }
-    ])
-    const updatedPayload: DurableRendererFileGrantsPayloadV2 = {
-      ...inspected.payload,
-      ...(nextUnscrubbed ? { unscrubbedRetiredStoreIdentities: nextUnscrubbed } : {})
-    }
-    const content = Buffer.from(`${JSON.stringify(updatedPayload, null, 2)}\n`, "utf-8")
-    oldHandle = await openExistingStoreForUpdate(storePath)
-    const oldStat = await oldHandle.stat({ bigint: true })
-    if (
-      !oldStat.isFile() ||
-      !sameStoreFileIdentity(
-        {
-          dev: oldStat.dev,
-          ino: oldStat.ino,
-          size: oldStat.size,
-          mtimeNs: oldStat.mtimeNs,
-          ctimeNs: oldStat.ctimeNs
-        },
-        inspected.storeIdentity
-      )
-    ) {
-      return
-    }
-    temp = await writeExclusiveTempFile(temporaryPath, content)
-    await verifyUnchangedTempFile(temporaryPath, temp.handle, temp.identity)
-    if (process.platform === "win32") {
-      await temp.handle.close().catch(() => undefined)
-      temp = null
-    }
-    await rename(temporaryPath, storePath)
-    const postStat = await oldHandle.stat({ bigint: true }).catch(() => null)
-    if (postStat && postStat.nlink > 0n) {
-      await oldHandle.truncate(0).catch(() => undefined)
-    }
-  } catch {
-    // Keep non-evicting in-memory protection active even if follow-up disk persist fails.
-  } finally {
-    await temp?.handle.close().catch(() => undefined)
-    await oldHandle?.close().catch(() => undefined)
-    await rm(temporaryPath, { force: true }).catch(() => undefined)
   }
 }
 
@@ -878,61 +1281,118 @@ async function writeDurableGrantsPayloadAtomic(
   const temporaryPath = `${storePath}.${randomUUID()}.tmp`
 
   if (expectedExisting === null) {
-    const content = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, "utf-8")
+    const content = serializeGrantStorePayload(payload)
     let temp: { handle: FileHandle; identity: StoreFileIdentity } | null = null
     try {
       temp = await writeExclusiveTempFile(temporaryPath, content)
-      await verifyUnchangedTempFile(temporaryPath, temp.handle, temp.identity)
+      let postCloseTempIdentity: StoreFileIdentity | null = null
       if (process.platform === "win32") {
-        await temp.handle.close().catch(() => undefined)
+        const tempSnapshot = temp
         temp = null
+        postCloseTempIdentity = await closeAndVerifyTempFileOnWindows(
+          temporaryPath,
+          tempSnapshot,
+          content
+        )
+      } else {
+        await verifyUnchangedTempFile(temporaryPath, temp.handle, temp.identity)
       }
-      assertBeforeCommit?.()
-      try {
-        await link(temporaryPath, storePath)
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException)?.code
-        if (code === "EEXIST") {
-          throw new Error("渲染进程文件授权记录已存在或被外部创建，已拒绝覆写")
+
+      for (let attempt = 0; ; attempt++) {
+        if (attempt > 0) {
+          await delayMs(WINDOWS_FS_BASE_DELAY_MS * 2 ** (attempt - 1))
         }
-        if (code === "EXDEV" || code === "EPERM" || code === "ENOSYS") {
-          if (temp) {
-            await temp.handle.close().catch(() => undefined)
-            temp = null
+        let enteredLink = false
+        try {
+          if (postCloseTempIdentity) {
+            await verifyExpectedLstat(
+              temporaryPath,
+              postCloseTempIdentity,
+              "渲染进程文件授权临时文件被外部修改，已拒绝提交"
+            )
           }
           assertBeforeCommit?.()
-          try {
-            await writeExclusiveFile(storePath, content)
-          } catch (exclusiveError) {
-            if ((exclusiveError as NodeJS.ErrnoException)?.code === "EEXIST") {
-              throw new Error("渲染进程文件授权记录已存在或被外部创建，已拒绝覆写")
-            }
-            throw exclusiveError
-          }
+          enteredLink = true
+          await link(temporaryPath, storePath)
           return
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (enteredLink && code === "EEXIST") {
+            throw new Error("渲染进程文件授权记录已存在或被外部创建，已拒绝覆写")
+          }
+          if (
+            (!enteredLink && isRetryableWindowsFsError(error) && attempt < WINDOWS_FS_MAX_RETRIES) ||
+            (enteredLink &&
+              process.platform === "win32" &&
+              (code === "EBUSY" || code === "EACCES") &&
+              attempt < WINDOWS_FS_MAX_RETRIES)
+          ) {
+            continue
+          }
+          if (
+            enteredLink &&
+            (code === "EXDEV" || code === "EPERM" || code === "ENOSYS" || code === "ENOTSUP")
+          ) {
+            if (temp) {
+              await temp.handle.close().catch(() => undefined)
+              temp = null
+            }
+            assertBeforeCommit?.()
+            try {
+              await writeExclusiveFile(storePath, content)
+            } catch (exclusiveError) {
+              if ((exclusiveError as NodeJS.ErrnoException)?.code === "EEXIST") {
+                throw new Error("渲染进程文件授权记录已存在或被外部创建，已拒绝覆写")
+              }
+              throw exclusiveError
+            }
+            return
+          }
+          throw error
         }
-        throw error
       }
     } finally {
       await temp?.handle.close().catch(() => undefined)
       await rm(temporaryPath, { force: true }).catch(() => undefined)
     }
-    return
   }
 
+  const retiredId: FileIdentity = { dev: expectedExisting.dev, ino: expectedExisting.ino }
+  const retiredEntry: DurableStoreRetiredIdentity = {
+    device: expectedExisting.dev.toString(),
+    inode: expectedExisting.ino.toString()
+  }
+  const retainedUnscrubbed: DurableStoreRetiredIdentity[] = []
+  const droppedScrubbedKeys: string[] = []
+  for (const item of payload.unscrubbedRetiredStoreIdentities ?? []) {
+    const key = `${item.device}:${item.inode}`
+    if (scrubbedRetiredStoreIdentities.has(key)) {
+      droppedScrubbedKeys.push(key)
+    } else {
+      retainedUnscrubbed.push(item)
+    }
+  }
+  const alreadyUnscrubbed = retainedUnscrubbed.some(
+    (item) => item.device === retiredEntry.device && item.inode === retiredEntry.inode
+  )
   const nextRetired = normalizeRetiredStoreIdentities([
     ...(payload.retiredStoreIdentities ?? []),
-    { device: expectedExisting.dev.toString(), inode: expectedExisting.ino.toString() }
+    retiredEntry
   ])
-  const nextUnscrubbed = normalizeUnscrubbedRetiredStoreIdentities(
-    payload.unscrubbedRetiredStoreIdentities
-  )
+  // Persist the retired inode in unscrubbedRetiredStoreIdentities in the retiring commit itself
+  // on both platforms: if it wouldn't fit under the 2 MiB limit, fail closed BEFORE retiring the
+  // inode. On POSIX, verified-scrubbed entries are deferred for removal on the next normal commit
+  // so normal updates never retire an extra intermediate inode.
+  const nextUnscrubbed = normalizeUnscrubbedRetiredStoreIdentities([
+    ...retainedUnscrubbed,
+    retiredEntry
+  ])
   const payloadWithRetired: DurableRendererFileGrantsPayloadV2 = {
     ...payload,
     ...(nextRetired ? { retiredStoreIdentities: nextRetired } : {}),
     ...(nextUnscrubbed ? { unscrubbedRetiredStoreIdentities: nextUnscrubbed } : {})
   }
-  const content = Buffer.from(`${JSON.stringify(payloadWithRetired, null, 2)}\n`, "utf-8")
+  const content = serializeGrantStorePayload(payloadWithRetired)
 
   let oldHandle: FileHandle | null = null
   let temp: { handle: FileHandle; identity: StoreFileIdentity } | null = null
@@ -940,18 +1400,19 @@ async function writeDurableGrantsPayloadAtomic(
     oldHandle = await openExistingStoreForUpdate(storePath)
     const verifyUnchangedTarget = async (): Promise<void> => {
       const currentStat = await oldHandle!.stat({ bigint: true })
-      const currentIdentity: StoreFileIdentity = {
-        dev: currentStat.dev,
-        ino: currentStat.ino,
-        size: currentStat.size,
-        mtimeNs: currentStat.mtimeNs,
-        ctimeNs: currentStat.ctimeNs
+      const currentIdentity = toStoreFileIdentity(currentStat)
+      let ls: BigIntStats
+      try {
+        ls = await withWindowsFsRetry(() => lstat(storePath, { bigint: true }))
+      } catch (error) {
+        if (isRetryableWindowsFsError(error)) {
+          throw error
+        }
+        throw new Error("渲染进程文件授权记录已被外部修改，已拒绝覆写")
       }
-      const ls = await lstat(storePath, { bigint: true }).catch(() => null)
       if (
         !currentStat.isFile() ||
         !sameStoreFileIdentity(currentIdentity, expectedExisting) ||
-        !ls ||
         ls.isSymbolicLink() ||
         !ls.isFile() ||
         ls.dev !== expectedExisting.dev ||
@@ -964,14 +1425,58 @@ async function writeDurableGrantsPayloadAtomic(
     await verifyUnchangedTarget()
     temp = await writeExclusiveTempFile(temporaryPath, content)
     await verifyUnchangedTarget()
-    await verifyUnchangedTempFile(temporaryPath, temp.handle, temp.identity)
+
     if (process.platform === "win32") {
-      await temp.handle.close().catch(() => undefined)
+      // On Windows NTFS, hardlink aliases cannot be safely scrubbed post-rename without keeping
+      // a handle open during replacement. Windows therefore guarantees durable denial in the
+      // retiring commit's unscrubbedRetiredStoreIdentities rather than post-rename truncate(0).
+      const tempSnapshot = temp
       temp = null
+      const postCloseTempIdentity = await closeAndVerifyTempFileOnWindows(
+        temporaryPath,
+        tempSnapshot,
+        content
+      )
+      await verifyUnchangedTarget()
+      const closingOldHandle = oldHandle
+      try {
+        await closingOldHandle.close()
+      } finally {
+        oldHandle = null
+      }
+      await withPendingRetiringStoreIdentity(retiredId, async () => {
+        await renameGrantStoreFile({
+          temporaryPath,
+          storePath,
+          expectedTarget: expectedExisting,
+          expectedTemp: postCloseTempIdentity,
+          assertBeforeCommit
+        })
+        for (const key of droppedScrubbedKeys) {
+          scrubbedRetiredStoreIdentities.delete(key)
+        }
+        scrubbedRetiredStoreIdentities.delete(toIdentityKey(retiredId))
+        rememberRetiredStoreIdentity(retiredId)
+        rememberUnscrubbedRetiredStoreIdentity(retiredId)
+      })
+      return
     }
-    assertBeforeCommit?.()
-    rememberRetiredStoreIdentity({ dev: expectedExisting.dev, ino: expectedExisting.ino })
-    await rename(temporaryPath, storePath)
+
+    await verifyUnchangedTempFile(temporaryPath, temp.handle, temp.identity)
+    const tempIdentity = temp.identity
+    await withPendingRetiringStoreIdentity(retiredId, async () => {
+      await renameGrantStoreFile({
+        temporaryPath,
+        storePath,
+        expectedTarget: expectedExisting,
+        expectedTemp: tempIdentity,
+        assertBeforeCommit
+      })
+      for (const key of droppedScrubbedKeys) {
+        scrubbedRetiredStoreIdentities.delete(key)
+      }
+      rememberRetiredStoreIdentity(retiredId)
+    })
 
     const postRenameOldStat = await oldHandle.stat({ bigint: true }).catch(() => null)
     let needsPersistentUnscrubbedMarker = false
@@ -991,9 +1496,10 @@ async function writeDurableGrantsPayloadAtomic(
     await oldHandle.close().catch(() => undefined)
     oldHandle = null
     if (needsPersistentUnscrubbedMarker) {
-      const retiredId: FileIdentity = { dev: expectedExisting.dev, ino: expectedExisting.ino }
+      scrubbedRetiredStoreIdentities.delete(toIdentityKey(retiredId))
       rememberUnscrubbedRetiredStoreIdentity(retiredId)
-      await persistUnscrubbedRetiredIdentityBestEffort(storePath, retiredId)
+    } else if (!alreadyUnscrubbed) {
+      markRetiredStoreIdentityScrubbed(retiredId)
     }
   } finally {
     await temp?.handle.close().catch(() => undefined)
@@ -1410,7 +1916,8 @@ async function resolveMatchingFileGrant(params: {
 
 async function resolveEffectiveDirectoryGrantRoot(
   grant: DurableDirectoryGrant,
-  storePath: string
+  storePath: string,
+  options?: { waitForWriteQueue?: boolean }
 ): Promise<string | null> {
   const expected = parseGrantIdentity(grant.device, grant.inode)
   if (!expected) return null
@@ -1419,7 +1926,7 @@ async function resolveEffectiveDirectoryGrantRoot(
     if (normalizePathKey(realGrantPath) !== normalizePathKey(grant.path)) return null
     const actual = await getStatIdentity(grant.path)
     if (!sameIdentity(actual, expected)) return null
-    if (await isProtectedDirectory(grant.path, storePath)) return null
+    if (await isProtectedDirectory(grant.path, storePath, options)) return null
 
     if (grant.subpath === undefined) {
       return grant.path
@@ -1436,7 +1943,7 @@ async function resolveEffectiveDirectoryGrantRoot(
     ) {
       return null
     }
-    if (await isProtectedDirectory(realDerived, storePath)) return null
+    if (await isProtectedDirectory(realDerived, storePath, options)) return null
     return realDerived
   } catch {
     return null
@@ -1514,10 +2021,15 @@ async function assertOpenedFileNotProtected(
   if (
     isProtectedPath(opened.filePath) ||
     findProtectedMarketRoot(opened.filePath) ||
-    (await isGrantStoreTarget(opened.filePath, storePath, {
-      dev: opened.identity.device,
-      ino: opened.identity.inode
-    }))
+    (await isGrantStoreTarget(
+      opened.filePath,
+      storePath,
+      {
+        dev: opened.identity.device,
+        ino: opened.identity.inode
+      },
+      { waitForWriteQueue: false }
+    ))
   ) {
     throw new RendererFileAccessDeniedError("Access denied: file is protected", "protected")
   }
@@ -1669,7 +2181,9 @@ export async function readAuthorizedRendererFile(params: {
       await assertOpenedFileNotProtected(opened, storePath)
       const buffer = await readStableFileHandleBounded(opened, params.maxBytes)
 
-      const postEffectiveRoot = await resolveEffectiveDirectoryGrantRoot(matchedGrant, storePath)
+      const postEffectiveRoot = await resolveEffectiveDirectoryGrantRoot(matchedGrant, storePath, {
+        waitForWriteQueue: false
+      })
       const postRootId = postEffectiveRoot ? await getStatIdentity(postEffectiveRoot) : null
       if (
         !postEffectiveRoot ||
