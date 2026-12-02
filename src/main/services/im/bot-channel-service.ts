@@ -300,7 +300,7 @@ export class BotImChannelService {
     const contexts = this.getHost().threadContexts
     const intent = contexts.intent(botImScopeId(this.realm, principal, receiptId))
     if (!source.conversationKey || intent?.botId !== botId ||
-      intent.target.threadId !== contexts.forBinding(botId, conversationId)?.threadId ||
+      source.state !== "revoked" || intent.target.threadId !== contexts.prior(botId, conversationId).threadId ||
       intent.target.expectedGroup !== botImScopeId(this.realm, principal, source.conversationKey)) return null
     return this.findRemoteBinding(botId, receiptId)
   }
@@ -326,7 +326,7 @@ export class BotImChannelService {
     }
     const host = this.getHost()
     if (kind === "dm" && bot.threadContext?.mode === "connect_current")
-      throw new BotError("CONFLICT", "当前对话已接到招乎群，请先将该群切换为独立群聊。")
+      throw new BotError("CONFLICT", "当前对话已接到招乎群，请先解除本群接入。")
     const key = botImScopeId(this.realm, principal, operationId)
     let commandLabel = bot.name.slice(0, 100)
     if (kind === "group") {
@@ -493,7 +493,8 @@ export class BotImChannelService {
       principal = this.identity()
     if (conversationId !== undefined && this.currentGroup(botId, conversationId, principal)?.id !== bindingId)
       throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
-    if (!await this.findRemoteBinding(botId, bindingId)) throw new Error("绑定不属于当前 Bot")
+    const previous = await this.findRemoteBinding(botId, bindingId)
+    if (!previous) throw new Error("绑定不属于当前 Bot")
     if (epoch !== this.epoch || principal !== this.identity())
       throw new Error("连接已变化，请刷新绑定")
     const value = await this.client.botBindingCommand({
@@ -503,6 +504,9 @@ export class BotImChannelService {
     })
     if ("items" in value || principal !== this.identity()) throw new Error("IM 身份已变化，请刷新")
     if (epoch !== this.epoch) throw new Error("连接已变化，请刷新绑定")
+    if (value.id !== bindingId || value.botId !== botId || value.kind !== previous.kind ||
+        (value.state !== "revoked" && !(previous.state !== "active" && value.state === "expired")))
+      throw new BotError("CONFLICT", "尚未确认这个接入已解除，请刷新连接状态。")
     return this.register(value, principal)
   }
   remove(botId: string, bindingId: string): void {

@@ -111,6 +111,7 @@ import type { BackgroundCommandLifecycle } from "../agent/background-command-lif
 import type { UserInputRequest, UserInputResponse } from "../types"
 import { parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
+import { PENDING_PRIVATE_HISTORY_BOUNDARY } from "./thread-context"
 import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
@@ -228,7 +229,7 @@ export interface BotRunPort {
   cancelWorkflowInstances?(runs: readonly BotWorkflowReference[]): Promise<void>
   reconcileWorkflows?(runs: readonly BotWorkflowReference[]): Promise<void>
   acknowledgeWorkflowNotification?(task: BotTask, run?: WorkflowRunReference): Promise<void>
-  recover?(threadIds: string[], signal: AbortSignal): Promise<void>
+  recover?(threadIds: string[], signal: AbortSignal, workflowThreads: ReadonlySet<string>): Promise<void>
   /** Claim the existing runtime's thread lease before changing durable task state. */
   acquire(bot: BotDefinition, task: BotTask, work?: BotWorkItem): BotRunLease | null
   onAvailable(listener: () => void): () => void
@@ -330,6 +331,7 @@ export class LocalBotHost {
     this.board = new TaskBoardService(store, () => runtime.boardProjects?.() ?? Promise.resolve([]),
       () => this.runningBoardWorks(), () => this.pendingApprovalWorkIds())
     store.recover()
+    for (const id of store.contexts.disconnectedMainBots()) store.contexts.releaseDisconnectedMain(store.getBot(id))
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
     const unsubscribeAvailable = runtime.onAvailable(() => { this.admissionExcluded = undefined; this.wake() })
     const unsubscribeQuestions = runtime.subscribeWorkQuestionChanges?.(threadId => {
@@ -359,7 +361,7 @@ export class LocalBotHost {
     if (runtime.recover) {
       this.recoveryReady = false
       this.recovery = Promise.resolve()
-        .then(() => runtime.recover!(store.notificationThreadIds(), this.lifecycle.signal))
+        .then(() => runtime.recover!(store.notificationThreadIds(), this.lifecycle.signal, new Set(store.workflowThreadIds())))
         .then(() => { this.recoveryReady = true; this.wake() })
         .catch((error) => {
           if (!this.lifecycle.signal.aborted) this.reportError(error)
@@ -465,10 +467,15 @@ export class LocalBotHost {
       imConversations: this.store.imGateway.groupConversations(),
       backgroundThreads: [...new Set([
         ...this.store.activeCommandThreads(true),
-        ...this.store.workflowReferences().map(run => run.threadId)
+        ...this.store.workflowThreadIds()
       ])],
       collaborationThreads: this.store.stoppableCollaborationThreads()
     }
+  }
+
+  workspaceCatalog() {
+    if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
+    return this.store.workspaceCatalog()
   }
 
   hasUnread(): boolean {
@@ -1664,18 +1671,6 @@ export class LocalBotHost {
       }
     }
   }
-  async separateSharedGroup(botId: string, bindingId: string) {
-    const bot = this.getBot(botId)
-    if (this.threadContexts.forBinding(botId, bindingId)?.mode === "independent") return
-    await this.preparePrivateHistory(bot)
-    await this.withContextTransition(bot, bot.threadId, () => {
-      const current = this.getBot(botId)
-      if (current.archived || current.deleting || current.threadContext?.groupScopeId !== bindingId || !this.runtime.privateChatBoundary)
-        throw new BotError("CONFLICT", "接入已变化，请刷新后再试。")
-      this.threadContexts.separateShared(bot, bindingId, this.runtime.privateChatBoundary(bot))
-      this.changed()
-    }, true)
-  }
   get threadContexts() {
     return this.store.contexts
   }
@@ -1757,8 +1752,7 @@ export class LocalBotHost {
   /** Authenticated binding revocation; never stop a whole shared personal thread. */
   revokeImBinding(botId: string, id: string, version: number): void {
     this.requireRunning()
-    const current = this.store.im.get(botId, id)
-    if (!current.revoked) this.store.im.revoke(botId, id, version)
+    this.store.revokeImChannel(botId, id, version)
     this.featureTurns.cancel(botId, id)
     const execution = this.store.suppressRevokedImExecution(botId, id)
     this.cancelWorkflows(execution.workflows)
@@ -4045,6 +4039,15 @@ export class LocalBotHost {
     let consumedCommandIds: string[] | undefined
     let retryPublication = false
     try {
+      if (task.threadContext?.privateHistoryAfter === PENDING_PRIVATE_HISTORY_BOUNDARY && !task.threadContext.groupScopeId &&
+          !task.workId && (task.origin.kind === "user" || task.mockSource?.personal) && this.runtime.privateChatBoundary) {
+        const bot = this.store.getBot(task.botId)
+        if (task.threadId === bot.threadId && bot.threadContext?.privateHistoryAfter === PENDING_PRIVATE_HISTORY_BOUNDARY &&
+            !bot.threadContext.groupScopeId) {
+          await this.preparePrivateHistory(bot)
+          this.threadContexts.startPrivateHistory(bot, this.runtime.privateChatBoundary(bot))
+        }
+      }
       const result = await lease.execute(controller.signal, (waiting) => {
         if (controller.signal.aborted) return
         waitingCount = Math.max(0, waitingCount + (waiting ? 1 : -1))

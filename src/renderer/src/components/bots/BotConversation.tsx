@@ -357,10 +357,15 @@ export function BotConversation({
     let disposed = false
     let unbindDraft: (() => void) | undefined
     setReady(false)
-    const opened = projectId ? Promise.resolve() : client.open(bot.id)
+    const opened = projectId ? Promise.resolve(undefined) : client.open(bot.id)
     void opened
-      .then(async () => {
-        await useAppStore.getState().loadThreads()
+      .then(async (receipt) => {
+        if (disposed) return
+        const summary = receipt?.threadSummary
+        // Older hosts do not include a summary. A changed incarnation also needs an authoritative refresh.
+        const directory = useAppStore.getState()
+        if (client.hostId !== "local" || summary?.thread_id !== threadId || !directory.adoptThreadSummary(summary))
+          await directory.loadThreads()
         if (!disposed && work?.conversation?.state === "bound" && client.hostId === "local") {
           await ensureBotWorkThreadSummary(threadId, () => !disposed)
         }
@@ -597,7 +602,7 @@ export function BotConversation({
     )
   return (
     <>
-      {!projectId && !work && <BotContextBanner client={client} bot={bot}/>}
+      {!projectId && !work && <BotContextBanner bot={bot} />}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
         <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}
@@ -671,7 +676,7 @@ export function BotConversation({
                 ? <ImGroupComposer client={client} conversation={destination} />
                 : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
-              {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">这里的讨论也会用于回答群成员，本次回复在 App 查看。</div>}
+              {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
               {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">
                   <span>

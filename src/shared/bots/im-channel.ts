@@ -13,7 +13,9 @@ export interface BotThreadContext {
   /** Earlier legacy history contains both private and group messages. */
   privateHistoryAfter?: number
   /** The native task predates the channel switch and retains its original metadata. */
-  nativeWorkAudience?: "desktop"
+  nativeWorkAudience?: "desktop" | `im:${string}`
+  /** Original native thread metadata only. Never a delivery route or execution grant. */
+  nativeWorkSource?: import("./mock-channel").BotMockSource
   mode?: "independent" | "reuse_bot_thread" | "connect_current"
 }
 export function usesBotMainThread(mode: unknown): mode is "connect_current" | "reuse_bot_thread" {
@@ -265,7 +267,6 @@ export interface BotImClient {
     selection?: BotGroupContextSelection,
     conversationId?: string
   ): Promise<BotImBinding>
-  separateShared?(botId: string, bindingId: string): Promise<void>
   revoke(botId: string, bindingId: string, version: number, conversationId?: string): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */
   remove(botId: string, bindingId: string): Promise<void>

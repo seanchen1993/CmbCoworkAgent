@@ -48,6 +48,7 @@ vi.mock("../agent/runtime", () => ({
 }))
 vi.mock("../db", () => ({
   getThreadCore: (id: string) => f.rows.get(id) ?? null,
+  getThreadHydrationCore: (id: string) => f.rows.get(id) ?? null,
   getThreadTranscriptWatermark: () => f.transcript,
   getThreadValuesJson: () => f.values,
   updateThread: f.update

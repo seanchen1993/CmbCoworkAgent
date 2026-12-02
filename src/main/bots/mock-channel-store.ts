@@ -467,10 +467,15 @@ export class BotMockChannelStore {
     if (source.desktopWorkId !== undefined) {
       const scope = this.owner.contexts.forBinding(botId,source.bindingId)?.groupScopeId
       const receipt = this.rows(
-        `SELECT source_json FROM bot_work_items WHERE id=? AND bot_id=? AND parent_thread_id=? AND audience_key=?`,
-        [source.desktopWorkId, botId, convo.thread_id, scope ? `im:${scope}` : source.audienceKey]
+        `SELECT CASE WHEN parent_thread_id=? AND audience_key=? THEN source_json END AS source_json,
+          json_extract(thread_context_json,'$.nativeWorkSource') AS original_source
+         FROM bot_work_items WHERE id=? AND bot_id=?`,
+        [convo.thread_id, scope ? `im:${scope}` : source.audienceKey, source.desktopWorkId, botId]
       )[0]
-      const saved = receipt?.source_json && parseBotMockSource(JSON.parse(String(receipt.source_json)))
+      // A late terminal receipt can settle against its revoked grant after the work moves.
+      // Executing the work still requires the current grant and current audience.
+      const proof = receipt?.source_json ?? (!requireActive && binding.revoked ? receipt?.original_source : undefined)
+      const saved = proof && parseBotMockSource(JSON.parse(String(proof)))
       if (binding.kind !== "group" || !saved || JSON.stringify(saved) !== JSON.stringify(source))
         throw new BotError("CONFLICT", "手动群任务与所属群不一致")
       return source
@@ -963,8 +968,12 @@ export class BotMockChannelStore {
     if (task.origin.kind === "bot" && (task.origin.expectsReply || task.origin.upstreamTaskId)) return
     const work = task.workId ? this.owner.workForThread(task.botId, task.threadId) : null
     let bindingId: string, conversationId: string, messageId: string, version: number
+    let state: "pending" | "blocked" = "pending"
     if (task.mockSource?.transport === "im") {
-      const source = this.validateSource(task.mockSource, this.continuationOwner(task), false)
+      const owner = this.continuationOwner(task)
+      const source = this.validateSource(task.mockSource, owner, false)
+      const binding = this.get(owner, source.bindingId)
+      if (binding.revoked || binding.grantVersion !== source.grantVersion) state = "blocked"
       bindingId = source.bindingId
       conversationId = source.conversationId
       messageId = source.messageId ?? `app-${task.id}`
@@ -995,7 +1004,7 @@ export class BotMockChannelStore {
       messageId = `app-${task.id}`
       version = binding.grantVersion
     }
-    return { bindingId, conversationId, messageId, version }
+    return { bindingId, conversationId, messageId, version, state }
   }
   featureNotice(task: BotTask, key: string, text: string): void {
     const target = this.deliveryTarget(task)
@@ -1003,9 +1012,9 @@ export class BotMockChannelStore {
     this.enqueue(
       `INSERT OR IGNORE INTO bot_mock_outbox
         (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,text,state,created_at,delivery_kind)
-        VALUES(?,?,?,?,?,?,?,?,'pending',?,?)`,
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
       [`im-feature-${key}`, task.botId, target.bindingId, target.version, target.conversationId,
-        target.messageId, task.id, text, this.now(), `feature:${key}`]
+        target.messageId, task.id, text, target.state, this.now(), `feature:${key}`]
     )
     if (this.db.getRowsModified()) this.changed()
   }
@@ -1035,7 +1044,7 @@ ${help.instruction.slice(0, 500)}
     this.enqueue(
       "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       [id, task.botId, target.bindingId, target.version, target.conversationId, target.messageId,
-        task.id, task.workId ?? null, text, "pending", this.now(), `browser_help:${help.generation}`]
+        task.id, task.workId ?? null, text, target.state, this.now(), `browser_help:${help.generation}`]
     )
     if (this.db.getRowsModified()) this.changed()
   }
@@ -1068,7 +1077,7 @@ ${help.instruction.slice(0, 500)}
             task.id,
             task.workId ?? null,
             "",
-            "pending",
+            target.state,
             this.now(),
             `file:${callKey}:${index}`,
             json,

@@ -1127,6 +1127,7 @@ interface AppState {
 
   // Thread actions
   loadThreads: (options?: ThreadDirectoryLoadOptions) => Promise<void>
+  adoptThreadSummary: (thread: Thread) => boolean
   addThreadSummary: (thread: Thread) => void
   loadMoreThreads: () => Promise<void>
   touchThreadSummaries: (threadIds: Iterable<string>, updatedAt: Date) => void
@@ -1457,6 +1458,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       return threads ? { threads: adoptThreadDirectorySnapshot(threads) } : state
     })
   },
+
+  adoptThreadSummary: (thread) => adoptThreadDirectorySummary(thread),
 
   addThreadSummary: (thread) => {
     if (isBtwThreadId(thread.thread_id)) {
@@ -2771,15 +2774,24 @@ export function selectThreadSummary(state: Pick<AppState, "threads" | "sideThrea
 }
 
 export function adoptThreadSearchSummary(thread: Thread, identity: ThreadIncarnationSnapshot): boolean {
+  return adoptThreadDirectorySummary(thread, identity)
+}
+
+function adoptThreadDirectorySummary(thread: Thread, identity?: ThreadIncarnationSnapshot): boolean {
   if (isThreadDeletionPending(thread.thread_id)) return false
   const state = useAppStore.getState()
   const existing = state.threads.find((item) => item.thread_id === thread.thread_id)
   if (existing) {
     const token = existing.metadata?.[THREAD_INCARNATION_METADATA_KEY]
     // Some legacy summaries omit the private token; retain the richer row when creation agrees.
+    const incomingToken = thread.metadata?.[THREAD_INCARNATION_METADATA_KEY]
+    const expected = identity ?? {
+      token: typeof incomingToken === "string" ? incomingToken : null,
+      legacyCreatedAt: +new Date(thread.created_at)
+    }
     const same = typeof token === "string"
-      ? matchesThreadIncarnationSnapshot({ token, legacyCreatedAt: +new Date(existing.created_at) }, identity)
-      : +new Date(existing.created_at) === identity.legacyCreatedAt
+      ? matchesThreadIncarnationSnapshot({ token, legacyCreatedAt: +new Date(existing.created_at) }, expected)
+      : +new Date(existing.created_at) === expected.legacyCreatedAt
     if (!same) return false
     if (+new Date(thread.updated_at) > +new Date(existing.updated_at)) {
       const metadata = { ...existing.metadata, ...thread.metadata }

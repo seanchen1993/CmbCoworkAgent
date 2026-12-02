@@ -173,6 +173,7 @@ import {
   type BotRequestCheck,
   type BotRequestReceipt,
   type BotDefinition,
+  type BotWorkspaceCatalog,
   type BotTask,
   type BotExchange,
   type BotExchangePage,
@@ -531,8 +532,6 @@ export class BotStore {
         PRIMARY KEY(thread_id,run_id,started_at)
       );
       CREATE INDEX IF NOT EXISTS bot_workflow_refs_source ON bot_workflow_refs(source_task_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS bot_tasks_single_run ON bot_tasks(bot_id)
-        WHERE state IN ('running', 'waiting_user');
     `)
       const reactionColumns = this.rows("PRAGMA table_info(bot_message_reactions)")
       const reactionActor = reactionColumns.find((column) => column.name === "actor")
@@ -570,14 +569,8 @@ export class BotStore {
         db.run("ALTER TABLE bot_tasks ADD COLUMN continuation_files_json TEXT")
       if (!columns.some((column) => column.name === "delivered_files_json"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN delivered_files_json TEXT")
-      if (!columns.some((column) => column.name === "injected_into")) {
+      if (!columns.some((column) => column.name === "injected_into"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN injected_into TEXT")
-        // One physical graph per Bot. Additional inbox messages consumed by that
-        // graph carry its durable owner instead of claiming a second run slot.
-        db.run("DROP INDEX bot_tasks_single_run")
-        db.run(`CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(bot_id)
-          WHERE state IN ('running','waiting_user') AND injected_into IS NULL`)
-      }
       db.run("CREATE INDEX IF NOT EXISTS bot_tasks_injected ON bot_tasks(injected_into,created_at)")
       if (
         !this.rows("PRAGMA table_info(bot_group_messages)").some(
@@ -696,11 +689,10 @@ export class BotStore {
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_source_key ON bot_work_commands(source_task_id,request_key) WHERE source_task_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_source_call ON bot_work_commands(source_task_id,tool_call_id) WHERE source_task_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS bot_tasks_thread_state ON bot_tasks(thread_id,state);
-      CREATE INDEX IF NOT EXISTS bot_tasks_work_history ON bot_tasks(work_id,created_at,id);
-      DROP INDEX IF EXISTS bot_tasks_single_run;
-      CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(thread_id,
+      CREATE INDEX IF NOT EXISTS bot_tasks_work_history ON bot_tasks(work_id,created_at,id);`)
+      this.ensureSchemaDefinition("INDEX", "bot_tasks_single_run", `CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(thread_id,
         CASE WHEN json_extract(origin_json,'$.kind')='work_result' AND json_extract(origin_json,'$.review.phase')='publish'
-          THEN 1 ELSE 0 END) WHERE state IN ('running','waiting_user') AND injected_into IS NULL;`)
+          THEN 1 ELSE 0 END) WHERE state IN ('running','waiting_user') AND injected_into IS NULL`)
       if (!this.rows("PRAGMA table_info(bot_work_commands)").some(column => column.name === "operation_json"))
         db.run("ALTER TABLE bot_work_commands ADD COLUMN operation_json TEXT")
       if (
@@ -819,11 +811,10 @@ export class BotStore {
         ON bot_exchange_archive(work_id,bot_id,thread_id) WHERE ${HAS_WORK_REQUEST_INPUT_FILES};`)
       if (!this.rows("PRAGMA table_info(bot_thread_history_owners)").some(v => v.name === "omit_result_title"))
         db.run("ALTER TABLE bot_thread_history_owners ADD COLUMN omit_result_title INTEGER NOT NULL DEFAULT 0")
-      db.run(`DROP VIEW IF EXISTS bot_exchange_records;
-        CREATE VIEW bot_exchange_records AS
+      this.ensureSchemaDefinition("VIEW", "bot_exchange_records", `CREATE VIEW bot_exchange_records AS
         SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,COALESCE(json_extract(mock_source_json,'$.audienceKey'),'desktop') AS audience_key FROM bot_tasks
         UNION ALL
-        SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,audience_key FROM bot_exchange_archive;`)
+        SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,audience_key FROM bot_exchange_archive`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_tasks_exchange_pair ON bot_tasks(
         min(bot_id,json_extract(origin_json,'$.fromBotId')),
         max(bot_id,json_extract(origin_json,'$.fromBotId')),
@@ -926,6 +917,14 @@ export class BotStore {
     )
   }
 
+  revokeImChannel(botId: string, id: string, version: number) {
+    this.transaction(() => {
+      const current = this.im.get(botId, id)
+      if (!current.revoked) this.im.revoke(botId, id, version)
+      if (current.kind === "group") this.contexts.releaseDisconnectedMain(this.getBot(botId))
+    })
+  }
+
   /** Explicit binding revocation ends its execution authority, unlike a temporary permit/connection loss. */
   suppressRevokedImExecution(botId: string, bindingId: string) {
     return this.transaction(() => {
@@ -1011,6 +1010,16 @@ export class BotStore {
         ])
       }
     })
+  }
+
+  /** Upgrade changed definitions atomically without rebuilding them on every open. */
+  private ensureSchemaDefinition(type: "INDEX" | "VIEW", name: string, sql: string): void {
+    const current = this.rows("SELECT sql FROM sqlite_schema WHERE type=? AND name=?", [
+      type.toLowerCase(), name
+    ])[0]
+    if (current?.sql === sql) return
+    if (current) this.db.run(`DROP ${type} ${name}`)
+    this.db.run(sql)
   }
 
   private rows(sql: string, args: readonly unknown[] = []): Record<string, unknown>[] {
@@ -3352,6 +3361,24 @@ export class BotStore {
     })
   }
 
+  workspaceCatalog(): BotWorkspaceCatalog {
+    const bots = this.rows("SELECT id,name,color,shape FROM bots ORDER BY updated_at DESC,id")
+    const groups = this.rows(
+      `SELECT r.id,r.bot_id,json_extract(r.binding_json,'$.peerLabel') AS title
+       FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
+       JOIN bots bot ON bot.id=r.bot_id WHERE b.kind='group'`
+    )
+    return {
+      bots: bots.map(row => ({
+        id: String(row.id), name: String(row.name), color: String(row.color),
+        shape: row.shape as BotDefinition["shape"]
+      })),
+      imConversations: groups.map(row => ({
+        id: String(row.id), botId: String(row.bot_id), title: String(row.title || "招乎群聊")
+      }))
+    }
+  }
+
   listBots(): BotDefinition[] {
     return this.rows("SELECT * FROM bots ORDER BY updated_at DESC, id").map((row) => this.bot(row))
   }
@@ -5158,7 +5185,7 @@ export class BotStore {
             this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
         throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
       if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
-        throw new BotError("CONFLICT", "请先在 Bot 主对话点击「切换为独立群聊」，再继续聊天。")
+        throw new BotError("CONFLICT", "请先在招乎接入中解除本群接入，再继续私聊。")
       if (
         context?.groupScopeId &&
         !work &&
@@ -6803,6 +6830,11 @@ export class BotStore {
         [run.threadId, run.runId, run.startedAt, source.id, run.workspacePath])
       this.changed()
     })
+  }
+
+  workflowThreadIds(): string[] {
+    return this.rows("SELECT DISTINCT thread_id FROM bot_workflow_refs WHERE retired_at IS NULL")
+      .map(row => String(row.thread_id))
   }
 
   workflowReferences(threadId?: string): BotWorkflowReference[] {
@@ -11303,7 +11335,7 @@ export class BotStore {
       throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
     const group = this.desktopWorkGroup(target.id, groupId)
     if (direct && group.threadId === target.threadId && target.threadContext?.mode !== "connect_current")
-      throw new BotError("CONFLICT", "请先在群接入设置里切换为独立群聊。")
+      throw new BotError("CONFLICT", "请先解除这个旧版共享连接，再重新接入本群。")
     const id = randomUUID()
     const source = parseBotChannelSource({
       ...group.scope,

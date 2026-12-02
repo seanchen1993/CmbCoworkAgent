@@ -30,6 +30,7 @@ async function until(check, label, timeout = 40000) {
 let app, page, peer, gateway, provider, run, copiedCodeTask
 const continueRequest = "请续办排期脚本，沿用草稿生成群内校验结果。"
 const workerRequest = "在原任务目录运行 node src/check.cjs 并报告校验结果。"
+const directGroupWorkGoal = "准备本群的交接清单。"
 const successMarker = "原目录已执行：私聊后来改成周六"
 const modelCalls = [],
   replies = [],
@@ -219,6 +220,7 @@ async function main() {
       const resultTurn = /<bot_runtime_context event="task_result/.test(last)
       let call
       if (process.env.BOT_GROUP_DIRECT_CASE === "1" && (last.includes(workerRequest) || resultTurn && last.includes("续办了原清单。"))) reply = "续办了原清单。"
+      else if (process.env.BOT_GROUP_DIRECT_CASE === "1" && (last.includes(directGroupWorkGoal) || resultTurn && last.includes("本群交接清单已就绪。"))) reply = "本群交接清单已就绪。"
       else if (resultTurn && last.includes(successMarker)) reply = successMarker
       else if (copiedCodeTask && last.includes(continueRequest) && toolNames.includes("bot_work_send") && !alreadyCalled)
         call = { name: "bot_work_send", args: { requestKey: "resume-copy", workId: copiedCodeTask.id, message: workerRequest, finishTurn: true } }
@@ -474,7 +476,77 @@ async function main() {
     assert.equal(state.work.threadId, original.threadId)
     assert.equal(state.work.threadContext.groupScopeId, state.bot.threadContext.groupScopeId)
     assert.deepEqual(errors, [])
-    console.log("DIRECT PASS: original Bot entry, previous history, App echo, group reply and original task continuation")
+    const groupWork = await page.evaluate(async ({botId, scope, goal}) =>
+      (await window.api.bots.works.create({ botId, imConversationId: scope, operationId: "group-native", title: "本群交接清单", goal })).work,
+      {botId: bot.id, scope: state.bot.threadContext.groupScopeId, goal: directGroupWorkGoal})
+    await until(() => replies.some(r => r.message.content.includes("本群交接清单已就绪。")), "群内新任务的结果已送达 A 群")
+    await idle()
+    const countInA = replies.length
+    if (!(await appDetails.isVisible())) await page.getByRole("button", { name: "打开详情", exact: true }).click()
+    const openBindings = () => appDetails.getByRole("button", { name: "招乎接入", exact: true }).click()
+    await openBindings()
+    await dialog.getByRole("button", { name: "解除本群接入", exact: true }).click()
+    await until(() => grant.state === "revoked", "原群已解除接入")
+    await page.keyboard.press("Escape")
+    await dialog.waitFor({ state: "hidden" })
+    await privateRow.click()
+    await composer.click()
+    await page.keyboard.insertText(groupMarker)
+    await page.getByRole("button", { name: "发送消息", exact: true }).click()
+    await page.locator(".bots-conversation").getByText("已记下群里的校验编号。", { exact: true }).waitFor()
+    await idle()
+    assert.equal(replies.length, countInA)
+    const personal = await page.evaluate(async ({ id, workId }) => ({
+      bot: (await window.api.bots.snapshot()).bots.find(b => b.id === id),
+      work: await window.api.bots.works.get(id, workId)
+    }), { id: bot.id, workId: original.id })
+    assert.equal(personal.bot.threadId, bot.threadId)
+    assert.equal(personal.bot.threadContext.mode, undefined)
+    assert.equal(personal.work.audienceKey, "desktop")
+    assert.equal(personal.work.threadId, original.threadId)
+    await openBindings()
+    await dialog.getByRole("radio", { name: "招乎群聊", exact: true }).check()
+    await dialog.getByRole("radio", { name: "将群接到当前 Bot 对话" }).check()
+    await dialog.getByRole("button", { name: "确认并复制接入指令" }).click()
+    await dialog.getByRole("heading", { name: "在招乎群发送接入指令" }).waitFor()
+    const next = bindings.get("demo-bind-2")
+    Object.assign(next, { state: "active", conversationKey: "second-direct-group", peerLabel: "研发二群" })
+    delete next.instruction
+    const rebound = await page.evaluate(async id => (await window.api.bots.im.list(id)).items.find(b => b.state === "active"), bot.id)
+    assert.equal(rebound.localError, undefined)
+    await dialog.getByRole("button", { name: "打开 Bot 对话" }).click()
+    await dialog.waitFor({ state: "hidden" })
+    askGroup(next, "read-context-in-new-group", 1, groupFollowUp)
+    await until(() => replies.some(r => r.conversationKey === next.conversationKey && r.message.content === "青竹二号。"), "新群能接着同一段对话聊")
+    await idle()
+    assert.deepEqual(replies.slice(countInA).map(r => [r.conversationKey, r.message.content]), [[next.conversationKey, "青竹二号。"]])
+    copiedCodeTask = groupWork
+    askGroup(next, "continue-a-work-in-b", 2, continueRequest)
+    await until(() => replies.some(r => r.conversationKey === next.conversationKey && r.message.content.includes("续办了原清单。")), "在 B 群续办 A 群创建的原任务")
+    await idle()
+    assert.equal((await page.evaluate(({id, workId}) => window.api.bots.works.get(id, workId),
+      {id: bot.id, workId: groupWork.id})).threadId, groupWork.threadId)
+    assert(replies.slice(countInA).every(r => r.conversationKey === next.conversationKey))
+    await sidebar.getByRole("button", { name: "招乎群聊：" + next.peerLabel, exact: true }).click()
+    await page.getByRole("button", { name: "管理群接入", exact: true }).click()
+    await dialog.getByRole("button", { name: "解除本群接入", exact: true }).click()
+    await dialog.getByRole("button", { name: "确认解除", exact: true }).click()
+    await dialog.getByRole("button", { name: "将当前 Bot 对话接回本群", exact: true }).click()
+    await dialog.getByRole("heading", { name: "在招乎群发送接入指令" }).waitFor()
+    const restored = bindings.get("demo-bind-3")
+    Object.assign(restored, { state: "active", conversationKey: next.conversationKey, peerLabel: next.peerLabel })
+    delete restored.instruction
+    await dialog.getByRole("button", { name: "打开 Bot 对话" }).click()
+    await dialog.waitFor({ state: "hidden" })
+    const countAfterRestore = replies.length
+    const reconnectedInput = page.getByRole("textbox", { name: "发到「" + next.peerLabel + "」", exact: true })
+    await reconnectedInput.fill(question)
+    await reconnectedInput.press("Enter")
+    await until(() => replies.slice(countAfterRestore).some(r => r.message.content === timed), "重新接回原群后可继续发送")
+    assert.deepEqual(replies.slice(countAfterRestore).map(r => [r.conversationKey, r.message.content]),
+      [[restored.conversationKey, "来自 App 的消息\n---\n" + question], [restored.conversationKey, timed]])
+    assert.deepEqual(errors, [])
+    console.log("DIRECT PASS: disconnect A to private, connect to B and continue the original A work, then disconnect and reconnect B from its group settings")
     await app.close()
     return
   }

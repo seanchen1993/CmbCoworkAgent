@@ -282,7 +282,7 @@ export function BotImChannelDialog({
   const workIds = importing ? groupStart.workIds ?? recent?.ids ?? [] : []
   const needsImport = importing && !awaitingRecent && !includeHistory && !includeWorkspaceFiles && !workIds.length && !retryOperation
   const importItems = [
-    includeHistory && (privateHistoryAfter === undefined ? "私聊记录" : "分开后的私聊记录"),
+    includeHistory && (privateHistoryAfter === undefined ? "私聊记录" : "恢复私聊后的聊天记录"),
     includeWorkspaceFiles && "工作区文件",
     workIds.length > 0 && `${useRecent ? "最近运行的 " : ""}${workIds.length} 项任务`
   ].filter((item): item is string => typeof item === "string")
@@ -641,10 +641,7 @@ export function BotImChannelDialog({
               const revoked = await api.revoke(bot.id, binding.id, binding.version, group.id)
               if (live.current) setGroupBinding(revoked)
             })}
-            onReconnect={() => create(group.bindingId)}
-            onSeparate={api.separateShared && bot.threadContext?.groupScopeId === (group.groupScopeId ?? group.id)
-              ? () => action(async () => { await api.separateShared!(bot.id, group.groupScopeId ?? group.id); await refresh() })
-              : undefined} />}
+            onReconnect={() => create(group.bindingId)} />}
           {!group && <div className="bot-im-connect-status" data-online={Boolean(status?.available)} aria-live="polite">
             <span className="bot-im-connect-dot" data-online={Boolean(status?.available)} />
             <div className="bot-im-connect-status-copy">
@@ -893,7 +890,7 @@ export function BotImChannelDialog({
                             })
                           }
                         >
-                          撤销
+                          {binding.kind === "group" && binding.state === "active" ? "解除本群接入" : "撤销"}
                         </button>
                       )}
                     </div>
@@ -912,17 +909,6 @@ export function BotImChannelDialog({
                               : binding.state === "pending"
                                 ? `已准备 ${binding.copiedWorkspaceFileCount} 个工作空间文件，接入后可在群里使用。`
                                 : `已将 ${binding.copiedWorkspaceFileCount} 个工作空间文件复制到群的「带入的文件」文件夹。`}</p>
-                          )}
-                        {binding.contextMode === "reuse_bot_thread" && bot.threadContext?.groupScopeId && api.separateShared &&
-                          (binding.state === "active" || binding.state === "revoked") && (
-                            <div className="bot-im-connect-binding-action">
-                              <p>原群消息仍可查看，群里的任务可以接着做。</p>
-                              <button className="bot-im-connect-link" disabled={busy}
-                                onClick={() => void action(async () => {
-                                  await api.separateShared!(bot.id, bot.threadContext!.groupScopeId!)
-                                  await refresh()
-                                })}>切换为独立群聊</button>
-                            </div>
                           )}
                         {bindingInstruction(binding)}
                         {binding.localError && (
@@ -959,9 +945,9 @@ export function BotImChannelDialog({
                               打开群对话 <ArrowUpRight size={14} aria-hidden="true" />
                             </button>
                           )}
-                        {!group && binding.kind === "group" && binding.state === "revoked" && binding.contextMode !== "reuse_bot_thread" && <button type="button"
+                        {!group && binding.kind === "group" && binding.state === "revoked" && !(usesBotMainThread(binding.contextMode) && shared) && <button type="button"
                           className="bot-im-connect-link" disabled={busy || !status?.available || !!retryOperation}
-                          onClick={()=>void create(binding.id)}>重新接入此群并继续原会话</button>}
+                          onClick={()=>void create(binding.id)}>{usesBotMainThread(binding.contextMode) ? "将当前 Bot 对话接回本群" : "重新接入此群并继续原会话"}</button>}
                         {binding.state === "expired" && <p>这条指令已过期，可以重新生成。</p>}
                         {binding.state === "revoked" && <p>已停止接收新消息，已有记录仍可查看。</p>}
                         {messageLog(binding)}

@@ -2011,6 +2011,26 @@ describe("Bot control state", () => {
     expect(() => db.updateOwnProfile(task.id, { name: "Too late" })).toThrow("当前用户")
     expect(db.getBot(a.id).name).toBe("Sean")
   })
+  it("repairs old admission and history definitions once on reopen", () => {
+    const raw = new DatabaseSync(":memory:")
+    const adapter = new NativeSqliteAdapter(raw)
+    databases.push(adapter)
+    new BotStore(adapter)
+    const definitions = raw.prepare(
+      "SELECT name,sql FROM sqlite_schema WHERE name IN ('bot_tasks_single_run','bot_exchange_records') ORDER BY name"
+    )
+    const current = definitions.all()
+    raw.exec(`DROP INDEX bot_tasks_single_run;
+      CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(bot_id) WHERE state='running';
+      DROP VIEW bot_exchange_records;
+      CREATE VIEW bot_exchange_records AS SELECT id FROM bot_tasks`)
+    new BotStore(adapter)
+    expect(definitions.all()).toEqual(current)
+    const version = raw.prepare("PRAGMA schema_version")
+    const afterUpgrade = version.get()
+    new BotStore(adapter)
+    expect(version.get()).toEqual(afterUpgrade)
+  })
   it("rolls back a failed schema upgrade and repairs unfinished legacy task ownership", () => {
     const raw = new DatabaseSync(":memory:")
     raw.exec(`CREATE TABLE bots (

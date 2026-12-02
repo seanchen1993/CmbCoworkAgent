@@ -27,6 +27,8 @@ export interface BotGroupCopy {
   history: (append: (message: BotGroupChatLine) => void) => void
   works: BotGroupCopiedWork[]
 }
+// While a revoked run is winding down, no part of the mixed transcript is eligible for a private-history copy.
+export const PENDING_PRIVATE_HISTORY_BOUNDARY = Number.MAX_SAFE_INTEGER
 type Row = Record<string, unknown>
 type Rows = (sql: string, args?: readonly unknown[]) => Row[]
 type Mode = NonNullable<BotThreadContext["mode"]>
@@ -103,33 +105,62 @@ export class BotThreadContexts {
     }
   }
 
-  separateShared(bot: BotDefinition, bindingId: string, lastMixedOrdinal: number) {
+  /** A disconnected IM entrance keeps its own receipts and group-only data. The native Bot
+   * conversation stays in place. Offline (but still authorised) bindings are never released. */
+  releaseDisconnectedMain(bot: BotDefinition) {
     this.atomic(() => {
-      const old = this.forBinding(bot.id, bindingId)
-      if (old?.mode === "independent") return
-      if (!old || !usesBotMainThread(old.mode) || old.threadId !== bot.threadId || !old.groupScopeId)
-        conflict("找不到这个 Bot 的旧版共享群。")
-      this.assertIdle(bot.id, bot.threadId, true)
-      const newThread = "bot-im-" + randomUUID()
-      // Preserve the old group's stable audience and distributed grants. Historical native
-      // chat stays in place; only already group-owned work changes its parent routing address.
+      const old = bot.threadContext
+      if (!old?.groupScopeId || !usesBotMainThread(old.mode) || old.connected ||
+          old.threadId !== bot.threadId || bot.threadId.startsWith("bot-space-")) return
+      const channel = this.rows(`SELECT c.thread_id FROM bot_im_conversations c JOIN bot_im_bindings b ON b.id=c.binding_id
+        WHERE c.bot_id=? AND b.id=? AND b.kind='group' AND b.revoked=1`, [bot.id, old.groupScopeId])[0]
+      if (!channel) return
+      const archive = String(channel.thread_id)
+      if (archive === bot.threadId || archive.startsWith("bot-space-")) return
       this.db.run(`INSERT INTO bot_thread_contexts(thread_id,bot_id,revision,mode,scope_id,group_key,group_label)
         SELECT ?,bot_id,revision+1,'independent',scope_id,group_key,group_label
-        FROM bot_thread_contexts WHERE thread_id=?`, [newThread, bot.threadId])
-      this.db.run(`UPDATE bot_im_conversations SET initialized=0 WHERE binding_id IN
-        (SELECT binding_id FROM bot_group_context_intents WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?)`,
-        [bot.id, bot.threadId])
-      this.db.run(`UPDATE bot_group_context_intents SET target=json_set(json_remove(target,'$.watermark'),
-        '$.threadId',?,'$.mode','independent') WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?`,
-        [newThread, bot.id, bot.threadId])
+        FROM bot_thread_contexts WHERE thread_id=? AND bot_id=?
+        ON CONFLICT(thread_id) DO UPDATE SET revision=excluded.revision,group_label=excluded.group_label`,
+        [archive, bot.threadId, bot.id])
+      this.db.run(`UPDATE bot_group_context_intents SET target=json_set(target,'$.threadId',?)
+        WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?`, [archive, bot.id, bot.threadId])
+      if (old.mode === "connect_current") {
+        // Keep ordinary work on the same native threads. Only change where a *new*
+        // request can manage them. Past runs, publications and outbox proofs stay frozen.
+        this.db.run(`UPDATE bot_work_items SET audience_key='desktop',version=version+1,source_json=NULL,
+          workspace_json=json_remove(workspace_json,'$.originalGroupTaskDirectory'),
+          thread_context_json=json_remove(json_set(thread_context_json,
+            '$.revision',?, '$.nativeWorkAudience',COALESCE(json_extract(thread_context_json,'$.nativeWorkAudience'),audience_key),
+            '$.nativeWorkSource',json(COALESCE(source_json,json_extract(thread_context_json,'$.nativeWorkSource')))),
+            '$.mode','$.groupScopeId','$.groupLabel','$.nativeConversationId','$.incarnation','$.connected')
+          WHERE bot_id=? AND parent_thread_id=? AND space_id IS NULL AND audience_key=? AND detached=0
+            AND json_extract(thread_context_json,'$.mode')='connect_current'
+            AND id NOT IN (SELECT json_extract(payload,'$.workId') FROM bot_schedules WHERE bot_id=?
+              AND json_extract(payload,'$.dedicatedWork')=1 AND json_type(payload,'$.workId')='text')`,
+          [old.revision + 1, bot.id, bot.threadId, "im:" + old.groupScopeId, bot.id])
+      }
+      // Group routines and legacy group-owned work keep their original audience.
       this.db.run(`UPDATE bot_work_items SET parent_thread_id=?,
         thread_context_json=json_set(thread_context_json,'$.mode','independent')
-        WHERE bot_id=? AND parent_thread_id=? AND audience_key=?`,
-        [newThread, bot.id, bot.threadId, "im:" + old.groupScopeId])
+        WHERE bot_id=? AND parent_thread_id=? AND space_id IS NULL AND audience_key=?`,
+        [archive, bot.id, bot.threadId, "im:" + old.groupScopeId])
       this.db.run("UPDATE bot_meta SET revision=revision+1 WHERE id=1")
       this.db.run(`UPDATE bot_thread_contexts SET revision=revision+1,mode=NULL,scope_id=NULL,group_key=NULL,
-        group_label=NULL,incarnation=NULL,private_history_after=? WHERE thread_id=?`, [lastMixedOrdinal, bot.threadId])
+        group_label=NULL,incarnation=NULL,private_history_after=? WHERE thread_id=? AND bot_id=?`,
+        [PENDING_PRIVATE_HISTORY_BOUNDARY, bot.threadId, bot.id])
     })
+  }
+  startPrivateHistory(bot: BotDefinition, lastMixedOrdinal: number) {
+    this.db.run(`UPDATE bot_thread_contexts SET private_history_after=?
+      WHERE bot_id=? AND thread_id=? AND mode IS NULL AND private_history_after=?`,
+      [lastMixedOrdinal, bot.id, bot.threadId, PENDING_PRIVATE_HISTORY_BOUNDARY])
+  }
+  /** Recover confirmed revocations from older App versions, including when starting offline. */
+  disconnectedMainBots(): string[] {
+    return this.rows(`SELECT b.id FROM bots b JOIN bot_thread_contexts c ON c.thread_id=b.thread_id
+      JOIN bot_im_bindings g ON g.id=c.scope_id WHERE c.mode IN ('connect_current','reuse_bot_thread') AND g.revoked=1
+        AND NOT EXISTS(SELECT 1 FROM bot_group_context_intents i JOIN bot_im_bindings r ON r.id=i.binding_id
+          WHERE i.ready=1 AND json_extract(i.target,'$.threadId')=b.thread_id AND r.revoked=0)`).map(row => String(row.id))
   }
   wasShared(botId: string, threadId: string) {
     return !!this.rows(`SELECT 1 FROM bot_group_context_intents WHERE ready=1 AND bot_id=?
@@ -170,7 +201,8 @@ export class BotThreadContexts {
   }
   forNewTask(botId: string, parentThreadId: string, threadId: string): BotThreadContext | undefined {
     const parent = this.get(botId, parentThreadId)
-    return parent?.groupScopeId ? { ...parent, threadId } : undefined
+    return parent && (parent.groupScopeId || (parentThreadId === threadId && parent.privateHistoryAfter !== undefined))
+      ? { ...parent, threadId } : undefined
   }
   private targetAudience(botId: string, threadId: string) {
     const id = this.get(botId, threadId)?.groupScopeId ?? this.groupRoute(botId, threadId)?.id
@@ -261,15 +293,17 @@ export class BotThreadContexts {
   }
   prior(botId: string, previousId: string) {
     const row = this.rows(
-      `SELECT c.thread_id,b.channel_key,b.revoked FROM bot_im_context_conversations c
-      JOIN bot_im_bindings b ON b.id=c.binding_id WHERE c.binding_id=? AND c.bot_id=? AND b.kind='group'`,
+      `SELECT c.thread_id,b.channel_key,b.revoked,bot.thread_id AS main_thread,json_extract(i.target,'$.mode') AS mode
+      FROM bot_im_context_conversations c JOIN bots bot ON bot.id=c.bot_id
+      JOIN bot_im_bindings b ON b.id=c.binding_id LEFT JOIN bot_group_context_intents i ON i.binding_id=b.id AND i.ready=1
+      WHERE c.binding_id=? AND c.bot_id=? AND b.kind='group'`,
       [previousId, botId]
     )[0]
     if (!row || !row.revoked) conflict("只能从此 Bot 已解除的原群接入记录恢复。")
     return {
-      threadId: String(row.thread_id),
+      threadId: String(usesBotMainThread(row.mode) ? row.main_thread : row.thread_id),
       groupKey: String(row.channel_key),
-      scopeId: previousId
+      main: usesBotMainThread(row.mode)
     }
   }
   saved(key: string, botId: string, selection: BotGroupContextSelection): GroupIntent | undefined {
@@ -292,12 +326,11 @@ export class BotThreadContexts {
       const existing = this.saved(key, bot.id, selection)
       if (existing) return existing
       const prior = previousId ? this.prior(bot.id, previousId) : undefined
-      if (prior && prior.threadId === bot.threadId && bot.threadContext?.mode !== "connect_current") conflict("请先将旧版共享群切换为独立群聊，再重新接入。")
       const threadId = prior?.threadId ??
         (usesBotMainThread(selection.mode) ? bot.threadId : "bot-im-" + randomUUID())
       const current = this.get(bot.id, threadId)
-      if (selection.mode === "connect_current" && (current?.groupScopeId || current?.privateHistoryAfter !== undefined))
-        conflict("这段对话已有其他群的聊天记录，请选择群专属对话，或重新接入原群。")
+      if ((selection.mode === "connect_current" || prior?.main) && current?.groupScopeId)
+        conflict("当前对话已接到招乎群，请先解除本群接入。")
       const includeWorkspace = "includeWorkspaceFiles" in selection && selection.includeWorkspaceFiles === true
       if (includeWorkspace && (usesBotMainThread(bot.threadContext?.mode) || bot.threadContext?.privateHistoryAfter !== undefined || this.wasShared(bot.id, bot.threadId)))
         conflict("这个工作空间曾与旧群共用，请在群里单独添加需要的文件。")
@@ -323,7 +356,7 @@ export class BotThreadContexts {
       const target: GroupIntent = {
         threadId,
         mode: prior
-          ? (current?.mode ?? "independent")
+          ? (prior.main ? "connect_current" : current?.mode ?? "independent")
           : usesBotMainThread(selection.mode)
             ? selection.mode
             : "independent",
@@ -488,7 +521,23 @@ export class BotThreadContexts {
             [t.threadId, bot.id, groupKey]
           )[0]
         : undefined
-      const scope = ctx?.groupScopeId ?? String(legacy?.id ?? bindingId)
+      // A fresh instruction may be used in any group. Reuse a group's stable scope only
+      // when the authenticated receipt identifies the same account, Bot and group.
+      const archived = t.mode === "connect_current" ? this.rows(
+        `SELECT ctx.thread_id,ctx.scope_id FROM bot_thread_contexts ctx
+         JOIN bot_im_conversations c ON c.binding_id=ctx.scope_id AND c.thread_id=ctx.thread_id
+         WHERE ctx.bot_id=? AND ctx.group_key=? AND ctx.thread_id NOT LIKE 'bot-space-%' AND EXISTS(
+           SELECT 1 FROM bot_group_context_intents i WHERE i.ready=1 AND json_extract(i.target,'$.threadId')=ctx.thread_id
+             AND json_extract(i.target,'$.mode') IN ('connect_current','reuse_bot_thread')) LIMIT 1`,
+        [bot.id, groupKey])[0] : undefined
+      const scope = ctx?.groupScopeId ?? String(archived?.scope_id ?? legacy?.id ?? bindingId)
+      if (archived) {
+        this.db.run(`UPDATE bot_group_context_intents SET target=json_set(target,'$.threadId',?)
+          WHERE bot_id=? AND ready=1 AND json_extract(target,'$.threadId')=?`, [t.threadId, bot.id, archived.thread_id])
+        this.db.run(`UPDATE bot_work_items SET parent_thread_id=?
+          WHERE bot_id=? AND parent_thread_id=? AND space_id IS NULL AND audience_key=?`,
+          [t.threadId, bot.id, archived.thread_id, "im:" + scope])
+      }
       this.db.run(
         `INSERT INTO bot_thread_contexts(thread_id,bot_id,mode,scope_id,group_key,group_label,incarnation) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(thread_id) DO UPDATE SET revision=revision+1,mode=excluded.mode,scope_id=excluded.scope_id,group_key=excluded.group_key,group_label=excluded.group_label,incarnation=excluded.incarnation`,
@@ -504,7 +553,7 @@ export class BotThreadContexts {
       )
       this.db.run("UPDATE bot_group_context_intents SET ready=1 WHERE binding_id=?", [bindingId])
       this.db.run("UPDATE bot_meta SET revision=revision+1 WHERE id=1")
-      if (t.mode === "connect_current" && !t.expectedGroup) {
+      if (t.mode === "connect_current") {
         const active = this.get(bot.id, t.threadId)!
         // Keep existing task IDs, native threads and directories. Only tasks
         // owned by this conversation enter its group audience. Routine targets keep their
@@ -513,7 +562,8 @@ export class BotThreadContexts {
           workspace_json=CASE WHEN json_extract(workspace_json,'$.kind') IN ('directory','project')
             THEN json_set(workspace_json,'$.originalGroupTaskDirectory',json('true')) ELSE workspace_json END,
           thread_context_json=json_set(COALESCE(thread_context_json,'{}'),'$.threadId',thread_id,
-            '$.revision',?,'$.mode','connect_current','$.groupScopeId',?,'$.groupLabel',?,'$.nativeConversationId',?,'$.nativeWorkAudience','desktop')
+            '$.revision',?,'$.mode','connect_current','$.groupScopeId',?,'$.groupLabel',?,'$.nativeConversationId',?,
+            '$.nativeWorkAudience',COALESCE(json_extract(thread_context_json,'$.nativeWorkAudience'),'desktop'))
           WHERE bot_id=? AND parent_thread_id=? AND space_id IS NULL AND audience_key='desktop' AND source_json IS NULL AND detached=0
             AND id NOT IN (SELECT json_extract(payload,'$.workId') FROM bot_schedules WHERE bot_id=?
               AND json_extract(payload,'$.dedicatedWork')=1 AND json_type(payload,'$.workId')='text')`,

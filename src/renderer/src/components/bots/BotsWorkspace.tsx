@@ -3049,7 +3049,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               if (!group) throw new Error("群对话正在同步，请稍后再打开。")
               retry()
               closeNewChat()
-              const groupView = group.contextMode === "connect_current" ? undefined : group.id
+              const groupView = group.state === "active" && group.contextMode === "connect_current" ? undefined : group.id
               updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], group.botId, groupView))
             }}
             onClose={() => setImEntry(null)}

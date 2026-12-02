@@ -21,15 +21,15 @@ export function createBotWorkspaceProfiles(client: BotClient) {
     try {
       while (dirty && listeners.size) {
         dirty = false
-        const snapshot = await client.snapshot()
+        const catalog = await (client.workspaceCatalog?.() ?? client.snapshot())
         const groups = new Map<string, { id: string; title: string }[]>()
-        for (const group of snapshot.imConversations ?? []) {
+        for (const group of catalog.imConversations ?? []) {
           const items = groups.get(group.botId) ?? []
           items.push({ id: group.id, title: group.title })
           groups.set(group.botId, items)
         }
         for (const items of groups.values()) items.sort((a, b) => a.id.localeCompare(b.id))
-        const next = snapshot.bots.map(({ id, name, color, shape }) => ({
+        const next = catalog.bots.map(({ id, name, color, shape }: BotWorkspaceProfile) => ({
           id,
           name,
           color,

@@ -224,6 +224,11 @@ function rowToThread(
   }
 }
 
+/** Same bounded metadata projection for the directory page and single-row Bot open receipt. */
+export function toThreadDirectorySummary(row: ThreadProjectionRow, cancellation: Int32Array = new Int32Array(1)): Thread | null {
+  return rowToThread(row, cancellation, false)
+}
+
 function stats(
   startedAt: number,
   rowCount: number,
@@ -577,7 +582,7 @@ export function readThreadSummaryPage(
   let sourceBytes = 0
   for (const row of rows) {
     throwIfCancelled(cancellation)
-    const thread = rowToThread(row, cancellation, false)
+    const thread = toThreadDirectorySummary(row, cancellation)
     if (!thread) continue
     const threadBytes = Buffer.byteLength(JSON.stringify(thread)) + 1
     if (

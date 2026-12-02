@@ -6229,6 +6229,17 @@ export function getThreadRowLifetime(threadId: string): string | null {
   return typeof token === "string" ? token : null
 }
 
+/** Notification recovery reads only metadata. Selecting title as well can force
+ * SQLite to traverse the preceding thread_values overflow pages. */
+export function getThreadMetadataRow(threadId: string): Pick<ThreadRow, "metadata"> | null {
+  const stmt = getDb().prepare("SELECT metadata FROM threads WHERE thread_id = ?", [threadId])
+  try {
+    return stmt.step() ? stmt.getAsObject() as Pick<ThreadRow, "metadata"> : null
+  } finally {
+    stmt.free()
+  }
+}
+
 /** Metadata/status projection for hot main-process paths. */
 export function getThreadCore(threadId: string): ThreadSummaryRow | null {
   const database = getDb()

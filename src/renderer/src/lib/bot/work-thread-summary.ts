@@ -4,17 +4,18 @@ import { isManagedLocalWorkConversation } from "../thread-classification"
 import type { ThreadActions } from "../thread-context"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { Thread } from "../../types"
-import { nativeBotWorkAudience, type BotWorkItem } from "../../../../shared/bots/work"
+import { nativeBotWorkAudience, nativeBotWorkSource, type BotWorkItem } from "../../../../shared/bots/work"
 
 export function matchesBoundBotWorkThreadSummary(thread: Thread, work: BotWorkItem): boolean {
   const link = work.conversation, metadata = thread.metadata
+  const source = nativeBotWorkSource(work)
   return link?.state === "bound" && link.ref.kind === "local_thread" &&
     thread.thread_id === work.threadId && thread.thread_id === link.ref.threadId &&
     new Date(thread.created_at).getTime() === link.ref.incarnation.legacyCreatedAt &&
     metadata?.botLocalConversation === true && metadata.botHostId === "local" &&
     metadata.botId === work.botId && metadata.botWorkId === work.id &&
-    metadata.botAudienceKey === nativeBotWorkAudience(work) && (metadata.botMockBindingId ?? null) === (work.source?.bindingId ?? null) &&
-    (!work.source || (metadata.botMockConversationId === work.source.conversationId && metadata.botMockGrantVersion === work.source.grantVersion)) &&
+    metadata.botAudienceKey === nativeBotWorkAudience(work) && (metadata.botMockBindingId ?? null) === (source?.bindingId ?? null) &&
+    (!source || (metadata.botMockConversationId === source.conversationId && metadata.botMockGrantVersion === source.grantVersion)) &&
     metadata.botWorkOrigin === link.origin
 }
 

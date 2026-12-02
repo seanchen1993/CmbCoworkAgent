@@ -1,5 +1,5 @@
 import { BotError } from "../../shared/bots/contracts"
-import { nativeBotWorkAudience, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, nativeBotWorkSource, type BotWorkItem } from "../../shared/bots/work"
 import { getThreadCore, updateThread } from "../db"
 import {
   requireThreadMutationLease,
@@ -41,6 +41,7 @@ export async function renameBotWorkThread(
   return withThreadMutationLeaseLock(lease, (row) => {
     const latest = current()
     const metadata = JSON.parse(row.metadata || "{}") as Record<string, unknown>
+    const source = nativeBotWorkSource(latest)
     if (latest.conversation) verifyWorkConversationThread(latest, row, metadata)
     else if (
       metadata.botId !== latest.botId ||
@@ -48,10 +49,10 @@ export async function renameBotWorkThread(
       metadata.botHostId !== "local" ||
       metadata.botGroupId != null ||
       metadata.botAudienceKey !== nativeBotWorkAudience(latest) ||
-      (metadata.botMockBindingId ?? null) !== (latest.source?.bindingId ?? null) ||
-      (latest.source &&
-        (metadata.botMockConversationId !== latest.source.conversationId ||
-          metadata.botMockGrantVersion !== latest.source.grantVersion)) ||
+      (metadata.botMockBindingId ?? null) !== (source?.bindingId ?? null) ||
+      (source &&
+        (metadata.botMockConversationId !== source.conversationId ||
+          metadata.botMockGrantVersion !== source.grantVersion)) ||
       (originalLease && (metadata.botLocalConversation != null || metadata.botWorkOrigin != null)) ||
       (latest.workspace && metadata.workspacePath !== latest.workspace.path)
     )

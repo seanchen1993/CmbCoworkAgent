@@ -26,7 +26,7 @@ import { isExternallyManagedThreadRunBusy } from "../services/thread-external-ru
 import { imRemoteGrantStore } from "../services/im/remote-grant-store"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { verifyWorkConversationThread, verifyWorkThreadMetadata, verifyUnexposedWorkUnlinkThread } from "./conversation-link-authority"
-import { nativeBotWorkAudience, isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
+import { nativeBotWorkAudience, nativeBotWorkSource, isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
 import { assertBotNonTeamConversation } from "../../shared/bots/team-policy"
 import { inheritBotWorkModelRouting } from "../../shared/bots/model-policy"
 import { botHistoryHidesTitle, protectedBotHistoryTitle } from "./history-input-projection"
@@ -214,17 +214,18 @@ export async function withBotContextTransition<T>(
   })
 }
 function bindMetadata(work: BotWorkItem, metadata: Record<string, unknown>) {
+  const source = nativeBotWorkSource(work)
   const next: Record<string, unknown> = {
     ...metadata,
     botId: work.botId,
     botHostId: "local",
     botWorkId: work.id,
     botAudienceKey: nativeBotWorkAudience(work),
-    ...(work.source?.transport === "im" ? { botMockTransport: "im" } : {}),
+    ...(source?.transport === "im" ? { botMockTransport: "im" } : {}),
     botLocalConversation: true,
     botWorkOrigin: work.conversation!.origin
   }
-  if (work.source?.transport === "im" && metadata.botMockTransport !== "im") {
+  if (source?.transport === "im" && metadata.botMockTransport !== "im") {
     // Same verified legacy upgrade as prepareBotThread; ordinary-list entry skips that adapter.
     delete next.disableAgentsPrompt
     delete next.allowedSkills
