@@ -709,6 +709,7 @@ export function registerBotHandlers(
     return { threadId: work?.threadId ?? bot.threadId }
   })
   ipcMain.handle("bots:snapshot", (_event, hostId: unknown) => hostFor(hostId).snapshot())
+  ipcMain.handle("bots:workspace-catalog", (_event, hostId: unknown) => hostFor(hostId).workspaceCatalog())
   ipcMain.handle("bots:has-unread", (_event, hostId: unknown) => hostFor(hostId).hasUnread())
   ipcMain.handle(
     "bots:exchange",

@@ -1,7 +1,6 @@
 import { cancelThreadSearchNavigation, isThreadSearchSurface, useThreadSearch } from "@/lib/thread-search-navigation"
 import { useAppStore } from "@/lib/store"
 import { useBotConversationLink } from "@/components/bots/use-bot-conversation-link"
-import { LinkedBotConversation } from "@/components/bots/LinkedBotConversation"
 import { ConversationTaskControls } from "@/components/bots/ConversationTaskControls"
 import { isRegularChatThread, isManagedLocalWorkConversation } from "@/lib/thread-classification"
 import { isRemoteInboxThread } from "@/lib/remote-thread-display"
@@ -14,6 +13,9 @@ import { workspaceFilePreviewModeForPath } from "@/lib/file-preview-mode"
 import { resolveAgentModeFromMetadata } from "../../../../shared/agent-mode-metadata"
 import { bindDetachedBotThreadDraft, hasBotThreadDraft } from "@/lib/bot-conversation-draft"
 
+const LinkedBotConversation = lazy(() =>
+  import("@/components/bots/LinkedBotConversation").then((module) => ({ default: module.LinkedBotConversation }))
+)
 const FileViewer = lazy(() => import("./FileViewer").then((m) => ({ default: m.FileViewer })))
 
 interface TabbedPanelProps {
@@ -70,6 +72,14 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
     <ChatContainer {...props} threadId={threadId} restoredBotDraft={activeDraft} restoredBotDraftError={recoveryError}
       readOnlyReason={props.readOnlyReason ?? (hasResidentDraft ? null : recoveryError)} />
   </>
+}
+
+function LoadingTaskConversation() {
+  return (
+    <div role="status" aria-label="正在加载任务对话" className="flex flex-1 items-center justify-center">
+      <Loader2 aria-hidden="true" className="animate-spin size-5" />
+    </div>
+  )
 }
 
 export function TabbedPanel({
@@ -154,9 +164,7 @@ export function TabbedPanel({
       {/* Content Area */}
       <div data-thread-chat-content className="flex flex-1 flex-col min-h-0 overflow-hidden">
         {linked.loading ? (
-          <div className="flex flex-1 items-center justify-center">
-            <Loader2 className="animate-spin size-5" />
-          </div>
+          <LoadingTaskConversation />
         ) : linked.error ? (
           <div role="alert" className="p-4">
             {linked.error}
@@ -175,7 +183,9 @@ export function TabbedPanel({
               historyOnly
             />
           ) : linked.value ? (
-            <LinkedBotConversation key={threadId} link={linked.value} />
+            <Suspense fallback={<LoadingTaskConversation />}>
+              <LinkedBotConversation key={threadId} link={linked.value} />
+            </Suspense>
           ) : (
             <OrdinaryChat
               key={threadId}

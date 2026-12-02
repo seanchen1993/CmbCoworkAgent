@@ -449,6 +449,11 @@ export class LocalBotHost {
     }
   }
 
+  workspaceCatalog() {
+    if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
+    return this.store.workspaceCatalog()
+  }
+
   hasUnread(): boolean {
     if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
     return this.store.hasUnread()

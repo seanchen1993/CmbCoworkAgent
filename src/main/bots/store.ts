@@ -167,6 +167,7 @@ import {
   type BotRequestCheck,
   type BotRequestReceipt,
   type BotDefinition,
+  type BotWorkspaceCatalog,
   type BotTask,
   type BotExchange,
   type BotExchangePage,
@@ -513,8 +514,6 @@ export class BotStore {
         PRIMARY KEY(thread_id,run_id,started_at)
       );
       CREATE INDEX IF NOT EXISTS bot_workflow_refs_source ON bot_workflow_refs(source_task_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS bot_tasks_single_run ON bot_tasks(bot_id)
-        WHERE state IN ('running', 'waiting_user');
     `)
       const reactionColumns = this.rows("PRAGMA table_info(bot_message_reactions)")
       const reactionActor = reactionColumns.find((column) => column.name === "actor")
@@ -552,14 +551,8 @@ export class BotStore {
         db.run("ALTER TABLE bot_tasks ADD COLUMN continuation_files_json TEXT")
       if (!columns.some((column) => column.name === "delivered_files_json"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN delivered_files_json TEXT")
-      if (!columns.some((column) => column.name === "injected_into")) {
+      if (!columns.some((column) => column.name === "injected_into"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN injected_into TEXT")
-        // One physical graph per Bot. Additional inbox messages consumed by that
-        // graph carry its durable owner instead of claiming a second run slot.
-        db.run("DROP INDEX bot_tasks_single_run")
-        db.run(`CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(bot_id)
-          WHERE state IN ('running','waiting_user') AND injected_into IS NULL`)
-      }
       db.run("CREATE INDEX IF NOT EXISTS bot_tasks_injected ON bot_tasks(injected_into,created_at)")
       if (
         !this.rows("PRAGMA table_info(bot_group_messages)").some(
@@ -678,11 +671,10 @@ export class BotStore {
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_source_key ON bot_work_commands(source_task_id,request_key) WHERE source_task_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_source_call ON bot_work_commands(source_task_id,tool_call_id) WHERE source_task_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS bot_tasks_thread_state ON bot_tasks(thread_id,state);
-      CREATE INDEX IF NOT EXISTS bot_tasks_work_history ON bot_tasks(work_id,created_at,id);
-      DROP INDEX IF EXISTS bot_tasks_single_run;
-      CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(thread_id,
+      CREATE INDEX IF NOT EXISTS bot_tasks_work_history ON bot_tasks(work_id,created_at,id);`)
+      this.ensureSchemaDefinition("INDEX", "bot_tasks_single_run", `CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(thread_id,
         CASE WHEN json_extract(origin_json,'$.kind')='work_result' AND json_extract(origin_json,'$.review.phase')='publish'
-          THEN 1 ELSE 0 END) WHERE state IN ('running','waiting_user') AND injected_into IS NULL;`)
+          THEN 1 ELSE 0 END) WHERE state IN ('running','waiting_user') AND injected_into IS NULL`)
       if (!this.rows("PRAGMA table_info(bot_work_commands)").some(column => column.name === "operation_json"))
         db.run("ALTER TABLE bot_work_commands ADD COLUMN operation_json TEXT")
       if (
@@ -801,11 +793,10 @@ export class BotStore {
         ON bot_exchange_archive(work_id,bot_id,thread_id) WHERE ${HAS_WORK_REQUEST_INPUT_FILES};`)
       if (!this.rows("PRAGMA table_info(bot_thread_history_owners)").some(v => v.name === "omit_result_title"))
         db.run("ALTER TABLE bot_thread_history_owners ADD COLUMN omit_result_title INTEGER NOT NULL DEFAULT 0")
-      db.run(`DROP VIEW IF EXISTS bot_exchange_records;
-        CREATE VIEW bot_exchange_records AS
+      this.ensureSchemaDefinition("VIEW", "bot_exchange_records", `CREATE VIEW bot_exchange_records AS
         SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,COALESCE(json_extract(mock_source_json,'$.audienceKey'),'desktop') AS audience_key FROM bot_tasks
         UNION ALL
-        SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,audience_key FROM bot_exchange_archive;`)
+        SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,audience_key FROM bot_exchange_archive`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_tasks_exchange_pair ON bot_tasks(
         min(bot_id,json_extract(origin_json,'$.fromBotId')),
         max(bot_id,json_extract(origin_json,'$.fromBotId')),
@@ -1000,6 +991,16 @@ export class BotStore {
         ])
       }
     })
+  }
+
+  /** Upgrade changed definitions atomically without rebuilding them on every open. */
+  private ensureSchemaDefinition(type: "INDEX" | "VIEW", name: string, sql: string): void {
+    const current = this.rows("SELECT sql FROM sqlite_schema WHERE type=? AND name=?", [
+      type.toLowerCase(), name
+    ])[0]
+    if (current?.sql === sql) return
+    if (current) this.db.run(`DROP ${type} ${name}`)
+    this.db.run(sql)
   }
 
   private rows(sql: string, args: readonly unknown[] = []): Record<string, unknown>[] {
@@ -2914,6 +2915,24 @@ export class BotStore {
         { kind: action === "continue" ? "work_continue" : "work_complete", targetId: workId }
       )
     })
+  }
+
+  workspaceCatalog(): BotWorkspaceCatalog {
+    const bots = this.rows("SELECT id,name,color,shape FROM bots ORDER BY updated_at DESC,id")
+    const groups = this.rows(
+      `SELECT r.id,r.bot_id,json_extract(r.binding_json,'$.peerLabel') AS title
+       FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
+       JOIN bots bot ON bot.id=r.bot_id WHERE b.kind='group'`
+    )
+    return {
+      bots: bots.map(row => ({
+        id: String(row.id), name: String(row.name), color: String(row.color),
+        shape: row.shape as BotDefinition["shape"]
+      })),
+      imConversations: groups.map(row => ({
+        id: String(row.id), botId: String(row.bot_id), title: String(row.title || "招乎群聊")
+      }))
+    }
   }
 
   listBots(): BotDefinition[] {

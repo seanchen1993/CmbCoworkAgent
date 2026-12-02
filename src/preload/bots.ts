@@ -223,6 +223,7 @@ export const localBotsApi: BotClient = {
   removeSchedule: (id, version) =>
     ipcRenderer.invoke("bots:schedule:remove", LOCAL_BOT_HOST_ID, id, version),
   snapshot: () => ipcRenderer.invoke("bots:snapshot", LOCAL_BOT_HOST_ID),
+  workspaceCatalog: () => ipcRenderer.invoke("bots:workspace-catalog", LOCAL_BOT_HOST_ID),
   hasUnread: () => ipcRenderer.invoke("bots:has-unread", LOCAL_BOT_HOST_ID),
   exchange: (botId, taskId, groupId, workId, imConversationId) =>
     ipcRenderer.invoke("bots:exchange", LOCAL_BOT_HOST_ID, botId, taskId, groupId, workId, imConversationId),

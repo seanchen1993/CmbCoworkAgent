@@ -1,4 +1,4 @@
-import type { BotImClient } from "./im-channel"
+import type { BotImClient, BotImConversation } from "./im-channel"
 import type {
   BotReactionTarget,
   BotMessageReactions,
@@ -452,6 +452,12 @@ export interface BotMessageReply {
   preview?: string
 }
 
+/** Display identities used outside the Bot workspace. */
+export interface BotWorkspaceCatalog {
+  bots: Pick<BotDefinition, "id" | "name" | "color" | "shape">[]
+  imConversations: Pick<BotImConversation, "id" | "botId" | "title">[]
+}
+
 export interface BotSnapshot {
   host: BotHostInfo
   revision: number
@@ -643,6 +649,7 @@ export interface BotClient {
     action: BotBrowserHumanAction,
     expectedGeneration: number
   ): Promise<string | null>
+  workspaceCatalog?(): Promise<BotWorkspaceCatalog>
   snapshot(): Promise<BotSnapshot>
   /** Whether any conversation or work has unread activity on this host. */
   hasUnread?(): Promise<boolean>
