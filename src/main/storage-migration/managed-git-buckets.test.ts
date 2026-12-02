@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -37,7 +37,7 @@ const location = join("project-workspaces", "managed")
 let temp: string, source: string, target: string
 const bucket = (root: string) => join("git-hooks", "events", gitHookRepoKey(join(root, location)))
 beforeEach(async () => {
-  temp = await mkdtemp(join(tmpdir(), "cmb-git-bucket-"))
+  temp = await realpath(await mkdtemp(join(tmpdir(), "cmb-git-bucket-")))
   state.root = source = join(temp, "C")
   target = join(temp, "D")
   state.control = join(temp, "control")

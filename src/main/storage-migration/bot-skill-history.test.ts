@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
+import { cp, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -17,7 +17,7 @@ import * as storage from "./managed-paths"
 import { validateDataFiles } from "./validate"
 
 it("replays BotStore skill messages, work commands and schedules after consecutive volume changes", async () => {
-  const temp = await mkdtemp(join(tmpdir(), "cmb-bot-skill-"))
+  const temp = await realpath(await mkdtemp(join(tmpdir(), "cmb-bot-skill-")))
   const roots = ["C-data", "D-data", "E-data"].map((name) => join(temp, name))
   const [source, middle, final] = roots
   let db: NativeSqliteAdapter | undefined
