@@ -101,6 +101,7 @@ import {
 import { buildBotPrompt, buildBotTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt, isBotMainUserTurn, isBotCommunicationTurn, BOT_COMMUNICATION_BLOCKED_TOOLS } from "./prompt"
 import { getAvailableModelConfigOrDefault, getModelConfigByRef, toModelRef } from "../models/registry"
 import { isBotMemoryEnabled } from "./memory-policy"
+import { taskWakeupUserMessage } from "./task-wakeup"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isBotGroupPass } from "../../shared/bots/group-discussion"
 import { withCheckpointer, hasPendingApprovalForRuntimeThread } from "../agent/runtime"
@@ -1702,7 +1703,9 @@ export function createLocalBotRunPort(
                       ])
                 ].join("\n\n")
               : task.origin.kind === "schedule"
-                ? `例行任务：\n\n${literalBotSkillMarker(task.message)}`
+                ? task.origin.taskWakeup
+                  ? literalBotSkillMarker(taskWakeupUserMessage(task, task.origin, work?.lastCheck))
+                  : `例行任务：\n\n${literalBotSkillMarker(task.message)}`
                 : task.origin.kind === "discussion"
                   ? `群聊后续讨论（非新用户指令）：\n\nHost-selected participant for this group continuation (current identity):\n${JSON.stringify({ id: bot.id, name: bot.name })}\n\n${task.message}`
                   : task.origin.kind === "group"
@@ -1714,9 +1717,10 @@ export function createLocalBotRunPort(
             roomReference
           const workInputs = task.origin.kind === "work" && task.origin.sourceContext
             ? host.workInputContext(task.id) : undefined
-          const allowWorkOutcome = Boolean(task.workId && work?.completionPolicy && work.completionPolicy !== "chat_continuous")
+          const allowWorkOutcome = Boolean(task.workId && (!simulated ||
+            (work?.completionPolicy && work.completionPolicy !== "chat_continuous")))
           const channelPolicy = simulated
-              ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome)
+              ? botMockRemotePolicy(isBotMemoryEnabled(bot), allowImInput, allowWorkOutcome, Boolean(task.workId))
               : {
                   disableScheduler: true,
                   ...(reporting ? { disableHooks: true } : {}),
@@ -2388,6 +2392,8 @@ export function createLocalBotRunPort(
                 },
                 shouldRaiseCompletionAttention: () => {
                   if (workflowRegistrationError || reviewOwned || resultContext) return false
+                  if (task.origin.kind === "schedule" && task.origin.taskWakeup && getHost().isQuietTaskWakeup(task.id))
+                    return false
                   if (replyFiles.size || hasPublicContribution) return true
                   if (
                     (task.origin.kind === "schedule" ||

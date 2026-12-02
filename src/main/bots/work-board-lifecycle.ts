@@ -270,8 +270,15 @@ export class BotWorkBoardLifecycle {
       review?: NonNullable<BotBoardWorkItem["reviewInfo"]>
     }) => this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", to, fields)
     if (state === "failed" || state === "interrupted" || state === "outcome_unknown") {
-      transition("blocked", { blocked: { kind: state === "failed" ? "execution_failed" : state,
-        reason: error || "执行未正常结束，请检查已有结果", sinceAt: now } })
+      const summary = error || "执行未正常结束，请检查已有结果"
+      const keepLastCheck = state === "failed" && (work.lastCheck?.lastSuccessAt != null ||
+        (task.origin.kind === "schedule" && task.origin.taskWakeup?.mode === "check_in"))
+      transition("blocked", {
+        blocked: { kind: state === "failed" ? "execution_failed" : state, reason: summary, sinceAt: now },
+        ...(keepLastCheck ? {
+          lastCheck: { checkedAt: now, status: "failed", summary, lastSuccessAt: work.lastCheck?.lastSuccessAt }
+        } : {})
+      })
       return
     }
     if (state !== "completed") return
@@ -283,9 +290,9 @@ export class BotWorkBoardLifecycle {
         : report.evidence ? "progressed" : "unchanged",
       ...(verification?.evidence || report.evidence ? { evidence: verification?.evidence || report.evidence } : {}),
       ...(report.waitingOn ? { waitingOn: report.waitingOn } : {}),
-      ...(verification?.verified === false
+      ...(verification?.verified === false || report.status === "blocked"
         ? work.lastCheck?.lastSuccessAt == null ? {} : { lastSuccessAt: work.lastCheck.lastSuccessAt }
-        : report.status === "blocked" ? {} : { lastSuccessAt: now })
+        : { lastSuccessAt: now })
     }
     if (report?.status === "blocked") {
       transition("blocked", { lastCheck: check, blocked: { kind: "business",

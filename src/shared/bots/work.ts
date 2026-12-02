@@ -1,5 +1,5 @@
 import type { BotWorkConversationLink } from "./conversation"
-import type { BotTask, BotTaskState, BotConversationActivity, BotMessageMention } from "./contracts"
+import type { BotTask, BotTaskState, BotConversationActivity, BotMessageMention, BotSchedule, BotScheduleInput, BotTaskWakeup } from "./contracts"
 import type { BotMockSource } from "./mock-channel"
 import type { UserInputRequest, UserInputResponse } from "../../main/types"
 
@@ -75,6 +75,8 @@ export interface BotWorkBoardProjection {
   readonly reviewInfo: BotWorkReviewInfo | null
   readonly blockedInfo: BotWorkBlockedInfo | null
   readonly closedAt: number | null
+  readonly nextWakeupAt?: number | null
+  readonly nextWakeupMode?: BotTaskWakeup["mode"] | null
 }
 export type BotProjectConfig = {
   spaceId: string
@@ -244,7 +246,22 @@ export interface BotProjectConfigClient {
   clear(projectId: string): Promise<void>
   ensureMainThread(projectId: string): Promise<BotProjectConfig>
 }
+export interface SaveBotWorkWakeupInput extends Omit<BotScheduleInput, "name" | "message"> {
+  workId: string
+  scheduleId?: string
+  mode: BotTaskWakeup["mode"]
+  reason?: string
+}
+export interface DeleteBotWorkWakeupInput {
+  workId: string
+  scheduleId: string
+}
+
 export interface BotBoardClient {
+  listWakeups(workId: string): Promise<BotSchedule[]>
+  saveWakeup(input: SaveBotWorkWakeupInput): Promise<BotSchedule>
+  deleteWakeup(input: DeleteBotWorkWakeupInput): Promise<void>
+  checkNow(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
   sidebar(): Promise<BotBoardSidebar>
   query(input: BotBoardQuery): Promise<BotBoardPage>
   get(workId: string): Promise<BotBoardWorkItem>

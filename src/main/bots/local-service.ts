@@ -17,6 +17,8 @@ import { createLocalBotRunPort, prepareBotThread } from "./runtime-adapter"
 import { announceBotResultMessage, persistScheduledBotResultMessage } from "./work-result-publication"
 import { BotMemoryService } from "./memory"
 import { computeNextRunAt } from "../storage"
+import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
+import { notifyAlways } from "../services/notify"
 import { BotBrowserService } from "./browser"
 import { startElectronBotBrowser } from "./electron-browser-engine"
 import { botDirectory } from "./paths"
@@ -356,6 +358,7 @@ export function getLocalBotHost(): LocalBotHost {
           desktopMainFrame: true,
           reason: "已在原交办对话处理此问题。"
         }),
+        notifyTaskReminder: reminder => notifyAlways(reminder.title, reminder.message),
         scheduleObservationPublication: {
           persist: (bot, publication) => {
             if (bot.threadId !== publication.threadId) {
@@ -395,8 +398,8 @@ export function getLocalBotHost(): LocalBotHost {
       },
       Number.POSITIVE_INFINITY,
       console.error,
-      (input, from) =>
-        computeNextRunAt(
+      (input, from) => input.taskWakeup ? computeNextTaskWakeupAt(input, from)
+        : computeNextRunAt(
           input.frequency,
           from,
           input.runAtTime,

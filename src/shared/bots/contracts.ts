@@ -125,6 +125,7 @@ export interface BotTask {
   workId?: string
   readonly spaceId?: string | null
   claimedBoardEpoch?: number
+  claimedFollowupEpoch?: number
   boundBoardStatus?: import("./work").BotWorkBoardStatus
   threadContext?: import("./im-channel").BotThreadContext
   /** Frozen by the host, including when the desktop views/continues an external work. */
@@ -282,6 +283,7 @@ export type BotTaskOrigin =
     }
   | {
       kind: "schedule"
+      taskWakeup?: BotTaskWakeup & { scheduledAt: string; workId: string }
       scheduleId: string
       sourceTaskId?: string
       /** Snapshot of the skill selected when this occurrence was scheduled. */
@@ -378,7 +380,7 @@ export interface SendBotGroupMessageInput {
 export interface BotScheduleInput {
   name: string
   message: string
-  frequency: "once" | "daily" | "weekly" | "interval"
+  frequency: "once" | "daily" | "weekdays" | "weekly" | "interval"
   runAt?: string
   runAtTime?: string
   weekday?: number
@@ -400,7 +402,14 @@ export interface BotScheduleEditInput {
   /** Withdraw the exact occurrence displayed by the desktop card. */
   withdrawTaskId?: string
 }
+export interface BotTaskWakeup {
+  createdBy: "user" | "bot"
+  mode: "remind_only" | "check_in"
+  kind: "once" | "periodic" | "bot_followup"
+  reason?: string
+}
 export interface BotSchedule extends BotScheduleInput {
+  taskWakeup?: BotTaskWakeup
   contextRevision?: number
   /** Host-captured source; cannot be chosen by model or renderer input. */
   sourceTaskId?: string

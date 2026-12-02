@@ -36,10 +36,13 @@ function projectPrefixes(projects: readonly BotBoardProject[]) {
 }
 
 function projectCard<T extends BotWorkBoardProjection & { id: string }>(
-  work: T, ordinal: number, prefixes: ReadonlyMap<string, string>, approvals: ReadonlyMap<string, string>
+  work: T, ordinal: number, prefixes: ReadonlyMap<string, string>, approvals: ReadonlyMap<string, string>,
+  wakeups: ReturnType<BotStore["boardNextWakeups"]>
 ): T {
   const prefix = work.projectId ? prefixes.get(work.projectId) ?? "PROJ" : "TASK"
-  return { ...work, taskKey: `${prefix}-${ordinal}`, pendingApprovalRequestId: approvals.get(work.id) ?? null }
+  const wakeup = wakeups.get(work.id)
+  return { ...work, taskKey: `${prefix}-${ordinal}`, pendingApprovalRequestId: approvals.get(work.id) ?? null,
+    nextWakeupAt: wakeup?.at ?? null, nextWakeupMode: wakeup?.mode ?? null }
 }
 
 export class TaskBoardService {
@@ -79,11 +82,14 @@ export class TaskBoardService {
       const rows = excluded ? [] : this.store.boardPageRows(scope, [status], limit + 1, search, before)
       const last = rows.length > limit ? rows[limit - 1] : undefined
       return [status, {
-        items: rows.slice(0, limit).map(row => projectCard(row.summary, row.ordinal, prefixes, approvals)),
+        rows: rows.slice(0, limit),
         nextCursor: last ? Buffer.from(JSON.stringify([...context, last.summary.updatedAt, last.ordinal])).toString("base64url") : null
       }] as const
     })
-    return Object.fromEntries(columns) as BotBoardPage
+    const wakeups = this.store.boardNextWakeups(columns.flatMap(([, column]) => column.rows.map(row => row.summary.id)))
+    return Object.fromEntries(columns.map(([status, { rows, nextCursor }]) => [status, {
+      items: rows.map(row => projectCard(row.summary, row.ordinal, prefixes, approvals, wakeups)), nextCursor
+    }])) as BotBoardPage
   }
 
   async sidebar(): Promise<BotBoardSidebar> {
@@ -96,16 +102,20 @@ export class TaskBoardService {
     const counts = new Map(this.store.boardActiveCounts([...approvals.keys()]).map(row => [row.projectId, row]))
     const unassignedCount = counts.get(null)?.active ?? 0
     const unassignedAttentionCount = counts.get(null)?.attention ?? 0
+    const previews = active.map(({ projectId, name }) => ({
+      projectId, name, activeCount: counts.get(projectId)?.active ?? 0,
+      rows: counts.has(projectId) ? this.store.boardPageRows(
+        { kind: "project", projectId, projectIds: [], runningIds: [] }, activeStatuses, 5
+      ) : []
+    }))
+    const wakeups = this.store.boardNextWakeups(previews.flatMap(project => project.rows.map(row => row.summary.id)))
     return {
       allActiveCount: active.reduce((total, project) => total + (counts.get(project.projectId)?.active ?? 0), unassignedCount),
       runningCount: this.running().filter(work => work.projectId === null || activeIds.has(work.projectId)).length,
       attentionCount: active.reduce((total, project) => total + (counts.get(project.projectId)?.attention ?? 0), unassignedAttentionCount),
       unassignedCount,
-      projects: active.map(({ projectId, name }) => ({
-        projectId, name, activeCount: counts.get(projectId)?.active ?? 0,
-        preview: counts.has(projectId)
-          ? this.store.boardPageRows({ kind: "project", projectId, projectIds: [], runningIds: [] },
-            activeStatuses, 5).map(row => projectCard(row.summary, row.ordinal, prefixes, approvals)) : []
+      projects: previews.map(({ rows, ...project }) => ({
+        ...project, preview: rows.map(row => projectCard(row.summary, row.ordinal, prefixes, approvals, wakeups))
       })),
       historyProjects: this.store.boardHistoryProjectIds().filter(id => !activeIds.has(id))
         .map(projectId => ({ projectId, name: names.get(projectId) ?? projectId, archived: names.has(projectId) }))
@@ -114,7 +124,8 @@ export class TaskBoardService {
 
   async projectItem<T extends BotWorkBoardProjection & { id: string }>(work: T): Promise<T> {
     const prefixes = projectPrefixes(work.projectId ? await this.projects() : [])
-    return projectCard(work, this.store.boardWorkOrdinal(work.id), prefixes, this.pendingApprovals())
+    return projectCard(work, this.store.boardWorkOrdinal(work.id), prefixes, this.pendingApprovals(),
+      this.store.boardNextWakeups([work.id]))
   }
 
   async get(workId: string) {

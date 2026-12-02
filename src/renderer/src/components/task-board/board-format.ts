@@ -77,5 +77,12 @@ export function projectBoardCard(work: BotBoardWorkSummary) {
       subtitle = `等待外部：${work.lastCheck.waitingOn || work.lastCheck.summary}`
     } else if (work.lastCheck) subtitle = `最近核查进展：${work.lastCheck.summary}`
   }
-  return { origin: ORIGIN_LABELS[work.taskOriginKind], approval, running, subtitle }
+  const nextWakeup = work.boardStatus === "in_progress" && !approval && !running && !work.execution?.runActive &&
+    work.nextWakeupAt != null && work.nextWakeupMode
+    ? `${work.nextWakeupMode === "remind_only" ? "下次提醒" : "下次核查"} ${formatBoardTime(work.nextWakeupAt).slice(5, 16)}`
+    : null
+  return {
+    origin: ORIGIN_LABELS[work.taskOriginKind], approval, running, nextWakeup, statusSubtitle: subtitle,
+    subtitle: subtitle && nextWakeup ? `${subtitle} · ${nextWakeup}` : subtitle || nextWakeup
+  }
 }

@@ -2,6 +2,9 @@ import { eligibleChatImageModels } from "../models/image-candidates"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
 import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/project-page"
+import { botIdentifier } from "../../shared/bots/validation"
+import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
+import { formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput } from "./task-wakeup"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { botPublicationLease } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
@@ -202,6 +205,7 @@ export interface BotRunPort {
   pendingApproval?(task: BotTask, requestIds: ReadonlySet<string>): string | undefined
   subscribeWorkQuestionChanges?(listener: (threadId: string) => void): () => void
   subscribeApprovalChanges?(listener: (registeredId?: string) => void): () => void
+  notifyTaskReminder?(reminder: BotTaskReminder): void
   scheduleObservationPublication?: {
     persist(bot: BotDefinition, publication: BotScheduledWorkPublication): string | null | void
     announce(publication: BotScheduledWorkPublication): Promise<void>
@@ -318,7 +322,7 @@ export class LocalBotHost {
     private readonly runtime: BotRunPort,
     private readonly concurrency = 2,
     private readonly reportError: (error: unknown) => void = console.error,
-    private readonly nextSchedule?: (input: BotScheduleInput, from: Date) => string | null,
+    private readonly nextSchedule?: (input: BotScheduleInput & Pick<BotSchedule, "taskWakeup">, from: Date) => string | null,
     private readonly mockTransport: BotMockTransport = { send: async () => "sent" }
   ) {
     // Production disables only the Host-wide cap; thread/resource ownership still applies.
@@ -2123,6 +2127,47 @@ export class LocalBotHost {
     return this.board.projectItem(result)
   }
 
+  listBoardWorkWakeups(workId: unknown): BotSchedule[] {
+    this.requireRunning()
+    const work = this.store.getBoardWork(botIdentifier(workId))
+    return this.store.listBoardWorkWakeups(work.id)
+  }
+
+  saveBoardWorkWakeup(input: unknown): BotSchedule {
+    this.requireRunning()
+    const schedule = this.store.saveBoardWorkWakeup(input)
+    this.armSchedules()
+    this.changed()
+    return schedule
+  }
+
+  deleteBoardWorkWakeup(input: unknown): void {
+    this.requireRunning()
+    this.store.deleteBoardWorkWakeup(input)
+    this.armSchedules()
+    this.changed()
+  }
+
+  botWorkFollowupClockHint(): string {
+    return formatBotWorkFollowupClockHint(this.store.boardTimestamp())
+  }
+
+  setBotWorkFollowup(taskId: string, input: BotWorkFollowupInput): BotSchedule {
+    const task = this.workToolSource(taskId)
+    const now = this.store.boardTimestamp()
+    const schedule = this.store.setBotWorkFollowup(task, input, now)
+    this.armSchedules()
+    this.changed()
+    return schedule
+  }
+
+  checkBoardWorkNow(input: unknown): Promise<BotBoardWorkItem> {
+    const operation = parseBoardOperation(input)
+    return this.boardMutation("checkNow", operation, () => this.boardLifecycle.apply("checkNow", operation, work => {
+      this.store.enqueueBoardCheckNow(work, operation.operationId)
+    }))
+  }
+
   startWork(input: unknown) {
     const operation = parseBoardOperation(input)
     return this.boardMutation("start", operation, () => this.boardLifecycle.startWork(operation))
@@ -2213,12 +2258,20 @@ export class LocalBotHost {
   reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport) {
     const task = this.workToolSource(taskId)
     const work = this.boardLifecycle.workForSettlement(task)
-    if (!work || work.completionPolicy === "chat_continuous")
+    if (!work || (work.completionPolicy === "chat_continuous" &&
+        !(task.origin.kind === "schedule" && task.origin.taskWakeup)))
       throw new BotError("CONFLICT", "任务状态已变化，本轮上报已失效")
     if (report.waitingExternal && report.status !== "in_progress")
       throw new BotError("INVALID_INPUT", "等待外部条件时请上报进行中状态")
     this.active.get(taskId)!.boardOutcome = report
     return { recorded: true }
+  }
+
+  isQuietTaskWakeup(taskId: string): boolean {
+    const run = this.active.get(taskId)
+    return run?.task.origin.kind === "schedule" && run.task.origin.taskWakeup?.mode === "check_in" &&
+      run.boardOutcome?.status === "in_progress" &&
+      (run.boardOutcome.waitingExternal === true || !run.boardDelivered)
   }
 
   recordBoardDelivery(taskId: string): void {
@@ -2749,21 +2802,20 @@ export class LocalBotHost {
 
   private resumeSchedules(): void {
     if (this.stopping || this.faulted) return
-    if (this.nextSchedule) {
-      const now = Date.now()
-      for (const schedule of this.store.schedules()) {
-        const expiresAt = schedule.workMonitor?.expiresAt ?? schedule.fixedReminder?.expiresAt
-        const expired = expiresAt !== undefined && Date.parse(expiresAt) <= now
-        if (!schedule.enabled || !schedule.nextRunAt || (!expired && Date.parse(schedule.nextRunAt) > now))
-          continue
-        try {
-          const next =
-            expired || schedule.frequency === "once" ? null : this.nextSchedule(schedule, new Date(now + 1))
-          this.store.fireSchedule(schedule, next, Boolean(this.runtime.scheduleObservationPublication))
-          this.changed()
-        } catch (error) {
-          this.reportError(error)
-        }
+    for (const schedule of this.store.schedules()) {
+      const nextOccurrence = schedule.taskWakeup ? computeNextTaskWakeupAt : this.nextSchedule
+      if (!schedule.enabled || !schedule.nextRunAt || !nextOccurrence) continue
+      const now = schedule.taskWakeup ? this.store.boardTimestamp() : Date.now()
+      const expiresAt = schedule.workMonitor?.expiresAt ?? schedule.fixedReminder?.expiresAt
+      const expired = expiresAt !== undefined && Date.parse(expiresAt) <= now
+      if (!expired && Date.parse(schedule.nextRunAt) > now) continue
+      try {
+        const next = expired || schedule.frequency === "once" ? null : nextOccurrence(schedule, new Date(now + 1))
+        const reminder = this.store.fireSchedule(schedule, next, Boolean(this.runtime.scheduleObservationPublication))
+        this.changed()
+        if (reminder) this.runtime.notifyTaskReminder?.(reminder)
+      } catch (error) {
+        this.reportError(error)
       }
     }
     this.wake()
@@ -2774,18 +2826,18 @@ export class LocalBotHost {
     clearTimeout(this.scheduleTimer)
     this.scheduleTimer = undefined
     if (this.stopping || this.faulted) return
-    const due = this.nextSchedule ? this.store
-      .schedules()
-      .filter((item) => item.enabled && item.nextRunAt)
-      .map((item) => {
+    const due = this.store.schedules()
+      .filter(item => item.enabled && item.nextRunAt && (item.taskWakeup || this.nextSchedule))
+      .map(item => {
         const expiresAt = item.workMonitor?.expiresAt ?? item.fixedReminder?.expiresAt
-        return Math.min(Date.parse(item.nextRunAt!), expiresAt ? Date.parse(expiresAt) : Infinity)
+        const now = item.taskWakeup ? this.store.boardTimestamp() : Date.now()
+        return Math.min(Date.parse(item.nextRunAt!), expiresAt ? Date.parse(expiresAt) : Infinity) - now
       })
-      .filter(Number.isFinite) : []
-    if (this.schedulePublicationRetryAt !== undefined) due.push(this.schedulePublicationRetryAt)
+      .filter(Number.isFinite)
+    if (this.schedulePublicationRetryAt !== undefined) due.push(this.schedulePublicationRetryAt - Date.now())
     if (!due.length) return
     // A rejected queue insertion backs off; no hot retry loop at an expired deadline.
-    const delay = Math.max(1000, Math.min(86_400_000, Math.min(...due) - Date.now()))
+    const delay = Math.max(1000, Math.min(86_400_000, ...due))
     this.scheduleTimer = setTimeout(() => this.resumeSchedules(), delay)
     this.scheduleTimer.unref?.()
   }
@@ -4128,8 +4180,10 @@ export class LocalBotHost {
             state = this.stopping ? "interrupted" : "cancelled"
             reason = null
           }
-          quietBoardCheck = state === "completed" && Boolean(task.workId) && !task.mockSource &&
-            boardOutcome?.status === "in_progress" && !run?.boardDelivered && !files?.length
+          quietBoardCheck = state === "completed" && (
+            this.isQuietTaskWakeup(task.id) || (Boolean(task.workId) && !task.mockSource &&
+              boardOutcome?.status === "in_progress" && !run?.boardDelivered && !files?.length)
+          )
           this.store.settleRun(
             task.id,
             this.active.get(task.id)?.steered ?? [],

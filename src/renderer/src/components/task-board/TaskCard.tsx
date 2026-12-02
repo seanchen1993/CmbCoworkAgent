@@ -11,7 +11,7 @@ export function TaskCard({ work, bot, onOpen, onDragStart, onDragEnd }: {
   onDragStart?(event: React.DragEvent): void
   onDragEnd?(): void
 }) {
-  const { approval, origin, running, subtitle } = projectBoardCard(work)
+  const { approval, origin, running, subtitle, statusSubtitle, nextWakeup } = projectBoardCard(work)
   return (
     <button type="button" draggable={Boolean(onDragStart)} onDragStart={onDragStart} onDragEnd={onDragEnd}
       onClick={onOpen} className="w-full min-w-0 rounded-lg border border-border bg-card p-3 text-left shadow-sm transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -20,7 +20,13 @@ export function TaskCard({ work, bot, onOpen, onDragStart, onDragEnd }: {
         <Badge variant="secondary">{origin}</Badge>
       </span>
       <span className="mt-2 block break-words text-sm font-medium">{work.title}</span>
-      {subtitle && <span className="mt-1 line-clamp-2 text-xs text-muted-foreground">{subtitle}</span>}
+      {subtitle && <span title={subtitle} className="mt-1 block text-xs text-muted-foreground">
+        {statusSubtitle && nextWakeup ? <span className="flex min-w-0 items-baseline gap-1">
+          <span className="min-w-0 truncate">{statusSubtitle}</span>
+          <span aria-hidden="true">·</span>
+          <span className="shrink-0">{nextWakeup}</span>
+        </span> : <span className="line-clamp-2">{subtitle}</span>}
+      </span>}
       {approval && <Badge variant="outline" className="mt-2 border-status-warning/40 bg-status-warning/10 text-status-warning">{approval}</Badge>}
       <span className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
         {bot && <BotAvatar color={bot.color} shape={bot.shape} size={21} animated={running} busy={running} />}

@@ -57,6 +57,7 @@ const fixture = vi.hoisted(() => ({
     }
   >(),
   workToolSource: vi.fn<() => BotTask>(),
+  isQuietTaskWakeup: vi.fn<(taskId: string) => boolean>(),
   hasDirectUserRequest: vi.fn<() => boolean>(),
   setBotMessageReaction: vi.fn(() => ({
     revision: 1,
@@ -416,6 +417,7 @@ function port(
         getBot: fixture.getBot,
         getGroupReference: fixture.groupReference,
         workToolSource: fixture.workToolSource,
+        isQuietTaskWakeup: fixture.isQuietTaskWakeup,
         verifyInputFilesForRun: async () => {},
         recordPreparedInput: fixture.preparedInput,
         acceptedHistoricalWorkDelivery: fixture.historicalWorkDelivery,
@@ -501,6 +503,7 @@ beforeEach(() => {
     .mockReset()
     .mockReturnValue({ ...task, state: "running", origin: { kind: "introduction" } })
   fixture.hasDirectUserRequest.mockReset().mockReturnValue(false)
+  fixture.isQuietTaskWakeup.mockReset().mockReturnValue(false)
   fixture.directory.mockImplementation((_root, _kind, id) => `/synthetic/workspaces/${id}`)
   fixture.realpathNative.mockReset().mockImplementation(() => {
     throw new Error("Missing synthetic path")
@@ -1604,6 +1607,65 @@ describe("Bot Runtime integration", () => {
     } finally {
       lease.release()
       disconnect()
+    }
+  })
+
+  it("T03 appends task wakeup metadata only to the user message and keeps the schedule prefix stable", async () => {
+    const scheduledAt = "2026-12-02T01:00:00.000Z"
+    const createdAt = Date.parse("2026-12-02T01:30:00Z")
+    const work: BotWorkItem = {
+      id: "work", botId: bot.id, threadId: "bot-work-wakeup", parentThreadId: bot.threadId, audienceKey: "desktop",
+      spaceId: null, projectId: null, state: "active", title: "核查项目", goal: "检查审批", version: 1,
+      createdAt, updatedAt: createdAt, executionState: null, pendingPeers: 0, backgroundBusy: false,
+      threadInitialized: true, completionPolicy: "review_required",
+      lastCheck: { checkedAt: Date.parse("2026-12-01T01:00:00Z"), status: "waiting_external",
+        summary: "旧审批快照", waitingOn: "财务审批", lastSuccessAt: Date.parse("2026-11-30T01:00:00Z") }
+    }
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botWorkId: work.id, botAudienceKey: "desktop" }) })
+    const runtime = port(work)
+    const scheduled = [
+      { kind: "schedule", scheduleId: "routine" },
+      { kind: "schedule", scheduleId: "check", taskWakeup: {
+        createdBy: "user", mode: "check_in", kind: "periodic", reason: "本轮唯一的人类计划原因", scheduledAt, workId: work.id
+      } },
+      { kind: "schedule", scheduleId: "followup", taskWakeup: {
+        createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: "本轮唯一的预约原因", scheduledAt, workId: work.id
+      } },
+      { kind: "schedule", scheduleId: "check-now:work:manual", taskWakeup: {
+        createdBy: "user", mode: "check_in", kind: "once", reason: "用户手动立即检查", scheduledAt, workId: work.id
+      } }
+    ] as const
+    for (const origin of scheduled) {
+      const run = { ...task, id: origin.scheduleId, threadId: work.threadId, workId: work.id, createdAt, origin }
+      const lease = runtime.acquire(bot, run, work)!
+      try {
+        await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+      } finally {
+        lease.release()
+      }
+    }
+    const [[, , reference], ...checks] = fixture.start.mock.calls
+    for (const [index, [request, , context]] of checks.entries()) {
+      expect(request.message).toContain(["人类定时计划", "Bot 自主预约跟进", "手动立即检查"][index])
+      expect(request.message).toContain(["本轮唯一的人类计划原因", "本轮唯一的预约原因", "用户手动立即检查"][index])
+      expect(request.message).toContain("计划时间（GMT+8）：2026-12-02 09:00:00")
+      expect(request.message).toContain("实际触发时间（GMT+8）：2026-12-02 09:30:00")
+      expect(request.message).toContain('"checkedAt":"2026-12-01 09:00:00"')
+      expect(request.message).toContain('"lastSuccessAt":"2026-11-30 09:00:00"')
+      expect(request.message).toContain('"status":"waiting_external"')
+      expect(request.message).toContain('"waitingOn":"财务审批"')
+      expect(request.message).toContain("旧审批快照")
+      expect(request.message).toContain("不要执行未经授权的修改")
+      expect(request.message).toContain("bot_work_report_outcome")
+      expect(request.message).toContain("waitingExternal: true")
+      expect(context.extraSystemPrompt).toBe(reference.extraSystemPrompt)
+      expect(context.extraSystemPrompt).not.toContain("旧审批快照")
+      expect(context.extraSystemPrompt).not.toContain("任务唤醒来源")
+      expect(context.additionalTools?.map(tool => tool.name)).toEqual(reference.additionalTools?.map(tool => tool.name))
+      expect(context.shouldRaiseCompletionAttention?.()).toBe(true)
+      fixture.isQuietTaskWakeup.mockReturnValueOnce(true)
+      expect(context.shouldRaiseCompletionAttention?.()).toBe(false)
+      expect(fixture.isQuietTaskWakeup).toHaveBeenLastCalledWith(scheduled[index + 1].scheduleId)
     }
   })
 

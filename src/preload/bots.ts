@@ -15,6 +15,10 @@ export const localBotsApi: BotClient = {
     sidebar: () => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID),
     query: (input) => ipcRenderer.invoke("bots:board:query", LOCAL_BOT_HOST_ID, input),
     get: (id) => ipcRenderer.invoke("bots:board:get", LOCAL_BOT_HOST_ID, id),
+    listWakeups: (workId) => ipcRenderer.invoke("bots:board:wakeups:list", LOCAL_BOT_HOST_ID, workId),
+    saveWakeup: (input) => ipcRenderer.invoke("bots:board:wakeups:save", LOCAL_BOT_HOST_ID, input),
+    deleteWakeup: (input) => ipcRenderer.invoke("bots:board:wakeups:delete", LOCAL_BOT_HOST_ID, input),
+    checkNow: (input) => ipcRenderer.invoke("bots:board:checkNow", LOCAL_BOT_HOST_ID, input),
     pendingQuestion: (workId) => ipcRenderer.invoke("bots:board:pendingQuestion", LOCAL_BOT_HOST_ID, workId),
     answerQuestion: (workId, taskId, response) =>
       ipcRenderer.invoke("bots:board:answerQuestion", LOCAL_BOT_HOST_ID, workId, taskId, response),

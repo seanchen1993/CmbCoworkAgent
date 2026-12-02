@@ -1,3 +1,8 @@
+import {
+  BOT_WORK_FOLLOWUP_MAX_SECONDS, BOT_WORK_FOLLOWUP_MIN_SECONDS, MANUAL_TASK_CHECK_PREFIX,
+  formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput
+} from "./task-wakeup"
+import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { usesBotMainThread } from "../../shared/bots/im-channel"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery } from "./work-result-settlement"
@@ -72,7 +77,9 @@ import {
   parseBotRequestChecks,
   parseGroupMessage,
   parseGroup,
-  parseSendBotMessage
+  parseSendBotMessage,
+  parseBoardWakeupSave,
+  parseBoardWakeupDelete
 } from "../../shared/bots/validation"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { redactAndTruncateSensitiveText } from "../log-redaction"
@@ -186,6 +193,7 @@ import {
   type BotTaskOrigin,
   type BotSchedule,
   type BotScheduleInput,
+  type BotTaskWakeup,
   type BotScheduleEditInput,
   type BotDesktopWorkScheduleBinding,
   type BotGroup,
@@ -1052,6 +1060,12 @@ export class BotStore {
   }
 
   private upgradeWorkBoard(): void {
+    const scheduleColumns = this.rows("PRAGMA table_info(bot_schedules)")
+    if (!scheduleColumns.some(row => row.name === "work_id"))
+      this.db.run("ALTER TABLE bot_schedules ADD COLUMN work_id TEXT")
+    this.db.run(`UPDATE bot_schedules SET work_id=json_extract(payload,'$.workId')
+      WHERE work_id IS NULL AND json_type(payload,'$.workId')='text';
+      CREATE INDEX IF NOT EXISTS bot_schedules_work_id ON bot_schedules(work_id)`)
     this.db.run(`CREATE TABLE IF NOT EXISTS bot_spaces (
       id TEXT PRIMARY KEY, default_bot_id TEXT, main_thread_id TEXT UNIQUE,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
@@ -1075,6 +1089,8 @@ export class BotStore {
       if (!workColumns.has(name)) this.db.run(`ALTER TABLE bot_work_items ADD COLUMN ${name} ${ddl}`)
     const taskColumns = new Set(this.rows("PRAGMA table_info(bot_tasks)").map(row => row.name))
     if (!taskColumns.has("claimed_board_epoch")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN claimed_board_epoch INTEGER")
+    if (!taskColumns.has("claimed_followup_epoch"))
+      this.db.run("ALTER TABLE bot_tasks ADD COLUMN claimed_followup_epoch INTEGER")
     if (!taskColumns.has("bound_board_status")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN bound_board_status TEXT")
     if (!taskColumns.has("space_id")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN space_id TEXT")
     if (!taskColumns.has("project_knowledge_revoked"))
@@ -1111,7 +1127,7 @@ export class BotStore {
     this.db.run(`UPDATE bot_work_items AS w SET task_origin_kind=${BOARD_TASK_ORIGIN} WHERE task_origin_kind IS NULL`)
     this.db.run(`UPDATE bot_work_items AS w SET board_status='in_progress'
       WHERE board_status='todo' AND initialized=0 AND task_origin_kind='chat'
-      AND EXISTS(SELECT 1 FROM bot_schedules s WHERE json_extract(s.payload,'$.workId')=w.id)`)
+      AND EXISTS(SELECT 1 FROM bot_schedules s WHERE s.work_id=w.id AND json_type(s.payload,'$.taskWakeup') IS NULL)`)
     this.db.run(`UPDATE bot_work_items SET board_status='in_progress',review_info_json=NULL
       WHERE board_status='in_review' AND json_extract(review_info_json,'$.kind')='local_approval'`)
     this.db.run(`UPDATE bot_tasks SET claimed_board_epoch=1,
@@ -1318,29 +1334,33 @@ export class BotStore {
     options: { bumpEpoch?: boolean; lastCheck?: BotWorkLastCheck; review?: BotWorkReviewInfo;
       blocked?: BotWorkBlockedInfo; clearDispatchStop?: boolean } = {}
   ): boolean {
-    const closed = to === "done" || to === "cancelled"
-    const now = this.now()
-    this.db.run(`UPDATE bot_work_items SET board_status=?,board_epoch=board_epoch+?,state=?,closed_at=?,
-      review_info_json=?,blocked_info_json=?,last_check_json=COALESCE(?,last_check_json),
-      dispatch_stopped=CASE WHEN ?='cancelled' THEN 1 WHEN ? THEN 0 ELSE dispatch_stopped END,updated_at=?,version=version+1
-      WHERE id=? AND board_epoch=? AND board_status=? AND detached=0`,
-      [to, Number(Boolean(options.bumpEpoch)), closed ? "completed" : "active", closed ? now : null,
-        options.review ? JSON.stringify(options.review) : null, options.blocked ? JSON.stringify(options.blocked) : null,
-        options.lastCheck ? JSON.stringify(options.lastCheck) : null, to, Number(Boolean(options.clearDispatchStop)),
-        now, workId, epoch, from])
-    if (!this.db.getRowsModified()) return false
-    if (closed) this.pauseBoardSchedules("json_extract(payload,'$.workId')=? OR json_extract(payload,'$.workMonitor.workId')=?",
-      [workId, workId])
-    this.changed()
-    return true
+    return this.transaction(() => {
+      const closed = to === "done" || to === "cancelled"
+      const now = this.now()
+      this.db.run(`UPDATE bot_work_items SET board_status=?,board_epoch=board_epoch+?,state=?,closed_at=?,
+        review_info_json=?,blocked_info_json=?,last_check_json=COALESCE(?,last_check_json),
+        dispatch_stopped=CASE WHEN ?='cancelled' THEN 1 WHEN ? THEN 0 ELSE dispatch_stopped END,updated_at=?,version=version+1
+        WHERE id=? AND board_epoch=? AND board_status=? AND detached=0`,
+        [to, Number(Boolean(options.bumpEpoch)), closed ? "completed" : "active", closed ? now : null,
+          options.review ? JSON.stringify(options.review) : null, options.blocked ? JSON.stringify(options.blocked) : null,
+          options.lastCheck ? JSON.stringify(options.lastCheck) : null, to, Number(Boolean(options.clearDispatchStop)),
+          now, workId, epoch, from])
+      if (!this.db.getRowsModified()) return false
+      if (closed) this.pauseBoardSchedules(workId)
+      this.changed()
+      return true
+    })
   }
 
-  private pauseBoardSchedules(where: string, args: readonly unknown[]): void {
+  private pauseBoardSchedules(workId: string, scope: "all" | "taskWakeup" = "all"): void {
+    const where = scope === "taskWakeup"
+      ? "work_id=? AND json_type(payload,'$.taskWakeup')='object'"
+      : "work_id=? OR (work_id IS NULL AND json_extract(payload,'$.workMonitor.workId')=?)"
     this.db.run(`UPDATE bot_schedules SET payload=json_set(payload,'$.enabled',json('false'),'$.nextRunAt',NULL,
       '$.version',json_extract(payload,'$.version')+1)
       WHERE json_extract(payload,'$.enabled')=1 AND (${where})`,
-      args)
-    if (this.db.getRowsModified()) this.changed()
+      scope === "taskWakeup" ? [workId] : [workId, workId])
+    this.cancelUnstartedScheduleTasks(scope === "taskWakeup" ? "taskWakeup" : "work_id", workId)
   }
 
   boardRunningIdentity(workId: string): { id: string; projectId: string | null } | undefined {
@@ -1370,8 +1390,11 @@ export class BotStore {
   }
 
   boardWorkHasSchedule(workId: string): boolean {
-    return this.rows(`SELECT 1 FROM bot_schedules WHERE json_extract(payload,'$.workId')=?
-      AND json_extract(payload,'$.enabled')=1 LIMIT 1`, [workId]).length > 0
+    const now = this.now()
+    return this.rows(`SELECT json_extract(payload,'$.nextRunAt') AS next_run_at FROM bot_schedules WHERE work_id=?
+      AND json_extract(payload,'$.enabled')=1
+      AND json_extract(payload,'$.taskWakeup.mode') IS NOT 'remind_only'`, [workId])
+      .some(row => typeof row.next_run_at === "string" && Date.parse(row.next_run_at) > now)
   }
 
   recordBoardReviewIntent(task: BotTask, status: NonNullable<StoredWorkResultReview["boardOutcome"]>["status"]): void {
@@ -1668,6 +1691,7 @@ export class BotStore {
       ...(row.work_id == null ? {} : { workId: String(row.work_id) }),
       ...(row.space_id == null ? {} : { spaceId: String(row.space_id) }),
       ...(row.claimed_board_epoch == null ? {} : { claimedBoardEpoch: Number(row.claimed_board_epoch) }),
+      ...(row.claimed_followup_epoch == null ? {} : { claimedFollowupEpoch: Number(row.claimed_followup_epoch) }),
       ...(row.bound_board_status == null ? {} : { boundBoardStatus: row.bound_board_status as BotWorkBoardStatus }),
       ...(row.mock_source_json == null
         ? {}
@@ -3342,8 +3366,12 @@ export class BotStore {
           if (
             action === "complete" &&
             (this.rows(
-              `SELECT id FROM bot_tasks WHERE (work_id=? OR json_extract(origin_json,'$.rootWorkId')=?) AND state IN ('queued','running','waiting_user') LIMIT 1`,
-              [workId, workId]
+              `SELECT id FROM bot_tasks WHERE (work_id=? OR json_extract(origin_json,'$.rootWorkId')=?)
+                AND state IN ('queued','running','waiting_user')
+                AND NOT (state='queued' AND work_id IS ? AND continuation_checkpoint_id IS NULL AND injected_into IS NULL
+                  AND json_extract(origin_json,'$.kind') IS 'schedule' AND json_type(origin_json,'$.taskWakeup') IS 'object')
+                LIMIT 1`,
+              [workId, workId, workId]
             ).length ||
               this.rows(
                 `SELECT c.id FROM bot_commands c LEFT JOIN bot_tasks t ON t.id=c.source_task_id WHERE ${PENDING_WORK_COMMAND} AND (c.thread_id=? OR json_extract(t.origin_json,'$.rootWorkId')=?) LIMIT 1`,
@@ -3366,6 +3394,8 @@ export class BotStore {
                 action === "complete" ? "done" : work.boardStatus === "done" ? "in_progress" : work.boardStatus,
                 Number(work.state !== state), action === "complete" ? this.now() : null, workId]
             )
+            // Legacy observations still report chat-side completion on their next run.
+            if (action === "complete") this.pauseBoardSchedules(workId, "taskWakeup")
             this.changed()
           }
           const resumedReview = action === "continue" && sourceTask && !sourceTask.mockSource && !sourceTask.workId &&
@@ -5173,8 +5203,8 @@ export class BotStore {
         ? "in_progress" : boardWork?.boardStatus ?? null
       this.db.run(
         `INSERT INTO bot_tasks (id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,
-          work_id,mock_source_json,claimed_board_epoch,bound_board_status,space_id)
-          VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?,?,?,?,?)`,
+          work_id,mock_source_json,claimed_board_epoch,claimed_followup_epoch,bound_board_status,space_id)
+          VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?,?,?,?,?,?)`,
         [
           id,
           bot.id,
@@ -5196,6 +5226,7 @@ export class BotStore {
           work?.id ?? null,
           mockSource ? JSON.stringify(mockSource) : null,
           boardWork?.boardEpoch ?? null,
+          work?.followupEpoch ?? null,
           boundStatus,
           boardWork?.spaceId ?? project?.spaceId ?? null
         ]
@@ -10169,8 +10200,161 @@ export class BotStore {
     )
   }
 
+  private writeSchedule(schedule: BotSchedule): void {
+    this.db.run(`INSERT INTO bot_schedules (id,bot_id,payload,work_id) VALUES (?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,work_id=excluded.work_id`,
+      [schedule.id, schedule.botId, JSON.stringify(schedule), schedule.workId ?? null])
+  }
+
+  listBoardWorkWakeups(workId: string): BotSchedule[] {
+    return this.rows(`SELECT payload FROM bot_schedules WHERE work_id=? AND json_type(payload,'$.taskWakeup')='object'
+      ORDER BY json_extract(payload,'$.enabled') DESC, json_extract(payload,'$.nextRunAt') ASC, id`, [workId])
+      .map(row => JSON.parse(String(row.payload)) as BotSchedule)
+  }
+
+  boardNextWakeups(workIds: readonly string[]): Map<string, { at: number; mode: BotTaskWakeup["mode"] }> {
+    const next = new Map<string, { at: number; mode: BotTaskWakeup["mode"] }>()
+    if (!workIds.length) return next
+    const rows = this.rows(`SELECT work_id, json_extract(payload,'$.nextRunAt') AS next_run_at,
+      json_extract(payload,'$.taskWakeup.mode') AS mode FROM bot_schedules
+      WHERE work_id IN (SELECT value FROM json_each(?)) AND json_extract(payload,'$.enabled')=1
+      AND json_type(payload,'$.taskWakeup')='object' AND json_extract(payload,'$.nextRunAt') IS NOT NULL
+      ORDER BY id`, [JSON.stringify(workIds)])
+    for (const row of rows) {
+      const id = String(row.work_id)
+      const at = Date.parse(String(row.next_run_at))
+      if (Number.isFinite(at) && at < (next.get(id)?.at ?? Infinity))
+        next.set(id, { at, mode: row.mode as BotTaskWakeup["mode"] })
+    }
+    return next
+  }
+
+  private boardWakeupSchedule(workId: string, scheduleId: string): BotSchedule {
+    const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND work_id=?", [scheduleId, workId])[0]
+    const schedule = row && JSON.parse(String(row.payload)) as BotSchedule
+    if (!schedule?.taskWakeup)
+      throw new BotError("NOT_FOUND", "任务定时计划不存在")
+    return schedule
+  }
+
+  private saveTaskWakeup(
+    work: BotBoardWorkItem, input: BotScheduleInput, taskWakeup: BotTaskWakeup, prior?: BotSchedule, now = this.now()
+  ): BotSchedule {
+    if (!prior && Number(this.rows("SELECT count(*) AS total FROM bot_schedules")[0].total) >= 200)
+      throw new BotError("CONFLICT", "例行任务已达上限")
+    const nextRunAt = input.enabled ? computeNextTaskWakeupAt(input, new Date(now)) : null
+    if (input.enabled && !nextRunAt) throw new BotError("INVALID_INPUT", "执行时间必须在未来")
+    const saved: BotSchedule = {
+      ...input, taskWakeup, nextRunAt, timezone: "Asia/Shanghai",
+      id: prior?.id ?? randomUUID(), version: (prior?.version ?? 0) + 1,
+      botId: work.botId, workId: work.id, audienceKey: work.audienceKey,
+      ...(!work.source ? { desktopWork: true } : {})
+    }
+    this.writeSchedule(saved)
+    if (prior) this.cancelUnstartedScheduleTasks("schedule_id", prior.id)
+    this.changed()
+    return saved
+  }
+
+  saveBoardWorkWakeup(value: unknown): BotSchedule {
+    const { workId, scheduleId, mode, reason, ...timing } = parseBoardWakeupSave(value)
+    return this.transaction(() => {
+      const work = this.getBoardWork(workId)
+      this.assertWorkNotDeleting(work)
+      if (work.boardStatus === "done" || work.boardStatus === "cancelled")
+        throw new BotError("CONFLICT", "已结束的任务不能安排唤醒")
+      const prior = scheduleId ? this.boardWakeupSchedule(workId, scheduleId) : undefined
+      if (prior?.taskWakeup?.createdBy === "bot") {
+        if (timing.frequency !== "once")
+          throw new BotError("INVALID_INPUT", "Bot 预约只能设置为单次检查")
+        const saved = this.saveTaskWakeup(work, { ...timing, name: prior.name, message: prior.message }, prior.taskWakeup, prior)
+        this.bumpWorkFollowupEpoch(work.id)
+        return saved
+      }
+      return this.saveTaskWakeup(work, {
+        ...timing, name: "任务定时计划", message: reason || (mode === "remind_only" ? work.title : "定时唤醒检查任务进展")
+      }, { createdBy: "user", mode, kind: timing.frequency === "once" ? "once" : "periodic", reason }, prior)
+    })
+  }
+
+  deleteBoardWorkWakeup(value: unknown): void {
+    const { workId, scheduleId } = parseBoardWakeupDelete(value)
+    this.transaction(() => {
+      const work = this.getBoardWork(workId)
+      this.assertWorkNotDeleting(work)
+      const schedule = this.boardWakeupSchedule(workId, scheduleId)
+      this.db.run("DELETE FROM bot_schedules WHERE id=?", [scheduleId])
+      this.cancelUnstartedScheduleTasks("schedule_id", scheduleId)
+      if (schedule.taskWakeup?.createdBy === "bot") this.bumpWorkFollowupEpoch(work.id)
+      this.changed()
+    })
+  }
+
+  private bumpWorkFollowupEpoch(workId: string): void {
+    this.db.run("UPDATE bot_work_items SET followup_epoch=followup_epoch+1 WHERE id=?", [workId])
+  }
+
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput, now = this.now()): BotSchedule {
+    const workId = task.workId
+    if (!workId) throw new BotError("CONFLICT", "只能为当前任务预约跟进")
+    const { runAt, afterSeconds } = input
+    if ((runAt !== undefined) === (afterSeconds !== undefined))
+      throw new BotError("INVALID_INPUT", `请提供 runAt 或 afterSeconds 中的一个（${formatBotWorkFollowupClockHint(now)}）`)
+
+    let at = NaN
+    if (afterSeconds !== undefined) {
+      if (Number.isInteger(afterSeconds) && afterSeconds >= BOT_WORK_FOLLOWUP_MIN_SECONDS &&
+          afterSeconds <= BOT_WORK_FOLLOWUP_MAX_SECONDS)
+        at = now + afterSeconds * 1_000
+    } else if (runAt && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(runAt)) {
+      at = Date.parse(runAt)
+    }
+    if (!Number.isFinite(at) || at < now + BOT_WORK_FOLLOWUP_MIN_SECONDS * 1_000)
+      throw new BotError("INVALID_INPUT", `预约跟进时间至少需在 5 分钟之后（${formatBotWorkFollowupClockHint(now)}）`)
+    return this.transaction(() => {
+      const work = this.getBoardWork(workId)
+      this.assertWorkNotDeleting(work)
+      if (work.botId !== task.botId || work.boardStatus !== "in_progress" || work.boardEpoch !== task.claimedBoardEpoch)
+        throw new BotError("CONFLICT", "任务状态已变化，无法预约跟进")
+      if (work.followupEpoch !== task.claimedFollowupEpoch)
+        throw new BotError("CONFLICT", "用户已调整或取消定时跟进，本轮不再覆盖")
+      const row = this.rows(`SELECT payload FROM bot_schedules WHERE work_id=?
+        AND json_extract(payload,'$.taskWakeup.createdBy')='bot'
+        AND json_extract(payload,'$.taskWakeup.kind')='bot_followup' LIMIT 1`, [work.id])[0]
+      const prior = row ? JSON.parse(String(row.payload)) as BotSchedule : undefined
+      return this.saveTaskWakeup(work, {
+        name: "Bot 预约跟进", message: input.reason, frequency: "once", enabled: true, runAt: new Date(at).toISOString()
+      }, { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: input.reason }, prior, now)
+    })
+  }
+
+  private hasQueuedBoardWork(work: BotBoardWorkItem): boolean {
+    return this.rows("SELECT 1 FROM bot_tasks WHERE thread_id=? AND state='queued' LIMIT 1", [work.threadId]).length > 0
+  }
+
+  private enqueueBoardCheck(
+    work: BotBoardWorkItem, scheduleId: string, requestId: string,
+    taskWakeup: BotTaskWakeup & { scheduledAt: string }, message: string
+  ): BotTask {
+    return this.enqueue({ botId: work.botId, workId: work.id, requestId, message },
+      { kind: "schedule", scheduleId, taskWakeup: { ...taskWakeup, workId: work.id } }, work.source)
+  }
+
+  enqueueBoardCheckNow(work: BotBoardWorkItem, operationId: string): BotTask {
+    if (work.boardStatus !== "in_progress" || work.dispatchStopped)
+      throw new BotError("CONFLICT", "任务需要在进行中且未暂停")
+    this.requireBoardBot(work.botId)
+    if (this.hasRunningBoardWork(work.id) || this.hasQueuedBoardWork(work))
+      throw new BotError("CONFLICT", "任务正在执行或排队，请稍后检查")
+    const reason = "用户手动立即检查"
+    const scheduleId = `${MANUAL_TASK_CHECK_PREFIX}${work.id}:${operationId}`
+    return this.enqueueBoardCheck(work, scheduleId, scheduleId, {
+      createdBy: "user", mode: "check_in", kind: "once", reason, scheduledAt: new Date(this.now()).toISOString()
+    }, reason)
+  }
+
   schedulesWithPendingOccurrences(): BotSchedule[] {
-    const schedules = this.schedules()
+    const schedules = this.schedules().filter(schedule => !schedule.taskWakeup)
     const oneShots = new Map(schedules.filter(schedule => schedule.desktopWork && schedule.workId &&
       schedule.frequency === "once" && !schedule.enabled && schedule.lastTriggeredAt)
       .map(schedule => [schedule.id, schedule]))
@@ -10434,7 +10618,7 @@ export class BotStore {
       const ends = observation.mode === "until_work_completed" && snapshot?.workState === "completed"
       if (current?.workMonitor?.generation === observation.generation) {
         const ended = expired ? "expired" : cancelled || error ? "unavailable" : ends ? "condition" : current.workMonitor.ended
-        this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [JSON.stringify({
+        this.writeSchedule({
           ...current,
           ...(ended ? { enabled: false, nextRunAt: null } : {}),
           version: current.version + 1,
@@ -10442,7 +10626,7 @@ export class BotStore {
             ...(snapshot ? { lastSuccessful: {
               ...snapshot, result: snapshot.result ?? current.workMonitor.lastSuccessful?.result
             } } : {}) }
-        }), scheduleId])
+        })
       }
       this.transition(task.id, error ? "failed" : "completed", error ?? null)
       if (kind !== "silent") {
@@ -10577,23 +10761,27 @@ export class BotStore {
     })
   }
 
-  private cancelUnstartedScheduleTasks(scheduleId: string): void {
+  private cancelUnstartedScheduleTasks(target: "schedule_id" | "work_id" | "taskWakeup", id: string): void {
+    const filter = target === "schedule_id" ? "json_extract(origin_json,'$.scheduleId')=?"
+      : target === "taskWakeup" ? "work_id=? AND json_type(origin_json,'$.taskWakeup')='object'"
+      : "work_id=?"
     this.db.run(
       `UPDATE bot_tasks SET state='cancelled', updated_at=?,
         origin_json=CASE WHEN work_id IS NOT NULL AND injected_into IS NULL
           THEN json_set(origin_json,'$.workInputWithdrawn',json('true')) ELSE origin_json END
-        WHERE state='queued' AND continuation_checkpoint_id IS NULL AND json_extract(origin_json,'$.scheduleId')=?`,
-      [this.now(), scheduleId]
+        WHERE state='queued' AND continuation_checkpoint_id IS NULL AND injected_into IS NULL
+        AND json_extract(origin_json,'$.kind')='schedule' AND ${filter}`,
+      [this.now(), id]
     )
   }
 
   private expireSchedule(schedule: BotSchedule): void {
-    this.cancelUnstartedScheduleTasks(schedule.id)
-    this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [JSON.stringify({
+    this.cancelUnstartedScheduleTasks("schedule_id", schedule.id)
+    this.writeSchedule({
       ...schedule, enabled: false, nextRunAt: null, version: schedule.version + 1,
       ...(schedule.workMonitor ? { workMonitor: { ...schedule.workMonitor, ended: "expired" } } : {}),
       ...(schedule.fixedReminder ? { fixedReminder: { ...schedule.fixedReminder, ended: "expired" } } : {})
-    }), schedule.id])
+    })
     this.changed()
   }
 
@@ -10686,6 +10874,8 @@ export class BotStore {
       const requested = followUpRequest?.input
       const requestedReminder = requested && "kind" in requested ? requested : undefined
       const toolExecution = execution && "source" in execution ? execution : undefined
+      if (prior?.taskWakeup)
+        throw new BotError("CONFLICT", "请通过任务看板管理任务唤醒")
       if (existing && (!prior || prior.botId !== botId || prior.version !== existing.version))
         throw new BotError("CONFLICT", "例行任务已改变，请刷新后重试")
       const toolEdit = existing?.tool
@@ -10764,6 +10954,14 @@ export class BotStore {
       const save = () => {
         if (!existing && Number(this.rows("SELECT count(*) AS total FROM bot_schedules")[0].total) >= 200)
           throw new BotError("CONFLICT", "例行任务已达上限")
+        if (workId && !requestedMonitor && !requestedReminder && !prior?.workMonitor && !prior?.fixedReminder &&
+            (!prior?.dedicatedWork || execution?.workId)) {
+          const work = this.getWork(bot.id, workId)
+          if (work.completionPolicy !== "chat_continuous" ||
+              work.boardStatus === "todo" || work.boardStatus === "in_review" ||
+              work.boardStatus === "done" || work.boardStatus === "cancelled")
+            throw new BotError("CONFLICT", "看板任务请通过任务定时计划或预约跟进安排唤醒")
+        }
         if (workId && (execution || input.enabled)) {
           if (audience === "desktop" || audience.startsWith("space:"))
             this.requireDesktopWorkScheduleTarget(bot, workId, audience)
@@ -10848,10 +11046,8 @@ export class BotStore {
           toolExecution?.workspace,
           group
         )
-        this.db.run(
-          "INSERT OR REPLACE INTO bot_schedules VALUES (?, ?, ?)",
-          [schedule.id, botId, JSON.stringify(schedule)]
-        )
+        this.db.run("INSERT OR REPLACE INTO bot_schedules (id,bot_id,payload,work_id) VALUES (?,?,?,?)",
+          [schedule.id, schedule.botId, JSON.stringify(schedule), schedule.workId ?? null])
         // A one-shot disables itself when it queues its occurrence. A name edit
         // preserves that accepted trigger unless it also explicitly pauses it.
         const triggeredOnce = prior?.frequency === "once" && !prior.enabled &&
@@ -10860,7 +11056,7 @@ export class BotStore {
         const paused = !input.enabled && (!triggeredOnce || existing?.pauseRequested === true)
         // Already-started work, including checkpoint continuations, settles on its original receipt.
         if (changedExecution || monitorChanged || reminderChanged || paused)
-          this.cancelUnstartedScheduleTasks(schedule.id)
+          this.cancelUnstartedScheduleTasks("schedule_id", schedule.id)
         this.changed()
         return schedule
       }
@@ -10884,15 +11080,16 @@ export class BotStore {
       const schedule = this.schedules().find((item) => item.id === id)
       if (!schedule || schedule.version !== version)
         throw new BotError("CONFLICT", "例行任务已改变，请刷新后重试")
+      if (schedule.taskWakeup) throw new BotError("CONFLICT", "请通过任务看板管理任务唤醒")
       this.db.run("DELETE FROM bot_schedules WHERE id=?", [id])
-      this.cancelUnstartedScheduleTasks(id)
+      this.cancelUnstartedScheduleTasks("schedule_id", id)
       this.changed()
     })
   }
 
   desktopWorkScheduleForDispatch(task: BotTask): BotSchedule | undefined {
     if (task.state !== "queued" || !task.workId || task.mockSource ||
-        task.origin.kind !== "schedule" || task.origin.observation || task.origin.fixedReminder ||
+        task.origin.kind !== "schedule" || task.origin.observation || task.origin.fixedReminder || task.origin.taskWakeup ||
         this.taskCheckpoint(task.id)) return
     const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND bot_id=?",
       [task.origin.scheduleId, task.botId])[0]
@@ -10915,11 +11112,8 @@ export class BotStore {
   }
 
   private pauseUnavailableWorkSchedule(schedule: BotSchedule): void {
-    this.cancelUnstartedScheduleTasks(schedule.id)
-    this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [
-      JSON.stringify({ ...schedule, enabled: false, nextRunAt: null, workUnavailable: true, version: schedule.version + 1 }),
-      schedule.id
-    ])
+    this.cancelUnstartedScheduleTasks("schedule_id", schedule.id)
+    this.writeSchedule({ ...schedule, enabled: false, nextRunAt: null, workUnavailable: true, version: schedule.version + 1 })
     this.changed()
   }
 
@@ -10957,8 +11151,8 @@ export class BotStore {
       LIMIT 1`, [schedule.workId, schedule.botId, schedule.id]).length > 0
   }
 
-  fireSchedule(schedule: BotSchedule, nextRunAt: string | null, settleObservation = false): void {
-    this.transaction(() => {
+  fireSchedule(schedule: BotSchedule, nextRunAt: string | null, settleObservation = false): BotTaskReminder | undefined {
+    return this.transaction(() => {
       const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND bot_id=?", [schedule.id, schedule.botId])[0]
       let latest = row ? JSON.parse(String(row.payload)) as BotSchedule : undefined
       if (
@@ -10967,7 +11161,21 @@ export class BotStore {
         !latest.enabled ||
         latest.nextRunAt !== schedule.nextRunAt
       )
-        return
+        return undefined
+      if (latest.taskWakeup)
+        return this.fireTaskWakeup(latest, latest.taskWakeup, nextRunAt)
+      if (latest.workId && !latest.workMonitor && !latest.fixedReminder) {
+        const work = this.getBoardWorkIfAttached(latest.workId)
+        if (!work || work.boardStatus === "done" || work.boardStatus === "cancelled") {
+          this.pauseUnavailableWorkSchedule(latest)
+          return undefined
+        }
+        if (work.boardStatus === "todo" || work.boardStatus === "in_review" ||
+            (work.boardStatus === "blocked" && work.completionPolicy !== "chat_continuous")) {
+          this.advanceSchedule(latest, nextRunAt)
+          return undefined
+        }
+      }
       const bot = this.getBot(latest.botId)
       let lastTriggeredAt = latest.lastTriggeredAt
       let fixedReminderTaskId: string | undefined
@@ -10980,13 +11188,13 @@ export class BotStore {
         } catch (error) {
           if (!(error instanceof BotError) || error.code !== "NOT_FOUND") throw error
           this.pauseUnavailableWorkSchedule(latest)
-          return
+          return undefined
         }
       }
       const context = this.contexts.get(bot.id, this.scheduleThread(latest, bot.threadId))
       if ((latest.contextRevision ?? 0) !== (context?.revision ?? 0)) {
         this.pauseUnavailableWorkSchedule(latest)
-        return
+        return undefined
       }
       const audience = context?.groupScopeId
         ? "im:" + context.groupScopeId
@@ -10996,12 +11204,12 @@ export class BotStore {
         (latest.audienceKey?.startsWith("im:") && latest.audienceKey !== audience)
       ) {
         this.pauseUnavailableWorkSchedule(latest)
-        return
+        return undefined
       }
       const expiresAt = latest.workMonitor?.expiresAt ?? latest.fixedReminder?.expiresAt
       if (expiresAt && Date.parse(expiresAt) <= this.now()) {
         this.expireSchedule(latest)
-        return
+        return undefined
       }
       if (latest.workId && !scheduleSource) {
         try {
@@ -11009,7 +11217,7 @@ export class BotStore {
         } catch (error) {
           if (!(error instanceof BotError) || !["CONFLICT", "NOT_FOUND"].includes(error.code)) throw error
           this.pauseUnavailableWorkSchedule(latest)
-          return
+          return undefined
         }
       }
       if (scheduleSource) {
@@ -11025,18 +11233,10 @@ export class BotStore {
               throw new BotError("CONFLICT", "原任务已完成或停止，例行任务已暂停")
           }
         } catch {
-          if (latest.workId) this.cancelUnstartedScheduleTasks(latest.id)
-          this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [
-            JSON.stringify({
-              ...latest,
-              enabled: false,
-              nextRunAt: null,
-              version: latest.version + 1
-            }),
-            latest.id
-          ])
+          if (latest.workId) this.cancelUnstartedScheduleTasks("schedule_id", latest.id)
+          this.writeSchedule({ ...latest, enabled: false, nextRunAt: null, version: latest.version + 1 })
           this.changed()
-          return
+          return undefined
         }
       }
       if (!bot.archived) {
@@ -11083,14 +11283,60 @@ export class BotStore {
         enabled: !bot.archived && nextRunAt !== null,
         version: latest.version + 1
       }
-      this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [
-        JSON.stringify(updated),
-        latest.id
-      ])
+      this.writeSchedule(updated)
       if (fixedReminderTaskId) this.settleScheduledFixedReminder(fixedReminderTaskId)
       if (observationTaskId) this.settleScheduledWorkObservation(observationTaskId)
       this.changed()
+      return undefined
     })
+  }
+
+  private advanceSchedule(schedule: BotSchedule, nextRunAt: string | null, lastTriggeredAt = schedule.lastTriggeredAt): void {
+    this.writeSchedule({ ...schedule, nextRunAt, lastTriggeredAt, enabled: nextRunAt !== null, version: schedule.version + 1 })
+    this.changed()
+  }
+
+  private fireTaskWakeup(
+    schedule: BotSchedule, wakeup: BotTaskWakeup, nextRunAt: string | null
+  ): BotTaskReminder | undefined {
+    const now = this.now()
+    const scheduledAt = schedule.nextRunAt!
+    if (!(Date.parse(scheduledAt) <= now)) return undefined
+    const work = schedule.workId ? this.getBoardWorkIfAttached(schedule.workId) : undefined
+    if (!work || work.botId !== schedule.botId || work.deletionPending || work.deletionCommitted ||
+        work.boardStatus === "done" || work.boardStatus === "cancelled") {
+      this.advanceSchedule(schedule, null)
+      return undefined
+    }
+    const next = schedule.frequency === "once" ? null : Date.parse(nextRunAt ?? "") > now
+      ? nextRunAt : computeNextTaskWakeupAt(schedule, new Date(now + 1))
+    const triggeredAt = new Date(now).toISOString()
+    if (wakeup.mode === "remind_only") {
+      this.advanceSchedule(schedule, next, triggeredAt)
+      return { scheduleId: schedule.id, workId: work.id, botId: work.botId, projectId: work.projectId,
+        title: work.title, message: wakeup.reason || schedule.message || work.title, scheduledAt }
+    }
+    if (work.dispatchStopped || work.boardStatus !== "in_progress") {
+      this.advanceSchedule(schedule, next)
+      return undefined
+    }
+    const bot = this.getBot(work.botId)
+    if (bot.archived || bot.deleting) {
+      this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "blocked", {
+        blocked: { kind: "business", reason: "负责 Bot 已归档或不可用，定时唤醒检查已暂停", sinceAt: now }
+      })
+      this.advanceSchedule(schedule, null)
+      return undefined
+    }
+    if (this.hasRunningBoardWork(work.id) || this.hasPendingScheduleTurn(schedule.id, work.threadId) ||
+        this.hasQueuedBoardWork(work)) {
+      this.advanceSchedule(schedule, next)
+      return undefined
+    }
+    this.enqueueBoardCheck(work, schedule.id, `wakeup-${schedule.id}-${schedule.version}-${Date.parse(scheduledAt)}`,
+      { ...wakeup, scheduledAt }, wakeup.reason || schedule.message || "定时唤醒检查任务进展")
+    this.advanceSchedule(schedule, next, triggeredAt)
+    return undefined
   }
 
   groups(): BotGroup[] {

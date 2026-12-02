@@ -4,6 +4,7 @@ import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
+import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -28,6 +29,7 @@ export function createBotWorkTools(
   allowWorkOutcome = false
 ): DynamicStructuredTool[] {
   const taskId = task.id
+  const invalidFollowupTime = () => `预约跟进时间无效（${getHost().botWorkFollowupClockHint()}）`
   const retries = new BotToolRetries()
   // An introduction can receive a live user submission through steering. The
   // Host still checks that authority on invocation, including for introductions.
@@ -189,6 +191,23 @@ export function createBotWorkTools(
           )
         ]
       : []),
+    ...(task.workId ? [tool(
+      async (input, config) => invoke("bot_work_set_followup", config, host =>
+        host.setBotWorkFollowup(taskId, input)),
+      {
+        name: "bot_work_set_followup",
+        metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
+        description: "Schedule or replace this task's single autonomous follow-up check-in (at least 5 minutes in the future). Provide exactly one of afterSeconds (preferred for relative delays, minimum 300) or runAt (ISO 8601 with timezone). Cannot modify or delete user-configured schedules.",
+        schema: z.object({
+          afterSeconds: z.number({ error: invalidFollowupTime }).int({ error: invalidFollowupTime })
+            .positive({ error: invalidFollowupTime }).max(BOT_WORK_FOLLOWUP_MAX_SECONDS, { error: invalidFollowupTime })
+            .optional().describe("Relative delay in seconds resolved by the host clock (minimum 300 = 5 minutes). Prefer this for relative requests such as 'in 10 minutes'. Mutually exclusive with runAt."),
+          runAt: z.string({ error: invalidFollowupTime }).trim().min(1, { error: invalidFollowupTime }).max(64, { error: invalidFollowupTime })
+            .optional().describe("Absolute ISO 8601 timestamp with timezone, at least 5 minutes from now. Mutually exclusive with afterSeconds."),
+          reason: z.string().trim().min(1).max(500).describe("Why to check again at this time")
+        }).strict()
+      }
+    )] : []),
     ...(task.workId && allowWorkOutcome ? [tool(
       async (input, config) => invoke("bot_work_report_outcome", config, host =>
         host.reportBoardOutcome(taskId, input)),

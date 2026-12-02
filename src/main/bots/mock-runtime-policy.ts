@@ -17,11 +17,13 @@ export const BOT_SCOPED_MEMORY_TOOLS = [
 export function botMockRemotePolicy(
   memoryEnabled = false,
   allowUserInput = false,
-  allowWorkOutcome = false
+  allowWorkOutcome = false,
+  allowWorkFollowup = false
 ): RemoteTurnPolicy {
   const policy = botTextOnlyRemotePolicy([
     ...BOT_MOCK_TOOL_NAMES,
     ...(allowWorkOutcome ? ["bot_work_report_outcome"] : []),
+    ...(allowWorkFollowup ? ["bot_work_set_followup"] : []),
     ...(allowUserInput ? ["request_user_input"] : []),
     ...(memoryEnabled ? BOT_SCOPED_MEMORY_TOOLS : [])
   ])
@@ -86,7 +88,7 @@ export function assertBotMockThreadEntry(
         ![
           ...BOT_MOCK_TOOL_NAMES,
           ...BOT_SCOPED_MEMORY_TOOLS,
-          ...(typeof metadata.botWorkId === "string" ? ["bot_work_report_outcome"] : []),
+          ...(typeof metadata.botWorkId === "string" ? ["bot_work_report_outcome", "bot_work_set_followup"] : []),
           ...(!policy.disableRequestUserInput ? ["request_user_input"] : [])
         ].includes(name)
     )

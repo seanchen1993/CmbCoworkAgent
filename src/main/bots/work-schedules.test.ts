@@ -120,7 +120,7 @@ it("migrates an unbound saved routine once, after the last old main-thread occur
   const f = fixture()
   const legacy: BotSchedule = { ...interval, id: "old-routine", botId: f.bot.id, version: 1,
     timezone: "Asia/Shanghai", nextRunAt: "2030-01-01T00:10:00Z" }
-  f.db.run("INSERT INTO bot_schedules VALUES (?,?,?)", [legacy.id, f.bot.id, JSON.stringify(legacy)])
+  f.db.run("INSERT INTO bot_schedules (id,bot_id,payload) VALUES (?,?,?)", [legacy.id, f.bot.id, JSON.stringify(legacy)])
   const old = f.store.enqueue({ botId: f.bot.id, requestId: "before-upgrade", message: interval.message },
     { kind: "schedule", scheduleId: legacy.id })
   f.store.transition(old.id, "running")

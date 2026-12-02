@@ -2,7 +2,7 @@ import { createElement, forwardRef, type PropsWithChildren } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it, vi } from "vitest"
 import type { UserInputResponse } from "@/types"
-import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotClient, BotSchedule } from "../../../../shared/bots/contracts"
 import type { BotBoardClient, BotWorkQuestion } from "../../../../shared/bots/work"
 import { boardWork } from "./board-test-fixture"
 import { ProjectTaskBoard } from "./ProjectTaskBoard"
@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   pagination: { page: undefined, detail: {}, loadingMore: null },
   config: { value: null, refresh: vi.fn() },
   pendingQuestion: undefined as BotWorkQuestion | null | undefined,
+  wakeups: undefined as BotSchedule[] | undefined,
   selectPortal: vi.fn(),
   selectContentClass: vi.fn()
 }))
@@ -45,7 +46,8 @@ vi.mock("./use-task-board", async importOriginal => {
   return {
     ...actual,
     useBoardRead: (...args: Parameters<typeof actual.useBoardRead>) => args[2] === "无法读取待回答的问题。"
-      ? { value: mocks.pendingQuestion, refresh: vi.fn() } : actual.useBoardRead(...args),
+      ? { value: mocks.pendingQuestion, refresh: vi.fn() }
+      : args[2] === "无法读取任务定时计划。" ? { value: mocks.wakeups, refresh: vi.fn() } : actual.useBoardRead(...args),
     useProjectBotConfig: () => mocks.config,
     useTaskBoard: () => mocks.pagination
   }
@@ -67,6 +69,36 @@ const multiQuestion: BotWorkQuestion = {
 }
 
 describe("任务看板交互", () => {
+  it("T05 在抽屉任务信息之后显示人类计划、Bot 预约和立即检查", () => {
+    const plan: BotSchedule = {
+      id: "human-plan", botId: "bot-a", workId: "work-1", frequency: "weekdays", runAtTime: "09:00",
+      name: "任务定时计划", message: "跟进财务", enabled: true, version: 1,
+      timezone: "Asia/Shanghai", nextRunAt: "2026-12-03T01:00:00.000Z",
+      taskWakeup: { createdBy: "user", mode: "remind_only", kind: "periodic", reason: "跟进财务" }
+    }
+    mocks.wakeups = [plan, {
+      ...plan, id: "bot-plan", frequency: "once", nextRunAt: "2026-12-03T02:00:00.000Z",
+      taskWakeup: { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: "等待审批结果" }
+    }]
+    try {
+      const work = boardWork({ lastCheck: { status: "unchanged", checkedAt: 1000, summary: "此前没有变化" },
+        nextWakeupAt: Date.parse(plan.nextRunAt!), nextWakeupMode: "remind_only" })
+      const markup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
+        client, work, onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+      }))
+      expect(markup.indexOf('aria-label="任务信息"')).toBeLessThan(markup.indexOf('aria-label="定时计划"'))
+      expect(markup.indexOf('aria-label="定时计划"')).toBeLessThan(markup.indexOf(">最近核查进展<"))
+      for (const label of ["仅提醒我", "工作日 09:00", "跟进财务", "2026-12-03 09:00:00", "Bot 预约的下一次检查",
+        "2026-12-03 10:00:00", "等待审批结果", "立即检查", "编辑", "删除", "改期", "取消预约", "添加定时计划"]) {
+        expect(markup).toContain(label)
+      }
+      const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: vi.fn() }))
+      expect(card).toContain("下次提醒 12-03 09:00")
+    } finally {
+      mocks.wakeups = undefined
+    }
+  })
+
   it.each([
     [null, pendingQuestion, "直接输入回答当前问题，或在上方选择选项…"],
     ["project-a", pendingQuestion, "直接输入回答当前问题，或在上方选择选项…"],

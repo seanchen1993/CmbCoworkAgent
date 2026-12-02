@@ -18,6 +18,7 @@ import { BOARD_LABELS, ORIGIN_LABELS, formatBoardTime, hasUnfinishedBoardExecuti
 import { answerBoardQuestion, boardOperation, openBoardExecution, readBoardQuestion, type OpenWorkThread } from "./board-actions"
 import { useBoardRead } from "./use-task-board"
 import { TaskProgressComments } from "./TaskProgressComments"
+import { TaskWakeupSection } from "./TaskWakeupSection"
 
 function TaskDelivery({ conclusion }: { conclusion: NonNullable<BotBoardWorkItem["resultConclusion"]> }) {
   const [expanded, setExpanded] = useState(false)
@@ -220,6 +221,7 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
           </form>
         ) : <p className="whitespace-pre-wrap break-words text-sm">{work.goal}</p>}
       </section>
+      {board && <TaskWakeupSection client={client} work={work} onChanged={onChanged} disabled={busy || answering} />}
       {work.resultConclusion && <TaskDelivery key={work.resultPublicationId} conclusion={work.resultConclusion} />}
       {work.lastCheck && (
         <section className="space-y-2 border-t border-border pt-4">

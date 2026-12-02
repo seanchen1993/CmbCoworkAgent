@@ -158,6 +158,14 @@ export function registerBotHandlers(
     desktopHost(event, hostId).board.query(input))
   ipcMain.handle("bots:board:get", (event, hostId, workId) =>
     desktopHost(event, hostId).board.get(botIdentifier(workId)))
+  ipcMain.handle("bots:board:wakeups:list", (event, hostId, workId) =>
+    desktopHost(event, hostId).listBoardWorkWakeups(workId))
+  ipcMain.handle("bots:board:wakeups:save", (event, hostId, input) =>
+    desktopHost(event, hostId).saveBoardWorkWakeup(input))
+  ipcMain.handle("bots:board:wakeups:delete", (event, hostId, input) =>
+    desktopHost(event, hostId).deleteBoardWorkWakeup(input))
+  ipcMain.handle("bots:board:checkNow", (event, hostId, input) =>
+    desktopHost(event, hostId).checkBoardWorkNow(input))
   ipcMain.handle("bots:board:pendingQuestion", (event, hostId, workId) =>
     desktopHost(event, hostId).boardPendingQuestion(botIdentifier(workId)))
   ipcMain.handle("bots:board:answerQuestion", (event, hostId, workId, taskId, response: unknown) => {

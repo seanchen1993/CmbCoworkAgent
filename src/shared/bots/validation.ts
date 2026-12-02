@@ -315,7 +315,7 @@ export function parseBotFixedReminder(input: unknown): BotFixedReminderInput {
 export function parseSchedule(input: unknown): BotScheduleInput {
   const item = record(input)
   if (
-    !["once", "daily", "weekly", "interval"].includes(String(item.frequency)) ||
+    !["once", "daily", "weekdays", "weekly", "interval"].includes(String(item.frequency)) ||
     typeof item.enabled !== "boolean"
   )
     throw new BotError("INVALID_INPUT", "定时配置无效")
@@ -334,7 +334,10 @@ export function parseSchedule(input: unknown): BotScheduleInput {
       throw new BotError("INVALID_INPUT", "请指定含时区的执行时间")
     result.runAt = new Date(date).toISOString()
   }
-  if (result.frequency === "daily" || result.frequency === "weekly") {
+  if (result.frequency === "weekdays" &&
+      (item.runAt !== undefined || item.weekday !== undefined || item.intervalMinutes !== undefined))
+    throw new BotError("INVALID_INPUT", "工作日计划只能指定执行时刻")
+  if (result.frequency === "daily" || result.frequency === "weekdays" || result.frequency === "weekly") {
     const time = boundedString(item.runAtTime, "执行时刻", 5)
     if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
       throw new BotError("INVALID_INPUT", "执行时刻无效")
@@ -355,6 +358,23 @@ export function parseSchedule(input: unknown): BotScheduleInput {
     result.intervalMinutes = Number(item.intervalMinutes)
   }
   return result
+}
+
+export function parseBoardWakeupSave(input: unknown): import("./work").SaveBotWorkWakeupInput {
+  const item = record(input)
+  const { mode } = item
+  if (mode !== "remind_only" && mode !== "check_in")
+    throw new BotError("INVALID_INPUT", "唤醒方式无效")
+  const reason = item.reason === undefined ? undefined : boundedString(item.reason, "原因", 500, true)
+  const { name: _name, message: _message, ...timing } = parseSchedule({ ...item, name: "定时计划", message: "定时计划" })
+  return { ...timing, workId: botIdentifier(item.workId), mode,
+    ...(item.scheduleId === undefined ? {} : { scheduleId: botIdentifier(item.scheduleId) }),
+    ...(reason ? { reason } : {}) }
+}
+
+export function parseBoardWakeupDelete(input: unknown): import("./work").DeleteBotWorkWakeupInput {
+  const item = record(input)
+  return { workId: botIdentifier(item.workId), scheduleId: botIdentifier(item.scheduleId) }
 }
 
 export function parseExistingVersion(input: unknown): { id: string; version: number } | undefined {

@@ -74,6 +74,10 @@ const fixture = vi.hoisted(() => ({
   workSummaries: vi.fn(),
   batchComplete: vi.fn(),
   commentBoardWork: vi.fn(),
+  listBoardWorkWakeups: vi.fn(),
+  saveBoardWorkWakeup: vi.fn(),
+  deleteBoardWorkWakeup: vi.fn(),
+  checkBoardWorkNow: vi.fn(),
   boardPendingQuestion: vi.fn(),
   boardAnswerQuestion: vi.fn(),
   pendingWorkQuestions: vi.fn(),
@@ -183,6 +187,29 @@ it("forwards board comments only from the local desktop frame", () => {
   expect(fixture.commentBoardWork).not.toHaveBeenCalled()
   expect(call("bots:board:comment", "local", input)).toEqual(result)
   expect(fixture.commentBoardWork).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("routes task wakeup reads and writes only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const save = { mode: "check_in", frequency: "weekdays", runAtTime: "09:00", workId: "work-a", enabled: true }
+  const schedule = { ...save, id: "wakeup-a" }
+  const drop = { workId: "work-a", scheduleId: schedule.id }
+  const check = { workId: "work-a", operationId: "check-now", expectedVersion: 2 }
+  fixture.listBoardWorkWakeups.mockReturnValue([schedule])
+  fixture.saveBoardWorkWakeup.mockReturnValue(schedule)
+  fixture.checkBoardWorkNow.mockReturnValue({ id: check.workId })
+  const requests = [
+    { channel: "bots:board:wakeups:list", input: save.workId, handler: fixture.listBoardWorkWakeups, result: [schedule] },
+    { channel: "bots:board:wakeups:save", input: save, handler: fixture.saveBoardWorkWakeup, result: schedule },
+    { channel: "bots:board:wakeups:delete", input: drop, handler: fixture.deleteBoardWorkWakeup, result: undefined },
+    { channel: "bots:board:checkNow", input: check, handler: fixture.checkBoardWorkNow, result: { id: check.workId } }
+  ]
+  for (const { channel, input, handler, result } of requests) {
+    expect(() => register()(channel, "local", input)).toThrow("本机桌面")
+    expect(handler).not.toHaveBeenCalled()
+    expect(call(channel, "local", input)).toEqual(result)
+    expect(handler).toHaveBeenCalledExactlyOnceWith(input)
+  }
 })
 it("validates board question identifiers and replies in the local desktop frame", () => {
   const frame = {}
