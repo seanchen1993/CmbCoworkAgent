@@ -1,3 +1,4 @@
+import { canReadBotFeatures } from "./mock-runtime-policy"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
@@ -9,10 +10,10 @@ import { botTaskAudience } from "../../shared/bots/contracts"
 import { botPublicationLease } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
-  BotBoardWorkItem, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
+  BatchCreateFromFeaturesResult, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
 } from "../../shared/bots/work"
 import {
-  BotWorkBoardLifecycle, parseBoardBatchComplete, parseBoardComment, parseBoardDraft, parseBoardMeta, parseBoardOperation, parseBoardRejection,
+  BotWorkBoardLifecycle, parseBatchCreateFromFeatures, parseBoardBatchComplete, parseBoardComment, parseBoardDraft, parseBoardMeta, parseBoardOperation, parseBoardRejection,
   type BotBoardProject, type BotWorkCompletionVerifier
 } from "./work-board-lifecycle"
 import { TaskBoardService } from "./task-board-service"
@@ -104,8 +105,7 @@ import {
 import type { BotScheduleEdit, BotScheduleToolEdit, BotStore, BotWorkflowReference, BotWorkScheduleCreation } from "./store"
 import type { BotDesktopOperationQuery } from "./desktop-operation"
 import { BotFeatureTurns } from "./feature-turns"
-import type { FeatureScope, FeatureTaskQuery } from "./feature-store"
-import type { BotFeatureTask } from "../../shared/bots/feature"
+import type { FeatureScope } from "./feature-store"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
 import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
@@ -253,6 +253,10 @@ type BotProfileUpdateReceipt = BotDefinition & {
 
 /** No Electron or renderer dependency. The host owns the queue even with no open workspace. */
 export class LocalBotHost {
+  private featureBoardProjection?: (projectId: string, slug: string) => BotWorkFeatureSnapshot
+  setFeatureBoardProjection(project: (projectId: string, slug: string) => BotWorkFeatureSnapshot): void {
+    this.featureBoardProjection = project
+  }
   readonly featureTurns = new BotFeatureTurns()
   private readonly boardLifecycle: BotWorkBoardLifecycle
   readonly board: TaskBoardService
@@ -332,14 +336,24 @@ export class LocalBotHost {
     )
       throw new Error("Invalid Bot concurrency")
     this.boardLifecycle = new BotWorkBoardLifecycle(store)
+    this.registerCompletionVerifier("feature_all_done", async ({ work }) => {
+      if (!work.projectId || !work.featureSlug) return { verified: false, reason: "任务未关联项目特性" }
+      const { inspectHarnessManagedFeatureStatus } = await import("../harness-board/service")
+      const state = await inspectHarnessManagedFeatureStatus(work.projectId, work.featureSlug)
+      return state.featureStatus === "done"
+        ? { verified: true, evidence: `项目特性「${work.featureSlug}」全部阶段已完成` }
+        : { verified: false, reason: "项目特性仍有未完成阶段" }
+    })
     this.board = new TaskBoardService(store, () => runtime.boardProjects?.() ?? Promise.resolve([]),
-      () => this.runningBoardWorks(), () => this.pendingApprovalWorkIds())
+      () => this.runningBoardWorks(), () => this.pendingApprovalWorkIds(), work =>
+        work.projectId && work.featureSlug ? this.featureBoardProjection?.(work.projectId, work.featureSlug) : undefined)
     store.recover()
     for (const id of store.contexts.disconnectedMainBots()) store.contexts.releaseDisconnectedMain(store.getBot(id))
     if (runtime.scheduleObservationPublication) store.settleQueuedScheduledWorkObservations()
     const unsubscribeAvailable = runtime.onAvailable(() => { this.admissionExcluded = undefined; this.wake() })
     const unsubscribeQuestions = runtime.subscribeWorkQuestionChanges?.(threadId => {
       if (this.stopping) return
+      if (this.store.features.activeFeatureProjects().length) this.featureBoardChanged()
       for (const run of this.active.values()) {
         if (run.task.threadId !== threadId || !botTaskWorkFamily(run.task)) continue
         this.refreshBoardWait(run.task)
@@ -348,6 +362,7 @@ export class LocalBotHost {
     })
     const unsubscribeApprovals = runtime.subscribeApprovalChanges?.(registeredId => {
       if (this.stopping) return
+      if (this.store.features.activeFeatureProjects().length) this.featureBoardChanged()
       for (const { task, lease, controller } of this.active.values()) {
         if (!lease.approvalRequestIds?.size || (registeredId && !lease.approvalRequestIds.has(registeredId)) ||
             controller.signal.aborted || task.mockSource || !botTaskWorkFamily(task)) continue
@@ -528,6 +543,10 @@ export class LocalBotHost {
 
   memoryChanged(botId: string): void {
     if (!this.stopping) this.changed({ memoryBotId: botId })
+  }
+
+  featureBoardChanged(): void {
+    if (!this.stopping) this.changed()
   }
 
   private changed(detail?: BotChangeDetail): void {
@@ -1263,110 +1282,8 @@ export class LocalBotHost {
       execution: this.workExecutionStatus(work)
     }
   }
-  featureTasks(scope: FeatureScope, options?: FeatureTaskQuery) {
-    return this.featureStore.taskRows(scope, options).map((row) => {
-      const { ordinal, attentionThreadId, ...rest } = row
-      const live = this.featureTurns.activity(row.id)
-      const phase =
-        live &&
-        row.state === "active" &&
-        row.phase !== "decision" &&
-        (live.phase !== "running" || row.phase !== "managed")
-          ? live.phase
-          : row.phase
-      const target =
-        phase === "decision"
-          ? attentionThreadId
-          : phase === "question" || phase === "approval"
-            ? live?.threadId
-            : undefined
-      const task: BotFeatureTask = {
-        ...rest,
-        kind: "feature",
-        phase,
-        ...(target ? { attentionThreadId: target } : {})
-      }
-      return { task, ordinal }
-    })
-  }
-  featureTaskPage(scope: FeatureScope, input: import("../../shared/bots/feature").BotFeaturePageInput = {}) {
-    const query = input.query ?? ""
-    const ids = input.refreshIds ?? []
-    if (typeof query !== "string" || query.length > 200 || !Array.isArray(ids) || ids.length > 40 ||
-      ids.some(id => typeof id !== "string" || id.length > 160) || new Set(ids).size !== ids.length)
-      throw new BotError("INVALID_INPUT", "Feature 查询无效")
-    let before = Number.MAX_SAFE_INTEGER
-    if (input.cursor !== undefined) {
-      try {
-        if (typeof input.cursor !== "string" || input.cursor.length > 2048) throw new Error()
-        const [botId, audience, search, ordinal] = JSON.parse(Buffer.from(input.cursor, "base64url").toString())
-        if (botId !== scope.botId || audience !== scope.audience || search !== query || !Number.isSafeInteger(ordinal) || ordinal <= 0) throw new Error()
-        before = ordinal
-      } catch { throw new BotError("INVALID_INPUT", "Feature 游标无效") }
-    }
-    const rows = this.featureTasks(scope, { query, before, limit: 41 })
-    return {
-      items: rows.slice(0, 40).map(row => row.task),
-      priority: this.featureTasks(scope, { query, attentionOnly: true, liveIds: this.featureTurns.activeFollowIds(), limit: 6 }).map(row => row.task),
-      refreshed: ids.length ? this.featureTasks(scope, { followIds: ids, limit: 40 }).map(row => row.task) : [],
-      nextCursor: rows.length > 40 ? Buffer.from(JSON.stringify([scope.botId, scope.audience, query, rows[39].ordinal])).toString("base64url") : null
-    }
-  }
   taskDirectory(taskId: string, cursor?: string, query = "") {
-    const source = this.workToolSource(taskId)
-    if (source.workId || (source.mockSource && source.mockSource.transport !== "im"))
-      return this.workTargets(taskId, cursor, query)
-    const scope = { botId: source.botId, audience: botTaskAudience(source) }
-    const key = createHash("sha256")
-      .update(JSON.stringify([scope, query]))
-      .digest("hex")
-      .slice(0, 24)
-    let before: number | undefined,
-      workCursor = cursor
-    if (cursor?.startsWith("tasks:")) {
-      const parts = /^tasks:([a-f0-9]{24}):(\d+):(.*)$/u.exec(cursor)
-      if (!parts || parts[1] !== key || !Number.isSafeInteger(Number(parts[2])))
-        throw new BotError("INVALID_INPUT", "任务列表游标已失效")
-      before = Number(parts[2])
-      workCursor = parts[3] || undefined
-    }
-    const works =
-      cursor?.startsWith("tasks:") && !workCursor
-        ? { items: [], priority: [], nextCursor: null }
-        : this.workTargets(taskId, workCursor, query)
-    const rows =
-      before === 0 ? [] : this.featureTasks(scope, { query: query.trim(), before, limit: 21 })
-    const features = rows.slice(0, 20).map((r) => r.task)
-    const next = rows.length > 20 ? rows[19].ordinal : 0
-    const ordinary = works.items.map((w) => ({ ...w, kind: "conversation" as const }))
-    return {
-      items: [...ordinary, ...features].sort((a, b) => b.updatedAt - a.updatedAt),
-      priority: [...works.priority, ...features.filter((f) => f.attentionThreadId)],
-      nextCursor: next || works.nextCursor ? `tasks:${key}:${next}:${works.nextCursor ?? ""}` : null
-    }
-  }
-  changeFeatureState(
-    scope: FeatureScope,
-    id: string,
-    action: "complete" | "reopen",
-    version: number
-  ) {
-    const owner = this.featureStore.owner(id, scope)
-    const bot = this.getBot(scope.botId)
-    if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "Bot 当前不可用")
-    if (scope.audience.startsWith("im:")) {
-      const groupId = scope.audience.slice(3)
-      if (bot.threadContext?.groupScopeId !== groupId &&
-          this.threadContexts.forBinding(scope.botId, groupId)?.connected !== true &&
-          this.imGateway.binding(groupId)?.binding.state !== "active")
-        throw new BotError("CONFLICT", "招乎群绑定当前不可用")
-    } else if (scope.audience !== "desktop") {
-      this.assertProjectWritable(scope, owner.projectId)
-    }
-    if (action === "complete" && this.featureTurns.activity(owner.id))
-      throw new BotError("CONFLICT", "任务仍在执行")
-    this.featureStore.lifecycle(owner, action, version)
-    this.featureChanged(scope)
+    return this.workTargets(taskId, cursor, query)
   }
   /** A bounded, same-audience snapshot for each main Bot turn, including automatic reports. */
   workStatusContext(taskId: string) {
@@ -1378,28 +1295,13 @@ export class LocalBotHost {
       works.set(work.id, this.store.projectWorkForModel(work))
     }
     for (const work of [...page.priority, ...page.items]) works.set(work.id, work)
-    const projects =
-      !task.workId && (!task.mockSource || task.mockSource.transport === "im")
-        ? this.featureTasks({ botId: task.botId, audience: botTaskAudience(task) }, { limit: 5 })
-        : []
     return {
       items: [...works.values()].slice(0, 8).map((work) => ({
         workId: work.id,
         title: work.title,
         ...this.workStatusForModel(work)
       })),
-      ...(projects.length
-        ? {
-            projectTasks: projects.slice(0, 4).map(({ task: f }) => ({
-              followId: f.id,
-              title: f.title,
-              phase: f.phase,
-              state: f.state,
-              attentionThreadId: f.attentionThreadId
-            }))
-          }
-        : {}),
-      hasMore: works.size > 8 || page.hasMore || projects.length > 4
+      hasMore: works.size > 8 || page.hasMore
     }
   }
   workRecall(taskId: string, text: string) {
@@ -1571,14 +1473,32 @@ export class LocalBotHost {
     this.assertWorkNotDeleting(this.getWork(botId, source.workId))
     return result
   }
+  activeFeatureWork(projectId: string, slug: string) { return this.store.activeFeatureWork(projectId, slug) }
+  activeFeatureWorkMap(projectId: string) { return this.store.activeFeatureWorkMap(projectId) }
+  hasLinkedFeatureWork(projectId: string, slug: string) { return this.store.hasLinkedFeatureWork(projectId, slug) }
+  listActiveFeatureWorks() { return this.store.listActiveFeatureWorks() }
+  workFeatureOwner(workId: string) { return this.store.workFeatureOwner(workId) }
+  dispatchFeatureCompletion(projectId: string, slug: string, completionEventId: string): void {
+    if (this.stopping) return
+    const work = this.activeFeatureWork(projectId, slug)
+    if (work?.boardStatus !== "in_progress" || !work.threadInitialized || work.dispatchStopped) return
+    const bot = this.getBot(work.botId)
+    if (bot.archived || bot.deleting) return
+    const eventKey = createHash("sha256").update(completionEventId).digest("hex")
+    const requestId = `feature-done-${work.id}-${eventKey}`
+    const input = { workId: work.id, completionEventId }
+    if (this.store.boardCommandReceipt(requestId, input)) return
+    this.store.boardCommand(requestId, input, () => {
+      this.store.enqueue({ botId: bot.id, workId: work.id, requestId,
+        message: `项目特性「${slug}」的全部阶段已完成。请核对最新状态和本任务的剩余工作，再按任务结算规则汇报。` },
+      { kind: "notification", notificationKind: "workflow", key: requestId })
+      return { enqueued: true }
+    })
+    this.wake()
+  }
+
   get featureStore() {
     return this.store.features
-  }
-  reconcileProjectFeatures(projectId: string, retained: ReadonlySet<string>) {
-    for (const owner of this.featureStore.removeMissingFeatures(projectId, retained)) {
-      this.featureTurns.cancelFollow(owner.id)
-      this.featureChanged(owner, owner)
-    }
   }
   featureScope(botId: string, groupId?: string) {
     const bot = this.getBot(botId)
@@ -1598,8 +1518,7 @@ export class LocalBotHost {
   featureToolTask(taskId: string) {
     const task = this.workToolSource(taskId)
     if (
-      (task.workId && !task.spaceId) ||
-      (task.mockSource && task.mockSource.transport !== "im") ||
+      !canReadBotFeatures(task) ||
       !(task.spaceId && task.workId) && !this.store.hasWorkUserRequest(taskId)
     )
       throw new BotError("CONFLICT", "请从 Bot 主对话或已绑定的招乎群交办项目工作")
@@ -1724,12 +1643,7 @@ export class LocalBotHost {
     throw new BotError("CONFLICT", `请前往该项目的任务看板，或与负责 Bot（${botName}）的项目对话中发起此操作。`)
   }
 
-  projectFeatureScope(botId: string, projectId: string): FeatureScope {
-    const config = this.getProjectConfig(projectId)
-    if (!config || config.defaultBotId !== botId)
-      throw new BotError("CONFLICT", "请在项目中选择负责 Bot 后再跟进特性。")
-    return { botId, audience: `space:${config.spaceId}` }
-  }
+
 
   projectKnowledgeIds(taskId: string, projectId?: string) { return this.store.projectKnowledgeIds(taskId, projectId) }
 
@@ -1966,6 +1880,16 @@ export class LocalBotHost {
     const defaultProjectId = task?.spaceId
       ? (task.workId ? this.store.getWork(task.botId, task.workId).projectId : null) ?? this.store.spaceProjectIds(task.spaceId)[0]
       : undefined
+    if (input.featureSlug) {
+      if (!task?.spaceId || task.workId || !defaultProjectId ||
+          (input.workspace && (input.workspace.kind !== "project" || input.workspace.projectId !== defaultProjectId)))
+        throw new BotError("CONFLICT", "请在所属项目的主对话交办 Feature")
+      this.assertProjectWritable(scope, defaultProjectId)
+      const { desktopFeatureCatalog, imFeatureBindingService } = await import("../services/im/feature-binding-service")
+      const catalog = task.mockSource || task.threadContext?.groupScopeId ? imFeatureBindingService : desktopFeatureCatalog
+      const entry = await catalog.featureAccess(defaultProjectId, input.featureSlug)
+      if (!entry.valid) throw new BotError("CONFLICT", entry.message)
+    }
     const target = input.workspace ?? (defaultProjectId ? { kind: "project" as const, projectId: defaultProjectId } : undefined)
     const workspace = !target && (scope.audience.startsWith("im:") || (task?.mockSource && !task.mockSource.personal)) ? undefined
       : await this.resolveNewWorkspace(scope, target)
@@ -1993,12 +1917,24 @@ export class LocalBotHost {
     }
     if (projectId) this.assertProjectWritable(scope, projectId)
     const receipt = this.store.createWork(input, source, workspace, project?.projectCode)
+    if (input.featureSlug && projectId) {
+      const { featureSlug } = input
+      void import("./feature-service").then(({ refreshFeatureStage }) =>
+        refreshFeatureStage(this, projectId, featureSlug)).catch(this.reportError)
+    }
     this.changed()
     this.wake()
     return receipt
   }
   async workProjects(taskId: string, query?: string, cursor?: number) {
-    const task = this.featureToolTask(taskId)
+    const source = () => {
+      const task = this.workToolSource(taskId)
+      if ((task.workId && !task.spaceId) || (task.mockSource && task.mockSource.transport !== "im") ||
+          !(task.spaceId && task.workId) && !this.store.hasWorkUserRequest(taskId))
+        throw new BotError("CONFLICT", "请从 Bot 主对话交办项目工作")
+      return task
+    }
+    const task = source()
     const scope = { botId: task.botId, audience: botTaskAudience(task) }
     const choices = this.projectChoices(scope)
     const remote = !!task.mockSource
@@ -2009,7 +1945,7 @@ export class LocalBotHost {
     if (this.runtime.availableProjectPage) {
       const offset = cursor ?? 0
       const page = await this.runtime.availableProjectPage(remote, { query: filter, ids: choices, offset, limit: 20 })
-      this.featureToolTask(taskId)
+      source()
       const current = this.projectChoices(scope)
       // Offsets only apply to the scope that produced this page.
       if (choices?.length !== current?.length || choices?.some((id, index) => id !== current?.[index]))
@@ -2023,7 +1959,7 @@ export class LocalBotHost {
     if (this.runtime.availableProjects || choices || remote) {
       const catalog = await this.runtime.availableProjects?.(remote, filter)
       if (!catalog) throw new BotError("CONFLICT", "项目目录暂时不可用，请稍后重试。")
-      this.featureToolTask(taskId)
+      source()
       const current = this.projectChoices(scope)
       const visible = catalog.filter(project =>
         (!choices || choices.includes(project.id)) && (!current || current.includes(project.id)))
@@ -2035,7 +1971,7 @@ export class LocalBotHost {
     }
     if (!this.runtime.workspaces) throw new BotError("CONFLICT", "当前主机不支持查询项目")
     const page = await this.runtime.workspaces.projects(filter, cursor)
-    this.featureToolTask(taskId)
+    source()
     const current = this.projectChoices(scope)
     return current ? { ...page, items: page.items.filter(item => current.includes(item.projectId)) } : page
   }
@@ -2094,6 +2030,78 @@ export class LocalBotHost {
     })
   }
 
+  async listImportableFeatures(projectId: unknown) {
+    const id = botIdentifier(projectId)
+    const { desktopFeatureCatalog } = await import("../services/im/feature-binding-service")
+    const features = await desktopFeatureCatalog.listRemoteFeatures(id)
+    const active = this.store.activeFeatureWorkMap(id)
+    return features.map(({ slug, title, status }) => ({ slug, title, featureStatus: status, activeWorkId: active.get(slug) ?? null }))
+  }
+
+  async batchCreateFromFeatures(input: unknown): Promise<BatchCreateFromFeaturesResult> {
+    this.requireRunning()
+    const parsed = parseBatchCreateFromFeatures(input)
+    const { projectId, slugs, requestKey } = parsed
+    const key = `batchImportFeatures:${requestKey}`
+    const receipt = this.store.boardCommandReceipt<BatchCreateFromFeaturesResult>(key, parsed)
+    if (receipt) return receipt
+    const project = await this.requireBoardProject(projectId)
+    const config = this.store.requireProjectConfig(projectId)
+    const bot = this.getBot(config.defaultBotId)
+    if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "负责 Bot 当前不可用")
+    const workspace = await this.runtime.workspaces?.resolve(config.defaultBotId, { kind: "project", projectId })
+    if (!workspace || !this.runtime.prepareProjectMainThread)
+      throw new BotError("CONFLICT", "项目主会话服务尚未就绪")
+    const { desktopFeatureCatalog } = await import("../services/im/feature-binding-service")
+    const catalog = await desktopFeatureCatalog.listRemoteFeatures(projectId, { requireProjectDirectory: true })
+    const features = new Map(catalog.map(feature => [feature.slug, feature]))
+    this.requireRunning()
+    const result = this.store.boardCommand<BatchCreateFromFeaturesResult>(key, parsed, () => {
+      this.ensureBoardProjectThread(config, workspace)
+      const created: BotBoardWorkItem[] = []
+      const skippedExisting: BatchCreateFromFeaturesResult["skippedExisting"] = []
+      const failed: BatchCreateFromFeaturesResult["failed"] = []
+      for (const slug of slugs) {
+        const active = this.store.activeFeatureWork(projectId, slug)
+        if (active) {
+          skippedExisting.push({ slug, workId: active.id })
+          continue
+        }
+        const feature = features.get(slug)
+        if (!feature || feature.status === "archived") {
+          failed.push({ slug, error: "项目特性不存在或已归档" })
+          continue
+        }
+        created.push(this.store.insertBoardDraft({ requestKey: `${requestKey}:${slug}`,
+          featureSlug: slug, projectId, botId: config.defaultBotId, title: feature.title.slice(0, 160),
+          goal: `跟进并完成项目特性「${feature.title}」（${slug}）` }, workspace, project.projectCode))
+      }
+      return { created, skippedExisting, failed }
+    })
+    if (result.created.length) void import("./feature-service").then(async ({ refreshFeatureStage }) => {
+      for (const work of result.created) {
+        if (this.stopping) return
+        await refreshFeatureStage(this, projectId, work.featureSlug!)
+      }
+    }).catch(this.reportError)
+    this.changed()
+    return result
+  }
+
+  async getBoardWorkFeatureDetail(workId: unknown) {
+    const work = this.store.getBoardWork(botIdentifier(workId))
+    if (!work.projectId || !work.featureSlug) return null
+    const { readFeatureSnapshotFull } = await import("./feature-service")
+    return readFeatureSnapshotFull(this, work.projectId, work.featureSlug, this.store.workFeatureOwner(work.id)?.id)
+  }
+
+  featureCutoverNotice() { return this.store.featureCutoverNotice() }
+
+  dismissFeatureCutoverNotice() {
+    this.store.dismissFeatureCutoverNotice()
+    this.changed()
+  }
+
   async createDraftWork(input: unknown): Promise<BotBoardWorkItem> {
     this.requireRunning()
     const draft = parseBoardDraft(input)
@@ -2106,6 +2114,14 @@ export class LocalBotHost {
       project ? { kind: "project", projectId: project.projectId } : undefined)
     if (config && (!workspace || !this.runtime.prepareProjectMainThread))
       throw new BotError("CONFLICT", "项目主会话服务尚未就绪")
+    if (draft.featureSlug) {
+      if (!project) throw new BotError("INVALID_INPUT", "Feature 任务必须关联项目")
+      const { desktopFeatureCatalog } = await import("../services/im/feature-binding-service")
+      const entry = await desktopFeatureCatalog.featureAccess(project.projectId, draft.featureSlug)
+      if (!entry.valid) throw new BotError("CONFLICT", entry.message)
+      if (this.store.activeFeatureWork(project.projectId, draft.featureSlug))
+        throw new BotError("CONFLICT", "该特性已有活跃看板任务")
+    }
     const result = this.store.boardCommand(key, draft, () => {
       if (config && workspace) this.ensureBoardProjectThread(config, workspace)
       return this.store.insertBoardDraft(draft, workspace, project?.projectCode)

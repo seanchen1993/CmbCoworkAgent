@@ -903,7 +903,7 @@ describe("Bot conversation foundation", () => {
       new BotStore(f.db).contexts.intent(botImScopeId("realm", "owner", pending.id))?.ready
     ).toBe(false)
   })
-  it("blocks live turns, follows and routines before consent and fences a paused private routine", async () => {
+  it("blocks live turns and routines before consent and fences a paused private routine", async () => {
     const f = setup(false),
       id = f.bot.id
     const ask = () =>
@@ -926,10 +926,11 @@ describe("Bot conversation foundation", () => {
       version: routine.version
     })
     const privateWork = f.store.getWork(id, routine.workId!)
-    const follow = f.store.features.follow(
-      { botId: id, audience: "desktop" },
-      { projectId: "p", projectName: "支付", slug: "f", title: "原 Feature" }
-    )
+    f.store.setProjectConfig("p", id)
+    f.store.ensureProjectMainThread("p", () => {})
+    const featureWork = f.store.insertBoardDraft({ projectId: "p", featureSlug: "f",
+      requestKey: "feature", title: "原 Feature", goal: "继续跟进" })
+    const ownerId = `work:${featureWork.id}`
     const connection = await ask()
     await f.active(connection, "A")
     expect(() =>
@@ -942,8 +943,8 @@ describe("Bot conversation foundation", () => {
       threadId: privateWork.threadId,
       audienceKey: "desktop"
     })
-    expect(f.store.features.owner(follow.id, { botId: id, audience: "desktop" }).id).toBe(follow.id)
-    expect(() => f.store.features.owner(follow.id, f.host.featureScope(id))).toThrow()
+    expect(f.store.features.owner(ownerId).audience).toBe(`space:${featureWork.spaceId}`)
+    expect(() => f.store.features.owner(ownerId, f.host.featureScope(id))).toThrow()
   })
   it("continues independently scoped group work after revoking a legacy connection without exposing private routines", async () => {
     const f = setup(false),

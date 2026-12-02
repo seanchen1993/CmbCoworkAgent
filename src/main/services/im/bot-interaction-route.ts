@@ -77,6 +77,9 @@ class BotFeatureDecisionRoutes {
   register(id: string, route: BotInteractionRoute): void {
     this.routes.set(id, route)
   }
+  clear(): void {
+    this.routes.clear()
+  }
   remove(id: string): void {
     this.routes.delete(id)
   }

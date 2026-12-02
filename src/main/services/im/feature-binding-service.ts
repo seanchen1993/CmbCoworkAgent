@@ -167,10 +167,12 @@ export class ImFeatureBindingService {
       }))
   }
 
-  async listRemoteFeatures(projectId: string): Promise<ImRemoteFeatureListItem[]> {
+  async listRemoteFeatures(
+    projectId: string, options?: { requireProjectDirectory?: boolean }
+  ): Promise<ImRemoteFeatureListItem[]> {
     const projects = await this.listRemoteProjects(undefined, { ids: [projectId] })
     if (!projects.some((project) => project.id === projectId)) return []
-    return this.readRemoteFeatures(projectId)
+    return this.readRemoteFeatures(projectId, options?.requireProjectDirectory)
   }
 
   /** Current catalog, not persisted grant snapshots. Read each project only once. */
@@ -204,13 +206,14 @@ export class ImFeatureBindingService {
     )
   }
 
-  private async readRemoteFeatures(projectId: string): Promise<ImRemoteFeatureListItem[]> {
+  private async readRemoteFeatures(projectId: string, requireProjectDirectory = false): Promise<ImRemoteFeatureListItem[]> {
     const detail = await this.dependencies.getProjectDetail(projectId)
     if (detail.error) {
       console.warn("[IM] Remote Feature catalog unavailable:", { projectId, reason: detail.error })
       return []
     }
-    if (detail.projectState?.uiKind === "archived") return []
+    if (detail.projectState?.uiKind === "archived" ||
+        (requireProjectDirectory && !existingDirectory(detail.project.projectRootPath))) return []
     return detail.runs.filter(activeFeature).map((run) => ({
       projectId,
       slug: run.slug,

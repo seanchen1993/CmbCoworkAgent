@@ -52,6 +52,52 @@ export type BotWorkBlockedInfo = {
 }
 export type BotSpaceEntityType = "harness_project" | "product_mode" | (string & {})
 
+export interface BotWorkFeatureAttention {
+  kind: "human_gate" | "biz_retry" | "approval" | "question" | "failed"
+  label: string
+  detail?: string
+  threadId?: string
+  notificationId?: string
+}
+export interface BotWorkFeatureSnapshot {
+  projectId: string
+  slug: string
+  title?: string
+  stageName?: string | null
+  stageStatus?: string | null
+  featureStatus?: "todo" | "in_progress" | "done" | "error" | "archived" | null
+  managedRun?: {
+    runId: string
+    status: "running" | "failed" | "completed" | "cancelled" | "corrupt"
+    nodeId?: string
+    currentThreadId?: string
+    summary?: string
+  } | null
+  attentions: BotWorkFeatureAttention[]
+  sessions?: import("./feature").BotFeatureSession[]
+  updatedAt: number
+}
+export interface BotBoardImportableFeature {
+  slug: string
+  title: string
+  featureStatus?: string
+  activeWorkId: string | null
+}
+export interface BatchCreateFromFeaturesInput {
+  projectId: string
+  slugs: string[]
+  requestKey: string
+}
+export interface BatchCreateFromFeaturesResult {
+  created: BotBoardWorkItem[]
+  skippedExisting: Array<{ slug: string; workId: string }>
+  failed: Array<{ slug: string; error: string }>
+}
+export interface BotBoardFeatureCutoverNotice {
+  cleanedCount: number
+  dismissed: boolean
+}
+
 export interface BotWorkBoardProjection {
   readonly spaceId: string | null
   readonly entityType?: BotSpaceEntityType | null
@@ -67,6 +113,7 @@ export interface BotWorkBoardProjection {
   readonly lastCheck: BotWorkLastCheck | null
   readonly allowedSkillNames: readonly string[] | null
   readonly featureSlug: string | null
+  readonly featureSnapshot?: BotWorkFeatureSnapshot | null
   readonly allowGroupInput: boolean
   readonly syncToGroup: boolean
   readonly allowAutonomousFollowup: boolean
@@ -215,6 +262,7 @@ export interface BotBoardWorkMeta {
   syncToGroup?: boolean
 }
 export interface CreateBotDraftWorkInput extends BotBoardWorkMeta {
+  featureSlug?: string | null
   requestKey: string
   projectId?: string | null
   botId?: string
@@ -258,6 +306,11 @@ export interface DeleteBotWorkWakeupInput {
 }
 
 export interface BotBoardClient {
+  listImportableFeatures(projectId: string): Promise<BotBoardImportableFeature[]>
+  batchCreateFromFeatures(input: BatchCreateFromFeaturesInput): Promise<BatchCreateFromFeaturesResult>
+  getFeatureDetail(workId: string): Promise<BotWorkFeatureSnapshot | null>
+  featureCutoverNotice(): Promise<BotBoardFeatureCutoverNotice>
+  dismissFeatureCutoverNotice(): Promise<void>
   listWakeups(workId: string): Promise<BotSchedule[]>
   saveWakeup(input: SaveBotWorkWakeupInput): Promise<BotSchedule>
   deleteWakeup(input: DeleteBotWorkWakeupInput): Promise<void>
@@ -290,6 +343,7 @@ export type BotNamedSkill = import("./skill-selection").BotSkillSelection & {
   requestId: string
 }
 export interface CreateBotWorkInput {
+  featureSlug?: string
   botId: string
   /** Local binding selected in the desktop group panel. Tool calls inherit their own audience. */
   imConversationId?: string
@@ -306,6 +360,7 @@ export interface CreateBotWorkInput {
   workspace?: BotWorkWorkspaceRequest
 }
 export interface BotWorkReceipt {
+  reused?: boolean
   work: BotWorkItem
   task: BotTask
 }

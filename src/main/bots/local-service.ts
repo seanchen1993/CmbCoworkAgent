@@ -34,7 +34,8 @@ import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import { getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
-import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
+import { onHarnessStageChanged } from "../services/harness-stage-attribution"
+import { botFeatureDecisionRoutes } from "../services/im/bot-interaction-route"
 
 let host: LocalBotHost | undefined
 let telemetry: BotTelemetryReporter | undefined
@@ -43,7 +44,7 @@ let memory: BotMemoryService | undefined
 let browser: BotBrowserService | undefined
 let summaries: BotMemoryMaintainer | undefined
 let shutdown: Promise<void> | undefined
-let stopFollowingCatalog: (() => void) | undefined
+let stopFeatureStageObserver: (() => void) | undefined
 let catalogRefresh = Promise.resolve()
 const nextFeatureCheck = new Map<string, number>()
 
@@ -134,6 +135,10 @@ export function initializeBotNotificationDispatch(): void {
   pendingNotificationScheduler.setManagedDispatcher((notice) =>
     shutdown ? Promise.resolve(true) : dispatch(notice)
   )
+}
+
+export function currentLocalBotHost(): LocalBotHost | undefined {
+  return shutdown ? undefined : host
 }
 
 export function getLocalBotHost(): LocalBotHost {
@@ -410,11 +415,22 @@ export function getLocalBotHost(): LocalBotHost {
     )
     telemetry = new BotTelemetryReporter(host.telemetry, getEventReporter)
     telemetry.start()
-    stopFollowingCatalog = onHarnessFeatureCatalogChange((id, slugs) => {
-      host?.reconcileProjectFeatures(id, slugs)
-      // A successful board inspection also satisfies a subsequent Bot panel refresh.
-      if (nextFeatureCheck.get(id) !== Infinity) nextFeatureCheck.set(id, Date.now() + 60_000)
-    })
+    botFeatureDecisionRoutes.clear()
+    const featureHost = host
+    void import("./feature-service").then(async ({ buildFeatureSnapshotSync, observeDecisions, refreshFeatureStage }) => {
+      if (shutdown || host !== featureHost) return
+      observeDecisions()
+      featureHost.setFeatureBoardProjection((projectId, slug) => buildFeatureSnapshotSync(featureHost, projectId, slug))
+      stopFeatureStageObserver = onHarnessStageChanged((projectId, slug) => {
+        if (featureHost.hasLinkedFeatureWork(projectId, slug))
+          void refreshFeatureStage(featureHost, projectId, slug, true).catch(console.warn)
+      })
+      for (const work of featureHost.listActiveFeatureWorks()) {
+        if (shutdown) return
+        await refreshFeatureStage(featureHost, work.projectId!, work.featureSlug!)
+      }
+      featureHost.featureBoardChanged()
+    }).catch(console.warn)
     setWorkConversationLookup((threadId) => host?.conversationLinks.forThread(threadId) ?? null)
     setBotHistoryInputSource({
       forkInputs: readForkInputProjections,
@@ -488,7 +504,7 @@ export function removeLocalBotMessageReactionsForThreads(threadIds: readonly str
 
 export function stopLocalBotHost(): Promise<void> {
   if (shutdown) return shutdown
-  stopFollowingCatalog?.()
+  stopFeatureStageObserver?.()
   shutdown = Promise.resolve().then(async () => {
     const results: PromiseSettledResult<unknown>[] = []
     results.push(...(await Promise.allSettled([host?.stop()])))

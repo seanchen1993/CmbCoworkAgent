@@ -51,7 +51,6 @@ import type { ThreadDeletionService } from "./threads"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { registerBotFileHandlers } from "./bot-files"
 import { configureBotFeatureWindow } from "../bots/feature-window"
-import { withCurrentHarnessFeature } from "../harness-board/feature-catalog-lifecycle"
 import { isUserInputResponse } from "./user-input"
 import {
   exposeWorkConversation,
@@ -117,19 +116,12 @@ export function registerBotHandlers(
   // Optional workspace initialization must not prevent the existing workbench from opening.
   try {
     const featureHost = hostFor(LOCAL_BOT_HOST_ID)
-    const projects = featureHost.featureStore.followedProjects()
-    if (projects.length) {
-      const unfinished = featureHost.featureStore.unfinished()
+    const projects = featureHost.featureStore.activeFeatureProjects()
+    const unfinished = featureHost.featureStore.unfinished()
+    if (unfinished.length)
       void refreshBotFeatureProjects(projects)
-        .then(async () => {
-          if (unfinished.length)
-            (await import("../bots/feature-service")).recoverFeatureOperations(
-              featureHost,
-              unfinished
-            )
-        })
+        .then(async () => (await import("../bots/feature-service")).recoverFeatureOperations(featureHost, unfinished))
         .catch((error) => console.warn("[BotFeatures] 项目交办恢复失败", error))
-    }
   } catch (error) {
     console.error("[Bots] Local host unavailable", error)
   }
@@ -158,6 +150,16 @@ export function registerBotHandlers(
     desktopHost(event, hostId).board.query(input))
   ipcMain.handle("bots:board:get", (event, hostId, workId) =>
     desktopHost(event, hostId).board.get(botIdentifier(workId)))
+  ipcMain.handle("bots:board:features:list", (event, hostId, projectId) =>
+    desktopHost(event, hostId).listImportableFeatures(projectId))
+  ipcMain.handle("bots:board:features:batchImport", (event, hostId, input) =>
+    desktopHost(event, hostId).batchCreateFromFeatures(input))
+  ipcMain.handle("bots:board:features:detail", (event, hostId, workId) =>
+    desktopHost(event, hostId).getBoardWorkFeatureDetail(workId))
+  ipcMain.handle("bots:board:features:cutoverNotice", (event, hostId) =>
+    desktopHost(event, hostId).featureCutoverNotice())
+  ipcMain.handle("bots:board:features:dismissCutoverNotice", (event, hostId) =>
+    desktopHost(event, hostId).dismissFeatureCutoverNotice())
   ipcMain.handle("bots:board:wakeups:list", (event, hostId, workId) =>
     desktopHost(event, hostId).listBoardWorkWakeups(workId))
   ipcMain.handle("bots:board:wakeups:save", (event, hostId, input) =>
@@ -198,11 +200,6 @@ export function registerBotHandlers(
       await import("../services/im/feature-binding-service")
     return audience === "desktop" || audience.startsWith("space:") ? desktopFeatureCatalog : imFeatureBindingService
   }
-  const featureText = (value: unknown) => {
-    if (typeof value !== "string" || !value.trim() || value.length > 160)
-      throw new BotError("INVALID_INPUT", "Feature 标识无效")
-    return value.trim()
-  }
   const featureScope = (
     host: ReturnType<typeof getLocalBotHost>,
     botId: unknown,
@@ -212,14 +209,6 @@ export function registerBotHandlers(
       botIdentifier(botId),
       groupId === undefined ? undefined : botIdentifier(groupId)
     )
-  ipcMain.handle("bots:feature:targets", (event, hostId, feature) => {
-    const host = desktopHost(event, hostId)
-    return host.featureStore.targets(
-      feature === undefined
-        ? undefined
-        : { projectId: featureText(feature?.projectId), slug: feature.slug === undefined ? undefined : featureText(feature.slug) }
-    )
-  })
   ipcMain.handle("bots:feature:projects", async (event, hostId, botId, groupId, forGroupSetup, summaryIds) => {
     const host = desktopHost(event, hostId)
     const scope = featureScope(host, botId, groupId)
@@ -234,80 +223,6 @@ export function registerBotHandlers(
     const current = host.projectChoices(scope)
     const allowed = current && new Set(current)
     return allowed ? projects.filter(project => allowed.has(project.id)) : projects
-  })
-  ipcMain.handle("bots:feature:catalog", async (event, hostId, botId, projectId, groupId) => {
-    const host = desktopHost(event, hostId)
-    const scope = featureScope(host, botId, groupId)
-    const id = featureText(projectId)
-    host.assertProjectReadable(scope, id)
-    const linked = host.featureStore.linkedSlugs(scope, id)
-    const items = await (await featureCatalog(scope.audience)).listRemoteFeatures(id)
-    host.assertProjectReadable(scope, id)
-    return items.map(feature => ({ ...feature, linked: linked.has(feature.slug) }))
-  })
-  ipcMain.handle("bots:feature:follow", async (event, hostId, botId, projectId, slug, groupId) => {
-    const host = desktopHost(event, hostId)
-    const id = featureText(projectId),
-      feature = featureText(slug)
-    if (groupId !== undefined) throw new BotError("CONFLICT", "请使用项目负责 Bot 跟进特性。")
-    const ownerBotId = botIdentifier(botId)
-    const initial = host.projectFeatureScope(ownerBotId, id)
-    const catalog = await featureCatalog(initial.audience)
-    return withCurrentHarnessFeature(
-      id,
-      feature,
-      () => catalog.featureAccess(id, feature),
-      (entry) => {
-        if (!entry.valid) throw new BotError("CONFLICT", entry.message)
-        const scope = host.projectFeatureScope(ownerBotId, id)
-        if (scope.audience !== initial.audience) throw new BotError("CONFLICT", "项目负责 Bot 已变化，请重新选择。")
-        const bot = host.getBot(scope.botId)
-        if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "负责 Bot 当前不可用")
-        const owner = host.featureStore.follow(scope, {
-          projectId: entry.project.id,
-          projectName: entry.project.name,
-          slug: entry.feature.slug,
-          title: entry.feature.title
-        })
-        host.featureChanged(scope, owner)
-        return owner
-      }
-    )
-  })
-  ipcMain.handle("bots:feature:page", (event, hostId, botId, groupId, input) => {
-    const host = desktopHost(event, hostId)
-    if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input)))
-      throw new BotError("INVALID_INPUT", "Feature 查询无效")
-    const page = host.featureTaskPage(featureScope(host, botId, groupId), input)
-    const tasks = [...page.items, ...page.priority, ...page.refreshed]
-    if (tasks.length) void refreshBotFeatureProjects([...new Set(tasks.map(task => task.projectId))])
-    return page
-  })
-  ipcMain.handle("bots:feature:list", (event, hostId, botId, groupId) => {
-    const host = desktopHost(event, hostId)
-    const tasks = host.featureTasks(featureScope(host, botId, groupId)).map((row) => row.task)
-    if (tasks.length) void refreshBotFeatureProjects(tasks.map((task) => task.projectId))
-    return tasks
-  })
-  ipcMain.handle("bots:feature:lifecycle", (event, hostId, botId, id, action, version, groupId) => {
-    const host = desktopHost(event, hostId)
-    if (!["complete","reopen"].includes(action) || !Number.isSafeInteger(version) || version < 1)
-      throw new BotError("INVALID_INPUT","无效的任务状态")
-    host.changeFeatureState(featureScope(host,botId,groupId), botIdentifier(id), action, version)
-  })
-  ipcMain.handle("bots:feature:detail", async (event, hostId, botId, id, groupId) => {
-    const host = desktopHost(event, hostId)
-    const owner = host.featureStore.owner(botIdentifier(id), featureScope(host, botId, groupId))
-    return (await import("../bots/feature-service")).featureDetail(host, owner)
-  })
-  ipcMain.handle("bots:feature:link", async (event, hostId, botId, id, threadId, groupId) => {
-    const host = desktopHost(event, hostId)
-    const owner = host.featureStore.owner(botIdentifier(id), featureScope(host, botId, groupId))
-    return (await import("../bots/feature-service")).linkExistingFeatureSession(
-      host,
-      owner,
-      botIdentifier(threadId)
-    )
   })
   ipcMain.handle("bots:conversation:listen", (event, hostId: unknown, listening: unknown) => {
     desktopHost(event, hostId)

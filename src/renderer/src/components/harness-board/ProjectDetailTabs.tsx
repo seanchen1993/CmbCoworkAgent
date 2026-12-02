@@ -9,6 +9,10 @@ import { useBoardSidebar, useHistoryProjectCount, useProjectBotConfig } from "..
 import type { HarnessBoardReturn } from "../bots/view-store"
 import { EMPTY_BOARD_PREFERENCES, type OpenWorkThread } from "../task-board/board-actions"
 
+export function featureBoardTaskEntry(projectId: string, selectedWorkId: string): HarnessBoardReturn {
+  return { kind: "harness", projectId, tab: "tasks", preferences: { ...EMPTY_BOARD_PREFERENCES, selectedWorkId } }
+}
+
 export function ProjectDetailTabs({ client, projectId, featureCount, initialBoard, onOpenProjectChat, onOpenWork, onBindBot, children }: {
   client: BotClient
   projectId: string
@@ -17,11 +21,16 @@ export function ProjectDetailTabs({ client, projectId, featureCount, initialBoar
   onOpenProjectChat(projectId: string, target: HarnessBoardReturn): void
   onOpenWork(work: BotBoardWorkItem, target: HarnessBoardReturn, destination: Parameters<OpenWorkThread>[1]): void
   onBindBot(): void
-  children: ReactNode
+  children: ReactNode | ((openBoard: (workId?: string) => void) => ReactNode)
 }) {
   const initial = initialBoard?.projectId === projectId ? initialBoard : undefined
   const [tab, setTab] = useState<HarnessBoardReturn["tab"]>(initial?.tab ?? "features")
   const [preferences, setPreferences] = useState(initial?.preferences ?? EMPTY_BOARD_PREFERENCES)
+  const openBoard = (workId?: string) => {
+    setPreferences(current => ({ ...current, selectedWorkId: workId ?? null }))
+    setTab("tasks")
+  }
+  const featureList = typeof children === "function" ? children(openBoard) : children
   const { value: sidebar } = useBoardSidebar(client)
   const config = useProjectBotConfig(client, projectId)
   const sidebarCount = sidebar?.projects.find(project => project.projectId === projectId)?.activeCount
@@ -30,7 +39,7 @@ export function ProjectDetailTabs({ client, projectId, featureCount, initialBoar
   const returnTarget: HarnessBoardReturn = { kind: "harness", projectId, tab, preferences }
   const openProjectChat = (id: string) => onOpenProjectChat(id, returnTarget)
   const tabClass = "h-9 rounded-b-none rounded-t-lg border border-transparent px-4 data-[state=active]:border-border data-[state=active]:border-b-card data-[state=active]:bg-card data-[state=active]:shadow-none"
-  if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{children}</div>
+  if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{featureList}</div>
   return (
     <Tabs value={tab} onValueChange={next => { if (next === "features" || next === "tasks") setTab(next) }}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card">
@@ -44,7 +53,7 @@ export function ProjectDetailTabs({ client, projectId, featureCount, initialBoar
           <MessageSquare className="size-4" />与项目 Bot 对话
         </Button>
       </div>
-      <TabsContent value="features" className="mt-0 min-h-0 flex-1 p-4 data-[state=active]:flex data-[state=active]:flex-col">{children}</TabsContent>
+      <TabsContent value="features" className="mt-0 min-h-0 flex-1 p-4 data-[state=active]:flex data-[state=active]:flex-col">{featureList}</TabsContent>
       <TabsContent value="tasks" className="mt-0 min-h-0 min-w-0 flex-1 data-[state=active]:flex">
         <ProjectTaskBoard client={client} scope="project" projectId={projectId} preferences={preferences}
           onPreferencesChange={patch => setPreferences(current => ({ ...current, ...patch }))}

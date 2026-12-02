@@ -133,51 +133,25 @@ describe("Bot observes its task through real Host transitions and input registry
   })
 })
 
-it("lists ordinary and Feature tasks together, scopes search and cursors, and separates business completion from a turn", async () => {
+it("lists Feature tasks through the same scoped work directory as general project tasks", async () => {
   const f = await fixture()
-  const scope = { botId: f.bot.id, audience: "desktop" }
-  const follow = (scope: { botId: string; audience: string }, n: number) =>
-    f.store.features.follow(scope, {
-      projectId: "project",
-      slug: "export-" + n,
-      projectName: "客户服务",
-      title: "PRD " + n
-    })
-  const owner = follow(scope, 0)
-  for (let i = 1; i <= 22; i++) follow(scope, i)
-  const foreign = follow({ ...scope, audience: "im:other" }, 100)
-  const first = f.host.taskDirectory(f.source.id, undefined, "PRD")
-  const next = f.host.taskDirectory(f.source.id, first.nextCursor!, "PRD")
-  const items = [...first.items, ...next.items]
-  expect(new Set(items.map((t) => t.id)).size).toBe(24)
-  expect(items).toContainEqual(
-    expect.objectContaining({ id: f.created.work.id, kind: "conversation" })
-  )
-  expect(items).toContainEqual(
-    expect.objectContaining({ id: owner.id, kind: "feature", phase: "following" })
-  )
-  expect(items.map((t) => t.id)).not.toContain(foreign.id)
-  expect(next.nextCursor).toBeNull()
-  expect(() => f.host.taskDirectory(f.source.id, first.nextCursor!, "other")).toThrow("游标")
-  expect(() => f.host.changeFeatureState(scope, foreign.id, "complete", 1)).toThrow()
-  const op = f.store.features.begin(owner, f.source.id, "run", "session", {}).receipt
-  f.store.features.active(op.id, "native-thread")
-  expect(() => f.host.changeFeatureState(scope, owner.id, "complete", 1)).toThrow("仍在执行")
-  f.store.features.finish(op.id)
-  f.host.changeFeatureState(scope, owner.id, "complete", 1)
-  f.host.changeFeatureState(scope, owner.id, "complete", 1)
-  expect(f.host.featureTasks(scope, { query: "export-0" })[0].task).toMatchObject({
-    phase: "completed",
-    version: 2
+  f.host.cancel(f.source.id)
+  for (const projectId of ["project", "foreign"]) {
+    f.store.setProjectConfig(projectId, f.bot.id)
+    f.store.ensureProjectMainThread(projectId, () => {})
+  }
+  const draft = (projectId: string, n: number, featureSlug?: string) => f.store.insertBoardDraft({
+    projectId, title: `PRD ${n}`, goal: "核对 PRD", requestKey: `${projectId}-${n}`, featureSlug
   })
-  expect(() => f.store.features.begin(owner, f.source.id, "new", "continue", {})).toThrow(
-    "已确认完成"
-  )
-  expect(() => f.host.changeFeatureState(scope, owner.id, "reopen", 1)).toThrow("状态已变化")
-  f.host.changeFeatureState(scope, owner.id, "reopen", 2)
-  expect(f.host.featureTasks(scope, { query: "export-0" })[0].task).toMatchObject({
-    phase: "replied",
-    state: "active",
-    version: 3
-  })
+  const feature = draft("project", 0, "export")
+  const general = draft("project", 1)
+  const foreign = draft("foreign", 2, "foreign")
+  const mainThread = f.store.requireProjectConfig("project").mainThreadId!
+  const turn = f.store.enqueue({ botId: f.bot.id, requestId: "work-directory", message: "查找 PRD" },
+    { kind: "user" }, undefined, mainThread)
+  await vi.waitFor(() => expect(f.store.getTask(turn.id).state).toBe("running"))
+  const result = f.host.taskDirectory(turn.id, undefined, "PRD")
+  expect(result.items.map(item => item.id)).toEqual(expect.arrayContaining([feature.id, general.id]))
+  expect(result.items.map(item => item.id)).not.toContain(foreign.id)
+  expect(f.host.workStatusContext(turn.id)).not.toHaveProperty("projectTasks")
 })

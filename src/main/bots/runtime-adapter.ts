@@ -2141,7 +2141,7 @@ export function createLocalBotRunPort(
                     : undefined,
                 additionalTools: sharedMainTools ?? [...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...(mock
                     ? [
-                        ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome),
+                        ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome, work),
                         ...scopedMemoryTools(),
                         ...(!simulated
                           ? [
@@ -2251,7 +2251,7 @@ export function createLocalBotRunPort(
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
                             ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []), createBotGroupMessageTool(task, getHost, signal, () => {})]
                             : []),
-                          ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome),
+                          ...createBotWorkTools(task, getHost, signal, waiting, allowWorkOutcome, work),
                           ...createBotDeliveryTools(workspacePath, signal, captureDeliveredFiles, peerDelivery, false,
                             storageRoot, work?.id, desktopWork
                               ? reference => getHost().acceptedDeliveryInputFile?.(task.id, reference, historyStorage)

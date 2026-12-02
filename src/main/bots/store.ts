@@ -1,3 +1,4 @@
+import type { BotBoardFeatureCutoverNotice } from "../../shared/bots/work"
 import {
   BOT_WORK_FOLLOWUP_MAX_SECONDS, BOT_WORK_FOLLOWUP_MIN_SECONDS, MANUAL_TASK_CHECK_PREFIX,
   formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput
@@ -37,7 +38,7 @@ import { BotImGatewayStore } from "./im-gateway-store"
 import { groupTaskExternalDirectory } from "./paths"
 import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
-import { BotFeatureStore } from "./feature-store"
+import { BotFeatureStore, isActiveFeatureConstraint } from "./feature-store"
 import { BotWorkConversationJournal, OMIT_DERIVED_WORK_TITLE } from "./conversation-link-store"
 import { localWorkConversationRef, readWorkConversationRecord } from "./conversation-link-validation"
 import { verifyWorkConversationThread, verifyWorkDeletionThread } from "./conversation-link-authority"
@@ -884,7 +885,6 @@ export class BotStore {
     this.features = new BotFeatureStore(
       db,
       (sql, args) => this.rows(sql, args),
-      (body) => this.transaction(body),
       () => this.changed(),
       this.now
     )
@@ -892,7 +892,16 @@ export class BotStore {
     this.restoreImConversationActivities()
     this.telemetry = new BotTelemetryStore(db, telemetryContext)
     this.workInvalidations = new BotWorkInvalidations(db, sql => this.rows(sql))
-    this.transaction(() => this.upgradeWorkBoard())
+    this.transaction(() => {
+      this.upgradeWorkBoard()
+      this.workCommand("migration:m3-feature-board-cutover", "m3", () => {
+        const cleanedCount = Number(this.rows("SELECT count(*) AS total FROM bot_feature_follows")[0].total)
+        this.db.run(`DELETE FROM bot_feature_ops WHERE substr(follow_id,1,5)<>'work:';
+          DELETE FROM bot_feature_sessions WHERE substr(follow_id,1,5)<>'work:';
+          DELETE FROM bot_feature_follows`)
+        return { cleanedCount, dismissed: false }
+      })
+    })
   }
 
   imConversationHistory(botId: string, id: string, before?: string) {
@@ -1077,7 +1086,7 @@ export class BotStore {
     );
     CREATE INDEX IF NOT EXISTS bot_space_entities_lookup ON bot_space_entities(entity_type,entity_id)`)
     const fields = {
-      task_key: "TEXT", space_id: "TEXT", entity_type: "TEXT", entity_id: "TEXT", task_origin_kind: "TEXT", board_status: "TEXT NOT NULL DEFAULT 'in_progress'",
+      deleting: "INTEGER NOT NULL DEFAULT 0", task_key: "TEXT", space_id: "TEXT", entity_type: "TEXT", entity_id: "TEXT", task_origin_kind: "TEXT", board_status: "TEXT NOT NULL DEFAULT 'in_progress'",
       board_epoch: "INTEGER NOT NULL DEFAULT 1", completion_policy: "TEXT NOT NULL DEFAULT 'chat_continuous'",
       completion_rule_json: "TEXT", last_check_json: "TEXT", allowed_skill_names_json: "TEXT", feature_slug: "TEXT",
       allow_group_input: "INTEGER NOT NULL DEFAULT 0", sync_to_group: "INTEGER NOT NULL DEFAULT 1",
@@ -1136,6 +1145,12 @@ export class BotStore {
       WHERE claimed_board_epoch IS NULL AND state IN ('queued','running','waiting_user')
       AND EXISTS(SELECT 1 FROM bot_work_items w
         WHERE w.id=COALESCE(bot_tasks.work_id,json_extract(bot_tasks.origin_json,'$.workId')) AND w.board_epoch=1)`)
+    this.db.run(`UPDATE bot_work_items SET deleting=1 WHERE deleting=0
+      AND EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||bot_work_items.id);
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_work_entity_feature_active
+      ON bot_work_items(entity_type,entity_id,feature_slug)
+      WHERE entity_type IS NOT NULL AND entity_id IS NOT NULL AND feature_slug IS NOT NULL
+        AND board_status IN ('todo','in_progress','in_review','blocked') AND detached=0 AND deleting=0`)
   }
   revision(): number {
     return Number(this.rows("SELECT revision FROM bot_meta WHERE id=1")[0].revision)
@@ -1302,15 +1317,56 @@ export class BotStore {
     return this.transaction(() => this.workCommand(`board:${id}`, JSON.stringify(payload), action))
   }
 
+  featureCutoverNotice(): BotBoardFeatureCutoverNotice {
+    return this.workCommandReceipt<BotBoardFeatureCutoverNotice>("migration:m3-feature-board-cutover", "m3")!
+  }
+
+  dismissFeatureCutoverNotice(): void {
+    this.db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.dismissed',json('true')) WHERE command_id=?",
+      ["migration:m3-feature-board-cutover"])
+    this.changed()
+  }
+
+  private readonly activeFeatureWhere = `w.entity_type IS NOT NULL AND w.entity_type='harness_project' AND w.entity_id IS NOT NULL AND w.feature_slug IS NOT NULL
+    AND w.board_status IN ('todo','in_progress','in_review','blocked') AND w.detached=0 AND w.deleting=0`
+
+  activeFeatureWork(projectId: string, slug: string): BotBoardWorkItem | undefined {
+    const work = this.rows(`SELECT w.id FROM bot_work_items w INDEXED BY bot_work_entity_feature_active WHERE ${this.activeFeatureWhere}
+      AND w.entity_id=? AND w.feature_slug=?`, [projectId, slug])[0]
+    return work ? this.getBoardWork(String(work.id)) : undefined
+  }
+
+  activeFeatureWorkMap(projectId: string): Map<string, string> {
+    return new Map(this.rows(`SELECT w.feature_slug,w.id FROM bot_work_items w INDEXED BY bot_work_entity_feature_active WHERE ${this.activeFeatureWhere} AND w.entity_id=?`,
+      [projectId]).map(row => [String(row.feature_slug), String(row.id)]))
+  }
+
+  listActiveFeatureWorks(projectId?: string): BotBoardWorkItem[] {
+    return this.rows(`SELECT w.id FROM bot_work_items w INDEXED BY bot_work_entity_feature_active WHERE ${this.activeFeatureWhere}${projectId ? " AND w.entity_id=?" : ""}`,
+      projectId ? [projectId] : []).map(row => this.getBoardWork(String(row.id)))
+  }
+
+  hasLinkedFeatureWork(projectId: string, slug: string): boolean {
+    return this.rows(`SELECT 1 FROM bot_work_items WHERE entity_type='harness_project' AND entity_id=? AND feature_slug=?
+      AND detached=0 AND deleting=0 LIMIT 1`, [projectId, slug]).length > 0
+  }
+
+  workFeatureOwner(workId: string): BotBoardWorkItem | undefined {
+    const row = this.rows(`SELECT id FROM bot_work_items WHERE id=? AND detached=0 AND deleting=0
+      AND entity_type='harness_project' AND entity_id IS NOT NULL AND feature_slug IS NOT NULL`, [workId])[0]
+    return row ? this.getBoardWork(workId) : undefined
+  }
+
   insertBoardDraft(input: CreateBotDraftWorkInput, workspace?: BotWorkWorkspace, projectCode?: string): BotBoardWorkItem {
     const project = input.projectId ? this.requireProjectConfig(input.projectId) : undefined
+    if (input.featureSlug && !project) throw new BotError("INVALID_INPUT", "Feature 任务必须关联项目")
     const bot = this.requireBoardBot(project?.defaultBotId ?? input.botId ?? "")
     if (project && (!project.mainThreadId || (input.botId && input.botId !== bot.id)))
       throw new BotError("CONFLICT", "项目主会话或负责 Bot 不匹配")
     const id = randomUUID()
     this.insertWorkItem(id, bot.id, project?.mainThreadId ?? bot.threadId, input.title, input.goal,
       undefined, workspace, { spaceId: project?.spaceId, projectId: project?.projectId, projectCode, status: "todo",
-        syncToGroup: input.syncToGroup })
+        syncToGroup: input.syncToGroup, featureSlug: input.featureSlug })
     return this.getBoardWork(id)
   }
 
@@ -1441,14 +1497,14 @@ export class BotStore {
       case "running": return { sql: `${active} AND w.id IN (SELECT value FROM json_each(?))`,
         args: [projects, JSON.stringify(scope.runningIds)] }
       case "attention": return { sql: `${active} AND (w.board_status IN ('in_review','blocked') OR
-        (w.board_status='in_progress' AND w.id IN (SELECT value FROM json_each(?))))`,
+        (w.board_status IN ('todo','in_progress') AND w.id IN (SELECT value FROM json_each(?))))`,
         args: [projects, JSON.stringify(scope.approvalIds ?? [])] }
     }
   }
 
   boardActiveCounts(approvalIds: readonly string[] = []): Array<{ projectId: string | null; active: number; attention: number }> {
     return this.rows(`SELECT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id,count(*) AS active,sum(w.board_status IN ('in_review','blocked') OR
-      (w.board_status='in_progress' AND w.id IN (SELECT value FROM json_each(?)))) AS attention
+      (w.board_status IN ('todo','in_progress') AND w.id IN (SELECT value FROM json_each(?)))) AS attention
       FROM bot_work_items w WHERE ${VISIBLE_BOARD_WORK} AND w.board_status IN ('todo','in_progress','in_review','blocked')
       GROUP BY project_id`, [JSON.stringify(approvalIds)]).map(row => ({
       projectId: row.project_id == null ? null : String(row.project_id),
@@ -2456,7 +2512,7 @@ export class BotStore {
             work.version !== version || work.conversation?.state === "detached")
           throw new BotError("CONFLICT", "任务身份或版本已变化，请重新确认。")
         this.db.run(
-          "UPDATE bot_work_items SET state='completed',dispatch_stopped=1,version=version+1,updated_at=? WHERE id=?",
+          "UPDATE bot_work_items SET state='completed',dispatch_stopped=1,deleting=1,version=version+1,updated_at=? WHERE id=?",
           [this.now(), workId]
         )
         this.workCommand(commandId, fingerprint, () => record)
@@ -2487,6 +2543,7 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务删除阶段已变化，请核对原回执。")
       const next = { ...latest, phase }
       if (phase === "deleted") {
+        this.features.deleteWorkFeatureData(record.workId)
         clearBotWorkInputHistory(this.db, record)
         this.db.run("UPDATE bot_work_items SET detached=1,goal='',updated_at=? WHERE id=?", [this.now(), record.workId])
         // Transfers own separate receipts in the receiving work. Main-chat inputs
@@ -2570,6 +2627,7 @@ export class BotStore {
       ...(source?.delivery ? [{ delivery: source.delivery }] : []),
       ...(source?.namedSkill ? [{ namedSkill: source.namedSkill }] : []),
       ...(input.workspace ? [input.workspace] : []),
+      ...(input.featureSlug ? [{ featureSlug: input.featureSlug }] : []),
       ...(input.imConversationId ? [input.imConversationId] : []),
       ...(input.inputFileIds?.length ? [{ inputFileIds: parseBotInputFileIds(input.inputFileIds) }] : []),
       ...(input.explicitSkill ? [[input.explicitSkill.name, input.explicitSkill.path]] : [])
@@ -2685,20 +2743,21 @@ export class BotStore {
   /** Allocate the conversation without starting a turn (routines start only when due). */
   private insertWorkItem(id: string, botId: string, parentThreadId: string, title: string, goal: string,
     source?: BotMockSource, workspace?: BotWorkWorkspace,
-    board?: { spaceId?: string; projectId?: string; projectCode?: string; status?: "todo"; syncToGroup?: boolean }): void {
+    board?: { spaceId?: string; projectId?: string; projectCode?: string; status?: "todo"; syncToGroup?: boolean; featureSlug?: string | null }): void {
     const now = this.now()
     const context = this.contexts.forNewTask(botId, parentThreadId, `bot-work-${id}`)
     this.db.run(
       `INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,
-        source_json,workspace_json,thread_context_json,space_id,entity_type,entity_id,board_status,completion_policy,task_origin_kind,sync_to_group)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        source_json,workspace_json,thread_context_json,space_id,entity_type,entity_id,board_status,completion_policy,task_origin_kind,sync_to_group,feature_slug,initialized)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [id, botId, `bot-work-${id}`, parentThreadId, title, goal,
         board?.spaceId ? `space:${board.spaceId}` : context?.groupScopeId ? `im:${context.groupScopeId}` : source?.audienceKey ?? "desktop", now, now,
         source && !source.personal ? JSON.stringify(source) : null, workspace ? JSON.stringify(workspace) : null,
         context ? JSON.stringify(context) : null, board?.spaceId ?? null,
         board?.projectId ? "harness_project" : null, board?.projectId ?? null, board?.status ?? "in_progress",
-        board?.status === "todo" ? "review_required" : "chat_continuous", board?.status === "todo" ? "manual" : "chat",
-        Number(board?.syncToGroup ?? true)]
+        board?.status === "todo" || board?.featureSlug ? "review_required" : "chat_continuous",
+        board?.featureSlug ? "feature" : board?.status === "todo" ? "manual" : "chat",
+        Number(board?.syncToGroup ?? true), board?.featureSlug ?? null, Number(!!board?.featureSlug && board.status !== "todo")]
     )
     const prefix = board?.projectId ? board.projectCode?.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "PROJ" : "TASK"
     this.db.run("UPDATE bot_work_items SET task_key=?||'-'||ordinal WHERE id=?", [prefix, id])
@@ -2716,7 +2775,7 @@ export class BotStore {
         commandId,
         fingerprint,
         () => {
-          const id = randomUUID()
+          let id: string = randomUUID()
           const mockSource = desktopGroup ? { ...desktopGroup.scope, desktopWorkId: id } : inboundSource
           if (
             (input.workspace && !workspace) ||
@@ -2752,9 +2811,39 @@ export class BotStore {
           // from the task being created. Validate only fresh operations here.
           const quote = !source && input.explicitSkill ? parseBotMessageReply(goal) : null
           if (quote) this.assertMessageReply(bot.id, goal, quote.reply.id)
-          const project = !mockSource ? this.projectConfigForThread(sourceThread, bot.id) : null
-          this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace,
-            project ? { spaceId: project.spaceId, projectId: workspace?.kind === "project" ? workspace.projectId : project.projectId, projectCode } : undefined)
+          const sourceTask = source && this.getTask(source.taskId)
+          const project = input.featureSlug && workspace?.kind === "project"
+            ? this.requireProjectConfig(workspace.projectId)
+            : !mockSource ? this.projectConfigForThread(sourceThread, bot.id) : null
+          if (input.featureSlug && (!sourceTask || sourceTask.workId || !project ||
+              sourceTask.spaceId !== project.spaceId || project.defaultBotId !== bot.id))
+            throw new BotError("CONFLICT", "请在所属项目的主对话交办 Feature")
+          const lookup = () => input.featureSlug && project
+            ? this.activeFeatureWork(project.projectId, input.featureSlug) : undefined
+          let existing = lookup()
+          if (!existing) {
+            try {
+              this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace,
+                project ? { spaceId: project.spaceId, projectId: workspace?.kind === "project" ? workspace.projectId : project.projectId,
+                  projectCode, featureSlug: input.featureSlug } : undefined)
+            } catch (error) {
+              if (!input.featureSlug || !isActiveFeatureConstraint(error)) throw error
+              existing = lookup()
+              if (!existing) throw error
+            }
+          }
+          if (existing) {
+            id = existing.id
+            if (existing.botId !== bot.id || existing.spaceId !== project?.spaceId || existing.userControl)
+              throw new BotError("CONFLICT", "当前任务无法接收派发")
+            if (existing.boardStatus === "blocked" && existing.blockedInfo?.kind === "browser")
+              throw new BotError("CONFLICT", "请先完成或跳过浏览器接管")
+            const resume = existing.boardStatus === "in_review" ||
+              (existing.boardStatus === "blocked" && existing.blockedInfo?.kind !== "user_input")
+            if (resume || existing.boardStatus === "todo" || (existing.boardStatus === "in_progress" && existing.dispatchStopped))
+              this.transitionBoardStatusWithCas(id, existing.boardEpoch, existing.boardStatus, "in_progress",
+                { bumpEpoch: resume, clearDispatchStop: true })
+          }
           const attachments = source
             ? this.forwardedInput(source.taskId, input.inputFileIds, id)
             : { text: buildAttachmentMessageParts(desktopFiles.map(file => file.attachment!)).attachmentModelBlocks,
@@ -2764,7 +2853,7 @@ export class BotStore {
           parseSendBotMessage({ botId: bot.id, requestId: input.operationId, message })
           const task = this.enqueue(
             {
-              botId: bot.id, workId: id, requestId: `work-start-${id}`, message,
+              botId: bot.id, workId: id, requestId: existing && existing.boardStatus !== "todo" ? `feature-dispatch-${createHash("sha256").update(JSON.stringify([source!.taskId, source!.key])).digest("hex")}` : `work-start-${id}`, message,
               ...(input.explicitSkill ? { explicitSkill: input.explicitSkill, skillDraftFromMain: true,
                 inputFileIds: attachments.ids, ...(mentions.length ? { mentions } : {}) } : {})
             },
@@ -2773,7 +2862,7 @@ export class BotStore {
                   kind: "work",
                   sourceTaskId: source.taskId,
                   ...(source.delivery ? { delivery: source.delivery } : {}),
-                  dispatch: "create",
+                  dispatch: existing && existing.boardStatus !== "todo" ? "follow_up" : "create",
                   ...(attachments.ids.length ? { inputFileIds: attachments.ids } : {}),
                   sourceMessageIds: this.workSourceMessageIds(this.getTask(source.taskId), ids),
                   sourceContext: { version: 1, references: context, ...(source.namedSkill ? { namedSkill: source.namedSkill } : {}),
@@ -2782,7 +2871,7 @@ export class BotStore {
               : { kind: "user" },
             mockSource
           )
-          return { work: this.getWork(bot.id, id), task }
+          return { work: this.getWork(bot.id, id), task, ...(existing ? { reused: true } : {}) }
         },
         source,
         receipt => ({ kind: "work_create", targetId: receipt.work.id })
@@ -3267,6 +3356,7 @@ export class BotStore {
         )
         this.changed()
       }
+      if (work.featureSlug) this.pauseBoardSchedules(workId, "taskWakeup")
       this.retireWorkResultReview(workId)
       this.cancelUnpublishedWorkResults(work)
       return this.getWork(botId, workId)
@@ -3385,6 +3475,9 @@ export class BotStore {
             throw new BotError("CONFLICT", "请先处理待办或停止当前执行后再完成工作")
           const state = action === "complete" ? "completed" : "active"
           if (action === "complete") this.retireWorkResultReview(workId)
+          if (action === "continue" && work.boardStatus === "done" && work.projectId && work.featureSlug &&
+              this.activeFeatureWork(work.projectId, work.featureSlug))
+            throw new BotError("CONFLICT", "该特性已有活跃看板任务，无法重复打开旧任务")
           const lifecycleChanged = work.state !== state || (action === "continue" && work.dispatchStopped)
           if (lifecycleChanged) {
             this.db.run(
@@ -4029,7 +4122,7 @@ export class BotStore {
         "DELETE FROM bot_reply_outbox WHERE task_id IN (SELECT id FROM bot_tasks WHERE bot_id=?)",
         [id]
       )
-      this.features.deleteScope(id)
+      this.features.deleteBotFeatureData(id)
       this.imGateway.removeBot(id)
       this.db.run("DELETE FROM bot_workflow_refs WHERE source_task_id IN (SELECT id FROM bot_tasks WHERE bot_id=?)", [id])
       this.archivePreservedThreadHistory(id)
@@ -5067,6 +5160,8 @@ export class BotStore {
           targetWork.audienceKey !==
             botTaskAudience({
               mockSource,
+              spaceId: origin.kind === "work" && origin.sourceTaskId &&
+                this.getTask(origin.sourceTaskId).spaceId === targetWork.spaceId ? targetWork.spaceId : undefined,
               threadContext:
                 targetWork.threadContext &&
                 this.contexts.get(input.botId, this.external(mockSource).thread(mockSource))

@@ -11,9 +11,10 @@ export async function steerFeatureTurn(input: {
   threadId: string
   operationId: string
   message: string
+  bindingId?: string
   verify(): void
 }): Promise<boolean> {
-  const { host, owner, threadId, operationId, message, verify } = input
+  const { host, owner, threadId, operationId, message, bindingId, verify } = input
   const existing = host.featureTurns.operation(threadId)
   const source = existing ? host.featureStore.receipt(existing) : undefined
   if (source && (source.followId !== owner.id || source.state !== "active"))
@@ -24,7 +25,6 @@ export async function steerFeatureTurn(input: {
     return false
   }
   verify()
-  const bindingId = owner.audience.startsWith("im:") ? owner.audience.slice(3) : undefined
   const binding = bindingId ? host.imGateway.binding(bindingId) : undefined
   if (bindingId && (binding?.binding.state !== "active" || binding.binding.botId !== owner.botId))
     throw new Error("原招乎绑定已解除")

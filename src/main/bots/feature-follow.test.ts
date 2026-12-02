@@ -7,24 +7,20 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import { BotFeatureTurns } from "./feature-turns"
 import type { AgentRunDelivery, AgentRunExecutionContext } from "../agent/agent-run-service"
-import { botFeatureDecisionRoutes, botInteractionRoutes } from "../services/im/bot-interaction-route"
+import { botInteractionRoutes } from "../services/im/bot-interaction-route"
 import {
   addFeatureSession,
   bindManagedFeatureSession,
-  featureDetail,
-  linkExistingFeatureSession,
+  readFeatureSnapshotFull,
   publishFeatureRun,
   recoverFeatureOperations,
   startFeatureTurn
 } from "./feature-service"
 import { LocalBotHost } from "./host"
-import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
+import { workFeatureOwnerId, type FeatureOwner } from "./feature-store"
+import type { BotTask } from "../../shared/bots/contracts"
 import { runBotFeatureCommand } from "./feature-command"
-import {
-  beginHarnessFeatureCatalogRead,
-  harnessProjectDeleted,
-  onHarnessFeatureCatalogChange
-} from "../harness-board/feature-catalog-lifecycle"
+import { harnessProjectDeleted } from "../harness-board/feature-catalog-lifecycle"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import { requestUserInput, getPendingUserInputForThread } from "../services/user-input"
 import { notificationService } from "../services/notification-service"
@@ -47,13 +43,16 @@ const io = vi.hoisted(() => ({
   teamNotifications: vi.fn(),
   approval: vi.fn(),
   snapshot: vi.fn(),
+  latestRun: vi.fn(),
+  startManaged: vi.fn(),
+  stopManaged: vi.fn(),
   access: vi.fn(),
   validate: vi.fn(),
   create: vi.fn(),
   dataRoot: vi.fn(),
   grant: vi.fn()
 }))
-vi.mock("./local-service", () => ({ getLocalBotHost: io.host }))
+vi.mock("./local-service", () => ({ getLocalBotHost: io.host, currentLocalBotHost: io.host }))
 vi.mock("../storage", () => ({
   isMemoryEnabled: () => false,
   getBuiltinRobotSettings: () => ({ enabled: false })
@@ -68,10 +67,11 @@ vi.mock("../db", () => ({
   getThreadMessagesPage: io.page,
   upsertThreadMessages: io.save
 }))
-vi.mock("../harness-board/managed-run-store", () => ({ managedRunStore: { getRun: io.snapshot } }))
+vi.mock("../harness-board/managed-run-store", () => ({ managedRunStore: { getRun: io.snapshot, getLatestRun: io.latestRun } }))
 vi.mock("../harness-board/service", () => ({
   readHarnessFeatureMetadata: (m: { harnessFeature: unknown }) => m.harnessFeature,
-  resolveHarnessFeatureCurrentStage: async () => ({ name: "设计", status: "in_progress" })
+  resolveHarnessFeatureCurrentStage: async () => ({ name: "设计", status: "in_progress" }),
+  inspectHarnessManagedFeatureStatus: async () => ({ featureStatus: "in_progress" })
 }))
 vi.mock("../harness-board/human-gate-service", () => ({
   hasPendingHumanGateForThread: () => false
@@ -126,10 +126,11 @@ vi.mock("../app-data-root", async (original) => ({
   getCmbCoworkAgentDataRoot: io.dataRoot
 }))
 vi.mock("../services/im/feature-binding-service", () => ({
-  imFeatureBindingService: { validateFeature: io.validate, featureAccess: io.access },
-  desktopFeatureCatalog: { validateFeature: io.validate, featureAccess: io.access }
+  imFeatureBindingService: { validateFeature: io.validate, featureAccess: io.access, listRemoteFeatures: async () => [{ slug: "report", title: "授权报表" }] },
+  desktopFeatureCatalog: { validateFeature: io.validate, featureAccess: io.access, listRemoteFeatures: async () => [{ slug: "report", title: "授权报表" }] }
 }))
 vi.mock("../harness-board/auto-mode-controller", () => ({
+  startManagedRun: io.startManaged, stopManagedRun: io.stopManaged,
   withIdleManagedFeature: (_p: string, _s: string, run: () => unknown) => run()
 }))
 vi.mock("../services/thread-service", () => ({ createThreadService: io.create }))
@@ -147,20 +148,13 @@ vi.mock("../harness-board/auto-mode-action-executor", () => ({
 }))
 
 const feature = { projectId: "project", slug: "report", title: "授权报表", projectName: "市场" }
-const privateScope = { botId: "bot", audience: "desktop" }
-const groupScope = { botId: "bot", audience: "im:group-a" }
-const incoming = {
-  botId: "bot",
-  id: "job",
-  threadId: "parent",
-  createdAt: 100,
-  mockSource: {
-    transport: "im",
-    audienceKey: groupScope.audience,
-    bindingId: "group-a",
-    eventId: "event-a"
-  }
+let incoming: BotTask
+let owner: FeatureOwner
+const groupSource = {
+  transport: "im" as const, audienceKey: "im:group-a", bindingId: "group-a", eventId: "event-a"
 }
+const featureDetail = (host: LocalBotHost, work?: FeatureOwner) =>
+  readFeatureSnapshotFull(host, feature.projectId, feature.slug, work?.workId)
 let root: string, db: NativeSqliteAdapter, store: BotStore, host: LocalBotHost
 let resolveTurn: () => void = () => {},
   context: AgentRunExecutionContext,
@@ -189,16 +183,33 @@ beforeEach(() => {
   db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   store = new BotStore(db)
   rows.clear()
-  child("parent")
-  rows.get("parent")!.metadata = JSON.stringify({ botId: "bot" })
+  const bot = store.create({ name: "项目助手", instructions: "", modelRef: null, color: "#168bea" })
+  store.setProjectConfig(feature.projectId, bot.id)
+  const config = store.ensureProjectMainThread(feature.projectId, () => {})
+  const work = store.insertBoardDraft({ projectId: feature.projectId, featureSlug: feature.slug,
+    requestKey: "feature", title: feature.title, goal: "核对导出字段" })
+  store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
+  owner = store.features.owner(workFeatureOwnerId(work.id))
+  incoming = { id: "job", botId: bot.id, threadId: work.threadId, workId: work.id, spaceId: config.spaceId,
+    createdAt: 100, mockSource: groupSource } as BotTask
+  child(work.threadId)
+  rows.get(work.threadId)!.metadata = JSON.stringify({ botId: bot.id, botWorkId: work.id })
   host = {
     featureStore: store.features,
-    featureTasks: LocalBotHost.prototype.featureTasks,
-    assertProjectReadable: () => {},
-    assertProjectWritable: () => {},
+    activeFeatureWork: store.activeFeatureWork.bind(store),
+    hasLinkedFeatureWork: store.hasLinkedFeatureWork.bind(store),
+    activeFeatureWorkMap: store.activeFeatureWorkMap.bind(store),
+    workFeatureOwner: store.workFeatureOwner.bind(store),
+    featureBoardChanged: vi.fn(),
+    dispatchFeatureCompletion: vi.fn(),
+    assertProjectReadable: LocalBotHost.prototype.assertProjectReadable,
+    assertProjectWritable: LocalBotHost.prototype.assertProjectWritable,
+    projectChoices: (scope: { audience: string }) => scope.audience === "desktop" ? undefined : [feature.projectId],
+    getProjectConfig: store.getProjectConfig.bind(store),
     featureTurns: new BotFeatureTurns(),
     featureChanged: vi.fn(),
-    getBot: () => ({ id: "bot", threadId: "parent" }),
+    getBot: store.getBot.bind(store),
+    getWork: store.getWork.bind(store),
     featureTask: () => incoming,
     featureToolTask: () => incoming,
     imChannel: { validateSource: vi.fn(), featureNotice: notice, publishFiles: files },
@@ -262,78 +273,18 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true })
 })
 
-it("unlinks deleted Features in every owning conversation, aborts only their turns and retains exclusive history", async () => {
-  const featureStore = host.featureStore
-  const owners = [privateScope, groupScope, { botId: "other-bot", audience: "im:group-b" }].map(
-    (scope) => featureStore.follow(scope, feature)
-  )
-  const [privateOwner, groupOwner] = owners
-  const sibling = featureStore.follow(groupScope, { ...feature, slug: "other" })
-  const otherProject = featureStore.follow(groupScope, { ...feature, projectId: "other-project" })
-  const otherTurn = host.featureTurns.begin(sibling, "other-thread", "other-op")
-  const op = featureStore.begin(groupOwner, "job", "managed", "manage", []).receipt
-  featureStore.active(op.id, undefined, "old-run")
-  const turn = host.featureTurns.begin(groupOwner, "child-thread", op.id)
-  featureStore.addSession(privateOwner, "private-thread", "incarnation")
-  const stop = onHarnessFeatureCatalogChange((id, slugs) =>
-    LocalBotHost.prototype.reconcileProjectFeatures.call(host, id, slugs)
-  )
-  try {
-    const older = beginHarnessFeatureCatalogRead([feature.projectId])
-    const current = beginHarnessFeatureCatalogRead([feature.projectId])
-    current.observed(feature.projectId, [sibling])
-    current.finish()
-    older.observed(feature.projectId, [])
-    older.finish()
-    expect(
-      featureStore
-        .list(groupScope)
-        .map((it) => it.id)
-        .sort()
-    ).toEqual([sibling.id, otherProject.id].sort())
-    expect(featureStore.list(privateScope)).toEqual([])
-    expect(host.featureChanged).toHaveBeenCalledTimes(3)
-    for (const owner of owners) {
-      expect(() => featureStore.owner(owner.id)).toThrow("未跟进")
-      expect(host.featureChanged).toHaveBeenCalledWith(owner, owner)
-    }
-    expect(turn.signal.aborted).toBe(true)
-    expect(otherTurn.signal.aborted).toBe(false)
-    expect(featureStore.findReceipt(op.id)).toBeUndefined()
-    expect(() => featureStore.addSession(groupOwner, "late", "instance")).toThrow("未跟进")
-    expect(() => featureStore.begin(groupOwner, "job", "again", "session", [])).toThrow("未跟进")
-    expect(featureStore.sessionClaims(["private-thread"]).get("private-thread")?.followId).toBe(
-      privateOwner.id
-    )
-    publishFeatureRun({ botOperationId: op.id, runId: "old-run" } as Parameters<
-      typeof publishFeatureRun
-    >[0])
-    expect(notice).not.toHaveBeenCalled()
-    harnessProjectDeleted(feature.projectId)
-    harnessProjectDeleted(feature.projectId)
-    expect(otherTurn.signal.aborted).toBe(true)
-    expect(featureStore.list(groupScope).map((it) => it.id)).toEqual([otherProject.id])
-    expect(host.featureChanged).toHaveBeenCalledTimes(4)
-  } finally {
-    stop()
-    turn.release()
-    otherTurn.release()
-  }
-})
-
-it("does not recreate a follow if deletion wins an in-flight access check", async () => {
-  let finish!: () => void
-  io.access.mockImplementationOnce(async () => {
-    await new Promise<void>((resolve) => {
-      finish = resolve
-    })
-    return { valid: true, feature, project: { id: feature.projectId, name: feature.projectName } }
+it("revalidates native Feature identity after asynchronous catalog access", async () => {
+  let release!: () => void
+  io.validate.mockImplementationOnce(async () => {
+    await new Promise<void>(resolve => { release = resolve })
+    return { valid: true, workspacePath: root, feature, project: { name: "市场" } }
   })
-  const pending = runBotFeatureCommand(host, "job", { action: "follow", ...feature })
+  const result = runBotFeatureCommand(host, "job", { action: "session", ...feature, requestKey: "deleted", message: "推进" })
+  await vi.waitFor(() => expect(io.validate).toHaveBeenCalled())
   harnessProjectDeleted(feature.projectId)
-  finish()
-  await expect(pending).rejects.toThrow("已删除")
-  expect(host.featureStore.list(groupScope)).toEqual([])
+  release()
+  await expect(result).rejects.toThrow("已删除")
+  expect(io.create).not.toHaveBeenCalled()
 })
 
 it.each(["event", "desktop"] as const)("creates one native project thread per %s instruction, routes its questions and attachments, and continues that thread", async (origin) => {
@@ -342,7 +293,7 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
         ...incoming,
         mockSource: {
           transport: "im",
-          audienceKey: groupScope.audience,
+          audienceKey: groupSource.audienceKey,
           bindingId: "group-a",
           desktopMessageId: "handoff-a"
         }
@@ -368,7 +319,6 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
   await expect(
     runBotFeatureCommand(host, "job", { ...command, message: "another instruction" })
   ).rejects.toThrow("请求标识")
-  const owner = host.featureStore.follow(groupScope, feature)
   io.pending.mockReturnValue({ count: 1, questions: ["请选择字段"] })
   expect((await featureDetail(host, owner)).sessions[0]).toMatchObject({
     phase: "question",
@@ -397,7 +347,7 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
   writeFileSync(file, "rewritten content")
   expect(readFileSync(retained.filePath, "utf8")).toBe("approved content")
   expect(retained.filePath).toContain("mock-group-a")
-  expect(io.save.mock.calls.at(-1)?.[0]).toBe("parent")
+  expect(io.save.mock.calls.at(-1)?.[0]).toBe(incoming.threadId)
   expect(io.save.mock.calls.at(-1)?.[1][1].name).toBe("bot_deliver_files")
   await context.onFinalAssistant?.({ messageId: "answer", finalText: "字段已核对" })
   context.onRunTerminated?.({ outcome: "success", code: "normal" })
@@ -430,234 +380,55 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
   expect(notice.mock.calls[1][2]).toContain("错误原因：模型请求速率超限")
 })
 
-it("follows without configuring a workspace and checks current access before a remote history read", async () => {
-  io.validate.mockResolvedValue({ valid: false, message: "请先配置会话工作区" })
-  await runBotFeatureCommand(host, "job", { action: "follow", ...feature })
-  const [follow] = host.featureStore.list(groupScope)
-  expect(follow.title).toBe(feature.title)
-  expect(io.validate).not.toHaveBeenCalled()
-  await expect(
-    runBotFeatureCommand(host, "job", {
-      action: "session",
-      ...feature,
-      message: "核对字段",
-      requestKey: "open"
-    })
-  ).rejects.toThrow("工作区")
-  expect(io.create).not.toHaveBeenCalled()
-  expect(io.start).not.toHaveBeenCalled()
-  io.access.mockResolvedValue({ valid: false, message: "远程访问已关闭" })
-  await expect(
-    runBotFeatureCommand(host, "job", { action: "read", followId: follow.id })
-  ).rejects.toThrow("远程访问已关闭")
+it("reads without a follow and fences native transcript access for a group source", async () => {
+  child("native")
+  expect(await runBotFeatureCommand(host, "job", { action: "read", ...feature }))
+    .toMatchObject({ stageName: "设计", sessions: [{ threadId: "native", phase: "idle" }] })
+  expect(io.access).toHaveBeenCalledWith(feature.projectId, feature.slug)
+  await expect(runBotFeatureCommand(host, "job", { action: "read", ...feature, threadId: "native" }))
+    .rejects.toThrow("不可读取桌面会话正文")
+  io.access.mockResolvedValueOnce({ valid: false, message: "远程访问已关闭" })
+  await expect(runBotFeatureCommand(host, "job", { action: "read", ...feature })).rejects.toThrow("远程访问已关闭")
   expect(io.page).not.toHaveBeenCalled()
 })
 
-it("rechecks writable scope for an already followed Feature", async () => {
-  await runBotFeatureCommand(host, "job", { action: "follow", ...feature })
+it("requires the bound work and rechecks responsible Bot rights before execution", async () => {
+  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, slug: "other", requestKey: "other" }))
+    .rejects.toThrow("仅可操控")
+  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, projectId: "other", requestKey: "cross" }))
+    .rejects.toThrow("仅可操控")
+  vi.spyOn(host, "featureToolTask").mockReturnValueOnce({ ...incoming, workId: undefined })
+  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, requestKey: "main" }))
+    .rejects.toThrow("任务子会话")
   vi.spyOn(host, "assertProjectWritable").mockImplementation(() => { throw new Error("无权操作项目") })
-  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature,
-    requestKey: "continue", message: "继续开发已跟进的需求" })).rejects.toThrow("无权操作项目")
+  await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, requestKey: "revoked", message: "推进" }))
+    .rejects.toThrow("无权操作项目")
   expect(io.create).not.toHaveBeenCalled()
 })
 
-function spaceFeatureOrigin(kind: "main" | "work") {
-  const bot = store.create({ name: "项目助手", instructions: "", modelRef: null, color: "#168bea" })
-  store.setProjectConfig(feature.projectId, bot.id)
-  const config = store.ensureProjectMainThread(feature.projectId, () => {})
-  const input = { botId: bot.id, requestId: "space-feature", message: "核对报表" }
-  let task
-  if (kind === "main") {
-    task = store.enqueue(input, { kind: "user" }, undefined, config.mainThreadId!)
-  } else {
-    const work = store.insertBoardDraft({ requestKey: "space-work", projectId: feature.projectId,
-      title: "核对导出字段", goal: input.message })
-    new BotWorkBoardLifecycle(store).startWork({ workId: work.id, expectedVersion: work.version, operationId: "space-start" })
-    task = store.enqueue({ ...input, workId: work.id })
-  }
-  rows.set(task.threadId, { thread_id: task.threadId, title: "空间交办", created_at: 1,
-    metadata: JSON.stringify({ botId: bot.id, botSpaceId: config.spaceId, botWorkId: task.workId }) })
-  vi.spyOn(host, "getBot").mockImplementation(store.getBot.bind(store))
-  vi.spyOn(host, "featureTask").mockImplementation(store.getTask.bind(store))
-  vi.spyOn(host, "featureToolTask").mockImplementation(store.getTask.bind(store))
-  host.getWork = store.getWork.bind(store)
-  host.projectConfigForThread = store.projectConfigForThread.bind(store)
-  return { task, scope: { botId: bot.id, audience: `space:${config.spaceId}` } }
-}
-
-it("completes and reopens a project Feature from its responsible Bot conversation without a group binding", async () => {
-  const { task, scope } = spaceFeatureOrigin("main")
-  const local = new LocalBotHost(store, {
-    onAvailable: () => () => {},
-    acquire: () => ({
-      execute: signal => new Promise(resolve => {
-        signal.addEventListener("abort", () => resolve({ state: "completed" }), { once: true })
-      }),
-      release: () => {}
-    })
+it("starts managed progression and only stops its own run through the linked work", async () => {
+  const run = { runId: "managed", projectId: feature.projectId, featureId: feature.slug, status: "running" }
+  io.startManaged.mockImplementation(async (_request, hooks) => {
+    hooks.authorize()
+    hooks.created(run)
+    return run
   })
-  try {
-    await vi.waitFor(() => expect(local.featureToolTask(task.id).id).toBe(task.id))
-    const follow = store.features.follow(scope, feature)
-    await expect(runBotFeatureCommand(local, task.id, {
-      action: "complete", ...feature, expectedVersion: 1
-    })).resolves.toMatchObject({ id: follow.id, state: "completed", version: 2 })
-    await expect(runBotFeatureCommand(local, task.id, {
-      action: "reopen", ...feature, expectedVersion: 2
-    })).resolves.toMatchObject({ id: follow.id, state: "active", version: 3 })
-
-    store.setProjectConfig("other-project", scope.botId)
-    const otherProject = local.projectFeatureScope(scope.botId, "other-project")
-    expect(() => local.changeFeatureState(otherProject, follow.id, "complete", 3)).toThrow("当前对话未跟进")
-    const replacement = store.create({ name: "新负责人", instructions: "", modelRef: null, color: "#168bea" })
-    store.setProjectConfig(feature.projectId, replacement.id)
-    expect(() => local.changeFeatureState(scope, follow.id, "complete", 3)).toThrow("此项目不属于当前对话")
-    expect(store.features.taskRows(scope)[0]).toMatchObject({ id: follow.id, state: "active", version: 3 })
-  } finally {
-    await local.stop()
-  }
-})
-
-it("keeps a legacy group follow gated by its Bot and its live group binding", async () => {
-  const bot = store.create({ name: "旧群助手", instructions: "", modelRef: null, color: "#168bea" })
-  const local = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
-  try {
-    const now = new Date().toISOString()
-    const route = store.imGateway.register("realm", "member", {
-      id: "old-group", botId: bot.id, kind: "group", label: "旧群", version: 1, state: "active",
-      conversationKey: "legacy", createdAt: now, expiresAt: now
-    })
-    const scope = local.featureScope(bot.id, route.id)
-    const follow = store.features.follow(scope, feature)
-    local.changeFeatureState(scope, follow.id, "complete", 1)
-    const archived = store.update({ ...bot, expectedVersion: bot.version, archived: true })
-    expect(() => local.changeFeatureState(scope, follow.id, "reopen", 2)).toThrow("Bot 当前不可用")
-    store.update({ ...archived, expectedVersion: archived.version, archived: false })
-    store.imGateway.register(route.realm, route.principal, { ...route.binding, version: 2, state: "revoked" })
-    expect(() => local.changeFeatureState(scope, follow.id, "reopen", 2)).toThrow("群绑定当前不可用")
-    expect(store.features.taskRows(scope)[0]).toMatchObject({ id: follow.id, state: "completed", version: 2 })
-  } finally {
-    await local.stop()
-  }
-})
-
-it.each(["main", "work"] as const)("starts a Feature session from a Space %s conversation", async (kind) => {
-  const { task, scope } = spaceFeatureOrigin(kind)
-  expect(task.mockSource).toBeUndefined()
-  if (kind === "main") expect(task.threadId).toMatch(/^bot-space-/)
-  else expect(task.threadId).toBe(store.getWork(task.botId, task.workId!).threadId)
-
-  const result = await runBotFeatureCommand(host, task.id, {
-    action: "session", ...feature, requestKey: "session", message: "核对导出字段"
+  expect(await runBotFeatureCommand(host, "job", { action: "manage", ...feature, requestKey: "manage" }))
+    .toMatchObject({ operation: { followId: owner.id, state: "active", runId: run.runId } })
+  await expect(runBotFeatureCommand(host, "job", { action: "stop", ...feature, runId: "foreign", requestKey: "wrong" }))
+    .rejects.toThrow("本对话")
+  expect(io.stopManaged).not.toHaveBeenCalled()
+  io.stopManaged.mockResolvedValue(true)
+  expect(await runBotFeatureCommand(host, "job", { action: "stop", ...feature, runId: run.runId, requestKey: "stop" }))
+    .toMatchObject({ operation: { state: "finished" } })
+  expect(io.stopManaged).toHaveBeenCalledExactlyOnceWith({
+    projectId: feature.projectId, featureId: feature.slug, runId: run.runId
   })
-  expect(result).toMatchObject({ feature: { sessions: [{ threadId: "child-1", phase: "running" }] } })
-  expect(host.featureStore.list(scope)).toHaveLength(1)
-  expect(host.imGateway.personalBinding).not.toHaveBeenCalled()
 })
 
-it.each(["main", "work"] as const)("keeps a managed decision originating in a Space %s conversation local", (kind) => {
-  const { task, scope } = spaceFeatureOrigin(kind)
-  const owner = host.featureStore.follow(scope, feature)
-  const op = host.featureStore.begin(owner, task.id, "manage", "manage", {}).receipt
-  const runId = "space-managed-run"
-  host.featureStore.active(op.id, undefined, runId)
-  child("space-stage", runId)
-  io.snapshot.mockReturnValue({ snapshot: { runId, botOperationId: op.id, status: "running" } })
-  recoverFeatureOperations(host, host.featureStore.unfinished())
-  expect(host.featureStore.receipt(op.id).state).toBe("active")
-  bindManagedFeatureSession({ projectId: feature.projectId, featureId: feature.slug, runId, nodeId: "prd" },
-    "space-stage", op.id)
-  const binding = host.imGateway.binding("group-a")!
-  vi.mocked(host.imGateway.personalBinding).mockReturnValue({ ...binding,
-    binding: { ...binding.binding, kind: "dm", conversationKey: "global-dm" } })
-
-  const note = notificationService.create({
-    kind: "decision", type: "biz_retry", title: "阶段确认", message: "请确认本阶段输出",
-    targets: ["app_view", "im"],
-    payload: { projectId: feature.projectId, featureId: feature.slug, sourceThreadId: "space-stage", runId }
-  })
-  try {
-    expect(host.featureStore.taskRows(scope)[0]).toMatchObject({ phase: "decision", attentionThreadId: "space-stage" })
-    expect(host.imGateway.personalBinding).not.toHaveBeenCalled()
-    expect(botFeatureDecisionRoutes.get(note.notificationId)).toBeNull()
-    expect(io.save).toHaveBeenCalledWith(task.threadId, [expect.objectContaining({ content: expect.stringContaining(note.message) })])
-  } finally {
-    notificationService.finish(note.notificationId, {
-      status: "resolved", channel: "desktop", reasonCode: "confirmed", result: "通过"
-    })
-  }
-})
-
-it("lists only the project's responsible Bot as a follow target", () => {
-  const profile = { name: "项目助手", instructions: "", modelRef: null, color: "#168bea" }
-  const bot = store.create(profile)
-  const other = store.create({ ...profile, name: "其他助手" })
-  store.features.follow({ botId: other.id, audience: "desktop" }, feature)
-  store.features.follow({ botId: bot.id, audience: "im:group-a" }, feature)
-  expect(store.features.targets(feature)).toEqual([])
-  const config = store.setProjectConfig(feature.projectId, bot.id)!
-  const scope = { botId: bot.id, audience: `space:${config.spaceId}` }
-  expect(store.features.targets(feature)).toMatchObject([{ botId: bot.id, linked: false }])
-  const owner = store.features.follow(scope, feature)
-  expect(store.features.follow(scope, feature).id).toBe(owner.id)
-  expect(store.features.targets(feature)).toMatchObject([{ botId: bot.id, linked: true }])
-  expect(store.features.targets({ ...feature, projectId: "unbound" })).toEqual([])
-  store.update({ ...bot, expectedVersion: bot.version, archived: true })
-  expect(store.features.targets(feature)).toMatchObject([{ botId: bot.id, linked: true, unavailable: "archived" }])
-})
-
-it("reuses the same group task for concurrent Bot follow requests and desktop retries", async () => {
-  const follow = () => runBotFeatureCommand(host, "job", { action: "follow", ...feature })
-  const requests = [follow(), follow()]
-  const owner = store.features.follow(groupScope, feature)
-  await expect(Promise.all(requests)).resolves.toMatchObject([{ id: owner.id }, { id: owner.id }])
-  store.features.lifecycle(owner, "complete", 1)
-  await follow()
-  expect(store.features.taskRows(groupScope)).toMatchObject([
-    { id: owner.id, state: "completed", version: 2 }
-  ])
-})
-
-it("keeps two groups and private follows separate even when they follow the same Feature", async () => {
-  const own = host.featureStore.follow(groupScope, feature)
-  const other = host.featureStore.follow({ ...groupScope, audience: "im:group-b" }, feature)
-  expect(host.featureStore.list(privateScope)).toEqual([])
-  expect(host.featureStore.follow(groupScope, feature).id).toBe(own.id)
-  child("shared")
-  await linkExistingFeatureSession(host, own, "shared")
-  await expect(linkExistingFeatureSession(host, other, "shared")).rejects.toThrow("其他对话")
-  await expect(
-    runBotFeatureCommand(host, "job", { action: "read", followId: other.id, threadId: "shared" })
-  ).rejects.toThrow("当前对话")
-  expect((await featureDetail(host, other)).sessions).toEqual([])
-  io.page.mockReturnValue({
-    messages: [
-      { role: "assistant", content: "<think>private</think>approved" },
-      { role: "tool", content: "secret" }
-    ]
-  })
-  expect(
-    await runBotFeatureCommand(host, "job", {
-      action: "read",
-      followId: own.id,
-      threadId: "shared"
-    })
-  ).toMatchObject({ history: [{ role: "assistant", text: "approved" }] })
-  rows.get("shared")!.status = "error"
-  expect((await featureDetail(host, own)).sessions[0].phase).toBe("failed")
-  rows.get("shared")!.status = "interrupted"
-  expect((await featureDetail(host, own)).sessions[0].phase).toBe("interrupted")
-  io.grant.mockReturnValue({ state: "active" })
-  expect((await featureDetail(host, own)).sessions[0].phase).toBe("unavailable")
-  io.grant.mockReturnValue(null)
-  rows.get("shared")!.created_at++
-  expect((await featureDetail(host, own)).sessions[0].phase).toBe("unavailable")
-})
-
-it("discovers native sessions before and after following, and reserves a session only when a Bot continues it", async () => {
+it("discovers native sessions without a follow and reserves a session when the linked task continues it", async () => {
+  incoming = { ...incoming, mockSource: undefined }
   child("prior-review")
-  const owner = host.featureStore.follow(groupScope, feature)
-  const personal = host.featureStore.follow(privateScope, feature)
   child("new-review")
   child("foreign-managed", "another-run")
   child("remote-grant")
@@ -674,20 +445,19 @@ it("discovers native sessions before and after following, and reserves a session
   })
   io.page.mockReturnValue({ messages: [{ role: "user", content: "验收范围" }] })
   const read = (threadId: string) =>
-    runBotFeatureCommand(host, "job", { action: "read", followId: owner.id, threadId })
+    runBotFeatureCommand(host, "job", { action: "read", ...feature, threadId })
   for (const threadId of ["prior-review", "new-review"]) {
     expect(await read(threadId)).toMatchObject({ history: [{ text: "验收范围" }] })
-    expect((await featureDetail(host, personal)).sessions.map((s) => s.threadId)).toContain(
+    expect((await featureDetail(host)).sessions.map((s) => s.threadId)).toContain(
       threadId
     )
   }
   for (const threadId of [
     "another-feature",
-    "foreign-managed",
     "remote-grant",
     "revoked-grant",
     "remote-origin",
-    "parent"
+    incoming.threadId
   ])
     await expect(read(threadId)).rejects.toThrow()
   expect(io.page).toHaveBeenCalledTimes(2)
@@ -714,15 +484,15 @@ it("discovers native sessions before and after following, and reserves a session
   expect(host.featureStore.sessions(owner.id)).toEqual([])
   await runBotFeatureCommand(host, "job", { ...resume, requestKey: "continue" })
   expect(io.start.mock.calls[0][0].threadId).toBe("prior-review")
-  expect((await featureDetail(host, personal)).sessions.map((s) => s.threadId)).toEqual([
-    "new-review"
+  expect((await featureDetail(host)).sessions.map((s) => s.threadId)).toEqual([
+    "foreign-managed", "new-review"
   ])
   context.onRunTerminated?.({ outcome: "success", code: "normal" })
   resolveTurn()
   await vi.waitFor(() => expect(host.featureTurns.activity(owner.id)).toBeUndefined())
-  host.featureStore.deleteScope(owner.botId, owner.audience)
-  expect((await featureDetail(host, personal)).sessions.map((s) => s.threadId)).toEqual([
-    "new-review"
+  host.featureStore.deleteWorkFeatureData(owner.workId)
+  expect((await featureDetail(host)).sessions.map((s) => s.threadId)).toEqual([
+    "foreign-managed", "new-review"
   ])
 })
 
@@ -733,14 +503,13 @@ it.each([
   ["teamNotifications", "Team 子任务结果待汇总"],
   ["workflowBusy", "Workflow 结果待汇总"]
 ] as const)("reads detached %s activity through the Bot Feature tool", async (source, activity) => {
-  const owner = host.featureStore.follow(groupScope, feature)
+  incoming = { ...incoming, mockSource: undefined }
   child("background")
   rows.get("background")!.status = "interrupted"
   // The parent turn and its lease have ended. Execution and result delivery still belong to it.
   io[source].mockReturnValue(true)
-  const read = () => runBotFeatureCommand(host, "job", { action: "read", followId: owner.id })
+  const read = () => runBotFeatureCommand(host, "job", { action: "read", ...feature })
   expect(await read()).toMatchObject({
-    phase: "running",
     sessions: [{ threadId: "background", phase: "running", activity }]
   })
   expect(io[source]).toHaveBeenCalledWith(
@@ -755,26 +524,22 @@ it.each([
 })
 
 it("keeps pending answers and approvals ahead of detached execution", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   child("background")
   io.workersRunning.mockReturnValue(true)
   io.pending.mockReturnValue({ count: 1, questions: ["请选择方案"] })
   expect(await featureDetail(host, owner)).toMatchObject({
-    phase: "question",
-    attentionThreadId: "background",
+    attentions: [{ kind: "question", threadId: "background" }],
     sessions: [{ phase: "question", questions: ["请选择方案"] }]
   })
   io.pending.mockReturnValue({ count: 0 })
   io.approval.mockReturnValue(true)
   expect(await featureDetail(host, owner)).toMatchObject({
-    phase: "approval",
-    attentionThreadId: "background",
+    attentions: [{ kind: "approval", threadId: "background" }],
     sessions: [{ phase: "approval" }]
   })
 })
 
 it("rechecks live waits and ownership after asynchronous Workflow inspection", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   child("background")
   addFeatureSession(host, owner, "background")
   io.workflowBusy.mockImplementationOnce(async () => {
@@ -792,22 +557,19 @@ it("rechecks live waits and ownership after asynchronous Workflow inspection", a
 })
 
 it("does not report an unreadable Workflow status as idle or stopped", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   child("background")
   rows.get("background")!.status = "interrupted"
   io.workflowBusy.mockRejectedValue(new Error("unreadable run index"))
   expect(await featureDetail(host, owner)).toMatchObject({
-    phase: "unknown",
     sessions: [{ phase: "unknown" }]
   })
 })
 
 it("bounds status discovery, omits other owners, and never loads transcripts", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   for (let i = 0; i < 13; i++) child(`history-${i}`)
   child("another-group")
-  const other = host.featureStore.follow({ ...groupScope, audience: "im:group-b" }, feature)
-  addFeatureSession(host, other, "another-group")
+  const other = rows.get("another-group")!
+  other.metadata = JSON.stringify({ ...JSON.parse(other.metadata), botFeatureFollowId: "work:another" })
   let inFlight = 0,
     peak = 0
   io.workflowBusy.mockImplementation(async () => {
@@ -822,12 +584,11 @@ it("bounds status discovery, omits other owners, and never loads transcripts", a
   expect(io.workflowBusy).toHaveBeenCalledTimes(13)
   expect(io.workflowBusy.mock.calls.every(([id]) => id.startsWith("history-"))).toBe(true)
   expect(peak).toBe(4)
-  expect(io.featureThreads).toHaveBeenCalledTimes(2)
+  expect(io.featureThreads).toHaveBeenCalledTimes(3)
   expect(io.page).not.toHaveBeenCalled()
 })
 
 it("revalidates the originating group after asynchronous status reads", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   child("background")
   io.workflowBusy.mockImplementationOnce(async () => {
     host.featureToolTask = () => {
@@ -836,15 +597,14 @@ it("revalidates the originating group after asynchronous status reads", async ()
     return true
   })
   await expect(
-    runBotFeatureCommand(host, "job", { action: "read", followId: owner.id })
+    runBotFeatureCommand(host, "job", { action: "read", ...feature })
   ).rejects.toThrow("群绑定已撤销")
 })
 
 it.each(["background__worker__1", "background__wf_run_a0"])(
   "recognizes a real %s question after the parent turn has ended",
   async (runtimeId) => {
-    const owner = host.featureStore.follow(groupScope, feature)
-    child("background")
+      child("background")
     rows.get("background")!.status = "interrupted"
     const service =
       await vi.importActual<typeof import("../services/user-input")>("../services/user-input")
@@ -858,7 +618,7 @@ it.each(["background__worker__1", "background__wf_run_a0"])(
     })
     try {
       expect(await featureDetail(host, owner)).toMatchObject({
-        phase: "question",
+        attentions: [{ kind: "question", threadId: "background" }],
         sessions: [{ phase: "question", questions: ["要包含哪些数据？"] }]
       })
     } finally {
@@ -870,8 +630,6 @@ it.each(["background__worker__1", "background__wf_run_a0"])(
 )
 
 it("tracks new stage sessions under one owned managed run, distinguishes stopping progression from interrupting an owned turn", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
-  const other = host.featureStore.follow(privateScope, feature)
   const op = host.featureStore.begin(owner, "job", "start", "manage", []).receipt
   host.featureStore.active(op.id, undefined, "run")
   const identity = { projectId: feature.projectId, featureId: feature.slug, runId: "run" }
@@ -887,11 +645,12 @@ it("tracks new stage sessions under one owned managed run, distinguishes stoppin
     currentSession: { threadId: "build" }
   }
   io.snapshot.mockImplementation(() => ({ snapshot: run }))
+  io.latestRun.mockReturnValue(run)
   expect(await featureDetail(host, owner)).toMatchObject({
-    run: { nodeId: "build", currentThreadId: "build" },
+    managedRun: { nodeId: "build", currentThreadId: "build" },
     sessions: [{ threadId: "build" }, { threadId: "design" }]
   })
-  expect((await featureDetail(host, other)).run).toBeUndefined()
+  expect((await featureDetail(host)).sessions).toEqual([])
   await startFeatureTurn(
     op.id,
     { threadId: "build", message: "推进", userMessageId: "stage-two" },
@@ -902,7 +661,7 @@ it("tracks new stage sessions under one owned managed run, distinguishes stoppin
   publishFeatureRun(stopped)
   expect(notice).toHaveBeenCalledTimes(1)
   expect(context.signal?.aborted).toBe(false)
-  expect(host.featureTurns.interrupt(other.id, "build")).toBe(false)
+  expect(host.featureTurns.interrupt("work:another", "build")).toBe(false)
   expect(host.featureTurns.interrupt(owner.id, "build")).toBe(true)
   expect(context.signal?.aborted).toBe(true)
   context.onRunCancelled?.()
@@ -912,7 +671,6 @@ it("tracks new stage sessions under one owned managed run, distinguishes stoppin
 })
 
 it("rejects a revoked origin before recording a user message or starting the project stream", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   child("project-chat")
   addFeatureSession(host, owner, "project-chat")
   const op = host.featureStore.begin(owner, "job", "later", "session", []).receipt
@@ -939,7 +697,6 @@ it("rejects a revoked origin before recording a user message or starting the pro
 })
 
 it("recovers interrupted submissions without replay and fails closed after the original group revokes access", () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   child("project-chat")
   addFeatureSession(host, owner, "project-chat")
   const op = host.featureStore.begin(owner, "job", "new", "session", []).receipt
@@ -977,8 +734,7 @@ it.each([true, false])(
       events: { enqueueProactiveReplies: enqueue } as never,
       createCode: () => "AABB01"
     })
-    const owner = host.featureStore.follow(groupScope, feature)
-    try {
+      try {
       await runBotFeatureCommand(host, "job", {
         action: "session",
         ...feature,
@@ -1017,7 +773,7 @@ it.each([true, false])(
         threadId: "child-1"
       })
       expect(await featureDetail(host, owner)).toMatchObject({
-        phase: "question",
+        attentions: [{ kind: "question", threadId: "child-1" }],
         sessions: [{ phase: "question" }]
       })
       const id = getPendingUserInputForThread(runtimeId)!.requestId
@@ -1129,7 +885,6 @@ it.each(["disconnect", "outbox", "revoke"])(
 )
 
 it("discards an expired project decision after a restart while keeping its native run", () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   const op = host.featureStore.begin(owner, "job", "restart", "manage", {}).receipt
   host.featureStore.active(op.id, undefined, "restored-run")
   host.featureStore.setDecision(op, "expired-note", "stage", true)
@@ -1137,12 +892,11 @@ it("discards an expired project decision after a restart while keeping its nativ
     snapshot: { runId: "restored-run", botOperationId: op.id, status: "running" }
   })
   recoverFeatureOperations(host, host.featureStore.unfinished())
-  expect(host.featureStore.taskRows(groupScope)[0].phase).toBe("managed")
+  expect(host.featureStore.receipt(op.id).decisionId).toBeNull()
   expect(notice).not.toHaveBeenCalled()
 })
 
 it("notifies only the requesting group of local approval and tracks native managed decisions across stage turns", async () => {
-  const owner = host.featureStore.follow(groupScope, feature)
   const op = host.featureStore.begin(owner, "job", "managed", "manage", {}).receipt
   host.featureStore.active(op.id, undefined, "owned-run")
   child("stage", "owned-run")
@@ -1174,7 +928,7 @@ it("notifies only the requesting group of local approval and tracks native manag
     approve("owned", "stage__executor")
     expect(notice).toHaveBeenCalledTimes(1)
     expect(await featureDetail(host, owner)).toMatchObject({
-      phase: "approval",
+      attentions: [{ kind: "approval", threadId: "stage" }],
       sessions: [{ phase: "approval" }]
     })
     expect(notice.mock.calls[0][0]).toBe(incoming)
@@ -1217,24 +971,21 @@ it("notifies only the requesting group of local approval and tracks native manag
         expect(botInteractionRoutes.get("stage")?.featureGate?.slug).toBe(feature.slug)
         expect(notice).toHaveBeenCalledTimes(1)
       }
-      expect(host.featureStore.taskRows(groupScope)[0]).toMatchObject({
-        phase: "decision",
-        attentionThreadId: "stage"
-      })
+      expect(host.featureStore.receipt(op.id).decisionId).toBe(value.notificationId)
       notificationService.finish(value.notificationId, {
         status: "resolved",
         channel: "desktop",
         reasonCode: "confirmed",
         result: "通过"
       })
-      expect(host.featureStore.taskRows(groupScope)[0].phase).toBe("managed")
+      expect(host.featureStore.receipt(op.id).decisionId).toBeNull()
       if (type === "human_gate") {
         context.onRunTerminated?.({ outcome: "success", code: "normal" })
         resolveTurn()
         await vi.waitFor(() => expect(host.featureTurns.activity(owner.id)).toBeUndefined())
       }
     }
-    expect(host.featureStore.taskRows({ ...groupScope, audience: "im:other" })).toEqual([])
+    expect(() => host.featureStore.owner(owner.id, { ...owner, audience: "im:other" })).toThrow()
   } finally {
     approvalDecisionBroker.unregister("owned")
     approvalDecisionBroker.unregister("other")

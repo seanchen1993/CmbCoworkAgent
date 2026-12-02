@@ -323,13 +323,7 @@ describe("work Runtime tools", () => {
     expect(filterTaskSubagentTools(tools)).toEqual([])
     const args: Record<string, object> = {
       bot_feature_list: {},
-      bot_feature_read: { followId: "item" },
-      bot_feature_update: {
-        action: "follow",
-        projectId: "project",
-        slug: "feature",
-        requestKey: "child"
-      },
+      bot_feature_read: { projectId: "project", slug: "feature" },
       bot_skill_dispatch: { title: "Draft" },
       bot_thread_list: {},
       bot_thread_read: { conversation: { kind: "local_thread", threadId: "ordinary", incarnation: { token: "original", legacyCreatedAt: 1 } } },

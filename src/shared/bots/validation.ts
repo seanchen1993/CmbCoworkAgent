@@ -404,7 +404,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
   if (
     Object.keys(item).some(
       (key) =>
-        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId"].includes(key)
+        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "featureSlug"].includes(key)
     )
   )
     throw new BotError("INVALID_INPUT", "工作参数包含不支持字段")
@@ -425,6 +425,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
     operationId: botIdentifier(item.operationId),
     title: boundedString(item.title, "工作标题", 160),
     goal,
+    ...(item.featureSlug === undefined ? {} : { featureSlug: boundedString(item.featureSlug, "Feature 标识", 160) }),
     ...(item.imConversationId === undefined ? {} : { imConversationId: botIdentifier(item.imConversationId) }),
     ...(Array.isArray(ids) ? { contextMessageIds: ids.map(botIdentifier) } : {}),
     ...(item.inputFileIds === undefined ? {} : { inputFileIds: parseBotInputFileIds(item.inputFileIds) }),

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Bot, ChevronDown, ChevronRight, Plus, Search } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -10,6 +10,7 @@ import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardWorkSummary } from "../../../../shared/bots/work"
 import { useBots } from "../bots/use-bots"
 import { BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
+import { FeatureBatchImportDialog } from "./FeatureBatchImportDialog"
 import { TaskCard } from "./TaskCard"
 import { TaskCreateDialog } from "./TaskCreateDialog"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
@@ -22,7 +23,7 @@ import {
   type BoardPreferences,
   type OpenWorkThread
 } from "./board-actions"
-import { useProjectBotConfig, useTaskBoard } from "./use-task-board"
+import { useBoardRead, useProjectBotConfig, useTaskBoard } from "./use-task-board"
 
 export function ProjectTaskBoard({
   scope, projectId, client, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
@@ -61,7 +62,16 @@ export function ProjectTaskBoard({
   const [dragged, setDragged] = useState<BotBoardWorkSummary | null>(null)
   const [starting, setStarting] = useState(false)
   const board = client.board
+  const [importing, setImporting] = useState(false)
+  const readNotice = useMemo(() => projectId && !deletedProject && board
+    ? () => board.featureCutoverNotice() : null, [projectId, deletedProject, board])
+  const notice = useBoardRead(client, readNotice, "无法读取 Feature 迁移提示。")
   const creation = boardCreationState(projectId, config.value, deletedProject)
+  const openImport = () => {
+    if (!projectId) return
+    if (creation === "bind") onRequestBindBot(projectId)
+    else if (creation === "ready") setImporting(true)
+  }
   const refresh = () => {
     query.refresh()
     detail.refresh()
@@ -114,10 +124,22 @@ export function ProjectTaskBoard({
           <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
           隐藏聊天交办
         </label>
-        <Button className="ml-auto" size="sm" disabled={creation !== "ready"} onClick={() => setCreating(true)}>
+        {projectId && !deletedProject && <Button className="ml-auto" size="sm" variant="outline"
+          disabled={creation !== "ready" && creation !== "bind"} onClick={openImport}>从 Feature 导入</Button>}
+        <Button className={projectId && !deletedProject ? undefined : "ml-auto"} size="sm" disabled={creation !== "ready"} onClick={() => setCreating(true)}>
           <Plus className="size-4" />新建任务
         </Button>
       </div>
+      {projectId && !deletedProject && notice.value && notice.value.cleanedCount > 0 && !notice.value.dismissed &&
+        <div className="mx-4 mt-3 flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/40 p-2 text-sm">
+          <span className="flex-1">已升级为任务看板管理 Feature，可在此一键导入</span>
+          <Button size="sm" variant="outline" disabled={creation !== "ready" && creation !== "bind"}
+            onClick={openImport}>从 Feature 导入</Button>
+          <Button size="sm" variant="ghost" onClick={async () => {
+            try { await board.dismissFeatureCutoverNotice(); notice.refresh() }
+            catch (cause) { toast.error(botErrorMessage(cause, "无法关闭迁移提示。")) }
+          }}>知道了</Button>
+        </div>}
       {creation === "bind" && projectId && (
         <div className="mx-4 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-border bg-muted/25 p-3">
           <Bot aria-hidden="true" className="size-5 text-muted-foreground" />
@@ -174,6 +196,8 @@ export function ProjectTaskBoard({
           )
         })}
       </div>
+      {importing && projectId && creation === "ready" && <FeatureBatchImportDialog client={client} projectId={projectId}
+        onClose={() => setImporting(false)} onImported={query.refresh} />}
       {creating && creation === "ready" && <TaskCreateDialog projectId={projectId} bots={bots} onClose={() => setCreating(false)}
         onCreate={async input => {
           await board.createDraft(input)
@@ -181,6 +205,7 @@ export function ProjectTaskBoard({
         }} />}
       {selectedWorkId && <TaskDetailDrawer client={client} work={detail.value} error={detail.error}
         onClose={() => update({ selectedWorkId: null })} onChanged={refresh}
+        onOpenBoardWork={workId => update({ selectedWorkId: workId })}
         onOpenWorkThread={(work, target) => {
           if (target === "parent" && work.projectId && onOpenProjectChat) onOpenProjectChat(work.projectId)
           else onOpenWorkThread(work, target)

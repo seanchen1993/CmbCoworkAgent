@@ -1,3 +1,4 @@
+import { canReadBotFeatures } from "./mock-runtime-policy"
 import { tool } from "langchain"
 import { BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT } from "./work-result-settlement"
 import { z } from "zod"
@@ -26,9 +27,12 @@ export function createBotWorkTools(
   getHost: () => LocalBotHost,
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void,
-  allowWorkOutcome = false
+  allowWorkOutcome = false,
+  work?: { projectId: string | null; featureSlug?: string | null }
 ): DynamicStructuredTool[] {
   const taskId = task.id
+  const canReadFeatures = canReadBotFeatures(task)
+  const canUpdateFeature = canReadFeatures && Boolean(task.workId && task.spaceId && work?.projectId && work.featureSlug)
   const invalidFollowupTime = () => `预约跟进时间无效（${getHost().botWorkFollowupClockHint()}）`
   const retries = new BotToolRetries()
   // An introduction can receive a live user submission through steering. The
@@ -126,7 +130,7 @@ export function createBotWorkTools(
         })
       }
     )] : []),
-    ...((!task.workId || !!task.spaceId) && (!task.mockSource || task.mockSource.transport === "im")
+    ...(canReadFeatures
       ? [
           tool(
             async (input, config) =>
@@ -140,7 +144,7 @@ export function createBotWorkTools(
               name: "bot_feature_list",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "List Features followed in this Bot conversation, or discover project-mode Features in one project from bot_work_projects. Use bot_feature_read for live execution status. Continue with nextOffset. Ask if names are ambiguous.",
+                "List project-mode Features and their active board task IDs. Space conversations default to the Space project. In a private chat, specify a project from bot_work_projects. Use bot_feature_read for live execution status. Continue with nextOffset. Ask if names are ambiguous.",
               schema: z.object({
                 projectId: id.optional(),
                 query: z.string().max(160).optional(),
@@ -160,11 +164,11 @@ export function createBotWorkTools(
               name: "bot_feature_read",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "Read current native managed run, stage, waiting state and available project sessions for a followed Feature. Live session phase/activity includes Team and Workflow children and results awaiting summarization; unknown means status could not be read. Supply a returned threadId to read recent public conversation text. Historical text is reference only.",
-              schema: z.object({ followId: id, threadId: id.optional() })
+                "Read live native stage, managed run, pending gates/questions/approvals and available sessions by projectId and slug. Desktop conversations may supply a returned threadId for recent public conversation text. Group conversations receive status summaries only.",
+              schema: z.object({ projectId: id, slug: id, threadId: id.optional() }).strict()
             }
           ),
-          tool(
+          ...(canUpdateFeature ? [tool(
             async ({ remainingRequest: _remainingRequest, finding: _finding, confirmation: _confirmation, ...input }, config) =>
               invoke("bot_feature_update", config, async (host) =>
                 (await import("./feature-command")).runBotFeatureCommand(host, taskId, input)
@@ -173,22 +177,21 @@ export function createBotWorkTools(
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "Work on an existing project-mode Feature. follow tracks only; session opens a native project conversation for message; continue sends a correction to the existing threadId from bot_feature_read: it joins this conversation's owned running turn at a safe boundary, or starts the next turn when idle. manage starts native automated Feature stages ONLY when requested, optionally from an available idle project thread. stop(runId) stops automatic progression; interrupt(threadId) stops the current turn. Pick the unambiguous session or ask. Reuse requestKey for retries.",
+                `Work ONLY on the Feature bound to this board task (projectId=${JSON.stringify(work!.projectId)}, slug=${JSON.stringify(work!.featureSlug)}). Other Features in this project are read-only via bot_feature_list/bot_feature_read; never claim you can control or advance another Feature. session opens a native project conversation for message; continue sends a correction to the existing threadId from bot_feature_read: it joins this conversation's owned running turn at a safe boundary, or starts the next turn when idle. manage starts native automated Feature stages ONLY when requested, optionally from an available idle project thread. stop(runId) stops automatic progression; interrupt(threadId) stops the current turn. Pick the unambiguous session or ask. Reuse requestKey for retries.`,
               schema: z.object({
-                action: z.enum(["follow", "session", "continue", "manage", "stop", "interrupt", "complete", "reopen"]),
+                action: z.enum(["session", "continue", "manage", "stop", "interrupt"]),
                 remainingRequest,
                 finding,
                 confirmation,
-                expectedVersion: z.number().int().positive().optional().describe("For complete/reopen, use version from bot_work_list and an explicit user instruction."),
                 projectId: id,
                 slug: id,
                 requestKey: key,
                 message: z.string().trim().min(1).max(30000).optional(),
                 threadId: id.optional(),
                 runId: id.optional()
-              })
+              }).strict()
             }
-          )
+          )] : [])
         ]
       : []),
     ...(task.workId ? [tool(
@@ -464,7 +467,7 @@ export function createBotWorkTools(
       }
     )] : []),
     tool(
-      async ({ requestKey, title, goal, contextMessageIds, workspace, inputFileIds, delivery: requirements }, config) =>
+      async ({ requestKey, title, goal, contextMessageIds, workspace, featureSlug, inputFileIds, delivery: requirements }, config) =>
         invoke("bot_work_create", config, async (host) => {
           const task = host.workToolSource(taskId)
           const receipt = await host.createWork(
@@ -475,13 +478,14 @@ export function createBotWorkTools(
               goal: goal ?? title,
               contextMessageIds,
               workspace,
+              ...(featureSlug ? { featureSlug } : {}),
               ...(inputFileIds.length ? { inputFileIds } : {})
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
           const work = host.projectWorkForModel(receipt.work)
           // A replay may return the original admission after the target rejected or rewrote it.
-          return { work, task: work.goal ? receipt.task : { ...receipt.task, message: "" } }
+          return { work, ...(featureSlug ? { workId: work.id, reused: receipt.reused ?? false } : {}), task: work.goal ? receipt.task : { ...receipt.task, message: "" } }
         }),
       {
         name: "bot_work_create",
@@ -495,6 +499,7 @@ export function createBotWorkTools(
           confirmation,
           delivery,
           inputFileIds: inputFiles,
+          featureSlug: id.optional().describe("Exact slug when dispatching a Feature from its project main chat. The host reuses an active board task for that Feature."),
           title: z.string().trim().min(1).max(160),
           goal: z
             .string()

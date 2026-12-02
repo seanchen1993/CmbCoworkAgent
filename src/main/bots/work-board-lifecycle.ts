@@ -2,9 +2,10 @@ import { createHash } from "node:crypto"
 import { z } from "zod"
 import { BotError, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
-  BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation, BotWorkBlockedInfo, BotWorkCompletionRule,
+  BatchCreateFromFeaturesInput, BotBoardBatchCompleteInput, BotBoardBatchCompleteResult, BotBoardWorkItem, BotBoardWorkMeta, BotBoardWorkOperation, BotWorkBlockedInfo, BotWorkCompletionRule,
   BotWorkItem, BotWorkLastCheck, BotWorkOutcomeReport, CreateBotDraftWorkInput
 } from "../../shared/bots/work"
+import { isActiveFeatureConstraint } from "./feature-store"
 import type { BotStore } from "./store"
 
 export interface BotWorkCompletionVerificationResult {
@@ -39,7 +40,7 @@ const metaFields = {
 const metaSchema = z.object(metaFields).strict()
 const draftSchema = z.object({
   ...metaFields, title: metaFields.title.unwrap(), goal: metaFields.goal.unwrap(),
-  requestKey: identifier, projectId: identifier.nullable().optional(), botId: identifier.optional()
+  requestKey: identifier, projectId: identifier.nullable().optional(), botId: identifier.optional(), featureSlug: identifier.nullable().optional()
 }).strict()
 
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
@@ -52,6 +53,13 @@ export function parseBoardDraft(input: unknown): CreateBotDraftWorkInput {
   const draft = parse(draftSchema, input)
   if (!draft.projectId && !draft.botId) throw new BotError("INVALID_INPUT", "请选择负责 Bot")
   return draft
+}
+
+export function parseBatchCreateFromFeatures(input: unknown): BatchCreateFromFeaturesInput {
+  const parsed = parse(z.object({
+    projectId: identifier, requestKey: identifier, slugs: z.array(identifier).min(1).max(100)
+  }).strict(), input)
+  return { ...parsed, slugs: [...new Set(parsed.slugs)] }
 }
 
 export function parseBoardOperation(input: unknown): BotBoardWorkOperation {
@@ -201,8 +209,17 @@ export class BotWorkBoardLifecycle {
   reopenWork(input: BotBoardWorkOperation): BotBoardWorkItem {
     return this.apply("reopen", input, work => {
       this.requireStatus(work, "done")
-      this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "done", "in_progress",
-        { bumpEpoch: true, clearDispatchStop: true })
+      const active = work.projectId && work.featureSlug && this.store.activeFeatureWork(work.projectId, work.featureSlug)
+      if (active && active.id !== work.id)
+        throw new BotError("CONFLICT", "该特性已有活跃看板任务，无法重复打开旧任务")
+      try {
+        this.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "done", "in_progress",
+          { bumpEpoch: true, clearDispatchStop: true })
+      } catch (error) {
+        if (work.featureSlug && isActiveFeatureConstraint(error))
+          throw new BotError("CONFLICT", "该特性已有活跃看板任务，无法重复打开旧任务")
+        throw error
+      }
     })
   }
 

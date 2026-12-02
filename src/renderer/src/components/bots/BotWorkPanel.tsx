@@ -3,7 +3,6 @@ import { Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePaus
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
-import { FeatureRow, useBotFeatureTasks } from "./BotFeaturePanel"
 import type { useBotWorks } from "./use-bot-works"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotDetailCard } from "./BotDetailsPane"
@@ -88,7 +87,6 @@ export function BotWorkPanel({
     searchButton.current?.focus({ preventScroll: true })
   }
   const [completedOpen, setCompletedOpen] = useState(false)
-  const features = useBotFeatureTasks({ client, botId, groupId, query: controller.query })
   const createButton = useRef<HTMLButtonElement>(null)
   const closeCreate = () => {
     setEditing(false)
@@ -144,49 +142,12 @@ export function BotWorkPanel({
     ...controller.priority,
     ...controller.items.filter((item) => !priority.has(item.id))
   ]
-  const directory = [
-    ...ordinary.map((work) => ({
-      kind: "work" as const,
-      work,
-      priority: priority.has(work.id),
-      updatedAt: work.updatedAt
-    })),
-    ...[
-      ...features.priority,
-      ...features.items.filter(
-        (item) => !features.priority.some((priority) => priority.id === item.id)
-      )
-    ]
-      .filter((f) =>
-        (f.title + " " + f.projectName + " " + f.slug).toLocaleLowerCase().includes(needle)
-      )
-      .map((feature) => ({
-        kind: "feature" as const,
-        feature,
-        priority:
-          Boolean(feature.attentionThreadId) ||
-          features.priority.some((item) => item.id === feature.id),
-        updatedAt: feature.updatedAt
-      }))
-  ].sort((a, b) => {
-    const done = (entry: typeof a) =>
-      (entry.kind === "work" ? entry.work : entry.feature).state === "completed"
-    return (
-      Number(done(a)) - Number(done(b)) ||
-      Number(b.priority) - Number(a.priority) ||
-      b.updatedAt - a.updatedAt
-    )
-  })
-  const completed = directory.filter(
-    (entry) => (entry.kind === "work" ? entry.work : entry.feature).state === "completed"
-  )
-  const visible = directory.filter(
-    (entry) =>
-      needle ||
-      completedOpen ||
-      (entry.kind === "work" ? entry.work : entry.feature).state !== "completed" ||
-      (entry.kind === "work" && entry.work.id === selected?.id)
-  )
+  const directory = ordinary.sort((a, b) =>
+    Number(a.state === "completed") - Number(b.state === "completed") ||
+    Number(priority.has(b.id)) - Number(priority.has(a.id)) ||
+    b.updatedAt - a.updatedAt)
+  const completed = directory.filter(work => work.state === "completed")
+  const visible = directory.filter(work => needle || completedOpen || work.state !== "completed" || work.id === selected?.id)
   return (
     <BotDetailCard className="bot-works" title={heading} actions={
         <>
@@ -282,13 +243,12 @@ export function BotWorkPanel({
           <button type="button" className="bot-icon-button" aria-label="关闭搜索" onClick={closeSearch}><X size={14} /></button>
         </div>
       )}
-      {(error || controller.error || features.error) && (
+      {(error || controller.error) && (
         <p role="alert">
-          {error || controller.error || features.error}
+          {error || controller.error}
           <button
             onClick={() => {
               void controller.refresh()
-              features.refresh()
             }}
           >
             刷新
@@ -296,23 +256,7 @@ export function BotWorkPanel({
         </p>
       )}
       <div className="bot-work-list" aria-label="全部任务">
-        {visible.slice(0, limit).map((entry) => {
-          if (entry.kind === "feature")
-            return (
-              client.features && (
-                <FeatureRow
-                  key={entry.feature.id}
-                  feature={entry.feature}
-                  api={client.features}
-                  botId={botId}
-                  groupId={groupId}
-                  disabled={!canAdd}
-                  revision={features.revision}
-                  refresh={features.refresh}
-                />
-              )
-            )
-          const work = entry.work
+        {visible.slice(0, limit).map((work) => {
           const status = resolveBotWorkStatus(work)
           return (
             <div key={work.id} className="bot-work-entry" data-work-id={work.id}
@@ -347,27 +291,24 @@ export function BotWorkPanel({
           onClick={() => setCompletedOpen(!completedOpen)}
         >
           <ChevronDown size={13} className={completedOpen ? "rotate-180" : ""} />
-          已完成{controller.cursor || features.cursor ? "" : ` · ${completed.length}`}
+          已完成{controller.cursor ? "" : ` · ${completed.length}`}
         </button>
       )}
       {!directory.length &&
         !controller.loading &&
-        !features.loading &&
-        !controller.error &&
-        !features.error && (
+        !controller.error && (
           <p className="bot-detail-empty">
             {needle ? "没有匹配的任务" : groupId ? "暂无群内任务" : "暂无任务"}
           </p>
         )}
-      {(visible.length > limit || controller.cursor || features.cursor) && (
+      {(visible.length > limit || controller.cursor) && (
         <button
           className="bot-work-more"
-          disabled={controller.loading || features.loading}
+          disabled={controller.loading}
           onClick={() => {
             if (limit < visible.length) setLimit(Math.min(visible.length, limit + 40))
             else {
               if (controller.cursor) void controller.more()
-              if (features.cursor) features.more()
               setLimit((v) => v + 40)
             }
           }}

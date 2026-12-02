@@ -29,7 +29,7 @@ vi.mock("../harness-board/catalog-client", async importOriginal => ({
 
 const fixture = vi.hoisted(() => ({
   getHost: vi.fn(),
-  featureStore: { unfinished: () => [], followedProjects: () => [] },
+  featureStore: { unfinished: () => [], activeFeatureProjects: () => [] },
   conversationLinks: { forBot: () => [], forThread: () => null },
   introduce: vi.fn(),
   getThread: vi.fn(),
@@ -75,6 +75,11 @@ const fixture = vi.hoisted(() => ({
   batchComplete: vi.fn(),
   commentBoardWork: vi.fn(),
   listBoardWorkWakeups: vi.fn(),
+  listImportableFeatures: vi.fn(),
+  batchCreateFromFeatures: vi.fn(),
+  getBoardWorkFeatureDetail: vi.fn(),
+  featureCutoverNotice: vi.fn(),
+  dismissFeatureCutoverNotice: vi.fn(),
   saveBoardWorkWakeup: vi.fn(),
   deleteBoardWorkWakeup: vi.fn(),
   checkBoardWorkNow: vi.fn(),
@@ -211,6 +216,26 @@ it("routes task wakeup reads and writes only from the local desktop frame", () =
     expect(handler).toHaveBeenCalledExactlyOnceWith(input)
   }
 })
+it("exposes Feature board reads and mutations only to a local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const payload = { projectId: "p", slugs: ["f"], requestKey: "import" }
+  const requests = [
+    ["list", fixture.listImportableFeatures, ["p"]],
+    ["batchImport", fixture.batchCreateFromFeatures, [payload]],
+    ["detail", fixture.getBoardWorkFeatureDetail, ["work"]],
+    ["cutoverNotice", fixture.featureCutoverNotice, []],
+    ["dismissCutoverNotice", fixture.dismissFeatureCutoverNotice, []]
+  ] as const
+  for (const [name, handler, args] of requests) {
+    const channel = `bots:board:features:${name}`
+    expect(() => register()(channel, "local", ...args)).toThrow("本机桌面")
+    expect(handler).not.toHaveBeenCalled()
+    call(channel, "local", ...args)
+    expect(handler).toHaveBeenCalledExactlyOnceWith(...args)
+  }
+})
+
 it("validates board question identifiers and replies in the local desktop frame", () => {
   const frame = {}
   const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })

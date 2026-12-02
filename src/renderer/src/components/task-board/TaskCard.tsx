@@ -1,3 +1,4 @@
+import { FeatureBadges } from "./TaskFeatureSection"
 import { Badge } from "@/components/ui/badge"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkSummary } from "../../../../shared/bots/work"
@@ -27,6 +28,7 @@ export function TaskCard({ work, bot, onOpen, onDragStart, onDragEnd }: {
           <span className="shrink-0">{nextWakeup}</span>
         </span> : <span className="line-clamp-2">{subtitle}</span>}
       </span>}
+      {work.featureSnapshot && <FeatureBadges snapshot={work.featureSnapshot} />}
       {approval && <Badge variant="outline" className="mt-2 border-status-warning/40 bg-status-warning/10 text-status-warning">{approval}</Badge>}
       <span className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
         {bot && <BotAvatar color={bot.color} shape={bot.shape} size={21} animated={running} busy={running} />}

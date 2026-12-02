@@ -234,96 +234,41 @@ it("drains result turns when a main turn and all background leases finish betwee
   expect(errors).not.toHaveBeenCalled()
 })
 
-it("pages every Feature with scoped cursors, searches beyond page one and keeps old waiting work visible", async () => {
+it("finds Feature owners by project and slug with the partial unique index", () => {
   const f = fixture()
-  const scope = { botId: f.bot.id, audience: "desktop" }
-  const ids: string[] = []
-  for (let i = 0; i < 125; i++)
-    ids.push(
-      f.store.features.follow(scope, {
-        projectId: "p",
-        projectName: "Project",
-        slug: `feature-${i}`,
-        title: `Feature ${i}`
-      }).id
-    )
-  f.db.run(
-    "INSERT INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state,decision_id) VALUES('op',?,'task','manage','fp','active','decision')",
-    [ids[0]]
-  )
-  const host = new LocalBotHost(f.store, { onAvailable: () => () => {}, acquire: () => null })
-  cleanup.push(() => host.stop())
-  let cursor: string | undefined
-  const seen: string[] = [],
-    cursors = new Set<string>()
-  do {
-    const page = host.featureTaskPage(scope, { cursor })
-    expect(page.items.length).toBeLessThanOrEqual(40)
-    expect(page.priority.map((task) => task.id)).toContain(ids[0])
-    seen.push(...page.items.map((task) => task.id))
-    cursor = page.nextCursor ?? undefined
-    if (cursor) {
-      expect(cursors.has(cursor)).toBe(false)
-      cursors.add(cursor)
-    }
-  } while (cursor)
-  expect(seen).toEqual([...ids].reverse())
-  expect(
-    host.featureTaskPage(scope, { query: "Feature 124" }).items.map((task) => task.id)
-  ).toEqual([ids[124]])
-  expect(() =>
-    host.featureTaskPage({ ...scope, audience: "im:another" }, { cursor: [...cursors][0] })
-  ).toThrow("游标")
-  expect(() => host.featureTaskPage(scope, { refreshIds: ids })).toThrow("查询")
-  expect(
-    host.featureTaskPage({ ...scope, audience: "im:another" }, { refreshIds: [ids[0]] }).refreshed
-  ).toEqual([])
-  f.db.run("DELETE FROM bot_feature_follows WHERE id=?", [ids[1]])
-  expect(host.featureTaskPage(scope, { refreshIds: [ids[1]] }).refreshed).toEqual([])
-})
-
-it("preserves Feature operation ordering while eliminating history sorts", () => {
-  const f = fixture(),
-    scope = { botId: f.bot.id, audience: "desktop" }
-  const owner = f.store.features.follow(scope, {
-    projectId: "p",
-    projectName: "Project",
-    slug: "f",
-    title: "Feature"
-  })
-  let lastQuery = "",
-    bindings: NativeSqliteBindings = []
+  f.store.setProjectConfig("p", f.bot.id)
+  f.store.ensureProjectMainThread("p", () => {})
+  const works = Array.from({ length: 125 }, (_, i) => f.store.insertBoardDraft({
+    projectId: "p", featureSlug: `feature-${i}`, title: `Feature ${i}`, goal: "核对阶段", requestKey: String(i)
+  }))
   const prepare = f.db.prepare.bind(f.db)
+  const plans: string[] = []
   const capture = vi.spyOn(f.db, "prepare").mockImplementation((sql, args) => {
-    if (sql.includes("AS ordinal,f.id")) {
-      lastQuery = sql
-      bindings = args ?? []
-    }
+    if (sql.includes("w.feature_slug=?")) plans.push(...f.db.exec(`EXPLAIN QUERY PLAN ${sql}`, args)[0].values.map(row => String(row[3])))
     return prepare(sql, args)
   })
-  const insert = (id: string, state: string, decision: string | null) =>
-    f.db.run(
-      "INSERT INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state,decision_id) VALUES(?,?,?,'manage','fp',?,?)",
-      [id, owner.id, id, state, decision]
-    )
-  for (let i = 0; i < 5000; i++) insert(`old-${i}`, "finished", null)
-  insert("active-decision", "active", "d")
-  insert("finished-decision", "finished", "d2")
-  insert("active", "active", null)
-  insert("latest", "finished", null)
-  expect(f.store.features.taskRows(scope)[0].phase).toBe("decision")
-  const prior = lastQuery.replace(
-    /o\.id=COALESCE\([\s\S]*?\)\n      WHERE f.bot_id/,
-    `o.id=(SELECT id FROM bot_feature_ops WHERE follow_id=f.id AND action IN ('manage','session','continue') ORDER BY (decision_id IS NOT NULL) DESC,(state IN ('starting','active')) DESC,rowid DESC LIMIT 1)\n      WHERE f.bot_id`
+  try {
+    expect(f.store.activeFeatureWorkMap("p").size).toBe(125)
+    expect(f.store.activeFeatureWork("p", "feature-124")?.id).toBe(works[124].id)
+    expect(f.store.activeFeatureWork("other", "feature-124")).toBeUndefined()
+    expect(plans.some(plan => plan.includes("bot_work_entity_feature_active"))).toBe(true)
+  } finally {
+    capture.mockRestore()
+  }
+})
+
+it("uses the Feature operation owner index to find unfinished work without scanning history", () => {
+  const f = fixture()
+  const work = "feature-work"
+  for (let i = 0; i < 600; i++) f.db.run(
+    "INSERT INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state) VALUES(?,?,?,'manage','fp','finished')",
+    [`old-${i}`, "work:" + work, "task"]
   )
-  expect(prior).not.toBe(lastQuery)
-  expect(f.db.exec(lastQuery, bindings)).toEqual(f.db.exec(prior, bindings))
-  const plans = f.db
-    .exec(`EXPLAIN QUERY PLAN ${lastQuery}`, bindings)[0]
-    .values.map((row) => String(row[3]))
-  expect(plans.some((plan) => plan.includes("TEMP B-TREE"))).toBe(false)
-  expect(plans.some((plan) => plan.includes("bot_feature_directory"))).toBe(true)
-  capture.mockRestore()
+  const sql = "SELECT 1 FROM bot_feature_ops WHERE follow_id=? AND state IN ('starting','active') LIMIT 1"
+  expect(f.db.exec(`EXPLAIN QUERY PLAN ${sql}`, ["work:" + work])[0].values[0][3]).toContain("INDEX")
+  expect(f.store.features.hasActiveFeatureOps(work)).toBe(false)
+  f.db.run("UPDATE bot_feature_ops SET state='starting' WHERE id='old-599'")
+  expect(f.store.features.hasActiveFeatureOps(work)).toBe(true)
 })
 
 it("reuses validated memory content while external edits, permissions and deletions stay fresh", async () => {

@@ -42,10 +42,9 @@ describe("Bot asynchronous assignment guidance", () => {
   it("keeps Feature snapshots on the project tool path", () => {
     const prompt = buildBotWorkStatusPrompt({
       items: [],
-      projectTasks: [{ followId: "feature", title: "PRD", phase: "running", state: "active" }],
       hasMore: false
     })
-    expect(prompt).toContain("bot_feature_read")
+    expect(prompt).not.toContain("followId")
     expect(prompt).not.toContain("bot_work_send")
     expect(prompt).not.toContain("bot_work_continue")
   })

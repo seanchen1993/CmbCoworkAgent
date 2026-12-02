@@ -18,6 +18,7 @@ import { BOARD_LABELS, ORIGIN_LABELS, formatBoardTime, hasUnfinishedBoardExecuti
 import { answerBoardQuestion, boardOperation, openBoardExecution, readBoardQuestion, type OpenWorkThread } from "./board-actions"
 import { useBoardRead } from "./use-task-board"
 import { TaskProgressComments } from "./TaskProgressComments"
+import { TaskFeatureSection } from "./TaskFeatureSection"
 import { TaskWakeupSection } from "./TaskWakeupSection"
 
 function TaskDelivery({ conclusion }: { conclusion: NonNullable<BotBoardWorkItem["resultConclusion"]> }) {
@@ -39,11 +40,12 @@ function TaskDelivery({ conclusion }: { conclusion: NonNullable<BotBoardWorkItem
   )
 }
 
-function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
+function TaskDetails({ client, work, onOpenWorkThread, onChanged, onOpenBoardWork }: {
   client: BotClient
   work: BotBoardWorkItem
   onOpenWorkThread: OpenWorkThread
   onChanged(): void
+  onOpenBoardWork?(workId: string): void
 }) {
   const [titleDraft, setTitleDraft] = useState<string | null>(null)
   const [goalDraft, setGoalDraft] = useState<string | null>(null)
@@ -51,6 +53,7 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [activeFeatureWorkId, setActiveFeatureWorkId] = useState<string>()
   const [answering, setAnswering] = useState(false)
   const [answeredRequestId, setAnsweredRequestId] = useState<string>()
   const [questionSendError, setQuestionSendError] = useState<{ requestId: string; message: string }>()
@@ -86,6 +89,7 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
     if (busy) return
     setBusy(true)
     setError("")
+    setActiveFeatureWorkId(undefined)
     try {
       await action()
       done?.()
@@ -97,7 +101,18 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
     }
   }
   const act = (action: "start" | "complete" | "acceptReview" | "cancel" | "reopen") => {
-    if (board) void run(() => board[action](boardOperation(work)), () => setConfirmCancel(false))
+    if (board) void run(async () => {
+      try {
+        return await board[action](boardOperation(work))
+      } catch (cause) {
+        if (action === "reopen" && work.projectId && work.featureSlug) {
+          const features = await board.listImportableFeatures(work.projectId).catch(() => [])
+          const active = features.find(feature => feature.slug === work.featureSlug)?.activeWorkId
+          if (active && active !== work.id) setActiveFeatureWorkId(active)
+        }
+        throw cause
+      }
+    }, () => setConfirmCancel(false))
   }
 
   return (
@@ -196,6 +211,8 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
       )}
       {status !== "blocked" && subtitle && work.pendingApprovalRequestId == null &&
         <p className="break-words text-sm text-muted-foreground">{subtitle}</p>}
+      {activeFeatureWorkId && onOpenBoardWork && <Button size="sm" variant="outline"
+        onClick={() => onOpenBoardWork(activeFeatureWorkId)}>查看活跃任务</Button>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
       <section className="space-y-3 border-t border-border pt-4" aria-label="任务信息">
@@ -221,6 +238,7 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
           </form>
         ) : <p className="whitespace-pre-wrap break-words text-sm">{work.goal}</p>}
       </section>
+      {board && work.projectId && work.featureSlug && <TaskFeatureSection client={client} work={work} />}
       {board && <TaskWakeupSection client={client} work={work} onChanged={onChanged} disabled={busy || answering} />}
       {work.resultConclusion && <TaskDelivery key={work.resultPublicationId} conclusion={work.resultConclusion} />}
       {work.lastCheck && (
@@ -236,12 +254,13 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged }: {
   )
 }
 
-export function TaskDetailDrawer({ client, work, error, onClose, onChanged, onOpenWorkThread }: {
+export function TaskDetailDrawer({ client, work, error, onClose, onChanged, onOpenWorkThread, onOpenBoardWork }: {
   client: BotClient
   work?: BotBoardWorkItem
   error?: string
   onClose(): void
   onChanged(): void
+  onOpenBoardWork?(workId: string): void
   onOpenWorkThread: OpenWorkThread
 }) {
   return (
@@ -260,7 +279,7 @@ export function TaskDetailDrawer({ client, work, error, onClose, onChanged, onOp
               <span className="text-sm text-destructive">{error}</span>
               <Button size="sm" variant="outline" onClick={onChanged}>重试</Button>
             </div>}
-            {work ? <TaskDetails key={work.id} client={client} work={work} onChanged={onChanged} onOpenWorkThread={onOpenWorkThread} />
+            {work ? <TaskDetails key={work.id} client={client} work={work} onChanged={onChanged} onOpenBoardWork={onOpenBoardWork} onOpenWorkThread={onOpenWorkThread} />
               : !error && <p role="status" className="text-sm text-muted-foreground">正在读取任务…</p>}
           </div>
         </DialogPrimitive.Content>

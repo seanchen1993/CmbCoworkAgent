@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest"
 import type { AgentRunSteerRequest } from "../agent/agent-run-service"
 import type { LocalBotHost } from "./host"
-import type { FeatureOwner } from "./feature-store"
+import { workFeatureOwnerId, type FeatureOwner } from "./feature-store"
 import { steerFeatureTurn } from "./feature-steering"
 
 const io = vi.hoisted(() => ({
@@ -24,9 +24,11 @@ beforeEach(() => {
 })
 function fixture() {
   const owner = {
-    id: "feature-1",
+    id: workFeatureOwnerId("card-1"),
+    workId: "card-1",
+    spaceId: "project-space",
     botId: "bot",
-    audience: "im:group-1",
+    audience: "space:project-space",
     projectId: "p",
     slug: "f"
   } as FeatureOwner
@@ -59,6 +61,7 @@ function fixture() {
       owner,
       threadId: "thread",
       operationId: "correction",
+      bindingId: "group-1",
       message: "保留原目录，把时间改为下午四点",
       verify
     })
@@ -94,7 +97,7 @@ it("revalidates the original thread and group ownership at consumption", async (
 
 it("does not inject into another conversation's owned run", async () => {
   const f = fixture()
-  f.host.featureStore.receipt.mockReturnValue({ followId: "foreign", state: "active" })
+  f.host.featureStore.receipt.mockReturnValue({ followId: workFeatureOwnerId("other-card"), state: "active" })
   await expect(f.run()).rejects.toThrow("另一项交办")
   expect(io.steer).not.toHaveBeenCalled()
 })

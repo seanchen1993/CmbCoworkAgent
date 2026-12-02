@@ -12,6 +12,11 @@ export const localBotsApi: BotClient = {
     ensureMainThread: (id) => ipcRenderer.invoke("bots:projectConfig:ensureMainThread", LOCAL_BOT_HOST_ID, id)
   },
   board: {
+    listImportableFeatures: (projectId) => ipcRenderer.invoke("bots:board:features:list", LOCAL_BOT_HOST_ID, projectId),
+    batchCreateFromFeatures: (input) => ipcRenderer.invoke("bots:board:features:batchImport", LOCAL_BOT_HOST_ID, input),
+    getFeatureDetail: (workId) => ipcRenderer.invoke("bots:board:features:detail", LOCAL_BOT_HOST_ID, workId),
+    featureCutoverNotice: () => ipcRenderer.invoke("bots:board:features:cutoverNotice", LOCAL_BOT_HOST_ID),
+    dismissFeatureCutoverNotice: () => ipcRenderer.invoke("bots:board:features:dismissCutoverNotice", LOCAL_BOT_HOST_ID),
     sidebar: () => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID),
     query: (input) => ipcRenderer.invoke("bots:board:query", LOCAL_BOT_HOST_ID, input),
     get: (id) => ipcRenderer.invoke("bots:board:get", LOCAL_BOT_HOST_ID, id),
@@ -34,30 +39,8 @@ export const localBotsApi: BotClient = {
     reopen: (input) => ipcRenderer.invoke("bots:board:reopen", LOCAL_BOT_HOST_ID, input)
   },
   features: {
-    targets: (feature) => ipcRenderer.invoke("bots:feature:targets", LOCAL_BOT_HOST_ID, feature),
     projects: (botId, groupId, forGroupSetup, summaryIds) =>
-      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId, forGroupSetup, summaryIds),
-    catalog: (botId, projectId, groupId) =>
-      ipcRenderer.invoke("bots:feature:catalog", LOCAL_BOT_HOST_ID, botId, projectId, groupId),
-    follow: (botId, projectId, slug) =>
-      ipcRenderer.invoke("bots:feature:follow", LOCAL_BOT_HOST_ID, botId, projectId, slug),
-    page: (botId, groupId, input) => ipcRenderer.invoke("bots:feature:page", LOCAL_BOT_HOST_ID, botId, groupId, input),
-    list: (botId, groupId) =>
-      ipcRenderer.invoke("bots:feature:list", LOCAL_BOT_HOST_ID, botId, groupId),
-    lifecycle: (botId, id, action, version, groupId) =>
-      ipcRenderer.invoke(
-        "bots:feature:lifecycle",
-        LOCAL_BOT_HOST_ID,
-        botId,
-        id,
-        action,
-        version,
-        groupId
-      ),
-    detail: (botId, id, groupId) =>
-      ipcRenderer.invoke("bots:feature:detail", LOCAL_BOT_HOST_ID, botId, id, groupId),
-    link: (botId, id, threadId, groupId) =>
-      ipcRenderer.invoke("bots:feature:link", LOCAL_BOT_HOST_ID, botId, id, threadId, groupId)
+      ipcRenderer.invoke("bots:feature:projects", LOCAL_BOT_HOST_ID, botId, groupId, forGroupSetup, summaryIds)
   },
   hostId: LOCAL_BOT_HOST_ID,
   conversations: {

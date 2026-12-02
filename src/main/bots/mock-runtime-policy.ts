@@ -1,5 +1,15 @@
 import type { AgentRunExecutionContext } from "../agent/agent-run-service"
 import type { RemoteTurnPolicy } from "../agent/standard-thread-turn"
+import { botTaskAudience, type BotTask } from "../../shared/bots/contracts"
+
+type FeatureToolTask = Pick<BotTask, "workId" | "spaceId" | "mockSource" | "threadContext">
+
+/** Authenticated IM uses Space permissions. The text-only simulation has no native Feature access. */
+export function canReadBotFeatures(task: FeatureToolTask): boolean {
+  return (!task.mockSource || task.mockSource.transport === "im") &&
+    Boolean(task.spaceId || (!task.workId && botTaskAudience(task) === "desktop"))
+}
+
 export const BOT_MOCK_TOOL_NAMES = [
   "bot_work_list",
   "bot_work_create",

@@ -37,6 +37,7 @@ const dependencies = vi.hoisted(() => ({
   assertScheduleCanStart: vi.fn()
 }))
 vi.mock("../bots/feature-service", () => ({
+  useNativeManagedFeatureExecution: () => false,
   bindManagedFeatureSession: dependencies.botBind,
   startFeatureTurn: dependencies.botTurn,
   publishFeatureRun: dependencies.botChanged

@@ -1,7 +1,7 @@
 import { BotError } from "../../shared/bots/contracts"
 import {
   BOT_WORK_BOARD_STATUSES, type BotBoardPage, type BotBoardQuery, type BotBoardSidebar,
-  type BotWorkActiveBoardStatus, type BotWorkBoardProjection, type BotWorkBoardStatus
+  type BotWorkFeatureSnapshot, type BotWorkActiveBoardStatus, type BotWorkBoardProjection, type BotWorkBoardStatus
 } from "../../shared/bots/work"
 import type { BotStore } from "./store"
 import type { BotBoardProject } from "./work-board-lifecycle"
@@ -37,11 +37,13 @@ function projectPrefixes(projects: readonly BotBoardProject[]) {
 
 function projectCard<T extends BotWorkBoardProjection & { id: string }>(
   work: T, ordinal: number, prefixes: ReadonlyMap<string, string>, approvals: ReadonlyMap<string, string>,
-  wakeups: ReturnType<BotStore["boardNextWakeups"]>
+  wakeups: ReturnType<BotStore["boardNextWakeups"]>,
+  featureSnapshot?: (work: BotWorkBoardProjection & { id: string }) => BotWorkFeatureSnapshot | undefined
 ): T {
   const prefix = work.projectId ? prefixes.get(work.projectId) ?? "PROJ" : "TASK"
   const wakeup = wakeups.get(work.id)
   return { ...work, taskKey: `${prefix}-${ordinal}`, pendingApprovalRequestId: approvals.get(work.id) ?? null,
+    ...(work.projectId && work.featureSlug && featureSnapshot ? { featureSnapshot: featureSnapshot(work) } : {}),
     nextWakeupAt: wakeup?.at ?? null, nextWakeupMode: wakeup?.mode ?? null }
 }
 
@@ -50,8 +52,17 @@ export class TaskBoardService {
     private readonly store: BotStore,
     private readonly projects: () => Promise<readonly BotBoardProject[]>,
     private readonly running: () => readonly RunningWork[],
-    private readonly pendingApprovals: () => ReadonlyMap<string, string> = () => new Map()
+    private readonly pendingApprovals: () => ReadonlyMap<string, string> = () => new Map(),
+    private readonly featureSnapshot?: (work: BotWorkBoardProjection & { id: string }) => BotWorkFeatureSnapshot | undefined
   ) {}
+
+  private attentionIds(approvals: ReadonlyMap<string, string>): string[] {
+    const ids = new Set(approvals.keys())
+    if (this.featureSnapshot) for (const work of this.store.listActiveFeatureWorks()) {
+      if (this.featureSnapshot(work)?.attentions.length) ids.add(work.id)
+    }
+    return [...ids]
+  }
 
   async query(input: BotBoardQuery): Promise<BotBoardPage> {
     if (!input || typeof input !== "object" || !scopes.includes(input.scope) ||
@@ -70,7 +81,7 @@ export class TaskBoardService {
     const search = input.search?.trim() ?? ""
     const scope: Parameters<BotStore["boardPageRows"]>[0] = { kind, projectIds, projectId: input.projectId,
       runningIds: kind === "running" ? this.running().map(work => work.id) : [],
-      approvalIds: kind === "attention" ? [...approvals.keys()] : [],
+      approvalIds: kind === "attention" ? this.attentionIds(approvals) : [],
       projectPrefixes: prefixes, hideChatOrigin: input.hideChatOrigin }
     const columns = BOT_WORK_BOARD_STATUSES.map(status => {
       const cursor = status === "done" ? input.doneCursor : status === "cancelled" ? input.cancelledCursor : input.activeCursor?.[status]
@@ -78,7 +89,7 @@ export class TaskBoardService {
       const before = readCursor(cursor, context)
       const limit = terminal(status) ? 30 : 50
       const excluded = (kind === "running" && terminal(status)) ||
-        (kind === "attention" && status !== "in_progress" && status !== "in_review" && status !== "blocked")
+        (kind === "attention" && terminal(status))
       const rows = excluded ? [] : this.store.boardPageRows(scope, [status], limit + 1, search, before)
       const last = rows.length > limit ? rows[limit - 1] : undefined
       return [status, {
@@ -88,7 +99,7 @@ export class TaskBoardService {
     })
     const wakeups = this.store.boardNextWakeups(columns.flatMap(([, column]) => column.rows.map(row => row.summary.id)))
     return Object.fromEntries(columns.map(([status, { rows, nextCursor }]) => [status, {
-      items: rows.map(row => projectCard(row.summary, row.ordinal, prefixes, approvals, wakeups)), nextCursor
+      items: rows.map(row => projectCard(row.summary, row.ordinal, prefixes, approvals, wakeups, this.featureSnapshot)), nextCursor
     }])) as BotBoardPage
   }
 
@@ -99,7 +110,7 @@ export class TaskBoardService {
     const active = projects.filter(project => !project.archived)
     const activeIds = new Set(active.map(project => project.projectId))
     const names = new Map(projects.map(project => [project.projectId, project.name]))
-    const counts = new Map(this.store.boardActiveCounts([...approvals.keys()]).map(row => [row.projectId, row]))
+    const counts = new Map(this.store.boardActiveCounts(this.attentionIds(approvals)).map(row => [row.projectId, row]))
     const unassignedCount = counts.get(null)?.active ?? 0
     const unassignedAttentionCount = counts.get(null)?.attention ?? 0
     const previews = active.map(({ projectId, name }) => ({
@@ -115,7 +126,7 @@ export class TaskBoardService {
       attentionCount: active.reduce((total, project) => total + (counts.get(project.projectId)?.attention ?? 0), unassignedAttentionCount),
       unassignedCount,
       projects: previews.map(({ rows, ...project }) => ({
-        ...project, preview: rows.map(row => projectCard(row.summary, row.ordinal, prefixes, approvals, wakeups))
+        ...project, preview: rows.map(row => projectCard(row.summary, row.ordinal, prefixes, approvals, wakeups, this.featureSnapshot))
       })),
       historyProjects: this.store.boardHistoryProjectIds().filter(id => !activeIds.has(id))
         .map(projectId => ({ projectId, name: names.get(projectId) ?? projectId, archived: names.has(projectId) }))
@@ -125,7 +136,7 @@ export class TaskBoardService {
   async projectItem<T extends BotWorkBoardProjection & { id: string }>(work: T): Promise<T> {
     const prefixes = projectPrefixes(work.projectId ? await this.projects() : [])
     return projectCard(work, this.store.boardWorkOrdinal(work.id), prefixes, this.pendingApprovals(),
-      this.store.boardNextWakeups([work.id]))
+      this.store.boardNextWakeups([work.id]), this.featureSnapshot)
   }
 
   async get(workId: string) {

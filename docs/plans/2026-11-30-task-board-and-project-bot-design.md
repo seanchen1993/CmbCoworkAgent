@@ -929,7 +929,8 @@ erDiagram
 3. **外部 API 确定性自动结单 Verifier 接入**：基于预留的 `completionRule: { kind: "external_verifier", verifierId, params }`，接入真实企业审批查询 API，实现无人工确认的安全自动结单；
 4. **SOP JSON 模板一键批量建卡与任务级 Skill 白名单**：基于预留的 `allowed_skill_names_json` 与可移植建卡契约，支持插件/自定义 JSON 模板勾选批量生成项目 `待办` 任务卡；
 5. **跨任务事件/条件联动唤醒**（如任务 A 进入 `已完成` 自动唤醒任务 B）；
-6. **项目级扩展**：项目「活动」Tab、项目多招乎通道 UI 开放、招乎群内细粒度角色权限控制、已有任务历史后的项目换绑 Bot 交接流程、单项目多 Bot / 任务级改派、以及项目日报（按需）。
+6. **项目级扩展**：项目「活动」Tab、项目多招乎通道 UI 开放、招乎群内细粒度角色权限控制、已有任务历史后的项目换绑 Bot 交接流程、单项目多 Bot / 任务级改派、以及项目日报（按需）；
+7. **项目主会话直控 Feature 快路径（方案 B，消除高频操控中间 LLM 传话）**：一期保留「主 Bot → 特性任务子会话 → Feature」统一链路；二期在不改变 `work:<workId>` 单一归属、`bot_work_entity_feature_active` 活跃 1:1 索引与看板 UI 的前提下，对协作空间主会话（含 M4 绑定的项目招乎群）开放 `bot_feature_update` 快路径——宿主原子查找或创建活跃特性卡（`todo` 自动转 `in_progress` 而不额外触发空壳子会话 LLM）后直连原生托管/会话，同时保留任务子会话用于 M2 定时巡检、交付验收与复合跟进（仅需放宽 `work-tools.ts` / `feature-command.ts` / `feature-service.ts#executionOwner`，零数据库迁移）。
 
 ### 10.4 总验收索引、黄金综合案例与质量门禁
 

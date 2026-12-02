@@ -149,10 +149,9 @@ export function isActiveManagedRunSession(threadId: string): boolean {
 }
 
 function publishManagedRunChanged(run: ManagedRunSummary): void {
-  if (run.botOperationId)
-    void import("../bots/feature-service")
-      .then(({ publishFeatureRun }) => publishFeatureRun(run))
-      .catch((error) => console.warn("[BotFeatures] 托管状态回传失败", error))
+  void import("../bots/feature-service")
+    .then(({ publishFeatureRun }) => publishFeatureRun(run))
+    .catch((error) => console.warn("[BotFeatures] 托管状态回传失败", error))
   const event: ManagedRunChangeEvent = {
     projectId: run.projectId,
     featureId: run.featureId,
