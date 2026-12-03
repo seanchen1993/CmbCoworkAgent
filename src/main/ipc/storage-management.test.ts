@@ -8,6 +8,7 @@ import type { BrowserService } from "../browser/core/browser-service"
 import { registerStorageManagement } from "./storage-management"
 
 const fixture = vi.hoisted(() => ({
+  owners: vi.fn(), previewThreads: vi.fn(), prepareThreads: vi.fn(), cancelThreads: vi.fn(),
   scan: vi.fn(),
   prepare: vi.fn(),
   placement: vi.fn(),
@@ -28,6 +29,11 @@ vi.mock("../storage-management/location", () => ({
   getStorageLocation: () => fixture.location,
   getStorageControlDir: () => "control"
 }))
+vi.mock("../thread-storage/owners", () => ({ listThreadStorageOwners: fixture.owners }))
+vi.mock("../thread-storage/transfer", () => ({
+  hasPendingThreadTransfer: () => false, previewThreadTransfer: fixture.previewThreads,
+  prepareThreadTransfer: fixture.prepareThreads, cancelPendingThreadTransfer: fixture.cancelThreads
+}))
 vi.mock("../updater", () => ({ assertUpdateAllowsStorageMigration: fixture.checkUpdate }))
 vi.mock("../mcp/capability-service", () => ({}))
 vi.mock("../browser/cdp/browser-playwright-mcp-connector", () => ({}))
@@ -46,6 +52,7 @@ vi.mock("../storage-migration/filesystem", () => ({
   assertSeparateStorageRoots: vi.fn()
 }))
 vi.mock("../storage-migration", () => ({
+  hasPendingStorageMigration: () => false,
   assertMigrationTargetPlacement: fixture.placement,
   prepareStorageMigration: fixture.prepare,
   cancelStorageMigration: fixture.cancel,
@@ -89,6 +96,23 @@ beforeEach(() => {
 })
 
 describe("storage settings desktop IPC", () => {
+  it.runIf(process.platform === "win32")("moves only confirmed IDs after a fresh ownership check", async () => {
+    const eligible = { id: "selected", title: "A", projectDirs: [] }
+    const blocked = { id: "shared", blocker: "目录共用" }
+    fixture.owners.mockResolvedValue([eligible, blocked])
+    fixture.previewThreads.mockResolvedValue({ threads: 1, files: 4, bytes: 48, reclaimableBytes: 32 })
+    const { invoke, restarting } = setup()
+    await expect(invoke("moveThreads", ["shared"], "other")).rejects.toThrow("目录共用")
+    expect(fixture.prepareThreads).not.toHaveBeenCalled()
+    fixture.confirm.mockResolvedValueOnce({response: 0})
+    await invoke("moveThreads", ["selected"], "other")
+    expect(restarting).not.toHaveBeenCalled()
+    fixture.owners.mockResolvedValueOnce([eligible]).mockResolvedValueOnce([])
+    await expect(invoke("moveThreads", ["selected"], "other")).rejects.toThrow("不存在")
+    await invoke("moveThreads", ["selected"], "other")
+    expect(fixture.prepareThreads).toHaveBeenCalledWith(fixture.location.root, [eligible], "other")
+    expect(restarting).toHaveBeenCalledOnce()
+  })
   it.runIf(process.platform === "win32")("rejects a retained parent before scanning or confirming", async () => {
     fixture.placement.mockImplementationOnce(() => { throw new Error("旧副本目录重叠") })
     await expect(setup().invoke("move")).rejects.toThrow("旧副本目录重叠")

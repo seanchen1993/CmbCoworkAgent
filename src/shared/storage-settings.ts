@@ -21,7 +21,28 @@ export interface StorageSettingsState {
   }
 }
 
+export interface ThreadLibraryState {
+  defaultRoot: string
+  libraries: { root: string; online: boolean }[]
+  abandoned: { id: string; target: string; kind: "source" | "destination"; sources: string[] }[]
+}
+
+export interface ThreadStorageUsage {
+  id: string
+  title: string
+  bytes: number
+  root: string
+  blocker?: string
+}
+
 export interface StorageSettingsApi {
+  threadLibraries(): Promise<ThreadLibraryState>
+  registerLibrary(): Promise<void>
+  defaultLibrary(root: string): Promise<void>
+  listThreadStorage(): Promise<ThreadStorageUsage[]>
+  moveThreads(ids: string[], target: string): Promise<void>
+  keepThreadCopies(id: string): Promise<void>
+  cleanThreadReceipt(id: string): Promise<void>
   managedMoves(): import("./managed-storage-path").ManagedStorageMove[]
   state(): Promise<StorageSettingsState>
   scan(): Promise<StorageUsageReport>

@@ -625,6 +625,13 @@ async function invokeProjectAgent<T>(
 let currentManagedMoves: import("../shared/managed-storage-path").ManagedStorageMove[] | undefined
 const api = {
   storageManagement: {
+    threadLibraries: () => ipcRenderer.invoke("storage:threadLibraries"),
+    registerLibrary: () => ipcRenderer.invoke("storage:registerLibrary"),
+    defaultLibrary: (root: string) => ipcRenderer.invoke("storage:defaultLibrary", root),
+    listThreadStorage: () => ipcRenderer.invoke("storage:listThreadStorage"),
+    moveThreads: (ids: string[], target: string) => ipcRenderer.invoke("storage:moveThreads", ids, target),
+    keepThreadCopies: (id: string) => ipcRenderer.invoke("storage:keepThreadCopies", id),
+    cleanThreadReceipt: (id: string) => ipcRenderer.invoke("storage:cleanThreadReceipt", id),
     managedMoves: () => currentManagedMoves ??= ipcRenderer.sendSync("storage:managedMoves"),
     state: () => ipcRenderer.invoke("storage:state"),
     scan: () => ipcRenderer.invoke("storage:scan"),

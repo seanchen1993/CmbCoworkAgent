@@ -61,7 +61,7 @@ try {
   await page.getByRole("button", { name: "自定义设置", exact: true }).click()
   await page.getByRole("button", { name: "存储管理", exact: true }).click()
   await page.getByText("由部署环境变量 CMB_COWORK_AGENT_HOME 管理。", { exact: true }).waitFor()
-  assert.equal(await page.getByRole("button", { name: "更改位置并迁移" }).count(), 0)
+  assert.equal(await page.getByRole("button", { name: "迁移整个应用数据目录" }).count(), 0)
   await page.getByText(profile, { exact: true }).waitFor()
   await page.getByRole("button", { name: "统计用量" }).click()
   await page.getByText("Git 事件", { exact: true }).waitFor()

@@ -9,6 +9,7 @@ import {
 import { mkdir, open, opendir, rename, rm, stat, unlink, writeFile } from "fs/promises"
 import { dirname, join, resolve } from "path"
 import { Worker, type ResourceLimits } from "worker_threads"
+import { threadStorageRoot, threadStorageRootAsync } from "../../thread-storage/routes"
 import { getCmbCoworkAgentDataRoot } from "../../app-data-root"
 import {
   openStableFileHandle,
@@ -174,7 +175,7 @@ function cachedWorkflowRunsDirCandidates(key: string): WorkflowRunsDirCandidates
 }
 
 function workflowRunsDirCandidateKey(workspacePath: string, threadId: string): string {
-  return `${getCmbCoworkAgentDataRoot()}\0${resolve(workspacePath)}\0${threadId}`
+  return `${threadStorageRoot(getCmbCoworkAgentDataRoot(), threadId)}\0${resolve(workspacePath)}\0${threadId}`
 }
 
 function clearWorkflowRunsDirCandidateCache(threadId: string): void {
@@ -213,7 +214,8 @@ async function workflowRunsDirCandidatesAsync(
   workspacePath: string,
   threadId: string
 ): Promise<WorkflowRunsDirCandidates> {
-  const key = workflowRunsDirCandidateKey(workspacePath, threadId)
+  const storage = await threadStorageRootAsync(getCmbCoworkAgentDataRoot(), threadId)
+  const key = `${storage}\0${resolve(workspacePath)}\0${threadId}`
   const syncCached = cachedWorkflowRunsDirCandidates(key)
   if (syncCached) return syncCached
   const cached = workflowRunsDirCandidateAsyncCache.get(key)
@@ -315,7 +317,7 @@ export async function deleteWorkflowRunsForThread(
   }
   markWorkflowThreadDisposed(threadId)
   commitWorkflowThreadDisposal(threadId)
-  const indexPath = workflowRunIndexFilePath(workspacePath, threadId)
+  const indexPath = join(candidates.managed, "runs.index")
   // Do not detach an in-flight index mutation from its serialization chain.
   // Wait until the current tail (including anything queued behind it) drains;
   // every writer observes the tombstone/epoch above and therefore fails stale.
@@ -1900,11 +1902,9 @@ interface WorkflowRunIndexFile {
 }
 
 function workflowRunSourceAuthority(
-  workspacePath: string,
-  threadId: string,
+  candidates: WorkflowRunsDirCandidates,
   sourceDir: string
 ): WorkflowRunIndexEntry["sourceAuthority"] {
-  const candidates = workflowRunsDirCandidates(workspacePath, threadId)
   if (sourceDir === candidates.managed) return "managed"
   if (sourceDir === candidates.legacy) return "workspace-legacy"
   if (sourceDir === candidates.preCustomManaged) return "pre-custom-managed"
@@ -1912,11 +1912,9 @@ function workflowRunSourceAuthority(
 }
 
 function workflowRunDirForAuthority(
-  workspacePath: string,
-  threadId: string,
+  candidates: WorkflowRunsDirCandidates,
   authority: WorkflowRunIndexEntry["sourceAuthority"]
 ): string | undefined {
-  const candidates = workflowRunsDirCandidates(workspacePath, threadId)
   if (authority === "managed") return candidates.managed
   if (authority === "workspace-legacy") return candidates.legacy
   if (authority === "pre-custom-managed") return candidates.preCustomManaged
@@ -1924,6 +1922,7 @@ function workflowRunDirForAuthority(
 }
 
 interface WorkflowRunIndexCache {
+  candidates: WorkflowRunsDirCandidates
   entries: Map<string, WorkflowRunIndexEntry>
   summaries: Map<string, WorkflowRunSummary>
   summarySizes: Map<string, number>
@@ -2202,11 +2201,8 @@ async function mapWithConcurrency<T, R>(
   return results
 }
 
-function getWorkflowRunIndexCache(
-  workspacePath: string,
-  threadId: string
-): WorkflowRunIndexCache {
-  const indexPath = workflowRunIndexFilePath(workspacePath, threadId)
+function getWorkflowRunIndexCache(candidates: WorkflowRunsDirCandidates): WorkflowRunIndexCache {
+  const indexPath = join(candidates.managed, "runs.index")
   const existing = workflowRunIndexCaches.get(indexPath)
   if (existing) return touchWorkflowRunIndexCache(indexPath, existing)
 
@@ -2220,6 +2216,7 @@ function getWorkflowRunIndexCache(
   }
 
   const cache: WorkflowRunIndexCache = {
+    candidates,
     entries: new Map(),
     summaries: new Map(),
     summarySizes: new Map(),
@@ -2298,9 +2295,10 @@ async function writeWorkflowRunIndex(
   threadId: string,
   cache: WorkflowRunIndexCache
 ): Promise<void> {
-  const indexPath = workflowRunIndexFilePath(workspacePath, threadId)
-  const indexDir = dirname(indexPath)
   const bornDisposalEpoch = threadDisposalEpochs.get(threadId) ?? 0
+  const indexDir = await prepareWorkflowRunStorage(workspacePath, threadId)
+  if (indexDir !== cache.candidates.managed) return
+  const indexPath = join(indexDir, "runs.index")
   const isStale = (): boolean =>
     disposedThreadIds.has(threadId) ||
     disposedRunDirs.has(indexDir) ||
@@ -2356,9 +2354,10 @@ async function withWorkflowRunIndexMutation(
   threadId: string,
   task: (cache: WorkflowRunIndexCache) => Promise<void>
 ): Promise<void> {
-  const indexPath = workflowRunIndexFilePath(workspacePath, threadId)
-  if (disposedThreadIds.has(threadId) || disposedRunDirs.has(dirname(indexPath))) return
   const bornDisposalEpoch = threadDisposalEpochs.get(threadId) ?? 0
+  const candidates = await workflowRunsDirCandidatesAsync(workspacePath, threadId)
+  const indexPath = join(candidates.managed, "runs.index")
+  if (disposedThreadIds.has(threadId) || disposedRunDirs.has(candidates.managed)) return
   const previous = workflowRunIndexMutationChains.get(indexPath) ?? Promise.resolve()
   const operation = previous.then(async () => {
     if (
@@ -2368,7 +2367,7 @@ async function withWorkflowRunIndexMutation(
     ) {
       return
     }
-    const cache = getWorkflowRunIndexCache(workspacePath, threadId)
+    const cache = getWorkflowRunIndexCache(candidates)
     await cache.ready
     await task(cache)
   })
@@ -2439,7 +2438,7 @@ async function persistWorkflowRunSummaryArtifacts(
         }
       }
       const current = cache.entries.get(run.runId)
-      const sourceAuthority = workflowRunSourceAuthority(workspacePath, threadId, sourceDir)
+      const sourceAuthority = workflowRunSourceAuthority(cache.candidates, sourceDir)
       const indexMetadataChanged =
         current?.startedAt !== run.startedAt ||
         current?.status !== summary.status ||
@@ -2551,10 +2550,8 @@ async function ensureWorkflowRunIndexDiscovered(
   workspacePath: string,
   threadId: string
 ): Promise<WorkflowRunIndexCache> {
-  // Resolve/canonical-dedupe candidates asynchronously before the index helper
-  // derives its managed path through the synchronous compatibility cache.
-  await workflowRunsDirCandidatesAsync(workspacePath, threadId)
-  const cache = getWorkflowRunIndexCache(workspacePath, threadId)
+  const candidates = await workflowRunsDirCandidatesAsync(workspacePath, threadId)
+  const cache = getWorkflowRunIndexCache(candidates)
   await cache.ready
   if (cache.discovered) return cache
   if (!cache.discoveryPromise) {
@@ -2606,8 +2603,7 @@ async function ensureWorkflowRunIndexDiscovered(
         for (const entry of mutable.entries.values()) {
           if (entry.sourceDir || !entry.sourceAuthority) continue
           entry.sourceDir = workflowRunDirForAuthority(
-            workspacePath,
-            threadId,
+            mutable.candidates,
             entry.sourceAuthority
           )
         }
@@ -2718,8 +2714,7 @@ async function ensureWorkflowRunIndexDiscovered(
               notificationDelivered: summary.notificationDelivered,
               sourceDir,
               sourceAuthority: workflowRunSourceAuthority(
-                workspacePath,
-                threadId,
+                mutable.candidates,
                 sourceDir
               )
           })
@@ -2811,8 +2806,7 @@ export async function listWorkflowRunsPage(
             if (!current) return
             current.sourceDir = locatedSourceDir
             current.sourceAuthority = workflowRunSourceAuthority(
-              workspacePath,
-              threadId,
+              mutable.candidates,
               locatedSourceDir!
             )
             cacheWorkflowRunSummary(mutable, entry.runId, summary)
@@ -3526,7 +3520,7 @@ export async function pruneWorkflowRuns(
   protectedRunIds: Iterable<string> = []
 ): Promise<void> {
   try {
-    const dirs = await workflowRunReadDirsAsync(workspacePath, threadId)
+    const { managed, readDirs: dirs } = await workflowRunsDirCandidatesAsync(workspacePath, threadId)
     let listingsReliable = true
     const listings = await Promise.all(
       dirs.map(async (dir) => {
@@ -3609,7 +3603,8 @@ export async function pruneWorkflowRuns(
           // before its initial async write. If it appeared while pruning selected
           // candidates, it owns this runId now and the old artifact set is no
           // longer safe to delete.
-          if (storeGenerations.has(runFilePath(workspacePath, threadId, stale.runId))) {
+          const currentDir = await prepareWorkflowRunStorage(workspacePath, threadId)
+          if (currentDir !== managed || storeGenerations.has(runFilePathInDir(managed, stale.runId))) {
             return null
           }
           // Final fresh read INSIDE all source mutation chains. A notification

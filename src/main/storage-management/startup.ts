@@ -63,7 +63,7 @@ function restart(): void {
   app.exit(0)
 }
 
-async function recovery(message: string, cancellable = false): Promise<void> {
+async function recovery(message: string, cancellable: boolean | (() => Promise<unknown>) = false): Promise<void> {
   await app.whenReady()
   const registered = storageRecoveryRoot()
   const canLocate = registered && !process.env.CMB_COWORK_AGENT_HOME?.trim()
@@ -89,7 +89,8 @@ async function recovery(message: string, cancellable = false): Promise<void> {
   try {
     if (options[response] === "撤回未提交的迁移") {
       const { cancelStorageMigration } = await import("../storage-migration")
-      await cancelStorageMigration()
+      if (typeof cancellable === "function") await cancellable()
+      else await cancelStorageMigration()
       return restart()
     }
     if (options[response] === "定位原数据目录") {
@@ -273,6 +274,21 @@ export function startWindowsDesktop(loadApplication: () => void): void {
           .catch((error: unknown) =>
             recovery(error instanceof Error ? error.message : String(error), true)
           )
+        return
+      }
+    }
+    if (locked.threadRegistryId) {
+      const selective = loadEntry("./thread-transfer.js") as typeof import("../thread-storage/transfer")
+      selective.verifyThreadStorageRegistry(locked.root)
+      if (selective.hasPendingThreadTransfer(locked.root)) {
+        if (locked.source === "environment") throw new Error("请从原桌面部署恢复会话迁移")
+        const cancel = () => selective.cancelPendingThreadTransfer(locked.root)
+        void app.whenReady().then(async () => {
+          const { showStorageMaintenance } = await import("./maintenance-window")
+          await showStorageMaintenance((signal, progress) =>
+            selective.runPendingThreadTransfer(locked.root, progress, signal), cancel)
+        }).then(restart).catch((error: unknown) =>
+          recovery(error instanceof Error ? error.message : String(error), cancel))
         return
       }
     }

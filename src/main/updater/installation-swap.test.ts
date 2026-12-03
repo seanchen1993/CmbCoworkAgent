@@ -8,6 +8,7 @@ const fixture = vi.hoisted(() => ({ exe: "", profile: "" }))
 vi.mock("electron", () => ({ app: { getPath: () => fixture.exe } }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => fixture.profile }))
 vi.mock("../storage-management/location", () => ({
+  registeredThreadLibraryDataset: () => undefined,
   updateProtectedStorageRoots: () => [fixture.profile]
 }))
 

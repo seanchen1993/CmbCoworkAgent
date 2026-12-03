@@ -1050,6 +1050,15 @@ describe("workflow run storage location", () => {
       new Date("2025-01-01T00:00:00.000Z")
     )
 
+    // Populate the durable index as well as the run files. A swallowed error
+    // updating runs.index must not make a partially completed prune pass.
+    await listWorkflowRunsPage(workspace, threadId)
+    const indexPath = join(dir, "runs.index")
+    const indexedIds = (): string[] =>
+      JSON.parse(readFileSync(indexPath, "utf8")).entries.map((entry: { runId: string }) => entry.runId)
+    expect(indexedIds()).toContain(oldRunId)
+
+    const forbidden: string[] = []
     const mutableFs = fs as unknown as Record<string, unknown>
     const names = [
       "existsSync",
@@ -1062,6 +1071,7 @@ describe("workflow run storage location", () => {
     const originals = new Map(names.map((name) => [name, mutableFs[name]]))
     for (const name of names) {
       mutableFs[name] = (): never => {
+        forbidden.push(name)
         throw new Error(`synchronous filesystem call during prune: ${name}`)
       }
     }
@@ -1072,6 +1082,8 @@ describe("workflow run storage location", () => {
       for (const [name, original] of originals) mutableFs[name] = original
       syncBuiltinESMExports()
     }
+    expect(forbidden).toEqual([])
+    expect(indexedIds()).toEqual([newRunId])
     expect(existsSync(join(dir, `${oldRunId}.json`))).toBe(false)
     expect(existsSync(join(dir, `${newRunId}.json`))).toBe(true)
   })

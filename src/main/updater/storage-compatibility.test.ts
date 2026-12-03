@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   commitStorageRoot, DATASET_MARKER, ensureStorageDataset, getDefaultStorageRoot,
-  registerFirstStorageRoot, requiresStorageLocationProtocol
+  enableThreadStorageProtocol, registerFirstStorageRoot, requiresStorageLocationProtocol
 } from "../storage-management/location"
 import { assertLocatorCompatiblePackage } from "./storage-compatibility"
 import { installAsarUpdate, installFullUpdate } from "./installer"
@@ -74,6 +74,21 @@ describe("storage-aware updates", () => {
     zip.addLocalFile(backup, "resources", "app.asar")
     zip.writeZip(zipPath)
     await assertLocatorCompatiblePackage(zipPath, true)
+    const primary = getDefaultStorageRoot()
+    await mkdir(primary)
+    ensureStorageDataset()
+    enableThreadStorageProtocol(primary, "c43acf71-31af-4421-8dfd-c56bcad5455c")
+    expect(requiresStorageLocationProtocol()).toBe(true)
+    vi.stubEnv("CMB_COWORK_AGENT_HOME", join(temp, "independent"))
+    await expect(assertLocatorCompatiblePackage(zipPath, true)).rejects.toThrow("定位协议")
+    await writeFile(join(input, "package.json"), JSON.stringify({
+      name: "cmbdevclaw", cmbStorageLocationVersion: 1, cmbThreadStorageVersion: 1
+    }))
+    vi.stubEnv("CMB_STORAGE_RECOVERY_SESSION", "a0000000-1111-4111-8111-111111111111")
+    await expect(assertLocatorCompatiblePackage(zipPath, true)).rejects.toThrow("定位协议")
+    const compatible = join(temp, "new.asar")
+    await createPackage(input, compatible)
+    await assertLocatorCompatiblePackage(compatible)
     await writeFile(join(input, "package.json"), JSON.stringify({ name: "cmbdevclaw", version: "99.0.0" }))
     const unknown = join(temp, "update.tmp")
     await createPackage(input, unknown)

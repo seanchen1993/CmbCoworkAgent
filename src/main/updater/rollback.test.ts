@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
 vi.mock("electron", () => ({ app: { getVersion: () => state.version, quit: state.quit } }))
 vi.mock("../storage", () => ({ getOpenworkDir: () => state.root }))
 vi.mock("../storage-management/location", () => ({
+  registeredThreadLibraryDataset: () => undefined,
   updateProtectedStorageRoots: () => [state.protectedRoot || join(state.root, "profile")],
   requiresStorageLocationProtocol: () => state.managed
 }))

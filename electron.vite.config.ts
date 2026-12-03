@@ -112,6 +112,7 @@ export default defineConfig({
         entry: {
           index: "src/main/bootstrap.ts",
           application: "src/main/index.ts",
+          "thread-transfer": "src/main/thread-storage/transfer.ts",
           "storage-maintenance": "src/main/storage-migration/index.ts",
           "windows-storage-startup": "src/main/storage-management/startup.ts",
           "bot-browser-host": "src/main/bots/browser-host-entry.ts",

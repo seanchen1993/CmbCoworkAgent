@@ -74,6 +74,12 @@ jobs:
         run: npm run typecheck:node
       - name: Verify storage migration, historical formats and retry recovery
         run: npx vitest run --maxWorkers=1 --hookTimeout=90000 src/main/storage-migration/
+      - name: Verify selective ownership, deferred cleanup and shared storage compatibility
+        run: >-
+          npx vitest run --maxWorkers=1 --testTimeout=30000 --hookTimeout=90000
+          --exclude "**/volume.windows.test.ts" src/main/thread-storage/
+          src/main/storage-checkpoint-routing.test.ts src/main/ipc/storage-management.test.ts
+          src/main/updater/storage-compatibility.test.ts
       - name: Verify migration of a project created through Harness
         run: npx vitest run src/main/harness-board/service-project-create.test.ts -t "relocates the writer"
       - name: Verify custom Git hooks survive storage migration
@@ -110,6 +116,19 @@ jobs:
             throw 'Incomplete cold and live Windows volume detach and reconnect evidence.'
           }
 
+      - name: Move selected sessions, reopen attachments and verify writes across physical detach
+        shell: pwsh
+        env:
+          CMB_SELECTIVE_TEST_VHD: "1"
+        run: |
+          npx vitest run --maxWorkers=1 src/main/thread-storage/volume.windows.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dir = Split-Path $env:CMB_STORAGE_TEST_VHD_PATH
+          $metrics = Get-Content -Raw (Join-Path $dir 'selective.json') | ConvertFrom-Json
+          if (!$metrics.physicalDetach -or $metrics.sourceDevice -eq $metrics.targetDevice) {
+            throw 'Missing selective cross-volume acceptance evidence.'
+          }
+
       - name: Detach the test disk
         if: always() && env.CMB_STORAGE_TEST_VHD_PATH != ''
         shell: pwsh
@@ -130,6 +149,7 @@ jobs:
             ${{ runner.temp }}/cmb-storage-volume-*/identity.json
             ${{ runner.temp }}/cmb-storage-volume-*/desktop.log
             ${{ runner.temp }}/cmb-storage-volume-*/desktop.json
+            ${{ runner.temp }}/cmb-storage-volume-*/selective.json
           if-no-files-found: warn
 
   windows-attachment-regressions:

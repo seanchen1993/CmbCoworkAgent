@@ -2,7 +2,8 @@ import type { ThreadSearchRoute } from "../../shared/thread-search-types"
 import type { ThreadIncarnationSnapshot } from "../../shared/thread-incarnation"
 import { legacySearchProjectionIssue } from "../checkpointer/runtime-projection-protocol"
 import { EMPTY_SQLITE_RECOVERY_FAMILY_KEY, sqliteRecoveryFamilyKey } from "../db/sqlite-recovery-family"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { threadStorageAssignedRoot, validateThreadStorageRoot } from "../thread-storage/routes"
 import { opendirSync, statSync } from "node:fs"
 import { openSqliteFile } from "../db/sqlite-file"
 import { parentPort, workerData } from "node:worker_threads"
@@ -12,13 +13,15 @@ import type { SearchBackfillCandidate, SearchCommand, SearchReply } from "./prot
 
 const port = parentPort
 if (!port) throw new Error("Missing search worker port")
-const { databasePath, checkpointDirectory } = workerData as {
-  databasePath: string
-  checkpointDirectory: string
-}
+const { databasePath } = workerData as { databasePath: string }
+const primaryDataRoot = dirname(databasePath)
 const database = openSqliteFile(databasePath, { readOnly: true, timeout: 250 })
 const reader = createThreadSearchReader(database)
-const sessions = new Map<string, { session: ThreadSearchSession; lastAccess: number }>()
+const sessions = new Map<string, {
+  session: ThreadSearchSession
+  lastAccess: number
+  directories: Map<string, string>
+}>()
 const ttl = 5 * 60_000
 
 interface CheckpointFiles {
@@ -26,16 +29,36 @@ interface CheckpointFiles {
   names: Set<string>
 }
 
-let cachedFiles: CheckpointFiles | undefined
-let pageFiles: CheckpointFiles | null | undefined
+const cachedFiles = new Map<string, CheckpointFiles>()
+const pageFiles = new Map<string, CheckpointFiles | null>()
 
-function directoryKey(): string | undefined {
+// Audit thousands of threads in bounded pages. Validate each volume once on entry
+// and again before publishing its page, including failed lookups for an offline disk.
+const pageLibraryAvailability = new Map<string, boolean>()
+
+function availableLibraryRoot(threadId: string): string | undefined {
+  const root = threadStorageAssignedRoot(primaryDataRoot, threadId)
+  if (root === primaryDataRoot) return root
+  let online = pageLibraryAvailability.get(root)
+  if (online === undefined) {
+    try {
+      validateThreadStorageRoot(primaryDataRoot, root)
+      online = true
+    } catch {
+      online = false
+    }
+    pageLibraryAvailability.set(root, online)
+  }
+  return online ? root : undefined
+}
+
+function directoryKey(checkpointDirectory: string): string | undefined {
   const info = statSync(checkpointDirectory, { bigint: true, throwIfNoEntry: false })
   if (!info?.isDirectory()) return undefined
   return `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}`
 }
 
-function readCheckpointNames(): Set<string> | undefined {
+function readCheckpointNames(checkpointDirectory: string): Set<string> | undefined {
   const directory = opendirSync(checkpointDirectory, { bufferSize: 256 })
   const names = new Set<string>()
   const started = performance.now()
@@ -53,30 +76,38 @@ function readCheckpointNames(): Set<string> | undefined {
   }
 }
 
-function checkpointFilesForPage(): CheckpointFiles | null {
-  if (pageFiles !== undefined) return pageFiles
+function checkpointFilesForPage(directory: string): CheckpointFiles | null {
+  const current = pageFiles.get(directory)
+  if (current !== undefined) return current
+  let files: CheckpointFiles | null = null
   try {
-    const key = directoryKey()
-    if (key && cachedFiles?.directoryKey === key) return (pageFiles = cachedFiles)
-    const names = key ? readCheckpointNames() : undefined
-    if (key && names && directoryKey() === key) {
-      return (pageFiles = cachedFiles = { directoryKey: key, names })
+    const key = directoryKey(directory)
+    const cached = cachedFiles.get(directory)
+    if (key && cached?.directoryKey === key) {
+      files = cached
+    } else if (key) {
+      const names = readCheckpointNames(directory)
+      if (names && directoryKey(directory) === key) files = { directoryKey: key, names }
     }
   } catch {
     // Direct per-thread stats remain the fallback when listing is unavailable.
   }
-  cachedFiles = undefined
-  return (pageFiles = null)
+  if (files) cachedFiles.set(directory, files)
+  else cachedFiles.delete(directory)
+  pageFiles.set(directory, files)
+  return files
 }
 
-function checkpointFilesChanged(page: CheckpointFiles, final: boolean): boolean {
+function checkpointFilesChanged(directory: string, page: CheckpointFiles, final: boolean): boolean {
   try {
-    if (directoryKey() !== page.directoryKey) return true
+    const root = dirname(directory)
+    if (root !== primaryDataRoot) validateThreadStorageRoot(primaryDataRoot, root)
+    if (directoryKey(directory) !== page.directoryKey) return true
     if (!final) return false
-    const names = readCheckpointNames()
+    const names = readCheckpointNames(directory)
     if (!names || names.size !== page.names.size) return true
     for (const name of names) if (!page.names.has(name)) return true
-    return directoryKey() !== page.directoryKey
+    return directoryKey(directory) !== page.directoryKey
   } catch {
     return true
   }
@@ -119,8 +150,11 @@ function audit(
   const proofChanged = migration?.occurrence_evidence_changed === 1 ||
     (migration?.search_projection_state === "overlap-unverified" && reader.checkpointOverlapChanged(threadId))
   try {
+    const root = availableLibraryRoot(threadId)
+    if (!root) return "failed"
+    const directory = join(root, "threads")
     const sourceKey = sqliteRecoveryFamilyKey(
-      join(checkpointDirectory, `${threadId}.sqlite`), checkpointFilesForPage()?.names
+      join(directory, `${threadId}.sqlite`), checkpointFilesForPage(directory)?.names
     )
     if (sourceKey === EMPTY_SQLITE_RECOVERY_FAMILY_KEY)
       return migration && !complete ? "failed" : projectionIssue ?? "verified"
@@ -161,7 +195,8 @@ port.on("message", (command: SearchCommand) => {
   }
   let reply: SearchReply
   try {
-    pageFiles = undefined
+    pageFiles.clear()
+    pageLibraryAvailability.clear()
     if (command.type === "start") {
       const session = new ThreadSearchSession(
         command.id,
@@ -172,7 +207,7 @@ port.on("message", (command: SearchCommand) => {
           audit(threadId, incarnation, epoch, route, command.catalog?.generation, command.catalogInvalidation),
         command.catalog
       )
-      sessions.set(command.id, { session, lastAccess: Date.now() })
+      sessions.set(command.id, { session, lastAccess: Date.now(), directories: new Map() })
       reply = session.page(null)!
     } else {
       const entry = sessions.get(command.id)
@@ -181,9 +216,22 @@ port.on("message", (command: SearchCommand) => {
         ? (entry.session.page(command.cursor) ?? { error: "SEARCH_CURSOR_INVALID" })
         : { error: "SEARCH_CURSOR_EXPIRED" }
     }
-    if (pageFiles && !("error" in reply) && checkpointFilesChanged(pageFiles, reply.scanStatus === "complete")) {
-      cachedFiles = undefined
-      sessions.get(command.id)?.session.noteCheckpointDirectoryChange()
+    const entry = sessions.get(command.id)
+    if (entry && !("error" in reply)) {
+      const final = reply.scanStatus === "complete"
+      for (const [directory, files] of pageFiles) {
+        if (files && !entry.directories.has(directory)) entry.directories.set(directory, files.directoryKey)
+      }
+      // The last page may only visit one library. Recheck earlier pages' libraries
+      // as well before telling the caller that the search covered all checkpoints.
+      for (const [directory, originalKey] of entry.directories) {
+        if (!final && !pageFiles.has(directory)) continue
+        const files = cachedFiles.get(directory)
+        if (!files || originalKey !== files.directoryKey || checkpointFilesChanged(directory, files, final)) {
+          cachedFiles.delete(directory)
+          entry.session.noteCheckpointDirectoryChange()
+        }
+      }
     }
   } catch {
     sessions.delete(command.id)

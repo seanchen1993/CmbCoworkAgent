@@ -1,11 +1,16 @@
+import { lstatSync, type Dirent } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
-import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises"
-import { basename, join } from "node:path"
+import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises"
+import { basename, dirname, join, relative } from "node:path"
 import { decodeChatImage } from "./chat-image-decoder"
 import { createModelImageBlock } from "./models/image-request"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
 import { getDb, getThreadCore } from "./db"
-import { captureThreadIncarnation, type ThreadIncarnationRow } from "./services/thread-incarnation"
+import { readOwnerRows } from "./thread-storage/owner-projection"
+import { getDbPath } from "./storage"
+import { imageDirectoryForIncarnation, imageDirectoryName } from "./thread-storage/image-scope"
+import { threadStorageAssignedRoot, threadStorageRoot, threadStorageRoots, validateThreadStorageRoot } from "./thread-storage/routes"
+import { captureThreadIncarnation } from "./services/thread-incarnation"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import type { AgentInvokeParams } from "./types"
 import { chatImageMarker } from "../shared/attachment-message-parts"
@@ -23,16 +28,11 @@ function isStagedChatImage(header: Buffer, size: number) {
     header.readUInt32LE(4) + 8 === size
 }
 
-function imageDirectoryName(threadId: string, row: ThreadIncarnationRow) {
-  return createHash("sha256").update(JSON.stringify([threadId, captureThreadIncarnation(row)]))
-    .digest("hex")
-}
-
 function scope(threadId: string) {
   if (typeof threadId !== "string" || !threadId) throw new Error("请先选择会话")
   const row = getThreadCore(threadId)
   if (!row) throw new Error("会话已关闭")
-  return join(getCmbCoworkAgentDataRoot(), "chat-images", imageDirectoryName(threadId, row))
+  return join(threadStorageRoot(getCmbCoworkAgentDataRoot(), threadId), "chat-images", imageDirectoryName(threadId, row))
 }
 
 export function chatImageIdForKey(key: string) {
@@ -332,7 +332,7 @@ export async function abandonOldWorkspaceChatImages(threadId: string, workspace:
   await unpinQueuedChatImages(threadId, messageId, workspace)
 }
 
-async function removeUnownedImage(threadId: string, root: string, id: string) {
+async function removeUnownedImage(threadId: string, root: string, id: string, beforeRemove?: () => void) {
   const db = getDb()
   const owners = db.exec("SELECT 1 FROM chat_image_input_owners WHERE thread_id=? AND asset_id=? LIMIT 1",
     [threadId, id])[0]?.values.length
@@ -341,7 +341,10 @@ async function removeUnownedImage(threadId: string, root: string, id: string) {
   const bound = db.exec(`SELECT 1 FROM chat_image_messages, json_each(
     CASE WHEN json_type(images_json) = 'array' THEN images_json ELSE json_extract(images_json, '$.images') END
   ) AS image WHERE thread_id=? AND json_extract(image.value, '$.id')=? LIMIT 1`, [threadId, id])[0]?.values.length
-  if (!bound) await rm(join(root, id + ".webp"), { force: true })
+  if (!bound) {
+    beforeRemove?.()
+    await rm(join(root, id + ".webp"), { force: true })
+  }
 }
 
 export async function discardChatDraftImage(threadId: string, workspace: string | null, id: string) {
@@ -648,38 +651,87 @@ export async function copyBoundChatImages(source: string, target: string, messag
 
 export function captureImageScopeCleanup(threadId: string) {
   const root = scope(threadId)
-  return () => rm(root, { recursive: true, force: true })
+  const primary = getCmbCoworkAgentDataRoot()
+  const dataRoot = dirname(dirname(root))
+  return async () => {
+    if (relative(primary, dataRoot)) validateThreadStorageRoot(primary, dataRoot)
+    await rm(root, { recursive: true, force: true })
+  }
 }
 
-/** Recover interrupted removal and decoder writes under the private image root. */
+/** Both this connection's writes and commits through other connections can invalidate
+ * a background ownership snapshot. Unknown folders can wait until the next clean sweep. */
+function imageSweepDatabaseVersion(): string {
+  const db = getDb()
+  const own = db.exec("SELECT total_changes()")[0].values[0][0]
+  const others = db.exec("PRAGMA data_version")[0].values[0][0]
+  return own + ":" + others
+}
+
+/** Recover interrupted removal and decoder writes under the private image roots. */
 export async function sweepChatImageStorage() {
-  const root = join(getCmbCoworkAgentDataRoot(), "chat-images")
-  const entries = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return []
-    throw error
-  })
-  const folders = entries.filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
-  if (!folders.length) return
-  const rows = getDb().exec("SELECT thread_id, created_at, metadata FROM threads")[0]?.values ?? []
-  const live = new Map(rows.map(([id, created, metadata]) => [imageDirectoryName(String(id), {
-    created_at: Number(created), metadata: typeof metadata === "string" ? metadata : null
-  }), String(id)] as const))
-  for (const folder of folders) {
-    const path = join(root, folder.name)
-    if (!live.has(folder.name)) {
-      await rm(path, { recursive: true, force: true })
-      continue
+  const primary = getCmbCoworkAgentDataRoot()
+  const roots: { dataRoot: string; root: string; folders: Dirent[]; dev: bigint; ino: bigint }[] = []
+  // Record which folders exist before reading the owner snapshot. In particular a
+  // thread staged on another volume later in this sweep cannot become an orphan.
+  for (const dataRoot of threadStorageRoots(primary)) {
+    const root = join(dataRoot, "chat-images")
+    const info = await lstat(root, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined
+      throw error
+    })
+    if (!info?.isDirectory() || !info.ino) continue
+    const entries = await readdir(root, { withFileTypes: true })
+    const folders = entries.filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
+    if (folders.length) roots.push({ dataRoot, root, folders, dev: info.dev, ino: info.ino })
+  }
+  if (!roots.length) return
+  const version = imageSweepDatabaseVersion()
+  const rows = await readOwnerRows(getDbPath(), { includeTitle: false })
+  const live = new Map(rows.map(row => [imageDirectoryForIncarnation(row.thread_id, {
+    token: row.token || null, legacyCreatedAt: row.created_at
+  }), row.thread_id] as const))
+  for (const { dataRoot, root, folders, dev, ino } of roots) {
+    const validateImageRoot = () => {
+      if (relative(primary, dataRoot)) validateThreadStorageRoot(primary, dataRoot)
+      const current = lstatSync(root, { bigint: true })
+      if (!current.isDirectory() || current.dev !== dev || current.ino !== ino)
+        throw new Error("图片目录已改变，请重新连接原数据盘")
     }
-    for (const entry of await readdir(path, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith(".webp") && validId.test(entry.name.slice(0, -5))) {
-        const id = entry.name.slice(0, -5)
-        await removeUnownedImage(live.get(folder.name)!, path, id)
+    for (const folder of folders) {
+      const path = join(root, folder.name)
+      const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined
+        throw error
+      })
+      if (!info?.isDirectory() || !info.ino) continue
+      const revalidate = () => {
+        validateImageRoot()
+        const current = lstatSync(path, { bigint: true })
+        if (!current.isDirectory() || current.dev !== info.dev || current.ino !== info.ino)
+          throw new Error("会话图片目录身份已改变")
+      }
+      const threadId = live.get(folder.name)
+      if (!threadId) {
+        if (imageSweepDatabaseVersion() !== version) continue
+        revalidate()
+        await rm(path, { recursive: true, force: true })
         continue
       }
-      if (!entry.isFile() || !entry.name.endsWith(".tmp") || !validId.test(entry.name.slice(0, -4))) continue
-      const file = join(path, entry.name)
-      const info = await stat(file).catch(() => undefined)
-      if (info && Date.now() - info.mtimeMs > 60 * 60 * 1000) await rm(file, { force: true })
+      if (relative(threadStorageAssignedRoot(primary, threadId), dataRoot) !== "") continue
+      for (const entry of await readdir(path, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith(".webp") && validId.test(entry.name.slice(0, -5))) {
+          await removeUnownedImage(threadId, path, entry.name.slice(0, -5), revalidate)
+          continue
+        }
+        if (!entry.isFile() || !entry.name.endsWith(".tmp") || !validId.test(entry.name.slice(0, -4))) continue
+        const file = join(path, entry.name)
+        const info = await stat(file).catch(() => undefined)
+        if (info && Date.now() - info.mtimeMs > 60 * 60 * 1000) {
+          revalidate()
+          await rm(file, { force: true })
+        }
+      }
     }
   }
 }

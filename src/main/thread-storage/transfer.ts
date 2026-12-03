@@ -1,0 +1,1029 @@
+import { getStorageControlDir } from "../storage-management/location"
+export { verifyThreadStorageRegistry } from "./routes"
+import { randomUUID } from "node:crypto"
+import { lstatSync } from "node:fs"
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rmdir,
+  unlink
+} from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path"
+import {
+  copyManifest,
+  createPrivateDataDirectory,
+  directoryIdentity,
+  exists,
+  hashStableFile,
+  reserveSpace,
+  restoreReadOnlyFiles,
+  writeJsonAtomic,
+  type TreeManifest
+} from "../storage-migration/filesystem"
+import { WindowsStorageInspection } from "../storage-migration/windows-stream-inspection"
+import { withWindowsSharingRetry } from "../storage-migration/staged-file-rename"
+import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
+import {
+  setThreadStorageRoutes,
+  threadStorageAssignedRoot,
+  threadStorageOwnerId,
+  threadStorageRoot,
+  validateThreadStorageRoot
+} from "./routes"
+
+export interface ThreadTransferOwner {
+  id: string
+  projectDirs: string[]
+  imageDir?: string
+}
+
+type Owner = ThreadTransferOwner & { source: string; rootId: string }
+type Snapshot = { tree: TreeManifest; ids: Record<string, string>; reclaimable: number }
+type Group = { source: string; units: string[]; snapshot: Snapshot }
+type Journal = {
+  version: 1
+  transaction: string
+  primaryId: string
+  target: string
+  targetId: string
+  owners: Owner[]
+  payloadId?: string
+  stageId?: string
+  phase: "prepared" | "publishing" | "committed" | "cancelling"
+  groups?: Group[]
+  publication?: Record<string, string>
+}
+
+const journalName = ".cmb-thread-transfer.json"
+const abandonedPrefix = ".cmb-thread-abandoned-"
+const safeId = /^[A-Za-z0-9_-]+$/
+const validIdentity = /^\d+:\d+$/
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const stagePath = (j: Journal) => join(j.target, ".cmb-thread-stage-" + j.transaction)
+const payloadPath = (j: Journal) => join(stagePath(j), "payload")
+const key = (name: string) => (process.platform === "win32" ? name.toLowerCase() : name)
+const same = (a: string, b: string) => relative(a, b) === ""
+const enoent = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT"
+
+function checkOwner(owner: ThreadTransferOwner) {
+  if (
+    !owner ||
+    typeof owner.id !== "string" ||
+    !safeId.test(owner.id) ||
+    !Array.isArray(owner.projectDirs)
+  ) {
+    throw new Error("会话迁移记录无效")
+  }
+  if (threadStorageOwnerId(owner.id) !== owner.id) throw new Error("必须迁移完整会话家族")
+  for (const name of owner.projectDirs) {
+    if (typeof name !== "string" || !/^projects[\\/][a-zA-Z0-9-]+[\\/][a-zA-Z0-9-]+$/.test(name)) {
+      throw new Error("会话项目数据目录无效")
+    }
+  }
+  if (
+    owner.imageDir !== undefined &&
+    (typeof owner.imageDir !== "string" || !/^chat-images[\\/][a-f0-9]{64}$/.test(owner.imageDir))
+  ) {
+    throw new Error("会话图片目录无效")
+  }
+}
+
+function checkpointMatches(name: string, owners: Owner[]) {
+  const id = sqliteDurableVariantBase(name) ?? sqliteQuarantineVariantBase(name)
+  if (!id) return false
+  return owners.some((owner) => threadStorageOwnerId(id) === owner.id)
+}
+
+function ownedDirNames(owners: Owner[]) {
+  return owners
+    .flatMap((owner) => [...owner.projectDirs, ...(owner.imageDir ? [owner.imageDir] : [])])
+    .map((name) => normalize(name))
+}
+
+function safeRelative(name: string) {
+  return (
+    typeof name === "string" &&
+    name.length > 0 &&
+    !isAbsolute(name) &&
+    name === normalize(name) &&
+    !name.split(sep).some((part) => !part || part === "." || part === ".." || /[:\0]/.test(part))
+  )
+}
+
+function checkUnits(units: string[], owners: Owner[]) {
+  const directories = new Set(ownedDirNames(owners))
+  for (const unit of units) {
+    if (
+      !safeRelative(unit) ||
+      !(
+        directories.has(unit) ||
+        (dirname(unit) === "threads" && checkpointMatches(basename(unit), owners))
+      )
+    ) {
+      throw new Error("会话迁移清单超出所选范围")
+    }
+  }
+}
+
+async function assertRoot(primary: string, path: string, expected?: string) {
+  await validateThreadStorageRoot(primary, path)
+  const id = await directoryIdentity(path)
+  if (expected && expected !== id) throw new Error("会话存储目录身份已改变，请重新连接原磁盘")
+  return id
+}
+
+async function ownersFor(primary: string, selected: ThreadTransferOwner[], target: string) {
+  if (!Array.isArray(selected) || !selected.length) throw new Error("请选择要迁移的会话")
+  selected.forEach(checkOwner)
+  if (new Set(selected.map((row) => key(row.id))).size !== selected.length) {
+    throw new Error("请选择互不重复的会话")
+  }
+  const result: Owner[] = []
+  const roots = new Map<string, string>()
+  for (const owner of selected) {
+    const source = threadStorageRoot(primary, owner.id)
+    if (same(source, target)) throw new Error("所选会话已在目标数据位置")
+    const rootId = roots.get(source) ?? (await assertRoot(primary, source))
+    roots.set(source, rootId)
+    result.push({
+      id: owner.id,
+      projectDirs: owner.projectDirs,
+      imageDir: owner.imageDir,
+      source,
+      rootId
+    })
+  }
+  return result
+}
+
+async function unitsFor(source: string, owners: Owner[]) {
+  const units: string[] = []
+  for (const dir of new Set(ownedDirNames(owners))) {
+    if (await exists(join(source, dir))) units.push(dir)
+  }
+  const threads = join(source, "threads")
+  if (await exists(threads)) {
+    await directoryIdentity(threads)
+    for (const file of await readdir(threads)) {
+      if (checkpointMatches(file, owners)) units.push(join("threads", file))
+    }
+  }
+  return units.sort()
+}
+
+// Capture only owned subtrees, and never traverse a directory through an alias. Preview
+// needs sizes, not file bytes. The offline pass also checks ADS, fingerprints every file
+// and records source identities for selective release.
+async function snapshot(
+  root: string,
+  units: string[],
+  hash: boolean,
+  inspection?: WindowsStorageInspection,
+  signal?: AbortSignal,
+  previous?: TreeManifest
+) {
+  const tree: TreeManifest = { files: [], directories: [], directoryTimes: Object.create(null) }
+  const ids: Record<string, string> = Object.create(null)
+  const proofs = new Map(previous?.files.map((f) => [f.name, f]))
+  let reclaimable = 0
+  async function visit(name: string) {
+    signal?.throwIfAborted()
+    if (!safeRelative(name)) throw new Error("会话资料包含无法确认的路径")
+    const path = join(root, name)
+    const st = await lstat(path, { bigint: true })
+    if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) {
+      throw new Error("会话资料包含链接或特殊文件：" + name)
+    }
+    if (inspection && (await inspection.mustPreserve(path, signal))) {
+      throw new Error("会话资料包含无法安全复制的文件属性或数据流：" + name)
+    }
+    if (st.isDirectory()) {
+      ids[name] = await directoryIdentity(path)
+      tree.directories.push(name)
+      tree.directoryTimes[name] = Number(st.mtimeNs) / 1e9
+      for (const child of (await readdir(path)).sort()) await visit(join(name, child))
+    } else {
+      if ((!hash || inspection) && st.nlink !== 1n)
+        throw new Error("会话资料包含多个文件共用的硬链接：" + name)
+      const metadata = {
+        name,
+        size: Number(st.size),
+        modified: Number(st.mtimeNs) / 1e9,
+        changed: String(st.ctimeNs),
+        id: [st.dev, st.ino].join(":"),
+        hash: ""
+      }
+      const prior = proofs.get(name)
+      const reusable =
+        prior &&
+        st.ino !== 0n &&
+        prior.id === metadata.id &&
+        prior.changed === metadata.changed &&
+        prior.size === metadata.size &&
+        prior.modified === metadata.modified
+      const file = !hash ? metadata : reusable ? prior : await hashStableFile(root, name, signal)
+      tree.files.push(file)
+      if (st.nlink === 1n) reclaimable += file.size
+    }
+  }
+  for (const unit of units) {
+    await directoryIdentity(join(root, dirname(unit)))
+    await visit(unit)
+  }
+  return { tree, ids, reclaimable }
+}
+
+async function collect(
+  primary: string,
+  owners: Owner[],
+  hash: boolean,
+  signal?: AbortSignal,
+  prior?: Group[]
+) {
+  const groups: Group[] = []
+  const used = new Set<string>()
+  const inspector = hash ? new WindowsStorageInspection() : undefined
+  try {
+    for (const source of new Set(owners.map((owner) => owner.source))) {
+      const local = owners.filter((owner) => owner.source === source)
+      await assertRoot(primary, source, local[0].rootId)
+      for (const dir of local.flatMap((owner) => owner.projectDirs)) {
+        const attachments = join(source, dir, "attachments")
+        if (await exists(attachments)) {
+          await directoryIdentity(attachments)
+          if ((await readdir(attachments)).length)
+            throw new Error("会话已新增固定路径的任务附件，请撤回并使用全部应用数据迁移")
+        }
+      }
+      const units = await unitsFor(source, local)
+      for (const name of units) {
+        if (used.has(key(name))) throw new Error("多个来源使用了同一会话资料目录")
+        used.add(key(name))
+      }
+      groups.push({
+        source,
+        units,
+        snapshot: await snapshot(
+          source,
+          units,
+          hash,
+          inspector,
+          signal,
+          prior?.find((g) => same(g.source, source))?.snapshot.tree
+        )
+      })
+    }
+  } finally {
+    inspector?.close()
+  }
+  return groups
+}
+
+function totals(groups: Group[], threads: number) {
+  let bytes = 0,
+    files = 0,
+    reclaimableBytes = 0
+  for (const group of groups) {
+    files += group.snapshot.tree.files.length
+    reclaimableBytes += group.snapshot.reclaimable
+    for (const file of group.snapshot.tree.files) bytes += file.size
+  }
+  return { threads, files, bytes, reclaimableBytes }
+}
+
+async function abandonedReceipts(primary: string) {
+  const matches: { file: string; journal: Journal }[] = []
+  for (const file of await readdir(primary)) {
+    if (!file.startsWith(abandonedPrefix) || !file.endsWith(".json")) continue
+    const transaction = file.slice(abandonedPrefix.length, -5)
+    if (!uuid.test(transaction)) continue
+    const journal = await readJournal(primary, file)
+    if (journal.transaction !== transaction || !["cancelling", "committed"].includes(journal.phase))
+      throw new Error("延迟清理收据无效")
+    matches.push({ file, journal })
+  }
+  return matches
+}
+
+async function deferredFor(primary: string, target: string) {
+  const targetId = await directoryIdentity(target)
+  return (await abandonedReceipts(primary)).filter(
+    ({ journal }) =>
+      journal.phase === "cancelling" &&
+      same(journal.target, target) &&
+      journal.targetId === targetId
+  )
+}
+
+export async function listAbandonedThreadTransfers(primary: string) {
+  return (await abandonedReceipts(primary)).map(({ journal }) => ({
+    id: journal.transaction,
+    kind: journal.phase === "committed" ? ("source" as const) : ("destination" as const),
+    sources: [...new Set(journal.owners.map((owner) => owner.source))],
+    target: journal.target
+  }))
+}
+
+export function keepTransferredSourceCopies(primary: string, id: string) {
+  return exclusive(primary, async () => {
+    if (!uuid.test(id) || hasPendingThreadTransfer(primary)) throw new Error("清理凭据当前不可处理")
+    const file = abandonedPrefix + id + ".json"
+    if (!hasJournal(primary, file)) return
+    const receipt = await readJournal(primary, file)
+    if (receipt.transaction !== id || receipt.phase !== "committed")
+      throw new Error("仅可保留已提交的旧副本")
+    // Explicitly relinquish reclamation authority. All source/target files stay as they are.
+    await unlink(join(primary, file))
+  })
+}
+
+export function cleanAbandonedThreadTransfer(primary: string, id: string) {
+  return exclusive(primary, async () => {
+    if (!uuid.test(id)) throw new Error("清理收据编号无效")
+    if (hasPendingThreadTransfer(primary)) throw new Error("请先完成正在进行的会话迁移")
+    const file = abandonedPrefix + id + ".json"
+    if (!hasJournal(primary, file)) return
+    const journal = await readJournal(primary, file)
+    if (journal.transaction !== id || !["cancelling", "committed"].includes(journal.phase))
+      throw new Error("延迟清理收据无效")
+    if (journal.phase === "committed") await releaseCommitted(primary, journal)
+    else await discardDestination(primary, journal)
+    await unlink(join(primary, file))
+  })
+}
+
+async function checkTransferSpace(
+  primary: string,
+  target: string,
+  owners: Owner[],
+  groups: Group[],
+  copyBytes: number
+) {
+  // The largest version of the journal contains the snapshot, directory times,
+  // source identities and per-path publication receipts. Atomic replacement keeps two copies.
+  let receipt = 65536 + Buffer.byteLength(JSON.stringify(owners))
+  for (const group of groups) {
+    const entryBytes = (name: string) => 640 + 4 * Buffer.byteLength(JSON.stringify(name))
+    for (const file of group.snapshot.tree.files) receipt += entryBytes(file.name)
+    for (const name of group.snapshot.tree.directories) receipt += entryBytes(name)
+  }
+  const control = getStorageControlDir()
+  const requirements = [
+    { path: primary, bytes: 2 * receipt, label: "保存会话迁移凭据的数据盘" },
+    { path: control, bytes: 1024 * 1024 + 512 * owners.length, label: "保存会话路由的系统盘" },
+    { path: target, bytes: copyBytes + 16 * 1024 ** 2, label: "目标磁盘" }
+  ]
+  const volumes = new Map<bigint, number>()
+  for (const item of requirements) {
+    const { dev } = await lstat(item.path, { bigint: true })
+    const required = (volumes.get(dev) ?? 0) + item.bytes
+    await reserveSpace(item.path, required, item.label)
+    volumes.set(dev, required)
+  }
+}
+
+async function targetVacant(target: string, owners: Owner[], deferred: Journal[] = []) {
+  // Refuse stale target-only files even if the equivalent path is absent at source.
+  for (const name of await unitsFor(target, owners)) {
+    const id = await identity(join(target, name))
+    if (!deferred.some((j) => j.publication?.[name] === id))
+      throw new Error("目标库已存在所选会话的文件，请核对后重试")
+  }
+}
+
+export async function previewThreadTransfer(
+  primary: string,
+  selected: ThreadTransferOwner[],
+  target: string
+) {
+  await assertRoot(primary, target)
+  const owners = await ownersFor(primary, selected, target)
+  await targetVacant(
+    target,
+    owners,
+    (await deferredFor(primary, target)).map((row) => row.journal)
+  )
+  const groups = await collect(primary, owners, false)
+  const preview = totals(groups, owners.length)
+  await checkTransferSpace(primary, target, owners, groups, preview.bytes)
+  return preview
+}
+
+function hasJournal(primary: string, file: string) {
+  try {
+    const stat = lstatSync(join(primary, file))
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("会话迁移记录类型无效")
+    return true
+  } catch (error) {
+    if (enoent(error)) return false
+    throw error
+  }
+}
+
+export const hasPendingThreadTransfer = (primary: string) => hasJournal(primary, journalName)
+
+const active = new Set<string>()
+async function exclusive<T>(primary: string, run: () => Promise<T>) {
+  const path = key(primary)
+  if (active.has(path)) throw new Error("会话资料迁移正在进行")
+  active.add(path)
+  try {
+    return await run()
+  } finally {
+    active.delete(path)
+  }
+}
+const save = (primary: string, j: Journal) => writeJsonAtomic(join(primary, journalName), j)
+
+export function prepareThreadTransfer(
+  primary: string,
+  selected: ThreadTransferOwner[],
+  target: string
+) {
+  return exclusive(primary, async () => {
+    if (hasPendingThreadTransfer(primary)) throw new Error("请先处理未完成的会话资料迁移")
+    const targetId = await assertRoot(primary, target)
+    const owners = await ownersFor(primary, selected, target)
+    await targetVacant(
+      target,
+      owners,
+      (await deferredFor(primary, target)).map((row) => row.journal)
+    )
+    const groups = await collect(primary, owners, false)
+    await checkTransferSpace(primary, target, owners, groups, totals(groups, owners.length).bytes)
+    await save(primary, {
+      version: 1,
+      transaction: randomUUID(),
+      primaryId: await directoryIdentity(primary),
+      target,
+      targetId,
+      owners,
+      phase: "prepared"
+    })
+  })
+}
+
+async function readJournal(primary: string, file = journalName): Promise<Journal> {
+  if (!hasJournal(primary, file)) throw new Error("找不到会话迁移记录")
+  const j = JSON.parse(await readFile(join(primary, file), "utf8")) as Journal
+  if (
+    j.version !== 1 ||
+    !uuid.test(j.transaction) ||
+    !j.owners?.length ||
+    !["prepared", "publishing", "committed", "cancelling"].includes(j.phase) ||
+    !isAbsolute(j.target) ||
+    !validIdentity.test(j.targetId) ||
+    j.primaryId !== (await directoryIdentity(primary))
+  )
+    throw new Error("会话迁移记录身份无效")
+  if (
+    (j.phase === "publishing" || j.phase === "committed") &&
+    (!j.groups?.length ||
+      !j.publication ||
+      !validIdentity.test(j.stageId ?? "") ||
+      !validIdentity.test(j.payloadId ?? ""))
+  )
+    throw new Error("会话迁移收据不完整")
+  for (const owner of j.owners) {
+    checkOwner(owner)
+    if (
+      !isAbsolute(owner.source) ||
+      !validIdentity.test(owner.rootId) ||
+      same(owner.source, j.target)
+    ) {
+      throw new Error("会话迁移来源无效")
+    }
+  }
+  for (const group of j.groups ?? []) {
+    const owners = j.owners.filter((o) => o.source === group.source)
+    if (!owners.length) throw new Error("会话迁移来源不匹配")
+    checkUnits(group.units, owners)
+    for (const unit of group.units) {
+      if (j.publication && !validIdentity.test(j.publication[unit] ?? ""))
+        throw new Error("会话发布收据无效")
+    }
+    const units = new Set(group.units)
+    const withinUnits = (name: string): boolean => {
+      if (!safeRelative(name)) return false
+      for (let part = name; part !== "."; part = dirname(part)) if (units.has(part)) return true
+      return false
+    }
+    for (const file of group.snapshot.tree.files) {
+      if (
+        !withinUnits(file.name) ||
+        !validIdentity.test(file.id) ||
+        !/^[a-f0-9]{64}$/.test(file.hash)
+      ) {
+        throw new Error("会话迁移文件收据无效")
+      }
+    }
+    for (const dir of group.snapshot.tree.directories) {
+      if (!withinUnits(dir) || !validIdentity.test(group.snapshot.ids[dir]))
+        throw new Error("会话迁移目录收据无效")
+    }
+  }
+  return j
+}
+
+// Check each component before creating the next one. No recursive mkdir through a
+// removable volume that disappeared or a substituted directory junction.
+async function ensureParent(root: string, name: string) {
+  let path = root
+  await directoryIdentity(path)
+  for (const part of dirname(name).split(sep)) {
+    if (part === ".") continue
+    path = join(path, part)
+    await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error
+    })
+    await directoryIdentity(path)
+  }
+}
+
+async function identity(path: string) {
+  const st = await lstat(path, { bigint: true })
+  if (st.isDirectory()) return directoryIdentity(path)
+  if (!st.isFile()) throw new Error("会话迁移文件身份无效")
+  await directoryIdentity(dirname(path))
+  return [st.dev, st.ino].join(":")
+}
+
+function sameContents(a: TreeManifest, b: TreeManifest) {
+  return (
+    a.files.length === b.files.length &&
+    a.directories.length === b.directories.length &&
+    a.directories.every((name, i) => b.directories[i] === name) &&
+    a.files.every(
+      (file, i) =>
+        b.files[i].name === file.name &&
+        b.files[i].hash === file.hash &&
+        b.files[i].size === file.size
+    )
+  )
+}
+
+async function checkSource(primary: string, j: Journal, signal?: AbortSignal) {
+  const actual = await collect(primary, j.owners, true, signal, j.groups)
+  for (const [i, group] of (j.groups ?? []).entries()) {
+    const next = actual[i]
+    if (
+      !next ||
+      JSON.stringify(next.units) !== JSON.stringify(group.units) ||
+      !sameContents(group.snapshot.tree, next.snapshot.tree) ||
+      next.snapshot.tree.files.some(
+        (f, n) =>
+          f.id !== group.snapshot.tree.files[n].id ||
+          f.changed !== group.snapshot.tree.files[n].changed
+      ) ||
+      JSON.stringify(group.snapshot.ids) !== JSON.stringify(next.snapshot.ids)
+    ) {
+      throw new Error("维护期间源会话资料已变化，已保留源文件")
+    }
+  }
+}
+
+async function checkStage(primary: string, j: Journal) {
+  await assertRoot(primary, j.target, j.targetId)
+  if (!j.stageId || (await directoryIdentity(stagePath(j))) !== j.stageId)
+    throw new Error("会话暂存目录身份已变化")
+}
+
+async function copy(
+  primary: string,
+  j: Journal,
+  progress: (message: string) => void,
+  signal?: AbortSignal
+) {
+  const { assertThreadTransferOwnership } = await import("./owners")
+  await assertThreadTransferOwnership(primary, j.owners, j.target)
+  progress("正在核对所选会话的源文件")
+  const groups = await collect(primary, j.owners, true, signal, j.groups)
+  await checkTransferSpace(
+    primary,
+    j.target,
+    j.owners,
+    groups,
+    j.groups ? 0 : totals(groups, j.owners.length).bytes
+  )
+  await targetVacant(j.target, j.owners)
+  await assertRoot(primary, j.target, j.targetId)
+  if (!j.stageId) {
+    await createPrivateDataDirectory(stagePath(j)).catch(async (e: NodeJS.ErrnoException) => {
+      if (e.code !== "EEXIST" || (await readdir(stagePath(j))).length) throw e
+    })
+    j.stageId = await directoryIdentity(stagePath(j))
+    await save(primary, j)
+  }
+  await checkStage(primary, j)
+  const payload = payloadPath(j)
+  if (!(await exists(payload))) await mkdir(payload, { mode: 0o700 })
+  const payloadId = await directoryIdentity(payload)
+  if (j.payloadId && j.payloadId !== payloadId) throw new Error("会话暂存文件夹已变化")
+  if (!j.payloadId) {
+    j.payloadId = payloadId
+    await save(primary, j)
+  }
+  j.groups = groups
+  await save(primary, j)
+  const publication: Record<string, string> = Object.create(null)
+  for (const group of groups) {
+    for (const unit of group.units) await ensureParent(payload, unit)
+    await copyManifest(
+      group.source,
+      payload,
+      group.snapshot.tree,
+      signal,
+      (copied, reused, total) => progress(`正在复制所选会话文件 ${copied + reused}/${total}`)
+    )
+    const target = await snapshot(payload, group.units, true, undefined, signal)
+    for (const [name, dirId] of Object.entries(target.ids)) publication[name] = dirId
+    for (const file of target.tree.files) publication[file.name] = file.id
+    if (!sameContents(target.tree, group.snapshot.tree)) throw new Error("目标会话文件验证失败")
+  }
+  j.publication = publication
+  j.phase = "publishing"
+  await save(primary, j)
+}
+
+async function publish(primary: string, j: Journal, signal?: AbortSignal) {
+  await checkStage(primary, j)
+  for (const group of j.groups!) {
+    for (const unit of group.units) {
+      signal?.throwIfAborted()
+      const dest = join(j.target, unit),
+        staged = join(payloadPath(j), unit)
+      const expected = j.publication![unit]
+      await checkStage(primary, j)
+      await ensureParent(j.target, unit)
+      if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
+        throw new Error("会话暂存文件夹已变化")
+      if (await exists(dest)) {
+        if ((await identity(dest)) !== expected)
+          throw new Error("目标会话路径已有不同文件，已保留双方")
+      } else {
+        if ((await identity(staged)) !== expected) throw new Error("会话暂存文件不完整")
+        // File links are an atomic no-overwrite publication primitive on NTFS. Both
+        // names are inside the same volume and the temporary name is removed below.
+        await withWindowsSharingRetry(async () => {
+          await checkStage(primary, j)
+          if (
+            (await directoryIdentity(payloadPath(j))) !== j.payloadId ||
+            (await identity(staged)) !== expected ||
+            (await exists(dest))
+          )
+            throw new Error("发布会话路径已变化")
+          await directoryIdentity(dirname(dest))
+          if ((await lstat(staged)).isDirectory()) await rename(staged, dest)
+          else await link(staged, dest)
+        })
+      }
+      if (await exists(staged)) {
+        if ((await identity(staged)) !== expected) throw new Error("会话暂存文件已变化")
+        await unlink(staged)
+      }
+    }
+    const target = await snapshot(j.target, group.units, true, undefined, signal)
+    if (
+      Object.entries(target.ids).some(([name, id]) => j.publication![name] !== id) ||
+      target.tree.files.some((f) => j.publication![f.name] !== f.id)
+    )
+      throw new Error("发布的会话资料身份已变化")
+    await restoreReadOnlyFiles(
+      j.target,
+      group.snapshot.tree.files.filter((file) => file.readOnly).map((file) => file.name)
+    )
+    if (!sameContents(group.snapshot.tree, target.tree)) {
+      throw new Error("发布的会话文件校验失败")
+    }
+  }
+  const units = j.groups!.flatMap((g) => g.units).sort()
+  if (JSON.stringify(await unitsFor(j.target, j.owners)) !== JSON.stringify(units)) {
+    throw new Error("目标库出现未登记的会话数据")
+  }
+}
+
+// Leave externally changed files or newly added descendants intact. Directory removal
+// uses rmdir and can never follow or recursively delete an unverified subtree.
+async function releaseGroup(
+  primary: string,
+  root: string,
+  group: Group,
+  source: boolean,
+  j: Journal,
+  inspector: WindowsStorageInspection
+) {
+  const rootId = source ? j.owners.find((o) => o.source === root)!.rootId : j.targetId
+  async function assertLocation(name: string) {
+    await assertRoot(primary, root, rootId)
+    for (let dir = dirname(name); dir !== "."; dir = dirname(dir)) {
+      const id = await directoryIdentity(join(root, dir))
+      const expected = source ? group.snapshot.ids[dir] : j.publication?.[dir]
+      if (expected && expected !== id) throw new Error("待释放会话目录的身份已改变")
+    }
+  }
+  const verifyRoot = () => assertRoot(primary, root, rootId)
+  async function present(path: string) {
+    if (await exists(path)) return true
+    // An unmounted/replaced volume also makes every descendant look absent.
+    await verifyRoot()
+    return false
+  }
+  await verifyRoot()
+  for (const file of group.snapshot.tree.files) {
+    const path = join(root, file.name)
+    if (!(await present(path))) continue
+    await assertLocation(file.name)
+    const actual = await hashStableFile(root, file.name)
+    if (
+      actual.hash !== file.hash ||
+      (source
+        ? actual.changed !== file.changed || actual.id !== file.id
+        : actual.id !== j.publication?.[file.name])
+    )
+      continue
+    if (source) {
+      await assertRoot(primary, j.target, j.targetId)
+      if (!(await exists(join(j.target, file.name)))) {
+        // The active session may have legitimately removed its copy after commit.
+        // Preserve the source version in that case.
+        await assertRoot(primary, j.target, j.targetId)
+        continue
+      }
+      const target = await hashStableFile(j.target, file.name, undefined, true)
+      if (target.hash !== file.hash || target.id !== j.publication?.[file.name]) continue
+      if (await inspector.mustPreserve(path)) continue
+    }
+    await withWindowsSharingRetry(async () => {
+      await assertLocation(file.name)
+      const handle = await open(path, "r")
+      try {
+        const stat = await handle.stat({ bigint: true })
+        if (
+          [stat.dev, stat.ino].join(":") !== actual.id ||
+          String(stat.ctimeNs) !== actual.changed ||
+          (await identity(path)) !== actual.id
+        )
+          return
+        const readOnly = process.platform === "win32" && !(stat.mode & 0o200n)
+        if (readOnly && stat.nlink !== 1n) return
+        if (readOnly) await handle.chmod(0o600)
+        try {
+          await unlink(path)
+        } catch (error) {
+          if (readOnly) await handle.chmod(0o444)
+          throw error
+        }
+      } finally {
+        await handle.close()
+      }
+    })
+  }
+  for (const dir of [...group.snapshot.tree.directories].reverse()) {
+    const path = join(root, dir)
+    if (!(await present(path))) continue
+    await assertLocation(dir)
+    const id = await directoryIdentity(path)
+    if (
+      id !== (source ? group.snapshot.ids[dir] : j.publication?.[dir]) ||
+      (await inspector.mustPreserve(path))
+    )
+      continue
+    await rmdir(path).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== "ENOTEMPTY" && e.code !== "EEXIST") throw e
+    })
+  }
+  if (source) {
+    for (const unit of group.units) {
+      if (await present(join(root, unit)))
+        throw new Error("源位置还有未能验证的文件，请先检查并保全：" + join(root, unit))
+    }
+  }
+  await verifyRoot()
+}
+
+async function removeStage(primary: string, j: Journal) {
+  if (!j.stageId || !(await exists(stagePath(j)))) return
+  await checkStage(primary, j)
+  const payload = payloadPath(j)
+  const allowedDirectories = new Set([stagePath(j), payload])
+  const files = new Map(
+    (j.groups ?? []).flatMap((g) => g.snapshot.tree.files).map((f) => [join(payload, f.name), f])
+  )
+  for (const group of j.groups ?? []) {
+    for (const name of [
+      ...group.snapshot.tree.directories,
+      ...group.snapshot.tree.files.map((f) => dirname(f.name))
+    ]) {
+      for (let path = join(payload, name); path !== payload; path = dirname(path))
+        allowedDirectories.add(path)
+    }
+  }
+  const ancestry: { path: string; id: string }[] = []
+  async function assertAncestry() {
+    await checkStage(primary, j)
+    for (const parent of ancestry)
+      if ((await directoryIdentity(parent.path)) !== parent.id)
+        throw new Error("会话暂存子目录已变化")
+  }
+  async function remove(path: string) {
+    await assertAncestry()
+    const id = await directoryIdentity(path)
+    if (path === payloadPath(j) && j.payloadId && id !== j.payloadId)
+      throw new Error("会话暂存文件夹已变化")
+    ancestry.push({ path, id })
+    for (const dirent of await readdir(path, { withFileTypes: true })) {
+      const child = join(path, dirent.name)
+      if (dirent.isDirectory() && allowedDirectories.has(child)) await remove(child)
+      else if (dirent.isFile()) {
+        const entry = files.get(child)
+        const partial =
+          path === stagePath(j) &&
+          dirent.name.endsWith(".partial") &&
+          uuid.test(dirent.name.slice(0, -".partial".length))
+        if (!partial && !entry) continue
+        await assertAncestry()
+        const st = await lstat(child, { bigint: true })
+        if (!st.isFile() || st.nlink !== 1n) continue
+        if (entry) {
+          const verified = await hashStableFile(payload, entry.name, undefined, true)
+          if (
+            verified.hash !== entry.hash ||
+            (j.publication && verified.id !== j.publication[entry.name])
+          )
+            continue
+        }
+        await assertAncestry()
+        if ((await identity(child)) === [st.dev, st.ino].join(":")) await unlink(child)
+      }
+    }
+    await assertAncestry()
+    // Keep unrecognized additions untouched, even in this transaction's private directory.
+    await rmdir(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error
+    })
+    ancestry.pop()
+  }
+  await remove(stagePath(j))
+}
+
+export function runPendingThreadTransfer(
+  primary: string,
+  progress: (message: string) => void = () => {},
+  signal?: AbortSignal
+) {
+  return exclusive(primary, async () => {
+    if (!hasPendingThreadTransfer(primary)) return
+    const j = await readJournal(primary)
+    if (j.phase === "cancelling") return cancel(primary, j)
+    if (j.phase === "prepared") {
+      await assertRoot(primary, j.target, j.targetId)
+      signal?.throwIfAborted()
+      for (const { file, journal } of await deferredFor(primary, j.target)) {
+        await discardDestination(primary, journal)
+        await unlink(join(primary, file))
+      }
+      await copy(primary, j, progress, signal)
+    }
+    if (j.phase === "publishing") {
+      const locations = j.owners.map((owner) => threadStorageAssignedRoot(primary, owner.id))
+      if (!locations.every((root) => same(root, j.target))) {
+        if (!locations.every((root, i) => same(root, j.owners[i].source)))
+          throw new Error("所选会话存储位置已变化")
+        progress("正在核对并切换所选会话的数据位置")
+        await publish(primary, j, signal)
+        await checkSource(primary, j, signal)
+        const { assertThreadTransferOwnership } = await import("./owners")
+        await assertThreadTransferOwnership(primary, j.owners, j.target)
+        await assertRoot(primary, j.target, j.targetId)
+        signal?.throwIfAborted()
+        await setThreadStorageRoutes(
+          primary,
+          j.owners.map((o) => o.id),
+          j.target
+        )
+      }
+      j.phase = "committed"
+      await save(primary, j)
+    }
+    progress("正在核对并释放已迁移的源文件")
+    try {
+      await releaseCommitted(primary, j)
+    } catch {
+      // Authority has already switched atomically. A busy or disconnected disk
+      // only affects reclamation, so preserve its exact evidence for a later retry.
+      await rename(
+        join(primary, journalName),
+        join(primary, abandonedPrefix + j.transaction + ".json")
+      )
+      return
+    }
+    await unlink(join(primary, journalName))
+  })
+}
+
+async function releaseCommitted(primary: string, j: Journal) {
+  if (j.owners.some((owner) => !same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
+    // A later delete or move invalidates our right to delete. All originals may already
+    // have been archived manually. In that case there is no source reclamation left.
+    for (const group of j.groups!) {
+      const expected = j.owners.find((owner) => owner.source === group.source)!.rootId
+      await assertRoot(primary, group.source, expected)
+      for (const unit of group.units) {
+        if (await exists(join(group.source, unit)))
+          throw new Error("会话已移动或删除，旧文件保留在 " + join(group.source, unit))
+      }
+      await assertRoot(primary, group.source, expected)
+    }
+    await assertRoot(primary, j.target, j.targetId)
+    await removeStage(primary, j)
+    return
+  }
+  await assertRoot(primary, j.target, j.targetId)
+  const inspector = new WindowsStorageInspection()
+  let failed: unknown
+  try {
+    for (const group of j.groups!) {
+      try {
+        await releaseGroup(primary, group.source, group, true, j, inspector)
+      } catch (error) {
+        failed ??= error
+      }
+    }
+  } finally {
+    inspector.close()
+  }
+  await removeStage(primary, j)
+  await assertRoot(primary, j.target, j.targetId)
+  if (failed) throw failed
+}
+
+async function discardDestination(primary: string, j: Journal) {
+  if (!j.stageId) return
+  await assertRoot(primary, j.target, j.targetId)
+  if (await exists(stagePath(j))) await checkStage(primary, j)
+  // A receipt from an offline cancellation may be replayed much later. Recorded
+  // publication identities and current assignments protect replacement sessions.
+  if (j.owners.every((owner) => !same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
+    for (const group of j.groups ?? []) {
+      for (const unit of group.units) {
+        const dest = join(j.target, unit)
+        if (!(await exists(dest)) || (await identity(dest)) !== j.publication?.[unit]) continue
+        const tree = group.snapshot.tree
+        const subset: Group = {
+          ...group,
+          snapshot: {
+            ...group.snapshot,
+            tree: {
+              directories: tree.directories.filter((n) => n === unit || n.startsWith(unit + sep)),
+              files: tree.files.filter((f) => f.name === unit || f.name.startsWith(unit + sep)),
+              directoryTimes: {}
+            }
+          }
+        }
+        const inspector = new WindowsStorageInspection()
+        try {
+          await releaseGroup(primary, j.target, subset, false, j, inspector)
+        } finally {
+          inspector.close()
+        }
+      }
+    }
+  }
+  await removeStage(primary, j)
+}
+
+async function cancel(primary: string, j: Journal) {
+  if (
+    j.phase === "committed" ||
+    j.owners.some((o) => same(threadStorageAssignedRoot(primary, o.id), j.target))
+  )
+    throw new Error("会话已切换到目标库，请重试以完成清理")
+  j.phase = "cancelling"
+  await save(primary, j)
+  if (j.stageId) {
+    try {
+      await assertRoot(primary, j.target, j.targetId)
+    } catch {
+      // Restore access to the source while keeping an exact receipt. The next
+      // transfer to this same verified volume replays its private cleanup first.
+      await rename(
+        join(primary, journalName),
+        join(primary, abandonedPrefix + j.transaction + ".json")
+      )
+      return
+    }
+    await discardDestination(primary, j)
+  }
+  await unlink(join(primary, journalName))
+}
+
+export function cancelPendingThreadTransfer(primary: string) {
+  return exclusive(primary, async () => {
+    if (hasPendingThreadTransfer(primary)) await cancel(primary, await readJournal(primary))
+  })
+}

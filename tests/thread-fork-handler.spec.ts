@@ -9,7 +9,7 @@ import assert from "assert"
 import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "fs/promises"
 import { AIMessage, HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { tmpdir } from "os"
-import { join } from "path"
+import { dirname, join, relative } from "path"
 import type { Checkpoint, CheckpointMetadata, PendingWrite } from "@langchain/langgraph-checkpoint"
 import type { Message } from "../src/main/types.ts"
 import { WORKFLOW_NOTIFICATION_TURN_PROMPT } from "../src/shared/checkpoint-transcript.ts"
@@ -30,9 +30,15 @@ type IpcHandler = (_event: unknown, ...args: unknown[]) => unknown
 async function withTempHome(run: () => Promise<void>): Promise<void> {
   const previousHome = process.env.HOME
   const previousUserProfile = process.env.USERPROFILE
+  const previousControl = process.env.LOCALAPPDATA
+  const previousOverride = process.env.CMB_COWORK_AGENT_HOME
+  const previousSession = process.env.CMB_STORAGE_RECOVERY_SESSION
   const home = await mkdtemp(join(tmpdir(), "cmb-thread-fork-handler-"))
   process.env.HOME = home
   process.env.USERPROFILE = home
+  process.env.LOCALAPPDATA = join(home, "control")
+  delete process.env.CMB_COWORK_AGENT_HOME
+  delete process.env.CMB_STORAGE_RECOVERY_SESSION
   try {
     await run()
   } finally {
@@ -50,6 +56,14 @@ async function withTempHome(run: () => Promise<void>): Promise<void> {
     } catch {
       // Preserve the test's original failure.
     }
+    const { closeThreadStorageRegistry } = await import("../src/main/thread-storage/routes.ts")
+    closeThreadStorageRegistry()
+    if (previousControl === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = previousControl
+    if (previousOverride === undefined) delete process.env.CMB_COWORK_AGENT_HOME
+    else process.env.CMB_COWORK_AGENT_HOME = previousOverride
+    if (previousSession === undefined) delete process.env.CMB_STORAGE_RECOVERY_SESSION
+    else process.env.CMB_STORAGE_RECOVERY_SESSION = previousSession
     if (previousHome === undefined) delete process.env.HOME
     else process.env.HOME = previousHome
     if (previousUserProfile === undefined) delete process.env.USERPROFILE
@@ -1675,6 +1689,10 @@ async function testForkCopiesOnlyReferencedLargeToolResults(): Promise<void> {
   const sourceThreadId = "fork-large-result-source"
   const checkpointId = "fork-large-result-checkpoint"
   const workspace = await mkdtemp(join(tmpdir(), "cmb-fork-large-result-workspace-"))
+  const { getOpenworkDir } = await import("../src/main/storage.ts")
+  const { registerThreadLibrary, setDefaultThreadStorage } = await import("../src/main/thread-storage/routes.ts")
+  const primary = getOpenworkDir()
+  let library: string | undefined
   let targetThreadId: string | undefined
 
   await db.initializeDatabase()
@@ -1781,9 +1799,25 @@ async function testForkCopiesOnlyReferencedLargeToolResults(): Promise<void> {
     )
     await writeFile(join(sourceLargeResultsDirectory, "not-referenced"), "must not be copied")
 
+    if (process.platform === "win32") {
+      const { ensureStorageDataset } = await import("../src/main/storage-management/location.ts")
+      const { claimRunningMainDatabase } = await import("../src/main/db/native-sqlite-adapter.ts")
+      ensureStorageDataset(root => claimRunningMainDatabase(db.getDb(), root))
+      const parent = join(dirname(primary), "fork-library")
+      await mkdir(parent)
+      library = await registerThreadLibrary(primary, parent)
+      setDefaultThreadStorage(primary, library)
+    }
     const forked = await forkThread({ sourceThreadId, title: "Large result fork" })
     targetThreadId = forked.thread.thread_id
     const targetDataDirectory = await getProjectThreadDataDirectory(workspace, targetThreadId)
+    if (library) {
+      assert.equal(getThreadCheckpointPath(targetThreadId), join(library, "threads", targetThreadId + ".sqlite"))
+      await assert.rejects(access(join(primary, "threads", targetThreadId + ".sqlite")))
+      const projectDirectory = relative(library, targetDataDirectory)
+      assert(projectDirectory.startsWith("projects"), "forked files belong in the assigned library")
+      await assert.rejects(access(join(primary, projectDirectory)))
+    }
     const copiedResultPath = join(targetDataDirectory, "large_tool_results", "call-fork")
     const copiedHistoricalResultPath = join(targetDataDirectory, "large_tool_results", "call-old")
     const unreferencedResultPath = join(targetDataDirectory, "large_tool_results", "not-referenced")
@@ -1816,6 +1850,7 @@ async function testForkCopiesOnlyReferencedLargeToolResults(): Promise<void> {
       "historical legacy fork results must remain readable after the source data is removed"
     )
   } finally {
+    if (library) setDefaultThreadStorage(primary, primary)
     if (targetThreadId) {
       await closeCheckpointer(targetThreadId)
       db.deleteThread(targetThreadId)

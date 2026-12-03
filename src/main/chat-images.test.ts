@@ -41,6 +41,9 @@ import {
   unpinQueuedChatImages
 } from "./chat-images"
 import * as db from "./db"
+import * as routes from "./thread-storage/routes"
+import * as ownerProjection from "./thread-storage/owner-projection"
+import { imageDirectoryName } from "./thread-storage/image-scope"
 import { scanStorageTree } from "./storage-migration/filesystem"
 import { validateDataFiles } from "./storage-migration/validate"
 import { captureOrdinaryImageDraft } from "./workspace-chat-image"
@@ -86,6 +89,129 @@ afterAll(async () => {
 })
 
 describe("chat image input", () => {
+  it("reads retained images and routes new images and GC to the owning library", async () => {
+    const id = "selective-images"
+    db.createThread(id)
+    const source = await sharp({ create: { width: 1, height: 1, channels: 3, background: "red" } }).png().toBuffer()
+    const stage = (name: string) => stageChatImage(id, name, Uint8Array.from(source).buffer, { draftWorkspace: directory })
+    const ref = (await stage("old.png")).image!.id
+    const suffix = join("chat-images", imageDirectoryName(id, db.getThreadCore(id)!))
+    const external = join(directory, "image-library")
+    const old = join(directory, suffix)
+    const dest = join(external, suffix)
+    await nativeFs.mkdir(join(external, "chat-images"), { recursive: true })
+    await nativeFs.cp(old, dest, { recursive: true })
+    const route = vi.spyOn(routes, "threadStorageRoot").mockImplementation((base, owner) => owner === id ? external : base)
+    const assigned = vi.spyOn(routes, "threadStorageAssignedRoot").mockImplementation((base, owner) => owner === id ? external : base)
+    const online = vi.spyOn(routes, "threadStorageRoots").mockReturnValue([directory, external])
+    const validate = vi.spyOn(routes, "validateThreadStorageRoot").mockReturnValue(undefined)
+    try {
+      const next = (await stage("new.png")).image!.id
+      await expect(readChatImage(id, ref)).resolves.toHaveProperty("image_url.url")
+      await expect(nativeFs.stat(join(old, next + ".webp"))).rejects.toMatchObject({ code: "ENOENT" })
+      const orphan = randomUUID() + ".webp"
+      await Promise.all([old, dest].map(folder => nativeFs.writeFile(join(folder, orphan), "orphan")))
+      await sweepChatImageStorage()
+      await expect(nativeFs.stat(join(dest, orphan))).rejects.toMatchObject({ code: "ENOENT" })
+      await expect(nativeFs.readFile(join(old, orphan), "utf8")).resolves.toBe("orphan")
+      route.mockImplementation((base, owner) => {
+        if (owner === id) throw new Error("offline")
+        return base
+      })
+      online.mockReturnValue([directory])
+      await expect(stage("offline.png")).rejects.toThrow("offline")
+      await expect(readChatImage(id, ref)).rejects.toThrow("offline")
+      await sweepChatImageStorage()
+      route.mockImplementation((base, owner) => owner === id ? external : base)
+      await expect(readChatImage(id, next)).resolves.toHaveProperty("image_url.url")
+    } finally {
+      route.mockRestore()
+      assigned.mockRestore()
+      online.mockRestore()
+      validate.mockRestore()
+    }
+  })
+
+  it("sweeps two volumes with one compact projection and rechecks writes and volume identity before deletion", async () => {
+    const library = join(directory, "sweep-library")
+    const dbPath = state.path
+    const writer = db.getDb()
+    const id = randomUUID()
+    const future = randomUUID()
+    const created = Date.now()
+    const metadata = JSON.stringify({ cmb_thread_incarnation: randomUUID() })
+    const futureScope = imageDirectoryName(future, { created_at: created, metadata })
+    const futureDir = join(library, "chat-images", futureScope)
+    const orphanDir = join(directory, "chat-images", "c".repeat(64))
+    const pin = randomUUID()
+    const unavailable = join(library, "chat-images", "e".repeat(64))
+    const livePath = join(futureDir, pin + ".webp")
+    const orphanPath = join(orphanDir, "gc-test")
+    const unverifiedPath = join(unavailable, "on-replacement-volume")
+    for (const folder of [futureDir, orphanDir, unavailable]) await nativeFs.mkdir(folder, { recursive: true })
+    for (const file of [livePath, orphanPath, unverifiedPath]) await nativeFs.writeFile(file, "retained")
+    db.createThread(id, { llmFileHistory: { entry: "x".repeat(8 * 1024 * 1024) } })
+    const read = ownerProjection.readOwnerRows
+    const projection = vi.spyOn(ownerProjection, "readOwnerRows")
+    const query = vi.spyOn(writer, "exec")
+    const online = vi.spyOn(routes, "threadStorageRoots").mockReturnValue([directory, library])
+    const assigned = vi.spyOn(routes, "threadStorageAssignedRoot").mockImplementation((primary, thread) =>
+      thread === future ? library : primary)
+    const validate = vi.spyOn(routes, "validateThreadStorageRoot").mockReturnValue(undefined)
+    try {
+      // The new row adopts its already-existing directory while the first worker's
+      // snapshot is in flight. It must not be removed as an unknown folder.
+      let projectedBytes = 0
+      projection.mockImplementationOnce(async (path, options) => {
+        const rows = await read(path, options)
+        projectedBytes = Buffer.byteLength(JSON.stringify(rows))
+        writer.run("INSERT INTO threads(thread_id,created_at,updated_at,metadata,status) VALUES(?,?,?,?,'idle')",
+          [future, created, created, metadata])
+        writer.run("INSERT INTO chat_image_input_owners VALUES(?,?,?,?)", [future, "", pin, directory])
+        return rows
+      })
+      await sweepChatImageStorage()
+      expect(projection).toHaveBeenCalledTimes(1)
+      expect(projection).toHaveBeenCalledWith(dbPath, { includeTitle: false })
+      expect(projectedBytes).toBeLessThan(16 * 1024)
+      expect(query.mock.calls.some(([sql]) => /created_at,\s*metadata\s+FROM threads/i.test(sql))).toBe(false)
+      expect(await nativeFs.readFile(livePath, "utf8")).toBe("retained")
+      expect(await nativeFs.readFile(orphanPath, "utf8")).toBe("retained")
+
+      validate.mockImplementation(() => { throw new Error("volume replaced") })
+      await expect(sweepChatImageStorage()).rejects.toThrow("volume replaced")
+      expect(await nativeFs.readFile(unverifiedPath, "utf8")).toBe("retained")
+      // The library token still matches if the chat-images subdirectory itself is
+      // replaced. Never remove a same-named folder from the replacement.
+      const imageRoot = join(library, "chat-images")
+      const original = join(library, "captured-image-root")
+      projection.mockImplementationOnce(async (path, options) => {
+        const rows = await read(path, options)
+        await nativeFs.rename(imageRoot, original)
+        for (const folder of [unavailable, futureDir]) await nativeFs.mkdir(folder, { recursive: true })
+        await nativeFs.writeFile(unverifiedPath, "other folder")
+        return rows
+      })
+      validate.mockReturnValue(undefined)
+      await expect(sweepChatImageStorage()).rejects.toThrow("图片目录已改变")
+      expect(await nativeFs.readFile(unverifiedPath, "utf8")).toBe("other folder")
+      await nativeFs.rm(imageRoot, { recursive: true })
+      await nativeFs.rename(original, imageRoot)
+      await sweepChatImageStorage()
+      expect(await nativeFs.readFile(livePath, "utf8")).toBe("retained")
+      await expect(nativeFs.stat(orphanPath)).rejects.toMatchObject({ code: "ENOENT" })
+      await expect(nativeFs.stat(unverifiedPath)).rejects.toMatchObject({ code: "ENOENT" })
+    } finally {
+      validate.mockRestore()
+      assigned.mockRestore()
+      online.mockRestore()
+      query.mockRestore()
+      projection.mockRestore()
+      db.deleteThread(id)
+      db.deleteThread(future)
+    }
+  }, 60_000)
+
   it.skipIf(process.platform !== "win32")(
     "drains a renderer outbox against the moved SQLite receipt and image pin exactly once",
     async () => {

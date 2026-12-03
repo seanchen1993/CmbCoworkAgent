@@ -466,6 +466,7 @@ export interface LocalSandboxOptions {
    * not participate in user tool approval or Hook lifecycles.
    */
   internalArtifactRoots?: string[]
+  threadArchive?: { root: string; assertAvailable(): void; readAlias(filePath: string): string }
   /** Records successful agent-owned file mutations for post-run automation. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   turnFileObserver?: TurnFileObserver
@@ -842,6 +843,7 @@ export class LocalSandbox
   /** Thread-scoped directory containing host-issued editable workflow scripts. */
   private readonly _workflowScriptsDir?: string
   /** Canonical app-owned roots accepted by the internal artifact writer. */
+  private readonly threadArchive?: LocalSandboxOptions["threadArchive"]
   private readonly _internalArtifactRoots: readonly string[]
   /** App-owned persistent cache root granted as a Codex writable root per workspace. */
   private readonly _sandboxCacheRoot: string
@@ -2192,6 +2194,7 @@ export class LocalSandbox
     this._workflowScriptsDir = options.workflowScriptsDir
       ? path.resolve(options.workflowScriptsDir)
       : undefined
+    this.threadArchive = options.threadArchive
     this._internalArtifactRoots = (options.internalArtifactRoots ?? [this._largeToolResultsDir])
       .map((root) => path.resolve(root))
       .filter((root, index, roots) => roots.indexOf(root) === index)
@@ -3369,7 +3372,14 @@ export class LocalSandbox
         console.log("[LocalSandbox] Redirecting path:", key, "→", redirected)
         key = redirected
       }
-      return original(key)
+      const resolved = original(key)
+      if (this.threadArchive) {
+        const suffix = path.relative(this.threadArchive.root, resolved)
+        if (suffix !== ".." && !suffix.startsWith(".." + path.sep) && !path.isAbsolute(suffix)) {
+          this.threadArchive.assertAvailable()
+        }
+      }
+      return resolved
     }
   }
 
@@ -4337,6 +4347,7 @@ export class LocalSandbox
     limit = READ_FILE_DEFAULT_LIMIT,
     options: LocalSandboxReadFileOptions = {}
   ): Promise<string> {
+    filePath = this.threadArchive?.readAlias(filePath) ?? filePath
     const abortSignal = this.hookCancellationSignal
     abortSignal?.throwIfAborted()
     if (this.isHiddenSkillPath(filePath)) {
@@ -4361,6 +4372,7 @@ export class LocalSandbox
         preResult?.updatedInput,
         filePath
       )
+      effectiveFilePath = this.threadArchive?.readAlias(effectiveFilePath) ?? effectiveFilePath
       effectiveOffset =
         typeof updatedArgs.offset === "number" && Number.isFinite(updatedArgs.offset)
           ? updatedArgs.offset

@@ -42,3 +42,8 @@ export function migratedMainTransaction(path: string): string | undefined {
   }
   return undefined
 }
+
+export function refreshWindowsStorageLocation(): StorageLocation {
+  cached = undefined
+  return windowsStorageLocation()
+}

@@ -1,9 +1,12 @@
 import { randomUUID } from "crypto"
-import { realpathSync } from "fs"
-import { cp, mkdir, realpath, rename, rm, stat, unlink, writeFile } from "fs/promises"
+import { lstatSync, realpathSync } from "fs"
+import { cp, lstat, mkdir, realpath, rename, rm, stat, unlink, writeFile } from "fs/promises"
 import { homedir } from "os"
-import { basename, dirname, join, resolve } from "path"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "path"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
+import { relocateManagedStoragePath, type ManagedStorageMove } from "../../shared/managed-storage-path"
+import { activeManagedStorageMoves } from "../storage-migration/managed-paths"
+import { threadStorageRoot, threadStorageRootAsync } from "../thread-storage/routes"
 import { mayUseLegacyDataRoot } from "../storage-management/runtime-location"
 import {
   openStableFileHandle,
@@ -114,6 +117,59 @@ export function canonicalizeWorkspacePathSync(workspacePath: string): string {
   }
 }
 
+/** Only consider previous workspace names proven by committed whole-root moves. */
+export function workspaceHistoryKeys(workspace: string, moves: readonly ManagedStorageMove[]): string[] {
+  const keys = new Set([sanitizeHistoryPathComponent(workspace)])
+  for (const move of moves) {
+    const suffix = relative(move.target, workspace)
+    if (!suffix || isAbsolute(suffix) || suffix.startsWith("..") || resolve(move.target, suffix) !== resolve(workspace)) continue
+    const spellings = [join(move.source, suffix)]
+    if (move.legacyRequirementsPromoted) spellings.push(join(move.source, "designworkbench", suffix))
+    for (const old of spellings) {
+      if (relative(relocateManagedStoragePath(old, [move]), workspace) === "") {
+        keys.add(sanitizeHistoryPathComponent(old.normalize("NFC")))
+      }
+    }
+  }
+  return [...keys]
+}
+
+function projectDirectoryCandidates(root: string, workspace: string, id: string): string[] {
+  return workspaceHistoryKeys(workspace, activeManagedStorageMoves()).map(key =>
+    join(root, "projects", key, sanitizeHistoryPathComponent(id)))
+}
+
+function existingProjectBucket(path: string, info: { isDirectory(): boolean; isSymbolicLink(): boolean } | undefined) {
+  if (!info) return false
+  if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("会话项目目录身份异常：" + path)
+  return true
+}
+
+function selectProjectBucket(paths: string[], present: boolean[]): string {
+  const existing = paths.filter((_, i) => present[i])
+  if (existing.length > 1) throw new Error("多个目录含有同一会话的工作区数据，请核对来源：" + existing.join("、"))
+  return existing[0] ?? paths[0]
+}
+
+function projectDirectorySync(root: string, workspace: string, id: string): string {
+  const paths = projectDirectoryCandidates(root, workspace, id)
+  if (paths.length === 1) return paths[0]
+  return selectProjectBucket(paths, paths.map(p => existingProjectBucket(p, lstatSync(p, { throwIfNoEntry: false }))))
+}
+
+async function projectDirectory(root: string, workspace: string, id: string): Promise<string> {
+  const paths = projectDirectoryCandidates(root, workspace, id)
+  if (paths.length === 1) return paths[0]
+  const present = await Promise.all(paths.map(async p => {
+    try { return existingProjectBucket(p, await lstat(p)) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+      throw error
+    }
+  }))
+  return selectProjectBucket(paths, present)
+}
+
 /**
  * Resolve one app-managed project/thread directory from an already-resolved
  * CmbCowork data root (normally `~/.cmbcoworkagent`). Keeping this small sync
@@ -129,12 +185,7 @@ export function getProjectThreadDataDirectorySync(
     throw new Error("Thread ID is required to resolve app-managed thread data.")
   }
   const canonicalWorkspacePath = canonicalizeWorkspacePathSync(workspacePath)
-  return join(
-    appDataRoot,
-    "projects",
-    sanitizeHistoryPathComponent(canonicalWorkspacePath),
-    sanitizeHistoryPathComponent(threadId)
-  )
+  return projectDirectorySync(threadStorageRoot(appDataRoot, threadId), canonicalWorkspacePath, threadId)
 }
 
 /**
@@ -158,8 +209,10 @@ export function getProjectThreadDataDirectoryReadCandidatesSync(
     sanitizeHistoryPathComponent(canonicalWorkspacePath),
     sanitizeHistoryPathComponent(threadId)
   )
-  const primary = join(getCmbCoworkAgentDataRoot(), suffix)
-  if (!mayUseLegacyDataRoot()) return [primary]
+  const appRoot = getCmbCoworkAgentDataRoot()
+  const assigned = threadStorageRoot(appRoot, threadId)
+  const primary = projectDirectorySync(assigned, canonicalWorkspacePath, threadId)
+  if (!pathsEqual(assigned, appRoot) || !mayUseLegacyDataRoot()) return [primary]
   const legacyDefault = join(homedir(), ".cmbcoworkagent", suffix)
   return dedupePathsByRealLocationSync([primary, legacyDefault])
 }
@@ -181,8 +234,10 @@ export async function getProjectThreadDataDirectoryReadCandidates(
     sanitizeHistoryPathComponent(canonicalWorkspacePath),
     sanitizeHistoryPathComponent(threadId)
   )
-  const primary = join(getCmbCoworkAgentDataRoot(), suffix)
-  if (!mayUseLegacyDataRoot()) return [primary]
+  const appRoot = getCmbCoworkAgentDataRoot()
+  const assigned = await threadStorageRootAsync(appRoot, threadId)
+  const primary = await projectDirectory(assigned, canonicalWorkspacePath, threadId)
+  if (!pathsEqual(assigned, appRoot) || !mayUseLegacyDataRoot()) return [primary]
   return dedupePathsByRealLocation([
     primary,
     join(homedir(), ".cmbcoworkagent", suffix)
@@ -616,15 +671,15 @@ export async function getProjectThreadDataDirectory(
   const canonicalWorkspacePath = await canonicalizeWorkspacePath(workspacePath)
   const appDataRoot =
     userHome === undefined ? getCmbCoworkAgentDataRoot() : join(userHome, ".cmbcoworkagent")
-  const targetDirectory = join(
-    appDataRoot,
-    "projects",
-    sanitizeHistoryPathComponent(canonicalWorkspacePath),
-    sanitizeHistoryPathComponent(threadId)
-  )
+  const assigned = userHome === undefined ? await threadStorageRootAsync(appDataRoot, threadId) : appDataRoot
+  const targetDirectory = userHome === undefined
+    ? await projectDirectory(assigned, canonicalWorkspacePath, threadId)
+    : join(assigned, "projects", sanitizeHistoryPathComponent(canonicalWorkspacePath), sanitizeHistoryPathComponent(threadId))
   // An explicit userHome is a deterministic/testable path request, not a
   // portable-root migration. The default root also needs no compatibility work.
-  if (userHome !== undefined || !mayUseLegacyDataRoot()) return targetDirectory
+  if (userHome !== undefined || !pathsEqual(assigned, appDataRoot) || !mayUseLegacyDataRoot()) {
+    return targetDirectory
+  }
 
   const legacyDirectory = join(
     homedir(),

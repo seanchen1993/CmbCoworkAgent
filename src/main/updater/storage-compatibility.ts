@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"
 import { extname, join } from "node:path"
 import { promisify } from "node:util"
 import { assertOutsideInstallation } from "../storage-management/installation-paths"
-import { requiresStorageLocationProtocol, updateProtectedStorageRoots } from "../storage-management/location"
+import { protectedThreadLibraryRoots, registeredThreadLibraryDataset, requiresStorageLocationProtocol, updateProtectedStorageRoots } from "../storage-management/location"
 
 const run = promisify(execFile)
 
@@ -51,6 +51,10 @@ try {
   $package = $json.DeserializeObject([Text.Encoding]::UTF8.GetString($bytes))
   if ($package['name'] -ne 'cmbdevclaw' -or $package['cmbStorageLocationVersion'] -isnot [int] -or
       $package['cmbStorageLocationVersion'] -ne 1) { throw 'Unsupported storage locator version' }
+  if ($env:CMB_REQUIRE_THREAD_LIBRARIES -eq '1' -and
+      ($package['cmbThreadStorageVersion'] -isnot [int] -or $package['cmbThreadStorageVersion'] -ne 1)) {
+    throw 'Unsupported thread library version'
+  }
 } finally {
   if ($reader) { $reader.Dispose() }
   if ($zip) { $zip.Dispose() }
@@ -67,7 +71,7 @@ export async function assertLocatorCompatiblePackage(path: string, full = false)
   try {
     await run(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand",
       Buffer.from(inspect, "utf16le").toString("base64")], {
-      env: { ...process.env, CMB_UPDATE_INSPECT_FILE: path, CMB_UPDATE_INSPECT_FORMAT: full ? "zip" : "asar" },
+      env: { ...process.env, CMB_REQUIRE_THREAD_LIBRARIES: registeredThreadLibraryDataset() ? "1" : "0", CMB_UPDATE_INSPECT_FILE: path, CMB_UPDATE_INSPECT_FORMAT: full ? "zip" : "asar" },
       windowsHide: true, timeout: 120_000
     })
   } catch {
@@ -77,14 +81,20 @@ export async function assertLocatorCompatiblePackage(path: string, full = false)
 
 export function assertInstallationSwapSafe(exe: string): void {
   if (process.platform === "win32") {
-    for (const root of updateProtectedStorageRoots()) assertOutsideInstallation(root, exe)
+    const dataset = registeredThreadLibraryDataset()
+    const roots = updateProtectedStorageRoots()
+    if (dataset) roots.push(dataset.root, dataset.control, ...protectedThreadLibraryRoots(dataset.id, dataset.control))
+    for (const root of roots) assertOutsideInstallation(root, exe)
   }
 }
 
 export async function assertUpdateTarget(path: string, full = false): Promise<void> {
   if (process.platform !== "win32") return
   const { hasPendingStorageMigration } = await import("../storage-migration")
-  if (hasPendingStorageMigration()) throw new Error("请先完成或撤回数据迁移，再安装或回滚更新")
+  const dataset = registeredThreadLibraryDataset()
+  const selective = dataset ? await import("../thread-storage/transfer") : undefined
+  const pending = () => hasPendingStorageMigration() || (dataset && selective?.hasPendingThreadTransfer(dataset.root))
+  if (pending()) throw new Error("请先完成或撤回数据迁移，再安装或回滚更新")
   if (requiresStorageLocationProtocol()) await assertLocatorCompatiblePackage(path, full)
-  if (hasPendingStorageMigration()) throw new Error("数据迁移已开始，请稍后重试更新")
+  if (pending()) throw new Error("数据迁移已开始，请稍后重试更新")
 }

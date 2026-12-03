@@ -95,7 +95,7 @@ export class ThreadMessageHydrationClient {
   constructor(
     private readonly workerFactory: HydrationWorkerFactory = createBundledWorker,
     private readonly databasePath: () => string = getDbPath,
-    private readonly checkpointDirectory?: () => string
+    private readonly checkpointDirectory?: (threadId: string) => string
   ) {}
 
   private handleResponse = (response: ThreadMessageHydrationWorkerResponse): void => {
@@ -217,6 +217,7 @@ export class ThreadMessageHydrationClient {
         "Thread message hydration request capacity exceeded"
       )
     }
+    const checkpointDirectory = this.checkpointDirectory?.(threadId)
     const residentMessageIds = new Set<string>()
     let residentBytes = 96 * 1024
     if (options.targetMessageId && Array.isArray(options.residentMessageIds)) {
@@ -271,7 +272,7 @@ export class ThreadMessageHydrationClient {
             type: "read-page",
             requestId,
             databasePath: this.databasePath(),
-            checkpointDirectory: this.checkpointDirectory?.(),
+            checkpointDirectory,
             threadId,
             options: {
               beforeOrdinal: options.beforeOrdinal,

@@ -1,3 +1,5 @@
+import { dirname } from "node:path"
+import { reserveNewThreadStorage, threadStorageRoot } from "../thread-storage/routes"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
 import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
@@ -6497,7 +6499,7 @@ export function getThread(threadId: string): ThreadRow | null {
 export function createThread(
   threadId: string,
   metadata?: Record<string, unknown>,
-  options?: { newDurableTranscript?: boolean; inheritWorkspaceProject?: boolean; newWorkspaceProject?: ChatProject }
+  options?: { newDurableTranscript?: boolean; inheritWorkspaceProject?: boolean; newWorkspaceProject?: ChatProject; storageAlreadyReserved?: boolean }
 ): ThreadRow {
   const database = getDb()
   const now = Date.now()
@@ -6512,6 +6514,10 @@ export function createThread(
   if (mode === "chat") storedMetadata.chatProject = project
   const title = (storedMetadata.title as string) || null
   const serializedMetadata = JSON.stringify(storedMetadata)
+
+  const primary = dirname(getDbPath())
+  if (options?.storageAlreadyReserved) threadStorageRoot(primary, threadId)
+  else reserveNewThreadStorage(primary, threadId, () => Boolean(getThreadCore(threadId)))
 
   const insertThread = () => database.run(
     `INSERT INTO threads (thread_id, created_at, updated_at, metadata, status, title)

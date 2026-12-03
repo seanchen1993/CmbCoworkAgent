@@ -1,3 +1,4 @@
+import { openSqliteFile } from "../db/sqlite-file"
 import { randomUUID } from "node:crypto"
 import {
   closeSync,
@@ -25,6 +26,7 @@ import { assertOutsideRetainedCopies } from "./retained-roots"
 export const DATASET_MARKER = ".cmb-storage-dataset-v1.json"
 
 export interface StorageLocation {
+  threadRegistryId?: string
   managedMoves?: ManagedStorageMove[]
   initialMainEnrolled?: true | "existing"
   root: string
@@ -37,7 +39,8 @@ export interface StorageLocation {
 
 interface LocationRecord {
   initialMainEnrolled?: true | "existing"
-  version: 1
+  version: 1 | 2
+  threadRegistryId?: string
   datasetId: string
   generation: number
   root: string
@@ -126,7 +129,8 @@ function parseRecord(raw: string): LocationRecord {
   const row = JSON.parse(raw)
   if (
     !row ||
-    row.version !== 1 ||
+    ![1, 2].includes(row.version) ||
+    (row.version === 2 ? !identifier.test(row.threadRegistryId ?? "") : row.threadRegistryId !== undefined) ||
     !validRoot(row.root) ||
     !identifier.test(row.datasetId) ||
     !Number.isSafeInteger(row.generation) ||
@@ -149,8 +153,8 @@ function parseRecord(raw: string): LocationRecord {
   return row as LocationRecord
 }
 
-function readRecord(): LocationRecord | undefined {
-  const path = locatorPath()
+function readRecord(control = getStorageControlDir()): LocationRecord | undefined {
+  const path = join(control, "location.json")
   const raw = optionalFile(path)
   if (raw !== undefined) {
     const record = parseRecord(raw)
@@ -158,6 +162,7 @@ function readRecord(): LocationRecord | undefined {
     if (witness !== undefined) {
       const acknowledged = parseRecord(witness)
       if (
+        record.threadRegistryId !== acknowledged.threadRegistryId ||
         record.generation !== acknowledged.generation ||
         record.datasetId !== acknowledged.datasetId ||
         record.lastTransactionId !== acknowledged.lastTransactionId ||
@@ -176,7 +181,7 @@ function readRecord(): LocationRecord | undefined {
   if (
     optionalFile(`${path}.previous`) !== undefined ||
     optionalFile(`${path}.authority`) !== undefined ||
-    optionalFile(join(getStorageControlDir(), "migration.json")) !== undefined
+    optionalFile(join(control, "migration.json")) !== undefined
   )
     throw new Error("缺少当前存储定位记录，请恢复该记录。")
   return undefined
@@ -302,6 +307,37 @@ export function assertMigratedMainDatabase(root: string): void {
   throw new Error("已迁移数据集缺少可用的主数据库及恢复候选。请从备份恢复后重试。")
 }
 
+export function protectedThreadLibraryRoots(id: string, control = getStorageControlDir()): string[] {
+  const db = openSqliteFile(join(control, "thread-libraries.sqlite"), { readOnly: true })
+  try {
+    if (db.prepare("SELECT id FROM settings").get()?.id !== id) throw new Error("会话登记库身份不符")
+    return db.prepare("SELECT root FROM libraries").all().map(row => String(row.root))
+  } finally { db.close() }
+}
+
+function assertOutsideThreadLibraries(path: string, record?: LocationRecord, control?: string): void {
+  // Check both the literal path (including detached registered drives) and aliases.
+  let current = resolve(path)
+  const rest: string[] = []
+  while (true) {
+    try { current = resolve(realpathSync.native(current), ...rest); break }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      const parent = dirname(current)
+      if (parent === current) { current = resolve(path); break }
+      rest.unshift(relative(parent,current)); current = parent
+    }
+  }
+  if (record?.threadRegistryId && protectedThreadLibraryRoots(record.threadRegistryId, control)
+      .some(lib => [path,current].some(p => isWithin(lib,p) || isWithin(p,lib))))
+    throw new Error("业务数据目录不能与已登记的会话库重叠")
+  for (let directory = current; ; directory = dirname(directory)) {
+    if (optionalFile(join(directory, ".cmb-thread-library.json")) !== undefined)
+      throw new Error("会话库不能用作业务数据目录")
+    if (dirname(directory) === directory) break
+  }
+}
+
 /** Uncached for startup, recovery and control-plane reads. */
 export function getStorageLocation(): StorageLocation {
   const session = process.env.CMB_STORAGE_RECOVERY_SESSION
@@ -310,6 +346,9 @@ export function getStorageLocation(): StorageLocation {
     if (!identifier.test(session) || !root || !validRoot(root)) {
       throw new Error("独立会话位置无效。")
     }
+    const sharedControl = join(dirname(getStorageControlDir()), "storage")
+    const authority = optionalFile(join(sharedControl,"location.json.authority"))
+    assertOutsideThreadLibraries(root, authority ? parseRecord(authority) : undefined, sharedControl)
     const proof = JSON.parse(optionalFile(join(root, ".cmb-independent-session")) ?? "null")
     if (
       proof?.id !== session ||
@@ -324,12 +363,14 @@ export function getStorageLocation(): StorageLocation {
   const record = readRecord()
   const configured = process.env.CMB_COWORK_AGENT_HOME?.trim()
   const root = configured ? resolve(configured) : (record?.root ?? getDefaultStorageRoot())
+  if (configured) assertOutsideThreadLibraries(root, record)
   if (record && equalStoragePaths(record.root, root)) {
     validateActive(record)
     return {
       root,
       source: configured ? "environment" : "selection",
       datasetId: record.datasetId,
+      threadRegistryId: record.threadRegistryId,
       initialMainEnrolled: record.initialMainEnrolled,
       lastTransactionId: record.lastTransactionId,
       generation: record.generation,
@@ -378,8 +419,14 @@ export function requiresStorageLocationProtocol(): boolean {
   if (process.env.CMB_STORAGE_RECOVERY_SESSION) return true
   const record = readRecord()
   return (
-    !!record && (record.generation > 1 || !equalStoragePaths(record.root, getDefaultStorageRoot()))
+    !!record && (Boolean(record.threadRegistryId) || record.generation > 1 || !equalStoragePaths(record.root, getDefaultStorageRoot()))
   )
+}
+
+export function registeredThreadLibraryDataset() {
+  const control = process.env.CMB_STORAGE_RECOVERY_SESSION ? join(dirname(getStorageControlDir()), "storage") : getStorageControlDir()
+  const record = readRecord(control)
+  return record?.threadRegistryId ? { root: record.root, id: record.threadRegistryId, control } : undefined
 }
 
 type RecoveryJournal = {
@@ -400,11 +447,12 @@ function recoveryEvidence(): LocationRecord {
   if (raw) {
     let version: unknown
     try {
-      version = JSON.parse(raw)?.version
+      const pointer = JSON.parse(raw)
+      version = pointer?.version === 2 && !identifier.test(pointer.threadRegistryId ?? "") ? Infinity : pointer?.version
     } catch {
       /* Truncated pointer. */
     }
-    if (typeof version === "number" && version !== 1)
+    if (typeof version === "number" && version !== 1 && version !== 2)
       throw new Error("请使用支持该存储版本的应用。")
   }
   const exact = optionalFile(path + ".authority")
@@ -554,6 +602,7 @@ export function validateIndependentRoot(directory: string): void {
   } catch {
     /* A fully independent empty dataset remains possible. */
   }
+  assertOutsideThreadLibraries(directory, record)
   const protectedRoots = [
     getDefaultStorageRoot(),
     ...(record ? [record.root, ...record.retiredRoots] : [])
@@ -562,7 +611,8 @@ export function validateIndependentRoot(directory: string): void {
     throw new Error("请在已登记数据集之外选择独立位置。")
   }
   for (let parent = dirname(directory); ; parent = dirname(parent)) {
-    if (optionalFile(join(parent, DATASET_MARKER)) !== undefined) {
+    if (optionalFile(join(parent, DATASET_MARKER)) !== undefined ||
+        optionalFile(join(parent, ".cmb-thread-library.json")) !== undefined) {
       throw new Error("请在已登记数据集之外选择独立位置。")
     }
     if (dirname(parent) === parent) break
@@ -586,6 +636,7 @@ function registerDataRoot(
   claimedId?: string
 ): LocationRecord {
   assertSeparateFromStorageControl(root)
+  assertOutsideThreadLibraries(root)
   const rootIdentity = directoryIdentity(root)
   const previousMarker = readMarker(root)
   if (claimedId && previousMarker && previousMarker !== claimedId)
@@ -713,4 +764,17 @@ function retireDataRoot(
     promoted || record.promotedLegacyRequirementRoots?.includes(path)
   )
   return { retiredRoots, promotedLegacyRequirementRoots: promotedRoots }
+}
+
+
+// Publish only after the registry is durable. Older clients reject the v2 pointer before
+// opening the primary database. Recovery uses the same authority witness as whole-root moves.
+export function enableThreadStorageProtocol(root: string, registryId: string): void {
+  const record = readRecord()
+  if (!record || !equalStoragePaths(root, record.root) || !identifier.test(registryId))
+    throw new Error("会话库与当前数据集不一致")
+  validateActive(record)
+  if (record.threadRegistryId === registryId) return
+  if (record.threadRegistryId) throw new Error("会话库登记身份已改变")
+  storeRecord({ ...record, version: 2, threadRegistryId: registryId }, record)
 }

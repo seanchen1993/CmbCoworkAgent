@@ -44,7 +44,8 @@ const state = vi.hoisted(() => ({
   lastTransactionId: undefined as string | undefined,
   flushHook: undefined as undefined | (() => Promise<void>)
 }))
-vi.mock("../storage-management/location", () => ({
+vi.mock("../storage-management/location", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../storage-management/location")>(),
   ensureStorageDataset: () => ({
     root: state.active,
     datasetId: "data-set",

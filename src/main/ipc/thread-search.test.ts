@@ -17,7 +17,7 @@ import { closeThreadSearchWorker, registerThreadSearchHandlers } from "./thread-
 
 const workers = vi.hoisted(() => [] as EventEmitter[])
 const results = vi.hoisted(() => [] as ThreadSearchResult[])
-vi.mock("../storage", () => ({ getDbPath: () => "unused", getThreadCheckpointDir: () => "unused" }))
+vi.mock("../storage", () => ({ getDbPath: () => "unused" }))
 vi.mock("../db", () => ({ getDb: vi.fn(), getThreadRowLifetime: vi.fn(() => "original") }))
 vi.mock("../thread-metadata-hydration/client", () => ({
   readThreadSearchHydrationInWorker: vi.fn(async () => ({ thread_id: "saved", metadata: {} }))

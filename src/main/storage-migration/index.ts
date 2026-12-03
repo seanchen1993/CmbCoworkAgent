@@ -1,3 +1,4 @@
+import { assertWholeMoveWithThreadLibraries } from "../thread-storage/routes"
 import { activeMainProof } from "../storage-management/main-database-proof"
 import { renameWithSharingRetry } from "./staged-file-rename"
 import { restoreCopyLayout } from "./restore-copy-layout"
@@ -191,6 +192,7 @@ export function assertMigrationTargetPlacement(source: string, target: string): 
   const location = getStorageLocation()
   if (relative(location.root, target)) assertOutsideInstallation(target)
   assertSeparateStorageRoots(source, target, getStorageControlDir())
+  if (location.threadRegistryId) assertWholeMoveWithThreadLibraries(source, target)
   const retired = location.managedMoves?.map((move) => move.source) ?? []
   assertOutsideRetainedCopies(target, retired)
 }
@@ -206,6 +208,11 @@ export async function prepareStorageMigration(
     const parent = await validateLocalStorageParent(targetParent)
     const target = join(parent, "CmbCoworkAgentData")
     assertMigrationTargetPlacement(source, target)
+    if (getStorageLocation().threadRegistryId) {
+      const { listAbandonedThreadTransfers, hasPendingThreadTransfer } = await import("../thread-storage/transfer")
+      if (hasPendingThreadTransfer(source) || (await listAbandonedThreadTransfers(source)).length)
+        throw new Error("请先完成或撤回会话迁移，并清理已撤回的临时副本")
+    }
     if (await exists(target)) throw new Error("目标专用目录已存在，请选择其他父目录")
     const old = readJournal()
     if (old?.phase === "cancelled") await removeCancelledManifest(old)

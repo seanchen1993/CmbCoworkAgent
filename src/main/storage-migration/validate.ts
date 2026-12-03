@@ -1,3 +1,5 @@
+import { activeMainProof } from "../storage-management/main-database-proof"
+import { getStorageLocation } from "../storage-management/location"
 import { storageRootReference } from "../storage-management/root-reference"
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
@@ -6,7 +8,9 @@ import { basename, dirname, isAbsolute, join, relative } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
 import { openSqliteFile } from "../db/sqlite-file"
 import { createInterface } from "node:readline"
-import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
+import { externalReceiptBucket, verifyExternalWorkflows } from "../thread-storage/whole-move"
+import { activeManagedStorageMoves } from "./managed-paths"
+import { sanitizeHistoryPathComponent, workspaceHistoryKeys } from "../agent/context-history-path"
 import { TraceLocalStorage } from "../agent/trace/local-storage"
 import {
   findNativeSqliteRecoverySource,
@@ -222,13 +226,18 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       }
     },
     interimDeliveryPath(filePath, attachmentPath) {
-      const saved = attachmentPath && files.get(folded(relative(source, attachmentPath)))
-      if (!attachmentPath || !saved) return this.path(filePath, "filePath")
+      if (!attachmentPath) return this.path(filePath, "filePath")
+      const saved = files.get(folded(relative(source, attachmentPath)))
+      if (!saved && (!isWithin(source, filePath) || identities.has(folded(relative(source, filePath))))) {
+        return this.path(filePath, "filePath")
+      }
+      const size = saved?.size ?? externalReceiptBucket(source, attachmentPath)?.size
+      if (size === undefined) return this.path(filePath, "filePath")
       return this.deliveryPath({
         filePath,
         attachmentPath,
         name: basename(filePath),
-        size: saved.size
+        size
       })
     },
     deliveryPath(file) {
@@ -238,11 +247,21 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (
         !file.attachmentPath ||
         !isWithin(source, file.filePath) ||
-        !isWithin(source, file.attachmentPath) ||
         identities.has(folded(name)) ||
         !workspaceName(name)
       ) {
         return this.path(file.filePath, "filePath")
+      }
+      if (!isWithin(source, file.attachmentPath)) {
+        const proof = externalReceiptBucket(source, file.attachmentPath, file.size, file.attachmentRoot)
+        if (!proof) return this.path(file.filePath, "filePath")
+        for (let dir = dirname(file.filePath); isWithin(source, dir) && relative(source, dir); dir = dirname(dir)) {
+          const original = directoryNames.get(folded(relative(source, dir)))
+          if (original && workspaceHistoryKeys(join(source, original), activeManagedStorageMoves()).includes(proof.bucket)) {
+            return join(target, publishedName(name, renames))
+          }
+        }
+        throw new Error("外置附件的固定回执无法证明已删除原件的工作区归属")
       }
       const owner = dirname(dirname(dirname(file.attachmentPath)))
       const ownerName = slash(relative(source, owner))
@@ -813,6 +832,10 @@ function preflightDatabase(
 }
 
 async function preflightRecords(source: string, files: PreflightFile[]): Promise<string[]> {
+  const location = getStorageLocation()
+  if (location.threadRegistryId) {
+    await verifyExternalWorkflows(source, () => findReadableMainDatabase(join(source, "cmbcoworkagent.sqlite"), activeMainProof(location)))
+  }
   const deferred: string[] = []
   const findings: { file: PreflightFile; message: string }[] = []
   const refs = { hasOldRoot: storageRootReference(source) }
@@ -881,6 +904,9 @@ export async function validateDataFiles(
   previousTransaction?: string
 ): Promise<void> {
   checkWorktrees(tree)
+  if (getStorageLocation().threadRegistryId) {
+    await verifyExternalWorkflows(source, () => findReadableMainDatabase(join(payload, "cmbcoworkagent.sqlite"), previousTransaction))
+  }
   const refs = referenceMap(source, target, tree)
   const managedGitRoot = (value: unknown) =>
     typeof value === "string" &&

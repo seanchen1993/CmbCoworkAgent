@@ -111,10 +111,10 @@ export const SQLITE_FAMILY_SUFFIXES: readonly string[] = Object.freeze([
 // unlinks, the leftover state is "live present, some sidecars gone" — safe, the
 // data is still current — rather than "live gone, .bak present", which the
 // recovery path would resurrect.
-const DELETE_ORDER = [...DURABLE_FILE_SUFFIXES.filter((suffix) => suffix !== ""), ""]
+const DELETE_ORDER = [...SQLITE_FAMILY_SUFFIXES.filter((suffix) => suffix !== ""), ""]
 
 // Longest-suffix-first so `.bak.tmp` matches before `.tmp`.
-const VARIANT_MATCH_ORDER = [...DURABLE_FILE_SUFFIXES].sort((a, b) => b.length - a.length)
+const VARIANT_MATCH_ORDER = [...SQLITE_FAMILY_SUFFIXES].sort((a, b) => b.length - a.length)
 
 /** Quarantine archives (`<db>.corrupt.<ts>` from archiveInvalidLiveFile,
  * `<db>.bak.<ts>` from the oversized-DB backup in sqljs-saver). They are never

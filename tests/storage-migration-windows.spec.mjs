@@ -175,6 +175,7 @@ try {
       '    while (!existsSync(process.env.CMB_TEST_RETRY_SIGNAL)) await new Promise(resolve => setTimeout(resolve, 100))',
       '    note("retry"); return {response: o.buttons.indexOf("重试")}',
       '  }',
+      '  if (o.buttons?.includes("重启并移动")) return {response:o.buttons.indexOf("重启并移动")}',
       '  if (o.buttons?.includes("重启并迁移")) { note("move-confirmed"); return {response:o.buttons.indexOf("重启并迁移")} }',
       '  if(o.buttons?.includes("退出")) return {response:o.buttons.indexOf("退出")}',
       '  return {response:o.cancelId ?? 0}',
@@ -611,7 +612,47 @@ try {
       db.close()
     }
   }
+  // Exercise the selective settings and the packaged cold-start router in a real desktop.
+  // Run this after whole-dataset assertions so the two features have independent evidence.
+  const selectiveParent = join(fixture, "会话资料")
+  await mkdir(selectiveParent)
+  env.CMB_TEST_DEST = selectiveParent
+  window = await open("selective-settings")
+  await window.getByRole("button", {name: "自定义设置", exact: true}).click()
+  await window.getByRole("button", {name: "存储管理", exact: true}).click()
+  await window.getByRole("button", {name: "添加会话存储位置"}).click()
+  await window.getByRole("heading", {name: "移动历史会话"}).waitFor({timeout: 90000})
+  const [library] = (await window.evaluate(() => window.api.storageManagement.threadLibraries())).libraries
+  assert.equal(dirname(library.root), selectiveParent)
+  await window.getByLabel("新建会话的文件保存到").selectOption(library.root)
+  await window.waitForFunction(async root => (await window.api.storageManagement.threadLibraries()).defaultRoot === root, library.root)
+  await window.getByRole("combobox", {name: /目标位置/}).selectOption(library.root)
+  await window.getByRole("button", {name: "按大小列出会话"}).click()
+  await window.getByLabel("搜索会话").fill(historical.id)
+  const selected = window.locator("section").filter({has: window.getByRole("heading", {name:"会话存储",exact:true})}).getByRole("checkbox")
+  assert.equal(await selected.count(), 1)
+  await selected.check()
+  const shutdown = desktop.waitForEvent("close", {timeout: 90000})
+  await window.getByRole("button", {name: /预览移动/}).click()
+  await shutdown
+  desktop = undefined
+  await execute(electron, args, {cwd: fixture, env: {...env, CMB_TEST_PHASE: "selective-maintenance"},
+    windowsHide: true, timeout: 180000})
+  await assert.rejects(access(join(target,".cmb-thread-transfer.json")), {code: "ENOENT"})
+  window = await open("selective-verify")
+  await assertThreadOpens(window, historical)
+  await assertDocumentOpens(window, historical, target)
+  await assertThreadOpens(window, beforeDisconnect)
+  const selectedImage = await storedImage(library.root, historical)
+  await assert.rejects(access(join(target,relative(library.root, selectedImage))), {code: "ENOENT"})
+  await storedImage(target, beforeDisconnect)
+  const fresh = await createTestThread(window, fixture, "新建到会话盘", "#8a5517")
+  const freshImage = await storedImage(library.root, fresh)
+  await assert.rejects(access(join(target,relative(library.root, freshImage))), {code: "ENOENT"})
+  await quit()
+  await assertCustomHooks()
   const evidence = {
+    selectiveSettingsAndDesktopRestartVerified: true,
     sourceDrive, targetDrive, sourceDevice, targetDevice, sameVolume,
     historicalDataOpenedWithEntireOldRootUnavailable: true, customGitHooksPreserved: true,
     migrationProgressVisible: true, trackedFileHistoryVerified: true, threadHookScopeVerified: true,

@@ -2,7 +2,7 @@ import { app } from "electron"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { copyFileSync } from "node:fs"
+import { copyFileSync, mkdirSync } from "node:fs"
 import {
   availableParallelism,
   constants,
@@ -19,6 +19,8 @@ import { DatabaseSync } from "node:sqlite"
 import type { Worker } from "node:worker_threads"
 import createWorker from "../../src/main/thread-search/thread-search-worker?nodeWorker"
 import type { SearchCommand, SearchReply } from "../../src/main/thread-search/protocol"
+import { registerFirstStorageRoot } from "../../src/main/storage-management/location"
+import { registerThreadLibrary, setThreadStorageRoutes } from "../../src/main/thread-storage/routes"
 import { installThreadSearchSchema } from "../../src/main/thread-search/schema"
 import { sqliteRecoveryFamilyKey } from "../../src/main/db/sqlite-recovery-family"
 
@@ -158,8 +160,21 @@ function seedFixture(file: string, threadCount: number): number {
   }
 }
 
-function seedCompletedCheckpointFiles(file: string, threads: number) {
-  const directory = dirname(file)
+async function seedCompletedCheckpointFiles(file: string, threads: number) {
+  const directory = join(dirname(file), "threads")
+  mkdirSync(directory, { recursive: true })
+  let otherDirectory: string | undefined
+  if (process.env.CMB_THREAD_SEARCH_PROBE_LIBRARIES === "1") {
+    const primary = dirname(file)
+    registerFirstStorageRoot(primary)
+    const parent = join(dirname(primary), "libraries")
+    mkdirSync(parent)
+    const library = await registerThreadLibrary(primary, parent)
+    const moved = Array.from({ length: Math.floor(threads / 2) }, (_, index) => String(2 * index + 1))
+    setThreadStorageRoutes(primary, moved, library)
+    otherDirectory = join(library, "threads")
+    mkdirSync(otherDirectory)
+  }
   const template = join(directory, "checkpoint-template.db")
   const database = new DatabaseSync(template)
   try {
@@ -181,7 +196,7 @@ function seedCompletedCheckpointFiles(file: string, threads: number) {
     messages.exec("BEGIN")
     for (let index = 0; index < threads; index += 1) {
       const filename = `${index}.sqlite`
-      const path = join(directory, filename)
+      const path = join(otherDirectory && index % 2 === 1 ? otherDirectory : directory, filename)
       copyFileSync(template, path)
       verify.run(sqliteRecoveryFamilyKey(path, new Set([filename])), String(index))
     }
@@ -225,7 +240,9 @@ function seedExtremeHistory(file: string) {
   } finally {
     db.close()
   }
-  const checkpoint = new DatabaseSync(join(dirname(file), "old-checkpoint.sqlite"))
+  const directory = join(dirname(file), "threads")
+  mkdirSync(directory, { recursive: true })
+  const checkpoint = new DatabaseSync(join(directory, "old-checkpoint.sqlite"))
   try {
     checkpoint.exec(`
       CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT,
@@ -351,7 +368,7 @@ async function closeWorker(worker: Worker) {
 function openSearchWorker(file: string) {
   const worker = createWorker({
     name: "thread-search-probe",
-    workerData: { databasePath: file, checkpointDirectory: dirname(file) },
+    workerData: { databasePath: file },
     resourceLimits: { maxOldGenerationSizeMb: 256 }
   })
   worker.on("error", (error) => console.error("[ThreadSearchProbe] Worker failed", error))
@@ -418,7 +435,7 @@ async function main(file: string) {
     projects: registry.projects
   }
   const bytes = seedFixture(file, threads)
-  seedCompletedCheckpointFiles(file, threads)
+  await seedCompletedCheckpointFiles(file, threads)
   const concurrentWrites = process.env.CMB_THREAD_SEARCH_PROBE_WRITES === "1"
   const writer = concurrentWrites ? new DatabaseSync(file) : null
   // The writer uses the same SQLite file but a project thread outside the search scope.
@@ -501,6 +518,7 @@ async function main(file: string) {
       messages: threads * 10,
       visibleSourceMiB: bytes / 1024 ** 2,
       completedCheckpointFiles: threads,
+      assignedLibraryCheckpoints: process.env.CMB_THREAD_SEARCH_PROBE_LIBRARIES === "1" ? Math.floor(threads / 2) : 0,
       rounds,
       concurrentWrites,
       mixedProjects,

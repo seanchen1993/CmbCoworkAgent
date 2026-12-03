@@ -1,3 +1,4 @@
+import { ThreadStoragePanel } from "./ThreadStoragePanel"
 import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import type { StorageSettingsState } from "../../../../shared/storage-settings"
@@ -132,7 +133,7 @@ export function StoragePanel(): React.JSX.Element {
                     })
                   }
                 >
-                  更改位置并迁移
+                  迁移整个应用数据目录
                 </Button>
               )}
               {phase === "prepared" && (
@@ -196,6 +197,8 @@ export function StoragePanel(): React.JSX.Element {
             </details>
           </section>
         )}
+        {working === "会话存储" && <p role="status" className="text-sm">正在核对会话存储信息…</p>}
+        {canMove && state && <ThreadStoragePanel primary={state.root} busy={busy} perform={perform} size={size} />}
         <section className="space-y-3 rounded-lg border p-4">
           <div className="flex items-center justify-between gap-2">
             <h3 className="font-medium">空间占用</h3>
