@@ -395,7 +395,7 @@ function validateDesignRunModel(
   return config
 }
 
-function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | null {
+function getModel(modelId?: string, retryHooks?: ModelRetryHooks, sessionId?: string): ChatOpenAI | null {
   const config = getDesignModelConfig(modelId)
   if (!config) return null
   const beforeAttempt = config.transport === "idle-gateway"
@@ -405,7 +405,8 @@ function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | 
     config,
     retryHooks
       ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS, undefined, beforeAttempt)
-      : undefined
+      : undefined,
+    sessionId
   )
 }
 
@@ -3276,7 +3277,7 @@ export function registerDesignHandlers(): void {
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), sessionId)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return
@@ -3368,7 +3369,7 @@ export function registerDesignHandlers(): void {
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), tabId || sessionId)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return

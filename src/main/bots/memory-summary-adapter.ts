@@ -4,6 +4,7 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages"
 import { getGlobalRoutingMode } from "../storage"
 import { resolveModel } from "../routing"
 import { getModelConfigByRef, getDefaultModelConfig } from "../models/registry"
+import { getModelConnection } from "../models/connection"
 import { SelectedModelUnavailableError } from "../models/selection-error"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import { summarizeAndSave, type MemoryOperation } from "../memory/summarizer"
@@ -120,7 +121,9 @@ export function createBotMemoryMaintainer(
     const model = new ChatOpenAI({
       model: config.model,
       apiKey: config.apiKey,
-      configuration: { baseURL: config.baseUrl },
+      configuration: config.transport === "idle-gateway"
+        ? { baseURL: config.baseUrl }
+        : getModelConnection(config, { sessionId: batch.threadId }),
       maxTokens: config.maxOutputTokens,
       maxRetries: 0,
       timeout: 30_000,

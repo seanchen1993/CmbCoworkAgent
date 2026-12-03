@@ -21,7 +21,26 @@ interface ModelConnectionOptions {
   fetch?: typeof fetch
 }
 
-const MAX_IDLE_SESSION_ID_LENGTH = 36
+const MAX_MODEL_SESSION_ID_LENGTH = 36
+
+function modelSessionId(sessionId?: string): string {
+  const id = sessionId || randomUUID()
+  // Hash the whole ID so child threads with the same parent keep distinct sessions.
+  return id.length <= MAX_MODEL_SESSION_ID_LENGTH && /^[\x21-\x7e]+$/.test(id)
+    ? id
+    : createHash("sha256").update(id).digest("hex").slice(0, MAX_MODEL_SESSION_ID_LENGTH)
+}
+
+function internalModelOrigin(input: RequestInfo | URL): string | undefined {
+  try {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.protocol !== "http:" && url.protocol !== "https:") return
+    const host = url.hostname.replace(/\.$/, "")
+    return host === "cmbchina.cn" || host.endsWith(".cmbchina.cn") ? url.origin : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** Return a local bad request before dispatching to the gateway. */
 export function getIdleModelServiceHoursRejection(
@@ -58,23 +77,34 @@ export function getModelConnection(
   config: ModelConnectionConfig,
   options: ModelConnectionOptions = {}
 ): { baseURL: string; fetch?: typeof fetch } {
+  const send = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
   if (config.transport !== "idle-gateway") {
-    return { baseURL: config.baseUrl, ...(options.fetch ? { fetch: options.fetch } : {}) }
+    const origin = internalModelOrigin(config.baseUrl)
+    if (!origin) return { baseURL: config.baseUrl, ...(options.fetch ? { fetch: options.fetch } : {}) }
+    const sessionId = modelSessionId(options.sessionId)
+    return {
+      baseURL: config.baseUrl,
+      fetch: (input, init) => {
+        if (internalModelOrigin(input) !== origin) return send(input, init)
+        const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+        headers.set("x-session-id", sessionId)
+        headers.delete("x-user-id")
+        try {
+          const sapId = getUserInfo()?.sapId
+          if (isValidSapId(sapId)) headers.set("x-user-id", sapId.trim())
+        } catch {
+          // The optional identity header cannot prevent a model request.
+        }
+        // Keep the employee ID on the configured origin even if it redirects.
+        return send(input, { ...init, headers, redirect: "manual" })
+      }
+    }
   }
   const model = config.model === "ultra" ? "ultra" : "pro"
   const name = model === "ultra" ? IDLE_ULTRA_MODEL_NAME : MAODOU_PRO_MODEL_NAME
   requireIdleModelSapId(name)
   if (!config.apiKey) throw new Error(`${name}网关密钥未配置`)
-  const originalSessionId = options.sessionId || randomUUID()
-  // Hash the whole ID so child threads with the same parent keep distinct sessions.
-  const sessionId =
-    originalSessionId.length <= MAX_IDLE_SESSION_ID_LENGTH
-      ? originalSessionId
-      : createHash("sha256")
-          .update(originalSessionId)
-          .digest("hex")
-          .slice(0, MAX_IDLE_SESSION_ID_LENGTH)
-  const send = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+  const sessionId = modelSessionId(options.sessionId)
   return {
     baseURL: config.baseUrl,
     fetch: async (input, init) => {

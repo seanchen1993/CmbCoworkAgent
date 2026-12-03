@@ -8,12 +8,16 @@ export function createDesignModel(
   config: Pick<CustomModelConfig, "model" | "baseUrl" | "transport" | "idleModelEnvironment"> & {
     apiKey: string
   },
-  fetch?: typeof globalThis.fetch
+  fetch?: typeof globalThis.fetch,
+  sessionId?: string
 ): ChatOpenAI {
   const fields = {
     model: config.model,
     apiKey: config.apiKey,
-    configuration: getModelConnection(config, { fetch }),
+    configuration: getModelConnection(config, {
+      fetch,
+      sessionId: config.transport === "idle-gateway" ? undefined : sessionId
+    }),
     maxRetries: 0,
     maxTokens: 8192,
     temperature: 0.7,
