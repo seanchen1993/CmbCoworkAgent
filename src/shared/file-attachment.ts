@@ -127,6 +127,21 @@ export interface AttachmentBytesParseRequest {
   maxLength?: number
 }
 
+export interface SelectedImageGrantParseRequest {
+  grant: string
+  filePath: string
+}
+
+export interface ParsedInlineImage {
+  filename: string
+  base64: string
+  mimeType: "image/webp"
+  previewUrl: string
+  width: number
+  height: number
+  size: number
+}
+
 /** Text extraction plus the retained original file's identity. */
 export interface FileAttachment {
   image?: ChatImageRef

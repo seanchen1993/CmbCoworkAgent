@@ -80,6 +80,7 @@ function defaultLoadDirectEdit(): Promise<DirectEditRuntime> {
 
 export interface DesignRunDependencies {
   recoverDraft?: (snapshot: DesignSessionSnapshot) => DesignDraftPreview | null
+  validateRequest?: (request: DesignRunRequest) => void
   loadDirectEdit?: () => Promise<DirectEditRuntime>
   assertSessionAvailable?: (id: string) => void
   maxCachedSessions?: number
@@ -108,6 +109,12 @@ export interface DesignRunDependencies {
 const clone = <T>(value: T): T => structuredClone(value)
 const busy = (state: TabState): boolean =>
   state.generationState === "generating" || state.generationState === "asking"
+
+class DesignRunValidationError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
 
 /** Owns runs even with zero subscribers. All mutations are serialized on the main event loop. */
 export class DesignRunManager {
@@ -656,10 +663,10 @@ export class DesignRunManager {
     this.commit(next, [{ type: "preview_visible", runId, revision }])
   }
 
-  private recoverDraft(next: DesignSessionSnapshot): void {
+  private computeRecoveredDraft(next: DesignSessionSnapshot): DesignDraftPreview | null {
     if (next.activeRunId || next.state.draftPreview?.html.trim() ||
       !["error", "cancelled", "interrupted"].includes(next.state.generationState) ||
-      this.store.latestRequest(next.id)?.kind === "questions") return
+      this.store.latestRequest(next.id)?.kind === "questions") return null
     // A follow-up's user bubble is persisted before start. Recover from the
     // interrupted turn, before that new instruction, without changing history.
     const messages = next.state.messages
@@ -669,9 +676,9 @@ export class DesignRunManager {
       ...next, state: { ...next.state, messages: messages.slice(0, end) }
     })
     if (recovered && inspectDesignDocument(recovered.html, recovered.sections).valid) {
-      next.state.draftPreview = recovered
-      this.commit(next, [{ type: "draft_recovered", draftPath: recovered.draftPath }])
+      return recovered
     }
+    return null
   }
 
   start(request: DesignRunRequest, userInitiated = true): DesignSessionSnapshot {
@@ -686,14 +693,14 @@ export class DesignRunManager {
     const next = this.get(request.designSessionId)
     next.state.singleVariant = isSingleDesignVariant(next.state, next.meta)
     if (next.activeRunId) throw new Error("当前设计仍在运行，请先停止或等待完成")
-    this.recoverDraft(next)
+    const recoveredDraft = this.computeRecoveredDraft(next)
     const previousRequest = this.store.latestRequest(next.id)
     const confirmedAnswers = next.state.questions.flatMap((question) => {
       const value = next.state.answers[question.id]
       if (!value || (Array.isArray(value) && !value.length)) return []
       return [`- ${question.label}：${Array.isArray(value) ? value.join("、") : value}`]
     }).join("\n")
-    const resumeDraft = next.state.draftPreview?.html.trim() ? next.state.draftPreview : null
+    const resumeDraft = next.state.draftPreview?.html.trim() ? next.state.draftPreview : recoveredDraft
     const currentHtml = next.state.variations.find((v) => v.id === next.state.activeVariationId)?.html || next.state.html
     if (resumeDraft) {
       if (!inspectDesignDocument(resumeDraft.html, resumeDraft.sections).valid)
@@ -753,9 +760,18 @@ export class DesignRunManager {
       (!request.patch || request.patch.artifactRevision !== (next.state.artifactRevision ?? 0))
     )
       throw new Error("设计版本已更新，请重新提交局部修改")
+
+    // Validate the fully rewritten effective request before mutating state or committing.
+    try {
+      this.deps.validateRequest?.(request)
+    } catch (error) {
+      throw new DesignRunValidationError(error)
+    }
+
+    const { submittedUserMessage, clearComposerOnStart, ...persistedRequest } = request
     const run: ActiveRun = {
       id: randomUUID(),
-      request: clone(request),
+      request: clone(persistedRequest),
       normalize: createDesignProgressNormalizer(),
       output: new DesignLiveOutputTracker(),
       pending: []
@@ -778,8 +794,23 @@ export class DesignRunManager {
         })
       }
     }
-    if (next.state.singleVariant && request.kind !== "questions" && !run.request.prompt.includes(SINGLE_DESIGN_VARIANT_PROMPT))
+    if (next.state.singleVariant && run.request.kind !== "questions" && !run.request.prompt.includes(SINGLE_DESIGN_VARIANT_PROMPT))
       run.request.prompt += `\n\n${SINGLE_DESIGN_VARIANT_PROMPT}`
+    if (recoveredDraft) {
+      next.state.draftPreview = recoveredDraft
+    }
+    if (clearComposerOnStart) {
+      next.state.inputValue = ""
+      next.state.attachedImage = null
+      next.state.attachedFiles = null
+      next.state.codeContext = null
+      next.state.selectedSkill = null
+    }
+    if (submittedUserMessage) {
+      const userMessage = clone(submittedUserMessage)
+      userMessage.id ||= randomUUID()
+      next.state.messages.push(userMessage)
+    }
     next.activeRunId = run.id
     next.state.lastCompletedRunId = null
     next.state.draftPreview = resumeDraft
@@ -789,8 +820,8 @@ export class DesignRunManager {
     next.state.liveOutput = run.output.snapshot()
     next.state.patchMetrics = undefined
     next.state.patchStatus =
-      request.kind === "patch" ? { phase: "locating", message: "正在定位修改目标" } : null
-    if (request.kind === "patch") {
+      run.request.kind === "patch" ? { phase: "locating", message: "正在定位修改目标" } : null
+    if (run.request.kind === "patch") {
       // Local runs are sourced exclusively from durable state; never persist renderer HTML/history.
       delete run.request.currentHtml
       run.request.rollback = request.rollback
@@ -808,38 +839,42 @@ export class DesignRunManager {
               .map((k) => [k, request.rollback![k as keyof TabState]])
           )
         : null
-    } else if (request.isIteration && next.state.tweaks && !request.resumeFromDraft)
+    } else if (run.request.isIteration && next.state.tweaks && !run.request.resumeFromDraft)
       run.request.currentHtml = materializeTweaks(
-        request.currentHtml || next.state.html,
+        run.request.currentHtml || next.state.html,
         next.state.tweaks,
         false
       )
     next.state.pendingApproval = null
-    next.state.generationState = request.kind === "questions" ? "asking" : "generating"
-    next.state.rightTab = request.kind === "questions" ? "questions" : "design"
+    next.state.generationState = run.request.kind === "questions" ? "asking" : "generating"
+    next.state.rightTab = run.request.kind === "questions" ? "questions" : "design"
     next.state.originalPrompt =
-      request.kind === "questions" ? request.prompt : next.state.originalPrompt
-    if (request.kind === "questions" && !request.resumeOnly) {
+      run.request.kind === "questions" ? run.request.prompt : next.state.originalPrompt
+    if (run.request.kind === "questions" && !run.request.resumeOnly) {
       next.state.questions = []
       next.state.answers = {}
     }
-    next.state.retryPrompt = request.prompt
-    next.state.retryIsIteration = !!request.isIteration
-    next.state.retryCleanMsg = request.cleanUserMsg ?? null
-    next.state.retrySkill = request.skill ?? null
+    next.state.retryPrompt = run.request.prompt
+    next.state.retryIsIteration = !!run.request.isIteration
+    next.state.retryCleanMsg = run.request.cleanUserMsg ?? null
+    next.state.retrySkill = run.request.skill ?? null
     next.state.messages.push({
       id: randomUUID(),
       role: "assistant",
       content: "",
       isStreaming: true,
-      isIteration: request.isIteration,
+      isIteration: run.request.isIteration,
       executionEvents: []
     })
     if (userInitiated) next.meta.lastSubmittedAt = this.nextSubmissionTime()
-    // Commit the user input and placeholder before any model/tool execution.
+    // Commit recovery, composer clear, user input, and assistant placeholder atomically.
+    const events: unknown[] = [
+      ...(recoveredDraft ? [{ type: "draft_recovered", draftPath: recoveredDraft.draftPath }] : []),
+      { type: "run_started", runId: run.id }
+    ]
     const result = this.commit(
       next,
-      [{ type: "run_started", runId: run.id }],
+      events,
       run.request,
       undefined,
       undefined,
@@ -1219,16 +1254,41 @@ export class DesignRunManager {
     if (terminal) {
       this.active.delete(next.id)
       if (continueGenerating) {
-        this.start({
-          ...run.request,
-          requestId: `${run.request.requestId}:generate`,
-          kind: "agent",
-          prompt: buildNewDesignPrompt(
-            `${run.request.prompt}\n\n---\nNo clarifying answers were collected because the active design system already fixes visual direction.`,
-            { designSystemId: state.selectedDesignSystemId, singleVariant: state.singleVariant }
-          ),
-          cleanUserMsg: run.request.prompt
-        }, /* userInitiated */ false)
+        try {
+          this.start({
+            ...run.request,
+            requestId: `${run.request.requestId}:generate`,
+            kind: "agent",
+            prompt: buildNewDesignPrompt(
+              `${run.request.prompt}\n\n---\nNo clarifying answers were collected because the active design system already fixes visual direction.`,
+              { designSystemId: state.selectedDesignSystemId, singleVariant: state.singleVariant }
+            ),
+            cleanUserMsg: run.request.prompt
+          }, /* userInitiated */ false)
+        } catch (error) {
+          if (!(error instanceof DesignRunValidationError)) throw error
+          const message = error.message
+          const failed = this.get(next.id)
+          failed.state.generationState = "error"
+          failed.state.liveOutput = null
+          failed.state.pendingApproval = null
+          failed.activeRunId = null
+          const last = failed.state.messages.at(-1)
+          if (last?.role === "assistant") {
+            last.isStreaming = false
+            last.modelRetry = null
+            last.content = `❌ ${message}`
+          } else {
+            failed.state.messages.push({
+              id: randomUUID(),
+              role: "assistant",
+              content: `❌ ${message}`,
+              isStreaming: false
+            })
+          }
+          this.commit(failed, [{ type: "run_failed", error: message }], undefined, undefined, undefined, undefined, failed.id)
+          this.trimCache()
+        }
       } else {
         this.trimCache()
       }
@@ -1327,8 +1387,10 @@ export class DesignRunManager {
   retry(id: string, requestId: string): DesignSessionSnapshot {
     const request = this.store.latestRequest(id)
     if (!request) throw new Error("没有可重试的生成任务")
+    const selectedModelId = this.get(id).state.selectedModelId
     return this.start({
       ...request,
+      ...(selectedModelId ? { modelId: selectedModelId } : {}),
       requestId,
       freshAgentThread: request.kind === "agent",
       resumeOnly: true,

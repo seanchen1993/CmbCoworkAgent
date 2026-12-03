@@ -2045,6 +2045,9 @@ export function ChatContainer({
   const [yoloModePending, setYoloModePending] = useState(false)
   const [yoloEnableConfirmOpen, setYoloEnableConfirmOpen] = useState(false)
   const [composerSettingsOpen, setComposerSettingsOpen] = useState(false)
+  const [commitSettingsContainer, setCommitSettingsContainer] = useState<HTMLDivElement | null>(null)
+  const composerSettingsTriggerRef = useRef<HTMLButtonElement>(null)
+  const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const yoloModeLoaded = yoloModeLoadState === "loaded"
   const yoloModeLoadFailed = yoloModeLoadState === "failed"
@@ -10906,10 +10909,21 @@ export function ChatContainer({
                         }
                         onGitStatusChange={setGitWorkspaceStatus}
                       />
-                      {surface === "default" && !readOnly && workspacePath && !threadId.includes("__wf_") && (
-                        <TaskCommitBindingControl key={JSON.stringify([threadId, workspacePath])}
-                          threadId={threadId} />
-                      )}
+                      <TaskCommitBindingControl
+                        surface={surface}
+                        threadId={threadId}
+                        workspacePath={workspacePath}
+                        readOnly={readOnly}
+                        metadata={currentThread?.metadata}
+                        conversationSettings={{
+                          container: commitSettingsContainer,
+                          trigger: composerSettingsTriggerRef,
+                          close: () => {
+                            openingCommitSettingsRef.current = true
+                            setComposerSettingsOpen(false)
+                          }
+                        }}
+                      />
                       <GitBranchSwitcher
                         key={workspacePath}
                         workspacePath={workspacePath}
@@ -10970,6 +10984,7 @@ export function ChatContainer({
                               <PopoverTrigger asChild>
                                 <button
                                   type="button"
+                                  ref={composerSettingsTriggerRef}
                                   aria-label="更多会话设置"
                                   className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                                 >
@@ -10986,6 +11001,12 @@ export function ChatContainer({
                           align="end"
                           side="top"
                           sideOffset={8}
+                          onCloseAutoFocus={(event) => {
+                            if (openingCommitSettingsRef.current) {
+                              openingCommitSettingsRef.current = false
+                              event.preventDefault()
+                            }
+                          }}
                           className="w-[328px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border-border/60 bg-popover/95 p-1.5 shadow-2xl backdrop-blur-xl"
                         >
                           <div className="flex items-center gap-2 px-2 py-1.5">
@@ -11087,6 +11108,9 @@ export function ChatContainer({
                                   threadId={threadId}
                                   onOpenSettings={handleOpenRobotSettings}
                                 />
+                                {surface === "default" && (
+                                  <div className="contents" ref={setCommitSettingsContainer} />
+                                )}
                               </div>
                             </section>
 

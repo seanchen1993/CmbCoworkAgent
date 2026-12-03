@@ -1,6 +1,6 @@
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
-import { inspectImageRequest } from "../models/image-request"
+import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
@@ -4467,7 +4467,7 @@ export function createRetryingFetch(
         const message = overflow
           ? "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
           : "图片请求失败（HTTP " + res.status + "）"
-        const code = overflow ? "context_length_exceeded" : "image_request_failed"
+        const code = overflow ? "context_length_exceeded" : MODEL_IMAGE_REQUEST_FAILED_CODE
         const safeBody = JSON.stringify({ error: { code, message } })
         hooks?.onFetchError?.({ status: res.status, rawBody: safeBody })
         return new Response(safeBody, {

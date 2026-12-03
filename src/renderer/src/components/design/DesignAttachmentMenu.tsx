@@ -16,7 +16,6 @@ interface DesignAttachmentMenuProps {
   onAssociateTemplate?: () => void
   templateDisabled?: boolean
   onUploadFile: () => void
-  onUploadScreenshot: () => void
   onImportPrototypeZip: () => void
   onImportUrl: () => void
   onImportHtml: () => void
@@ -47,7 +46,6 @@ export function DesignAttachmentMenu({
   onAssociateTemplate,
   templateDisabled,
   onUploadFile,
-  onUploadScreenshot,
   onImportPrototypeZip,
   onImportUrl,
   onImportHtml,
@@ -67,7 +65,7 @@ export function DesignAttachmentMenu({
       <button
         type="button"
         aria-label="上传文件"
-        title="附加文档（txt / md / csv / docx / xlsx）"
+        title="附加文档或图片（png / jpg / webp），单次最多选 3 个文件"
         disabled={attachmentLoading}
         onClick={onUploadFile}
         style={{ ...buttonStyle, opacity: attachmentLoading ? 0.5 : 1 }}
@@ -111,9 +109,6 @@ export function DesignAttachmentMenu({
               <DropdownMenuSeparator />
             </>
           )}
-          <DropdownMenuItem onSelect={selectAfterClose(onUploadScreenshot)}>
-            <span aria-hidden="true">🖼️</span>上传截图
-          </DropdownMenuItem>
           <DropdownMenuItem
             disabled={importDisabled}
             onSelect={selectAfterClose(onImportPrototypeZip)}

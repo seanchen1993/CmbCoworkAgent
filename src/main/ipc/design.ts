@@ -98,8 +98,10 @@ import {
 import { DesignQuestionStream } from "../services/design/question-stream"
 import { createDesignModel } from "../services/design/model"
 import { getDesignModelConfig } from "../services/design/model-config"
+import { createDesignReferenceImageMiddleware } from "../services/design/reference-image-middleware"
+import { createModelImageBlock, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import { getIdleModelServiceHoursRejection } from "../models/connection"
-import { normalizeDesignModelId } from "../../shared/design-model-selection"
+import { DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR, normalizeDesignModelId } from "../../shared/design-model-selection"
 import { DESIGN_FILE_TOOL_DESCRIPTIONS } from "../services/design/file-tool-descriptions"
 import { createDesignRepairProgress } from "../services/design/repair-progress"
 import {
@@ -379,6 +381,19 @@ Your response must end with: </html>
 // ─────────────────────────────────────────────────────────
 // Model factory (same pattern as optimizer.ts)
 // ─────────────────────────────────────────────────────────
+
+function validateDesignRunModel(
+  request: Pick<DesignRunRequest, "modelId" | "imageData" | "mimeType">
+) {
+  const config = getDesignModelConfig(request.modelId)
+  if (!config) {
+    throw new Error("当前没有可用的模型，请先在设置中配置或重新选择模型")
+  }
+  if (Boolean(request.imageData && request.mimeType) && !config.inputModalities?.includes("image")) {
+    throw new Error(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+  }
+  return config
+}
 
 function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | null {
   const config = getDesignModelConfig(modelId)
@@ -2331,6 +2346,9 @@ export function registerDesignHandlers(): void {
   }
   const manager = new DesignRunManager(new DesignSessionStore(getDb()), {
     assertSessionAvailable: (id) => designPackageService.assertSessionAvailable(id),
+    validateRequest: (request) => {
+      validateDesignRunModel(request)
+    },
     validateDirectEdit: async (candidate, before) => {
       const layout = resolveDesignLayout({
         sessionId: before.id,
@@ -3449,29 +3467,32 @@ export function registerDesignHandlers(): void {
         }
       }
 
+      console.log(`[Design:Image] Handler fired — sessionId=${sessionId} mimeType=${mimeType} imageDataLen=${imageData?.length ?? 0} prompt="${prompt?.slice(0, 80)}"`)
+
+      const usedConfig = getDesignModelConfig(modelId)
+      if (!usedConfig) {
+        console.error("[Design:Image] No model configured")
+        send({ type: "error", error: "No model configured. Please set up a model in Settings." })
+        return
+      }
+      if (!usedConfig.inputModalities?.includes("image")) {
+        send({ type: "error", error: DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR })
+        return
+      }
+
       const existing = activeSessions.get(sessionId)
       if (existing) existing.abort()
 
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      console.log(`[Design:Image] Handler fired — sessionId=${sessionId} mimeType=${mimeType} imageDataLen=${imageData?.length ?? 0} prompt="${prompt?.slice(0, 80)}"`)
-
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
-      if (!model) {
-        console.error("[Design:Image] No model configured")
-        send({ type: "error", error: "No model configured. Please set up a model in Settings." })
-        return
-      }
-      // Log which model is being used
-      const usedConfig = getDesignModelConfig(modelId)
-      console.log(`[Design:Image] Using model="${usedConfig?.model}" baseURL="${usedConfig?.baseUrl}" — NOTE: model must support vision/multimodal input`)
-      console.log("[Design:Image] Model obtained, preparing to stream…")
-
       let fullText = ""
       let tokenCount = 0
 
       try {
+        const model = getModelInstance(usedConfig, buildDesignModelRetryHooks(send), DESIGN_MODEL_MAX_RETRY_ATTEMPTS)
+        console.log(`[Design:Image] Using model="${usedConfig.model}" baseURL="${usedConfig.baseUrl}"`)
+        console.log("[Design:Image] Model obtained, preparing to stream…")
         send({ type: "start" })
 
         const baseUserPrompt = prompt?.trim() || "请完整还原截图中的页面，包括布局、配色、所有文字内容和组件。"
@@ -3486,12 +3507,8 @@ export function registerDesignHandlers(): void {
             new SystemMessage(IMAGE_DESIGN_SYSTEM_PROMPT),
             new HumanMessage({
               content: [
-                {
-                  type: "image_url",
-                  // detail:"high" asks the model to use the full image resolution for analysis
-                  image_url: { url: `data:${mimeType};base64,${imageData}`, detail: "high" },
-                },
                 { type: "text", text: userPrompt },
+                createModelImageBlock(`data:${mimeType};base64,${imageData}`),
               ],
             }),
           ],
@@ -3550,14 +3567,21 @@ export function registerDesignHandlers(): void {
           console.log("[Design:Image] Cancelled by user")
           send({ type: "cancelled" })
         } else {
-          const message = err instanceof Error ? err.message : String(err)
+          const rejectedByProvider = err instanceof Error && "status" in err && err.status === 400 &&
+            "code" in err && err.code === MODEL_IMAGE_REQUEST_FAILED_CODE
+          const label = usedConfig.name && usedConfig.name !== usedConfig.model
+            ? `${usedConfig.name}（${usedConfig.model}）`
+            : usedConfig.model
+          const message = rejectedByProvider
+            ? `所选模型「${label}」的接口拒绝了图片请求（HTTP 400）。可切换其他支持图片的模型后点「重试」，无需重新上传。`
+            : err instanceof Error ? err.message : String(err)
           const stack = err instanceof Error ? err.stack : undefined
           console.error("[Design:Image] ❌ Error:", message)
           if (stack) console.error("[Design:Image] Stack:", stack)
           send({ type: "error", error: message })
         }
       } finally {
-        activeSessions.delete(sessionId)
+        if (activeSessions.get(sessionId) === controller) activeSessions.delete(sessionId)
         console.log("[Design:Image] Session cleaned up")
       }
     }
@@ -3744,6 +3768,14 @@ export function registerDesignHandlers(): void {
         const sink = managedDesignSinks.get(sessionId)
         if (sink) { sink(data as DesignRunEvent); return }
         if (win && !win.isDestroyed()) event.sender?.send(channel, data)
+      }
+
+      let resolvedConfig: NonNullable<ReturnType<typeof getDesignModelConfig>>
+      try {
+        resolvedConfig = validateDesignRunModel({ modelId, imageData, mimeType })
+      } catch (err) {
+        send({ type: "error", error: err instanceof Error ? err.message : String(err) })
+        return
       }
 
       // Cancel any existing agent session for this sessionId
@@ -3992,19 +4024,6 @@ export function registerDesignHandlers(): void {
         const isFinalizableCandidate = (candidate: string) => isCompleteHtmlDocument(candidate) && isFinalizableDesignDraft(candidate, draftPublisher?.expectedSections)
         const shouldResetInitialCheckpoint = !hasExistingArtifactHtml && !htmlForIteration
 
-        const makeHumanMessage = (messageText: string) =>
-          imageData && mimeType
-            ? new HumanMessage({
-                content: [
-                  {
-                    type: "image_url",
-                    image_url: { url: `data:${mimeType};base64,${imageData}`, detail: "high" },
-                  },
-                  { type: "text", text: messageText },
-                ],
-              })
-            : new HumanMessage(messageText)
-
         const repairProgressByThread = new Map<string, ReturnType<typeof createDesignRepairProgress>>()
         const createDesignAgentRuntimeForThread = (runtimeThreadId: string, validationRepair = false) => {
           let repairProgress = repairProgressByThread.get(runtimeThreadId)
@@ -4012,15 +4031,22 @@ export function registerDesignHandlers(): void {
             repairProgress = createDesignRepairProgress(candidateDraftPath, workspacePath)
             repairProgressByThread.set(runtimeThreadId, repairProgress)
           }
+          const referenceImageMiddleware = createDesignReferenceImageMiddleware(
+            !validationRepair && imageData && mimeType
+              ? { url: `data:${mimeType};base64,${imageData}` }
+              : undefined
+          )
           return createAgentRuntime({
             threadId: runtimeThreadId,
             workspacePath,
-            modelId: normalizeDesignModelId(modelId) ?? undefined,
+            modelId: resolvedConfig.ref ?? normalizeDesignModelId(modelId) ?? undefined,
             baseSystemPrompt: isExistingDesignEdit && !validationRepair
               ? buildDesignIterationBasePrompt(workspacePath)
               : buildDesignCreationBasePrompt(workspacePath),
             mainFilesystemToolDescriptions: DESIGN_FILE_TOOL_DESCRIPTIONS,
-            mainMiddleware: repairProgress ? [repairProgress.middleware] : undefined,
+            mainMiddleware: repairProgress
+              ? [repairProgress.middleware, referenceImageMiddleware]
+              : [referenceImageMiddleware],
             extraSystemPrompt: (validationRepair ? DESIGN_VALIDATION_REPAIR_SYSTEM_PROMPT : resumeFromDraft ? DESIGN_DRAFT_RESUME_SYSTEM_PROMPT : isExistingDesignEdit ? DESIGN_ITERATION_SYSTEM_PROMPT : DESIGN_CREATION_SYSTEM_PROMPT + (templatePackage ? DESIGN_FRAMEWORK_EDITING_PROMPT : "")) + (enforceSingleVariant ? "\n\n" + SINGLE_DESIGN_VARIANT_PROMPT : "") + (templatePackage ? "\n\n## Selected template package\nUse the selected local template's framework, component library and theme. Its dependencies have already been copied by the host. Keep relative local script/style references instead of inlining vendor bundles or switching to remote CDNs. Produce exactly one complete HTML page, preserving React/Vue and JSX/Babel where present. These template rules override generic inline-only and variation instructions.\n" : "") + packageAssetPrompt,
             noSchedulerTool: true,
             noSkillEvolutionTool: true,
@@ -4220,7 +4246,7 @@ export function registerDesignHandlers(): void {
             recordedRuntimeReady = true
             send({ type: "metrics", metrics: { runtimeReadyAt: Date.now() } })
           }
-          const humanMessage = validationRepair ? new HumanMessage(messageText) : makeHumanMessage(messageText)
+          const humanMessage = new HumanMessage(messageText)
           let stream = await createInitialDesignStream(runtimeThreadId, runtimeAgent, humanMessage, validationRepair)
           const runtimeStreamConfig = makeStreamConfig(runtimeThreadId)
           let midStreamRetriesLeft = 2

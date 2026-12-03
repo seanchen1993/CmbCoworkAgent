@@ -5,6 +5,7 @@ import type { DesignLiveOutput } from "../../../../shared/design-live-output"
 import type { DesignTweaksState } from "../../../../shared/design-tweaks"
 import type { DesignAppliedPatch, DesignPatchMetrics, DesignPatchStatus } from "../../../../shared/design-patch"
 import type { DesignArtifactPackageRef } from "../../../../shared/design-package"
+import type { ModelInputModality } from "../../../../shared/model-catalog"
 
 export type FileAttachment = BaseFileAttachment & {
   /** A captured page kept as a per-message reference, rather than a generated design. */
@@ -227,6 +228,8 @@ export interface ModelOption {
   name: string
   model: string
   available?: boolean
+  selectable?: boolean
+  inputModalities?: ModelInputModality[]
 }
 
 export interface SkillInfo {

@@ -50,6 +50,8 @@ export interface DesignRunRequest {
   rollback?: Partial<TabState> | null
   currentHtml?: string
   patch?: DesignPatchRequest
+  submittedUserMessage?: Message
+  clearComposerOnStart?: boolean
 }
 
 export function buildDesignDraftResumePrompt(

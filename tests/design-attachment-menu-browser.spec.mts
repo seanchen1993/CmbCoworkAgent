@@ -15,36 +15,28 @@ const bundle = await build({
     resolveDir: process.cwd(),
     loader: "tsx",
     contents: `
-      import React, { useRef, useState } from "react";
+      import React, { useState } from "react";
       import { createRoot } from "react-dom/client";
       import { DesignAttachmentMenu } from "./src/renderer/src/components/design/DesignAttachmentMenu";
 
       window.uploadEvents = [];
       function Fixture() {
-        const input = useRef(null);
         const [disabled, setDisabled] = useState(false);
-        const [filename, setFilename] = useState("");
         const record = (kind) => window.uploadEvents.push({
           kind,
           menuMounted: Boolean(document.querySelector('[role="menu"]')),
           userActivation: navigator.userActivation.isActive
         });
         return <>
-          <input ref={input} type="file" accept="image/*" hidden onChange={event => {
-            setFilename(event.target.files?.[0]?.name || "");
-            event.target.value = "";
-          }} />
           <DesignAttachmentMenu attachmentLoading={false} importDisabled={disabled}
             showContextActions={true}
-            onUploadFile={() => record("document")}
-            onUploadScreenshot={() => { record("screenshot"); input.current.click(); }}
+            onUploadFile={() => record("file")}
             onImportPrototypeZip={() => { record("zip"); document.getElementById("native-focus").focus(); }}
             onImportHtml={() => record("html")}
             onImportUrl={() => record("url")}
             onAttachCode={() => record("code")} />
           <input id="native-focus" aria-label="文件窗口焦点" />
           <button onClick={() => setDisabled(!disabled)}>切换禁用</button>
-          <output>{filename}</output>
         </>;
       }
       createRoot(document.getElementById("root")).render(<Fixture />);
@@ -99,6 +91,7 @@ try {
 
   // Escape should restore keyboard focus without starting an upload.
   await trigger.click()
+  assert.equal(await menu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
   await page.keyboard.press("Escape")
   await menu.waitFor({ state: "detached" })
   await page.waitForFunction(
@@ -106,43 +99,15 @@ try {
   )
   assert.deepEqual(await events(), [])
 
-  // Test the real hidden-input chooser, including cancel and selecting the same file again.
-  for (const filename of [null, "screenshot.png", "screenshot.png"]) {
-    await trigger.click()
-    const choosing = page.waitForEvent("filechooser")
-    await menu.getByRole("menuitem", { name: "上传截图", exact: true }).click()
-    const chooser = await choosing
-    assert.deepEqual(
-      (await events()).at(-1),
-      {
-        kind: "screenshot",
-        menuMounted: false,
-        userActivation: true
-      },
-      "the menu must finish closing before opening the screenshot chooser"
-    )
-    await chooser.setFiles(
-      filename
-        ? {
-            name: filename,
-            mimeType: "image/png",
-            buffer: Buffer.from("image fixture")
-          }
-        : []
-    )
-    if (filename)
-      await page.waitForFunction(
-        () => document.querySelector("output")?.textContent === "screenshot.png"
-      )
-    await menu.waitFor({ state: "detached" })
-  }
+  const upload = page.getByRole("button", { name: "上传文件", exact: true })
+  assert.match(await upload.getAttribute("title") ?? "", /文档或图片.*最多选 3 个文件/)
+  await upload.click()
+  assert.deepEqual((await events()).at(-1), { kind: "file", menuMounted: false, userActivation: true })
 
   // Keyboard selection must open the ZIP picker after closing, without stealing its focus back.
   await trigger.focus()
   await page.keyboard.press("ArrowDown")
   await menu.waitFor()
-  await page.waitForFunction(() => document.activeElement?.textContent?.includes("上传截图"))
-  await page.keyboard.press("ArrowDown")
   await page.waitForFunction(() =>
     document.activeElement?.textContent?.includes("上传原型图压缩包")
   )
@@ -166,7 +131,7 @@ try {
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
   assert.equal((await events()).at(-1)?.menuMounted, false)
   for (const [label, kind] of [
-    ["上传 HTML 文件", "html"],
+    ["导入 HTML / ZIP", "html"],
     ["通过内置浏览器打开", "url"]
   ]) {
     await trigger.click()
@@ -192,7 +157,7 @@ try {
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
   assert.deepEqual(errors, [])
   console.log(
-    "PASS attachment menu: screenshot selection/cancel/reselect, ZIP mouse/keyboard focus, Escape and disabled imports"
+    "PASS unified upload, ZIP mouse/keyboard focus, Escape and disabled imports"
   )
 } finally {
   await browser?.close()

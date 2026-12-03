@@ -557,6 +557,63 @@ describe("background design conversations", () => {
     h.finishes.get("second-note")!()
   })
 
+  it("checks inherited screenshots before atomically submitting the composer", async () => {
+    const validateRequest = vi.fn((request: DesignRunRequest) => {
+      if (request.imageData && request.modelId === "custom:text") throw new Error("不支持图片")
+    })
+    const h = harness({ validateRequest })
+    h.create()
+    h.manager.start({ requestId: "image", designSessionId: "ds_a", kind: "image", modelId: "custom:vision",
+      prompt: "按截图生成", imageData: "reference", mimeType: "image/webp" })
+    await Promise.resolve()
+    h.emitters.get("image")!({ type: "error", error: "暂时失败" })
+    h.finishes.get("image")!()
+    h.manager.patch("ds_a", { inputValue: "补充筛选要求", selectedModelId: "custom:text" })
+    const before = h.manager.get("ds_a")
+    const durableBefore = h.store.get("ds_a")
+    const writes = vi.spyOn(h.store, "save")
+    const followUp: DesignRunRequest = {
+      requestId: "supplement", designSessionId: "ds_a", kind: "questions", prompt: "补充筛选要求",
+      modelId: "custom:text", clearComposerOnStart: true,
+      submittedUserMessage: { id: "supplement", role: "user", content: "补充筛选要求" }
+    }
+    expect(() => h.manager.start(followUp)).toThrow("不支持图片")
+    expect(validateRequest).toHaveBeenLastCalledWith(expect.objectContaining({
+      kind: "agent", imageData: "reference", mimeType: "image/webp"
+    }))
+    expect(h.manager.get("ds_a")).toEqual(before)
+    expect(h.store.get("ds_a")).toEqual(durableBefore)
+    expect(writes).not.toHaveBeenCalled()
+
+    const started = h.manager.start({ ...followUp, modelId: "custom:vision" })
+    expect(writes).toHaveBeenCalledOnce()
+    expect(started.state.inputValue).toBe("")
+    expect(started.state.messages.slice(-2)).toMatchObject([
+      followUp.submittedUserMessage, { role: "assistant", isStreaming: true }
+    ])
+    expect(h.store.latestRequest("ds_a")).not.toHaveProperty("submittedUserMessage")
+    expect(h.store.latestRequest("ds_a")).not.toHaveProperty("clearComposerOnStart")
+    await Promise.resolve()
+    h.manager.stop("ds_a")
+    h.finishes.get("supplement")!()
+  })
+
+  it("does not persist a recovered draft when start validation rejects it", async () => {
+    const recoverDraft = vi.fn(() => ({ ...preview("legacy", 0, true), html: html(true) }))
+    const h = harness({ recoverDraft, validateRequest: (request) => {
+      if (request.resumeFromDraft) throw new Error("模型不可用")
+    } })
+    h.create()
+    const emit = await h.start()
+    emit({ type: "error", error: "暂时失败" })
+    h.finishes.get("request-a")!()
+    const before = h.store.get("ds_a")
+    expect(() => h.manager.retry("ds_a", "recovered")).toThrow("模型不可用")
+    expect(recoverDraft).toHaveBeenCalledOnce()
+    expect(h.store.get("ds_a")).toEqual(before)
+    expect(h.manager.get("ds_a").state.draftPreview).toBeNull()
+  })
+
   it("continues recovered drafts for a follow-up using draft values rather than the previous final page", async () => {
     const h = harness()
     h.create()
@@ -950,6 +1007,21 @@ describe("background design conversations", () => {
     expect(h.manager.get("ds_a").state.generationState).toBe("generating")
   })
 
+  it("reports an automatic handoff validation failure as a model error", async () => {
+    const h = harness({ validateRequest: (request) => {
+      if (request.kind === "agent") throw new Error("当前模型不可用")
+    } })
+    h.create()
+    h.manager.patch("ds_a", { selectedDesignSystemId: "system" })
+    const emit = await h.start("ds_a", "questions", "questions")
+    emit({ type: "done", questions: [] })
+    h.finishes.get("questions")!()
+    expect(h.execute).toHaveBeenCalledOnce()
+    expect(h.deps.abort).not.toHaveBeenCalled()
+    expect(h.store.get("ds_a")).toMatchObject({ activeRunId: null, state: { generationState: "error" } })
+    expect(h.store.get("ds_a")?.state.messages.at(-1)?.content).toBe("❌ 当前模型不可用")
+  })
+
   it("restores unfinished runs as interrupted and preserves committed messages", async () => {
     const h = harness()
     h.create()
@@ -1052,7 +1124,7 @@ describe("background design conversations", () => {
     h.finishes.get("request-a")!()
   })
 
-  it("retries the original image request with its image input after leaving the page", async () => {
+  it("retries with the current model and keeps the original image input", async () => {
     const h = harness()
     h.create()
     h.manager.start({
@@ -1060,15 +1132,18 @@ describe("background design conversations", () => {
       designSessionId: "ds_a",
       kind: "image",
       prompt: "截图",
+      modelId: "custom:old-model",
       imageData: "original-image",
       mimeType: "image/png"
     })
     await Promise.resolve()
     h.emitters.get("image")!({ type: "error", error: "暂时失败" })
+    h.manager.patch("ds_a", { selectedModelId: "custom:vision" })
     h.manager.retry("ds_a", "image-retry")
     await Promise.resolve()
     expect(h.execute.mock.calls.at(-1)![0]).toMatchObject({
       kind: "image",
+      modelId: "custom:vision",
       imageData: "original-image",
       mimeType: "image/png"
     })

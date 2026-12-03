@@ -70,7 +70,7 @@ const bundle = await build({
       name: "fixture-app-store",
       setup(builder) {
         builder.onLoad({ filter: /\/lib\/store\.ts$/ }, () => ({
-          contents: `const state={loadModels:async()=>{},loadProviders:async()=>{}}; export function useAppStore(select){window.designStoreReads=(window.designStoreReads||0)+1;return select?select(state):state;}`,
+          contents: `const state={loadModels:async()=>{},loadProviders:async()=>{},designMarketCreateNonce:0,consumeDesignMarketPendingCreate:()=>null}; export function useAppStore(select){window.designStoreReads=(window.designStoreReads||0)+1;return select?select(state):state;} useAppStore.getState=()=>state;`,
           loader: "js"
         }))
         builder.onLoad({ filter: /\/api\/leanstar-requirements\.ts$/ }, () => ({
@@ -139,6 +139,7 @@ let aborted = 0
 let deliver: (change: DesignSessionChange) => void = () => undefined
 const subscriptions = new Set<string>()
 const browserValidatedEdits: string[] = []
+let rejectComposerFlush = false
 const manager = new DesignRunManager(new DesignSessionStore(db), {
   validateDirectEdit: async (candidate) => { browserValidatedEdits.push(...candidate.targetIds) },
   execute: (_request, _id, emit) => {
@@ -187,7 +188,12 @@ try {
       subscriptions.delete(id)
       return
     }
-    if (method === "patchUi") return manager.patchUi(id, args[1] as never)
+    if (method === "patchUi") {
+      if (rejectComposerFlush && (args[1] as { inputValue?: string }).inputValue === "编辑未保存时保留截图") {
+        throw new Error("模拟保存失败")
+      }
+      return manager.patchUi(id, args[1] as never)
+    }
     if (method === "patch") return manager.patch(id, args[1] as never, args[2] as never)
     if (method === "inspectEditable") return manager.inspectEditable(id)
     if (method === "edit") return manager.edit(id, args[1] as never)
@@ -366,6 +372,8 @@ try {
           imageCount: 2
         }),
         syncContextFiles: async (input: { workspacePath: string; designSessionId: string; kind: string; files: Array<{ filename: string; sourcePath?: string; content?: string }> }) => {
+          if ((window as any).designSyncFailure) return { success: false, error: "模拟上下文同步失败" }
+          if ((window as any).pauseDesignSync) await new Promise<void>((resolve) => { (window as any).releaseDesignSync = resolve })
           importFixture.syncedContexts.push(input)
           const dirPath = `${input.workspacePath}/context/${input.designSessionId}/${input.kind}`
           return { success: true, dirPath, files: input.files.map(file => ({
@@ -382,7 +390,7 @@ try {
         list: async () => [
           { id: "builtin:test", name: "内置测试模型", model: "builtin-test", available: true },
           { id: "custom:test", name: "Test", model: "test", available: true },
-          { id: "custom:draft", name: "草稿模型", model: "draft", available: true }
+          { id: "custom:draft", name: "草稿模型", model: "draft", available: true, selectable: true, inputModalities: ["text", "image"] }
         ]
       },
       workspace: { get: async () => "/workspace", select: async () => "/workspace/selected" },
@@ -393,6 +401,14 @@ try {
         }
       },
       file: {
+        parseSelectedImage: async ({ filePath }: { filePath: string }) => {
+          const fixture = window as unknown as { releaseDesignImage?: () => void }
+          if (filePath.endsWith("/delayed.png")) await new Promise<void>((resolve) => { fixture.releaseDesignImage = resolve })
+          const base64 = "UklGRhIAAABXRUJQVlA4TAUAAAAvAAAAAAA="
+          return { success: true, image: { filename: filePath.split("/").at(-1),
+            base64, mimeType: "image/webp", previewUrl: `data:image/webp;base64,${base64}`,
+            width: 1, height: 1, size: 32 } }
+        },
         parseSelected: async () => ({
           success: true,
           attachment: {
@@ -411,7 +427,7 @@ try {
         }),
         select: async () => ({
           canceled: false,
-          files: [
+          files: (window as unknown as { designAttachmentBatch?: Array<{ filePath: string; grant: string }> }).designAttachmentBatch ?? [
             {
               filename: "requirement.md",
               filePath: "/workspace/requirement.md",
@@ -439,6 +455,108 @@ try {
     }
   }, captureWorkspace)
   await page.goto(`http://127.0.0.1:${address.port}`)
+  const verifyScreenshotComposer = async () => {
+    const sessionId = "ds_browser"
+    const input = page.locator("textarea").first()
+    const send = page.getByRole("button", { name: "▶ 发送", exact: true })
+    const upload = page.getByRole("button", { name: "上传文件", exact: true })
+    const screenshot = page.getByAltText("截图预览", { exact: true })
+    const goBack = page.getByTitle("返回历史记录")
+    const selectBatch = (paths: string[]) => page.evaluate((files) => {
+      (window as any).designAttachmentBatch = files.map((filePath) => ({ filePath, grant: "test-grant" }))
+    }, paths)
+    await input.waitFor()
+    await selectBatch(["/workspace/delayed.png"])
+    await upload.click()
+    await page.waitForFunction(() => typeof (window as any).releaseDesignImage === "function")
+    await input.fill("解析中不能发送")
+    await send.click()
+    await page.getByText("正在读取附件，请稍候再发送", { exact: true }).waitFor()
+    assert.equal(requests.length, 0)
+    await goBack.click()
+    await page.getByText("My Designs", { exact: true }).waitFor()
+    await page.evaluate(() => (window as any).releaseDesignImage())
+    await page.locator(`[data-design-session-id="${sessionId}"]`).click()
+    await input.waitFor()
+    assert.equal(await input.inputValue(), "解析中不能发送")
+    assert.equal(await screenshot.count(), 0)
+    assert.equal(manager.get(sessionId).state.attachedImage, null)
+
+    await selectBatch(["/workspace/requirement.md", "/workspace/mixed.png"])
+    await upload.click()
+    await page.getByText("requirement.md", { exact: true }).waitFor()
+    await screenshot.waitFor()
+    const firstDocument = manager.get(sessionId).state.attachedFiles?.[0]
+    assert.ok(firstDocument, "the mixed batch retains its document")
+    const docs = [1, 2, 3].map((number) => ({
+      ...firstDocument, filename: `limit-${number}.md`, filePath: `/workspace/limit-${number}.md`
+    }))
+    manager.patch(sessionId, { attachedFiles: docs, attachedImage: null })
+    await page.getByText("limit-3.md", { exact: true }).waitFor()
+    await screenshot.waitFor({ state: "detached" })
+    await selectBatch(["/workspace/skipped.md", "/workspace/replacement.png", "/workspace/extra.jpg"])
+    await upload.click()
+    await page.getByText("已附加：replacement.png", { exact: false }).waitFor()
+    await screenshot.waitFor()
+    assert.equal(manager.get(sessionId).state.attachedFiles?.length, 3)
+    await send.click()
+    await page.getByText("当前模型不支持图片输入", { exact: false }).waitFor()
+    assert.equal(await input.inputValue(), "解析中不能发送")
+    assert.equal(requests.length, 0)
+
+    await page.getByRole("button", { name: "内置测试模型", exact: true }).click()
+    await page.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).click()
+    rejectComposerFlush = true
+    await input.fill("编辑未保存时保留截图")
+    await send.click()
+    await page.getByText("编辑尚未保存：模拟保存失败", { exact: false }).waitFor()
+    rejectComposerFlush = false
+    assert.equal(await input.inputValue(), "编辑未保存时保留截图")
+    await screenshot.waitFor()
+    assert.equal(requests.length, 0)
+
+    await input.fill("同步失败时保留截图")
+    await page.evaluate(() => { (window as any).designSyncFailure = true })
+    await send.click()
+    await page.getByText("模拟上下文同步失败", { exact: true }).waitFor()
+    assert.equal(await input.inputValue(), "同步失败时保留截图")
+    await screenshot.waitFor()
+    assert.equal(requests.length, 0)
+    assert.equal(manager.get(sessionId).state.messages.length, 0)
+
+    await page.evaluate(() => {
+      delete (window as any).designSyncFailure
+      ;(window as any).pauseDesignSync = true
+    })
+    await send.click()
+    await page.waitForFunction(() => typeof (window as any).releaseDesignSync === "function")
+    await goBack.click()
+    await page.getByText("My Designs", { exact: true }).waitFor()
+    await page.locator(`[data-design-session-id="${sessionId}"]`).click()
+    await input.waitFor()
+    await page.evaluate(async () => {
+      delete (window as any).pauseDesignSync
+      ;(window as any).releaseDesignSync()
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    })
+    assert.equal(requests.length, 0)
+    assert.equal(await input.inputValue(), "同步失败时保留截图")
+    await screenshot.waitFor()
+
+    await send.click()
+    await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].kind, "image")
+    assert.equal(requests[0].modelId, "custom:draft")
+    assert.equal(requests[0].mimeType, "image/webp")
+    assert.equal(manager.get(sessionId).state.messages.filter((message) => message.role === "user").length, 1)
+    assert.equal(manager.get(sessionId).state.attachedImage, null)
+    await screenshot.waitFor({ state: "detached" })
+    assert.equal(await input.inputValue(), "")
+    emitters[0]({ type: "error", error: "截图回归结束" })
+    completions[0]()
+    console.log("PASS: mixed screenshot uploads, draft preservation, and atomic vision send")
+  }
   const verifyCapturedFrames = async () => {
     const id = "ds_captured_frame"
     const directory = resolve(captureWorkspace, ".cmb-design", id + "_design-main")
@@ -577,7 +695,9 @@ try {
     await applyAnnotation(drawIndex, "绘制已应用")
     console.log("PASS: nested capture supports text edit, moving, undo/redo, reload, comment and draw")
   }
-  if (process.env.DESIGN_CAPTURE_FRAME_ONLY === "1") {
+  if (process.env.DESIGN_SCREENSHOT_COMPOSER_ONLY === "1") {
+    await verifyScreenshotComposer()
+  } else if (process.env.DESIGN_CAPTURE_FRAME_ONLY === "1") {
     await verifyCapturedFrames()
   } else {
   if (process.env.DESIGN_PARALLEL_ORDER_ONLY !== "1") {
@@ -619,19 +739,18 @@ try {
   }
   const startActions = page.getByRole("group", { name: "设计开始方式", exact: true })
   assert.equal(await startActions.getByRole("button").count(), 4, "the template picker sits beside the three context actions")
-  for (const label of ["选择模板", "通过内置浏览器打开", "上传 HTML 文件", "关联代码"]) {
+  for (const label of ["选择模板", "通过内置浏览器打开", "导入 HTML / ZIP", "关联代码"]) {
     assert.equal(await startActions.getByRole("button", { name: label, exact: false }).count(), 1)
   }
   assert.equal(await page.getByRole("button", { name: "上传截图", exact: true }).count(), 0,
     "screenshot upload has no duplicate standalone button")
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
   const attachmentMenu = page.getByRole("menu")
-  assert.equal(await attachmentMenu.getByRole("menuitem").count(), 2)
+  assert.equal(await attachmentMenu.getByRole("menuitem").count(), 1)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "关联页面模板", exact: true }).count(), 0,
     "the welcome template shortcut has no duplicate entry in More")
-  for (const label of ["上传截图", "上传原型图压缩包"]) {
-    await attachmentMenu.getByRole("menuitem", { name: label, exact: true }).waitFor()
-  }
+  await attachmentMenu.getByRole("menuitem", { name: "上传原型图压缩包", exact: true }).waitFor()
+  assert.equal(await attachmentMenu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "通过链接关联设计图", exact: true }).count(), 0)
   assert.equal(await page.getByText("legacy-design-reference.example.com", { exact: true }).count(), 0,
     "legacy reference links have no visible entry or context pill")
@@ -639,11 +758,7 @@ try {
   await attachmentMenu.waitFor({ state: "detached" })
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "更多上传选项")
   assert.equal(await page.getByRole("button", { name: "更多上传选项", exact: true }).evaluate(element => element === document.activeElement), true)
-  await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-  const screenshotChooser = page.waitForEvent("filechooser")
-  await page.getByRole("menuitem", { name: "上传截图", exact: true }).click()
-  await (await screenshotChooser).setFiles([])
-  console.log("PASS compact context actions and attachment menu screenshot/keyboard flows without URL-only references")
+  console.log("PASS compact context actions and unified attachment menu without URL-only references")
 
   const openTemplatePicker = async () => {
     await startActions.getByRole("button", { name: "选择模板", exact: true }).click()
@@ -727,11 +842,11 @@ try {
       throw error
     })
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-  for (const label of ["通过内置浏览器打开", "上传 HTML 文件", "关联代码"]) {
+  for (const label of ["通过内置浏览器打开", "导入 HTML / ZIP", "关联代码"]) {
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).count(), 1,
       "context actions stay available after the welcome actions disappear")
   }
-  for (const label of ["通过内置浏览器打开", "上传 HTML 文件", "上传原型图压缩包"]) {
+  for (const label of ["通过内置浏览器打开", "导入 HTML / ZIP", "上传原型图压缩包"]) {
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).getAttribute("aria-disabled"), "true",
       "imports cannot replace a design while it is generating")
   }
@@ -1574,20 +1689,17 @@ try {
   await page.getByPlaceholder("在这里粘贴或编辑代码...").fill("export const draftColor = 'blue'")
   await page.getByRole("button", { name: "确认关联 (1 个文件)", exact: true }).click()
   const attachDraftScreenshot = async () => {
-    await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-    const choosing = page.waitForEvent("filechooser")
-    await page.getByRole("menuitem", { name: "上传截图", exact: true }).click()
-    await (await choosing).setFiles({ name: "draft.png", mimeType: "image/png", buffer: Buffer.from(
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"
-    ) })
+    await page.evaluate(() => { (window as any).designAttachmentBatch = [{ filePath: "/workspace/draft.png", grant: "image-grant" }] })
+    await page.getByRole("button", { name: "上传文件", exact: true }).click()
     await composer.getByAltText("截图预览", { exact: true }).waitFor()
+    await page.evaluate(() => { delete (window as any).designAttachmentBatch })
   }
   await attachDraftScreenshot()
   await page.locator("textarea").first().fill("/草稿技能")
   await page.getByText("草稿技能", { exact: true }).click()
   await composer.getByText("已加载", { exact: true }).waitFor()
   await composer.getByRole("button", { name: /^(Test|选择模型)$/ }).click()
-  await page.getByRole("button", { name: "草稿模型", exact: true }).click()
+  await page.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).click()
   const longDraftText = "长文本输入验证，保留最新草稿和光标位置。\n".repeat(2000)
   await page.locator("textarea").first().fill(longDraftText)
   const inputCheck = await page.evaluate(() => {
@@ -1640,7 +1752,7 @@ try {
   await composer.getByText("untitled-1.ts", { exact: true }).waitFor()
   await composer.getByText("草稿技能", { exact: true }).waitFor()
   assert.equal(await composer.getByAltText("截图预览").getAttribute("src"), completeDraft.attachedImage!.previewUrl)
-  await composer.getByRole("button", { name: "草稿模型", exact: true }).waitFor()
+  await composer.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).waitFor()
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
   const completeDraftRequest = requests.at(-1)!
