@@ -40,44 +40,31 @@ export async function readBotContextProject(projectId: string, remote: boolean) 
   }
 }
 
-export type BotContextProject = Awaited<ReturnType<typeof readBotContextProject>>
+type BotContextProject = Awaited<ReturnType<typeof readBotContextProject>>
 
-/** Freeze discovery per native thread. Each tool call still checks the current grants. */
-export async function spaceKnowledgeForThread(threadId: string, projectIds: string[]): Promise<BotContextProject[]> {
-  const { getThreadCore, updateThread } = await import("../db")
-  const readMetadata = () => JSON.parse(getThreadCore(threadId)?.metadata || "{}") as Record<string, unknown>
-  const initial = readMetadata().botSpaceKnowledge
-  if (Array.isArray(initial)) return initial as BotContextProject[]
-  const snapshot: BotContextProject[] = []
-  for (const projectId of projectIds) {
-    try {
-      snapshot.push(await readBotContextProject(projectId, false))
-    } catch (error) {
-      if (!(error instanceof BotError && error.code === "CONFLICT")) throw error
-    }
-  }
-  const metadata = readMetadata()
-  if (Array.isArray(metadata.botSpaceKnowledge)) return metadata.botSpaceKnowledge as BotContextProject[]
-  updateThread(threadId, { metadata: JSON.stringify({ ...metadata, botSpaceKnowledge: snapshot }) })
-  return snapshot
-}
-
-/** The model receives relative names. Every read requires both the frozen project and current resource grants. */
+/** The tool declaration is stable. Discover resources on demand and authorize every read against live grants. */
 export function createBotProjectKnowledgeTool(
-  snapshot: BotContextProject | BotContextProject[],
+  projectIds: readonly string[],
   remote: boolean,
   checkRequest: (projectId: string) => void
 ) {
   return tool(
     async ({ knowledgeBaseId, path = ".", action, offset = 0 }) => {
+      if (action === "catalog") {
+        const projects: BotContextProject[] = []
+        for (const id of projectIds) {
+          checkRequest(id)
+          projects.push(await readBotContextProject(id, remote))
+        }
+        for (const project of projects) checkRequest(project.projectId)
+        return JSON.stringify({ projects })
+      }
+      if (!knowledgeBaseId)
+        throw new BotError("INVALID_INPUT", "请先查看项目资料库，再选择要读取的资料库。")
       const check = async () => {
-        const owners = (Array.isArray(snapshot) ? snapshot : [snapshot])
-          .filter(project => project.knowledgeBases.some(item => item.id === knowledgeBaseId))
-        if (!owners.length)
-          throw new BotError("CONFLICT", "这份资料不在本次会话已授权的项目内。")
         let owner: string | undefined
         let denied: BotError | undefined
-        for (const { projectId } of owners) {
+        for (const projectId of projectIds) {
           try {
             checkRequest(projectId)
             const project = await authorizedProject(projectId, remote)
@@ -91,7 +78,7 @@ export function createBotProjectKnowledgeTool(
           }
         }
         if (!owner)
-          throw denied ?? new BotError("CONFLICT", "这份资料已从项目移除。")
+          throw denied ?? new BotError("CONFLICT", "这份资料未获当前项目授权或已被移除。")
         const { resolveProjectKnowledgeBases } = await import("../services/knowledge-base-manager")
         const [resource] = await resolveProjectKnowledgeBases([knowledgeBaseId])
         if (!resource) throw new BotError("CONFLICT", "项目资料当前不可用，请检查同步状态。")
@@ -145,11 +132,11 @@ export function createBotProjectKnowledgeTool(
     {
       name: "bot_project_knowledge",
       description:
-        "List or read a project knowledge base explicitly available to this conversation. Use relative paths and the returned nextOffset for another page.",
+        "Use catalog to discover the authorized projects and their current knowledge bases. Use list or read with a returned knowledgeBaseId and a relative path. Use nextOffset for another page.",
       schema: z
         .object({
-          knowledgeBaseId: z.string().min(1).max(512),
-          action: z.enum(["list", "read"]),
+          knowledgeBaseId: z.string().min(1).max(512).optional(),
+          action: z.enum(["catalog", "list", "read"]),
           path: z.string().max(2048).optional(),
           offset: z.number().int().nonnegative().optional()
         })

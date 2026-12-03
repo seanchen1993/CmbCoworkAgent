@@ -339,6 +339,11 @@ export class BotImChannelService {
           if (dm && (dm.realm !== this.realm || dm.principal !== principal))
             throw new BotError("CONFLICT", "请使用已接入此 Bot 的招乎账号进行切换。")
         }
+        if ("workIds" in choice && choice.useOriginalTaskWorkspaces && choice.workIds.length) {
+          const eligible = await host.eligibleWorksForGroupImport(bot.id, choice.workIds)
+          if (eligible.length !== choice.workIds.length)
+            throw new BotError("CONFLICT", "所选任务已不可用或使用项目目录。请重新选择可带入本群的任务。")
+        }
         if (choice.mode === "copy_private_history") await host.preparePrivateHistory(bot)
         if (choice.mode === "reuse_bot_thread")
           throw new BotError("INVALID_INPUT", "新版接群使用独立对话，请重新选择群聊的开始方式。")

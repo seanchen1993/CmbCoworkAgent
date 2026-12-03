@@ -20,12 +20,7 @@ export type BotWorkCompletionVerifier = (ctx: {
   reportedEvidence?: string
 }) => Promise<BotWorkCompletionVerificationResult> | BotWorkCompletionVerificationResult
 
-export interface BotBoardProject {
-  projectId: string
-  name: string
-  projectCode?: string
-  archived: boolean
-}
+export type { BotBoardProject } from "../../shared/bots/work"
 
 const identifier = z.string().trim().min(1).max(512)
 const operation = z.object({

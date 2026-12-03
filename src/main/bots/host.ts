@@ -1,3 +1,4 @@
+import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
@@ -60,6 +61,7 @@ import type {
 import { AsyncResource } from "node:async_hooks"
 import {
   botWorkBrowserScope,
+  GROUP_IMPORT_RECENT_WORK,
   isDesktopOrSpaceWork,
   isLocalBotWork,
   type BotSkillWorkspaceTarget,
@@ -215,7 +217,7 @@ export interface BotRunPort {
   renameWork?(work: BotWorkItem, commit: () => BotWorkItem, lease?: ThreadMutationLease): Promise<BotWorkItem>
   browser?: boolean
   workspaces?: BotWorkWorkspacePort
-  boardProjects?(): Promise<readonly BotBoardProject[]>
+  boardProjects?(ids?: readonly string[]): Promise<readonly BotBoardProject[]>
   prepareProjectMainThread?(bot: BotDefinition, config: BotProjectConfig, workspace: BotWorkWorkspace): void
   validateSkillSelection?(selection: BotSkillSelection): Promise<void>
   /** Existing workflow/coordinator managers remain authoritative, including durable pending results. */
@@ -289,6 +291,7 @@ export class LocalBotHost {
   private faulted = false
   private scheduled = false
   private yieldBeforePump = false
+  private settlementSlice?: { deadline: number; nextTurn: Promise<void> }
   private admissionExcluded: Set<string> | undefined
   private mockDelivering: Promise<void> | null = null
   private scheduleTimer: ReturnType<typeof setTimeout> | undefined
@@ -332,7 +335,7 @@ export class LocalBotHost {
     )
       throw new Error("Invalid Bot concurrency")
     this.boardLifecycle = new BotWorkBoardLifecycle(store)
-    this.board = new TaskBoardService(store, () => runtime.boardProjects?.() ?? Promise.resolve([]),
+    this.board = new TaskBoardService(store, ids => runtime.boardProjects?.(ids) ?? Promise.resolve([]),
       () => this.runningBoardWorks(), () => this.pendingApprovalWorkIds())
     store.recover()
     for (const id of store.contexts.disconnectedMainBots()) store.contexts.releaseDisconnectedMain(store.getBot(id))
@@ -1222,8 +1225,44 @@ export class LocalBotHost {
     this.refreshBoardWait(task)
     this.changed()
   }
-  recentWorksForGroupImport(botId: string) {
-    return this.store.recentWorksForGroupImport(this.getBot(botId))
+  private async groupImportableIds(bot: BotDefinition, rows: ReturnType<BotStore["groupImportCandidates"]>,
+    directoryChecks = new Map<string, Promise<boolean>>()) {
+    const catalog = this.runtime.workspaces
+    const checks = await Promise.all(rows.map(async row => {
+      try {
+        let path = row.workspace?.path
+        if (row.linked) {
+          const { verifiedWorkResultThread } = await import("./work-result-thread")
+          path = verifiedWorkResultThread(this.getWork(bot.id, row.id)).workspacePath
+        }
+        if (!path || (row.workspace?.kind === "default" && path === row.workspace.path) ||
+            !groupTaskExternalDirectory(bot.id, path) || !catalog?.projectForDirectory) return true
+        let check = directoryChecks.get(path)
+        if (!check) {
+          check = catalog.projectForDirectory(path).then(project => !project)
+          directoryChecks.set(path, check)
+        }
+        return await check
+      } catch (error) {
+        if (error instanceof BotError && (error.code === "CONFLICT" || error.code === "NOT_FOUND")) return false
+        throw error
+      }
+    }))
+    return rows.filter((_, index) => checks[index]).map(row => row.id)
+  }
+  eligibleWorksForGroupImport(botId: string, ids: string[]) {
+    const bot = this.getBot(botId)
+    return this.groupImportableIds(bot, this.store.groupImportCandidates(bot, { ids }))
+  }
+  async recentWorksForGroupImport(botId: string) {
+    const bot = this.getBot(botId)
+    const result: string[] = []
+    const directoryChecks = new Map<string, Promise<boolean>>()
+    for (const rows of this.store.recentGroupImportPages(bot)) {
+      result.push(...await this.groupImportableIds(bot, rows, directoryChecks))
+      if (result.length >= GROUP_IMPORT_RECENT_WORK.limit) break
+    }
+    return result.slice(0, GROUP_IMPORT_RECENT_WORK.limit)
   }
   listWorks(botId: string, cursor?: string, query?: string) {
     this.getBot(botId)
@@ -1553,10 +1592,18 @@ export class LocalBotHost {
     this.getWork(botId, workId)
     return this.store.workHistoryCommands(botId, workId, incarnation)
   }
-  async resolveWorkHistorySource(botId: string, source: BotWorkHistorySource) {
+  async resolveWorkHistorySource(botId: string, source: BotWorkHistorySource, projectMainThreadId?: string) {
     if (!this.runtime.workHistory) throw new BotError("CONFLICT", "此主机暂不支持历史定位")
     this.requireRunning()
-    if (this.store.archivedDeliveryWork(botId, source.workId)) {
+    const assertAudience = (work: BotWorkItem) => {
+      if (work.spaceId || projectMainThreadId) {
+        if (!projectMainThreadId || !work.spaceId || work.parentThreadId !== projectMainThreadId ||
+            work.source || work.audienceKey !== `space:${work.spaceId}` ||
+            this.projectConfigForThread(projectMainThreadId, botId)?.spaceId !== work.spaceId)
+          throw new BotError("CONFLICT", "该任务不属于当前项目对话。")
+      }
+    }
+    if (!projectMainThreadId && this.store.archivedDeliveryWork(botId, source.workId)) {
       const { resolveDetachedBotWorkHistory } = await import("./work-history")
       this.requireRunning()
       const archived = this.store.archivedDeliveryWork(botId, source.workId)
@@ -1567,14 +1614,21 @@ export class LocalBotHost {
     this.assertWorkNotDeleting(work)
     if (work.source && work.source.transport !== "im")
       throw new BotError("CONFLICT", "不是本机或 IM 任务")
+    assertAudience(work)
     const result = await this.runtime.workHistory.resolve(work, source)
-    this.assertWorkNotDeleting(this.getWork(botId, source.workId))
+    const current = this.getWork(botId, source.workId)
+    this.assertWorkNotDeleting(current)
+    assertAudience(current)
     return result
   }
   get featureStore() {
     return this.store.features
   }
-  reconcileProjectFeatures(projectId: string, retained: ReadonlySet<string>) {
+  reconcileProjectFeatures(projectId: string, retained: ReadonlySet<string>, projectDeleted = false) {
+    if (projectDeleted && this.store.getProjectConfig(projectId)?.hasTaskHistory === false) {
+      this.store.setProjectConfig(projectId, null)
+      this.changed({ featureTargetsChanged: true })
+    }
     for (const owner of this.featureStore.removeMissingFeatures(projectId, retained)) {
       this.featureTurns.cancelFollow(owner.id)
       this.featureChanged(owner, owner)
@@ -1616,8 +1670,8 @@ export class LocalBotHost {
         }
       })
   }
-  desktopDeliveryWorks(threadId: string) {
-    return this.store.desktopDeliveryWorks(threadId)
+  desktopDeliveryWorks(threadId: string, projectMainThreadId?: string) {
+    return this.store.desktopDeliveryWorks(threadId, projectMainThreadId)
   }
   /** Main-process authenticated IM adapter only; not exposed as a renderer injection API. */
   private readonly preparingGroupCopies = new Map<string, Promise<void>>()
@@ -2055,22 +2109,30 @@ export class LocalBotHost {
   projectConfigForThread(threadId: string, botId: string) { return this.store.projectConfigForThread(threadId, botId) }
 
   private async requireBoardProject(projectId: string): Promise<BotBoardProject> {
-    const project = (await this.runtime.boardProjects?.())?.find(candidate => candidate.projectId === projectId)
+    const project = (await this.runtime.boardProjects?.([projectId]))?.find(candidate => candidate.projectId === projectId)
     if (!project) throw new BotError("NOT_FOUND", "项目不存在")
     return project
   }
 
   async setProjectConfig(projectId: string, botId: string): Promise<BotProjectConfig> {
     this.requireRunning()
-    await this.requireBoardProject(projectId)
-    const result = this.store.setProjectConfig(projectId, botId)!
-    this.changed({ featureTargetsChanged: true })
-    return result
+    let deleted = false
+    const stop = onHarnessFeatureCatalogChange((id, _slugs, change) => {
+      if (id === projectId && change === "deleted") deleted = true
+    })
+    try {
+      await this.requireBoardProject(projectId)
+      if (deleted) throw new BotError("NOT_FOUND", "项目已删除")
+      const result = this.store.setProjectConfig(projectId, botId)!
+      this.changed({ featureTargetsChanged: true })
+      return result
+    } finally {
+      stop()
+    }
   }
 
   async clearProjectConfig(projectId: string): Promise<void> {
     this.requireRunning()
-    await this.requireBoardProject(projectId)
     this.store.setProjectConfig(projectId, null)
     this.changed({ featureTargetsChanged: true })
   }
@@ -4076,6 +4138,22 @@ export class LocalBotHost {
       })
   }
 
+  /** Keep independent completions responsive even when many leases end in the same turn. */
+  private settlementYield(): Promise<void> | undefined {
+    if (!this.settlementSlice) {
+      this.settlementSlice = {
+        deadline: performance.now() + 8,
+        nextTurn: new Promise(resolve => setImmediate(() => {
+          this.settlementSlice = undefined
+          resolve()
+        }))
+      }
+      // Admit at least one completion even if the process was descheduled for an entire slice.
+      return undefined
+    }
+    return performance.now() >= this.settlementSlice.deadline ? this.settlementSlice.nextTurn : undefined
+  }
+
   private async execute(
     task: BotTask,
     lease: BotRunLease,
@@ -4131,6 +4209,11 @@ export class LocalBotHost {
       reason = error instanceof Error ? error.message : "任务执行失败"
       retryPublication = error instanceof RetryableBotWorkPublicationError
     } finally {
+      let nextTurn = this.settlementYield()
+      while (nextTurn) {
+        await nextTurn
+        nextTurn = this.settlementYield()
+      }
       if (controller.signal.aborted) {
         deferredCheckpoint = undefined
         state = this.stopping ? "interrupted" : "cancelled"

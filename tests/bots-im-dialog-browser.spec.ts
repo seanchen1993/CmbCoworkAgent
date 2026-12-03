@@ -604,6 +604,7 @@ window.showDialog();`
     assert(await sharedChat.isDisabled() && !await sharedChat.isChecked())
     assert(await copyGroup.isDisabled())
     await page.evaluate(() => (window as any).showDetails())
+    await page.getByRole("dialog").waitFor({state:"hidden"})
     await page.evaluate(() => (window as any).showAfterSplit())
     await groupChat.check()
     assert(await current.isEnabled())

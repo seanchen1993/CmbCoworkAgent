@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import type { BotTaskOrigin } from "../../shared/bots/contracts"
@@ -31,7 +31,83 @@ function fixture() {
   return { db, store, bot, task, command, result }
 }
 
+describe("project main conversation continuations", () => {
+  it.each(["current", "rebound"] as const)("keeps command and peer results within their original assignment (%s)", binding => {
+    const { db, store, bot, task, command, result } = fixture()
+    store.settle(task.id, "completed", null)
+    const peer = store.create({ name: "Peer", instructions: "", color: "#123456", modelRef: null })
+    const dm = store.imGateway.register("test-realm", "owner", {
+      id: "personal-dm", botId: bot.id, kind: "dm", label: "Personal DM", version: 1, state: "active",
+      conversationKey: "dm-key", createdAt: new Date().toISOString(), expiresAt: "2099-01-01T00:00:00Z"
+    })
+    store.im.importImBinding({ id: dm.id, botId: bot.id, kind: "dm", channelKey: "dm-key", version: 1, label: "Personal DM" })
+    store.setProjectConfig("payments", bot.id)
+    const project = store.ensureProjectMainThread("payments", () => {})
+    const projectRequest = (requestId: string) => {
+      const source = store.enqueue({ botId: bot.id, requestId, message: "Check the payments build" },
+        { kind: "user" }, undefined, project.mainThreadId!)
+      store.transition(source.id, "running")
+      return source
+    }
+    const starter = projectRequest("project-command")
+    store.acceptCommand(starter.id, { ...command, threadId: starter.threadId })
+    const cancelled = { ...command, threadId: starter.threadId, id: "cancelled-build" }
+    store.acceptCommand(starter.id, cancelled)
+    store.settle(starter.id, "completed", null)
+    const before = store.activities().find(a => a.kind === "bot" && a.id === bot.id)
+    store.settleCommand({ ...result, id: cancelled.id, threadId: cancelled.threadId, cancelled: true })
+    expect(store.activities().find(a => a.kind === "bot" && a.id === bot.id)).toEqual(before)
+
+    const caller = projectRequest("project-handoff")
+    const helper = store.delegate(caller.id, peer.id, "Check the build output", "review")
+    store.settle(caller.id, "completed", null)
+    store.transition(helper.id, "running")
+    store.settle(helper.id, "completed", null, "Build output verified")
+    if (binding === "rebound") {
+      store.setProjectConfig("payments", peer.id)
+      store.setProjectConfig("payments", bot.id)
+      expect(store.ensureProjectMainThread("payments", () => {}).mainThreadId).toBe(project.mainThreadId)
+    }
+    const reopened = new BotStore(db)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      reopened.settleCommand({ ...result, threadId: starter.threadId })
+      reopened.flushReplies()
+    }
+    const notices = reopened.recentTasks().filter(t => t.requestId === `reply-${helper.id}` ||
+      (t.origin.kind === "notification" && t.origin.key === command.id))
+    expect(notices).toHaveLength(binding === "current" ? 2 : 0)
+    for (const notice of notices) {
+      expect(notice).toMatchObject({ threadId: project.mainThreadId, spaceId: project.spaceId, botId: bot.id })
+      reopened.transition(notice.id, "running")
+      expect(reopened.projectKnowledgeIds(notice.id)).toEqual(["payments"])
+      reopened.settle(notice.id, "completed", null, "Payments report")
+    }
+    expect(db.exec("SELECT id FROM bot_im_outbox")[0]?.values ?? []).toEqual([])
+  })
+})
+
 describe("Bot native command receipts", () => {
+  it("discovers attached work and historical non-work recovery threads without scanning work executions", () => {
+    const { db, store, bot } = fixture()
+    const other = store.create({ name: "Other", instructions: "", color: "#123456", modelRef: null })
+    store.setProjectConfig("recovery-project", bot.id)
+    const project = store.ensureProjectMainThread("recovery-project", () => {})
+    store.enqueue({ botId: bot.id, requestId: "project-turn", message: "Recover here" },
+      { kind: "user" }, undefined, project.mainThreadId!)
+    const createWork = (id: string) => store.createWork({ botId: bot.id, operationId: id, title: id, goal: id }).work
+    const attached = createWork("attached"), detached = createWork("detached")
+    db.run("UPDATE bot_work_items SET detached=1 WHERE id=?", [detached.id])
+
+    const prepare = vi.spyOn(db, "prepare")
+    const all = store.notificationThreadIds()
+    const [sql] = prepare.mock.calls[0]
+    prepare.mockRestore()
+    expect(new Set(all)).toEqual(new Set([bot.threadId, other.threadId, project.mainThreadId, attached.threadId]))
+    expect(store.notificationThreadIds(other.id)).toEqual([other.threadId])
+    const plan = db.exec(`EXPLAIN QUERY PLAN ${sql}`)[0].values.map(row => String(row[3]))
+    expect(plan.some(step => /SEARCH t USING INDEX .*\(work_id=\?\)/.test(step))).toBe(true)
+  })
+
   it.each([false, true])("reports recorded start and observation times without inventing an exit time (unknown=%s)", unknown => {
     const { db, store, task, command, result } = fixture()
     store.acceptCommand(task.id, { ...command, startedAt: 1000 })

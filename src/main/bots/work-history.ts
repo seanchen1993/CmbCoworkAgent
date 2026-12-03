@@ -13,7 +13,7 @@ import { hasVisibleCheckpointTranscriptInWorker } from "../checkpointer/runtime-
 import { peekThreadCheckpointPath } from "../storage"
 import { readThreadMessagesPageInWorker } from "../thread-message-hydration/client"
 import { captureThreadIncarnation } from "../services/thread-incarnation"
-import { verifyWorkConversationThread } from "./conversation-link-authority"
+import { verifyWorkConversationThread, verifyWorkThreadMetadata } from "./conversation-link-authority"
 import { assertDetachedWorkDeliveryThread, readDesktopBotDelivery } from "./delivery-receipt"
 import { botHistoryInputProjection, type BotHistoryOwner } from "./history-input-projection"
 import { createBotThreadReplyResolver } from "./thread-message-replies"
@@ -116,12 +116,13 @@ export function createLocalBotWorkHistory(getHost: () => LocalBotHost): BotWorkH
     if (
       !row ||
       (source && source.transport !== "im") ||
-      (!source && nativeBotWorkAudience(current) !== "desktop") ||
+      (!source && nativeBotWorkAudience(current) !== "desktop" && !current.spaceId) ||
       current.audienceKey !== work.audienceKey ||
       current.threadId !== work.threadId
     )
       throw invalid()
     const metadata = JSON.parse(row.metadata || "{}")
+    if (current.spaceId) verifyWorkThreadMetadata(current, metadata)
     if (current.conversation) {
       if (current.conversation.state !== "bound") throw invalid()
       verifyWorkConversationThread(current, row, metadata)

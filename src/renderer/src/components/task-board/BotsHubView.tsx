@@ -13,7 +13,7 @@ import {
 import { ProjectTaskBoard } from "./ProjectTaskBoard"
 import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
 import { TaskBoardSidebar } from "./TaskBoardSidebar"
-import { useBoardSidebar, useHistoryProjectCount, useProjectBotConfig } from "./use-task-board"
+import { useBoardSidebar, useProjectActiveCount, useProjectBotConfig } from "./use-task-board"
 
 const BotsWorkspace = lazy(() => import("../bots/BotsWorkspace").then(module => ({ default: module.BotsWorkspace })))
 
@@ -47,7 +47,7 @@ function TaskBoardWorkspace({ client, view, onOpenWorkbench, onCreateProject }: 
   onOpenWorkbench(): void
   onCreateProject?(): void
 }) {
-  const { value: sidebar, error, refresh } = useBoardSidebar(client)
+  const { value: sidebar, error, refresh } = useBoardSidebar(client, view.expandedBoardProjects)
   const unread = useLocalBotsUnread()
   const update = (patch: Partial<BotViewState>) => useBotViewStore.getState().update(client.hostId, patch)
   const current = () => useBotViewStore.getState().hosts[client.hostId] ?? DEFAULT_BOT_VIEW
@@ -60,7 +60,7 @@ function TaskBoardWorkspace({ client, view, onOpenWorkbench, onCreateProject }: 
     surface: "bots", returnTarget: boardReturnTarget(current()), destination: { kind: "project", projectId }
   })
   const hasProject = Boolean(view.boardProjectId)
-  const historyCount = useHistoryProjectCount(client, project && "archived" in project ? project.projectId : undefined)
+  const historyCount = useProjectActiveCount(client, project && "archived" in project ? project.projectId : undefined)
   const activeCount = project && "activeCount" in project ? project.activeCount : historyCount
   return (
     <div className="flex min-h-0 min-w-0 flex-1 bg-background">

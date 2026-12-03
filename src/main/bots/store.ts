@@ -219,6 +219,8 @@ function queuedTaskOrder(prefix = ""): string {
 // Keep the original goal fence in the existing column's low bit (including old 0/1 rows).
 const OMIT_ORIGINAL_WORK_GOAL = 1
 const WORK_TITLE_EXPLICITLY_RENAMED = 2
+const LAST_WORK_EXECUTION = `FROM bot_tasks t INDEXED BY bot_tasks_work_outcome
+  WHERE t.work_id=w.id AND t.injected_into IS NULL ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
 const VISIBLE_BOARD_WORK = `w.detached=0 AND NOT EXISTS (
   SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id
 )`
@@ -893,6 +895,7 @@ export class BotStore {
     this.telemetry = new BotTelemetryStore(db, telemetryContext)
     this.workInvalidations = new BotWorkInvalidations(db, sql => this.rows(sql))
     this.transaction(() => this.upgradeWorkBoard())
+    db.enableStatementReuse()
   }
 
   imConversationHistory(botId: string, id: string, before?: string) {
@@ -1102,28 +1105,7 @@ export class BotStore {
       CREATE INDEX IF NOT EXISTS bot_work_global_board
         ON bot_work_items(board_status,updated_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_task_key ON bot_work_items(task_key) WHERE task_key IS NOT NULL`)
-    for (const row of this.rows(`SELECT w.*, ${this.workActivityProjection()}
-      FROM bot_work_items w WHERE w.task_key IS NULL`)) {
-      const work = this.work(row)
-      let status: BotWorkBoardStatus = "in_progress"
-      let blocked: BotWorkBlockedInfo | null = null
-      if (work.state === "completed") status = "done"
-      else if (work.resultNeedsUser) blocked = {
-        kind: "legacy_needs_user", reason: work.resultNeedsUser,
-        actionHint: "请前往原主会话处理", sinceAt: work.updatedAt
-      }
-      else if (work.lastExecution?.state === "interrupted" || work.lastExecution?.state === "outcome_unknown") blocked = {
-        kind: work.lastExecution.state, reason: "请检查已有结果后继续", sinceAt: work.updatedAt
-      }
-      else if (work.resultConclusion?.kind === "blocked") blocked = {
-        kind: "business", reason: work.resultConclusion.summary, sinceAt: work.updatedAt
-      }
-      if (blocked) status = "blocked"
-      this.db.run(`UPDATE bot_work_items SET task_key='TASK-'||ordinal,board_epoch=1,
-        completion_policy='chat_continuous',board_status=?,blocked_info_json=?,closed_at=?
-        WHERE id=? AND task_key IS NULL`,
-        [status, blocked ? JSON.stringify(blocked) : null, status === "done" ? work.updatedAt : null, work.id])
-    }
+    this.backfillWorkBoard()
     this.db.run(`UPDATE bot_work_items AS w SET task_origin_kind=${BOARD_TASK_ORIGIN} WHERE task_origin_kind IS NULL`)
     this.db.run(`UPDATE bot_work_items AS w SET board_status='in_progress'
       WHERE board_status='todo' AND initialized=0 AND task_origin_kind='chat'
@@ -1137,6 +1119,50 @@ export class BotStore {
       AND EXISTS(SELECT 1 FROM bot_work_items w
         WHERE w.id=COALESCE(bot_tasks.work_id,json_extract(bot_tasks.origin_json,'$.workId')) AND w.board_epoch=1)`)
   }
+
+  private backfillWorkBoard(): void {
+    if (!this.rows("SELECT 1 FROM bot_work_items WHERE task_key IS NULL LIMIT 1").length) return
+    // Completed work and work without a settled review can be classified without loading a transcript or receipt.
+    this.db.run(`WITH legacy AS MATERIALIZED (
+      SELECT w.ordinal, w.state='completed' AS done, w.updated_at,
+        CASE WHEN w.state!='completed' THEN (SELECT t.state ${LAST_WORK_EXECUTION}) END AS last_state
+      FROM bot_work_items w WHERE w.task_key IS NULL AND
+        (w.state='completed' OR json_extract(w.work_review_json,'$.phase') IS NOT 'settled'))
+      UPDATE bot_work_items AS w SET task_key='TASK-'||w.ordinal, board_epoch=1, completion_policy='chat_continuous',
+        board_status=CASE WHEN legacy.done THEN 'done' WHEN legacy.last_state IN ('interrupted','outcome_unknown')
+          THEN 'blocked' ELSE 'in_progress' END,
+        blocked_info_json=CASE WHEN legacy.last_state IN ('interrupted','outcome_unknown')
+          THEN json_object('kind',legacy.last_state,'reason','请检查已有结果后继续','sinceAt',legacy.updated_at) END,
+        closed_at=CASE WHEN legacy.done THEN legacy.updated_at END
+      FROM legacy WHERE w.ordinal=legacy.ordinal`)
+    // Review receipts take precedence over interruption. Keep the same rules as the live card.
+    let afterOrdinal = 0
+    for (;;) {
+      const rows = this.rows(`SELECT w.*, ${this.workActivityProjection()} FROM bot_work_items w
+        WHERE w.task_key IS NULL AND w.ordinal>? ORDER BY w.ordinal LIMIT 32`, [afterOrdinal])
+      if (!rows.length) break
+      for (const row of rows) {
+        const work = this.work(row)
+        let blocked: BotWorkBlockedInfo | null = null
+        if (work.resultNeedsUser) blocked = {
+          kind: "legacy_needs_user", reason: work.resultNeedsUser,
+          actionHint: "请前往原主会话处理", sinceAt: work.updatedAt
+        }
+        else if (work.lastExecution?.state === "interrupted" || work.lastExecution?.state === "outcome_unknown") blocked = {
+          kind: work.lastExecution.state, reason: "请检查已有结果后继续", sinceAt: work.updatedAt
+        }
+        else if (work.resultConclusion?.kind === "blocked") blocked = {
+          kind: "business", reason: work.resultConclusion.summary, sinceAt: work.updatedAt
+        }
+        this.db.run(`UPDATE bot_work_items SET task_key='TASK-'||ordinal,board_epoch=1,
+          completion_policy='chat_continuous',board_status=?,blocked_info_json=?,closed_at=NULL
+          WHERE id=? AND task_key IS NULL`,
+          [blocked ? "blocked" : "in_progress", blocked ? JSON.stringify(blocked) : null, work.id])
+      }
+      afterOrdinal = Number(rows[rows.length - 1].ordinal)
+    }
+  }
+
   revision(): number {
     return Number(this.rows("SELECT revision FROM bot_meta WHERE id=1")[0].revision)
   }
@@ -1167,6 +1193,14 @@ export class BotStore {
 
   projectConfigForThread(threadId: string, botId: string): BotProjectConfig | null {
     return this.projectConfigs("AND s.main_thread_id=? AND s.default_bot_id=?", [threadId, botId])[0] ?? null
+  }
+
+  /** A result can outlive the request and even a complete unbind/rebind cycle. */
+  private currentProjectMainSource(taskId: string, botId: string, threadId: string): boolean {
+    return !!this.rows(`SELECT 1 FROM bot_tasks t JOIN bot_spaces s
+      ON s.id=t.space_id AND s.main_thread_id=t.thread_id AND s.default_bot_id=t.bot_id
+      WHERE t.id=? AND t.bot_id=? AND t.thread_id=? AND t.work_id IS NULL AND t.project_knowledge_revoked=0`,
+      [taskId, botId, threadId])[0]
   }
 
   spaceProjectIds(spaceId: string): string[] {
@@ -1202,9 +1236,9 @@ export class BotStore {
       const now = this.now()
       if (current) {
         // A later rebind to the same Bot reopens the same physical main thread. Old requests
-        // must not regain knowledge access, even if they were still queued when the owner changed.
+        // and their outstanding callbacks must not regain the previous assignment's access.
         if (current.main_thread_id) this.db.run(`UPDATE bot_tasks SET project_knowledge_revoked=1
-          WHERE thread_id=? AND state IN ('queued','running','waiting_user') AND space_id=? AND bot_id=?`,
+          WHERE thread_id=? AND project_knowledge_revoked=0 AND space_id=? AND bot_id=?`,
           [String(current.main_thread_id), String(current.id), String(current.default_bot_id)])
         this.db.run("UPDATE bot_spaces SET default_bot_id=?,main_thread_id=NULL,updated_at=? WHERE id=?",
           [botId, now, String(current.id)])
@@ -1346,20 +1380,21 @@ export class BotStore {
           options.lastCheck ? JSON.stringify(options.lastCheck) : null, to, Number(Boolean(options.clearDispatchStop)),
           now, workId, epoch, from])
       if (!this.db.getRowsModified()) return false
-      if (closed) this.pauseBoardSchedules(workId)
+      if (to === "done" || to === "cancelled") this.pauseBoardSchedules(workId, to)
       this.changed()
       return true
     })
   }
 
-  private pauseBoardSchedules(workId: string, scope: "all" | "taskWakeup" = "all"): void {
+  private pauseBoardSchedules(workId: string, scope: "done" | "cancelled" | "taskWakeup"): void {
     const where = scope === "taskWakeup"
       ? "work_id=? AND json_type(payload,'$.taskWakeup')='object'"
-      : "work_id=? OR (work_id IS NULL AND json_extract(payload,'$.workMonitor.workId')=?)"
+      : `work_id=? OR (work_id IS NULL AND json_extract(payload,'$.workMonitor.workId')=?
+          AND (?='cancelled' OR json_extract(payload,'$.workMonitor.mode') IS NOT 'until_work_completed'))`
     this.db.run(`UPDATE bot_schedules SET payload=json_set(payload,'$.enabled',json('false'),'$.nextRunAt',NULL,
       '$.version',json_extract(payload,'$.version')+1)
       WHERE json_extract(payload,'$.enabled')=1 AND (${where})`,
-      scope === "taskWakeup" ? [workId] : [workId, workId])
+      scope === "taskWakeup" ? [workId] : [workId, workId, scope])
     this.cancelUnstartedScheduleTasks(scope === "taskWakeup" ? "taskWakeup" : "work_id", workId)
   }
 
@@ -1436,7 +1471,10 @@ export class BotStore {
         sql: `w.space_id IS NOT NULL AND NOT (${activeProject})${scope.projectId ? " AND w.entity_type='harness_project' AND w.entity_id=?" : ""}`,
         args: [projects, ...(scope.projectId ? [scope.projectId] : [])]
       }
-      case "project": return { sql: "w.space_id=?", args: [this.getProjectConfig(scope.projectId!)?.spaceId ?? null] }
+      case "project": return {
+        sql: `w.space_id=(SELECT e.space_id FROM bot_space_entities e JOIN bot_spaces s ON s.id=e.space_id
+          WHERE e.entity_type='harness_project' AND e.entity_id=? AND s.default_bot_id IS NOT NULL)`, args: [scope.projectId!]
+      }
       case "unassigned": return { sql: "w.space_id IS NULL", args: [] }
       case "running": return { sql: `${active} AND w.id IN (SELECT value FROM json_each(?))`,
         args: [projects, JSON.stringify(scope.runningIds)] }
@@ -1444,6 +1482,43 @@ export class BotStore {
         (w.board_status='in_progress' AND w.id IN (SELECT value FROM json_each(?))))`,
         args: [projects, JSON.stringify(scope.approvalIds ?? [])] }
     }
+  }
+
+  boardProjectActiveCount(projectId: string): number {
+    const scope = this.boardScope({ kind: "project", projectId, projectIds: [], runningIds: [] })
+    return Number(this.rows(`SELECT count(*) AS total FROM bot_work_items w WHERE ${scope.sql}
+      AND ${VISIBLE_BOARD_WORK} AND w.board_status IN ('todo','in_progress','in_review','blocked')`, scope.args)[0].total)
+  }
+
+  boardAttentionProjects(approvalIds: readonly string[]): Array<string | null> {
+    return this.rows(`SELECT DISTINCT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id
+      FROM bot_work_items w WHERE ${VISIBLE_BOARD_WORK} AND (w.space_id IS NULL OR w.entity_type='harness_project')
+      AND (w.board_status IN ('in_review','blocked') OR (w.board_status='in_progress'
+        AND w.id IN (SELECT value FROM json_each(?))))`, [JSON.stringify(approvalIds)])
+      .map(row => row.project_id == null ? null : String(row.project_id))
+  }
+
+  boardProjectPreviews(projectIds: readonly string[]) {
+    const previews = new Map<string, Array<{ summary: BotBoardWorkSummary; ordinal: number }>>()
+    if (!projectIds.length) return previews
+    // Seek five rows per expanded project. Only those rows need the activity projection.
+    const rows = this.rows(`WITH page AS MATERIALIZED (
+      SELECT e.entity_id AS preview_project, w.* FROM bot_space_entities e
+      JOIN bot_spaces s ON s.id=e.space_id
+      JOIN bot_work_items w ON w.rowid IN (
+        SELECT v.rowid FROM bot_work_items v WHERE v.space_id=e.space_id
+          AND ${VISIBLE_BOARD_WORK.replaceAll("w.", "v.")} AND v.board_status IN ('todo','in_progress','in_review','blocked')
+        ORDER BY v.updated_at DESC,v.ordinal DESC LIMIT 5)
+      WHERE e.entity_type='harness_project' AND e.entity_id IN (SELECT value FROM json_each(?))
+        AND s.default_bot_id IS NOT NULL)
+      SELECT w.*, ${this.workActivityProjection()} FROM page w ORDER BY w.updated_at DESC,w.ordinal DESC`, [JSON.stringify(projectIds)])
+    for (const row of rows) {
+      const id = String(row.preview_project)
+      const entries = previews.get(id) ?? []
+      entries.push({ summary: this.workSummary(row), ordinal: Number(row.ordinal) })
+      previews.set(id, entries)
+    }
+    return previews
   }
 
   boardActiveCounts(approvalIds: readonly string[] = []): Array<{ projectId: string | null; active: number; attention: number }> {
@@ -1892,8 +1967,7 @@ export class BotStore {
       ORDER BY CASE t.state WHEN 'waiting_user' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
       t.created_at DESC,t.rowid DESC LIMIT 1) END AS execution_state,
       (SELECT json_object('taskId',t.id,'state',t.state,'updatedAt',t.updated_at,'error',substr(t.error,1,1000))
-        FROM bot_tasks t INDEXED BY bot_tasks_work_outcome WHERE t.work_id=w.id AND t.injected_into IS NULL
-        ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1) AS last_execution,
+        ${LAST_WORK_EXECUTION}) AS last_execution,
       (SELECT COUNT(*) FROM bot_tasks p WHERE json_extract(p.origin_json,'$.rootWorkId')=+w.id
         AND p.work_id IS NULL AND p.state IN ('queued','running','waiting_user')) AS pending_peers,
       (EXISTS(SELECT 1 FROM bot_commands c WHERE c.thread_id=w.thread_id
@@ -1998,13 +2072,13 @@ export class BotStore {
     return this.readWork(botId, workId)
   }
 
+  private workDetailSql?: string
+
   private readWork(botId: string, workId: string): BotBoardWorkItem {
     this.getBot(botId)
-    const row = this.rows(
-      `SELECT w.*, ${this.workActivityProjection()}
-      FROM bot_work_items w WHERE w.bot_id=? AND w.id=?`,
-      [botId, workId]
-    )[0]
+    this.workDetailSql ??= `SELECT w.*, ${this.workActivityProjection()}
+      FROM bot_work_items w WHERE w.bot_id=? AND w.id=?`
+    const row = this.rows(this.workDetailSql, [botId, workId])[0]
     if (!row) throw new BotError("NOT_FOUND", "工作不属于当前 Bot")
     return this.work(row, true)
   }
@@ -2037,7 +2111,17 @@ export class BotStore {
       ...(typeof row.workspace_path === "string" ? { workspace: { path: row.workspace_path } } : {})
     }
   }
-  desktopDeliveryWorks(threadId: string): BotHistoryOwner[] {
+  desktopDeliveryWorks(threadId: string, projectMainThreadId?: string): BotHistoryOwner[] {
+    if (projectMainThreadId) {
+      const rows = this.rows(`SELECT w.id,w.bot_id FROM bot_work_items w
+        JOIN bot_spaces s ON s.id=w.space_id AND s.default_bot_id=w.bot_id AND s.main_thread_id=w.parent_thread_id
+        JOIN bots b ON b.id=w.bot_id AND b.deleting=0
+        WHERE w.thread_id=? AND w.parent_thread_id=? AND w.audience_key='space:'||s.id
+          AND w.source_json IS NULL AND w.detached=0
+          AND NOT EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id)`,
+        [threadId, projectMainThreadId])
+      return rows.map(row => this.getWork(String(row.bot_id), String(row.id)))
+    }
     const rows = this.rows(
       `SELECT w.id,w.bot_id,w.thread_id,w.conversation_json,json_extract(w.workspace_json,'$.path') AS workspace_path,
         NULL AS ref_json,NULL AS origin,w.omit_result_title,w.title,w.initialized
@@ -2615,15 +2699,53 @@ export class BotStore {
     })
     return { summary: (work.resultConclusion?.summary ?? packet.summary).slice(0, 400), files, fileCount: packet.attachments.length }
   }
-  recentWorksForGroupImport(bot: BotDefinition): string[] {
-    if (usesBotMainThread(bot.threadContext?.mode)) return []
-    const since = this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY
-    return this.rows(`SELECT w.id FROM bot_work_items w
-      WHERE w.bot_id=? AND w.parent_thread_id=? AND w.last_run_at>=? AND w.audience_key='desktop' AND w.detached=0
+  groupImportCandidates(bot: BotDefinition, input: { ids: string[] } | {
+    since: number; limit: number; before?: { lastRunAt: number; ordinal: number }
+  }) {
+    if (!("ids" in input) && usesBotMainThread(bot.threadContext?.mode)) return []
+    if ("ids" in input && !input.ids.length) return []
+    const candidates = `WITH candidates AS NOT MATERIALIZED (
+      SELECT w.id,w.workspace_json,w.conversation_json,w.last_run_at,w.ordinal FROM bot_work_items w
+      WHERE w.bot_id=? AND w.parent_thread_id=? AND w.audience_key='desktop' AND w.detached=0
         AND json_extract(w.thread_context_json,'$.groupScopeId') IS NULL
-        AND NOT EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id)
-      ORDER BY w.last_run_at DESC,w.ordinal DESC LIMIT ?`,
-      [bot.id, bot.threadId, since, GROUP_IMPORT_RECENT_WORK.limit]).map(row => String(row.id))
+        AND COALESCE(json_extract(w.workspace_json,'$.kind'),'')!='project'
+        AND NOT EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id))`
+    const args: Array<string | number> = [bot.id, bot.threadId]
+    let query: string
+    if ("ids" in input) {
+      query = `SELECT * FROM candidates WHERE id IN (${input.ids.map(() => "?").join(",")})`
+      args.push(...input.ids)
+    } else {
+      // Separate the tie from earlier runs so SQLite can seek on the ordinal as well as the time.
+      query = "SELECT * FROM candidates WHERE last_run_at>=?"
+      if (input.before) {
+        query = `SELECT * FROM candidates WHERE last_run_at=? AND ordinal<?
+          UNION ALL SELECT * FROM candidates WHERE last_run_at<? AND last_run_at>=?`
+        args.push(input.before.lastRunAt, input.before.ordinal, input.before.lastRunAt)
+      }
+      query += " ORDER BY last_run_at DESC,ordinal DESC LIMIT ?"
+      args.push(input.since, input.limit)
+    }
+    return this.rows(`${candidates} ${query}`, args).map(row => ({
+      id: String(row.id), linked: row.conversation_json != null,
+      lastRunAt: Number(row.last_run_at), ordinal: Number(row.ordinal),
+      workspace: row.workspace_json ? JSON.parse(String(row.workspace_json)) as BotWorkWorkspace : undefined
+    }))
+  }
+  *recentGroupImportPages(bot: BotDefinition, limit = 12) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 40) throw new BotError("INVALID_INPUT", "任务分页数量无效")
+    const since = this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY
+    let before: { lastRunAt: number; ordinal: number } | undefined
+    for (;;) {
+      const page = this.groupImportCandidates(bot, { since, limit, before })
+      if (page.length) yield page
+      if (page.length < limit) return
+      before = page[page.length - 1]
+    }
+  }
+  recentWorksForGroupImport(bot: BotDefinition): string[] {
+    const first = this.recentGroupImportPages(bot, GROUP_IMPORT_RECENT_WORK.limit).next()
+    return first.done ? [] : first.value.map(row => row.id)
   }
   /** Resolve only live private tasks. A copied task receives fresh control, schedule and delivery ownership. */
   privateWorkForGroup(bot: BotDefinition, id: string) {
@@ -3431,6 +3553,13 @@ export class BotStore {
         id: String(row.id), botId: String(row.bot_id), title: String(row.title || "招乎群聊")
       }))
     }
+  }
+
+  boardBotProfiles() {
+    return this.rows("SELECT id,name,color,shape,archived,deleting FROM bots ORDER BY updated_at DESC,id").map(row => ({
+      id: String(row.id), name: String(row.name), color: String(row.color), shape: row.shape as BotDefinition["shape"],
+      archived: Boolean(row.archived), deleting: Boolean(row.deleting)
+    }))
   }
 
   listBots(): BotDefinition[] {
@@ -6228,6 +6357,10 @@ export class BotStore {
       // Keep the visible tail and every family with live, recent or undelivered work.
       const candidates = this.rows(
         `
+        WITH pending_reviews AS MATERIALIZED (
+          SELECT id,bot_id,thread_id,work_review_json FROM bot_work_items
+          WHERE json_extract(work_review_json,'$.phase') IN ('executing','waiting','checking','interrupted')
+        )
         SELECT t.*,w.id AS observable_work_id FROM bot_tasks t
         LEFT JOIN bot_work_items w ON w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id
           AND w.detached=0 AND w.audience_key='desktop' AND w.source_json IS NULL
@@ -6236,13 +6369,14 @@ export class BotStore {
           ${after ? "AND (t.updated_at,t.id)>(?,?)" : ""}
           AND NOT EXISTS (SELECT 1 FROM bot_group_discussions d WHERE d.group_id=json_extract(t.origin_json,'$.groupId'))
           AND t.id NOT IN (SELECT id FROM bot_tasks WHERE state NOT IN ('queued','running','waiting_user') ORDER BY updated_at DESC,id DESC LIMIT 100)
-          AND NOT EXISTS (SELECT 1 FROM bot_commands command WHERE command.source_task_id=t.id)
+          AND t.id NOT IN (SELECT source_task_id FROM bot_commands WHERE source_task_id IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM bot_commands command WHERE command.observation_root_task_id=t.id)
           AND NOT EXISTS (
             SELECT 1 FROM bot_workflow_refs wr JOIN bot_tasks owner ON owner.id=wr.source_task_id
             WHERE wr.retired_at IS NULL AND COALESCE(json_extract(owner.origin_json,'$.rootTaskId'),owner.id)=COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id)
           )
-          AND NOT EXISTS (SELECT 1 FROM bot_schedules s WHERE json_extract(s.payload,'$.sourceTaskId')=t.id)
+          AND t.id NOT IN (SELECT json_extract(payload,'$.sourceTaskId') FROM bot_schedules
+            WHERE json_extract(payload,'$.sourceTaskId') IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM bot_im_continuations c WHERE c.source_task_id=t.id)
           AND NOT EXISTS (SELECT 1 FROM bot_im_ingress ie WHERE ie.id=json_extract(t.mock_source_json,'$.eventId') AND (ie.state IN ('received','active') OR ie.needs_ack=1))
           AND NOT EXISTS (SELECT 1 FROM bot_im_outbox io WHERE io.source_task_id=t.id AND io.state IN ('pending','sending'))
@@ -6252,14 +6386,14 @@ export class BotStore {
               AND (member.state IN ('queued','running','waiting_user') OR member.updated_at >= ?)
           )
           AND NOT EXISTS (SELECT 1 FROM bot_feature_ops op WHERE op.task_id=t.id AND op.state IN ('starting','active'))
-          AND NOT EXISTS (
-            SELECT 1 FROM bot_reply_outbox reply
-            WHERE reply.task_id=t.id OR json_extract(reply.origin_json,'$.rootTaskId')=COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id)
+          AND NOT EXISTS (SELECT 1 FROM bot_reply_outbox reply WHERE reply.task_id=t.id)
+          AND COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id) NOT IN (
+            SELECT json_extract(origin_json,'$.rootTaskId') FROM bot_reply_outbox
+            WHERE json_extract(origin_json,'$.rootTaskId') IS NOT NULL
           )
           AND NOT EXISTS (
-            SELECT 1 FROM bot_work_items w
-            WHERE json_extract(w.work_review_json,'$.phase') IN ('executing','waiting','checking','interrupted')
-            AND (json_extract(w.work_review_json,'$.authorityTaskId')=t.id OR
+            SELECT 1 FROM pending_reviews w
+            WHERE (json_extract(w.work_review_json,'$.authorityTaskId')=t.id OR
               json_extract(w.work_review_json,'$.requestTaskId')=t.work_review_request_id OR
               EXISTS (SELECT 1 FROM json_each(w.work_review_json,'$.sourceTaskIds') s WHERE s.value=t.id) OR
               EXISTS (SELECT 1 FROM json_each(w.work_review_json,'$.executionIds') e WHERE e.value=t.id OR
@@ -6304,6 +6438,7 @@ export class BotStore {
           this.readTranscript?.(thread, ids) ?? new Map<string, string>()
         ])
       )
+      const receiptBindings: unknown[] = []
       for (const row of expired) {
         const task = this.task(row)
         const inputProjection = this.inputProjection(row)
@@ -6343,37 +6478,36 @@ export class BotStore {
             ]
           )
         }
-        this.db.run(
-          "INSERT OR IGNORE INTO bot_task_receipts(request_id,bot_id,group_id,message_hash,finished_at,work_id,mock_source_json) VALUES (?,?,?,?,?,?,?)",
-          [
-            row.request_id,
-            row.bot_id,
-            botTaskGroupId(this.task(row)) ?? null,
-            createHash("sha256")
-              .update(
-                canonicalBotMessageInput(
-                  String(row.message),
-                  task.origin.kind === "user" ? task.origin.mentions : undefined,
-                  task.origin.kind === "user" ? task.origin.inputFileIds : undefined,
-                  task.origin.kind === "user" ? task.origin.explicitSkill : undefined
-                )
-              )
-              .digest("hex"),
-            row.updated_at,
-            row.work_id ?? null,
-            row.mock_source_json ?? null
-          ]
+        receiptBindings.push(
+          row.request_id,
+          row.bot_id,
+          botTaskGroupId(task) ?? null,
+          createHash("sha256").update(canonicalBotMessageInput(
+            String(row.message),
+            task.origin.kind === "user" ? task.origin.mentions : undefined,
+            task.origin.kind === "user" ? task.origin.inputFileIds : undefined,
+            task.origin.kind === "user" ? task.origin.explicitSkill : undefined
+          )).digest("hex"),
+          row.updated_at,
+          row.work_id ?? null,
+          row.mock_source_json ?? null
         )
-        this.db.run("DELETE FROM bot_im_local_execution WHERE task_id=?", [row.id])
-        this.db.run("DELETE FROM bot_im_continuations WHERE task_id=?", [row.id])
-        this.db.run("DELETE FROM bot_workflow_refs WHERE source_task_id=? AND retired_at IS NOT NULL", [row.id])
         if (task.origin.kind === "schedule") {
           const receiptId = task.origin.observation ? `schedule-observation:${task.id}`
             : task.origin.fixedReminder ? `fixed-reminder:${task.id}` : undefined
           if (receiptId)
             this.db.run("DELETE FROM bot_work_commands WHERE command_id=? AND fingerprint=?", [receiptId, receiptId])
         }
-        this.db.run("DELETE FROM bot_tasks WHERE id=?", [row.id])
+      }
+      if (expired.length) {
+        const ids = expired.map(row => row.id)
+        const keys = ids.map(() => "?").join(",")
+        this.db.run(`INSERT OR IGNORE INTO bot_task_receipts(request_id,bot_id,group_id,message_hash,finished_at,work_id,mock_source_json)
+          VALUES ${ids.map(() => "(?,?,?,?,?,?,?)").join(",")}`, receiptBindings)
+        this.db.run(`DELETE FROM bot_im_local_execution WHERE task_id IN (${keys})`, ids)
+        this.db.run(`DELETE FROM bot_im_continuations WHERE task_id IN (${keys})`, ids)
+        this.db.run(`DELETE FROM bot_workflow_refs WHERE source_task_id IN (${keys}) AND retired_at IS NOT NULL`, ids)
+        this.db.run(`DELETE FROM bot_tasks WHERE id IN (${keys})`, ids)
       }
       const expiredReceipts = `SELECT request_id FROM bot_task_receipts
         WHERE finished_at < ? ORDER BY finished_at LIMIT 1000`
@@ -6400,13 +6534,15 @@ export class BotStore {
 
   notificationThreadIds(botId?: string): string[] {
     const owner = botId === undefined ? "" : " AND b.id=?"
+    // Attached work already contributes its immutable thread ID. Only non-work turns
+    // can add other historical threads, such as a project main or an IM peer handoff.
     return this.rows(
       `SELECT b.thread_id FROM bots b WHERE b.archived=0 AND b.deleting=0${owner}
       UNION SELECT w.thread_id FROM bot_work_items w JOIN bots b ON b.id=w.bot_id WHERE b.archived=0 AND b.deleting=0 AND w.detached=0${owner}
       UNION SELECT c.thread_id FROM bot_mock_conversations c JOIN bots b ON b.id=c.bot_id WHERE b.archived=0 AND b.deleting=0${owner}
       UNION SELECT c.thread_id FROM bot_im_context_conversations c JOIN bots b ON b.id=c.bot_id WHERE b.archived=0 AND b.deleting=0${owner}
-      UNION SELECT t.thread_id FROM bot_tasks t JOIN bots b ON b.id=t.bot_id WHERE b.archived=0 AND b.deleting=0 AND
-        (t.work_id IS NULL OR EXISTS(SELECT 1 FROM bot_work_items w WHERE w.id=t.work_id AND w.detached=0))${owner}
+      UNION SELECT t.thread_id FROM bot_tasks t JOIN bots b ON b.id=t.bot_id WHERE b.archived=0 AND b.deleting=0
+        AND t.work_id IS NULL${owner}
       UNION SELECT 'group-'||g.id||'-'||member.value FROM bot_groups g,
         json_each(g.payload,'$.memberIds') member JOIN bots b ON b.id=member.value
         WHERE b.archived=0 AND b.deleting=0 AND COALESCE(json_extract(g.payload,'$.deleting'),0)=0${owner}`,
@@ -6427,7 +6563,7 @@ export class BotStore {
           THEN 'bot-result-publication:' || ${alias}.thread_id ELSE ${alias}.thread_id END`
       : `${alias}.thread_id`
     const exclusion = excludedThreads.length
-      ? `AND ${lane("t")} NOT IN (${excludedThreads.map(() => "?").join(",")})`
+      ? `AND ${lane("t")} NOT IN (SELECT value FROM json_each(?))`
       : ""
     const row = this.rows(
       `SELECT t.* FROM bot_tasks t INDEXED BY bot_tasks_admission JOIN bots b ON b.id=t.bot_id
@@ -6503,7 +6639,7 @@ export class BotStore {
         AND NOT EXISTS (SELECT 1 FROM bot_group_discussions d WHERE d.group_id=json_extract(t.origin_json,'$.groupId')
           AND json_extract(d.payload,'$.messageId')=json_extract(t.origin_json,'$.messageId')))
       ORDER BY ${queuedTaskOrder("t.")},t.rowid LIMIT 1`,
-      [...excludedThreads]
+      excludedThreads.length ? [JSON.stringify(excludedThreads)] : []
     )[0]
     if (!row) return null
     const task = this.task(row)
@@ -7253,7 +7389,8 @@ export class BotStore {
         else if (work) this.noteWorkActivity(work.id, "后台任务已停止", false, source?.mockSource)
         else if (source?.mockSource?.transport === "im" && !source.mockSource.personal)
           this.noteActivity("im", source.mockSource.bindingId, "后台任务已停止", false)
-        else this.noteActivity("bot", String(row.bot_id), "后台任务已停止", false)
+        else if (!source?.spaceId && !result.threadId.startsWith("bot-space-"))
+          this.noteActivity("bot", String(row.bot_id), "后台任务已停止", false)
       }
       if (row.suppressed || result.cancelled) return
       const output = result.output.slice(-16_000)
@@ -7302,6 +7439,10 @@ export class BotStore {
     const work = this.workForThread(bot.id, String(row.thread_id))
     if (work?.state === "completed") return suppress()
     const source = row.source_task_id ? this.getTask(String(row.source_task_id)) : undefined
+    const projectThread = source?.spaceId && !source.workId ? source.threadId : undefined
+    if (!work && String(row.thread_id).startsWith("bot-space-") && !projectThread) return suppress()
+    if (source && projectThread && (row.thread_id !== projectThread ||
+        !this.currentProjectMainSource(source.id, bot.id, projectThread))) return suppress()
     if (source?.mockSource) {
       const channel = this.external(source.mockSource)
       const owner = channel.continuationOwner(source)
@@ -7343,7 +7484,8 @@ export class BotStore {
         ...(source && botTaskWorkFamily(source) ? { rootWorkId: botTaskWorkFamily(source) } : {}),
         ...(groupId ? { groupId } : {})
       },
-      source?.mockSource
+      source?.mockSource,
+      projectThread
     )
     this.db.run("UPDATE bot_commands SET pending_notification=NULL WHERE id=?", [row.id])
   }
@@ -10109,7 +10251,7 @@ export class BotStore {
           BotTaskOrigin,
           { kind: "bot" }
         >
-        const root = this.rows("SELECT state FROM bot_tasks WHERE id=?", [origin.rootTaskId])[0]
+        const root = this.rows("SELECT id,state,bot_id,space_id,thread_id,work_id FROM bot_tasks WHERE id=?", [origin.rootTaskId])[0]
         const group = origin.groupId
           ? this.groups().find((item) => item.id === origin.groupId)
           : undefined
@@ -10135,6 +10277,13 @@ export class BotStore {
           : undefined
         const sourceOwner = sourceTask ? this.task(sourceTask) : undefined
         const source = sourceOwner?.mockSource
+        // An upstream receipt resumes the direct caller. Older handoffs already persisted
+        // the root request, so delivery after an upgrade uses the same project thread.
+        const caller = origin.upstreamTaskId
+          ? this.rows("SELECT id,bot_id,space_id,thread_id,work_id FROM bot_tasks WHERE id=?", [origin.upstreamTaskId])[0]
+          : root
+        const projectThread = !source && !origin.groupId && !origin.returnWorkId && caller?.space_id && !caller.work_id
+          ? String(caller.thread_id) : undefined
         let sourceAllowed = !origin.sourceTaskId || Boolean(sourceOwner)
         if (source && sourceOwner) {
           const channel = this.external(source)
@@ -10155,7 +10304,8 @@ export class BotStore {
           !["cancelled", "interrupted"].includes(String(root.state)) &&
           (!origin.upstreamTaskId ||
             this.upstreamReplySource(origin, target.id, origin.returnWorkId)) &&
-          groupAllowed && sourceAllowed
+          groupAllowed && sourceAllowed &&
+          (!projectThread || this.currentProjectMainSource(String(caller.id), target.id, projectThread))
         )
           this.enqueue(
             {
@@ -10167,7 +10317,8 @@ export class BotStore {
                 : String(row.message)
             },
             departedCancellation ? { ...origin, replyFiles: undefined, outputFiles: undefined } : origin,
-            source
+            source,
+            projectThread
           )
         else {
           // Preserve the result for exchange/history, without automatically running or reopening

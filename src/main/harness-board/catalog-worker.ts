@@ -1,6 +1,6 @@
 import { parentPort } from "node:worker_threads"
 import {
-  readBotProjectPage, findBotProjectDirectory,
+  readBotProjectPage, readBotBoardProjects, findBotProjectDirectory,
   readHarnessCatalogPage,
   readHarnessDialogTips,
   readHarnessLeanToken,
@@ -17,6 +17,11 @@ workerPort.on("message", async (request: HarnessCatalogWorkerRequest) => {
     return
   }
   try {
+    if (request.type === "bot-board-projects") {
+      const result = readBotBoardProjects(request.projectStorePath, request.ids)
+      workerPort.postMessage({ type: "bot-catalog-result", requestId: request.requestId, ok: true, result } satisfies HarnessCatalogWorkerResponse)
+      return
+    }
     if (request.type === "bot-project-page" || request.type === "bot-project-directory") {
       const result = request.type === "bot-project-page"
         ? readBotProjectPage(request.projectStorePath, request.pluginStorePath, request.input)
@@ -97,7 +102,7 @@ workerPort.on("message", async (request: HarnessCatalogWorkerRequest) => {
     const code = (normalized as Error & { code?: unknown }).code
     workerPort.postMessage({
       type:
-        request.type === "bot-project-page" || request.type === "bot-project-directory" ? "bot-catalog-result" :
+        request.type === "bot-project-page" || request.type === "bot-project-directory" || request.type === "bot-board-projects" ? "bot-catalog-result" :
         request.type === "read-dialog-tips"
           ? "read-dialog-tips-result"
           : request.type === "read-lean-token"

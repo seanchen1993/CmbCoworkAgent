@@ -223,7 +223,7 @@ import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
 import {
   flushStrict,
   getLegacyImportedToolOccurrenceSources,
-  getThreadCore,
+  getThreadMetadataRow,
   getThreadMessageIdentityContext,
   getThreadMessageProviderOccurrencesBeforeUser,
   getThreadTranscriptBoundaryOrdinal,
@@ -2752,7 +2752,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       )
     })
   }
-  const subagentSummarizationOptions = {
+  const createSubagentSummarizationOptions = () => ({
     ...summarizationBaseOptions,
     stateOwnerConfigKey: SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY,
     model: configureContextCompactionModel(summarizationModel),
@@ -2762,7 +2762,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     ...(summarizationFallbackModel && {
       fallbackModel: configureContextCompactionModel(summarizationFallbackModel)
     })
-  }
+  })
 
   const shellMonitors = new WeakSet<object>()
   const shellTaskBackend = backend instanceof LocalSandbox ? backend : undefined
@@ -3136,12 +3136,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     shellMonitors,
     { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId }
   )
-  const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
-    toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
-  )
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const subagentMiddleware: any[] = [
+  const createSubagentMiddleware = (): any[] => [
     ...(soloTaskTraceManager ? [soloTaskTraceManager.middleware] : []),
     // FIRST for the same reason as the main agent: reject recovered-malformed
     // calls before any tool lifecycle (hooks/fuse/task-mmd) can observe them.
@@ -3160,10 +3157,12 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     createFsMiddleware(),
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
-    subagentToolConcurrencyMiddleware,
+    createGradedToolConcurrencyMiddleware(
+      toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
+    ),
     ...(toolHookMiddleware ? [toolHookMiddleware] : []),
     toolErrorMiddleware,
-    createCmbSummarizationMiddleware(subagentSummarizationOptions),
+    createCmbSummarizationMiddleware(createSubagentSummarizationOptions()),
     anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
     // Same malformed tool-call recovery as the main agent — task subagents call
     // the same OpenAI-compatible endpoint and can be handed truncated JSON too.
@@ -3419,7 +3418,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               createSubAgentMiddleware({
                 defaultModel: model,
                 defaultTools: taskDefaultTools,
-                defaultMiddleware: subagentMiddleware,
+                defaultMiddleware: createSubagentMiddleware(),
                 defaultInterruptOn: null,
                 subagents: availableSubagents,
                 generalPurposeAgent: false,
@@ -5357,7 +5356,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
 
   const runtimeThreadMetadata: Record<string, unknown> = (() => {
     try {
-      const threadRow = getThreadCore(threadId)
+      const threadRow = getThreadMetadataRow(threadId)
       return threadRow?.metadata ? (JSON.parse(threadRow.metadata) as Record<string, unknown>) : {}
     } catch {
       console.warn("[Runtime] Failed to parse thread metadata for memory settings")

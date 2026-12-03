@@ -1,7 +1,7 @@
 import { basename, extname, posix } from "node:path"
 import { DOMParser, type Options } from "@xmldom/xmldom"
 import type AdmZip from "adm-zip"
-import { utils } from "xlsx"
+import type { CellAddress } from "xlsx"
 import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGES } from "../shared/file-attachment"
 
 export interface DocumentImage {
@@ -93,7 +93,11 @@ function relatedParts(zip: AdmZip, source: string) {
   }))
 }
 
-export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
+export function spreadsheetImageLabels(
+  zip: AdmZip,
+  images: DocumentImages,
+  encodeCell: (cell: CellAddress) => string
+) {
   const bySheet = new Map<string, string[]>()
   // A text-only workbook does not need its relationship tree parsed again.
   const entries = zip.getEntries()
@@ -126,7 +130,7 @@ export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
         const row = coordinate("row"), col = coordinate("col")
         const position = Number.isInteger(row) && row >= 0 && row < 1048576 &&
           Number.isInteger(col) && col >= 0 && col < 16384
-          ? utils.encode_cell({ r: row, c: col }) + " 附近 " : ""
+          ? encodeCell({ r: row, c: col }) + " 附近 " : ""
         for (const blip of elements(element, "blip")) {
           const part = links.get(relationshipId(blip, "embed"))
           const mime = Object.keys(formats).find(type =>

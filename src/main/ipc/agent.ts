@@ -132,6 +132,7 @@ import {
   flushStrict,
   getDb,
   getThreadCore,
+  getThreadMetadataRow,
   hasOrderedThreadGraphTranscriptBoundaries,
   isFirstThreadUserMessage,
   getThreadMessageIdentityContext,
@@ -1328,7 +1329,7 @@ function rejectDesktopRunForRemoteReadOnlyThread(
   window: BrowserWindow,
   channel: string
 ): boolean {
-  const metadata = parseStandardThreadMetadata(getThread(threadId)?.metadata).metadata
+  const metadata = parseStandardThreadMetadata(getThreadMetadataRow(threadId)?.metadata).metadata
   const historical = metadata.remoteState === "historical"
   const readOnlyInbox = metadata.targetKind === "inbox" && metadata.remoteReadOnly === true
   if (!historical && !readOnlyInbox) return false
@@ -8040,7 +8041,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         pendingPhysicalStreamRunSetupGuard = undefined
         try {
           // Get workspace path from thread metadata - REQUIRED
-          const thread = getThread(threadId)
+          const thread = getThreadCore(threadId)
           const parsedThreadMetadata = parseStandardThreadMetadata(thread?.metadata, {
             onParseError: () =>
               console.warn("[Agent] Failed to parse thread metadata, using empty object")

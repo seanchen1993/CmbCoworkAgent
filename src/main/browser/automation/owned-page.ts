@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto"
 import type { Locator, Page } from "playwright"
-import { tools as playwrightTools } from "playwright-core/lib/coreBundle"
 
 // Reuse the MCP handlers shipped with the application's existing Playwright.
 // Do not create an MCP BrowserContext: its tab discovery, downloads and lifetime
@@ -20,11 +19,7 @@ const supportedTools = new Set([
   "browser_wait_for",
   "browser_evaluate"
 ])
-const tools = new Map(
-  (playwrightTools.browserTools as McpTool[])
-    .filter((tool) => supportedTools.has(tool.schema.name))
-    .map((tool) => [tool.schema.name, tool])
-)
+let browserTools: McpTool[] | undefined
 const CHUNK_SIZE = 24_000
 
 /** Page/lease-qualified handles wrap Playwright's own ARIA refs, not new selectors. */
@@ -101,9 +96,13 @@ export class OwnedPageAutomation {
   }
 
   async run(name: string, input: Record<string, unknown>, check: () => void): Promise<string[]> {
-    const tool = tools.get(name)
-    if (!tool) throw new Error(`不支持的浏览器动作：${name}`)
+    if (!supportedTools.has(name)) throw new Error(`不支持的浏览器动作：${name}`)
     check()
+    // Ordinary Bot conversations never need the Playwright handler bundle.
+    browserTools ??= (await import("playwright-core/lib/coreBundle")).tools.browserTools as McpTool[]
+    check()
+    const tool = browserTools.find((entry) => entry.schema.name === name)
+    if (!tool) throw new Error(`不支持的浏览器动作：${name}`)
     const results: string[] = []
     const context = {
       lookupSecret: (value: string) => ({ value, code: JSON.stringify(value) }),

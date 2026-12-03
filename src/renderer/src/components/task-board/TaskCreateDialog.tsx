@@ -2,7 +2,7 @@ import { useId, useState, type FormEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import type { BotDefinition } from "../../../../shared/bots/contracts"
+import type { BoardBotProfile } from "../../../../shared/bots/work"
 import type { CreateBotDraftWorkInput } from "../../../../shared/bots/work"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BotPicker } from "./ProjectBotBindingSection"
@@ -10,7 +10,7 @@ import { taskDraftFields } from "./board-actions"
 
 export function TaskCreateDialog({ projectId, bots, onClose, onCreate }: {
   projectId?: string
-  bots: BotDefinition[]
+  bots: BoardBotProfile[]
   onClose(): void
   onCreate(input: CreateBotDraftWorkInput): Promise<void>
 }) {

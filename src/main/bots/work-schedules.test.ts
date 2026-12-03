@@ -2510,12 +2510,17 @@ describe("read-only scheduled work observations", () => {
     }
   )
 
-  it("reports business completion once, separately from execution completion", () => {
+  it.each(["chat", "board"])("reports business completion once when closed from %s", async entry => {
     const f = fixture()
+    settleReports(f)
     const monitor = observe(f, "until_work_completed", "2030-01-01T01:00:00Z")
     expect(f.store.settleScheduledWorkObservation(begin(f, monitor)).kind).toBe("silent")
     const work = f.store.getWork(f.bot.id, f.work.id)
-    f.store.changeWork(f.bot.id, work.id, work.version, "complete", "complete")
+    if (entry === "board")
+      await f.host.completeWorkManually({ workId: work.id, expectedVersion: work.version, operationId: "manual-complete" })
+    else
+      f.store.changeWork(f.bot.id, work.id, work.version, "complete", "complete")
+    expect(f.store.schedules()[0].enabled).toBe(true)
     expect(f.store.settleScheduledWorkObservation(begin(f, f.store.schedules()[0]))).toMatchObject({
       kind: "notify",
       snapshot: { workState: "completed", executionState: "completed" }

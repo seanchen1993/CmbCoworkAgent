@@ -107,8 +107,6 @@ export function BotConversation({
     if (receipt.threadId !== threadId) throw new Error("项目会话的发送回执不一致。")
     return receipt
   }, [client, projectId, threadId])
-  const draftClient = useMemo(() => projectId ? { ...client, send: sendMessage } : client,
-    [client, projectId, sendMessage])
   const source = work?.source
   const schedulesReadOnly = Boolean(projectId || bot.archived || bot.deleting || (
     source?.transport === "im" && !source.personal &&
@@ -170,15 +168,17 @@ export function BotConversation({
   const sender = useMemo(
     () =>
       new BotDraftSender(
-        draftClient,
+        client,
         bot.id,
         queue,
         setError,
         () => setSendingRevision((revision) => revision + 1),
         Date.now,
-        work ? { botId: bot.id, workId: work.id } : undefined
+        work ? { botId: bot.id, workId: work.id } : undefined,
+        undefined,
+        sendMessage
       ),
-    [draftClient, bot.id, queue, work?.id]
+    [client, bot.id, queue, work?.id, sendMessage]
   )
   const validateSkill = useCallback(async (selection: BotSkillSelection): Promise<boolean> => {
     const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion).catch(() => {
@@ -653,6 +653,7 @@ export function BotConversation({
           client={client}
           botId={bot.id}
           conversationThreadId={threadId}
+          projectMainThreadId={projectConversation?.threadId}
           desktopWorkId={work && !work.source && work.audienceKey === "desktop" ? work.id : undefined}
           workRevision={workRevision}
           onOpenWork={onOpenWorkConversation ?? onOpenWork}

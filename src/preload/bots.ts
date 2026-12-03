@@ -12,7 +12,10 @@ export const localBotsApi: BotClient = {
     ensureMainThread: (id) => ipcRenderer.invoke("bots:projectConfig:ensureMainThread", LOCAL_BOT_HOST_ID, id)
   },
   board: {
-    sidebar: () => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID),
+    sidebar: (ids) => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID, ids),
+    hasAttention: () => ipcRenderer.invoke("bots:board:hasAttention", LOCAL_BOT_HOST_ID),
+    projectActiveCount: id => ipcRenderer.invoke("bots:board:projectActiveCount", LOCAL_BOT_HOST_ID, id),
+    bots: () => ipcRenderer.invoke("bots:board:bots", LOCAL_BOT_HOST_ID),
     query: (input) => ipcRenderer.invoke("bots:board:query", LOCAL_BOT_HOST_ID, input),
     get: (id) => ipcRenderer.invoke("bots:board:get", LOCAL_BOT_HOST_ID, id),
     listWakeups: (workId) => ipcRenderer.invoke("bots:board:wakeups:list", LOCAL_BOT_HOST_ID, workId),
@@ -125,6 +128,7 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:revoke", LOCAL_BOT_HOST_ID, botId, bindingId, version, conversationId)
   },
   works: {
+    eligibleForGroupImport: (botId, ids) => ipcRenderer.invoke("bots:work:eligible-for-group-import", LOCAL_BOT_HOST_ID, botId, ids),
     recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
     pendingQuestions: (botId, groupId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId),
     answerQuestion: (botId, taskId, response, groupId) =>
@@ -132,8 +136,8 @@ export const localBotsApi: BotClient = {
     control: (input) => ipcRenderer.invoke("bots:work:control", LOCAL_BOT_HOST_ID, input),
     controlPending: (botId, workId, taskId) => ipcRenderer.invoke("bots:work:control-pending", LOCAL_BOT_HOST_ID, botId, workId, taskId),
     associations: (botId) => ipcRenderer.invoke("bots:work:associations", LOCAL_BOT_HOST_ID, botId),
-    resolveSource: (botId, source) =>
-      ipcRenderer.invoke("bots:work:source", LOCAL_BOT_HOST_ID, botId, source),
+    resolveSource: (botId, source, projectMainThreadId) =>
+      ipcRenderer.invoke("bots:work:source", LOCAL_BOT_HOST_ID, botId, source, projectMainThreadId),
     markAllRead: (botId, version) =>
       ipcRenderer.invoke("bots:work:mark-all-read", LOCAL_BOT_HOST_ID, botId, version),
     summaries: (botId, workIds, allowMissing) =>

@@ -14,6 +14,7 @@ import {
   HARNESS_PROJECT_STORE_MAX_BYTES,
   HARNESS_PROJECT_STORE_MAX_PROJECTS,
   readBotProjectPage,
+  readBotBoardProjects,
   findBotProjectDirectory,
   readHarnessCatalogPage,
   readHarnessDialogTips,
@@ -928,4 +929,14 @@ describe("Harness catalog reader", () => {
       HARNESS_CONFIG_CACHE_MAX_BYTES
     )
   })
+})
+
+it("看板按 ID 读取轻量项目资料并保留已归档和缺失适配器的项目", async () => {
+  const paths = await makeCatalog(6)
+  unlinkSync(paths.plugins)
+  expect(readBotBoardProjects(paths.projects, ["project-5", "unknown", "project-1"])).toEqual([
+    { projectId: "project-5", name: "Project 5", projectCode: "P5", archived: true },
+    { projectId: "project-1", name: "Project 1", projectCode: "P1", archived: false }
+  ])
+  expect(readBotBoardProjects(paths.projects)).toHaveLength(6)
 })

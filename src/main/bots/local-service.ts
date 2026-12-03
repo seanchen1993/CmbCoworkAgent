@@ -49,17 +49,17 @@ const nextFeatureCheck = new Map<string, number>()
 
 /** Opening several conversations should not launch duplicate plugin inspections. The board's
  * own successful inspections and project deletes still reach the host immediately. */
-export function refreshBotFeatureProjects(projectIds: readonly string[]): Promise<void> {
-  if (shutdown || !projectIds.length) return Promise.resolve()
+export function refreshBotFeatureProjects(projectIds: readonly string[], bindingIds: readonly string[] = []): Promise<void> {
+  if (shutdown || (!projectIds.length && !bindingIds.length)) return Promise.resolve()
   const now = Date.now()
   for (const [id, until] of nextFeatureCheck) if (until <= now) nextFeatureCheck.delete(id)
   const due = [...new Set(projectIds)].filter((id) => !nextFeatureCheck.has(id))
-  if (due.length) {
+  if (due.length || bindingIds.length) {
     for (const id of due) nextFeatureCheck.set(id, Infinity)
     catalogRefresh = catalogRefresh.then(async () => {
       try {
         if (!shutdown)
-          await (await import("../harness-board/service")).refreshFollowedHarnessProjects(due)
+          await (await import("../harness-board/service")).refreshFollowedHarnessProjects(due, bindingIds)
       } catch (error) {
         console.warn("[BotFeatures] Could not refresh followed projects", error)
       } finally {
@@ -330,12 +330,9 @@ export function getLocalBotHost(): LocalBotHost {
         ),
         ...botWorkApprovals,
         reclaimImageInputs,
-        boardProjects: async () => {
-          const { listHarnessProjects } = await import("../harness-board/service")
-          return (await listHarnessProjects()).map(project => ({
-            projectId: project.projectId, name: project.name, projectCode: project.projectCode,
-            archived: project.lifecycle.status === "archived"
-          }))
+        boardProjects: async ids => {
+          const { readBotBoardProjectsInWorker } = await import("../harness-board/catalog-client")
+          return readBotBoardProjectsInWorker(ids)
         },
         prepareProjectMainThread: (bot, config, workspace) => {
           prepareBotThread(bot, { threadId: config.mainThreadId!, origin: { kind: "user" } },
@@ -410,8 +407,8 @@ export function getLocalBotHost(): LocalBotHost {
     )
     telemetry = new BotTelemetryReporter(host.telemetry, getEventReporter)
     telemetry.start()
-    stopFollowingCatalog = onHarnessFeatureCatalogChange((id, slugs) => {
-      host?.reconcileProjectFeatures(id, slugs)
+    stopFollowingCatalog = onHarnessFeatureCatalogChange((id, slugs, change) => {
+      host?.reconcileProjectFeatures(id, slugs, change === "deleted")
       // A successful board inspection also satisfies a subsequent Bot panel refresh.
       if (nextFeatureCheck.get(id) !== Infinity) nextFeatureCheck.set(id, Date.now() + 60_000)
     })

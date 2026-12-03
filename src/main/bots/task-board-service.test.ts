@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BOT_WORK_BOARD_STATUSES, type BotWorkBoardStatus } from "../../shared/bots/work"
 import { BotStore } from "./store"
+import { TaskBoardService } from "./task-board-service"
 import { LocalBotHost } from "./host"
 
 const close: Array<() => Promise<void>> = []
@@ -270,4 +271,32 @@ it("运行中计数和筛选聚合 Host 活动执行，忽略等待与非活跃�
   expect(running.in_progress.items.map(work => work.id)).toEqual(["null-in_progress-2"])
   expect(running.done.items).toEqual([])
   expect(f.executionProbe).not.toHaveBeenCalled()
+})
+
+it("折叠项目只取计数，同时展开多个项目也只批量取一次预览", async () => {
+  const f = setup()
+  for (let i = 0; i < 50; i++) {
+    const projectId = `p-${i}`
+    f.projects.push({ projectId, name: projectId, archived: false })
+    f.populate("todo", 6, projectId)
+  }
+  f.populate("blocked", 1, "archived")
+  await f.host.stop()
+  const board = new TaskBoardService(f.store, async () => f.projects, () => [])
+  const read = vi.spyOn(f.db, "prepare")
+  const closed = await board.sidebar([])
+  const boardQueries = () => read.mock.calls.filter(([sql]) => /bot_work_items w|WITH page AS MATERIALIZED/.test(sql)).length
+  const foldedQueries = boardQueries()
+  expect(closed.allActiveCount).toBe(300)
+  expect(closed.projects.every(project => !project.preview.length)).toBe(true)
+  read.mockClear()
+  const open = await board.sidebar(f.projects.map(project => project.projectId))
+  expect(boardQueries()).toBe(foldedQueries + 1)
+  expect(open.projects.find(project => project.projectId === "p-1")?.preview).toHaveLength(5)
+  expect(board.projectActiveCount("p-3")).toBe(6)
+  expect(board.projectActiveCount("archived")).toBe(1)
+  expect(await board.hasAttention()).toBe(false)
+  f.populate("in_review", 1, "p-3")
+  expect(await board.hasAttention()).toBe(true)
+  expect(board.bots()[0]).not.toHaveProperty("instructions")
 })

@@ -113,7 +113,8 @@ export class BotDraftSender {
     private readonly changed: () => void,
     private readonly now = Date.now,
     private readonly target?: { botId: string; workId: string },
-    private readonly skillDraftSourceThreadId?: string
+    private readonly skillDraftSourceThreadId?: string,
+    private readonly sendMessage: BotClient["send"] = input => this.client.send(input)
   ) {}
 
   stopPreparing(): void {
@@ -353,7 +354,7 @@ export class BotDraftSender {
       if (persistenceError) throw new Error(persistenceError)
       if (epoch !== this.dispatchEpoch || !this.same(draft)) return
       try {
-        const task = await this.client.send({
+        const task = await this.sendMessage({
           botId: this.botId,
           requestId: draft.id,
           message,

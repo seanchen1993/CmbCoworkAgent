@@ -68,6 +68,16 @@ export function BotGroupImportWorkPicker({
         items = items.filter(work => work.parentThreadId === bot.threadId &&
           !work.threadContext?.groupScopeId && (!work.source || work.source.personal) &&
           !work.deletionPending && !work.deletionCommitted && work.conversation?.state !== "detached")
+        if (!legacyTaskRetry) {
+          items = items.filter(work => work.workspace?.kind !== "project")
+          const directories = items.filter(work => work.conversation || work.workspace?.kind === "directory")
+          if (directories.length && works.eligibleForGroupImport) {
+            const candidates = new Set(directories.map(work => work.id))
+            const eligible = new Set(await works.eligibleForGroupImport(bot.id, [...candidates]))
+            if (!active) return
+            items = items.filter(work => !candidates.has(work.id) || eligible.has(work.id))
+          }
+        }
         setPage({ key, items, next })
         listRef.current?.scrollTo(0, 0)
       } catch (cause) {
@@ -75,7 +85,7 @@ export function BotGroupImportWorkPicker({
       }
     }, term && !selection && !before ? 180 : 0)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [works, bot.id, bot.threadId, term, before, selection, key])
+  }, [works, bot.id, bot.threadId, term, before, selection, key, legacyTaskRetry])
 
   function toggle(work: BotWorkSummary, checked: boolean) {
     if (!checked && selected.length === 1) setOnlySelected(false)
@@ -107,7 +117,7 @@ export function BotGroupImportWorkPicker({
       <div className="bot-im-work-picker">
         <p className="bot-im-connect-hint">{legacyTaskRetry ? "重试会沿用这条旧指令生成时选择的文件范围。" : <>
           {presetHint}
-          有专用目录的任务直接使用原文件夹。{!includePrivateWorkspace && selected.length > 0 && "共用私聊工作区的任务只带入已交付附件。"}
+          项目目录中的任务请在项目里继续。其他专用目录沿用原文件夹。{!includePrivateWorkspace && selected.length > 0 && "共用私聊工作区的任务只带入已交付附件。"}
         </>}</p>
         {!selectedView && <label className="bot-im-picker-search">
           <Search size={14} aria-hidden="true" />

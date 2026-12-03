@@ -3082,6 +3082,36 @@ export function findUndeliveredTerminalRun(
   }
 }
 
+/** A startup pass over Bot threads often visits the same workspace hundreds
+ * of times. Only definite absence of ALL candidate parent directories can rule
+ * out disk history. Existing folders (including symlinks) and uncertain I/O
+ * fall back to the normal per-thread, owner-checked discovery. Live events
+ * never go through this startup probe. */
+export function createWorkflowRecoveryWorkspaceProbe() {
+  let previousKey: string | undefined
+  let previousResult = true
+  return async (workspacePath: string, threadId: string): Promise<boolean> => {
+    const key = `${getCmbCoworkAgentDataRoot()}\0${workspacePath}`
+    if (key === previousKey) return previousResult
+    const canonicalWorkspace = await canonicalizeWorkspacePath(workspacePath)
+    const parents = [
+      ...projectThreadDataDirectories(canonicalWorkspace, threadId).map(dir => dirname(dir)),
+      dirname(getLegacyWorkflowRunsDir(workspacePath, threadId))
+    ]
+    const found = await Promise.all(parents.map(async dir => {
+      try {
+        await access(dir)
+        return true
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== "ENOENT"
+      }
+    }))
+    previousKey = key
+    previousResult = found.some(Boolean)
+    return previousResult
+  }
+}
+
 // Most Bot task threads have never run a workflow. Avoid constructing (and persisting)
 // an empty index during restart recovery. An absence is never cached: the next notice
 // must see a run created after this probe, including one under a legacy root.

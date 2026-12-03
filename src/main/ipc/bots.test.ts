@@ -29,6 +29,7 @@ vi.mock("../harness-board/catalog-client", async importOriginal => ({
 
 const fixture = vi.hoisted(() => ({
   getHost: vi.fn(),
+  listProjectConfigs: () => [],
   featureStore: { unfinished: () => [], followedProjects: () => [] },
   conversationLinks: { forBot: () => [], forThread: () => null },
   introduce: vi.fn(),

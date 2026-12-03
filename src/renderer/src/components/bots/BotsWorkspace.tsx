@@ -1,13 +1,12 @@
 import { BoardBotConversation } from "./BoardBotConversation"
 import type { BotConversationDestination } from "./view-store"
-import { BotEditor } from "./BotEditor"
 import { BotConversation } from "./BotConversation"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botCreateShortcut } from "@/lib/bot-create-shortcut"
 import { BotGroupAvatar } from "./BotGroupAvatar"
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import {
   Archive,
   Brain,
@@ -129,7 +128,6 @@ import {
   BotWorkPreview,
   isWorkDeletionPending
 } from "./BotWorkPreview"
-import { BotImChannelDialog } from "./BotImChannelDialog"
 import { BotImConversation, BotImConversationDetails } from "./BotImConversation"
 import { BotImConversationRows, SidebarTime } from "./BotImConversationRows"
 import { useHeldSidebarUnread, useStableSidebarOrder } from "./use-bot-sidebar-order"
@@ -144,6 +142,10 @@ import {
   createBotNewChatDraft
 } from "./view-store"
 import "./bots.css"
+
+const BotEditor = lazy(() => import("./BotEditor").then(m => ({ default: m.BotEditor })))
+const BotImChannelDialog = lazy(() => import("./BotImChannelDialog").then(m => ({ default: m.BotImChannelDialog })))
+const openingDialog = <span role="status" className="sr-only">正在打开设置…</span>
 
 const PENDING_NEW_CHAT_RECIPIENT =
   "这位 Bot 正在创建，请等待原创建结果后再重试。文字和附件仍可编辑。"
@@ -3022,7 +3024,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             }}
           />
         )}
-        {renaming && (
+        {renaming && <Suspense fallback={openingDialog}>
           <BotEditor
             key={renaming.id}
             bot={renaming}
@@ -3032,8 +3034,8 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             onClose={() => setRenaming(null)}
             onSaved={() => setRenaming(null)}
           />
-        )}
-        {imBot && client.im && (!imEntry?.groupId || imGroup) && (
+        </Suspense>}
+        {imBot && client.im && (!imEntry?.groupId || imGroup) && <Suspense fallback={openingDialog}>
           <BotImChannelDialog
             key={`${client.hostId}:${imBot.id}:${imGroup?.id ?? "setup"}`}
             client={client}
@@ -3076,8 +3078,8 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               })
             }
           />
-        )}
-        {editor && (
+        </Suspense>}
+        {editor && <Suspense fallback={openingDialog}>
           <BotEditor
             bot={editor === "new" ? null : editor}
             initialName={newBotName}
@@ -3126,7 +3128,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               setEditor(null)
             }}
           />
-        )}
+        </Suspense>}
       </div>
     </TooltipProvider>
   )

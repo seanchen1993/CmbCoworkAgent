@@ -81,6 +81,7 @@ export function BotConversationTools({
   groupId,
   imConversationId,
   conversationThreadId,
+  projectMainThreadId,
   desktopWorkId,
   workRevision = 0,
   onOpenWork,
@@ -101,6 +102,7 @@ export function BotConversationTools({
   botId: string
   groupId?: string
   imConversationId?: string
+  projectMainThreadId?: string
   conversationThreadId?: string
   desktopWorkId?: string
   workRevision?: number
@@ -340,6 +342,7 @@ export function BotConversationTools({
     botId: string
     request: OpenResourcePreviewDetail
   } | null>(null)
+  const attachmentOwner = Boolean(threadId && (threadId === bot?.threadId || threadId === projectMainThreadId))
   const closeAttachmentPreview = useCallback(() => {
     historyNavigation.current++
     setAttachmentPreview(null)
@@ -347,7 +350,7 @@ export function BotConversationTools({
   useEffect(() => {
     setAttachmentPreview(null)
     const initial = useAppStore.getState()
-    const unsubscribe = client.hostId === "local" && !groupId && !imConversationId && threadId === bot?.threadId
+    const unsubscribe = client.hostId === "local" && !groupId && !imConversationId && attachmentOwner
       ? useAppStore.subscribe(state => {
       if (state.mainView !== initial.mainView || state.currentThreadId !== initial.currentThreadId ||
           state.showCustomizeView) closeAttachmentPreview()
@@ -356,7 +359,7 @@ export function BotConversationTools({
       historyNavigation.current++
       unsubscribe()
     }
-  }, [client, threadId, botId, bot?.threadId, groupId, imConversationId, closeAttachmentPreview])
+  }, [client, threadId, botId, attachmentOwner, groupId, imConversationId, closeAttachmentPreview])
   const openHistorySource = useCallback(
     async (href: string) => {
       const navigation = ++historyNavigation.current
@@ -386,14 +389,15 @@ export function BotConversationTools({
         if (groupId) throw unavailable()
         const attachment = parseBotWorkAttachmentHref(href)
         if (attachment) {
-          if (imConversationId || client.hostId !== "local" || !threadId || threadId !== bot?.threadId ||
+          if (imConversationId || client.hostId !== "local" || !threadId || !attachmentOwner ||
               !client.works?.resolveSource || !client.authorizeDeliveredFile) throw unavailable()
           const { callId, fileIndex, ...historySource } = attachment
-          const target = await client.works.resolveSource(botId, historySource)
+          const target = await client.works.resolveSource(botId, historySource, projectMainThreadId)
           if (!isCurrent()) return
           if (target.messageId !== attachment.messageId || isThreadDeletionPending(target.threadId) ||
               isThreadRetired(target.threadId)) throw unavailable()
-          const source = { threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex }
+          const source = { threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex,
+            ...(projectMainThreadId ? { projectMainThreadId } : {}) }
           const authorized = await client.authorizeDeliveredFile(source)
           if (!isCurrent()) return
           if (isThreadDeletionPending(target.threadId) || isThreadRetired(target.threadId)) throw unavailable()
@@ -413,13 +417,16 @@ export function BotConversationTools({
           if (imConversationId || client.hostId !== "local" || !onOpenWork || !client.works) throw unavailable()
           const work = await client.works.get(botId, workId)
           if (!isCurrent()) return
-          if (work.id !== workId || work.botId !== botId || work.audienceKey !== "desktop" ||
+          const inChat = projectMainThreadId
+            ? work.parentThreadId === projectMainThreadId && work.spaceId && work.audienceKey === `space:${work.spaceId}`
+            : work.audienceKey === "desktop"
+          if (work.id !== workId || work.botId !== botId || !inChat ||
               work.source || (work.conversation && work.conversation.state !== "bound")) throw unavailable()
           onOpenWork(workId)
           return
         }
         const ordinary = parseBotThreadHistoryHref(href)
-        if (ordinary && client.conversations?.resolveHistory) {
+        if (ordinary && !projectMainThreadId && client.conversations?.resolveHistory) {
           const target = await client.conversations.resolveHistory(botId, ordinary)
           if (!isCurrent()) return
           if (target.threadId !== ordinary.conversation.threadId || target.messageId !== ordinary.messageId)
@@ -432,7 +439,7 @@ export function BotConversationTools({
 
         const source = parseBotWorkHistoryHref(href)
         if (!source || !client.works?.resolveSource) throw unavailable()
-        const target = await client.works.resolveSource(botId, source)
+        const target = await client.works.resolveSource(botId, source, projectMainThreadId)
         if (!isCurrent()) return
         if (target.messageId !== source.messageId) throw unavailable()
         if (target.detached) {
@@ -467,7 +474,7 @@ export function BotConversationTools({
         unsubscribe()
       }
     },
-    [client, botId, bot?.threadId, threadId, onOpenWork, groupId, imConversationId, context]
+    [client, botId, attachmentOwner, projectMainThreadId, threadId, onOpenWork, groupId, imConversationId, context]
   )
   const presentTool = useCallback(
     (tool: ToolCall, result?: Pick<ToolResult, "content" | "is_error">, assistantMessageId?: string,

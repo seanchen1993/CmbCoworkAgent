@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { Bot, ChevronDown, ChevronRight, Plus, Search } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -8,11 +8,8 @@ import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardWorkSummary } from "../../../../shared/bots/work"
-import { useBots } from "../bots/use-bots"
 import { BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
 import { TaskCard } from "./TaskCard"
-import { TaskCreateDialog } from "./TaskCreateDialog"
-import { TaskDetailDrawer } from "./TaskDetailDrawer"
 import {
   boardCreationState,
   boardOperation,
@@ -22,7 +19,10 @@ import {
   type BoardPreferences,
   type OpenWorkThread
 } from "./board-actions"
-import { useProjectBotConfig, useTaskBoard } from "./use-task-board"
+import { useBoardBots, useProjectBotConfig, useTaskBoard } from "./use-task-board"
+
+const TaskCreateDialog = lazy(() => import("./TaskCreateDialog").then(module => ({ default: module.TaskCreateDialog })))
+const TaskDetailDrawer = lazy(() => import("./TaskDetailDrawer").then(module => ({ default: module.TaskDetailDrawer })))
 
 export function ProjectTaskBoard({
   scope, projectId, client, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
@@ -44,9 +44,8 @@ export function ProjectTaskBoard({
     if (onPreferencesChange) onPreferencesChange(patch)
     else setLocalPreferences(current => ({ ...current, ...patch }))
   }
-  const { snapshot } = useBots(client)
-  const bots = snapshot?.bots ?? []
-  const botById = new Map(bots.map(bot => [bot.id, bot]))
+  const { value: bots } = useBoardBots(client)
+  const botById = useMemo(() => new Map(bots?.map(bot => [bot.id, bot] as const)), [bots])
   const config = useProjectBotConfig(client, deletedProject ? undefined : projectId)
   const [settledSearch, setSettledSearch] = useState(search)
   useEffect(() => {
@@ -174,7 +173,8 @@ export function ProjectTaskBoard({
           )
         })}
       </div>
-      {creating && creation === "ready" && <TaskCreateDialog projectId={projectId} bots={bots} onClose={() => setCreating(false)}
+      <Suspense fallback={null}>
+      {creating && creation === "ready" && <TaskCreateDialog projectId={projectId} bots={bots ?? []} onClose={() => setCreating(false)}
         onCreate={async input => {
           await board.createDraft(input)
           query.refresh()
@@ -185,6 +185,7 @@ export function ProjectTaskBoard({
           if (target === "parent" && work.projectId && onOpenProjectChat) onOpenProjectChat(work.projectId)
           else onOpenWorkThread(work, target)
         }} />}
+      </Suspense>
     </section>
   )
 }

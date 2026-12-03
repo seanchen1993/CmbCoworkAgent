@@ -259,7 +259,7 @@ describe("page and conversation inspection sharing", () => {
     const stop = onHarnessFeatureCatalogChange(observed)
     try {
       await getHarnessProjectDetail("p")
-      expect(observed.mock.calls).toEqual([["p", new Set(["f"])]])
+      expect(observed.mock.calls).toEqual([["p", new Set(["f"]), "inspected"]])
       observed.mockClear()
       state.featureExists = false
       state.partialCatalog = true
@@ -267,7 +267,7 @@ describe("page and conversation inspection sharing", () => {
       expect(observed).not.toHaveBeenCalled()
       state.partialCatalog = false
       await getHarnessProjectDetail("p")
-      expect(observed.mock.calls).toEqual([["p", new Set()]])
+      expect(observed.mock.calls).toEqual([["p", new Set(), "inspected"]])
       observed.mockClear()
       state.projectExists = false
       await expect(getHarnessProjectDetail("p")).rejects.toThrow()

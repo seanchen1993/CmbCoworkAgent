@@ -5,7 +5,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardWorkItem } from "../../../../shared/bots/work"
 import { ProjectTaskBoard } from "../task-board/ProjectTaskBoard"
-import { useBoardSidebar, useHistoryProjectCount, useProjectBotConfig } from "../task-board/use-task-board"
+import { useProjectActiveCount, useProjectBotConfig } from "../task-board/use-task-board"
 import type { HarnessBoardReturn } from "../bots/view-store"
 import { EMPTY_BOARD_PREFERENCES, type OpenWorkThread } from "../task-board/board-actions"
 
@@ -22,11 +22,8 @@ export function ProjectDetailTabs({ client, projectId, featureCount, initialBoar
   const initial = initialBoard?.projectId === projectId ? initialBoard : undefined
   const [tab, setTab] = useState<HarnessBoardReturn["tab"]>(initial?.tab ?? "features")
   const [preferences, setPreferences] = useState(initial?.preferences ?? EMPTY_BOARD_PREFERENCES)
-  const { value: sidebar } = useBoardSidebar(client)
   const config = useProjectBotConfig(client, projectId)
-  const sidebarCount = sidebar?.projects.find(project => project.projectId === projectId)?.activeCount
-  const historyCount = useHistoryProjectCount(client, sidebar && sidebarCount === undefined ? projectId : undefined)
-  const count = sidebarCount ?? historyCount
+  const count = useProjectActiveCount(client, projectId)
   const returnTarget: HarnessBoardReturn = { kind: "harness", projectId, tab, preferences }
   const openProjectChat = (id: string) => onOpenProjectChat(id, returnTarget)
   const tabClass = "h-9 rounded-b-none rounded-t-lg border border-transparent px-4 data-[state=active]:border-border data-[state=active]:border-b-card data-[state=active]:bg-card data-[state=active]:shadow-none"

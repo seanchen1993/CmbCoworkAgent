@@ -1,19 +1,19 @@
 import { useId, useState } from "react"
 import { toast } from "sonner"
-import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
+import type { BoardBotProfile } from "../../../../shared/bots/work"
+import type { BotClient } from "../../../../shared/bots/contracts"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { BotAvatar } from "../bots/BotAvatar"
-import { useBots } from "../bots/use-bots"
 import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
-import { useProjectBotConfig } from "./use-task-board"
+import { useBoardBots, useProjectBotConfig } from "./use-task-board"
 
 const EMPTY_BOT = "__no_project_bot__"
 
 type BotPickerLayout = { portalContainer?: HTMLElement | null; triggerClassName?: string }
 
 export function BotPicker({ bots, id, value, onChange, optional, disabled, portalContainer, triggerClassName }: BotPickerLayout & {
-  bots: BotDefinition[]
+  bots: BoardBotProfile[]
   id: string
   value: string
   onChange(value: string): void
@@ -53,7 +53,7 @@ type BindingProps = BotPickerLayout & {
 export function ProjectBotBindingSection(props: BindingProps) {
   const { client, disabled, portalContainer, triggerClassName, variant = "default" } = props
   const harnessCard = variant === "harness-card"
-  const { snapshot, error: botsError } = useBots(client)
+  const { value: bots, error: botsError } = useBoardBots(client)
   const config = useProjectBotConfig(client, props.mode === "edit" ? props.projectId : undefined)
   const [saving, setSaving] = useState(false)
   const id = useId()
@@ -83,9 +83,9 @@ export function ProjectBotBindingSection(props: BindingProps) {
         <label className={harnessCard ? "text-xs font-medium text-muted-foreground" : "text-sm font-medium"} htmlFor={id}>
           负责 Bot
         </label>
-        <BotPicker id={id} bots={snapshot?.bots ?? []} value={value} onChange={id => void change(id)} optional
+        <BotPicker id={id} bots={bots ?? []} value={value} onChange={id => void change(id)} optional
           portalContainer={portalContainer} triggerClassName={cn(harnessCard && "h-9", triggerClassName)}
-          disabled={disabled || saving || locked || !snapshot || !client.projectConfig ||
+          disabled={disabled || saving || locked || !bots || !client.projectConfig ||
             (props.mode === "edit" && config.value === undefined)} />
         {locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
         {(botsError || config.error) && <p role="alert" className="text-xs text-destructive">{botsError || config.error}</p>}

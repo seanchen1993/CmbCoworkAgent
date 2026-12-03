@@ -79,14 +79,14 @@ vi.mock("./use-resource-preview-request", () => ({ useResourcePreviewRequest: ()
   request: previews.request() ?? { filePath: "/snapshot/report.md", markdownBasePath: "/original/Report.md", intentId: 1 },
   clear: vi.fn()
 }) }))
-vi.mock("../components/tabs/FileViewer", () => ({ FileViewer: () => null }))
+vi.mock("../components/tabs/lazy-file-viewer", () => ({ LazyFileViewer: () => null }))
 
 import { BotConversationTools } from "../components/bots/BotConversationTools"
 import { BotHistorySources } from "../components/bots/BotHistorySources"
 import { BotDeliveredFile, BotDeliveredFiles } from "../components/bots/BotDeliveredFile"
 import { BotFileDeliveryPreview, BotMessageFilePreview } from "../components/bots/BotMessageFilePreview"
 import { BotBrowserHelpCard } from "../components/bots/BotBrowserHelpCard"
-import { FileViewer } from "../components/tabs/FileViewer"
+import { LazyFileViewer as FileViewer } from "../components/tabs/lazy-file-viewer"
 import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext } from "../components/chat/chat-presentation-context"
 import { toast } from "sonner"
 
@@ -277,14 +277,14 @@ describe("precise Bot history sources", () => {
     const authorizeDeliveredFile = vi.fn(async () => ({ filePath: "/saved/exact.md", grant: "exact-grant",
       expiresAt: Date.now() + 300_000, markdownBasePath: "/original/exact.md" }))
     const openSource = (options: {
-      hostId?: string; imConversationId?: string; groupId?: string; conversationThreadId?: string
+      hostId?: string; imConversationId?: string; groupId?: string; conversationThreadId?: string; projectMainThreadId?: string
     } = {}) => {
       const tree = BotConversationTools({
         client: { hostId: options.hostId ?? "local", conversations: { resolveHistory, expose },
           works: { resolveSource, get }, authorizeDeliveredFile } as unknown as BotClient,
         botId: "bot", conversationThreadId: options.conversationThreadId ?? "main",
         bots: [{ id: "bot", threadId: "main" } as BotDefinition], tasks: [],
-        imConversationId: options.imConversationId, groupId: options.groupId,
+        imConversationId: options.imConversationId, groupId: options.groupId, projectMainThreadId: options.projectMainThreadId,
         onOpenWork, onPreviewWork, children: null
       })
       return find(tree, ChatHistorySourceContext.Provider)!.props.value as (href: string) => Promise<void>
@@ -302,7 +302,7 @@ describe("precise Bot history sources", () => {
     f.resolveSource.mockResolvedValueOnce(detached ? { ...target, detached: true } : target)
     const attachment = { ...source, callId: "original-call", fileIndex: 3 }
     await f.openSource()(botWorkAttachmentHref(attachment))
-    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source)
+    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, undefined)
     const exactSource = { threadId, assistantMessageId: source.messageId, callId: attachment.callId, fileIndex: 3 }
     expect(f.authorizeDeliveredFile).toHaveBeenCalledExactlyOnceWith(exactSource)
     const preview = stateWrites.find(state => state?.ownerThreadId === "main")
@@ -319,6 +319,18 @@ describe("precise Bot history sources", () => {
     expect(f.onOpenWork).not.toHaveBeenCalled()
     expect(useChatSourceNavigation.getState().target).toBeNull()
     expect(previews.open).not.toHaveBeenCalled()
+  })
+
+  it("authorizes both the original work and its attachment in the selected project main chat", async () => {
+    const f = setup()
+    const projectMainThreadId = "project-main"
+    await f.openSource({ conversationThreadId: projectMainThreadId, projectMainThreadId })(
+      botWorkAttachmentHref({ ...source, callId: "original", fileIndex: 0 }))
+    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, projectMainThreadId)
+    expect(f.authorizeDeliveredFile).toHaveBeenCalledExactlyOnceWith({
+      threadId, assistantMessageId: source.messageId, callId: "original", fileIndex: 0, projectMainThreadId
+    })
+    expect(stateWrites.some(state => state?.ownerThreadId === projectMainThreadId)).toBe(true)
   })
 
   it.each([{ hostId: "remote" }, { imConversationId: "im" }, { groupId: "group" },
@@ -425,7 +437,7 @@ describe("precise Bot history sources", () => {
     expect(f.onOpenWork).not.toHaveBeenCalled()
     expect(f.onPreviewWork).not.toHaveBeenCalled()
     if (kind === "ordinary") expect(f.resolveHistory).toHaveBeenCalledExactlyOnceWith("bot", ordinarySource)
-    else expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source)
+    else expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, undefined)
     if (kind === "bound") {
       expect(f.get).toHaveBeenCalledExactlyOnceWith("bot", source.workId)
       expect(f.expose).toHaveBeenCalledExactlyOnceWith("bot", source.workId)

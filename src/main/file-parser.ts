@@ -137,7 +137,7 @@ async function parseAttachmentBuffer(
       break
     case ".xlsx":
     case ".xls":
-      content = await parseExcel(buffer, archive && spreadsheetImageLabels(archive, images))
+      content = await parseExcel(buffer, images, archive)
       break
     default:
       content = decodeTextFileAutoEncoding(buffer)
@@ -261,8 +261,9 @@ async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages
   return text || images.notice || ""
 }
 
-async function parseExcel(buffer: Buffer, imageLabels?: ReadonlyMap<string, string[]>): Promise<string> {
+async function parseExcel(buffer: Buffer, images: DocumentImages, archive?: AdmZip): Promise<string> {
   const XLSX = await import("xlsx")
+  const imageLabels = archive && spreadsheetImageLabels(archive, images, XLSX.utils.encode_cell)
   const workbook = XLSX.read(buffer, { type: "buffer" })
 
   const parts: string[] = []
