@@ -14,6 +14,17 @@ import { WebSocketServer, type WebSocket } from "ws"
 import { botTestAppOutput } from "./support/bot-test-app"
 import { waitForBotAppState } from "./support/bot-app-state"
 
+async function openBotChats(page: Page): Promise<void> {
+  const chats = page.locator(".bots-workspace")
+  const manage = page.getByRole("button", { name: /^Bot 会话与管理/ })
+  const entry = page.getByRole("button", { name: "Bots 工作区", exact: true })
+  await chats.or(manage).or(entry).first().waitFor()
+  if (await chats.isVisible()) return
+  if (!await manage.isVisible()) await entry.click()
+  await manage.click()
+  await chats.waitFor()
+}
+
 async function main() {
   const root = resolve("."),
     out = botTestAppOutput()
@@ -526,7 +537,7 @@ async function main() {
       "group seed reply"
     )
     await idle()
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     await page.getByText("私人助手", { exact: true }).first().click()
     const composer = () =>
       page!
@@ -846,7 +857,7 @@ async function main() {
     await page.getByRole("button", { name: "删除待发消息", exact: true }).last().click()
     await page.getByRole("button", { name: "重试发送", exact: true }).waitFor({ state: "hidden" })
     await page.reload()
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     await page.evaluate(() => {
       ;(globalThis as any).__name = (x: any) => x
     })
@@ -992,7 +1003,7 @@ async function main() {
       await verifyVisible()
       console.log(`stage: ${agentMode} two safe-boundary corrections, live and reloaded transcript verified`)
     }
-    await page.getByText("Bots", { exact: true }).first().click()
+    await openBotChats(page)
     for (const kind of ["bot-main", "bot-work"]) {
       releaseOrdinaryTurn = undefined
       const bot = await page.evaluate(async name => (window as any).api.bots.create({
@@ -1047,7 +1058,7 @@ async function main() {
       for (const value of expected) assert.equal(await chat.getByText(value, { exact: true }).count(), 1)
       await page.screenshot({ path: join(out, `artifacts/steer-${kind}.png`) })
       await page.reload()
-      await page.getByText("Bots", { exact: true }).first().click()
+      await openBotChats(page)
       await page.getByText(bot.name, { exact: true }).first().click()
       if (kind === "bot-work") await page.getByRole("button", { name: "进入任务：运行中补充验收任务", exact: true }).click()
       await chat.getByText("STEER_AFTER_BOUNDARY", { exact: true }).waitFor()

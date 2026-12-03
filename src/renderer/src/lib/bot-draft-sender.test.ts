@@ -466,7 +466,7 @@ describe("Bot sends through the original durable draft queue", () => {
     expect(f.draft()).toBe(original)
     expect(f.client.send).not.toHaveBeenCalled()
   })
-  it("binds picker references to the durable inbox, including lost-response reconciliation after reload", async () => {
+  it.each(["reconcile", "discard"])("preserves the accepted attachment task after a lost response and reload (%s)", async action => {
     const f = fixture()
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     try {
@@ -489,11 +489,22 @@ describe("Bot sends through the original durable draft queue", () => {
       await sender().send(f.draft())
       expect(f.draft().botInputFileIds).toEqual([attachment.botInputId])
       f.reload()
-      await sender().reconcile([f.draft()])
+      if (action === "discard") {
+        client.requestReceipts.mockRejectedValue(new Error("Still offline"))
+        await sender().discard(f.draft())
+      } else {
+        await sender().reconcile([f.draft()])
+      }
+      f.reload()
       expect(f.draft()).toBeUndefined()
       expect(client.send).toHaveBeenCalledTimes(1)
       expect(store.recentTasks()).toHaveLength(1)
-      expect(store.recentTasks()[0].origin).toMatchObject({ inputFileIds: [attachment.botInputId] })
+      const [task] = store.recentTasks()
+      expect(task.state).toBe("queued")
+      expect(task.origin).toMatchObject({ inputFileIds: [attachment.botInputId] })
+      store.transition(task.id, "running")
+      store.settle(task.id, "completed", null, "已处理附件。")
+      expect(store.getTask(task.id).state).toBe("completed")
     } finally { db.close() }
   })
 
