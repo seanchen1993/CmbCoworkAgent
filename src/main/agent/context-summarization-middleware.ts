@@ -50,6 +50,7 @@ export interface TruncateArgsSettings {
 }
 
 export interface CmbSummarizationMiddlewareOptions {
+  selectHistory?: (messages: BaseMessage[]) => BaseMessage[]
   chatImageMessageScope?: import("./chat-image-middleware").ChatImageMessageScope
   model: string | BaseChatModel | BaseLanguageModel
   /**
@@ -2535,6 +2536,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     name: "SummarizationMiddleware",
     stateSchema: SummarizationStateSchema,
     async wrapModelCall(request, handler) {
+      if (options.selectHistory) request = { ...request, messages: options.selectHistory(request.messages ?? []) }
       const owner = getStateOwner(request)
       const event = getValidSummarizationEvent(request.state, owner)
       const messages = request.messages ?? []

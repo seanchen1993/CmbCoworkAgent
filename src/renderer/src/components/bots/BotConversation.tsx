@@ -42,6 +42,8 @@ export function BotConversation({
   bot,
   work,
   projectConversation,
+  projectGroup,
+  projectGroupBound,
   workRevision = 0,
   bots,
   groups = [],
@@ -65,6 +67,8 @@ export function BotConversation({
   bot: BotDefinition
   work?: BotWorkItem | null
   projectConversation?: { projectId: string; spaceId: string; threadId: string }
+  projectGroup?: import("../../../../shared/bots/im-channel").BotImConversation
+  projectGroupBound?: boolean
   workRevision?: number
   bots: BotDefinition[]
   groups?: readonly BotGroup[]
@@ -96,9 +100,10 @@ export function BotConversation({
           description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
     ]
   }, [groups, imGroups, bots, bot.hostId, bot.id])
-  const directGroup = !projectConversation && !work && bot.threadContext?.mode === "connect_current"
-  const destination = directGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
-    group.contextMode === "connect_current" && group.state === "active") : undefined
+  const ordinaryGroup = !projectConversation && !work && bot.threadContext?.mode === "connect_current"
+  const directGroup = Boolean(projectGroupBound || ordinaryGroup)
+  const destination = projectGroup ?? (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
+    group.contextMode === "connect_current" && group.state === "active") : undefined)
   const projectId = projectConversation?.projectId
   const threadId = projectConversation?.threadId ?? work?.threadId ?? bot.threadId
   const sendMessage = useCallback<BotClient["send"]>(async input => {

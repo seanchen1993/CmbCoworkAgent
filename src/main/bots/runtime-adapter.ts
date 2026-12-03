@@ -13,6 +13,7 @@ import { createLocalBotWorkHistory } from "./work-history"
 import { readBotWorkRuntimeStatus } from "./work-runtime-status"
 import { createBotOrdinaryThreads } from "./ordinary-threads"
 import { createBotConversationTools } from "./conversation-tool-management"
+import { selectSpaceGroupHistory } from "./work-im-history"
 import { botWorkBrowserScope, type BotWorkItem } from "../../shared/bots/work"
 import { notifyIfBackground } from "../services/notify"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
@@ -188,6 +189,18 @@ function literalBotSkillMarker(text: string): string {
   if (!parsed) return text
   const start = text.lastIndexOf(`<${SKILL_USE_TAG_NAME}>`)
   return text.slice(0, start) + "&lt;" + text.slice(start + 1)
+}
+
+function resumedWorkInputMessage(input: NonNullable<Extract<BotTask["origin"], { kind: "work" }>["resumedUserInput"]>) {
+  const answers = input.payload.questions.map(question => ({
+    question: question.question,
+    answer: input.response.answers[question.id]
+  }))
+  return [
+    "用户已在任务看板回答应用重启前的问题。用以下回答继续当前任务，避免重复追问。",
+    "重启前任何外部操作的完成状态须先核对，不得自动重新提交。",
+    JSON.stringify(answers)
+  ].join("\n")
 }
 
 function memoryUserText(task: Pick<BotTask, "message" | "origin" | "workId">, prepared = task.message): string {
@@ -1107,9 +1120,14 @@ export function createLocalBotRunPort(
           if (teamRefusal(task.message, currentThreadMetadata))
             throw new BotError("CONFLICT", BOT_TEAM_UNSUPPORTED)
           const host = getHost()
+          const spaceWork = work?.spaceId ? work : undefined
+          const spaceBinding = spaceWork?.syncToGroup
+            ? host.spaceImTargets(spaceWork.spaceId!, bot.id)[0] : undefined
           const imBinding = !botInteractionRoutes.enabled()
             ? null
-            : task.mockSource?.transport === "im"
+            : spaceWork
+              ? spaceBinding
+              : task.mockSource?.transport === "im"
               ? host.imGateway.binding(task.mockSource.bindingId)
               : !task.spaceId && !task.mockSource && !botTaskGroupId(task) && !work?.spaceId &&
                   currentThreadMetadata.botSpaceId == null
@@ -1127,6 +1145,13 @@ export function createLocalBotRunPort(
             })
           )
           if (allowImInput && imBinding?.binding.conversationKey) {
+            const isSpaceRouteCurrent = () => {
+              if (!spaceWork) return true
+              const current = host.getWork(bot.id, spaceWork.id)
+              return current.state === "active" && !current.deletionPending && current.syncToGroup === true &&
+                host.spaceImTargets(spaceWork.spaceId!, bot.id).some(grant => grant.id === imBinding.id)
+            }
+            const projectName = spaceWork?.workspace?.kind === "project" ? spaceWork.workspace.projectName : spaceWork?.projectId
             const route = {
               realm: imBinding.realm,
               principalId: imBinding.principal,
@@ -1134,12 +1159,21 @@ export function createLocalBotRunPort(
               threadId: task.threadId,
               kind: imBinding.binding.kind,
               ...(task.workId && (botTaskAcceptsUserInput(task) || isImWorkReply(task)) ? { workId: task.workId } : {}),
-              prefix: `【${work?.title || bot.name}】`,
+              prefix: `【${spaceWork && imBinding.binding.kind === "dm" ? `[${projectName ?? "项目"}] ` : ""}${work?.title || bot.name}】`,
+              ...(spaceWork ? {
+                durableBindingId: imBinding.id,
+                spaceId: spaceWork.spaceId!,
+                onQuestionDelivered: (requestId: string) => host.finishWorkUserInputDelivery(requestId, imBinding.id, true),
+                onQuestionUndeliverable: (requestId: string) => host.finishWorkUserInputDelivery(requestId, imBinding.id, false),
+                sendQuestionText: (deliveryId: string, text: string) =>
+                  botInteractionRoutes.workInputs?.sendText(imBinding.id, deliveryId, text,
+                    () => !signal.aborted && isSpaceRouteCurrent()) ?? Promise.resolve(false)
+              } : work && imBinding.binding.kind === "dm" ? { durableBindingId: imBinding.id } : {}),
               ...botImCardRoute(imBinding.binding, imEvent?.payload.event.eventId),
               senderId:
                 imBinding.binding.kind === "group" ? imEvent?.payload.route.senderId : undefined,
               isCurrent: () => {
-                if (signal.aborted) return false
+                if (signal.aborted || !isSpaceRouteCurrent()) return false
                 const current = host.imGateway.binding(imBinding.id)
                 if (
                   current?.binding.state !== "active" ||
@@ -1708,6 +1742,8 @@ export function createLocalBotRunPort(
                   : `例行任务：\n\n${literalBotSkillMarker(task.message)}`
                 : task.origin.kind === "discussion"
                   ? `群聊后续讨论（非新用户指令）：\n\nHost-selected participant for this group continuation (current identity):\n${JSON.stringify({ id: bot.id, name: bot.name })}\n\n${task.message}`
+                  : task.origin.kind === "work" && task.origin.resumedUserInput
+                    ? literalBotSkillMarker(resumedWorkInputMessage(task.origin.resumedUserInput))
                   : task.origin.kind === "group"
                     ? `${task.message}\n\nCurrent user request. You are the host-selected group participant ${JSON.stringify({ id: bot.id, name: bot.name })}. Follow this request and subsequent corrections, not an earlier completed assignment. Complete your assigned work and deliver requested results or concrete blockers. Being selected to take a room turn does not require a public acknowledgement: if you have no assigned work or no new contribution after your role is fulfilled, return exactly (pass). Do not skip remaining analysis or requested files, and do not repeat another member's visible result unless the user asked you to verify or integrate it.`
                     : literalBotSkillMarker(admittedTaskMessage)) +
@@ -1978,6 +2014,18 @@ export function createLocalBotRunPort(
                   }
                 } : {}),
                 persistedUserInputProjections: inputProjection || (ids => getHost().inputProjections(bot.id, task.threadId, ids)),
+                ...(!work && task.spaceId && task.threadId.startsWith("bot-space-") ? {
+                  projectHistoryOwner: task.mockSource?.bindingId ?? `desktop:${task.spaceId}`,
+                  ...(task.mockSource?.transport === "im" && !task.mockSource.personal ? {
+                    projectGroupHistory: (messages: import("@langchain/core/messages").BaseMessage[]) =>
+                      selectSpaceGroupHistory(messages, ids => {
+                        const allowed = host.spaceGroupHistoryRequests(bot.id, task.mockSource!.bindingId, ids)
+                        allowed.add(task.requestId)
+                        if (continueBotTaskCheckpointId) allowed.add(botContinuationMessageId(task.id, continueBotTaskCheckpointId))
+                        return allowed
+                      })
+                  } : {})
+                } : {}),
                 ...(tracksPreparedInput ? {
                   onUserPromptPrepared: (body: string, receipt?: { internalGoalInput: true }) => {
                     if (resultRepair && (receipt?.internalGoalInput || !repairAllowed())) {

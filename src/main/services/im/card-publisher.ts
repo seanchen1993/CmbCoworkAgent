@@ -121,6 +121,7 @@ export class ImCardPublisher {
     expiresAt?: number
     botEventId?: string
     botBindingRef?: string
+    onRegistered?: (tag: string) => void
     build: (tag: string) => CardComponent[]
   }): Promise<ImCardInteraction | null> {
     if (!this.dependencies.gateway.isAuthenticated()) return null
@@ -154,6 +155,7 @@ export class ImCardPublisher {
       ...(input.expiresAt === undefined ? {} : { expiresAt: input.expiresAt })
     })
     try {
+      input.onRegistered?.(interaction.tag)
       const card: RemoteImCardSendV1 = {
         schemaVersion: 1,
         interactionId: interaction.interactionId,

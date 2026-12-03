@@ -200,7 +200,7 @@ export class BotImGatewayStore {
         json_extract(r.binding_json,'$.peerLabel') AS title,b.revoked,b.online,b.created_at,
         a.version,a.updated_at,a.preview,a.attention_version,a.seen_version,c.thread_id,
         CASE WHEN b.revoked THEN COALESCE(json_extract(i.target,'$.mode'),ctx.mode) ELSE ctx.mode END AS mode,
-        ctx.scope_id
+        ctx.scope_id,json_extract(i.target,'$.spaceConnect.projectId') AS space_project_id
        FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
        JOIN bots bot ON bot.id=r.bot_id
        LEFT JOIN bot_activity a ON a.kind='im' AND a.id=r.id
@@ -215,6 +215,7 @@ export class BotImGatewayStore {
       bindingId: String(row.binding_id),
       ...(row.mode === "independent" || usesBotMainThread(row.mode) ? { contextMode: row.mode, groupScopeId:String(row.scope_id) } : {}),
       ...(row.thread_id ? { threadId: String(row.thread_id) } : {}),
+      ...(row.space_project_id ? { spaceProjectId: String(row.space_project_id) } : {}),
       title: String(row.title || "招乎群聊"),
       state: row.revoked ? "revoked" : "active",
       connected: !row.revoked && Boolean(row.online),

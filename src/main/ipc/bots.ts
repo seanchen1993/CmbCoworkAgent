@@ -145,6 +145,14 @@ export function registerBotHandlers(
     desktopHost(event, hostId).clearProjectConfig(botIdentifier(projectId)))
   ipcMain.handle("bots:projectConfig:ensureMainThread", (event, hostId, projectId) =>
     desktopHost(event, hostId).ensureProjectMainThread(botIdentifier(projectId)))
+  ipcMain.handle("bots:projectConfig:setSpaceImDmSync", (event, hostId, projectId, enabled) => {
+    if (typeof enabled !== "boolean") throw new BotError("INVALID_INPUT", "私聊同步选项无效")
+    return desktopHost(event, hostId).setSpaceImDmSync(botIdentifier(projectId), enabled)
+  })
+  ipcMain.handle("bots:projectConfig:unbindSpaceImGroup", (event, hostId, projectId) => {
+    desktopHost(event, hostId)
+    return imChannel().unbindSpaceImGroup(botIdentifier(projectId))
+  })
   ipcMain.handle("bots:board:sidebar", (event, hostId) => desktopHost(event, hostId).board.sidebar())
   ipcMain.handle("bots:board:query", (event, hostId, input: BotBoardQuery) =>
     desktopHost(event, hostId).board.query(input))
@@ -435,6 +443,10 @@ export function registerBotHandlers(
       }
       else if (selection.mode === "connect_current" && Object.keys(selection).length === 1)
         choice = { mode: "connect_current" }
+      else if (selection.mode === "space_connect" && Object.keys(selection)
+        .every(key => ["mode", "spaceId", "projectId", "replaceBindingId"].includes(key)))
+        choice = { mode: "space_connect", spaceId: botIdentifier(selection.spaceId), projectId: botIdentifier(selection.projectId),
+          ...(selection.replaceBindingId === undefined ? {} : { replaceBindingId: botImExternalId(selection.replaceBindingId) }) }
       else if (selection.mode === "reconnect" && Object.keys(selection).length === 2)
         choice = {mode:selection.mode, previousBindingId:botImExternalId(selection.previousBindingId)}
       else throw new BotError("INVALID_INPUT","群上下文选择无效")
@@ -751,7 +763,7 @@ export function registerBotHandlers(
     "bots:mark-read",
     (_event, hostId: unknown, kind: unknown, id: unknown, version: unknown) => {
       if (
-        (kind !== "bot" && kind !== "group" && kind !== "work" && kind !== "im" && kind !== "work-bot") ||
+        (kind !== "bot" && kind !== "group" && kind !== "work" && kind !== "im" && kind !== "work-bot" && kind !== "project") ||
         !Number.isSafeInteger(version) ||
         Number(version) < 1
       )

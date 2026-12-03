@@ -102,7 +102,7 @@ describe("M3 Feature 看板入口", () => {
     const initialBoard = featureBoardTaskEntry("p", "active-work")
     expect(initialBoard).toMatchObject({ projectId: "p", tab: "tasks", preferences: { selectedWorkId: "active-work" } })
     const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
-      client, projectId: "p", featureCount: 2, initialBoard, onOpenWork: noOp, onOpenProjectChat: noOp, onBindBot: noOp,
+      client, projectId: "p", featureCount: 2, initialBoard, onOpenWork: noOp, onBindBot: noOp,
       children: null
     }))
     expect(tabs).toContain('aria-label="任务看板"')

@@ -160,6 +160,59 @@ describe("Bot browser ownership and control", () => {
     expect(engine.readWpsDocument).toHaveBeenCalledTimes(1)
   })
 
+  it.each([false, true])("B04 isolates same-Bot pages and browser help across work scopes (cross-Space=%s)", async crossSpace => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const store = new BotStore(db)
+    const bot = store.create({ name: "共用浏览器 Bot", instructions: "", color: "#123456", modelRef: null })
+    const blocked = (workId: string, active: boolean) => {
+      const work = store.getBoardWork(workId)
+      if (work.boardStatus === "done" || work.boardStatus === "cancelled") return
+      store.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, active ? "blocked" : "in_progress",
+        active ? { blocked: { kind: "browser", reason: "等待登录", sinceAt: 1 } } : {})
+    }
+    function draft(projectId: string, title: string) {
+      if (!store.getProjectConfig(projectId)) {
+        store.setProjectConfig(projectId, bot.id)
+        store.ensureProjectMainThread(projectId, () => {})
+      }
+      const work = store.insertBoardDraft({ projectId, title, goal: title, requestKey: title })
+      store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
+      return work
+    }
+    try {
+      const a = draft("alpha", "任务甲")
+      const b = draft(crossSpace ? "beta" : "alpha", "任务乙")
+      const scopeA = botWorkBrowserScope(a.id, bot.id)
+      const scopeB = botWorkBrowserScope(b.id, bot.id)
+      expect(scopeA).not.toBe(scopeB)
+      const [aPage, bPage] = await Promise.all([
+        service.act(scopeA, { action: "observe" }, signal()),
+        service.act(scopeB, { action: "observe" }, signal())
+      ]).then(results => results.map(result => JSON.parse(result).pageId as string))
+      expect(launch).toHaveBeenCalledOnce()
+      expect(aPage).not.toBe(bPage)
+      await expect(service.act(scopeA, { action: "observe", pageId: bPage }, signal())).rejects.toThrow("不属于此 Bot")
+      blocked(a.id, true)
+      blocked(b.id, true)
+      await service.takeOver(scopeA, aPage)
+      await service.giveBack(scopeA)
+      blocked(a.id, false)
+      expect(store.getBoardWork(a.id).boardStatus).toBe("in_progress")
+      expect(store.getBoardWork(b.id)).toMatchObject({ boardStatus: "blocked", blockedInfo: { kind: "browser" } })
+      await service.takeOver(scopeB, bPage)
+      const current = store.getBoardWork(a.id)
+      const terminal = crossSpace ? "cancelled" : "done"
+      store.transitionBoardStatusWithCas(a.id, current.boardEpoch, current.boardStatus, terminal, { bumpEpoch: true })
+      await service.removeBot(scopeA)
+      expect(service.hasOpenPages(scopeA)).toBe(false)
+      expect(service.hasOpenPages(scopeB)).toBe(true)
+      expect(store.getBoardWork(b.id)).toMatchObject({ boardStatus: "blocked", blockedInfo: { kind: "browser" } })
+      await service.giveBack(scopeB)
+      blocked(b.id, false)
+      expect(store.getBoardWork(b.id).boardStatus).toBe("in_progress")
+    } finally { db.close() }
+  })
+
   it("checks open pages for the exact work without creating or selecting a page", async () => {
     const scope = "work-project--bot"
     expect(service.hasOpenPages(scope)).toBe(false)

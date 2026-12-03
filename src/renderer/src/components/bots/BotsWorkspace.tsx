@@ -7,7 +7,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botCreateShortcut } from "@/lib/bot-create-shortcut"
 import { BotGroupAvatar } from "./BotGroupAvatar"
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import {
   Archive,
   Brain,
@@ -131,6 +131,7 @@ import {
 } from "./BotWorkPreview"
 import { BotImChannelDialog } from "./BotImChannelDialog"
 import { BotImConversation, BotImConversationDetails } from "./BotImConversation"
+import { BotProjectConversationRows } from "./BotProjectConversationRows"
 import { BotImConversationRows, SidebarTime } from "./BotImConversationRows"
 import { useHeldSidebarUnread, useStableSidebarOrder } from "./use-bot-sidebar-order"
 import { botChatAccent } from "@/lib/bot-chat-accent"
@@ -319,8 +320,8 @@ export function BotsWorkspace({ client = localBotClient(), returnLabel, onReturn
   destination?: BotConversationDestination | null
   onOpenWork?: (destination: BotConversationDestination) => void
 }) {
-  const workspace = destination && onOpenWork
-    ? <BoardBotConversation key={destination.kind === "work" ? destination.workId : destination.projectId}
+  const workspace = destination?.kind === "work" && onOpenWork
+    ? <BoardBotConversation key={destination.workId}
         client={client} destination={destination} onOpenWork={onOpenWork}
         onReturn={destination.kind === "work" ? onReturn : undefined} returnLabel={returnLabel} />
     : <BotWorkspaceForHost key={client.hostId} client={client} hasReturn={Boolean(onReturn)} />
@@ -396,13 +397,14 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
     [client.hostId]
   )
   const { groupId, showArchived, detailOpen, detailTab } = view
+  const selectedProjectId = view.destination?.kind === "project" ? view.destination.projectId : undefined
   // Old service routes are view preferences, never local Bot identities.
   const legacySelection =
     view.selectedId === "service-expert-conversation" ||
     view.selectedId?.startsWith("service-expert-conversation:")
   const selectedId = legacySelection ? null : view.selectedId
   const setSelectedId = (selectedId: string | null) => updateView({ selectedId })
-  const setGroupId = (groupId: string | null) => updateView({ groupId })
+  const setGroupId = (groupId: string | null) => updateView({ groupId, destination: null })
   const setShowArchived = (showArchived: boolean) => updateView({ showArchived })
   const detailTriggerRef = useRef<HTMLButtonElement>(null)
   const setDetailOpen = (detailOpen: boolean) => {
@@ -568,11 +570,11 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
     const group = snapshot?.imConversations?.find((item) => item.id === id)
     if (!group) return
     closeNewChat()
-    updateView(botMainConversationSelection(view, group.botId, id, false))
+    updateView({ ...botMainConversationSelection(view, group.botId, id, false), destination: null })
   }
   const openPrivateMain = (botId: string) => {
     closeNewChat()
-    updateView(botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], botId, undefined, false))
+    updateView({ ...botMainConversationSelection(useBotViewStore.getState().hosts[client.hostId], botId, undefined, false), destination: null })
   }
   const [deleting, setDeleting] = useState<BotDefinition | null>(null)
   const [deletingGroup, setDeletingGroup] = useState<BotGroup | null>(null)
@@ -674,9 +676,11 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
           (showArchived || query.trim() || hiddenIds.includes(bot.id) === showHidden) &&
           `${bot.name} ${bot.label ?? ""}`
             .toLocaleLowerCase()
-            .includes(query.trim().toLocaleLowerCase())
+            .includes(query.trim().toLocaleLowerCase()) ||
+          (!showArchived && !bot.archived && !!query.trim() && snapshot?.projectConversations?.some(project =>
+            project.botId === bot.id && project.projectName.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())))
       ),
-    [snapshot?.bots, showArchived, query, view.hiddenBotIds, showHidden]
+    [snapshot?.bots, snapshot?.projectConversations, showArchived, query, view.hiddenBotIds, showHidden]
   )
   const pinnedIds = view.pinnedBotIds ?? []
   const botById = useMemo(
@@ -686,7 +690,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   const visibleImConversations = showArchived
     ? []
     : filterImConversations(
-        snapshot?.imConversations ?? [],
+        (snapshot?.imConversations ?? []).filter(group => !group.spaceProjectId),
         botById,
         query,
         view.hiddenImConversationIds,
@@ -697,7 +701,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
     const bot = visible.find((candidate) => candidate.id === id && !candidate.archived)
     return bot ? [bot] : []
   })
-  const selected = selectedGroup
+  const selected = selectedGroup || selectedProjectId
     ? null
     : selectedId
       ? (snapshot?.bots.find((bot) => bot.id === selectedId) ?? null)
@@ -1768,7 +1772,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
           className="bot-list-item"
           data-bot-row-key={`bot:${bot.id}`}
           data-bot-unread-count={activity?.unread ? 1 : undefined}
-          data-selected={!newChat && !selectedIm && selected?.id === bot.id}
+          data-selected={!newChat && !selectedProjectId && !selectedIm && selected?.id === bot.id}
           aria-label={bot.name}
           onClick={() => {
             setSuppressedRead(null)
@@ -1810,6 +1814,16 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
       </BotRowMenu>
     )
   }
+  const renderProjectRows = (bot: BotDefinition) => !bot.archived && !bot.deleting && (
+    <BotProjectConversationRows selectedProjectId={selectedProjectId}
+      conversations={(snapshot?.projectConversations ?? []).filter(project => project.botId === bot.id &&
+        (!query.trim() || project.projectName.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()) ||
+          bot.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())))}
+      onSelect={projectId => {
+        closeNewChat()
+        updateView({ destination: { kind: "project", projectId }, groupId: null, imConversationId: null })
+      }} />
+  )
   const renderConversations = (bots: BotDefinition[], groups: BotGroup[]) => {
     const keys = new Set([
       ...bots.map((bot) => `bot:${bot.id}`),
@@ -1817,7 +1831,10 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
     ])
     return orderedConversations
       .filter((item) => keys.has(`${item.kind}:${item.value.id}`))
-      .map((item) => (item.kind === "bot" ? renderBotRow(item.value) : renderGroupRow(item.value)))
+      .map(item => item.kind === "bot" ? <Fragment key={item.value.id}>
+        {renderBotRow(item.value)}
+        {renderProjectRows(item.value)}
+      </Fragment> : renderGroupRow(item.value))
   }
   const sidebarCollapsed = clampBotPanelWidth("sidebar", view.sidebarWidth) < 180
   const footerActions = [
@@ -2057,7 +2074,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                           activityByConversation.get(`bot:${bot.id}`)?.unread ? 1 : undefined
                         }
                         data-selected={
-                          !newChat && !selectedGroup && !selectedIm && selected?.id === bot.id
+                          !newChat && !selectedProjectId && !selectedGroup && !selectedIm && selected?.id === bot.id
                         }
                         aria-label={`${bot.name}，已置顶`}
                         onClick={() => {
@@ -2088,6 +2105,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                 })}
               </div>
             )}
+            {pinnedBots.map(bot => <Fragment key={bot.id}>{renderProjectRows(bot)}</Fragment>)}
             {!showArchived &&
               !showHidden &&
               !query.trim() &&
@@ -2376,6 +2394,12 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               }}
               onClose={closeNewChat}
             />
+          ) : selectedProjectId ? (
+            <BoardBotConversation key={selectedProjectId} embedded client={client}
+              destination={{ kind: "project", projectId: selectedProjectId }}
+              onOpenWork={destination => updateView({ destination })}
+              onRequestBindBot={() => updateView({ surface: "board", boardEnabled: true, boardScope: "project",
+                boardProjectId: selectedProjectId, boardProjectTab: "overview", destination: null })} />
           ) : selectedIm && selected && !activeWorkId ? (
             <BotImConversation
               works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
@@ -2578,7 +2602,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                   onRetry={() => { void works.refresh() }}
                 />
             )}
-        {!newChat && selectedIm && selected && (
+        {!newChat && !selectedProjectId && selectedIm && selected && (
           <>
             {detailOpen && (
               <BotPanelDivider
@@ -2610,7 +2634,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             </BotDetailsPane>
           </>
         )}
-        {!newChat && selectedGroup && (
+        {!newChat && !selectedProjectId && selectedGroup && (
           <>
             {detailOpen && (
               <BotPanelDivider
@@ -2664,7 +2688,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             </BotDetailsPane>
           </>
         )}
-        {!newChat && selected && !selectedIm && (
+        {!newChat && !selectedProjectId && selected && !selectedIm && (
           <>
             {personalDetailOpen && (
               <BotPanelDivider

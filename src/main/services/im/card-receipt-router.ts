@@ -10,6 +10,7 @@ import {
 } from "./remote-user-input-service"
 import type { ImReplyClient } from "./reply-client"
 import { buildImProactiveReplies } from "./reply-segmentation"
+import { botInteractionRoutes } from "./bot-interaction-route"
 import { imHumanGateAdapter, type ImHumanGateAdapter } from "./human-gate-adapter"
 import { imBizRetryAdapter, type ImBizRetryAdapter } from "./biz-retry-adapter"
 import type { ImSessionSwitchCards } from "./session-switch-cards"
@@ -162,7 +163,9 @@ export class ImCardReceiptRouter {
       // is still waiting — only that this card is no longer one it tracks — and
       // an approval never times out, so telling a reader it has ended can stop
       // them answering a gate that is still open.
-      return "这张卡片已经失效，操作没有生效。如果任务仍在等待，请用消息里的短码回复。"
+      const durableFeedback = (receipt.kind === "user_input" || receipt.kind === undefined) && receipt.conversationKey
+        ? botInteractionRoutes.workInputs?.feedback({ cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey) : null
+      return durableFeedback ?? "这张卡片已经失效，操作没有生效。如果任务仍在等待，请用消息里的短码回复。"
     }
 
     const { interaction, suffix } = resolved

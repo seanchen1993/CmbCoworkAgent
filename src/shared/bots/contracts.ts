@@ -144,6 +144,14 @@ export function botTaskAudience(task: Pick<BotTask, "spaceId" | "threadContext" 
   return task.threadContext?.groupScopeId ? `im:${task.threadContext.groupScopeId}` : task.mockSource?.audienceKey ?? "desktop"
 }
 
+/** Retains the group read boundary on a Space-owned child turn without retaining its gateway grant. */
+export function isSpaceGroupRequest(task: Pick<BotTask, "spaceId" | "origin" | "mockSource">): boolean {
+  return Boolean(task.spaceId && (
+    (task.mockSource?.transport === "im" && !task.mockSource.personal) ||
+    (task.origin.kind === "work" && task.origin.projectGroupRequest)
+  ))
+}
+
 /** Interactive turn capability only; this does not grant profile or memory-write authority. */
 export function botTaskAcceptsUserInput(task: Pick<BotTask, "origin" | "workId">): boolean {
   return (
@@ -220,6 +228,12 @@ export type BotTaskOrigin =
       sourceMessageIds?: string[]
       /** New dispatches opt in to original-input delivery. Older tasks keep their original contract. */
       sourceContext?: { version: 1; references: BotMessageReply[]; routingNoteLength?: number; namedSkill?: import("./work").BotNamedSkill }
+      projectGroupRequest?: true
+      resumedUserInput?: {
+        requestId: string
+        payload: import("../../main/types").UserInputRequest
+        response: import("../../main/types").UserInputResponse
+      }
       /** Legacy forwarded turns kept the Bot's brief separate from the user message. */
       instructionSummary?: string
     }
@@ -474,6 +488,18 @@ export interface BotWorkspaceCatalog {
   imConversations: Pick<BotImConversation, "id" | "botId" | "title">[]
 }
 
+export interface BotProjectConversation {
+  projectId: string
+  projectName: string
+  spaceId: string
+  botId: string
+  threadId: string
+  groupLabel?: string | null
+  groupConnected?: boolean
+  activity?: BotConversationActivity
+  unread?: boolean
+}
+
 export interface BotSnapshot {
   host: BotHostInfo
   revision: number
@@ -498,6 +524,7 @@ export interface BotSnapshot {
   /** Verified owner DMs linked to the personal main conversation; no account identifiers. */
   personalIm?: Array<{ botId: string; connected: boolean }>
   imConversations?: import("./im-channel").BotImConversation[]
+  projectConversations?: BotProjectConversation[]
 }
 
 /** The overview has its own read cursor; opening a Bot does not mark its task conversations read. */
@@ -505,7 +532,7 @@ export type BotReadKind = BotConversationActivity["kind"] | "work-bot"
 
 /** Bounded list metadata, not a second transcript. Revisions also survive clock changes. */
 export interface BotConversationActivity {
-  kind: "bot" | "group" | "work" | "im"
+  kind: "bot" | "group" | "work" | "im" | "project"
   id: string
   version: number
   updatedAt: number

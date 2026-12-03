@@ -38,6 +38,7 @@ export type BotGroupContextSelection =
   /** Read compatibility for binding commands issued before groups got their own chats. */
   | { mode: "reuse_bot_thread" }
   | { mode: "reconnect"; previousBindingId: string }
+  | { mode: "space_connect"; spaceId: string; projectId: string; replaceBindingId?: string }
 
 const appGroupMessageHeading = "来自 App 的消息\n"
 export const APP_GROUP_MESSAGE_PREFIX = appGroupMessageHeading + "---\n"
@@ -78,6 +79,7 @@ export interface BotImBinding {
   peerLabel?: string
   /** App-only import failure; never part of the gateway protocol. */
   localError?: string
+  spaceProjectId?: string
   contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
   /** Older imports with a work count always included private history. */
   copiedPrivateHistory?: boolean
@@ -111,6 +113,7 @@ export interface BotImConversation {
   bindingId: string
   /** Local stable scope. The visible binding id still identifies this entrance. */
   groupScopeId?: string
+  spaceProjectId?: string
   /** Native execution thread after the local route becomes ready. */
   threadId?: string
   contextMode?: "independent" | "reuse_bot_thread" | "connect_current"

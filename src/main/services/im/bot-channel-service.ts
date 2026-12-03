@@ -55,10 +55,13 @@ export class BotImChannelService {
   private resolvedHost?: LocalBotHost
   private unsubscribeOutbox?: () => void
   private deliveryWake?: ReturnType<typeof setImmediate>
+  private deliveringWorkPushes = false
   private getHost(): LocalBotHost {
     if (!this.resolvedHost) {
       this.resolvedHost = this.resolveHost()
-      this.unsubscribeOutbox = this.resolvedHost.imChannel.onEnqueued(() => this.scheduleDelivery())
+      const unsubscribe = this.resolvedHost.imChannel.onEnqueued(() => this.scheduleDelivery())
+      const unsubscribeHost = this.resolvedHost.subscribe(() => this.scheduleDelivery())
+      this.unsubscribeOutbox = () => { unsubscribe(); unsubscribeHost() }
     }
     return this.resolvedHost
   }
@@ -68,6 +71,7 @@ export class BotImChannelService {
     this.deliveryWake = setImmediate(() => {
       this.deliveryWake = undefined
       this.deliverPending()
+      void this.deliverWorkPushes().catch(this.reportError)
     })
   }
   private readonly receiving = new Map<string, Promise<void>>()
@@ -86,8 +90,16 @@ export class BotImChannelService {
         this.client.supportsBotCards?.() === true &&
         this.client.getStatus().principalId === principal
     )
+    this.releaseWorkInputs = botInteractionRoutes.setWorkInputs({
+      feedback: (key, principal, conversation) => this.getHost().workUserInputImFeedback(key, principal, conversation),
+      reserveReference: (requestId, reference) => this.getHost().reserveWorkUserInputImReference(requestId, reference),
+      hasCode: code => this.resolvedHost?.hasWorkUserInputCode(code) ?? false,
+      sendText: (bindingId, deliveryId, text, isCurrent) =>
+        this.sendSpaceNotification(bindingId, deliveryId, text, isCurrent)
+    })
   }
   private readonly releaseTransport: () => void
+  private readonly releaseWorkInputs: () => void
 
   headDeliveryOrder(conversationKey: string): number | null {
     const principal = this.client.getStatus().principalId
@@ -107,6 +119,7 @@ export class BotImChannelService {
       void this.pump()
       void this.syncBindings()
       this.deliverPending()
+      void this.deliverWorkPushes().catch(this.reportError)
       void this.checkFileReceipts()
     }, 1000)
     this.timer.unref?.()
@@ -196,7 +209,31 @@ export class BotImChannelService {
           channelKey,
           version: binding.version
         })
-      if (intention && !intention.ready) {
+      if (binding.kind === "group" && !intention?.target.spaceConnect &&
+          host.hasSpaceImGroupConversation(binding.botId, binding.conversationKey!)) {
+        await this.revokeSpaceGrant(route).catch(this.reportError)
+        throw new BotError("CONFLICT", "该招乎群已接到此 Bot 的项目主对话，请先解除项目群接入。")
+      }
+      if (intention?.target.spaceConnect) {
+        let previous: string | undefined
+        try {
+          previous = host.activateSpaceImGroup(route, install)
+        } catch (error) {
+          if (error instanceof BotError && error.code === "CONFLICT")
+            await this.revokeSpaceGrant(route).catch(this.reportError)
+          throw error
+        }
+        const replaced = previous ?? intention.target.spaceConnect.replaceBindingId
+        if (replaced) {
+          const old = host.imGateway.binding(replaced)
+          if (old?.binding.state === "active") {
+            const local = host.imChannel.get(binding.botId, replaced)
+            host.revokeImBinding(binding.botId, replaced, local.grantVersion)
+            for (const event of host.imGateway.active()) if (event.bindingId === replaced) this.cancel(event)
+            await this.revokeSpaceGrant(old).catch(this.reportError)
+          }
+        }
+      } else if (intention && !intention.ready) {
         const target = intention.target
         const bot = host.getBot(binding.botId)
         if (bot.archived || bot.deleting)
@@ -249,12 +286,37 @@ export class BotImChannelService {
     }
     if (binding.state === "revoked" || binding.state === "expired") await host.discardPendingGroupCopy(route.id)
     return intention
-      ? { ...binding, contextMode: intention.target.mode,
+      ? { ...binding, ...(intention.target.spaceConnect
+          ? { spaceProjectId: intention.target.spaceConnect.projectId } : { contextMode: intention.target.mode }),
           ...(intention.target.copiedPrivateHistory !== undefined ? { copiedPrivateHistory: intention.target.copiedPrivateHistory } : {}),
           ...(intention.target.copiedWorkCount !== undefined ? { copiedWorkCount: intention.target.copiedWorkCount } : {}),
           ...(intention.target.copiedWorkspaceFileCount !== undefined ? { copiedWorkspaceFileCount: intention.target.copiedWorkspaceFileCount } : {}) }
       : binding
   }
+  private async revokeSpaceGrant(route: StoredBotImBinding): Promise<void> {
+    const { binding, principal, realm } = route
+    const epoch = this.epoch
+    if (principal !== this.identity() || realm !== this.realm)
+      throw new BotError("CONFLICT", "请使用项目群接入时的招乎账号。")
+    const value = await this.client.botBindingCommand({
+      action: "revoke", bindingId: binding.id, expectedVersion: binding.version
+    })
+    if ("items" in value || value.botId !== binding.botId || value.id !== binding.id ||
+        value.kind !== "group" || value.state !== "revoked" || epoch !== this.epoch || principal !== this.identity())
+      throw new BotError("CONFLICT", "尚未确认项目群已解除，请刷新连接状态。")
+    await this.register(value, principal)
+  }
+
+  async unbindSpaceImGroup(projectId: string) {
+    const host = this.getHost()
+    const config = host.getProjectConfig(projectId)
+    if (!config) throw new BotError("NOT_FOUND", "请先为项目指定负责 Bot。")
+    const channel = config.imChannels?.find(item => item.channelType === "group")
+    const route = channel?.bindingId ? host.imGateway.binding(channel.bindingId) : null
+    if (route?.binding.state === "active") await this.revokeSpaceGrant(route)
+    return host.getProjectConfig(projectId)!
+  }
+
   async replacementTargets(kind: "dm" | "group"): Promise<BotImBinding[]> {
     const epoch = this.epoch,
       principal = this.identity(),
@@ -278,7 +340,7 @@ export class BotImChannelService {
             if (before && seen.has(before)) throw new Error("IM 绑定分页游标重复")
             if (before) seen.add(before)
           } while (before)
-          return items
+          return items.filter(binding => !binding.spaceProjectId)
         })
       )
       if (epoch !== this.epoch || principal !== this.identity())
@@ -319,6 +381,8 @@ export class BotImChannelService {
     if (conversationId !== undefined && (kind !== "group" || replace || selection?.mode !== "reconnect" ||
       this.currentGroup(botId, conversationId, principal)?.id !== selection.previousBindingId))
       throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
+    if (selection?.mode === "space_connect" && (kind !== "group" || replace))
+      throw new BotError("INVALID_INPUT", "项目群换绑必须指定当前项目的群接入。")
     if (replace) {
       await this.checkReplacement(kind, replace)
       if (epoch !== this.epoch || principal !== this.identity())
@@ -333,7 +397,20 @@ export class BotImChannelService {
       const choice = selection ?? { mode: "independent" as const }
       const saved = host.threadContexts.saved(key, bot.id, choice)
       if (saved?.command) commandLabel = saved.command.label
-      if (!saved) {
+      if (!saved && choice.mode === "space_connect") {
+        const config = await host.ensureProjectMainThread(choice.projectId)
+        if (config.spaceId !== choice.spaceId || config.defaultBotId !== bot.id || !config.mainThreadId)
+          throw new BotError("CONFLICT", "项目或负责 Bot 已变化，请重新接入招乎群。")
+        const current = config.imChannels?.find(item => item.channelType === "group")
+        const old = current?.bindingId ? host.imGateway.binding(current.bindingId) : undefined
+        if ((old?.binding.id ?? undefined) !== choice.replaceBindingId ||
+            (old && (old.realm !== this.realm || old.principal !== principal)))
+          throw new BotError("CONFLICT", "项目群接入已变化，请刷新后重试。")
+        if (epoch !== this.epoch || principal !== this.identity()) throw new Error("连接已变化，请刷新绑定")
+        commandLabel = `${host.projectName(choice.projectId)} · ${bot.name}`.slice(0, 100)
+        host.threadContexts.reserve(key, bot, choice, undefined, undefined, { operationId, label: commandLabel },
+          undefined, { threadId: config.mainThreadId, replaceBindingId: old?.id })
+      } else if (!saved) {
         if (choice.mode === "connect_current") {
           const dm = host.imGateway.personalGrant(bot.id)
           if (dm && (dm.realm !== this.realm || dm.principal !== principal))
@@ -478,7 +555,8 @@ export class BotImChannelService {
             (("code" in error && error.code === "CONFLICT") ||
               this.getHost().threadContexts.intent(botImScopeId(this.realm, principal, binding.id)))
           )
-            return { ...binding, localError: error.message }
+            return { ...binding, localError: error.message,
+              spaceProjectId: this.getHost().threadContexts.intent(botImScopeId(this.realm, principal, binding.id))?.target.spaceConnect?.projectId }
           throw error
         }
       })
@@ -847,6 +925,45 @@ export class BotImChannelService {
       this.pumping = false
     }
   }
+  async sendSpaceNotification(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean> {
+    const route = this.getHost().imGateway.binding(bindingId)
+    if (this.stopped || !this.client.supportsBotChannel() || !route || route.realm !== this.realm ||
+        route.principal !== this.client.getStatus().principalId || route.binding.state !== "active" ||
+        !route.binding.conversationKey) return false
+    const epoch = this.epoch
+    for (const message of buildImProactiveReplies({ deliveryId, conversationKey: route.binding.conversationKey, text })) {
+      if (this.stopped || this.epoch !== epoch || !isCurrent()) return false
+      const reply = await this.client.submitReply(message)
+      if (reply.state === "platform_unknown") return false
+    }
+    return true
+  }
+
+  async deliverWorkPushes(): Promise<void> {
+    if (this.deliveringWorkPushes || this.stopped || !this.client.supportsBotChannel()) return
+    this.deliveringWorkPushes = true
+    try {
+      const host = this.getHost()
+      for (const push of host.pendingWorkImPushes()) {
+        const route = host.workImRoute(push)
+        if (!route) {
+          host.settleWorkImPush(push.id, "revoked")
+          continue
+        }
+        if (route.realm !== this.realm || route.principal !== this.client.getStatus().principalId ||
+            !host.imChannel.get(push.botId, push.bindingId).online || !host.claimWorkImPush(push.id)) continue
+        try {
+          if (await this.sendSpaceNotification(push.bindingId, push.id, push.text, () => !!host.workImRoute(push)))
+            host.settleWorkImPush(push.id, "sent")
+        } catch (error) {
+          this.reportError(error)
+        }
+      }
+    } finally {
+      this.deliveringWorkPushes = false
+    }
+  }
+
   private deliverPending(): void {
     if (this.stopped || !this.client.supportsBotChannel()) return
     try {
@@ -1058,6 +1175,7 @@ export class BotImChannelService {
   stop(): void {
     this.stopped = true
     this.releaseTransport()
+    this.releaseWorkInputs()
     this.unsubscribeOutbox?.()
     if (this.deliveryWake) clearImmediate(this.deliveryWake)
     if (this.timer) clearInterval(this.timer)

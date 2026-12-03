@@ -9196,7 +9196,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             })
           }
           const streamConfig = {
-            configurable: { thread_id: threadId },
+            configurable: { thread_id: threadId,
+              ...(runExecutionContext.projectHistoryOwner ? { bot_project_history_owner: runExecutionContext.projectHistoryOwner } : {}) },
             signal: abortController.signal,
             streamMode: DESKTOP_AGENT_STREAM_MODES,
             // Centralized product budget (agent-runtime-limits). Hardcoding it
@@ -9241,6 +9242,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             baseOptions: () => ({
               subagentLifecycle: subagentLifecycle.callbacks,
               threadId,
+              projectGroupHistory: runExecutionContext.projectGroupHistory,
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: approvedImages.length ? userMessageId : undefined
               } :

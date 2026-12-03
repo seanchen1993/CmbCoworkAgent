@@ -11,12 +11,17 @@ import { useBots } from "./use-bots"
 import { projectConversationSelection, useBotViewStore, DEFAULT_BOT_VIEW, type BotConversationDestination } from "./view-store"
 import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
 
-export function BoardBotConversation({ client, destination, onOpenWork, onReturn, returnLabel }: {
+export function BoardBotConversation({
+  client, destination, onOpenWork, onReturn, returnLabel, embedded, projectName, onRequestBindBot
+}: {
   client: BotClient
   destination: BotConversationDestination
   onOpenWork(destination: BotConversationDestination): void
   onReturn?: () => void
   returnLabel?: string
+  embedded?: boolean
+  projectName?: string
+  onRequestBindBot?: () => void
 }) {
   const { snapshot, error: snapshotError, retry } = useBots(client)
   const hasReturnTarget = useBotViewStore(state => Boolean(state.hosts[client.hostId]?.returnTarget))
@@ -24,6 +29,15 @@ export function BoardBotConversation({ client, destination, onOpenWork, onReturn
   const workId = destination.kind === "work" ? destination.workId : undefined
   const config = useProjectBotConfig(client, projectId)
   const configuredBotId = config.value?.defaultBotId
+  const projectConversation = snapshot?.projectConversations?.find(item => item.projectId === projectId)
+  const projectActivity = projectConversation?.activity
+  const groupChannel = config.value?.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
+  const projectGroup = groupChannel?.bindingId
+    ? snapshot?.imConversations?.find(conversation => conversation.id === groupChannel.bindingId) : undefined
+  useEffect(() => {
+    if (!projectActivity?.unread || !projectActivity.version) return
+    void client.markRead("project", projectActivity.id, projectActivity.version).catch(() => {})
+  }, [client, projectActivity?.id, projectActivity?.unread, projectActivity?.version])
   const [thread, setThread] = useState<{ projectId: string; spaceId: string; botId: string; threadId: string }>()
   const [threadError, setThreadError] = useState<{ botId: string; message: string }>()
   const [attempt, setAttempt] = useState(0)
@@ -63,9 +77,15 @@ export function BoardBotConversation({ client, destination, onOpenWork, onReturn
   const conversationClient = useMemo(() => workId && workBotId && executionThreadId
     ? botWorkClient(client, { id: workId, botId: workBotId, threadId: executionThreadId })
     : client, [client, workId, workBotId, executionThreadId])
+  const needsBot = Boolean(projectId && config.value === null)
+  if (needsBot) return (
+    <div className="bot-empty flex-1" role="status">
+      <p>请先为项目绑定负责 Bot。</p>
+      {onRequestBindBot && <Button size="sm" variant="outline" onClick={onRequestBindBot}>绑定负责 Bot</Button>}
+    </div>
+  )
   const error = (threadError?.botId === configuredBotId ? threadError?.message : undefined) || config.error || work.error || snapshotError ||
     (item && !item.threadInitialized ? "任务启动后可以查看执行对话。" : "") ||
-    (projectId && config.value === null ? "请先为项目绑定负责 Bot。" : "") ||
     (botId && snapshot && !bot ? "负责 Bot 已不可用。" : "")
   if (error || !threadId || !bot || !snapshot) {
     return (
@@ -86,7 +106,7 @@ export function BoardBotConversation({ client, destination, onOpenWork, onReturn
   const imConversation = groupId ? snapshot.imConversations?.find(conversation =>
     conversation.groupScopeId === groupId || conversation.bindingId === groupId) : undefined
   return (
-    <main className="bots-workspace min-h-0 flex-col">
+    <div className="bots-workspace flex min-h-0 min-w-0 flex-1 flex-col">
       {item ? (
         <div className="@container shrink-0 border-b border-border/60 text-muted-foreground" data-bot-task-header="">
           <ConversationTaskTrail work={item} bot={bot} group={Boolean(item.source)}
@@ -100,13 +120,17 @@ export function BoardBotConversation({ client, destination, onOpenWork, onReturn
       ) : (
         <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2">
           <BotAvatar color={bot.color} shape={bot.shape} size={28} />
-          <h1 className="min-w-0 truncate text-sm font-medium">项目主会话</h1>
-          <span className="truncate text-xs text-muted-foreground">{bot.name}</span>
+          <h2 className="min-w-0 truncate text-sm font-medium">{projectName || projectConversation?.projectName || "项目主会话"}</h2>
+          {!embedded && <span className="truncate text-xs text-muted-foreground">{bot.name}</span>}
+          {groupChannel && <span className="truncate rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground">
+            {groupChannel.label || "招乎群"}{groupChannel.connected ? "" : " · 离线"}
+          </span>}
         </header>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <BotConversation key={threadId} bot={bot} work={item} projectConversation={project}
           client={conversationClient} workRevision={snapshot.revision} bots={snapshot.bots}
+          projectGroup={projectGroup} projectGroupBound={Boolean(groupChannel)}
           schedules={snapshot.schedules} tasks={snapshot.tasks.filter(task => task.threadId === threadId)}
           backgroundBusy={snapshot.backgroundThreads?.includes(threadId) === true}
           collaborationPending={snapshot.collaborationThreads?.includes(threadId) === true}
@@ -114,6 +138,6 @@ export function BoardBotConversation({ client, destination, onOpenWork, onReturn
             kind: "work", workId: id, botId: bot.id, projectId: projectId ?? workProjectId
           })} />
       </div>
-    </main>
+    </div>
   )
 }

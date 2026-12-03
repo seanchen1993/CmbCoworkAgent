@@ -58,6 +58,10 @@ interface RemoteUserInputRoute {
   botBindingRef?: string
   senderId?: string
   isCurrent?: () => boolean
+  durableBindingId?: string
+  spaceId?: string
+  onQuestionDelivered?: (requestId: string) => void
+  sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
   onQuestionUndeliverable?: (requestId: string) => void
 }
 
@@ -213,6 +217,7 @@ export class ImRemoteUserInputService {
   private replyDrainer: ReplyDrainer | null = null
   private readonly unsubscribePending: () => void
   private readonly unsubscribeRemoved: () => void
+  private readonly unsubscribeBinding: () => void
 
   constructor(dependencies: Partial<RemoteUserInputDependencies> = {}) {
     this.dependencies = {
@@ -240,6 +245,13 @@ export class ImRemoteUserInputService {
     this.unsubscribeRemoved = this.dependencies.subscribeRemoved((requestId) => {
       this.removeSession(requestId)
     })
+    this.unsubscribeBinding = botInteractionRoutes.onBindingInvalidated((bindingId, spaceId) => {
+      for (const session of this.sessions.values()) {
+        if (session.route.durableBindingId !== bindingId || (spaceId && session.route.spaceId !== spaceId)) continue
+        session.pendingCardOutcome = "原连接已变化"
+        this.removeSession(session.request.requestId)
+      }
+    })
   }
 
   registerReplyDrainer(replyDrainer: ReplyDrainer): () => void {
@@ -257,6 +269,7 @@ export class ImRemoteUserInputService {
   dispose(): void {
     this.unsubscribePending()
     this.unsubscribeRemoved()
+    this.unsubscribeBinding()
     this.codes.clear()
     this.sessions.clear()
     this.answerListeners.clear()
@@ -277,7 +290,8 @@ export class ImRemoteUserInputService {
     if (!parsed) return "用法：/回答 <6位输入短码> <编号>，或 /回答 <短码> 其他 <内容>。"
     const code = parsed[1].toUpperCase()
     const session = this.codes.get(code)
-    if (!session) return "输入短码不存在、已使用，或该问题已不在等待中。"
+    if (!session) return botInteractionRoutes.workInputs?.feedback({ code }, input.principalId, input.conversationKey) ??
+      "输入短码不存在、已使用，或该问题已不在等待中。"
     if (
       session.route.principalId !== input.principalId ||
       session.route.conversationKey !== input.conversationKey
@@ -286,7 +300,8 @@ export class ImRemoteUserInputService {
     }
 
     if (session.route.isCurrent && !session.route.isCurrent())
-      return "该问题所属的 Bot 连接已变化，请重新发起。"
+      return session.route.sendQuestionText ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
+        : "该问题所属的 Bot 连接已变化，请重新发起。"
     const pending = this.dependencies.getPendingForThread(session.request.threadId)
     if (!pending || pending.requestId !== session.request.requestId) {
       this.removeSession(session.request.requestId)
@@ -317,6 +332,7 @@ export class ImRemoteUserInputService {
     if (session.questionIndex < session.request.questions.length) {
       session.code = this.uniqueCode(code)
       this.codes.set(session.code, session)
+      if (session.route.durableBindingId) botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { code: session.code })
       return [`已记录第 ${session.questionIndex} 题。`, "", renderQuestion(session)].join("\n")
     }
 
@@ -413,7 +429,8 @@ export class ImRemoteUserInputService {
       return "招乎远程回答未开启，请回到桌面处理。"
     }
     const session = this.sessions.get(input.requestId)
-    if (!session) return "这项补充输入不存在、已提交，或已不在等待中。"
+    if (!session) return botInteractionRoutes.workInputs?.feedback({ requestId: input.requestId }, input.principalId, input.conversationKey) ??
+      "这项补充输入不存在、已提交，或已不在等待中。"
     if (
       session.route.principalId !== input.principalId ||
       session.route.conversationKey !== input.conversationKey
@@ -421,7 +438,8 @@ export class ImRemoteUserInputService {
       return "该表单不属于当前招乎会话。"
     }
     if (session.route.isCurrent && !session.route.isCurrent())
-      return "该问题所属的 Bot 连接已变化，请重新发起。"
+      return session.route.sendQuestionText ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
+        : "该问题所属的 Bot 连接已变化，请重新发起。"
     const pending = this.dependencies.getPendingForThread(session.request.threadId)
     if (!pending || pending.requestId !== session.request.requestId) {
       this.removeSession(session.request.requestId)
@@ -481,8 +499,13 @@ export class ImRemoteUserInputService {
       // Answering has begun, so the code rotated and the question in front of
       // the reader is a later one: this notice would hand them a dead code.
       if (session.questionIndex > 0) continue
-      if (!this.isStillPending(session)) continue
+      if (!this.isStillPending(session) || session.route.isCurrent?.() === false) continue
       try {
+        if (session.route.sendQuestionText) {
+          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:0`, renderQuestion(session))) resent += 1
+          else failed += 1
+          continue
+        }
         const outbox = await this.dependencies.events.enqueueProactiveReplies(notice)
         // The check the original text path makes: a question answered while
         // this was being queued must not arrive afterwards looking open.
@@ -526,7 +549,11 @@ export class ImRemoteUserInputService {
 
   private async handlePending(request: Readonly<UserInputRequest>): Promise<void> {
     const settings = this.dependencies.getSettings()
-    if (!settings.enabled || request.questions.length === 0) return
+    if (request.questions.length === 0) return
+    if (!settings.enabled) {
+      botInteractionRoutes.get(request.threadId)?.onQuestionUndeliverable?.(request.requestId)
+      return
+    }
     const route = this.resolveRoute(request.threadId)
     if (!route) {
       this.dependencies.warn(
@@ -545,6 +572,7 @@ export class ImRemoteUserInputService {
     }
     this.sessions.set(request.requestId, session)
     this.codes.set(session.code, session)
+    if (route.durableBindingId) botInteractionRoutes.workInputs?.reserveReference(request.requestId, { code: session.code })
 
     // The card goes first so the reader acts on it rather than on a notice that
     // repeats it. It does not replace the notice: a card can be accepted by the
@@ -573,6 +601,7 @@ export class ImRemoteUserInputService {
     })
 
     if (carded) {
+      route.onQuestionDelivered?.(request.requestId)
       // The card carries the question in full, so no notice follows it. The
       // pending check still runs: publishing now happens before it, so a
       // request answered while the card was in flight has to have its card
@@ -598,6 +627,16 @@ export class ImRemoteUserInputService {
     }
 
     try {
+      if (route.sendQuestionText) {
+        const delivered = this.isStillPending(session) && await route.sendQuestionText(
+          `user-input-request:${request.requestId}:0`, renderQuestion(session))
+        if (delivered) route.onQuestionDelivered?.(request.requestId)
+        else {
+          this.removeSession(request.requestId)
+          route.onQuestionUndeliverable?.(request.requestId)
+        }
+        return
+      }
       const outbox = await this.dependencies.events.enqueueProactiveReplies(notice)
       const pending = this.dependencies.getPendingForThread(request.threadId)
       if (!pending || pending.requestId !== request.requestId) {
@@ -612,6 +651,7 @@ export class ImRemoteUserInputService {
         )
         return
       }
+      route.onQuestionDelivered?.(request.requestId)
       this.drainReplies()
     } catch (error) {
       this.removeSession(request.requestId)
@@ -662,6 +702,9 @@ export class ImRemoteUserInputService {
       // Addressed by request rather than by code: the short code rotates as the
       // reader answers question by question, so it cannot identify the card.
       requestRef: session.request.requestId,
+      ...(session.route.durableBindingId ? {
+        onRegistered: (tag: string) => botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { cardTag: tag })
+      } : {}),
       targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
       build: (tag) =>
         buildQuestionCard({
@@ -684,7 +727,7 @@ export class ImRemoteUserInputService {
     const thread = this.dependencies.getThread(threadId)
     if (!thread) return null
     const parsed = parseStandardThreadMetadata(thread.metadata)
-    if (!parsed.workspacePath || !canonicalDirectory(parsed.workspacePath)) return null
+    if (parsed.metadata.botSpaceId || !parsed.workspacePath || !canonicalDirectory(parsed.workspacePath)) return null
     const registered = this.dependencies.interactionRoutes.get(threadId)
     if (registered) {
       const event = this.dependencies.events.getEvent(registered.eventId)
@@ -818,7 +861,7 @@ export class ImRemoteUserInputService {
     this.pruneResolvedSessions()
     for (let attempt = 0; attempt < 32; attempt += 1) {
       const code = this.dependencies.createCode().trim().toUpperCase()
-      if (/^[A-F0-9]{6}$/u.test(code) && code !== excludedCode && !this.codes.has(code)) {
+      if (/^[A-F0-9]{6}$/u.test(code) && code !== excludedCode && !this.codes.has(code) && !botInteractionRoutes.workInputs?.hasCode(code)) {
         return code
       }
     }

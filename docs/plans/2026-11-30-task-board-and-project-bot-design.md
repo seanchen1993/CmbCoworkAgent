@@ -784,12 +784,12 @@ interface BotTaskBoardBinding {
 
 ### 7.2 浏览器提交异常、只读查询规范与内网登录态边界
 
-1. **提交超时与只读查询红线**
-   - 浏览器执行写提交时如遇超时或连接断开，**严禁自动重试提交**；无法确认是否已成功则落入 **`已阻塞 (outcome_unknown)`** 交人工核对（若用户此时取消，保留“外部结果待人工核实”提示，且后续只允许先核查）；
-   - 外部只读查询严格区分「查询失败 / 未查到记录 / 确认尚未发起 / 审批中 / 已通过」，查询失败时保留 `lastCheck.lastSuccessAt` 并转入 `blocked (execution_failed)`。
-2. **内网登录态复用与分项验收边界**
-   - 现有 `BotBrowserService`（[local-service.ts#L79](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/local-service.ts#L79)、[electron-browser-engine.ts#L232](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/electron-browser-engine.ts#L232)）基于单一持久化 Profile（`bots/browser-profile`）共享 Cookie/登录态，并按 `work-<workId>--<botId>` 通过 `OwnedPage` 隔离页面与 Tab；
-   - **已知平台边界**：复用 Profile 不能自动证明所有企业内网免重登或账号/租户不会切换；若遇“单会话互踢”系统，按现有人工接管链路处理；且接管期间重启后原页面句柄不可归还，启动恢复投影为 `blocked (browser_session_lost)` 提示一键「重新核查」。
+1. **提交超时与只读查询红线（浏览器专项超时/重启恢复后置至二期）**
+   - 外部只读查询严格区分「查询失败 / 未查到记录 / 确认尚未发起 / 审批中 / 已通过」，查询失败时保留 `lastCheck.lastSuccessAt` 并转入 `blocked (execution_failed)`；
+   - 浏览器写提交超时/断连专项进入 `blocked (outcome_unknown)` 与接管期间重启投影 `blocked (browser_session_lost)` + 一键「重新核查」已明确后置至二期（见第 10.3 节），一期沿用既有重启中断与多任务会话隔离基线。
+2. **内网登录态复用与多任务会话隔离（M4 保留）**
+   - 现有 `BotBrowserService`（[local-service.ts#L79](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/local-service.ts#L79)、[electron-browser-engine.ts#L232](file:///Users/sixinjian/CmbCoworkAgent/src/main/bots/electron-browser-engine.ts#L232)）基于单一持久化 Profile（`bots/browser-profile`）共享 Cookie/登录态，并按 `work-<workId>--<botId>` 通过 `OwnedPage` 隔离页面与 Tab，确保多任务并发或交替使用浏览器时会话互不串台；
+   - **已知平台边界**：复用 Profile 不能自动证明所有企业内网免重登或账号/租户不会切换；若遇“单会话互踢”系统，按现有人工接管链路处理。
 
 ### 7.3 外网建设与内网验收分工
 
@@ -804,8 +804,8 @@ interface BotTaskBoardBinding {
 | --- | --- | --- |
 | B01 | 跨重启持久化交互、断点恢复与双端防重 | ① 开启「同步进展到招乎」（默认）时桌面 + 招乎双端发卡，任一端答完另一端锁定，同一张任务卡直接继续跑；② 关闭开关时仅桌面抽屉弹卡；③ 桌面提交跨重启可单事务原子续跑（含“保存答案后立刻重启”断点恢复），重启前旧招乎卡、任务取消后或换绑后的迟到回调一律被明确拒绝。 |
 | B02 | 待答问题永不过期与换绑不误杀桌面答案 | 无论前台还是后台定时触发的 `request_user_input` 均永不自动过期；换绑或解绑招乎通道仅失效旧通道回调，绝不撤销桌面待答或已保存答案。 |
-| B03 | 提交超时不重放与接管重启恢复 | 浏览器提交超时或中断时不自动重试提交，落 `blocked (outcome_unknown)`；浏览器人工接管期间重启，启动后投影为 `blocked (browser_session_lost)` 并给出「重新核查」入口。 |
-| B04 | 内网登录态与业务结果分项验证 | 模拟环境验证多任务共用 Profile 且页签隔离；内网实测分别核验“复用会话”“页面实际账号与项目”“提交唯一回执”。 |
+| B03 | *（已移至二期）* 提交超时不重放与接管重启恢复 | 后置至二期验收：浏览器提交超时落 `blocked (outcome_unknown)`；接管重启落 `blocked (browser_session_lost)` +「重新核查」。 |
+| B04 | 多任务共用浏览器会话隔离与内网登录态分项验证 | 模拟环境验证多任务共用 Profile 时按 `botWorkBrowserScope` 实现页签/作用域隔离互不干扰；内网实测分别核验“复用会话”“页面实际账号与项目”“提交唯一回执”。 |
 
 ## 8. 招乎通道协同（群聊直连与换绑 / 私聊订阅复用）与通知边界
 
@@ -817,7 +817,7 @@ interface BotTaskBoardBinding {
   - **招乎群聊（`channel_type = 'group'`）**：复用 [BotImChannelDialog.tsx](file:///Users/sixinjian/CmbCoworkAgent/src/renderer/src/components/bots/BotImChannelDialog.tsx)，项目入口锁定「从空白独立接入当前空间主线程（泛化 `connect_current` 到 `bot-space-<hash>`）」，不展示普通私聊带入与劫持 `bot.threadId`；绑定后支持 App 内 `ImGroupComposer` 直接往群发言及**无损换绑新群**（保留空间记忆与看板任务，用历史水位线隔离旧群聊天流水）。
   - **招乎私聊（`channel_type = 'dm'`）**：复用 `botId` 模板已连接的招乎个人私聊（如未连则引导连接一次）；开启后空间推送带 `[项目名]` 前缀的任务里程碑卡片与快捷回复，不抢占该 Bot 模板的普通私聊对话。
 - **底层桥接、唯一约束与解绑作废（0 网关改造）**：
-  - 本地表 `space_im_channels(space_id, bot_id, channel_type, binding_id, conversation_key, sync_enabled, label, created_at, updated_at)` 以 `(space_id, bot_id)` 为主键、`binding_id` 全局唯一；
+  - 本地表 `space_im_channels(space_id, bot_id, channel_type, binding_id, conversation_key, sync_enabled, label, created_at, updated_at)` 以 `(space_id, bot_id, channel_type)` 为主键（允许同一项目同时绑定专属招乎群与开启本人私聊订阅）；`binding_id` 仅对 `channel_type = 'group'` 施加部分唯一索引（群绑定独占 `binding_id`），`channel_type = 'dm'` 允许同一 Bot 模板下的多个 Space 各自订阅同一个本人私聊绑定（互不干扰，按 `(space_id, bot_id, channel_type)` 独立开关与撤销推送）；
   - 同一 `conversation_key` 严禁跨两个不同 `space_id`，但**允许同 `space_id` 内多个 Bot 实体通过各自短码接入同一招乎群**（为二期单空间多 Bot 同群协作预留）；
   - `pending → active` 激活时复核空间存在、Bot 模板一致、无跨空间群冲突；解绑或换绑不删除空间任务历史，但**立即撤销旧通道待发主动消息并将旧通道 `pending` 卡片置失效**。
 
@@ -892,7 +892,7 @@ interface BotTaskBoardBinding {
 | **M1（M1a + M1b + 合入 `f904a988b` 与协作空间底座融合基线）** | **后端**：1. 新增 **`bot_spaces` + `bot_space_entities(space_id, entity_type, entity_id)`**（不背旧 `project_bot_configs` 兼容），扩展 `bot_work_items`（`space_id / entity_type / entity_id / board_status / board_epoch / task_origin_kind / completion_policy / last_check_json / feature_slug / sync_to_group(默认1) / followup_epoch / review_info_json / blocked_info_json / closed_at`）与 `bot_tasks`（`space_id / claimed_board_epoch / claimed_followup_epoch / bound_board_status`）；<br>2. 全链路统一 `bot-space-<hash>` 与 `space:<spaceId>` 记忆隔离（`memory-scope.ts` 优先 `space:<id>` → 普通群 `groupScopeId` → 私聊 `{}`）；接入合入分支的 **`bot_project_knowledge`**（按空间绑定项目自动聚合）；落地「私聊只读查看项目 / 操作必须进已绑定协作空间 / 普通群禁止」权限矩阵，废弃 `project_ids_json` 与 `project_unlinked`；<br>3. 完整融合 `codex/merge-uat-into-bot-beta`（`f904a988b`）全部 IM 与 Bot 基础能力：招乎普通群独立对话 / App 群直发 / `connect_current`（与 `bot-space-*` 严格隔离）/ 带入任务沿用原目录 / 失败脱敏通知 / 默认正文回传 / `work-recall` 按 `space_id` 作用域适配 / 首条消息跳过初始化 / Git 提交确认投影至 `pendingApprovalRequestId` / 统一 `workInteraction` 同时支持原会话问答与看板抽屉问答（含单题评论直答）；<br>**前端**：`components/task-board/*` 双入口看板与抽屉（Markdown 全文交付、行内改标题、`todo` 编辑目标、进度评论框与单题直答）、`BotsHubView` + 二级 `BotsWorkspace`（下线 `BotContextProject` 多选项目入口，保留全部普通 IM 群聊与暗色配色统一）、`ConversationTaskControls` 融合紧凑面包屑与返回看板栈、`HarnessBoardView` 浏览器双 Tab（`FeatureBotLinkButton` M1 过渡期移除 `project_unlinked` 与多群目标，仅保留空间负责 Bot）。 | 自动化 + 桌面端到端闭环：`S01–S06`、`U01–U05`、`K01–K03` + 上游 `im-channel / context-project / workspace-host / work-questions` 完整回归 |
 | **M2：定时唤醒与 Bot 自主跟进** | 1. 扩展 `BotSchedule` 支持 `taskWakeup`（`remind_only / check_in` + `weekdays` 工作日 + 显式 **GMT+8** 计算）并加 `work_id` 索引；<br>2. 任务子会话固定注册且始终可用 `bot_work_set_followup`（受 `followup_epoch / board_epoch` 与 `>= now + 5min` 约束，禁改人类计划）；<br>3. `fireSchedule` 落实状态门禁、禁止旧 `bot_schedule(workId)` 绕过、休眠合并为 1 次、唤醒上下文全部经追加 `User Message` 传入（护前缀缓存）；<br>4. 任务详情抽屉开放随时增改删人类定时计划与取消/改期 Bot 预约。 | 可控时钟 + 非东八区时区 + 休眠恢复实测：`T01–T05` |
 | **M3：Feature 看板融合与全量控制收口** | 1. `bot_work_items` 增加可索引 `deleting` 列并建立 `bot_work_project_feature_active` 活跃态部分唯一索引；<br>2. `feature-store.ts` 统一在 `follow_id` 存 `work:<workId>`，完整保留 `manage / stop / interrupt / session / continue / read / list` 控制能力；升级迁移事务一次性清理旧 `bot_feature_follows / bot_feature_sessions / bot_feature_ops`（不动项目模式 Feature 本体）并展示首次打开迁移提示；<br>3. 解除 `!task.workId` & `MAIN_TURN_ONLY` 限制，`bot_feature_read` 移除 `followId` 统一按 `(projectId, slug)` / `workId`；实现 `batchCreateFromFeatures`、特性列表多选加入、「新建特性」同步建卡、单特性按钮原位切 Tab；重开已占用 Feature 卡直接提示跳转活跃卡（不剥离）；<br>4. 订阅 Harness Board 全量状态事件投影至独立 Feature 徽章（不覆写 `boardStatus`），迁移 `feature-follow.test.ts / feature-steering.test.ts`。 | Feature 集成与界面实测：`F01–F05` + 迁移后的 Feature 控制回归套件 |
-| **M4：协作空间招乎群直连/换绑、私聊订阅推送、跨重启问答与内网验收** | 1. 新增 `bot_work_user_inputs`（4 态：`pending → answered_pending_resume → resumed \| revoked`，永不自动过期），在 Bot 任务宿主层持久化升级 `request_user_input`（0 Schema 改动）：支持桌面跨重启单事务原子续跑、重启前旧招乎卡明确失效提示、换绑不误杀桌面答案；<br>2. 新增 `space_im_channels(space_id, bot_id, channel_type, binding_id, conversation_key, ...)`：群聊按 Bot 实体 `(space_id, bot_id)` 绑定并泛化 `connect_current` 直连 `bot-space-<hash>`（支持 App 端 `ImGroupComposer` 群内直发、无损换绑新群与同空间多 Bot 短码同群扩展），私聊归属 `botId` 模板由空间按需订阅推送带前缀卡片；在新建项目、编辑项目与 Bots 概览三处一步开放；<br>3. 统一「同步进展到招乎」（`syncToGroup` 默认 `true`，关闭仅桌面）、4 类防刷屏幂等推送、与桌面一致的主 Bot 对话意图路由；<br>4. 浏览器提交超时不重放、`browser_session_lost` 恢复与内网/真实网关分项验收，跑通跨空间黄金综合案例。 | 模拟网关/夹具 + 真实内网/网关分项验收：`B01–B04`、`C01–C04` + 跨空间黄金综合案例 |
+| **M4：协作空间招乎群直连/换绑、私聊订阅推送、跨重启问答、项目对话体验与内网验收** | 1. 新增 `bot_work_user_inputs`（4 态：`pending → answered_pending_resume → resumed \| revoked`，永不自动过期），在 Bot 任务宿主层持久化升级 `request_user_input`（0 Schema 改动）：支持桌面跨重启单事务原子续跑、重启前旧招乎卡明确失效提示、换绑不误杀桌面答案；<br>2. 新增 `space_im_channels(space_id, bot_id, channel_type, binding_id, conversation_key, ...)`：群聊按 Bot 实体 `(space_id, bot_id)` 绑定并泛化 `connect_current` 直连 `bot-space-<hash>`（支持 App 端 `ImGroupComposer` 群内直发、无损换绑新群与同空间多 Bot 短码同群扩展），私聊归属 `botId` 模板由空间按需订阅推送带前缀卡片；在新建项目、编辑项目与 Bots 概览三处复用 `BotImChannelDialog` 一步开放；<br>3. 统一「同步进展到招乎」（`syncToGroup` 默认 `true`，关闭仅桌面）、4 类防刷屏幂等推送、与桌面一致的主 Bot 对话意图路由；<br>4. 多任务共用浏览器时的会话/页签隔离验证（`botWorkBrowserScope` 作用域互不串台；浏览器提交超时 `outcome_unknown` 与接管重启 `browser_session_lost` 一键「重新核查」后置至二期）；<br>5. 项目 Bot 对话体验优化：在 Bots 项目页与项目模式详情页增加平级 `对话` Tab 原位挂载 `BoardBotConversation`，二级 `Bot 会话与管理` 左侧栏在各 Bot 下并列展示其项目主对话，私聊拦截项目写操作时明确带出项目名称引导；跑通跨空间黄金综合案例。 | 模拟网关/夹具 + 真实内网/网关分项验收：`B01–B02`、`B04`、`C01–C04` + 跨空间黄金综合案例 |
 
 ### 10.2 架构总账：新增资产、扩展点与对象关系
 
@@ -931,14 +931,15 @@ erDiagram
 5. **跨任务事件/条件联动唤醒**（如任务 A 进入 `已完成` 自动唤醒任务 B）；
 6. **项目级扩展**：项目「活动」Tab、项目多招乎通道 UI 开放、招乎群内细粒度角色权限控制、已有任务历史后的项目换绑 Bot 交接流程、单项目多 Bot / 任务级改派、以及项目日报（按需）；
 7. **项目主会话直控 Feature 快路径（方案 B，消除高频操控中间 LLM 传话）**：一期保留「主 Bot → 特性任务子会话 → Feature」统一链路；二期在不改变 `work:<workId>` 单一归属、`bot_work_entity_feature_active` 活跃 1:1 索引与看板 UI 的前提下，对协作空间主会话（含 M4 绑定的项目招乎群）开放 `bot_feature_update` 快路径——宿主原子查找或创建活跃特性卡（`todo` 自动转 `in_progress` 而不额外触发空壳子会话 LLM）后直连原生托管/会话，同时保留任务子会话用于 M2 定时巡检、交付验收与复合跟进（仅需放宽 `work-tools.ts` / `feature-command.ts` / `feature-service.ts#executionOwner`，零数据库迁移）。
+8. **浏览器提交超时防重放与接管重启一键「重新核查」（原 `B03`）**：一期保留多任务共用浏览器 Profile 的会话/页签隔离（`B04`）及既有重启中断基线；二期专项补齐浏览器写提交超时/断连落 `blocked (outcome_unknown)` 禁止自动重放、以及浏览器接管期间重启后自动投影 `blocked (browser_session_lost)` 并提供一键「重新核查」核验外部页面状态再安全续跑。
 
 ### 10.4 总验收索引、黄金综合案例与质量门禁
 
-- **总验收项（共 32 条，每里程碑完全自洽无前向依赖）**：
+- **总验收项（共 31 条，每里程碑完全自洽无前向依赖）**：
   - **M1（14 条）**：`S01–S06`（第 3.7 节）+ `U01–U05`（第 5.4 节）+ `K01–K03`（第 9.4 节）+ 原聊天完整回归
   - **M2（5 条）**：`T01–T05`（第 6.5 节）
   - **M3（5 条）**：`F01–F05`（第 4.6 节）+ 迁移后的 Feature 控制回归套件
-  - **M4（8 条）**：`B01–B04`（第 7.4 节）+ `C01–C04`（第 8.4 节）
+  - **M4（7 条）**：`B01–B02`、`B04`（第 7.4 节）+ `C01–C04`（第 8.4 节）
 - **终验黄金综合案例（M4 端到端必跑）**：
   > 同一 Bot 同时服务项目 A 与项目 B：用户在项目 A 桌面建卡交办，项目 A 绑定招乎通道回复提问，设备休眠后恢复，用户取消该任务，迟到的 A 招乎卡片回答与旧轮次执行结果随后返回。验收须明确可查证：① 项目 A 用户看到了准确状态与核查依据；② 项目 B 与无项目视角（含项目级记忆）零串扰；③ 哪次执行真实发生且迟到回调/旧结果均被安全拦截；④ 若涉及外部提交，明确提示外部结果待核实；⑤ 下一次定时唤醒已被彻底停用不再触发。
 - **开发验证门禁**：每个里程碑开工前基于本分支最新源码产出 1–2 页《Mx Codex 实施契约》（精确 DDL / TS 类型 / 禁碰红线 / 回归测试命令），由本机 Codex CLI 实施，完成后审查 `git diff`、定向运行新增与关联 `vitest` 单测（含 `bots` 与 `harness-board` 回归）及全量 `npm run typecheck`，全部验收通过后再进入下一里程碑。

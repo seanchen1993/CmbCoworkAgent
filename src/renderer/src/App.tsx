@@ -343,12 +343,6 @@ function App(): React.JSX.Element {
     store.update(hostId, boardWorkConversation(work, destination, store.hosts[hostId] ?? DEFAULT_BOT_VIEW, target))
     useAppStore.getState().setMainView("bots")
   }, [])
-  const openHarnessProjectChat = useCallback((projectId: string, returnTarget: HarnessBoardReturn) => {
-    useBotViewStore.getState().update(window.api.bots.hostId, {
-      surface: "bots", returnTarget, destination: { kind: "project", projectId }
-    })
-    useAppStore.getState().setMainView("bots")
-  }, [])
   const [harnessSessionThreadId, setHarnessSessionThreadId] = useState<string | null>(null)
   // Version and local-IP metadata belong to the application lifetime, not to a
   // ChatContainer. Keeping these listeners here avoids repeating IPC requests
@@ -1453,7 +1447,6 @@ function App(): React.JSX.Element {
                       initialBoardEntry={harnessBoardEntry}
                       onBoardEntryHandled={clearHarnessBoardEntry}
                       onOpenBoardWork={openHarnessBoardWork}
-                      onOpenProjectChat={openHarnessProjectChat}
                     />
                     <PageEntryGuide
                       active={!showCustomizeView}

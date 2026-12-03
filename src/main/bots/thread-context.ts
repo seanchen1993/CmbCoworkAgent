@@ -34,6 +34,7 @@ type Rows = (sql: string, args?: readonly unknown[]) => Row[]
 type Mode = NonNullable<BotThreadContext["mode"]>
 export interface GroupIntent {
   mode: Mode
+  spaceConnect?: { projectId: string; spaceId: string; replaceBindingId?: string }
   threadId: string
   revision: number
   watermark?: string
@@ -320,13 +321,16 @@ export class BotThreadContexts {
     watermark?: string,
     previousId?: string,
     command?: GroupIntent["command"],
-    capture?: () => BotGroupCopy
+    capture?: () => BotGroupCopy,
+    spaceTarget?: { threadId: string; replaceBindingId?: string }
   ): GroupIntent {
     return this.atomic(() => {
       const existing = this.saved(key, bot.id, selection)
       if (existing) return existing
       const prior = previousId ? this.prior(bot.id, previousId) : undefined
-      const threadId = prior?.threadId ??
+      if (selection.mode === "space_connect" && !spaceTarget)
+        conflict("请先准备项目主对话。")
+      const threadId = spaceTarget?.threadId ?? prior?.threadId ??
         (usesBotMainThread(selection.mode) ? bot.threadId : "bot-im-" + randomUUID())
       const current = this.get(bot.id, threadId)
       if ((selection.mode === "connect_current" || prior?.main) && current?.groupScopeId)
@@ -355,6 +359,10 @@ export class BotThreadContexts {
       }
       const target: GroupIntent = {
         threadId,
+        ...(selection.mode === "space_connect" ? { spaceConnect: {
+          spaceId: selection.spaceId, projectId: selection.projectId,
+          ...(spaceTarget?.replaceBindingId ? { replaceBindingId: spaceTarget.replaceBindingId } : {})
+        } } : {}),
         mode: prior
           ? (prior.main ? "connect_current" : current?.mode ?? "independent")
           : usesBotMainThread(selection.mode)
@@ -472,6 +480,16 @@ export class BotThreadContexts {
       return target.command && !target.preparingFiles ? [{ key: String(row.operation_key), command: target.command }] : []
     })
   }
+  activateSpaceGroup(bindingId: string): void {
+    this.db.run("UPDATE bot_group_context_intents SET ready=1 WHERE binding_id=?", [bindingId])
+  }
+
+  detachSpaceGroup(bindingId: string): void {
+    this.db.run(`UPDATE bot_group_context_intents SET target=json_set(target,'$.threadId',
+      (SELECT thread_id FROM bot_im_conversations WHERE binding_id=?))
+      WHERE binding_id=? AND ready=1 AND json_type(target,'$.spaceConnect')='object'`, [bindingId, bindingId])
+  }
+
   activate(
     bot: BotDefinition,
     bindingId: string,

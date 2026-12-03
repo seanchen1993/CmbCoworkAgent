@@ -2531,6 +2531,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     tools = [],
     systemPrompt,
     middleware: customMiddleware = [],
+    projectGroupHistory,
     sideConversationMiddleware,
     subagents = [],
     responseFormat,
@@ -2737,6 +2738,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   }
   const mainSummarizationOptions = {
     chatImageMessageScope,
+    selectHistory: projectGroupHistory,
+    stateOwnerConfigKey: "bot_project_history_owner",
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -4999,6 +5002,7 @@ export interface CreateAgentRuntimeOptions {
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
+  projectGroupHistory?: (messages: BaseMessage[]) => BaseMessage[]
   onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
   openingReplyReminder?: boolean
   /** Ordinary-path todo completion gate. Defaults to enabled. */
@@ -7527,6 +7531,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
   const inherited = getSideThreadContext(threadId)
   const agent = createDeepAgent({
     middleware: traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : [],
+    projectGroupHistory: options.projectGroupHistory,
     sideConversationMiddleware: inherited?.length
       ? createSideConversationMiddleware(inherited, mainModelInputBudget)
       : undefined,

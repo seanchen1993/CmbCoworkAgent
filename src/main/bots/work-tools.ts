@@ -40,7 +40,7 @@ export function createBotWorkTools(
   const desktopConversation = !task.spaceId && !task.workId && !task.mockSource &&
     (task.origin?.kind === "user" || task.origin?.kind === "introduction" || task.origin?.kind === "work_result")
   const ordinaryConversationTools = desktopConversation && !task.threadContext?.groupScopeId
-  const workManagement = desktopConversation || (!task.workId && task.mockSource?.transport === "im" &&
+  const workManagement = desktopConversation || (!task.workId && (task.spaceId || task.mockSource?.transport === "im") &&
     (task.origin?.kind === "mock" || task.origin?.kind === "user" || task.origin?.kind === "work_result"))
   const key = z.string().trim().min(1).max(160)
   const id = z.string().trim().min(1).max(160)

@@ -6,6 +6,7 @@ import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardSidebar } from "../../../../shared/bots/work"
 import { localBotClient } from "../bots/client"
 import { useLocalBotsUnread } from "../bots/use-bots"
+import { BoardBotConversation } from "../bots/BoardBotConversation"
 import {
   DEFAULT_BOT_VIEW, boardPreferences, boardPreferencesPatch, boardReturnTarget, boardWorkConversation, botHubSurface, restoreBoardReturn,
   useBotViewStore, type BotViewState, type HarnessBoardReturn
@@ -29,7 +30,7 @@ function ProjectOverview({ client, project, activeCount, onOpenChat }: {
     <section className="min-h-0 flex-1 overflow-y-auto px-5 py-6">
       <div className="max-w-lg space-y-5 rounded-xl border border-border bg-card p-5">
         {!deleted && <>
-          <ProjectBotBindingSection client={client} mode="edit" projectId={project.projectId} />
+          <ProjectBotBindingSection client={client} mode="edit" projectId={project.projectId} projectName={project.name} />
           <Button variant="outline" disabled={!config.value} onClick={onOpenChat}>
             <MessageSquare className="size-4" />与项目 Bot 对话
           </Button>
@@ -57,9 +58,10 @@ function TaskBoardWorkspace({ client, view, onOpenWorkbench, onCreateProject }: 
     boardScope: scope, boardProjectId: projectId ?? null, boardProjectTab: "tasks", selectedBoardWorkId: workId
   })
   const openProjectChat = (projectId: string) => update({
-    surface: "bots", returnTarget: boardReturnTarget(current()), destination: { kind: "project", projectId }
+    boardScope: "project", boardProjectId: projectId, boardProjectTab: "chat", selectedBoardWorkId: null
   })
   const hasProject = Boolean(view.boardProjectId)
+  const deleted = Boolean(project && "archived" in project && !project.archived)
   const historyCount = useHistoryProjectCount(client, project && "archived" in project ? project.projectId : undefined)
   const activeCount = project && "activeCount" in project ? project.activeCount : historyCount
   return (
@@ -78,11 +80,12 @@ function TaskBoardWorkspace({ client, view, onOpenWorkbench, onCreateProject }: 
             ({ all: "全部活跃", running: "运行中", attention: "待我介入", unassigned: "无项目",
               project: "项目任务", archived_history: "历史项目" })[view.boardScope]}</h2>
           {hasProject && <Tabs value={view.boardProjectTab} onValueChange={tab => {
-            if (tab === "overview" || tab === "tasks") update({ boardProjectTab: tab, selectedBoardWorkId: null })
+            if (tab === "overview" || tab === "tasks" || tab === "chat") update({ boardProjectTab: tab, selectedBoardWorkId: null })
           }}>
             <TabsList aria-label="项目视图">
               <TabsTrigger value="overview">概览</TabsTrigger>
               <TabsTrigger value="tasks">任务{activeCount === undefined ? "" : ` ${activeCount}`}</TabsTrigger>
+              {!deleted && <TabsTrigger value="chat">对话</TabsTrigger>}
             </TabsList>
           </Tabs>}
           <Button size="sm" variant="ghost" className="ml-auto text-xs text-muted-foreground"
@@ -95,7 +98,15 @@ function TaskBoardWorkspace({ client, view, onOpenWorkbench, onCreateProject }: 
           ? project
             ? <ProjectOverview key={project.projectId} client={client} project={project} activeCount={activeCount} onOpenChat={() => openProjectChat(project.projectId)} />
             : <p role="status" className="p-5 text-sm text-muted-foreground">正在读取项目概览…</p>
-          : <ProjectTaskBoard key={`${view.boardScope}:${view.boardProjectId ?? ""}`} client={client} scope={view.boardScope}
+          : view.boardProjectId && !deleted && view.boardProjectTab === "chat"
+            ? <BoardBotConversation key={view.boardProjectId} client={client} projectName={project?.name} embedded
+                destination={{ kind: "project", projectId: view.boardProjectId }}
+                onOpenWork={destination => {
+                  if (destination.kind === "work")
+                    update({ surface: "bots", destination, returnTarget: boardReturnTarget(current()) })
+                }}
+                onRequestBindBot={() => update({ boardProjectTab: "overview" })} />
+            : <ProjectTaskBoard key={`${view.boardScope}:${view.boardProjectId ?? ""}`} client={client} scope={view.boardScope}
               projectId={view.boardProjectId ?? undefined} preferences={boardPreferences(view)}
               deletedProject={project && "archived" in project && !project.archived}
               onPreferencesChange={patch => update(boardPreferencesPatch(patch))}

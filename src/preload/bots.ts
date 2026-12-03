@@ -9,7 +9,9 @@ export const localBotsApi: BotClient = {
     list: () => ipcRenderer.invoke("bots:projectConfig:list", LOCAL_BOT_HOST_ID),
     set: (id, botId) => ipcRenderer.invoke("bots:projectConfig:set", LOCAL_BOT_HOST_ID, id, botId),
     clear: (id) => ipcRenderer.invoke("bots:projectConfig:clear", LOCAL_BOT_HOST_ID, id),
-    ensureMainThread: (id) => ipcRenderer.invoke("bots:projectConfig:ensureMainThread", LOCAL_BOT_HOST_ID, id)
+    ensureMainThread: (id) => ipcRenderer.invoke("bots:projectConfig:ensureMainThread", LOCAL_BOT_HOST_ID, id),
+    setSpaceImDmSync: (id, enabled) => ipcRenderer.invoke("bots:projectConfig:setSpaceImDmSync", LOCAL_BOT_HOST_ID, id, enabled),
+    unbindSpaceImGroup: (id) => ipcRenderer.invoke("bots:projectConfig:unbindSpaceImGroup", LOCAL_BOT_HOST_ID, id)
   },
   board: {
     listImportableFeatures: (projectId) => ipcRenderer.invoke("bots:board:features:list", LOCAL_BOT_HOST_ID, projectId),

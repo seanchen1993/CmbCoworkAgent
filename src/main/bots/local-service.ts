@@ -31,7 +31,7 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
   setBotHistoryInputSource } from "./history-input-projection"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
-import { getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
+import { bindWorkUserInputResponse, getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessStageChanged } from "../services/harness-stage-attribution"
@@ -352,6 +352,7 @@ export function getLocalBotHost(): LocalBotHost {
           if (error) throw new BotError("CONFLICT", error)
         },
         subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
+        bindWorkUserInputResponse,
         pendingUserInput: (task) => {
           const lease = getLocalThreadRunLease(task.threadId)
           return lease?.owner === "bot" && lease.runId === task.id

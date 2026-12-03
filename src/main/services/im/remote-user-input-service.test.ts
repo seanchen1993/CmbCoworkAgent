@@ -150,3 +150,43 @@ it.each([false,true])("answers a desktop-origin group question through card=%s w
   expect((await ctx.result).answers.format).toMatchObject({type:"option",optionIndex:0})
   expect(ctx.submitted).toHaveLength(1)
 })
+
+it("C01 assigns separate short codes to two Bot works in the same project group", async () => {
+  const codes = ["AABB01", "AABB01", "AABB02"]
+  const notices: string[] = []
+  const service = new ImRemoteUserInputService({
+    getSettings: () => ({ enabled: true }) as never,
+    getThread: () => null,
+    createCode: () => codes.shift()!,
+    cards: { publish: async () => null, interactions: { findByRequestRef: () => null }, resolveDetached() {} } as never,
+    events: { enqueueProactiveReplies: async (replies) => {
+      notices.push(replies[0].message.content)
+      return []
+    }, markOutboxFailed: async () => {} } as never
+  })
+  cleanups.push(() => service.dispose(), botInteractionRoutes.setTransport(() => true))
+  const request = (workId: string) => {
+    const threadId = `space-work-${workId}`
+    cleanups.push(botInteractionRoutes.register({
+      principalId: "owner", conversationKey: "same-room", realm: "realm", kind: "group",
+      prefix: workId, threadId, workId, spaceId: "same-space", isCurrent: () => true
+    }))
+    const waiting = requestUserInput({ threadId, allowDeferredRenderer: true,
+      questions: [{ id: "question", header: "说明", question: "接受？", options: [{ label: "接受", description: "继续" }] }] })
+    void waiting.catch(() => {})
+    cleanups.push(() => { cancelUserInputsForThread(threadId, "cleanup") })
+    return { waiting, threadId }
+  }
+  const first = request("first-bot-work")
+  const second = request("second-bot-work")
+  await vi.waitFor(() => expect(notices).toHaveLength(2))
+  expect(notices[0]).toContain("AABB01")
+  expect(notices[1]).toContain("AABB02")
+  expect(await service.resolveAnswer({ principalId: "owner", conversationKey: "same-room", argument: "AABB02 1" }))
+    .toContain("任务将继续")
+  expect((await second.waiting).answers.question).toMatchObject({ label: "接受" })
+  expect(getPendingUserInputForThread(first.threadId)).not.toBeNull()
+  expect(await service.resolveAnswer({ principalId: "owner", conversationKey: "same-room", argument: "AABB01 1" }))
+    .toContain("任务将继续")
+  expect((await first.waiting).answers.question).toMatchObject({ label: "接受" })
+})

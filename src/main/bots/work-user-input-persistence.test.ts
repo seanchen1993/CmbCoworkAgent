@@ -1,0 +1,204 @@
+import { DatabaseSync } from "node:sqlite"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { claimLocalThreadRunLease, releaseLocalThreadRunLease } from "../agent/thread-run-lease"
+import { BotStore } from "./store"
+import { LocalBotHost } from "./host"
+import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
+import type { UserInputRequest, UserInputResponse } from "../types"
+import {
+  bindWorkUserInputResponse, getPendingUserInputForThread, requestUserInput,
+  submitUserInputResponse, subscribeDesktopUserInputChanges
+} from "../services/user-input"
+import { botInteractionRoutes } from "../services/im/bot-interaction-route"
+import { ImRemoteUserInputService, imRemoteUserInputService } from "../services/im/remote-user-input-service"
+import { ImCardReceiptRouter } from "../services/im/card-receipt-router"
+import { ImCardInteractionStore } from "../services/im/card-interaction-store"
+
+vi.mock("electron", () => ({ BrowserWindow: { getAllWindows: () => [] }, app: { getPath: () => "/tmp/vitest-home" } }))
+vi.mock("../app-attention-events", () => ({ emitAppAttention: vi.fn() }))
+imRemoteUserInputService.dispose()
+const questions = [{ id: "value", header: "任务参数", question: "采用哪个方案？", options: [{ label: "方案甲", description: "完成检查" }] }]
+const responseFor = (requestId: string): UserInputResponse => ({
+  requestId,
+  answers: { value: { type: "option", questionId: "value", optionIndex: 0, ...questions[0].options[0] } }
+})
+const operation = (work: { id: string; version: number }, operationId: string) =>
+  ({ workId: work.id, expectedVersion: work.version, operationId })
+
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => {
+  for (const close of cleanups.splice(0).reverse()) await close()
+})
+
+function fixture() {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  cleanups.push(() => db.close())
+  let now = 1796169600000
+  const store = new BotStore(db, () => now)
+  const bot = store.create({ name: "问答助手", instructions: "", color: "#123456", modelRef: null })
+  const draft = store.insertBoardDraft({ botId: bot.id, title: "核对", goal: "完成核对", requestKey: "draft" })
+  const work = new BotWorkBoardLifecycle(store).startWork(operation(draft, "start"))
+  const task = store.pendingTasksForThread(work.threadId)[0]
+  const request: UserInputRequest = {
+    requestId: "request", botTaskId: task.id, threadId: task.threadId, questions, createdAt: "2026-12-02 08:00:00"
+  }
+  const persist = (bindingId?: string) => {
+    store.transition(task.id, "running")
+    store.transition(task.id, "waiting_user")
+    expect(store.recordWorkUserInput({ requestId: request.requestId, workId: work.id, taskId: task.id,
+      expectedBoardEpoch: work.boardEpoch, payload: request, bindingId })).toBe(true)
+  }
+  const reopen = () => new BotStore(db, () => now)
+  return { db, store, bot, work, task, request, persist, reopen, advanceClock: () => { now += 90 * 86_400_000 } }
+}
+
+function remoteQuestions() {
+  const publish = vi.fn(async () => ({ interactionId: "card" }))
+  const remote = new ImRemoteUserInputService({
+    getSettings: () => ({ enabled: true }) as never,
+    getThread: () => null,
+    conversations: { getReplyMode: () => "card" } as never,
+    createCode: () => "010203",
+    cards: { publish, interactions: { findByRequestRef: () => null }, resolveDetached() {} } as never,
+    events: { enqueueProactiveReplies: async () => [], markOutboxFailed: async () => {} } as never
+  })
+  cleanups.push(() => remote.dispose())
+  return { remote, publish }
+}
+
+describe("M4 persisted work user input", () => {
+  it("B01 keeps the question open after restart without expiry and enqueues one deterministic resume", () => {
+    const f = fixture()
+    f.persist()
+    f.advanceClock()
+    const store = f.reopen()
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    cleanups.push(() => host.stop())
+    expect(store.getTask(f.task.id).state).toBe("interrupted")
+    expect(store.getBoardWork(f.work.id)).toMatchObject({ boardStatus: "blocked", boardEpoch: f.work.boardEpoch,
+      blockedInfo: { kind: "user_input", requestId: f.request.requestId, actionHint: "应用已重启，请在桌面任务详情中继续回答" } })
+    expect(host.boardPendingQuestion(f.work.id)).toMatchObject({ taskId: f.task.id, request: f.request })
+    const response = responseFor(f.request.requestId)
+    host.boardAnswerQuestion(f.work.id, f.task.id, response)
+    expect(() => host.boardAnswerQuestion(f.work.id, f.task.id, response)).toThrow("该问题已作答或已失效")
+    expect(store.getBoardWork(f.work.id)).toMatchObject({ boardStatus: "in_progress", boardEpoch: f.work.boardEpoch + 1, blockedInfo: null })
+    expect(store.getWorkUserInputByRequestId(f.request.requestId)).toMatchObject({ state: "resumed", response })
+    expect(store.pendingTasksForThread(f.work.threadId)).toEqual([expect.objectContaining({
+      requestId: "work-input-resume-request", claimedBoardEpoch: f.work.boardEpoch + 1,
+      origin: { kind: "work", sourceTaskId: f.task.id, resumedUserInput: {
+        requestId: "request", payload: f.request, response: { ...response, submittedAt: "2027-03-02 08:00:00" }
+      } }
+    })])
+  })
+
+  it("B01 finishes a staged response idempotently during recovery", () => {
+    const f = fixture()
+    f.persist()
+    f.db.run("UPDATE bot_work_user_inputs SET state='answered_pending_resume',response_json=? WHERE request_id=?",
+      [JSON.stringify(responseFor(f.request.requestId)), f.request.requestId])
+    const store = f.reopen()
+    store.recover()
+    store.recover()
+    expect(store.getWorkUserInputByRequestId(f.request.requestId)?.state).toBe("resumed")
+    expect(store.pendingTasksForThread(f.work.threadId).map(task => task.requestId)).toEqual(["work-input-resume-request"])
+  })
+
+  it.each(["desktop", "IM"])("B02 lets %s answer a live question once", async (winner) => {
+    const f = fixture()
+    const started = vi.fn()
+    const host = new LocalBotHost(f.store, {
+      onAvailable: () => () => {},
+      subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
+      bindWorkUserInputResponse,
+      pendingUserInput: task => getPendingUserInputForThread(task.threadId),
+      answerUserInput: submitUserInputResponse,
+      acquire: (_bot, task) => {
+        claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: task.id })
+        return {
+          release: () => releaseLocalThreadRunLease(task.threadId, "bot", task.id),
+          execute: async (signal, waiting) => {
+            if (!task.workId) return { state: "completed" }
+            waiting(true)
+            const input = await requestUserInput({ threadId: task.threadId, questions, abortSignal: signal,
+              allowDeferredRenderer: true })
+            waiting(false)
+            started(input)
+            return { state: "completed" }
+          }
+        }
+      }
+    })
+    cleanups.push(() => host.stop())
+    cleanups.push(botInteractionRoutes.setTransport(() => true))
+    cleanups.push(botInteractionRoutes.register({
+      threadId: f.work.threadId, principalId: "owner", conversationKey: "room", realm: "realm",
+      kind: "dm", prefix: "任务", isCurrent: () => true
+    }))
+    const { remote, publish } = remoteQuestions()
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce())
+    const request = host.boardPendingQuestion(f.work.id)!.request
+    const answer = responseFor(request.requestId)
+    const desktop = () => host.boardAnswerQuestion(f.work.id, f.task.id, answer)
+    const im = () => remote.resolveCardAnswers({ requestId: request.requestId, principalId: "owner",
+      conversationKey: "room", feedback: [{ key: "q0", value: "0" }] })
+    if (winner === "desktop") {
+      desktop()
+      expect(await im()).not.toContain("任务将继续执行")
+    } else {
+      expect(await im()).toContain("任务将继续执行")
+      expect(desktop).toThrow("该问题已作答或已失效")
+    }
+    await vi.waitFor(() => expect(started).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(answer)))
+    expect(f.store.getWorkUserInputByRequestId(request.requestId)).toMatchObject({ state: "resumed" })
+    expect(f.store.getBoardWork(f.work.id).boardEpoch).toBe(f.work.boardEpoch)
+  })
+
+  it("B02 rejects the old card and the old short code after restart, while desktop can answer", async () => {
+    const f = fixture()
+    const route = f.store.imGateway.register("realm", "owner", {
+      id: "private", botId: f.bot.id, kind: "dm", label: "本人", version: 1, state: "active",
+      conversationKey: "room", expiresAt: "2099-01-01T00:00:00Z", createdAt: "2026-12-02T00:00:00Z"
+    })
+    f.persist(route.id)
+    f.store.reserveWorkUserInputImReference(f.request.requestId, { code: "010203" })
+    f.store.reserveWorkUserInputImReference(f.request.requestId, { cardTag: "old-card-tag" })
+    const store = f.reopen()
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    cleanups.push(() => host.stop())
+    cleanups.push(botInteractionRoutes.setWorkInputs({
+      feedback: (key, owner, room) => host.workUserInputImFeedback(key, owner, room),
+      reserveReference: () => {}, hasCode: () => true, sendText: async () => false
+    }))
+    const { remote } = remoteQuestions()
+    const card = () => remote.resolveCardAnswers({ requestId: f.request.requestId,
+      principalId: "owner", conversationKey: "room", feedback: [] })
+    const expired = "应用已重启，该卡片已失效，请在桌面任务看板中继续处理。"
+    expect(await card()).toBe(expired)
+    const enqueueProactiveReplies = vi.fn(async () => [])
+    const acknowledgeReceipt = vi.fn(async () => {})
+    const router = new ImCardReceiptRouter({ cards: {
+      interactions: new ImCardInteractionStore(), acknowledgeReceipt, closeForgotten: vi.fn()
+    } as never, events: { enqueueProactiveReplies } })
+    await router.handle({ schemaVersion: 1, receiptId: "click", kind: "user_input", tag: "old-card-tag",
+      interactionId: "old-card", principalId: "owner", conversationKey: "room", feedback: [], occurredAt: "2026-12-02T00:00:00Z" })
+    expect(enqueueProactiveReplies).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ message: { type: "text", content: expired } })])
+    expect(acknowledgeReceipt).toHaveBeenCalledExactlyOnceWith("click")
+    expect(await remote.resolveAnswer({ principalId: "owner", conversationKey: "room", argument: "010203 1" })).toBe(expired)
+    host.boardAnswerQuestion(f.work.id, f.task.id, responseFor(f.request.requestId))
+    expect(await card()).toBe("该问题已在桌面或招乎处理完成。")
+  })
+
+  it.each(["done", "cancelled", "deleted"] as const)("B02 revokes unanswered requests when the work is %s", action => {
+    const f = fixture()
+    f.persist()
+    const work = f.store.getBoardWork(f.work.id)
+    if (action === "deleted") {
+      f.store.beginWorkDeletion({ botId: work.botId, workId: work.id, threadId: work.threadId, version: work.version, incarnation: null })
+    } else {
+      expect(f.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", action, { bumpEpoch: true })).toBe(true)
+    }
+    expect(f.store.getWorkUserInputByRequestId(f.request.requestId)?.state).toBe("revoked")
+    expect(f.store.getPendingWorkUserInput(f.work.id)).toBeUndefined()
+  })
+})

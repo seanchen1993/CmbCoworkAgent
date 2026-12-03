@@ -250,7 +250,7 @@ describe("M1a 任务看板生命周期", () => {
     expect(changed).toHaveBeenCalledOnce()
     expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "in_progress", blockedInfo: null })
     expect(f.host.boardPendingQuestion(draft.id)).toBeNull()
-    expect(() => f.host.boardAnswerQuestion(draft.id, run.task.id, response)).toThrow("已处理或已失效")
+    expect(() => f.host.boardAnswerQuestion(draft.id, run.task.id, response)).toThrow("该问题已作答或已失效")
   })
 
   it.each([

@@ -1,0 +1,391 @@
+import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { botMemoryContext } from "../../shared/bots/memory-scope"
+import { botTaskAudience, type BotTask } from "../../shared/bots/contracts"
+import type { BotImBinding, BotImEvent } from "../../shared/bots/im-channel"
+import type { BotBoardWorkItem } from "../../shared/bots/work"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { BotImChannelService, type BotImGatewayClient } from "../services/im/bot-channel-service"
+import { BotMemoryService } from "./memory"
+import { selectSpaceGroupHistory } from "./work-im-history"
+import { BotStore } from "./store"
+import { LocalBotHost, type BotRunLease } from "./host"
+import { botImScopeId } from "./im-gateway-store"
+
+const cleanups: (() => Promise<void>)[] = []
+afterEach(async () => { for (const close of cleanups.splice(0)) await close() })
+const projectNames = { alpha: "审批项目甲", beta: "审批项目乙" }
+const projectIds = ["alpha", "beta"] as const
+const op = (work: BotBoardWorkItem, operationId: string) => ({ workId: work.id, expectedVersion: work.version, operationId })
+
+function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSignal) => ReturnType<BotRunLease["execute"]>) {
+  const database = new DatabaseSync(":memory:")
+  const db = new NativeSqliteAdapter(database)
+  let now = Date.now()
+  const store = new BotStore(db, () => now)
+  const bot = store.create({ name: "审批助手", instructions: "", color: "#123456", modelRef: null })
+  const received: BotTask[] = []
+  const errors = vi.fn()
+  let enabled = true
+  let transport = true
+  const host: LocalBotHost = new LocalBotHost(store, {
+    acquire: (_bot, task) => enabled ? {
+      release() {},
+      async execute(signal) {
+        if (task.mockSource) host.mockExecution(task)
+        received.push(task)
+        return execute ? execute(task, host, signal) : { state: "completed", result: "已读取本项目" }
+      }
+    } : null,
+    onAvailable: () => () => {},
+    boardProjects: async () => projectIds.map(projectId => ({ projectId, name: projectNames[projectId], archived: false })),
+    prepareProjectMainThread: () => {},
+    workspaces: {
+      resolve: async (_botId, request) => request?.kind === "project" ? {
+        kind: "project", path: "/workspace", projectId: request.projectId,
+        projectName: projectNames[request.projectId as keyof typeof projectNames]
+      } : { kind: "default", path: "/workspace" },
+      projects: async () => ({ items: [], nextCursor: null })
+    }
+  }, 4, errors)
+  const remote = new Map<string, BotImBinding>()
+  const client = {
+    getStatus: () => ({ principalId: "owner" }) as ReturnType<BotImGatewayClient["getStatus"]>,
+    supportsBotChannel: () => transport,
+    supportsBotCards: () => true,
+    botBindingCommand: vi.fn<BotImGatewayClient["botBindingCommand"]>(async (command, operationId) => {
+      if (command.action === "list")
+        return { items: [...remote.values()].filter(binding => binding.botId === command.botId), before: null }
+      if (command.action === "revoke") {
+        const result = { ...remote.get(command.bindingId)!, state: "revoked" as const,
+          version: command.expectedVersion + 1 }
+        remote.set(result.id, result)
+        return result
+      }
+      const id = `proof-${operationId}`
+      const binding: BotImBinding = { id, botId: command.botId, kind: command.kind, label: command.label,
+        version: 1, state: "pending", conversationKey: null, instruction: "/绑定Bot 示例",
+        createdAt: "2026-12-02T00:00:00Z", expiresAt: "2099-01-01T00:00:00Z" }
+      remote.set(id, binding)
+      return binding
+    }),
+    sendAcknowledgement: vi.fn<BotImGatewayClient["sendAcknowledgement"]>(async () => {}),
+    acquireBotPermit: vi.fn<BotImGatewayClient["acquireBotPermit"]>(async () => ({
+      status: "granted", expiresAt: "2099-01-01T00:00:00Z", leaseId: "lease"
+    })),
+    renewBotPermit: vi.fn<BotImGatewayClient["renewBotPermit"]>(async () => ({
+      status: "granted", expiresAt: "2099-01-01T00:00:00Z", leaseId: "lease"
+    })),
+    submitReply: vi.fn<BotImGatewayClient["submitReply"]>(async () => ({ state: "accepted" }))
+  } satisfies BotImGatewayClient
+  const service = new BotImChannelService(client, "realm", () => host, errors)
+  cleanups.push(async () => { service.stop(); await host.stop(); db.close() })
+  const scopeId = (wireId: string) => botImScopeId("realm", "owner", wireId)
+  async function prepare() {
+    for (const projectId of projectIds) await host.setProjectConfig(projectId, bot.id)
+  }
+  async function bind(projectId: keyof typeof projectNames | null, conversationKey: string, operationId: string, replaceBindingId?: string) {
+    const config = projectId ? host.getProjectConfig(projectId)! : null
+    const pending = await service.create(bot.id, config ? "group" : "dm", operationId, undefined,
+      config ? { mode: "space_connect", projectId: config.projectId, spaceId: config.spaceId, replaceBindingId } : undefined)
+    const active = { ...pending, state: "active" as const, peerLabel: conversationKey, conversationKey }
+    remote.set(active.id, active)
+    const synced = await service.list(bot.id)
+    return synced.items.find(item => item.id === active.id)!
+  }
+  const draft = (projectId: keyof typeof projectNames, name: string, syncToGroup = true) =>
+    host.createDraftWork({ projectId, requestKey: name, goal: "核对审批结果", title: name, syncToGroup })
+  const get = (work: BotBoardWorkItem) => store.getBoardWork(work.id)
+  const transition = (work: BotBoardWorkItem, to: BotBoardWorkItem["boardStatus"]) => {
+    const current = get(work)
+    expect(store.transitionBoardStatusWithCas(work.id, current.boardEpoch, current.boardStatus, to, {
+      ...(to === "blocked" ? { blocked: { kind: "business", reason: "等待审批号", sinceAt: 1 } as const } : {}),
+      ...(to === "in_review" ? { review: { kind: "delivery" as const, summary: "等待验收报告", sinceAt: 1 } } : {})
+    })).toBe(true)
+  }
+  const send = async (binding: BotImBinding, id: string, text: string) => {
+    const event: BotImEvent = {
+      route: { bindingId: binding.id, botId: binding.botId, kind: binding.kind, label: binding.label,
+        version: binding.version, senderId: "member" },
+      event: { schemaVersion: 1, eventId: id, platformMessageId: `message-${id}`, principalId: "owner",
+        conversationKey: binding.conversationKey!, conversationSeq: 1, message: { type: "text", text },
+        occurredAt: "2026-12-02T00:00:00Z", redelivered: false,
+        lease: { id: "lease", expiresAt: "2099-01-01T00:00:00Z" } }
+    }
+    await service.receive(event)
+    return store.imGateway.event(scopeId(id))
+  }
+  const delivered = () => client.submitReply.mock.calls.map(([reply]) =>
+    ({ conversation: reply.conversationKey, text: reply.message.content }))
+  return { database, db, store, bot, host, service, remote, client, errors, received, prepare, bind, draft,
+    get, transition, scopeId, send, delivered, pauseWork: () => { enabled = false },
+    setTransport: (available: boolean) => { transport = available },
+    advanceClock: (milliseconds: number) => { now += milliseconds } }
+}
+
+describe("M4 project Zhaohu channels", () => {
+  it("C01 rejects a group established by another Space and replaces the old grant only after proof activation", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const dm = await f.bind(null, "本人私聊", "dm")
+    const original = await f.bind("alpha", "群甲", "old")
+    expect(original.state).toBe("active")
+    const conflicting = await f.bind("beta", "群甲", "conflicting")
+    expect(conflicting.localError).toBe("该招乎群已绑定到其他项目，同一群聊不能跨项目共用。")
+    expect(f.remote.get(conflicting.id)?.state).toBe("revoked")
+    expect(f.host.getProjectConfig("beta")?.imChannels).toBeUndefined()
+    const draft = await f.draft("alpha", "保留任务")
+    const work = await f.host.startWork(op(draft, "start"))
+    const task = f.store.pendingTasksForThread(work.threadId)[0]
+    f.store.transition(task.id, "running")
+    f.store.transition(task.id, "waiting_user")
+    expect(f.store.recordWorkUserInput({ requestId: "pending", workId: work.id, taskId: task.id,
+      expectedBoardEpoch: work.boardEpoch, bindingId: f.scopeId(original.id), payload: {
+        requestId: "pending", threadId: work.threadId, questions: [], createdAt: "2026-12-02 10:00:00"
+      } })).toBe(true)
+    const pending = await f.service.create(f.bot.id, "group", "replacement", undefined, {
+      mode: "space_connect", spaceId: work.spaceId!, projectId: "alpha", replaceBindingId: original.id
+    })
+    expect(f.remote.get(original.id)?.state).toBe("active")
+    expect(f.host.getProjectConfig("alpha")?.imChannels?.[0]?.bindingId).toBe(f.scopeId(original.id))
+    f.remote.set(pending.id, { ...pending, state: "active", conversationKey: "群替换" })
+    await f.service.list(f.bot.id)
+    expect(f.remote.get(original.id)?.state).toBe("revoked")
+    expect(f.host.getBot(f.bot.id).threadContext).toBeUndefined()
+    expect(f.host.imGateway.personalGrant(f.bot.id)?.binding.id).toBe(dm.id)
+    expect(f.get(work)).toMatchObject({ spaceId: work.spaceId, parentThreadId: work.parentThreadId, boardStatus: "blocked" })
+    expect(f.store.getPendingWorkUserInput(work.id)?.requestId).toBe("pending")
+    expect(f.host.workUserInputImFeedback({ requestId: "pending" }, "owner", "群甲"))
+      .toBe("该问题所属的项目群连接已变化，请回到桌面任务看板处理。")
+    expect(f.database.prepare("SELECT status FROM bot_work_im_pushes WHERE binding_id=?").get(f.scopeId(original.id)))
+      .toMatchObject({ status: "revoked" })
+    const groups = f.host.snapshot().imConversations!
+    expect(groups.find(group => group.bindingId === original.id)?.threadId).not.toBe(work.parentThreadId)
+    expect(groups.find(group => group.bindingId === pending.id)?.threadId).toBe(work.parentThreadId)
+    await f.service.unbindSpaceImGroup("alpha")
+    expect(f.host.getProjectConfig("alpha")?.imChannels).toBeUndefined()
+    expect(f.store.getPendingWorkUserInput(work.id)?.requestId).toBe("pending")
+  })
+
+  it("C01 permits separate Bot grants for the same group in one Space and fences old group model history", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const original = await f.bind("alpha", "共享群", "owner")
+    const spaceId = f.host.getProjectConfig("alpha")!.spaceId
+    const second = f.store.create({ name: "同空间第二 Bot", instructions: "", color: "#123456", modelRef: null })
+    const secondGrant = f.store.imGateway.register("realm", "owner", { ...original, id: "second-bot", botId: second.id })
+    f.store.linkSpaceImGroup(spaceId, secondGrant)
+    expect(f.store.spaceImChannels(spaceId, f.bot.id)[0].conversationKey).toBe("共享群")
+    expect(f.store.spaceImChannels(spaceId, second.id)[0].conversationKey).toBe("共享群")
+    expect(() => f.store.linkSpaceImGroup(f.host.getProjectConfig("beta")!.spaceId, secondGrant)).toThrow("同一群聊不能跨项目共用")
+    const old = f.store.sendImConversation(f.bot.id, f.scopeId(original.id), "old", "旧群原始流水")
+    const next = await f.bind("alpha", "新群", "new", original.id)
+    const fresh = f.store.sendImConversation(f.bot.id, f.scopeId(next.id), "new", "新群问题")
+    const oldRequest = f.store.getTask(old.targetTaskId).requestId
+    const newRequest = f.store.getTask(fresh.targetTaskId).requestId
+    const messages = [
+      new HumanMessage({ id: oldRequest, content: "旧群原始流水" }),
+      new AIMessage("旧群独有资料"),
+      new HumanMessage({ id: newRequest, content: "新群问题" }),
+      new ToolMessage({ content: "新群结果", tool_call_id: "call" })
+    ]
+    expect(selectSpaceGroupHistory(messages, ids => f.store.spaceGroupHistoryRequests(f.bot.id, f.scopeId(next.id), ids)))
+      .toEqual(messages.slice(2))
+  })
+
+  it("C02 shares a personal DM across several projects and unsubscribes them independently", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const personal = await f.bind(null, "本人会话", "dm")
+    await f.bind("alpha", "群甲", "alpha")
+    f.host.setSpaceImDmSync("alpha", true)
+    f.host.setSpaceImDmSync("beta", true)
+    const alpha = await f.host.startWork(op(await f.draft("alpha", "甲的卡"), "start-alpha"))
+    const beta = await f.host.startWork(op(await f.draft("beta", "乙的卡"), "start-beta"))
+    f.transition(alpha, "blocked")
+    f.transition(beta, "blocked")
+    f.host.setSpaceImDmSync("alpha", false)
+    expect(f.host.getProjectConfig("alpha")?.imChannels?.find(channel => channel.channelType === "dm")?.syncEnabled).toBe(false)
+    expect(f.host.getProjectConfig("beta")?.imChannels?.find(channel => channel.channelType === "dm")?.syncEnabled).toBe(true)
+    expect(f.host.imGateway.personalGrant(f.bot.id)?.binding.id).toBe(personal.id)
+    await f.service.deliverWorkPushes()
+    expect(f.delivered()).toEqual(expect.arrayContaining([
+      { conversation: "群甲", text: expect.stringContaining("甲的卡") },
+      { conversation: "本人会话", text: expect.stringContaining("[审批项目乙]") }
+    ]))
+    expect(f.delivered().filter(message => message.conversation === "本人会话")).toHaveLength(1)
+    expect(f.host.getBot(f.bot.id).threadContext).toBeUndefined()
+  })
+
+  it("C03 sends zero Space notifications through a personal binding without a subscription", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    await f.bind(null, "本人会话", "dm")
+    const work = await f.host.startWork(op(await f.draft("alpha", "桌面卡"), "start"))
+    f.transition(work, "blocked")
+    f.transition(work, "in_review")
+    f.transition(work, "done")
+    await f.service.deliverWorkPushes()
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+  })
+
+  it("C04 sends milestone transitions once, and only sends cancellations after actual prior delivery", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    await f.bind("alpha", "群甲", "alpha")
+    const work = await f.host.startWork(op(await f.draft("alpha", "推送卡"), "start"))
+    const silent = await f.host.startWork(op(await f.draft("alpha", "静默卡", false), "start-silent"))
+    const neverPushed = await f.draft("alpha", "待办卡")
+    for (const status of ["unchanged", "waiting_external"] as const)
+      f.store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "in_progress",
+        { lastCheck: { status, summary: "无进展", checkedAt: 1 } })
+    await f.host.cancelWork(op(neverPushed, "cancel-unsent"))
+    f.transition(silent, "blocked")
+    await f.service.deliverWorkPushes()
+    expect(f.delivered()).toHaveLength(0)
+    f.transition(work, "blocked")
+    await f.service.deliverWorkPushes()
+    f.transition(work, "in_progress")
+    f.transition(work, "blocked")
+    await f.service.deliverWorkPushes()
+    f.transition(work, "in_review")
+    await f.service.deliverWorkPushes()
+    f.transition(work, "done")
+    await f.service.deliverWorkPushes()
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().map(message => message.text.match(/· (已阻塞|待验收|已完成)/)?.[1]))
+      .toEqual(["已阻塞", "待验收", "已完成"])
+    const cancel = await f.host.startWork(op(await f.draft("alpha", "取消卡"), "start-cancel"))
+    f.transition(cancel, "blocked")
+    await f.service.deliverWorkPushes()
+    await f.host.cancelWork(op(f.get(cancel), "cancel-sent"))
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().at(-1)?.text).toContain("取消卡 · 已取消")
+  })
+
+  it("Cross-Space Golden E2E fences an old result, card and next wakeup when desktop cancels after resume", async () => {
+    let finish: ((result: Awaited<ReturnType<BotRunLease["execute"]>>) => void) | undefined
+    const f = fixture(async (task, _host, signal) => {
+      if (!task.workId) return { state: "completed" }
+      return new Promise(resolve => {
+        finish = resolve
+        signal.addEventListener("abort", () => resolve({ state: "completed", result: "旧轮次迟到结果" }), { once: true })
+      })
+    })
+    await f.prepare()
+    const group = await f.bind("alpha", "群甲", "group")
+    await f.bind(null, "本人会话", "dm")
+    f.host.setSpaceImDmSync("beta", true)
+    const work = await f.host.startWork(op(await f.draft("alpha", "甲的审批"), "start"))
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"))
+    const run = f.received.find(task => task.workId === work.id)!
+    const bindingId = f.scopeId(group.id)
+    for (const requestId of ["answered", "still-open"]) {
+      expect(f.store.recordWorkUserInput({ requestId, workId: work.id, taskId: run.id,
+        bindingId, expectedBoardEpoch: work.boardEpoch,
+        payload: { requestId, threadId: work.threadId, questions: [], createdAt: "2026-12-02 10:00:00" } })).toBe(true)
+      if (requestId === "answered") expect(f.store.resolveLiveWorkUserInput({ requestId, answers: {} })).toBe(true)
+    }
+    f.store.finishWorkUserInputDelivery("still-open", bindingId, true)
+    const schedule = f.host.saveBoardWorkWakeup({ workId: work.id, frequency: "interval", intervalMinutes: 5,
+      mode: "check_in", enabled: true })
+    f.advanceClock(20 * 60_000)
+    expect(f.store.fireSchedule(schedule, null)).toBeUndefined()
+    expect(f.store.pendingTasksForThread(work.threadId).map(task => task.id)).toEqual([run.id])
+    await f.host.cancelWork(op(f.get(work), "cancel-after-resume"))
+    await vi.waitFor(() => expect(f.store.getTask(run.id).state).toBe("cancelled"))
+    expect(f.get(work)).toMatchObject({ boardStatus: "cancelled", boardEpoch: work.boardEpoch + 1 })
+    expect(f.host.workUserInputImFeedback({ requestId: "still-open" }, "owner", "群甲"))
+      .toBe("该任务已结束或取消，问题已失效。")
+    expect(() => f.host.boardAnswerQuestion(work.id, run.id, { requestId: "still-open", answers: {} })).toThrow("该问题已作答或已失效")
+    expect(f.host.listBoardWorkWakeups(work.id)).toEqual([expect.objectContaining({ id: schedule.id, enabled: false, nextRunAt: null })])
+    expect(f.store.fireSchedule(schedule, null)).toBeUndefined()
+    expect(f.store.pendingTasksForThread(work.threadId)).toEqual([])
+    await f.service.deliverWorkPushes()
+    expect(f.delivered()).toEqual([{ conversation: "群甲", text: expect.stringContaining("甲的审批 · 已取消") }])
+  })
+
+  it("Cross-Space Golden E2E keeps inbound, App group chat, task, notification and memory scopes apart", async () => {
+    let groupWorkId = ""
+    let draftWorkId = ""
+    const f = fixture(async (task, host) => {
+      if (task.message === "推进项目草稿")
+        host.sendWork({ taskId: task.id, callId: "send-draft", key: "send-draft" }, draftWorkId, "请开始原任务")
+      if (task.message === "新建项目任务") {
+        const { work } = await host.createWork({ botId: task.botId, operationId: "group-work",
+          title: "群里交办", goal: "核对本项目交付" }, { taskId: task.id, callId: "group-work", key: "group-work" })
+        groupWorkId = work.id
+      }
+      return { state: "completed", result: "已处理" }
+    })
+    await f.host.board.sidebar()
+    expect(() => f.host.assertProjectWritable({ botId: f.bot.id, audience: "desktop" }, "alpha"))
+      .toThrow("请先为项目「审批项目甲」指定负责 Bot，再到该项目的任务看板或「对话」页中操作。")
+    await f.prepare()
+    const alpha = await f.bind("alpha", "群甲", "alpha")
+    const personal = await f.bind(null, "本人会话", "dm")
+    const b = await f.host.ensureProjectMainThread("beta")
+    const a = f.host.getProjectConfig("alpha")!
+    f.host.setSpaceImDmSync("beta", true)
+    await f.send(alpha, "group", "新建项目任务")
+    await vi.waitFor(() => expect(groupWorkId).not.toBe(""))
+    const groupTask = f.received.find(task => task.message === "新建项目任务")!
+    expect(groupTask).toMatchObject({ threadId: a.mainThreadId, spaceId: a.spaceId })
+    expect(f.store.getBoardWork(groupWorkId)).toMatchObject({ spaceId: a.spaceId, parentThreadId: a.mainThreadId,
+      projectId: "alpha", syncToGroup: true })
+    expect(f.store.getBoardWork(groupWorkId).source).toBeUndefined()
+    const draft = await f.draft("alpha", "桌面草稿")
+    draftWorkId = draft.id
+    await f.send(alpha, "advance", "推进项目草稿")
+    await vi.waitFor(() => expect(f.received.some(task => task.workId === draft.id)).toBe(true))
+    expect(f.get(draft)).toMatchObject({ boardStatus: "in_progress", spaceId: a.spaceId })
+    expect(f.received.find(task => task.workId === draft.id)).toMatchObject({
+      origin: { kind: "work", projectGroupRequest: true }, spaceId: a.spaceId
+    })
+    f.host.sendImConversation(f.bot.id, f.scopeId(alpha.id), "app-chat", "来自项目 App")
+    await f.send(personal, "owner", "私聊查询")
+    await f.host.sendProjectMessage("beta", { botId: f.bot.id, requestId: "b-chat", message: "项目乙会话" })
+    await vi.waitFor(() => expect(f.received.some(task => task.message === "项目乙会话")).toBe(true))
+    const privateTask = f.received.find(task => task.message === "私聊查询")!
+    const bTask = f.received.find(task => task.message === "项目乙会话")!
+    const appTask = f.received.find(task => task.message === "来自项目 App")!
+    expect(appTask).toMatchObject({ threadId: a.mainThreadId, spaceId: a.spaceId })
+    expect(privateTask.threadId).toBe(f.bot.threadId)
+    expect([groupTask, bTask, privateTask].map(botTaskAudience)).toEqual([`space:${a.spaceId}`, `space:${b.spaceId}`, "desktop"])
+    expect(botMemoryContext(groupTask)).not.toEqual(botMemoryContext(bTask))
+    expect(botMemoryContext(groupTask)).not.toEqual(botMemoryContext(privateTask))
+    const directory = mkdtempSync(join(tmpdir(), "cmb-m4-memory-"))
+    const memory = new BotMemoryService(directory)
+    cleanups.push(async () => { await memory.close(); rmSync(directory, { recursive: true, force: true }) })
+    for (const [task, name] of [[groupTask, "甲项目记忆"], [bTask, "乙项目记忆"], [privateTask, "本人私聊记忆"]] as const)
+      memory.writeInContext(f.bot.id, { name, content: name }, botMemoryContext(task))
+    expect([groupTask, bTask, privateTask].map(task => memory.forPrompt(f.bot.id, botMemoryContext(task)).map(item => item.name)))
+      .toEqual([["甲项目记忆"], ["乙项目记忆"], ["本人私聊记忆"]])
+    expect(() => f.host.assertProjectWritable({ botId: f.bot.id, audience: "desktop" }, "alpha"))
+      .toThrow("请前往项目「审批项目甲」的任务看板或「对话」页，与负责 Bot（审批助手）发起此操作。")
+    expect(() => f.host.assertProjectWritable({ botId: f.bot.id, audience: `space:${b.spaceId}` }, "alpha")).toThrow("不属于")
+    const aWork = f.store.getBoardWork(groupWorkId)
+    const bWork = await f.draft("beta", "乙的阻塞")
+    f.transition(aWork, "blocked")
+    f.transition(bWork, "blocked")
+    await f.service.deliverWorkPushes()
+    expect(f.delivered()).toEqual(expect.arrayContaining([
+      { conversation: "群甲", text: expect.stringContaining("群里交办 · 已阻塞") },
+      { conversation: "本人会话", text: expect.stringContaining("[审批项目乙]") }
+    ]))
+    expect(f.delivered().some(message => message.conversation === "本人会话" && message.text.includes("群里交办"))).toBe(false)
+    expect(f.host.snapshot().projectConversations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projectId: "alpha", threadId: a.mainThreadId, groupLabel: "群甲" }),
+      expect.objectContaining({ projectId: "beta", threadId: b.mainThreadId })
+    ]))
+  })
+})

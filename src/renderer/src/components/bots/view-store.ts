@@ -35,7 +35,7 @@ export interface BotSidebarSection {
 export type HarnessBoardReturn = {
   kind: "harness"
   projectId: string
-  tab: "features" | "tasks"
+  tab: "features" | "tasks" | "chat"
   preferences: BoardPreferences
 }
 export type HarnessBoardEntry = HarnessBoardReturn | { kind: "create-project" }
@@ -44,7 +44,7 @@ export type BotReturnTarget = HarnessBoardReturn | {
   kind: "bots-board"
   scope: BotBoardScope
   projectId: string | null
-  tab: "tasks" | "overview"
+  tab: "tasks" | "overview" | "chat"
   preferences: BoardPreferences
 }
 export type BotConversationDestination = { kind: "work"; workId: string; botId: string; projectId?: string } |
@@ -55,7 +55,7 @@ export interface BotViewState {
   boardEnabled?: boolean
   boardScope: BotBoardScope
   boardProjectId: string | null
-  boardProjectTab: "tasks" | "overview"
+  boardProjectTab: "tasks" | "overview" | "chat"
   expandedBoardProjects: string[]
   selectedBoardWorkId: string | null
   boardSearch: string

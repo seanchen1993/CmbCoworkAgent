@@ -11,6 +11,10 @@ export interface BotInteractionRoute {
   botBindingRef?: string
   senderId?: string
   isCurrent: () => boolean
+  durableBindingId?: string
+  spaceId?: string
+  onQuestionDelivered?: (requestId: string) => void
+  sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
   onQuestionUndeliverable?: (requestId: string) => void
   /** Present only on a project execution delegated from this Bot conversation. */
   featureGate?: {
@@ -23,7 +27,28 @@ export interface BotInteractionRoute {
     onUndeliverable: (gateId: string) => void
   }
 }
+export type WorkInputImReference = { code: string } | { cardTag: string }
+
+export interface DurableImWorkInputs {
+  feedback(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): string | null
+  hasCode(code: string): boolean
+  reserveReference(requestId: string, reference: WorkInputImReference): void
+  sendText(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean>
+}
 class BotInteractionRoutes {
+  private bindingListeners = new Set<(bindingId: string, spaceId?: string) => void>()
+  onBindingInvalidated(listener: (bindingId: string, spaceId?: string) => void): () => void {
+    this.bindingListeners.add(listener)
+    return () => this.bindingListeners.delete(listener)
+  }
+  invalidateBinding(bindingId: string, spaceId?: string): void {
+    for (const listener of this.bindingListeners) listener(bindingId, spaceId)
+  }
+  workInputs?: DurableImWorkInputs
+  setWorkInputs(handler: DurableImWorkInputs): () => void {
+    this.workInputs = handler
+    return () => { if (this.workInputs === handler) this.workInputs = undefined }
+  }
   private routes = new Map<string, BotInteractionRoute>()
   private connected: ((realm: string, principal: string) => boolean) | null = null
   setTransport(check: (realm: string, principal: string) => boolean): () => void {

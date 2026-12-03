@@ -15,6 +15,7 @@ type UserInputResult = UserInputResponse | AutoResolvedUserInputResponse
 
 interface PendingUserInput {
   originalGroupSenderOnly?: boolean
+  acceptResponse?: (response: UserInputResponse) => boolean
   request: UserInputRequest
   resolve: (response: UserInputResult) => void
   reject: (error: Error) => void
@@ -333,6 +334,17 @@ export function acknowledgeUserInputRequest(requestId: string, threadId: string)
   return true
 }
 
+/** The owning Bot host commits a durable answer before the live promise is resolved. */
+export function bindWorkUserInputResponse(
+  requestId: string, accept: (response: UserInputResponse) => boolean
+): void {
+  const entry = pendingUserInputs.get(requestId)
+  if (!entry) return
+  if (entry.ackTimeout) clearTimeout(entry.ackTimeout)
+  if (entry.autoResolutionTimeout) clearTimeout(entry.autoResolutionTimeout)
+  entry.acceptResponse = accept
+}
+
 export function submitUserInputResponse(
   response: UserInputResponse,
   options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true } = {}
@@ -342,6 +354,7 @@ export function submitUserInputResponse(
   if (entry?.request.kind === "bot_conversation_action" && !options.desktopMainFrame && !response.ignored) return false
   const request = entry?.request
   if (request && !validMultipleChoiceResponse(request, response)) return false
+  if (entry?.acceptResponse && !entry.acceptResponse(response)) return false
   const pending = cleanupPending(response.requestId)
   if (!pending) return false
   if (options.notifyRenderer) {

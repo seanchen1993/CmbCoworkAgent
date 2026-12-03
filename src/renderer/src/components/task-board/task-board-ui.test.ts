@@ -160,7 +160,7 @@ describe("任务看板交互", () => {
     mocks.selectPortal.mockClear()
     mocks.selectContentClass.mockClear()
     const markup = renderToStaticMarkup(createElement(ProjectBotBindingSection, {
-      client, mode: "create", defaultBotId: "", onChange: vi.fn(), variant: "harness-card", portalContainer
+      client, imOptions: { dm: false, group: false }, onImOptionsChange: vi.fn(), mode: "create", defaultBotId: "", onChange: vi.fn(), variant: "harness-card", portalContainer
     }))
     expect(markup).toContain("项目 Bot 配置")
     expect(markup).toContain("rounded-md border border-border bg-muted/30 p-3")

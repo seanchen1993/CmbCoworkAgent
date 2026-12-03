@@ -191,7 +191,7 @@ beforeEach(() => {
   store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "todo", "in_progress")
   owner = store.features.owner(workFeatureOwnerId(work.id))
   incoming = { id: "job", botId: bot.id, threadId: work.threadId, workId: work.id, spaceId: config.spaceId,
-    createdAt: 100, mockSource: groupSource } as BotTask
+    createdAt: 100, mockSource: groupSource, origin: { kind: "work", sourceTaskId: "original-request" } } as BotTask
   child(work.threadId)
   rows.get(work.threadId)!.metadata = JSON.stringify({ botId: bot.id, botWorkId: work.id })
   host = {
@@ -389,6 +389,17 @@ it("reads without a follow and fences native transcript access for a group sourc
     .rejects.toThrow("不可读取桌面会话正文")
   io.access.mockResolvedValueOnce({ valid: false, message: "远程访问已关闭" })
   await expect(runBotFeatureCommand(host, "job", { action: "read", ...feature })).rejects.toThrow("远程访问已关闭")
+  expect(io.page).not.toHaveBeenCalled()
+})
+
+it("keeps raw Feature transcripts private for a Space task started from the project group", async () => {
+  incoming = { ...incoming, mockSource: undefined,
+    origin: { kind: "work", sourceTaskId: "project-group-request", projectGroupRequest: true } }
+  child("native")
+  expect(await runBotFeatureCommand(host, "job", { action: "read", ...feature }))
+    .toMatchObject({ stageName: "设计" })
+  await expect(runBotFeatureCommand(host, "job", { action: "read", ...feature, threadId: "native" }))
+    .rejects.toThrow("不可读取桌面会话正文")
   expect(io.page).not.toHaveBeenCalled()
 })
 

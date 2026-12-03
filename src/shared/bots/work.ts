@@ -125,12 +125,28 @@ export interface BotWorkBoardProjection {
   readonly nextWakeupAt?: number | null
   readonly nextWakeupMode?: BotTaskWakeup["mode"] | null
 }
+export interface BotSpaceImChannel {
+  spaceId: string
+  botId: string
+  channelType: "group" | "dm"
+  bindingId: string | null
+  externalBindingId?: string
+  conversationKey: string | null
+  syncEnabled: boolean
+  label: string | null
+  state?: "pending" | "active" | "revoked" | "expired"
+  connected?: boolean
+  createdAt: number
+  updatedAt: number
+}
+
 export type BotProjectConfig = {
   spaceId: string
   projectId: string
   defaultBotId: string
   mainThreadId: string | null
   hasTaskHistory: boolean
+  imChannels?: BotSpaceImChannel[]
   createdAt: number
   updatedAt: number
 }
@@ -293,6 +309,8 @@ export interface BotProjectConfigClient {
   set(projectId: string, botId: string): Promise<BotProjectConfig>
   clear(projectId: string): Promise<void>
   ensureMainThread(projectId: string): Promise<BotProjectConfig>
+  setSpaceImDmSync(projectId: string, enabled: boolean): Promise<BotProjectConfig>
+  unbindSpaceImGroup(projectId: string): Promise<BotProjectConfig>
 }
 export interface SaveBotWorkWakeupInput extends Omit<BotScheduleInput, "name" | "message"> {
   workId: string

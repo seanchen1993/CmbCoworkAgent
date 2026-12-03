@@ -1,0 +1,146 @@
+import { createElement, type PropsWithChildren } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { afterEach, expect, it, vi } from "vitest"
+import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
+import type { BotProjectConfig, BotSpaceImChannel } from "../../../../shared/bots/work"
+import { BotImChannelDialog } from "../bots/BotImChannelDialog"
+import { BotProjectConversationRows } from "../bots/BotProjectConversationRows"
+import { DEFAULT_BOT_VIEW, useBotViewStore } from "../bots/view-store"
+import { ProjectDetailTabs } from "../harness-board/ProjectDetailTabs"
+import { BotsHubView } from "./BotsHubView"
+import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
+import { prepareCreatedProjectIm } from "./ProjectImBindingDialogs"
+import { TaskDetailDrawer } from "./TaskDetailDrawer"
+import { boardWork } from "./board-test-fixture"
+
+const data = vi.hoisted(() => ({
+  value: undefined as BotProjectConfig | undefined,
+  personalIm: [] as Array<{ botId: string; connected: boolean }>,
+  embedded: vi.fn()
+}))
+vi.mock("../bots/use-bots", () => ({
+  useBots: () => ({ snapshot: { bots: [{ id: "bot-a", name: "项目助手", color: "#123456" }], personalIm: data.personalIm } }),
+  useLocalBotsUnread: () => false
+}))
+vi.mock("../bots/view-store", async original => {
+  const actual = await original<typeof import("../bots/view-store")>()
+  const useBotViewStore = Object.assign(
+    <T,>(select: (state: ReturnType<typeof actual.useBotViewStore.getState>) => T) =>
+      select(actual.useBotViewStore.getState()),
+    actual.useBotViewStore
+  )
+  return { ...actual, useBotViewStore }
+})
+vi.mock("../bots/BoardBotConversation", () => ({
+  BoardBotConversation: (props: unknown) => {
+    data.embedded(props)
+    return createElement("div", null, "项目对话内容")
+  }
+}))
+vi.mock("@radix-ui/react-dialog", async original => ({
+  ...await original<typeof import("@radix-ui/react-dialog")>(),
+  Portal: ({ children }: PropsWithChildren) => children
+}))
+vi.mock("./use-task-board", async original => ({
+  ...await original<typeof import("./use-task-board")>(),
+  useProjectBotConfig: () => ({ value: data.value, refresh: vi.fn() }),
+  useBoardSidebar: () => ({ value: { projects: [{ projectId: "project-a", name: "审批项目", activeCount: 0 }], historyProjects: [],
+    totals: { active: 0, running: 0, attention: 0, unassigned: 0 } } }),
+  useHistoryProjectCount: () => undefined
+}))
+
+const bot = { id: "bot-a", name: "项目助手", color: "#123456" } as BotDefinition
+const config: BotProjectConfig = { projectId: "project-a", spaceId: "space-a", defaultBotId: "bot-a",
+  mainThreadId: "bot-space-a", hasTaskHistory: false, createdAt: 1, updatedAt: 1 }
+const group: BotSpaceImChannel = { spaceId: config.spaceId, botId: bot.id, channelType: "group",
+  bindingId: "local-group", externalBindingId: "group", label: "审批群", conversationKey: "group", state: "active",
+  connected: true, syncEnabled: true, createdAt: 1, updatedAt: 1 }
+const setSpaceImDmSync = vi.fn(async () => config)
+const client = { hostId: "local", im: {}, board: {}, projectConfig: { setSpaceImDmSync },
+  snapshot: async () => ({ personalIm: data.personalIm }) } as unknown as BotClient
+const noop = () => {}
+
+afterEach(() => {
+  data.value = undefined
+  data.personalIm = []
+  data.embedded.mockClear()
+  setSpaceImDmSync.mockClear()
+  useBotViewStore.setState({ hosts: {} })
+})
+
+it("UX-① shows a separate project sidebar row with group, preview and unread state", () => {
+  const markup = renderToStaticMarkup(createElement(BotProjectConversationRows, {
+    conversations: [{ ...config, botId: bot.id, projectName: "审批项目", threadId: "bot-space-a",
+      groupLabel: "审批群", activity: { kind: "project", id: "bot-space-a", updatedAt: 100, version: 1,
+        preview: "审批结果", unread: true }, unread: true }],
+    selectedProjectId: config.projectId, onSelect: noop
+  }))
+  for (const label of ["项目 · 审批项目", "已绑定招乎群", "审批结果", "未读动态", 'data-selected="true"'])
+    expect(markup).toContain(label)
+})
+
+it("UX-② mounts project chat in both tab surfaces and preserves the return tab", () => {
+  const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: config.projectId, boardProjectTab: "chat" as const }
+  useBotViewStore.getState().update(client.hostId, view)
+  const hub = renderToStaticMarkup(createElement(BotsHubView, { client, onOpenWorkbench: noop, onReturnToHarness: noop }))
+  for (const label of ["概览", "任务", "对话", "项目对话内容"]) expect(hub).toContain(label)
+  const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
+    client, projectId: config.projectId, projectName: "审批项目", featureCount: 1, onOpenWork: noop, onBindBot: noop,
+    initialBoard: { kind: "harness", projectId: config.projectId, tab: "chat",
+      preferences: { search: "", hideChatOrigin: false, selectedWorkId: null } }, children: null
+  }))
+  for (const label of ["特性列表", "任务看板", "对话", "项目对话内容"]) expect(tabs).toContain(label)
+  expect(data.embedded).toHaveBeenCalledTimes(2)
+  expect(data.embedded).toHaveBeenLastCalledWith(expect.objectContaining({
+    embedded: true, destination: { kind: "project", projectId: config.projectId }
+  }))
+})
+
+it("UX shows the project binding choices and uses the existing dialog for a project group", () => {
+  data.value = { ...config, imChannels: [group] }
+  const edit = renderToStaticMarkup(createElement(ProjectBotBindingSection, {
+    mode: "edit", client, projectId: config.projectId, projectName: "审批项目"
+  }))
+  for (const label of ["项目专属招乎群", "审批群 · 在线", "换绑", "解绑", "本人私聊同步"]) expect(edit).toContain(label)
+  const create = renderToStaticMarkup(createElement(ProjectBotBindingSection, {
+    mode: "create", client, defaultBotId: bot.id, onChange: noop, onImOptionsChange: noop,
+    imOptions: { dm: true, group: true }
+  }))
+  expect(create).toContain("开启本人招乎私聊同步")
+  expect(create).toContain("创建后绑定项目专属招乎群")
+  const dialog = renderToStaticMarkup(createElement(BotImChannelDialog, { client, bot, onClose: noop, onOpenWork: noop,
+    spaceProject: { projectId: config.projectId, projectName: "审批项目", spaceId: config.spaceId } }))
+  expect(dialog).toContain("为项目「审批项目」接入招乎群")
+  expect(dialog).toContain("群消息将直连本项目主对话")
+  expect(dialog).toContain('aria-label="刷新"')
+  expect(dialog).not.toContain("接入位置")
+  expect(dialog).not.toContain("将群接到当前 Bot 对话")
+  const dmDialog = renderToStaticMarkup(createElement(BotImChannelDialog, { client, bot, onClose: noop, onOpenWork: noop,
+    spaceProject: { projectId: config.projectId, projectName: "审批项目", spaceId: config.spaceId, initialKind: "dm" } }))
+  expect(dmDialog).toContain("为「项目助手」接入本人招乎私聊")
+  expect(dmDialog).toContain("开启本人私聊同步")
+  expect(dmDialog).not.toContain("接入位置")
+})
+
+it("UX shows the work sync switch only for a configured project channel", () => {
+  const drawer = (projectId: string | null, status: BotBoardWorkItemStatus = "todo") =>
+    renderToStaticMarkup(createElement(TaskDetailDrawer, { client, work: boardWork({ projectId, boardStatus: status }),
+      onClose: noop, onChanged: noop, onOpenWorkThread: noop }))
+  expect(drawer(config.projectId)).not.toContain("同步进展到招乎")
+  data.value = { ...config, imChannels: [group] }
+  expect(drawer(null)).not.toContain("同步进展到招乎")
+  expect(drawer(config.projectId)).toMatch(/同步进展到招乎<button[^>]+role="switch"[^>]+aria-checked="true"/)
+  expect(drawer(config.projectId, "done")).toMatch(/同步进展到招乎<button[^>]+disabled=""/)
+})
+
+it("UX saves an existing DM subscription directly and opens the remaining binding dialogs in order", async () => {
+  expect(await prepareCreatedProjectIm(client, config, "审批项目", { dm: true, group: true }))
+    .toEqual({ config, projectName: "审批项目", kinds: ["dm", "group"] })
+  expect(setSpaceImDmSync).not.toHaveBeenCalled()
+  data.personalIm = [{ botId: bot.id, connected: false }]
+  expect(await prepareCreatedProjectIm(client, config, "审批项目", { dm: true, group: true }))
+    .toEqual({ config, projectName: "审批项目", kinds: ["group"] })
+  expect(setSpaceImDmSync).toHaveBeenCalledExactlyOnceWith(config.projectId, true)
+})
+
+type BotBoardWorkItemStatus = ReturnType<typeof boardWork>["boardStatus"]

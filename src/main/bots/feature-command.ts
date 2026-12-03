@@ -1,4 +1,4 @@
-import { BotError, botTaskAudience } from "../../shared/bots/contracts"
+import { BotError, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { steerFeatureTurn } from "./feature-steering"
 import { randomUUID } from "node:crypto"
 import { withCurrentHarnessFeature } from "../harness-board/feature-catalog-lifecycle"
@@ -52,8 +52,8 @@ export async function runBotFeatureCommand(
   const task = authorize()
   const store = host.featureStore
   const scope = { botId: task.botId, audience: botTaskAudience(task) }
-  const catalog = task.mockSource || task.threadContext?.groupScopeId ? imFeatureBindingService : desktopFeatureCatalog
-  const isGroup = Boolean((task.mockSource && !task.mockSource.personal) || task.threadContext?.groupScopeId)
+  const isGroup = isSpaceGroupRequest(task) || Boolean((task.mockSource && !task.mockSource.personal) || task.threadContext?.groupScopeId)
+  const catalog = task.mockSource || isGroup ? imFeatureBindingService : desktopFeatureCatalog
   const readDetail = async (projectId: string, slug: string, workId?: string) => {
     const detail = await readFeatureSnapshotFull(host, projectId, slug, workId)
     authorize()

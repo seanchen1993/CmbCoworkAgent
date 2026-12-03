@@ -237,6 +237,8 @@ export interface AgentRunExecutionContext {
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */
   persistedUserInputProjections?: (messageIds: readonly string[]) => ReadonlyMap<string, string | null>
+  projectHistoryOwner?: string
+  projectGroupHistory?: CreateAgentRuntimeOptions["projectGroupHistory"]
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.
    * Undefined ends that opportunity; tools, compaction and leaf models do not expose it. */
   onModelRequestState?: (interrupt: (() => boolean) | undefined) => void

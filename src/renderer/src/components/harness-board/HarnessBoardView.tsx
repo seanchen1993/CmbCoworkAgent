@@ -1,5 +1,7 @@
 import { featureBoardTaskEntry, ProjectDetailTabs } from "./ProjectDetailTabs"
 import { ProjectBotBindingSection } from "../task-board/ProjectBotBindingSection"
+import { CreatedProjectImDialogs, EMPTY_PROJECT_IM_OPTIONS, prepareCreatedProjectIm,
+  type ProjectImBindingFlow } from "../task-board/ProjectImBindingDialogs"
 import type { HarnessBoardEntry, HarnessBoardReturn } from "../bots/view-store"
 import type { OpenWorkThread } from "../task-board/board-actions"
 import { botErrorMessage } from "@/lib/bot-error-message"
@@ -2619,6 +2621,8 @@ function ProjectFormDialog({
   form,
   defaultBotId,
   onBotChange,
+  imOptions,
+  onImOptionsChange,
   registry,
   knowledgeBases,
   installingPluginNames,
@@ -2638,6 +2642,8 @@ function ProjectFormDialog({
   workspaceError: string | null
   form: ProjectCreateForm
   defaultBotId: string
+  imOptions: typeof EMPTY_PROJECT_IM_OPTIONS
+  onImOptionsChange(options: typeof EMPTY_PROJECT_IM_OPTIONS): void
   onBotChange: (botId: string) => void
   registry: ProjectModeAdapterItem[]
   knowledgeBases: KnowledgeBaseListResult | null
@@ -2839,6 +2845,7 @@ function ProjectFormDialog({
 
             {open && <ProjectBotBindingSection client={window.api.bots} mode="create"
               defaultBotId={defaultBotId} onChange={onBotChange} disabled={creating}
+              imOptions={imOptions} onImOptionsChange={onImOptionsChange}
               portalContainer={dialogPortalContainer} variant="harness-card" />}
 
             {error && (
@@ -3075,7 +3082,7 @@ function ProjectEditDialog({
             </section>
 
             {project && <ProjectBotBindingSection key={project.projectId} client={window.api.bots}
-              mode="edit" projectId={project.projectId} disabled={saving}
+              mode="edit" projectId={project.projectId} projectName={project.name} disabled={saving}
               portalContainer={dialogPortalContainer} variant="harness-card" />}
 
             {error && (
@@ -5653,8 +5660,7 @@ function ProjectDetailPage({
   onOpenLeanTokenSettings,
   onOpenFeature,
   initialBoard,
-  onOpenBoardWork,
-  onOpenProjectChat
+  onOpenBoardWork
 }: {
   project: HarnessProjectListItem
   detail?: HarnessProjectDetailViewModel
@@ -5683,7 +5689,6 @@ function ProjectDetailPage({
   onOpenFeature: (projectId: string, slug: string) => void
   initialBoard?: HarnessBoardReturn
   onOpenBoardWork: (work: Parameters<OpenWorkThread>[0], target: HarnessBoardReturn, destination: Parameters<OpenWorkThread>[1]) => void
-  onOpenProjectChat: (projectId: string, target: HarnessBoardReturn) => void
 }): React.JSX.Element {
   const managedScheduleIndex = useManagedRunScheduleIndex(managedScheduleRefreshRevision)
   const runs = detail?.runs ?? []
@@ -5887,8 +5892,8 @@ function ProjectDetailPage({
               <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row  mb-1">
                 <div className="flex min-h-0 min-w-0 flex-1 flex-col ">
                   <ProjectDetailTabs key={project.projectId} client={window.api.bots}
-                    projectId={project.projectId} featureCount={runs.length} initialBoard={initialBoard}
-                    onOpenWork={onOpenBoardWork} onOpenProjectChat={onOpenProjectChat}
+                    projectId={project.projectId} projectName={project.name} featureCount={runs.length} initialBoard={initialBoard}
+                    onOpenWork={onOpenBoardWork}
                     onBindBot={() => onEditProject(project)}>
                     {openBoard => loading || !detail ? (
                       <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-dashed border-border/80 text-sm text-muted-foreground">
@@ -8184,7 +8189,6 @@ interface HarnessBoardViewProps {
   initialBoardEntry?: HarnessBoardEntry
   onBoardEntryHandled?: () => void
   onOpenBoardWork?: Parameters<typeof ProjectDetailPage>[0]["onOpenBoardWork"]
-  onOpenProjectChat?: Parameters<typeof ProjectDetailPage>[0]["onOpenProjectChat"]
 }
 
 /** All Board route changes share search ownership, including settings and direct links. */
@@ -8201,8 +8205,7 @@ export function HarnessBoardView({
   onActiveSessionThreadChange,
   initialBoardEntry,
   onBoardEntryHandled,
-  onOpenBoardWork = () => {},
-  onOpenProjectChat = () => {}
+  onOpenBoardWork = () => {}
 }: HarnessBoardViewProps = {}): React.JSX.Element {
   const [boardEntry] = useState(initialBoardEntry)
   const initialBoard = boardEntry?.kind === "harness" ? boardEntry : undefined
@@ -8262,6 +8265,8 @@ export function HarnessBoardView({
   const [dialogOpen, setDialogOpen] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createProjectBotId, setCreateProjectBotId] = useState("")
+  const [createProjectIm, setCreateProjectIm] = useState(EMPTY_PROJECT_IM_OPTIONS)
+  const [projectImFlow, setProjectImFlow] = useState<ProjectImBindingFlow>()
   const [form, setForm] = useState<ProjectCreateForm>(() => createEmptyProjectForm())
   const [formError, setFormError] = useState<string | null>(null)
   const [workspaceValidating, setWorkspaceValidating] = useState(false)
@@ -9636,6 +9641,7 @@ export function HarnessBoardView({
 
   const resetCreateForm = useCallback(() => {
     setCreateProjectBotId("")
+    setCreateProjectIm(EMPTY_PROJECT_IM_OPTIONS)
     setForm(createEmptyProjectForm())
     setFormError(null)
     setWorkspaceError(null)
@@ -9643,6 +9649,7 @@ export function HarnessBoardView({
 
   const openCreateDialog = useCallback(() => {
     setCreateProjectBotId("")
+    setCreateProjectIm(EMPTY_PROJECT_IM_OPTIONS)
     setForm(createEmptyProjectForm())
     setFormError(null)
     setWorkspaceError(null)
@@ -9733,7 +9740,17 @@ export function HarnessBoardView({
       const created = await window.api.harnessBoard.createProject(form)
       if (createProjectBotId && window.api.bots.projectConfig) {
         try {
-          await window.api.bots.projectConfig.set(created.projectId, createProjectBotId)
+          const config = await window.api.bots.projectConfig.set(created.projectId, createProjectBotId)
+          if (createProjectIm.dm || createProjectIm.group) {
+            try {
+              const flow = await prepareCreatedProjectIm(window.api.bots, config, created.name, createProjectIm)
+              if (flow.kinds.length) setProjectImFlow(flow)
+            } catch (cause) {
+              toast.error(`项目已创建。配置招乎私聊同步失败：${botErrorMessage(cause)}`)
+              if (createProjectIm.group)
+                setProjectImFlow({ config, projectName: created.name, kinds: ["group"] })
+            }
+          }
         } catch (cause) {
           toast.error(`项目已创建。绑定负责 Bot 失败：${botErrorMessage(cause)}`)
         }
@@ -11797,7 +11814,6 @@ export function HarnessBoardView({
           onOpenFeature={openFeatureDetail}
           initialBoard={featureBoardEntry?.projectId === selectedProject.projectId ? featureBoardEntry : initialBoard}
           onOpenBoardWork={onOpenBoardWork}
-          onOpenProjectChat={onOpenProjectChat}
         />
         <FeatureCreateDialog
           mode={featureDialogMode}
@@ -12174,6 +12190,8 @@ export function HarnessBoardView({
         form={form}
         defaultBotId={createProjectBotId}
         onBotChange={setCreateProjectBotId}
+        imOptions={createProjectIm}
+        onImOptionsChange={setCreateProjectIm}
         registry={projectDialogAdapterRegistry}
         knowledgeBases={knowledgeBaseResult}
         installingPluginNames={updatingPluginNames}
@@ -12187,6 +12205,8 @@ export function HarnessBoardView({
         onUseDefaultWorkspace={handleUseDefaultWorkspace}
         onSubmit={() => void handleSubmit()}
       />
+      {projectImFlow && <CreatedProjectImDialogs client={window.api.bots} flow={projectImFlow}
+        onClose={() => setProjectImFlow(undefined)} />}
       <ProjectEditDialog
         project={editingProject}
         saving={savingEdit}

@@ -4,6 +4,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { MessageSquare, Pencil, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Switch } from "@/components/ui/switch"
 import { Dialog, DialogDescription, DialogOverlay, DialogPortal, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { MarkdownPreview } from "@/components/ui/MarkdownPreview/MarkdownPreview"
@@ -16,7 +17,7 @@ import { botWorkBrowserScope, type BotBoardWorkItem } from "../../../../shared/b
 import { BotBrowserHelpCard } from "../bots/BotBrowserHelpCard"
 import { BOARD_LABELS, ORIGIN_LABELS, formatBoardTime, hasUnfinishedBoardExecution, projectBoardCard } from "./board-format"
 import { answerBoardQuestion, boardOperation, openBoardExecution, readBoardQuestion, type OpenWorkThread } from "./board-actions"
-import { useBoardRead } from "./use-task-board"
+import { useBoardRead, useProjectBotConfig } from "./use-task-board"
 import { TaskProgressComments } from "./TaskProgressComments"
 import { TaskFeatureSection } from "./TaskFeatureSection"
 import { TaskWakeupSection } from "./TaskWakeupSection"
@@ -59,6 +60,9 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged, onOpenBoardWor
   const [questionSendError, setQuestionSendError] = useState<{ requestId: string; message: string }>()
   const board = client.board
   const status = work.boardStatus
+  const { value: projectConfig } = useProjectBotConfig(client, work.projectId ?? undefined)
+  const spaceImConfigured = Boolean(work.projectId && projectConfig?.imChannels?.some(
+    channel => channel.syncEnabled && channel.state === "active"))
   const blocked = status === "blocked" ? work.blockedInfo : null
   const waitingForQuestion = blocked?.kind === "user_input"
   const blockedRequestId = waitingForQuestion ? blocked.requestId : undefined
@@ -237,6 +241,11 @@ function TaskDetails({ client, work, onOpenWorkThread, onChanged, onOpenBoardWor
             </div>
           </form>
         ) : <p className="whitespace-pre-wrap break-words text-sm">{work.goal}</p>}
+        {board && spaceImConfigured && <label className="flex items-center justify-between gap-2 text-sm">
+          同步进展到招乎
+          <Switch checked={work.syncToGroup} disabled={busy || status === "done" || status === "cancelled"}
+            onCheckedChange={syncToGroup => void run(() => board.updateMeta({ ...boardOperation(work), meta: { syncToGroup } }))} />
+        </label>}
       </section>
       {board && work.projectId && work.featureSlug && <TaskFeatureSection client={client} work={work} />}
       {board && <TaskWakeupSection client={client} work={work} onChanged={onChanged} disabled={busy || answering} />}

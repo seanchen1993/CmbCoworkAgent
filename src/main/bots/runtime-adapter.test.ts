@@ -403,7 +403,8 @@ function port(
   imGateway?: LocalBotHost["imGateway"],
   promptGoal: () => string | undefined = () => linked?.goal,
   projectConfigForThread?: LocalBotHost["projectConfigForThread"],
-  projectKnowledgeIds?: LocalBotHost["projectKnowledgeIds"]
+  projectKnowledgeIds?: LocalBotHost["projectKnowledgeIds"],
+  spaceImTargets?: LocalBotHost["spaceImTargets"]
 ) {
   return createLocalBotRunPort(
     { editVersion: () => 7, forPrompt: fixture.memorySnapshot } as unknown as BotMemoryService,
@@ -413,6 +414,7 @@ function port(
         projectConfigForThread,
         imChannel: { openingReply: fixture.imOpening },
         projectKnowledgeIds,
+        spaceImTargets,
         browserHelpNotice: fixture.browserHelpNotice,
         getBot: fixture.getBot,
         getGroupReference: fixture.groupReference,
@@ -1609,6 +1611,50 @@ describe("Bot Runtime integration", () => {
       disconnect()
     }
   })
+
+  it.each(["group", "dm", "disabled", "unconfigured"] as const)(
+    "C02/C03 selects only the current project binding for interactive input (%s)", async mode => {
+      const personalBinding = vi.fn()
+      const disconnect = botInteractionRoutes.setTransport(() => true)
+      const work = {
+        id: "space-work", botId: bot.id, threadId: "bot-work-alpha", parentThreadId: "bot-space-01abcd",
+        audienceKey: "space:alpha-space", projectId: "alpha", spaceId: "alpha-space", state: "active", title: "Alpha work",
+        syncToGroup: mode !== "disabled",
+        workspace: { kind: "project", projectId: "alpha", projectName: "审批项目甲", path: metadata().workspacePath }
+      } as BotWorkItem
+      const group = { id: "group-binding", realm: "realm", principal: "owner",
+        binding: { id: "group-wire", kind: "group", state: "active", version: 1, conversationKey: "group" } }
+      const dm = { id: "dm-binding", realm: "realm", principal: "owner",
+        binding: { id: "dm-wire", kind: "dm", state: "active", version: 1, conversationKey: "direct" } }
+      let grants = (mode === "group" || mode === "disabled" ? [group, dm] : mode === "dm" ? [dm] : []) as
+        ReturnType<LocalBotHost["spaceImTargets"]>
+      const spaceImTargets = vi.fn(() => grants)
+      fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botSpaceId: work.spaceId,
+        botWorkId: work.id, botAudienceKey: work.audienceKey }) })
+      const run = { ...task, threadId: work.threadId, workId: work.id, spaceId: work.spaceId }
+      const lease = port(work, undefined, {
+        personalBinding, binding: (id: string) => grants.find(grant => grant.id === id)
+      } as unknown as LocalBotHost["imGateway"], undefined, undefined, () => [], spaceImTargets).acquire(bot, run, work)!
+      try {
+        await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+        expect(personalBinding).not.toHaveBeenCalled()
+        const route = botInteractionRoutes.get(work.threadId)
+        if (mode === "dm" || mode === "group") {
+          expect(spaceImTargets).toHaveBeenCalledWith(work.spaceId, bot.id)
+          const grant = grants[0]
+          expect(route).toMatchObject({ kind: mode, workId: work.id, durableBindingId: grant.id,
+            prefix: mode === "dm" ? "【[审批项目甲] Alpha work】" : "【Alpha work】" })
+          grants = []
+          expect(botInteractionRoutes.get(work.threadId)).toBeNull()
+        } else {
+          expect(route).toBeNull()
+        }
+      } finally {
+        lease.release()
+        disconnect()
+      }
+    }
+  )
 
   it("T03 appends task wakeup metadata only to the user message and keeps the schedule prefix stable", async () => {
     const scheduledAt = "2026-12-02T01:00:00.000Z"
