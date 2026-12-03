@@ -20,7 +20,6 @@ import {
   type RemoteResetTarget
 } from "./RemoteRequirementList"
 import { RequirementListLoading } from "./RequirementListLoading"
-import type { RequirementSourceFilter } from "./RequirementHistoryList"
 import { RequirementSpaceDetailView } from "./RequirementSpaceDetailView"
 import { SystemSelectionDialog } from "./SystemSelectionDialog"
 import { RequirementWorkDirDialog } from "./RequirementWorkDirPicker"
@@ -232,11 +231,9 @@ function fromRequirementSpaceItem(
 }
 
 export function RequirementEntryView({
-  onListVisibilityChange,
-  onSourceFilterChange
+  onListVisibilityChange
 }: {
   onListVisibilityChange?: (visible: boolean) => void
-  onSourceFilterChange?: (filter: RequirementSourceFilter) => void
 }): React.JSX.Element {
   const [screen, setScreen] = useState<EntryScreen>("history")
   const [selectedRequirement, setSelectedRequirement] = useState<RequirementRecord | null>(null)
@@ -255,10 +252,11 @@ export function RequirementEntryView({
   const remotePage = remoteListSelection.page
   const activeRemoteFeatureId = remoteListSelection.featureId
   const [requirementSpacePageSize, setRequirementSpacePageSize] = useState(remoteListSelection.pageSize)
-  const [sourceFilter, setSourceFilter] = useState<RequirementSourceFilter>("local")
+  const sourceFilter = useRequirementStore((state) => state.listSourceFilter)
+  const setSourceFilter = useRequirementStore((state) => state.setListSourceFilter)
   useEffect(() => {
-    onSourceFilterChange?.(sourceFilter)
-  }, [onSourceFilterChange, sourceFilter])
+    setSourceFilter("local")
+  }, [setSourceFilter])
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenDraft, setTokenDraft] = useState("")
   const [tokenSaving, setTokenSaving] = useState(false)

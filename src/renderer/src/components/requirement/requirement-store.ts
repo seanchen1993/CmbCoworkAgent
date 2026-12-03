@@ -1,6 +1,7 @@
 import { create } from "zustand"
 import type { DesignSystemInfo } from "../design/types"
 import { getRequirementSettings, updateRequirementSettings } from "@/lib/requirement-product-store"
+import type { RequirementSourceFilter } from "./requirement-history-filter"
 
 export const ALL_REQUIREMENT_SYSTEMS_VALUE = "all"
 
@@ -54,9 +55,11 @@ type RequirementStore = {
   selectedSystemId: string | null
   /** Requirement-list filter. Deliberately independent from creation history. */
   listSystemFilterId: string | null
+  listSourceFilter: RequirementSourceFilter
   setSystemList: (systems: DesignSystemInfo[]) => void
   setSelectedSystemId: (systemId: string | null) => void
   setListSystemFilterId: (systemId: string | null) => void
+  setListSourceFilter: (filter: RequirementSourceFilter) => void
   setRequirementSystemOptions: (systems: Array<{ id: string; name: string }>) => void
   addCustomSystem: (name: string) => RequirementSystemInfo
 }
@@ -67,6 +70,7 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
   systemsLoaded: false,
   selectedSystemId: readLastSelectedSystemId(),
   listSystemFilterId: null,
+  listSourceFilter: "local",
   setSystemList: (systems) => {
     set((state) => {
       const systemList = mergeCustomSystems(
@@ -92,6 +96,9 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
       const listSystemFilterId = systemId?.trim() || null
       return listSystemFilterId === state.listSystemFilterId ? state : { listSystemFilterId }
     })
+  },
+  setListSourceFilter: (filter) => {
+    set((state) => (filter === state.listSourceFilter ? state : { listSourceFilter: filter }))
   },
   setRequirementSystemOptions: (requirementSystemOptions) => {
     set((state) => {

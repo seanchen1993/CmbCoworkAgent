@@ -14,14 +14,13 @@ const REQUIREMENT_GUIDE_URL = import.meta.env.VITE_REQUIREMENT_GUIDE_URL?.trim()
 
 export function ProductModeNavigation({
   activeTab,
-  showSystemSelect,
   onTabChange
 }: {
   activeTab: "requirements" | "design"
-  showSystemSelect: boolean
   onTabChange: (tab: "requirements" | "design") => void
 }): React.JSX.Element {
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
+  const showSystemSelect = useRequirementStore((state) => state.listSourceFilter === "local")
   const requirementSystemOptions = useRequirementStore((state) => state.requirementSystemOptions)
   const setListSystemFilterId = useRequirementStore((state) => state.setListSystemFilterId)
   const [systemSelectOpen, setSystemSelectOpen] = useState(false)
