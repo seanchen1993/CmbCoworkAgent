@@ -64,7 +64,15 @@ export function getStorageControlDir(): string {
 }
 
 export function getDefaultStorageRoot(): string {
-  return join(homedir(), ".cmbcoworkagent")
+  let home = homedir()
+  if (process.platform === "win32") {
+    // The profile can be exposed under its short name or a directory alias. Use
+    // the same parent spelling before and after enrollment, without following a
+    // replacement link at the data directory itself.
+    try { home = realpathSync.native(home) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error }
+  }
+  return join(home, ".cmbcoworkagent")
 }
 
 export function equalStoragePaths(left: string, right: string): boolean {

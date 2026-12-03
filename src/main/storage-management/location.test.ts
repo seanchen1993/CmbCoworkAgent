@@ -72,6 +72,19 @@ async function prepareTarget() {
 }
 
 describe("Windows storage authority", () => {
+  it.runIf(process.platform === "win32")("retains the same default root when the profile is reached by an alias", async () => {
+    const canonical = join(temp, "canonical user")
+    const alias = join(temp, "profile alias")
+    await mkdir(canonical)
+    await symlink(canonical, alias, "junction")
+    vi.stubEnv("USERPROFILE", alias)
+    vi.stubEnv("HOME", alias)
+    const primary = getDefaultStorageRoot()
+    expect(primary).toBe(join(canonical, ".cmbcoworkagent"))
+    await mkdir(primary)
+    expect(ensureStorageDataset().root).toBe(primary)
+    expect(getStorageLocation().root).toBe(primary)
+  })
   it("protects a retained copy during placement, prepare and recovery of an older journal", async () => {
     const { assertMigrationTargetPlacement, prepareStorageMigration, runPendingStorageMigration } =
       await import("../storage-migration")
