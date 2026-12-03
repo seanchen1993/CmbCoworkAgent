@@ -178,3 +178,29 @@ describe("design-asset protocol", () => {
     expect(gone.status).toBe(410)
   })
 })
+
+it("serves a flat asset-backed entry and variation through a restricted ticket", async () => {
+  const { collectDesignEntryDependencies } = await import("./package-dependencies")
+  const root = makeTempDir()
+  const html = '<html><head></head><body><main id="variation-a"><img src="./assets/user/hero.png"></main><main id="variation-b">B</main></body></html>'
+  fs.mkdirSync(path.join(root, "assets/user"), { recursive: true })
+  fs.mkdirSync(path.join(root, ".host"))
+  fs.writeFileSync(path.join(root, "index.html"), html)
+  fs.writeFileSync(path.join(root, "assets/user/hero.png"), "hero-image-bytes")
+  fs.writeFileSync(path.join(root, "assets/user/unbound.png"), "unbound")
+  fs.writeFileSync(path.join(root, ".host/private.json"), "secret")
+  const registry = new DesignAssetRegistry()
+  const ticket = registry.issue({ ownerId: 1, sessionId: "flat", revision: 1, kind: "canvas", packageRoot: root,
+    entryPath: "index.html", variationId: "a", getEntryHtml: () => html,
+    allowedFiles: collectDesignEntryDependencies(root, "index.html") })
+  const read = (url: string) => handleDesignAssetProtocolRequest(new Request(url), registry)
+  const entry = await (await read(ticket.url)).text()
+  expect(entry).toContain('<style data-design-variation="variation-a">#variation-b{display:none!important;}</style>')
+  expect(entry).toContain("data-design-node=")
+  expect(entry).toContain('src="./assets/user/hero.png"')
+  expect(entry).not.toContain("hero-image-bytes")
+  expect(await (await read(`${ticket.origin}/assets/user/hero.png`)).text()).toBe("hero-image-bytes")
+  expect((await read(`${ticket.origin}/assets/user/unbound.png`)).status).toBe(404)
+  expect((await read(`${ticket.origin}/%2ehost/private.json`)).status).toBe(404)
+  expect(preparePreviewEntryHtml(html, { kind: "canvas", previewInstanceId: "b", revision: 1, variationId: "b" })).toContain("#variation-a{display:none!important;}")
+})

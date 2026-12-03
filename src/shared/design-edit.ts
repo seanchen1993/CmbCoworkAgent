@@ -14,6 +14,8 @@ export interface DesignEditableNode {
   text: DesignEditTextSlot[]
   canDelete: boolean
   canStyle: boolean
+  canInsertImage?: boolean
+  canReplaceImage?: boolean
   reason?: string
   source: "html" | "jsx" | "vue" | "binding"
 }
@@ -24,7 +26,11 @@ export interface DesignEditableDocument {
   nodes: DesignEditableNode[]
 }
 
+export type DesignImagePlacement = "before" | "after" | "inside-end"
+
 export type DesignEditOperation =
+  | { type: "insert_image"; nodeId: string; expectedHash: string; assetId: string; placement: DesignImagePlacement; alt: string }
+  | { type: "replace_image"; nodeId: string; expectedHash: string; assetId: string; alt?: string }
   | { type: "set_text"; nodeId: string; expectedHash: string; textSlotId: string; value: string }
   | { type: "delete_node"; nodeId: string; expectedHash: string }
   | {
@@ -101,6 +107,10 @@ export function parseDesignEditCommand(value: unknown): DesignEditCommand {
       op.value.length <= 8000
     )
       continue
+    if ((op.type === "insert_image" || op.type === "replace_image") && c.operations.length === 1 &&
+      typeof op.assetId === "string" && /^[a-f0-9]{64}$/.test(op.assetId) &&
+      ((typeof op.alt === "string" && op.alt.length <= 1000) || (op.type === "replace_image" && op.alt === undefined)) &&
+      (op.type === "replace_image" || ["before", "after", "inside-end"].includes(op.placement))) continue
     if (op.type === "delete_node") continue
     if (
       op.type === "move_node" &&

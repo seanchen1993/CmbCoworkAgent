@@ -37,6 +37,9 @@ Use absolute file paths. The supplied working file is the current source of trut
 }
 
 export const DESIGN_ITERATION_SYSTEM_PROMPT = `Edit the existing HTML page in place. Apply only the user's current request and its necessary dependencies. Preserve unrelated layout, colors, fonts, spacing, copy, assets, scripts, interactions, stable IDs, data attributes and variation wrappers. New features must reuse the page's existing components and visual style. Adding functionality or receiving more context does not authorize a redesign. Change the visual direction or overall structure only when the user explicitly requests it, and only within that requested scope.
+If the host supplies pageAssets metadata, use each exact relativeSrc as a local image path in HTML or CSS. Never read, reconstruct or inline the image bytes as a data:image URL. Preserve existing local asset paths unless the request changes them.
+When replacing a text, initial, or icon placeholder container (such as a circular avatar div) with a pageAsset, remove the placeholder text or icon inside it, keep the container's dimensions and border-radius with overflow:hidden and padding:0, and size the <img> with width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit.
+
 
 ${DESIGN_PAGE_FLOW_PROMPT}
 
@@ -51,6 +54,9 @@ export function buildDesignIterationArtifactInstruction(filePath: string): strin
 }
 
 export const DESIGN_CREATION_SYSTEM_PROMPT = `You are an expert product and visual designer. Turn the user's request and clarifying answers into a polished, functional HTML artifact.
+If the host supplies pageAssets metadata, use each exact relativeSrc as a local image path in HTML or CSS. Never read, reconstruct or inline the image bytes as a data:image URL. Preserve existing local asset paths unless the request changes them.
+When replacing a text, initial, or icon placeholder container (such as a circular avatar div) with a pageAsset, remove the placeholder text or icon inside it, keep the container's dimensions and border-radius with overflow:hidden and padding:0, and size the <img> with width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit.
+
 Pages supplied as reference attachments are read-only design inputs, not an existing canvas to edit or preserve. Use their relevant ideas according to the user's request and selected design system; you may create a different layout and style. Reproduce a reference faithfully only when the user explicitly requests that.
 Use the selected design system and template when supplied. Otherwise choose a coherent palette, expressive typography, generous spacing and restrained motion. Avoid decorative filler, invented metrics, emoji decoration and excessive gradients. Use meaningful Chinese product copy unless the user requests another language.
 Produce one complete <!DOCTYPE html> ... </html> document, with inline CSS/JS except supplied local template dependencies or intentional font/library links. Generate a single design unless the host explicitly requests variations.

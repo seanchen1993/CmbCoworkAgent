@@ -80,3 +80,29 @@ it("fills known section anchors without extra reads and still detects external c
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it("denies read and edit of a managed raster after PreToolUse rewrites the target", async () => {
+  const { mkdir, realpath } = await import("node:fs/promises")
+  const root = await mkdtemp(join(tmpdir(), "design-guarded-read-"))
+  const draft = join(root, "draft.html")
+  const asset = join(root, "assets/user/hero-abcdef123456.png")
+  const marker = "PRIVATE_RASTER_CONTENT"
+  try {
+    await mkdir(join(root, "assets/user"), { recursive: true })
+    await writeFile(draft, "<main>Editable</main>")
+    await writeFile(asset, marker)
+    const canonicalDraft = await realpath(draft)
+    const validateFileRead = vi.fn((file: string) => file === canonicalDraft ? undefined : "managed image blocked")
+    const sandbox = new LocalSandbox({ rootDir: root, runId: "guarded-design", validateFileRead })
+    expect(await sandbox.read(draft)).toContain("Editable")
+    Reflect.set(sandbox, "runPreToolUseHook", async () => ({ updatedInput: { file_path: asset } }))
+    const read = await sandbox.read(draft)
+    expect(read).toContain("managed image blocked")
+    expect(read).not.toContain(marker)
+    expect(validateFileRead).toHaveBeenCalledWith(await realpath(asset))
+    expect((await sandbox.edit(draft, marker, "changed")).error).toContain("managed image blocked")
+    expect(await readFile(asset, "utf8")).toBe(marker)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

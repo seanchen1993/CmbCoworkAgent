@@ -5215,6 +5215,7 @@ export interface CreateAgentRuntimeOptions {
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   /** Optional domain check on effective write_file/edit_file content before any write. */
+  validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Extra tools appended to the runtime tool list (e.g. a workflow subagent's structured_output). */
   additionalTools?: DynamicStructuredTool[]
@@ -5657,6 +5658,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    validateFileRead: options.validateFileRead,
     validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
     // it (same snapshot, readonly-sandbox downgrade and role limits); standard

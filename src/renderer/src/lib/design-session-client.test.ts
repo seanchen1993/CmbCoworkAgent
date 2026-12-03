@@ -339,3 +339,14 @@ it("merges lightweight UI broadcasts and replies once and reopens when its base 
   await Promise.resolve()
   expect(h.api.open).toHaveBeenCalledTimes(2)
 })
+
+it("serializes page-image chips as IDs and user metadata only", async () => {
+  const { designPageAssetRequest } = await import("../components/design/session-client")
+  const assetId = "a".repeat(64)
+  const asset = { assetId, relativeSrc: "./assets/user/logo-aaaaaaaaaaaa.png", filename: "标志.png", mimeType: "image/png" as const,
+    width: 120, height: 40, bytes: 345, role: "brand-logo" as const, note: "导航栏" }
+  expect(designPageAssetRequest([asset, asset])).toEqual({
+    pageAssetIds: [assetId], pageAssetNotes: { [assetId]: { role: "brand-logo", note: "导航栏" } }
+  })
+  expect(designPageAssetRequest([])).toEqual({})
+})

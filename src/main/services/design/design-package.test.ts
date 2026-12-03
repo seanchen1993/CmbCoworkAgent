@@ -269,3 +269,25 @@ describe("DesignPackageService & lifecycle", () => {
     expect(fs.existsSync(path.join(result.packageRoot, "screens/screen-001.png"))).toBe(true)
   })
 })
+
+it("archives only the flat entry dependency closure for both ZIP writers", async () => {
+  const { collectDesignEntryDependencies } = await import("./package-dependencies")
+  const { createDesignArtifactZip, writeDesignArtifactZipToFile } = await import("./artifact-package")
+  const root = makeTempDir()
+  const entry = path.join(root, "index.html")
+  for (const name of [".host/page-assets/flat.json", "versions/copy.html", "drafts/draft.html", "artifact.json",
+    "assets/user/unbound.png", "assets/user/bound.png", "css/site.css", "index.html"]) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true })
+    fs.writeFileSync(path.join(root, name), name === "css/site.css" ? 'body{background:url(../assets/user/bound.png)}' : name)
+  }
+  const html = '<link rel="stylesheet" href="css/site.css"><script src=".host/page-assets/flat.json"></script><img src="./versions/copy.html"><img src="./drafts/draft.html"><img src="./artifact.json">'
+  const allowed = collectDesignEntryDependencies(root, "index.html", html)
+  const expected = ["assets/user/bound.png", "css/site.css", "index.html"]
+  expect([...allowed].sort()).toEqual(expected)
+  const output = path.join(makeTempDir(), "design.zip")
+  await writeDesignArtifactZipToFile(root, entry, output, html, allowed)
+  for (const zip of [new AdmZip(createDesignArtifactZip(root, entry, html, allowed)), new AdmZip(output)]) {
+    expect(zip.getEntries().filter((item) => !item.isDirectory).map((item) => item.entryName).sort()).toEqual(expected)
+    expect(zip.readAsText("index.html")).toBe(html)
+  }
+})

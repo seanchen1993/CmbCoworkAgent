@@ -149,6 +149,7 @@ async function edit(turn: (typeof turns)[number], before: string, after: string)
   const sandbox = new LocalSandbox({
     rootDir: mocks.root,
     runId: "iteration-test",
+    validateFileRead: turn.options.validateFileRead,
     validateFileWrite: turn.options.validateFileWrite,
     onFileMutation: turn.options.onFileMutation
   })
@@ -624,4 +625,53 @@ describe("existing page generation", () => {
     )
     expect(fs.readFileSync(referenceFile, "utf8")).toBe(reference)
   })
+})
+
+it("sends only host metadata on a text model through patch, fallback and validation repair", async () => {
+  const { importDesignPageAssets } = await import("../services/design/page-assets")
+  const { resolveDesignArtifactLayout } = await import("../services/design/design-package")
+  const { default: sharp } = await import("sharp")
+  const layout = resolveDesignArtifactLayout({ sessionId: "ds_iteration", fallbackRootDir: mocks.root })
+  fs.mkdirSync(layout.artifactDir, { recursive: true })
+  fs.writeFileSync(layout.entryFilePath, baseline)
+  const file = path.join(mocks.root, "品牌图.png")
+  const bytes = await sharp({ create: { width: 4, height: 3, channels: 3, background: "blue" } }).png().toBuffer()
+  fs.writeFileSync(file, bytes)
+  const [asset] = await importDesignPageAssets(layout, [file])
+  const raster = path.resolve(layout.packageRoot, asset.relativeSrc)
+  const wire = captureModelRequests()
+  mocks.patch.mockImplementationOnce(async (options: PatchExecutorOptions) => {
+    expect(options.pageAssets).toEqual([expect.objectContaining({ filename: "品牌图.png", relativeSrc: asset.relativeSrc, role: "brand-logo", bytes: bytes.length })])
+    await options.complete([{ role: "user", content: JSON.stringify(options.pageAssets) }], options.signal)
+    throw new DesignPatchScopeError("需要完整改稿")
+  })
+  mocks.validate.mockResolvedValueOnce({ ok: false, issues: [{ type: "structure", message: "fixture repair" }] })
+  const placement = `<img src="${asset.relativeSrc}" alt="标志">`
+  onTurn = async (turn) => {
+    expect(turn.options.allowedToolNames).toEqual(["read_file", "edit_file"])
+    expect(turn.options.disableMcpTools).toBe(true)
+    expect(turn.options.disableSubagents).toBe(true)
+    expect(turn.options.extraSystemPrompt).toContain(asset.relativeSrc)
+    const sandbox = new LocalSandbox({ rootDir: mocks.root, runId: "page-asset-runtime", validateFileRead: turn.options.validateFileRead })
+    expect(await sandbox.read(raster)).toContain("Access denied")
+    await sendAgentFixture(turn.options, [new HumanMessage(turn.options.extraSystemPrompt + "\n" + turn.message)], false)
+    if (turn.options.threadId.includes("_repair_")) {
+      await edit(turn, '<h1>原页面</h1>', '<h1>已修复页面</h1>')
+    } else {
+      await edit(turn, '<h1>原页面</h1>', `<h1>原页面</h1>${placement}`)
+    }
+  }
+  const events = await run({ kind: "patch", modelId: "text-model", pageAssetIds: [asset.assetId],
+    pageAssetNotes: { [asset.assetId]: { role: "brand-logo" } },
+    patch: { targets: [{ selector: "#export" }], variationId: null, artifactRevision: 0 } }, baseline, { artifactPath: layout.entryFilePath })
+  expect(events).toContainEqual(expect.objectContaining({ type: "done", html: expect.stringContaining(placement),
+    patchResult: expect.objectContaining({ assetBackedPreview: true, fullEdit: true }) }))
+  expect(turns.some(({ options }) => options.threadId.includes("_repair_"))).toBe(true)
+  expect(wire.bodies.length).toBeGreaterThanOrEqual(3)
+  for (const body of wire.bodies) {
+    expect(JSON.stringify(body)).toContain(asset.relativeSrc)
+    expect(JSON.stringify(body)).not.toContain(bytes.toString("base64"))
+    expect(JSON.stringify(body)).not.toContain('"image_url"')
+  }
+  expect(fs.readFileSync(layout.entryFilePath, "utf8")).toBe(baseline)
 })

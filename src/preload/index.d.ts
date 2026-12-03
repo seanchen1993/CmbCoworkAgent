@@ -1,3 +1,4 @@
+import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -18,6 +19,7 @@ import type { DesignSessionApi, DesignSessionSnapshot } from "../shared/managed-
 import type {
   DesignArtifactPackageRef,
   DesignAssetPreviewTicket,
+  DesignPreviewVariationId,
   DesignPackageCommitParams,
   DesignPackageStageResult
 } from "../shared/design-package"
@@ -2447,10 +2449,12 @@ interface CustomAPI {
       warnings?: string[]
       error?: string
     }>
+    importPageAssets: (request: DesignImportPageAssetsRequest) => Promise<DesignImportPageAssetsResult>
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",
-      runId?: string
+      runId?: string,
+      variationId?: DesignPreviewVariationId
     ) => Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket

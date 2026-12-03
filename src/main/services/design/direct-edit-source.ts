@@ -25,6 +25,7 @@ export interface EditSourceTarget {
   start: number
   end: number
   openingEnd: number
+  htmlElement?: Tree.Element
   slots: Array<{ id: string; start: number; end: number; encoding: "html" | "jsx" }>
   deleteValue: string
 }
@@ -258,6 +259,34 @@ export function indexEditableSource(html: string): EditSourceIndex {
           hasRuntime &&
           (mounts.has(designAttr(el, "id") ?? "") ||
             !el.childNodes.some((n) => "tagName" in n || textValue(n).trim()))
+        const staticImageTarget = surface.kind === "html" && !inVueMount && !dynamic && !runtime &&
+          el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+          !el.attrs.some(({ name }) => /^(?:[:@]|v-|on)/i.test(name))
+        const container = /^(?:div|section|article|aside|main|header|footer|nav|figure|figcaption|p|span|a|li|td|th|blockquote|h[1-6])$/
+        const canInsertImage = staticImageTarget && container.test(el.tagName) && Boolean(el.sourceCodeLocation?.endTag)
+        const isReplaceableImg = staticImageTarget && el.tagName === "img" &&
+          (!el.parentNode || !("tagName" in el.parentNode) || el.parentNode.tagName !== "picture") &&
+          !el.attrs.some(({ name }) => name === "srcset")
+        const isReplaceableContainer = (() => {
+          if (!canInsertImage || hasCode || !/^(?:div|span|figure|a)$/.test(el.tagName)) return false
+          const forbiddenTags = /^(?:button|input|textarea|select|option|form|table|thead|tbody|tfoot|tr|td|th|ul|ol|li|nav|header|footer|main|section|article|aside|h[1-6]|a|label|details|dialog|canvas|video|audio)$/
+          const hasProtectedAttr = (node: Tree.Element) =>
+            designAttr(node, "data-design-section") !== undefined ||
+            designAttr(node, "data-design-tweak") !== undefined ||
+            designAttr(node, "data-design-bind") !== undefined
+          if (hasProtectedAttr(el)) return false
+          let nonSvgCount = 0
+          for (const desc of elements(el).slice(1)) {
+            if (hasProtectedAttr(desc) || designAttr(desc, "id") !== undefined ||
+              desc.attrs.some(({ name }) => name.startsWith("on")) || forbiddenTags.test(desc.tagName)) {
+              return false
+            }
+            if (desc.namespaceURI !== "http://www.w3.org/2000/svg" || desc.tagName === "svg") nonSvgCount++
+            if (nonSvgCount > 12) return false
+          }
+          return textValue(el).trim().length <= 80
+        })()
+        const canReplaceImage = isReplaceableImg || isReplaceableContainer
         const info: DesignEditableNode = {
           id: node.id,
           parentId: node.parentId,
@@ -271,6 +300,8 @@ export function indexEditableSource(html: string): EditSourceIndex {
             : slots.map((t) => ({ id: t.id, value: t.value, multiline: el.tagName === "pre" })),
           canDelete: !hasCode && !dynamic && !runtime,
           canStyle: surface.kind === "html" && !runtime,
+          canInsertImage,
+          canReplaceImage,
           reason: dynamic
             ? "重复模板请使用实例数据绑定后编辑"
             : hasCode || runtime
@@ -283,6 +314,7 @@ export function indexEditableSource(html: string): EditSourceIndex {
           start: node.start,
           end: node.end,
           openingEnd: el.sourceCodeLocation!.startTag!.endOffset,
+          htmlElement: el,
           slots,
           deleteValue: ""
         })

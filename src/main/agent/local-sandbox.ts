@@ -148,7 +148,9 @@ import {
 import { prepareLiteralTaskShellWrite } from "./task-commit-shell-write"
 import { extractShellCommandReadPaths, profileShellCommand } from "./shell-command-profile"
 import {
+  openStableFileHandle,
   openStableWritableFileHandle,
+  readStableFileHandleBounded,
   type StableWritableFileHandle
 } from "../services/stable-file-handle"
 import {
@@ -472,6 +474,7 @@ export interface LocalSandboxOptions {
   onTaskCommitEdit?: (file: string, before: Buffer | string | null, after: Buffer | string | null) => void
   taskCommitRepositoryPaths?: () => readonly string[] | undefined
   /** Optional domain check on effective file-tool content before any write. */
+  validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Bash First file telemetry only; never changes execution permissions. */
   shellFileTelemetry?: boolean
@@ -887,6 +890,7 @@ export class LocalSandbox
   private isTaskCommitPath(file: string): boolean {
     return this.taskCommitRepositoryPaths.some(root => LocalSandbox.isPathInsideDir(file, root))
   }
+  private readonly _validateFileRead?: LocalSandboxOptions["validateFileRead"]
   private readonly _validateFileWrite?: (filePath: string, content: string) => string | undefined
   private readonly _shellFileTelemetry: boolean
   private _skillLifecycleRegistry?: SkillLifecycleRegistry
@@ -2228,6 +2232,7 @@ export class LocalSandbox
     this.turnFileObserver = options.turnFileObserver
     this.onTaskCommitEdit = options.onTaskCommitEdit
     this.readTaskCommitRepositories = options.taskCommitRepositoryPaths
+    this._validateFileRead = options.validateFileRead
     this._validateFileWrite = options.validateFileWrite
     this._shellFileTelemetry = options.shellFileTelemetry === true
     this._skillLifecycleRegistry = options.skillLifecycleRegistry
@@ -4271,10 +4276,10 @@ export class LocalSandbox
     }
 
     const protectedContent = Boolean(findProtectedMarketRoot(resolvedPath))
-    if (protectedContent || stat.size < LocalSandbox.READ_FAST_PATH_MAX_SIZE) {
+    if (this._validateFileRead || protectedContent || stat.size < LocalSandbox.READ_FAST_PATH_MAX_SIZE) {
       const { buffer, resolvedPath: fastPathResolved } = await this.readFileBuffer(
         filePath,
-        protectedContent
+        this._validateFileRead ? this._maxFileSizeBytes : protectedContent
           ? Math.ceil((this._maxFileSizeBytes * 4) / 3) + 64
           : LocalSandbox.READ_FAST_PATH_MAX_SIZE
       )
@@ -4378,6 +4383,14 @@ export class LocalSandbox
     }
     if (this.isBlockedBySandbox(effectiveFilePath)) {
       return `Error: Access denied — '${effectiveFilePath}' is restricted by sandbox policy.`
+    }
+    if (this._validateFileRead) {
+      try {
+        const denial = await this.validateCanonicalFileRead(this._resolvePath(effectiveFilePath))
+        if (denial) return `Error: Access denied — ${denial}`
+      } catch (error) {
+        return `Error reading file '${effectiveFilePath}': ${error instanceof Error ? error.message : String(error)}`
+      }
     }
     const rangeError = LocalSandbox.validateReadRange(effectiveOffset, effectiveLimit)
     if (rangeError) {
@@ -4586,12 +4599,32 @@ export class LocalSandbox
     return await this.readResolvedFileBuffer(resolvedPath, filePath, maxBytes)
   }
 
+  private async validateCanonicalFileRead(resolvedPath: string): Promise<string | undefined> {
+    if (!this._validateFileRead) return undefined
+    return this._validateFileRead(await fs.realpath(resolvedPath))
+  }
+
   private async readResolvedFileBuffer(
     resolvedPath: string,
     displayPath: string,
     maxBytes?: number,
     capture = false
   ): Promise<{ buffer: Buffer; resolvedPath: string; identity?: FileIdentity }> {
+    if (this._validateFileRead) {
+      const canonical = await fs.realpath(resolvedPath)
+      const denial = this._validateFileRead(canonical)
+      if (denial) throw new Error(`Access denied — ${denial}`)
+      const opened = await openStableFileHandle(path.dirname(canonical), canonical, { rejectLeafSymlink: true })
+      try {
+        const openedDenial = this._validateFileRead(opened.filePath)
+        if (openedDenial) throw new Error(`Access denied — ${openedDenial}`)
+        if ((await opened.handle.stat()).nlink !== 1) throw new Error("Access denied — linked file")
+        const buffer = await readStableFileHandleBounded(opened, maxBytes ?? this._maxFileSizeBytes)
+        return { buffer, resolvedPath: opened.filePath }
+      } finally {
+        await opened.close()
+      }
+    }
     const assertReadableRegularFile = (stat: { isFile(): boolean; size: number | bigint }): void => {
       if (!stat.isFile()) {
         throw new Error(`File '${displayPath}' not found`)
@@ -5503,10 +5536,9 @@ export class LocalSandbox
       { filePath, oldString, newString, replaceAll },
       preResult?.updatedInput
     )
-    const effectiveFilePath =
-      typeof updatedArgs.filePath === "string" && updatedArgs.filePath
-        ? updatedArgs.filePath
-        : filePath
+    const effectiveFilePath = LocalSandbox.readFilePathFromHookArgs(
+      updatedArgs, preResult?.updatedInput, filePath
+    )
     const effectiveOldString =
       typeof updatedArgs.oldString === "string" ? updatedArgs.oldString : oldString
     const effectiveNewString =
@@ -5590,6 +5622,8 @@ export class LocalSandbox
             }
           }
 
+          const readDenial = await this.validateCanonicalFileRead(resolvedPath)
+          if (readDenial) return { error: `Access denied — ${readDenial}` }
           harnessStage = managedWorkflowScriptEdit
             ? undefined
             : await this.captureHarnessStageForCodeGeneration(effectiveFilePath)

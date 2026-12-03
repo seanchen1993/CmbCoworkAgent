@@ -1,3 +1,4 @@
+import type { ResolvedDesignPageAsset } from "../../../shared/design-assets"
 import { DESIGN_LIGHT_UI_FIELDS, isDesignUiPatch, type DesignUiPatch } from "../../../shared/design-ui-patch"
 import { randomUUID } from "node:crypto"
 import type { DesignAnnotationHistoryEntry } from "../../../renderer/src/components/design/types"
@@ -79,6 +80,7 @@ function defaultLoadDirectEdit(): Promise<DirectEditRuntime> {
 }
 
 export interface DesignRunDependencies {
+  resolvePageAssets?: (snapshot: DesignSessionSnapshot, assetIds: readonly string[]) => Promise<ReadonlyMap<string, ResolvedDesignPageAsset>>
   recoverDraft?: (snapshot: DesignSessionSnapshot) => DesignDraftPreview | null
   validateRequest?: (request: DesignRunRequest) => void
   loadDirectEdit?: () => Promise<DirectEditRuntime>
@@ -377,6 +379,11 @@ export class DesignRunManager {
       const frameId = splitFrameNodeId(command.operations[0].nodeId)?.frameId
       if (command.operations.some((op) => splitFrameNodeId(op.nodeId)?.frameId !== frameId))
         throw new Error("请分别编辑各个嵌入页面")
+      const assetIds = [...new Set(command.operations.flatMap((op) =>
+        op.type === "insert_image" || op.type === "replace_image" ? [op.assetId] : []))]
+      if (assetIds.length && frameId) throw new Error("嵌入页面暂不支持页面图片直接编辑")
+      const resolvedAssets = assetIds.length ? await this.deps.resolvePageAssets?.(before, assetIds) : undefined
+      this.assertEditTargetCurrent(id, before)
       let candidate: DirectEditCandidate
       if (frameId) {
         const frames = this.capturedFrames(before)
@@ -401,7 +408,7 @@ export class DesignRunManager {
           touchedTweaks: []
         }
       } else {
-        candidate = applyDirectEdit(before.state.html, before.state.tweaks ?? null, command)
+        candidate = applyDirectEdit(before.state.html, before.state.tweaks ?? null, command, resolvedAssets)
       }
       // Source/hash/CSS checks validate these gestures, including sibling-only
       // moves of code-free nodes. Avoid loading a hidden page and its network
@@ -413,6 +420,10 @@ export class DesignRunManager {
       this.assertEditTargetCurrent(id, before)
       const next = this.get(id)
       next.state.html = candidate.html
+      if (candidate.pageImages?.length) {
+        next.state.assetBackedPreview = true
+        if (next.state.artifactMetadata) next.state.artifactMetadata.assetBackedPreview = true
+      }
       next.state.tweaks = candidate.tweaks
       next.state.artifactRevision = command.baseRevision + 1
       next.state.appliedPatch = {
@@ -693,15 +704,25 @@ export class DesignRunManager {
     const next = this.get(request.designSessionId)
     next.state.singleVariant = isSingleDesignVariant(next.state, next.meta)
     if (next.activeRunId) throw new Error("当前设计仍在运行，请先停止或等待完成")
-    const recoveredDraft = this.computeRecoveredDraft(next)
+    const hasPageAssets = Boolean(request.pageAssetIds?.length)
+    if (hasPageAssets && (!next.state.html || !next.state.artifactPath)) {
+      throw new Error("先生成或导入页面，再添加页面图片")
+    }
+    if (hasPageAssets && !request.imageData) {
+      request = { ...request, kind: "patch", patch: request.patch ?? {
+        targets: [], artifactRevision: next.state.artifactRevision ?? 0, variationId: next.state.activeVariationId
+      } }
+    }
+    const recoveredDraft = hasPageAssets ? null : this.computeRecoveredDraft(next)
     const previousRequest = this.store.latestRequest(next.id)
     const confirmedAnswers = next.state.questions.flatMap((question) => {
       const value = next.state.answers[question.id]
       if (!value || (Array.isArray(value) && !value.length)) return []
       return [`- ${question.label}：${Array.isArray(value) ? value.join("、") : value}`]
     }).join("\n")
-    const resumeDraft = next.state.draftPreview?.html.trim() ? next.state.draftPreview : recoveredDraft
-    const currentHtml = next.state.variations.find((v) => v.id === next.state.activeVariationId)?.html || next.state.html
+    const resumeDraft = !hasPageAssets && next.state.draftPreview?.html.trim() ? next.state.draftPreview : recoveredDraft
+    const currentHtml = hasPageAssets || next.state.assetBackedPreview ? next.state.html
+      : next.state.variations.find((v) => v.id === next.state.activeVariationId)?.html || next.state.html
     if (resumeDraft) {
       if (!inspectDesignDocument(resumeDraft.html, resumeDraft.sections).valid)
         throw new Error("已保存的草稿结构不完整，无法安全接续，请先检查草稿")
@@ -802,6 +823,7 @@ export class DesignRunManager {
     if (clearComposerOnStart) {
       next.state.inputValue = ""
       next.state.attachedImage = null
+      next.state.attachedPageAssets = []
       next.state.attachedFiles = null
       next.state.codeContext = null
       next.state.selectedSkill = null
@@ -833,7 +855,9 @@ export class DesignRunManager {
               "drawStrokes",
               "drawElementHints",
               "drawNotes",
-              "draftDrawNote"
+              "draftDrawNote",
+              "attachedPageAssets",
+              "inputValue"
             ]
               .filter((k) => k in request.rollback!)
               .map((k) => [k, request.rollback![k as keyof TabState]])
@@ -1122,7 +1146,7 @@ export class DesignRunManager {
                   value
                 })
               }
-              event.tweaks = updated
+              if (!result.fullEdit) event.tweaks = updated
               patchJournal = {
                 id: result.patch.id,
                 action: "apply",
@@ -1140,7 +1164,8 @@ export class DesignRunManager {
                   ])
                 ),
                 afterTweaks: result.tweakUpdates,
-                patch: result.patch
+                patch: result.patch,
+                ...(result.fullEdit ? { direct: { full: true, before: state.tweaks ?? null, after: event.tweaks ?? null, keys: [] } } : {})
               }
             }
             if (
@@ -1190,6 +1215,10 @@ export class DesignRunManager {
             state.generationMetrics = { ...state.generationMetrics, finishedAt: Date.now() }
             state.artifactPath = event.artifactPath ?? state.artifactPath
             state.artifactMetadata = event.metadata ?? state.artifactMetadata
+            if (event.patchResult?.assetBackedPreview) {
+              state.assetBackedPreview = true
+              if (state.artifactMetadata) state.artifactMetadata.assetBackedPreview = true
+            }
             state.variations = [] // DOM-specific preview documents are derived by the view.
             if (!event.patchResult) state.activeVariationId = null
             if (event.patchResult?.patch.mode !== "live") state.reloadKey++
@@ -1315,7 +1344,11 @@ export class DesignRunManager {
         if (currentValues[key] !== expectedValues[key])
           throw new Error("相关参数之后已调整，不能覆盖后续设置")
       }
-      const restored = reconcileTweaks(desiredState?.declaration ?? null, next.state.tweaks)
+      if (journal.direct.full && JSON.stringify(currentValues) !== JSON.stringify(expectedValues)) {
+        throw new Error("页面参数之后已调整，无法撤销或重做完整改稿")
+      }
+      const restored = journal.direct.full ? clone(desiredState) : reconcileTweaks(desiredState?.declaration ?? null, next.state.tweaks)
+      if (restored && journal.direct.full) restored.revision = (next.state.tweaks?.revision ?? restored.revision) + 1
       if (restored)
         for (const key of journal.direct.keys) {
           if (desiredState && Object.hasOwn(desiredState.overrides, key))
@@ -1499,6 +1532,8 @@ export class DesignRunManager {
     next.state = {
       ...next.state,
       ...composerDraft,
+      attachedPageAssets: [],
+      assetBackedPreview: options.artifactMetadata.assetBackedPreview,
       messages,
       apiHistory,
       html: options.html,

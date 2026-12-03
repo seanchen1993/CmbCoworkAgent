@@ -1,3 +1,4 @@
+import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import type { FileAttachment as BaseFileAttachment } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
 import type { DesignDraftPreview, DesignGenerationMetrics } from "../../../../shared/design-progressive"
@@ -136,6 +137,7 @@ export interface AnchoredDrawPoint {
 }
 
 export interface CommentItem {
+  pageAssets?: DesignPageAssetRef[]
   id: string
   pageX: number
   pageY: number
@@ -280,6 +282,7 @@ export interface DirectionCard {
 }
 
 export interface DesignArtifactMetadata {
+  assetBackedPreview?: boolean
   templatePackage?: DesignTemplateReference
   artifactPackage?: DesignArtifactPackageRef | null
   tweaks?: DesignTweaksState | null
@@ -345,6 +348,7 @@ export interface DesignApprovalRequest {
 }
 
 export interface TabState {
+  assetBackedPreview?: boolean
   singleVariant?: boolean
   creationSelection?: DesignCreationSelection | null
   artifactRevision?: number
@@ -376,6 +380,7 @@ export interface TabState {
   comments: CommentItem[]
   annotationHistory?: DesignAnnotationHistoryEntry[]
   draftComment: {
+    pageAssets?: DesignPageAssetRef[]
     pageX: number
     pageY: number
     elementDesc: string
@@ -393,6 +398,7 @@ export interface TabState {
   iframeContentHeight: number
   editModeAvailable: boolean
   selectedElement: { edId: string; tagName: string; styles: ElementStyles } | null
+  attachedPageAssets?: DesignPageAssetRef[]
   attachedImage: { base64: string; mimeType: string; previewUrl: string } | null
   reloadKey: number
   selectedSkill: SkillInfo | null

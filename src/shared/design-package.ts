@@ -37,7 +37,10 @@ export interface DesignPackageCommitParams {
   preserveComposerDraft?: boolean
 }
 
+export type DesignPreviewVariationId = "a" | "b" | null
+
 export interface DesignAssetPreviewTicket {
+  variationId?: DesignPreviewVariationId
   url: string
   origin: string
   token: string

@@ -1,3 +1,4 @@
+import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -18,6 +19,7 @@ import type { DesignSessionApi, DesignSessionChange, DesignSessionSnapshot } fro
 import type {
   DesignArtifactPackageRef,
   DesignAssetPreviewTicket,
+  DesignPreviewVariationId,
   DesignPackageCommitParams,
   DesignPackageStageResult
 } from "../shared/design-package"
@@ -5151,15 +5153,18 @@ const api = {
       warnings?: string[]
       error?: string
     }> => ipcRenderer.invoke("design:commit-import-package", params),
+    importPageAssets: (request: DesignImportPageAssetsRequest) =>
+      ipcRenderer.invoke("design:import-page-assets", request) as Promise<DesignImportPageAssetsResult>,
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",
-      runId?: string
+      runId?: string,
+      variationId?: DesignPreviewVariationId
     ): Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket
       error?: string
-    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId }),
+    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId }),
     releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
       ipcRenderer.invoke("design:release-preview-url", { token }),
     importPrototypeZip: (

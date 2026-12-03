@@ -7,7 +7,8 @@ import {
 import type {
   DesignEditableDocument,
   DesignEditableNode,
-  DesignEditCommand
+  DesignEditCommand,
+  DesignImagePlacement
 } from "../../../../shared/design-edit"
 import type { ElementStyles } from "./types"
 import { getDesignSessionClient } from "./session-client"
@@ -373,11 +374,40 @@ export function useDesignDirectEdit(options: Options) {
     },
     []
   )
+  const editImage = async (operation: "insert_image" | "replace_image", placement: DesignImagePlacement = "inside-end") => {
+    const id = latest.current.id
+    const nodeId = selected.current?.id
+    const variationId = latest.current.variationId
+    if (!id || !nodeId || splitFrameNodeId(nodeId)) return
+    try {
+      await flush()
+      const client = getDesignSessionClient()
+      const document = await client.inspectEditable(id)
+      const node = document.nodes.find(({ id }) => id === nodeId)
+      if (!node || !(operation === "insert_image" ? node.canInsertImage : node.canReplaceImage)) throw new Error("所选元素不支持此图片编辑")
+      const result = await window.api.design.importPageAssets({ sessionId: id, expectedArtifactRevision: document.revision })
+      if (result.canceled) return
+      const asset = result.assets?.[0]
+      if (!result.success || !asset) throw new Error(result.error || "页面图片上传失败")
+      if (latest.current.id !== id || latest.current.variationId !== variationId || selected.current?.id !== nodeId) return
+      const target = { nodeId, expectedHash: node.hash, assetId: asset.assetId }
+      await client.edit(id, {
+        protocol: "design-edit/1", commandId: crypto.randomUUID(), baseRevision: document.revision,
+        baseTweakRevision: document.tweakRevision, variationId,
+        operations: [operation === "insert_image" ? { type: operation, ...target, placement, alt: "" } : { type: operation, ...target }]
+      })
+    } catch (error) {
+      latest.current.onError(error instanceof Error ? error.message : String(error))
+    }
+  }
   return {
     status,
     onLoad,
     flush,
     changeStyle,
+    canInsertImage: Boolean(selected.current?.canInsertImage && !splitFrameNodeId(selected.current.id)),
+    canReplaceImage: Boolean(selected.current?.canReplaceImage && !splitFrameNodeId(selected.current.id)),
+    editImage,
     editSelected: () => {
       if (postToBridge({ type: "__design_editor_action", action: "editSelected" })) return
       if (selectedWindow.current) controllers.current.get(selectedWindow.current)?.editSelected()

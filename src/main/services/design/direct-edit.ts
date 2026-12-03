@@ -1,3 +1,4 @@
+import type { ResolvedDesignPageAsset } from "../../../shared/design-assets"
 import { parse, type DefaultTreeAdapterTypes as Tree } from "parse5"
 import * as css from "css-tree"
 import { designAttr } from "../../../shared/design-node-ids"
@@ -178,6 +179,36 @@ function validateStyle(values: Record<string, string>): string {
     .join(";")
 }
 
+function patchOpeningTagStyles(opening: string, declarations: Record<string, string>): string {
+  const old = opening.match(/\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i)
+  const existing = (old?.[1] ?? old?.[2] ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&")
+  const tree = css.parse(existing, { context: "declarationList" })
+  const values = new Map<string, string>()
+  if (tree.type === "DeclarationList") {
+    tree.children.forEach((n) => {
+      if (n.type === "Declaration")
+        values.set(n.property, css.generate(n.value) + (n.important ? "!important" : ""))
+    })
+  }
+  for (const [key, value] of Object.entries(declarations)) {
+    values.set(
+      key,
+      value +
+        (/!important\s*$/.test(values.get(key) ?? "") && !/!important\s*$/.test(value)
+          ? "!important"
+          : "")
+    )
+  }
+  const style = [...values]
+    .map(([k, v]) => `${k}:${v}`)
+    .join(";")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+  return old
+    ? opening.replace(old[0], ` style="${style}"`)
+    : opening.replace(/\/?\s*>$/, (end) => ` style="${style}"${end}`)
+}
+
 export interface DirectEditCandidate {
   html: string
   tweaks: DesignTweaksState | null
@@ -185,13 +216,15 @@ export interface DirectEditCandidate {
   targetIds: string[]
   summary: string
   touchedTweaks: string[]
+  pageImages?: Array<{ nodeId: string; relativeSrc: string }>
 }
 
 /** Main-process source mutations only. Renderer HTML, runtime DOM and raw offsets are never accepted. */
 export function applyDirectEdit(
   html: string,
   state: DesignTweaksState | null,
-  input: unknown
+  input: unknown,
+  resolvedAssets?: ReadonlyMap<string, ResolvedDesignPageAsset>
 ): DirectEditCandidate {
   const command: DesignEditCommand = parseDesignEditCommand(input)
   const index = indexEditableSource(html)
@@ -204,6 +237,8 @@ export function applyDirectEdit(
   let tweaks = state ? structuredClone(state) : reconcileTweaks(declaration)
   const touchedTweaks = new Set<string>()
   const removed: Array<{ surface: number; start: number; end: number }> = []
+  const pageImages: NonNullable<DirectEditCandidate["pageImages"]> = []
+  const escapeAttribute = (value: string) => escapeDesignText(value).replace(/"/g, "&quot;")
   let reload = false
   let dataChanged = false
   const planned = command.operations.map((op) => {
@@ -246,6 +281,57 @@ export function applyDirectEdit(
     if (!target) throw new Error("缺少源码映射")
     const surface = index.surfaces[target.surface]
     reload ||= info.source !== "html"
+    if (op.type === "insert_image" || op.type === "replace_image") {
+      const asset = resolvedAssets?.get(op.assetId)
+      if (!asset) throw new Error("页面图片未获授权")
+      if (elements(parse(surface.content)).some((element) => element.tagName === "base" && designAttr(element, "href") !== undefined)) {
+        throw new Error("包含 base 地址的页面无法直接绑定本地图片")
+      }
+      const el = target.htmlElement
+      const loc = el?.sourceCodeLocation
+      const src = escapeAttribute(asset.relativeSrc)
+      if (op.type === "replace_image") {
+        if (!info.canReplaceImage || !el || !loc) throw new Error("该元素无法直接替换图片")
+        if (el.tagName === "img") {
+          let missing = ""
+          for (const [name, value] of [["src", src], ["alt", op.alt === undefined ? undefined : escapeAttribute(op.alt)]] as const) {
+            if (value === undefined) continue
+            const attribute = loc.attrs?.[name]
+            const text = `${name}="${value}"`
+            if (attribute) push(target.surface, { start: attribute.startOffset, end: attribute.endOffset, value: text })
+            else missing += ` ${text}`
+          }
+          const end = target.openingEnd - (surface.content[target.openingEnd - 2] === "/" ? 2 : 1)
+          if (missing) push(target.surface, { start: end, end, value: missing })
+          pageImages.push({ nodeId: info.id, relativeSrc: asset.relativeSrc })
+        } else {
+          if (!loc.endTag) throw new Error("该元素无法直接替换图片")
+          const nodeId = `di-${sourceHash(`${command.commandId}:${info.id}`).slice(7, 31)}`
+          if (index.targets.has(nodeId)) throw new Error("图片节点身份冲突")
+          const opening = surface.content.slice(target.start, target.openingEnd)
+          const patchedOpening = patchOpeningTagStyles(opening, { overflow: "hidden", padding: "0" })
+          const alt = op.alt === undefined ? "" : escapeAttribute(op.alt)
+          const img = `<img data-design-node="${nodeId}" src="${src}" alt="${alt}" width="${asset.width}" height="${asset.height}" style="width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit">`
+          push(target.surface, { start: target.start, end: loc.endTag.startOffset, value: patchedOpening + img })
+          pageImages.push({ nodeId, relativeSrc: asset.relativeSrc })
+        }
+      } else {
+        if (!info.canInsertImage || !el || !loc?.endTag) throw new Error("该元素无法直接插入图片")
+        const parent = el.parentNode
+        if (op.placement !== "inside-end" && (!parent || !("tagName" in parent) ||
+          !/^(?:body|div|section|article|aside|main|header|footer|nav|figure|figcaption|p|span|a|li|td|th|blockquote|h[1-6])$/.test(parent.tagName))) {
+          throw new Error("该位置不能插入图片，请选择元素内侧")
+        }
+        const nodeId = `di-${sourceHash(`${command.commandId}:${info.id}`).slice(7, 31)}`
+        if (index.targets.has(nodeId)) throw new Error("图片节点身份冲突")
+        const at = op.placement === "before" ? target.start : op.placement === "after" ? target.end : loc.endTag.startOffset
+        const value = `<img data-design-node="${nodeId}" src="${src}" alt="${escapeAttribute(op.alt)}" width="${asset.width}" height="${asset.height}" style="max-width:100%;height:auto;display:block">`
+        push(target.surface, { start: at, end: at, value })
+        pageImages.push({ nodeId, relativeSrc: asset.relativeSrc })
+      }
+      reload = true
+      continue
+    }
     if (op.type === "set_text") {
       const slot = target.slots.find((t) => t.id === op.textSlotId)
       if (!slot || !info.text.some((t) => t.id === slot.id))
@@ -348,33 +434,9 @@ export function applyDirectEdit(
     } else {
       if (!info.canStyle) throw new Error("此动态节点的样式请通过组件属性或 AI 修改")
       const declarations = validateStyle(op.declarations)
-      const opening = surface.content.slice(target.start, target.openingEnd)
-      const old = opening.match(/\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i)
-      const existing = (old?.[1] ?? old?.[2] ?? "").replace(/&quot;/g, '"').replace(/&amp;/g, "&")
-      const tree = css.parse(existing, { context: "declarationList" })
-      const values = new Map<string, string>()
-      if (tree.type === "DeclarationList")
-        tree.children.forEach((n) => {
-          if (n.type === "Declaration")
-            values.set(n.property, css.generate(n.value) + (n.important ? "!important" : ""))
-        })
-      for (const [key, value] of Object.entries(op.declarations))
-        values.set(
-          key,
-          value +
-            (/!important\s*$/.test(values.get(key) ?? "") && !/!important\s*$/.test(value)
-              ? "!important"
-              : "")
-        )
       void declarations
-      const style = [...values]
-        .map(([k, v]) => `${k}:${v}`)
-        .join(";")
-        .replace(/&/g, "&amp;")
-        .replace(/"/g, "&quot;")
-      const patched = old
-        ? opening.replace(old[0], ` style="${style}"`)
-        : opening.replace(/\/?\s*>$/, (end) => ` style="${style}"${end}`)
+      const opening = surface.content.slice(target.start, target.openingEnd)
+      const patched = patchOpeningTagStyles(opening, op.declarations)
       push(target.surface, { start: target.start, end: target.openingEnd, value: patched })
     }
   }
@@ -428,7 +490,7 @@ export function applyDirectEdit(
   if (!inspection.finalizable) throw new Error(inspection.issues.join("；") || "页面结构不完整")
   indexEditableSource(candidate)
   const labels = command.operations.map((op) =>
-    op.type === "move_node" ? "调整区块顺序" : op.type === "delete_node" ? "删除元素" : op.type === "set_text" ? "修改文字" : "修改样式"
+    op.type === "move_node" ? "调整区块顺序" : op.type === "delete_node" ? "删除元素" : op.type === "set_text" ? "修改文字" : op.type === "insert_image" ? "插入图片" : op.type === "replace_image" ? "替换图片" : "修改样式"
   )
   return {
     html: candidate,
@@ -436,7 +498,8 @@ export function applyDirectEdit(
     mode: reload ? "reload" : "live",
     targetIds: command.operations.map((op) => op.nodeId),
     summary: [...new Set(labels)].join("、"),
-    touchedTweaks: [...touchedTweaks]
+    touchedTweaks: [...touchedTweaks],
+    ...(pageImages.length ? { pageImages } : {})
   }
 }
 

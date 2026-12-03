@@ -1,3 +1,6 @@
+import { DESIGN_PAGE_ASSET_MAX_FILES, type DesignPageAssetRef } from "../../../../shared/design-assets"
+import { DesignPageAssetChips } from "./DesignPageAssetChips"
+import { designPageAssetRequest } from "./session-client"
 import {
   prepareDesignPreview,
   commitPreparedDesignPreview,
@@ -353,6 +356,7 @@ type DesignIterationRollbackSnapshot = {
   drawNotes: DrawNote[]
   draftDrawNote: TabState["draftDrawNote"]
   inputValue: string
+  attachedPageAssets?: DesignPageAssetRef[]
   artifactMetadata: DesignArtifactMetadata | null
   apiHistory: Array<{ role: "user" | "assistant"; content: string }>
 }
@@ -375,6 +379,7 @@ function makeIterationRollbackSnapshot(
     drawNotes: state.drawNotes,
     draftDrawNote: state.draftDrawNote,
     inputValue: state.inputValue,
+    attachedPageAssets: state.attachedPageAssets,
     artifactMetadata: state.artifactMetadata,
     apiHistory: state.apiHistory ?? []
   }
@@ -402,7 +407,7 @@ function hydrateTabStateHtml(state: TabState, html: string): TabState {
       state.activeVariationId && variations.some((v) => v.id === state.activeVariationId)
         ? state.activeVariationId
         : (variations[0]?.id ?? null),
-    reloadKey: state.appliedPatch?.mode === "live" ? state.reloadKey : state.reloadKey + 1
+    reloadKey: state.assetBackedPreview || state.appliedPatch?.mode === "live" ? state.reloadKey : state.reloadKey + 1
   }
 }
 
@@ -1475,10 +1480,11 @@ export function DesignView({
   )
 
   const packageVersion = ts.artifactPackage?.version ?? null
+  const ticketBacked = Boolean(ts.artifactPackage || ts.assetBackedPreview)
   const hasDraftPreview = Boolean(visibleDraft)
   const hasArtifactHtml = Boolean(ts.html.trim())
   useEffect(() => {
-    if (!currentSessionId || !sessionReady || !packageVersion || hasDraftPreview || !hasArtifactHtml) {
+    if (!currentSessionId || !sessionReady || !ticketBacked || hasDraftPreview || !hasArtifactHtml) {
       setAssetPreview(null)
       return
     }
@@ -1486,7 +1492,7 @@ export function DesignView({
     let acquiredToken: string | null = null
     setAssetPreview(null)
     void window.api.design
-      .acquirePreviewUrl(currentSessionId, "canvas")
+      .acquirePreviewUrl(currentSessionId, "canvas", undefined, ts.activeVariationId === "a" || ts.activeVariationId === "b" ? ts.activeVariationId : null)
       .then((result) => {
         if (cancelled) {
           if (result.ticket?.token) {
@@ -1515,7 +1521,9 @@ export function DesignView({
     currentSessionId,
     sessionReady,
     packageVersion,
+    ticketBacked,
     ts.reloadKey,
+    ts.activeVariationId,
     workspacePath,
     hasDraftPreview,
     hasArtifactHtml,
@@ -1525,7 +1533,7 @@ export function DesignView({
 
   const draftRunId = visibleDraft?.runId ?? null
   useEffect(() => {
-    if (!currentSessionId || !sessionReady || !packageVersion || !draftRunId) {
+    if (!currentSessionId || !sessionReady || !ticketBacked || !draftRunId) {
       setDraftAssetPreview(null)
       return
     }
@@ -1620,7 +1628,7 @@ export function DesignView({
     (tabId: string, patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>), meta?: Partial<SessionMeta>, render = true) => {
       const current = tabStatesRef.current[tabId] ?? makeTabState()
       const updates = typeof patch === "function" ? patch(current) : patch
-      if ((["inputValue", "attachedImage", "attachedFiles", "codeContext", "selectedSkill", "selectedModelId"] as const)
+      if ((["inputValue", "attachedImage", "attachedPageAssets", "attachedFiles", "codeContext", "selectedSkill", "selectedModelId"] as const)
         .some((key) => key in updates && updates[key] !== current[key])) composerRevisionRef.current++
       const next = { ...tabStatesRef.current, [tabId]: { ...current, ...updates } }
       tabStatesRef.current = next
@@ -2009,7 +2017,7 @@ export function DesignView({
       const previous = tabStatesRef.current[SINGLE_DESIGN_TAB_ID] ?? makeTabState()
       let state = { ...makeTabState(), ...snapshot.state }
       const htmlChanged = sourceHtml !== snapshot.state.html
-      const isPackageSnapshot = Boolean(snapshot.state.artifactPackage)
+      const isPackageSnapshot = Boolean(snapshot.state.artifactPackage || snapshot.state.assetBackedPreview)
       if (!isPackageSnapshot && htmlChanged && state.html) {
         // Prepare dependencies before mounting the final document: business scripts run once.
         state.html = initial ? "" : previous.html
@@ -2020,6 +2028,10 @@ export function DesignView({
         state.html = previous.html
         state.variations = previous.variations
         state.reloadKey = previous.reloadKey
+      }
+      if (isPackageSnapshot && !snapshot.state.artifactPackage && !initial && preparedSourceHtml === snapshot.state.html) {
+        state.variations = previous.variations
+        state.activeVariationId = snapshot.state.activeVariationId ?? previous.activeVariationId
       }
       if (snapshot.state.html && preparedSourceHtml !== snapshot.state.html) {
         // A source revision is visible only when its matching prepared document is ready.
@@ -2437,7 +2449,7 @@ export function DesignView({
     } catch {
       /* ignore */
     }
-    const nextState = snapshot.state.artifactPackage
+    const nextState = (snapshot.state.artifactPackage || snapshot.state.assetBackedPreview)
       ? hydrateTabStateHtml({ ...makeTabState(), ...snapshot.state }, snapshot.state.html)
       : { ...makeTabState(), ...snapshot.state }
     tabStatesRef.current = { [SINGLE_DESIGN_TAB_ID]: nextState }
@@ -3303,6 +3315,18 @@ export function DesignView({
     [flushRunEditors, showToast]
   )
 
+  const validatePageAssetSubmission = useCallback((state: TabState, assets: readonly DesignPageAssetRef[]) => {
+    if (assets.length && (!state.html || !state.artifactPath)) {
+      showToast("先生成或导入页面，再添加页面图片")
+      return false
+    }
+    if (new Set(assets.map(({ assetId }) => assetId)).size > DESIGN_PAGE_ASSET_MAX_FILES) {
+      showToast("一次最多发送 8 张页面图片")
+      return false
+    }
+    return true
+  }, [showToast])
+
   const startGeneration = useCallback(
     async (
       prompt: string,
@@ -3316,12 +3340,15 @@ export function DesignView({
       freshAgentThread = false,
       rollbackSnapshot?: DesignIterationRollbackSnapshot | null,
       patchTargets?: DesignPatchTarget[],
-      origin = captureRunOrigin()
+      origin = captureRunOrigin(),
+      pageAssets: readonly DesignPageAssetRef[] = []
     ) => {
       if (!origin?.isCurrent()) return
       const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
       const hasFrameTarget = patchTargets?.some((target) => splitFrameNodeId(target.nodeId))
-      const local = isIteration && !image && !skill && !state.draftPreview && !state.creationSelection?.template.package && (hasFrameTarget || shouldUseDesignPatch(prompt, !!patchTargets?.length))
+      if (!validatePageAssetSubmission(state, pageAssets)) return
+      const local = isIteration && !image && !state.draftPreview && (pageAssets.length > 0 ||
+        (!skill && !state.creationSelection?.template.package && (hasFrameTarget || shouldUseDesignPatch(prompt, !!patchTargets?.length))))
       const bridge = activeAssetPreviewRef.current
       let patch: DesignRunRequest["patch"]
       if (local) {
@@ -3372,16 +3399,51 @@ export function DesignView({
         patch,
         imageData: image?.base64,
         mimeType: image?.mimeType,
+        ...designPageAssetRequest(pageAssets),
         skill,
         sourceArtifactPath,
         freshAgentThread,
         rollback: rollbackSnapshot
       }, origin)
     },
-    [startManagedRun, queryCanvasRpc, captureRunOrigin]
+    [startManagedRun, queryCanvasRpc, captureRunOrigin, validatePageAssetSubmission]
   )
 
-  const handleDocAttach = useCallback(async () => {
+  const importPageAssets = useCallback(async (destination?: { commentId?: string; draft?: NonNullable<TabState["draftComment"]> }) => {
+    const sessionId = currentSessionIdRef.current
+    if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
+    const opId = ++attachmentOpIdRef.current
+    const isCurrent = () => opId === attachmentOpIdRef.current && currentSessionIdRef.current === sessionId
+    attachmentLoadingRef.current = true
+    setAttachmentLoading(true)
+    try {
+      if (!(await flushRunEditors(isCurrent))) return
+      const state = getDesignSessionClient().get(sessionId)?.state
+      if (!state?.html || !state.artifactPath) throw new Error("先生成或导入页面，再添加页面图片")
+      const result = await window.api.design.importPageAssets({ sessionId, expectedArtifactRevision: state.artifactRevision ?? 0, multiple: true })
+      if (result.canceled || !isCurrent()) return
+      if (!result.success || !result.assets) throw new Error(result.error || "页面图片上传失败")
+      const imported = result.assets
+      const merge = (assets: DesignPageAssetRef[] = []) => [...assets,
+        ...imported.filter(({ assetId }) => !assets.some((item) => item.assetId === assetId))].slice(0, DESIGN_PAGE_ASSET_MAX_FILES)
+      updateTs(activeTabId, (prev) => {
+        if (destination?.draft) {
+          const draft = prev.draftComment
+          if (!draft || draft.pageX !== destination.draft.pageX || draft.pageY !== destination.draft.pageY) return {}
+          return { draftComment: { ...draft, pageAssets: merge(draft.pageAssets) } }
+        }
+        if (destination?.commentId) return { comments: prev.comments.map((item) => item.id === destination.commentId
+          ? { ...item, pageAssets: merge(item.pageAssets) } : item) }
+        return { attachedPageAssets: merge(prev.attachedPageAssets) }
+      })
+    } catch (error) {
+      if (isCurrent()) showToast(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (isCurrent()) { attachmentLoadingRef.current = false; setAttachmentLoading(false) }
+    }
+  }, [activeTabId, flushRunEditors, showToast, updateTs])
+
+  const handleDocAttach = useCallback(async (referenceImage = false) => {
     const sessionId = currentSessionIdRef.current
     if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
     const opId = ++attachmentOpIdRef.current
@@ -3400,6 +3462,10 @@ export function DesignView({
       for (const file of result.files) {
         try {
           if (isChatImagePath(file.filePath)) {
+            if (!referenceImage) {
+              notices.add("请在上传菜单中选择页面图片或参考截图")
+              continue
+            }
             if (selectedImage) {
               notices.add("每次只能附加一张参考图，已跳过其余图片")
               continue
@@ -3417,6 +3483,7 @@ export function DesignView({
             continue
           }
 
+          if (referenceImage) { notices.add("请选择图片文件作为参考截图"); continue }
           const currentFiles = [...(tabStatesRef.current[activeTabId]?.attachedFiles ?? []), ...addedFiles]
           const remaining = DESIGN_MAX_TOTAL_ATTACHMENT_CHARS -
             currentFiles.reduce((total, attachment) => total + attachment.content.length, 0)
@@ -3488,6 +3555,7 @@ export function DesignView({
         pageX?: number
         pageY?: number
         anchor?: DesignElementAnchor
+        pageAssets?: DesignPageAssetRef[]
       }[],
       state: TabState
     ): { prompt: string } => {
@@ -3500,7 +3568,8 @@ export function DesignView({
             typeof c.pageX === "number" && typeof c.pageY === "number"
               ? `；坐标 x:${Math.round(c.pageX)}, y:${Math.round(c.pageY)}`
               : ""
-          return `[${i + 1}] 元素 (${c.elementDesc}${anchorText ? `；${anchorText}` : ""}${coordText}): ${c.text}`
+          const images = c.pageAssets?.map(({ filename, relativeSrc }) => `${filename} (${relativeSrc})`).join("、")
+          return `[${i + 1}] 元素 (${c.elementDesc}${anchorText ? `；${anchorText}` : ""}${coordText}): ${c.text}${images ? `\n此标记的页面图片：${images}` : ""}`
         })
         .join("\n")
 
@@ -3521,6 +3590,8 @@ ${commentLines}${variantNote}`
       if (!state || !text.trim()) return
 
       const draft = state.draftComment
+      const pageAssets = draft?.pageAssets ?? []
+      if (!validatePageAssetSubmission(state, pageAssets)) return
       const { prompt } = buildCommentPrompt(
         [
           {
@@ -3528,7 +3599,8 @@ ${commentLines}${variantNote}`
             text,
             pageX: draft?.pageX,
             pageY: draft?.pageY,
-            anchor: draft?.anchor
+            anchor: draft?.anchor,
+            pageAssets: draft?.pageAssets
           }
         ],
         state
@@ -3545,6 +3617,7 @@ ${commentLines}${variantNote}`
             text: text.trim(),
             elementDesc,
             anchor: draft.anchor,
+            pageAssets: draft.pageAssets,
             createdAt: Date.now()
           }
         ]
@@ -3568,10 +3641,11 @@ ${commentLines}${variantNote}`
         state.artifactPath,
         false,
         rollbackSnapshot,
-        [{ ...draft?.anchor, instruction: text }]
+        [{ ...draft?.anchor, instruction: text }],
+        undefined, pageAssets
       )
     },
-    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt]
+    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt, validatePageAssetSubmission]
   )
 
   // ── Send a saved comment pin → model ─────────────────────
@@ -3583,6 +3657,8 @@ ${commentLines}${variantNote}`
 
       const comment = state.comments.find((c) => c.id === commentId)
       if (!comment) return
+      const pageAssets = comment.pageAssets ?? []
+      if (!validatePageAssetSubmission(state, pageAssets)) return
 
       const text = overrideText ?? comment.text
       const { prompt } = buildCommentPrompt(
@@ -3592,7 +3668,8 @@ ${commentLines}${variantNote}`
             text,
             pageX: comment.pageX,
             pageY: comment.pageY,
-            anchor: comment.anchor
+            anchor: comment.anchor,
+            pageAssets: comment.pageAssets
           }
         ],
         state
@@ -3621,10 +3698,11 @@ ${commentLines}${variantNote}`
         state.artifactPath,
         false,
         rollbackSnapshot,
-        [{ ...comment.anchor, instruction: text }]
+        [{ ...comment.anchor, instruction: text }],
+        undefined, pageAssets
       )
     },
-    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt]
+    [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt, validatePageAssetSubmission]
   )
 
   // ── Edit a saved comment's text ───────────────────────────
@@ -3666,7 +3744,9 @@ ${commentLines}${variantNote}`
     const tabId = activeTabId
     const state = tabStates[tabId]
     const pending = state?.comments ?? []
-    if (pending.length === 0) return
+    if (!state || pending.length === 0) return
+    const pageAssets = pending.flatMap((comment) => comment.pageAssets ?? [])
+    if (!validatePageAssetSubmission(state, pageAssets)) return
 
     const { prompt } = buildCommentPrompt(
       pending.map((c) => ({
@@ -3674,7 +3754,8 @@ ${commentLines}${variantNote}`
         text: c.text,
         pageX: c.pageX,
         pageY: c.pageY,
-        anchor: c.anchor
+        anchor: c.anchor,
+        pageAssets: c.pageAssets
       })),
       state
     )
@@ -3699,9 +3780,9 @@ ${commentLines}${variantNote}`
       state.artifactPath,
       false,
       rollbackSnapshot,
-      pending.map((comment) => ({ ...comment.anchor, instruction: comment.text }))
+      pending.map((comment) => ({ ...comment.anchor, instruction: comment.text })), undefined, pageAssets
     )
-  }, [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt])
+  }, [activeTabId, tabStates, updateTs, startGeneration, buildCommentPrompt, validatePageAssetSubmission])
 
   const collectDrawElementLabels = useCallback((points: DrawPoint[]): string[] => {
     const doc = iframeRef.current?.contentDocument
@@ -4231,12 +4312,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
     const draft = tabStatesRef.current[activeTabId]
     const attachedImage = draft?.attachedImage ?? null
+    const attachedPageAssets = draft?.attachedPageAssets ?? []
+    const pinnedComments = attachedPageAssets.length ? draft?.comments ?? [] : []
+    const pageAssets = [...attachedPageAssets, ...pinnedComments.flatMap((comment) => comment.pageAssets ?? [])]
     const selectedModelId = normalizeDesignModelId(draft?.selectedModelId) ?? undefined
     const selectedSkill = draft?.selectedSkill ?? null
     const codeContext = draft?.codeContext ?? null
     const attachedFiles = draft?.attachedFiles ?? null
     const prompt = (draft?.inputValue ?? "").trim() ||
-      (attachedFiles?.some((file) => file.sourceUrl) ? "请参考链接页面，直接生成可编辑设计。" : "")
+      (attachedPageAssets.length ? "请将所附页面图片放到合适位置。" : attachedFiles?.some((file) => file.sourceUrl) ? "请参考链接页面，直接生成可编辑设计。" : "")
     if (!prompt && !attachedImage) return
     const state = draft?.generationState ?? "idle"
     if (state === "asking" || state === "generating") return
@@ -4412,7 +4496,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           await startGeneration(
             userContent + contextSuffix, activeTabId, hasExistingDesign, selectedModelId, userContent,
             attachedImage, skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
-            undefined, runOrigin
+            pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })), runOrigin, pageAssets
           )
         } else {
           await startManagedRun({
@@ -4442,10 +4526,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       } else {
         const activeVarId = stateBeforeSend?.activeVariationId
         const variantNote = activeVarId ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]` : ""
-        const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}\n\n始终使用中文回答。`
+        const pinPrompt = pinnedComments.length && stateBeforeSend ? `\n\n${buildCommentPrompt(pinnedComments, stateBeforeSend).prompt}` : ""
+        const iterationPrompt = `User follow-up instruction: ${prompt}${variantNote}${pinPrompt}\n\n始终使用中文回答。`
         await startGeneration(
           iterationPrompt + contextSuffix, activeTabId, true, selectedModelId, prompt, undefined,
-          skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot, undefined, runOrigin
+          skillReference, stateBeforeSend?.artifactPath ?? null, false, rollbackSnapshot,
+          pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })), runOrigin, pageAssets
         )
       }
     } catch (error) {
@@ -4454,7 +4540,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       if (pendingSendRef.current === submission) pendingSendRef.current = null
     }
   }, [activeTabId, availableModels, captureRunOrigin, flushRunEditors, startGeneration, startManagedRun,
-    workspacePath, showToast, syncContextFilesToWorkspace])
+    workspacePath, showToast, syncContextFilesToWorkspace, buildCommentPrompt])
 
   // ── Continue (submit answers) ─────────────────────────────
 
@@ -4643,7 +4729,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isGenerating = ts.generationState === "generating"
   const isAsking = ts.generationState === "asking"
   const isBlocked = isGenerating || isAsking || ts.generationState === "questions_ready"
-  const canSend = Boolean(inputValue.trim() || ts.attachedImage ||
+  const canSend = Boolean(inputValue.trim() || ts.attachedImage || ts.attachedPageAssets?.length ||
     ts.attachedFiles?.some((file) => file.sourceUrl))
   const showPageTemplate = !hasExistingDesignArtifact(ts) && !ts.draftPreview
   const pageTemplate = ts.creationSelection?.template
@@ -5539,6 +5625,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             )}
             <div className="design-composer-box">
               {/* Screenshot preview strip */}
+              <DesignPageAssetChips assets={ts.attachedPageAssets ?? []} onChange={(attachedPageAssets) => updateTs(activeTabId, { attachedPageAssets })} />
               {ts.attachedImage && (
                 <div
                   style={{ padding: "8px 12px 0", display: "flex", alignItems: "center", gap: 8 }}
@@ -5737,6 +5824,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     }
                     templateDisabled={templateDisabled}
                     onUploadFile={() => void handleDocAttach()}
+                    pageAssetsDisabled={!ts.artifactPath || !ts.html}
+                    onPageAssets={() => void importPageAssets()}
+                    onReferenceImage={() => void handleDocAttach(true)}
                     onImportPrototypeZip={() => void handleImportPrototypeZip("session")}
                     onImportUrl={() => void openImportUrlModal()}
                     onImportHtml={() => void handleImportHtmlFile("session")}
@@ -5836,7 +5926,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               style={S.navBtn}
               title="重新加载预览"
               onClick={() => {
-                if (ts.artifactPackage) {
+                if (ticketBacked) {
                   void directEditor.flush().then(() => {
                     if (currentSessionIdRef.current !== currentSessionId) return
                     if (visibleDraft) setDraftTicketNonce((n) => n + 1)
@@ -6207,7 +6297,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                       setPreviewReauthNonce((n) => n + 1)
                                       if (clickedSessionId && initialCommitted) {
                                         const raw = initialCommitted.html
-                                        if (raw && !initialCommitted.artifactPackage) {
+                                        if (raw && !(initialCommitted.artifactPackage || initialCommitted.assetBackedPreview)) {
                                           const reuseCapture =
                                             initialCommitted.sourceInfo?.kind === "import_url" &&
                                             initialCommitted.appliedPatch?.mode === "live"
@@ -6227,7 +6317,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                           if (
                                             currentSessionIdRef.current === clickedSessionId &&
                                             latestCommitted &&
-                                            !latestCommitted.artifactPackage &&
+                                            !(latestCommitted.artifactPackage || latestCommitted.assetBackedPreview) &&
                                             latestCommitted.html === raw &&
                                             (latestCommitted.artifactPath ?? "") ===
                                               (initialCommitted.artifactPath ?? "")
@@ -6352,7 +6442,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 minHeight: "100%"
                               }}
                             >
-                              {(!ts.artifactPackage || activeAssetPreview) && (
+                              {(!ticketBacked || activeAssetPreview) && (
                                 <DesignPreviewFrame
                                   frameRef={iframeRef}
                                   scopeId={`${currentSessionId}:${ts.activeVariationId ?? "all"}:${ts.reloadKey}`}
@@ -6515,6 +6605,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                       })
                                     }
                                     onSend={(text) => handleSendComment(c.id, text)}
+                                    onImportPageAssets={ts.artifactPath && !isGenerating && !attachmentLoading ? () => void importPageAssets({ commentId: c.id }) : undefined}
+                                    onChangePageAssets={(pageAssets) => updateTs(activeTabId, (prev) => ({ comments: prev.comments.map((item) => item.id === c.id ? { ...item, pageAssets } : item) }))}
                                     onEdit={(newText) => handleEditComment(c.id, newText)}
                                   />
                                 )
@@ -6547,6 +6639,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                   viewportWidth={cw}
                                   viewportHeight={ch}
                                   elementDesc={ts.draftComment.elementDesc}
+                                  pageAssets={ts.draftComment.pageAssets}
+                                  onImportPageAssets={ts.artifactPath && !isGenerating && !attachmentLoading ? () => void importPageAssets({ draft: ts.draftComment! }) : undefined}
+                                  onChangePageAssets={(pageAssets) => updateTs(activeTabId, (prev) => prev.draftComment ? { draftComment: { ...prev.draftComment, pageAssets } } : {})}
                                   onSubmit={(text) => {
                                     if (!text.trim()) {
                                       updateTs(activeTabId, { draftComment: null })
@@ -6559,6 +6654,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                       text: text.trim(),
                                       elementDesc: ts.draftComment!.elementDesc,
                                       anchor: ts.draftComment!.anchor,
+                                      pageAssets: ts.draftComment!.pageAssets,
                                       createdAt: Date.now()
                                     }
                                     updateTs(activeTabId, (prev) => ({
@@ -6665,6 +6761,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                             selectedElement={ts.selectedElement}
                             onTextEdit={directEditor.editSelected}
                             onDelete={directEditor.deleteSelected}
+                            onInsertImage={directEditor.canInsertImage && ts.artifactPath ? (placement) => void directEditor.editImage("insert_image", placement) : undefined}
+                            onReplaceImage={directEditor.canReplaceImage && ts.artifactPath ? () => void directEditor.editImage("replace_image") : undefined}
                             onStyleChange={handleEditStyleChange}
                           />
                         )}

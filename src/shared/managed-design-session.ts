@@ -1,3 +1,4 @@
+import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
   TabState,
@@ -34,6 +35,8 @@ export interface DesignRunRequest {
   modelId?: string
   cleanUserMsg?: string
   isIteration?: boolean
+  pageAssetIds?: string[]
+  pageAssetNotes?: Record<string, { role?: DesignPageAssetRole; note?: string }>
   imageData?: string
   mimeType?: string
   skill?: DesignSkillReference | null
@@ -103,6 +106,8 @@ export interface DesignRunEvent {
     tweakReads: Record<string, DesignTweakValue>
     tweakUpdates: Record<string, DesignTweakValue>
     externalFiles?: Record<string, string>
+    assetBackedPreview?: boolean
+    fullEdit?: boolean
   }
 }
 export interface DesignSessionSnapshot {
@@ -184,6 +189,7 @@ export const DESIGN_UI_FIELDS = [
   "selectedSkill",
   "selectedDesignSystemId",
   "attachedImage",
+  "attachedPageAssets",
   "attachedFiles",
   "codeContext",
   "designLink",
@@ -593,6 +599,7 @@ export function createDesignState(): TabState {
     editModeAvailable: false,
     selectedElement: null,
     attachedImage: null,
+    attachedPageAssets: [],
     selectedModelId: null,
     reloadKey: 0,
     selectedSkill: null,

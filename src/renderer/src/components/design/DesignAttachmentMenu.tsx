@@ -15,6 +15,9 @@ interface DesignAttachmentMenuProps {
   showContextActions: boolean
   onAssociateTemplate?: () => void
   templateDisabled?: boolean
+  onPageAssets: () => void
+  onReferenceImage: () => void
+  pageAssetsDisabled: boolean
   onUploadFile: () => void
   onImportPrototypeZip: () => void
   onImportUrl: () => void
@@ -46,6 +49,9 @@ export function DesignAttachmentMenu({
   onAssociateTemplate,
   templateDisabled,
   onUploadFile,
+  onPageAssets,
+  onReferenceImage,
+  pageAssetsDisabled,
   onImportPrototypeZip,
   onImportUrl,
   onImportHtml,
@@ -65,7 +71,7 @@ export function DesignAttachmentMenu({
       <button
         type="button"
         aria-label="上传文件"
-        title="附加文档或图片（png / jpg / webp），单次最多选 3 个文件"
+        title="附加文档，单次最多选 3 个文件"
         disabled={attachmentLoading}
         onClick={onUploadFile}
         style={{ ...buttonStyle, opacity: attachmentLoading ? 0.5 : 1 }}
@@ -101,6 +107,14 @@ export function DesignAttachmentMenu({
             if (hasOpenModalDialog()) event.preventDefault()
           }}
         >
+          <DropdownMenuItem disabled={pageAssetsDisabled || attachmentLoading} onSelect={selectAfterClose(onPageAssets)}>
+            页面图片（插入 / 替换）
+          </DropdownMenuItem>
+          {pageAssetsDisabled && <div className="px-2 py-1 text-xs text-muted-foreground">先生成或导入页面，再添加页面图片</div>}
+          <DropdownMenuItem disabled={attachmentLoading} onSelect={selectAfterClose(onReferenceImage)}>
+            参考截图（视觉参考）
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
           {onAssociateTemplate && (
             <>
               <DropdownMenuItem disabled={templateDisabled} onSelect={onAssociateTemplate}>

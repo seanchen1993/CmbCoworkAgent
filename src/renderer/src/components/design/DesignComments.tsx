@@ -1,3 +1,5 @@
+import type { DesignPageAssetRef } from "../../../../shared/design-assets"
+import { DesignPageAssetChips } from "./DesignPageAssetChips"
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import type { CommentItem } from "./types"
 
@@ -82,6 +84,20 @@ function useFloatingBoxPosition(
   }
 }
 
+interface CommentPageAssetActions {
+  onImportPageAssets?: () => void
+  onChangePageAssets?: (assets: DesignPageAssetRef[]) => void
+}
+
+function CommentPageAssets({ assets = [], onImportPageAssets, onChangePageAssets }: CommentPageAssetActions & {
+  assets?: DesignPageAssetRef[]
+}) {
+  return <>
+    {onChangePageAssets && <DesignPageAssetChips assets={assets} onChange={onChangePageAssets} />}
+    {onImportPageAssets && <button className="mb-2 text-xs" type="button" onClick={onImportPageAssets}>添加页面图片</button>}
+  </>
+}
+
 export function CommentPin({
   comment,
   index,
@@ -92,8 +108,10 @@ export function CommentPin({
   isActive,
   onToggle,
   onSend,
-  onEdit
-}: {
+  onEdit,
+  onImportPageAssets,
+  onChangePageAssets
+}: CommentPageAssetActions & {
   comment: CommentItem
   index: number
   pinLeft: number
@@ -288,6 +306,7 @@ export function CommentPin({
             }}
           />
 
+          <CommentPageAssets assets={comment.pageAssets} onImportPageAssets={onImportPageAssets} onChangePageAssets={onChangePageAssets} />
           <div style={{ display: "flex", gap: 7 }}>
             <button
               onClick={handleClose}
@@ -342,8 +361,11 @@ export function CommentDraftInput({
   elementDesc,
   onSubmit,
   onSend,
-  onCancel
-}: {
+  onCancel,
+  pageAssets,
+  onImportPageAssets,
+  onChangePageAssets
+}: CommentPageAssetActions & {
   x: number
   y: number
   viewportWidth?: number
@@ -352,6 +374,7 @@ export function CommentDraftInput({
   onSubmit: (text: string) => void
   onSend: (text: string) => void
   onCancel: () => void
+  pageAssets?: DesignPageAssetRef[]
 }) {
   const [text, setText] = useState("")
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -459,6 +482,7 @@ export function CommentDraftInput({
         }}
       />
 
+      <CommentPageAssets assets={pageAssets} onImportPageAssets={onImportPageAssets} onChangePageAssets={onChangePageAssets} />
       <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
         <button
           onClick={onCancel}

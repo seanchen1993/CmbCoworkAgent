@@ -631,3 +631,47 @@ describe("bounded patch model executor", () => {
     expect(complete).not.toHaveBeenCalled()
   })
 })
+
+it("allows authorized image placement in attributes, fragments and CSS and rejects other sources", () => {
+  const relativeSrc = "./assets/user/logo-aaaaaaaaaaaa.png"
+  const asset = { assetId: "a".repeat(64), relativeSrc, filename: "标志.png", mimeType: "image/png" as const, width: 9, height: 6, bytes: 222 }
+  const html = page.replace('<p id="copy">介绍</p>', '<p id="copy"><img id="photo" src="old.png"></p>')
+  const indexed = indexDesignDocument(html)
+  const find = (id: string) => [...indexed.nodes.values()].find((node) => designAttr(node.element, "id") === id)!
+  const at = (id: string, operation: Record<string, unknown>) => ({ ...operation, targetId: find(id).id, expectedHash: sourceHash(html.slice(find(id).start, find(id).end)) })
+  const prepared = preparePatchContext(indexed, "使用页面图片", { artifactRevision: 2, variationId: null,
+    targets: [{ nodeId: find("copy").id }] }, 2, null, [asset])
+  expect(prepared.public.pageAssets).toEqual([{ ...asset, aspectRatio: 1.5 }])
+  const apply = (operation: unknown) => applyDesignPatch(prepared, proposal(prepared, [operation]))
+  for (const operation of [
+    at("photo", { op: "set_attribute", name: "src", value: relativeSrc }),
+    at("copy", { op: "replace_fragment", html: `<img id="photo" src="${relativeSrc}">` }),
+    at("copy", { op: "set_style", declarations: { "background-image": `url("${relativeSrc}")` } })
+  ]) {
+    const result = apply(operation)
+    expect(result.html).toContain(relativeSrc)
+    expect(result.pageImages).toEqual([expect.objectContaining({ relativeSrc })])
+    expect(result.patch.mode).toBe("reload")
+  }
+  for (const value of ["./assets/user/unauthorized.png", "./somewhere-else.png", "/tmp/hero.png", "design-asset://token/hero.png", "data:image/png;base64,SECRET"]) {
+    expect(() => apply(at("photo", { op: "set_attribute", name: "src", value }))).toThrow()
+    expect(() => apply(at("copy", { op: "replace_fragment", html: `<img id="photo" src="${relativeSrc}" srcset="${value} 2x">` }))).toThrow()
+    expect(() => apply(at("copy", { op: "set_style", declarations: { "background-image": `url("${value}")` } }))).toThrow()
+  }
+})
+
+it("can reuse a managed path already in the page without an upload grant", () => {
+  const relativeSrc = "./assets/user/logo-aaaaaaaaaaaa.png"
+  const html = page.replace('<p id="copy">介绍</p>', `<p id="copy"><img src="${relativeSrc}"></p>`)
+  const indexed = indexDesignDocument(html)
+  const node = [...indexed.nodes.values()].find((candidate) => designAttr(candidate.element, "id") === "copy")!
+  const prepared = preparePatchContext(indexed, "复制当前图片", { artifactRevision: 2, variationId: null,
+    targets: [{ nodeId: node.id }] }, 2, null)
+  const apply = (src: string) => applyDesignPatch(prepared, proposal(prepared, [{
+    op: "replace_fragment", targetId: node.id, expectedHash: sourceHash(html.slice(node.start, node.end)),
+    html: `<img src="${relativeSrc}"><img src="${src}">`
+  }]))
+  expect(apply(relativeSrc).html.split(relativeSrc)).toHaveLength(3)
+  expect(() => apply("./assets/user/invented-bbbbbbbbbbbb.png")).toThrow()
+  expect(() => apply("data:image/png;base64,SECRET")).toThrow()
+})

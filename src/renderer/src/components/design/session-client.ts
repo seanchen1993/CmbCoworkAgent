@@ -1,3 +1,4 @@
+import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import { isDesignUiPatch } from "../../../../shared/design-ui-patch"
 import {
   createDesignState,
@@ -16,6 +17,13 @@ import { compareDesignSessionOrder, withDesignSessionOrder } from "../../../../s
 import { setRequirementNavigation } from "@/lib/requirement-product-store"
 
 /** One client per renderer, not per DesignView. Sequenced snapshots make reconnect idempotent. */
+export function designPageAssetRequest(assets: readonly DesignPageAssetRef[]) {
+  return assets.length ? {
+    pageAssetIds: [...new Set(assets.map(({ assetId }) => assetId))],
+    pageAssetNotes: Object.fromEntries(assets.map(({ assetId, role, note }) => [assetId, { role: role ?? "content-image", note }]))
+  } : {}
+}
+
 export class DesignSessionClient {
   private readonly snapshots = new Map<string, DesignSessionSnapshot>()
   private readonly metas = new Map<string, SessionMeta>()

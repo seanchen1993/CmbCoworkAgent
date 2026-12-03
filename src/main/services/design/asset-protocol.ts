@@ -1,3 +1,4 @@
+import { isForbiddenDesignHostPath } from "./page-assets"
 import fs from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -7,6 +8,7 @@ import { parse } from "parse5"
 import {
   DESIGN_ASSET_RUNTIME_PATH,
   DESIGN_ASSET_SCHEME,
+  type DesignPreviewVariationId,
   type DesignAssetPreviewTicket
 } from "../../../shared/design-package"
 import { decorateDesignNodes, designAttr } from "../../../shared/design-node-ids"
@@ -59,6 +61,8 @@ export interface DesignAssetTokenEntry {
   previewInstanceId: string
   revision: number
   draft?: { runId: string; revision: number }
+  variationId?: DesignPreviewVariationId
+  allowedFiles?: ReadonlySet<string>
   getEntryHtml: () => string | null
 }
 
@@ -74,6 +78,7 @@ export function preparePreviewEntryHtml(
     previewInstanceId: string
     revision: number
     origin?: string
+    variationId?: DesignPreviewVariationId
     draft?: { runId: string; revision: number }
   }
 ): string {
@@ -141,9 +146,18 @@ export function preparePreviewEntryHtml(
   const scriptSrc = `${options.origin ?? ""}/${DESIGN_ASSET_RUNTIME_PATH}`
   const scriptTag = `<script data-design-host-runtime="canvas" src="${scriptSrc}"></script>`
 
+  const variation = options.variationId
+  const variationStyle = variation === "a" || variation === "b"
+    ? `<style data-design-variation="variation-${variation}">#variation-${variation === "a" ? "b" : "a"}{display:none!important;}</style>`
+    : ""
+  if (variationStyle && hasExplicitHtmlTag) {
+    const head = all.find((element) => element.tagName === "head")?.sourceCodeLocation?.startTag
+    const offset = head?.endOffset ?? rootEl!.sourceCodeLocation!.startTag!.endOffset
+    edits.push({ start: offset, end: offset, value: head ? variationStyle : `<head>${variationStyle}</head>` })
+  }
   if (!hasExplicitHtmlTag) {
     html = applyHtmlSourceEdits(html, edits)
-    return `<!DOCTYPE html><html ${previewAttrs}><head></head><body>${html}${scriptTag}</body></html>`
+    return `<!DOCTYPE html><html ${previewAttrs}><head>${variationStyle}</head><body>${html}${scriptTag}</body></html>`
   }
 
   if (rootEl?.sourceCodeLocation?.startTag) {
@@ -190,6 +204,8 @@ export class DesignAssetRegistry {
     entryPath: string
     revision: number
     draft?: { runId: string; revision: number }
+    variationId?: DesignPreviewVariationId
+    allowedFiles?: ReadonlySet<string>
     getEntryHtml: () => string | null
   }): DesignAssetPreviewTicket {
     // Token MUST be lowercase hex because standard schemes normalize hostnames to lowercase.
@@ -208,6 +224,8 @@ export class DesignAssetRegistry {
       previewInstanceId,
       revision: input.revision,
       draft: input.draft,
+      variationId: input.variationId,
+      allowedFiles: input.allowedFiles,
       getEntryHtml: input.getEntryHtml
     }
     this.entries.set(token, entry)
@@ -220,7 +238,8 @@ export class DesignAssetRegistry {
       origin,
       token,
       previewInstanceId,
-      revision: input.revision
+      revision: input.revision,
+      variationId: input.variationId
     }
   }
 
@@ -342,6 +361,10 @@ export async function handleDesignAssetProtocolRequest(
     })
   }
 
+  if (isForbiddenDesignHostPath(relativePath) || (entry.allowedFiles && !entry.allowedFiles.has(relativePath))) {
+    return new Response("Asset not found", { status: 404 })
+  }
+
   if (relativePath === entry.entryPath) {
     const sourceHtml = entry.getEntryHtml()
     if (!sourceHtml) {
@@ -352,7 +375,8 @@ export async function handleDesignAssetProtocolRequest(
       previewInstanceId: entry.previewInstanceId,
       revision: entry.revision,
       origin: `${DESIGN_ASSET_SCHEME}://${entry.token}`,
-      draft: entry.draft
+      draft: entry.draft,
+      variationId: entry.variationId
     })
     const bytes = Buffer.from(prepared, "utf8")
     return new Response(request.method === "HEAD" ? null : bytes, {
@@ -378,7 +402,9 @@ export async function handleDesignAssetProtocolRequest(
       return new Response("Symbolic links not allowed", { status: 404 })
     }
     realFile = fs.realpathSync(candidate)
-    if (!insideRealRoot(realRoot, realFile)) {
+    const realRelative = path.relative(realRoot, realFile).split(path.sep).join("/")
+    if (!insideRealRoot(realRoot, realFile) || isForbiddenDesignHostPath(realRelative) ||
+      (entry.allowedFiles && realRelative !== relativePath)) {
       return new Response("Forbidden", { status: 404 })
     }
     stat = fs.statSync(realFile)

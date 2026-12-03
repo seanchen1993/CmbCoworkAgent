@@ -1,5 +1,61 @@
+import type { DesignImagePlacement } from "../../../../shared/design-edit"
 import React, { useState } from "react"
+import { ChevronDown, Image as ImageIcon, ImagePlus, Pencil, Trash2 } from "lucide-react"
 import type { ElementStyles } from "./types"
+
+const actionButtonStyle: React.CSSProperties = {
+  flex: 1,
+  height: 28,
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  gap: 5,
+  padding: "0 10px",
+  borderRadius: 6,
+  border: "1px solid var(--border)",
+  background: "var(--background-secondary)",
+  color: "var(--foreground)",
+  fontFamily: "inherit",
+  fontSize: 12,
+  fontWeight: 500,
+  cursor: "pointer",
+  whiteSpace: "nowrap"
+}
+
+const rowControlButtonStyle: React.CSSProperties = {
+  height: 24,
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  gap: 4,
+  padding: "0 8px",
+  borderRadius: 5,
+  border: "1px solid var(--border)",
+  background: "var(--background-secondary)",
+  color: "var(--foreground)",
+  fontFamily: "inherit",
+  fontSize: 11,
+  fontWeight: 500,
+  cursor: "pointer",
+  whiteSpace: "nowrap",
+  flexShrink: 0
+}
+
+const rowSelectStyle: React.CSSProperties = {
+  appearance: "none",
+  WebkitAppearance: "none",
+  height: 24,
+  padding: "0 20px 0 8px",
+  borderRadius: 5,
+  border: "1px solid var(--border)",
+  background: "var(--background-secondary)",
+  color: "var(--foreground)",
+  fontFamily: "inherit",
+  fontSize: 11,
+  fontWeight: 500,
+  outline: "none",
+  cursor: "pointer"
+}
 
 function PNumInput({
   value,
@@ -73,7 +129,7 @@ function PropLineRow({ label, children }: { label: string; children: React.React
         gap: 8,
       }}
     >
-      <span style={{ fontSize: 12, color: "var(--muted-foreground)", flexShrink: 0, minWidth: 60 }}>{label}</span>
+      <span style={{ fontSize: 12, color: "var(--muted-foreground)", flexShrink: 0, minWidth: 48 }}>{label}</span>
       <div style={{ flex: 1, display: "flex", justifyContent: "flex-end", alignItems: "center" }}>
         {children}
       </div>
@@ -224,13 +280,18 @@ export function ElementPropsPanel({
   onStyleChange,
   onTextEdit,
   onDelete,
+  onInsertImage,
+  onReplaceImage,
 }: {
   selectedElement: { edId: string; tagName: string; styles: ElementStyles } | null
   onStyleChange: (property: string, value: unknown) => void
   onTextEdit?: () => void
   onDelete?: () => void
+  onInsertImage?: (placement: DesignImagePlacement) => void
+  onReplaceImage?: () => void
 }) {
   const s = selectedElement?.styles
+  const [imagePlacement, setImagePlacement] = useState<DesignImagePlacement>("inside-end")
   const [paddingOpen, setPaddingOpen] = useState(false)
   const [marginOpen, setMarginOpen] = useState(true)
   const [borderOpen, setBorderOpen] = useState(false)
@@ -289,10 +350,84 @@ export function ElementPropsPanel({
         </div>
       ) : (
         <div style={{ flex: 1, overflowY: "auto", background: "var(--background-elevated)" }}>
-          <div style={{ display: "flex", gap: 8, padding: 12 }}>
-            <button type="button" onClick={onTextEdit}>修改文字</button>
-            <button type="button" onClick={onDelete}>删除元素</button>
+          <div style={{ display: "flex", gap: 8, padding: "10px 16px", borderBottom: "1px solid var(--background-secondary)" }}>
+            <button
+              type="button"
+              onClick={onTextEdit}
+              style={actionButtonStyle}
+              className="transition-colors hover:bg-[var(--background-interactive)]"
+            >
+              <Pencil size={12} />
+              修改文字
+            </button>
+            <button
+              type="button"
+              onClick={onDelete}
+              style={actionButtonStyle}
+              className="transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-400"
+            >
+              <Trash2 size={12} />
+              删除元素
+            </button>
           </div>
+          {(onReplaceImage || onInsertImage) && (() => {
+            const isImg = selectedElement.tagName.toLowerCase() === "img"
+            return (
+              <>
+                <PropSectionHeader label="Image" />
+                {onReplaceImage && (
+                  <PropLineRow label={isImg ? "当前" : "替换"}>
+                    <button
+                      type="button"
+                      title={isImg ? undefined : "清空当前元素内的文字或占位内容，并用图片填满容器"}
+                      onClick={onReplaceImage}
+                      style={rowControlButtonStyle}
+                      className="transition-colors hover:bg-[var(--background-interactive)]"
+                    >
+                      <ImageIcon size={12} />
+                      {isImg ? "替换图片" : "替换为图片"}
+                    </button>
+                  </PropLineRow>
+                )}
+                {onInsertImage && (
+                  <PropLineRow label="插入">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+                        <select
+                          aria-label="图片插入位置"
+                          value={imagePlacement}
+                          onChange={(event) => setImagePlacement(event.target.value as DesignImagePlacement)}
+                          style={rowSelectStyle}
+                        >
+                          <option value="inside-end">元素内侧</option>
+                          <option value="before">元素之前</option>
+                          <option value="after">元素之后</option>
+                        </select>
+                        <ChevronDown
+                          size={11}
+                          style={{
+                            position: "absolute",
+                            right: 6,
+                            pointerEvents: "none",
+                            color: "var(--muted-foreground)"
+                          }}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onInsertImage(imagePlacement)}
+                        style={rowControlButtonStyle}
+                        className="transition-colors hover:bg-[var(--background-interactive)]"
+                      >
+                        <ImagePlus size={12} />
+                        插入图片
+                      </button>
+                    </div>
+                  </PropLineRow>
+                )}
+              </>
+            )
+          })()}
           <PropSectionHeader label="Typography" />
 
           <PropLineRow label="Font">

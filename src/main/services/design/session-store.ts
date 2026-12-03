@@ -19,7 +19,7 @@ export interface DesignPatchJournal {
   beforeOverrides?: Record<string, TweakValues[string] | null>
   afterTweaks: TweakValues
   patch: DesignAppliedPatch
-  direct?: { before: DesignTweaksState | null; after: DesignTweaksState | null; keys: string[] }
+  direct?: { full?: boolean; before: DesignTweaksState | null; after: DesignTweaksState | null; keys: string[] }
 }
 export interface DesignEditReceipt {
   commandId: string

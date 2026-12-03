@@ -237,3 +237,18 @@ describe("durable local patch lifecycle", () => {
     ).toThrow()
   })
 })
+
+it.each([false, true])("journals an asset-backed commit through reopen, undo and redo (full=%s)", async (fullEdit) => {
+  const h = setup()
+  await h.start()
+  const changed = html.replace("before", 'before<img src="./assets/user/photo-aaaaaaaaaaaa.png">')
+  h.send({ type: "done", html: changed, tweaks: null, patchResult: {
+    patch: { id: "asset-patch", revision: 1, mode: "reload", targetIds: [], summary: "页面图片" },
+    baseSourceHash: sourceHash(html), baseTweakRevision: 0, tweakReads: {}, tweakUpdates: {}, assetBackedPreview: true, fullEdit
+  } })
+  expect(h.get().state).toMatchObject({ assetBackedPreview: true, html: changed, canUndoPatch: true })
+  const reopened = new DesignRunManager(new DesignSessionStore(h.db), h.dependencies)
+  expect(reopened.get("ds_patch").state.assetBackedPreview).toBe(true)
+  expect(reopened.patchHistory("ds_patch", "undo", 1).state).toMatchObject({ html, assetBackedPreview: true })
+  expect(reopened.patchHistory("ds_patch", "redo", 2).state).toMatchObject({ html: changed, assetBackedPreview: true })
+})

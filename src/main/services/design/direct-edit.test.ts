@@ -533,3 +533,133 @@ describe("durable direct editor", () => {
     }
   })
 })
+
+it("inserts and replaces host-authorized images with stable nodes and escaped alternatives", () => {
+  const html = prepareEditableSource(page('<main><section>Hero</section><img src="previous.png" alt="Old" class="cover" style="object-fit:cover;width:20px"><picture><img src="responsive.png"></picture><img srcset="a.png 1x"></main>'))
+  const nodes = inspectEditableSource(html, 0).nodes
+  const section = nodes.find(({ tagName }) => tagName === "section")!
+  const [target, picture, srcset] = nodes.filter(({ tagName }) => tagName === "img")
+  const assetId = "a".repeat(64)
+  const relativeSrc = "./assets/user/hero-aaaaaaaaaaaa.png"
+  const assets = new Map([[assetId, { relativeSrc, filename: "hero.png", width: 33, height: 21, bytes: 777, mimeType: "image/png" as const }]])
+  const insert = { type: "insert_image", nodeId: section.id, expectedHash: section.hash, assetId, placement: "inside-end", alt: 'a"<&' }
+  const run = (operation: unknown, authorized = assets) => applyDirectEdit(html, null, { ...command(section, "delete_node"), operations: [operation] }, authorized)
+  expect(section.canInsertImage).toBe(true)
+  expect(target.canReplaceImage).toBe(true)
+  expect(picture.canReplaceImage).toBe(false)
+  expect(srcset.canReplaceImage).toBe(false)
+  const result = run(insert)
+  expect(result.html).toContain('alt="a&quot;&lt;&amp;" width="33" height="21"')
+  expect(result.html).toContain(`src="${relativeSrc}"`)
+  expect(result.mode).toBe("reload")
+  expect(inspectEditableSource(result.html, 1).nodes.some(({ id }) => id === result.pageImages![0].nodeId)).toBe(true)
+  const replacement = run({ type: "replace_image", nodeId: target.id, expectedHash: target.hash, assetId })
+  expect(replacement.html).toContain(`src="${relativeSrc}" alt="Old" class="cover" style="object-fit:cover;width:20px"`)
+  expect(replacement.pageImages).toEqual([{ nodeId: target.id, relativeSrc }])
+  expect(() => run({ ...insert, placement: "invalid" })).toThrow()
+  expect(() => run(insert, new Map())).toThrow("未获授权")
+})
+
+it("replaces text/icon avatar placeholder containers with clipped full-bleed images and blocks complex containers", () => {
+  const longText = "甲".repeat(81)
+  const html = prepareEditableSource(
+    page(
+      `<div class="avatar" style="width:56px;height:56px;border-radius:50%;padding:4px">张</div>` +
+        `<div class="icon-placeholder"><svg viewBox="0 0 24 24"><path d="M0 0"/><circle cx="12" cy="12" r="5"/></svg><span>占位</span></div>` +
+        `<div class="card"><h2>标题</h2><button>刷新</button></div>` +
+        `<section data-design-section="hero">Hero</section>` +
+        `<div data-design-tweak="cta">开始</div>` +
+        `<div><span id="bound-child">A</span></div>` +
+        `<div class="long">${longText}</div>`
+    )
+  )
+  const nodes = inspectEditableSource(html, 0).nodes
+  const avatar = nodes.find((n) => n.label === "张")!
+  const svgHolder = nodes.find((n) => n.label === "占位" && n.tagName === "div")!
+  const card = nodes.find((n) => n.tagName === "div" && n.label.includes("刷新"))!
+  const section = nodes.find((n) => n.tagName === "section")!
+  const tweakNode = nodes.find((n) => n.label === "开始")!
+  const idParent = nodes.find((n) => n.tagName === "div" && n.label === "A")!
+  const longDiv = nodes.find((n) => n.tagName === "div" && n.label.startsWith("甲"))!
+
+  expect(avatar.canInsertImage).toBe(true)
+  expect(avatar.canReplaceImage).toBe(true)
+  expect(svgHolder.canReplaceImage).toBe(true)
+  expect(card.canReplaceImage).toBe(false)
+  expect(section.canReplaceImage).toBe(false)
+  expect(tweakNode.canReplaceImage).toBe(false)
+  expect(idParent.canReplaceImage).toBe(false)
+  expect(longDiv.canReplaceImage).toBe(false)
+
+  const asset1 = "b".repeat(64)
+  const asset2 = "c".repeat(64)
+  const src1 = "./assets/user/avatar-bbbbbbbbbbbb.png"
+  const src2 = "./assets/user/avatar-cccccccccccc.png"
+  const assets = new Map([
+    [asset1, { relativeSrc: src1, filename: "avatar1.png", width: 200, height: 200, bytes: 500, mimeType: "image/png" as const }],
+    [asset2, { relativeSrc: src2, filename: "avatar2.png", width: 300, height: 300, bytes: 600, mimeType: "image/png" as const }]
+  ])
+
+  const replaced = applyDirectEdit(
+    html,
+    null,
+    {
+      ...command(avatar, "delete_node"),
+      commandId: "cmd-replace-1",
+      operations: [{ type: "replace_image", nodeId: avatar.id, expectedHash: avatar.hash, assetId: asset1 }]
+    },
+    assets
+  )
+  expect(replaced.html).not.toContain(">张<")
+  expect(replaced.html).toContain('class="avatar"')
+  expect(replaced.html).toContain("width:56px;height:56px;border-radius:50%;padding:0;overflow:hidden")
+  expect(replaced.html).toContain(
+    `<img data-design-node="${replaced.pageImages![0].nodeId}" src="${src1}" alt="" width="200" height="200" style="width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit">`
+  )
+
+  const innerImg = inspectEditableSource(replaced.html, 1).nodes.find((n) => n.id === replaced.pageImages![0].nodeId)!
+  expect(innerImg.canReplaceImage).toBe(true)
+  const replacedInnerImg = applyDirectEdit(
+    replaced.html,
+    null,
+    {
+      ...command(innerImg, "delete_node", "", 1),
+      commandId: "cmd-replace-2",
+      operations: [{ type: "replace_image", nodeId: innerImg.id, expectedHash: innerImg.hash, assetId: asset2 }]
+    },
+    assets
+  )
+  expect(replacedInnerImg.html).toContain(
+    `<img data-design-node="${innerImg.id}" src="${src2}" alt="" width="200" height="200"`
+  )
+  expect(replacedInnerImg.html).toContain("style=\"width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit\"")
+
+  const updatedAvatar = inspectEditableSource(replacedInnerImg.html, 2).nodes.find((n) => n.id === avatar.id)!
+  const replacedContainerAgain = applyDirectEdit(
+    replacedInnerImg.html,
+    null,
+    {
+      ...command(updatedAvatar, "delete_node", "", 2),
+      commandId: "cmd-replace-3",
+      operations: [{ type: "replace_image", nodeId: updatedAvatar.id, expectedHash: updatedAvatar.hash, assetId: asset1 }]
+    },
+    assets
+  )
+  expect(replacedContainerAgain.html.match(/class="avatar"/g)?.length).toBe(1)
+  expect(replacedContainerAgain.html).toContain(src1)
+  expect(replacedContainerAgain.html).not.toContain(src2)
+
+  const replacedSvg = applyDirectEdit(
+    html,
+    null,
+    {
+      ...command(svgHolder, "delete_node"),
+      commandId: "cmd-replace-svg",
+      operations: [{ type: "replace_image", nodeId: svgHolder.id, expectedHash: svgHolder.hash, assetId: asset1 }]
+    },
+    assets
+  )
+  expect(replacedSvg.html).not.toContain("<svg")
+  expect(replacedSvg.html).not.toContain("占位")
+  expect(replacedSvg.html).toContain(src1)
+})

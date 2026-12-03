@@ -1481,3 +1481,31 @@ describe("startup summary loading and bounded LRU cache", () => {
     }
   })
 })
+
+it("requires a committed entry for a page asset and routes metadata-only submissions and retries through patch", async () => {
+  const h = harness()
+  h.create()
+  const id = "ds_a"
+  const assetId = "a".repeat(64)
+  const request = { requestId: "assets-run", designSessionId: id, kind: "agent" as const,
+    prompt: "放入产品图", modelId: "text-only", pageAssetIds: [assetId] }
+  expect(() => h.manager.start(request)).toThrow("先生成或导入页面")
+  const emit = await h.start(id, "reference-run")
+  emit({ type: "done", html: "<html><body>current</body></html>", artifactPath: "/workspace/index.html" })
+  h.finishes.get("reference-run")?.()
+  await Promise.resolve()
+  h.manager.start(request)
+  await Promise.resolve()
+  expect(h.execute).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "patch", pageAssetIds: [assetId], modelId: "text-only" }), expect.any(String), expect.any(Function), expect.any(Object))
+  const effective = h.store.latestRequest(id)
+  expect(effective?.imageData).toBeUndefined()
+  h.emitters.get("assets-run")?.({ type: "error", error: "fixture" })
+  h.finishes.get("assets-run")?.()
+  await Promise.resolve()
+  h.manager.retry(id, "assets-retry")
+  expect(h.store.latestRequest(id)).toMatchObject({ pageAssetIds: [assetId], kind: "patch" })
+  expect(h.store.latestRequest(id)?.imageData).toBeUndefined()
+  await Promise.resolve()
+  h.emitters.get("assets-retry")?.({ type: "error", error: "fixture" })
+  h.finishes.get("assets-retry")?.()
+})

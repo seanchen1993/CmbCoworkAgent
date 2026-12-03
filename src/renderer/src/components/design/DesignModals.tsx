@@ -585,7 +585,7 @@ export function ExportDesignModal({
               }}
             >
               {packageAvailable && <option value="package">项目 ZIP 包</option>}
-              <option value="html">HTML 页面</option>
+              <option value="html">HTML 源文件</option>
             </select>
           </label>
 
@@ -598,9 +598,9 @@ export function ExportDesignModal({
             }}
           >
             {isPackageExport
-              ? `将导出当前设计、${relatedFileCount} 个关联资源${includesMetadata ? "及 artifact.json 元数据" : ""}。`
+              ? `将导出当前设计、${relatedFileCount} 个关联资源。`
               : relatedFileCount > 0
-                ? "单独导出 HTML 仅保存入口页面，关联的本地图片、样式和脚本需与资源目录一起使用。"
+                ? "仅导出 HTML 入口源文件。本地图片、样式和脚本仍需放在原相对路径。选择项目 ZIP 包可一并导出。"
                 : `将导出可直接预览的单文件 HTML${includesMetadata ? "，并附带 artifact.json 元数据" : ""}。`}
           </p>
         </div>
