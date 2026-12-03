@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { writeThreadGitContextCache } from "../services/workspace-metadata"
-import { readChatProject } from "../../shared/chat-project"
+import { CHAT_PROJECT_NAME_LIMIT, readChatProject } from "../../shared/chat-project"
 import { snapshotHarnessFeaturePolicy } from "../../shared/harness-board-types"
 import { buildCoordinatorTurnContextPrompt } from "../agent/coordinator-turn-metadata"
 import { scanStorageTree } from "./filesystem"
@@ -59,8 +59,9 @@ describe("thread Git context and coordinator skills during relocation", () => {
 
   it("preserves persisted project and policy text and rebuilds stale coordinator prompts", async () => {
     const message = "Review " + join(repo, "notes.txt")
-    const chatProject = readChatProject({ name: message, code: "project", fromLean: false })
-    expect(chatProject?.name).toBe(message)
+    const name = message.slice(0, CHAT_PROJECT_NAME_LIMIT).trimEnd()
+    const chatProject = readChatProject({ name, code: "project", fromLean: false })
+    expect(chatProject?.name).toBe(name)
     const harnessFeature = snapshotHarnessFeaturePolicy({ projectId: "project", slug: "feature" }, {
       allowAutoResolution: true, autoResolutionType: "user_message", userMessage: message
     }, message)

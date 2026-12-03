@@ -1,7 +1,7 @@
 import { join, relative } from "node:path"
 import { tmpdir } from "node:os"
 import { describe, expect, it } from "vitest"
-import { convertBotSchedule, convertHarnessProjects } from "./business-records"
+import { convertBotSchedule, convertHarnessProjects, threadTextReferencesKnown } from "./business-records"
 
 describe("operational references inside business records", () => {
   const source = join(tmpdir(), "old-home")
@@ -11,6 +11,12 @@ describe("operational references inside business records", () => {
   const hasOldRoot = (value: string) =>
     value.replace(/\\+/g, "/").includes(source.replaceAll("\\", "/"))
   const move = (value: string) => join(target, relative(source, value))
+
+  it("recognizes an old data path in the display name of a chat project", () => {
+    const root = "C:/old-home"
+    const project = { name: "Review " + root + "/notes.txt", code: "test", fromLean: false }
+    expect(threadTextReferencesKnown("chatProject", project, value => value.includes(root))).toBe(true)
+  })
 
   it("preserves project text while moving current and historical workspace forms", () => {
     const raw = JSON.stringify({
