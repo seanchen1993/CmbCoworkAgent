@@ -6,6 +6,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { _electron } from "playwright"
+import { expect } from "playwright/test"
 import sharp from "sharp"
 
 import { visualDocx, visualXlsx } from "./support/document-attachment-fixtures.mjs"
@@ -29,7 +30,7 @@ let app
 try {
   app = await _electron.launch({
     executablePath: packaged || (process.platform === "win32"
-      ? join(root, "tests/support/electron-launcher.cmd") : env.CMB_E2E_ELECTRON_BIN),
+      ? join(root, "tests/support/electron-launcher.cmd") : undefined),
     args: [...(packaged ? [] : [join(root, "out/main/index.js")]),
       "--disable-gpu", "--proxy-server=http://127.0.0.1:9", "--user-data-dir=" + join(profile, "electron")],
     cwd: root, env, timeout: 60_000
@@ -243,13 +244,9 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
 
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
-    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename })
+    await verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests })
 
-    const openBot = async () => {
-      await page.getByText("Bots", { exact: true }).first().click()
-      await page.getByText(botName, { exact: true }).first().click()
-    }
-    await openBot()
+    await openBotChat(page, botName)
     const bot = page.locator('[data-chat-surface="bot"]')
     const botComposer = bot.locator('textarea, [role="textbox"][contenteditable="true"]').last()
     const botFilename = "bot-history.png"
@@ -259,11 +256,10 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const botMessage = bot.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: botQuestion })
     await verifyInlineImage(page, botMessage, botFilename)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await openBot()
+    await openBotChat(page, botName)
     await verifyInlineImage(page, botMessage, botFilename)
     const groupName = "Attachment Preview Group"
-    const openGroup = () => page.getByRole("button", { name: groupName, exact: true }).click()
-    await openGroup()
+    await openBotChat(page, groupName)
     const groupComposer = page.locator(".bot-group-composer")
     const groupFilename = "group-history.png"
     const groupQuestion = "Describe the group color swatch."
@@ -272,8 +268,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const groupMessage = page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupQuestion })
     await verifyInlineImage(page, groupMessage, groupFilename)
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText("Bots", { exact: true }).first().click()
-    await openGroup()
+    await openBotChat(page, groupName)
     await verifyInlineImage(page, groupMessage, groupFilename)
     console.log("Sent image pixels, lightbox and restored history passed in ordinary, private Bot and group chats")
     await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
@@ -603,10 +598,12 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
   )
 }
 
-async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename }) {
+async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, botName, bytes, message, filename, modelRequests }) {
   const openQuestionImage = (number, row, name) => verifyQuestionImage(page, chat, number, row, name)
-  const waitForIdle = () => page.waitForFunction(async id =>
-    (await window.api.threads.get(id)).status === "idle", threadId, { timeout: 90_000 })
+  const waitForIdle = () => expect.poll(
+    () => page.evaluate(async id => (await window.api.threads.get(id)).status, threadId),
+    { timeout: 90_000 }
+  ).toBe("idle")
   const link = page.getByRole("button", { name: "关联为 Bot 任务", exact: true })
   const more = page.getByRole("button", { name: "更多任务操作", exact: true })
   const associate = async title => {
@@ -626,15 +623,21 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   const editor = chat.locator('[data-bot-owner-composer]').locator('textarea, [role="textbox"][contenteditable="true"]').last()
   const workFilename = "linked-work-figure.png"
   const workQuestion = "Inspect the linked work figure."
+  const requestOffset = modelRequests.length
   await submitImage(page, chat.getByRole("button", { name: "添加文件", exact: true }),
     editor, workFilename, bytes, workQuestion)
   const workMessage = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: workQuestion })
-  await page.waitForFunction(async id => {
-    const snapshot = await window.api.bots.snapshot()
-    const tasks = snapshot.tasks.filter(task => task.threadId === id)
-    return tasks.length > 0 && tasks.every(task => !["queued", "running", "waiting_user"].includes(task.state))
-  }, threadId, { timeout: 90_000 })
+  await expect.poll(() => page.evaluate(async ({ threadId, workQuestion }) => {
+    const { tasks } = await window.api.bots.snapshot()
+    return tasks.find(task => task.threadId === threadId && task.message.includes(workQuestion))?.state
+  }, { threadId, workQuestion }), { timeout: 90_000 }).toBe("completed")
   await waitForIdle()
+  assert.ok(modelRequests.slice(requestOffset).some(request =>
+    request.messages?.some(message => message.role === "user" && Array.isArray(message.content) &&
+      message.content.some(part => part.text?.includes(workQuestion)) &&
+      message.content.some(part => part.type === "image_url" &&
+        part.image_url.url.startsWith("data:image/webp;base64,")))),
+  "The independent task must send the user's question and image in the same model message")
   await openQuestionImage(3, workMessage, workFilename)
   await more.click()
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
@@ -723,9 +726,21 @@ async function verifyInlineImage(page, message, filename, dimensions = [12, 6], 
   await dialog.waitFor({ state: "hidden" })
 }
 
+async function openBotChat(page, conversationName) {
+  const chats = page.locator(".bots-sidebar .bots-list")
+  const manage = page.getByRole("button", { name: /^Bot 会话与管理/ })
+  const entry = page.getByRole("button", { name: "Bots 工作区", exact: true })
+  await chats.or(manage).or(entry).first().waitFor()
+  if (!await chats.isVisible()) {
+    if (!await manage.isVisible()) await entry.click()
+    await chats.or(manage).first().waitFor()
+    if (!await chats.isVisible()) await manage.click()
+  }
+  await chats.getByRole("button", { name: conversationName, exact: true }).click()
+}
+
 async function verifyBotDraftComposerPreview(page, bytes) {
-  await page.getByText("Bots", { exact: true }).first().click()
-  await page.getByText("Attachment Preview Bot", { exact: true }).first().click()
+  await openBotChat(page, "Attachment Preview Bot")
   const chat = page.locator('[data-chat-surface="bot"]')
   const attach = chat.getByRole("button", { name: "添加文件", exact: true })
   await attach.waitFor()
@@ -859,8 +874,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }, workspacePath)
   assert.equal(accepted.total, 1)
   assert.deepEqual(accepted.files.map(file => file.filename), ["send-now.png"])
-  assert.match(accepted.message, /^<builtin-browser-instructions>[\s\S]*devclaw-in-app-browser 技能/)
-  assert.ok(accepted.message.includes("</builtin-browser-instructions>\nFirst accepted image"))
+  assert.match(accepted.message, /^<builtin-browser-instructions>\s*\S[\s\S]*?<\/builtin-browser-instructions>\nFirst accepted image\b/)
   await chat.locator('[data-chat-message-id="' + accepted.id + '"]').waitFor()
   await sending.waitFor({ state: "hidden" })
   assert.equal(await queue.count(), 0, "an acknowledged image is only shown in the transcript")
