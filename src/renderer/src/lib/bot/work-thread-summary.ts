@@ -39,25 +39,36 @@ export async function ensureBotWorkThreadSummary(
   }
 }
 
+function canOpenDesktopWorkHistory(work: BotWorkItem): boolean {
+  if (work.source || work.spaceId) return false
+  if (work.audienceKey === "desktop") return true
+  const context = work.threadContext
+  return work.conversation?.state === "bound" && context?.nativeWorkAudience === "desktop" &&
+    !context.nativeWorkSource && Boolean(context.groupScopeId) && work.audienceKey === `im:${context.groupScopeId}`
+}
+
 export async function resolveBotWorkThreadForNavigation(
   client: BotClient,
   work: BotWorkItem,
   isCurrent: () => boolean
 ): Promise<string | null> {
   if (!isCurrent()) return null
-  if (client.hostId !== "local" || !client.conversations || work.source || work.audienceKey !== "desktop")
+  if (client.hostId !== "local" || !client.conversations || !canOpenDesktopWorkHistory(work))
     throw new Error("此任务没有可打开的本机会话。")
   if (work.deletionPending || work.deletionCommitted)
     throw new Error("此任务正在删除或已删除，无法打开。")
 
   // The Host verifies or exposes the existing task thread. Opening it does not take control.
-  const original = await client.conversations.expose(work.botId, work.id)
+  const original = work.audienceKey === "desktop"
+    ? await client.conversations.expose(work.botId, work.id)
+    : (await client.conversations.resolve(work.threadId))?.work
   if (!isCurrent()) return null
+  if (!original) throw new Error("原任务关联已变化，无法打开。")
   const link = original.conversation
   const expectedRef = work.conversation?.ref
   if (
     original.botId !== work.botId || original.id !== work.id || original.threadId !== work.threadId ||
-    original.source || original.audienceKey !== "desktop" || original.deletionPending || original.deletionCommitted ||
+    !canOpenDesktopWorkHistory(original) || original.audienceKey !== work.audienceKey || original.deletionPending || original.deletionCommitted ||
     link?.ref.kind !== "local_thread" || link.ref.threadId !== original.threadId ||
     (link.state !== "bound" && link.state !== "detached") ||
     (work.conversation?.state === "detached") !== (link.state === "detached")

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { ReactNode } from "react"
+import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotChangeEvent } from "../../../../shared/bots/contracts"
 import type {
   BotReactionTarget,
@@ -24,8 +25,6 @@ export interface BotReactionClient {
   subscribe(listener: (event: BotChangeEvent) => void): () => void
 }
 type Projection = BotMessageReactionState & { revision: number }
-const readableError = (error: unknown) =>
-  error instanceof Error ? error.message : "暂时无法更新消息回应，请重试。"
 const scopeKeyFor = (target: BotReactionTarget) =>
   JSON.stringify(
     target.kind === "bot" ? ["bot", target.botId, target.workId ?? null] : ["group", target.groupId]
@@ -70,8 +69,8 @@ export function BotMessageReactionsProvider({
     session: typeof session
     pending: Set<string>
     errors: Map<string, string>
-    loadError?: string
   }>({ session, pending: new Set(), errors: new Map() })
+  const [failedReadSession, setFailedReadSession] = useState<typeof session | null>(null)
   const pending = useRef(new Set<string>())
   const refresh = useRef<() => void>(() => {})
   useEffect(() => {
@@ -118,25 +117,19 @@ export function BotMessageReactionsProvider({
             const result = await client.messageReactions(scope, ids.slice(offset, offset + 100))
             if (!disposed) apply(result.items, result.revision)
           }
-          if (!disposed)
+          if (!disposed) {
+            setFailedReadSession(null)
             setActivity((previous) => ({
               ...(previous.session === session
                 ? previous
                 : { pending: new Set<string>(), errors: new Map<string, string>() }),
               session,
-              errors: new Map(),
-              loadError: undefined
+              errors: new Map()
             }))
+          }
         }
-      } catch (error) {
-        if (!disposed)
-          setActivity((previous) => ({
-            ...(previous.session === session
-              ? previous
-              : { pending: new Set<string>(), errors: new Map<string, string>() }),
-            session,
-            loadError: readableError(error)
-          }))
+      } catch {
+        if (!disposed) setFailedReadSession(session)
       } finally {
         inFlight = false
       }
@@ -166,7 +159,7 @@ export function BotMessageReactionsProvider({
     stateFor: (id) => (projection.session === session ? projection.items.get(id) : undefined),
     pending: (id) => activity.session === session && activity.pending.has(id),
     errorFor: (id) =>
-      activity.session === session ? (activity.errors.get(id) ?? activity.loadError) : undefined,
+      activity.session === session ? activity.errors.get(id) : undefined,
     readOnly,
     retry: () => refresh.current(),
     async set(id, emoji, present) {
@@ -199,7 +192,7 @@ export function BotMessageReactionsProvider({
         if (session.active)
           setActivity((previous) => {
             const errors = new Map(previous.session === session ? previous.errors : [])
-            errors.set(id, readableError(error))
+            errors.set(id, botErrorMessage(error, "暂时无法更新消息回应，请重试。"))
             return { session, pending: new Set(pending.current), errors }
           })
       } finally {
@@ -216,6 +209,12 @@ export function BotMessageReactionsProvider({
   }
   return (
     <BotMessageReactionsContext.Provider value={enabled ? value : null}>
+      {enabled && failedReadSession === session && (
+        <div className="bot-notice" role="status">
+          <span>暂时无法加载表情回应。</span>
+          <button type="button" onClick={() => refresh.current()}>重新读取回应</button>
+        </div>
+      )}
       {children}
     </BotMessageReactionsContext.Provider>
   )

@@ -7,7 +7,7 @@ import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { usesBotMainThread } from "../../shared/bots/im-channel"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { admittedWorkDelivery } from "./work-result-settlement"
-import { GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
+import { GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
   BotBoardWorkItem, BotBoardWorkMeta, BotWorkBoardProjection, BotSpaceEntityType,
   BotBoardWorkSummary, BotProjectConfig, BotWorkBlockedInfo, BotWorkBoardStatus,
@@ -4838,8 +4838,7 @@ export class BotStore {
         work.id,
         bot.id
       ]).length ||
-        !isDesktopOrSpaceWork(work) ||
-        (work.conversation && work.conversation.state !== "bound"))
+        !supportsBotWorkReactions(work))
     )
       throw new BotError("CONFLICT", "原任务会话尚未就绪或已解除关联")
     return {

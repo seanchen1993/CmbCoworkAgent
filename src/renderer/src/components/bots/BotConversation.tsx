@@ -23,7 +23,7 @@ import {
   type BotTask
 } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import type { BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import { supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botTaskPreview } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
@@ -117,8 +117,9 @@ export function BotConversation({
     source?.transport === "im" && !source.personal &&
     !imGroups.some(group => group.id === source.bindingId && group.botId === bot.id && group.state === "active")
   ))
+  const reactionsEnabled = !projectId && (!work || supportsBotWorkReactions(work))
   const reactionIdsKey = useThreadStateSelector(threadId, (state) =>
-    JSON.stringify(
+    reactionsEnabled && JSON.stringify(
       state.messages
         .filter((message) => message.role === "user" || message.role === "assistant")
         .map((message) => message.id)
@@ -126,7 +127,7 @@ export function BotConversation({
   )
   // The host rejects unpersisted rows; task completion refreshes the same IDs.
   const reactionIds = useMemo(
-    () => JSON.parse(reactionIdsKey ?? "[]") as string[],
+    () => JSON.parse(reactionIdsKey || "[]") as string[],
     [reactionIdsKey]
   )
   const [ready, setReady] = useState(false)
@@ -650,7 +651,7 @@ export function BotConversation({
         client={client}
         target={{ kind: "bot", botId: bot.id, ...(work ? { workId: work.id } : {}) }}
         messageIds={reactionIds}
-        enabled={!projectId && !work?.source}
+        enabled={reactionsEnabled}
         readOnly={workReactionsReadOnly}
         refreshKey={`${running?.id ?? ""}:${running?.state ?? "idle"}:${workReactionsReadOnly}`}
       >

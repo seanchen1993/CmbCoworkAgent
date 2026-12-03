@@ -50,7 +50,7 @@ function workspaceFixture() {
   const view = { detailTab: "details", detailOpen: true }
   const workspace = (name: string, dependencies: Record<string, unknown> = {}) =>
     handler("BotsWorkspace.tsx", "BotWorkspaceForHost", name, {
-      canPreviewWork: true, activeWorkId: null, currentBotId: "bot", currentImId: null, selectedIm: null, client: { hostId: "local" }, detailOpen: false,
+      canPreviewWork: true, activeWorkId: null, currentBotId: "bot", currentImId: null, selectedIm: null, groupScopeId: undefined, client: { hostId: "local" }, detailOpen: false,
       useAppStore: { getState: () => appState }, useCallback: (fn: unknown) => fn,
       workPreviewReturn, workPreviewNavigation, approvalNavigation, setWorkPreview,
       view, updateView: (patch: Partial<typeof view>) => Object.assign(view, patch),
@@ -196,6 +196,17 @@ async function skillFixture(target: NonNullable<QueuedMessage["botSkillTarget"]>
 }
 
 describe("task creation and skill assignment keep the main Bot chat", () => {
+  it("opens an adopted desktop task from the connected Bot preview in the current group", async () => {
+    const { workspace } = workspaceFixture()
+    const selectWork = vi.fn()
+    const open = workspace("openPreviewConversation", {
+      preview: { workId: "existing" }, previewWork: { id: "existing" },
+      groupScopeId: "group-A", selectedIm: null, selectWork
+    })
+    await open()
+    expect(selectWork).toHaveBeenCalledExactlyOnceWith("existing")
+  })
+
   it.each([
     { mainView: "bots", showCustomizeView: false, previews: true },
     { mainView: "bots", showCustomizeView: true, previews: false },

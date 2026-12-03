@@ -965,7 +965,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   }
   const openPreviewConversation = async () => {
     if (!preview || !previewWork || workPreviewNavigation.current.preview === preview) return
-    if (selectedIm) { selectWork(previewWork.id); return }
+    if (groupScopeId) { selectWork(previewWork.id); return }
     const intent = { preview }
     workPreviewNavigation.current = intent
     const isCurrent = () => workPreviewNavigation.current === intent &&

@@ -1179,6 +1179,27 @@ describe("trusted local conversation handshake", () => {
       await rm(directory, { recursive: true, force: true })
     }
   })
+  it.each(["connect_current", "independent"])("opens original desktop history without enabling private reactions in %s group work", async mode => {
+    const x = fixture()
+    const work = await linkExistingConversation(x.host, x.input)
+    const row = f.rows.get(work.threadId)!
+    const target = { kind: "bot" as const, botId: work.botId, workId: work.id }
+    const context = { threadId: work.threadId, revision: 2, mode, groupScopeId: "group-A",
+      nativeConversationId: "original-group", nativeWorkAudience: "desktop" }
+    x.db.run("UPDATE bot_work_items SET audience_key=?, thread_context_json=? WHERE id=?",
+      ["im:group-A", JSON.stringify(context), work.id])
+    f.update.mockClear()
+    const link = await resolveWorkConversation(x.host, work.threadId)
+    expect(link?.work).toMatchObject({ id: work.id, threadId: work.threadId, audienceKey: "im:group-A", conversation: work.conversation })
+    expect(link?.work.source).toBeUndefined()
+    expect(f.update).not.toHaveBeenCalled()
+    expect(() => x.store.messageReactions(target, ["answer"])).toThrow()
+    expect(() => x.store.setMessageReaction(target, "answer", "👍", true)).toThrow()
+    f.rows.set(work.threadId, { ...row, metadata: JSON.stringify({
+      ...JSON.parse(row.metadata!), cmb_thread_incarnation: "different-instance"
+    }) })
+    await expect(resolveWorkConversation(x.host, work.threadId)).rejects.toThrow(/身份/)
+  })
   it("checks the current directory and source again after awaiting validation", async () => {
     const x = fixture()
     f.validateWorkspace.mockImplementationOnce(async (path) => {

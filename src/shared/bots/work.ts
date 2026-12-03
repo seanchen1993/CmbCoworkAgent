@@ -215,6 +215,11 @@ export function isDesktopOrSpaceWork(work: Pick<BotWorkItem, "source" | "audienc
   )
 }
 
+/** Private work reactions follow the current audience, even when history came from desktop. */
+export function supportsBotWorkReactions(work: Pick<BotWorkItem, "audienceKey" | "source" | "spaceId" | "conversation">): boolean {
+  return isDesktopOrSpaceWork(work) && (!work.conversation || work.conversation.state === "bound")
+}
+
 /** A channel switch preserves an existing native thread’s identity. */
 export function nativeBotWorkAudience(work: Pick<BotWorkItem, "audienceKey" | "threadContext">) {
   return work.threadContext?.nativeWorkAudience ?? work.audienceKey
