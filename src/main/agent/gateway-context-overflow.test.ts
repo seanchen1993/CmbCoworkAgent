@@ -59,6 +59,11 @@ const lailasEnvelope = {
   returnCode: "LAILAS1485",
   errorMsg: "输入参数异常. " + JSON.stringify({ error: modelError })
 }
+const rateLimitError = { returnCode: "LAILGW0429", errorMsg: "过多的访问请求" }
+const wrappedRateLimitError = {
+  ...lailasEnvelope,
+  errorMsg: "输入参数异常. " + JSON.stringify(rateLimitError)
+}
 const customConfig = {
   id: "custom",
   model: "deepseek-v4-flash",
@@ -253,6 +258,73 @@ describe("LAILAS gateway errors on ordinary model connections", () => {
     if (action === "cancel")
       expect(error).toMatchObject({ message: expect.stringMatching(/abort/i) })
     expect(send).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe("LAILAS gateway rate limits on ordinary model connections", () => {
+  it.each([
+    ["direct JSON", JSON.stringify(rateLimitError)],
+    ["wrapped JSON", JSON.stringify(wrappedRateLimitError)],
+    ["plain gateway error", wrappedRateLimitError.errorMsg]
+  ])("retries a 485 with the exact rate-limit returnCode in %s", async (_shape, rawBody) => {
+    const response = new Response(rawBody, { status: 485 })
+    const clone = vi.spyOn(response, "clone")
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response)
+      .mockImplementationOnce(async () => finalResponse())
+    vi.stubGlobal("fetch", send)
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const onRetry = vi.fn()
+    const onRetrySuccess = vi.fn()
+    const model = getModelInstance(customConfig, { onRetry, onRetrySuccess }, 2, "agent")
+
+    expect((await model.invoke("hello")).content).toBe("RECOVERED")
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls[1][1]?.body).toBe(send.mock.calls[0][1]?.body)
+    expect(clone).toHaveBeenCalledOnce()
+    expect(onRetry).toHaveBeenCalledExactlyOnceWith({
+      attempt: 1,
+      maxRetries: 1,
+      reason: "HTTP 485",
+      delayMs: 1000
+    })
+    expect(onRetrySuccess).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ["a different code", 485, { ...rateLimitError, returnCode: "OTHER485" }],
+    ["the code mentioned only in a message", 485, { ...lailasEnvelope, errorMsg: "错误 LAILGW0429" }],
+    ["a different status", 480, rateLimitError]
+  ] as const)("returns the error for %s without retrying", async (_scenario, status, body) => {
+    const send = vi.fn(async () => Response.json(body, { status }))
+    vi.stubGlobal("fetch", send)
+    const onRetry = vi.fn()
+    const model = getModelInstance(customConfig, { onRetry }, 2, "agent")
+
+    await expect(model.invoke("hello")).rejects.toThrow()
+    expect(send).toHaveBeenCalledOnce()
+    expect(onRetry).not.toHaveBeenCalled()
+  })
+
+  it("preserves the final gateway response when the retry budget is exhausted", async () => {
+    const send = vi.fn(async () => Response.json(wrappedRateLimitError, {
+      status: 485,
+      headers: { "x-request-id": "final-request" }
+    }))
+    vi.stubGlobal("fetch", send)
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const onRetry = vi.fn()
+    const onFetchError = vi.fn()
+    const model = getModelInstance(customConfig, { onRetry, onFetchError }, 2, "agent")
+
+    await expect(model.invoke("hello")).rejects.toThrow()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(onRetry).toHaveBeenCalledOnce()
+    expect(onFetchError).toHaveBeenCalledExactlyOnceWith({
+      status: 485,
+      requestId: "final-request",
+      rawBody: JSON.stringify(wrappedRateLimitError)
+    })
   })
 })
 

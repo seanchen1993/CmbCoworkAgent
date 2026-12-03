@@ -4381,19 +4381,47 @@ export interface ModelRetryHooks {
   onFetchError?: (info: FetchErrorInfo) => void
 }
 
+const LAILAS_INPUT_ERROR_RETURN_CODE = "LAILAS1485"
+const LAILGW_RATE_LIMIT_RETURN_CODE = "LAILGW0429"
+
 /** LAILAS embeds the provider error as JSON text after a human-readable prefix. */
+function parseLailasErrorDetail(message: string): {
+  returnCode?: unknown
+  error?: { code?: unknown; param?: unknown; message?: unknown }
+} | undefined {
+  const start = message.indexOf("{")
+  return start >= 0 ? JSON.parse(message.slice(start)) : undefined
+}
+
+function isLailasRateLimitError(rawBody: string | undefined): boolean {
+  if (!rawBody) return false
+  try {
+    const body = rawBody.trimStart()
+    if (body.startsWith("输入参数异常.")) {
+      return parseLailasErrorDetail(body)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
+    }
+    const envelope = JSON.parse(body)
+    if (envelope?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE) return true
+    return (
+      envelope?.returnCode === LAILAS_INPUT_ERROR_RETURN_CODE &&
+      typeof envelope.errorMsg === "string" &&
+      parseLailasErrorDetail(envelope.errorMsg)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
+    )
+  } catch {
+    return false
+  }
+}
+
 function normalizeLailasInputOverflow(response: Response, rawBody: string): Response {
   try {
     const envelope = JSON.parse(rawBody)
     if (
-      envelope?.returnCode !== "LAILAS1485" ||
+      envelope?.returnCode !== LAILAS_INPUT_ERROR_RETURN_CODE ||
       envelope.error != null ||
       typeof envelope.errorMsg !== "string"
     ) return response
 
-    const start = envelope.errorMsg.indexOf("{")
-    if (start < 0) return response
-    const error = JSON.parse(envelope.errorMsg.slice(start))?.error
+    const error = parseLailasErrorDetail(envelope.errorMsg)?.error
     if (
       error?.code !== 400 ||
       error.param !== "input_tokens" ||
@@ -4416,10 +4444,20 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
   }
 }
 
+async function readModelErrorBody(response: Response): Promise<string | undefined> {
+  try {
+    return await response.clone().text()
+  } catch {
+    // Leave the original response available to the SDK.
+    return undefined
+  }
+}
+
 /**
  * Build a retrying fetch wrapper. Retries on:
  *   - Network errors thrown by fetch
  *   - HTTP errors allowed by the shared isRetryableStatus policy
+ *   - HTTP 485 with the gateway's LAILGW0429 rate-limit returnCode
  *   - Per-attempt timeout (half-open / stalled connection guard)
  * Does NOT retry on:
  *   - Parent signal abort (user cancelled) — propagated immediately
@@ -4449,15 +4487,14 @@ export function createRetryingFetch(
     // preserves a body that matches the `{error:{…}}` envelope, so for custom
     // gateway codes (480/485/…) or non-OpenAI bodies this clone is the only place
     // the real reason survives. Called both for non-retryable statuses and when
-    // the retry budget is exhausted on a retryable status (432/433/429/5xx).
-    const prepareErrorResponse = async (res: Response, upstreamImage = Boolean(imageRequest)): Promise<Response> => {
+    // the retry budget is exhausted.
+    const prepareErrorResponse = async (
+      res: Response,
+      capturedBody?: Promise<string | undefined>,
+      upstreamImage = Boolean(imageRequest)
+    ): Promise<Response> => {
       if (res.status !== 485 && !hooks?.onFetchError && !upstreamImage) return res
-      let rawBody: string | undefined
-      try {
-        rawBody = await res.clone().text()
-      } catch {
-        // The SDK can still consume the original response on the ordinary text path.
-      }
+      const rawBody = await (capturedBody ?? readModelErrorBody(res))
       if (upstreamImage || (rawBody && /data:image\//i.test(rawBody))) {
         // Some gateways echo the bare encoded pixels without a data URL prefix.
         // Keep the recovery signal and numeric limit, never the upstream error text.
@@ -4490,7 +4527,7 @@ export function createRetryingFetch(
       // Backoff can cross the closing boundary even on an already created model.
       const rejection = beforeAttempt?.()
       if (rejection) {
-        const response = await prepareErrorResponse(rejection, false)
+        const response = await prepareErrorResponse(rejection, undefined, false)
         if (attempt > 1) hooks?.onRetrySuccess?.()
         return response
       }
@@ -4536,6 +4573,15 @@ export function createRetryingFetch(
           `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
         )
 
+        let retryable = isRetryableStatus(res.status)
+        let capturedBody: Promise<string | undefined> | undefined
+        if (res.status === 485) {
+          capturedBody = readModelErrorBody(res)
+          retryable = isLailasRateLimitError(await capturedBody)
+          cleanup()
+          parentSignal?.throwIfAborted()
+        }
+
         // 580 also represents context overflow. Let summarization reduce the
         // request before trying it again instead of repeating an oversized body.
         let contextOverflow = false
@@ -4551,12 +4597,8 @@ export function createRetryingFetch(
         }
 
         // Success, non-retryable error, or overflow handled by summarization.
-        if (!isRetryableStatus(res.status) || contextOverflow) {
-          const response = res.status >= 400 ? await prepareErrorResponse(res) : res
-          if (res.status === 485) {
-            cleanup()
-            parentSignal?.throwIfAborted()
-          }
+        if (!retryable || contextOverflow) {
+          const response = res.status >= 400 ? await prepareErrorResponse(res, capturedBody) : res
           // Clear any previous retry indicator when this retry loop ends.
           if (attempt > 1) hooks?.onRetrySuccess?.()
           return response
@@ -4566,7 +4608,7 @@ export function createRetryingFetch(
         if (attempt >= totalAttempts) {
           // Retry budget exhausted — capture the body so the real reason still
           // reaches the UI, then return so the caller sees the real status.
-          return await prepareErrorResponse(res)
+          return await prepareErrorResponse(res, capturedBody)
         }
 
         // Drain body to free the connection before retrying.
