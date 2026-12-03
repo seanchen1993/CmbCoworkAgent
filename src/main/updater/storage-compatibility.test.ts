@@ -1,6 +1,6 @@
 import { createPackage } from "@electron/asar"
 import AdmZip from "adm-zip"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -21,7 +21,7 @@ let temp: string
 beforeEach(async () => {
   activity.pending = false
   activity.quit.mockClear()
-  temp = await mkdtemp(join(tmpdir(), "cmb-updater-locator-"))
+  temp = await realpath(await mkdtemp(join(tmpdir(), "cmb-updater-locator-")))
   vi.stubEnv("USERPROFILE", temp)
   vi.stubEnv("HOME", temp)
   vi.stubEnv("LOCALAPPDATA", join(temp, "config"))
