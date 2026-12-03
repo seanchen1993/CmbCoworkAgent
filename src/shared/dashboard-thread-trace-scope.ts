@@ -1,6 +1,18 @@
+import type { BotTraceAttribution } from "./bots/telemetry"
 import type { StageBucket } from "./harness-stage-bucket"
 
+export type DashboardTraceTriggerScope = "active" | "all" | "bot"
+export type DashboardTraceCursor = [string | number, string]
+export const BOT_THREAD_PREVIEW_TURNS = 5
+export interface DashboardThreadPageRequest {
+  after?: DashboardTraceCursor
+  content?: "summary"
+}
+
 export interface DashboardThreadTraceScope {
+  traceId?: string
+  sapId?: string
+  skill?: string
   scope?: "platform" | "project"
   projectId?: string
   range?: { from: string; to: string }
@@ -8,5 +20,19 @@ export interface DashboardThreadTraceScope {
   nodeName?: string
   nodeStatus?: string
   stageBucket?: StageBucket
-  triggerScope?: "active" | "all"
+  triggerScope?: DashboardTraceTriggerScope
+}
+
+export interface DashboardBotTraceTurn extends BotTraceAttribution {
+  traceId: string
+  threadId: string
+  startedAt: string
+  isSubagent: boolean
+  outcome?: string
+}
+
+export interface DashboardBotTracePage {
+  anchor: DashboardBotTraceTurn
+  turns: DashboardBotTraceTurn[]
+  nextCursor?: DashboardTraceCursor
 }

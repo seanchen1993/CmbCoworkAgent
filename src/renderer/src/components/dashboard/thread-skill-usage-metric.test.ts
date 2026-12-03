@@ -2,7 +2,7 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { ThreadSkillUsageMetric } from "./ThreadSkillUsageMetric"
-import { TraceExplorer } from "./TraceHistoryDialog"
+import { TraceExplorer, TraceTriggerScopeToggle } from "./TraceHistoryDialog"
 import type { DashboardTraceDetail } from "./use-dashboard"
 
 const trace: DashboardTraceDetail = {
@@ -66,5 +66,30 @@ describe("Skill metrics without an ancestor TooltipProvider", () => {
     )
     expect(html).toContain(expected)
     expect(html).not.toContain('data-slot="tooltip-trigger"')
+  })
+})
+
+describe("Bot trace list controls", () => {
+  it.each([
+    { loading: true, error: null, status: "正在加载会话" },
+    { loading: false, error: null, status: "当前时间范围内没有会话历史" },
+    { loading: false, error: "临时读取失败", status: "重试" }
+  ])("keeps filters accessible while the list shows $status", ({ loading, error, status }) => {
+    const html = renderToStaticMarkup(
+      createElement(TraceExplorer, {
+        traces: [],
+        loading,
+        error,
+        showCodeStats: false,
+        onRetry: () => undefined,
+        headerRight: createElement(TraceTriggerScopeToggle, {
+          value: "bot",
+          onChange: () => undefined
+        })
+      })
+    )
+    expect(html).toContain("仅看 Bot")
+    expect(html).toContain(status)
+    expect(html).not.toContain("交办链路")
   })
 })

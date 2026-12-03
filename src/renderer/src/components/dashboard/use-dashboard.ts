@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../../../../shared/bots/telemetry"
 import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import type {
   EfficiencyDevComputeResult,
@@ -27,7 +28,7 @@ import type { DashboardKnowledgeCommitRate } from "../../../../shared/dashboard-
 
 export type Granularity = "day" | "week" | "month" | "custom"
 export type DashboardTraceViewMode = "thread" | "trace"
-export type DashboardTraceTriggerScope = "active" | "all"
+export type DashboardTraceTriggerScope = import("../../../../shared/dashboard-thread-trace-scope").DashboardTraceTriggerScope
 
 export interface TimeRange {
   from: string
@@ -144,7 +145,7 @@ export interface DashboardTraceNode {
   metadata?: Record<string, unknown>
 }
 
-export interface DashboardTraceDetail {
+export interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   threadSkillUsage?: import("../../../../shared/dashboard-thread-skills").DashboardThreadSkill[]
   threadSkillUsageError?: string
   traceId: string

@@ -1,3 +1,4 @@
+import { botTraceForTask } from "./trace-attribution"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery, botPublicationLease } from "./work-result-settlement"
 import { isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
@@ -1955,6 +1956,7 @@ export function createLocalBotRunPort(
               }),
               {
                 source: "bot",
+                botTrace: botTraceForTask(task),
                 ...(localImages ? {
                   validateBotChatImageAccess,
                   ...(checkpointId ? { resumeBotChatImageMessageId: task.requestId } : {}),

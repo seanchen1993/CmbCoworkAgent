@@ -605,6 +605,7 @@ describe("Bot Runtime integration", () => {
     try {
       await lease.execute(new AbortController().signal, vi.fn())
       const options = fixture.start.mock.calls[0][2]
+      expect(options.botTrace).toMatchObject({ botId: current.botId, botTaskId: current.id })
       expect(options.remotePolicy).toMatchObject({
         sharedTaskContext: true,
         disableMemoryInjection: true

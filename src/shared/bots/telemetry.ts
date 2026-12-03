@@ -27,6 +27,21 @@ export const BOT_RUN_KINDS = {
   introduction: "首次招呼"
 } as const
 
+export interface BotTraceAttribution {
+  botId: string
+  /** One host dispatch, shared by its physical model turns and child agents. */
+  botTaskId: string
+  botWorkId?: string
+  botParentTaskId?: string
+  botChannel: keyof typeof BOT_CHANNELS | "simulation"
+  botRunKind: keyof typeof BOT_RUN_KINDS
+  botControlMode: "automatic" | "takeover"
+}
+
+export const BOT_TRACE_FIELDS = [
+  "botId", "botTaskId", "botWorkId", "botParentTaskId", "botChannel", "botRunKind", "botControlMode"
+] as const satisfies readonly (keyof BotTraceAttribution)[]
+
 export interface BotOverviewData {
   source: "es" | "mock"
   hasData: boolean

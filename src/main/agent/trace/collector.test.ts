@@ -1,3 +1,5 @@
+import { CloudTraceReporter } from "./cloud-reporter"
+import { botTraceForTask } from "../../bots/trace-attribution"
 import { sanitizeTraceForCloudUpload } from "./sanitizer"
 import { getTraceStageUsage } from "./stage-usage-registry"
 import { createStageUsageMiddleware } from "./stage-usage-middleware"
@@ -81,6 +83,111 @@ afterEach(async () => {
 })
 
 describe("TraceCollector completion", () => {
+  it("preserves per-turn Bot attribution on disk and in multipart uploads across a complete group handoff", async () => {
+    const uploads = new Map<string, Record<string, unknown>>()
+    const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, request) => {
+      expect(url).toBe("http://trace.test/api/traces/upload")
+      const form = request?.body as FormData
+      const trace = JSON.parse(await (form.get("file") as Blob).text())
+      expect(form.get("unique_id")).toMatch(new RegExp(trace.traceId + "$"))
+      uploads.set(trace.traceId, trace)
+      return new Response("{}", { status: 200 })
+    })
+    try {
+      setTraceReporter(new CloudTraceReporter("http://trace.test"))
+      const im = {
+        transport: "im" as const,
+        bindingId: "g",
+        audienceKey: "g",
+        grantVersion: 1,
+        conversationId: "g",
+        eventId: "e",
+        messageId: "m",
+        senderId: "user"
+      }
+      const base = { id: "dispatch", botId: "owner", origin: { kind: "user" as const } }
+      const group = botTraceForTask({ ...base, mockSource: im })
+      const work = botTraceForTask({
+        ...base,
+        id: "exec",
+        workId: "work",
+        mockSource: im,
+        origin: { kind: "work", sourceTaskId: base.id }
+      })
+      const report = botTraceForTask({
+        ...base,
+        id: "result",
+        mockSource: im,
+        origin: {
+          kind: "work_result",
+          workId: "work",
+          executionTaskId: "exec",
+          workThreadId: "w",
+          workTitle: "demo",
+          executionState: "completed"
+        }
+      })
+      const sharedThread = "shared-private"
+      const local = botTraceForTask({ ...base, id: "app-dm" })
+      const privateIm = botTraceForTask({
+        ...base,
+        id: "im-dm",
+        mockSource: { ...im, personal: true }
+      })
+      const feature = { projectId: "p", slug: "f" }
+      const execution = new TraceCollector("work", "execute", "model", {
+        botTrace: work,
+        harnessFeature: feature,
+        includeSkillEval: false
+      })
+      const parent = execution.getTraceContext()
+      const physical = [
+        new TraceCollector("group", "dispatch", "model", { botTrace: group }),
+        execution,
+        new TraceCollector("worker", "child", "model", {
+          botTrace: parent.botTrace,
+          harnessFeature: parent.harnessFeature,
+          traceKind: "subagent",
+          parentTraceId: parent.traceId,
+          rootTraceId: parent.rootTraceId,
+          rootThreadId: parent.threadId
+        }),
+        new TraceCollector("group", "result", "model", {
+          botTrace: report,
+          triggerSource: "internal_notification"
+        }),
+        new TraceCollector(sharedThread, "app", "model", { botTrace: local }),
+        new TraceCollector(sharedThread, "im", "model", { botTrace: privateIm }),
+        new TraceCollector("work", "manual project run", "model", { harnessFeature: feature })
+      ]
+      const traces = await Promise.all(physical.map((t) => t.finish("success")))
+      await Promise.all([flushPendingTraceReports(3000), flushTraceWriteQueue()])
+      expect(uploads.size).toBe(7)
+      const expected = [group, work, work, report, local, privateIm]
+      for (let i = 0; i < expected.length; i++) {
+        expect(uploads.get(traces[i].traceId)).toMatchObject(expected[i])
+        expect(await readTraceById(traces[i].traceId)).toMatchObject(expected[i])
+      }
+      expect(uploads.get(traces[2].traceId)).toMatchObject({
+        traceKind: "subagent",
+        parentTraceId: traces[1].traceId,
+        harnessFeatureSlug: "f"
+      })
+      expect(uploads.get(traces[3].traceId)).toMatchObject({
+        triggerSource: "internal_notification",
+        botParentTaskId: "exec"
+      })
+      expect(traces[4].threadId).toBe(traces[5].threadId)
+      expect([traces[4].botChannel, traces[5].botChannel]).toEqual([
+        "app_private",
+        "zhaohu_private"
+      ])
+      expect(uploads.get(traces[6].traceId)).not.toHaveProperty("botId")
+    } finally {
+      transport.mockRestore()
+    }
+  }, 20_000)
+
   it.each([true, false, undefined])(
     "uploads the resolved code Skill flag %s independently of direct Skill usage",
     async (flag) => {

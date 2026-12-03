@@ -7,15 +7,15 @@
  *
  * Inspired by GEPA (Gradient-free Evolution of Prompt Agents, ICLR 2026).
  *
- * NOTE: The actual trace *upload* / *reporting* path is intentionally left as
- * a stub — `TraceReporter` exposes the interface but the implementation is a
- * no-op.  Traces are written to local JSONL files only.
+ * The collector persists completed traces locally and passes a sanitized
+ * copy to the configured reporter for upload.
  */
 
 // ─────────────────────────────────────────────────────────
 // Primitive building blocks
 // ─────────────────────────────────────────────────────────
 
+import type { BotTraceAttribution } from "../../../shared/bots/telemetry"
 import type { TraceCallStage, TraceStageUsageSnapshot } from "../../../shared/trace-stage-usage"
 
 /** A single tool invocation captured within a trace step. */
@@ -227,6 +227,8 @@ export interface TraceHarnessFeatureContext {
 }
 
 export interface TraceContext extends TraceObservabilityContext {
+  botTrace?: BotTraceAttribution
+  triggerSource?: TraceTriggerSource
   traceId: string
   threadId: string
   rootNodeId?: string
@@ -458,7 +460,7 @@ export interface TraceSkillEvalExtension {
  * readable and is migrated at startup) under:
  *   ~/.cmbcoworkagent/traces/{threadId}/{traceId}.jsonl
  */
-export interface AgentTrace extends Partial<TraceStageUsageSnapshot> {
+export interface AgentTrace extends Partial<TraceStageUsageSnapshot>, Partial<BotTraceAttribution> {
   /** Unique trace ID (UUID v4) */
   traceId: string
   /** Thread the trace belongs to */
@@ -641,20 +643,10 @@ export interface AgentTrace extends Partial<TraceStageUsageSnapshot> {
 }
 
 // ─────────────────────────────────────────────────────────
-// Trace reporter interface (stub — not yet implemented)
+// Trace reporter interface
 // ─────────────────────────────────────────────────────────
 
-/**
- * Interface for remote trace reporting.
- *
- * The design intentionally separates local collection (always enabled)
- * from remote reporting (opt-in, not yet implemented).
- *
- * When implementing remote upload:
- *   1. Create a class that implements `ITraceReporter`
- *   2. Call `setTraceReporter(myReporter)` in app startup
- *   3. The collector will call `reporter.report(trace)` after each run
- */
+/** Installed at startup when a trace endpoint is configured. */
 export interface ITraceReporter {
   /**
    * Report a completed trace to a remote endpoint.
@@ -669,6 +661,6 @@ export interface ITraceReporter {
  */
 export class NoopTraceReporter implements ITraceReporter {
   async report(): Promise<void> {
-    // Intentionally empty — remote reporting not yet implemented
+    // No remote reporter is configured.
   }
 }

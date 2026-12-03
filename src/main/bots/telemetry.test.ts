@@ -6,6 +6,7 @@ import { createServer } from "node:http"
 import { once } from "node:events"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { botTraceForTask } from "./trace-attribution"
 import { BotStore } from "./store"
 import { BotTelemetryReporter } from "./telemetry-reporter"
 import { BOT_EVENTS } from "../../shared/bots/telemetry"
@@ -146,6 +147,11 @@ describe("Bot operational facts", () => {
     [null, { kind: "bot" }, null, "app_private", "collaboration"],
     [null, { kind: "work_result" }, null, "app_private", "notification"],
     [{}, { kind: "mock" }, null, "simulation", "chat"],
+    [null, { kind: "work_result", workId: "work", executionTaskId: "exec", traceChannel: "app_group" }, null, "app_group", "notification"],
+    [null, { kind: "bot", rootWorkId: "work", rootTaskId: "root", sourceTaskId: "dispatch" }, null, "app_private", "collaboration"],
+    [null, { kind: "user", controlMode: "takeover" }, "work", "app_private", "work"],
+    [{ transport: "im" }, { kind: "user", traceChannel: "app_private" }, "work", "app_private", "work"],
+    [{}, { kind: "user", controlMode: "takeover" }, "work", "simulation", "work"],
     [null, { kind: "introduction" }, null, "app_private", "introduction"]
   ])(
     "keeps channel and execution kind orthogonal (%s, %s)",
@@ -156,7 +162,10 @@ describe("Bot operational facts", () => {
       f.db.run(
         "UPDATE bot_tasks SET mock_source_json=?,origin_json=?,work_id=?,state='running',updated_at=? WHERE id=?",
         [
-          source === null ? null : JSON.stringify(source),
+          source === null ? null : JSON.stringify({
+            bindingId: "g", grantVersion: 1, conversationId: "g", eventId: "event", messageId: "msg", senderId: "member",
+            audienceKey: channel === "zhaohu_private" ? "desktop" : channel === "simulation" ? "mock:g" : "im:g", ...source
+          }),
           JSON.stringify(origin),
           workId,
           f.clock.time,
@@ -164,11 +173,29 @@ describe("Bot operational facts", () => {
         ]
       )
       expect(f.events().find((e) => e.eventName === BOT_EVENTS.started)?.properties).toMatchObject({
+        ...botTraceForTask(f.store.getTask(task.id)),
         botChannel: channel,
         botRunKind: kind
       })
     }
   )
+
+  it("freezes user takeover at admission without relabelling the automatic work", () => {
+    const f = fixture()
+    const { work, task } = f.store.createWork({ botId: f.bot.id, operationId: "create", title: "task", goal: "draft" })
+    f.store.transition(task.id, "running")
+    f.store.settle(task.id, "completed", null)
+    const control = (action: "take" | "return") => f.store.changeWorkControl({
+      botId: f.bot.id, workId: work.id, action, operationId: action, expectedVersion: f.store.getWork(f.bot.id, work.id).version
+    })
+    control("take")
+    const manual = f.store.enqueue({ botId: f.bot.id, workId: work.id, requestId: "manual", message: "continue" })
+    f.store.transition(manual.id, "running")
+    f.store.settle(manual.id, "completed", null)
+    control("return")
+    expect(botTraceForTask(f.store.getTask(manual.id))).toMatchObject({ botWorkId: work.id, botControlMode: "takeover" })
+    expect(botTraceForTask(f.store.getTask(task.id)).botControlMode).toBe("automatic")
+  })
 
   it("counts accepted bindings, not pending codes, polls or group-name changes", () => {
     const f = fixture()

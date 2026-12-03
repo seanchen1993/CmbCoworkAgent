@@ -79,6 +79,14 @@ afterEach(async () => {
   rmSync(tracesDir, { recursive: true, force: true })
 })
 
+function currentAdoptionSnapshot(threadId: string) {
+  const context = contexts.get(threadId)
+  if (!context) return
+  // Deployment metadata is resolved asynchronously; this test snapshots the attribution at write time.
+  const { harnessDeployUnitSnapshot: _pending, ...attribution } = context
+  return structuredClone(attribution)
+}
+
 async function runChild(options: {
   withTrace: boolean
   readOwnSkill?: boolean
@@ -87,6 +95,7 @@ async function runChild(options: {
   const parent = options.withTrace
     ? new TraceCollector(parentThreadId, "delegate", "test", {
         includeSkillEval: false,
+        botTrace: { botId: "bot", botTaskId: "dispatch", botWorkId: "work", botChannel: "app_private", botRunKind: "work", botControlMode: "automatic" },
         harnessFeature: {
           projectId: "p",
           slug: "f",
@@ -108,7 +117,7 @@ async function runChild(options: {
         (async function* () {
           options.beforeFirstWrite?.()
           // The first tool can write before the stream observes any Skill read.
-          firstWriteContext = structuredClone(contexts.get(threadId))
+          firstWriteContext = currentAdoptionSnapshot(threadId)
           const messages: AIMessage[] = []
           if (options.readOwnSkill) {
             messages.push(
@@ -130,7 +139,7 @@ async function runChild(options: {
               }
             ]
           }
-          laterWriteContext = structuredClone(contexts.get(threadId))
+          laterWriteContext = currentAdoptionSnapshot(threadId)
           messages.push(new AIMessage({ id: "done", content: "done" }))
           yield ["values", { messages }]
         })()
@@ -166,6 +175,7 @@ describe("Workflow child code attribution at startup", () => {
       })
       expect(laterWriteContext?.usedSkills).toEqual(parentSkills)
       if (withTrace) {
+        expect(childTrace).toMatchObject({ botTaskId: "dispatch", botWorkId: "work", traceKind: "subagent" })
         expect(firstWriteContext?.traceId).toBe(childTrace.traceId)
         expect(firstWriteContext?.parentThreadId).toBe(parentThreadId)
         expect(

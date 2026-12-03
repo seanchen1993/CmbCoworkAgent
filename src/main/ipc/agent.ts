@@ -7581,6 +7581,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               harnessFeatureBinding && isFirstThreadUserMessage(threadId, userMessageId)
             ),
             hasExplicitSkill: Boolean(runExecutionContext.trustedExplicitSkill),
+            botTrace: runExecutionContext.botTrace,
             triggerSource: isInternalNotificationTrace
               ? INTERNAL_NOTIFICATION_TRIGGER_SOURCE
               : "chat",

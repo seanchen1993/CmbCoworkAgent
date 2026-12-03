@@ -24,6 +24,13 @@ import {
   Timer,
   Wrench
 } from "lucide-react"
+import {
+  BOT_THREAD_PREVIEW_TURNS,
+  type DashboardThreadTraceScope,
+  type DashboardTraceCursor
+} from "../../../../shared/dashboard-thread-trace-scope"
+import { BotTraceReader, readBotTraceTurn } from "./BotTraceReader"
+import { BotTraceLineage, botTraceLabel } from "./BotTraceLineage"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -557,6 +564,9 @@ function TraceCard({
         <span className="truncate text-[10px] font-mono text-muted-foreground/60">
           {shortTraceId(trace.traceId)}
         </span>
+        {trace.botId && (
+          <span className="text-[11px] text-muted-foreground">{botTraceLabel(trace)}</span>
+        )}
         {isChild && trace.parentTraceId && (
           <span className="text-[10px] font-mono text-muted-foreground/50">
             parent {shortTraceId(trace.parentTraceId)}
@@ -632,7 +642,11 @@ function summarizeThreadGroup(
   threadTraces: DashboardTraceDetail[]
 ): TraceThreadGroup {
   // thread 内部按时间升序：第一条卡片即该 thread 的首轮对话，符合自然阅读顺序。
-  const sorted = [...threadTraces].sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+  const sorted = [...threadTraces].sort(
+    (a, b) =>
+      Date.parse(a.startedAt) - Date.parse(b.startedAt) ||
+      (a.traceId < b.traceId ? -1 : Number(a.traceId > b.traceId))
+  )
   const latestStartedAt = sorted.reduce(
     (latest, trace) => (trace.startedAt > latest ? trace.startedAt : latest),
     sorted[0]?.startedAt ?? ""
@@ -683,19 +697,73 @@ function buildTraceThreadGroups(traces: DashboardTraceDetail[]): TraceThreadGrou
 
 function TraceThreadGroupCard({
   group,
+  active,
   selectedTraceId,
-  onSelectTrace
+  onSelectTrace,
+  botScope
 }: {
   group: TraceThreadGroup
+  active: boolean
+  botScope?: DashboardThreadTraceScope
   selectedTraceId: string | null
-  onSelectTrace: (traceId: string) => void
+  onSelectTrace: (trace: DashboardTraceDetail) => void
 }): React.JSX.Element {
-  const [open, setOpen] = useState(true)
-  const selectedInGroup = group.traces.some((trace) => trace.traceId === selectedTraceId)
+  const [expanded, setExpanded] = useState<boolean>()
+  const compact = Boolean(botScope)
+  const [earlier, setEarlier] = useState<{
+    rows: DashboardTraceDetail[]
+    next?: DashboardTraceCursor
+    cursors: DashboardTraceCursor[]
+  }>()
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
+  const [earlierError, setEarlierError] = useState("")
+  const botLabels = new Set(group.traces.map(botTraceLabel))
+  const latest = group.traces.at(-1)!
+  const groupBotLabel =
+    botLabels.size === 1
+      ? botTraceLabel(latest)
+      : group.traces.some((t) => t.botId)
+        ? "含 Bot 记录"
+        : undefined
+  const groupTitle = compact
+    ? latest.userMessage?.trim() || latest.harnessFeatureSlug || botTraceLabel(latest) || "Bot 会话"
+    : `Root Thread ${group.threadId.slice(0, 10)}`
+  const preview = compact ? group.traces.slice(-BOT_THREAD_PREVIEW_TURNS).reverse() : group.traces
+  const visible = earlier?.rows ?? preview
+  const open = expanded ?? (!compact || active)
+  const oldestPreview = preview.at(-1)!
+  const hasEarlier = compact && group.traces.length > BOT_THREAD_PREVIEW_TURNS
+  const next: DashboardTraceCursor | undefined = earlier
+    ? earlier.next
+    : hasEarlier
+      ? [Date.parse(oldestPreview.startedAt), oldestPreview.traceId]
+      : undefined
+
+  async function loadSummaryPage(cursors: DashboardTraceCursor[]) {
+    if (!botScope || loadingEarlier) return
+    setEarlierError("")
+    if (!cursors.length) {
+      setEarlier(undefined)
+      return
+    }
+    setLoadingEarlier(true)
+    try {
+      const result = await window.api.dashboard.threadTraces(group.threadId, botScope, {
+        after: cursors.at(-1),
+        content: "summary"
+      })
+      const rows = unwrapThreadTracesResponse(result)
+      setEarlier({ rows, next: result.nextCursor, cursors })
+    } catch (error) {
+      setEarlierError(error instanceof Error ? error.message : "无法加载较早轮次")
+    } finally {
+      setLoadingEarlier(false)
+    }
+  }
 
   function handleSelectGroup(): void {
     if (group.traces.length > 0) {
-      onSelectTrace(group.traces[0].traceId)
+      onSelectTrace(compact ? latest : group.traces[0])
     }
   }
 
@@ -703,80 +771,139 @@ function TraceThreadGroupCard({
     <div
       className={cn(
         "overflow-hidden rounded-lg border bg-card",
-        selectedInGroup ? "border-primary/50" : "border-border"
+        active ? "border-primary/50" : "border-border"
       )}
     >
-      <div
-        role="button"
-        tabIndex={0}
-        className="flex w-full items-start gap-2 border-b border-border/70 bg-muted/10 px-3 py-2 text-left transition-colors hover:bg-muted/20 cursor-pointer"
-        onClick={handleSelectGroup}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") handleSelectGroup()
-        }}
-      >
+      <div className="relative flex w-full items-start gap-2 border-b border-border/70 bg-muted/10 px-3 py-2 text-left transition-colors hover:bg-muted/20">
         <button
           type="button"
-          className="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
+          onClick={handleSelectGroup}
+          aria-label={`打开会话 ${groupTitle}`}
+          className="absolute inset-0 rounded-sm focus-visible:outline-ring"
+        />
+        <button
+          type="button"
+          className="relative mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
           onClick={(e) => {
             e.stopPropagation()
-            setOpen((v) => !v)
+            setExpanded(!open)
           }}
-          aria-label={open ? "折叠" : "展开"}
+          aria-expanded={open}
+          aria-label={open ? "折叠会话" : "展开会话"}
         >
           {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         </button>
-        <div className="min-w-0 flex-1">
+        <div className="pointer-events-none min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-[11px] font-semibold text-foreground">
-              Root Thread {group.threadId.slice(0, 10)}
+            <span className="truncate text-[11px] font-semibold text-foreground" title={groupTitle}>
+              {groupTitle}
             </span>
-            <CopyIdButton value={group.threadId} label="threadId" />
+            <CopyIdButton
+              className="pointer-events-auto relative"
+              value={group.threadId}
+              label="threadId"
+            />
+            {!compact && groupBotLabel && (
+              <span className="truncate text-[10px] text-muted-foreground">{groupBotLabel}</span>
+            )}
             <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
-              {group.traces.length} 条
+              {compact
+                ? hasEarlier
+                  ? `最近 ${preview.length} 轮`
+                  : `${preview.length} 轮`
+                : `${group.traces.length} 条`}
             </Badge>
             {group.subagentCount > 0 && (
               <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
                 子 {group.subagentCount}
               </Badge>
             )}
-            {group.rootTraceId && (
+            {group.rootTraceId && !compact && (
               <>
                 <span className="truncate text-[10px] font-mono text-muted-foreground/50">
                   root {shortTraceId(group.rootTraceId)}
                 </span>
-                <CopyIdButton value={group.rootTraceId} label="traceId" />
+                <CopyIdButton
+                  className="pointer-events-auto relative"
+                  value={group.rootTraceId}
+                  label="traceId"
+                />
               </>
             )}
           </div>
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground/60">
             <span>{formatTime(group.latestStartedAt)}</span>
-            <span className="inline-flex items-center gap-0.5">
-              <Wrench className="size-3" />
-              {group.totalToolCalls}
-            </span>
-            {group.totalTokens > 0 && (
-              <span className="inline-flex items-center gap-0.5">
-                <Coins className="size-3" />
-                {fmtTokens(group.totalTokens)}
+            {compact && (
+              <span className="truncate font-mono" title={group.threadId}>
+                {shortTraceId(group.threadId)}
               </span>
             )}
-            <span className="text-emerald-600">成功 {group.successCount}</span>
-            {group.errorCount > 0 && <span className="text-red-500">错误 {group.errorCount}</span>}
+            {!compact && (
+              <>
+                <span className="inline-flex items-center gap-0.5">
+                  <Wrench className="size-3" />
+                  {group.totalToolCalls}
+                </span>
+                {group.totalTokens > 0 && (
+                  <span className="inline-flex items-center gap-0.5">
+                    <Coins className="size-3" />
+                    {fmtTokens(group.totalTokens)}
+                  </span>
+                )}
+                <span className="text-emerald-600">成功 {group.successCount}</span>
+                {group.errorCount > 0 && (
+                  <span className="text-red-500">错误 {group.errorCount}</span>
+                )}
+              </>
+            )}
           </p>
         </div>
       </div>
 
       {open && (
         <div className="space-y-2 p-2">
-          {group.traces.map((trace) => (
+          {visible.map((trace) => (
             <TraceCard
               key={trace.traceId}
               trace={trace}
               selected={selectedTraceId === trace.traceId}
-              onClick={() => onSelectTrace(trace.traceId)}
+              onClick={() => onSelectTrace(trace)}
             />
           ))}
+          {earlierError && (
+            <p role="alert" className="text-xs text-destructive">
+              {earlierError}
+            </p>
+          )}
+          {(earlier || next) && (
+            <div className="flex flex-wrap items-center gap-1">
+              {earlier && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={loadingEarlier}
+                  onClick={() => loadSummaryPage(earlier.cursors.slice(0, -1))}
+                >
+                  较新轮次
+                </Button>
+              )}
+              {next && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={loadingEarlier}
+                  onClick={() => loadSummaryPage([...(earlier?.cursors ?? []), next])}
+                >
+                  查看更早轮次
+                </Button>
+              )}
+              {loadingEarlier && (
+                <span role="status" className="text-xs text-muted-foreground">
+                  正在读取…
+                </span>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -807,7 +934,10 @@ function TraceViewModeToggle({
               ? "bg-primary text-primary-foreground"
               : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
           )}
-          onClick={() => onChange(mode)}
+          aria-pressed={value === mode}
+          onClick={() => {
+            if (mode !== value) onChange(mode)
+          }}
         >
           {label}
         </button>
@@ -824,23 +954,31 @@ export function TraceTriggerScopeToggle({
   onChange: (scope: DashboardTraceTriggerScope) => void
 }): React.JSX.Element {
   return (
-    <div className="flex overflow-hidden rounded-md border border-border bg-background">
+    <div
+      role="group"
+      aria-label="Trace 来源"
+      className="flex shrink-0 overflow-hidden rounded-md border border-border bg-background"
+    >
       {(
         [
           ["active", "主动触发"],
-          ["all", "全部"]
+          ["all", "全部"],
+          ["bot", "仅看 Bot"]
         ] as const
       ).map(([scope, label]) => (
         <button
           key={scope}
           type="button"
+          aria-pressed={value === scope}
           className={cn(
             "h-7 px-2.5 text-[11px] font-medium transition-colors",
             value === scope
               ? "bg-primary text-primary-foreground"
               : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
           )}
-          onClick={() => onChange(scope)}
+          onClick={() => {
+            if (scope !== value) onChange(scope)
+          }}
         >
           {label}
         </button>
@@ -854,6 +992,7 @@ export function TraceExplorer({
   codeStats = null,
   loading = false,
   error = null,
+  onRetry,
   title = "最近 10 条 Trace 记录",
   subtitle = "选择记录查看对话还原",
   headerRight = null,
@@ -865,6 +1004,7 @@ export function TraceExplorer({
   showViewModeToggle = true,
   allowFullscreen = true,
   loadThreadTraces,
+  queryScope,
   completeThreadId,
   initialTraceId,
   className
@@ -872,6 +1012,7 @@ export function TraceExplorer({
   traces: DashboardTraceDetail[]
   codeStats?: DashboardCodeStats | null
   loading?: boolean
+  onRetry?: () => void
   error?: string | null
   title?: string
   subtitle?: string
@@ -886,10 +1027,16 @@ export function TraceExplorer({
   /** All supplied records belong to this already-loaded thread, including linked child traces. */
   completeThreadId?: string | null
   initialTraceId?: string
+  queryScope?: DashboardThreadTraceScope
   loadThreadTraces?: (threadId: string) => Promise<DashboardTraceDetail[]>
   className?: string
 }): React.JSX.Element {
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(initialTraceId ?? null)
+  const [selection, setSelection] = useState<{
+    trace: DashboardTraceDetail
+    list: DashboardTraceDetail[]
+    scope?: DashboardThreadTraceScope
+  }>()
+  const selectedTraceId = selection?.trace.traceId ?? initialTraceId
   const [localViewMode, setLocalViewMode] = useState<DashboardTraceViewMode>(defaultViewMode)
   const [fullscreen, setFullscreen] = useState(false)
   // 按 threadId 缓存「完整 thread」拉取结果，避免重复请求。
@@ -898,6 +1045,7 @@ export function TraceExplorer({
     traces: Record<string, DashboardTraceDetail[]>
   }>({ traces: {} })
   const activeViewMode = viewMode ?? localViewMode
+  const botScope = queryScope?.triggerScope === "bot" && !completeThreadId ? queryScope : undefined
   const handleViewModeChange = (mode: DashboardTraceViewMode): void => {
     if (!viewMode) setLocalViewMode(mode)
     onViewModeChange?.(mode)
@@ -910,9 +1058,16 @@ export function TraceExplorer({
       if (!api || typeof api.threadTraces !== "function") {
         throw new Error("当前环境不支持加载完整会话")
       }
-      return unwrapThreadTracesResponse(await api.threadTraces(threadId))
+      return unwrapThreadTracesResponse(
+        await api.threadTraces(
+          threadId,
+          queryScope?.triggerScope === "bot" || queryScope?.scope === "project"
+            ? queryScope
+            : undefined
+        )
+      )
     },
-    []
+    [queryScope]
   )
   const effectiveLoadThreadTraces = loadThreadTraces ?? defaultLoadThreadTraces
   // Cache identity includes the query loader (project/time/stage scope). An old
@@ -952,13 +1107,33 @@ export function TraceExplorer({
   }, [traces, threadTraceCache])
 
   const selectedTrace =
-    (selectedTraceId ? (tracesById.get(selectedTraceId) ?? null) : null) ?? traces[0] ?? null
+    (selectedTraceId ? tracesById.get(selectedTraceId) : undefined) ??
+    (botScope && selection?.list === traces && selection.scope === botScope
+      ? selection.trace
+      : undefined) ??
+    (botScope && activeViewMode === "thread" ? traceGroups[0]?.traces.at(-1) : undefined) ??
+    traces[0] ??
+    null
+  // The inspector and its lineage dialog can read the same turn concurrently.
+  // Retain only this selection in this view and release failed reads for retry.
+  const loadSelectedTurn = useMemo(() => {
+    if (!botScope || !selectedTrace) return undefined
+    let pending: Promise<DashboardTraceDetail> | undefined
+    return () => {
+      if (selectedTrace.rawAvailable) return Promise.resolve(selectedTrace)
+      pending ??= readBotTraceTurn(selectedTrace.traceId, selectedTrace.threadId, botScope).catch(
+        (error) => {
+          pending = undefined
+          throw error
+        }
+      )
+      return pending
+    }
+  }, [botScope, selectedTrace])
   const selectedThreadGroup = useMemo(() => {
     if (!selectedTrace) return traceGroups[0] ?? null
     return (
-      traceGroups.find((group) =>
-        group.traces.some((trace) => trace.traceId === selectedTrace.traceId)
-      ) ??
+      traceGroups.find((group) => group.threadId === traceThreadGroupKey(selectedTrace)) ??
       traceGroups[0] ??
       null
     )
@@ -968,6 +1143,9 @@ export function TraceExplorer({
   const selectedThreadId = selectedThreadGroup?.threadId ?? null
   const threadRequest = useMemo(() => {
     if (
+      loading ||
+      error ||
+      botScope ||
       completeThreadId ||
       activeViewMode !== "thread" ||
       !selectedThreadId ||
@@ -978,6 +1156,9 @@ export function TraceExplorer({
     return { threadId: selectedThreadId, load: effectiveLoadThreadTraces }
   }, [
     activeViewMode,
+    botScope,
+    loading,
+    error,
     completeThreadId,
     selectedThreadId,
     threadTraceCache,
@@ -1008,7 +1189,8 @@ export function TraceExplorer({
     }
   }, [threadRequest])
 
-  const metricMode = activeViewMode === "thread" && selectedThreadGroup ? "thread" : "trace"
+  const metricMode =
+    !botScope && activeViewMode === "thread" && selectedThreadGroup ? "thread" : "trace"
   const metricStartedAt =
     metricMode === "thread" ? selectedThreadGroup?.latestStartedAt : selectedTrace?.startedAt
   const metricToolCalls =
@@ -1090,54 +1272,52 @@ export function TraceExplorer({
     )
   }
 
-  if (loading) {
-    return wrapFullscreen(
-      <div className={cn("flex min-h-[360px] flex-1 items-center justify-center", className)}>
-        <Loader2 className="size-6 animate-spin text-muted-foreground" />
+  const toolbar = (
+    <div
+      className={cn(
+        "flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border px-5 py-3",
+        fullscreen && "pr-14"
+      )}
+    >
+      <div>
+        <h3 className="text-xs font-semibold text-foreground">{title}</h3>
+        <p className="text-[10px] text-muted-foreground">{subtitle}</p>
       </div>
-    )
-  }
-
-  if (error) {
-    return wrapFullscreen(
-      <div
-        className={cn(
-          "flex min-h-[360px] flex-1 items-center justify-center px-6 text-sm text-destructive",
-          className
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {showViewModeToggle && (
+          <TraceViewModeToggle value={activeViewMode} onChange={handleViewModeChange} />
         )}
-      >
-        {error}
+        {headerRight}
+        {fullscreenToggle}
       </div>
-    )
-  }
-
-  if (traces.length === 0) {
+    </div>
+  )
+  if (loading || error || !traces.length) {
     return wrapFullscreen(
       <div className={cn("flex min-h-0 flex-1 flex-col", className)}>
         {showCodeStats && <SkillCodeStatsBar stats={codeStats} />}
-        <section className="flex min-h-0 flex-1 flex-col bg-background">
-          <div
-            className={cn(
-              "flex shrink-0 items-center justify-between gap-3 border-b border-border px-5 py-3",
-              fullscreen && "pr-14"
-            )}
-          >
-            <div>
-              <h3 className="text-xs font-semibold text-foreground">{title}</h3>
-              <p className="text-[10px] text-muted-foreground">{subtitle}</p>
-            </div>
-            <div className="flex items-center gap-2">
-              {showViewModeToggle && (
-                <TraceViewModeToggle value={activeViewMode} onChange={handleViewModeChange} />
-              )}
-              {headerRight}
-              {fullscreenToggle}
-            </div>
-          </div>
-          <div className="flex flex-1 items-center justify-center px-6 py-12 text-sm text-muted-foreground">
-            {emptyText}
-          </div>
-        </section>
+        {toolbar}
+        <div
+          role={error && !loading ? "alert" : "status"}
+          className={cn(
+            "flex flex-1 items-center justify-center gap-2 px-6 py-12 text-sm",
+            error ? "text-destructive" : "text-muted-foreground"
+          )}
+        >
+          {loading ? (
+            <>
+              <Loader2 className="size-4 animate-spin" />
+              正在加载会话…
+            </>
+          ) : (
+            error || emptyText
+          )}
+          {error && !loading && onRetry && (
+            <Button size="sm" variant="outline" onClick={onRetry}>
+              重试
+            </Button>
+          )}
+        </div>
       </div>
     )
   }
@@ -1166,63 +1346,61 @@ export function TraceExplorer({
     )
   ).filter((skill) => skill.trim())
   const fillThreadHeight = fullscreen || !!completeThreadId
-  const conversationContent = (
-    <>
-      {rawMissingNotice && (
-        <div className="mb-3 shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-          {rawMissingNotice}
-        </div>
-      )}
-      {selectedTrace ? (
-        activeViewMode === "thread" && selectedThreadGroup ? (
-          <TraceThreadConversation
-            traces={selectedThreadGroup.traces}
-            className={fillThreadHeight ? "min-h-0 flex-1" : undefined}
-            loading={threadLoading}
-            loadFailed={threadLoadFailed}
-            fillAvailableHeight={fillThreadHeight}
-            selectedTraceId={selectedTrace.traceId}
-          />
-        ) : (
-          <TraceConversation trace={selectedTrace} />
-        )
-      ) : null}
-    </>
-  )
+  const conversationContent =
+    botScope && selectedTrace ? (
+      <BotTraceReader
+        key={JSON.stringify([selectedTrace.traceId, botScope, activeViewMode])}
+        traceId={selectedTrace.traceId}
+        threadId={selectedTrace.threadId}
+        scope={botScope}
+        initial={selectedTrace}
+        loadTurn={loadSelectedTurn}
+        historyThreadId={activeViewMode === "thread" ? selectedThreadGroup?.threadId : undefined}
+      />
+    ) : (
+      <>
+        {rawMissingNotice && (
+          <div className="mb-3 shrink-0 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {rawMissingNotice}
+          </div>
+        )}
+        {selectedTrace ? (
+          activeViewMode === "thread" && selectedThreadGroup ? (
+            <TraceThreadConversation
+              traces={selectedThreadGroup.traces}
+              className={fillThreadHeight ? "min-h-0 flex-1" : undefined}
+              loading={threadLoading}
+              loadFailed={threadLoadFailed}
+              fillAvailableHeight={fillThreadHeight}
+              selectedTraceId={selectedTrace.traceId}
+            />
+          ) : (
+            <TraceConversation trace={selectedTrace} />
+          )
+        ) : null}
+      </>
+    )
 
   return wrapFullscreen(
     <div className={cn("flex min-h-0 flex-1 flex-col", className)}>
       {showCodeStats && <SkillCodeStatsBar stats={codeStats} />}
-      <section className="flex min-h-0 flex-1 flex-col bg-background">
-        <div
-          className={cn(
-            "flex shrink-0 items-center justify-between gap-3 border-b border-border px-5 py-3",
-            fullscreen && "pr-14"
-          )}
-        >
-          <div>
-            <h3 className="text-xs font-semibold text-foreground">{title}</h3>
-            <p className="text-[10px] text-muted-foreground">{subtitle}</p>
-          </div>
-          <div className="flex items-center gap-2">
-            {showViewModeToggle && (
-              <TraceViewModeToggle value={activeViewMode} onChange={handleViewModeChange} />
-            )}
-            {headerRight}
-            {fullscreenToggle}
-          </div>
-        </div>
-        <div className="grid min-h-0 flex-1 grid-cols-[320px_minmax(0,1fr)]">
-          <div className="min-h-0 border-r border-border">
+      <section className="@container flex min-h-0 flex-1 flex-col bg-background">
+        {toolbar}
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(210px,30%)_minmax(0,1fr)] @max-[640px]:grid-cols-1 @max-[640px]:grid-rows-[minmax(80px,150px)_minmax(0,1fr)]">
+          <div className="min-h-0 border-r border-border @max-[640px]:border-b @max-[640px]:border-r-0">
             <ScrollArea className="h-full">
               <div className="space-y-2 p-3">
                 {activeViewMode === "thread"
                   ? traceGroups.map((group) => (
                       <TraceThreadGroupCard
-                        key={group.threadId}
+                        key={JSON.stringify([group.threadId, botScope])}
                         group={group}
+                        active={selectedThreadId === group.threadId}
+                        botScope={botScope}
                         selectedTraceId={selectedTrace?.traceId ?? null}
-                        onSelectTrace={setSelectedTraceId}
+                        onSelectTrace={(trace) =>
+                          setSelection({ trace, list: traces, scope: botScope })
+                        }
                       />
                     ))
                   : traces.map((trace) => (
@@ -1230,7 +1408,7 @@ export function TraceExplorer({
                         key={trace.traceId}
                         trace={trace}
                         selected={selectedTrace?.traceId === trace.traceId}
-                        onClick={() => setSelectedTraceId(trace.traceId)}
+                        onClick={() => setSelection({ trace, list: traces, scope: botScope })}
                       />
                     ))}
               </div>
@@ -1238,6 +1416,19 @@ export function TraceExplorer({
           </div>
 
           <div className="flex min-h-0 min-w-0 flex-col">
+            {selectedTrace?.botId && queryScope && (
+              <div className="flex items-center justify-between gap-2 border-b px-4 py-2">
+                <span className="text-xs text-muted-foreground">
+                  {botTraceLabel(selectedTrace)}
+                </span>
+                <BotTraceLineage
+                  key={selectedTrace.traceId + JSON.stringify(queryScope)}
+                  traceId={selectedTrace.traceId}
+                  scope={queryScope}
+                  loadAnchor={loadSelectedTurn}
+                />
+              </div>
+            )}
             {selectedTrace && (
               <div className="flex shrink-0 overflow-x-auto border-b border-border">
                 <div className="flex shrink-0 items-center gap-2 border-r border-border px-4 py-2.5">
@@ -1367,7 +1558,7 @@ export function TraceExplorer({
               </div>
             )}
 
-            {fillThreadHeight && activeViewMode === "thread" && selectedThreadGroup ? (
+            {!botScope && fillThreadHeight && activeViewMode === "thread" && selectedThreadGroup ? (
               <div className="flex min-h-0 flex-1 flex-col p-4">{conversationContent}</div>
             ) : (
               <ScrollArea className="min-h-0 flex-1">
@@ -1401,7 +1592,9 @@ export function TraceHistoryDialog({
   loading,
   error,
   onPageChange,
-  loadThreadTraces
+  onRetry,
+  loadThreadTraces,
+  queryScope
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -1421,7 +1614,9 @@ export function TraceHistoryDialog({
   exporting?: boolean
   loading: boolean
   error: string | null
+  onRetry?: () => void
   onPageChange?: (page: number) => void
+  queryScope?: DashboardThreadTraceScope
   loadThreadTraces?: (threadId: string) => Promise<DashboardTraceDetail[]>
 }): React.JSX.Element {
   const displayTotalTraces = Math.max(totalTraces, traces.length)
@@ -1450,17 +1645,19 @@ export function TraceHistoryDialog({
           </div>
         </DialogHeader>
         <TraceExplorer
+          queryScope={queryScope}
           loadThreadTraces={loadThreadTraces}
           traces={traces}
           codeStats={codeStats}
           loading={loading}
           error={error}
+          onRetry={onRetry}
           title={`${titleLabel}（第 ${tracePage} 页）`}
           subtitle={`共 ${displayTotalTraces.toLocaleString("zh-CN")} ${totalLabel}，选择记录定位到对话`}
           viewMode={traceViewMode}
           onViewModeChange={onTraceViewModeChange}
           headerRight={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {onTraceTriggerScopeChange && (
                 <TraceTriggerScopeToggle
                   value={traceTriggerScope}
@@ -1473,7 +1670,7 @@ export function TraceHistoryDialog({
                 size="sm"
                 className="gap-1"
                 onClick={onExportPage}
-                disabled={exporting || loading || traces.length === 0}
+                disabled={exporting || loading || Boolean(error) || traces.length === 0}
               >
                 {exporting ? (
                   <Loader2 className="size-3.5 animate-spin" />

@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../shared/bots/telemetry"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -65,7 +66,7 @@ import type {
   EfficiencyPluginFilter
 } from "../shared/dashboard-efficiency-compute"
 import type { DashboardToolUsageCoverage } from "../shared/dashboard-tool-usage"
-import type { DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
+import type { DashboardBotTracePage, DashboardTraceCursor, DashboardThreadPageRequest, DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
 import type { DashboardKnowledgeCommitRate } from "../shared/dashboard-knowledge-commit-rate"
 import type {
   AppNotification,
@@ -386,7 +387,7 @@ interface DashboardTraceNode {
   metadata?: Record<string, unknown>
 }
 
-interface DashboardTraceDetail {
+interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   threadSkillUsage?: import("../shared/dashboard-thread-skills").DashboardThreadSkill[]
   threadSkillUsageError?: string
   traceId: string
@@ -447,7 +448,7 @@ interface DashboardTraceDetail {
 }
 
 type DashboardTraceViewMode = "thread" | "trace"
-type DashboardTraceTriggerScope = "active" | "all"
+type DashboardTraceTriggerScope = import("../shared/dashboard-thread-trace-scope").DashboardTraceTriggerScope
 
 interface DashboardCommitDetail {
   eventId: string
@@ -3123,10 +3124,12 @@ interface CustomAPI {
       mode?: DashboardTraceViewMode,
       triggerScope?: DashboardTraceTriggerScope
     ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
+    botTraceRelations: (traceId: string, scope: DashboardThreadTraceScope, cursor?: DashboardBotTracePage["nextCursor"]) => Promise<{ success: boolean; data?: DashboardBotTracePage; error?: string }>
     threadTraces: (
       threadId: string,
-      options?: DashboardThreadTraceScope
-    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
+      options?: DashboardThreadTraceScope,
+      page?: DashboardThreadPageRequest
+    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; nextCursor?: DashboardTraceCursor; error?: string }>
     marketSkillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

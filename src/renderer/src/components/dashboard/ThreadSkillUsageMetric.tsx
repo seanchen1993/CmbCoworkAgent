@@ -26,7 +26,17 @@ export function ThreadSkillUsageMetric({
             加载失败，重试
           </button>
         ) : loading ? (
-          <p className="text-xs text-muted-foreground">加载中…</p>
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground" aria-busy="true">
+            {skills.length > 0 && (
+              <span
+                className="max-w-56 truncate font-medium text-foreground"
+                title={skills.join("、")}
+              >
+                {skills.join("、")}
+              </span>
+            )}
+            <span>加载中…</span>
+          </p>
         ) : skills.length ? (
           <TooltipProvider delayDuration={150}>
             <Tooltip>

@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../../../shared/bots/telemetry"
 /**
  * Agent Trace Collector
  *
@@ -435,6 +436,7 @@ function hasToolNodeInput(input: unknown): boolean {
 // ─────────────────────────────────────────────────────────
 
 export interface TraceCollectorOptions extends Partial<TraceObservabilityContext> {
+  botTrace?: BotTraceAttribution
   traceId?: string
   triggerSource?: TraceTriggerSource
   harnessFeature?: TraceHarnessFeatureContext
@@ -698,6 +700,7 @@ export class TraceCollector {
   private modelId: string
   private modelName: string | undefined
   private routingTrace: RoutingTrace | undefined
+  private readonly botTrace?: BotTraceAttribution
   private readonly triggerSource: TraceTriggerSource
   private readonly harnessFeature: TraceHarnessFeatureContext | undefined
   private readonly harnessAdapterPromise: ReturnType<typeof getHarnessProjectAdapterSnapshot>
@@ -783,6 +786,7 @@ export class TraceCollector {
     })
     this.userMessage = clampText(userMessage, 64 * 1024)
     this.modelId = clampText(modelId, 1024)
+    this.botTrace = options.botTrace
     this.triggerSource = options.triggerSource ?? "chat"
     this.harnessFeature = options.harnessFeature
       ? {
@@ -891,6 +895,7 @@ export class TraceCollector {
       threadId: this.threadId,
       rootNodeId: this.rootNodeId,
       ...this.observability,
+      ...(this.botTrace && { botTrace: this.botTrace, triggerSource: this.triggerSource }),
       ...(this.harnessFeature ? { harnessFeature: { ...this.harnessFeature } } : {})
     }
   }
@@ -1807,6 +1812,7 @@ export class TraceCollector {
       ...(skillSource.length > 0 ? { skillSource } : {}),
       evolvedSkills: evolvedSkillsWithVersions,
       triggerSource: this.triggerSource,
+      ...this.botTrace,
       ...(this.harnessFeature
         ? {
             harnessProjectId: this.harnessFeature.projectId,

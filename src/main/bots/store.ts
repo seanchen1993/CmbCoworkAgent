@@ -31,7 +31,9 @@ import {
 import { BotImGatewayStore } from "./im-gateway-store"
 import { groupTaskExternalDirectory } from "./paths"
 import { verifiedWorkResultThread } from "./work-result-thread"
-import { BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
+import { botTraceParent } from "./trace-attribution"
+import type { BotTraceAttribution } from "../../shared/bots/telemetry"
+import { botChannelSql, BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
 import { BotFeatureStore } from "./feature-store"
 import { BotWorkConversationJournal, OMIT_DERIVED_WORK_TITLE } from "./conversation-link-store"
 import { localWorkConversationRef, readWorkConversationRecord } from "./conversation-link-validation"
@@ -4988,8 +4990,14 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务会话正在关联或已解除，不能发送；请返回原对话核对。")
       // A shared task can be continued from the owner's App. Its original group grant
       // is only a reply destination for requests actually admitted from that group.
-      if (!usesBotMainThread(targetWork?.threadContext?.mode))
-        mockSource = mockSource ?? targetWork?.source
+      if (targetWork?.userControl && origin.kind === "user" && !mockSource && !input.skillDraftFromMain)
+        origin = { ...origin, controlMode: "takeover" }
+      if (!mockSource && targetWork?.source && !usesBotMainThread(targetWork.threadContext?.mode)) {
+        // Legacy work items reuse the original delivery grant even for a fresh desktop input.
+        if (origin.kind === "user" && targetWork.source.transport === "im")
+          origin = { ...origin, traceChannel: "app_private" }
+        mockSource = targetWork.source
+      }
       const explicitSkill = input.explicitSkill
       if (explicitSkill && (origin.kind !== "user" || mockSource ||
           (targetWork && !isLocalBotWork(targetWork))))
@@ -5123,6 +5131,12 @@ export class BotStore {
         const peer = this.getBot(mention.botId)
         if (peer.id === bot.id || peer.hostId !== bot.hostId || peer.archived || peer.deleting)
           throw new BotError("CONFLICT", "提及的 Bot 已不可用，请重新选择")
+      }
+      const parentTaskId = botTraceParent(origin)
+      if (parentTaskId && !mockSource && !botTaskGroupId({ origin })) {
+        const parent = this.rows(`SELECT ${botChannelSql("bot_tasks")} AS channel FROM bot_tasks WHERE id=?`, [parentTaskId])[0]
+        if (parent?.channel && parent.channel !== "app_private")
+          origin = { ...origin, traceChannel: parent.channel as BotTraceAttribution["botChannel"] }
       }
       if (origin.kind === "user" && mentions.length) origin = { ...origin, mentions }
       if (origin.kind === "user" && inputFileIds.length) {
@@ -11384,7 +11398,7 @@ export class BotStore {
     const message = direct ? text.trim() : `来自「${sender.name}」的交办：\n${text.trim()}`
     const task = this.enqueue(
       { botId: target.id, requestId: `im-handoff-${id}`, message },
-      { kind: "user" },
+      { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
       source
     )
     const receipt = {
@@ -11499,7 +11513,7 @@ export class BotStore {
             requestId: this.groupPostSeedId(groupId, messageId, recipient),
             message: buildBotGroupDiscussionMessage(bot.name, text, [])
           },
-          { kind: "discussion", groupId, messageId, round: 1 }
+          { kind: "discussion", groupId, messageId, round: 1, traceSourceTaskId: task.id }
         )
       }
       this.noteActivity("group", groupId, text, true, bot.name)

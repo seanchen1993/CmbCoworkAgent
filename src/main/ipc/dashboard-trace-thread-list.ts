@@ -1,9 +1,23 @@
-import type { DashboardThreadTraceScope } from "../../shared/dashboard-thread-trace-scope"
+import { groupAwardSkillCandidates } from "./dashboard-awards-skill"
+import { buildSkillUsageMatchFilter } from "./dashboard-skill-usage"
+import {
+  BOT_THREAD_PREVIEW_TURNS,
+  type DashboardThreadTraceScope
+} from "../../shared/dashboard-thread-trace-scope"
 import { STAGE_BUCKET_LABELS } from "../../shared/harness-stage-bucket"
 import {
   buildChatTriggeredTraceFilter,
   stageBucketTraceFilterClause
 } from "./dashboard-stage-buckets"
+
+/**
+ * 统一构建技能命中条件：
+ * 使用 prefix 兼容 `技能名-v版本` 这一类上报格式，避免宽泛 wildcard 扫描。
+ */
+export function buildSkillUsageWildcardFilter(skillName: string): Record<string, unknown> {
+  const [candidate] = groupAwardSkillCandidates([skillName])
+  return buildSkillUsageMatchFilter(candidate?.bases ?? [], ["usedSkills", "usedSkills.keyword"])
+}
 
 /** Keep detail requests inside the same project/time/stage scope as their list.
  * Active child traces inherit the chat trigger; do not filter them out as roots. */
@@ -14,6 +28,7 @@ export function buildThreadTraceScopeFilters(
   if (options?.range)
     filters.push({ range: { startedAt: { gte: options.range.from, lte: options.range.to } } })
   for (const [field, value] of [
+    ["traceId", options?.traceId],
     ["harnessProjectId", options?.projectId],
     ["harnessFeatureSlug", options?.featureSlug],
     ["harnessNodeStatus", options?.nodeStatus]
@@ -27,6 +42,11 @@ export function buildThreadTraceScopeFilters(
         : { term: { harnessNodeName: options.nodeName.trim() } }
     )
   }
+  if (options?.scope === "project" && !options.projectId)
+    filters.push({ exists: { field: "harnessProjectId" } })
+  if (options?.sapId?.trim()) filters.push({ term: { sapId: options.sapId.trim() } })
+  if (options?.skill?.trim()) filters.push(buildSkillUsageWildcardFilter(options.skill.trim()))
+  if (options?.triggerScope === "bot") filters.push({ exists: { field: "botId" } })
   if (options?.stageBucket) filters.push(stageBucketTraceFilterClause(options.stageBucket))
   if (options?.triggerScope === "active") filters.push(buildChatTriggeredTraceFilter())
   return filters
@@ -164,6 +184,7 @@ export function parseThreadListKeys(
  * THREAD_LIST_TRACES_PER_THREAD 条、不含 `_raw`）。
  */
 export function buildThreadListPreviewBody(input: {
+  recentFirst?: boolean
   threadIds: readonly string[]
   baseFilter: readonly unknown[]
   accessFilter: Record<string, unknown> | null
@@ -187,8 +208,13 @@ export function buildThreadListPreviewBody(input: {
         aggs: {
           traces: {
             top_hits: {
-              size: THREAD_LIST_TRACES_PER_THREAD,
-              sort: [{ startedAt: { order: "asc" } }],
+              // One extra summary tells the Bot list whether earlier turns are available.
+              size: input.recentFirst
+                ? BOT_THREAD_PREVIEW_TURNS + 1
+                : THREAD_LIST_TRACES_PER_THREAD,
+              sort: input.recentFirst
+                ? [{ startedAt: "desc" }, { traceId: "desc" }]
+                : [{ startedAt: { order: "asc" } }],
               _source: { includes: [...input.sourceIncludes] }
             }
           }

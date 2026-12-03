@@ -186,10 +186,15 @@ export function botTaskStateLabel(state: BotTaskState): string {
   }[state]
 }
 
-export type BotTaskOrigin =
+export type BotTaskOrigin = {
+  /** Host-only lineage for telemetry. Never a delivery or authorization grant. */
+  traceChannel?: import("./telemetry").BotTraceAttribution["botChannel"]
+  traceSourceTaskId?: string
+} & (
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
       kind: "user"
+      controlMode?: "takeover"
       replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role"> & {
         /** Host-validated quote transferred from another thread; never a local jump target. */
         sourceThreadId?: string
@@ -292,6 +297,7 @@ export type BotTaskOrigin =
     }
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
   | { kind: "group"; groupId: string; messageId: string }
+)
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
   return (

@@ -31,6 +31,7 @@ import { buildBotPrompt } from "./prompt"
 import { parseBotMockSource } from "./mock-channel-validation"
 import { canSteerBotTask } from "./continuation"
 import { BOT_EVENTS } from "../../shared/bots/telemetry"
+import { botTraceForTask } from "./trace-attribution"
 import { createBotWorkTools } from "./work-tools"
 import { createBotScheduleTools } from "./tools"
 
@@ -3163,6 +3164,8 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(runs.map((t) => t.workId)).toEqual([workId, workId, workId])
     expect(runs.map((t) => t.threadId)).toEqual([work.threadId, work.threadId, work.threadId])
     expect(runs.map((t) => Boolean(t.mockSource?.personal))).toEqual([true, false, true])
+    expect(runs.map(t => botTraceForTask(t).botChannel)).toEqual(["zhaohu_private", "app_private", "zhaohu_private"])
+    expect(f.calls.filter(t => t.origin.kind === "work_result").map(t => botTraceForTask(t).botParentTaskId)).toEqual(runs.map(t => t.id))
     expect(f.calls.filter((t) => t.origin.kind === "work_result")).toHaveLength(3)
     const replies = f.service.history(f.bot.id, dm.id).items.filter((i) => i.kind === "bot")
     expect(replies.filter((i) => i.text.startsWith("notice:"))).toHaveLength(0)
@@ -5109,6 +5112,10 @@ describe("private Bot handoff to a Zhaohu group", () => {
     expect(f.calls.find((task) => task.workId === work.work.id)?.mockSource?.bindingId).toBe(
       groupId
     )
+    const sender = f.calls.find(t => !t.mockSource && !t.workId)!
+    const groupTurn = f.calls.find(t => t.mockSource?.desktopMessageId && !t.workId)!
+    expect(botTraceForTask(groupTurn)).toMatchObject({ botChannel: "zhaohu_group", botParentTaskId: sender.id })
+    expect(botTraceForTask(work.task)).toMatchObject({ botChannel: "zhaohu_group", botParentTaskId: groupTurn.id, botWorkId: work.work.id })
     expect(f.errors).toEqual([])
   })
 
