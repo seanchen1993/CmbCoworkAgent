@@ -1,3 +1,4 @@
+import { isGlobalHooksFile } from "./global-hook-commands"
 import { lstat, realpath } from "node:fs/promises"
 import { dirname, join, relative } from "node:path"
 import { SQLITE_RECOVERY_SUFFIXES } from "../db/sqlite-recovery-family"
@@ -24,6 +25,10 @@ export async function preflightStamp(
   sqlite: boolean
 ): Promise<string | null | undefined> {
   const path = join(source, name)
+  async function matchesName() {
+    const actual = relative(source, await realpath(path))
+    return actual === name || (isGlobalHooksFile(name) && isGlobalHooksFile(actual))
+  }
   try {
     const stat = await lstat(path, { bigint: true })
     // Fixed lookups on NTFS also find differently cased names. Only classify the exact
@@ -32,7 +37,7 @@ export async function preflightStamp(
       !stat.isFile() ||
       !stat.ino ||
       stat.nlink !== 1n ||
-      relative(source, await realpath(path)) !== name
+      !(await matchesName())
     )
       return null
     const parent = await lstat(dirname(path), { bigint: true })

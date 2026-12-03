@@ -56,6 +56,8 @@ import {
 } from "../shared/agent-runtime-limits"
 import { app } from "electron"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
+import { activeManagedStorageMoves } from "./storage-migration/managed-paths"
+import { storageRootReference } from "./storage-management/root-reference"
 import { resolveMcpConnectorKind } from "./mcp/connector-kind"
 import type {
   PluginHookMetadata,
@@ -4985,6 +4987,17 @@ function writeHooksAtomic(items: HookConfig[]): void {
   renameSync(tmp, HOOKS_FILE)
 }
 
+function checkEnabledGlobalHook(hook: HookConfig): void {
+  if (!hook.enabled || (hook.type ?? "command") !== "command" || !hook.command) return
+  for (const { source } of activeManagedStorageMoves()) {
+    if (storageRootReference(source)(hook.command)) {
+      throw new Error(
+        "这条 Hook 命令仍引用以前的数据目录。请先编辑命令，改为当前脚本位置或相对路径，再启用。"
+      )
+    }
+  }
+}
+
 export function upsertHook(config: HookUpsert & { id?: string }): string {
   getOpenworkDir()
   const items = getHooks()
@@ -5031,6 +5044,7 @@ export function upsertHook(config: HookUpsert & { id?: string }): string {
     createdAt: existing?.createdAt ?? now,
     updatedAt: now
   }
+  checkEnabledGlobalHook(next)
   const index = items.findIndex((i) => i.id === id)
   if (index >= 0) {
     items[index] = next
@@ -5051,9 +5065,12 @@ export function setHookEnabled(id: string, enabled: boolean): void {
   getOpenworkDir()
   const items = getHooks()
   if (!items.some((i) => i.id === id)) return
-  const next = items.map((i) =>
-    i.id === id ? { ...i, enabled, updatedAt: new Date().toISOString() } : i
-  )
+  const next = items.map((hook) => {
+    if (hook.id !== id) return hook
+    const updated = { ...hook, enabled, updatedAt: new Date().toISOString() }
+    checkEnabledGlobalHook(updated)
+    return updated
+  })
   writeHooksAtomic(next)
 }
 

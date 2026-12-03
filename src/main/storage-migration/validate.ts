@@ -1,3 +1,4 @@
+import { storageRootReference } from "../storage-management/root-reference"
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import { readFile, rename, utimes } from "node:fs/promises"
@@ -103,28 +104,6 @@ function projectHistoryKey(physicalPath: string): string {
   return sanitizeHistoryPathComponent(physicalPath.normalize("NFC"))
 }
 
-function oldRootPredicate(source: string) {
-  const oldRoot = folded(source)
-  return (text: string) => {
-    const normalized = folded(text.replace(/\\+/g, "\\"))
-    for (
-      let pos = normalized.indexOf(oldRoot);
-      pos !== -1;
-      pos = normalized.indexOf(oldRoot, pos + oldRoot.length)
-    ) {
-      const before = normalized[pos - 1]
-      const after = normalized[pos + oldRoot.length]
-      // A component ends at a separator, the end of the value or the end of a quoted
-      // path. Names such as "data-projects" and "data projects" are separate workspaces.
-      if (!after || after < " " || /[/"<>|?:*]/.test(after)) return true
-      if (before === after && (after === "'" || after === "`")) return true
-      // Keep unquoted command arguments detectable (for example "cd C:/data && ...").
-      if (before && !/["'/]/.test(before) && before !== "`" && /[\s;&,()]/.test(after)) return true
-    }
-    return false
-  }
-}
-
 function referenceMap(source: string, target: string, tree: TreeManifest): ReferenceMap {
   const names = new Set([...tree.directories, ...tree.files.map((entry) => entry.name)])
   const identities = new Set([...names].map(folded))
@@ -215,7 +194,7 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
       if (!files.has(folded(relative(source, value)))) return null
       return this.path(value, "filePath")
     },
-    hasOldRoot: oldRootPredicate(source),
+    hasOldRoot: storageRootReference(source),
     verifySnapshot(path, size, owner) {
       if (!isWithin(source, path)) return
       const name = relative(source, path)
@@ -836,7 +815,7 @@ function preflightDatabase(
 async function preflightRecords(source: string, files: PreflightFile[]): Promise<string[]> {
   const deferred: string[] = []
   const findings: { file: PreflightFile; message: string }[] = []
-  const refs = { hasOldRoot: oldRootPredicate(source) }
+  const refs = { hasOldRoot: storageRootReference(source) }
   for (const file of files) {
     const path = join(source, file.name)
     const sqlite = isDatabaseKind(file.kind)
