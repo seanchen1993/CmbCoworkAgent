@@ -4395,6 +4395,14 @@ export function createWorkflowRunStore(options: {
     disposedRunDirs.has(runDir) ||
     (threadDisposalEpochs.get(threadId) ?? 0) !== bornDisposalEpoch
 
+  // A live workflow keeps its paths between saves. Recheck the library identity
+  // before reopening them, including clears that could unlink a replacement disk's files.
+  const verifyRunDirectory = async (): Promise<void> => {
+    if ((await prepareWorkflowRunStorage(workspacePath, threadId)) !== runDir) {
+      throw new Error("Workflow storage location changed")
+    }
+  }
+
   const doWriteUnlocked = async (withBak: boolean, isInitial = false): Promise<boolean> => {
     if (isStaleWriter()) {
       // A newer store owns this run file now (stale writer), OR the thread was
@@ -4409,6 +4417,7 @@ export function createWorkflowRunStore(options: {
     state.updatedAt = new Date().toISOString()
     try {
       await waitForPendingRunDirSweep(runDir)
+      await verifyRunDirectory()
       await mkdir(runDir, { recursive: true })
       // Post-await recheck: a deletion landing DURING the mkdir has already
       // swept the dir — this mkdir may have rebuilt it, and writing now would
@@ -4511,10 +4520,14 @@ export function createWorkflowRunStore(options: {
       return true
     }
     try {
+      await waitForPendingRunDirSweep(runDir)
+      await verifyRunDirectory()
+      if (isStaleWriter()) return true
       if (resultJson === null) {
         // Best-effort cleanup: resultSidecarStatus (not the file's presence) is the
         // reader's source of truth, so a failed unlink here cannot mislead.
         for (const stale of [resultSidecarPath, `${resultSidecarPath}.tmp`]) {
+          if (isStaleWriter()) return true
           try {
             await unlink(stale)
           } catch (error) {
@@ -4523,7 +4536,6 @@ export function createWorkflowRunStore(options: {
         }
         return true
       }
-      await waitForPendingRunDirSweep(runDir)
       await mkdir(runDir, { recursive: true })
       // Post-await recheck — same rationale (and same dir-tombstone-only rm) as doWrite's.
       if (isStaleWriter()) {
