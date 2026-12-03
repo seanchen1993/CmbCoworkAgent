@@ -83,11 +83,14 @@ vi.mock("../db", () => ({
   updateThread: vi.fn()
 }))
 
-import { resolveModel } from "./index"
+import { rememberRoutingDecision, resolveModel } from "./index"
+import { updateThread } from "../db"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 
 beforeEach(() => {
   state.metadata = null
   state.defaultLookup.mockClear()
+  vi.mocked(updateThread).mockClear()
 })
 
 describe("routing with managed model refs", () => {
@@ -180,5 +183,29 @@ describe("routing with managed model refs", () => {
 
     expect(result.resolvedModelId).toBe("custom:shared")
     expect(result.routeReason).toContain("context-guard:switch-economy")
+  })
+
+  it.each([
+    [{ model: MAODOU_PRO_MODEL_REF, preferMaodou: true }, "custom:shared"],
+    [{ model: MAODOU_PRO_MODEL_REF }, MAODOU_PRO_MODEL_REF],
+    [{ model: "custom:manual" }, "custom:manual"]
+  ] as const)("persists a quota downgrade without replacing a manual selection", (metadata, expected) => {
+    state.metadata = JSON.stringify(metadata)
+    rememberRoutingDecision("thread-1", {
+      resolvedModelId: "custom:shared",
+      resolvedTier: "economy",
+      routeReason: "maodou-quota-fallback",
+      fallbackChain: [],
+      layer: "pinned"
+    }, "custom:shared", true)
+    expect(vi.mocked(updateThread)).toHaveBeenCalledOnce()
+    expect(JSON.parse(vi.mocked(updateThread).mock.lastCall?.[1].metadata ?? "{}")).toMatchObject({
+      model: expected,
+      routingState: {
+        lastResolvedModelId: "custom:shared",
+        lastResolvedTier: "economy",
+        failoverStickyModelId: "custom:shared"
+      }
+    })
   })
 })

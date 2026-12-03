@@ -17,6 +17,7 @@ import { useReasoningExpansion } from "./reasoning-expansion-context"
 import { getCollapsedToolCallSummary } from "../../../../shared/tool-call-summary"
 import { formatBtwMessageForCopy } from "@/lib/btw-references"
 import { getSystemNoticePresentation, parseGoalNoticeText, systemNoticeBlockText } from "../../../../shared/goal-notice-presentation"
+import { isMaodouSwitchNotice, summarizeMaodouSwitchNotice } from "../../../../shared/model-switch-notice"
 import { stripThinkBlocksForDisplay } from "../../../../shared/think-block-display"
 import {
   beginOpenResourcePreviewIntent,
@@ -622,6 +623,18 @@ function MessageBubbleImpl({
       ? message.content.map(systemNoticeBlockText).filter(Boolean).join("\n")
       : message.content
     if (!text) return null
+    if (isMaodouSwitchNotice(message)) {
+      return (
+        <div className="my-2 flex justify-center px-2 text-xs leading-5 text-muted-foreground">
+          <span className="inline-flex min-w-0 items-center gap-1.5" title={text}>
+            <Info className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+            <span data-chat-search-text className="truncate">
+              {summarizeMaodouSwitchNotice(text)}
+            </span>
+          </span>
+        </div>
+      )
+    }
     const notice = getSystemNoticePresentation(text)
     if (!notice.text) return null
     const Icon = notice.tone === "success" ? Check : notice.goal ? Flag : Info

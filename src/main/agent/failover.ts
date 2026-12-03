@@ -52,6 +52,7 @@ const STATUS_CODE_INFO: Record<number, StatusInfo> = {
   },
   433: { category: "rate_limit", label: "输出 Token 数限流", hint: "请稍后重试" },
   434: { category: "invalid_request", label: "码豆余额不足", hint: "请充值后重试" },
+  435: { category: "invalid_request", label: "码豆使用达到限额", hint: "请更换模型或等待额度恢复" },
   480: { category: "invalid_request", label: "请求参数异常", hint: "请检查请求参数" },
   481: { category: "invalid_request", label: "目标模型不存在", hint: "请检查模型名称是否正确" },
   482: { category: "invalid_request", label: "模型不支持该用途", hint: "请更换模型或调整用途" },
@@ -383,6 +384,23 @@ function getStatusCode(error: unknown): number | null {
   return null
 }
 
+/** The Maodou quota responses are terminal for that account on this model. */
+export function getMaodouQuotaStatus(
+  error: unknown,
+  fetchDetail?: { status: number; rawBody?: string }
+): MaodouQuotaStatus | undefined {
+  const status = getStatusCode(error)
+  if ((status !== 434 && status !== 435) || isAbortLikeError(error)) return
+  const code = `XCDZB${status}`
+  if (findErrorWithCode(error, code)) return status
+  if (fetchDetail?.status !== status || !fetchDetail.rawBody) return
+  try {
+    return JSON.parse(fetchDetail.rawBody)?.returnCode === code ? status : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // ─── Structured error detail (for user-facing diagnostics) ───────────────────
 // Captures everything the user needs to locate a failure: status, dictionary
 // label, the REAL reason (from the response body — robust to any body schema),
@@ -622,10 +640,13 @@ export function extractErrorDetail(
 
 // ─── Failover attempt tracking ───────────────────────────────────────────────
 
+export type MaodouQuotaStatus = 434 | 435
+
 export interface FailoverAttempt {
   modelId: string
   error: string
   timestamp: number
+  maodouQuotaStatus?: MaodouQuotaStatus
 }
 
 // ─── Ordered failover chain builder ──────────────────────────────────────────

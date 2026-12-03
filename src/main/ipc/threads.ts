@@ -179,6 +179,7 @@ import {
   truncateCheckpointMessagesAfter,
   type CheckpointAuthorityTranscriptMessage
 } from "../../shared/checkpoint-transcript"
+import { isMaodouSwitchNotice } from "../../shared/model-switch-notice"
 import {
   prepareToolTranscriptReplayMerge,
   readLegacyImportedCheckpointReplayEvidence,
@@ -901,6 +902,7 @@ function stringifyThreadMessageContent(content: Message["content"]): string {
 
 function isForkVisiblePersistedMessage(message: Message): boolean {
   return (
+    !isMaodouSwitchNotice(message) &&
     !isImRemoteControlTranscriptMessageId(message.id) &&
     !isWorkflowPlumbingTranscriptContent(stringifyThreadMessageContent(message.content))
   )
@@ -3426,11 +3428,11 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
 
   // Create a new thread
   ipcMain.handle("threads:create", async (_event, metadata?: Record<string, unknown>, initialProject?: unknown) => {
-    if (initialProject == null) return createThreadService(metadata)
+    if (initialProject == null) return createThreadService(metadata, { preferMaodou: true })
     const project = projectInput(initialProject)
     const path = metadata?.workspacePath
     if (!project || typeof path !== "string" || !path.trim()) throw new Error("新增工作区需要项目编码和目录")
-    const thread = await createThreadService(metadata, { newWorkspaceProject: project })
+    const thread = await createThreadService(metadata, { newWorkspaceProject: project, preferMaodou: true })
     publishChatProject({ kind: "workspace", path, project })
     notifyChatProjectEdit()
     return thread
@@ -3507,8 +3509,13 @@ export function registerThreadHandlers(ipcMain: IpcMain): ThreadDeletionService 
 
   ipcMain.handle(
     "threads:patchMetadata",
-    async (_event, { threadId, patch }: ThreadMetadataPatchParams) => {
-      validateRendererThreadMetadataPatch(patch)
+    async (_event, { threadId, patch: requestedPatch }: ThreadMetadataPatchParams) => {
+      validateRendererThreadMetadataPatch(requestedPatch)
+      const modelSelectionChanged = Object.hasOwn(requestedPatch.set ?? {}, "model") ||
+        requestedPatch.remove?.includes("model")
+      const patch = modelSelectionChanged
+        ? { ...requestedPatch, remove: [...(requestedPatch.remove ?? []), "preferMaodou"] }
+        : requestedPatch
       const entryThread = getThreadCore(threadId)
       if (!entryThread) throw new Error("Thread not found")
       const expectedThreadIncarnation = captureThreadIncarnation(entryThread)
