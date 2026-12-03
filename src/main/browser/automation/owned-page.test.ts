@@ -179,9 +179,8 @@ it("waits for loading to disappear before checking the result, even when the res
     .then(() => {
       completed = true
     })
-  await new Promise<void>((resolve) => setImmediate(resolve))
+  await vi.waitFor(() => expect(loading.waitFor).toHaveBeenCalledWith({ state: "hidden" }))
   expect(completed).toBe(false)
-  expect(loading.waitFor).toHaveBeenCalledWith({ state: "hidden" })
   expect(result.waitFor).not.toHaveBeenCalled()
   hide()
   await pending

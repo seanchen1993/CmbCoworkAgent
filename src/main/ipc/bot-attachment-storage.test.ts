@@ -64,7 +64,7 @@ vi.mock("../workspace-file-preview/client", async () => {
 
 import * as db from "../db"
 import { createBotDeliveryTools, createBotReturnFileTools } from "../bots/tools"
-import { findHistoricalBotWorkDelivery, type BotHistoricalDeliveryReference } from "../bots/delivery-receipt"
+import { readDesktopBotDelivery, findHistoricalBotWorkDelivery, type BotHistoricalDeliveryReference } from "../bots/delivery-receipt"
 import { botAttachmentReceiptKey, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
 import { projectSkillWorkInput } from "../bots/input-files"
 import { createLocalBotWorkHistory } from "../bots/work-history"
@@ -1040,6 +1040,53 @@ it.each(["managed", "default"] as const)("previews only exact same-batch snapsho
     }
   } finally {
     fixtures.mediaHost = undefined
+    await host.stop()
+    database.close()
+  }
+})
+
+it("opens a project report only from its current parent chat and rechecks ownership on file access", async () => {
+  const database = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const store = new BotStore(database)
+  const host: LocalBotHost = new LocalBotHost(store, {
+    acquire: () => null, onAvailable: () => () => {}, workHistory: createLocalBotWorkHistory(() => host)
+  })
+  try {
+    const bot = store.create({ name: "小 R", instructions: "", color: "#123456", modelRef: null })
+    const project = (id: string) => {
+      store.setProjectConfig(id, bot.id)
+      return store.ensureProjectMainThread(id, () => {})
+    }
+    const pay = project("pay"), marketing = project("marketing")
+    const workspace = join(fixtures.root, "project", "project-main-report")
+    await mkdir(workspace)
+    const work = store.insertBoardDraft({ requestKey: "test", projectId: "pay", title: "报告", goal: "报告" },
+      { kind: "directory", path: workspace })
+    const row = db.createThread(work.threadId, { workspacePath: workspace, botId: bot.id, botHostId: "local",
+      botWorkId: work.id, botAudienceKey: work.audienceKey, botSpaceId: pay.spaceId })
+    await writeFile(join(workspace, "report.txt"), "project result")
+    const [deliver] = createBotDeliveryTools(workspace, new AbortController().signal,
+      undefined, undefined, false, workAttachmentStorage(workspace, work)!, work.id)
+    const content = String(await deliver.invoke({ files: ["report.txt"] }))
+    db.upsertThreadMessages(work.threadId, [
+      { id: "assistant", role: "assistant", content: "", created_at: new Date(),
+        tool_calls: [{ id: "deliver", name: "bot_deliver_files", args: {} }] },
+      { id: "receipt", role: "tool", name: "bot_deliver_files", tool_call_id: "deliver", content, created_at: new Date() }
+    ])
+    const file = { threadId: work.threadId, assistantMessageId: "assistant", callId: "deliver", fileIndex: 0 }
+    const history = { workId: work.id, messageId: "assistant",
+      incarnation: createHash("sha256").update(JSON.stringify(captureThreadIncarnation(row))).digest("hex") }
+    const open = (projectMainThreadId?: string) => readDesktopBotDelivery(host, { ...file, projectMainThreadId })
+    await expect(host.resolveWorkHistorySource(bot.id, history, pay.mainThreadId!)).resolves.toMatchObject({ threadId: work.threadId })
+    expect(open(pay.mainThreadId!).file.name).toBe("report.txt")
+    for (const other of [marketing.mainThreadId!, bot.threadId, undefined]) {
+      await expect(host.resolveWorkHistorySource(bot.id, history, other)).rejects.toThrow()
+      expect(() => open(other)).toThrow()
+    }
+    db.updateThread(work.threadId, { metadata: JSON.stringify({ workspacePath: workspace, botId: bot.id,
+      botHostId: "local", botWorkId: work.id, botAudienceKey: work.audienceKey, botSpaceId: marketing.spaceId }) })
+    expect(() => open(pay.mainThreadId!)).toThrow()
+  } finally {
     await host.stop()
     database.close()
   }

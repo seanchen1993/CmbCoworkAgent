@@ -1112,6 +1112,18 @@ function botProjectIndex(path: string): BotProjectIndex {
   return botIndex
 }
 
+/** The task board also displays archived projects and projects with an unavailable adapter. */
+export function readBotBoardProjects(path: string, ids?: readonly string[]) {
+  const index = botProjectIndex(path)
+  const projects: import("../../shared/bots/work").BotBoardProject[] = []
+  for (const id of ids ? new Set(ids) : index.ids.keys()) {
+    const project = index.get(id)
+    if (project) projects.push({ projectId: id, name: project.name, projectCode: project.projectCode,
+      archived: project.lifecycle.status === "archived" })
+  }
+  return projects
+}
+
 export async function findBotProjectDirectory(path: string, directory: string) {
   const index = botProjectIndex(path)
   index.directory ??= indexBotProjectDirectories([...index.ids.keys()].map(id => index.get(id)).filter(p => p !== null))

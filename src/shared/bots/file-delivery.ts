@@ -15,6 +15,7 @@ export function sameBotDeliveredFile(left: BotDeliveredFile, right: BotDelivered
 }
 
 export interface BotDeliveredFileSource {
+  projectMainThreadId?: string
   threadId: string
   assistantMessageId: string
   callId: string

@@ -8,11 +8,8 @@ import {
   DialogHeader,
   DialogTitle
 } from "@/components/ui/dialog"
-import {
-  FileViewer,
-  type OfficeFilePreviewAdapter,
-  type TextFilePreviewAdapter
-} from "@/components/tabs/FileViewer"
+import type { OfficeFilePreviewAdapter, TextFilePreviewAdapter } from "@/components/tabs/FileViewer"
+import { LazyFileViewer } from "@/components/tabs/lazy-file-viewer"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { isHarnessPluginRunArtifactGrantFresh } from "@/lib/harness-plugin-run-artifacts"
@@ -181,27 +178,29 @@ export function BotFileDeliveryPreview({
           )}
         </DialogHeader>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <FileViewer
-            key={`${threadId}:${request.intentId}`}
-            threadId={threadId}
-            filePath={request.filePath}
-            markdownBasePath={request.markdownBasePath}
-            workspacePathKind={request.workspacePathKind}
-            externalFullPath={request.externalPreviewGrant ? request.filePath : undefined}
-            externalPreviewGrant={request.externalPreviewGrant}
-            resolveExternalPreviewGrant={resolveExternalPreviewGrant}
-            botDeliveryMarkdown={request.botDeliverySource}
-            botDelivery={request.botDelivery}
-            transport={transport}
-            cacheNamespace={`bot:${client.hostId}:`}
-            reloadToken={request.intentId}
-            requestLane={ownerThreadId
-              ? `bot-delivery:${client.hostId}:${ownerThreadId}:${threadId}`
-              : `bot-message:${client.hostId}:${threadId}`}
-            htmlPreviewPolicy="workspace-scripted"
-            textPreview={botJsonFilePreview}
-            officePreview={botOfficeFilePreview}
-          />
+          <Suspense fallback={<div role="status" className="p-6 text-muted-foreground">正在打开文件…</div>}>
+            <LazyFileViewer
+              key={`${threadId}:${request.intentId}`}
+              threadId={threadId}
+              filePath={request.filePath}
+              markdownBasePath={request.markdownBasePath}
+              workspacePathKind={request.workspacePathKind}
+              externalFullPath={request.externalPreviewGrant ? request.filePath : undefined}
+              externalPreviewGrant={request.externalPreviewGrant}
+              resolveExternalPreviewGrant={resolveExternalPreviewGrant}
+              botDeliveryMarkdown={request.botDeliverySource}
+              botDelivery={request.botDelivery}
+              transport={transport}
+              cacheNamespace={`bot:${client.hostId}:`}
+              reloadToken={request.intentId}
+              requestLane={ownerThreadId
+                ? `bot-delivery:${client.hostId}:${ownerThreadId}:${threadId}`
+                : `bot-message:${client.hostId}:${threadId}`}
+              htmlPreviewPolicy="workspace-scripted"
+              textPreview={botJsonFilePreview}
+              officePreview={botOfficeFilePreview}
+            />
+          </Suspense>
         </div>
       </DialogContent>
     </Dialog>

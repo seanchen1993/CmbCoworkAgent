@@ -258,7 +258,7 @@ export const BotAvatar = memo(function BotAvatar({
     target.shape = shape
     target.color = color
     target.size = size
-    target.animated = animated
+    target.animated = animated && next !== "retry"
     target.idleAnimation = idleAnimation
     const receipt = settlement && `${settlement.id}:${settlement.state}`
     if (target.mood !== next) {

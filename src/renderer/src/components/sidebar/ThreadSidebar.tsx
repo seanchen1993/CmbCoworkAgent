@@ -85,7 +85,7 @@ import type { BotThreadOwner } from "../../../../shared/bots/conversation"
 import { useThreadBotOwners } from "../bots/use-thread-bot-owners"
 import { useLocalBotsUnread } from "../bots/use-bots"
 import { restoreBoardReturn, useBotViewStore } from "../bots/view-store"
-import { useBoardSidebar } from "../task-board/use-task-board"
+import { useBoardAttention } from "../task-board/use-task-board"
 import { selectBoundedSidebarWindow } from "./thread-sidebar-window"
 import { revealSidebarThread } from "./sidebar-thread-anchor"
 import { useThreadSearch } from "../../lib/thread-search-navigation"
@@ -113,8 +113,7 @@ const BotWorkspaceEntry = memo(function BotWorkspaceEntry({
 }) {
   const hasUnread = useLocalBotsUnread()
   const botClient = window.api?.bots
-  const { value: boardSidebar } = useBoardSidebar(botClient)
-  const needsAttention = (boardSidebar?.attentionCount ?? 0) > 0
+  const needsAttention = useBoardAttention(botClient)
   const description = [needsAttention ? "有待我介入的任务" : "", hasUnread ? "有未读消息" : ""].filter(Boolean).join("，")
   return (
     <Button

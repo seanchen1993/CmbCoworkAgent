@@ -113,7 +113,8 @@ export class BotDraftSender {
     private readonly changed: () => void,
     private readonly now = Date.now,
     private readonly target?: { botId: string; workId: string },
-    private readonly skillDraftSourceThreadId?: string
+    private readonly skillDraftSourceThreadId?: string,
+    private readonly sendMessage: BotClient["send"] = input => this.client.send(input)
   ) {}
 
   stopPreparing(): void {
@@ -151,15 +152,20 @@ export class BotDraftSender {
         const workId = this.receiptWorkId(current)
         const check = await checkFor(current)
         if (this.queue.getQueuedMessage(current.id) !== current) return
-        const state = hostQueued || visualState === "queued" ? "queued" : (await this.readReceipt(check, workId)).state
+        // After a reload, check for a host-owned image queue before deleting.
+        // An unavailable receipt still allows removing the local record only.
+        const state = hostQueued || visualState === "queued"
+          ? "queued"
+          : (await this.readReceipt(check, workId).catch(() => undefined))?.state
         if (this.queue.getQueuedMessage(current.id) !== current) return
-        this.observeVisualReceipt(current.id, state)
-        if (state === "admitting" || (state === "queued" &&
-            !await this.client.cancelQueuedImageInput?.(this.botId, check, workId))) {
-          this.reportDraftError(current, "图片消息已离开队列。若已开始生成，可停止当前运行。")
-          return
+        if (state === "admitting" || state === "queued") {
+          this.observeVisualReceipt(current.id, state)
+          if (state === "admitting" || !await this.client.cancelQueuedImageInput?.(this.botId, check, workId)) {
+            this.reportDraftError(current, "图片消息已离开队列。若已开始生成，可停止当前运行。")
+            return
+          }
+          this.observeVisualReceipt(current.id, "withdrawn")
         }
-        this.observeVisualReceipt(current.id, "withdrawn")
       } catch (error) {
         this.reportDraftError(current, botErrorMessage(error, "未能取消排队图片消息，请重试。"))
         return
@@ -353,7 +359,7 @@ export class BotDraftSender {
       if (persistenceError) throw new Error(persistenceError)
       if (epoch !== this.dispatchEpoch || !this.same(draft)) return
       try {
-        const task = await this.client.send({
+        const task = await this.sendMessage({
           botId: this.botId,
           requestId: draft.id,
           message,

@@ -117,10 +117,15 @@ export function registerBotHandlers(
   try {
     const featureHost = hostFor(LOCAL_BOT_HOST_ID)
     const projects = featureHost.featureStore.activeFeatureProjects()
+    const bindingIds = featureHost.listProjectConfigs()
+      .filter(config => !config.hasTaskHistory).map(config => config.projectId)
     const unfinished = featureHost.featureStore.unfinished()
-    if (unfinished.length)
-      void refreshBotFeatureProjects(projects)
-        .then(async () => (await import("../bots/feature-service")).recoverFeatureOperations(featureHost, unfinished))
+    if (projects.length || bindingIds.length || unfinished.length)
+      void refreshBotFeatureProjects(projects, bindingIds)
+        .then(async () => {
+          if (unfinished.length)
+            (await import("../bots/feature-service")).recoverFeatureOperations(featureHost, unfinished)
+        })
         .catch((error) => console.warn("[BotFeatures] 项目交办恢复失败", error))
   } catch (error) {
     console.error("[Bots] Local host unavailable", error)
@@ -153,7 +158,10 @@ export function registerBotHandlers(
     desktopHost(event, hostId)
     return imChannel().unbindSpaceImGroup(botIdentifier(projectId))
   })
-  ipcMain.handle("bots:board:sidebar", (event, hostId) => desktopHost(event, hostId).board.sidebar())
+  ipcMain.handle("bots:board:sidebar", (event, hostId, ids?: string[]) => desktopHost(event, hostId).board.sidebar(ids))
+  ipcMain.handle("bots:board:hasAttention", (event, hostId) => desktopHost(event, hostId).board.hasAttention())
+  ipcMain.handle("bots:board:projectActiveCount", (event, hostId, projectId) => desktopHost(event, hostId).board.projectActiveCount(projectId))
+  ipcMain.handle("bots:board:bots", (event, hostId) => desktopHost(event, hostId).board.bots())
   ipcMain.handle("bots:board:query", (event, hostId, input: BotBoardQuery) =>
     desktopHost(event, hostId).board.query(input))
   ipcMain.handle("bots:board:get", (event, hostId, workId) =>
@@ -585,6 +593,11 @@ export function registerBotHandlers(
   ipcMain.handle("bots:work:recent-for-group-import", (event, hostId, botId) =>
     desktopHost(event, hostId).recentWorksForGroupImport(botIdentifier(botId))
   )
+  ipcMain.handle("bots:work:eligible-for-group-import", (event, hostId, botId, ids: unknown) => {
+    if (!Array.isArray(ids) || ids.length > 80 || new Set(ids).size !== ids.length)
+      throw new BotError("INVALID_INPUT", "任务批次无效")
+    return desktopHost(event, hostId).eligibleWorksForGroupImport(botIdentifier(botId), ids.map(botIdentifier))
+  })
   ipcMain.handle("bots:work:summaries", (_event, hostId: unknown, botId: unknown, ids: unknown, allowMissing: unknown) => {
     if (!Array.isArray(ids) || ids.length > 40 || new Set(ids).size !== ids.length ||
         (allowMissing !== undefined && allowMissing !== true))
@@ -610,7 +623,7 @@ export function registerBotHandlers(
     const reply = userInputResponse(response)
     return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), reply, groupId === undefined ? undefined : botIdentifier(groupId))
   })
-  ipcMain.handle("bots:work:source", (event, hostId, botId, source) => {
+  ipcMain.handle("bots:work:source", (event, hostId, botId, source, projectMainThreadId) => {
     if (
       !source ||
       typeof source !== "object" ||
@@ -623,7 +636,7 @@ export function registerBotHandlers(
       workId: botIdentifier(source.workId),
       messageId: source.messageId,
       incarnation: source.incarnation
-    })
+    }, projectMainThreadId === undefined ? undefined : botIdentifier(projectMainThreadId))
   })
   ipcMain.handle("bots:work:get", (_event, hostId: unknown, botId: unknown, workId: unknown) =>
     hostFor(hostId).getWork(botIdentifier(botId), botIdentifier(workId))

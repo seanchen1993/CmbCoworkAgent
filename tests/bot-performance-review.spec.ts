@@ -104,7 +104,7 @@ async function databaseCases(history: number, workCount: number, commands = 0) {
     const insertActivity = cloneWriter(f.native, "bot_activity", activityRow)
     f.native.exec("BEGIN")
     for (let i = 1; i < workCount; i++) {
-      insertWork({ id: `w-${i}`, thread_id: `tw-${i}`, title: `Work ${i}` })
+      insertWork({ id: `w-${i}`, task_key: `TASK-${Number(workRow.ordinal) + i}`, thread_id: `tw-${i}`, title: `Work ${i}` })
       insertTask({
         id: `work-task-${i}`,
         request_id: `work-request-${i}`,
@@ -258,6 +258,7 @@ async function databaseCases(history: number, workCount: number, commands = 0) {
       timerDelayMs: round(await timer)
     })
   } finally {
+    if (f.native.isTransaction) f.native.exec("ROLLBACK")
     f.db.close()
   }
 }
@@ -280,7 +281,10 @@ async function concurrencyCase(workCount: number) {
     steadyMainAt = 0,
     admissionTicks = 0,
     lastTickAt = 0,
-    maxAdmissionTickGapMs = 0
+    maxAdmissionTickGapMs = 0,
+    completionAt = 0,
+    completionTicks = 0,
+    maxCompletionTickGapMs = 0
   let mainTimer: ReturnType<typeof setTimeout> | undefined
   let heartbeat: ReturnType<typeof setInterval> | undefined
   const finish = new Map<string, () => void>()
@@ -357,7 +361,10 @@ async function concurrencyCase(workCount: number) {
     lastTickAt = started
     heartbeat = setInterval(() => {
       const now = performance.now()
-      if (startedWork < workCount) {
+      if (completionAt) {
+        if (resultTurns < workCount) completionTicks++
+        maxCompletionTickGapMs = Math.max(maxCompletionTickGapMs, now - lastTickAt)
+      } else if (startedWork < workCount) {
         admissionTicks++
         maxAdmissionTickGapMs = Math.max(maxAdmissionTickGapMs, now - lastTickAt)
       }
@@ -365,7 +372,6 @@ async function concurrencyCase(workCount: number) {
     }, 1)
     host.resume()
     await until(() => startedWork === workCount && mainStartedAt > 0)
-    clearInterval(heartbeat)
     const admissionMs = lastWorkStartedAt - started
     const backgroundActive = Number(f.native.prepare("SELECT COUNT(*) AS n FROM bot_tasks WHERE work_id IS NOT NULL AND state='running'").get()!.n)
     const queued = Number(f.native.prepare("SELECT COUNT(*) AS n FROM bot_tasks WHERE work_id IS NOT NULL AND state='queued'").get()!.n)
@@ -375,10 +381,13 @@ async function concurrencyCase(workCount: number) {
     host.send({ botId: f.bot.id, requestId: "steady-ping", message: "hello again" })
     await until(() => steadyMainAt > 0)
     // Every task is then allowed to complete, rather than counting queued work as throughput.
-    const completionAt = performance.now()
+    completionAt = lastTickAt = performance.now()
     for (const done of finish.values()) done()
     await until(() => resultTurns === workCount && !host.hasActiveRuns() && f.store.nextQueued([]) === null)
+    maxCompletionTickGapMs = Math.max(maxCompletionTickGapMs, performance.now() - lastTickAt)
+    clearInterval(heartbeat)
     assert.ok(workTasks.every(id => f.store.getTask(id).state === "completed"))
+    if (workCount === 500) assert.ok(completionTicks > 0, "result settlement must yield before the last result")
     const completionMs = performance.now() - completionAt
     recorded({
       name: "host_concurrency",
@@ -401,6 +410,7 @@ async function concurrencyCase(workCount: number) {
         maxTickGapMs: admissionTicks ? round(maxAdmissionTickGapMs) : null
       },
       completionAndResultDrainMs: round(completionMs),
+      duringCompletion: { eventLoopTicks: completionTicks, maxTickGapMs: round(maxCompletionTickGapMs) },
       model: "fake held leases, then release every work and drain results; no LLM requests"
     })
   } finally {
@@ -598,6 +608,7 @@ async function deepWorkCase(root: string, turns: number) {
       timerDelayMs: round(await timer)
     })
   } finally {
+    if (f.native.isTransaction) f.native.exec("ROLLBACK")
     f.db.close()
   }
 }
@@ -737,6 +748,7 @@ async function telemetryCase() {
       productionES: false
     })
   } finally {
+    if (f.native.isTransaction) f.native.exec("ROLLBACK")
     f.db.close()
   }
 }

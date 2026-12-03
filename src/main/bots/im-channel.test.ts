@@ -350,30 +350,68 @@ describe("Bot conversation foundation", () => {
     await f.service.list(botId)
     expect(files.discard).toHaveBeenCalledWith(botId, prepare.mock.calls.at(-1)![1])
   })
-  it("forks task records without preparing files and checks the group's own project access before continuing", async () => {
-    const workspace = { kind: "project" as const, projectId: "pay", projectName: "支付", path: join(tmpdir(), "pay-qa") }
+  it("omits project directories from new group selections and preserves a previously issued command", async () => {
+    const project = { kind: "project" as const, projectId: "pay", projectName: "支付", path: join(tmpdir(), "pay-qa") }
+    const directory = { kind: "directory" as const, path: project.path }
+    const projectForDirectory = vi.fn<NonNullable<BotWorkWorkspacePort["projectForDirectory"]>>(async () => undefined)
     const files = { prepare: vi.fn(), install: vi.fn(), discard: vi.fn() }
-    const directories: BotWorkWorkspacePort = {
-      projects: vi.fn(), resolve: vi.fn(async () => ({ kind: "directory" as const, path: workspace.path })),
-      projectForDirectory: vi.fn(async () => workspace)
+    const f = setup(false, undefined, files, { projects: vi.fn(), resolve: vi.fn(async () => directory), projectForDirectory })
+    const id = f.bot.id
+    const create = (key: string, workspace?: typeof project | typeof directory) => {
+      const { work, task } = f.store.createWork({ botId: id, operationId: key, title: key, goal: key }, undefined, workspace)
+      f.store.transition(task.id, "running")
+      f.store.settle(task.id, "completed", null, "已完成")
+      return work
     }
-    const f = setup(false, undefined, files, directories), id = f.bot.id
-    const { work } = f.store.createWork({ botId: id, operationId: "source", title: "支付排查", goal: "继续排查" }, undefined, workspace)
-    const choice = { mode: "copy_tasks" as const, workIds: [work.id], useOriginalTaskWorkspaces: true as const }
-    const pending = await f.service.create(id, "group", "reference", undefined, choice)
-    await f.service.create(id, "group", "reference", undefined, choice)
+    const plain = create("ordinary")
+    const typed = create("project", project)
+    const legacy = create("directory", directory)
+    const choice = { mode: "copy_tasks" as const, workIds: [legacy.id], useOriginalTaskWorkspaces: true as const }
+    const pending = await f.service.create(id, "group", "old-command", undefined, choice)
+    projectForDirectory.mockResolvedValue(project)
+    expect(await f.host.recentWorksForGroupImport(id)).toEqual([plain.id])
+    expect(await f.host.eligibleWorksForGroupImport(id, [typed.id, legacy.id, plain.id])).toEqual([plain.id])
+    await expect(f.service.create(id, "group", "new-command", undefined, choice)).rejects.toThrow("使用项目目录")
+    await f.service.create(id, "group", "old-command", undefined, choice)
     const group = await f.active(pending, "核对群")
     const scope = botImScopeId("realm", "owner", group.id)
-    const copy = f.host.imConversationWorks(id, scope).items[0]
-    expect(copy.id).not.toBe(work.id)
-    expect(copy.threadId).not.toBe(work.threadId)
-    expect(copy.workspace).toEqual({ ...workspace, originalGroupTaskDirectory: true })
-    expect(group.copiedWorkspaceFileCount).toBeUndefined()
+    const [copy] = f.host.imConversationWorks(id, scope).items
+    expect(copy.workspace).toEqual({ ...directory, originalGroupTaskDirectory: true })
+    await expect(f.host.validateGroupTaskDirectory(f.host.getWork(id, copy.id))).rejects.toThrow("无权操作项目")
     expect(files.prepare).not.toHaveBeenCalled()
-    expect(files.install).not.toHaveBeenCalled()
-    const imported = f.host.getWork(id, copy.id)
-    await expect(f.host.validateGroupTaskDirectory(imported)).rejects.toThrow("无权操作项目")
   })
+  it("continues past unavailable group import pages with tied run times and rechecks before binding", async () => {
+    const path = join(tmpdir(), "registered"), allowed = join(tmpdir(), "ordinary")
+    const project = { kind: "project" as const, projectId: "pay", projectName: "支付", path }
+    const projectForDirectory = vi.fn<NonNullable<BotWorkWorkspacePort["projectForDirectory"]>>(
+      async directory => directory === path ? project : undefined)
+    const f = setup(false, undefined, undefined, { projects: vi.fn(), resolve: vi.fn(), projectForDirectory })
+    const ids = Array.from({ length: 39 }, (_, index) => f.store.createWork({
+      botId: f.bot.id, operationId: `work-${index}`, title: String(index), goal: "继续"
+    }, undefined, { kind: "directory", path: index < 3 ? allowed : path }).work.id)
+    f.db.run("UPDATE bot_work_items SET last_run_at=? WHERE bot_id=?", [Date.now(), f.bot.id])
+    const expected = [...ids].reverse()
+    const prepared = vi.spyOn(f.db, "prepare")
+    expect([...f.store.recentGroupImportPages(f.bot)].flatMap(page => page.map(row => row.id))).toEqual(expected)
+    const continuation = prepared.mock.calls.find(([sql]) => sql.includes("last_run_at=? AND ordinal<?"))!
+    prepared.mockRestore()
+    const plan = f.db.exec("EXPLAIN QUERY PLAN " + continuation[0], continuation[1])[0].values.map(row => String(row[3]))
+    expect(plan.some(step => step.includes("bot_work_private_runs") && step.includes("ordinal<?"))).toBe(true)
+    expect(plan.some(step => step.includes("TEMP B-TREE"))).toBe(false)
+    // Earlier rows can disappear while the catalog worker checks a page.
+    projectForDirectory.mockImplementationOnce(async () => {
+      f.db.run("UPDATE bot_work_items SET detached=1 WHERE id=?", [expected[0]])
+      return project
+    })
+    expect(await f.host.recentWorksForGroupImport(f.bot.id)).toEqual(ids.slice(0, 3).reverse())
+    expect(projectForDirectory.mock.calls).toEqual([[path], [allowed]])
+    projectForDirectory.mockResolvedValue({ ...project, path: allowed })
+    await expect(f.service.create(f.bot.id, "group", "binding-after-change", undefined, {
+      mode: "copy_tasks", workIds: [ids[0]], useOriginalTaskWorkspaces: true
+    })).rejects.toThrow("使用项目目录")
+    expect(projectForDirectory.mock.calls.at(-1)).toEqual([allowed])
+  })
+
   it("only reads private chat when history is selected, even with task workspaces enabled", async () => {
     const files = { prepare: vi.fn(async (_bot: string, _thread: string, works: any[]) => ({ count: 0, works })),
       install: vi.fn(() => "/fixture/group"), discard: vi.fn(async () => {}) }

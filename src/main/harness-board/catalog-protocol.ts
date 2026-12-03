@@ -109,6 +109,7 @@ export interface HarnessCatalogShutdownRequest {
 }
 
 export type BotCatalogRequest =
+  | { type: "bot-board-projects"; ids?: readonly string[] }
   | { type: "bot-project-page"; input: import("../../shared/bots/project-page").BotProjectPageQuery }
   | { type: "bot-project-directory"; path: string }
 
@@ -182,7 +183,7 @@ export interface HarnessCatalogShutdownComplete {
 
 export type HarnessCatalogWorkerResponse =
   | { type: "bot-catalog-result"; requestId: number; ok: true;
-      result: import("../../shared/bots/project-page").BotProjectPage | import("../../shared/bots/work").BotWorkWorkspace | undefined }
+      result: import("../../shared/bots/work").BotBoardProject[] | import("../../shared/bots/project-page").BotProjectPage | import("../../shared/bots/work").BotWorkWorkspace | undefined }
   | (Omit<HarnessCatalogReadFailure, "type"> & { type: "bot-catalog-result" })
   | HarnessCatalogReadSuccess
   | HarnessCatalogReadFailure

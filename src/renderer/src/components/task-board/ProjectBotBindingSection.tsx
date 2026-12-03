@@ -1,22 +1,22 @@
-import { useId, useState } from "react"
+import { useId, useMemo, useState } from "react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { ProjectImBindingDialog, type CreateProjectImOptions } from "./ProjectImBindingDialogs"
-import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
+import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BoardBotProfile } from "../../../../shared/bots/work"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { BotAvatar } from "../bots/BotAvatar"
-import { useBots } from "../bots/use-bots"
 import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
-import { useProjectBotConfig } from "./use-task-board"
+import { useBoardBots, useBoardRead, useProjectBotConfig } from "./use-task-board"
 
 const EMPTY_BOT = "__no_project_bot__"
 
 type BotPickerLayout = { portalContainer?: HTMLElement | null; triggerClassName?: string }
 
 export function BotPicker({ bots, id, value, onChange, optional, disabled, portalContainer, triggerClassName }: BotPickerLayout & {
-  bots: BotDefinition[]
+  bots: BoardBotProfile[]
   id: string
   value: string
   onChange(value: string): void
@@ -57,7 +57,7 @@ type BindingProps = BotPickerLayout & {
 export function ProjectBotBindingSection(props: BindingProps) {
   const { client, disabled, portalContainer, triggerClassName, variant = "default" } = props
   const harnessCard = variant === "harness-card"
-  const { snapshot, error: botsError } = useBots(client)
+  const { value: bots, error: botsError } = useBoardBots(client)
   const config = useProjectBotConfig(client, props.mode === "edit" ? props.projectId : undefined)
   const [saving, setSaving] = useState(false)
   const [dialog, setDialog] = useState<{ kind: "group" | "dm"; replaceBindingId?: string }>()
@@ -65,6 +65,9 @@ export function ProjectBotBindingSection(props: BindingProps) {
   const id = useId()
   const locked = config.value?.hasTaskHistory === true
   const value = props.mode === "create" ? props.defaultBotId : config.value?.defaultBotId ?? ""
+  const needsImSnapshot = Boolean(props.mode === "edit" && value && client.im && client.projectConfig)
+  const readImSnapshot = useMemo(() => needsImSnapshot ? () => client.snapshot() : null, [client, needsImSnapshot])
+  const { value: snapshot, error: imError } = useBoardRead(client, readImSnapshot, "无法读取 Bot 招乎接入。")
   const bot = snapshot?.bots.find(candidate => candidate.id === value)
   const group = config.value?.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
   const dm = config.value?.imChannels?.find(channel => channel.channelType === "dm")
@@ -104,14 +107,14 @@ export function ProjectBotBindingSection(props: BindingProps) {
         <label className={harnessCard ? "text-xs font-medium text-muted-foreground" : "text-sm font-medium"} htmlFor={id}>
           负责 Bot
         </label>
-        <BotPicker id={id} bots={snapshot?.bots ?? []} value={value} onChange={id => void change(id)} optional
+        <BotPicker id={id} bots={bots ?? []} value={value} onChange={id => void change(id)} optional
           portalContainer={portalContainer} triggerClassName={cn(harnessCard && "h-9", triggerClassName)}
-          disabled={disabled || saving || locked || !snapshot || !client.projectConfig ||
+          disabled={disabled || saving || locked || !bots || !client.projectConfig ||
             (props.mode === "edit" && config.value === undefined)} />
         {locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
-        {(botsError || config.error) && <p role="alert" className="text-xs text-destructive">{botsError || config.error}</p>}
+        {(botsError || config.error || imError) && <p role="alert" className="text-xs text-destructive">{botsError || config.error || imError}</p>}
       </div>
-      {bot && client.im && client.projectConfig && props.mode === "create" && <fieldset className="mt-4 grid gap-2 text-sm" disabled={disabled}>
+      {value && bots?.some(candidate => candidate.id === value) && client.im && client.projectConfig && props.mode === "create" && <fieldset className="mt-4 grid gap-2 text-sm" disabled={disabled}>
         <legend className="mb-2 font-medium">招乎接入</legend>
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={props.imOptions.dm}
@@ -124,7 +127,7 @@ export function ProjectBotBindingSection(props: BindingProps) {
           创建后绑定项目专属招乎群
         </label>
       </fieldset>}
-      {bot && client.im && client.projectConfig && props.mode === "edit" && config.value && <div className="mt-4 space-y-3 border-t border-border pt-3">
+      {client.im && client.projectConfig && props.mode === "edit" && config.value && <div className="mt-4 space-y-3 border-t border-border pt-3">
         <h3 className="text-sm font-medium">招乎接入</h3>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
@@ -134,7 +137,7 @@ export function ProjectBotBindingSection(props: BindingProps) {
             </p>
           </div>
           <div className="flex gap-2">
-            <Button type="button" size="sm" variant="outline" disabled={disabled || saving}
+            <Button type="button" size="sm" variant="outline" disabled={disabled || saving || !bot}
               onClick={() => setDialog({ kind: "group", replaceBindingId: group?.externalBindingId })}>
               {group ? "换绑" : "绑定招乎群"}
             </Button>
@@ -157,13 +160,13 @@ export function ProjectBotBindingSection(props: BindingProps) {
             <label className="text-sm" htmlFor={id + "-dm"}>本人私聊同步</label>
             <p className="text-xs text-muted-foreground">开启后，任务阻塞、待验收、完成时推送带 [项目名] 前缀的卡片到本人私聊。</p>
           </div>
-          <Switch id={id + "-dm"} checked={dmActive} disabled={disabled || saving}
+          <Switch id={id + "-dm"} checked={dmActive} disabled={disabled || saving || (!dmActive && !bot)}
             onCheckedChange={enabled => {
-              if (enabled && !snapshot?.personalIm?.some(item => item.botId === bot.id)) setDialog({ kind: "dm" })
+              if (enabled && !snapshot?.personalIm?.some(item => item.botId === value)) setDialog({ kind: "dm" })
               else void runIm(() => client.projectConfig!.setSpaceImDmSync(props.projectId, enabled))
             }} />
         </div>
-        {dialog && <ProjectImBindingDialog client={client} bot={bot} onClose={() => setDialog(undefined)}
+        {dialog && bot && <ProjectImBindingDialog client={client} bot={bot} onClose={() => setDialog(undefined)}
           target={{ projectId: props.projectId, projectName: props.projectName || props.projectId,
             spaceId: config.value.spaceId, initialKind: dialog.kind, replaceBindingId: dialog.replaceBindingId,
             onBound: async () => {

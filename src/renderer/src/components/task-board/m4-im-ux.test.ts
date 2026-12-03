@@ -46,7 +46,8 @@ vi.mock("./use-task-board", async original => ({
   useProjectBotConfig: () => ({ value: data.value, refresh: vi.fn() }),
   useBoardSidebar: () => ({ value: { projects: [{ projectId: "project-a", name: "审批项目", activeCount: 0 }], historyProjects: [],
     totals: { active: 0, running: 0, attention: 0, unassigned: 0 } } }),
-  useHistoryProjectCount: () => undefined
+  useBoardBots: () => ({ value: [bot] }),
+  useProjectActiveCount: () => undefined
 }))
 
 const bot = { id: "bot-a", name: "项目助手", color: "#123456" } as BotDefinition

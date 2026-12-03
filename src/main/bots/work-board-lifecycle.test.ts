@@ -7,6 +7,7 @@ import { matchesBotWorkAudience, type BotBoardWorkItem, type BotWorkOutcomeRepor
 import type { BotDefinition, BotTask } from "../../shared/bots/contracts"
 import { LocalBotHost, type BotRunLease, type BotRunPort } from "./host"
 import { BotStore } from "./store"
+import { harnessProjectDeleted } from "../harness-board/feature-catalog-lifecycle"
 import { botWorkApprovals } from "./work-approvals"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import { BotWorkBoardLifecycle } from "./work-board-lifecycle"
@@ -660,6 +661,25 @@ describe("M1a 任务看板生命周期", () => {
     }))
   })
 
+  it("distinguishes empty Feature inspections from project deletion and releases only a history-free owner", async () => {
+    const f = fixture({ acquire: false })
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    const config = await f.host.ensureProjectMainThread("alpha")
+    f.host.reconcileProjectFeatures("alpha", new Set())
+    expect(f.host.getProjectConfig("alpha")).toEqual(config)
+    const inFlight = f.host.setProjectConfig("alpha", f.bot.id)
+    // An in-flight project lookup may still return its pre-deletion view.
+    harnessProjectDeleted("alpha")
+    f.host.reconcileProjectFeatures("alpha", new Set(), true)
+    await expect(inFlight).rejects.toThrow("删除")
+    f.projects.shift()
+    expect(f.host.getProjectConfig("alpha")).toBeNull()
+    // A binding left by older versions can also be explicitly released after deletion.
+    f.store.setProjectConfig("alpha", f.bot.id)
+    await f.host.clearProjectConfig("alpha")
+    await expect(f.host.remove(f.bot.id, f.bot.version, async () => {})).resolves.toBeUndefined()
+  })
+
   it("S06 归档与移出项目列表保留调度、队列及任务操作，Bot 删除仍受保护", async () => {
     const f = fixture({ acquire: false })
     await f.host.setProjectConfig("alpha", f.bot.id)
@@ -678,6 +698,8 @@ describe("M1a 任务看板生命周期", () => {
       historyProjects: [{ projectId: "alpha", archived: true }] })
     expect((await f.host.board.query({ scope: "project", projectId: "alpha" })).blocked.items[0].id).toBe(work.id)
     f.projects.shift()
+    f.host.reconcileProjectFeatures("alpha", new Set(), true)
+    expect(f.host.getProjectConfig("alpha")?.hasTaskHistory).toBe(true)
     const history = await f.host.board.query({ scope: "archived_history", projectId: "alpha" })
     expect(history.blocked.items[0]).toMatchObject({ id: work.id, taskKey: "PROJ-1" })
     expect(f.store.recentTasks().find(task => task.workId === work.id)?.state).toBe("queued")

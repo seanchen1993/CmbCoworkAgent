@@ -248,7 +248,12 @@ describe("M3 Feature 看板", () => {
     publishFeatureRun(managed)
     expect(await host.getBoardWorkFeatureDetail(work.id)).toMatchObject({ stageName: "设计", managedRun: { runId: "native-run" } })
     expect((await host.board.query({ scope: "attention" })).in_progress.items[0].id).toBe(work.id)
-    expect((await host.board.sidebar()).attentionCount).toBe(1)
+    expect(await host.board.hasAttention()).toBe(true)
+    expect(await host.board.sidebar([])).toMatchObject({ attentionCount: 1,
+      projects: expect.arrayContaining([{ projectId: "p", name: "p", activeCount: 1, preview: [] }]) })
+    const expanded = await host.board.sidebar(["p"])
+    expect(expanded.projects.find(project => project.projectId === "p")?.preview[0])
+      .toMatchObject({ id: work.id, featureSnapshot: { attentions: expect.any(Array) } })
     const block = { kind: "user_input" as const, requestId: "task-question", reason: "等待任务回答", sinceAt: 1000 }
     store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "blocked", { blocked: block })
     const failed = { ...managed, runId: "bot-run", status: "failed" as const, failureReason: "托管失败" }
@@ -262,6 +267,8 @@ describe("M3 Feature 看板", () => {
     expect(projected.featureSnapshot?.attentions.map(attention => attention.kind))
       .toEqual(expect.arrayContaining(["human_gate", "biz_retry", "approval", "question", "failed"]))
     expect(store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress")).toBe(true)
+    expect(store.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "todo")).toBe(true)
+    expect(await host.board.hasAttention()).toBe(true)
   })
 
   it("F05 只收尾唤醒已初始化且未暂停的进行中任务，保留原生托管执行", async () => {

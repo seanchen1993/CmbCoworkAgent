@@ -1,3 +1,4 @@
+import { BotClientRegistry } from "../../../shared/bots/client-registry"
 import { createHash, webcrypto } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "../../../main/db/native-sqlite-adapter"
@@ -465,7 +466,7 @@ describe("Bot sends through the original durable draft queue", () => {
     expect(f.draft()).toBe(original)
     expect(f.client.send).not.toHaveBeenCalled()
   })
-  it("binds picker references to the durable inbox, including lost-response reconciliation after reload", async () => {
+  it.each(["reconcile", "discard"])("preserves the accepted attachment task after a lost response and reload (%s)", async action => {
     const f = fixture()
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     try {
@@ -488,11 +489,22 @@ describe("Bot sends through the original durable draft queue", () => {
       await sender().send(f.draft())
       expect(f.draft().botInputFileIds).toEqual([attachment.botInputId])
       f.reload()
-      await sender().reconcile([f.draft()])
+      if (action === "discard") {
+        client.requestReceipts.mockRejectedValue(new Error("Still offline"))
+        await sender().discard(f.draft())
+      } else {
+        await sender().reconcile([f.draft()])
+      }
+      f.reload()
       expect(f.draft()).toBeUndefined()
       expect(client.send).toHaveBeenCalledTimes(1)
       expect(store.recentTasks()).toHaveLength(1)
-      expect(store.recentTasks()[0].origin).toMatchObject({ inputFileIds: [attachment.botInputId] })
+      const [task] = store.recentTasks()
+      expect(task.state).toBe("queued")
+      expect(task.origin).toMatchObject({ inputFileIds: [attachment.botInputId] })
+      store.transition(task.id, "running")
+      store.settle(task.id, "completed", null, "已处理附件。")
+      expect(store.getTask(task.id).state).toBe("completed")
     } finally { db.close() }
   })
 
@@ -780,6 +792,24 @@ describe("Bot sends through the original durable draft queue", () => {
       db.close()
     }
   })
+  it("reconciles a lost project send receipt through the registered client without resending", async () => {
+    const f = fixture()
+    const registry = new BotClientRegistry()
+    registry.register({ ...f.client, hostId: "local" } as unknown as BotClient)
+    const client = registry.get("local")
+    const draft = f.draft()
+    f.client.send.mockImplementationOnce(async () => {
+      f.client.requestReceipts.mockResolvedValue([{ requestId: draft.id, state: "accepted" }])
+      throw new Error("Response lost")
+    })
+    const sender = new BotDraftSender(client, "bot-1", f.queue, f.report, f.changed,
+      () => 2000, undefined, undefined, input => client.send(input, "pay"))
+    await sender.send(draft)
+    expect(f.client.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: draft.id }), "pay")
+    expect(f.client.requestReceipts).toHaveBeenCalled()
+    expect(f.draft()).toBeUndefined()
+  })
+
   it("reconciles a committed request whose transport response was lost without resending or flattening attachments", async () => {
     const f = fixture()
     const original = f.draft()

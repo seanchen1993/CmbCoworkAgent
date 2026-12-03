@@ -116,6 +116,7 @@ const fixture = vi.hoisted(() => ({
   restore: vi.fn(),
   hasNotifications: vi.fn(),
   workflowActive: vi.fn(() => false),
+  startupWorkflow: vi.fn(async (_workspace: string, _threadId: string) => false),
   workflowPending: vi.fn(async () => false),
   workerActive: vi.fn(() => false),
   workerPersisting: vi.fn(() => false),
@@ -292,6 +293,7 @@ vi.mock("../agent/workflow/run-manager", () => ({
     waitForRunLifecycle: fixture.workflowWait,
     cancel: fixture.cancelWorkflow,
     isActive: fixture.workflowActive,
+    createStartupRecoveryProbe: () => fixture.startupWorkflow,
     hasDeliverablePendingNotificationAsync: fixture.workflowPending
   }
 }))
@@ -550,6 +552,7 @@ beforeEach(() => {
   fixture.workflowMarked.mockReset().mockResolvedValue(true)
   fixture.workflowWait.mockReset().mockResolvedValue(undefined)
   fixture.cancelWorkflow.mockReset().mockReturnValue(false)
+  fixture.startupWorkflow.mockReset().mockResolvedValue(false)
   fixture.workflowActive.mockReturnValue(false)
   fixture.workflowPending.mockResolvedValue(false)
   fixture.workerActive.mockReturnValue(false)
@@ -1590,7 +1593,7 @@ describe("Bot Runtime integration", () => {
         projectName: "Alpha", path: metadata().workspacePath }, state: "active", title: "Alpha work"
     } as BotWorkItem : undefined
     const threadId = work?.threadId ?? mainThreadId
-    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botSpaceId: "alpha-space", botSpaceKnowledge: [{ projectId: "alpha", name: "Alpha", description: "", knowledgeBases: [{ id: "kb-a", name: "A" }], unavailableKnowledgeBases: 0 }],
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botSpaceId: "alpha-space", botSpaceKnowledge: [],
       ...(work ? { botWorkId: work.id, botAudienceKey: work.audienceKey } : {}) }) })
     const run = { ...task, threadId, spaceId: "alpha-space", ...(work ? { workId: work.id } : {}) }
     const lease = port(work, undefined, { personalBinding } as unknown as LocalBotHost["imGateway"], undefined,
@@ -1603,7 +1606,7 @@ describe("Bot Runtime integration", () => {
       expect(botInteractionRoutes.get(threadId)).toBeNull()
       const turn = fixture.start.mock.calls.at(-1)?.[2]
       expect(turn?.additionalTools?.map(tool => tool.name)).toContain("bot_project_knowledge")
-      expect(turn?.botTurnContext?.text).toContain("kb-a")
+      expect(turn?.botTurnContext?.text).toContain("catalog")
       expect(turn?.extraSystemPrompt).not.toContain("kb-a")
       expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: "space:alpha-space" })
     } finally {
@@ -1744,6 +1747,7 @@ describe("Bot Runtime integration", () => {
         for (const next of [second.id, null, first.id]) {
           store.setProjectConfig("alpha", next)
           if (next) store.ensureProjectMainThread("alpha", () => {})
+          await expect(knowledge.invoke({ action: "catalog" })).rejects.toThrow("无权读取")
           await expect(knowledge.invoke({ knowledgeBaseId: "kb-a", action: "list" })).rejects.toThrow("无权读取")
         }
         context.onFinalAssistant?.({ messageId: "end", finalText: "Done" })
@@ -6113,6 +6117,12 @@ describe("Bot Runtime integration", () => {
     await port().recover!(["workflow"], abort.signal, new Set(["workflow"]))
     expect(fixture.check).not.toHaveBeenCalled()
   })
+  it("checks an unregistered historical workflow while skipping conversations without any workflow storage", async () => {
+    fixture.thread.mockImplementation(() => ({ metadata: JSON.stringify(metadata()) }))
+    fixture.startupWorkflow.mockImplementation(async (_workspace, id) => id === "legacy")
+    await port().recover!(["empty", "legacy"], new AbortController().signal, new Set())
+    expect(fixture.check.mock.calls).toEqual([["legacy"]])
+  })
   it("reports a provider failure even when the original runtime resolves its completion promise", async () => {
     fixture.start.mockImplementation(async (_request, _delivery, context) => {
       context.onRunTerminated({
@@ -8669,6 +8679,7 @@ it("queries existing Team runtime states synchronously for archive without chang
 })
 
 it("recovery discovers later threads without waiting for a queued notification summary", async () => {
+  fixture.startupWorkflow.mockResolvedValue(true)
   fixture.check.mockImplementationOnce(() => new Promise(() => {}))
   await port().recover!(["first", "second"], new AbortController().signal, new Set())
   expect(fixture.refreshWorkflows).not.toHaveBeenCalled()

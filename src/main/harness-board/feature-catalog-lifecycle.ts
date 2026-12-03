@@ -13,7 +13,7 @@ export function publishFeatureRepositoryMappings(
   for (const listener of mappingListeners) listener(projectId, slug, mappings)
 }
 
-type CatalogListener = (projectId: string, featureSlugs: ReadonlySet<string>) => void
+type CatalogListener = (projectId: string, featureSlugs: ReadonlySet<string>, change: "inspected" | "deleted") => void
 type CatalogReadObserver = () => (
   projectId: string, featureSlugs: ReadonlySet<string>, isCurrent: () => boolean
 ) => void | Promise<void>
@@ -33,10 +33,10 @@ export function observeHarnessFeatureCatalogReads(observer: CatalogReadObserver)
   return () => readObservers.delete(observer)
 }
 
-function publish(projectId: string, slugs: ReadonlySet<string>): void {
+function publish(projectId: string, slugs: ReadonlySet<string>, change: "inspected" | "deleted"): void {
   for (const listener of listeners) {
     try {
-      listener(projectId, slugs)
+      listener(projectId, slugs, change)
     } catch (error) {
       // The project mutation has already committed. A later catalog read can retry cleanup.
       console.error("[HarnessBoard] Feature catalog listener failed", error)
@@ -46,7 +46,7 @@ function publish(projectId: string, slugs: ReadonlySet<string>): void {
 
 export function harnessProjectDeleted(projectId: string): void {
   currentReads.delete(projectId)
-  publish(projectId, new Set())
+  publish(projectId, new Set(), "deleted")
 }
 
 /** Reads from the board, Bot and background reporter can finish out of order. */
@@ -59,7 +59,7 @@ export function beginHarnessFeatureCatalogRead(projectIds: readonly string[]) {
       const isCurrent = () => currentReads.get(projectId) === token
       if (!isCurrent() || (!listeners.size && !observations.length)) return
       const slugs = new Set(runs.map((run) => run.slug))
-      publish(projectId, slugs)
+      publish(projectId, slugs, "inspected")
       await Promise.all(observations.map((observe) => observe(projectId, slugs, isCurrent)))
     },
     finish() {

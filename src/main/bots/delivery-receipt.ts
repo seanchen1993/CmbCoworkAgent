@@ -90,12 +90,12 @@ const validId = (id: unknown): id is string =>
 
 export function parseBotDeliveredFileSource(value: unknown): BotDeliveredFileSource {
   const source = value as Partial<BotDeliveredFileSource> | undefined
-  if (!validId(source?.threadId) || !validId(source.assistantMessageId) || !validId(source.callId) ||
+  if (!validId(source?.threadId) || (source.projectMainThreadId !== undefined && !validId(source.projectMainThreadId)) || !validId(source.assistantMessageId) || !validId(source.callId) ||
       typeof source.fileIndex !== "number" || !Number.isSafeInteger(source.fileIndex) ||
       source.fileIndex < 0 || source.fileIndex >= 8)
     throw new BotError("INVALID_INPUT", "原交付附件标识无效。")
   return { threadId: source.threadId, assistantMessageId: source.assistantMessageId,
-    callId: source.callId, fileIndex: source.fileIndex }
+    callId: source.callId, fileIndex: source.fileIndex, ...(source.projectMainThreadId ? { projectMainThreadId: source.projectMainThreadId } : {}) }
 }
 
 function readDeliveryBatch(threadId: string, assistantMessageId: string, callId: string) {
@@ -183,7 +183,7 @@ function markdownImageIndex(
 /** The persisted assistant batch and its tool result choose the bytes, never a supplied path. */
 export function readDesktopBotDelivery(
   host: Pick<LocalBotHost, "desktopDeliveryWorks">,
-  { threadId, assistantMessageId, callId, fileIndex }: BotDeliveredFileSource,
+  { threadId, assistantMessageId, callId, fileIndex, projectMainThreadId }: BotDeliveredFileSource,
   approvedRequestIds?: readonly string[]
 ) {
   const row = getThreadCore(threadId)
@@ -197,7 +197,7 @@ export function readDesktopBotDelivery(
   if (receipt.receiptThread !== undefined && receipt.receiptThread !== receiptKey) throw unavailable()
   if (receipt.receiptThread === undefined && receipt.receiptWorkId === undefined &&
       isInheritedLegacyDelivery(metadata, result.ordinal)) throw unavailable()
-  const owners = host.desktopDeliveryWorks(threadId)
+  const owners = host.desktopDeliveryWorks(threadId, projectMainThreadId)
   const owner = owners.find(work => {
     if (work.threadId !== threadId || (receipt.receiptWorkId !== undefined && receipt.receiptWorkId !== work.id))
       return false

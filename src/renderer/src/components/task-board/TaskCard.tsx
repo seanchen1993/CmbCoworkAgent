@@ -1,13 +1,13 @@
 import { FeatureBadges } from "./TaskFeatureSection"
 import { Badge } from "@/components/ui/badge"
-import type { BotDefinition } from "../../../../shared/bots/contracts"
+import type { BoardBotProfile } from "../../../../shared/bots/work"
 import type { BotBoardWorkSummary } from "../../../../shared/bots/work"
 import { BotAvatar } from "../bots/BotAvatar"
 import { formatBoardRelativeTime, formatBoardTime, projectBoardCard } from "./board-format"
 
 export function TaskCard({ work, bot, onOpen, onDragStart, onDragEnd }: {
   work: BotBoardWorkSummary
-  bot?: BotDefinition
+  bot?: BoardBotProfile
   onOpen(): void
   onDragStart?(event: React.DragEvent): void
   onDragEnd?(): void

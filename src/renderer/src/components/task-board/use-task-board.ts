@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotBoardPage, BotBoardQuery, BotWorkBoardStatus } from "../../../../shared/bots/work"
+import type { BoardBotProfile, BotBoardPage, BotBoardQuery, BotWorkBoardStatus } from "../../../../shared/bots/work"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { BOARD_COLUMNS } from "./board-format"
 
@@ -54,7 +54,7 @@ export function useBoardRead<T>(
       }, REFRESH_DELAY)
     }
     const unsubscribe = client.subscribe(event => {
-      if (event.hostId === client.hostId && !event.memoryBotId && !event.reactionTarget) schedule()
+      if (event.hostId === client.hostId && (event.workChanges?.length || (!event.memoryBotId && !event.reactionTarget))) schedule()
     })
     window.addEventListener("focus", schedule)
     void run()
@@ -71,23 +71,36 @@ export function useBoardRead<T>(
     error: matchesRead ? response?.error : undefined, refresh }
 }
 
-export function useBoardSidebar(client?: BotClient) {
-  const read = useMemo(() => client?.board ? () => client.board!.sidebar() : null, [client])
-  return useBoardRead(client, read, "无法读取看板导航。")
+export function useBoardSidebar(client: BotClient, expanded: string[]) {
+  const read = useMemo(() => client.board ? () => client.board!.sidebar(expanded) : null, [client, expanded])
+  return useBoardRead(client, read, "无法读取看板导航。", client)
 }
 
-/** The sidebar supplies exact active counts for current projects. History is bounded by the board API. */
-export function useHistoryProjectCount(client: BotClient, projectId?: string) {
+export function useBoardAttention(client?: BotClient) {
+  const read = useMemo(() => {
+    const board = client?.board
+    return board ? async () => board.hasAttention ? board.hasAttention() : (await board.sidebar()).attentionCount > 0 : null
+  }, [client])
+  return useBoardRead(client, read, "无法读取待处理任务。").value ?? false
+}
+
+export function useBoardBots(client: BotClient) {
+  const read = useCallback(async (): Promise<BoardBotProfile[]> => client.board?.bots ? client.board.bots() : (await client.snapshot()).bots, [client])
+  return useBoardRead(client, read, "无法读取 Bot 列表。")
+}
+
+export function useProjectActiveCount(client: BotClient, projectId?: string) {
   const read = useMemo(() => {
     if (!client.board || !projectId) return null
     return async () => {
+      if (client.board!.projectActiveCount) return String(await client.board!.projectActiveCount(projectId))
       const page = await client.board!.query({ scope: "project", projectId })
       const active = [page.todo, page.in_progress, page.in_review, page.blocked]
       const count = active.reduce((total, column) => total + column.items.length, 0)
       return `${count}${active.some(column => column.nextCursor) ? "+" : ""}`
     }
   }, [client, projectId])
-  return useBoardRead(client, read, "无法读取历史项目任务数。").value
+  return useBoardRead(client, read, "无法读取项目任务数。").value
 }
 
 export function useBoardWork(client: BotClient, workId: string | null) {

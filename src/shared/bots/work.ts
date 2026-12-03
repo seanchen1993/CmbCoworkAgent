@@ -323,6 +323,15 @@ export interface DeleteBotWorkWakeupInput {
   scheduleId: string
 }
 
+export type BoardBotProfile = Pick<import("./contracts").BotDefinition, "id" | "name" | "shape" | "color" | "archived" | "deleting">
+
+export interface BotBoardProject {
+  projectId: string
+  name: string
+  projectCode?: string
+  archived: boolean
+}
+
 export interface BotBoardClient {
   listImportableFeatures(projectId: string): Promise<BotBoardImportableFeature[]>
   batchCreateFromFeatures(input: BatchCreateFromFeaturesInput): Promise<BatchCreateFromFeaturesResult>
@@ -333,7 +342,10 @@ export interface BotBoardClient {
   saveWakeup(input: SaveBotWorkWakeupInput): Promise<BotSchedule>
   deleteWakeup(input: DeleteBotWorkWakeupInput): Promise<void>
   checkNow(input: BotBoardWorkOperation): Promise<BotBoardWorkItem>
-  sidebar(): Promise<BotBoardSidebar>
+  sidebar(expandedProjectIds?: string[]): Promise<BotBoardSidebar>
+  hasAttention?(): Promise<boolean>
+  projectActiveCount?(projectId: string): Promise<number>
+  bots?(): Promise<BoardBotProfile[]>
   query(input: BotBoardQuery): Promise<BotBoardPage>
   get(workId: string): Promise<BotBoardWorkItem>
   pendingQuestion(workId: string): Promise<Extract<BotWorkInteraction, { kind: "question" }> | null>
@@ -439,12 +451,13 @@ export const GROUP_IMPORT_RECENT_WORK = { limit: 3, days: 30 } as const
 
 export interface BotWorkClient {
   recentForGroupImport?(botId: string): Promise<string[]>
+  eligibleForGroupImport?(botId: string, workIds: string[]): Promise<string[]>
   pendingQuestions?(botId: string, groupId?: string): Promise<BotWorkInteraction[]>
   answerQuestion?(botId: string, taskId: string, response: UserInputResponse, groupId?: string): Promise<void>
   control?(input: BotWorkControlInput): Promise<BotWorkItem>
   controlPending?(botId: string, workId: string, taskId?: string): Promise<BotWorkControlPending>
   associations?(botId: string): Promise<{ items: import("./work-history").BotWorkAssociation[]; hasMore: boolean }>
-  resolveSource?(botId: string, source: import("./work-history").BotWorkHistorySource): Promise<import("./work-history").BotWorkHistoryTarget>
+  resolveSource?(botId: string, source: import("./work-history").BotWorkHistorySource, projectMainThreadId?: string): Promise<import("./work-history").BotWorkHistoryTarget>
 
   list(botId: string, cursor?: string, query?: string): Promise<BotWorkPage>
   get(botId: string, workId: string): Promise<BotWorkItem>

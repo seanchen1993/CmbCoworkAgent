@@ -9624,7 +9624,9 @@ export function ChatContainer({
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
       {modelRetry && (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
-          <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
+          {surface === "bot" && modelRetry.retryKind === "transport"
+            ? <Clock aria-hidden="true" className="mt-0.5 size-3 shrink-0 text-status-warning" />
+            : <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />}
           <div className="min-w-0 flex-1">
             {modelRetry.retryKind === "completion_gate" ? (
               // 门禁那边的 reason 已经是一句完整的话（含 n/m），不要再套一层「模型暂时不可用」：
