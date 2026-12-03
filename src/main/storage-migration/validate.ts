@@ -14,6 +14,8 @@ import {
 import { sqliteDurableVariantBase } from "../utils/sqlite-durable-file"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 import { checkOperationalConfig, migrateOperationalConfigs } from "./configuration"
+import { designRecordConverter, isManagedDesignPath } from "./design-sessions"
+import { migrateDesignMarketFile } from "./design-market"
 import { migrateBrowserScriptLibrary } from "./browser-library"
 import { isAdoptionHistoryColumn, migrateAdoptionHistory } from "./adoption-history"
 import { migratePreviewSources } from "./preview-sources"
@@ -71,6 +73,7 @@ function projectKey(path: string): string {
 }
 
 interface ReferenceMap {
+  designPath(value: string, key: string): string
   hookActivationMoves(value: string): boolean
   botSkillPath(value: string): string
   coordinatorSkillPath(value: string): string
@@ -128,12 +131,17 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   const directoryNames = new Map(tree.directories.map((name) => [folded(name), name]))
   const files = new Map(tree.files.map((entry) => [folded(entry.name), entry]))
   const renames = new Map<string, string>()
+  const legacyRequirements = directoryNames.get("designworkbench/requirements")
+  const promoteRequirements = legacyRequirements && !identities.has("requirements")
+  if (promoteRequirements) renames.set(legacyRequirements, "requirements")
   const memories: ReferenceMap["memories"] = new Map()
   for (const name of tree.directories) {
     // Only these application-owned workspace families may change project identity.
     if (!workspaceName(name)) continue
     const oldPath = join(source, name)
-    const newPath = join(target, name)
+    const newPath = promoteRequirements && isWithin(legacyRequirements, name)
+      ? join(target, "requirements", relative(legacyRequirements, name))
+      : join(target, name)
     const oldProject = join("projects", projectHistoryKey(oldPath))
     if (names.has(oldProject)) {
       const newProject = join("projects", projectHistoryKey(newPath))
@@ -162,6 +170,14 @@ function referenceMap(source: string, target: string, tree: TreeManifest): Refer
   return {
     renames,
     memories,
+    designPath(value, key) {
+      if (key === "workspacePath") return this.path(value, key)
+      if (!isAbsolute(value) || !isWithin(source, value)) return value
+      const name = relative(source, value)
+      return isManagedDesignPath(name, key)
+        ? join(target, publishedName(name, renames))
+        : this.path(value, "filePath")
+    },
     hookActivationMoves(value) {
       if (!isAbsolute(value)) return false
       if (isWithin(target, value)) return true
@@ -644,6 +660,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
           (tableName === "workspace_project_defaults" && key === "path") ||
           (memory && ["chunks", "file_hashes"].includes(tableName) && key === "path")
         const json = sqlJsonFields.has(tableName + "." + key)
+        const design = main && designRecordConverter(tableName, key)
         // Block unversioned bot receipts instead of guessing a new hash or changing the
         // request/attachment the historical permission authorizes.
         const pendingCommit =
@@ -651,6 +668,7 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
         if (
           !typed &&
           !json &&
+          !design &&
           !pendingCommit &&
           !(bot && /json|payload|receipt|prepared_input/i.test(key))
         )
@@ -667,7 +685,9 @@ function verifyDatabase(path: string, file: string, refs: ReferenceMap, elected:
           if (!json && !refs.hasOldRoot(raw)) continue
           if (pendingCommit)
             throw new Error("存在仍绑定旧目录的提交记录，请先在原工作区完成或保全相关任务")
-          const value = json
+          const value = design
+            ? design(raw, refs.designPath.bind(refs))
+            : json
               ? convertThreadMetadata(raw, refs, unsupported)
               : typed
                 ? refs.path(raw, tableName === "workspace_project_defaults" ? "workspace_key" : key)
@@ -1015,6 +1035,9 @@ export async function validateDataFiles(
       ) {
         throw new Error("托管项目记忆没有可验证的 Git 工作区归属")
       }
+    }
+    if (/^design-market-local\//i.test(name)) {
+      await migrateDesignMarketFile(payload, name, source, target)
     }
     await validateWorkflowHistory(payload, name, source, refs.hasOldRoot)
   }

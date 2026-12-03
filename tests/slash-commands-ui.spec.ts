@@ -26,6 +26,7 @@ import {
   setBuiltinBrowserScreenshotEnabled
 } from "../src/renderer/src/features/builtin-browser/builtin-browser.ts"
 import type { SkillMetadata } from "../src/renderer/src/types.ts"
+import { getSkillDisplayLabel } from "../src/renderer/src/features/slash-commands/skill-display-label.ts"
 
 function assertEqual<T>(actual: T, expected: T, message: string): void {
   if (actual !== expected)
@@ -51,6 +52,12 @@ const skills: SkillMetadata[] = [
     description: "Create and edit document files",
     path: "/skills/documents/SKILL.md",
     source: "project"
+  },
+  {
+    name: "requirement-workbench",
+    description: "Analyze requirements and produce a PRD",
+    path: "/skills/requirement-workbench/SKILL.md",
+    source: "project"
   }
 ]
 
@@ -66,7 +73,22 @@ function testRootSlashShowsGoalAboveSkills(): void {
     BUILTIN_BROWSER_COMMAND_ID,
     "built-in browser should be listed after goal"
   )
-  assertEqual(mode.skills.length, 2, "skills should still be shown")
+  assertEqual(mode.commands.length, 2, "only goal and browser should be general commands")
+  assertEqual(mode.skills.length, 3, "skills should still be shown")
+}
+
+function testRequirementFilterShowsChineseMappedSkill(): void {
+  const mode = buildSlashPopoverMode({ input: "/requirement", skills, skillSelected: false })
+  assertEqual(mode.kind, "slash", "requirement filter should keep popover open")
+  if (mode.kind !== "slash") return
+
+  assertEqual(mode.commands.length, 0, "requirement should not be a special command")
+  assertEqual(mode.skills.length, 1, "requirement filter should match one skill")
+  assertEqual(
+    getSkillDisplayLabel(mode.skills[0]?.name ?? ""),
+    "需求工作台",
+    "skill should use the Chinese mapping"
+  )
 }
 
 function testPlainTextKeepsPopoverClosed(): void {
@@ -88,7 +110,7 @@ function testManagedSurfaceKeepsSkillsWithoutDesktopControlCommands(): void {
     [BUILTIN_BROWSER_COMMAND_ID],
     "managed commands must not expose the desktop Goal control plane"
   )
-  assertEqual(mode.skills.length, 2, "managed composer retains available skills")
+  assertEqual(mode.skills.length, 3, "managed composer retains available skills")
 }
 
 function testGoalFilterShowsGoalCommand(): void {
@@ -223,12 +245,12 @@ function testSelectedBrowserKeepsPopoverClosed(): void {
 }
 
 function testBuiltinBrowserPromptFormatting(): void {
-  setBuiltinBrowserScreenshotEnabled(false)
+  setBuiltinBrowserScreenshotEnabled(true)
   const formatted = formatBuiltinBrowserPrompt("打开百度并搜索 CMB")
   assertEqual(
     formatted,
-    `${BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX}打开百度并搜索 CMB`,
-    "built-in browser prompt should block screenshots by default"
+    `${BUILTIN_BROWSER_PROMPT_PREFIX}打开百度并搜索 CMB`,
+    "built-in browser prompt should expose screenshots by default and defer eligibility to the skill"
   )
   assertEqual(
     parseBuiltinBrowserPrompt(formatted).visibleText,
@@ -241,18 +263,18 @@ function testBuiltinBrowserPromptFormatting(): void {
     "built-in browser prompt should expose the browser tag state"
   )
 
-  setBuiltinBrowserScreenshotEnabled(true)
+  setBuiltinBrowserScreenshotEnabled(false)
   assertEqual(
     getBuiltinBrowserPromptPrefix(),
-    BUILTIN_BROWSER_PROMPT_PREFIX,
-    "enabled screenshot prompt should omit the screenshot restriction"
+    BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX,
+    "explicit screenshot disablement should keep the screenshot restriction"
   )
   assertEqual(
     formatBuiltinBrowserPrompt("打开百度并搜索 CMB"),
-    `${BUILTIN_BROWSER_PROMPT_PREFIX}打开百度并搜索 CMB`,
-    "enabled screenshot prompt should keep the original browser prefix"
+    `${BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX}打开百度并搜索 CMB`,
+    "explicit screenshot disablement should use the restricted browser prefix"
   )
-  setBuiltinBrowserScreenshotEnabled(false)
+  setBuiltinBrowserScreenshotEnabled(true)
 }
 
 function testGoalSlashInputDetectionForRuntimeControls(): void {
@@ -613,6 +635,7 @@ function testRuntimeComposerStateKeepsHistoryLoadingLocked(): void {
 function main(): void {
   const tests = [
     testRootSlashShowsGoalAboveSkills,
+    testRequirementFilterShowsChineseMappedSkill,
     testManagedSurfaceKeepsSkillsWithoutDesktopControlCommands,
     testPlainTextKeepsPopoverClosed,
     testGoalFilterShowsGoalCommand,

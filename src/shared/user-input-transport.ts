@@ -13,11 +13,8 @@ import { SKILL_USE_TAG_NAME } from "./skill-use-block"
 // renderer modules, share one spelling with the composer.
 
 export const BOT_BROWSER_PROMPT_PREFIX = "使用 Bot 浏览器 bot_browser 工具："
-export const LEGACY_BUILTIN_BROWSER_PROMPT_PREFIX = "使用内置浏览器 browser_*工具："
-export const LEGACY_BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX =
-  "使用内置浏览器 browser_*工具（不允许使用截图功能）："
-const BROWSER_TASK_ROUTING_PROMPT =
-  "先用 inAppBrowser_list_recordings 查找匹配的可复用操作，匹配时优先执行；否则使用普通浏览器工具。iframe 内容无法读取时，调用 inAppBrowser_extract_iframes（支持跨域）。WPS 在线文档正文无法读取时，调用 inAppBrowser_read_wps_document。按返回的 nextTextOffset 或 nextLinkOffset 继续读取截断内容。"
+const BROWSER_SKILL_ROUTING_PROMPT =
+  "请使用 devclaw-in-app-browser 技能，并按照该技能中的工具选择、网页操作、安全限制和故障排查说明执行。"
 export const BUILTIN_BROWSER_INSTRUCTIONS_OPEN = "<builtin-browser-instructions>"
 export const BUILTIN_BROWSER_INSTRUCTIONS_CLOSE = "</builtin-browser-instructions>"
 
@@ -26,10 +23,10 @@ function wrapBuiltinBrowserInstructions(instructions: string): string {
 }
 
 export const BUILTIN_BROWSER_PROMPT_PREFIX = wrapBuiltinBrowserInstructions(
-  `使用内置浏览器 browser_* 工具。${BROWSER_TASK_ROUTING_PROMPT}`
+  BROWSER_SKILL_ROUTING_PROMPT
 )
 export const BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX = wrapBuiltinBrowserInstructions(
-  `使用内置浏览器 browser_* 工具，不允许使用截图功能。${BROWSER_TASK_ROUTING_PROMPT}`
+  `${BROWSER_SKILL_ROUTING_PROMPT}本次任务不允许使用截图功能。`
 )
 
 export function stripBuiltinBrowserInstructions(content: string): string | null {
@@ -37,6 +34,16 @@ export function stripBuiltinBrowserInstructions(content: string): string | null 
   const closeAt = content.indexOf(BUILTIN_BROWSER_INSTRUCTIONS_CLOSE)
   if (closeAt < 0) return null
   return content.slice(closeAt + BUILTIN_BROWSER_INSTRUCTIONS_CLOSE.length).replace(/^\r?\n/, "")
+}
+
+// Read-only compatibility for messages persisted before browser routing moved
+// into devclaw-in-app-browser. New messages are never generated in this form.
+const LEGACY_BUILTIN_BROWSER_INSTRUCTIONS =
+  /^使用内置浏览器 browser_\*工具(?:（不允许使用截图功能）|。[^：\r\n]*)?：/
+
+export function stripLegacyBuiltinBrowserInstructions(content: string): string | null {
+  const match = content.match(LEGACY_BUILTIN_BROWSER_INSTRUCTIONS)
+  return match ? content.slice(match[0].length) : null
 }
 
 const SKILL_USE_BLOCK_PATTERN = new RegExp(
@@ -64,10 +71,8 @@ export function stripUserInputTransportDecorations(content: string): string {
     text = browserText
   } else if (text.startsWith(BOT_BROWSER_PROMPT_PREFIX)) {
     text = text.slice(BOT_BROWSER_PROMPT_PREFIX.length)
-  } else if (text.startsWith(LEGACY_BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX)) {
-    text = text.slice(LEGACY_BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX.length)
-  } else if (text.startsWith(LEGACY_BUILTIN_BROWSER_PROMPT_PREFIX)) {
-    text = text.slice(LEGACY_BUILTIN_BROWSER_PROMPT_PREFIX.length)
+  } else {
+    text = stripLegacyBuiltinBrowserInstructions(text) ?? text
   }
   return text
     .replace(COORDINATOR_PREFIX_PATTERN, "")

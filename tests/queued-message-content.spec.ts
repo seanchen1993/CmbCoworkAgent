@@ -126,6 +126,11 @@ function testBotBrowserPayloadRetainsAttachmentsAndSkill(): void {
   const payload = getQueuedModelContent(draft, "bot")
   assertEqual(payload.includes("browser_*"), false, "Bot must not request workbench browser tools")
   assertEqual(
+    payload.includes("<builtin-browser-instructions>"),
+    false,
+    "Bot must not request workbench browser instructions"
+  )
+  assertEqual(
     payload.startsWith("使用 Bot 浏览器 bot_browser 工具："),
     true,
     "Bot browser selection must bind its own tool"
@@ -141,10 +146,16 @@ function testBotBrowserPayloadRetainsAttachmentsAndSkill(): void {
     `检查网页${ATT}`,
     "reload keeps the user text and attached file"
   )
+  const workbenchPayload = getQueuedModelContent(draft)
   assertEqual(
-    getQueuedModelContent(draft).includes("browser_*"),
+    workbenchPayload.includes("<builtin-browser-instructions>"),
     true,
-    "original workbench keeps its own browser payload"
+    "original workbench keeps its own browser instructions"
+  )
+  assertEqual(
+    workbenchPayload.includes("devclaw-in-app-browser"),
+    true,
+    "original workbench keeps its own browser skill routing"
   )
 }
 
@@ -259,6 +270,23 @@ function testDisplayAttachmentAndSkill(): void {
   )
 }
 
+function testRequirementWorkbenchSkillTagIsModelOnly(): void {
+  const skillBlock = formatSkillUseBlock({
+    name: "requirement-workbench",
+    path: "/skills/requirement-workbench/SKILL.md"
+  })
+  const draft = qm({
+    text: "需求名称：示例",
+    contextLabel: "requirement-workbench",
+    skillBlock,
+    skillName: "requirement-workbench"
+  })
+  assertEqual(getQueuedModelContent(draft), `需求名称：示例\n\n${skillBlock}`,
+    "requirement workbench skill tag reaches the model")
+  assertEqual(getQueuedDisplayContent(draft), "需求名称：示例",
+    "requirement workbench skill tag stays hidden from the user bubble")
+}
+
 // ── getQueuedPreview (single-line list preview) ─────────────────────────────────
 
 function testPreviewCollapsesWhitespace(): void {
@@ -312,6 +340,7 @@ async function main(): Promise<void> {
     testDisplayWithAttachmentPrefix,
     testDisplaySkillOnly,
     testDisplayAttachmentAndSkill,
+    testRequirementWorkbenchSkillTagIsModelOnly,
     testPreviewCollapsesWhitespace,
     testPreviewStripsSkillBlock,
     testPreviewEmptyFallback,

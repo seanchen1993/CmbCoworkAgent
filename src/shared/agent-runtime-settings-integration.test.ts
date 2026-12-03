@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest"
 import ts from "typescript"
 import {
   configureAgentToolStrategy,
+  getAgentGraphRecursionLimit,
   getAgentToolStrategy,
   isAgentToolStrategy
 } from "./agent-runtime-limits"
@@ -63,7 +64,7 @@ describe("agent runtime settings integration", () => {
         return value
       },
       configureAgentToolStrategy,
-      () => 2000,
+      getAgentGraphRecursionLimit,
       () => 3,
       () => 1
     )
@@ -74,7 +75,7 @@ describe("agent runtime settings integration", () => {
       expect(getAgentToolStrategy()).toBe("standard")
       expect(handler!({ sender: { id: 7 } }, "shell-first")).toEqual({
         toolStrategy: "shell-first",
-        recursionLimit: 2000,
+        recursionLimit: 4_000,
         workflowWorktreeTimeoutMinutes: 3,
         workflowWorktreeRemoveTimeoutMinutes: 1
       })
@@ -210,6 +211,7 @@ describe("agent runtime settings integration", () => {
       "src/main/agent/runtime.ts",
       "src/main/agent/workflow/subagent.ts",
       "src/main/ipc/agent.ts",
+      "src/main/ipc/design.ts",
       "src/main/services/im/remote-runner.ts",
       "src/main/services/heartbeat.ts",
       "src/main/services/scheduler.ts"
@@ -222,7 +224,7 @@ describe("agent runtime settings integration", () => {
       expect(sites.length, `${path}: 找不到 recursionLimit 调用点`).toBeGreaterThan(0)
       // 逐个调用点断言，而不是「文件里存在一处 getter」。agent.ts 有 invoke /
       // resume / interrupt 三处，40faca27 合并时前两处被带回硬编码 1000、第三处
-      // 仍是 getter，旧写法的 toContain 照样通过；只禁 2000 字面量也拦不住 1000。
+      // 仍是 getter，旧写法的 toContain 照样通过。逐处断言可以覆盖任意硬编码值。
       for (const site of sites) {
         expect(site, path).toBe("recursionLimit: getAgentGraphRecursionLimit()")
       }

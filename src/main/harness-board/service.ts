@@ -5,7 +5,7 @@ import {
 } from "../services/harness-stage-attribution"
 import { normalizeHarnessAdapterWatchRefs } from "./adapter-detail-normalizer"
 import { harnessRunInspections } from "./run-inspect-cache"
-import { beginHarnessFeatureCatalogRead, harnessProjectDeleted, publishFeatureRepositoryMappings } from "./feature-catalog-lifecycle"
+import { beginHarnessFeatureCatalogRead, harnessProjectDeleted, harnessProjectInactive, publishFeatureRepositoryMappings } from "./feature-catalog-lifecycle"
 import {
   assertHarnessConfigAvailable,
   readHarnessConfigV2File,
@@ -34,7 +34,7 @@ import { harnessNotifications } from "./notifications"
 import { spawn, type ChildProcess } from "child_process"
 import { createHash } from "crypto"
 import { access, mkdir, readFile, stat } from "node:fs/promises"
-import { assertEmptyProjectDirectory } from "./project-workspace"
+import { assertEmptyProjectDirectory, resolveHarnessProjectDirectory } from "./project-workspace"
 import { basename, isAbsolute, join, relative, resolve } from "path"
 import { serialize } from "node:v8"
 import * as chardet from "jschardet"
@@ -2276,6 +2276,18 @@ async function requireProjectContext(projectId: string): Promise<HarnessProjectC
   return context
 }
 
+/** Use the registered project directory, independently of any feature session's workspace. */
+export async function readActiveTaskCommitProjectDirectories(): Promise<Map<string, string>> {
+  const store = await readProjectStore()
+  const directories = new Map<string, string>()
+  for (const project of store.projects) {
+    if (project.lifecycle.status === "archived") continue
+    const directory = resolveHarnessProjectDirectory(project.workspacePath, projectDirectoryName(project))
+    if (directory) directories.set(project.projectId, directory)
+  }
+  return directories
+}
+
 async function requireProject(projectId: string): Promise<HarnessProjectMetadata> {
   return (await requireProjectContext(projectId)).project
 }
@@ -3781,7 +3793,7 @@ export async function updateHarnessProjectMetadata(
 }
 
 export async function archiveHarnessProject(projectId: string): Promise<HarnessProjectMetadata> {
-  return mutateProjectStore((store) => {
+  const project = await mutateProjectStore((store) => {
     const index = store.projects.findIndex((item) => item.projectId === projectId)
     if (index === -1) throw new Error("Project not found")
     const archived: HarnessProjectMetadata = {
@@ -3795,6 +3807,8 @@ export async function archiveHarnessProject(projectId: string): Promise<HarnessP
     store.projects[index] = archived
     return normalizeProject(archived)!
   })
+  harnessProjectInactive(project.projectId)
+  return project
 }
 
 export async function deleteHarnessProject(projectId: string): Promise<HarnessProjectMetadata> {

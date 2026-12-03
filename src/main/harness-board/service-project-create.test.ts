@@ -1,5 +1,5 @@
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { HarnessProjectMetadata } from "../../shared/harness-board-types"
 
@@ -62,13 +62,14 @@ import {
   archiveHarnessProject,
   createHarnessProject,
   deleteHarnessProject,
+  readActiveTaskCommitProjectDirectories,
   getDefaultHarnessProjectDirectoryPreview,
   getHarnessProjectDetails,
   refreshFollowedHarnessProjects,
   updateHarnessProjectMetadata
 } from "./service"
 import { initializeHarnessConfigV2 } from "./config-v2"
-import { onHarnessFeatureCatalogChange } from "./feature-catalog-lifecycle"
+import { onHarnessFeatureCatalogChange, onHarnessProjectInactive } from "./feature-catalog-lifecycle"
 import { convertHarnessProjects } from "../storage-migration/business-records"
 
 const automaticInput = () => ({
@@ -264,11 +265,18 @@ describe("create project in a selected directory", () => {
     const created = await createHarnessProject(input())
     const changed = vi.fn()
     const unsubscribe = onHarnessFeatureCatalogChange(changed)
+    const inactive = vi.fn()
+    const stop = onHarnessProjectInactive(inactive)
     try {
+      expect((await readActiveTaskCommitProjectDirectories()).get(created.projectId)).toBe(resolve(projectPath()))
       await archiveHarnessProject(created.projectId)
+      expect((await readActiveTaskCommitProjectDirectories()).has(created.projectId)).toBe(false)
+      expect(inactive.mock.calls).toEqual([[created.projectId]])
       await expect(deleteHarnessProject("unknown")).rejects.toThrow("not found")
       expect(changed).not.toHaveBeenCalled()
       await deleteHarnessProject(created.projectId)
+      expect((await readActiveTaskCommitProjectDirectories()).has(created.projectId)).toBe(false)
+      expect(inactive.mock.calls).toEqual([[created.projectId], [created.projectId]])
       expect(changed.mock.calls).toEqual([[created.projectId, new Set()]])
       changed.mockClear()
       await refreshFollowedHarnessProjects([created.projectId])
@@ -280,6 +288,7 @@ describe("create project in a selected directory", () => {
       await refreshFollowedHarnessProjects([created.projectId])
       expect(changed).not.toHaveBeenCalled()
     } finally {
+      stop()
       unsubscribe()
     }
   })

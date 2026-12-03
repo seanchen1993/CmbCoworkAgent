@@ -43,6 +43,7 @@ interface LocationRecord {
   root: string
   rootIdentity: string
   retiredRoots: string[]
+  promotedLegacyRequirementRoots?: string[]
   lastTransactionId?: string
 }
 
@@ -134,6 +135,9 @@ function parseRecord(raw: string): LocationRecord {
     !row.rootIdentity ||
     !Array.isArray(row.retiredRoots) ||
     !row.retiredRoots.every(validRoot) ||
+    (row.promotedLegacyRequirementRoots !== undefined &&
+      (!Array.isArray(row.promotedLegacyRequirementRoots) ||
+        !row.promotedLegacyRequirementRoots.every((p: unknown) => row.retiredRoots.includes(p)))) ||
     (row.lastTransactionId !== undefined && typeof row.lastTransactionId !== "string") ||
     (row.initialMainEnrolled !== undefined &&
       row.initialMainEnrolled !== true &&
@@ -160,7 +164,9 @@ function readRecord(): LocationRecord | undefined {
         record.initialMainEnrolled !== acknowledged.initialMainEnrolled ||
         !equalStoragePaths(record.root, acknowledged.root) ||
         record.rootIdentity !== acknowledged.rootIdentity ||
-        JSON.stringify(record.retiredRoots) !== JSON.stringify(acknowledged.retiredRoots)
+        JSON.stringify(record.retiredRoots) !== JSON.stringify(acknowledged.retiredRoots) ||
+        JSON.stringify(record.promotedLegacyRequirementRoots ?? []) !==
+          JSON.stringify(acknowledged.promotedLegacyRequirementRoots ?? [])
       ) {
         throw new Error("存储定位记录与最新提交凭据不一致。")
       }
@@ -327,7 +333,13 @@ export function getStorageLocation(): StorageLocation {
       initialMainEnrolled: record.initialMainEnrolled,
       lastTransactionId: record.lastTransactionId,
       generation: record.generation,
-      managedMoves: record.retiredRoots.map(source => ({ source, target: root })),
+      managedMoves: record.retiredRoots.map(source => ({
+        source,
+        target: root,
+        ...(record.promotedLegacyRequirementRoots?.includes(source)
+          ? { legacyRequirementsPromoted: true }
+          : {})
+      })),
       allowLegacyHomeReads: false
     }
   }
@@ -371,6 +383,7 @@ export function requiresStorageLocationProtocol(): boolean {
 }
 
 type RecoveryJournal = {
+  legacyRequirementsPromoted?: boolean
   id: string
   datasetId: string
   generation: number
@@ -415,6 +428,7 @@ function recoveryEvidence(): LocationRecord {
     const j = JSON.parse(optionalFile(join(control, name)) ?? "null")
     if (
       j?.version !== 1 ||
+      (j.legacyRequirementsPromoted !== undefined && typeof j.legacyRequirementsPromoted !== "boolean") ||
       !identifier.test(j.id) ||
       j.datasetId !== candidate.datasetId ||
       !Number.isSafeInteger(j.generation) ||
@@ -470,10 +484,7 @@ function recoveryEvidence(): LocationRecord {
         rootIdentity: j.payloadId,
         generation: candidate.generation + 1,
         lastTransactionId: j.id,
-        retiredRoots: [
-          ...candidate.retiredRoots.filter((p) => !equalStoragePaths(p, j.target)),
-          j.source
-        ]
+        ...retireDataRoot(candidate, j.source, j.target, j.legacyRequirementsPromoted)
       }
       proven = true
     } else if (j.phase === "committing") {
@@ -655,7 +666,12 @@ export function acknowledgeInitialMain(location: StorageLocation): void {
 
 /** All data checks happen before this atomic authority change. No destination writes afterward
  * are needed to establish authority. The journal can repeat the commit after a crash. */
-export function commitStorageRoot(source: string, target: string, transactionId: string): void {
+export function commitStorageRoot(
+  source: string,
+  target: string,
+  transactionId: string,
+  legacyRequirementsPromoted = false
+): void {
   if (process.env.CMB_COWORK_AGENT_HOME?.trim()) throw new Error("数据位置由部署环境管理。")
   if (!transactionId || !validRoot(target)) throw new Error("无效的存储迁移目标。")
   assertSeparateFromStorageControl(target)
@@ -671,8 +687,7 @@ export function commitStorageRoot(source: string, target: string, transactionId:
   )
     throw new Error("源或目标数据集身份与迁移不符。")
   const rootIdentity = directoryIdentity(target)
-  const retiredRoots = record.retiredRoots.filter((path) => !equalStoragePaths(path, target))
-  if (!retiredRoots.some((path) => equalStoragePaths(path, source))) retiredRoots.push(source)
+
   storeRecord(
     {
       ...record,
@@ -680,8 +695,22 @@ export function commitStorageRoot(source: string, target: string, transactionId:
       generation: record.generation + 1,
       rootIdentity,
       lastTransactionId: transactionId,
-      retiredRoots
+      ...retireDataRoot(record, source, target, legacyRequirementsPromoted)
     },
     record
   )
+}
+
+function retireDataRoot(
+  record: LocationRecord,
+  source: string,
+  target: string,
+  promoted = false
+): Pick<LocationRecord, "retiredRoots" | "promotedLegacyRequirementRoots"> {
+  const retiredRoots = record.retiredRoots.filter((path) => !equalStoragePaths(path, target))
+  if (!retiredRoots.some((path) => equalStoragePaths(path, source))) retiredRoots.push(source)
+  const promotedRoots = retiredRoots.filter(path =>
+    promoted || record.promotedLegacyRequirementRoots?.includes(path)
+  )
+  return { retiredRoots, promotedLegacyRequirementRoots: promotedRoots }
 }

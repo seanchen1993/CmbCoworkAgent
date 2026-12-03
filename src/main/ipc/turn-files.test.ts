@@ -106,6 +106,12 @@ function invoke(action: string, ...args: unknown[]) {
     handlers.get("turnFiles:" + action)!(event, "session", ...args)
   )
 }
+
+async function changedFiles() {
+  const chunks = await invoke("workspaceStatus", "changes") as string[]
+  const rows = chunks.flatMap(chunk => chunk.split("\0").filter(Boolean))
+  return Object.fromEntries(rows.map(row => [row.slice(1), row[0]]))
+}
 async function record(
   name: string,
   before: string | null,
@@ -391,6 +397,7 @@ it("reads workspace Git status for only the literal files requested inside a sub
   const workspace = path.join(root, "workspace")
   const modified = path.join("nested", "原文.txt")
   const added = "新增.txt"
+  const intent = "intent.txt"
   const untracked = "[草稿]-e\u0301.txt"
   const posixLiteral = process.platform === "win32" ? [] : ["a\\b[glob]*?.txt", ":literal\nfile.txt"]
   const deleted = path.join("nested", "已删除.txt")
@@ -403,6 +410,8 @@ it("reads workspace Git status for only the literal files requested inside a sub
   await unlink(path.join(workspace, deleted))
   await writeFile(path.join(workspace, added), "added\n")
   git("add", "--", "workspace/新增.txt")
+  await writeFile(path.join(workspace, intent), "intent\n")
+  git("add", "-N", "--", "workspace/intent.txt")
   await writeFile(path.join(workspace, untracked), "untracked\n")
   for (const name of posixLiteral) await writeFile(path.join(workspace, name), "untracked literal\n")
   await writeFile(path.join(workspace, "ignore-me.txt"), "unrequested\n")
@@ -413,15 +422,15 @@ it("reads workspace Git status for only the literal files requested inside a sub
   threadMetadata = { workspacePath: workspace }
   const index = await readFile(path.join(root, ".git", "index"))
 
-  expect(await invoke("workspaceStatus", [modified, added, deleted, untracked, ...posixLiteral, "nested", "missing.txt"]))
-    .toEqual({ [modified]: "M", [added]: "A", [deleted]: "D", [untracked]: "U",
+  expect(await invoke("workspaceStatus", [modified, added, intent, deleted, untracked, ...posixLiteral, "nested", "missing.txt"]))
+    .toEqual({ [modified]: "M", [added]: "A", [intent]: "A", [deleted]: "D", [untracked]: "U",
       ...Object.fromEntries(posixLiteral.map((name) => [name, "U"])) })
   expect(await invoke("workspaceStatus", ["nested", "[目录]"])).toEqual({})
   expect(await invoke("workspaceStatus", [])).toEqual({})
   await writeFile(path.join(workspace, ".gitignore"), "ignored.txt\n")
   await writeFile(path.join(workspace, "ignored.txt"), "ignored")
-  expect(await invoke("workspaceStatus", "changes")).toEqual({
-    [modified.split(path.sep).join("/")]: "M", [added]: "A", [deleted.split(path.sep).join("/")]: "D",
+  expect(await changedFiles()).toEqual({
+    [modified.split(path.sep).join("/")]: "M", [added]: "A", [intent]: "A", [deleted.split(path.sep).join("/")]: "D",
     [process.platform === "darwin" ? untracked.normalize("NFC") : untracked]: "U",
     ...Object.fromEntries(posixLiteral.map(name => [name, "U"])),
     ".gitignore": "U", "ignore-me.txt": "U", "nested/another.txt": "U", "[目录]/deep.txt": "U"
@@ -452,9 +461,9 @@ it("reads ordinary side-tree status without starting a named Git clean filter", 
   const gitCalls = vi.mocked(runGitProcessTree).mock.calls.length
   expect(await invoke("workspaceStatus", [filtered, ...ordinary]))
     .toEqual({ "plain.txt": "M", "enabled.txt": "M", "disabled.txt": "M" })
-  expect(vi.mocked(runGitProcessTree).mock.calls.slice(gitCalls).map(([args]) => args[2]))
-    .toEqual(["rev-parse", "check-attr", "-c"])
-  expect(await invoke("workspaceStatus", "changes")).toEqual(Object.fromEntries(ordinary.map(name => [name, "M"])))
+  const [statusArgs] = vi.mocked(runGitProcessTree).mock.calls.slice(gitCalls).find(([args]) => args.includes("status"))!
+  expect(statusArgs.some(arg => arg.includes(filtered))).toBe(false)
+  expect(await changedFiles()).toEqual(Object.fromEntries(ordinary.map(name => [name, "M"])))
   await expect(lstat(invocations)).rejects.toMatchObject({ code: "ENOENT" })
 
   await writeFile(path.join(workspace, filtered), "staged edit\n")
@@ -462,10 +471,57 @@ it("reads ordinary side-tree status without starting a named Git clean filter", 
   await unlink(invocations)
   await mkdir(path.join(workspace, "nested"))
   await writeFile(path.join(workspace, "nested", filtered), "new file\n")
-  expect(await invoke("workspaceStatus", "changes")).toEqual({
+  const nested = path.join("nested", filtered)
+  const index = await readFile(path.join(root, ".git", "index"))
+  expect(await invoke("workspaceStatus", [filtered, nested])).toEqual({ [filtered]: "M", [nested]: "U" })
+  expect(await changedFiles()).toEqual({
     ...Object.fromEntries(ordinary.map(name => [name, "M"])), [filtered]: "M", ["nested/" + filtered]: "U"
   })
+  expect(await readFile(path.join(root, ".git", "index"))).toEqual(index)
   await expect(lstat(invocations)).rejects.toMatchObject({ code: "ENOENT" })
+})
+
+it("returns large changed-file lists in independently decodable chunks", async () => {
+  const names = Array.from({ length: 2049 }, (_, index) => `文件 ${index}\n说明.txt`)
+  await vi.mocked(runGitProcessTree).withImplementation(async args => {
+    if (args.includes("rev-parse")) return "true\n"
+    if (args.includes("ls-files")) return names.join("\0") + "\0"
+    return ""
+  }, async () => {
+    const chunks = await invoke("workspaceStatus", "changes") as string[]
+    expect(chunks.map(chunk => chunk.split("\0").slice(0, -1).length)).toEqual([2048, 1])
+    expect(chunks.join("")).toBe(names.map(name => "U" + name + "\0").join(""))
+  })
+})
+
+it("reads every exact badge with at most four status subprocesses", async () => {
+  git("init", "--quiet")
+  const names = Array.from({ length: 128 }, (_, i) => `f${i}.txt`)
+  const readGit = vi.mocked(runGitProcessTree)
+  const actualGit = readGit.getMockImplementation()!
+  let active = 0
+  let peak = 0
+  let statusCalls = 0
+  await readGit.withImplementation(async (args, options) => {
+    if (!args.includes("status")) return actualGit(args, options)
+    statusCalls++
+    expect(args).toContain("--untracked-files=normal")
+    const specs = args.slice(args.indexOf("--") + 1)
+    expect(specs).toHaveLength(32)
+    const outputs = specs.filter((_, i) => i % 2 === 0).map(spec => {
+      const name = spec.match(/^:\(literal,attr:!filter\)(f\d+\.txt)$/)?.[1]
+      expect(name).toBeDefined()
+      return ` M ${name}\0`
+    })
+    peak = Math.max(peak, ++active)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    active--
+    return outputs.join("")
+  }, async () => {
+    expect(await invoke("workspaceStatus", names)).toEqual(Object.fromEntries(names.map(name => [name, "M"])))
+  })
+  expect(statusCalls).toBe(8)
+  expect(peak).toBe(4)
 })
 
 it("shows unstaged LFS changes without running a repository filter or listing clean checkouts", async () => {
@@ -496,7 +552,7 @@ it("shows unstaged LFS changes without running a repository filter or listing cl
   await writeFile(path.join(workspace, "new.bin"), "untracked")
   threadMetadata = { workspacePath: workspace }
   const index = await readFile(path.join(root, ".git", "index"))
-  expect(await invoke("workspaceStatus", "changes")).toEqual({ "new.bin": "U" })
+  expect(await changedFiles()).toEqual({ "new.bin": "U" })
   const changes: Record<string, string> = { "changed.bin": "M", "deleted.bin": "D" }
   if (withLinks) {
     await rm(path.join(workspace, "nested"), { recursive: true })
@@ -605,8 +661,8 @@ it("does not run a Git clean filter assigned after checking attributes", async (
 
 it("batches long Windows Git status arguments without splitting any file's pathspecs", async () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!
-  const shortPaths = Array.from({ length: 128 }, (_, index) => `f${index}.txt`)
-  const directory = Array.from({ length: 16 }, () => "nested directory for feature previews").join("/")
+  const shortPaths = Array.from({ length: 128 }, (_, index) => `suite${index}/file.txt`)
+  const directory = Array.from({ length: 36 }, () => "nested directory for feature previews").join("/")
   const longPaths = shortPaths.map(file => `${directory}/${file}`)
   const readGit = vi.mocked(runGitProcessTree)
   const start = readGit.mock.calls.length
@@ -631,12 +687,12 @@ it("batches long Windows Git status arguments without splitting any file's paths
     }, async () => {
       await expect(invoke("workspaceStatus", shortPaths))
         .resolves.toEqual(Object.fromEntries(shortPaths.map(file => [file, "U"])))
-      expect(readGit.mock.calls.slice(start).filter(([args]) => args.includes("status"))).toHaveLength(4)
+      expect(readGit.mock.calls.slice(start).filter(([args]) => args.includes("status"))).toHaveLength(8)
       const beforeLong = readGit.mock.calls.length
       await expect(invoke("workspaceStatus", longPaths))
         .resolves.toEqual(Object.fromEntries(longPaths.map(file => [file, "U"])))
       const calls = readGit.mock.calls.slice(beforeLong)
-      expect(calls.filter(([args]) => args.includes("status")).length).toBeGreaterThan(4)
+      expect(calls.filter(([args]) => args.includes("status")).length).toBeGreaterThan(8)
       expect(new Set(calls.map(([, options]) => options.signal)).size).toBe(1)
     })
   } finally {
@@ -644,10 +700,13 @@ it("batches long Windows Git status arguments without splitting any file's paths
   }
 })
 
-it("keeps verified file badges when a later status batch times out", async () => {
+it("keeps verified file badges when a status batch times out", async () => {
   git("init", "--quiet")
-  const paths = Array.from({ length: 65 }, (_, i) => `file-${i}.txt`)
-  for (const file of paths) await writeFile(path.join(root, file), "new")
+  const paths = Array.from({ length: 65 }, (_, i) => `suite-${i}/file.txt`)
+  for (const file of paths) {
+    await mkdir(path.dirname(path.join(root, file)))
+    await writeFile(path.join(root, file), "new")
+  }
   threadMetadata = { workspacePath: root }
   const readGit = vi.mocked(runGitProcessTree)
   const runGit = readGit.getMockImplementation()!
@@ -657,8 +716,8 @@ it("keeps verified file badges when a later status batch times out", async () =>
     return runGit(args, options)
   }, async () => {
     expect(await invoke("workspaceStatus", paths))
-      .toEqual(Object.fromEntries(paths.slice(0, 32).map(file => [file, "U"])))
-    expect(batches).toBe(2)
+      .toEqual(Object.fromEntries(paths.filter((_, i) => i < 16 || i >= 32).map(file => [file, "U"])))
+    expect(batches).toBe(5)
   })
 })
 
@@ -723,7 +782,7 @@ it("validates workspace Git status paths and handles workspaces without a reposi
   threadMetadata = { workspacePath: path.join(root, "bare.git") }
   expect(await invoke("workspaceStatus", [])).toBeNull()
 })
-it("cancels only the matching changed-file query and releases its window listener", async () => {
+it.each([["changes"], [["a.txt"]]] as const)("cancels only the matching Git status query %j and releases its listener", async (paths) => {
   git("init", "--quiet")
   const entered = Promise.withResolvers<AbortSignal>()
   const runGit = vi.mocked(runGitProcessTree)
@@ -736,7 +795,8 @@ it("cancels only the matching changed-file query and releases its window listene
       signal.addEventListener("abort", () => reject(signal.reason), { once: true })
     })
   }, async () => {
-    const ended = expect(invoke("workspaceStatus", "changes", "active-query")).rejects.toThrow()
+    const pending = invoke("workspaceStatus", paths, "active-query")
+    const ended = paths === "changes" ? expect(pending).rejects.toThrow() : expect(pending).resolves.toEqual({})
     const signal = await entered.promise
     await invoke("cancelStatusFilter", "earlier-query")
     expect(signal.aborted).toBe(false)
@@ -1035,6 +1095,33 @@ it("returns a single summary at the latest guided message and keeps its original
   expect(await invoke("summaries", ["last-guide"])).toMatchObject(expected)
   await invoke("rewind", "one")
   expect(await invoke("summaries", ["last-guide"])).toMatchObject([{ ...expected[0], reverted: true }])
+})
+
+it("retrieves the summary for the user immediately before a restored page", async () => {
+  db.exec(`INSERT INTO thread_messages VALUES
+    ('session','one','user',10), ('session','alpha','user',11), ('session','guide','user',11),
+    ('session','first-on-page','tool',100), ('session','final','assistant',101),
+    ('session','notification','assistant',103), ('session','next','user',104),
+    ('other','foreign-page','assistant',105);`)
+  db.exec("INSERT INTO turn_file_guidance VALUES ('session','one','guide')")
+  await record("page.txt", null, "saved\n")
+  const expected = { turnId: "one", anchorUserId: "guide", files: 1, added: 1 }
+
+  expect(await invoke("summaries", [], "first-on-page")).toMatchObject([
+    { ...expected, leadingMessageId: "first-on-page" }
+  ])
+  const completePage = await invoke("summaries", ["guide"], "first-on-page") as unknown[]
+  expect(completePage).toMatchObject([expected])
+  expect(completePage[0]).not.toHaveProperty("leadingMessageId")
+  db.prepare("INSERT INTO thread_graph_transcript_boundaries VALUES ('session',?,102)")
+    .run(`${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}detached`)
+  expect(await invoke("summaries", [], "first-on-page")).toMatchObject([
+    { ...expected, notificationBoundary: { ordinal: 102, lastOwnedMessageId: "final" } }
+  ])
+  expect(await invoke("summaries", [], "notification")).toEqual([])
+  expect(await invoke("summaries", [], "next")).toEqual([])
+  expect(await invoke("summaries", [], "foreign-page")).toEqual([])
+  await expect(invoke("summaries", [], { messageId: "first-on-page" })).rejects.toThrow("无效的分页起始消息")
 })
 
 it("bounds the final guide at its detached notification and leaves unrelated or unmarked boundaries alone", async () => {

@@ -1,4 +1,5 @@
 import { migrateSkillEvolutionBackups } from "./skill-evolution-backups"
+import { migrateRequirementFiles } from "./requirement-files"
 import { readFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative } from "node:path"
 import { normalizeNativePathKey as panelProjectKey } from "../utils/native-path-key"
@@ -127,6 +128,7 @@ export async function migrateOperationalConfigs(
   names: string[],
   refs: Paths
 ): Promise<void> {
+  await migrateRequirementFiles(source, payload, target, names, refs.historyPath)
   await migrateSkillEvolutionBackups(source, payload, target, names)
   for (const name of names.filter(isConfig)) {
     const path = join(payload, name)

@@ -120,6 +120,19 @@ describe("Windows storage authority", () => {
     vi.stubEnv("CMB_COWORK_AGENT_HOME", join(temp, "independent"))
     expect(getStorageLocation().managedMoves).toBeUndefined()
   })
+  it("retains legacy requirement promotion across later moves", async () => {
+    await prepareTarget()
+    commitStorageRoot(source, target, randomUUID(), true)
+    const third = join(temp, "next")
+    await mkdir(third)
+    for (const name of [DATASET_MARKER, "cmbcoworkagent.sqlite"])
+      await writeFile(join(third, name), await readFile(join(target, name)))
+    commitStorageRoot(target, third, randomUUID())
+    expect(getStorageLocation().managedMoves).toEqual([
+      { source, target: third, legacyRequirementsPromoted: true },
+      { source: target, target: third }
+    ])
+  })
   it("refuses to reconstruct a nested destination from an older completed receipt", async () => {
     await prepareTarget()
     commitStorageRoot(source, target, randomUUID())

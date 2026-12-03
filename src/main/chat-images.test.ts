@@ -129,6 +129,7 @@ describe("chat image input", () => {
           parked.push({
             id,
             text: frozen.message,
+            contextLabel: "requirement-workbench",
             chatImages: refs,
             created_at: new Date(),
             updated_at: new Date(),
@@ -164,6 +165,7 @@ describe("chat image input", () => {
           true
         )
         for (const entry of recovered) {
+          expect(entry.contextLabel).toBe("requirement-workbench")
           const delivery = entry.imageDelivery!
           expect(delivery.workspacePath).toBe(active)
           expect(() => captureOrdinaryImageDraft(threadId, workspace, () => {})).toThrow()

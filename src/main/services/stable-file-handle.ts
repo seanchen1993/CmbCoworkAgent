@@ -2,6 +2,19 @@ import { constants } from "node:fs"
 import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises"
 import path from "node:path"
 
+export interface PinnedDirectoryConstraint {
+  path: string
+  device: bigint
+  inode: bigint
+  subpath?: string
+}
+
+export interface OpenStableFileHandleOptions {
+  serialPathResolution?: boolean
+  pinnedDirectory?: PinnedDirectoryConstraint
+  rejectLeafSymlink?: boolean
+}
+
 export interface StableFileHandle {
   handle: FileHandle
   rootPath: string
@@ -15,8 +28,13 @@ export interface StableFileHandle {
     modifiedNs: bigint
     changedNs: bigint
   }
+  rootIdentity: {
+    device: bigint
+    inode: bigint
+  }
   /** Revalidate that the original path still names this opened inode. */
   assertPathIdentity: () => Promise<void>
+  close: () => Promise<void>
 }
 
 export interface StableWritableFileHandle extends StableFileHandle {
@@ -52,6 +70,54 @@ function isPathInside(parent: string, child: string): boolean {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
+function normalizePathKey(targetPath: string): string {
+  const resolved = path.resolve(targetPath)
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+function normalizeFileName(fileName: string): string {
+  return process.platform === "win32" ? fileName.toLowerCase() : fileName
+}
+
+function isSafeChildSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment.length <= 255 &&
+    segment !== "." &&
+    segment !== ".." &&
+    !segment.includes("\0") &&
+    !segment.includes("/") &&
+    !segment.includes("\\")
+  )
+}
+
+function isSafeRelativeSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment.length <= 255 &&
+    segment !== "." &&
+    segment !== ".." &&
+    !segment.includes("\0") &&
+    !segment.includes("/") &&
+    (process.platform !== "win32" || !segment.includes("\\"))
+  )
+}
+
+async function openDirectoryHandleNoFollow(directoryPath: string): Promise<FileHandle | null> {
+  if (process.platform === "win32") return null
+  const noFollow = constants.O_NOFOLLOW ?? 0
+  const directoryFlag = constants.O_DIRECTORY ?? 0
+  try {
+    return await open(directoryPath, constants.O_RDONLY | directoryFlag | noFollow)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === "ELOOP" || code === "ENOTDIR") {
+      throw new Error("Access denied: pinned directory is a symlink or not a directory")
+    }
+    throw error
+  }
+}
+
 /**
  * Open a file once and keep that exact OS handle for all subsequent reads.
  *
@@ -63,41 +129,316 @@ function isPathInside(parent: string, child: string): boolean {
 export async function openStableFileHandle(
   trustedRootPath: string,
   candidatePath: string,
-  options?: { serialPathResolution?: boolean }
+  options?: OpenStableFileHandleOptions
 ): Promise<StableFileHandle> {
-  const absoluteRoot = path.resolve(trustedRootPath)
-  const absoluteCandidate = path.resolve(candidatePath)
-  const [realRoot, initialRealCandidate] = options?.serialPathResolution
-    ? [await realpath(absoluteRoot), await realpath(absoluteCandidate)]
-    : await Promise.all([realpath(absoluteRoot), realpath(absoluteCandidate)])
-  if (!isPathInside(realRoot, initialRealCandidate)) {
-    throw new Error("Access denied: file is outside the trusted root")
-  }
-
   const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0)
   // Opening a FIFO for read can itself block before fstat gets a chance to
   // reject it. O_NONBLOCK makes the capability acquisition fail/return promptly;
   // it is harmless for the regular files this helper ultimately accepts.
   const nonBlocking = process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0)
-  const handle = await open(initialRealCandidate, constants.O_RDONLY | noFollow | nonBlocking)
-  const assertPathIdentity = async (): Promise<void> => {
-    const handleStat = await handle.stat({ bigint: true })
-    if (!handleStat.isFile()) throw new Error("Cannot preview a directory")
-    const currentRealCandidate = await realpath(initialRealCandidate)
-    if (!isPathInside(realRoot, currentRealCandidate)) {
-      throw new Error("Access denied: file moved outside the trusted root")
-    }
-    const currentPathStat = await stat(currentRealCandidate, { bigint: true })
-    if (
-      !currentPathStat.isFile() ||
-      currentPathStat.dev !== handleStat.dev ||
-      currentPathStat.ino !== handleStat.ino
-    ) {
-      throw new Error("File changed while the preview capability was active")
-    }
+
+  const absoluteRoot = path.resolve(trustedRootPath)
+  const absoluteCandidate = path.resolve(candidatePath)
+  const pinned = options?.pinnedDirectory
+
+  let anchorHandle: FileHandle | null = null
+  let subpathHandle: FileHandle | null = null
+  let handle: FileHandle | null = null
+
+  const closeAllHandles = async (): Promise<void> => {
+    await Promise.all([
+      handle ? handle.close().catch(() => undefined) : Promise.resolve(),
+      subpathHandle ? subpathHandle.close().catch(() => undefined) : Promise.resolve(),
+      anchorHandle ? anchorHandle.close().catch(() => undefined) : Promise.resolve()
+    ])
   }
+
   try {
-    const handleStat = await handle.stat({ bigint: true })
+    let realRoot: string
+    let rootIdentity: { device: bigint; inode: bigint }
+    let effectiveDirHandle: FileHandle | null = null
+    let effectivePinnedPath = ""
+    let effectiveDerivedPath = ""
+
+    if (pinned) {
+      effectivePinnedPath = path.resolve(pinned.path)
+      if (pinned.subpath !== undefined && !isSafeChildSegment(pinned.subpath)) {
+        throw new Error("Access denied: invalid pinned directory subpath")
+      }
+      anchorHandle = await openDirectoryHandleNoFollow(effectivePinnedPath)
+      const verifyPinnedHierarchy = async (): Promise<{
+        rootPath: string
+        identity: { device: bigint; inode: bigint }
+      }> => {
+        const anchorLs = await lstat(effectivePinnedPath, { bigint: true })
+        if (anchorLs.isSymbolicLink() || !anchorLs.isDirectory()) {
+          throw new Error("Access denied: pinned directory is not a regular directory")
+        }
+        const anchorStat = anchorHandle
+          ? await anchorHandle.stat({ bigint: true })
+          : anchorLs
+        if (
+          !anchorStat.isDirectory() ||
+          anchorLs.dev !== anchorStat.dev ||
+          anchorLs.ino !== anchorStat.ino ||
+          anchorStat.dev !== pinned.device ||
+          anchorStat.ino !== pinned.inode
+        ) {
+          throw new Error("Access denied: authorized directory identity changed")
+        }
+        const realPinned = await realpath(effectivePinnedPath)
+        if (normalizePathKey(realPinned) !== normalizePathKey(effectivePinnedPath)) {
+          throw new Error("Access denied: authorized directory path changed")
+        }
+
+        if (pinned.subpath === undefined) {
+          return {
+            rootPath: effectivePinnedPath,
+            identity: { device: anchorStat.dev, inode: anchorStat.ino }
+          }
+        }
+
+        const derivedPath = path.join(effectivePinnedPath, pinned.subpath)
+        const derivedLs = await lstat(derivedPath, { bigint: true })
+        if (derivedLs.isSymbolicLink() || !derivedLs.isDirectory()) {
+          throw new Error("Access denied: derived directory is not a regular directory")
+        }
+        const subStat = subpathHandle ? await subpathHandle.stat({ bigint: true }) : derivedLs
+        if (
+          !subStat.isDirectory() ||
+          derivedLs.dev !== subStat.dev ||
+          derivedLs.ino !== subStat.ino
+        ) {
+          throw new Error("Access denied: derived directory identity changed")
+        }
+        const realDerived = await realpath(derivedPath)
+        if (
+          !isPathInside(effectivePinnedPath, realDerived) ||
+          normalizePathKey(path.dirname(realDerived)) !== normalizePathKey(effectivePinnedPath) ||
+          normalizeFileName(path.basename(realDerived)) !== normalizeFileName(pinned.subpath)
+        ) {
+          throw new Error("Access denied: derived directory escaped authorized root")
+        }
+        return {
+          rootPath: realDerived,
+          identity: { device: subStat.dev, inode: subStat.ino }
+        }
+      }
+
+      if (pinned.subpath !== undefined) {
+        effectiveDerivedPath = path.join(effectivePinnedPath, pinned.subpath)
+        const subOpenTarget =
+          process.platform === "linux" && anchorHandle
+            ? `/proc/self/fd/${anchorHandle.fd}/${pinned.subpath}`
+            : effectiveDerivedPath
+        subpathHandle = await openDirectoryHandleNoFollow(subOpenTarget)
+      }
+
+      const verifiedRoot = await verifyPinnedHierarchy()
+      realRoot = verifiedRoot.rootPath
+      rootIdentity = verifiedRoot.identity
+      effectiveDirHandle = subpathHandle ?? anchorHandle
+
+      const resolvedRootArg = await realpath(absoluteRoot)
+      if (normalizePathKey(resolvedRootArg) !== normalizePathKey(realRoot)) {
+        throw new Error("Access denied: root path does not match pinned directory")
+      }
+      const initialRealCandidate = await realpath(absoluteCandidate)
+      if (!isPathInside(realRoot, initialRealCandidate)) {
+        throw new Error("Access denied: file is outside the trusted root")
+      }
+      if (options?.rejectLeafSymlink) {
+        const leafLs = await lstat(absoluteCandidate, { bigint: true })
+        if (
+          leafLs.isSymbolicLink() ||
+          !leafLs.isFile() ||
+          normalizePathKey(path.dirname(initialRealCandidate)) !== normalizePathKey(realRoot) ||
+          normalizeFileName(path.basename(initialRealCandidate)) !==
+            normalizeFileName(path.basename(absoluteCandidate))
+        ) {
+          throw new Error("Access denied: file must stay directly inside its pinned directory")
+        }
+      }
+
+      // Re-verify the pinned directory hierarchy right before issuing open.
+      const preOpenVerified = await verifyPinnedHierarchy()
+      if (
+        preOpenVerified.identity.device !== rootIdentity.device ||
+        preOpenVerified.identity.inode !== rootIdentity.inode
+      ) {
+        throw new Error("Access denied: authorized directory identity changed before open")
+      }
+
+      const relFromPinnedRoot = path.relative(realRoot, initialRealCandidate)
+      const segments = relFromPinnedRoot.split(path.sep)
+      if (
+        relFromPinnedRoot.length === 0 ||
+        path.isAbsolute(relFromPinnedRoot) ||
+        segments.length === 0 ||
+        !segments.every(isSafeRelativeSegment)
+      ) {
+        throw new Error("Access denied: file is outside the trusted root")
+      }
+
+      const verifyIntermediateDirectories = async (): Promise<void> => {
+        let currentDir = realRoot
+        for (const segment of segments.slice(0, -1)) {
+          currentDir = path.join(currentDir, segment)
+          const segmentLs = await lstat(currentDir, { bigint: true })
+          if (segmentLs.isSymbolicLink() || !segmentLs.isDirectory()) {
+            throw new Error(
+              "Access denied: intermediate directory is a symlink or not a directory"
+            )
+          }
+        }
+      }
+
+      if (process.platform === "linux" && effectiveDirHandle !== null) {
+        const intermediateHandles: FileHandle[] = []
+        let currentDirHandle: FileHandle = effectiveDirHandle
+        try {
+          for (const segment of segments.slice(0, -1)) {
+            const nextHandle = await openDirectoryHandleNoFollow(
+              `/proc/self/fd/${currentDirHandle.fd}/${segment}`
+            )
+            if (!nextHandle) {
+              throw new Error("Access denied: unable to traverse pinned directory")
+            }
+            intermediateHandles.push(nextHandle)
+            currentDirHandle = nextHandle
+          }
+          const leafSegment = segments[segments.length - 1]
+          handle = await open(
+            `/proc/self/fd/${currentDirHandle.fd}/${leafSegment}`,
+            constants.O_RDONLY | noFollow | nonBlocking
+          )
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ELOOP") {
+            throw new Error("Access denied: target file is a symlink")
+          }
+          throw error
+        } finally {
+          await Promise.all(
+            intermediateHandles.map((dirHandle) => dirHandle.close().catch(() => undefined))
+          )
+        }
+      } else {
+        await verifyIntermediateDirectories()
+        try {
+          handle = await open(
+            initialRealCandidate,
+            constants.O_RDONLY | noFollow | nonBlocking
+          )
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === "ELOOP") {
+            throw new Error("Access denied: target file is a symlink")
+          }
+          throw error
+        }
+      }
+      const openedHandle = handle
+
+      const assertPathIdentity = async (): Promise<void> => {
+        const handleStat = await openedHandle.stat({ bigint: true })
+        if (!handleStat.isFile()) throw new Error("Cannot preview a directory")
+
+        const postPinned = await verifyPinnedHierarchy()
+        if (
+          postPinned.identity.device !== rootIdentity.device ||
+          postPinned.identity.inode !== rootIdentity.inode
+        ) {
+          throw new Error("Access denied: authorized directory identity changed")
+        }
+
+        await verifyIntermediateDirectories()
+
+        if (options?.rejectLeafSymlink) {
+          const leafLs = await lstat(absoluteCandidate, { bigint: true })
+          if (
+            leafLs.isSymbolicLink() ||
+            !leafLs.isFile() ||
+            leafLs.dev !== handleStat.dev ||
+            leafLs.ino !== handleStat.ino
+          ) {
+            throw new Error("File changed while the preview capability was active")
+          }
+        }
+
+        const currentRealCandidate = await realpath(initialRealCandidate)
+        if (!isPathInside(realRoot, currentRealCandidate)) {
+          throw new Error("Access denied: file moved outside the trusted root")
+        }
+        const currentPathStat = await stat(currentRealCandidate, { bigint: true })
+        if (
+          !currentPathStat.isFile() ||
+          currentPathStat.dev !== handleStat.dev ||
+          currentPathStat.ino !== handleStat.ino
+        ) {
+          throw new Error("File changed while the preview capability was active")
+        }
+      }
+
+      const handleStat = await openedHandle.stat({ bigint: true })
+      if (!handleStat.isFile()) throw new Error("Cannot preview a directory")
+      await assertPathIdentity()
+
+      const size = Number(handleStat.size)
+      const modifiedMs = Number(handleStat.mtimeMs)
+      if (!Number.isSafeInteger(size) || size < 0 || !Number.isFinite(modifiedMs)) {
+        throw new Error("File metadata exceeds the supported preview range")
+      }
+      return {
+        handle: openedHandle,
+        rootPath: realRoot,
+        filePath: initialRealCandidate,
+        size,
+        modified_at: new Date(modifiedMs).toISOString(),
+        identity: {
+          device: handleStat.dev,
+          inode: handleStat.ino,
+          size: handleStat.size,
+          modifiedNs: handleStat.mtimeNs,
+          changedNs: handleStat.ctimeNs
+        },
+        rootIdentity,
+        assertPathIdentity,
+        close: closeAllHandles
+      }
+    }
+
+    const [resolvedRoot, initialRealCandidate] = options?.serialPathResolution
+      ? [await realpath(absoluteRoot), await realpath(absoluteCandidate)]
+      : await Promise.all([realpath(absoluteRoot), realpath(absoluteCandidate)])
+    realRoot = resolvedRoot
+    if (!isPathInside(realRoot, initialRealCandidate)) {
+      throw new Error("Access denied: file is outside the trusted root")
+    }
+    const initialRootStat = await stat(realRoot, { bigint: true })
+    if (!initialRootStat.isDirectory()) {
+      throw new Error("Access denied: trusted root is not a directory")
+    }
+    rootIdentity = { device: initialRootStat.dev, inode: initialRootStat.ino }
+
+    handle = await open(initialRealCandidate, constants.O_RDONLY | noFollow | nonBlocking)
+    const openedHandle = handle
+    const assertPathIdentity = async (): Promise<void> => {
+      const handleStat = await openedHandle.stat({ bigint: true })
+      if (!handleStat.isFile()) throw new Error("Cannot preview a directory")
+      const currentRealCandidate = await realpath(initialRealCandidate)
+      if (!isPathInside(realRoot, currentRealCandidate)) {
+        throw new Error("Access denied: file moved outside the trusted root")
+      }
+      const currentPathStat = await stat(currentRealCandidate, { bigint: true })
+      if (
+        !currentPathStat.isFile() ||
+        currentPathStat.dev !== handleStat.dev ||
+        currentPathStat.ino !== handleStat.ino
+      ) {
+        throw new Error("File changed while the preview capability was active")
+      }
+    }
+
+    const handleStat = await openedHandle.stat({ bigint: true })
     if (!handleStat.isFile()) throw new Error("Cannot preview a directory")
     await assertPathIdentity()
 
@@ -107,7 +448,7 @@ export async function openStableFileHandle(
       throw new Error("File metadata exceeds the supported preview range")
     }
     return {
-      handle,
+      handle: openedHandle,
       rootPath: realRoot,
       filePath: initialRealCandidate,
       size,
@@ -119,10 +460,12 @@ export async function openStableFileHandle(
         modifiedNs: handleStat.mtimeNs,
         changedNs: handleStat.ctimeNs
       },
-      assertPathIdentity
+      rootIdentity,
+      assertPathIdentity,
+      close: closeAllHandles
     }
   } catch (error) {
-    await handle.close().catch(() => undefined)
+    await closeAllHandles()
     throw error
   }
 }
@@ -245,6 +588,10 @@ export async function openStableWritableFileHandle(
   }
 
   try {
+    const initialRootStat = await stat(realRoot, { bigint: true })
+    if (!initialRootStat.isDirectory()) {
+      throw new Error("Access denied: trusted root is not a directory")
+    }
     await assertPathIdentity()
     const handleStat = await handle.stat({ bigint: true })
     const size = Number(handleStat.size)
@@ -265,7 +612,14 @@ export async function openStableWritableFileHandle(
         modifiedNs: handleStat.mtimeNs,
         changedNs: handleStat.ctimeNs
       },
-      assertPathIdentity
+      rootIdentity: {
+        device: initialRootStat.dev,
+        inode: initialRootStat.ino
+      },
+      assertPathIdentity,
+      close: async () => {
+        await handle.close().catch(() => undefined)
+      }
     }
   } catch (error) {
     await handle.close().catch(() => undefined)

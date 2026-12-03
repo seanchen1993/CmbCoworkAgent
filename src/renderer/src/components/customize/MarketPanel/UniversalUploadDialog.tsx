@@ -35,6 +35,7 @@ import { Separator } from "@/components/ui/separator"
 import { cn } from "@/lib/utils"
 import { DEFAULT_SCENE_CATEGORY, SCENE_CATEGORY_OPTIONS } from "@/lib/skill-data-service"
 import { resolvePluginInstallVersion } from "../../../../../shared/plugin-version"
+import { toast } from "sonner"
 
 const DEFAULT_MARKET_VERSION = "v1.0.0"
 const DEFAULT_PLUGIN_VERSION = resolvePluginInstallVersion()
@@ -711,14 +712,38 @@ export function UniversalUploadDialog({
       try {
         const buffer = await selectedFile.arrayBuffer()
         const detail = await window.api.plugins.inspectZip(buffer)
+        console.log("[UniversalUploadDialog] Plugin ZIP inspection detail:", detail)
+        if (detail.inspectionError) {
+          setPluginSkills([])
+          setVersion(defaultVersion)
+          setVersionFromPluginFile(false)
+          toast.error("Plugin ZIP 无法解析", {
+            description: detail.inspectionError,
+            duration: 15000
+          })
+          if (!name) setName(selectedFile.name.replace(/\.zip$/i, ""))
+          return
+        }
         setPluginSkills(sanitizeSkillNames(detail.skills))
         setVersion(resolvePluginInstallVersion(detail.manifest?.version))
         setVersionFromPluginFile(Boolean(detail.manifest?.version?.trim()))
+        const problems = detail.inspectionWarnings || []
+        if (problems.length > 0) {
+          toast.warning("Plugin 的版本或 Skills 未识别", {
+            description: `${problems.join("\n\n")}\n\n请修改 ZIP 后重新选择文件；如插件本身没有 Skill，可忽略 Skills 提示。`,
+            duration: 15000,
+            className: "whitespace-pre-line"
+          })
+        }
       } catch (e) {
         console.warn("[UniversalUploadDialog] Failed to inspect plugin zip:", e)
         setPluginSkills([])
         setVersion(defaultVersion)
         setVersionFromPluginFile(false)
+        toast.error("Plugin ZIP 解析失败", {
+          description: `无法读取版本和 Skills：${e instanceof Error ? e.message : "未知错误"}。请确认文件是完整的 ZIP，解压后包含 plugin.json 和 skills/<技能名>/SKILL.md，再重新上传。`,
+          duration: 12000
+        })
       }
     }
 

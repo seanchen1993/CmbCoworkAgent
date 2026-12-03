@@ -23,7 +23,7 @@ interface BrowserCdpConfigCardProps {
 }
 
 const BROWSER_CDP_CONFIG_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserCdpConfigCard]`
-const APP_DOWNLOAD_URL = import.meta.env.VITE_APP_DOWNLOAD_URL?.trim()
+const BROWSER_EXTENSION_DOWNLOAD_URL = import.meta.env.VITE_BROWSER_EXTENSION_DOWNLOAD_URL?.trim()
 
 function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -362,25 +362,19 @@ export function BrowserCdpConfigCard({
             <DialogDescription>
               {pendingSwitchConfirmation === "agent" ? (
                 <>
-                  1. 使用 Agent 操控内置浏览器，必须使用{" "}
-                  <span className="font-semibold text-amber-600 dark:text-amber-400">
-                    Node.js 20 或更高版本
-                  </span>
-                  。请确认你的系统已满足要求。
-                  <span className="mt-4 block">
-                    2. 开启后会额外占用资源、内存和上下文；如果不使用，建议不要开启。
-                  </span>
+                  开启后会启动一个 MCP
+                  服务，该服务会额外占用系统资源、内存和上下文；如果不使用，建议不要开启。
                 </>
               ) : (
                 <>
                   1. Windows 系统需要先在 Chrome 浏览器中安装浏览器插件，才能导入已有登录数据。
-                  {APP_DOWNLOAD_URL ? (
+                  {BROWSER_EXTENSION_DOWNLOAD_URL ? (
                     <a
-                      href={APP_DOWNLOAD_URL}
+                      href={BROWSER_EXTENSION_DOWNLOAD_URL}
                       className="ml-2 text-primary underline underline-offset-2 hover:text-primary/80"
                       onClick={(event) => {
                         event.preventDefault()
-                        void window.electron.openExternal(APP_DOWNLOAD_URL)
+                        void window.electron.openExternal(BROWSER_EXTENSION_DOWNLOAD_URL)
                       }}
                     >
                       下载浏览器插件

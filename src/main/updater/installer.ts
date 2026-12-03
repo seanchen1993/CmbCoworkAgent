@@ -9,6 +9,7 @@ import { canCompleteWithAsar } from "./update-marker"
 import { bashLoggingHeader, powerShellLoggingLauncher, withPowerShellLogging } from "./script-logging"
 import { windowsUpdateSuffix, windowsZipExtractionName } from "../storage-management/installation-paths"
 import { assertInstallationSwapSafe, assertUpdateTarget } from "./storage-compatibility"
+import { installMacAppUpdate } from "./macos-app-update"
 
 const isWindows = process.platform === "win32"
 const isLinux = process.platform === "linux"
@@ -782,6 +783,7 @@ Write-UpdateStage ("Restart spawned: pid={0}; startup self-check pending" -f $re
  * Generates a platform-specific script, spawns it detached, and quits the app.
  */
 export async function installAsarUpdate(newAsarPath: string, toVersion: string): Promise<void> {
+  if (process.platform === "darwin") throw new Error("macOS 更新需要完整应用 ZIP")
   await assertUpdateTarget(newAsarPath)
   const fromVersion = app.getVersion()
   updaterLog.log(`[Updater] Installing ASAR update: ${fromVersion} → ${toVersion}`)
@@ -820,8 +822,12 @@ export async function installFullUpdate(
   toVersion: string,
   releaseVersion: string = toVersion,
   channel: "stable" | "staging" = "stable",
-  minVersion: string = toVersion
+  minVersion: string = toVersion,
+  expectedSha256?: string
 ): Promise<void> {
+  if (process.platform === "darwin") {
+    return installMacAppUpdate(filePath, toVersion, expectedSha256 ?? "")
+  }
   if (isWindows) assertInstallationSwapSafe(getExePath())
   await assertUpdateTarget(filePath, true)
   const ext = filePath.toLowerCase().split(".").pop()

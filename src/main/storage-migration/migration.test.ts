@@ -1217,7 +1217,7 @@ describe("offline storage migration", () => {
         [threadId, managed],
         ["external", external]
       ]) {
-        const { identity } = beginTaskCommitBindingEdit(thread)
+        const { identity } = await beginTaskCommitBindingEdit(thread)
         await authorizeTaskCommitBinding(identity, "TEST-42", [workspace], false)
         expect(readCurrentTaskCommitBinding(thread)?.cardNumber).toBe("TEST-42")
       }
@@ -1262,14 +1262,14 @@ describe("offline storage migration", () => {
       native = new DatabaseSync(join(state.source, "cmbcoworkagent.sqlite"))
       adapter = new NativeSqliteAdapter(native)
       expect(readCurrentTaskCommitBinding(threadId)?.repositoryPaths).toEqual([managed])
-      revokeTaskCommitBinding(beginTaskCommitBindingEdit(threadId).identity)
-      const neutralVersion = beginTaskCommitBindingEdit(threadId).identity.version
+      revokeTaskCommitBinding((await beginTaskCommitBindingEdit(threadId)).identity)
+      const neutralVersion = (await beginTaskCommitBindingEdit(threadId)).identity.version
       native.close()
       await runPendingStorageMigration()
       native = new DatabaseSync(join(state.active, "cmbcoworkagent.sqlite"))
       adapter = new NativeSqliteAdapter(native)
       const newManaged = join(state.active, "project-workspaces", "owned")
-      expect(beginTaskCommitBindingEdit(threadId).identity).toMatchObject({
+      expect((await beginTaskCommitBindingEdit(threadId)).identity).toMatchObject({
         version: neutralVersion,
         workspacePath: newManaged
       })

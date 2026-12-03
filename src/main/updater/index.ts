@@ -317,9 +317,10 @@ export function registerUpdaterHandlers(): void {
         downloadedFilePath
       })
       const path = downloadedFilePath
-      const { updateType, version, targetVersion, channel, minVersion } = lastCheckResult
-      await replaceInstallation(() => updateType === "asar" ? installAsarUpdate(path, version) :
-        installFullUpdate(path, version, targetVersion, channel, minVersion))
+      const { updateType, version, targetVersion, channel, minVersion, downloadSha256 } = lastCheckResult
+      await replaceInstallation(() => updateType === "asar"
+        ? installAsarUpdate(path, version)
+        : installFullUpdate(path, version, targetVersion, channel, minVersion, downloadSha256))
     } catch (err) {
       updaterLog.error("[Updater] Install failed:", err)
       const message = err instanceof Error ? err.message : "安装失败"

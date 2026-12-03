@@ -13,6 +13,18 @@ import { resolveWorkspacePreviewCandidate } from "./workspace-file-preview/reade
 import { isChatImagePath, isVisualDocumentPath, MAX_ATTACHMENT_FILE_BYTES,
   type WorkspaceChatImageRequest } from "../shared/file-attachment"
 import { isSameGitWorkspacePath, normalizeGitWorkspacePathKey } from "../shared/workspace-path"
+import { getProjectThreadSearchRoute } from "../shared/thread-search-scope"
+
+function hasDesktopImageConversationShape(metadata: Record<string, unknown>): boolean {
+  if (hasOrdinaryBotConversationShape(metadata)) return true
+  if (!getProjectThreadSearchRoute(metadata)) return false
+  // Project threads use desktop attachments while retaining the other ownership restrictions.
+  return hasOrdinaryBotConversationShape({
+    ...metadata,
+    harnessFeature: undefined,
+    harnessProjectSession: undefined
+  })
+}
 
 export function captureOrdinaryImageDraft(
   threadId: string, workspacePath: string | null | undefined, assertSender: () => void
@@ -40,7 +52,7 @@ function captureDesktopImageScope(threadId: string, workspacePath: string | null
     if (!row || !metadata || (workspacePath !== undefined &&
         !(root === workspacePath || isSameGitWorkspacePath(root, workspacePath))))
       throw new Error("@图片所属会话或工作区已变更，请重新选择。")
-    if (work || !hasOrdinaryBotConversationShape(metadata)) {
+    if (work || !hasDesktopImageConversationShape(metadata)) {
       if (!history || !work || work.source || work.audienceKey !== "desktop" ||
           work.threadId !== threadId || work.conversation?.ref.kind !== "local_thread" ||
           work.conversation.ref.threadId !== threadId || work.conversation.state !== "bound" ||

@@ -23,7 +23,7 @@ export async function withTaskCommitCall<T>(
     if (
       getDb().exec("SELECT 1 FROM task_commit_bindings WHERE thread_id=? AND card IS NOT NULL", [
         threadId
-      ]).length
+      ])[0]?.values.length
     ) {
       const current = await (
         await import("../services/task-commit-binding")

@@ -2,6 +2,8 @@ export interface TurnFileSummary {
   turnId: string
   /** Last guided user row, when the display anchor differs from the file owner. */
   anchorUserId?: string
+  /** First message of a history window whose opening user row is on an earlier page. */
+  leadingMessageId?: string
   /** Durable end of this turn when a detached notification has no visible user row. */
   notificationBoundary?: { ordinal: number; lastOwnedMessageId: string }
   files: number
@@ -63,10 +65,11 @@ export type TurnFileActionResult = boolean | { status: "needs-executable-path"; 
 
 export interface TurnFilesApi {
   onRecovered(callback: () => void): () => void
-  summaries(thread: string, messageIds: string[]): Promise<TurnFileSummary[]>
+  summaries(thread: string, messageIds: string[], leadingMessageId?: string): Promise<TurnFileSummary[]>
   files(thread: string, turn: string): Promise<TurnFileItem[]>
   fileAction(thread: string, request: TurnFileAction): Promise<TurnFileActionResult>
-  workspaceStatus(thread: string, paths: string[] | "changes", request?: string): Promise<Record<string, string> | null>
+  workspaceStatus(thread: string, paths: string[], request?: string): Promise<Record<string, string> | null>
+  workspaceChanges(thread: string, request: string): Promise<string[] | null>
   workspaceStatusPathSpellings(thread: string, paths: string[]): Promise<Record<string, string> | null>
   workspaceLfsStatus(thread: string, request: string): Promise<{ values: Record<string, string>; incomplete: boolean } | null>
   cancelStatusFilter(thread: string, request: string): Promise<void>

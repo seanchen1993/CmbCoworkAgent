@@ -23,6 +23,7 @@ vi.mock("../browser/cdp/browser-cdp", () => ({ getCurrentBrowserCdpPort: () => 4
 vi.mock("../browser/core/browser-service-registry", () => ({
   getGlobalBrowserService: () => ({
     requestPanel: vi.fn(),
+    waitForDeviceViewport: vi.fn(async () => undefined),
     prepareTarget: async () => ({ sessionId: "app-browser", url: "https://example.com" })
   })
 }))

@@ -62,6 +62,7 @@ type Phase =
   | "released"
   | "cancelled"
 interface Journal {
+  legacyRequirementsPromoted?: boolean
   releaseRetryCountVersion?: 1
   version: 1
   id: string
@@ -121,6 +122,7 @@ function readJournal(path = journalPath()): Journal | undefined {
   const j = JSON.parse(raw) as Journal
   if (
     j.version !== 1 ||
+    (j.legacyRequirementsPromoted !== undefined && typeof j.legacyRequirementsPromoted !== "boolean") ||
     !phases.has(j.phase) ||
     !/^[0-9a-f-]{36}$/i.test(j.id) ||
     typeof j.datasetId !== "string" ||
@@ -452,6 +454,10 @@ async function copyAndValidate(
   await restoreReadOnlyFiles(payloadPath(j), targetReadOnly, signal)
   const targetTree = await scanWithProgress(payloadPath(j), "转换后的目标文件", progress, signal)
   assertReadOnlyFiles(targetReadOnly, readOnlyNames(targetTree))
+  const legacyRequirements = current.directories.find(name =>
+    name.replace(/\\/g, "/").toLowerCase() === "designworkbench/requirements"
+  )
+  j.legacyRequirementsPromoted = !!legacyRequirements && mappedName(legacyRequirements) === "requirements"
   j.publishedHash = nonEventContentSignature(targetTree)
   const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
   const evidence = current.files
@@ -571,7 +577,7 @@ async function finishCommit(
   const publish = () => {
     sourceWatch?.assertUnchanged()
     targetWatch.assertUnchanged(verifiedGitRevision)
-    commitStorageRoot(j.source, j.target, j.id)
+    commitStorageRoot(j.source, j.target, j.id, j.legacyRequirementsPromoted)
   }
   await finishStorageGitBarrier(j.target, publish, {
     stage: stagePath(j),

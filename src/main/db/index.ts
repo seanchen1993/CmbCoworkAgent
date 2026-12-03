@@ -1059,6 +1059,14 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
           IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.harnessFeature.projectId')
         OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.harnessFeature.slug')
           IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.harnessFeature.slug')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.harnessProjectSession.projectId')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.harnessProjectSession.projectId')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.harnessProjectSession.kind')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.harnessProjectSession.kind')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.botId')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.botId')
+        OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.botWorkId')
+          IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.botWorkId')
       );
     END;
   `)

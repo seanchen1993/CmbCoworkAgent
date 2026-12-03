@@ -35,8 +35,12 @@ const ELECTRON_LAUNCHER =
     ? join(PROJECT_ROOT, "tests", "support", "electron-launcher.cmd")
     : ELECTRON_BINARY
 const MAIN_ENTRY = join(PROJECT_ROOT, "out", "main", "index.js")
-const SCREENSHOT_DIR = join(PROJECT_ROOT, "tests", "screenshots")
+const SCREENSHOT_DIR = process.env.CMB_GIT_E2E_SCREENSHOT_DIR || join(PROJECT_ROOT, "tests", "screenshots")
 const THREAD_TITLE = `Git multi-repository commit E2E ${process.pid}-${Date.now()}`
+const PROJECT_ID = "git-panel-e2e"
+const FEATURE_SLUG = "authorize-repository"
+const PROJECT_THREAD_TITLE = "Git panel project feature session"
+const PROJECT_LEVEL_TITLE = "Git panel project session"
 const WORKSPACE_BRANCH = "e2e-workspace"
 const LINKED_BRANCH = "e2e-linked-worktree"
 const EXTERNAL_BRANCH = "e2e-authorized"
@@ -156,13 +160,19 @@ async function waitForAppPage(app: ElectronApplication): Promise<Page> {
   throw new Error("No Electron renderer with preload API appeared within 30 seconds")
 }
 
-async function createWorkspaceThread(page: Page, workspacePath: string): Promise<string> {
-  return page.evaluate<string, { title: string; workspacePath: string }>(
-    async ({ title, workspacePath }) => {
+async function createWorkspaceThread(
+  page: Page,
+  workspacePath: string,
+  title = THREAD_TITLE,
+  metadata: Record<string, unknown> = {}
+): Promise<string> {
+  return page.evaluate(
+    async ({ title, workspacePath, metadata }) => {
       const api = (window as unknown as WindowWithApi).api
       const thread = await api.threads.create({
         workspacePath,
         model: "custom:git-e2e-no-model",
+        ...metadata,
         title
       })
       const threadId = thread.thread_id || thread.id || thread.threadId
@@ -179,7 +189,7 @@ async function createWorkspaceThread(page: Page, workspacePath: string): Promise
       }
       return threadId
     },
-    { title: THREAD_TITLE, workspacePath }
+    { title, workspacePath, metadata }
   )
 }
 
@@ -202,6 +212,10 @@ async function runGitPanelCommit(page: Page): Promise<void> {
     return button?.getAttribute("aria-pressed") === "true"
   })
 
+  assert(
+    await page.getByRole("button", { name: "任务提交设置", exact: true }).count() === 0,
+    "对话模式可使用 Git 面板，输入区不直接显示任务提交设置"
+  )
   const openCommitButton = page.locator("button").filter({ hasText: /^Commit$/ }).first()
   try {
     await openCommitButton.waitFor({ timeout: 30_000 })
@@ -249,6 +263,33 @@ async function runGitPanelCommit(page: Page): Promise<void> {
   await dialog.waitFor({ state: "hidden", timeout: 30_000 })
   await page.getByText("提交成功", { exact: true }).waitFor({ timeout: 15_000 })
   log("PASS 真实 Electron UI 完成 Commit")
+}
+
+async function openProjectSession(page: Page): Promise<void> {
+  await page.getByRole("tab", { name: "项目模式", exact: true }).click()
+  const guide = page.getByRole("dialog", { name: "项目模式使用引导" })
+  await guide.getByRole("button", { name: "知道了，不再提示" }).click()
+  await guide.waitFor({ state: "hidden" })
+  const project = page.locator(`[data-sidebar-group-key="project:${PROJECT_ID}"]`)
+  await project.waitFor()
+  const expandProject = project.getByRole("button", { name: "展开项目会话" })
+  if (await expandProject.isVisible()) await expandProject.click()
+  await page.getByText(PROJECT_LEVEL_TITLE, { exact: true }).click()
+  const settingsButton = page.getByRole("button", { name: "任务提交设置", exact: true })
+  await settingsButton.click()
+  const settings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
+  await settings.getByRole("button", { name: "选择本地仓库" }).waitFor()
+  await page.keyboard.press("Escape")
+  await settings.waitFor({ state: "hidden" })
+  log("PASS 项目级会话可在发送第一条消息前打开设置")
+  const feature = page.locator(`[data-sidebar-group-key="feature:${PROJECT_ID}:${FEATURE_SLUG}"]`)
+  await feature.waitFor()
+  const expandFeature = feature.getByRole("button", { name: "展开特性会话" })
+  if (await expandFeature.isVisible()) await expandFeature.click()
+  await page.getByText(PROJECT_THREAD_TITLE, { exact: true }).click()
+  await page.getByRole("button", { name: "任务提交设置", exact: true }).waitFor()
+  const openGit = page.getByRole("button", { name: "Git 面板", exact: true })
+  await openGit.click()
 }
 
 async function verifyAuthorizedPanel(
@@ -302,8 +343,57 @@ async function verifyAuthorizedPanel(
   log("PASS 从外部仓库切回指定的工作区子仓库并再次打开外部 diff")
 }
 
+async function saveExternalAuthorization(
+  page: Page,
+  external: string,
+  cardNumber: string,
+  screenshot?: string
+): Promise<void> {
+  const settings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
+  const choose = settings.getByRole("button", { name: "选择本地仓库" })
+  await choose.or(settings.getByRole("alert")).first().waitFor()
+  if (!(await choose.isVisible())) throw new Error(await settings.innerText())
+  await choose.click()
+  await settings.getByRole("checkbox", { name: external }).waitFor()
+  const clear = settings.getByRole("button", { name: "清除预选任务卡" })
+  if (await clear.isVisible()) await clear.click()
+  await settings.getByRole("button", { name: "选择或输入任务卡号" }).click()
+  await page.getByPlaceholder("手动输入卡号").fill(cardNumber)
+  await page.keyboard.press("Escape")
+  if (screenshot) {
+    mkdirSync(SCREENSHOT_DIR, { recursive: true })
+    await page.screenshot({ path: join(SCREENSHOT_DIR, screenshot) })
+  }
+  await settings.getByRole("button", { name: "确认本任务授权" }).click()
+  await settings.waitFor({ state: "hidden" })
+}
+
+async function openChatSettings(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "更多会话设置", exact: true }).click()
+  await page.getByRole("button", { name: "任务提交设置", exact: true }).click()
+}
+
+async function authorizeFromChatSettings(
+  app: ElectronApplication, page: Page, external: string
+): Promise<void> {
+  // Supply only the native folder-picker response for both editors.
+  await app.evaluate(({ dialog }, folder) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] })
+  }, external)
+  page.setDefaultTimeout(15_000)
+  await openChatSettings(page)
+  await saveExternalAuthorization(page, external, "QA-CHAT")
+  assert(await page.getByRole("button", { name: /^(任务提交设置|QA-CHAT)$/ }).count() === 0,
+    "对话保存授权后，输入区仍不直接显示设置或预选卡号")
+  const picker = page.getByRole("button", { name: /^操作仓库/ })
+  await picker.click()
+  const option = page.getByRole("dialog").getByRole("button").filter({ hasText: external })
+  await option.filter({ hasText: EXTERNAL_BRANCH }).click()
+  await page.getByText(`分支 ${EXTERNAL_BRANCH}`, { exact: true }).waitFor()
+  log("PASS 对话通过更多会话设置保存授权后，Git 面板可切到对应外部仓库")
+}
+
 async function verifyExternalTaskBinding(
-  app: ElectronApplication,
   page: Page,
   threadId: string,
   mainRepository: string,
@@ -315,29 +405,17 @@ async function verifyExternalTaskBinding(
   writeFileSync(join(linkedWorktree, "linked-only.txt"), "linked only\n")
   writeFileSync(join(external, "external-only.txt"), "external only\n")
   writeFileSync(join(external, "tracked.txt"), "reviewed external change\n")
-  // Supply only the native folder-picker response. The desktop frame, binding
-  // editor, authorization checks, database, preview and Git execution are real.
-  await app.evaluate(({ dialog }, folder) => {
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] })
-  }, external)
-  page.setDefaultTimeout(15_000)
-  await page.getByRole("button", { name: "任务提交设置", exact: true }).click()
-  log("已打开当前会话的任务提交设置")
-  const settings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
-  const choose = settings.getByRole("button", { name: "选择本地仓库" })
-  await choose.or(settings.getByRole("alert")).first().waitFor()
-  if (!(await choose.isVisible())) throw new Error(await settings.innerText())
-  await choose.click()
-  await settings.getByRole("checkbox", { name: external }).waitFor()
-  const clear = settings.getByRole("button", { name: "清除预选任务卡" })
-  if (await clear.isVisible()) await clear.click()
-  await settings.getByRole("button", { name: "选择或输入任务卡号" }).click()
-  await page.getByPlaceholder("手动输入卡号").fill("QA-EXTERNAL")
+  const repositories = page.getByRole("button", { name: /^操作仓库/ })
+  await repositories.click()
+  const repositoryMenu = page.getByRole("dialog")
+  await repositoryMenu.getByRole("button").filter({ hasText: mainRepository }).waitFor()
+  assert(await repositoryMenu.getByText(external, { exact: true }).count() === 0,
+    "项目会话不会继承相同工作区普通对话的仓库授权")
   await page.keyboard.press("Escape")
-  mkdirSync(SCREENSHOT_DIR, { recursive: true })
-  await settings.screenshot({ path: join(SCREENSHOT_DIR, "task-commit-desktop.png") })
-  await settings.getByRole("button", { name: "确认本任务授权" }).click()
-  await settings.waitFor({ state: "hidden" })
+  await repositoryMenu.waitFor({ state: "hidden" })
+  await page.getByRole("button", { name: "任务提交设置", exact: true }).click()
+  const settings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
+  await saveExternalAuthorization(page, external, "QA-EXTERNAL", "task-commit-desktop.png")
   await page.getByRole("button", { name: "QA-EXTERNAL", exact: true }).waitFor()
   try {
     await verifyAuthorizedPanel(page, mainRepository, linkedWorktree, external)
@@ -566,13 +644,6 @@ async function main(): Promise<void> {
   const workspace = join(testRoot, "workspace")
   const mainRepository = join(workspace, "main")
   const linkedWorktree = join(workspace, "linked")
-  mkdirSync(appData, { recursive: true })
-  mkdirSync(localAppData, { recursive: true })
-  mkdirSync(workspace, { recursive: true })
-
-  const initialCommit = initializeRepository(mainRepository, linkedWorktree)
-  log(`Temporary workspace: ${workspace} (${git(testRoot, ["--version"])})`)
-
   const cleanEnv = {
     ...process.env,
     APPDATA: appData,
@@ -591,6 +662,36 @@ async function main(): Promise<void> {
   let page: Page | undefined
   let threadId: string | undefined
   try {
+    mkdirSync(appData, { recursive: true })
+    mkdirSync(localAppData, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+
+    mkdirSync(openworkHome, { recursive: true })
+    writeFileSync(join(openworkHome, "harness-board-projects.json"), JSON.stringify({
+      version: 1,
+      projects: [{
+        projectId: PROJECT_ID,
+        name: "Git E2E project",
+        projectCode: "GIT-E2E",
+        projectDir: "workspace",
+        workspacePath: testRoot,
+        lifecycle: { status: "active", createAt: new Date().toISOString() },
+        "harness-adapter": { id: "git-e2e", name: "Git E2E", version: "1", type: "plugin" }
+      }]
+    }))
+
+    writeFileSync(join(openworkHome, "harness-board-features.v2.json"), JSON.stringify({
+      version: 2,
+      bindings: [{
+        projectId: PROJECT_ID,
+        featureId: FEATURE_SLUG,
+        sessionWorkspace: { source: "directory", path: workspace },
+        selectedDeployUnitMappings: [],
+        sessionContextInjectionSource: "cmbdevclaw"
+      }]
+    }))
+    const initialCommit = initializeRepository(mainRepository, linkedWorktree)
+    log(`Temporary workspace: ${workspace} (${git(testRoot, ["--version"])})`)
     app = await electron.launch({
       executablePath: ELECTRON_LAUNCHER,
       args: [MAIN_ENTRY, `--user-data-dir=${electronUserData}`],
@@ -601,7 +702,13 @@ async function main(): Promise<void> {
     page = await waitForAppPage(app)
     await waitForApi(page)
     threadId = await createWorkspaceThread(page, workspace)
-    log(`Thread created: ${threadId}`)
+    const projectThreadId = await createWorkspaceThread(page, workspace, PROJECT_THREAD_TITLE, {
+      harnessFeature: { projectId: PROJECT_ID, slug: FEATURE_SLUG, source: "autobizdevops" }
+    })
+    await createWorkspaceThread(page, workspace, PROJECT_LEVEL_TITLE, {
+      harnessProjectSession: { projectId: PROJECT_ID, kind: "system-constraints-update" }
+    })
+    log(`Threads created: chat ${threadId}, project ${projectThreadId}`)
 
     await runGitPanelCommit(page)
 
@@ -626,12 +733,23 @@ async function main(): Promise<void> {
     git(external, ["checkout", "-q", "-b", EXTERNAL_BRANCH])
     git(external, ["config", "user.name", "Task Commit QA"])
     git(external, ["config", "user.email", "test@example.invalid"])
-    await verifyExternalTaskBinding(app, page, threadId, mainRepository, linkedWorktree, external, remote)
+    await authorizeFromChatSettings(app, page, external)
+    await openProjectSession(page)
+    await verifyExternalTaskBinding(page, projectThreadId, mainRepository, linkedWorktree, external, remote)
     assert(git(mainRepository, ["rev-parse", "HEAD"]) === mainHead &&
       git(linkedWorktree, ["rev-parse", "HEAD"]) === linkedHead &&
       git(mainRepository, ["diff", "--name-only"]) === "tracked.txt" &&
       existsSync(join(mainRepository, "workspace-only.txt")) && existsSync(join(linkedWorktree, "linked-only.txt")),
       "授权仓库操作保留会话内主仓库和独立工作树的 HEAD 与待提交文件")
+    await page.keyboard.press("Escape")
+    await page.getByRole("tab", { name: "对话模式", exact: true }).click()
+    await openChatSettings(page)
+    const chatSettings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
+    await chatSettings.getByRole("button", { name: "QA-CHAT", exact: true }).waitFor()
+    assert(await chatSettings.getByRole("checkbox", { name: external }).isChecked(),
+      "项目会话撤销授权后，原对话的仓库和预选卡号仍保留")
+    await chatSettings.getByRole("button", { name: "撤销授权", exact: true }).click()
+    await chatSettings.waitFor({ state: "hidden" })
     log("ALL PASS multi-repository Git commit E2E")
   } finally {
     if (app) {

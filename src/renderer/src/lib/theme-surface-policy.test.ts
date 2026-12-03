@@ -32,7 +32,6 @@ const FIXED_DECORATIVE_SURFACE_ALLOWANCES: Readonly<Record<string, number>> = {
   "components/dashboard/panels/AdvancedFeaturesPanel.tsx:bg-slate-500": 1,
   "components/dashboard/panels/AdvancedFeaturesPanel.tsx:bg-stone-800": 1,
   "components/dashboard/panels/OverviewPanel.tsx:bg-zinc-500": 1,
-  "components/git/TaskCardPicker.tsx:bg-slate-400": 1,
   "components/ui/toggle-thumb.tsx:bg-[#fff]": 1
 }
 

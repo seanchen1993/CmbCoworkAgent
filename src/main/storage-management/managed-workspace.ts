@@ -1,6 +1,6 @@
 // These namespaces are owned by the Bot, Harness, knowledge and IM workspace producers.
 const workspace =
-  /^(?:bots\/workspaces\/[^/]+|project-workspaces\/[^/]+|knowledge\/[^/]+\/(?:read|write)|im-inboxes\/[0-9a-f]{32})(?=\/|$)/
+  /^(?:design-workspace|(?:designworkbench\/)?requirements\/(?!index\.json(?:\/|$)|settings\.json(?:\/|$))[^/]+|bots\/workspaces\/[^/]+|project-workspaces\/[^/]+|knowledge\/[^/]+\/(?:read|write)|im-inboxes\/[0-9a-f]{32})(?=\/|$)/
 
 function normalizedName(name: string): string {
   const path = name.replace(/\\/g, "/")
@@ -16,6 +16,8 @@ export function isManagedWorkspace(name: string): boolean {
   return (
     path === "bots/workspaces" ||
     path === "project-workspaces" ||
+    path === "requirements" ||
+    path === "designworkbench/requirements" ||
     workspace.test(path)
   )
 }
