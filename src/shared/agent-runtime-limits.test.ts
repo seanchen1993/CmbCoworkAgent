@@ -37,11 +37,11 @@ describe("agent runtime recursion limit", () => {
     expect(isAgentGraphRecursionLimit(AGENT_GRAPH_RECURSION_LIMIT_MIN - 1)).toBe(false)
     expect(isAgentGraphRecursionLimit(AGENT_GRAPH_RECURSION_LIMIT_MAX + 1)).toBe(false)
     expect(isAgentGraphRecursionLimit(25.5)).toBe(false)
-    expect(isAgentGraphRecursionLimit("2000")).toBe(false)
+    expect(isAgentGraphRecursionLimit("4000")).toBe(false)
   })
 
-  it("falls back to 2000 for invalid persisted or programmatic values", () => {
-    expect(normalizeAgentGraphRecursionLimit(undefined)).toBe(AGENT_GRAPH_RECURSION_LIMIT_DEFAULT)
+  it("falls back to 4000 for invalid persisted or programmatic values", () => {
+    expect(normalizeAgentGraphRecursionLimit(undefined)).toBe(4_000)
     expect(configureAgentGraphRecursionLimit(-1)).toBe(AGENT_GRAPH_RECURSION_LIMIT_DEFAULT)
     expect(getAgentGraphRecursionLimit()).toBe(AGENT_GRAPH_RECURSION_LIMIT_DEFAULT)
   })

@@ -1,15 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { RightPanel } from "@/components/panels/RightPanel"
 import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
+import { BROWSER_PANEL_RESTORE_WIDTH_EVENT } from "@/components/panels/useRightPanelLayout"
 import { useBrowserViewLifecycle } from "@/components/browser/useBrowserViewLifecycle"
 import { useBtwChat } from "@/lib/btw-chat"
 import { useAppStore } from "@/lib/store"
+import { getBrowserPageConfirmation } from "@/lib/browser-page-confirmation"
 import {
   onOpenResourcePanelOverlay,
+  onCloseResourcePanelOverlay,
+  onDestroyOpenBrowserResourcePanel,
+  type ResourcePanelInlinePreview,
   type ResourcePanelOverlayMode
 } from "@/lib/resource-panel-overlay-events"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
-import type { OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
+import {
+  createOpenResourcePreviewDetail,
+  emitOpenResourcePreview,
+  type OpenResourcePreviewDetail,
+  type OpenResourcePreviewRequest
+} from "@/lib/resource-preview-events"
 
 interface ResourcePanelOverlayProps {
   isAgentFocusActive: boolean
@@ -43,12 +53,33 @@ export function ResourcePanelOverlay({
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<ResourcePanelOverlayMode>("preview")
   const [drawerOwner, setDrawerOwner] = useState<string | null>(null)
+  const [browserUrl, setBrowserUrl] = useState<string | null>(null)
+  const [inlinePreview, setInlinePreview] = useState<ResourcePanelInlinePreview | null>(null)
+  const [filePreview, setFilePreview] = useState<OpenResourcePreviewDetail | null>(null)
+  const [filePreviewThreadId, setFilePreviewThreadId] = useState<string | null>(null)
   const latestPreviewIntent = useRef(0)
+  const ownsBrowserRef = useRef(false)
+  const detachBrowser = useCallback(() => {
+    if (!ownsBrowserRef.current) return
+    ownsBrowserRef.current = false
+    const detach = window.api?.browser?.detach
+    if (typeof detach !== "function") return
+    void detach().catch((error) => {
+      console.error("[ResourcePanelOverlay] Failed to detach Browser panel:", error)
+    })
+  }, [])
+  const detachBrowserRef = useRef(detachBrowser)
+  detachBrowserRef.current = detachBrowser
   const handlePreviewRequest = useCallback((request: OpenResourcePreviewDetail): void => {
     if (request.intentId <= latestPreviewIntent.current) return
     latestPreviewIntent.current = request.intentId
+    detachBrowserRef.current()
     setDrawerOwner(request.threadId)
     setMode("preview")
+    setBrowserUrl(null)
+    setInlinePreview(null)
+    setFilePreview(null)
+    setFilePreviewThreadId(null)
     setOpen(true)
   }, [])
   const parentPreview = useResourcePreviewRequest(
@@ -62,36 +93,102 @@ export function ResourcePanelOverlay({
   const drawerInScope = drawerOwner === null || drawerFromSide ||
     (drawerOwner === activeThreadId && (mode !== "browser" || drawerOwner === browserRequestThreadId))
   const drawerVisible = open && drawerInScope
-  const overlayThreadId = drawerFromSide ? btwThreadId : activeThreadId
+  const overlayThreadId = drawerFromSide ? btwThreadId : (filePreviewThreadId ?? activeThreadId)
   const preview = drawerFromSide ? sidePreview : parentPreview
 
   const close = useCallback(() => {
     setOpen(false)
+    setMode("preview")
     setDrawerOwner(null)
+    setBrowserUrl(null)
+    setInlinePreview(null)
+    setFilePreview(null)
+    setFilePreviewThreadId(null)
     parentPreview.clear()
     sidePreview.clear()
-  }, [parentPreview.clear, sidePreview.clear])
+    detachBrowser()
+  }, [detachBrowser, parentPreview.clear, sidePreview.clear])
+  const closeFromUser = useCallback(() => {
+    if (mode === "browser") getBrowserPageConfirmation()?.onCancel()
+    close()
+  }, [close, mode])
+  const clearHandledPreviewRequest = useCallback(() => {
+    // Keep an explicitly supplied overlay preview alive for the lifetime of the
+    // drawer. RightPanel stores the selected path locally after handling the
+    // request, but clearing the parent request here can race with mounting the
+    // panel for a different thread (notably from the requirement design page),
+    // leaving an open drawer with its empty preview state.
+    preview.clear()
+  }, [preview.clear])
+
+  useEffect(
+    () =>
+      onCloseResourcePanelOverlay((requestedMode) => {
+        if (!requestedMode || requestedMode === mode) close()
+      }),
+    [close, mode]
+  )
+
+  useEffect(() => {
+    const onPanelCloseRequest = window.api?.browser?.onPanelCloseRequest
+    if (typeof onPanelCloseRequest !== "function") return
+    return onPanelCloseRequest(() => {
+      if (open && mode === "browser") close()
+    })
+  }, [close, mode, open])
+
+  useEffect(
+    () =>
+      onDestroyOpenBrowserResourcePanel(() => {
+        if (!open || mode !== "browser") return
+        closeFromUser()
+      }),
+    [closeFromUser, mode, open]
+  )
 
   useEffect(() => {
     if (!usePreviewDrawer || !drawerInScope) close()
   }, [close, drawerInScope, usePreviewDrawer])
 
   const selectMode = useCallback(
-    (nextMode: ResourcePanelOverlayMode) => {
+    (
+      nextMode: ResourcePanelOverlayMode,
+      options?: {
+        browserUrl?: string
+        inlinePreview?: ResourcePanelInlinePreview
+        filePreview?: OpenResourcePreviewRequest
+      }
+    ) => {
       if (standardRightPanelMounted && !(btwTabsVisible && nextMode === "preview")) {
         close()
         setRightModule(nextMode)
+        if (options?.filePreview) emitOpenResourcePreview(options.filePreview)
         return
       }
       setDrawerOwner(null)
+      if (nextMode !== "browser") detachBrowser()
+      else ownsBrowserRef.current = true
       setMode(nextMode)
+      setBrowserUrl(options?.browserUrl ?? null)
+      setInlinePreview(options?.inlinePreview ?? null)
+      const nextFilePreview = options?.filePreview
+        ? createOpenResourcePreviewDetail(options.filePreview)
+        : null
+      setFilePreview(nextFilePreview)
+      setFilePreviewThreadId(nextFilePreview?.threadId ?? null)
       setOpen(true)
     },
-    [btwTabsVisible, close, setRightModule, standardRightPanelMounted]
+    [btwTabsVisible, close, detachBrowser, setRightModule, standardRightPanelMounted]
   )
 
   useEffect(() => {
-    return onOpenResourcePanelOverlay(selectMode)
+    return onOpenResourcePanelOverlay((detail) =>
+      selectMode(detail.mode, {
+        browserUrl: detail.browserUrl,
+        inlinePreview: detail.inlinePreview,
+        filePreview: detail.filePreview
+      })
+    )
   }, [selectMode])
 
   const handleBrowserPanelRequest = useCallback((threadId: string | null) => {
@@ -100,10 +197,23 @@ export function ResourcePanelOverlay({
       return
     }
     if (!threadId || threadId !== browserRequestThreadId) return
+    ownsBrowserRef.current = true
     setDrawerOwner(threadId)
     setMode("browser")
+    setBrowserUrl(null)
+    setInlinePreview(null)
+    setFilePreview(null)
+    setFilePreviewThreadId(null)
     setOpen(true)
   }, [btwTabsVisible, browserRequestThreadId, selectMode])
+
+  const handlePreviewModeRequest = useCallback(() => {
+    // A file request has already selected preview mode and supplied the
+    // thread/path context. Running selectMode("preview") again would clear
+    // that context and make RightPanel reset the path it just accepted.
+    if (mode === "preview") return
+    selectMode("preview")
+  }, [mode, selectMode])
 
   useBrowserViewLifecycle({
     currentThreadId: renderedMainView === "thread" ? activeThreadId : null,
@@ -117,25 +227,35 @@ export function ResourcePanelOverlay({
     onRequestBrowserPanel: handleBrowserPanelRequest
   })
 
-  if (!overlayThreadId || !usePreviewDrawer) return null
+  // The overlay is the panel surface for non-thread views (e.g. the design
+  // creation page). It must stay available even when no task thread is active,
+  // so it only defers to the mounted standard right panel unless an auxiliary
+  // conversation owns the main right panel.
+  if (!usePreviewDrawer) return null
 
   return (
     <OverlayDrawer
       open={drawerVisible}
       title={mode === "git" ? "Git 面板" : mode === "browser" ? "内置浏览器" : "文件预览"}
-      onClose={close}
+      onClose={closeFromUser}
+      defaultWidth={mode === "browser" ? "55%" : 720}
+      widthRestoreEvent={mode === "browser" ? BROWSER_PANEL_RESTORE_WIDTH_EVENT : undefined}
     >
       {(mode !== "browser" || drawerVisible) && (
         <RightPanel
           threadId={overlayThreadId}
           moduleMode={mode}
           showSystemConstraints={renderedMainView === "harness"}
-          resourcePreviewRequest={mode === "preview" || mode === "browser" ? preview.request : null}
-          onResourcePreviewRequestHandled={preview.clear}
+          browserInitialUrl={mode === "browser" ? browserUrl : null}
+          inlinePreview={mode === "preview" ? inlinePreview : null}
+          resourcePreviewRequest={
+            mode === "preview" || mode === "browser" ? (filePreview ?? preview.request) : null
+          }
+          onResourcePreviewRequestHandled={clearHandledPreviewRequest}
           listenForResourcePreview={false}
           observeCompletedResources={!(btwTabsVisible && standardRightPanelMounted && overlayThreadId === activeThreadId)}
-          onRequestPreviewMode={() => setMode("preview")}
-          onRequestWorkMode={close}
+          onRequestPreviewMode={handlePreviewModeRequest}
+          onRequestWorkMode={closeFromUser}
         />
       )}
     </OverlayDrawer>

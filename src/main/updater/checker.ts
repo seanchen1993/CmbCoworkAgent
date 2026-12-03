@@ -32,6 +32,8 @@ export interface AsarInfo {
   file: string
   sha256: string
   size: number
+  /** CPU architecture for macOS packages declared under a shared darwin entry. */
+  arch?: "arm64" | "x64" | "universal"
 }
 
 export interface RollbackInfo {
@@ -86,11 +88,11 @@ export interface LatestJson {
   minVersion: string
   releaseNotes: string
   mandatory: boolean
-  asar: AsarInfo
+  asar?: AsarInfo
   /** Top-level full — backward compatible, used when platforms is absent */
   full?: AsarInfo
   rollback?: RollbackInfo
-  /** Per-platform overrides (win32 / linux). Takes priority over top-level full. */
+  /** Per-platform packages, including darwin-arm64 / darwin-x64. */
   platforms?: Record<string, PlatformInfo>
   /** Optional gray-release block. See StagingBlock. */
   staging?: StagingBlock
@@ -221,8 +223,44 @@ function resolveDownload(
   full: AsarInfo | undefined,
   platforms: Record<string, PlatformInfo> | undefined,
   rollback: RollbackInfo | undefined,
-  platform: NodeJS.Platform
+  platform: NodeJS.Platform,
+  arch: string
 ): ResolvedDownload {
+  if (platform === "darwin") {
+    const platformKey = `darwin-${arch}`
+    const platformInfo = platforms?.[platformKey] ?? platforms?.darwin
+    const fullInfo = platformInfo?.full
+    if (!fullInfo || (arch !== "arm64" && arch !== "x64")) {
+      throw new Error(`服务器未提供 ${platformKey} 的完整更新包`)
+    }
+    if (
+      (fullInfo.arch && fullInfo.arch !== arch && fullInfo.arch !== "universal") ||
+      (!platforms?.[platformKey] && !fullInfo.arch)
+    ) {
+      throw new Error(`${platformKey} 更新包的 arch 必须匹配当前架构`)
+    }
+    // eslint-disable-next-line no-control-regex -- Reject control characters in server filenames.
+    if (!/^[^/\\\x00-\x1f]+\.zip$/.test(fullInfo.file)) {
+      throw new Error(`${platformKey} 完整更新包必须为 ZIP 文件`)
+    }
+    if (
+      !/^[a-fA-F0-9]{64}$/.test(fullInfo.sha256) ||
+      !Number.isSafeInteger(fullInfo.size) ||
+      fullInfo.size <= 0
+    ) {
+      throw new Error(`${platformKey} 更新包必须提供有效的 SHA256 和文件大小`)
+    }
+    if (compareSemver(fullInfo.version ?? targetVersion, targetVersion) !== 0) {
+      throw new Error(`${platformKey} 完整更新包版本必须与目标版本 ${targetVersion} 一致`)
+    }
+    return {
+      version: targetVersion,
+      updateType: "full",
+      downloadFile: fullInfo.file,
+      downloadSha256: fullInfo.sha256.toLowerCase(),
+      downloadSize: fullInfo.size
+    }
+  }
   const updateType = determineUpdateType(currentVersion, targetVersion, topLevelMinVersion)
   const platformInfo = platforms?.[platform]
 
@@ -333,7 +371,8 @@ export function selectChannelTarget(
   currentVersion: string,
   userInfo: UserInfoConfig | null,
   platform: NodeJS.Platform,
-  pendingChain: PendingUpdateChain | null = null
+  pendingChain: PendingUpdateChain | null = null,
+  arch: string = process.arch
 ): UpdateCheckResult | null {
   const decision = evaluateStaging({
     userInfo,
@@ -352,6 +391,7 @@ export function selectChannelTarget(
   // deleting/expiring staging, raising a minVersion above the intermediate,
   // or publishing a mandatory stable update all disable continuation.
   const continuingStagingChain =
+    platform !== "darwin" &&
     !!latest.staging &&
     pendingChain?.channel === "staging" &&
     pendingChain.intermediateVersion === currentVersion &&
@@ -372,7 +412,8 @@ export function selectChannelTarget(
           staging.full,
           staging.platforms,
           staging.rollback,
-          platform
+          platform,
+          arch
         )
         const grayReason = continuingStagingChain ? "pending-chain" : decision.reason
         updaterLog.log(
@@ -417,7 +458,8 @@ export function selectChannelTarget(
     latest.full,
     latest.platforms,
     latest.rollback,
-    platform
+    platform,
+    arch
   )
   updaterLog.log(`[Updater] Stable: v${latest.version} grayReason=${decision.reason}`)
   return {
@@ -440,6 +482,10 @@ function resolvePendingChain(
   latest: LatestJson,
   currentVersion: string
 ): PendingUpdateChain | null {
+  if (process.platform === "darwin") {
+    clearPendingUpdateChain()
+    return null
+  }
   const persisted = readPendingUpdateChain()
   if (persisted) {
     if (compareSemver(currentVersion, persisted.targetVersion) >= 0) {
@@ -485,6 +531,7 @@ export async function checkForUpdate(
   updaterLog.log("[Updater] Check started:", {
     currentVersion: app.getVersion(),
     platform: process.platform,
+    arch: process.arch,
     manifestFile: options.manifestFile ?? DEFAULT_UPDATE_MANIFEST_FILE
   })
   const latest = await fetchLatestJson(baseUrl, options.manifestFile)

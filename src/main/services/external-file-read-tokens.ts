@@ -68,7 +68,7 @@ function isPathInside(parent: string, child: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))
 }
 
-function isProtectedPath(filePath: string): boolean {
+export function isProtectedPath(filePath: string): boolean {
   return SENSITIVE_DENY_PATTERNS.some((pattern) => pattern.test(filePath))
 }
 
@@ -176,7 +176,8 @@ export function issueExternalFileReadGrant(
 export async function resolveExternalFileReadGrant(
   grant: unknown,
   senderId: number,
-  requestedPath: unknown
+  requestedPath: unknown,
+  options?: { requiredScopePrefix?: string }
 ): Promise<{ filePath: string; rootPath: string } | { error: string }> {
   if (!grant || typeof grant !== "string") return { error: "Missing or invalid grant" }
   if (typeof requestedPath !== "string" || !requestedPath || requestedPath.length > 32_768) {
@@ -189,6 +190,9 @@ export async function resolveExternalFileReadGrant(
   if (Date.now() - entry.createdAt > EXTERNAL_FILE_READ_GRANT_TTL_MS) {
     externalFileGrants.delete(grant)
     return { error: "Grant expired" }
+  }
+  if (options?.requiredScopePrefix && !entry.scopeKey.startsWith(options.requiredScopePrefix)) {
+    return { error: "Access denied: grant scope mismatch" }
   }
 
   const candidate = path.isAbsolute(requestedPath)

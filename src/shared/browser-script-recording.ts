@@ -1,5 +1,6 @@
 import type {
   BrowserRecordedAction,
+  BrowserDeviceSize,
   BrowserLocatorMetadata,
   BrowserRecordingSource
 } from "./browser-types"
@@ -50,6 +51,34 @@ export interface ScriptRecordingOptions {
   variableActionIds?: Iterable<string>
   variableActionNames?: Record<string, string>
   source?: BrowserRecordingSource
+  deviceViewport?: BrowserDeviceSize
+}
+
+const BROWSER_DEVICE_VIEWPORT_METADATA_PATTERN =
+  /^\s*\/\/\s*cmb-browser-device-viewport:\s*(\d+)x(\d+)\s*$/imu
+
+export function extractScriptRecordingDeviceViewport(
+  script: string
+): BrowserDeviceSize | undefined {
+  const match = BROWSER_DEVICE_VIEWPORT_METADATA_PATTERN.exec(script)
+  const [width, height] = match?.slice(1).map(Number) ?? []
+  return Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
+    ? { width: Math.round(width), height: Math.round(height) }
+    : undefined
+}
+
+export function withScriptRecordingDeviceViewport(
+  script: string,
+  viewport: BrowserDeviceSize
+): string {
+  const metadata = `// cmb-browser-device-viewport: ${Math.round(viewport.width)}x${Math.round(viewport.height)}`
+  if (BROWSER_DEVICE_VIEWPORT_METADATA_PATTERN.test(script)) {
+    return script.replace(BROWSER_DEVICE_VIEWPORT_METADATA_PATTERN, metadata)
+  }
+  const importEnd = script.indexOf("\n")
+  return importEnd >= 0
+    ? `${script.slice(0, importEnd + 1)}${metadata}\n${script.slice(importEnd + 1)}`
+    : `${metadata}\n${script}`
 }
 
 interface VariableDescriptor {
@@ -1462,7 +1491,11 @@ export function generateScriptRecording(
       : "  // No supported Playwright browser actions were recorded."
   const testName = source === "script" ? "recorded script flow" : "legacy recorded flow"
 
-  return `import { test } from "@playwright/test";
+  const deviceViewportMetadata = options.deviceViewport
+    ? `\n// cmb-browser-device-viewport: ${Math.round(options.deviceViewport.width)}x${Math.round(options.deviceViewport.height)}`
+    : ""
+
+  return `import { test } from "@playwright/test";${deviceViewportMetadata}
 
 ${variableDeclarations ? `${variableDeclarations}\n` : ""}
 

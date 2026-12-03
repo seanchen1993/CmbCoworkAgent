@@ -10,6 +10,7 @@ vi.mock("../../../src/main/storage", () => storageMocks)
 
 import {
   autoRegisterPlaywrightMcpConnector,
+  resolveBundledPlaywrightMcpCliPath,
   syncPlaywrightMcpConnectorForBrowserCdpConfig
 } from "../../../src/main/browser/cdp/browser-playwright-mcp-connector"
 import {
@@ -18,6 +19,13 @@ import {
   configureBrowserCdpEndpoint,
   getCurrentBrowserCdpPort
 } from "../../../src/main/browser/cdp/browser-cdp"
+
+function bundledMcpArgs(port: number | null): string[] {
+  return [
+    resolveBundledPlaywrightMcpCliPath(),
+    ...(port === null ? [] : [`--cdp-endpoint=http://127.0.0.1:${port}`])
+  ]
+}
 
 describe("browser CDP configuration", () => {
   beforeEach(() => {
@@ -72,7 +80,8 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
         command: "npx",
         args: [
           "-y",
-          "@playwright/mcp@latest",
+          "--prefer-offline",
+          "@playwright/mcp@0.0.82",
           "--cdp-endpoint=http://127.0.0.1:55001"
         ],
         createdAt: "2026-07-27T00:00:00.000Z",
@@ -86,9 +95,9 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
       id: "connector-1",
       name: "In-app-browser",
       kind: "stdio",
-      command: "npx",
-      args: ["-y", "@playwright/mcp@latest", "--cdp-endpoint=http://127.0.0.1:9222"],
-      env: undefined,
+      command: process.execPath,
+      args: bundledMcpArgs(9222),
+      env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: true,
       lazyLoad: false
     })
@@ -103,7 +112,12 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
         enabled: true,
         lazyLoad: true,
         command: "npx",
-        args: ["-y", "@playwright/mcp@latest", "--cdp-endpoint=http://127.0.0.1:9222"],
+        args: [
+          "-y",
+          "--prefer-offline",
+          "@playwright/mcp@0.0.82",
+          "--cdp-endpoint=http://127.0.0.1:9222"
+        ],
         createdAt: "2026-07-27T00:00:00.000Z",
         updatedAt: "2026-07-27T00:00:00.000Z"
       }
@@ -115,9 +129,9 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
       id: "connector-1",
       name: "In-app-browser",
       kind: "stdio",
-      command: "npx",
-      args: ["-y", "@playwright/mcp@latest", "--cdp-endpoint=http://127.0.0.1:9222"],
-      env: undefined,
+      command: process.execPath,
+      args: bundledMcpArgs(9222),
+      env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: true,
       lazyLoad: false
     })
@@ -134,7 +148,8 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
         command: "npx",
         args: [
           "-y",
-          "@playwright/mcp@latest",
+          "--prefer-offline",
+          "@playwright/mcp@0.0.82",
           "--cdp-endpoint=http://127.0.0.1:55001"
         ],
         createdAt: "2026-07-27T00:00:00.000Z",
@@ -148,13 +163,9 @@ describe("autoRegisterPlaywrightMcpConnector", () => {
       id: "connector-1",
       name: "In-app-browser",
       kind: "stdio",
-      command: "npx",
-      args: [
-        "-y",
-        "@playwright/mcp@latest",
-        "--cdp-endpoint=http://127.0.0.1:55001"
-      ],
-      env: undefined,
+      command: process.execPath,
+      args: bundledMcpArgs(55001),
+      env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: false,
       lazyLoad: false
     })
@@ -183,7 +194,8 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
         command: "npx",
         args: [
           "-y",
-          "@playwright/mcp@latest",
+          "--prefer-offline",
+          "@playwright/mcp@0.0.82",
           `--cdp-endpoint=http://127.0.0.1:${runtimePort}`
         ],
         createdAt: "2026-07-27T00:00:00.000Z",
@@ -200,13 +212,9 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
       id: "connector-1",
       name: "In-app-browser",
       kind: "stdio",
-      command: "npx",
-      args: [
-        "-y",
-        "@playwright/mcp@latest",
-        `--cdp-endpoint=http://127.0.0.1:${runtimePort}`
-      ],
-      env: undefined,
+      command: process.execPath,
+      args: bundledMcpArgs(runtimePort),
+      env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: true,
       lazyLoad: false
     })
@@ -228,7 +236,8 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
         command: "npx",
         args: [
           "-y",
-          "@playwright/mcp@latest",
+          "--prefer-offline",
+          "@playwright/mcp@0.0.82",
           `--cdp-endpoint=http://127.0.0.1:${runtimePort}`
         ],
         createdAt: "2026-07-27T00:00:00.000Z",
@@ -245,13 +254,9 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
       id: "connector-1",
       name: "In-app-browser",
       kind: "stdio",
-      command: "npx",
-      args: [
-        "-y",
-        "@playwright/mcp@latest",
-        `--cdp-endpoint=http://127.0.0.1:${runtimePort}`
-      ],
-      env: undefined,
+      command: process.execPath,
+      args: bundledMcpArgs(runtimePort),
+      env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: true,
       lazyLoad: false
     })
@@ -273,7 +278,8 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
         command: "npx",
         args: [
           "-y",
-          "@playwright/mcp@latest",
+          "--prefer-offline",
+          "@playwright/mcp@0.0.82",
           `--cdp-endpoint=http://127.0.0.1:${runtimePort}`
         ],
         createdAt: "2026-07-27T00:00:00.000Z",
@@ -290,13 +296,9 @@ describe("syncPlaywrightMcpConnectorForBrowserCdpConfig", () => {
       id: "connector-1",
       name: "In-app-browser",
       kind: "stdio",
-      command: "npx",
-      args: [
-        "-y",
-        "@playwright/mcp@latest",
-        `--cdp-endpoint=http://127.0.0.1:${runtimePort}`
-      ],
-      env: undefined,
+      command: process.execPath,
+      args: bundledMcpArgs(runtimePort),
+      env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: false,
       lazyLoad: false
     })

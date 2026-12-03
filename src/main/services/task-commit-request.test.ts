@@ -24,10 +24,15 @@ const fixture = vi.hoisted(() => ({ db: "", record: vi.fn() }))
 vi.mock("../storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../storage")>()),
   getDbPath: () => fixture.db,
+  getOpenworkDir: () => path.dirname(fixture.db),
   getMemorySessionOptInMigrationState: () => ({ migrated: true }),
   markMemorySessionOptInMigrated: vi.fn()
 }))
 vi.mock("../ipc/models", () => ({ recordPublishedTaskCommit: fixture.record }))
+vi.mock("../harness-board/service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../harness-board/service")>()),
+  readActiveTaskCommitProjectDirectories: async () => new Map([["p", path.dirname(fixture.db)]])
+}))
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
@@ -47,7 +52,7 @@ function initializeGitRepository(cwd: string): void {
   git(cwd, "config", "core.hooksPath", ".git/hooks")
 }
 
-it("commits only the bound external checkout and replays the same tool-call receipt", async () => {
+it("commits only the local conversation's bound external checkout and replays its tool-call receipt", async () => {
   const parent = realpathSync.native(mkdtempSync(path.join(tmpdir(), "task-commit-flow-")))
   const workspace = path.join(parent, "session")
   const repo = path.join(parent, "billing")
@@ -64,7 +69,7 @@ it("commits only the bound external checkout and replays the same tool-call rece
     await initializeDatabase()
     const threadId = "fixture-task"
     createThread(threadId, { workspacePath: workspace })
-    const { identity } = beginTaskCommitBindingEdit(threadId)
+    const { identity } = await beginTaskCommitBindingEdit(threadId)
     await authorizeTaskCommitBinding(identity, "CARD-1", [repo], false)
     const binding = (await readTaskCommitBinding(threadId))!
     expect(binding).not.toBeNull()
@@ -157,7 +162,7 @@ it("commits only the bound external checkout and replays the same tool-call rece
     ).toBeNull()
     const old = binding.version
     await withTaskCommitCall(threadId, "in-flight-edit", async () => {
-      const editor = beginTaskCommitBindingEdit(threadId)
+      const editor = await beginTaskCommitBindingEdit(threadId)
       const next = await authorizeTaskCommitBinding(editor.identity, "CARD-2", [repo], false)
       expect(taskCommitCall.getStore()?.binding?.version).toBe(old)
       await withTaskCommitCall(threadId, "next-edit", async () => {
@@ -218,6 +223,7 @@ it.skipIf(process.env.CMB_TASK_COMMIT_PERF !== "1")(
     const rounds = 3
     fixture.db = path.join(parent, "threads.sqlite")
     try {
+      writeFileSync(path.join(parent, "harness-board-projects.json"), "{}")
       mkdirSync(workspace)
       mkdirSync(repo)
       initializeGitRepository(repo)
@@ -249,9 +255,12 @@ it.skipIf(process.env.CMB_TASK_COMMIT_PERF !== "1")(
           const id = `case-${count}-${round}`
           const callId = `commit-${id}`
           const parentSha = git(repo, "rev-parse", "HEAD")
-          createThread(id, { workspacePath: workspace })
+          createThread(id, {
+            workspacePath: workspace,
+            harnessFeature: { projectId: "p", slug: "f" }
+          })
           const start = performance.now()
-          const editor = beginTaskCommitBindingEdit(id)
+          const editor = await beginTaskCommitBindingEdit(id)
           const binding = await authorizeTaskCommitBinding(editor.identity, "CARD-1", [repo], false)
           const authorized = performance.now()
           for (const file of files) {

@@ -1,4 +1,5 @@
 import {
+  normalizeTaskCardItem,
   normalizeTaskCardsPayload,
   preferredTextMatchesTaskKey
 } from "../src/shared/task-card-types.ts"
@@ -20,6 +21,9 @@ function testNormalizeSuccess(): void {
           {
             taskKey: "M10000749-9",
             taskName: "功能-关联特性",
+            taskAssigneeName: " 陈晨 ",
+            taskAssigneeLighted: false,
+            taskTypeName: "特性功能",
             boardName: "当前迭代板",
             taskGroupName: "泳道 A",
             columnFullName: "投产-投产-doing",
@@ -42,6 +46,12 @@ function testNormalizeSuccess(): void {
   assert(result.cards.length === 1, `expected 1 valid card, got ${result.cards.length}`)
   assert(result.cards[0].taskKey === "M10000749-9", "taskKey should be preserved")
   assert(result.cards[0].taskName === "功能-关联特性", "taskName should be preserved")
+  const card = result.cards[0]
+  assert(card.taskAssigneeName === "陈晨", "assignee name should be trimmed")
+  assert(card.taskAssigneeLighted === false, "unlighted assignee should be preserved")
+  assert(card.archived === false, "unarchived status should be preserved")
+  assert(card.taskTypeName === "特性功能", "task type should be preserved")
+  assert(card.columnFullName === "投产-投产-doing", "full column name should be preserved")
   assert(result.cards[0].tags?.length === 1, "empty tags should be filtered")
 }
 
@@ -95,6 +105,10 @@ function testPreferredTextMatchesTaskKey(): void {
 
 function main(): void {
   testNormalizeSuccess()
+  const legacy = normalizeTaskCardItem({ taskKey: "OLD-01" })
+  assert(legacy && legacy.taskAssigneeLighted === undefined, "missing light status stays unknown")
+  const lighted = normalizeTaskCardItem({ taskKey: "NEW-01", taskAssigneeLighted: true })
+  assert(lighted?.taskAssigneeLighted === true, "lighted status should be preserved")
   testNormalizeFailureCode()
   testNormalizeMissingBody()
   testNormalizeMalformedPayload()

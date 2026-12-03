@@ -1123,6 +1123,7 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
   return {
     id: item.id,
     text: item.text,
+    contextLabel: item.contextLabel === "requirement-workbench" ? item.contextLabel : undefined,
     ...(isBotMessageReply(item.botReplyTo) ? { botReplyTo: item.botReplyTo } : {}),
     // Legacy queued request identity is retained only for exact receipt reconciliation.
     // The composer no longer creates or edits private mention bindings.
@@ -8900,6 +8901,26 @@ export function useThreadStream(threadId: string): StreamData {
   )
 
   const getSnapshot = useCallback(() => context.getStreamData(threadId), [context, threadId])
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+/**
+ * Subscribe only to a thread's loading flag. Stream snapshots change for every
+ * token and partial tool argument, so consumers that only need loading state
+ * must not subscribe to the complete StreamData object.
+ */
+export function useThreadStreamLoading(threadId: string): boolean {
+  const context = useThreadContext()
+
+  const subscribe = useCallback(
+    (callback: () => void) => context.subscribeToStream(threadId, callback),
+    [context, threadId]
+  )
+  const getSnapshot = useCallback(
+    () => context.getStreamData(threadId).isLoading,
+    [context, threadId]
+  )
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

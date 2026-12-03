@@ -149,6 +149,15 @@ describe("workspace worktree concurrency contract", () => {
     expect(watcherSettled).toBeGreaterThanOrEqual(0)
     expect(publication).toBeGreaterThan(watcherSettled)
     expect(response).toBeGreaterThan(publication)
+    if (channel === "workspace:select") {
+      const threadBranchEnd = source.indexOf("} else {", watcherSettled)
+      const threadPostWatcher = source.slice(watcherSettled + "await watcherStart".length, threadBranchEnd)
+      expect(threadBranchEnd).toBeGreaterThan(watcherSettled)
+      expect(threadPostWatcher).not.toContain("await ")
+      expect(source.indexOf("recordDurableRendererApprovedDirectory(")).toBeLessThan(
+        source.indexOf("workflowRunManager.withThreadTransitionLease(")
+      )
+    }
   })
 
   it("publishes create from durable metadata after watcher and guards orphan rollback", () => {

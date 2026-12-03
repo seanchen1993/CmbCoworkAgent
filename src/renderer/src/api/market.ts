@@ -709,7 +709,7 @@ export const marketApi = {
     downloadToLocal = false,
     _isFeatured = false,
     item?: MarketItem,
-    options?: { signal?: AbortSignal; maxBytes?: number }
+    options?: { signal?: AbortSignal; maxBytes?: number; allowNestedNameDuplicates?: boolean }
   ): Promise<DownloadResponse> {
     void _isFeatured
     if (downloadToLocal && ["skill", "orgSkill", "plugin"].includes(type)) {
@@ -743,6 +743,7 @@ export const marketApi = {
         const arrayBuffer = await getBuffer()
         if (typeof window.api?.skills?.upload === "function") {
           const uploadResult = await window.api.skills.upload(arrayBuffer, filename, {
+            ...options,
             origin: "market",
             ...(type === "skill" ? { marketplace: { name, id: item?.id } } : {})
           })

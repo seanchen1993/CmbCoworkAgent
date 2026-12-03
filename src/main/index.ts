@@ -17,7 +17,7 @@ import {
   Menu,
   nativeImage,
   powerSaveBlocker,
-  shell,
+  protocol,
   type IpcMainEvent,
   type IpcMainInvokeEvent
 } from "electron"
@@ -357,9 +357,15 @@ import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client
 import { closeFileAttachmentParserWorker } from "./file-attachment-parser/client"
 import {
   closeWorkspaceFilePreviewProtocol,
-  registerWorkspaceFilePreviewProtocol,
-  registerWorkspaceFilePreviewScheme
+  registerWorkspaceFilePreviewProtocol
 } from "./workspace-file-preview/media-protocol"
+import {
+  closeDesignAssetProtocol,
+  designAssetRegistry,
+  registerDesignAssetProtocol
+} from "./services/design/asset-protocol"
+import { WORKSPACE_FILE_PREVIEW_SCHEME } from "./workspace-file-preview/media-registry"
+import { DESIGN_ASSET_SCHEME } from "../shared/design-package"
 import { registerSkillsHandlers } from "./ipc/skills"
 import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
@@ -382,6 +388,8 @@ import { registerTerminalHandlers, disposeAllTerminals } from "./ipc/terminal"
 import { registerCodeExecToolsHandlers } from "./ipc/code-exec-tools"
 import { registerRoutingHandlers } from "./ipc/routing"
 import { registerDashboardHandlers } from "./ipc/dashboard"
+import { registerDesignHandlers } from "./ipc/design"
+import { registerRequirementHandlers } from "./ipc/requirements"
 import { closeDashboardEsWorker } from "./services/dashboard-es-client"
 import { registerAdoptionTraceHandlers } from "./ipc/adoption-trace"
 import { registerFeatureGateHandlers } from "./ipc/feature-gates"
@@ -469,7 +477,7 @@ import { makeBroadcastHookResultCallback } from "./hooks/result-callback"
 import { fireSessionEndAll, hasActiveSessions } from "./hooks/session-lifecycle"
 import { hasRunningSideHooks, waitForSideHooksOnQuit } from "./side-thread-registry"
 import { registerUpdaterHandlers, startUpdateChecker, stopUpdateChecker } from "./updater"
-import { startBuiltinModelCatalogRefresh, stopBuiltinModelCatalogRefresh } from "./models/registry"
+import { startBuiltinModelAvailabilityRefresh, stopBuiltinModelAvailabilityRefresh } from "./models/registry"
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
   getGitChangeNoticeEnabled,
@@ -505,7 +513,12 @@ import {
 
 // Custom schemes must be declared before app readiness. The handler itself is
 // installed after readiness, together with the IPC endpoints below.
-registerWorkspaceFilePreviewScheme()
+protocol.registerSchemesAsPrivileged(
+  [WORKSPACE_FILE_PREVIEW_SCHEME, DESIGN_ASSET_SCHEME].map((scheme) => ({
+    scheme,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+  }))
+)
 
 let loginWindow: BrowserWindow | null = null
 let browserService: ReturnType<typeof registerBuiltinBrowserIpc> | null = null
@@ -754,7 +767,7 @@ function createWindow(): void {
       sandbox: false
     },
     ...(devWindowIcon ? { icon: devWindowIcon } : {}),
-    autoHideMenuBar: ![".166", ".147", ".216", ".215", ".225", "201.99"].some((ip) =>
+    autoHideMenuBar: ![".166", ".147", ".216", ".215", ".225", "201.99", ".163"].some((ip) =>
       getLocalIP().includes(ip)
     ) // 自动隐藏菜单栏
   })
@@ -781,10 +794,8 @@ function createWindow(): void {
     console.info("[Main] BrowserWindow recovered responsiveness")
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
-    return { action: "deny" }
-  })
+  // The main renderer opens external links explicitly. A popup has no reliable sender frame.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
 
   // CSP blocks subresources, but does not block a scripted iframe's own location changes.
   // Only the trusted app frame may initiate a new embedded document. The built-in browser
@@ -792,10 +803,28 @@ function createWindow(): void {
   const previewWebContents = mainWindow.webContents
   trackChatDocumentNavigation(previewWebContents)
   previewWebContents.on("will-frame-navigate", (event) => {
-    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) event.preventDefault()
+    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) {
+      event.preventDefault()
+      return
+    }
+    if (
+      event.url.startsWith(`${DESIGN_ASSET_SCHEME}://`) &&
+      !designAssetRegistry.isAuthorizedEntryNavigation(event.url, previewWebContents.id)
+    ) {
+      event.preventDefault()
+    }
   })
   previewWebContents.on("will-redirect", (event) => {
-    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) event.preventDefault()
+    if (shouldBlockEmbeddedNavigation(event, previewWebContents.mainFrame)) {
+      event.preventDefault()
+      return
+    }
+    if (
+      event.url.startsWith(`${DESIGN_ASSET_SCHEME}://`) &&
+      !designAssetRegistry.isAuthorizedEntryNavigation(event.url, previewWebContents.id)
+    ) {
+      event.preventDefault()
+    }
   })
 
   // Every new top-level document must opt in again from its trusted main frame.
@@ -1214,6 +1243,7 @@ if (browserNativeMessagingHostLaunch) {
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow)
     registerWorkspaceFilePreviewProtocol()
+    registerDesignAssetProtocol()
     registerSkillsHandlers(ipcMain)
     registerMcpHandlers(ipcMain)
     registerScheduledTaskHandlers(ipcMain)
@@ -1232,6 +1262,8 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain)
+    registerDesignHandlers()
+    registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
     registerNotificationHandlers(ipcMain)
@@ -1634,7 +1666,7 @@ if (browserNativeMessagingHostLaunch) {
     // Expose result to renderer — renderer polls this on mount to show update toast
     ipcMain.handle("update:get-startup-result", () => selfCheckResult)
 
-    const initialModelCatalogLoad = startBuiltinModelCatalogRefresh()
+    startBuiltinModelAvailabilityRefresh()
     createWindow()
     mainWindowStartupReady = true
     if (harnessConfigAvailable) {
@@ -1682,11 +1714,6 @@ if (browserNativeMessagingHostLaunch) {
         applyMacDockIcon()
       }
     })
-    // Background services can execute immediately on startup. Wait for the
-    // initial catalog request so due work never runs against a temporary
-    // fallback merely because the remote manifest was still loading.
-    await initialModelCatalogLoad
-
     // Start scheduled task scheduler and heartbeat service
     await builtinRobotManager.start(app.getVersion())
     startScheduler(harnessConfigAvailable ? (now) => managedRunScheduler.tick(now) : undefined)
@@ -1827,7 +1854,7 @@ if (browserNativeMessagingHostLaunch) {
     stopChatProjectReporter()
     stopRegisteredGitHookEventSync()
     stopKnowledgeBaseManager()
-    stopBuiltinModelCatalogRefresh()
+    stopBuiltinModelAvailabilityRefresh()
     stopUpdateChecker()
     const cleanup = Promise.all([
       shutdownAdoptionTrackerAfterWrites().catch((err) =>
@@ -1902,9 +1929,10 @@ if (browserNativeMessagingHostLaunch) {
         console.warn("[Main] flushTraceWriteQueue error:", err)
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
+      Promise.resolve().then(() => closeDesignAssetProtocol()),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
-    ]).finally(() => {
-      disposeBuiltinBrowserAfterAppCleanup()
+    ]).finally(async () => {
+      await disposeBuiltinBrowserAfterAppCleanup()
     })
 
     const CLEANUP_TIMEOUT_MS = 10_000

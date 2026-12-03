@@ -1,4 +1,16 @@
-import { appendFile, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -169,5 +181,142 @@ describe("stable file handle", () => {
     } finally {
       await opened.handle.close()
     }
+  })
+
+  it("pins directory and subpath identities across open and bounded reads", async () => {
+    const base = await tempDirectory("cmb-stable-pinned-")
+    const dir = path.join(base, "work")
+    const reqs = path.join(dir, "requirements")
+    await mkdir(reqs, { recursive: true })
+    const target = path.join(reqs, "proto.html")
+    await writeFile(target, "<h1>pinned</h1>")
+    const realDir = await realpath(dir)
+    const dirStat = await stat(realDir, { bigint: true })
+
+    const opened = await openStableFileHandle(path.join(realDir, "requirements"), target, {
+      pinnedDirectory: {
+        path: realDir,
+        device: dirStat.dev,
+        inode: dirStat.ino,
+        subpath: "requirements"
+      }
+    })
+    try {
+      const buf = await readStableFileHandleBounded(opened, 1024)
+      expect(buf.toString("utf8")).toBe("<h1>pinned</h1>")
+
+      // Swapping the pinned directory while the handle is active fails assertPathIdentity.
+      const movedDir = path.join(base, "work-moved")
+      const decoyDir = path.join(base, "work-decoy")
+      await mkdir(path.join(decoyDir, "requirements"), { recursive: true })
+      await writeFile(path.join(decoyDir, "requirements", "proto.html"), "<h1>decoy</h1>")
+      await rename(realDir, movedDir)
+      await rename(decoyDir, realDir)
+      await expect(readStableFileHandleBounded(opened, 1024)).rejects.toMatchObject({
+        failure: "changed"
+      })
+    } finally {
+      await opened.close()
+    }
+
+    // Wrong inode fails at open time.
+    await expect(
+      openStableFileHandle(realDir, path.join(realDir, "requirements", "proto.html"), {
+        pinnedDirectory: {
+          path: realDir,
+          device: dirStat.dev,
+          inode: dirStat.ino + 999999n
+        }
+      })
+    ).rejects.toThrow("Access denied:")
+
+    // Symlinked subpath or leaf symlink is rejected.
+    const symlinkBase = await tempDirectory("cmb-stable-sym-")
+    const realRoot = await realpath(symlinkBase)
+    const anchor = path.join(realRoot, "anchor")
+    const outside = path.join(realRoot, "outside")
+    await mkdir(anchor, { recursive: true })
+    await mkdir(outside, { recursive: true })
+    await writeFile(path.join(outside, "ext.html"), "ext")
+    await symlink(outside, path.join(anchor, "requirements"))
+    const anchorStat = await stat(anchor, { bigint: true })
+    await expect(
+      openStableFileHandle(path.join(anchor, "requirements"), path.join(anchor, "requirements", "ext.html"), {
+        pinnedDirectory: {
+          path: anchor,
+          device: anchorStat.dev,
+          inode: anchorStat.ino,
+          subpath: "requirements"
+        }
+      })
+    ).rejects.toThrow("Access denied:")
+
+    await writeFile(path.join(outside, "leaf-target.html"), "target")
+    const leafLink = path.join(anchor, "leaf.html")
+    await symlink(path.join(outside, "leaf-target.html"), leafLink)
+    await expect(
+      openStableFileHandle(anchor, leafLink, {
+        pinnedDirectory: {
+          path: anchor,
+          device: anchorStat.dev,
+          inode: anchorStat.ino
+        },
+        rejectLeafSymlink: true
+      })
+    ).rejects.toThrow("Access denied:")
+
+    // Nested subdirectory read succeeds, and swapping an intermediate directory to a symlink fails.
+    const nestedBase = await tempDirectory("cmb-stable-nested-")
+    const nestedReal = await realpath(nestedBase)
+    const nestedRoot = path.join(nestedReal, "work")
+    const nestedLeafDir = path.join(nestedRoot, "requirements", "nested", "a", "b")
+    const nestedOutside = path.join(nestedReal, "outside-nested")
+    await mkdir(nestedLeafDir, { recursive: true })
+    await mkdir(path.join(nestedOutside, "b"), { recursive: true })
+    const nestedTarget = path.join(nestedLeafDir, "proto.html")
+    await writeFile(nestedTarget, "<h1>nested</h1>")
+    await writeFile(path.join(nestedOutside, "b", "proto.html"), "<h1>swapped</h1>")
+    const nestedRootStat = await stat(nestedRoot, { bigint: true })
+
+    const nestedOpened = await openStableFileHandle(
+      path.join(nestedRoot, "requirements"),
+      nestedTarget,
+      {
+        pinnedDirectory: {
+          path: nestedRoot,
+          device: nestedRootStat.dev,
+          inode: nestedRootStat.ino,
+          subpath: "requirements"
+        }
+      }
+    )
+    try {
+      const nestedBuf = await readStableFileHandleBounded(nestedOpened, 1024)
+      expect(nestedBuf.toString("utf8")).toBe("<h1>nested</h1>")
+
+      const nestedDirA = path.join(nestedRoot, "requirements", "nested", "a")
+      await rm(nestedDirA, { recursive: true, force: true })
+      await symlink(nestedOutside, nestedDirA)
+      await expect(readStableFileHandleBounded(nestedOpened, 1024)).rejects.toMatchObject({
+        failure: "changed"
+      })
+    } finally {
+      await nestedOpened.close()
+    }
+
+    await expect(
+      openStableFileHandle(
+        path.join(nestedRoot, "requirements"),
+        path.join(nestedRoot, "requirements", "nested", "a", "b", "proto.html"),
+        {
+          pinnedDirectory: {
+            path: nestedRoot,
+            device: nestedRootStat.dev,
+            inode: nestedRootStat.ino,
+            subpath: "requirements"
+          }
+        }
+      )
+    ).rejects.toThrow("Access denied:")
   })
 })

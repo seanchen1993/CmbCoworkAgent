@@ -366,6 +366,8 @@ export interface Message {
   end_at?: Date
   goal_id?: string | null
   active_window_id?: string | null
+  /** Optional visual context label for auto-generated requirement turns. */
+  contextLabel?: "requirement-workbench"
 }
 
 /**
@@ -392,6 +394,7 @@ export interface QueuedMessage {
   chatImages?: import("../../shared/file-attachment").SubmittedChatImage[]
   id: string
   text: string
+  contextLabel?: "requirement-workbench"
   /** Bot-only durable reference; ordinary thread composition does not use it. */
   botReplyTo?: import("../../shared/bots/contracts").BotMessageReply
   /** Legacy queued Bot request identity; new composer drafts do not create this field. */

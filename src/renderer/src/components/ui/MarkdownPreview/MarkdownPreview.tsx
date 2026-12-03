@@ -1,5 +1,5 @@
 import { memo, useState, useCallback, useEffect, useMemo, type ComponentPropsWithoutRef } from "react"
-import ReactMarkdown, { type Components, type ExtraProps } from "react-markdown"
+import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps } from "react-markdown"
 import type { Root, RootContent } from "mdast"
 import remarkGfm from "remark-gfm"
 import remarkBreaks from "remark-breaks"
@@ -11,6 +11,8 @@ import { remarkBotAutolinks } from "@/lib/bot-autolink-remark"
 const REMARK_PLUGINS = [remarkGfm, remarkBreaks]
 const BOT_DELIVERY_REMARK_PLUGINS = [...REMARK_PLUGINS, () => remarkBotAutolinks({ originInProseOnly: true })]
 const REHYPE_PLUGINS = [rehypeHighlight]
+const ALLOW_BLOB_URL_TRANSFORM = (url: string): string =>
+  url.startsWith("blob:") ? url : defaultUrlTransform(url)
 
 // Toolbar and layout updates can rerender the viewer without changing its Markdown.
 const MarkdownBody = memo(ReactMarkdown)
@@ -31,6 +33,12 @@ interface MarkdownPreviewProps {
    * 未提供时本地相对路径图片按原样渲染（一般会裂图）。
    */
   readBinaryFile?: (resolvedPath: string) => Promise<string | null>
+  /** 读取本地 HTML 文件内容，用于在 Markdown 预览中以内嵌沙箱渲染。 */
+  readHtmlFile?: (resolvedPath: string) => Promise<string | null>
+  /** 打开 Markdown 中指向本地文件的相对链接。 */
+  onOpenLocalFile?: (resolvedPath: string) => void
+  /** 允许调用方生成的内存 Blob URL；默认仍使用 react-markdown 的安全协议白名单。 */
+  allowBlobUrls?: boolean
 }
 
 /**
@@ -222,6 +230,64 @@ function MarkdownImage({
   return <img src={directUrl ?? loadedUrl ?? src ?? ""} alt={alt ?? ""} {...props} />
 }
 
+function MarkdownHtml({
+  path,
+  label,
+  readHtmlFile
+}: {
+  path: string
+  label: React.ReactNode
+  readHtmlFile: (resolvedPath: string) => Promise<string | null>
+}): React.JSX.Element {
+  const [loaded, setLoaded] = useState<{
+    path: string
+    html: string | null
+    failed: boolean
+  } | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    void readHtmlFile(path)
+      .then((content) => {
+        if (cancelled) return
+        setLoaded({ path, html: content, failed: content === null })
+      })
+      .catch(() => {
+        if (!cancelled) setLoaded({ path, html: null, failed: true })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [path, readHtmlFile])
+
+  const current = loaded?.path === path ? loaded : null
+
+  return (
+    <span className="my-4 block overflow-hidden rounded-lg border border-border bg-white not-prose">
+      <span className="block border-b border-border bg-muted/40 px-3 py-2 text-xs font-medium text-foreground">
+        {label}
+      </span>
+      {current?.failed ? (
+        <span className="flex h-32 items-center justify-center text-sm text-destructive">
+          HTML 加载失败
+        </span>
+      ) : !current ? (
+        <span className="flex h-32 items-center justify-center text-sm text-muted-foreground">
+          正在加载 HTML
+        </span>
+      ) : (
+        <iframe
+          title={typeof label === "string" ? label : "HTML 预览"}
+          srcDoc={current.html ?? ""}
+          sandbox=""
+          loading="lazy"
+          className="block h-[360px] w-full border-0 bg-white"
+        />
+      )}
+    </span>
+  )
+}
+
 export function MarkdownPreview({
   content,
   path,
@@ -231,9 +297,12 @@ export function MarkdownPreview({
   defaultExpanded = true,
   whiteBackground = false,
   viewMode,
+  readBinaryFile,
+  readHtmlFile,
+  onOpenLocalFile,
   botDelivery = false,
   nativeWorkspacePaths = false,
-  readBinaryFile
+  allowBlobUrls = false
 }: MarkdownPreviewProps) {
   const [copySuccess, setCopySuccess] = useState(false)
   const [isExpanded, setIsExpanded] = useState(defaultExpanded)
@@ -255,6 +324,32 @@ export function MarkdownPreview({
   const markdownComponents = useMemo<Components>(
     () => ({
       ...(botDelivery ? BOT_DELIVERY_MARKDOWN_COMPONENTS : MARKDOWN_COMPONENTS),
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      a({ node: _node, href, children, ...props }) {
+        if (isExternalHref(href)) {
+          return (
+            <MarkdownLink href={href} openInBrowser={botDelivery} {...props}>
+              {children}
+            </MarkdownLink>
+          )
+        }
+        const resolvedPath = href && path ? resolveMarkdownImagePath(path, href, nativeImagePaths) : null
+        if (resolvedPath && /\.html?$/i.test(stripQueryAndHash(resolvedPath)) && readHtmlFile) {
+          return <MarkdownHtml path={resolvedPath} label={children} readHtmlFile={readHtmlFile} />
+        }
+        if (resolvedPath && onOpenLocalFile) {
+          return (
+            <button
+              type="button"
+              className="cursor-pointer border-0 bg-transparent p-0 text-primary underline underline-offset-2 hover:text-primary/80"
+              onClick={() => onOpenLocalFile(resolvedPath)}
+            >
+              {children}
+            </button>
+          )
+        }
+        return <span {...props}>{children}</span>
+      },
       // `node` is destructured out so it isn't spread onto the DOM element.
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       img({ node: _node, src, alt, ...props }) {
@@ -270,7 +365,7 @@ export function MarkdownPreview({
         )
       }
     }),
-    [botDelivery, path, nativeImagePaths, readBinaryFile]
+    [botDelivery, nativeImagePaths, onOpenLocalFile, path, readBinaryFile, readHtmlFile]
   )
 
   const toggleExpanded = useCallback(() => {
@@ -359,7 +454,9 @@ export function MarkdownPreview({
               Markdown{currentViewMode === "preview" ? "预览" : "源码"}
             </span>
             {path && (
-              <span className="font-mono text-xs text-muted-foreground">{path.split(/[/\\]/).pop()}</span>
+              <span className="font-mono text-xs text-muted-foreground">
+                {path.split(/[/\\]/).pop()}
+              </span>
             )}
           </div>
           <div className="flex items-center gap-1">
@@ -409,6 +506,7 @@ export function MarkdownPreview({
                 components={markdownComponents}
                 rehypePlugins={REHYPE_PLUGINS}
                 remarkPlugins={remarkPlugins}
+                urlTransform={allowBlobUrls ? ALLOW_BLOB_URL_TRANSFORM : defaultUrlTransform}
               >
                 {content ?? ""}
               </MarkdownBody>

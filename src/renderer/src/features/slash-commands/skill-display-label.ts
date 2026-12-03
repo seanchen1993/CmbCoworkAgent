@@ -3,6 +3,15 @@
 import type { SkillMetadata } from "../../types"
 import { normalizeSkillId } from "../../lib/skill-ids"
 
+const REQUIREMENT_WORKBENCH_SKILL_NAME = "requirement-workbench"
+const REQUIREMENT_WORKBENCH_DISPLAY_NAME = "需求工作台"
+
+export function getSkillDisplayLabel(skillName: string): string {
+  return normalizeSkillId(skillName) === normalizeSkillId(REQUIREMENT_WORKBENCH_SKILL_NAME)
+    ? REQUIREMENT_WORKBENCH_DISPLAY_NAME
+    : skillName
+}
+
 /**
  * Compact label for the right-aligned source badge in the slash popover.
  * Prefers a recognisable plugin identity when present, otherwise falls back

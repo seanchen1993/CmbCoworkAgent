@@ -2048,9 +2048,9 @@ function testRetryReusesStableMessageId(): void {
   // appendMessage upserts by id (verified in thread-context.spec-adjacent code),
   // so reusing queued.id makes a retry replace the same bubble instead of
   // duplicating it.
-  assertIncludes(
+  assertMatches(
     chat,
-    "appendVisibleUserMessageWithTime(displayContent, { id: queued.id })",
+    /appendVisibleUserMessageWithTime\(\s*displayContent,\s*\{\s*id:\s*queued\.id\b/,
     "queued-send reuses queued.id for the optimistic bubble across retries"
   )
 }

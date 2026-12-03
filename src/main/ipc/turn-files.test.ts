@@ -1097,6 +1097,33 @@ it("returns a single summary at the latest guided message and keeps its original
   expect(await invoke("summaries", ["last-guide"])).toMatchObject([{ ...expected[0], reverted: true }])
 })
 
+it("retrieves the summary for the user immediately before a restored page", async () => {
+  db.exec(`INSERT INTO thread_messages VALUES
+    ('session','one','user',10), ('session','alpha','user',11), ('session','guide','user',11),
+    ('session','first-on-page','tool',100), ('session','final','assistant',101),
+    ('session','notification','assistant',103), ('session','next','user',104),
+    ('other','foreign-page','assistant',105);`)
+  db.exec("INSERT INTO turn_file_guidance VALUES ('session','one','guide')")
+  await record("page.txt", null, "saved\n")
+  const expected = { turnId: "one", anchorUserId: "guide", files: 1, added: 1 }
+
+  expect(await invoke("summaries", [], "first-on-page")).toMatchObject([
+    { ...expected, leadingMessageId: "first-on-page" }
+  ])
+  const completePage = await invoke("summaries", ["guide"], "first-on-page") as unknown[]
+  expect(completePage).toMatchObject([expected])
+  expect(completePage[0]).not.toHaveProperty("leadingMessageId")
+  db.prepare("INSERT INTO thread_graph_transcript_boundaries VALUES ('session',?,102)")
+    .run(`${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}detached`)
+  expect(await invoke("summaries", [], "first-on-page")).toMatchObject([
+    { ...expected, notificationBoundary: { ordinal: 102, lastOwnedMessageId: "final" } }
+  ])
+  expect(await invoke("summaries", [], "notification")).toEqual([])
+  expect(await invoke("summaries", [], "next")).toEqual([])
+  expect(await invoke("summaries", [], "foreign-page")).toEqual([])
+  await expect(invoke("summaries", [], { messageId: "first-on-page" })).rejects.toThrow("无效的分页起始消息")
+})
+
 it("bounds the final guide at its detached notification and leaves unrelated or unmarked boundaries alone", async () => {
   db.exec(`INSERT INTO thread_messages VALUES
     ('session','one','user',0), ('session','before-first-guide','assistant',1),

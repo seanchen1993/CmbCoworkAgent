@@ -801,7 +801,7 @@ function OperationalTelemetry({
                         className="flex items-center justify-between gap-4 px-3 py-2"
                       >
                         <span className="min-w-0 break-all font-mono text-[11px] text-foreground/90">
-                          {file.path}
+                          {file.path.replace(/^knowledge\/[^/]+\/(?=read\/)/, "")}
                         </span>
                         <span className="shrink-0 text-[11px] text-muted-foreground">
                           {formatNumber(file.traceCount)} 个 Trace
