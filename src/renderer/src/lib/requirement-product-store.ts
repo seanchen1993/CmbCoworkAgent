@@ -38,6 +38,7 @@ export type RequirementRelations = {
     {
       designSessions: Record<string, RequirementDesignEntry>
       developmentThreads: Record<string, RequirementDevelopmentAssociation>
+      remoteFeatureId?: string
     }
   >
 }
@@ -50,8 +51,9 @@ type RequirementProductState = {
 }
 
 export type RequirementNavigation =
-  | { target: "design"; entries: RequirementDesignEntry[] }
+  | { target: "design"; entries: RequirementDesignEntry[]; sessionId?: string }
   | { target: "requirement"; requirementId: string; threadId?: string }
+  | { target: "remote" }
   | { target: "development"; intent: RequirementDevelopmentOnboardingIntent }
 
 const defaultSettings = (): RequirementUserSettings => ({
@@ -256,6 +258,26 @@ export function removeRequirementRelations(requirementId: string): void {
     const requirements = { ...current.requirements }
     delete requirements[requirementId]
     return { ...current, requirements }
+  })
+}
+
+export function linkRemoteFeatureToRequirement(
+  requirementId: string,
+  featureId: string
+): void {
+  commitRequirementRelations((current) => {
+    const existing = current.requirements[requirementId] ?? {
+      designSessions: {},
+      developmentThreads: {}
+    }
+    if (existing.remoteFeatureId === featureId) return current
+    return {
+      ...current,
+      requirements: {
+        ...current.requirements,
+        [requirementId]: { ...existing, remoteFeatureId: featureId }
+      }
+    }
   })
 }
 

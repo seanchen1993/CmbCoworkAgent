@@ -5,6 +5,8 @@ import {
   REQUIREMENT_SETTINGS_STORAGE_KEY,
   initializeRequirementProductState,
   commitRequirementRelations,
+  linkRemoteFeatureToRequirement,
+  removeRequirementRelations,
   resetRequirementProductStoreForTests,
   useRequirementProductStore
 } from "./requirement-product-store"
@@ -74,5 +76,21 @@ describe("requirement product lazy hydration", () => {
 
     expect(storage.reads).toEqual(readsBeforeUpdate)
     expect(setItem.mock.calls.length - writesBeforeUpdate).toBe(1)
+  })
+
+  it("persists a remote origin on a local requirement until that requirement is deleted", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+
+    linkRemoteFeatureToRequirement("req-1", "feature-1")
+
+    expect(useRequirementProductStore.getState().relations.requirements["req-1"]?.remoteFeatureId)
+      .toBe("feature-1")
+    expect(storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)).toContain('"remoteFeatureId":"feature-1"')
+
+    removeRequirementRelations("req-1")
+
+    expect(useRequirementProductStore.getState().relations.requirements["req-1"]).toBeUndefined()
   })
 })

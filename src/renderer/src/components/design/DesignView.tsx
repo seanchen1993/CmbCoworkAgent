@@ -5408,7 +5408,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               : isGenerating
                 ? "设计正在生成中，完成后才能同步到需求"
                 : !getCurrentDesignHtml(getDesignSessionClient().get(currentSessionId)?.state ?? ts).trim()
-                  ? "当前设计会话尚未生成可同步的原型 HTML，暂时无法同步到关联需求"
+                  ? requirementEntry.source === "remote"
+                    ? "当前设计会话尚未生成可保存的原型 HTML"
+                    : "当前设计会话尚未生成可同步的原型 HTML，暂时无法同步到关联需求"
                   : undefined
           }
           onEntryChange={setRequirementEntry}

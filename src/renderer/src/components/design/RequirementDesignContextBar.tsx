@@ -42,6 +42,7 @@ export function RequirementDesignContextBar({
   const savingRef = useRef(false)
   const sessionListRef = useRef<HTMLDivElement>(null)
   const requirementName = entry.requirementName?.trim() || "未命名需求"
+  const isRemote = entry.source === "remote"
   const isFullPrd = entry.scope === "full-prd"
   const designEntries = useMemo(
     () =>
@@ -140,7 +141,7 @@ export function RequirementDesignContextBar({
       await window.api.design.storeHtml(artifactId, html)
       await getDesignSessionClient().patch(htmlId, { artifactPath: htmlFile })
       const sessionWorkspacePath = getDesignSessionClient().get(htmlId)?.workspacePath || undefined
-      if (entry.source !== "space") {
+      if (entry.source !== "space" && !isRemote) {
         const requirementFilePaths = getRequirementDesignFilePaths(entry)
         const synced = await window.api.requirements.updateFunctionHtml({
           reqId: entry.requirementId,
@@ -160,7 +161,7 @@ export function RequirementDesignContextBar({
         htmlFile,
         bindingReady: true
       })
-      showToast(entry.scope === "full-prd" ? "整个需求原型已保存" : "功能原型已保存")
+      showToast(isRemote ? "原型已保存" : entry.scope === "full-prd" ? "整个需求原型已保存" : "功能原型已保存")
     } catch (error) {
       showToast(error instanceof Error ? error.message : "保存需求设计失败")
     } finally {
@@ -185,7 +186,18 @@ export function RequirementDesignContextBar({
           >
             {isFullPrd ? "整个需求设计" : "功能设计"}
           </span>
-          {previewButton(
+          {isRemote ? (
+            <a
+              href={entry.requirementFilePath}
+              target="_blank"
+              rel="noreferrer"
+              aria-label="打开需求文档"
+              title="打开需求文档"
+              className="inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-primary/10 hover:text-primary"
+            >
+              <FileText className="size-3" />
+            </a>
+          ) : previewButton(
             isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath,
             isFullPrd ? "完整 PRD" : "需求文件"
           )}
@@ -292,7 +304,7 @@ export function RequirementDesignContextBar({
                   </span>
                 </button>
                 <span className="ml-1.5 flex shrink-0 items-center gap-1 pr-2">
-                  {requirementPreviewButtons(designEntry)}
+                  {isRemote ? null : requirementPreviewButtons(designEntry)}
                   <span
                     className={`text-[10px] font-medium ${
                       completed
@@ -340,7 +352,7 @@ export function RequirementDesignContextBar({
                   ) : (
                     <RefreshCw className="size-3" />
                   )}
-                  {saving ? "同步中..." : "同步到需求"}
+                  {saving ? "保存中..." : isRemote ? "保存原型" : "同步到需求"}
                 </button>
               </span>
             </TooltipTrigger>
@@ -355,7 +367,7 @@ export function RequirementDesignContextBar({
           className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border bg-background-elevated px-2.5 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted"
         >
           <ArrowLeft className="size-3" />
-          返回需求
+          {isRemote ? "返回远端列表" : "返回需求"}
         </button>
       </div>
     </div>

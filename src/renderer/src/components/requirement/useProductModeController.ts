@@ -59,7 +59,7 @@ export function useProductModeController(): {
         setOpenDesignGallery(false)
         setActiveModeTab("design")
         useAppStore.getState().setMainView("design")
-      } else if (state.navigation?.target === "requirement") {
+      } else if (state.navigation?.target === "requirement" || state.navigation?.target === "remote") {
         setProductNavigationVisible(false)
         setActiveModeTab("requirements")
         useAppStore.getState().setMainView("design")

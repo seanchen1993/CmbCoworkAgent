@@ -401,6 +401,9 @@ function App(): React.JSX.Element {
   const sidebarToggleText = sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
   const rightPanelToggleText = rightPanelCollapsed ? "显示右侧面板" : "隐藏右侧面板"
   const projectModeEnabled = true
+  const [requirementSourceFilter, setRequirementSourceFilter] = useState<
+    "local" | "remote" | "space"
+  >("local")
   const {
     activeModeTab,
     productEntryKey,
@@ -1469,6 +1472,7 @@ function App(): React.JSX.Element {
                   {productNavigationVisible ? (
                     <ProductModeNavigation
                       activeTab={activeModeTab}
+                      showSystemSelect={requirementSourceFilter === "local"}
                       onTabChange={selectProductModeTab}
                     />
                   ) : null}
@@ -1483,6 +1487,7 @@ function App(): React.JSX.Element {
                       <RequirementEntryView
                         key={productEntryKey}
                         onListVisibilityChange={setProductNavigationVisible}
+                        onSourceFilterChange={setRequirementSourceFilter}
                       />
                     ) : (
                       <DesignModeEntryView

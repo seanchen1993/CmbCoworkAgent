@@ -14,6 +14,11 @@ import {
 } from "./RequirementQuickStartPreparationDialog"
 import { RequirementConversationView } from "./RequirementConversationView"
 import { RequirementHistoryView } from "./RequirementHistoryView"
+import {
+  remoteFeatureRelationId,
+  type RemoteFeature,
+  type RemoteResetTarget
+} from "./RemoteRequirementList"
 import { RequirementListLoading } from "./RequirementListLoading"
 import type { RequirementSourceFilter } from "./RequirementHistoryList"
 import { RequirementSpaceDetailView } from "./RequirementSpaceDetailView"
@@ -22,6 +27,7 @@ import { RequirementWorkDirDialog } from "./RequirementWorkDirPicker"
 import {
   fromPersistedRequirement,
   getRequirementThreadIds,
+  getRequirementConversationThreadIds,
   sortRequirementsByUpdatedAt,
   type RequirementRecord
 } from "./requirement-data"
@@ -35,18 +41,23 @@ import { useAppStore } from "@/lib/store"
 import {
   setRequirementNavigation,
   removeRequirementRelations,
+  linkRemoteFeatureToRequirement,
   useRequirementProductStore
 } from "@/lib/requirement-product-store"
 import {
   buildRequirementDesignPrompt,
   buildSpaceRequirementDesignPrompt,
   findRequirementDesignEntry,
+  storeActiveRequirementDesignEntry,
   listAllRequirementDesignEntries,
   removeRequirementDesignAssociations,
   openRequirementDesign,
   storeUploadedRequirementHtml
 } from "@/lib/requirement-design-entry"
-import { createPromptDesignSession } from "@/components/design/session-client"
+import {
+  createPromptDesignSession,
+  getDesignSessionClient
+} from "@/components/design/session-client"
 import {
   leanstarRequirementsApi,
   type ProductRequirement,
@@ -59,6 +70,8 @@ import {
 import {
   buildRequirementDevelopmentPrompt,
   findRequirementDevelopmentThreads,
+  findRequirementDevelopmentAssociation,
+  removeRequirementDevelopmentAssociation,
   isMissingRequirementThreadError,
   writeRequirementDevelopmentIntent
 } from "@/lib/requirement-development"
@@ -72,6 +85,41 @@ import {
 } from "./requirement-persona"
 
 type EntryScreen = "history" | "system" | "conversation" | "space-detail"
+
+const REMOTE_LIST_SELECTION_KEY = "requirement:remote-list-selection"
+const REQUIREMENT_LIST_SELECTION_KEY = "requirement:list-selection"
+
+function readRequirementListSelection(): {
+  localId: string | null
+  spaceId: string | null
+  localPage: number
+  spacePage: number
+} {
+  try {
+    const value = JSON.parse(window.sessionStorage.getItem(REQUIREMENT_LIST_SELECTION_KEY) || "null")
+    return {
+      localId: typeof value?.localId === "string" ? value.localId : null,
+      spaceId: typeof value?.spaceId === "string" ? value.spaceId : null,
+      localPage: Number.isInteger(value?.localPage) && value.localPage > 0 ? value.localPage : 1,
+      spacePage: Number.isInteger(value?.spacePage) && value.spacePage >= 0 ? value.spacePage : 0
+    }
+  } catch {
+    return { localId: null, spaceId: null, localPage: 1, spacePage: 0 }
+  }
+}
+
+function readRemoteListSelection(): { featureId: string | null; page: number; pageSize: number } {
+  try {
+    const value = JSON.parse(window.sessionStorage.getItem(REMOTE_LIST_SELECTION_KEY) || "null")
+    return {
+      featureId: typeof value?.featureId === "string" ? value.featureId : null,
+      page: Number.isInteger(value?.page) && value.page >= 0 ? value.page : 0,
+      pageSize: [15, 30, 50, 100, 200].includes(value?.pageSize) ? value.pageSize : 15
+    }
+  } catch {
+    return { featureId: null, page: 0, pageSize: 15 }
+  }
+}
 
 type CurrentRequirementUser = { id: string; name: string }
 
@@ -184,9 +232,11 @@ function fromRequirementSpaceItem(
 }
 
 export function RequirementEntryView({
-  onListVisibilityChange
+  onListVisibilityChange,
+  onSourceFilterChange
 }: {
   onListVisibilityChange?: (visible: boolean) => void
+  onSourceFilterChange?: (filter: RequirementSourceFilter) => void
 }): React.JSX.Element {
   const [screen, setScreen] = useState<EntryScreen>("history")
   const [selectedRequirement, setSelectedRequirement] = useState<RequirementRecord | null>(null)
@@ -199,9 +249,16 @@ export function RequirementEntryView({
   const [requirementsLoaded, setRequirementsLoaded] = useState(false)
   const [requirementSpaceLoading, setRequirementSpaceLoading] = useState(false)
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
-  const [requirementSpacePage, setRequirementSpacePage] = useState(0)
-  const [requirementSpacePageSize, setRequirementSpacePageSize] = useState(15)
+  const [requirementListSelection, setRequirementListSelection] = useState(readRequirementListSelection)
+  const [requirementSpacePage, setRequirementSpacePage] = useState(requirementListSelection.spacePage)
+  const [remoteListSelection, setRemoteListSelection] = useState(readRemoteListSelection)
+  const remotePage = remoteListSelection.page
+  const activeRemoteFeatureId = remoteListSelection.featureId
+  const [requirementSpacePageSize, setRequirementSpacePageSize] = useState(remoteListSelection.pageSize)
   const [sourceFilter, setSourceFilter] = useState<RequirementSourceFilter>("local")
+  useEffect(() => {
+    onSourceFilterChange?.(sourceFilter)
+  }, [onSourceFilterChange, sourceFilter])
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenDraft, setTokenDraft] = useState("")
   const [tokenSaving, setTokenSaving] = useState(false)
@@ -210,6 +267,20 @@ export function RequirementEntryView({
   const [currentUserOriginOrgId, setCurrentUserOriginOrgId] = useState("")
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
+
+  useEffect(() => {
+    window.sessionStorage.setItem(
+      REMOTE_LIST_SELECTION_KEY,
+      JSON.stringify({ ...remoteListSelection, pageSize: requirementSpacePageSize })
+    )
+  }, [remoteListSelection, requirementSpacePageSize])
+
+  useEffect(() => {
+    window.sessionStorage.setItem(
+      REQUIREMENT_LIST_SELECTION_KEY,
+      JSON.stringify({ ...requirementListSelection, spacePage: requirementSpacePage })
+    )
+  }, [requirementListSelection, requirementSpacePage])
 
   useEffect(() => {
     const openSpaceList = (event: Event): void => {
@@ -307,8 +378,17 @@ export function RequirementEntryView({
         if (cancelled) return
         setRequirements(nextRequirements)
         const navigation = useRequirementProductStore.getState().navigation
-        const returnRequirementId = navigation?.target === "requirement" ? navigation.requirementId : null
+        if (navigation?.target === "remote") setSourceFilter("remote")
+        const returnRequirementId =
+          navigation?.target === "requirement" ? navigation.requirementId : null
         const returningToSpaceRequirement = returnRequirementId?.startsWith("space:") ?? false
+        if (returnRequirementId) {
+          setRequirementListSelection((current) =>
+            returningToSpaceRequirement
+              ? { ...current, spaceId: returnRequirementId }
+              : { ...current, localId: returnRequirementId }
+          )
+        }
         if (returningToSpaceRequirement) setSourceFilter("space")
         else setRequirementNavigation(null)
         const initialRequirement =
@@ -398,7 +478,8 @@ export function RequirementEntryView({
           ...spaceRequirements
         ])
         const navigation = useRequirementProductStore.getState().navigation
-        const returnRequirementId = navigation?.target === "requirement" ? navigation.requirementId : null
+        const returnRequirementId =
+          navigation?.target === "requirement" ? navigation.requirementId : null
         if (!returnRequirementId?.startsWith("space:")) return
         const returnRequirement = spaceRequirements.find((item) => item.id === returnRequirementId)
         setRequirementNavigation(null)
@@ -407,6 +488,7 @@ export function RequirementEntryView({
           return
         }
         setSelectedRequirement(returnRequirement)
+        setRequirementListSelection((current) => ({ ...current, spaceId: returnRequirement.id }))
         setSelectedRequirementThreadId(null)
         setScreen("space-detail")
       })
@@ -462,6 +544,42 @@ export function RequirementEntryView({
     setRequirementDialogOpen(true)
   }
 
+  const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
+    const url = feature.reqDocUrl?.match(/https?:\/\/[^\s)\]]+/)?.[0]
+    if (!url) throw new Error("该特性没有有效的需求文档地址")
+    const existing = requirements.find(
+      (item) => item.origin === "local" && item.sourceType === "link" && item.link.trim() === url
+    )
+    if (existing) {
+      linkRemoteFeatureToRequirement(existing.id, feature.featureId || feature.subjSrlId)
+      await openRequirement(existing)
+      setAutoGeneratePrd(true)
+      return
+    }
+    const system =
+      useRequirementStore.getState().systemList.find((item) => item.name === feature.sysNm) ??
+      selectedSystem ??
+      useRequirementStore.getState().addCustomSystem(feature.sysNm?.trim() || "远端需求")
+    let workDir = await window.api.requirements.getWorkDir()
+    if (!workDir) {
+      const selected = await window.api.requirements.selectWorkDir()
+      if (!selected.success || !selected.workDir) return
+      workDir = selected.workDir
+    }
+    const result = await window.api.requirements.create({
+      systemId: system.id,
+      title: feature.featureNm,
+      workDir,
+      source: { type: "link", fileName: "", url }
+    })
+    if (!result.success || !result.requirement) throw new Error(result.error || "创建需求失败")
+    const requirement = fromPersistedRequirement(result.requirement, system.name)
+    linkRemoteFeatureToRequirement(requirement.id, feature.featureId || feature.subjSrlId)
+    replaceRequirement(requirement)
+    await openRequirement(requirement)
+    setAutoGeneratePrd(true)
+  }
+
   const selectQuickStartSource = (selection: RequirementQuickStartSelection): void => {
     if (selection.target === "space") {
       setSourceFilter("space")
@@ -477,19 +595,22 @@ export function RequirementEntryView({
     startNewRequirement("text")
   }
 
-  const completeQuickStart = async (prepared: QuickStartPreparedInput): Promise<void> => {
-    if (quickStartPreparation?.target === "design") {
+  const completeQuickStart = async (
+    prepared: QuickStartPreparedInput,
+    target: "design" | "development" = quickStartPreparation?.target ?? "development",
+    onDesignCreated?: (sessionId: string, prompt: string) => void,
+    linkedRequirementId?: string
+  ): Promise<void> => {
+    if (target === "design") {
       const prompt = prepared.url
         ? [
             "请先使用内置浏览器打开以下在线需求文档：",
             prepared.url,
             "",
-            "完整读取并逐字输出全部需求内容，不得总结、改写、压缩或遗漏。然后继续执行以下任务：",
-            "",
-            "上述需求内容是业务范围、流程和规则的主要依据；其他资料仅作补充，冲突时以需求内容为准。请覆盖核心流程及必要的空状态、异常状态，输出可独立运行、主要流程可交互的单页 HTML。关键信息缺失时先提问确认。"
+            "完整读取并逐字输出全部需求内容，不得总结、改写、压缩或遗漏。"
           ].join("\n")
         : buildRequirementDesignPrompt(prepared.title, prepared.sourceName)
-      await createPromptDesignSession({
+      const designSessionId = await createPromptDesignSession({
         title: prepared.title,
         prompt,
         ...(prepared.url
@@ -505,6 +626,7 @@ export function RequirementEntryView({
               }
             })
       })
+      onDesignCreated?.(designSessionId, prompt)
       setQuickStartPreparation(null)
       return
     }
@@ -513,13 +635,13 @@ export function RequirementEntryView({
           "请先使用内置浏览器打开并完整读取以下在线 PRD：",
           prepared.url,
           "",
-          "必须读取全部需求内容，不得总结、改写、压缩或遗漏。读取完成后，结合当前工作区确认功能范围、交互和验收要求，并完成开发与必要验证；信息不足或存在歧义时先向我确认。"
+          "必须读取全部需求内容，不得总结、改写、压缩或遗漏。然后"
         ].join("\n")
       : `PRD需求文档的地址：${prepared.sourcePath || prepared.sourceName}`
     writeRequirementDevelopmentIntent({
       action: "create-development",
-      linkedToRequirement: false,
-      requirementId: prepared.id,
+      linkedToRequirement: Boolean(linkedRequirementId),
+      requirementId: linkedRequirementId ?? prepared.id,
       requirementTitle: prepared.title,
       prompt,
       requirementFilePath: prepared.url || prepared.sourcePath || prepared.sourceName,
@@ -529,6 +651,71 @@ export function RequirementEntryView({
     })
     setQuickStartPreparation(null)
     setShowHarnessBoardView(true)
+  }
+
+  const startRemoteFeatureAction = async (
+    feature: RemoteFeature,
+    target: "design" | "development"
+  ): Promise<void> => {
+    const relationId = remoteFeatureRelationId(feature)
+    if (target === "design") {
+      const existing = findRequirementDesignEntry(relationId)
+      if (existing?.htmlId) {
+        try {
+          await getDesignSessionClient().open(existing.htmlId, true)
+          setRequirementNavigation({ target: "design", entries: [], sessionId: existing.htmlId })
+          return
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
+          removeRequirementDesignAssociations([existing.htmlId])
+        }
+      }
+    } else {
+      const threads = useAppStore.getState().threads
+      const association = findRequirementDevelopmentAssociation(relationId)
+      const existingThread =
+        findRequirementDevelopmentThreads(relationId, threads)[0] ??
+        threads.find((thread) => thread.thread_id === association?.threadId)
+      if (existingThread) {
+        writeRequirementDevelopmentIntent({
+          action: "open-session",
+          threadId: existingThread.thread_id,
+          requirementTitle: feature.featureNm
+        })
+        setShowHarnessBoardView(true)
+        return
+      }
+    }
+    const url = feature.reqDocUrl?.match(/https?:\/\/[^\s)\]]+/)?.[0]
+    if (!url) throw new Error("该特性没有有效的需求文档地址")
+    await completeQuickStart(
+      {
+        id: `quick-${crypto.randomUUID()}`,
+        title: feature.featureNm,
+        sourceName: "在线需求文档",
+        content: "",
+        url
+      },
+      target,
+      target === "design"
+        ? (sessionId, prompt) => {
+            storeActiveRequirementDesignEntry(
+              {
+                source: "remote",
+                scope: "full-prd",
+                requirementId: relationId,
+                requirementName: feature.featureNm,
+                functionName: feature.featureNm,
+                requirementFilePath: url,
+                prompt,
+                htmlId: sessionId
+              },
+              sessionId
+            )
+          }
+        : undefined,
+      target === "development" ? relationId : undefined
+    )
   }
 
   const replaceRequirement = useCallback((requirement: RequirementRecord): void => {
@@ -645,7 +832,7 @@ export function RequirementEntryView({
     requirement: RequirementRecord
   ): Promise<{ requirement: RequirementRecord; threadId: string }> => {
     await ensureRequirementSessionCapabilities()
-    const threadIds = getRequirementThreadIds(requirement)
+    const threadIds = getRequirementConversationThreadIds(requirement)
     if (threadIds[0]) return { requirement, threadId: threadIds[0] }
 
     const thread = await createThread(
@@ -813,6 +1000,60 @@ export function RequirementEntryView({
     toast.success("需求、关联会话和归档文件已删除")
   }
 
+  const resetRemoteFeature = async (
+    feature: RemoteFeature,
+    target: RemoteResetTarget
+  ): Promise<void> => {
+    if (target === "requirement") {
+      const url = feature.reqDocUrl?.match(/https?:\/\/[^\s)\]]+/)?.[0]
+      const existing = requirements.find(
+        (item) =>
+          item.origin === "local" &&
+          item.sourceType === "link" &&
+          Boolean(url) &&
+          item.link.match(/https?:\/\/[^\s)\]]+/)?.[0] === url &&
+          getRequirementConversationThreadIds(item).length > 0
+      )
+      if (!existing) throw new Error("未找到关联的需求会话")
+      await deleteRequirement(existing)
+      return
+    }
+
+    const relationId = remoteFeatureRelationId(feature)
+    if (target === "design") {
+      const entries = listAllRequirementDesignEntries(relationId)
+      if (!entries.length) throw new Error("未找到关联的设计会话")
+      for (const entry of entries) {
+        try {
+          await window.api.design.sessions.delete(entry.htmlId)
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
+        }
+      }
+      removeRequirementDesignAssociations(entries.map((entry) => entry.htmlId))
+      return
+    }
+
+    const threads = useAppStore.getState().threads
+    const association = findRequirementDevelopmentAssociation(relationId)
+    const linkedThreads = findRequirementDevelopmentThreads(relationId, threads)
+    const linkedIds = new Set([
+      ...linkedThreads.map((thread) => thread.thread_id),
+      ...(association?.threadId ? [association.threadId] : [])
+    ])
+    if (!linkedIds.size) throw new Error("未找到关联的开发会话")
+    await Promise.all(
+      threads
+        .filter((thread) => linkedIds.has(thread.thread_id))
+        .map((thread) =>
+          useAppStore
+            .getState()
+            .patchThreadMetadata(thread.thread_id, { remove: ["requirementDevelopment"] })
+        )
+    )
+    removeRequirementDevelopmentAssociation(relationId)
+  }
+
   const changeRequirementSystem = async (
     requirement: RequirementRecord,
     systemId: string
@@ -861,11 +1102,22 @@ export function RequirementEntryView({
           requirementSpaceTotal={requirementSpaceTotal}
           requirementSpacePage={requirementSpacePage}
           activeRequirementId={selectedRequirement?.id ?? null}
+          activeLocalRequirementId={requirementListSelection.localId}
+          activeSpaceRequirementId={requirementListSelection.spaceId}
+          initialLocalPage={requirementListSelection.localPage}
+          onActivateRequirement={(requirement, page) =>
+            setRequirementListSelection((current) =>
+              requirement.origin === "space"
+                ? { ...current, spaceId: requirement.id, spacePage: requirementSpacePage }
+                : { ...current, localId: requirement.id, localPage: page }
+            )
+          }
           pageSize={requirementSpacePageSize}
           onPageSizeChange={(size) => {
             if (size === requirementSpacePageSize) return
             requirementSpaceLoadedRef.current = false
             setRequirementSpacePage(0)
+            setRemoteListSelection((current) => ({ ...current, page: 0 }))
             setRequirementSpacePageSize(size)
           }}
           onRequirementSpacePageChange={(page) => {
@@ -883,6 +1135,17 @@ export function RequirementEntryView({
           onOpenRequirement={openRequirement}
           onDeleteRequirement={deleteRequirement}
           onChangeRequirementSystem={setSystemChangeTarget}
+          onCreateRemote={createRemoteRequirement}
+          onRemoteAction={startRemoteFeatureAction}
+          onResetRemote={resetRemoteFeature}
+          activeRemoteFeatureId={activeRemoteFeatureId}
+          onActivateRemoteFeature={(featureId) =>
+            setRemoteListSelection((current) => ({ ...current, featureId }))
+          }
+          remotePage={remotePage}
+          onRemotePageChange={(page) =>
+            setRemoteListSelection((current) => ({ ...current, page }))
+          }
         />
       )}
 

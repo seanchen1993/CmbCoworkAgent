@@ -61,7 +61,8 @@ export async function completeRequirementDevelopment(input: {
   if (
     linkedToRequirement &&
     !intent.requirementId.startsWith("space:") &&
-    !intent.requirementId.startsWith("quick-")
+    !intent.requirementId.startsWith("quick-") &&
+    !intent.requirementId.startsWith("remote:")
   ) {
     const attached = await window.api.requirements.attachThread({
       reqId: intent.requirementId,

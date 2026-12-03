@@ -6,7 +6,7 @@ import {
 
 export type RequirementDesignEntry = {
   origin?: "design" | "uploaded"
-  source?: "local" | "space"
+  source?: "local" | "space" | "remote"
   scope?: "function" | "full-prd"
   requirementId: string
   requirementName?: string
@@ -90,7 +90,11 @@ export function openRequirementDesignBatch(entries: RequirementDesignEntry[]): v
 }
 
 export function returnToRequirementConversation(requirementId: string): void {
-  setRequirementNavigation({ target: "requirement", requirementId })
+  setRequirementNavigation(
+    requirementId.startsWith("remote:")
+      ? { target: "remote" }
+      : { target: "requirement", requirementId }
+  )
 }
 
 type RequirementEntryStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
@@ -125,7 +129,7 @@ export function storeActiveRequirementDesignEntry(
       designSessions[associationId] = persistedEntry
     } else delete designSessions[associationId]
     const requirements = { ...current.requirements }
-    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length) {
+    if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
       requirements[requirementId] = { ...existing, designSessions }
     } else delete requirements[requirementId]
     return { ...current, requirements }
@@ -191,7 +195,7 @@ export function removeRequirementDesignAssociations(
       )
       if (Object.keys(designSessions).length === Object.keys(existing.designSessions).length) continue
       changed = true
-      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length) {
+      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId) {
         requirements[requirementId] = { ...existing, designSessions }
       } else delete requirements[requirementId]
     }
@@ -263,7 +267,7 @@ function readRequirementDesignAssociations(
       if (
         entry?.htmlId === id &&
         entry.requirementId &&
-        (entry.source === "space" || entry.workspacePath) &&
+        (entry.source === "space" || entry.source === "remote" || entry.workspacePath) &&
         entry.requirementFilePath
       ) {
         valid[id] = entry

@@ -32,6 +32,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import {
   isRequirementGenerated,
@@ -39,7 +40,7 @@ import {
   type RequirementRecord,
   type RequirementUser
 } from "./requirement-data"
-import { filterRequirements, type RequirementSourceFilter } from "./requirement-history-filter"
+import type { RequirementSourceFilter } from "./requirement-history-filter"
 import { RequirementStatusTags } from "./RequirementStatusTags"
 import { RequirementListLoading } from "./RequirementListLoading"
 import { findRequirementDesignEntry } from "@/lib/requirement-design-entry"
@@ -51,6 +52,7 @@ import {
 import { RequirementSpaceStatusTag } from "./RequirementSpaceStatusTag"
 import { systemTagToneClass } from "@/lib/requirement-system-tag-tone"
 import { useAllStreamLoadingStates, useThreadStateSummaries } from "@/lib/thread-context"
+import { useRequirementProductStore } from "@/lib/requirement-product-store"
 
 const PAGE_SIZE_OPTIONS = [15, 30, 50, 100, 200] as const
 export type { RequirementSourceFilter } from "./requirement-history-filter"
@@ -92,8 +94,49 @@ function sourceTagClass(origin: RequirementRecord["origin"]): string {
   return "bg-status-info/10 text-status-info"
 }
 
+function SourceTag({
+  label,
+  hint,
+  className
+}: {
+  label: string
+  hint: string
+  className: string
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={`${label}：${hint}`}
+          onPointerEnter={() => setOpen(true)}
+          onPointerLeave={() => setOpen(false)}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          className={cn(
+            "mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            className
+          )}
+        >
+          {label}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="bottom"
+        align="center"
+        className="w-64 px-3 py-2 text-xs leading-5"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+      >
+        {hint}
+      </PopoverContent>
+    </Popover>
+  )
+}
+
 export function RequirementHistoryList({
   requirements,
+  visibleItems,
   currentUser,
   query,
   sourceFilter,
@@ -104,6 +147,8 @@ export function RequirementHistoryList({
   pageSize,
   onPageSizeChange,
   activeRequirementId,
+  initialLocalPage,
+  onActivate,
   mineOnly,
   systemId,
   onCreate,
@@ -112,6 +157,7 @@ export function RequirementHistoryList({
   onChangeSystem
 }: {
   requirements: RequirementRecord[]
+  visibleItems: RequirementRecord[]
   currentUser: RequirementUser | null
   query: string
   sourceFilter: RequirementSourceFilter
@@ -122,6 +168,8 @@ export function RequirementHistoryList({
   pageSize: number
   onPageSizeChange: (size: number) => void
   activeRequirementId?: string | null
+  initialLocalPage?: number
+  onActivate: (requirement: RequirementRecord, page: number) => void
   mineOnly: boolean
   systemId: string | null
   onCreate: () => void
@@ -129,6 +177,7 @@ export function RequirementHistoryList({
   onDelete: (requirement: RequirementRecord) => Promise<void>
   onChangeSystem: (requirement: RequirementRecord) => void
 }): React.JSX.Element {
+  const requirementRelations = useRequirementProductStore((state) => state.relations.requirements)
   const threads = useAppStore((state) => state.threads)
   const allStreamLoadingStates = useAllStreamLoadingStates()
   const threadStateSummaries = useThreadStateSummaries()
@@ -164,22 +213,13 @@ export function RequirementHistoryList({
     return ids
   }, [threads])
   const filterKey = `${systemId ?? "all"}\u0000${sourceFilter}\u0000${mineOnly}\u0000${query}`
-  const [pageState, setPageState] = useState({ filterKey: "", page: 1 })
+  const [pageState, setPageState] = useState({ filterKey, page: initialLocalPage ?? 1 })
   const [toDelete, setToDelete] = useState<RequirementRecord | null>(null)
   const [toOpen, setToOpen] = useState<RequirementRecord | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const page = pageState.filterKey === filterKey ? pageState.page : 1
 
-  const visibleItems = useMemo(() => {
-    return filterRequirements(requirements, {
-      currentUser,
-      mineOnly,
-      query,
-      sourceFilter,
-      systemId
-    })
-  }, [currentUser, mineOnly, query, requirements, sourceFilter, systemId])
   const usesServerPagination = serverPage !== undefined && onServerPageChange !== undefined
   const totalPages = Math.max(
     1,
@@ -251,11 +291,12 @@ export function RequirementHistoryList({
                     role="button"
                     tabIndex={0}
                     className={cn(
-                      "group relative flex min-h-[152px] cursor-pointer flex-col rounded-xl border border-border bg-background-elevated px-5 py-3 ring-primary/20 transition-[border-color,box-shadow] duration-200 hover:border-primary/70 hover:ring-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      item.id === activeRequirementId && "border-primary/70 ring-1"
+                      "group relative flex min-h-[152px] cursor-pointer flex-col rounded-xl border border-border bg-background-elevated p-3 ring-primary/20 transition-[border-color,box-shadow] duration-200 hover:border-primary/70 hover:ring-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      item.id === activeRequirementId && "border-primary ring-1 ring-primary/30"
                     )}
                     onClick={(event) => {
                       if ((event.target as HTMLElement).closest("button, a, input")) return
+                      onActivate(item, currentPage)
                       item.workspaceMissing ? setToOpen(item) : onOpen(item)
                     }}
                     onKeyDown={(event) => {
@@ -265,10 +306,16 @@ export function RequirementHistoryList({
                       )
                         return
                       event.preventDefault()
+                      onActivate(item, currentPage)
                       item.workspaceMissing ? setToOpen(item) : onOpen(item)
                     }}
                   >
-                    <div className="flex items-center gap-2 pr-9">
+                    <div
+                      className={cn(
+                        "flex min-w-0 items-start gap-2",
+                        item.origin !== "space" && "pr-8"
+                      )}
+                    >
                       <span className="mt-0.5 inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/60">
                         <span
                           aria-hidden
@@ -281,28 +328,36 @@ export function RequirementHistoryList({
                       </span>
                       <button
                         type="button"
-                        onClick={() => (item.workspaceMissing ? setToOpen(item) : onOpen(item))}
-                        className="min-w-0 truncate text-left text-[15px] font-bold text-foreground outline-none hover:text-primary focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => {
+                          onActivate(item, currentPage)
+                          item.workspaceMissing ? setToOpen(item) : onOpen(item)
+                        }}
+                        className="min-w-0 flex-1 truncate whitespace-nowrap text-left text-sm font-semibold text-foreground outline-none hover:text-primary focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         {item.title}
                       </button>
-                      <span
-                        className={cn(
-                          "mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold",
-                          sourceTagClass(item.origin)
-                        )}
-                      >
-                        {item.origin === "space" ? "需求空间3.0" : "本地"}
-                      </span>
+                      <SourceTag
+                        label={item.origin === "space" ? "需求空间3.0" : "本地"}
+                        hint={
+                          item.origin === "space"
+                            ? "此需求来自需求空间3.0，可查看需求内容和关联进度。"
+                            : "此需求保存在本地工作目录，可在本机继续编辑和管理。"
+                        }
+                        className={sourceTagClass(item.origin)}
+                      />
                       {item.origin !== "space" && isRequirementPublished(item) ? (
-                        <span
-                          className={cn(
-                            "mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[10px] font-semibold",
-                            sourceTagClass("space")
-                          )}
-                        >
-                          需求空间3.0
-                        </span>
+                        <SourceTag
+                          label="需求空间3.0"
+                          hint="此本地需求已发布到需求空间3.0。"
+                          className={sourceTagClass("space")}
+                        />
+                      ) : null}
+                      {item.origin === "local" && requirementRelations[item.id]?.remoteFeatureId ? (
+                        <SourceTag
+                          label="远端"
+                          hint="此本地需求由远端特性发起，关联需求价值回检平台中的原始特性。"
+                          className="bg-cyan-500/10 text-cyan-700 dark:text-cyan-300"
+                        />
                       ) : null}
                     </div>
                     {item.origin !== "space" ? (
@@ -338,40 +393,21 @@ export function RequirementHistoryList({
                         </DropdownMenuContent>
                       </DropdownMenu>
                     ) : null}
-                    <p
-                      className="mt-2 line-clamp-1 text-xs leading-5 text-muted-foreground"
-                      title={description}
-                    >
-                      {description}
-                      {item.origin === "space" ? (
-                        <span className={"ml-2"}>
-                          <span className="whitespace-nowrap">功能 {item.functionCount ?? 0}</span>
-                          <span className="text-border-emphasis">·</span>
-                        </span>
-                      ) : null}
-                    </p>
-                    <div className="mt-auto pt-1">
-                      <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground">
-                        <Avatar className="size-6">
+                    <div className="mt-3 space-y-2 text-xs text-muted-foreground">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0">负责人：</span>
+                        <Avatar className="size-4 shrink-0">
                           <AvatarFallback
                             className={cn(
-                              "text-[10px] font-semibold",
+                              "text-[9px] font-semibold",
                               avatarToneClass(owner?.name ?? "需求")
                             )}
                           >
                             {initials(owner?.name ?? "需求")}
                           </AvatarFallback>
                         </Avatar>
-                        <span className="max-w-[110px] truncate font-medium text-foreground">
+                        <span className="min-w-0 truncate">
                           {owner ? `${owner.name}/${owner.id}` : "用户信息暂无"}
-                        </span>
-                        <span className="text-border-emphasis">·</span>
-                        <span className="whitespace-nowrap tabular-nums">
-                          {item.updatedAt
-                            ? item.origin === "space"
-                              ? `创建 ${item.updatedAt}`
-                              : `更新 ${item.updatedAt}`
-                            : "时间暂无"}
                         </span>
                         {item.workspaceMissing ? (
                           <AlertTriangle
@@ -380,7 +416,20 @@ export function RequirementHistoryList({
                           />
                         ) : null}
                       </div>
-                      <div className="mt-2 flex min-h-7 items-end justify-between gap-3">
+                      <div className="truncate tabular-nums">
+                        {item.origin === "space" ? "创建时间" : "更新时间"}：
+                        {item.updatedAt || "暂无"}
+                      </div>
+                      <div className="flex min-w-0 items-center gap-2" title={description}>
+                        <span className="min-w-0 truncate">需求描述：{description}</span>
+                        {item.origin === "space" ? (
+                          <span className="shrink-0 whitespace-nowrap">
+                            功能 {item.functionCount ?? 0}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="mt-auto flex items-end justify-between gap-2 pt-3">
                         <RequirementStatusTags
                           standardized={
                             item.origin === "space" ? true : isRequirementGenerated(item)
@@ -422,7 +471,6 @@ export function RequirementHistoryList({
                             </span>
                           ) : null}
                         </div>
-                      </div>
                     </div>
                   </article>
                 )

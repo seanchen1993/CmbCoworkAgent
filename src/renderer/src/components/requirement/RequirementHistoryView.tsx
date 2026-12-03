@@ -1,9 +1,10 @@
-import { useDeferredValue, useEffect, useState } from "react"
+import { useDeferredValue, useEffect, useMemo, useState } from "react"
 import { Command, Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { RemoteRequirementList } from "./RemoteRequirementList"
 import { RequirementHistoryList } from "./RequirementHistoryList"
 import type { RequirementRecord, RequirementUser } from "./requirement-data"
 import { useRequirementStore } from "./requirement-store"
@@ -11,8 +12,8 @@ import { filterRequirements, type RequirementSourceFilter } from "./requirement-
 import { REQUIREMENT_SPACE_LIST_QUERY_KEY } from "./requirement-navigation"
 
 const sourceFilters: Array<{ value: RequirementSourceFilter; label: string }> = [
-  { value: "all", label: "全部" },
   { value: "local", label: "本地" },
+  { value: "remote", label: "远端" },
   { value: "space", label: "需求空间3.0" }
 ]
 
@@ -30,6 +31,10 @@ export function RequirementHistoryView({
   requirementSpaceTotal,
   requirementSpacePage,
   activeRequirementId,
+  activeLocalRequirementId,
+  activeSpaceRequirementId,
+  initialLocalPage,
+  onActivateRequirement,
   pageSize,
   onPageSizeChange,
   onRequirementSpacePageChange,
@@ -37,7 +42,14 @@ export function RequirementHistoryView({
   onNew,
   onOpenRequirement,
   onDeleteRequirement,
-  onChangeRequirementSystem
+  onChangeRequirementSystem,
+  onCreateRemote,
+  onRemoteAction,
+  onResetRemote,
+  activeRemoteFeatureId,
+  onActivateRemoteFeature,
+  remotePage,
+  onRemotePageChange
 }: {
   requirements: RequirementRecord[]
   currentUser: RequirementUser | null
@@ -46,6 +58,10 @@ export function RequirementHistoryView({
   requirementSpaceTotal: number
   requirementSpacePage: number
   activeRequirementId?: string | null
+  activeLocalRequirementId: string | null
+  activeSpaceRequirementId: string | null
+  initialLocalPage: number
+  onActivateRequirement: (requirement: RequirementRecord, page: number) => void
   pageSize: number
   onPageSizeChange: (size: number) => void
   onRequirementSpacePageChange: (page: number) => void
@@ -54,13 +70,29 @@ export function RequirementHistoryView({
   onOpenRequirement: (requirement: RequirementRecord) => void
   onDeleteRequirement: (requirement: RequirementRecord) => Promise<void>
   onChangeRequirementSystem: (requirement: RequirementRecord) => void
+  onCreateRemote: (feature: import("./RemoteRequirementList").RemoteFeature) => Promise<void>
+  onRemoteAction: (
+    feature: import("./RemoteRequirementList").RemoteFeature,
+    target: "design" | "development"
+  ) => Promise<void>
+  onResetRemote: (
+    feature: import("./RemoteRequirementList").RemoteFeature,
+    target: import("./RemoteRequirementList").RemoteResetTarget
+  ) => Promise<void>
+  activeRemoteFeatureId: string | null
+  onActivateRemoteFeature: (id: string) => void
+  remotePage: number
+  onRemotePageChange: (page: number) => void
 }): React.JSX.Element {
   const [initialQuery] = useState(takeSpaceListQuery)
   const [searchInput, setSearchInput] = useState(initialQuery)
   const [query, setQuery] = useState(initialQuery)
   const [mineOnly, setMineOnly] = useState(false)
+  const [remoteTotal, setRemoteTotal] = useState(0)
   const deferredQuery = useDeferredValue(query)
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
+  const systemList = useRequirementStore((state) => state.systemList)
+  const requirementSystemOptions = useRequirementStore((state) => state.requirementSystemOptions)
   const setRequirementSystemOptions = useRequirementStore(
     (state) => state.setRequirementSystemOptions
   )
@@ -70,12 +102,16 @@ export function RequirementHistoryView({
     for (const requirement of requirements) {
       if (!systems.has(requirement.systemId)) systems.set(requirement.systemId, requirement.system)
     }
+    if (![...systems.values()].some((name) => name.toLocaleLowerCase() === "市场w+")) {
+      const marketSystem = systemList.find((system) => system.name.toLocaleLowerCase() === "市场w+")
+      systems.set(marketSystem?.id ?? "remote:market-w-plus", "市场W+")
+    }
     setRequirementSystemOptions(
       Array.from(systems, ([id, name]) => ({ id, name })).sort((a, b) =>
         a.name.localeCompare(b.name, "zh-CN")
       )
     )
-  }, [requirements, setRequirementSystemOptions])
+  }, [requirements, systemList, setRequirementSystemOptions])
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent): void => {
@@ -88,13 +124,23 @@ export function RequirementHistoryView({
     return () => window.removeEventListener("keydown", handleShortcut)
   }, [])
 
-  const visibleCount = filterRequirements(requirements, {
-    currentUser,
-    mineOnly,
-    query: deferredQuery,
-    sourceFilter,
-    systemId: listSystemFilterId
-  }).length
+  const selectedSystemName = requirementSystemOptions.find(
+    (system) => system.id === listSystemFilterId
+  )?.name
+  const remoteEnabled = !listSystemFilterId || selectedSystemName?.toLocaleLowerCase() === "市场w+"
+  const visibleRequirements = useMemo(
+    () =>
+      sourceFilter === "remote"
+        ? []
+        : filterRequirements(requirements, {
+            currentUser,
+            mineOnly,
+            query: deferredQuery,
+            sourceFilter,
+            systemId: listSystemFilterId
+          }),
+    [requirements, currentUser, mineOnly, deferredQuery, sourceFilter, listSystemFilterId]
+  )
 
   return (
     <TooltipProvider delayDuration={180}>
@@ -107,9 +153,11 @@ export function RequirementHistoryView({
                   全部需求/特性
                 </h1>
                 <span className="rounded-md bg-muted px-2 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
-                  {sourceFilter === "space" && !query.trim() && !mineOnly
-                    ? requirementSpaceTotal
-                    : visibleCount}
+                  {sourceFilter === "remote" && !query.trim() && !mineOnly
+                    ? remoteTotal
+                    : sourceFilter === "space" && !query.trim() && !mineOnly
+                      ? requirementSpaceTotal
+                      : visibleRequirements.length}
                 </span>
               </div>
               <div
@@ -190,51 +238,86 @@ export function RequirementHistoryView({
                   <Command className="size-3" />K
                 </span>
               </form>
-              <div className="ml-auto flex items-center gap-2">
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={onNew}
-                      className="h-9 rounded-lg px-3.5 text-xs"
-                    >
-                      <Plus className="size-4" />
-                      新增需求
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">
-                    新增/导入需求，快速分析、澄清并拆解。
-                  </TooltipContent>
-                </Tooltip>
-              </div>
+              {sourceFilter === "local" && (
+                <div className="ml-auto flex items-center gap-2">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={onNew}
+                        className="h-9 rounded-lg px-3.5 text-xs"
+                      >
+                        <Plus className="size-4" />
+                        新增需求
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      新增/导入需求，快速分析、澄清并拆解。
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+              )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <RequirementHistoryList
-                requirements={requirements}
-                currentUser={currentUser}
-                query={deferredQuery}
-                sourceFilter={sourceFilter}
-                loading={sourceFilter === "space" && requirementSpaceLoading}
-                serverTotal={
-                  sourceFilter === "space" && !deferredQuery.trim() && !mineOnly
-                    ? requirementSpaceTotal
-                    : undefined
-                }
-                serverPage={sourceFilter === "space" ? requirementSpacePage : undefined}
-                activeRequirementId={sourceFilter === "space" ? activeRequirementId : null}
-                pageSize={pageSize}
-                onPageSizeChange={onPageSizeChange}
-                onServerPageChange={
-                  sourceFilter === "space" ? onRequirementSpacePageChange : undefined
-                }
-                mineOnly={mineOnly}
-                systemId={listSystemFilterId}
-                onCreate={onNew}
-                onOpen={onOpenRequirement}
-                onDelete={onDeleteRequirement}
-                onChangeSystem={onChangeRequirementSystem}
-              />
+              {sourceFilter === "remote" ? (
+                <RemoteRequirementList
+                  requirements={requirements}
+                  pageSize={pageSize}
+                  onPageSizeChange={onPageSizeChange}
+                  onCreate={onCreateRemote}
+                  onAction={onRemoteAction}
+                  onReset={onResetRemote}
+                  onOpen={onOpenRequirement}
+                  query={deferredQuery}
+                  mineOnly={mineOnly}
+                  currentUser={currentUser}
+                  onTotalChange={setRemoteTotal}
+                  activeFeatureId={activeRemoteFeatureId}
+                  onActivateFeature={onActivateRemoteFeature}
+                  page={remotePage}
+                  onPageChange={onRemotePageChange}
+                  enabled={remoteEnabled}
+                  systemId={
+                    requirementSystemOptions.find(
+                      (system) => system.name.toLocaleLowerCase() === "市场w+"
+                    )?.id ?? "remote:market-w-plus"
+                  }
+                />
+              ) : (
+                <RequirementHistoryList
+                  requirements={requirements}
+                  visibleItems={visibleRequirements}
+                  currentUser={currentUser}
+                  query={deferredQuery}
+                  sourceFilter={sourceFilter}
+                  loading={sourceFilter === "space" && requirementSpaceLoading}
+                  serverTotal={
+                    sourceFilter === "space" && !deferredQuery.trim() && !mineOnly
+                      ? requirementSpaceTotal
+                      : undefined
+                  }
+                  serverPage={sourceFilter === "space" ? requirementSpacePage : undefined}
+                  activeRequirementId={
+                    sourceFilter === "space"
+                      ? activeSpaceRequirementId || activeRequirementId
+                      : activeLocalRequirementId
+                  }
+                  initialLocalPage={initialLocalPage}
+                  onActivate={onActivateRequirement}
+                  pageSize={pageSize}
+                  onPageSizeChange={onPageSizeChange}
+                  onServerPageChange={
+                    sourceFilter === "space" ? onRequirementSpacePageChange : undefined
+                  }
+                  mineOnly={mineOnly}
+                  systemId={listSystemFilterId}
+                  onCreate={onNew}
+                  onOpen={onOpenRequirement}
+                  onDelete={onDeleteRequirement}
+                  onChangeSystem={onChangeRequirementSystem}
+                />
+              )}
             </div>
           </div>
         </div>
