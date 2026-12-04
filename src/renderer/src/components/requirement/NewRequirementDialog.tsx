@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowRight,
   BadgeCheck,
   Building2,
   Check,
+  ChevronsUpDown,
   FileText,
+  History,
   Link,
   Loader2,
   RefreshCw,
+  Search,
   Sparkles,
   Upload
 } from "lucide-react"
@@ -22,6 +25,9 @@ import {
   DialogTitle
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { isSkillDisabled, normalizeSkillId } from "@/lib/skill-ids"
+import { updateRequirementSettings, useRequirementProductStore } from "@/lib/requirement-product-store"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import { marketApi } from "@/api/market"
 import {
@@ -38,6 +44,8 @@ import {
   REQUIREMENT_BOUND_SKILLS
 } from "./requirement-session-capabilities"
 import type { DesignSystemInfo } from "../design/types"
+import type { SkillMetadata } from "../../types"
+import { getSkillDisplayLabel, getSourceLabel } from "../../features/slash-commands/skill-display-label"
 import { RequirementWorkDirPicker } from "./RequirementWorkDirPicker"
 import {
   RequirementBackgroundMaterialsField,
@@ -55,6 +63,11 @@ type RequirementSkillStatus =
   | { phase: "failed"; action: "install" | "update" }
 
 type BrowserControlState = "loading" | "enabled" | "disabled" | "restart-required" | "error"
+
+function isSkillOrChild(path: string, parentPath: string): boolean {
+  const root = parentPath.replace(/[/\\]SKILL\.md$/, "")
+  return path === parentPath || path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)
+}
 
 function BrowserControlTag({
   state,
@@ -247,6 +260,12 @@ export function NewRequirementDialog({
   const [preparingSkill, setPreparingSkill] = useState(false)
   const [enabledExperts, setEnabledExperts] = useState<Set<string>>(new Set())
   const [skillStatuses, setSkillStatuses] = useState<Record<string, RequirementSkillStatus>>({})
+  const [availableSkills, setAvailableSkills] = useState<SkillMetadata[]>([])
+  const [selectedSkillPaths, setSelectedSkillPaths] = useState<string[]>([])
+  const lastSelectedSkillNames = useRequirementProductStore((state) => state.settings.lastSelectedSkillNames)
+  const [skillSelectOpen, setSkillSelectOpen] = useState(false)
+  const [skillQuery, setSkillQuery] = useState("")
+  const [dialogContent, setDialogContent] = useState<HTMLDivElement | null>(null)
   const [browserControlState, setBrowserControlState] = useState<BrowserControlState>("loading")
   const [restartingApp, setRestartingApp] = useState(false)
   const backgroundMaterialsRef = useRef<RequirementBackgroundMaterialsFieldHandle>(null)
@@ -269,10 +288,13 @@ export function NewRequirementDialog({
 
   useEffect(() => {
     if (!open) return
+    setSelectedSkillPaths((current) => current.length ? [] : current)
     let cancelled = false
-    void Promise.all([window.api.expertAgents.list(), window.api.skills.list()])
-      .then(([experts, skills]) => {
+    void Promise.all([window.api.expertAgents.list(), window.api.skills.list(), window.api.skills.listPlugins(), window.api.skills.getDisabled()])
+      .then(([experts, skills, pluginSkills, disabledSkillIds]) => {
         if (cancelled) return
+        const disabledSkills = new Set(disabledSkillIds.map(normalizeSkillId))
+        setAvailableSkills([...skills, ...pluginSkills].filter((skill) => !isSkillDisabled(skill, disabledSkills)))
         setEnabledExperts(
           new Set(experts.filter((expert) => expert.enabled).map((expert) => expert.name))
         )
@@ -416,6 +438,26 @@ export function NewRequirementDialog({
         )
       ])
       setPreparingSkill(false)
+      const [localSkills, pluginSkills, disabledSkillIds] = await Promise.all([
+        window.api.skills.list(),
+        window.api.skills.listPlugins(),
+        window.api.skills.getDisabled()
+      ])
+      const disabledSkills = new Set(disabledSkillIds.map(normalizeSkillId))
+      const installedSkills = [...localSkills, ...pluginSkills].filter((skill) =>
+        !isSkillDisabled(skill, disabledSkills)
+      )
+      const selectedPaths = [
+        ...selectedSkillPaths,
+        ...installedSkills.filter((skill) => capabilities.skills.includes(skill.name)).map((skill) => skill.path)
+      ]
+      const selectedSkills = installedSkills.filter((skill) =>
+        selectedPaths.some((selectedPath) => isSkillOrChild(skill.path, selectedPath))
+      )
+      const allowedSkillNames = [...new Set([
+        ...capabilities.skills,
+        ...selectedSkills.map((skill) => skill.name)
+      ])]
       const sourceBytes = source === "file" && file ? await file.arrayBuffer() : undefined
       const attachmentPayload = await Promise.all(
         attachments.map(async (attachment) => ({
@@ -448,6 +490,7 @@ export function NewRequirementDialog({
         systemId: system.id,
         title: normalizedTitle,
         workDir,
+        allowedSkillNames,
         source: {
           type: source,
           ...sourcePayload
@@ -456,6 +499,13 @@ export function NewRequirementDialog({
       if (!result.success || !result.requirement) {
         throw new Error(result.error || "保存需求草稿失败")
       }
+
+      updateRequirementSettings((current) => ({
+        ...current,
+        lastSelectedSkillNames: installedSkills
+          .filter((skill) => selectedSkillPaths.includes(skill.path))
+          .map((skill) => skill.name)
+      }))
 
       const requirement = fromPersistedRequirement(result.requirement, system.name)
       onOpenChange(false)
@@ -483,9 +533,20 @@ export function NewRequirementDialog({
     }
   }
 
+  const selectableSkills = useMemo(() => {
+    const defaultSkillNames = getRequirementSessionCapabilities().skills
+    const defaultSkillPaths = availableSkills
+      .filter((skill) => defaultSkillNames.includes(skill.name))
+      .map((skill) => skill.path)
+    return availableSkills.filter((skill) =>
+      !defaultSkillPaths.some((path) => isSkillOrChild(skill.path, path))
+    )
+  }, [availableSkills])
+  const lastSelectedSkillSummary = lastSelectedSkillNames.join("、")
+
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !saving && onOpenChange(nextOpen)}>
-      <DialogContent className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[1100px]">
+      <DialogContent ref={setDialogContent} className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[1100px]">
         <DialogHeader>
           <div className="px-6 pt-5">
             <DialogTitle>
@@ -715,14 +776,12 @@ export function NewRequirementDialog({
                   <div className="mb-3 flex items-center gap-2">
                     <Sparkles className="size-4 text-primary" />
                     <h3 className="text-sm font-semibold text-foreground">已绑定技能</h3>
-                    <span className="text-[12px] font-normal text-muted-foreground">
-                      自动安装最新版本，无需你手动操作
-                    </span>
                   </div>
-                  {REQUIREMENT_BOUND_SKILLS.map((skill) => {
-                    const Icon = skill.icon
-                    const status = skillStatuses[skill.id]
-                    return (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {REQUIREMENT_BOUND_SKILLS.map((skill) => {
+                      const Icon = skill.icon
+                      const status = skillStatuses[skill.id]
+                      return (
                       <div
                         key={skill.id}
                         className="inline-flex items-center gap-2 rounded-lg border border-border bg-background-elevated px-2.5 py-2 text-sm font-semibold text-foreground"
@@ -747,8 +806,98 @@ export function NewRequirementDialog({
                           </span>
                         ) : null}
                       </div>
-                    )
-                  })}
+                      )
+                    })}
+                    <span className="text-[12px] text-muted-foreground">自动安装最新版本，无需你手动操作</span>
+                  </div>
+                  <div className="mt-3 space-y-1 border-t border-border pt-3">
+                    <label className="text-xs">选择要在当前需求中额外开启的技能</label>
+                    <Popover open={skillSelectOpen} onOpenChange={(nextOpen) => {
+                      setSkillSelectOpen(nextOpen)
+                      if (!nextOpen) setSkillQuery("")
+                    }}>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          role="combobox"
+                          aria-expanded={skillSelectOpen}
+                          aria-label="选择需求技能"
+                          className="flex h-10 w-full items-center gap-2 rounded-md border border-input bg-background-elevated px-3 text-left text-sm shadow-sm outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          <span className={cn("min-w-0 flex-1 truncate", selectedSkillPaths.length === 0 && "text-muted-foreground")}>
+                            {selectedSkillPaths.length > 0
+                              ? selectableSkills.filter((skill) => selectedSkillPaths.includes(skill.path)).map((skill) => skill.name).join("、")
+                              : "请选择技能"}
+                          </span>
+                          <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent portalContainer={dialogContent} align="start" sideOffset={6} className="w-[var(--radix-popover-trigger-width)] overflow-hidden p-0">
+                        <div className="relative border-b border-border p-2">
+                          <Search className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                          <Input value={skillQuery} onChange={(event) => setSkillQuery(event.target.value)} placeholder="搜索技能" aria-label="搜索技能" className="h-9 bg-background-elevated pl-8" autoFocus />
+                        </div>
+                        <div role="listbox" aria-multiselectable="true" className="max-h-64 overscroll-contain overflow-y-auto p-1.5">
+                          {selectableSkills.filter((skill) =>
+                            [skill.name, skill.description].some((value) =>
+                              value.toLocaleLowerCase().includes(skillQuery.trim().toLocaleLowerCase())
+                            )
+                          ).map((skill) => {
+                            const selected = selectedSkillPaths.includes(skill.path)
+                            const sourceLabel = getSourceLabel(skill)
+                            return (
+                              <button
+                                key={skill.path}
+                                type="button"
+                                role="option"
+                                aria-selected={selected}
+                                onClick={() => setSelectedSkillPaths((current) => selected
+                                  ? current.filter((path) => path !== skill.path)
+                                  : [...current, skill.path]
+                                )}
+                                className={cn(
+                                  "flex w-full items-start gap-3 px-4 py-2 text-left transition-colors focus-visible:outline-none border-b",
+                                  selected ? "bg-muted" : "hover:bg-muted/60"
+                                )}
+                              >
+                                <span className="flex min-w-0 flex-1 flex-col">
+                                  <span className="flex min-w-0 items-center gap-3">
+                                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{getSkillDisplayLabel(skill.name)}</span>
+                                    {(skill.pluginName || skill.pluginId) && (
+                                      <span className="shrink-0 rounded-sm border border-sky-200 bg-sky-50 px-1 py-px text-[9px] font-medium leading-3 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">Plugin</span>
+                                    )}
+                                    <span className="max-w-[10rem] shrink-0 truncate text-xs text-muted-foreground/60" title={sourceLabel}>{sourceLabel}</span>
+                                  </span>
+                                  <span className="truncate text-xs text-muted-foreground" title={skill.description}>{skill.description}</span>
+                                </span>
+                                <Check className={cn("mt-0.5 size-4 shrink-0 text-primary", !selected && "invisible")} />
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                    {lastSelectedSkillNames.length ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="mt-2 h-auto w-full justify-start rounded-lg bg-background-elevated px-3 py-2 text-left"
+                        disabled={saving}
+                        onClick={() => setSelectedSkillPaths(selectableSkills
+                          .filter((skill) => lastSelectedSkillNames.includes(skill.name))
+                          .map((skill) => skill.path))}
+                      >
+                        <History className="size-4" />
+                        <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                          <span>使用上次选择</span>
+                          <span className="w-full truncate text-xs font-normal text-muted-foreground" title={lastSelectedSkillSummary}>
+                            {lastSelectedSkillSummary}
+                          </span>
+                        </span>
+                      </Button>
+                    ) : null}
+                  </div>
                 </section>
               </div>
             </div>

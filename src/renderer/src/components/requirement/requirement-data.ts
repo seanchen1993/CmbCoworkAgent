@@ -34,6 +34,7 @@ export type RequirementPrdManifest = {
 
 export type RequirementRecord = {
   id: string
+  allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
   systemId: string
@@ -109,6 +110,7 @@ export function fromPersistedRequirement(
   const abnormal = item.coreFilesMissing || item.workspaceMissing
   return {
     id: item.reqId,
+    allowedSkillNames: item.allowedSkillNames,
     threadIds: getRequirementThreadIds(item),
     developmentThreadIds: [...new Set(item.developmentThreadIds ?? [])],
     systemId: item.systemId,

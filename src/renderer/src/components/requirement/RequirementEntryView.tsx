@@ -837,6 +837,7 @@ export function RequirementEntryView({
       {
         title: `PRD 沟通 · ${requirement.title}`,
         requirementId: requirement.id,
+        allowedSkillNames: requirement.allowedSkillNames,
         requirementTitle: requirement.title,
         requirementSystem: requirement.system,
         requirementSourceType: requirement.sourceType,

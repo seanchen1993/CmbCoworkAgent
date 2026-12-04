@@ -1039,6 +1039,7 @@ function RequirementConversationSession({
           {
             title: `${conversationNumber}-PRD-${item.title}`,
             requirementId: item.id,
+            allowedSkillNames: item.allowedSkillNames,
             requirementTitle: item.title,
             requirementSystem: item.system,
             requirementSourceType: item.sourceType,

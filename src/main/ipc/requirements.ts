@@ -2,6 +2,7 @@ import { BrowserWindow, type IpcMain, dialog, shell } from "electron"
 import * as fs from "fs/promises"
 import path from "path"
 import { randomUUID } from "crypto"
+import { REQUIREMENT_DEFAULT_SKILL_NAMES } from "../../shared/requirement-skills"
 import mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
@@ -30,6 +31,7 @@ export type RequirementSource = {
 
 export type RequirementIndexItem = {
   reqId: string
+  allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
   systemId: string
@@ -96,6 +98,7 @@ type CreateRequirementPayload = {
   systemId: string
   title: string
   workDir: string
+  allowedSkillNames?: string[]
   source: {
     type: RequirementSourceType
     fileName: string
@@ -1030,6 +1033,7 @@ async function createRequirement(
   const reqId = `req-${Date.now()}-${randomUUID().slice(0, 8)}`
   const item: RequirementIndexItem = {
     reqId,
+    allowedSkillNames: [...new Set((payload.allowedSkillNames ?? REQUIREMENT_DEFAULT_SKILL_NAMES).filter((name) => typeof name === "string" && name.trim()))],
     threadIds: [],
     developmentThreadIds: [],
     systemId,

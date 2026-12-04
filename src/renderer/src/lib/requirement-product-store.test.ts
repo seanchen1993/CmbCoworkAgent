@@ -8,6 +8,7 @@ import {
   linkRemoteFeatureToRequirement,
   removeRequirementRelations,
   resetRequirementProductStoreForTests,
+  updateRequirementSettings,
   useRequirementProductStore
 } from "./requirement-product-store"
 
@@ -76,6 +77,21 @@ describe("requirement product lazy hydration", () => {
 
     expect(storage.reads).toEqual(readsBeforeUpdate)
     expect(setItem.mock.calls.length - writesBeforeUpdate).toBe(1)
+  })
+
+  it("keeps only the latest selected requirement skills in user settings", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+
+    updateRequirementSettings((current) => ({ ...current, lastSelectedSkillNames: ["first"] }))
+    updateRequirementSettings((current) => ({ ...current, lastSelectedSkillNames: ["second"] }))
+
+    expect(JSON.parse(storage.getItem(REQUIREMENT_SETTINGS_STORAGE_KEY) || "{}").lastSelectedSkillNames)
+      .toEqual(["second"])
+    resetRequirementProductStoreForTests()
+    initializeRequirementProductState()
+    expect(useRequirementProductStore.getState().settings.lastSelectedSkillNames).toEqual(["second"])
   })
 
   it("persists a remote origin on a local requirement until that requirement is deleted", () => {

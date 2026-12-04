@@ -1,5 +1,6 @@
 import { BadgeCheck, FileText, type LucideIcon } from "lucide-react"
 import { invalidateSkillCatalog } from "@/lib/app-catalog-cache"
+import { REQUIREMENT_DEFAULT_SKILL_NAMES } from "../../../../shared/requirement-skills"
 
 export type RequirementSessionCapabilityItem = {
   id: string
@@ -33,10 +34,7 @@ export type RequirementSessionCapabilities = {
 export function getRequirementSessionCapabilities(): RequirementSessionCapabilities {
   return {
     experts: REQUIREMENT_BOUND_EXPERTS.map((item) => item.id),
-    skills: [
-      ...REQUIREMENT_BOUND_SKILLS.map((item) => item.id),
-      REQUIREMENT_WORKBENCH_SKILL_ID
-    ]
+    skills: REQUIREMENT_DEFAULT_SKILL_NAMES
   }
 }
 

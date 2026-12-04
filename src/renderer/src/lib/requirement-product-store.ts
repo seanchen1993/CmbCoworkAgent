@@ -24,6 +24,7 @@ export type RequirementPersona = "business" | "design" | "development"
 export type RequirementUserSettings = {
   version: 1
   selectedSystemId: string | null
+  lastSelectedSkillNames: string[]
   customSystems: unknown[]
   quickStart: {
     persona: RequirementPersona | null
@@ -59,6 +60,7 @@ export type RequirementNavigation =
 const defaultSettings = (): RequirementUserSettings => ({
   version: 1,
   selectedSystemId: null,
+  lastSelectedSkillNames: [],
   customSystems: [],
   quickStart: { persona: null, skipPersonaSelection: false }
 })
@@ -106,6 +108,9 @@ function readSettings(storage: Storage): RequirementUserSettings {
       version: 1,
       selectedSystemId:
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
+      lastSelectedSkillNames: Array.isArray(current.lastSelectedSkillNames)
+        ? current.lastSelectedSkillNames.filter((name): name is string => typeof name === "string")
+        : [],
       customSystems: Array.isArray(current.customSystems) ? current.customSystems : [],
       quickStart: {
         persona: parsePersona(quickStart.persona),
@@ -125,6 +130,7 @@ function readSettings(storage: Storage): RequirementUserSettings {
   const migrated: RequirementUserSettings = {
     version: 1,
     selectedSystemId: storage.getItem(LEGACY_SELECTED_SYSTEM_KEY),
+    lastSelectedSkillNames: [],
     customSystems,
     quickStart: {
       persona: parsePersona(storage.getItem(LEGACY_PERSONA_KEY)),
