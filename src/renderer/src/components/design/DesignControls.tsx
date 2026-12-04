@@ -230,7 +230,7 @@ export function ContextPill({
   label,
   title,
   badge,
-  color,
+  statusColor,
   onRemove,
   onClick
 }: {
@@ -238,7 +238,7 @@ export function ContextPill({
   label: string
   title?: string
   badge?: string
-  color: { bg: string; border: string; text: string; dot: string }
+  statusColor: string
   onRemove?: () => void
   onClick?: () => void
 }) {
@@ -249,8 +249,9 @@ export function ContextPill({
         display: "inline-flex",
         alignItems: "center",
         gap: 5,
-        background: color.bg,
-        border: `1px solid ${color.border}`,
+        background: "var(--background)",
+        color: "var(--foreground)",
+        border: `1px solid color-mix(in srgb, ${statusColor} 35%, var(--border))`,
         borderRadius: 6,
         padding: "3px 6px 3px 8px",
         cursor: onClick ? "pointer" : "default"
@@ -258,8 +259,8 @@ export function ContextPill({
       onClick={onClick}
     >
       <span style={{ fontSize: 12 }}>{icon}</span>
-      <span style={{ fontSize: 12, fontWeight: 600, color: color.text }}>{label}</span>
-      {badge && <span style={{ fontSize: 10, color: color.text, opacity: 0.6 }}>{badge}</span>}
+      <span style={{ fontSize: 12, fontWeight: 600 }}>{label}</span>
+      {badge && <span style={{ fontSize: 10 }}>{badge}</span>}
       {onRemove && (
         <button
           onClick={(e) => {
@@ -270,9 +271,9 @@ export function ContextPill({
             width: 14,
             height: 14,
             borderRadius: "50%",
-            background: color.dot,
+            background: "color-mix(in srgb, var(--foreground) 14%, transparent)",
             border: "none",
-            color: "#fff",
+            color: "var(--foreground)",
             fontSize: 9,
             cursor: "pointer",
             display: "flex",
@@ -437,6 +438,7 @@ export function ToolbarIcon({
         background: "none",
         border: "none",
         borderRadius: 6,
+        color: "var(--foreground)",
         cursor: "pointer",
         fontSize: 15
       }}
@@ -461,6 +463,8 @@ export function TweaksBtn({
     <button
       onClick={onClick}
       title={label}
+      aria-pressed={active}
+      className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
       style={{
         display: "flex",
         alignItems: "center",
@@ -471,7 +475,7 @@ export function TweaksBtn({
         fontWeight: 500,
         color: active ? "var(--foreground)" : "var(--muted-foreground)",
         background: active ? "var(--border)" : "transparent",
-        border: active ? "1px solid var(--border-emphasis)" : "1px solid transparent",
+        border: active ? "1px solid var(--foreground)" : "1px solid transparent",
         borderRadius: 7,
         cursor: "pointer",
         fontFamily: "inherit",

@@ -195,19 +195,48 @@ describe("theme surface policy", () => {
   it("reserves the fixed light canvas for isolated HTML previews", () => {
     const skillsPanelPath = join(RENDERER_ROOT, "components/customize/SkillsPanel.tsx")
     const chatHtmlPreviewPath = join(RENDERER_ROOT, "components/chat/previews/HtmlPreview.tsx")
-    const usages = rendererSourceFiles(RENDERER_ROOT).filter((file) =>
-      readFileSync(file, "utf8").includes("html-preview-light-canvas")
+    const designTemplateSelectorPath = join(
+      RENDERER_ROOT,
+      "components/design/DesignTemplateSelector.tsx"
     )
+    const designMarketPanelPath = join(
+      RENDERER_ROOT,
+      "components/design/market/DesignMarketPanel.tsx"
+    )
+    const htmlThumbnailPreviewPath = join(RENDERER_ROOT, "components/ui/html-thumbnail-preview.tsx")
+    const usages = rendererSourceFiles(RENDERER_ROOT)
+      .filter((file) => readFileSync(file, "utf8").includes("html-preview-light-canvas"))
+      .sort()
     const skillsPanel = readFileSync(skillsPanelPath, "utf8")
     const chatHtmlPreview = readFileSync(chatHtmlPreviewPath, "utf8")
+    const designTemplateSelector = readFileSync(designTemplateSelectorPath, "utf8")
+    const designMarketPanel = readFileSync(designMarketPanelPath, "utf8")
+    const htmlThumbnailPreview = readFileSync(htmlThumbnailPreviewPath, "utf8")
     const css = readFileSync(join(RENDERER_ROOT, "index.css"), "utf8")
 
-    expect(usages).toEqual([chatHtmlPreviewPath, skillsPanelPath])
+    expect(usages).toEqual(
+      [
+        chatHtmlPreviewPath,
+        skillsPanelPath,
+        designTemplateSelectorPath,
+        designMarketPanelPath,
+        htmlThumbnailPreviewPath
+      ].sort()
+    )
     expect(skillsPanel).toMatch(
       /previewKind === "html"[\s\S]{0,300}html-preview-light-canvas[\s\S]{0,300}srcDoc=/
     )
     expect(chatHtmlPreview).toMatch(
       /<iframe[\s\S]{0,300}srcDoc=[\s\S]{0,300}html-preview-light-canvas/
+    )
+    expect(designTemplateSelector).toMatch(
+      /<iframe[\s\S]{0,300}src=\{uploadedTemplate\.previewUrl\}[\s\S]{0,300}html-preview-light-canvas/
+    )
+    expect(designMarketPanel).toMatch(
+      /<iframe[\s\S]{0,300}src=\{localPreview\.previewUrl\}[\s\S]{0,300}html-preview-light-canvas/
+    )
+    expect(htmlThumbnailPreview).toMatch(
+      /<iframe[\s\S]{0,300}srcDoc=\{html\}[\s\S]{0,400}html-preview-light-canvas/
     )
     expect(css).toMatch(HTML_PREVIEW_LIGHT_CANVAS_RULE)
   })

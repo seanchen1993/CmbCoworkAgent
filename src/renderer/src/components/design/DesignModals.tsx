@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import type { DesignSystemInfo } from "./types"
 import type { DesignPackageStageResult } from "../../../../shared/design-package"
 
@@ -41,10 +41,10 @@ export function CreateDesignModal({
   return (
     <div
       data-cmb-modal-dialog="true"
+      className="bg-black/40"
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(0,0,0,0.35)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -55,6 +55,7 @@ export function CreateDesignModal({
       <div
         style={{
           background: "var(--background-elevated)",
+          border: "1px solid var(--border)",
           borderRadius: 16,
           padding: 24,
           width: 640,
@@ -96,7 +97,7 @@ export function CreateDesignModal({
             gap: 12,
             padding: "10px 12px",
             borderRadius: 12,
-            background: workspacePath ? "color-mix(in srgb, var(--status-nominal) 8%, var(--background-elevated))" : "color-mix(in srgb, var(--status-warning) 8%, var(--background-elevated))",
+            background: "var(--background)",
             border: `1px solid ${workspacePath ? "var(--status-nominal)" : "var(--status-warning)"}`
           }}
         >
@@ -107,7 +108,7 @@ export function CreateDesignModal({
             <div
               style={{
                 fontSize: 12,
-                color: workspacePath ? "var(--status-nominal)" : "var(--status-warning)",
+                color: "var(--foreground)",
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -331,10 +332,10 @@ export function ImportUrlModal({
       aria-modal="true"
       aria-label="通过内置浏览器打开"
       onKeyDown={(event) => { if (event.key === "Escape") onClose() }}
+      className="bg-black/40"
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(0,0,0,0.35)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -345,6 +346,7 @@ export function ImportUrlModal({
       <div
         style={{
           background: "var(--background-elevated)",
+          border: "1px solid var(--border)",
           borderRadius: 14,
           padding: 24,
           width: 540,
@@ -388,13 +390,15 @@ export function ImportUrlModal({
             border: `1px solid ${isValid || !url ? "var(--border)" : "var(--status-critical)"}`,
             borderRadius: 8,
             padding: "10px 12px",
+            background: "var(--background-secondary)",
+            color: "var(--foreground)",
             fontSize: 13,
             fontFamily: "inherit",
             outline: "none"
           }}
         />
         {url && !isValid && (
-          <p style={{ margin: 0, fontSize: 12, color: "var(--status-critical)" }}>
+          <p className="m-0 border-s-2 border-status-critical ps-2 text-xs text-foreground">
             请输入有效的 URL（以 http:// 或 https:// 开头）
           </p>
         )}
@@ -406,6 +410,7 @@ export function ImportUrlModal({
               borderRadius: 8,
               border: "1px solid var(--border)",
               background: "var(--background-elevated)",
+              color: "var(--foreground)",
               fontSize: 13,
               cursor: "pointer",
               fontFamily: "inherit"
@@ -436,16 +441,7 @@ export function ImportUrlModal({
   )
 }
 
-export function ExportDesignModal({
-  open,
-  defaultName,
-  relatedFileCount,
-  includesMetadata,
-  packageAvailable,
-  exportingPackage,
-  onExport,
-  onClose
-}: {
+type ExportDesignModalProps = {
   open: boolean
   defaultName: string
   relatedFileCount: number
@@ -454,22 +450,31 @@ export function ExportDesignModal({
   exportingPackage: boolean
   onExport: (format: ExportFormat, name: string) => void
   onClose: () => void
-}) {
+}
+
+export function ExportDesignModal({ open, ...props }: ExportDesignModalProps) {
+  if (!open) return null
+  const key = JSON.stringify([props.defaultName, props.packageAvailable, props.relatedFileCount])
+  return <ExportDesignForm key={key} {...props} />
+}
+
+function ExportDesignForm({
+  defaultName,
+  relatedFileCount,
+  includesMetadata,
+  packageAvailable,
+  exportingPackage,
+  onExport,
+  onClose
+}: Omit<ExportDesignModalProps, "open">) {
   const [exportName, setExportName] = useState(defaultName)
   const [format, setFormat] = useState<ExportFormat>(
     packageAvailable && relatedFileCount > 0 ? "package" : "html"
   )
 
-  useEffect(() => {
-    if (open) {
-      setExportName(defaultName)
-      setFormat(packageAvailable && relatedFileCount > 0 ? "package" : "html")
-    }
-  }, [open, defaultName, packageAvailable, relatedFileCount])
-
-  if (!open) return null
   const trimmedName = exportName.trim()
   const isPackageExport = format === "package"
+  const warnsAboutRelatedFiles = !isPackageExport && relatedFileCount > 0
   const primaryLabel = exportingPackage
     ? "正在导出..."
     : isPackageExport
@@ -479,10 +484,10 @@ export function ExportDesignModal({
   return (
     <div
       data-cmb-modal-dialog="true"
+      className="bg-black/40"
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(15, 23, 42, 0.38)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -590,10 +595,14 @@ export function ExportDesignModal({
           </label>
 
           <p
+            className={
+              warnsAboutRelatedFiles
+                ? "border-s-2 border-status-warning ps-2 text-foreground"
+                : "text-muted-foreground"
+            }
             style={{
               margin: 0,
               fontSize: 12,
-              color: !isPackageExport && relatedFileCount > 0 ? "var(--status-warning)" : "var(--muted-foreground)",
               lineHeight: 1.65
             }}
           >
@@ -633,8 +642,8 @@ export function ExportDesignModal({
               height: 48,
               borderRadius: 6,
               border: "none",
-              background: trimmedName && !exportingPackage ? "var(--status-info)" : "var(--border-emphasis)",
-              color: "#fff",
+              background: trimmedName && !exportingPackage ? "var(--foreground)" : "var(--muted)",
+              color: trimmedName && !exportingPackage ? "var(--background)" : "var(--muted-foreground)",
               cursor: trimmedName && !exportingPackage ? "pointer" : "default",
               fontFamily: "inherit",
               fontSize: 15,
@@ -649,29 +658,28 @@ export function ExportDesignModal({
   )
 }
 
-export function ImportPackageEntryModal({
-  open,
-  stage,
-  confirming,
-  onConfirm,
-  onClose
-}: {
+type ImportPackageEntryModalProps = {
   open: boolean
   stage: DesignPackageStageResult | null
   confirming: boolean
   onConfirm: (entryPath: string) => void
   onClose: () => void
-}) {
-  const pages = stage?.pages ?? []
-  const [selectedEntry, setSelectedEntry] = useState(stage?.defaultEntryPath || pages[0] || "")
+}
 
-  useEffect(() => {
-    if (open) {
-      setSelectedEntry(stage?.defaultEntryPath || stage?.pages?.[0] || "")
-    }
-  }, [open, stage])
-
+export function ImportPackageEntryModal({ open, stage, ...props }: ImportPackageEntryModalProps) {
   if (!open || !stage) return null
+  const key = JSON.stringify([stage.stageId, stage.defaultEntryPath, stage.pages])
+  return <ImportPackageEntryForm key={key} stage={stage} {...props} />
+}
+
+function ImportPackageEntryForm({
+  stage,
+  confirming,
+  onConfirm,
+  onClose
+}: Omit<ImportPackageEntryModalProps, "open" | "stage"> & { stage: DesignPackageStageResult }) {
+  const pages = stage.pages ?? []
+  const [selectedEntry, setSelectedEntry] = useState(stage.defaultEntryPath || pages[0] || "")
   const totalMb = ((stage.totalBytes ?? 0) / (1024 * 1024)).toFixed(2)
   const missing = stage.missingAssets ?? []
   const outOfScope = stage.outOfScopeAssets ?? []
@@ -679,10 +687,10 @@ export function ImportPackageEntryModal({
   return (
     <div
       data-cmb-modal-dialog="true"
+      className="bg-black/40"
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(15, 23, 42, 0.38)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -777,10 +785,10 @@ export function ImportPackageEntryModal({
             style={{
               padding: "10px 12px",
               borderRadius: 8,
-              background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
+              background: "var(--background)",
               border: "1px solid var(--status-warning)",
               fontSize: 12,
-              color: "var(--status-warning)",
+              color: "var(--foreground)",
               lineHeight: 1.55
             }}
           >
@@ -818,8 +826,8 @@ export function ImportPackageEntryModal({
               height: 42,
               borderRadius: 6,
               border: "none",
-              background: selectedEntry && !confirming ? "var(--status-info)" : "var(--border-emphasis)",
-              color: "#fff",
+              background: selectedEntry && !confirming ? "var(--foreground)" : "var(--muted)",
+              color: selectedEntry && !confirming ? "var(--background)" : "var(--muted-foreground)",
               cursor: selectedEntry && !confirming ? "pointer" : "default",
               fontSize: 14,
               fontWeight: 700,

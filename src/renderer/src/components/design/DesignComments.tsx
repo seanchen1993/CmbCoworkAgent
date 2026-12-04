@@ -94,7 +94,7 @@ function CommentPageAssets({ assets = [], onImportPageAssets, onChangePageAssets
 }) {
   return <>
     {onChangePageAssets && <DesignPageAssetChips assets={assets} onChange={onChangePageAssets} />}
-    {onImportPageAssets && <button className="mb-2 text-xs" type="button" onClick={onImportPageAssets}>添加页面图片</button>}
+    {onImportPageAssets && <button className="mb-2 text-xs text-muted-foreground transition-colors hover:text-foreground underline-offset-2 hover:underline" type="button" onClick={onImportPageAssets}>添加页面图片</button>}
   </>
 }
 
@@ -162,6 +162,7 @@ export function CommentPin({
           onToggle()
         }}
         title={comment.text}
+        className="bg-amber-700 text-white"
         style={{
           position: "absolute",
           left: `${pinLeft}%`,
@@ -171,8 +172,7 @@ export function CommentPin({
           height: AVATAR_SIZE,
           borderRadius: "50% 50% 50% 0",
           transform: "translate(-50%, -50%) rotate(-45deg)",
-          background: "var(--status-warning)",
-          border: "2px solid #fff",
+          border: "2px solid var(--background-elevated)",
           boxShadow: isActive
             ? "0 0 0 3px rgba(245,158,11,0.35), 0 4px 12px rgba(0,0,0,0.2)"
             : "0 2px 8px rgba(0,0,0,0.18)",
@@ -191,7 +191,7 @@ export function CommentPin({
             transform: "rotate(45deg)",
             fontSize: 11,
             fontWeight: 700,
-            color: "#fff",
+            color: "inherit",
             lineHeight: 1,
             fontFamily: "inherit"
           }}
@@ -208,6 +208,7 @@ export function CommentPin({
             position: "absolute",
             ...popoverStyle,
             background: "var(--background-elevated)",
+            border: "1px solid var(--border)",
             borderRadius: 14,
             boxShadow: "0 8px 32px rgba(0,0,0,0.16), 0 2px 8px rgba(0,0,0,0.08)",
             padding: "14px 14px 12px",
@@ -218,17 +219,16 @@ export function CommentPin({
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
             <span
+              className="bg-amber-700 text-white"
               style={{
                 width: 20,
                 height: 20,
                 borderRadius: "50%",
-                background: "var(--status-warning)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
                 fontSize: 10,
                 fontWeight: 700,
-                color: "#fff",
                 flexShrink: 0
               }}
             >
@@ -262,8 +262,9 @@ export function CommentPin({
               marginBottom: 8,
               padding: "2px 8px",
               borderRadius: 5,
-              background: "color-mix(in srgb, var(--status-warning) 15%, var(--background-elevated))",
-              color: "var(--status-warning)",
+              background: "var(--background)",
+              border: "1px solid var(--status-warning)",
+              color: "var(--foreground)",
               fontSize: 11,
               fontFamily: "monospace",
               maxWidth: "100%",
@@ -276,6 +277,7 @@ export function CommentPin({
           </div>
 
           <textarea
+            className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
             value={editText}
             onChange={(e) => setEditText(e.target.value)}
             onKeyDown={(e) => {
@@ -297,7 +299,6 @@ export function CommentPin({
               fontSize: 13,
               fontFamily: "inherit",
               resize: "none",
-              outline: "none",
               lineHeight: 1.5,
               color: "var(--foreground)",
               boxSizing: "border-box",
@@ -335,11 +336,11 @@ export function CommentPin({
                 padding: "6px 0",
                 fontSize: 12,
                 fontWeight: 700,
-                background: editText.trim() ? "var(--primary)" : "var(--border)",
+                background: editText.trim() ? "var(--foreground)" : "var(--muted)",
                 border: "none",
                 borderRadius: 8,
                 cursor: editText.trim() ? "pointer" : "default",
-                color: editText.trim() ? "#fff" : "var(--muted-foreground)",
+                color: editText.trim() ? "var(--background)" : "var(--muted-foreground)",
                 fontFamily: "inherit",
                 transition: "background 0.12s"
               }}
@@ -404,6 +405,7 @@ export function CommentDraftInput({
         ...popoverStyle,
         zIndex: 25,
         background: "var(--background-elevated)",
+        border: "1px solid var(--border)",
         borderRadius: 14,
         boxShadow: "0 8px 32px rgba(0,0,0,0.16), 0 2px 8px rgba(0,0,0,0.08)",
         padding: "14px 14px 12px",
@@ -412,16 +414,15 @@ export function CommentDraftInput({
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
         <span
+          className="bg-amber-700 text-white"
           style={{
             width: 20,
             height: 20,
             borderRadius: "50%",
-            background: "var(--status-warning)",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             fontSize: 12,
-            color: "#fff",
             fontWeight: 700,
             flexShrink: 0
           }}
@@ -437,8 +438,9 @@ export function CommentDraftInput({
           marginBottom: 10,
           padding: "3px 10px",
           borderRadius: 6,
-          background: "color-mix(in srgb, var(--status-warning) 15%, var(--background-elevated))",
-          color: "var(--status-warning)",
+          background: "var(--background)",
+          border: "1px solid var(--status-warning)",
+          color: "var(--foreground)",
           fontSize: 11,
           fontFamily: "monospace",
           fontWeight: 500,
@@ -452,6 +454,7 @@ export function CommentDraftInput({
       </div>
 
       <textarea
+        className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
         ref={textareaRef}
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -475,9 +478,9 @@ export function CommentDraftInput({
           fontSize: 13,
           fontFamily: "inherit",
           resize: "none",
-          outline: "none",
           lineHeight: 1.5,
           color: "var(--foreground)",
+          background: "var(--background-secondary)",
           boxSizing: "border-box"
         }}
       />
@@ -532,11 +535,11 @@ export function CommentDraftInput({
             padding: "6px 0",
             fontSize: 12,
             fontWeight: 700,
-            background: canSubmit ? "var(--primary)" : "var(--border)",
+            background: canSubmit ? "var(--foreground)" : "var(--muted)",
             border: "none",
             borderRadius: 8,
             cursor: canSubmit ? "pointer" : "default",
-            color: canSubmit ? "#fff" : "var(--muted-foreground)",
+            color: canSubmit ? "var(--background)" : "var(--muted-foreground)",
             fontFamily: "inherit",
             transition: "background 0.12s"
           }}

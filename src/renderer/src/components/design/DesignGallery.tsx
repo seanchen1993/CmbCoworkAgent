@@ -64,7 +64,7 @@ export function DesignGallery({
             width: 30, height: 30, borderRadius: "50%",
             background: "var(--primary)",
             display: "flex", alignItems: "center", justifyContent: "center",
-            color: "#fff", fontSize: 15,
+            color: "var(--primary-foreground)", fontSize: 15,
           }}>✦</div>
           <span style={{ fontSize: 17, fontWeight: 600, color: "var(--foreground)" }}>My Designs</span>
           {sessionIndex.length > 0 && (
@@ -96,8 +96,8 @@ export function DesignGallery({
               maxWidth: 260,
               padding: "7px 12px",
               fontSize: 12, fontWeight: 600,
-              background: workspacePath ? "var(--background-elevated)" : "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
-              color: workspacePath ? "var(--foreground)" : "var(--status-warning)",
+              background: "var(--background-elevated)",
+              color: "var(--foreground)",
               border: `1px solid ${workspacePath ? "var(--border)" : "var(--status-warning)"}`,
               borderRadius: 10, cursor: workspaceLoading ? "default" : "pointer",
               fontFamily: "inherit", opacity: workspaceLoading ? 0.7 : 1,
@@ -148,7 +148,7 @@ export function DesignGallery({
               onClick={onNew}
               style={{
                 padding: "10px 28px", fontSize: 14, fontWeight: 600,
-                background: "var(--primary)", color: "#fff",
+                background: "var(--primary)", color: "var(--primary-foreground)",
                 border: "none", borderRadius: 10, cursor: "pointer",
                 fontFamily: "inherit",
               }}
@@ -270,8 +270,8 @@ export function DesignGallery({
                         borderRadius: 999,
                         fontSize: 10,
                         fontWeight: 700,
-                        color: meta.kind === "import_url" ? "var(--status-warning)" : "var(--status-info)",
-                        background: meta.kind === "import_url" ? "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))" : "color-mix(in srgb, var(--status-info) 12%, var(--background-elevated))",
+                        color: "var(--foreground)",
+                        background: "var(--background)",
                         border: `1px solid ${meta.kind === "import_url" ? "color-mix(in srgb, var(--status-warning) 35%, var(--border))" : "color-mix(in srgb, var(--status-info) 35%, var(--border))"}`,
                       }}>
                         {getSessionKindLabel(meta.kind)}
@@ -316,9 +316,9 @@ export function DesignGallery({
 
       {confirmDeleteId && (
         <div
+          className="bg-black/40"
           style={{
             position: "fixed", inset: 0,
-            background: "rgba(0,0,0,0.35)",
             display: "flex", alignItems: "center", justifyContent: "center",
             zIndex: 9999,
           }}
@@ -327,7 +327,7 @@ export function DesignGallery({
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
-              background: "var(--background-elevated)", borderRadius: 16,
+              background: "var(--background-elevated)", border: "1px solid var(--border)", borderRadius: 16,
               padding: "28px 32px", width: 340,
               boxShadow: "0 12px 48px rgba(0,0,0,0.18)",
               fontFamily: "'Inter', -apple-system, sans-serif",
@@ -350,7 +350,7 @@ export function DesignGallery({
                 onClick={() => { onDelete(confirmDeleteId); setConfirmDeleteId(null) }}
                 style={{
                   padding: "8px 20px", fontSize: 13, fontWeight: 600,
-                  background: "var(--status-critical)", color: "#fff",
+                  background: "var(--destructive)", color: "var(--destructive-foreground)",
                   border: "none", borderRadius: 8, cursor: "pointer", fontFamily: "inherit",
                 }}
               >删除</button>

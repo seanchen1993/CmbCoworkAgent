@@ -55,7 +55,9 @@ export function DesignPreviewFrame(props: Props) {
   const draftPath = assetPreview ? undefined : props.draft?.draftPath
   const sourceHtml = props.html
   const onAccessDeniedRef = useRef(props.onAccessDenied)
-  onAccessDeniedRef.current = props.onAccessDenied
+  useLayoutEffect(() => {
+    onAccessDeniedRef.current = props.onAccessDenied
+  }, [props.onAccessDenied])
   const owners = useRef(new Map<string, DesignPreviewResources>())
   useEffect(() => () => { for (const resource of owners.current.values()) resource.dispose(); owners.current.clear() }, [])
   const [prepared, setPrepared] = useState<{ source: string; path: string; html: string } | null>(
@@ -346,13 +348,25 @@ function AssetDesignPreviewContext({
             left: 16,
             bottom: 16,
             padding: 12,
-            background: "white",
-            border: "1px solid var(--border)",
+            background: "var(--background-elevated)",
+            color: "var(--foreground)",
+            border: "1px solid var(--status-critical)",
             borderRadius: 8
           }}
         >
           预览更新失败{" "}
           <button
+            type="button"
+            style={{
+              marginLeft: 8,
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid var(--border-emphasis)",
+              background: "var(--background-secondary)",
+              color: "var(--foreground)",
+              cursor: "pointer",
+              fontFamily: "inherit"
+            }}
             onClick={() => {
               recoveries.current = 0
               setFailed(false)
@@ -630,13 +644,25 @@ function DesignPreviewContext({
             left: 16,
             bottom: 16,
             padding: 12,
-            background: "white",
-            border: "1px solid var(--border)",
+            background: "var(--background-elevated)",
+            color: "var(--foreground)",
+            border: "1px solid var(--status-critical)",
             borderRadius: 8
           }}
         >
           预览更新失败{" "}
           <button
+            type="button"
+            style={{
+              marginLeft: 8,
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid var(--border-emphasis)",
+              background: "var(--background-secondary)",
+              color: "var(--foreground)",
+              cursor: "pointer",
+              fontFamily: "inherit"
+            }}
             onClick={() => {
               recoveries.current = 0
               setFailed(false)

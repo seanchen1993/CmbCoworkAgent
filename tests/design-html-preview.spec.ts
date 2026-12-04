@@ -8,6 +8,7 @@ import { chromium } from "playwright"
 import ts from "typescript"
 import { buildSync } from "esbuild"
 import { fileURLToPath } from "node:url"
+import { DESIGN_COMMENT_HOVER_STYLE } from "../src/shared/design-canvas-bridge.ts"
 
 function browserModule(relativePath: string): string {
   const result = buildSync({
@@ -36,12 +37,14 @@ function editorScript(name: string): string {
   for (const statement of designAst.statements) {
     if (!ts.isVariableStatement(statement)) continue
     for (const declaration of statement.declarationList.declarations) {
-      if (
-        declaration.name.getText() === name &&
-        declaration.initializer &&
-        ts.isNoSubstitutionTemplateLiteral(declaration.initializer)
-      ) {
-        return declaration.initializer.text
+      const script = declaration.initializer
+      if (declaration.name.getText() !== name || !script) continue
+      if (ts.isNoSubstitutionTemplateLiteral(script)) return script.text
+      if (name === "COMMENT_INJECT" && ts.isTemplateExpression(script)) {
+        const [style] = script.templateSpans
+        assert.equal(script.templateSpans.length, 1)
+        assert.equal(style.expression.getText(designAst), "JSON.stringify(DESIGN_COMMENT_HOVER_STYLE)")
+        return script.head.text + JSON.stringify(DESIGN_COMMENT_HOVER_STYLE) + style.literal.text
       }
     }
   }

@@ -75,7 +75,7 @@ export function RequirementDesignContextBar({
       }}
       aria-label={`预览${title}`}
       title={filePath ? `在右侧预览${title}` : `暂无${title}文件`}
-      className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+      className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-primary/10 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
     >
       <FileText className="size-3" />
     </button>
@@ -194,7 +194,8 @@ export function RequirementDesignContextBar({
           <TooltipProvider delayDuration={200}>
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="inline-flex w-full cursor-help items-center gap-1.5 rounded  px-1.5 py-0.5 font-medium text-orange-500">
+                <span className="inline-flex w-full cursor-help items-center gap-1.5 rounded bg-background px-1.5 py-0.5 font-medium text-foreground">
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
                   <span>设计进度</span>
                   <span
                     role="progressbar"
@@ -202,10 +203,10 @@ export function RequirementDesignContextBar({
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={progress}
-                    className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-orange-200"
+                    className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full border border-foreground bg-background-interactive"
                   >
                     <span
-                      className="block h-full rounded-full bg-orange-500 transition-[width] duration-300"
+                      className="block h-full rounded-full bg-foreground transition-[width] duration-300"
                       style={{ width: `${progress}%` }}
                     />
                   </span>
@@ -295,11 +296,7 @@ export function RequirementDesignContextBar({
                   {requirementPreviewButtons(designEntry)}
                   <span
                     className={`text-[10px] font-medium ${
-                      completed
-                        ? "text-emerald-600"
-                        : generating
-                          ? "animate-pulse text-orange-500"
-                          : "text-muted-foreground"
+                      completed || generating ? "text-foreground" : "text-muted-foreground"
                     }`}
                   >
                     {statusLabel}

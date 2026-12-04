@@ -1120,7 +1120,7 @@ export function BrowserPanel({
       )}
 
       <div
-        className={`relative min-h-0 flex-1 ${deviceSettings.open ? "bg-white" : "bg-background"}`}
+        className={`relative min-h-0 flex-1 ${deviceSettings.open ? "bg-background-elevated" : "bg-background"}`}
       >
         {/* Keep the welcome panel mounted so any dialogs launched from it are not
             immediately unmounted by the BrowserView modal-hide guard. */}

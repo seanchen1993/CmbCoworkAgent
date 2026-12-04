@@ -1,4 +1,5 @@
 import { DESIGN_TWEAKS_RUNTIME } from "../../../shared/design-tweaks"
+import { DESIGN_COMMENT_HOVER_STYLE } from "../../../shared/design-canvas-bridge"
 import { DESIGN_PREVIEW_NAVIGATION_SCRIPT } from "../../../renderer/src/lib/design-preview-navigation"
 import { designLivePatchRuntime } from "../../../renderer/src/lib/design-live-patch"
 import { designDirectEditRuntime } from "../../../renderer/src/lib/design-direct-edit-runtime"
@@ -10,7 +11,8 @@ function designCanvasBridge(
   navCode: string,
   livePatchFnSource: string,
   draftFnSource: string,
-  directEditFnSource: string
+  directEditFnSource: string,
+  commentHoverStyle: string
 ): void {
   const w = window as unknown as {
     __cmbCanvasInstalled?: boolean
@@ -443,8 +445,7 @@ function designCanvasBridge(
         const sty = document.createElement("style")
         sty.id = "__cm_sty"
         sty.setAttribute("data-design-host-runtime", "comment")
-        sty.textContent =
-          ".__cm_h{outline:2px solid rgba(245,158,11,0.7)!important;outline-offset:1px!important;cursor:crosshair!important;transition:outline 0.08s;}"
+        sty.textContent = commentHoverStyle
         document.head.appendChild(sty)
       }
       document.addEventListener("mouseover", onCommentOver, true)
@@ -716,7 +717,8 @@ export function buildDesignCanvasRuntimeScript(): string {
     JSON.stringify(DESIGN_PREVIEW_NAVIGATION_SCRIPT),
     JSON.stringify(designLivePatchRuntime.toString()),
     JSON.stringify(draftRuntime.toString()),
-    JSON.stringify(designDirectEditRuntime.toString())
+    JSON.stringify(designDirectEditRuntime.toString()),
+    JSON.stringify(DESIGN_COMMENT_HOVER_STYLE)
   ].join(",")
   cachedCanvasRuntimeScript = `;(${designCanvasBridge.toString()})(${args});\n`
   return cachedCanvasRuntimeScript

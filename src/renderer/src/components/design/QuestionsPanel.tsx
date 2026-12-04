@@ -128,7 +128,7 @@ export function QuestionsPanel({
                               height: 16,
                               borderRadius: 4,
                               background: color,
-                              border: "1px solid rgba(0,0,0,0.12)",
+                              border: "1px solid var(--border)",
                             }} />
                           ))}
                         </div>
@@ -174,6 +174,7 @@ export function QuestionsPanel({
                   onChange={(e) => onAnswer(q.id, e.target.value)}
                   placeholder="输入你的回答..."
                   rows={3}
+                  className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                   style={S.questionTextarea}
                 />
               ) : (
@@ -183,6 +184,7 @@ export function QuestionsPanel({
                   value={textAnswer}
                   onChange={(e) => onAnswer(q.id, e.target.value)}
                   placeholder="输入你的回答..."
+                  className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                   style={S.questionInput}
                 />
               )}
@@ -208,6 +210,7 @@ export function QuestionsPanel({
           style={{
             ...S.continueBtn,
             background: !isLoading && allAnswered ? "var(--foreground)" : "var(--border)",
+            color: !isLoading && allAnswered ? "var(--background)" : "var(--muted-foreground)",
             cursor: !isLoading && allAnswered ? "pointer" : "default",
           }}
         >

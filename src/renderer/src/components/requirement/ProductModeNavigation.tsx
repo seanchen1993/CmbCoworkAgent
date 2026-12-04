@@ -68,7 +68,7 @@ export function ProductModeNavigation({
             className={cn(
               "relative -mb-px flex h-8 items-center border-b-2 px-0.5 text-xs font-semibold transition-colors",
               activeTab === tab.value
-                ? "border-primary text-primary"
+                ? "border-primary text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             )}
           >

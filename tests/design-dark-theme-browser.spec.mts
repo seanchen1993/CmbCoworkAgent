@@ -1,0 +1,301 @@
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+import { compile } from "@tailwindcss/node"
+import { Scanner } from "@tailwindcss/oxide"
+import { build } from "esbuild"
+import { chromium } from "playwright"
+import { buildDesignCanvasRuntimeScript } from "../src/main/services/design/canvas-runtime-script"
+import {
+  inspectEditableSource,
+  prepareEditableSource
+} from "../src/main/services/design/direct-edit"
+import { designDirectEditRuntime } from "../src/renderer/src/lib/design-direct-edit-runtime"
+
+const renderer = resolve("src/renderer/src")
+const compiler = await compile(readFileSync(resolve(renderer, "index.css"), "utf8"), {
+  base: renderer,
+  onDependency: () => {}
+})
+const css = compiler.build(
+  new Scanner({ sources: [{ base: renderer, pattern: "**/*.{ts,tsx}", negated: false }] }).scan()
+)
+const bundle = await build({
+  stdin: {
+    resolveDir: process.cwd(),
+    loader: "tsx",
+    contents: `
+      import { useState } from "react"
+      import { createRoot } from "react-dom/client"
+      import { CodeModal } from "@/components/design/CodeModal"
+      import { BatchPrototypeDesignDialog } from "@/components/requirement/BatchPrototypeDesignDialog"
+      import { applyThemePreference } from "@/lib/theme-preference"
+
+      window.applyFixtureTheme = applyThemePreference
+      applyThemePreference("cmbdevclaw-white")
+      const prototypeStatuses = [{
+        functionInfo: {
+          fr: "FR1", name: "搜索", file: "search.md", keywords: [], description: "",
+          htmlFile: "", htmlId: "", needDesign: ""
+        }
+      }]
+      function Fixture() {
+        const [batchOpen, setBatchOpen] = useState(false)
+        const [codeOpen, setCodeOpen] = useState(false)
+        return (
+          <>
+            <button onClick={() => setBatchOpen(true)}>打开批量设计</button>
+            <button onClick={() => setCodeOpen(true)}>打开关联代码</button>
+            <BatchPrototypeDesignDialog
+              open={batchOpen}
+              onOpenChange={setBatchOpen}
+              prototypeStatuses={prototypeStatuses}
+              onStart={() => {}}
+            />
+            {codeOpen && <CodeModal
+              initialFiles={[
+                { filename: "style.css", content: "div {}" },
+                { filename: "note.custom", content: "Keep" }
+              ]}
+              onClose={() => setCodeOpen(false)}
+              onConfirm={(files) => {
+                window.confirmedFiles = files.map((file) => file.filename)
+                setCodeOpen(false)
+              }}
+            />}
+          </>
+        )
+      }
+      createRoot(document.getElementById("root")).render(<Fixture />)
+    `
+  },
+  bundle: true,
+  write: false,
+  format: "iife",
+  platform: "browser",
+  jsx: "automatic",
+  alias: { "@": renderer },
+  define: { "process.env.NODE_ENV": '"test"' }
+})
+
+function contrast(first: string, second: string): number {
+  const luminance = (color: string): number => {
+    const [red, green, blue] = color
+      .match(/^rgb\((\d+), (\d+), (\d+)\)$/)!
+      .slice(1)
+      .map((value) => {
+        const channel = Number(value) / 255
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+      })
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+  }
+  const a = luminance(first)
+  const b = luminance(second)
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+}
+
+const browser = await chromium.launch({
+  headless: true,
+  executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined
+})
+try {
+  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } })
+  page.setDefaultTimeout(5000)
+  await page.route("https://design-theme.test/**", (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === "/app.js")
+      return route.fulfill({ contentType: "text/javascript", body: bundle.outputFiles[0].text })
+    if (path === "/app.css") return route.fulfill({ contentType: "text/css", body: css })
+    if (path !== "/") return route.fulfill({ status: 404 })
+    return route.fulfill({
+      contentType: "text/html",
+      body: '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script>'
+    })
+  })
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  await page.goto("https://design-theme.test/")
+  await page.getByRole("button", { name: "打开批量设计" }).click()
+  const toggle = page.getByRole("switch")
+  const setTheme = (theme: string): Promise<void> =>
+    page.evaluate(
+      (id) =>
+        (
+          window as Window & {
+            applyFixtureTheme: (id: string) => void
+          }
+        ).applyFixtureTheme(id),
+      theme
+    )
+  const toggleColors = (): Promise<readonly [string, string]> =>
+    toggle.evaluate(async (track) => {
+      await Promise.all(
+        track.getAnimations({ subtree: true }).map((animation) => animation.finished)
+      )
+      return [
+        getComputedStyle(track).backgroundColor,
+        getComputedStyle(track.firstElementChild!).backgroundColor
+      ] as const
+    })
+
+  for (const theme of [
+    "cmbdevclaw-white",
+    "solarized-light",
+    "codex-dark",
+    "raycast-dark",
+    "temple-dark",
+    "matrix-dark",
+    "ayu-dark",
+    "catppuccin-dark",
+    "nord-dark",
+    "everforest-dark",
+    "oscurange-dark",
+    "solarized-dark"
+  ]) {
+    await setTheme(theme)
+    assert.equal(await toggle.getAttribute("aria-checked"), "false")
+    assert.ok(contrast(...(await toggleColors())) >= 3, theme + " unchecked")
+    await toggle.press("Space")
+    assert.equal(await toggle.getAttribute("aria-checked"), "true")
+    assert.ok(contrast(...(await toggleColors())) >= 3, theme + " checked")
+    assert.equal(await toggle.evaluate((element) => getComputedStyle(element).outlineWidth), "2px")
+    await toggle.click()
+  }
+  await page.keyboard.press("Escape")
+  await page.getByRole("dialog").waitFor({ state: "hidden" })
+
+  await setTheme("nord-dark")
+  await page.getByRole("button", { name: "打开关联代码" }).click()
+  const remove = page.getByRole("button", { name: "移除 style.css" })
+  assert.equal(await remove.evaluate((button) => getComputedStyle(button).opacity), "1")
+  const badge = page.getByText("css", { exact: true })
+  const badgeColors = await badge.evaluate((element) => {
+    const style = getComputedStyle(element)
+    return [style.color, style.backgroundColor] as const
+  })
+  assert.ok(contrast(...badgeColors) >= 4.5)
+  const codePanel = page.locator("[data-cmb-modal-dialog] > div")
+  const borderWidth = await codePanel.evaluate(
+    (element) => getComputedStyle(element).borderTopWidth
+  )
+  await codePanel.dispatchEvent("dragover")
+  await page.waitForFunction(
+    () =>
+      getComputedStyle(document.querySelector("[data-cmb-modal-dialog] > div")!).borderTopStyle ===
+      "dashed"
+  )
+  assert.equal(
+    await codePanel.evaluate((element) => getComputedStyle(element).borderTopWidth),
+    borderWidth
+  )
+  await codePanel.dispatchEvent("dragleave")
+  await remove.blur()
+  // Tab to the visible remove action from the preceding toolbar button.
+  await page.getByRole("button", { name: "×", exact: true }).focus()
+  await page.keyboard.press("Tab")
+  assert.equal(await remove.evaluate((element) => element === document.activeElement), true)
+  assert.equal(await remove.evaluate((element) => getComputedStyle(element).outlineWidth), "2px")
+  await page.keyboard.press("Enter")
+  assert.equal(await remove.count(), 0)
+  await page.getByRole("button", { name: "确认关联 (1 个文件)" }).click()
+  assert.deepEqual(
+    await page.evaluate(
+      () =>
+        (
+          window as Window & {
+            confirmedFiles: string[]
+          }
+        ).confirmedFiles
+    ),
+    ["note.custom"]
+  )
+
+  const editorPage = await browser.newPage()
+  editorPage.setDefaultTimeout(5000)
+  editorPage.on("pageerror", (error) => errors.push(error.message))
+  const editorUrl = "https://design-theme.test/editor"
+  const ticketRuntime = buildDesignCanvasRuntimeScript()
+  for (const { scheme, ticket } of [
+    { scheme: "light", ticket: false },
+    { scheme: "dark", ticket: false },
+    { scheme: "light", ticket: true },
+    { scheme: "dark", ticket: true }
+  ]) {
+    const authored = prepareEditableSource(
+      `<!doctype html><html data-design-preview-instance="contrast-fixture"><head>
+        <style>:root{color-scheme:${scheme}} h1{font:700 20px sans-serif;letter-spacing:1px;text-align:center}</style>
+      </head><body>
+        <h1 id="white-source" style="color:white;background:black">白色文字</h1>
+        <h1 id="dark-source" style="color:black;background:white">深色文字</h1>
+      </body></html>`
+    )
+    const config = inspectEditableSource(authored, 0)
+    const script = ticket
+      ? ticketRuntime
+      : `(${designDirectEditRuntime.toString()})(${JSON.stringify(config)})`
+    const preview = authored.replace("</body>", () => `<script>${script}</script></body>`)
+    const srcdoc = preview
+      .replaceAll("&", "&amp;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("<", "&lt;")
+    await editorPage.route(
+      editorUrl,
+      (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><meta charset="utf-8"><iframe id="preview" style="width:640px;height:300px" sandbox="allow-scripts" srcdoc="${srcdoc}"></iframe>`
+        }),
+      { times: 1 }
+    )
+    await editorPage.goto(editorUrl)
+    const frame = editorPage.frameLocator("#preview")
+    assert.equal(await frame.locator("html").evaluate(() => window.origin), "null")
+    if (ticket) {
+      await editorPage.locator("#preview").evaluate((element, editable) => {
+        const frame = element as HTMLIFrameElement
+        frame.contentWindow!.postMessage(
+          {
+            type: "__design_editor_config",
+            previewInstanceId: "contrast-fixture",
+            config: editable
+          },
+          "*"
+        )
+      }, config)
+    }
+    await frame.locator('[data-design-host-runtime="editor"]').waitFor({ state: "attached" })
+    for (const source of ["#white-source", "#dark-source"]) {
+      await frame.locator(source).dblclick()
+      const input = frame.getByRole("textbox", { name: "编辑文字" })
+      await input.waitFor()
+      const style = await input.evaluate((element) => {
+        const css = getComputedStyle(element)
+        return {
+          color: css.color,
+          background: css.backgroundColor,
+          caret: css.caretColor,
+          scheme: css.colorScheme,
+          fontSize: css.fontSize,
+          letterSpacing: css.letterSpacing,
+          align: css.textAlign
+        }
+      })
+      assert.ok(contrast(style.color, style.background) >= 4.5, `${scheme} ${source} editor text`)
+      assert.equal(style.caret, style.color)
+      assert.equal(style.scheme, scheme)
+      assert.equal(style.fontSize, "20px")
+      assert.equal(style.letterSpacing, "1px")
+      assert.equal(style.align, "center")
+      await input.fill("修改后取消")
+      await input.press("Escape")
+      await input.waitFor({ state: "detached" })
+      assert.ok(!(await frame.locator(source).textContent())?.includes("修改后取消"))
+    }
+  }
+  assert.deepEqual(errors, [])
+  console.log(
+    "Design dark-theme browser checks passed for batch switches, code removal and direct editing."
+  )
+} finally {
+  await browser.close()
+}

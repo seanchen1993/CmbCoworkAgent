@@ -304,7 +304,7 @@ export function DesignCreationPage({
                     className={cn(
                       "flex min-h-[122px] items-start gap-3 rounded-xl border p-4 text-left transition-colors disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                       active
-                        ? "border-primary bg-primary/5 shadow-[0_0_0_3px_rgba(196,149,106,0.12)]"
+                        ? "border-primary bg-primary/5 ring-2 ring-primary/15"
                         : "border-border bg-background-elevated hover:border-border-emphasis hover:bg-muted/25"
                     )}
                   >

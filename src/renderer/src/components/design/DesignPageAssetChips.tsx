@@ -16,7 +16,7 @@ export function DesignPageAssetChips({ assets, onChange }: {
     {assets.map((asset) => (
       <div key={asset.assetId} className="flex min-w-0 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--background-secondary)] px-2 py-1 text-xs text-[var(--foreground)]">
         <span className="max-w-36 truncate" title={`${asset.filename} · ${asset.width} × ${asset.height} · ${Math.ceil(asset.bytes / 1024)} KiB`}>{asset.filename}</span>
-        <select aria-label={`${asset.filename} 用途`} className="cursor-pointer rounded bg-transparent text-xs text-[var(--muted-foreground)] outline-none" value={asset.role ?? "content-image"} onChange={(event) => {
+        <select aria-label={`${asset.filename} 用途`} className="cursor-pointer rounded bg-transparent text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground" value={asset.role ?? "content-image"} onChange={(event) => {
           const role = event.target.value as DesignPageAssetRole
           onChange(assets.map((item) => item.assetId === asset.assetId ? { ...item, role } : item))
         }}>

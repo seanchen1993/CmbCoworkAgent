@@ -95,10 +95,11 @@ import type {
   DesignAssetPreviewTicket,
   DesignPackageStageResult
 } from "../../../../shared/design-package"
-import type {
-  DesignCanvasObservationItem,
-  DesignCanvasResolvedAnnotations,
-  DesignCanvasSyncAnnotationsPayload
+import {
+  DESIGN_COMMENT_HOVER_STYLE,
+  type DesignCanvasObservationItem,
+  type DesignCanvasResolvedAnnotations,
+  type DesignCanvasSyncAnnotationsPayload
 } from "../../../../shared/design-canvas-bridge"
 import { TweaksFloatingPanel } from "./TweaksFloatingPanel"
 import { DesignPreviewFrame } from "./DesignPreviewFrame"
@@ -1123,7 +1124,7 @@ const COMMENT_INJECT = `(function(){
   window.__cm_active=true;
   var sty=document.createElement('style');
   sty.id='__cm_sty';
-  sty.textContent='.__cm_h{outline:2px solid rgba(245,158,11,0.7)!important;outline-offset:1px!important;cursor:crosshair!important;transition:outline 0.08s;}';
+  sty.textContent=${JSON.stringify(DESIGN_COMMENT_HOVER_STYLE)};
   document.head.appendChild(sty);
   var hov=null;
   function over(e){
@@ -3021,7 +3022,7 @@ export function DesignView({
       const win = doc.defaultView
       win?.addEventListener("scroll", onScroll, true)
       const style = doc.createElement("style")
-      style.textContent = ".__cm_h{outline:2px solid rgba(245,158,11,.7)!important;cursor:crosshair!important}"
+      style.textContent = DESIGN_COMMENT_HOVER_STYLE
       let hover: Element | null = null
       const clearHover = () => {
         hover?.classList.remove("__cm_h")
@@ -5167,23 +5168,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {importPackageModal}
         {toast && (
           <div
-            style={{
-              position: "fixed",
-              bottom: 120,
-              left: "50%",
-              transform: "translateX(-50%)",
-              background: "rgba(30,30,30,0.92)",
-              color: "#fff",
-              fontSize: 13,
-              fontWeight: 500,
-              padding: "9px 18px",
-              borderRadius: 20,
-              zIndex: 99999,
-              pointerEvents: "none",
-              whiteSpace: "nowrap",
-              boxShadow: "0 4px 20px rgba(0,0,0,0.3)",
-              border: "1px solid rgba(255,255,255,0.08)"
-            }}
+            role="status"
+            className="pointer-events-none fixed bottom-28 left-1/2 z-[99999] max-w-[90vw] -translate-x-1/2 whitespace-nowrap rounded-full bg-foreground px-4 py-2 text-[13px] font-medium text-background shadow-lg"
           >
             {toast.msg}
           </div>
@@ -5284,23 +5270,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       {/* Toast notification */}
       {toast && (
         <div
-          style={{
-            position: "fixed",
-            bottom: 120,
-            left: "50%",
-            transform: "translateX(-50%)",
-            background: "rgba(30,30,30,0.92)",
-            color: "#fff",
-            fontSize: 13,
-            fontWeight: 500,
-            padding: "9px 18px",
-            borderRadius: 20,
-            zIndex: 99999,
-            pointerEvents: "none",
-            whiteSpace: "nowrap",
-            boxShadow: "0 4px 20px rgba(0,0,0,0.3)",
-            border: "1px solid rgba(255,255,255,0.08)"
-          }}
+          role="status"
+          className="pointer-events-none fixed bottom-28 left-1/2 z-[99999] max-w-[90vw] -translate-x-1/2 whitespace-nowrap rounded-full bg-foreground px-4 py-2 text-[13px] font-medium text-background shadow-lg"
         >
           {toast.msg}
         </div>
@@ -5342,8 +5313,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 borderRadius: 999,
                 fontSize: 11,
                 fontWeight: 700,
-                color: "var(--status-warning)",
-                background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                color: "var(--foreground)",
+                background: "var(--background)",
                 border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))"
               }}
             >
@@ -5366,8 +5337,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 padding: "0 10px",
                 border: "1px solid color-mix(in srgb, var(--status-nominal) 35%, var(--border))",
                 borderRadius: 8,
-                background: "color-mix(in srgb, var(--status-nominal) 12%, var(--background-elevated))",
-                color: "var(--status-nominal)",
+                background: "var(--background-elevated)",
+                color: "var(--foreground)",
                 fontSize: 12,
                 fontWeight: 700,
                 fontFamily: "inherit",
@@ -5394,9 +5365,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               ...S.workspaceBtn,
               opacity: workspaceLoading ? 0.65 : 1,
               cursor: workspaceLoading || isGenerating ? "default" : "pointer",
-              color: workspacePath ? "var(--foreground)" : "var(--status-warning)",
+              color: "var(--foreground)",
               borderColor: workspacePath ? "var(--border)" : "var(--status-warning)",
-              background: workspacePath ? "var(--background-elevated)" : "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))"
+              background: "var(--background-elevated)"
             }}
             title={
               workspacePath
@@ -5573,8 +5544,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 style={{
                                   fontSize: 10,
                                   fontWeight: 700,
-                                  color: "var(--status-warning)",
-                                  background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
+                                  color: "var(--foreground)",
+                                  background: "var(--background)",
                                   border: "1px solid color-mix(in srgb, var(--status-warning) 35%, var(--border))",
                                   borderRadius: 999,
                                   padding: "1px 6px"
@@ -5654,7 +5625,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         borderRadius: "50%",
                         background: "var(--foreground)",
                         border: "none",
-                        color: "#fff",
+                        color: "var(--background)",
                         fontSize: 11,
                         cursor: "pointer",
                         display: "flex",
@@ -5714,7 +5685,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       icon="▦"
                       label={selectedDesignSystem.name}
                       badge="DESIGN.md"
-                      color={{ bg: "color-mix(in srgb, var(--status-nominal) 12%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-nominal) 35%, var(--border))", text: "var(--status-nominal)", dot: "#4b9b7a" }}
+                      statusColor="var(--status-nominal)"
                       onClick={openSessionDesignSystem}
                     />
                   )}
@@ -5729,7 +5700,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                             ? "已加载"
                             : undefined
                       }
-                      color={{ bg: "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-info) 35%, var(--border))", text: "var(--status-info)", dot: "var(--status-info)" }}
+                      statusColor="var(--status-info)"
                       onRemove={() => updateTs(activeTabId, { selectedSkill: null })}
                     />
                   )}
@@ -5746,7 +5717,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                           ? `${ts.codeContext[0].content.split("\n").length} 行`
                           : undefined
                       }
-                      color={{ bg: "color-mix(in srgb, var(--status-nominal) 10%, var(--background-elevated))", border: "color-mix(in srgb, var(--status-nominal) 35%, var(--border))", text: "var(--status-nominal)", dot: "var(--status-nominal)" }}
+                      statusColor="var(--status-nominal)"
                       onRemove={() => updateTs(activeTabId, { codeContext: null })}
                       onClick={() => setCodeModalOpen(true)}
                     />
@@ -5765,12 +5736,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                             : f.filename) + (f.truncated ? " ⚠️" : "")
                         }
                         badge={f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`}
-                        color={{
-                          bg: "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))",
-                          border: "color-mix(in srgb, var(--status-info) 35%, var(--border))",
-                          text: "var(--status-info)",
-                          dot: "var(--status-info)"
-                        }}
+                        statusColor="var(--status-info)"
                         onRemove={() =>
                           updateTs(activeTabId, (prev) => {
                             const remaining = (prev.attachedFiles ?? []).filter((_, i) => i !== idx)
@@ -5865,8 +5831,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       onClick={handleRetry}
                       style={{
                         ...S.cancelBtn,
-                        background: "color-mix(in srgb, var(--status-warning) 12%, var(--background-elevated))",
-                        color: "var(--status-warning)",
+                        background: "var(--background)",
+                        color: "var(--foreground)",
                         border: "1px solid var(--status-warning)"
                       }}
                     >
@@ -5877,7 +5843,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       disabled={!canSend}
                       style={{
                         ...S.sendBtn,
-                        background: canSend ? "var(--primary)" : "color-mix(in srgb, var(--primary) 35%, var(--background-elevated))",
+                        ...(!canSend && { background: "var(--muted)", color: "var(--muted-foreground)" }),
                         cursor: canSend ? "pointer" : "default"
                       }}
                     >
@@ -5890,10 +5856,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     disabled={!canSend || isBlocked}
                     style={{
                       ...S.sendBtn,
-                      background:
-                        canSend && !isBlocked
-                          ? "var(--primary)"
-                          : "color-mix(in srgb, var(--primary) 35%, var(--background-elevated))",
+                      ...((!canSend || isBlocked) && { background: "var(--muted)", color: "var(--muted-foreground)" }),
                       cursor:
                         canSend && !isBlocked
                           ? "pointer"
@@ -6010,12 +5973,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       setTweaksOn((v) => !v)
                       setActiveMode(null)
                     }}
-                    style={{ ...S.toggleTrack, background: tweaksOn ? "var(--foreground)" : "var(--border)" }}
+                    style={{ ...S.toggleTrack, background: tweaksOn ? "var(--foreground)" : "var(--border-emphasis)" }}
                     title={tweaksOn ? "关闭微调" : "开启微调"}
                   >
                     <span
                       style={{
                         ...S.toggleThumb,
+                        background: tweaksOn ? "var(--background)" : "var(--muted-foreground)",
                         transform: tweaksOn ? "translateX(14px)" : "translateX(0)"
                       }}
                     />
@@ -6046,7 +6010,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     <button
                       type="button"
                       style={S.historyBtn}
-                      className="bg-transparent transition-colors enabled:hover:bg-black/5 disabled:cursor-default disabled:opacity-30"
+                      className="bg-transparent transition-colors enabled:hover:bg-background-interactive disabled:cursor-default disabled:opacity-30"
                       disabled={!ts.canUndoPatch || isGenerating}
                       title="撤销局部修改"
                       aria-label="撤销"
@@ -6058,7 +6022,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     <button
                       type="button"
                       style={S.historyBtn}
-                      className="bg-transparent transition-colors enabled:hover:bg-black/5 disabled:cursor-default disabled:opacity-30"
+                      className="bg-transparent transition-colors enabled:hover:bg-background-interactive disabled:cursor-default disabled:opacity-30"
                       disabled={!ts.canRedoPatch || isGenerating}
                       title="重做局部修改"
                       aria-label="重做"
@@ -6110,9 +6074,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
           {!!ts.draftPreview && <div role="status" data-testid="design-progress" style={{ padding: "8px 16px", fontSize: 12, color: "var(--muted-foreground)", background: "var(--background-secondary)", borderBottom: "1px solid var(--border)", display: "flex", gap: 12, alignItems: "center" }}>
             <span>{ts.draftPreview.status === "incomplete" ? "草稿未完成" : ts.draftPreview.phase === "validating" ? "正在检查页面" : "正在生成页面"}{ts.draftPreview.totalSections > 0 ? ` · ${ts.draftPreview.completedSections.length}/${ts.draftPreview.totalSections} 区块` : ""}</span>
-            {!!ts.html && <button onClick={() => setSavedVersionSelection({ sessionId: currentSessionId, runId: ts.draftPreview?.runId, show: !showSavedVersion })}>{showSavedVersion ? "查看生成草稿" : "查看已定稿版本"}</button>}
+            {!!ts.html && <button type="button" style={{ padding: "3px 10px", borderRadius: 6, border: "1px solid var(--border-emphasis)", background: "var(--background-elevated)", color: "var(--foreground)", fontSize: 12, fontWeight: 500, cursor: "pointer", fontFamily: "inherit" }} onClick={() => setSavedVersionSelection({ sessionId: currentSessionId, runId: ts.draftPreview?.runId, show: !showSavedVersion })}>{showSavedVersion ? "查看生成草稿" : "查看已定稿版本"}</button>}
           </div>}
-          {!!ts.patchStatus && <div role="status" data-testid="design-patch-status" style={{ padding: "8px 16px", fontSize: 12, background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))", color: "var(--status-warning)" }}>{ts.patchStatus.message}</div>}
+          {!!ts.patchStatus && <div role="status" data-testid="design-patch-status" style={{ padding: "8px 16px", fontSize: 12, background: "var(--background)", color: "var(--foreground)", borderInlineStart: "3px solid var(--status-warning)" }}>{ts.patchStatus.message}</div>}
           {annotationHistorySession && annotationHistorySession === currentSessionId && (
             <DesignAnnotationHistory entries={ts.annotationHistory ?? []} onClose={() => setAnnotationHistorySession(null)} />
           )}
@@ -6253,8 +6217,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 alignItems: "center",
                                 gap: 10,
                                 padding: "8px 16px",
-                                background: "rgba(180, 83, 9, 0.92)",
-                        color: "var(--background)",
+                                background: "color-mix(in srgb, var(--status-warning) 16%, var(--background-elevated))",
+                                borderBottom: "1px solid color-mix(in srgb, var(--status-warning) 40%, var(--border))",
+                                color: "var(--foreground)",
                                 fontSize: 12
                               }}
                             >
@@ -6352,10 +6317,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                   padding: "3px 10px",
                                   fontSize: 12,
                                   fontWeight: 600,
-                                  background: "rgba(255,255,255,0.18)",
-                                  border: "1px solid rgba(255,255,255,0.35)",
+                                  background: "var(--background-elevated)",
+                                  border: "1px solid color-mix(in srgb, var(--status-warning) 45%, var(--border))",
                                   borderRadius: 6,
-                                  color: "#fff",
+                                  color: "var(--foreground)",
                                   cursor: reauthorizingPreview ? "default" : "pointer",
                                   flexShrink: 0
                                 }}
@@ -6377,9 +6342,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 alignItems: "center",
                                 gap: 8,
                                 padding: "8px 16px",
-                                background: "rgba(26,26,26,0.82)",
+                                background: "color-mix(in srgb, var(--background-elevated) 92%, transparent)",
+                                borderBottom: "1px solid var(--border)",
                                 backdropFilter: "blur(6px)",
-                                color: "#fff",
+                                color: "var(--foreground)",
                                 fontSize: 13,
                                 fontWeight: 500
                               }}
@@ -6393,10 +6359,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                   padding: "3px 12px",
                                   fontSize: 12,
                                   fontWeight: 600,
-                                  background: "rgba(255,255,255,0.15)",
-                                  border: "1px solid rgba(255,255,255,0.25)",
+                                  background: "var(--background-secondary)",
+                                  border: "1px solid var(--border-emphasis)",
                                   borderRadius: 6,
-                                  color: "#fff",
+                                  color: "var(--foreground)",
                                   cursor: "pointer"
                                 }}
                               >
@@ -6416,12 +6382,16 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 borderRadius: 999,
                                 fontSize: 12,
                                 fontWeight: 600,
-                                background: varColor,
-                                color: "#fff",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                background: "var(--foreground)",
+                                color: "var(--background)",
                                 boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
                                 pointerEvents: "none"
                               }}
                             >
+                              {varColor && <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: "50%", background: varColor }} />}
                               {activeVar.label}
                             </div>
                           )}
@@ -6686,7 +6656,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 gap: 10,
                                 padding: ts.comments.length > 0 ? "8px 8px 8px 16px" : "6px 16px",
                                 borderRadius: 999,
-                                background: "rgba(26,26,26,0.82)",
+                                background: "var(--background-elevated)",
+                                border: "1px solid var(--border)",
                                 backdropFilter: "blur(8px)",
                                 boxShadow: "0 4px 16px rgba(0,0,0,0.2)",
                                 whiteSpace: "nowrap"
@@ -6696,7 +6667,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 style={{
                                   fontSize: 12,
                                   fontWeight: 500,
-                                  color: ts.comments.length > 0 ? "var(--muted-foreground)" : "var(--background-elevated)"
+                                  color: "var(--foreground)"
                                 }}
                               >
                                 {ts.comments.length === 0
@@ -6714,11 +6685,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                   style={{
                                     padding: "5px 14px",
                                     borderRadius: 999,
-                                    background: "var(--primary)",
+                                    background: "var(--foreground)",
                                     border: "none",
                                     fontSize: 12,
                                     fontWeight: 700,
-                                    color: "#fff",
+                                    color: "var(--background)",
                                     cursor: "pointer",
                                     fontFamily: "inherit"
                                   }}

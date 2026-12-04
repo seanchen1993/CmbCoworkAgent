@@ -95,11 +95,11 @@ export function designDirectEditRuntime(
   const shadow = root.attachShadow({ mode: "open" })
   shadow.innerHTML = `<style>
     :host{font:12px system-ui,sans-serif;color:#172033}*{box-sizing:border-box}[hidden]{display:none!important}
-    .box{position:fixed;pointer-events:none;border:2px solid #2563eb;z-index:1}.hover{border:1px dashed #60a5fa}
+    .box{position:fixed;pointer-events:none;border:2px solid #2563eb;outline:1px solid #111;box-shadow:0 0 0 3px #fff;z-index:1}.hover{border:1px dashed #60a5fa}
     .tools{position:fixed;display:flex;gap:4px;align-items:center;max-width:calc(100vw - 16px);padding:5px;background:#fff;border:1px solid #cbd5e1;border-radius:7px;box-shadow:0 3px 12px #0002;pointer-events:auto;z-index:3}
     button{font:12px system-ui,sans-serif;border:0;border-radius:4px;background:#f1f5f9;color:#172033;padding:5px 7px;cursor:pointer;white-space:nowrap}button:hover{background:#dbeafe}button:disabled{opacity:.45;cursor:default}
     .label{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.error{color:#b91c1c;max-width:300px;white-space:normal}
-    textarea{position:fixed;pointer-events:auto;z-index:4;resize:none;border:2px solid #2563eb;border-radius:2px;outline:none;padding:2px;background:#fff;box-shadow:0 0 0 2px #fff}
+    textarea{position:fixed;pointer-events:auto;z-index:4;resize:none;border:2px solid #2563eb;border-radius:2px;outline:1px solid CanvasText;padding:2px;background:Canvas;color:CanvasText;caret-color:CanvasText;box-shadow:0 0 0 2px Canvas}
     .move{cursor:grab;touch-action:none}.moving{cursor:grabbing!important}
     .origin{position:fixed;border:1px dashed #94a3b8;background:#94a3b812;pointer-events:none}
     .feedback{position:fixed;padding:6px 9px;border-radius:6px;background:#2563eb;color:white;font:12px system-ui;box-shadow:0 2px 8px #0003;pointer-events:none;z-index:5;white-space:nowrap}
@@ -366,7 +366,7 @@ export function designDirectEditRuntime(
     input.value = slot.value
     const cs = getComputedStyle(selected),
       r = selected.getBoundingClientRect()
-    input.style.cssText = `left:${r.left}px;top:${r.top}px;width:${Math.max(100, r.width)}px;height:${Math.max(36, r.height + 6)}px;font:${cs.font};color:${cs.color};line-height:${cs.lineHeight};letter-spacing:${cs.letterSpacing};text-align:${cs.textAlign}`
+    input.style.cssText = `left:${r.left}px;top:${r.top}px;width:${Math.max(100, r.width)}px;height:${Math.max(36, r.height + 6)}px;font:${cs.font};line-height:${cs.lineHeight};letter-spacing:${cs.letterSpacing};text-align:${cs.textAlign}`
     editing = {
       node: info,
       slot: slot.id,
@@ -560,7 +560,7 @@ export function designDirectEditRuntime(
     item.el.style.setProperty("translate", item.value, "important")
     const left = item.rect.left + item.dx,
       top = item.rect.top + item.dy
-    box.style.cssText = `left:${left}px;top:${top}px;width:${item.rect.width}px;height:${item.rect.height}px;background:#2563eb0d;box-shadow:0 0 0 3px #2563eb20`
+    box.style.cssText = `left:${left}px;top:${top}px;width:${item.rect.width}px;height:${item.rect.height}px;background:#2563eb0d`
     feedback.hidden = false
     feedback.textContent = item.flow
       ? item.drop

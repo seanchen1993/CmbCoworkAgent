@@ -244,8 +244,8 @@ function DesignExecutionPanel({
             <span key={skill.name} style={{
               padding: "3px 8px",
               borderRadius: 999,
-              background: `color-mix(in srgb, ${skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)"} 15%, var(--background-elevated))`,
-              color: skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)",
+              background: "var(--background)",
+              color: "var(--foreground)",
               border: `1px solid ${skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)"}`,
               fontSize: 11,
               fontWeight: 700,
@@ -290,8 +290,8 @@ function DesignExecutionPanel({
                   border: `1px solid ${
                     status === "error" ? "var(--status-critical)" : status === "success" ? "var(--status-nominal)" : "var(--status-warning)"
                   }`,
-                  background: `color-mix(in srgb, ${status === "error" ? "var(--status-critical)" : status === "success" ? "var(--status-nominal)" : "var(--status-warning)"} 10%, var(--background-elevated))`,
-                  color: status === "error" ? "var(--status-critical)" : status === "success" ? "var(--status-nominal)" : "var(--status-warning)",
+                  background: "var(--background)",
+                  color: "var(--foreground)",
                   fontSize: 12,
                   lineHeight: 1.5,
                 }}>
@@ -408,8 +408,8 @@ function DesignExecutionPanel({
                       fontSize: 11,
                       fontWeight: 800,
                       letterSpacing: 0,
-                      color: status === "success" ? "var(--status-nominal)" : status === "error" ? "var(--status-critical)" : "var(--status-warning)",
-                      background: status === "success" ? "color-mix(in srgb, var(--status-nominal) 15%, var(--background-elevated))" : status === "error" ? "color-mix(in srgb, var(--status-critical) 15%, var(--background-elevated))" : "color-mix(in srgb, var(--status-warning) 15%, var(--background-elevated))",
+                      color: "var(--foreground)",
+                      background: "var(--background)",
                       border: `1px solid ${status === "success" ? "var(--status-nominal)" : status === "error" ? "var(--status-critical)" : "var(--status-warning)"}`,
                       flexShrink: 0,
                     }}>
@@ -456,8 +456,8 @@ function DesignExecutionPanel({
               padding: "7px 10px",
               borderRadius: 8,
               border: "1px solid var(--status-warning)",
-              background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
-              color: "var(--status-warning)",
+              background: "var(--background)",
+              color: "var(--foreground)",
               fontSize: 12,
               lineHeight: 1.5,
             }}>
@@ -465,7 +465,7 @@ function DesignExecutionPanel({
                 width: 12,
                 height: 12,
                 borderRadius: "50%",
-                border: "2px solid #d99a29",
+                border: "2px solid var(--status-warning)",
                 borderTopColor: "transparent",
                 flexShrink: 0,
                 animation: "spin 0.8s linear infinite",
@@ -488,9 +488,9 @@ function DesignModelRetryNotice({ retry }: { retry: DesignModelRetryState }) {
       marginBottom: 8,
       padding: "7px 9px",
       borderRadius: 9,
-      background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
+      background: "var(--background)",
       border: "1px solid var(--status-warning)",
-      color: "var(--status-warning)",
+      color: "var(--foreground)",
       fontSize: 12,
       lineHeight: 1.45,
     }}>
@@ -499,7 +499,7 @@ function DesignModelRetryNotice({ retry }: { retry: DesignModelRetryState }) {
         height: 12,
         marginTop: 3,
         borderRadius: "50%",
-        border: "2px solid #f97316",
+        border: "2px solid var(--status-warning)",
         borderTopColor: "transparent",
         flexShrink: 0,
         animation: "spin 0.8s linear infinite",
@@ -592,8 +592,8 @@ export const MessageBubble = memo(function MessageBubble({
           <span style={{
             display: "inline-flex", alignItems: "center", gap: 4,
             padding: "2px 9px", borderRadius: 999,
-            background: "color-mix(in srgb, var(--status-info) 12%, var(--background-elevated))", border: "1px solid color-mix(in srgb, var(--status-info) 35%, var(--border))",
-            color: "var(--status-info)", fontSize: 11, fontWeight: 600,
+            background: "var(--background)", border: "1px solid color-mix(in srgb, var(--status-info) 35%, var(--border))",
+            color: "var(--foreground)", fontSize: 11, fontWeight: 600,
           }}>
             <span style={{ fontSize: 12 }}>⚡</span>
             {message.skillName}

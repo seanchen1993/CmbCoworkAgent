@@ -80,7 +80,7 @@ function DesignIllustration({ variant }: { variant: (typeof CARDS)[number]["illu
             <circle cx="99" cy="51" r="9" fill="var(--background-interactive)" stroke="none" />
             <path d="M41 78h37m-37-7h54" />
             <rect x="105" y="64" width="34" height="18" rx="5" fill="var(--primary)" stroke="none" />
-            <path d="M115 73h14" stroke="var(--background-elevated)" />
+            <path d="M115 73h14" stroke="var(--primary-foreground)" />
           </>
         )}
         {variant === "space" && (

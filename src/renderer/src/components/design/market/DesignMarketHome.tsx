@@ -169,7 +169,7 @@ export function DesignMarketHome({
                           <span
                             key={`${sys.systemId}-swatch-${idx}`}
                             title={color}
-                            className="size-4 rounded-xs border border-black/10"
+                            className="size-4 rounded-xs border border-border"
                             style={{ backgroundColor: color }}
                           />
                         ))}
@@ -298,8 +298,8 @@ export function DesignMarketHome({
                             可更新至 {formatMarketVersion(sys.latestVersion)}
                           </span>
                         ) : highestLocal ? (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-2 py-1 text-[11px] font-medium text-emerald-700">
-                            <CheckCircle2 className="size-3" />
+                          <span className="inline-flex items-center gap-1 rounded-md border border-status-nominal/40 bg-background px-2 py-1 text-[11px] font-medium text-foreground">
+                            <CheckCircle2 aria-hidden="true" className="size-3 text-status-nominal" />
                             已下载
                           </span>
                         ) : (

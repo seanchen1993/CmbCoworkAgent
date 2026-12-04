@@ -44,6 +44,29 @@ function pointsToSvgPath(points: DrawPoint[]): string {
   return rest.reduce((path, point) => `${path} L ${point.x} ${point.y}`, `M ${first.x} ${first.y}`)
 }
 
+export function OutlinedDrawStroke({
+  geometry,
+  color,
+  width,
+  dashed,
+  opacity
+}: {
+  geometry: { d: string } | { points: string }
+  color: string
+  width: number
+  dashed?: boolean
+  opacity?: number
+}) {
+  const Shape = "d" in geometry ? "path" : "polyline"
+  return (
+    <g fill="none" strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dashed ? `${width + 3} ${width + 6}` : undefined}>
+      <Shape {...geometry} stroke="black" strokeWidth={width + 4} />
+      <Shape {...geometry} stroke="white" strokeWidth={width + 2} />
+      <Shape {...geometry} stroke={color} strokeWidth={width} opacity={opacity} />
+    </g>
+  )
+}
+
 function toScreenDrawPoints(points: DrawPoint[], scrollX: number, scrollY: number, scale: number): DrawPoint[] {
   return points.map((point) => ({
     x: (point.x - scrollX) * scale,
@@ -167,15 +190,12 @@ export function DrawLayer({
           const screenPoints = toScreenDrawPoints(stroke.resolvedPoints ?? stroke.points, scrollX, scrollY, scale)
           return (
             <g key={stroke.id}>
-              <path
-                d={pointsToSvgPath(screenPoints)}
-                fill="none"
-                stroke={stroke.color}
-                strokeWidth={Math.max(2, stroke.width * scale)}
-                strokeLinecap="round"
-                strokeLinejoin="round"
+              <OutlinedDrawStroke
+                geometry={{ d: pointsToSvgPath(screenPoints) }}
+                color={stroke.color}
+                width={Math.max(2, stroke.width * scale)}
+                dashed={stroke.orphaned}
                 opacity={stroke.orphaned ? 0.55 : 0.9}
-                strokeDasharray={stroke.orphaned ? "8 6" : undefined}
               />
               {stroke.regionIndex !== undefined && screenPoints.length > 0 && (
                 <StrokeRegionLabel
@@ -190,13 +210,10 @@ export function DrawLayer({
           )
         })}
         {draft.length > 0 && (
-          <path
-            d={pointsToSvgPath(toScreenDrawPoints(draft, scrollX, scrollY, scale))}
-            fill="none"
-            stroke="var(--primary)"
-            strokeWidth={Math.max(2, 5 * scale)}
-            strokeLinecap="round"
-            strokeLinejoin="round"
+          <OutlinedDrawStroke
+            geometry={{ d: pointsToSvgPath(toScreenDrawPoints(draft, scrollX, scrollY, scale)) }}
+            color="var(--primary)"
+            width={Math.max(2, 5 * scale)}
             opacity={0.92}
           />
         )}
@@ -354,8 +371,8 @@ function drawIconBtnStyle(disabled: boolean, tone: "light" | "accent"): React.CS
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    background: accent ? (disabled ? "var(--border)" : "var(--primary)") : "transparent",
-    color: accent ? (disabled ? "var(--muted-foreground)" : "#fff") : (disabled ? "var(--muted-foreground)" : "var(--foreground)"),
+    background: accent ? (disabled ? "var(--muted)" : "var(--foreground)") : "transparent",
+    color: disabled ? "var(--muted-foreground)" : accent ? "var(--background)" : "var(--foreground)",
     cursor: disabled ? "default" : "pointer",
     fontSize: 13,
     fontWeight: 700,
@@ -381,14 +398,22 @@ function StrokeRegionLabel({
   const cx = x - r - 2
   const cy = y - r - 2
   return (
-    <g opacity={faded ? 0.55 : 0.95} pointerEvents="none">
-      <circle cx={cx} cy={cy} r={r} fill={color} />
+    <g pointerEvents="none">
+      <circle
+        cx={cx}
+        cy={cy}
+        r={r}
+        fill="var(--background-elevated)"
+        stroke={color}
+        strokeWidth={2}
+        strokeDasharray={faded ? "3 2" : undefined}
+      />
       <text
         x={cx}
         y={cy}
         textAnchor="middle"
         dominantBaseline="central"
-        fill="#fff"
+        fill="var(--foreground)"
         fontSize={11}
         fontWeight={700}
         fontFamily="inherit"
@@ -428,8 +453,8 @@ function DrawNoteBadge({ x, y, text, orphaned, regionIndex }: { x: number; y: nu
             marginRight: 6,
             padding: "1px 6px",
             borderRadius: 999,
-            background: "var(--primary)",
-            color: "#fff",
+            background: "var(--foreground)",
+            color: "var(--background)",
             fontSize: 11,
             fontWeight: 700,
             verticalAlign: "1px",
@@ -496,13 +521,13 @@ function DrawNoteDraft({
         style={{ width: "100%", border: "none", outline: "none", resize: "none", background: "transparent", color: "var(--foreground)", fontSize: 14, lineHeight: 1.4, fontFamily: "inherit", boxSizing: "border-box" }}
       />
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 8 }}>
-        <button onClick={onCancel} style={{ padding: "5px 8px", border: "none", borderRadius: 7, background: "rgba(0,0,0,0.08)", color: "var(--foreground)", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}>
+        <button onClick={onCancel} style={{ padding: "5px 8px", border: "1px solid var(--border)", borderRadius: 7, background: "var(--background-interactive)", color: "var(--foreground)", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}>
           取消
         </button>
         <button
           onClick={() => onSubmit(text)}
           disabled={!text.trim()}
-          style={{ padding: "5px 10px", border: "none", borderRadius: 7, background: text.trim() ? "var(--primary)" : "var(--background-interactive)", color: text.trim() ? "#fff" : "var(--muted-foreground)", cursor: text.trim() ? "pointer" : "default", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
+          style={{ padding: "5px 10px", border: "none", borderRadius: 7, background: text.trim() ? "var(--foreground)" : "var(--muted)", color: text.trim() ? "var(--background)" : "var(--muted-foreground)", cursor: text.trim() ? "pointer" : "default", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}
         >
           添加
         </button>

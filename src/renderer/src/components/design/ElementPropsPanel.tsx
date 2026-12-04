@@ -364,7 +364,7 @@ export function ElementPropsPanel({
               type="button"
               onClick={onDelete}
               style={actionButtonStyle}
-              className="transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-400"
+              className="transition-colors hover:border-red-500/40 hover:bg-red-500/10 hover:text-foreground"
             >
               <Trash2 size={12} />
               删除元素
@@ -483,7 +483,7 @@ export function ElementPropsPanel({
                     border: "none",
                     borderRadius: 4,
                     cursor: "pointer",
-                    color: s.textAlign === v ? "#fff" : "var(--muted-foreground)",
+                    color: s.textAlign === v ? "var(--background)" : "var(--muted-foreground)",
                     fontFamily: "inherit",
                   }}
                 >
