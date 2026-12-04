@@ -341,6 +341,7 @@ export function RemoteRequirementList({
     [threads, loadingThreadIds]
   )
   useEffect(() => {
+    let cancelled = false
     if (!enabled) {
       setRows([])
       setTotal(0)
@@ -351,60 +352,34 @@ export function RemoteRequirementList({
     }
     setLoading(true)
     setError("")
-    const controller = new AbortController()
     const request = import.meta.env.DEV
       ? Promise.resolve({
           total: mockRows.length,
           rows: mockRows.slice(page * pageSize, (page + 1) * pageSize)
         })
-      : (async (): Promise<{ total: number; rows: RemoteFeature[] }> => {
-          const baseUrl = import.meta.env.VITE_QUALITY_CONS_SERVICE_URL?.trim()
-          if (!baseUrl) throw new Error("未配置远端特性服务地址")
-          const url = new URL(
-            "services/v1/qualityconsserv/schedule/analysis/feature/info",
-            baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`
-          )
-          const response = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({
-              sysTyp: "PCC",
-              pageIndex: page,
-              pageSize,
-              versionMonthStart: versionMonth,
-              versionMonthEnd: versionMonth
-            }),
-            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
-          })
-          if (!response.ok) throw new Error(`远端特性查询失败（${response.status}）`)
-          const data = (await response.json()) as {
-            success?: boolean
-            message?: string
-            result?: { total?: number; rows?: RemoteFeature[] }
-          }
-          if (!data.success || !data.result || !Array.isArray(data.result.rows)) {
-            throw new Error(data.message || "远端特性返回数据无效")
-          }
-          return { total: data.result.total ?? 0, rows: data.result.rows }
-        })()
+      : (window.electron.ipcRenderer.invoke(
+          "requirements:remote-features",
+          page,
+          pageSize,
+          versionMonth
+        ) as Promise<{ total: number; rows: RemoteFeature[] }>)
     void request
       .then((result) => {
-        if (controller.signal.aborted) return
+        if (cancelled) return
         setRows(result.rows)
         setTotal(result.total)
         onTotalChange(result.total)
       })
       .catch((reason: unknown) => {
-        if (controller.signal.aborted) return
+        if (cancelled) return
         setRows([])
         setError(reason instanceof Error ? reason.message : "远端特性加载失败")
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false)
+        if (!cancelled) setLoading(false)
       })
     return () => {
-      controller.abort()
+      cancelled = true
     }
   }, [enabled, page, pageSize, retry, onTotalChange, versionMonth])
   const normalizedQuery = query.trim().toLocaleLowerCase()
