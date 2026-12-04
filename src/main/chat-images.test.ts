@@ -362,6 +362,12 @@ describe("chat image input", () => {
     bindBotChatImages("parent", "bot-message", "bot body", "prepared body", request.chatImages)
     await copyBoundChatImages("parent", "child", "bot-message")
     expect(boundChatImageReceipt("child", "bot-message")).toBeUndefined()
+    const recall = (source: string) => bindBotChatImages("parent", "follow-up", "再看原图", "prepared", request.chatImages, source)
+    expect(recall("bot-message").recalledFrom).toBe("bot-message")
+    expect(recall("bot-message")).toEqual(boundChatImageReceipt("parent", "follow-up"))
+    expect(() => recall("a-different-source")).toThrow("不同内容或图片")
+    await copyBoundChatImages("parent", "child", "follow-up")
+    expect(boundChatImageReceipt("child", "follow-up")).toBeUndefined()
   })
 
   it.each(["png", "jpeg", "webp"] as const)("normalizes %s and sends the approved pixels", async format => {

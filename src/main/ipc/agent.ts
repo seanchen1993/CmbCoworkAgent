@@ -8804,7 +8804,8 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           imageAdmission?.accept(effectiveMessage, approvedImages)
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
-            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages)
+            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages,
+              runExecutionContext.recalledBotImageSource?.())
             effectiveMessage = receipt.preparedText ?? effectiveMessage
             approvedImages = receipt.images
           }

@@ -14,7 +14,7 @@ import { readBotWorkRuntimeStatus } from "./work-runtime-status"
 import { createBotOrdinaryThreads } from "./ordinary-threads"
 import { createBotConversationTools } from "./conversation-tool-management"
 import { selectSpaceGroupHistory } from "./work-im-history"
-import { botWorkBrowserScope, type BotWorkItem } from "../../shared/bots/work"
+import { botWorkBrowserScope, isDesktopOrSpaceWork, type BotWorkItem } from "../../shared/bots/work"
 import { notifyIfBackground } from "../services/notify"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -23,6 +23,7 @@ import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { createThread, getThreadCore, getThreadMetadataRow, updateThread } from "../db"
 import { boundChatImageReceipt } from "../chat-images"
 import { hasBotInputImages, prepareBotInputImages, botBoundImageIds } from "./input-images"
+import { readWorkImageReference, workImageReference } from "./work-image-reference"
 import { startAgentRun, steerAgentRun, type AgentRunTerminal } from "../agent/agent-run-service"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import {
@@ -894,6 +895,7 @@ export function createLocalBotRunPort(
           // A message with pixels needs its own model-routing/capability decision.
           if (!message.mockSource && message.message.includes('input_id="input-') &&
             getHost().inputFilesForTask(message.id).some(hasBotInputImages)) return false
+          if (workImageReference(message, message.message)) return false
           const revision = isWorkUserRevision(message)
           if ((message.origin.kind === "work" || isImWorkReply(message)) &&
               (interactionWaits > 0 || getPendingUserInputForThread(task.threadId)) &&
@@ -1701,10 +1703,21 @@ export function createLocalBotRunPort(
           const hasGroupImages = task.origin.kind === "group"
           const files = hasInputFiles || hasGroupImages ? getHost().inputFilesForTask(task.id) : []
           let admittedImageFileIds: string[] = []
+          const recall = work && isDesktopOrSpaceWork(work) && workImageReference(task, task.message)
+          let recalled: ReturnType<typeof readWorkImageReference>
           const validateBotChatImageAccess = () => {
+            const receipt = checkpointId ? boundChatImageReceipt(task.threadId, task.requestId) : undefined
+            const prior = receipt?.recalledFrom ?? recalled?.requestId
+            if (prior) {
+              const original = readWorkImageReference(getHost(), task, prior)
+              const expected = receipt?.images ?? recalled?.images
+              if (!original || !expected?.length || expected.length !== original.images.length ||
+                  expected.some((image, index) => image.id !== original.images[index].id))
+                throw new BotError("CONFLICT", "原图的授权已变化，请在这项任务里重新添加图片。")
+              return
+            }
             const current = getHost().imagesForRunningTask(task.id)
             if (checkpointId) {
-              const receipt = boundChatImageReceipt(task.threadId, task.requestId)
               const allowed = botBoundImageIds(task, current)
               if (receipt?.source !== "bot" || receipt.images.some(ref => !allowed.has(ref.id)))
                 throw new BotError("CONFLICT", "图片授权已发生变化")
@@ -1996,13 +2009,24 @@ export function createLocalBotRunPort(
               }),
               {
                 source: "bot",
-                ...(localImages ? {
+                ...(localImages || recall ? {
                   validateBotChatImageAccess,
+                  ...(recall ? { recalledBotImageSource: () => recalled?.requestId } : {}),
                   ...(checkpointId ? { resumeBotChatImageMessageId: task.requestId } : {}),
-                  ...(!checkpointId && task.origin.kind === "user" ? {
+                  ...(localImages && !checkpointId && task.origin.kind === "user" ? {
                     onBotChatImageAdmission: () => getHost().acceptDesktopImageInput(task.id)
                   } : {}),
                   prepareBotChatImages: async (body: string, activeSignal: AbortSignal) => {
+                    if (recall) {
+                      activeSignal.throwIfAborted()
+                      const reference = workImageReference(task, body)
+                      if (!reference || reference.requestId !== recall.requestId) return []
+                      const quoted = reference.requestId ? boundChatImageReceipt(task.threadId, reference.requestId) : undefined
+                      recalled = readWorkImageReference(getHost(), task, quoted?.recalledFrom ?? reference.requestId)
+                      if (!recalled && reference.explicit)
+                        throw new BotError("NOT_FOUND", "这项任务里找不到可用的原图，请重新添加图片。")
+                      return recalled?.images ?? []
+                    }
                     const current = getHost().imagesForRunningTask(task.id)
                     admittedImageFileIds = retainedInputFileIds(current.filter(hasBotInputImages), body, task)
                     const result = await prepareBotInputImages(task, previewThreadId ?? task.threadId,

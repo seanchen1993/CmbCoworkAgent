@@ -724,7 +724,7 @@ export class LocalBotHost {
     workId: string,
     message: string,
     expectedVersion?: number,
-    inputFileIds: readonly string[] = []
+    inputFileIds?: readonly string[]
   ) {
     const task = this.workToolSource(source.taskId)
     if (!this.store.hasWorkUserRequest(task.id))
@@ -956,6 +956,9 @@ export class LocalBotHost {
     if (task.origin.kind !== "user" && task.origin.kind !== "work") return []
     const approved = new Set(task.origin.allowedInputFileIds ?? [])
     return this.inputFilesForTask(taskId).filter(file => approved.has(file.id))
+  }
+  previousWorkImageInput(taskId: string, requestId?: string) {
+    return this.store.previousWorkImageInput(this.workToolSource(taskId), requestId)
   }
   async verifyInputFilesForRun(runTaskId: string, inputTaskId: string): Promise<void> {
     const run = this.workToolSource(runTaskId), input = this.store.getTask(inputTaskId)

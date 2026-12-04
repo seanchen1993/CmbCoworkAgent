@@ -632,13 +632,32 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
     return tasks.find(task => task.threadId === threadId && task.message.includes(workQuestion))?.state
   }, { threadId, workQuestion }), { timeout: 90_000 }).toBe("completed")
   await waitForIdle()
-  assert.ok(modelRequests.slice(requestOffset).some(request =>
-    request.messages?.some(message => message.role === "user" && Array.isArray(message.content) &&
-      message.content.some(part => part.text?.includes(workQuestion)) &&
-      message.content.some(part => part.type === "image_url" &&
-        part.image_url.url.startsWith("data:image/webp;base64,")))),
-  "The independent task must send the user's question and image in the same model message")
+  const userRequest = (question, since) => modelRequests.slice(since).find(request =>
+    request.messages?.some(message => message.role === "user" && (typeof message.content === "string"
+      ? message.content.includes(question) : message.content.some(part => part.text?.includes(question)))))
+  const imageUrls = request => request.messages.flatMap(message => Array.isArray(message.content)
+    ? message.content.filter(part => part.type === "image_url").map(part => part.image_url.url) : [])
+  const original = userRequest(workQuestion, requestOffset)
+  assert.ok(original?.messages.some(message => message.role === "user" && Array.isArray(message.content) &&
+    message.content.some(part => part.text?.includes(workQuestion)) &&
+    message.content.some(part => part.type === "image_url" && part.image_url.url.startsWith("data:image/webp;base64,"))))
+  const originalImages = imageUrls(original)
+  assert.equal(originalImages.length, 1)
   await openQuestionImage(3, workMessage, workFilename)
+  for (const [question, expected] of [
+    ["刚才那张图的右下角是什么颜色？", originalImages],
+    ["列出本周的文字工作安排。", []]
+  ]) {
+    const since = modelRequests.length
+    await editor.fill(question)
+    await chat.getByRole("button", { name: "发送消息", exact: true }).click()
+    await expect.poll(() => Boolean(userRequest(question, since)), { timeout: 90_000 }).toBe(true)
+    assert.deepEqual(imageUrls(userRequest(question, since)), expected, question)
+    await expect.poll(() => page.evaluate(async id => (await window.api.bots.snapshot()).tasks.some(task =>
+      task.threadId === id && ["queued", "running", "waiting_user"].includes(task.state)), threadId),
+      { timeout: 90_000 }).toBe(false)
+    await waitForIdle()
+  }
   await more.click()
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
   await page.getByRole("button", { name: "确认解除", exact: true }).click()

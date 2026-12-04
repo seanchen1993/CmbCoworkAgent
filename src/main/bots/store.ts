@@ -14,7 +14,7 @@ import type {
   BotWorkLastCheck, BotWorkReviewInfo, CreateBotDraftWorkInput
 } from "../../shared/bots/work"
 import { BotWorkInvalidations } from "./work-invalidation"
-import { pageBotWorkInputs, type BotWorkInput, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
+import { asksToInspectImage, pageBotWorkInputs, type BotWorkInput, WorkImageSelectionRequired, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
 import { parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillUseBlockMetadata } from "../../shared/skill-use-block"
 import type { AgentRunTerminal } from "../agent/agent-run-service"
@@ -3313,6 +3313,7 @@ export class BotStore {
         () => {
           let id: string = randomUUID()
           const sourceTask = source && this.getTask(source.taskId)
+          if (sourceTask) this.assertVisualHandoffSelection(sourceTask, input.inputFileIds, input.goal)
           const mockSource = desktopGroup ? { ...desktopGroup.scope, desktopWorkId: id }
             : sourceTask?.spaceId ? undefined : inboundSource
           if (
@@ -3481,7 +3482,7 @@ export class BotStore {
     workId: string,
     message: string,
     expectedVersion?: number,
-    inputFileIds: readonly string[] = [],
+    inputFileIds?: readonly string[],
     pinnedInputs?: ReadonlyMap<string, string>
   ): BotTask {
     return this.transaction(() => {
@@ -3491,6 +3492,7 @@ export class BotStore {
         fingerprint,
         () => {
           this.assertWorkSendAvailable(task, work, expectedVersion)
+          this.assertVisualHandoffSelection(task, inputFileIds, message)
           if (task.spaceId && work.boardStatus === "todo")
             this.transitionBoardStatusWithCas(work.id, work.boardEpoch!, "todo", "in_progress")
           if (expectedVersion !== undefined && (work.state === "completed" || work.dispatchStopped)) {
@@ -5474,6 +5476,17 @@ export class BotStore {
     return result
   }
 
+  private assertVisualHandoffSelection(task: BotTask, selected: readonly string[] | undefined, note: string): void {
+    if (task.mockSource || (selected !== undefined && !asksToInspectImage(note))) return
+    const images = this.inputSources(task).flatMap(source => {
+      const origin = source.origin
+      if (source.mockSource || (origin.kind !== "user" && origin.kind !== "work") || !origin.allowedInputFileIds?.length) return []
+      return this.inputFiles(task.botId, origin.allowedInputFileIds).filter(hasBotInputImages)
+    })
+    if (images.length && !images.some(file => selected?.includes(file.id)))
+      throw new WorkImageSelectionRequired(images.map(file => ({ input_id: file.id, filename: file.file.filename })))
+  }
+
   /** Only the current run and its actually injected user inputs can provide files to a dispatch. */
   workInputFiles(taskId: string, ids: readonly string[]): BotInputFile[] {
     const selected = parseBotInputFileIds(ids)
@@ -5494,6 +5507,50 @@ export class BotStore {
       "SELECT id FROM bot_tasks WHERE injected_into=? AND bot_id=? AND thread_id=? AND state='running' ORDER BY created_at,rowid",
       [task.id, task.botId, task.threadId]
     ).map(row => this.getTask(String(row.id)))]
+  }
+
+  /** Resolve an original picker grant in the same local work, including compacted executions. */
+  previousWorkImageInput(task: BotTask, requestId?: string): { requestId: string; files: BotInputFile[] } | undefined {
+    if (!task.workId || task.mockSource || task.threadContext?.groupScopeId || isSpaceGroupRequest(task) ||
+        !(task.origin.kind === "user" || (task.origin.kind === "work" && task.origin.dispatch === "follow_up"))) return
+    const owner = this.rows(`SELECT 1 FROM bot_work_items w JOIN bot_tasks current ON current.work_id=w.id
+      WHERE w.id=? AND w.bot_id=? AND w.thread_id=? AND w.audience_key=? AND w.space_id IS ?
+        AND w.detached=0 AND w.deleting=0 AND w.source_json IS NULL
+        AND json_extract(w.thread_context_json,'$.groupScopeId') IS NULL
+        AND (w.conversation_json IS NULL OR json_extract(w.conversation_json,'$.state')='bound')
+        AND current.id=? AND current.work_review_prepared=1 AND current.state IN ('running','waiting_user')`,
+      [task.workId, task.botId, task.threadId, botTaskAudience(task), task.spaceId ?? null, task.id])[0]
+    if (!owner) return
+
+    const args = [task.workId, task.botId, task.threadId]
+    const selected = requestId === undefined ? "" : " AND t.request_id=?"
+    const identity = requestId === undefined ? [] : [requestId]
+    const filter = `t.work_id=? AND t.bot_id=? AND t.thread_id=?${selected}
+      AND t.state IN ('completed','failed','cancelled','interrupted','outcome_unknown','superseded')
+      AND json_extract(t.origin_json,'$.kind') IN ('user','work')
+      AND COALESCE(json_extract(t.origin_json,'$.projectGroupRequest'),0)=0
+      AND COALESCE(json_extract(t.origin_json,'$.imageAdmission'),'accepted')='accepted'
+      AND ${HAS_WORK_REQUEST_INPUT_FILES}
+      AND EXISTS (SELECT 1 FROM json_each(t.origin_json,'$.allowedInputFileIds') grant_id
+        JOIN bot_input_files f ON f.id=grant_id.value AND f.bot_id=t.bot_id
+        WHERE (json_extract(f.payload,'$.attachment.embeddedImageCount')>0 OR
+          json_extract(f.payload,'$.attachment.mimeType') IN ('image/png','image/jpeg','image/webp')))`
+    const live = `SELECT t.request_id,t.origin_json,t.created_at,1 AS live FROM bot_tasks t
+      WHERE ${filter} AND t.mock_source_json IS NULL AND t.space_id IS ?
+        AND json_extract(t.thread_context_json,'$.groupScopeId') IS NULL
+        AND t.rowid<(SELECT rowid FROM bot_tasks WHERE id=?)
+      ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
+    const archived = `SELECT t.request_id,t.origin_json,t.created_at,0 AS live FROM bot_exchange_archive t
+      WHERE ${filter} AND t.audience_key='desktop' AND t.created_at<?
+      ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
+    const row = this.rows(`SELECT * FROM (${live}) UNION ALL SELECT * FROM (${archived})
+      ORDER BY created_at DESC,live DESC LIMIT 1`,
+      [...args, ...identity, task.spaceId ?? null, task.id, ...args, ...identity, task.createdAt])[0]
+    if (!row) return
+    const origin = JSON.parse(String(row.origin_json))
+    const files = this.inputFiles(task.botId, origin.allowedInputFileIds).filter(file => hasBotInputImages(file) &&
+      (file.workId === task.workId || (!file.workId && origin.explicitSkill)))
+    return files.length ? { requestId: String(row.request_id), files } : undefined
   }
 
   /** Like DSH's trigger/routing-note split, preserve admitted constraints separately from the assignment. */

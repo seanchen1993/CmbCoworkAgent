@@ -4,15 +4,17 @@ export const BOT_CONTINUATION_KIND = "bot-foreground-continuation"
 export const BOT_TOOL_OPENING = "我来看看。"
 
 const controlInstructions = {
+  work_image_selection_required: "本次交办尚未执行。请用同一 requestKey 重试，在 inputFileIds 中选择任务需要的图片或含图文档。仅做文字任务时可明确传 []。收到成功回执后再确认交办。",
   result_review_scope: "This call did not execute. Answer from the returned findings if sufficient. For a material gap, inspect this task's retained evidence with bot_work_result_read.",
   result_report_scope: "This call did not execute. Answer from the supplied outcome and receipts. Identify any unresolved fact that affects the conclusion.",
   result_tool_outside_review: "只有原主 Bot 的当前结果回合可以处理此结果。",
   skill_dispatch_scope: "The selected-skill dispatch did not execute this call. Only one bot_skill_dispatch call is allowed in this main turn. Explain the actual blocker; do not perform the work here or claim acceptance without its receipt."
 } as const
 
-export function botToolControlReceipt(reason: keyof typeof controlInstructions, call: { id?: string; name: string }): string {
+export function botToolControlReceipt(reason: keyof typeof controlInstructions, call: { id?: string; name: string },
+  attachments?: readonly { input_id: string; filename: string }[]): string {
   return JSON.stringify({ kind: "bot-tool-control", version: 1, reason, executed: false,
-    callId: call.id, tool: call.name, instruction: controlInstructions[reason] })
+    callId: call.id, tool: call.name, instruction: controlInstructions[reason], ...(attachments ? { attachments } : {}) })
 }
 
 // Exact host receipts from earlier releases, including the original review gate.

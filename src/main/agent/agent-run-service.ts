@@ -233,6 +233,7 @@ export interface AgentRunExecutionContext {
     Promise<import("../../shared/file-attachment").SubmittedChatImage[]>
   /** Revalidate live ownership immediately before a provider request uses a prepared Bot image. */
   resumeBotChatImageMessageId?: string
+  recalledBotImageSource?: () => string | undefined
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */

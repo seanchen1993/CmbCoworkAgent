@@ -13,6 +13,7 @@ import { BOT_SKILL_DISPATCH_TOOL } from "../agent/bot-skill-dispatch"
 import { botWorkOperationQuery } from "./desktop-operation"
 import { parseSchedule } from "../../shared/bots/validation"
 import { BotToolRetries, botToolControlMessage } from "./tool-feedback"
+import { WorkImageSelectionRequired } from "./work-input"
 import { acceptedBotDispatch } from "../agent/bot-dispatch-feedback"
 import { isBotHandoffCall } from "../../shared/bots/turn-feedback"
 
@@ -69,8 +70,8 @@ export function createBotWorkTools(
     threadId: z.string().min(1).max(256),
     incarnation: z.object({ token: z.string().min(1).max(4096).nullable(), legacyCreatedAt: z.number().int().nonnegative() })
   }).strict()
-  const inputFiles = z.array(id).max(3).default([]).describe(
-    "Selected input_id values from the current user's attachment blocks. The host transfers their retained bytes; do not paste attachment XML or substitute source paths. Omit when no attachment is needed."
+  const inputFiles = z.array(id).max(3).optional().describe(
+    "Select the input_id of each attachment this task needs, including documents containing images. When the request contains images but this task can be done without them, explicitly pass []. Never paste attachment XML or substitute source paths."
   )
   const invoke = async (
     name: string,
@@ -103,6 +104,8 @@ export function createBotWorkTools(
       return JSON.stringify(envelope)
     } catch (cause) {
       signal.throwIfAborted()
+      if (cause instanceof WorkImageSelectionRequired && callId)
+        return botToolControlMessage("work_image_selection_required", { id: callId, name }, cause.attachments)
       const content = JSON.stringify({
         ok: false,
         error: cause instanceof Error ? cause.message : String(cause),
@@ -436,7 +439,7 @@ export function createBotWorkTools(
               timezone: saved.timezone, workId: saved.workId, skillName: saved.explicitSkill?.name } }
           }
           return host.createWork({ botId: admitted.botId, operationId: command.callId,
-            title, goal: goal || title, contextMessageIds, workspace, ...(inputFileIds.length ? { inputFileIds } : {}) }, command)
+            title, goal: goal || title, contextMessageIds, workspace, inputFileIds }, command)
         }),
       {
         name: BOT_SKILL_DISPATCH_TOOL,
@@ -479,7 +482,7 @@ export function createBotWorkTools(
               contextMessageIds,
               workspace,
               ...(featureSlug ? { featureSlug } : {}),
-              ...(inputFileIds.length ? { inputFileIds } : {})
+              inputFileIds
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
@@ -524,9 +527,9 @@ export function createBotWorkTools(
       async ({ requestKey, workId, message, expectedVersion, inputFileIds, delivery: requirements }, config) =>
         invoke("bot_work_send", config, (host) => {
           const source = { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
-          return inputFileIds.length
+          return inputFileIds?.length
             ? host.sendWorkWithFiles(source, workId, message, expectedVersion, inputFileIds)
-            : host.sendWork(source, workId, message, expectedVersion)
+            : host.sendWork(source, workId, message, expectedVersion, inputFileIds)
         }),
       {
         name: "bot_work_send",

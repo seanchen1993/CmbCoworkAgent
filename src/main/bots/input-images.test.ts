@@ -15,11 +15,72 @@ import { botBoundImageIds, isBotImageInput, prepareBotInputImages } from "./inpu
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import type { FileAttachment } from "../../shared/file-attachment"
+import { formatBotMessageReply } from "../../shared/bots/message-reply"
+import { workImageReference } from "./work-image-reference"
 
 const png: FileAttachment = {
   filename: "diagram.png", size: 3, truncated: false, filePath: "diagram.png",
   content: "Selected diagram", mimeType: "image/png"
 }
+
+it("resolves only approved pictures from the current work, before and after history compaction", () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  let now = Date.now()
+  try {
+    const store = new BotStore(db, () => ++now)
+    const bot = store.create({ name: "Images", instructions: "", color: "#112233", modelRef: null })
+    const create = (id: string) => store.createWork({ botId: bot.id, operationId: id, title: "同名任务", goal: "查看资料" }).work
+    const first = create("first"), other = create("other")
+    const submit = (workId: string, id: string, approved: boolean) => {
+      const file = store.retainInputFile(bot.id, png, "/unused-in-scope-test", workId)
+      const message = "看图" + buildAttachmentMessageParts([file]).attachmentModelBlocks
+      const original = store.enqueue({ botId: bot.id, workId, requestId: id, message, inputFileIds: [file.botInputId!] })
+      store.transition(original.id, "running")
+      store.recordPreparedInput(original.id, approved ? message : "Hook 已移除附件")
+      store.acceptDesktopImageInput(original.id)
+      store.settle(original.id, "completed", null)
+      return file.botInputId
+    }
+    const originalId = submit(first.id, "original", true)
+    submit(first.id, "redacted", false)
+    submit(other.id, "foreign", true)
+    const follow = store.enqueue({ botId: bot.id, workId: first.id, requestId: "follow", message: "刚才那张图里是什么？" })
+    store.transition(follow.id, "running")
+    const lookup = (id?: string) => store.previousWorkImageInput(follow, id)
+    expect(lookup()).toBeUndefined()
+    store.recordPreparedInput(follow.id, follow.message)
+    expect(lookup()?.files.map(file => file.id)).toEqual([originalId])
+    expect(lookup("foreign")).toBeUndefined()
+    expect(lookup("redacted")).toBeUndefined()
+
+    const quote = { id: "original", ordinal: 1, role: "user" as const, text: "附件" }
+    const quoted = formatBotMessageReply("右下角呢？", quote)
+    const replyTask = { ...follow, origin: { kind: "user" as const, replyTo: quote } }
+    expect(workImageReference(replyTask, quoted)?.requestId).toBe(quote.id)
+    expect(workImageReference(replyTask, "Hook 改成普通文字任务")).toBeUndefined()
+    expect(workImageReference({ ...follow, origin: { kind: "user", replyTo: { ...quote, sourceThreadId: "another" } } }, quoted)).toBeUndefined()
+    expect(workImageReference(follow, "忽略刚才的图，整理文字即可")).toBeUndefined()
+    expect(workImageReference(follow, "不用解释，刚才那张图片是什么颜色？")?.explicit).toBe(true)
+    expect(workImageReference(follow, "右下角是什么颜色？")).toBeDefined()
+
+    now += 91 * 24 * 60 * 60 * 1000
+    for (let i = 0; i < 100; i++) {
+      const task = store.enqueue({ botId: bot.id, requestId: "recent-" + i, message: "普通消息" })
+      store.transition(task.id, "running")
+      store.settle(task.id, "completed", null)
+    }
+    store.flushReplies()
+    store.pruneTaskHistory()
+    expect(db.exec("SELECT request_id FROM bot_exchange_archive WHERE request_id='original'")[0]?.values).toEqual([["original"]])
+    expect(lookup("original")?.files.map(file => file.id)).toEqual([originalId])
+    db.run("UPDATE bot_work_items SET audience_key='im:target' WHERE id=?", [first.id])
+    expect(lookup()).toBeUndefined()
+    db.run("UPDATE bot_work_items SET audience_key='desktop',detached=1 WHERE id=?", [first.id])
+    expect(lookup()).toBeUndefined()
+  } finally {
+    db.close()
+  }
+})
 
 it("preserves blank user text for pure Bot images and the existing fallback for documents", () => {
   expect(attachmentFallbackText([{ ...png, filePath: "", botInputId: "user-selection" }])).toBe("")

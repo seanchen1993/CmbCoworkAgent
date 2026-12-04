@@ -11,16 +11,16 @@ import { stageChatImage, holdBotImageStage, chatImageIdForKey } from "../chat-im
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { inputFileSnapshot, retainedInputFileIds } from "./input-files"
 
-export function botStageKey(task: BotTask, file: BotInputFile) {
+export function botStageKey(task: Pick<BotTask, "requestId">, file: BotInputFile) {
   return JSON.stringify([task.requestId, file.id, inputFileSnapshot(file).digest])
 }
 
-function imageKey(task: BotTask, file: BotInputFile, index: number) {
+function imageKey(task: Pick<BotTask, "requestId">, file: BotInputFile, index: number) {
   const key = botStageKey(task, file)
   return isBotImageInput(file) ? key : JSON.stringify([key, index])
 }
 
-export function botBoundImageIds(task: BotTask, files: readonly BotInputFile[]) {
+export function botBoundImageIds(task: Pick<BotTask, "requestId">, files: readonly BotInputFile[]) {
   return new Set(files.flatMap(file => Array.from({ length: botInputImageCount(file) },
     (_, index) => chatImageIdForKey(imageKey(task, file, index)))))
 }
