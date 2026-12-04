@@ -131,6 +131,18 @@ export class BuiltinRobotManager {
     return this.enqueue(() => this.startNow())
   }
 
+  announceAppQuit(): void {
+    const principal = this.gatewayStatus.principalId
+    const channel = this.botChannel
+    channel?.prepareAppQuit()
+    if (!channel || !principal) return
+    try {
+      this.client?.announceAppQuit(() => channel.quitNoticeBindings(principal))
+    } catch (error) {
+      console.warn("[IM] Could not announce application exit", error)
+    }
+  }
+
   stop(): Promise<void> {
     return this.enqueue(() => this.stopNow())
   }

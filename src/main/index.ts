@@ -1748,6 +1748,7 @@ if (browserNativeMessagingHostLaunch) {
       event.preventDefault()
       return
     }
+    builtinRobotManager.announceAppQuit()
     if (!activeSessions && !activeTasks && !pendingTraceReports) {
       sessionEndDone = true
       setAppQuitting(true)

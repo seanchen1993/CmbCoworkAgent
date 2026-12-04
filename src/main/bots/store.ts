@@ -614,6 +614,8 @@ export class BotStore {
         db.run("ALTER TABLE bot_tasks ADD COLUMN notification_terminal_json TEXT")
       if (!columns.some((column) => column.name === "continuation_checkpoint_id"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN continuation_checkpoint_id TEXT")
+      if (!columns.some(column => column.name === "work_restart_checkpoint"))
+        db.run("ALTER TABLE bot_tasks ADD COLUMN work_restart_checkpoint TEXT")
       if (!columns.some((column) => column.name === "continuation_files_json"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN continuation_files_json TEXT")
       if (!columns.some((column) => column.name === "delivered_files_json"))
@@ -7343,7 +7345,7 @@ export class BotStore {
         this.noteActivity("bot", current.botId, botTaskStateLabel(state), true)
       if (!["queued", "running", "waiting_user"].includes(state))
         this.db.run(
-          "UPDATE bot_tasks SET continuation_checkpoint_id=NULL,continuation_files_json=NULL WHERE id=?",
+          "UPDATE bot_tasks SET continuation_checkpoint_id=NULL,continuation_files_json=NULL,work_restart_checkpoint=NULL WHERE id=?",
           [id]
         )
       const workId = botTaskWorkFamily(current)
@@ -7389,9 +7391,35 @@ export class BotStore {
     })
   }
 
+  /** Set only inside the primary model call. Clear before its response can dispatch tools. */
+  recordWorkModelBoundary(id: string, checkpoint: string | undefined, files: BotDeliveredFile[]): void {
+    if (checkpoint && checkpoint.length > 200) throw new BotError("INVALID_INPUT", "无效的任务检查点")
+    const receipt = files.length ? JSON.stringify({ kind: "bot-file-delivery", files }) : null
+    this.db.run(`UPDATE bot_tasks SET work_restart_checkpoint=?,continuation_files_json=?
+      WHERE id=? AND work_id IS NOT NULL AND state='running' AND injected_into IS NULL`, [checkpoint || null,receipt,id])
+  }
+
+  requeueRestartableWork(id?: string): boolean {
+    this.db.run(`UPDATE bot_tasks AS t SET state='queued',continuation_checkpoint_id=work_restart_checkpoint,
+      error=NULL,updated_at=? WHERE state='running' AND work_restart_checkpoint IS NOT NULL
+      ${id ? "AND id=?" : ""} AND injected_into IS NULL
+      AND json_extract(origin_json,'$.kind') IN ('work','user')
+      AND COALESCE(json_extract(origin_json,'$.dispatch'),'')<>'repair'
+      AND NOT EXISTS(SELECT 1 FROM bot_tasks steer WHERE steer.injected_into=t.id AND steer.state='running')
+      AND NOT EXISTS(SELECT 1 FROM bot_commands cmd WHERE cmd.source_task_id=t.id AND cmd.state='accepted')
+      AND EXISTS(SELECT 1 FROM bot_work_items w JOIN bots b ON b.id=w.bot_id
+        WHERE w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id AND b.archived=0 AND b.deleting=0
+        AND w.detached=0 AND w.deleting=0 AND w.dispatch_stopped=0 AND w.state='active'
+        AND w.board_status='in_progress' AND w.board_epoch=t.claimed_board_epoch)
+      AND (mock_source_json IS NULL OR (json_extract(mock_source_json,'$.transport')='im'
+        AND EXISTS(SELECT 1 FROM bot_im_bindings b WHERE b.id=json_extract(t.mock_source_json,'$.bindingId')
+          AND b.revoked=0 AND b.grant_version=json_extract(t.mock_source_json,'$.grantVersion'))))`, id ? [this.now(),id] : [this.now()])
+    return this.db.getRowsModified() > 0
+  }
+
   taskCheckpoint(id: string): string | undefined {
     const task = this.getTask(id)
-    if (!canDeferBotTask(task) || !["queued", "running"].includes(task.state)) return
+    if ((!task.workId && !canDeferBotTask(task)) || !["queued", "running"].includes(task.state)) return
     const value = this.rows("SELECT continuation_checkpoint_id FROM bot_tasks WHERE id=?", [id])[0]
       ?.continuation_checkpoint_id
     return typeof value === "string" ? value : undefined
@@ -7430,7 +7458,8 @@ export class BotStore {
           AND json_extract(origin_json,'$.review.phase')='publish'`, [this.now()])
       // A restart invalidates the admitted IM ingress grant, including work not yet dispatched.
       // Explicit local-user continuations keep their independent authorization.
-      const interrupted = `(state IN (?, ?) OR (state='queued' AND (
+      this.requeueRestartableWork()
+      const interrupted = `(state IN (?, ?) OR (state='queued' AND (work_restart_checkpoint IS NULL OR continuation_checkpoint_id IS NOT work_restart_checkpoint) AND (
         continuation_checkpoint_id IS NOT NULL OR (
           json_extract(mock_source_json,'$.transport')='im'
           AND EXISTS(SELECT 1 FROM bot_im_ingress e

@@ -723,6 +723,24 @@ describe("durable local independent works", () => {
     expect(f.store.recentTasks()).toEqual(before)
   })
 
+  it("only recovers a work at its last model boundary, including after a second restart", () => {
+    const f = fixture()
+    const ready = f.create("ready")
+    const inTool = f.create("tool")
+    for (const execution of [ready, inTool]) {
+      f.store.transition(execution.task.id, "running")
+      f.store.recordWorkModelBoundary(execution.task.id, "last-model-step", [])
+    }
+    // The model returned a tool call, but there is no receipt for its outcome yet.
+    f.store.recordWorkModelBoundary(inTool.task.id, undefined, [])
+    f.store.recover()
+    f.store.recover()
+    expect(f.store.getTask(ready.task.id)).toMatchObject({ state: "queued", threadId: ready.work.threadId })
+    expect(f.store.taskCheckpoint(ready.task.id)).toBe("last-model-step")
+    expect(f.store.getTask(inTool.task.id).state).toBe("interrupted")
+    expect(f.store.listWorks(f.bot.id).items).toHaveLength(2)
+  })
+
   it("reopens the original receipt and rolls back native write refusal without creating another work", () => {
     const dir = mkdtempSync(join(tmpdir(), "m05-work-store-")),
       path = join(dir, "control.sqlite")

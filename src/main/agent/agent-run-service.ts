@@ -242,7 +242,8 @@ export interface AgentRunExecutionContext {
   projectGroupHistory?: CreateAgentRuntimeOptions["projectGroupHistory"]
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.
    * Undefined ends that opportunity; tools, compaction and leaf models do not expose it. */
-  onModelRequestState?: (interrupt: (() => boolean) | undefined) => void
+  onModelRequestState?: (interrupt: (() => boolean) | undefined, checkpointId?: string) => void
+  restartWorkId?: string
   /** Trusted local Bot only. Resume its exact yielded model checkpoint without adding a message. */
   resumeCheckpointId?: string
   /** Trusted local Bot continuation. Keep newer completed conversation history instead of restoring its old branch. */

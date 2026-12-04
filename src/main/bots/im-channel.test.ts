@@ -128,6 +128,7 @@ function fixture(
             items: [...remote.values()].filter((binding) => binding.botId === command.botId),
             before: null
           }
+        if (command.action === "resume_work") return remote.get(command.bindingId)!
         if (command.action === "revoke") {
           const result = {
             ...remote.get(command.bindingId)!,
@@ -1112,6 +1113,23 @@ describe("Bot conversation foundation", () => {
 })
 
 describe("authenticated IM on the existing Bot host", () => {
+  it("announces the owner DM and only groups with running independent work", async () => {
+    const f = fixture()
+    const dm = await f.binding("dm")
+    const busy = await f.binding()
+    await f.binding()
+    for (let n = 0; n < 2; n++) {
+      const {work, task} = f.store.createWork({ botId: f.bot.id, operationId: "quit-" + n, title: "Review", goal: "Review" })
+      f.db.run("UPDATE bot_work_items SET audience_key=? WHERE id=?", ["im:" + botImScopeId("realm", "owner", busy.id), work.id])
+      f.store.transition(task.id, "running")
+    }
+    expect(f.service.quitNoticeBindings("owner")).toEqual(expect.arrayContaining([
+      { id: dm.id, version: 1, running: 0 }, { id: busy.id, version: 1, running: 2 }
+    ]))
+    expect(f.service.quitNoticeBindings("owner")).toHaveLength(2)
+    expect(f.service.quitNoticeBindings("another-owner")).toEqual([])
+  })
+
   it.each((["dm", "group"] as const).flatMap(kind => (["diagnosis", "report", "confirmed report"] as const).map(mode => ({ kind, mode }))))(
     "delivers only the parent-selected result to the originating $kind ($mode)", async ({ kind, mode }) => {
     const confirm = mode === "confirmed report"

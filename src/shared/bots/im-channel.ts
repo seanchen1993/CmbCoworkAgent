@@ -98,6 +98,7 @@ export function botImCardRoute(binding: Pick<BotImBinding, "id" | "kind" | "vers
 }
 
 export type BotImCommand =
+  | { action: "resume_work"; bindingId: string; expectedVersion: number; eventId: string }
   | { action: "create"; botId: string; kind: "dm" | "group"; label: string }
   | { action: "list"; botId: string; before?: string }
   | { action: "revoke"; bindingId: string; expectedVersion: number }

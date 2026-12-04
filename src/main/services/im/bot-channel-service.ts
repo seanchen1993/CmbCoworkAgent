@@ -33,6 +33,7 @@ export type BotImGatewayClient = Pick<
       | "deliveryOrder"
       | "supportsMarkdownReplies"
       | "supportsBotCards"
+      | "supportsWorkRestart"
       | "supportsBotFiles"
       | "supportsParallelBotFiles"
       | "supportsBotFileReceipts"
@@ -44,6 +45,7 @@ export type BotImGatewayClient = Pick<
 export class BotImChannelService {
   private timer?: ReturnType<typeof setInterval>
   private pumping = false
+  private quitting = false
   private stopped = false
   private nextSync = 0
   private nextGroupSync = 0
@@ -112,6 +114,10 @@ export class BotImChannelService {
       !this.stopped &&
       (this.resolvedHost?.imGateway.hasRoute(this.realm, principal, conversation) ?? false)
     )
+  }
+  prepareAppQuit(): void { this.quitting = true }
+  quitNoticeBindings(principal: string) {
+    return this.getHost().imGateway.quitNoticeBindings(this.realm, principal)
   }
   start(): void {
     this.timer = setInterval(() => {
@@ -873,6 +879,21 @@ export class BotImChannelService {
       if (periodic) this.nextSync = now + 30000
       this.nextGroupSync = now + 5000
       await this.sync(botIds)
+      const principal = this.identity(), epoch = this.epoch, host = this.getHost()
+      for (const row of host.imGateway.pendingWorkRestarts(this.realm, principal)) {
+        let granted = false
+        if (this.client.supportsWorkRestart?.()) {
+          try {
+            const binding = await this.client.botBindingCommand({ action: "resume_work", bindingId: row.bindingId,
+              expectedVersion: row.version, eventId: row.eventId })
+            granted = !("items" in binding) && binding.state === "active" && binding.id === row.bindingId && binding.version === row.version
+          } catch (error) {
+            if (!["WORK_RESUME_DENIED", "BINDING_NOT_FOUND"].includes((error as { reasonCode?: string })?.reasonCode ?? "")) throw error
+          }
+        }
+        if (this.stopped || this.epoch !== epoch || this.identity() !== principal) return
+        host.finishImWorkRestart(row.taskId, row.localBinding, row.version, granted)
+      }
     } catch (error) {
       this.reportError(error)
     } finally {
@@ -1175,7 +1196,7 @@ export class BotImChannelService {
     const host = this.resolvedHost
     if (!host) return
     host.setImOffline()
-    for (const event of host.imGateway.active()) this.cancel(event)
+    if (!this.quitting) for (const event of host.imGateway.active()) this.cancel(event)
   }
   stop(): void {
     this.stopped = true

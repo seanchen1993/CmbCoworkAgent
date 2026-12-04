@@ -193,6 +193,29 @@ export class BotImGatewayStore {
       GROUP BY r.bot_id HAVING COUNT(*)=1`
     ).map((row) => ({ botId: String(row.bot_id), connected: Boolean(row.online) }))
   }
+  quitNoticeBindings(realm: string, principal: string): { id: string; version: number; running: number }[] {
+    return this.rows(`WITH running AS (
+        SELECT DISTINCT w.id,w.bot_id,w.space_id,w.sync_to_group,w.audience_key,w.source_json
+        FROM bot_tasks t JOIN bot_work_items w ON w.id=t.work_id
+        WHERE t.state='running' AND t.injected_into IS NULL AND w.detached=0 AND w.deleting=0)
+      SELECT json_extract(r.binding_json,'$.id') AS binding,b.grant_version,COUNT(DISTINCT w.id) AS running
+      FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
+      LEFT JOIN bot_im_context_conversations c ON c.binding_id=r.id AND c.bot_id=r.bot_id
+      LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id AND ctx.bot_id=r.bot_id
+      LEFT JOIN space_im_channels s ON s.binding_id=r.id AND s.bot_id=r.bot_id AND s.channel_type='group' AND s.sync_enabled=1
+      LEFT JOIN running w ON b.kind='group' AND w.bot_id=r.bot_id AND (
+        w.audience_key='im:'||COALESCE(ctx.scope_id,r.id) OR (json_extract(w.source_json,'$.bindingId')=r.id AND json_extract(w.source_json,'$.grantVersion')=b.grant_version)
+        OR (w.space_id=s.space_id AND w.sync_to_group=1))
+      WHERE r.realm=? AND r.principal=? AND b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
+        AND (b.kind='group' OR (EXISTS(SELECT 1 FROM bot_im_personal_owners o
+          JOIN bot_im_personal_links l ON l.bot_id=o.bot_id AND l.binding_id=r.id
+          WHERE o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal)
+          AND NOT EXISTS(SELECT 1 FROM bots owner JOIN bot_thread_contexts main ON main.thread_id=owner.thread_id
+            WHERE owner.id=r.bot_id AND main.mode='connect_current')))
+        AND b.grant_version=json_extract(r.binding_json,'$.version')
+      GROUP BY r.id HAVING b.kind='dm' OR COUNT(w.id)>0`, [realm, principal])
+      .map(row => ({ id: String(row.binding), version: Number(row.grant_version), running: Number(row.running) }))
+  }
   groupConversations(): BotImConversation[] {
     // One local metadata query; no network calls or transcript scans per sidebar row.
     return this.rows(
@@ -342,6 +365,30 @@ export class BotImGatewayStore {
   acknowledged(id: string): void {
     this.db.run("UPDATE bot_im_ingress SET needs_ack=0 WHERE id=?", [id])
   }
+  pendingWorkRestarts(realm: string, principal: string) {
+    return this.rows(`SELECT t.id,r.id AS local_binding,json_extract(r.binding_json,'$.id') AS binding,
+      b.grant_version,json_extract(e.payload_json,'$.event.eventId') AS event
+      FROM bot_tasks t JOIN bot_im_ingress e ON e.id=json_extract(t.mock_source_json,'$.eventId')
+      JOIN bot_im_routes r ON r.id=e.binding_id JOIN bot_im_bindings b ON b.id=r.id
+      WHERE t.state='queued' AND t.work_id IS NOT NULL AND t.work_restart_checkpoint=t.continuation_checkpoint_id
+        AND r.realm=? AND r.principal=? AND b.online=1 AND b.revoked=0
+        AND b.grant_version=json_extract(t.mock_source_json,'$.grantVersion')
+        AND NOT EXISTS(SELECT 1 FROM bot_im_local_execution l WHERE l.task_id=t.id)
+      ORDER BY t.created_at,t.id LIMIT 40`, [realm,principal]).map(row => ({
+        taskId: String(row.id), localBinding: String(row.local_binding), bindingId: String(row.binding),
+        version: Number(row.grant_version), eventId: String(row.event)
+      }))
+  }
+
+  authorizeWorkRestart(id: string, binding: string, version: number) {
+    this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution SELECT t.id FROM bot_tasks t JOIN bot_im_bindings b
+      ON b.id=json_extract(t.mock_source_json,'$.bindingId') AND b.bot_id=t.bot_id
+      WHERE t.id=? AND b.id=? AND b.online=1 AND b.revoked=0 AND b.grant_version=?
+        AND t.state='queued' AND t.work_id IS NOT NULL AND t.work_restart_checkpoint=t.continuation_checkpoint_id
+        AND json_extract(t.mock_source_json,'$.grantVersion')=b.grant_version`, [id,binding,version])
+    return this.db.getRowsModified() > 0
+  }
+
   pendingTasks(eventId: string): string[] {
     return this.rows(
       "SELECT id FROM bot_tasks WHERE json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.eventId')=? AND state IN ('queued','running','waiting_user') AND NOT EXISTS(SELECT 1 FROM bot_im_local_execution l WHERE l.task_id=bot_tasks.id) ORDER BY created_at LIMIT 40",

@@ -60,6 +60,7 @@ function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSign
     botBindingCommand: vi.fn<BotImGatewayClient["botBindingCommand"]>(async (command, operationId) => {
       if (command.action === "list")
         return { items: [...remote.values()].filter(binding => binding.botId === command.botId), before: null }
+      if (command.action === "resume_work") return remote.get(command.bindingId)!
       if (command.action === "revoke") {
         const result = { ...remote.get(command.bindingId)!, state: "revoked" as const,
           version: command.expectedVersion + 1 }

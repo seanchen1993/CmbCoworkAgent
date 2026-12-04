@@ -909,7 +909,7 @@ function assignScopedGraphAssistantIdentity(
  * run, even though they all share this exact middleware. */
 export function createCurrentRunMessageQueueMiddleware(
   ownerRunToken?: string,
-  onModelRequestState?: (active: boolean) => void,
+  onModelRequestState?: (active: boolean, checkpointId?: string) => void,
   loadGraphProviderOccurrence?: GraphProviderOccurrenceLoader,
   prepareScopedProviderHistory?: (threadId: string, scopedTurn: boolean) => Promise<void> | undefined
 ): ReturnType<typeof createMiddleware> {
@@ -933,7 +933,10 @@ export function createCurrentRunMessageQueueMiddleware(
           }
         }
       }
-      onModelRequestState?.(true)
+      // LangGraph supplies the root checkpoint which scheduled this physical model call.
+      // A tool or subgraph checkpoint must never be selected by a restart.
+      const rootCheckpoint = request.runtime?.configurable?.checkpoint_map?.[""]
+      onModelRequestState?.(true, typeof rootCheckpoint === "string" ? rootCheckpoint : undefined)
       try {
         const notificationIdentity =
           threadId && ownerRunToken

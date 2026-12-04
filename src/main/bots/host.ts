@@ -1826,6 +1826,17 @@ export class LocalBotHost {
     this.changed()
     this.wake()
   }
+  finishImWorkRestart(taskId: string, binding: string, version: number, granted: boolean): void {
+    this.requireRunning()
+    if (granted) {
+      if (this.imGateway.authorizeWorkRestart(taskId, binding, version)) this.wake()
+    } else {
+      const task = this.store.getTask(taskId)
+      if (task.state !== "queued" || !this.store.taskCheckpoint(taskId) || task.mockSource?.bindingId !== binding) return
+      this.store.settle(taskId, "failed", "招乎连接未能恢复这项任务的执行权限。请在原任务中查看进度后继续。")
+      this.changed()
+    }
+  }
   /** Authenticated main-process IM registration; unchanged syncs need no queue wake. */
   setImOnline(botId: string, id: string, online: boolean) {
     this.requireRunning()
@@ -3751,6 +3762,12 @@ export class LocalBotHost {
       this.steerUserMessage(task)
   }
 
+  recordWorkModelBoundary(taskId: string, checkpoint: string | undefined, files: BotDeliveredFile[]): void {
+    const active = this.active.get(taskId)
+    if (!active?.task.workId || this.stopping || active.controller.signal.aborted) return
+    this.store.recordWorkModelBoundary(taskId, checkpoint, files)
+  }
+
   taskCheckpoint(taskId: string): string | undefined {
     this.requireRunning()
     return this.store.taskCheckpoint(taskId)
@@ -3854,6 +3871,7 @@ export class LocalBotHost {
         if (active.task.origin.kind === "notification" && ["workflow", "coordinator"].includes(active.task.origin.notificationKind))
           this.recordNotificationTerminal(active.task.id, { outcome: "error", code: "cancelled" })
       } finally {
+        if (active.task.workId) this.store.recordWorkModelBoundary(active.task.id, undefined, [])
         active.controller.abort()
       }
     } else if (task.state === "queued") {
@@ -4372,6 +4390,8 @@ export class LocalBotHost {
         await nextTurn
         nextTurn = this.settlementYield()
       }
+      const parked = this.stopping && controller.signal.aborted && task.workId &&
+        this.store.requeueRestartableWork(task.id)
       if (controller.signal.aborted) {
         deferredCheckpoint = undefined
         state = this.stopping ? "interrupted" : "cancelled"
@@ -4406,7 +4426,7 @@ export class LocalBotHost {
         let quietBoardCheck = false
         if (deferredCheckpoint)
           this.store.deferTask(task.id, deferredCheckpoint, deferredFiles, consumedCommandIds)
-        else if (!retrying) {
+        else if (!retrying && !parked) {
           const run = this.active.get(task.id)
           const boardOutcome = run?.boardOutcome
           const verification = state === "completed" && boardOutcome?.status === "complete_request"
@@ -4454,7 +4474,7 @@ export class LocalBotHost {
         }
         this.changed()
         try {
-          if (!deferredCheckpoint && !quietBoardCheck &&
+          if (!parked && !deferredCheckpoint && !quietBoardCheck &&
               !(task.origin.kind === "work_result" && task.origin.review) &&
               !(task.workId && this.store.workResultReviewActiveForExecution(task.id))) {
             if (publicContribution) this.runtime.onSettled?.(task, state, finalText, files, true)

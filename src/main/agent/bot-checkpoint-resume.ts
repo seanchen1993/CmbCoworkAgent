@@ -46,15 +46,16 @@ export function botWorkflowNotificationClaim(
 
 /** Renderer input never selects resume semantics; this is a local, identity-bound Host option. */
 export function botGroupResumeCheckpoint(
-  context: Pick<AgentRunExecutionContext, "source" | "localRunLease" | "resumeCheckpointId">,
+  context: Pick<AgentRunExecutionContext, "source" | "localRunLease" | "resumeCheckpointId" | "restartWorkId" | "verifyResolvedThread">,
   metadata: Record<string, unknown>
 ): string | undefined {
   const id = context.resumeCheckpointId
   if (id === undefined) return
+  const validTarget = context.restartWorkId !== undefined
+    ? Boolean(context.restartWorkId) && context.restartWorkId === metadata.botWorkId && typeof context.verifyResolvedThread === "function"
+    : typeof metadata.botGroupId === "string" && Boolean(metadata.botGroupId.trim())
   if (
-    !isLocalBotContinuation(context, metadata) ||
-    typeof metadata.botGroupId !== "string" ||
-    !metadata.botGroupId.trim() ||
+    !isLocalBotContinuation(context, metadata) || !validTarget ||
     !id.trim() ||
     id.length > 200
   )

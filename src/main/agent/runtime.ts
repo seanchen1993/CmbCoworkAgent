@@ -4994,7 +4994,7 @@ export interface CreateAgentRuntimeOptions {
    * Doubles as the turn-completion gate's run key (same physical run). */
   currentRunMessageQueueOwnerToken?: string
   /** Foreground model call only; not inherited by compaction, workers or subagents. */
-  onPrimaryModelRequestState?: (active: boolean) => void
+  onPrimaryModelRequestState?: (active: boolean, checkpointId?: string) => void
   /** Notice sink for turn-completion-gate recoveries (empty reply retried, …). */
   onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
   /** Trusted main-turn delivery only; not forwarded to leaf agents. */

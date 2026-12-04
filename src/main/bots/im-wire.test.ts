@@ -2,7 +2,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { snapshotBotDeliveryFile } from "./file-copy"
-import { afterEach, expect, it } from "vitest"
+import { afterEach, expect, it, vi } from "vitest"
 import { WebSocketServer, type WebSocket } from "ws"
 import { DatabaseSync } from "node:sqlite"
 import { ImGatewayWsClient } from "../services/im/gateway-ws-client"
@@ -49,6 +49,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
     legacy = 0,
     socket: WebSocket | undefined,
     offerBot = true
+  const quitMessages: unknown[] = []
   const errors: unknown[] = [],
     replies: Record<string, any>[] = [],
     acks: Record<string, any>[] = []
@@ -108,7 +109,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
             principalId: "owner",
             serverTime: new Date().toISOString(),
             heartbeatIntervalSeconds: 60,
-            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1"] } : {})
+            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : [])] } : {})
           },
           frame.commandId
         )
@@ -122,6 +123,8 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
           },
           frame.commandId
         )
+      else if (frame.type === "BOT_BINDING_COMMAND" && body.action === "app_quit")
+        quitMessages.push(body.targets)
       else if (frame.type === "BOT_BINDING_COMMAND")
         send(
           peer,
@@ -272,6 +275,17 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
     expect(replies[1].deliveryId).not.toBe(replies[0].deliveryId)
     expect(legacy).toBe(0)
     expect(errors).toEqual([])
+  }
+  const targets = [{ id: binding.id, version: binding.version, running: 0 }]
+  const snapshotAtQuit = vi.fn(() => targets)
+  client.announceAppQuit(snapshotAtQuit)
+  client.announceAppQuit(snapshotAtQuit)
+  if (kind === "dm") {
+    await wait(() => quitMessages.length > 0)
+    expect(quitMessages).toEqual([targets])
+    expect(snapshotAtQuit).toHaveBeenCalledTimes(1)
+  } else {
+    expect(snapshotAtQuit).not.toHaveBeenCalled()
   }
   // Downgrading to an old gateway clears the capability; the legacy route still works.
   offerBot = false

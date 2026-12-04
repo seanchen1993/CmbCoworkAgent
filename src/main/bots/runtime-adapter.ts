@@ -1241,14 +1241,15 @@ export function createLocalBotRunPort(
           }
           if (work) getHost().initializeWorkThread(bot.id, work.id)
           else if (mock) getHost().initializeMockThread(task)
-          const checkpointId = canDeferBotTask(task) ? getHost().taskCheckpoint(task.id) : undefined
+          const restartableWork = !!work && (task.origin.kind === "user" || task.origin.kind === "work" && task.origin.dispatch !== "repair") && !simulated
+          const checkpointId = canDeferBotTask(task) || restartableWork ? getHost().taskCheckpoint(task.id) : undefined
           // Success may finish notification input handling before its retained commands settle.
           // Continue that task's checkpoint without claiming the same workflow result twice.
           const consumedWorkflow = Boolean(checkpointId) &&
             task.origin.kind === "notification" && task.origin.notificationKind === "workflow" &&
             getHost().workflowNotificationConsumed(task.id)
           // A delegated group task can yield to a new turn in the same physical thread.
-          const resumeGroupBranch = Boolean(botTaskGroupId(task)) && task.origin.kind !== "bot" && !consumedWorkflow
+          const resumeGroupBranch = restartableWork || Boolean(botTaskGroupId(task)) && task.origin.kind !== "bot" && !consumedWorkflow
           const resumeCheckpointId = resumeGroupBranch ? checkpointId : undefined
           const continueBotTaskCheckpointId = resumeGroupBranch ? undefined : checkpointId
           const commandResults = checkpointId ? getHost().continuationCommandResults(task.id) : []
@@ -1878,7 +1879,7 @@ export function createLocalBotRunPort(
             (task.origin.kind === "work" && task.workId)
               ? "\n\n" + buildBotStoppedTaskPrompt(getHost().stoppedTaskContext(task.id))
               : "") +
-            (resumeCheckpointId
+            (resumeCheckpointId && restartableWork ? "\nResume the original task from its saved model step. Use the recorded results. Do not repeat completed actions or retry uncertain external operations." : resumeCheckpointId
               ? "\nThis group task is resuming from its saved checkpoint. No answer to the dismissed question was selected. Continue the original group request using its existing results; request missing input when permitted by that request, and never redo completed external actions. Private messages do not belong to this group context."
               : "") +
             (commandResults.length
@@ -2104,6 +2105,7 @@ export function createLocalBotRunPort(
                   ? botWorkModelRoutingMode(workMetadata)
                   : bot.modelRef ? "pinned" : undefined,
                 resumeCheckpointId,
+                ...(restartableWork && resumeCheckpointId ? { restartWorkId: work!.id } : {}),
                 continueBotTaskCheckpointId,
                 // Reply-producing delegation and routines keep their original managed task owner
                 // until the result/silence decision is available. Do not settle them with "started"
@@ -2439,8 +2441,10 @@ export function createLocalBotRunPort(
                   getHost().onSteeringReady(task.id)
                 },
                 onModelRequestState:
-                  canDeferBotTask(task) || botTaskAcceptsUserInput(task)
-                    ? (interrupt) => {
+                  restartableWork || canDeferBotTask(task) || botTaskAcceptsUserInput(task)
+                    ? (interrupt, checkpoint) => {
+                        if (restartableWork && !signal.aborted)
+                          getHost().recordWorkModelBoundary(task.id, interrupt ? checkpoint : undefined, [...replyFiles.values()])
                         interruptModel = interrupt
                         // The original ignored ToolMessage commits before the next model request.
                         // End only this obsolete round; detached commands keep their existing owner.

@@ -9257,7 +9257,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               currentRunMessageQueueOwnerToken: runToken,
               onPrimaryModelRequestState:
                 runExecutionContext.source === "bot" && runExecutionContext.onModelRequestState
-                  ? (active) =>
+                  ? (active, checkpointId) =>
                       runExecutionContext.onModelRequestState!(
                         active
                           ? () => {
@@ -9270,7 +9270,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
                               abortController.abort()
                               return true
                             }
-                          : undefined
+                          : undefined, checkpointId
                       )
                   : undefined,
               workspacePath,
