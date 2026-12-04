@@ -300,6 +300,18 @@ it("isolates an invalid Git branch and preserves its cached configuration withou
   ).toBe(true)
 })
 
+it("shows one setup hint when Git is missing for multiple knowledge bases", async () => {
+  cloud([item, { ...item, idKey: "another" }])
+  vi.spyOn(knowledgeRepository, "validateKnowledgeRepositorySource").mockRejectedValue(
+    Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT", syscall: "spawn git" })
+  )
+
+  const result = await refreshKnowledgeBases()
+
+  expect(result.queryError).toBe("未找到 Git，请安装 Git 或将其加入 PATH，然后重启 DevClaw。")
+  expect(mocks.syncKnowledgeRepository).not.toHaveBeenCalled()
+})
+
 it("allows cumulative Git validation to exceed five seconds after the response is read", async () => {
   cloud([item, { ...item, idKey: "another" }])
   const validate = vi
@@ -336,6 +348,32 @@ it.each(["Git 分支配置检查超时（10 秒）", "Permission denied"])(
     expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(2)
   }
 )
+
+it("preserves the branch validation timeout message while logging Git process details", async () => {
+  cloud([item, { ...item, idKey: "healthy" }])
+  const log = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+  const gitDetails = {
+    operation: "check-ref-format",
+    gitPathFromPath: "/usr/bin/git",
+    elapsedMs: 10_000,
+    timeoutMs: 10_000,
+    killed: true
+  }
+  vi.spyOn(knowledgeRepository, "validateKnowledgeRepositorySource").mockRejectedValueOnce(
+    Object.assign(new Error("Git 分支配置检查超时（10 秒）"), {
+      name: "TimeoutError",
+      knowledgeGit: gitDetails
+    })
+  )
+
+  const result = await refreshKnowledgeBases()
+
+  expect(result.queryError).toBe(
+    `${item.idKey} Git 分支配置检查失败：Git 分支配置检查超时（10 秒）`
+  )
+  expect(log).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ git: gitDetails }))
+  expect(mocks.syncKnowledgeRepository).toHaveBeenCalledTimes(2)
+})
 
 it("keeps failed cached configurations unavailable and still marks removed configurations unavailable", async () => {
   const state = mergeCloudKnowledgeState(null, [item, { ...item, idKey: "removed" }])
@@ -622,28 +660,56 @@ it("stores a single friendly description from the first underlying failure and d
   expect(logs).not.toContain("\u001b")
 })
 
-it("logs the SSH failure without exposing repository addresses or changing the friendly message", async () => {
+it("shows both friendly failure causes and keeps Git process details in the main log", async () => {
   const sshUrl = "git@ssh.example.test:knowledge/main.git"
   await writeKnowledgeState(mergeCloudKnowledgeState(null, [{ ...item, sshUrl }]))
   const log = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+  const gitDetails = { timeoutMs: 240_000, elapsedMs: 481, code: 128 }
   mocks.syncKnowledgeRepository.mockRejectedValue(
     new KnowledgeRepositoryFallbackError(
       "Both transports failed",
-      new Error(`fatal: Authentication failed for ${item.repoUrl}`),
+      Object.assign(new Error(`fatal: Authentication failed for ${item.repoUrl}`), {
+        knowledgeGit: gitDetails
+      }),
       new Error(`Command failed: git ls-remote ${sshUrl}\nPermission denied (publickey).`)
     )
   )
 
   const result = await syncKnowledgeBase(item.idKey)
   expect(result.message).toBe(
-    "读取内容、沉淀工作区更新失败：仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。"
+    "读取内容、沉淀工作区更新失败：SSH：仓库认证失败，请检查本机 SSH 密钥配置，并确认账号具有仓库访问权限。 HTTPS：仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。"
   )
+  expect(log).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ git: gitDetails }))
   const logs = log.mock.calls.map(([message]) => message).join("\n")
   expect(logs).toContain("Authentication failed for <knowledge-repository>")
   expect(logs).toContain("SSH 失败：Command failed: git ls-remote <knowledge-repository>")
   expect(logs).toContain("Permission denied (publickey).")
   expect(logs).not.toContain(item.repoUrl)
   expect(logs).not.toContain(sshUrl)
+})
+
+it("merges identical SSH and HTTPS failure causes and logs both Git process details", async () => {
+  const sshUrl = "git@ssh.example.test:knowledge/main.git"
+  await writeKnowledgeState(mergeCloudKnowledgeState(null, [{ ...item, sshUrl }]))
+  const log = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+  const httpsGit = { timeoutMs: 240_000, elapsedMs: 240_001, killed: true, signal: "SIGTERM" }
+  const sshGit = { timeoutMs: 120_000, elapsedMs: 120_002, killed: true, signal: "SIGTERM" }
+  mocks.syncKnowledgeRepository.mockRejectedValue(
+    new KnowledgeRepositoryFallbackError(
+      "Both transports failed",
+      Object.assign(new Error("Connection timed out"), { knowledgeGit: httpsGit }),
+      Object.assign(new Error("Connection timed out"), { knowledgeGit: sshGit })
+    )
+  )
+
+  const result = await syncKnowledgeBase(item.idKey)
+  expect(result.message).toBe(
+    "读取内容、沉淀工作区更新失败：SSH 和 HTTPS：连接仓库超时，请检查网络或企业内网连接后重试。"
+  )
+  expect(log).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ git: httpsGit, sshGit })
+  )
 })
 
 it("keeps different workspace failure descriptions separate", async () => {
