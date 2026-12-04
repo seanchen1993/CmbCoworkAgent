@@ -4080,6 +4080,16 @@ function DashboardContent({
           header: ["指标", "值"],
           rows: [
             ["调用总次数", overview.totalCalls],
+            ...(overview.conversationRounds ? [
+              ["对话总轮次", overview.conversationRounds.total],
+              ["普通对话", overview.conversationRounds.ordinary],
+              ["项目模式", overview.conversationRounds.project],
+              ["非项目 Bot 对话", overview.conversationRounds.botChat],
+              ["未归类", overview.conversationRounds.unknown],
+              ["其中 Bot 处理", overview.conversationRounds.bot],
+              ["其中项目 Feature", overview.conversationRounds.feature],
+              ["其中 Bot 处理的项目 Feature", overview.conversationRounds.botFeature]
+            ] : []),
             ["活跃用户数", overview.activeUsers],
             ["平均耗时", formatDuration(overview.avgDurationMs)],
             ["输入 Token", overview.inputTokens],

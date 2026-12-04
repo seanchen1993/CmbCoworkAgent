@@ -492,6 +492,7 @@ import {
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
   resolveHarnessFeatureBindingContext,
+  traceConversationForThread,
   resolveStandardTurnRouting,
   validateExplicitSkillReference,
   type HarnessAgentContext,
@@ -7547,11 +7548,13 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         // events are sliceable by stage and by status-within-stage. Best-effort: any
         // failure leaves nodeName/nodeStatus absent (we never report the raw node id).
         let harnessFeatureBinding: HarnessFeatureBindingContext | undefined
+        let conversation: ReturnType<typeof traceConversationForThread>
         let isWorkflowNotificationTrace = false
         try {
           const bindingThread = getThreadCore(threadId)
-          if (bindingThread?.metadata) {
-            const bindingMetadata = JSON.parse(bindingThread.metadata) as Record<string, unknown>
+          if (bindingThread) {
+            const bindingMetadata = JSON.parse(bindingThread.metadata || "{}") as Record<string, unknown>
+            conversation = traceConversationForThread(bindingMetadata)
             harnessFeatureBinding = await resolveHarnessFeatureBindingContext(bindingMetadata)
             isWorkflowNotificationTrace =
               isWorkflowNotificationInvoke &&
@@ -7581,6 +7584,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               harnessFeatureBinding && isFirstThreadUserMessage(threadId, userMessageId)
             ),
             hasExplicitSkill: Boolean(runExecutionContext.trustedExplicitSkill),
+            conversation,
             botTrace: runExecutionContext.botTrace,
             triggerSource: isInternalNotificationTrace
               ? INTERNAL_NOTIFICATION_TRIGGER_SOURCE

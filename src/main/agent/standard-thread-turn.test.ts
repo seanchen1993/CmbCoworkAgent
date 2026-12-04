@@ -46,6 +46,7 @@ vi.mock("../harness-board/service", async (importOriginal) => ({
 }))
 
 import {
+  traceConversationForThread,
   HARNESS_AGENT_CONTEXT_UNAVAILABLE,
   HarnessAgentContextUnavailableError,
   getHarnessAgentContext,
@@ -585,5 +586,18 @@ describe("opt-in mock runtime policy",()=>{
     expect(mock.additionalAgentsWorkspacePaths).toEqual([])
     expect(mock.allowedToolNames).toEqual(["bot_work_list"])
     expect(mock.allowedSkillNames).toEqual([])
+  })
+})
+
+describe("Trace conversation mode", () => {
+  it("distinguishes project sessions, Feature turns, and known non-project metadata", () => {
+    expect(traceConversationForThread({})).toEqual({ mode: "chat" })
+    expect(traceConversationForThread({ botId: "owner" })).toEqual({ mode: "chat" })
+    expect(traceConversationForThread({ harnessProjectSession: { projectId: "p", kind: "system-constraints-update" } }))
+      .toEqual({ mode: "project", projectId: "p" })
+    expect(traceConversationForThread({ harnessFeature: { projectId: "p", slug: "f" }, botId: "b" }))
+      .toEqual({ mode: "project", projectId: "p" })
+    expect(traceConversationForThread({ harnessFeature: { slug: "orphan" } })).toBeUndefined()
+    expect(traceConversationForThread(null)).toBeUndefined()
   })
 })

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
+import { readConversationRounds } from "../../shared/dashboard-conversation-rounds"
 import {
+  conversationRoundsAggregation,
   mainAgentConversationAggs,
   parseStageBucketConversations,
   projectModeMainAgentConversationFilter,
@@ -95,6 +97,28 @@ function traceBucketOf(doc: Doc): string {
 }
 
 const rootTurn: Doc = { triggerSource: "chat", traceKind: "root" }
+
+it("按主轮次统计模式，Bot 接管 Feature 只占一轮并保留两种归属", () => {
+  const feature = { harnessProjectId: "p", harnessFeatureSlug: "f" }
+  const docs = [
+    { conversationMode: "chat" },
+    { conversationMode: "chat", botId: "b" },
+    { conversationMode: "project", harnessProjectId: "p" },
+    { conversationMode: "project", ...feature },
+    { conversationMode: "project", ...feature, botId: "b" },
+    feature, {},
+    { traceKind: "subagent", ...feature, botId: "b" },
+    { triggerSource: "internal_notification", botId: "b" }
+  ].map(fields => ({ ...rootTurn, ...fields }))
+  const agg = conversationRoundsAggregation()
+  const roots = docs.filter(doc => matches(agg.filter, doc))
+  const buckets = Object.fromEntries(Object.entries(agg.aggs).map(([name, bucket]) =>
+    [name, { doc_count: roots.filter(doc => matches(bucket.filter, doc)).length }]
+  ))
+  expect(readConversationRounds({ doc_count: roots.length, ...buckets })).toEqual({
+    total: 7, ordinary: 1, project: 4, botChat: 1, unknown: 1, bot: 2, feature: 3, botFeature: 1
+  })
+})
 
 describe("主 Agent 对话数口径", () => {
   const filter = projectModeMainAgentConversationFilter()

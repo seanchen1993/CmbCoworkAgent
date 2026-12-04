@@ -6830,6 +6830,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             coordinatorWorkerRole: workerInput.role,
             coordinatorWorkerWorkload: workerInput.workload,
             harnessFeature: traceContext.harnessFeature,
+            conversation: traceContext.conversation,
             botTrace: traceContext.botTrace,
             triggerSource: traceContext.triggerSource,
             includeSkillEval: false

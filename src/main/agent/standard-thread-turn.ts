@@ -1,3 +1,5 @@
+import type { TraceConversation } from "./trace/types"
+import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { toModelRef } from "../models/registry"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { isDesktopChatImageScope } from "./chat-image-middleware"
@@ -189,6 +191,14 @@ async function resolveHarnessCurrentStageForContext(
     harnessNodeName: currentStage.nodeName,
     ...(currentStage.nodeStatus ? { harnessNodeStatus: currentStage.nodeStatus } : {})
   }
+}
+
+export function traceConversationForThread(metadata: unknown): TraceConversation | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined
+  const route = getProjectThreadSearchRoute(metadata)
+  if (route && route.kind !== "ordinary") return { mode: "project", projectId: route.projectId }
+  if ("harnessProjectSession" in metadata || "harnessFeature" in metadata) return undefined
+  return { mode: "chat" }
 }
 
 export async function resolveHarnessFeatureBindingContext(

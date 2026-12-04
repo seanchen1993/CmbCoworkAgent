@@ -168,7 +168,11 @@ describe("TraceCollector completion", () => {
         expect(uploads.get(traces[i].traceId)).toMatchObject(expected[i])
         expect(await readTraceById(traces[i].traceId)).toMatchObject(expected[i])
       }
+      expect(uploads.get(traces[1].traceId)).toMatchObject({
+        conversationMode: "project", harnessProjectId: "p", botTaskId: "exec"
+      })
       expect(uploads.get(traces[2].traceId)).toMatchObject({
+        conversationMode: "project",
         traceKind: "subagent",
         parentTraceId: traces[1].traceId,
         harnessFeatureSlug: "f"
@@ -187,6 +191,17 @@ describe("TraceCollector completion", () => {
       transport.mockRestore()
     }
   }, 20_000)
+
+  it("preserves project-only and chat modes in the upload and descendant context", async () => {
+    for (const conversation of [{ mode: "project", projectId: "p" }, { mode: "chat" }] as const) {
+      const tracer = new TraceCollector("t", "ask", "model", { conversation })
+      expect(tracer.getTraceContext().conversation).toEqual(conversation)
+      const trace = sanitizeTraceForCloudUpload(await tracer.finish("success"))
+      expect(trace.conversationMode).toBe(conversation.mode)
+      expect(trace.harnessProjectId).toBe(conversation.mode === "project" ? "p" : undefined)
+      expect(trace.harnessFeatureSlug).toBeUndefined()
+    }
+  })
 
   it.each([true, false, undefined])(
     "uploads the resolved code Skill flag %s independently of direct Skill usage",

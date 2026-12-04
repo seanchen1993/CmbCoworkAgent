@@ -226,7 +226,10 @@ export interface TraceHarnessFeatureContext {
   nodeStatus?: string
 }
 
+export type TraceConversation = { mode: "chat" } | { mode: "project"; projectId: string }
+
 export interface TraceContext extends TraceObservabilityContext {
+  conversation?: TraceConversation
   botTrace?: BotTraceAttribution
   triggerSource?: TraceTriggerSource
   traceId: string
@@ -599,10 +602,11 @@ export interface AgentTrace extends Partial<TraceStageUsageSnapshot>, Partial<Bo
   triggerSource: TraceTriggerSource
   /**
    * Harness Board project id this conversation belongs to, copied from the
-   * thread's `harnessFeature` binding. Absent for non-project (plain chat) threads.
+   * thread's Feature or project-level session binding.
    * Lets the operations dashboard link a feature to its conversation traces.
    */
   harnessProjectId?: string
+  conversationMode?: TraceConversation["mode"]
   /** Harness Board feature slug this conversation belongs to (paired with harnessProjectId). */
   harnessFeatureSlug?: string
   /** Feature binding captured at turn start; multi-unit scope is not an allocation. */

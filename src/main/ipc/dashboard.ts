@@ -321,6 +321,7 @@ import {
 import { resolveTokenTotal } from "./dashboard-token-totals"
 import {
   mainAgentConversationAggs,
+  conversationRoundsAggregation,
   parseStageBucketConversations,
   projectModeMainAgentConversationFilter,
   readMainAgentConversations,
@@ -3576,6 +3577,7 @@ async function fetchOverview(
       }
     },
     aggs: {
+      conversation_rounds: conversationRoundsAggregation(),
       total_calls: { value_count: { field: "traceId" } },
       active_users: { cardinality: { field: "sapId" } },
       avg_duration: { avg: { field: "durationMs" } },
@@ -8287,6 +8289,11 @@ function makeMockOverview(range: TimeRange, opts?: OrgFilterOptions): unknown {
     {
       aggregations: {
         total_calls: { value: 1247 },
+        conversation_rounds: {
+          doc_count: 980, ordinary: { doc_count: 460 }, project: { doc_count: 320 },
+          bot_chat: { doc_count: 150 }, bot: { doc_count: 220 },
+          feature: { doc_count: 280 }, bot_feature: { doc_count: 65 }
+        },
         active_users: { value: 38 },
         avg_duration: { value: 4320 },
         total_input_tokens: { value: 2_340_000 },

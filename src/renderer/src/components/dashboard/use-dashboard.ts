@@ -1,3 +1,4 @@
+import { readConversationRounds, type ConversationRounds } from "../../../../shared/dashboard-conversation-rounds"
 import type { BotTraceAttribution } from "../../../../shared/bots/telemetry"
 import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
 import type {
@@ -36,6 +37,7 @@ export interface TimeRange {
 }
 
 export interface OverviewData {
+  conversationRounds?: ConversationRounds
   toolUsageCoverage?: DashboardToolUsageCoverage
   totalCalls: number
   activeUsers: number
@@ -1558,6 +1560,7 @@ function parseOverview(raw: any, granularity: Granularity): OverviewData {
   const toolUsage = parseToolUsageAggs(aggs)
 
   return {
+    conversationRounds: readConversationRounds(aggs.conversation_rounds),
     totalCalls,
     activeUsers,
     avgDurationMs,
