@@ -1,7 +1,7 @@
 import { execFileSync } from "child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
-import { join } from "path"
+import { join, toNamespacedPath } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 const dbMock = vi.hoisted(() => {
@@ -99,13 +99,13 @@ function commitFile(repo: string, filePath: string, content: string): void {
   gitIn(repo, ["commit", "-q", "-m", `add ${filePath}`])
 }
 
-function createRejectHandler(): Handler {
+function createRejectHandler(access?: Parameters<typeof registerGitPanelHandlers>[1]): Handler {
   const handlers = new Map<string, Handler>()
   registerGitPanelHandlers({
     handle: (channel: string, handler: Handler) => {
       handlers.set(channel, handler)
     }
-  } as never)
+  } as never, access)
   const handler = handlers.get("workspace:rejectWorktreeChanges")
   if (!handler) throw new Error("workspace:rejectWorktreeChanges handler not registered")
   return handler
@@ -152,6 +152,34 @@ afterEach(() => {
 })
 
 describe("git panel reject handlers", () => {
+  it.runIf(process.platform === "win32").each([false, true])(
+    "removes only the selected real nul file (external repository: %s)",
+    async (external) => {
+      const repo = createRepo("gitpanel-device-")
+      commitFile(repo, "base.txt", "base")
+      const selected = "nul"
+      writeFileSync(toNamespacedPath(join(repo, selected)), "accidental output")
+      writeFileSync(join(repo, "sibling.txt"), "keep")
+      expect(readdirSync(repo)).toContain(selected)
+
+      const authorizeWrite = vi.fn(async () => ({
+        worktreePath: repo, gitRoot: repo, head: gitIn(repo, ["rev-parse", "HEAD"]).trim()
+      }))
+      dbMock.setMetadata({ workspacePath: repo, llmModifiedFiles: [selected] })
+      const handler = createRejectHandler({ authorizeWrite, readHistory: vi.fn() })
+      const result = await handler(null, {
+        threadId: "thread-test",
+        filePaths: [selected],
+        options: { worktreePath: repo, panelRepository: external }
+      })
+      expect(result).toMatchObject({ success: true, revertedFileCount: 1 })
+      expect(authorizeWrite).toHaveBeenCalledTimes(external ? 1 : 0)
+      expect(readdirSync(repo)).not.toContain(selected)
+      expect(readFileSync(join(repo, "sibling.txt"), "utf8")).toBe("keep")
+    },
+    30_000
+  )
+
   it("does not clean new worktree metadata when Git context changes during reject", async () => {
     const repo = createRepo("gitpanel-reject-context-race-")
     commitFile(repo, "tracked.txt", "base\n")

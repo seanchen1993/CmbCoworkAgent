@@ -38,8 +38,10 @@ beforeEach(() => {
     _sandboxShellPromise: null
   })
   Object.defineProperty(process, "platform", { value: "win32", configurable: true })
-  vi.spyOn(path, "join").mockImplementation(path.win32.join)
-  vi.spyOn(path, "basename").mockImplementation(path.win32.basename)
+  if (path !== path.win32) {
+    vi.spyOn(path, "join").mockImplementation(path.win32.join)
+    vi.spyOn(path, "basename").mockImplementation(path.win32.basename)
+  }
   vi.stubEnv("SHELL", "")
   vi.stubEnv("GIT_BASH_PATH", "")
   vi.stubEnv("COMSPEC", cmd)
@@ -114,6 +116,7 @@ describe("Shell readiness before environment prompts", () => {
         name === "pwsh" || name === "powershell"
       )
       expect(finalPrompt.includes("Use Unix/bash commands")).toBe(name === "bash")
+      if (name === "bash") expect(finalPrompt).toContain("2>nul create a file")
     }
   })
 
