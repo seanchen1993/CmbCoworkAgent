@@ -30,7 +30,10 @@ import {
   sortRequirementsByUpdatedAt,
   type RequirementRecord
 } from "./requirement-data"
-import { ensureRequirementSessionCapabilities } from "./requirement-session-capabilities"
+import {
+  ensureRequirementSessionCapabilities
+} from "./requirement-session-capabilities"
+import { createRequirementWithSkills } from "./requirement-creation"
 import {
   getRequirementSystemName,
   getSelectedRequirementSystem,
@@ -574,15 +577,13 @@ export function RequirementEntryView({
       if (!selected.success || !selected.workDir) return
       workDir = selected.workDir
     }
-    const result = await window.api.requirements.create({
+    const { requirement: persistedRequirement } = await createRequirementWithSkills({
       systemId: system.id,
       title: feature.featureNm,
       workDir,
-      allowedSkillNames: [],
       source: { type: "link", fileName: "", url }
     })
-    if (!result.success || !result.requirement) throw new Error(result.error || "创建需求失败")
-    const requirement = fromPersistedRequirement(result.requirement, system.name)
+    const requirement = fromPersistedRequirement(persistedRequirement, system.name)
     linkRemoteFeatureToRequirement(requirement.id, feature.featureId)
     replaceRequirement(requirement)
     await openRequirement(requirement)

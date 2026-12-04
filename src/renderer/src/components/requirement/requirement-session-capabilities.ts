@@ -38,6 +38,31 @@ export function getRequirementSessionCapabilities(): RequirementSessionCapabilit
   }
 }
 
+export function isRequirementSkillOrChild(path: string, parentPath: string): boolean {
+  const root = parentPath.replace(/[/\\]SKILL\.md$/, "")
+  return path === parentPath || path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)
+}
+
+export function getRequirementSessionSkillNames(
+  installedSkills: ReadonlyArray<{ name: string; path: string }>,
+  selectedSkillPaths: readonly string[] = []
+): string[] {
+  const defaultSkillNames = getRequirementSessionCapabilities().skills
+  const defaultSkillPaths = installedSkills
+    .filter((skill) => defaultSkillNames.includes(skill.name))
+    .map((skill) => skill.path)
+  return [...new Set([
+    ...defaultSkillNames,
+    ...installedSkills
+      .filter((skill) =>
+        [...defaultSkillPaths, ...selectedSkillPaths].some((path) =>
+          isRequirementSkillOrChild(skill.path, path)
+        )
+      )
+      .map((skill) => skill.name)
+  ])]
+}
+
 export async function enableRequirementSessionExperts(experts: readonly string[]): Promise<void> {
   await Promise.all(experts.map((name) => window.api.expertAgents.setEnabled(name, true)))
 }

@@ -29,17 +29,12 @@ import { isSkillDisabled, normalizeSkillId } from "@/lib/skill-ids"
 import { updateRequirementSettings, useRequirementProductStore } from "@/lib/requirement-product-store"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
-import { marketApi } from "@/api/market"
-import {
-  isMarketVersionDifferent,
-  marketInstalledVersionStorage,
-  normalizeMarketVersion
-} from "../customize/MarketPanel/MarketUpdateBadge"
+import { createRequirementWithSkills, type RequirementSkillStatus } from "./requirement-creation"
 import { fromPersistedRequirement, type RequirementRecord } from "./requirement-data"
 import { MAX_ATTACHMENT_FILE_BYTES } from "../../../../shared/file-attachment"
 import {
-  enableRequirementSessionExperts,
   getRequirementSessionCapabilities,
+  isRequirementSkillOrChild,
   REQUIREMENT_BOUND_EXPERTS,
   REQUIREMENT_BOUND_SKILLS
 } from "./requirement-session-capabilities"
@@ -55,19 +50,7 @@ import { RequirementFileDropzone } from "./RequirementFileDropzone"
 
 export type UploadSource = "file" | "text" | "link"
 
-type RequirementSkillStatus =
-  | { phase: "absent" }
-  | { phase: "installed"; version: string }
-  | { phase: "installing" }
-  | { phase: "updating"; version: string }
-  | { phase: "failed"; action: "install" | "update" }
-
 type BrowserControlState = "loading" | "enabled" | "disabled" | "restart-required" | "error"
-
-function isSkillOrChild(path: string, parentPath: string): boolean {
-  const root = parentPath.replace(/[/\\]SKILL\.md$/, "")
-  return path === parentPath || path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)
-}
 
 function BrowserControlTag({
   state,
@@ -142,89 +125,6 @@ function BrowserControlTag({
   )
 }
 
-async function ensureRequirementSkills(
-  onStatusChange: (skillId: string, status: RequirementSkillStatus) => void
-): Promise<void> {
-  const boundSkills = REQUIREMENT_BOUND_SKILLS.map((skill) => ({
-    ...skill,
-    normalizedName: skill.id.trim().toLowerCase()
-  }))
-  const [installedSkills, marketResponse] = await Promise.all([
-    window.api.skills.list(),
-    marketApi.getSkills()
-  ])
-
-  if (!marketResponse.success || !marketResponse.data) {
-    const missingSkill = boundSkills.find(
-      (boundSkill) =>
-        !installedSkills.some(
-          (installedSkill) => installedSkill.name.trim().toLowerCase() === boundSkill.normalizedName
-        )
-    )
-    if (!missingSkill) return
-    throw new Error(marketResponse.error || "无法读取公共市场技能")
-  }
-
-  for (const boundSkill of boundSkills) {
-    const existingSkill = installedSkills.find(
-      (skill) => skill.name.trim().toLowerCase() === boundSkill.normalizedName
-    )
-    const marketSkill = marketResponse.data.find(
-      (item) => item.name.trim().toLowerCase() === boundSkill.normalizedName
-    )
-    if (!marketSkill) {
-      if (existingSkill) continue
-      throw new Error(`公共市场未找到技能「${boundSkill.id}」`)
-    }
-
-    const recordedVersion = marketInstalledVersionStorage.getVersion(boundSkill.id, "skill")
-    const installedVersion = normalizeMarketVersion(existingSkill?.version || recordedVersion)
-    const marketVersion = normalizeMarketVersion(marketSkill.version)
-    const needsInstall =
-      !existingSkill ||
-      !installedVersion ||
-      (Boolean(marketVersion) && isMarketVersionDifferent(installedVersion, marketVersion))
-
-    if (!needsInstall) {
-      onStatusChange(boundSkill.id, {
-        phase: "installed",
-        version: installedVersion || existingSkill?.version || "v1.0.0"
-      })
-      continue
-    }
-
-    onStatusChange(
-      boundSkill.id,
-      existingSkill
-        ? { phase: "updating", version: installedVersion || existingSkill.version }
-        : { phase: "installing" }
-    )
-
-    if (existingSkill) {
-      const deleteResult = await window.api.skills.delete(existingSkill.path)
-      if (!deleteResult.success) {
-        throw new Error(deleteResult.error || `删除旧版技能「${boundSkill.id}」失败`)
-      }
-    }
-
-    const installResult = await marketApi.downloadItem(
-      boundSkill.id,
-      "skill",
-      false,
-      marketSkill.featured === "精品",
-      marketSkill,
-      { allowNestedNameDuplicates: true }
-    )
-    if (!installResult.success) {
-      throw new Error(installResult.error || `安装技能「${boundSkill.id}」失败`)
-    }
-    marketInstalledVersionStorage.setVersion(boundSkill.id, "skill", marketSkill.version)
-    onStatusChange(boundSkill.id, {
-      phase: "installed",
-      version: normalizeMarketVersion(marketSkill.version) || marketSkill.version || "v1.0.0"
-    })
-  }
-}
 
 function getRequirementTitleFromFileName(fileName: string): string {
   return fileName.replace(/\.[^.]+$/, "").trim() || "新需求草稿"
@@ -430,34 +330,6 @@ export function NewRequirementDialog({
     setSaving(true)
     try {
       setPreparingSkill(true)
-      const capabilities = getRequirementSessionCapabilities()
-      await Promise.all([
-        ensureRequirementSkills(updateSkillStatus),
-        enableRequirementSessionExperts(capabilities.experts).then(() =>
-          setEnabledExperts(new Set(capabilities.experts))
-        )
-      ])
-      setPreparingSkill(false)
-      const [localSkills, pluginSkills, disabledSkillIds] = await Promise.all([
-        window.api.skills.list(),
-        window.api.skills.listPlugins(),
-        window.api.skills.getDisabled()
-      ])
-      const disabledSkills = new Set(disabledSkillIds.map(normalizeSkillId))
-      const installedSkills = [...localSkills, ...pluginSkills].filter((skill) =>
-        !isSkillDisabled(skill, disabledSkills)
-      )
-      const selectedPaths = [
-        ...selectedSkillPaths,
-        ...installedSkills.filter((skill) => capabilities.skills.includes(skill.name)).map((skill) => skill.path)
-      ]
-      const selectedSkills = installedSkills.filter((skill) =>
-        selectedPaths.some((selectedPath) => isSkillOrChild(skill.path, selectedPath))
-      )
-      const allowedSkillNames = [...new Set([
-        ...capabilities.skills,
-        ...selectedSkills.map((skill) => skill.name)
-      ])]
       const sourceBytes = source === "file" && file ? await file.arrayBuffer() : undefined
       const attachmentPayload = await Promise.all(
         attachments.map(async (attachment) => ({
@@ -486,19 +358,20 @@ export function NewRequirementDialog({
                 attachments: attachmentPayload,
                 backgroundUrls: submittedBackgroundUrls
               }
-      const result = await window.api.requirements.create({
+      const { requirement: persistedRequirement, installedSkills } = await createRequirementWithSkills({
         systemId: system.id,
         title: normalizedTitle,
         workDir,
-        allowedSkillNames,
         source: {
           type: source,
           ...sourcePayload
         }
+      }, {
+        selectedSkillPaths,
+        onSkillStatusChange: updateSkillStatus,
+        onExpertsEnabled: (experts) => setEnabledExperts(new Set(experts))
       })
-      if (!result.success || !result.requirement) {
-        throw new Error(result.error || "保存需求草稿失败")
-      }
+      setPreparingSkill(false)
 
       updateRequirementSettings((current) => ({
         ...current,
@@ -507,7 +380,7 @@ export function NewRequirementDialog({
           .map((skill) => skill.name)
       }))
 
-      const requirement = fromPersistedRequirement(result.requirement, system.name)
+      const requirement = fromPersistedRequirement(persistedRequirement, system.name)
       onOpenChange(false)
       // Every new requirement starts with a visible workbench prompt. For a
       // text requirement, use the prompt to begin discovery from the user's
@@ -539,7 +412,7 @@ export function NewRequirementDialog({
       .filter((skill) => defaultSkillNames.includes(skill.name))
       .map((skill) => skill.path)
     return availableSkills.filter((skill) =>
-      !defaultSkillPaths.some((path) => isSkillOrChild(skill.path, path))
+      !defaultSkillPaths.some((path) => isRequirementSkillOrChild(skill.path, path))
     )
   }, [availableSkills])
   const lastSelectedSkillSummary = lastSelectedSkillNames.join("、")
