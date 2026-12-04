@@ -222,6 +222,17 @@ describe("app store thread-directory loading", () => {
     expect(state.currentThreadId).toBe(chatThread.thread_id)
   })
 
+  it("skips the most recent requirement conversation during startup bootstrap", async () => {
+    const requirement = { ...createThread("requirement"), metadata: { requirementId: "req-1" } }
+    const chat = createThread("chat")
+    const listPage = vi.fn().mockResolvedValue(createPage([requirement, chat]))
+    vi.stubGlobal("window", { api: { threads: { listPage } } })
+
+    await useAppStore.getState().loadThreads({ selectInitialThread: true })
+
+    expect(useAppStore.getState().currentThreadId).toBe(chat.thread_id)
+  })
+
   it("does not overwrite a project-mode switch made while startup loading is pending", async () => {
     const chatThread = createThread("chat-thread")
     let resolvePage: ((page: ThreadSummaryPage) => void) | undefined

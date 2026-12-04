@@ -66,6 +66,7 @@ export function isRegularChatThread(thread: ThreadClassification | null | undefi
   return (
     Boolean(thread) && !isBtwThreadId(thread?.thread_id) &&
     !isHarnessProjectModeThread(thread) &&
+    typeof thread?.metadata?.requirementId !== "string" &&
     (!isBotThread(thread) || isLocalWorkConversation(thread))
   )
 }
