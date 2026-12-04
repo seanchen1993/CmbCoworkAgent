@@ -564,9 +564,10 @@ export function RequirementEntryView({
       return
     }
     const system =
-      useRequirementStore.getState().systemList.find((item) => item.name === feature.sysNm) ??
-      selectedSystem ??
-      useRequirementStore.getState().addCustomSystem(feature.sysNm?.trim() || "远端需求")
+      useRequirementStore
+        .getState()
+        .systemList.find((item) => item.name.toLocaleLowerCase() === "市场w+") ??
+      useRequirementStore.getState().addCustomSystem("市场W+")
     let workDir = await window.api.requirements.getWorkDir()
     if (!workDir) {
       const selected = await window.api.requirements.selectWorkDir()
@@ -577,6 +578,7 @@ export function RequirementEntryView({
       systemId: system.id,
       title: feature.featureNm,
       workDir,
+      allowedSkillNames: [],
       source: { type: "link", fileName: "", url }
     })
     if (!result.success || !result.requirement) throw new Error(result.error || "创建需求失败")

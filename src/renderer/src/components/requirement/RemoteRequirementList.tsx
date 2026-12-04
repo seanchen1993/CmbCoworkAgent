@@ -114,6 +114,13 @@ function RemotePeople({
   const [open, setOpen] = useState(false)
   if (!people.length) return null
   const tones = ["bg-blue-500", "bg-cyan-500", "bg-orange-500", "bg-emerald-500", "bg-violet-500"]
+  const seenUsers = new Set<string>()
+  const avatarPeople = people.filter(([name, id]) => {
+    const key = id?.trim() || name.trim()
+    if (seenUsers.has(key)) return false
+    seenUsers.add(key)
+    return true
+  })
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -126,7 +133,7 @@ function RemotePeople({
           onFocus={() => setOpen(true)}
           onBlur={() => setOpen(false)}
         >
-          {people.map(([name, id, role], index) => (
+          {avatarPeople.map(([name, id, role], index) => (
             <Avatar
               key={`${role}-${id}`}
               className="-ml-2 size-5 border border-background-elevated"
@@ -581,17 +588,17 @@ export function RemoteRequirementList({
                 [feature.tmNm, feature.tmId, "技术负责人"],
                 [feature.testNm, feature.testerId, "测试负责人"]
               ]
-                .filter((entry): entry is [string, string | null | undefined, string] =>
-                  Boolean(entry[0] || entry[1])
-                )
-                .map(
-                  ([name, id, role]) =>
-                    [name || id || "未知用户", id, role] as [
-                      string,
-                      string | null | undefined,
-                      string
-                    ]
-                )
+                .flatMap(([rawName, rawId, role]) => {
+                  const names = rawName?.split(/[,，]/).map((value) => value.trim()) ?? []
+                  const ids = rawId?.split(/[,，]/).map((value) => value.trim()) ?? []
+                  return Array.from({ length: Math.max(names.length, ids.length) }, (_, index) => {
+                    const name = names[index]
+                    const id = ids[index]
+                    return name || id
+                      ? ([name || id, id, role] as [string, string | undefined, string])
+                      : null
+                  }).filter((person): person is [string, string | undefined, string] => person !== null)
+                })
               return (
                 <article
                   key={feature.featureId}
