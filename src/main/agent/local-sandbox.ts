@@ -6319,10 +6319,10 @@ export class LocalSandbox
   }
 
   private static async checkMsysCommand(command: string): Promise<LocalExecuteResponse | undefined> {
-    const target = await findBashNullRedirect(command)
-    if (target === undefined) return
+    const redirect = await findBashNullRedirect(command)
+    if (!redirect) return
     return {
-      output: `Command was not started: Git Bash would write to the Windows reserved name in ${JSON.stringify(target)}. To discard output, use /dev/null (e.g. 2>/dev/null).`,
+      output: `Command was not started: Git Bash would write to the Windows reserved name NUL. ${redirect.advice}`,
       exitCode: 1,
       truncated: false,
       notExecuted: true

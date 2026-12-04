@@ -91,14 +91,57 @@ export function mayRedirectToNul(command: string): boolean {
   return rest.includes("\\") || /nul(?![a-z0-9_])/i.test(rest.replace(/\r|\$?['"]/g, ""))
 }
 
+interface BashNullRedirect {
+  target: string
+  advice: string
+}
+
+// A tool error can enter logs and transcripts. Only echo commands whose entire
+// source consists of fixed public tokens. Other commands get local guidance.
+const displayableCommand =
+  /^ *(?:git +status(?: +(?:--short|--branch|--porcelain|-s|-b|-sb))*|pwd|ls(?: +(?:-a|-l|-la|-al))*) *$/
+
+function redirectAdvice(
+  input: string,
+  node: Extract<SyntaxNode, { type: "Redirect" }>,
+  complete: boolean
+): string {
+  const target = node.target!
+  if (target.value.toUpperCase() !== "NUL" || node.operator === "<>") {
+    return "Choose a file path without a Windows reserved device name."
+  }
+  if (
+    complete &&
+    input.length <= 256 &&
+    !/[^ -~]/.test(input) &&
+    displayableCommand.test(input.slice(0, node.pos)) &&
+    /^(?:[12]?>>?|&>>?) *$/.test(input.slice(node.pos, target.pos)) &&
+    /^(?:nul|'nul'|"nul")$/i.test(input.slice(target.pos, target.end)) &&
+    /^ *$/.test(input.slice(target.end))
+  ) {
+    const retry = input.slice(0, target.pos) + "/dev/null" + input.slice(target.end)
+    return `If you intended to discard output, retry with: ${retry}`
+  }
+  const fd = node.descriptor
+  if (
+    (!fd || (fd.type === "FileDescriptor" && (fd.value === 1 || fd.value === 2))) &&
+    [">", ">>", ">|", "&>", "&>>"].includes(node.operator)
+  ) {
+    const replacement = `${fd?.value ?? ""}${node.operator}/dev/null`
+    return `If you intended to discard this stream, replace this redirection with ${replacement}.`
+  }
+  return "For an output target named NUL, use /dev/null if you intended to discard that stream."
+}
+
 /** Walk parsed shell syntax (including command substitutions), never interpreting
  * an argument or plain heredoc text as another shell program. */
-export async function findBashNullRedirect(input: string): Promise<string | undefined> {
+export async function findBashNullRedirect(input: string): Promise<BashNullRedirect | undefined> {
   if (!mayRedirectToNul(input)) return undefined
   // The Windows launcher streams text to Git Bash stdin, which drops CR bytes.
   const command = input.replace(/\r/g, "")
   const { parse, forEachChild } = await import("unbash")
   let script = parse(command)
+  const complete = !script.errors?.length
   if (script.errors?.length) {
     // Bash executes complete top-level input lines before parsing later lines.
     // Only trust a prefix that ends at a statement boundary and parses cleanly.
@@ -141,7 +184,7 @@ export async function findBashNullRedirect(input: string): Promise<string | unde
         (!target.parts || target.parts.every(isLiteral)) &&
         findWindowsReservedName(target.value, "NUL")
       )
-        return target.value
+        return { target: target.value, advice: redirectAdvice(input, node, complete) }
     }
     forEachChild(node, (child) => {
       pending.push(child)

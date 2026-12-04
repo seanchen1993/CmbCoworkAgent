@@ -39,7 +39,43 @@ describe("Bash literal NUL write redirections", () => {
     ["true >n\\ul", "nul"],
     ["true | true && true > '$X/nul'", "$X/nul"]
   ])("identifies the filename in %s", async (command, target) => {
-    expect(await findBashNullRedirect(command)).toBe(target)
+    expect((await findBashNullRedirect(command))?.target).toBe(target)
+  })
+  it.each([
+    ["git status 2>nul", "git status 2>/dev/null"],
+    [' git  status --short --branch 2>> "NuL"  ', " git  status --short --branch 2>> /dev/null  "],
+    ["ls -la &>'NUL'", "ls -la &>/dev/null"],
+    ["pwd>nul", "pwd>/dev/null"]
+  ])("suggests an exact retry for %s", async (command, retry) => {
+    expect((await findBashNullRedirect(command))?.advice).toBe(
+      "If you intended to discard output, retry with: " + retry
+    )
+  })
+  it.each([
+    "pwd >nul # CANARY", "pwd >nul 2>&1", "pwd >nul 2>nul", "pwd >nul\r",
+    "pwd >nul\n)", "git status -- CANARY 2>nul", "CANARY=1 pwd >nul",
+    "echo CANARY && pwd >nul", "pwd 3>nul", "pwd >&nul", "pwd >nul" + " ".repeat(256)
+  ])("gives only local guidance for %s", async (command) => {
+    const advice = (await findBashNullRedirect(command))?.advice
+    expect(advice).toContain("/dev/null")
+    expect(advice).not.toMatch(/retry with|CANARY|pwd|git status/)
+  })
+  it.each(["pwd >./nul", "ls >CANARY/nul.txt", "pwd <>nul"])(
+    "preserves file intent for %s", async (command) => {
+      expect((await findBashNullRedirect(command))?.advice).toBe(
+        "Choose a file path without a Windows reserved device name."
+      )
+    }
+  )
+  it("shows only the affected stream for a command with private arguments", async () => {
+    expect((await findBashNullRedirect("git show CANARY 2>>nul"))?.advice).toBe(
+      "If you intended to discard this stream, replace this redirection with 2>>/dev/null."
+    )
+  })
+  it("does not echo a numeric argument parsed as a large file descriptor", async () => {
+    const advice = (await findBashNullRedirect("printf %s 1234567890123>nul"))?.advice
+    expect(advice).toContain("/dev/null")
+    expect(advice).not.toMatch(/1234567890123|printf|replace this redirection with/)
   })
   it.each([
     "true 2>/dev/null",
@@ -147,14 +183,16 @@ describe.skipIf(process.platform !== "win32" || !existsSync(bash))(
       const lifecycle = { accepted: vi.fn(), settled: vi.fn() }
       const { root, sandbox } = await fixture({ backgroundCommandLifecycle: lifecycle })
       vi.spyOn(sandbox, "runPreToolUseHookForTool").mockResolvedValue({
-        updatedInput: { command },
+        updatedInput: { command: "git status --short 2>nul" },
         stdout: "",
         stderr: "",
         exitCode: 0,
         blocked: false
       })
       const execute = vi.spyOn(sandbox, "executeRaw")
-      expect(await sandbox.executeBackground("true")).toContain("was not started")
+      const reply = await sandbox.executeBackground("echo CANARY")
+      expect(reply).toContain("retry with: git status --short 2>/dev/null")
+      expect(reply).not.toContain("CANARY")
       expect(execute).not.toHaveBeenCalled()
       expect(lifecycle.accepted).not.toHaveBeenCalled()
       expect(await readdir(root)).toEqual([])
@@ -166,10 +204,17 @@ describe.skipIf(process.platform !== "win32" || !existsSync(bash))(
       expect(await sandbox.executeRaw(command)).toMatchObject({ notExecuted: true, exitCode: 1 })
       expect(await readdir(root)).toEqual([])
       expect(launch).not.toHaveBeenCalled()
+      const rejected = await sandbox.executeRaw("pwd >NUL")
+      expect(rejected).toMatchObject({ notExecuted: true, exitCode: 1 })
+      const retry = rejected.output.split("retry with: ")[1]
+      expect(retry).toBe("pwd >/dev/null")
+      expect(launch).not.toHaveBeenCalled()
+      expect((await sandbox.executeRaw(retry)).exitCode).toBe(0)
+      expect(await readdir(root)).toEqual([])
       expect(
         (await sandbox.executeRaw("printf ok > control.txt && true 2>/dev/null")).exitCode
       ).toBe(0)
-      expect(launch).toHaveBeenCalledTimes(1)
+      expect(launch).toHaveBeenCalledTimes(2)
       expect(await readdir(root)).toEqual(["control.txt"])
       expect(
         await isWindowsMsysBash(path.join(process.env.SystemRoot!, "System32", "bash.exe"))
@@ -181,15 +226,16 @@ describe.skipIf(process.platform !== "win32" || !existsSync(bash))(
       const { root, sandbox } = await fixture({ backgroundCommandLifecycle: lifecycle })
       const prepare = vi
         .spyOn(market, "prepareMarketCommand")
-        .mockReturnValue({ command, cwd: root })
+        .mockReturnValue({ command: "ls >CANARY/nul.txt", cwd: root })
       const launch = await sandbox.executeBackground("true")
       expect(launch).toContain(lifecycle.accepted.mock.calls[0][0].id)
       await vi.waitFor(() => expect(lifecycle.settled).toHaveBeenCalledOnce())
       expect(prepare).toHaveBeenCalled()
       expect(lifecycle.settled.mock.calls[0][0]).toMatchObject({
         exitCode: 1,
-        output: expect.stringContaining("was not started")
+        output: expect.stringContaining("Choose a file path")
       })
+      expect(lifecycle.settled.mock.calls[0][0].output).not.toContain("CANARY")
       expect(await readdir(root)).toEqual([])
     })
 
