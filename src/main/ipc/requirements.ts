@@ -1033,7 +1033,13 @@ async function createRequirement(
   const reqId = `req-${Date.now()}-${randomUUID().slice(0, 8)}`
   const item: RequirementIndexItem = {
     reqId,
-    allowedSkillNames: [...new Set((payload.allowedSkillNames ?? REQUIREMENT_DEFAULT_SKILL_NAMES).filter((name) => typeof name === "string" && name.trim()))],
+    allowedSkillNames: [
+      ...new Set(
+        (payload.allowedSkillNames ?? REQUIREMENT_DEFAULT_SKILL_NAMES).filter(
+          (name) => typeof name === "string" && name.trim()
+        )
+      )
+    ],
     threadIds: [],
     developmentThreadIds: [],
     systemId,
@@ -1558,43 +1564,6 @@ export function registerRequirementHandlers(
   getMainWindow?: () => BrowserWindow | null
 ): void {
   ipcMain.handle("requirements:list", async () => listRequirements())
-  ipcMain.handle(
-    "requirements:remote-features",
-    async (_event, pageIndex: number, pageSize: number) => {
-      if (
-        !Number.isInteger(pageIndex) ||
-        pageIndex < 0 ||
-        !Number.isInteger(pageSize) ||
-        pageSize < 1 ||
-        pageSize > 200
-      ) {
-        throw new Error("分页参数无效")
-      }
-      const baseUrl = import.meta.env.VITE_QUALITY_CONS_SERVICE_URL?.trim()
-      if (!baseUrl) throw new Error("未配置远端特性服务地址")
-      const url = new URL(
-        "services/v1/qualityconsserv/schedule/analysis/feature/info",
-        baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`
-      )
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Cookie: "yst.sys.id=1139" },
-        body: JSON.stringify({ sysTyp: "PCC", pageIndex, pageSize }),
-        signal: AbortSignal.timeout(15000)
-      })
-      if (!response.ok) throw new Error(`远端特性查询失败（${response.status}）`)
-      const data = (await response.json()) as {
-        success?: boolean
-        message?: string
-        result?: { total?: number; rows?: unknown[] }
-      }
-      if (!data.success || !data.result || !Array.isArray(data.result.rows)) {
-        throw new Error(data.message || "远端特性返回数据无效")
-      }
-      return data.result
-    }
-  )
-
   ipcMain.handle("requirements:get-token", async () => {
     try {
       return { success: true, token: await readRequirementToken() }

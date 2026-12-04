@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { Fragment, useMemo, useState } from "react"
 import {
   AlertTriangle,
   ChevronLeft,
@@ -6,6 +6,7 @@ import {
   EllipsisVertical,
   FilePlus2,
   Loader2,
+  MoreHorizontal,
   Pencil,
   Trash2
 } from "lucide-react"
@@ -228,6 +229,13 @@ export function RequirementHistoryList({
     )
   )
   const currentPage = usesServerPagination ? serverPage + 1 : Math.min(page, totalPages)
+  const pageNumbers = Array.from(
+    new Set(
+      [1, totalPages, currentPage - 1, currentPage, currentPage + 1].filter(
+        (number) => number >= 1 && number <= totalPages
+      )
+    )
+  ).sort((a, b) => a - b)
   const pageItems = usesServerPagination
     ? visibleItems
     : visibleItems.slice((currentPage - 1) * pageSize, currentPage * pageSize)
@@ -430,47 +438,45 @@ export function RequirementHistoryList({
                       </div>
                     </div>
                     <div className="mt-auto flex items-end justify-between gap-2 pt-3">
-                        <RequirementStatusTags
-                          standardized={
-                            item.origin === "space" ? true : isRequirementGenerated(item)
-                          }
-                          hasPrototype={
-                            item.origin === "space"
-                              ? Boolean(spaceDesign?.htmlFile?.trim())
-                              : Boolean(item.prdManifest.prd.htmlFile?.trim()) ||
-                                item.prdManifest.functions.some((entry) =>
-                                  Boolean(entry.htmlFile?.trim())
-                                )
-                          }
-                          hasPrototypeDesignSession={
-                            item.origin === "space"
-                              ? Boolean(spaceDesign?.htmlId?.trim())
-                              : Boolean(item.prdManifest.prd.htmlId?.trim()) ||
-                                item.prdManifest.functions.some((entry) =>
-                                  Boolean(entry.htmlId?.trim())
-                                )
-                          }
-                          published={item.origin === "space" || isRequirementPublished(item)}
-                          developmentStatus={developmentStatus}
-                        />
-                        <div className="ml-auto flex shrink-0 items-center gap-2">
-                          {item.origin === "space" && item.status ? (
-                            <RequirementSpaceStatusTag status={item.status} />
-                          ) : null}
-                          {hasLoadingSession ? (
-                            <span
-                              className="inline-flex items-center text-primary"
-                              role="status"
-                              aria-label="需求会话正在运行"
-                              title="需求会话正在运行"
-                            >
-                              <Loader2
-                                className="size-4 animate-spin text-status-info drop-shadow-[0_0_4px_currentColor]"
-                                aria-hidden
-                              />
-                            </span>
-                          ) : null}
-                        </div>
+                      <RequirementStatusTags
+                        standardized={item.origin === "space" ? true : isRequirementGenerated(item)}
+                        hasPrototype={
+                          item.origin === "space"
+                            ? Boolean(spaceDesign?.htmlFile?.trim())
+                            : Boolean(item.prdManifest.prd.htmlFile?.trim()) ||
+                              item.prdManifest.functions.some((entry) =>
+                                Boolean(entry.htmlFile?.trim())
+                              )
+                        }
+                        hasPrototypeDesignSession={
+                          item.origin === "space"
+                            ? Boolean(spaceDesign?.htmlId?.trim())
+                            : Boolean(item.prdManifest.prd.htmlId?.trim()) ||
+                              item.prdManifest.functions.some((entry) =>
+                                Boolean(entry.htmlId?.trim())
+                              )
+                        }
+                        published={item.origin === "space" || isRequirementPublished(item)}
+                        developmentStatus={developmentStatus}
+                      />
+                      <div className="ml-auto flex shrink-0 items-center gap-2">
+                        {item.origin === "space" && item.status ? (
+                          <RequirementSpaceStatusTag status={item.status} />
+                        ) : null}
+                        {hasLoadingSession ? (
+                          <span
+                            className="inline-flex items-center text-primary"
+                            role="status"
+                            aria-label="需求会话正在运行"
+                            title="需求会话正在运行"
+                          >
+                            <Loader2
+                              className="size-4 animate-spin text-status-info drop-shadow-[0_0_4px_currentColor]"
+                              aria-hidden
+                            />
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   </article>
                 )
@@ -505,7 +511,7 @@ export function RequirementHistoryList({
 
         <div
           className={cn(
-            "shrink-0 items-center justify-end gap-2 pt-5 text-xs text-muted-foreground",
+            "shrink-0 flex-wrap items-center justify-end gap-2 pt-5 text-xs text-muted-foreground",
             localListIsEmpty ? "hidden" : "flex"
           )}
         >
@@ -523,25 +529,31 @@ export function RequirementHistoryList({
           >
             <ChevronLeft className="size-4" />
           </button>
-          {Array.from({ length: totalPages }, (_, index) => index + 1).map((number) => (
-            <button
-              key={number}
-              type="button"
-              aria-current={number === currentPage ? "page" : undefined}
-              onClick={() =>
-                usesServerPagination
-                  ? onServerPageChange(number - 1)
-                  : setPageState({ filterKey, page: number })
-              }
-              className={cn(
-                "size-8 rounded-lg border text-xs font-semibold",
-                number === currentPage
-                  ? "border-primary/30 bg-primary/10 text-primary"
-                  : "border-border bg-background-elevated text-muted-foreground"
-              )}
-            >
-              {number}
-            </button>
+          {pageNumbers.map((number, index) => (
+            <Fragment key={number}>
+              {index > 0 && number - pageNumbers[index - 1] > 1 ? (
+                <span className="flex size-8 items-center justify-center" aria-hidden="true">
+                  <MoreHorizontal className="size-4" />
+                </span>
+              ) : null}
+              <button
+                type="button"
+                aria-current={number === currentPage ? "page" : undefined}
+                onClick={() =>
+                  usesServerPagination
+                    ? onServerPageChange(number - 1)
+                    : setPageState({ filterKey, page: number })
+                }
+                className={cn(
+                  "size-8 rounded-lg border text-xs font-semibold",
+                  number === currentPage
+                    ? "border-primary/30 bg-primary/10 text-primary"
+                    : "border-border bg-background-elevated text-muted-foreground"
+                )}
+              >
+                {number}
+              </button>
+            </Fragment>
           ))}
           <button
             type="button"

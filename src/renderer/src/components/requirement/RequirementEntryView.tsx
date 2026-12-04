@@ -95,7 +95,9 @@ function readRequirementListSelection(): {
   spacePage: number
 } {
   try {
-    const value = JSON.parse(window.sessionStorage.getItem(REQUIREMENT_LIST_SELECTION_KEY) || "null")
+    const value = JSON.parse(
+      window.sessionStorage.getItem(REQUIREMENT_LIST_SELECTION_KEY) || "null"
+    )
     return {
       localId: typeof value?.localId === "string" ? value.localId : null,
       spaceId: typeof value?.spaceId === "string" ? value.spaceId : null,
@@ -246,12 +248,18 @@ export function RequirementEntryView({
   const [requirementsLoaded, setRequirementsLoaded] = useState(false)
   const [requirementSpaceLoading, setRequirementSpaceLoading] = useState(false)
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
-  const [requirementListSelection, setRequirementListSelection] = useState(readRequirementListSelection)
-  const [requirementSpacePage, setRequirementSpacePage] = useState(requirementListSelection.spacePage)
+  const [requirementListSelection, setRequirementListSelection] = useState(
+    readRequirementListSelection
+  )
+  const [requirementSpacePage, setRequirementSpacePage] = useState(
+    requirementListSelection.spacePage
+  )
   const [remoteListSelection, setRemoteListSelection] = useState(readRemoteListSelection)
   const remotePage = remoteListSelection.page
   const activeRemoteFeatureId = remoteListSelection.featureId
-  const [requirementSpacePageSize, setRequirementSpacePageSize] = useState(remoteListSelection.pageSize)
+  const [requirementSpacePageSize, setRequirementSpacePageSize] = useState(
+    remoteListSelection.pageSize
+  )
   const sourceFilter = useRequirementStore((state) => state.listSourceFilter)
   const setSourceFilter = useRequirementStore((state) => state.setListSourceFilter)
   useEffect(() => {
@@ -545,11 +553,12 @@ export function RequirementEntryView({
   const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
     const url = feature.reqDocUrl?.match(/https?:\/\/[^\s)\]]+/)?.[0]
     if (!url) throw new Error("该特性没有有效的需求文档地址")
+    const relations = useRequirementProductStore.getState().relations.requirements
     const existing = requirements.find(
-      (item) => item.origin === "local" && item.sourceType === "link" && item.link.trim() === url
+      (item) => item.origin === "local" && relations[item.id]?.remoteFeatureId === feature.featureId
     )
     if (existing) {
-      linkRemoteFeatureToRequirement(existing.id, feature.featureId || feature.subjSrlId)
+      linkRemoteFeatureToRequirement(existing.id, feature.featureId)
       await openRequirement(existing)
       setAutoGeneratePrd(true)
       return
@@ -572,7 +581,7 @@ export function RequirementEntryView({
     })
     if (!result.success || !result.requirement) throw new Error(result.error || "创建需求失败")
     const requirement = fromPersistedRequirement(result.requirement, system.name)
-    linkRemoteFeatureToRequirement(requirement.id, feature.featureId || feature.subjSrlId)
+    linkRemoteFeatureToRequirement(requirement.id, feature.featureId)
     replaceRequirement(requirement)
     await openRequirement(requirement)
     setAutoGeneratePrd(true)
@@ -1004,13 +1013,11 @@ export function RequirementEntryView({
     target: RemoteResetTarget
   ): Promise<void> => {
     if (target === "requirement") {
-      const url = feature.reqDocUrl?.match(/https?:\/\/[^\s)\]]+/)?.[0]
+      const relations = useRequirementProductStore.getState().relations.requirements
       const existing = requirements.find(
         (item) =>
           item.origin === "local" &&
-          item.sourceType === "link" &&
-          Boolean(url) &&
-          item.link.match(/https?:\/\/[^\s)\]]+/)?.[0] === url &&
+          relations[item.id]?.remoteFeatureId === feature.featureId &&
           getRequirementConversationThreadIds(item).length > 0
       )
       if (!existing) throw new Error("未找到关联的需求会话")
@@ -1142,9 +1149,7 @@ export function RequirementEntryView({
             setRemoteListSelection((current) => ({ ...current, featureId }))
           }
           remotePage={remotePage}
-          onRemotePageChange={(page) =>
-            setRemoteListSelection((current) => ({ ...current, page }))
-          }
+          onRemotePageChange={(page) => setRemoteListSelection((current) => ({ ...current, page }))}
         />
       )}
 

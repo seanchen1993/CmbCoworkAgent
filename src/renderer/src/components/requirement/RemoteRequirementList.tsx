@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { Fragment, useEffect, useMemo, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import {
   ArrowRight,
@@ -10,6 +10,7 @@ import {
   Info,
   Loader2,
   EllipsisVertical,
+  MoreHorizontal,
   PanelsTopLeft,
   RotateCcw,
   Sparkles
@@ -61,8 +62,7 @@ export type RemoteFeature = {
   featureNm: string
   sysNm?: string
   reqDocUrl?: string | null
-  crtDt?: string | null
-  crtTm?: string | null
+  versionMonth?: string | null
   flwPsnId?: string | null
   flwPsnNm?: string | null
   busPerId?: string | null
@@ -85,9 +85,8 @@ const mockRows: RemoteFeature[] = Array.from({ length: 23 }, (_, index) => ({
       ? "【工作管理】新增薪福通灵活就业代发功能管理"
       : `【远端特性】需求示例 ${index + 1}`,
   sysNm: "市场W+",
-  reqDocUrl: `https://doc.cmbchina.com/f/v?id=mock_${index + 1}`,
-  crtDt: "2026-11-20",
-  crtTm: "14:30:00",
+  reqDocUrl: index === 0 ? null : `https://doc.cmbchina.com/f/v?id=mock_${index + 1}`,
+  versionMonth: "2026-11",
   flwPsnId: "01998273",
   flwPsnNm: "张伟",
   busPerId: "01177620",
@@ -99,7 +98,7 @@ const mockRows: RemoteFeature[] = Array.from({ length: 23 }, (_, index) => ({
 }))
 
 export function remoteFeatureRelationId(feature: RemoteFeature): string {
-  return `remote:${feature.featureId || feature.subjSrlId}`
+  return `remote:${feature.featureId}`
 }
 
 function documentUrl(value?: string | null): string {
@@ -145,9 +144,9 @@ function RemotePeople({
         className="w-auto min-w-40 p-2"
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
-        <div className="mb-1 text-[10px] text-muted-foreground">远端用户 · {people.length}</div>
+        <div className="mb-1.5 text-xs text-muted-foreground">相关用户 · {people.length}</div>
         {people.map(([name, id, role], index) => (
-          <div key={`${role}-${id}`} className="flex items-center gap-1.5 py-0.5 text-[11px]">
+          <div key={`${role}-${id}`} className="flex items-center gap-2 py-1 text-xs">
             <Avatar className="size-4">
               <AvatarFallback className={`${tones[index % tones.length]} text-[8px] text-white`}>
                 {name.slice(0, 1)}
@@ -190,6 +189,11 @@ function ExistingSessionMarker({ kind }: { kind: "需求" | "设计" | "开发" 
       </PopoverContent>
     </Popover>
   )
+}
+
+function currentMonth(): string {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
 }
 
 export function RemoteRequirementList({
@@ -235,7 +239,9 @@ export function RemoteRequirementList({
   const [busyId, setBusyId] = useState<string | null>(null)
   const [error, setError] = useState("")
   const [retry, setRetry] = useState(0)
+  const [versionMonth, setVersionMonth] = useState(() => currentMonth())
   const [pendingFeature, setPendingFeature] = useState<RemoteFeature | null>(null)
+  const [missingDocumentFeature, setMissingDocumentFeature] = useState<RemoteFeature | null>(null)
   const [pendingReset, setPendingReset] = useState<{
     feature: RemoteFeature
     target: RemoteResetTarget
@@ -246,16 +252,17 @@ export function RemoteRequirementList({
       rows.map((feature) => state.relations.requirements[remoteFeatureRelationId(feature)])
     )
   )
+  const requirementRelations = useRequirementProductStore((state) => state.relations.requirements)
   const threads = useAppStore((state) => state.threads)
-  const requirementsByUrl = useMemo(() => {
-    const byUrl = new Map<string, RequirementRecord>()
+  const requirementsByFeatureId = useMemo(() => {
+    const byFeatureId = new Map<string, RequirementRecord>()
     for (const requirement of requirements) {
-      if (requirement.origin !== "local" || requirement.sourceType !== "link") continue
-      const url = documentUrl(requirement.link)
-      if (url && !byUrl.has(url)) byUrl.set(url, requirement)
+      if (requirement.origin !== "local") continue
+      const featureId = requirementRelations[requirement.id]?.remoteFeatureId
+      if (featureId) byFeatureId.set(featureId, requirement)
     }
-    return byUrl
-  }, [requirements])
+    return byFeatureId
+  }, [requirements, requirementRelations])
   const threadsById = useMemo(
     () => new Map(threads.map((thread) => [thread.thread_id, thread])),
     [threads]
@@ -277,7 +284,7 @@ export function RemoteRequirementList({
       new Map(
         rows.map((feature, index) => {
           const relation = remoteRelations[index]
-          const existing = requirementsByUrl.get(documentUrl(feature.reqDocUrl))
+          const existing = requirementsByFeatureId.get(feature.featureId)
           const designSession = Object.values(relation?.designSessions ?? {}).at(-1)?.htmlId
           const developmentAssociation = Object.values(relation?.developmentThreads ?? {})[0]
           const developmentThread =
@@ -291,10 +298,10 @@ export function RemoteRequirementList({
                 : developmentThread
                   ? "development"
                   : null
-          return [feature.featureId || feature.subjSrlId, { existing, target }] as const
+          return [feature.featureId, { existing, target }] as const
         })
       ),
-    [rows, remoteRelations, requirementsByUrl, developmentThreadsByRequirement, threadsById]
+    [rows, remoteRelations, requirementsByFeatureId, developmentThreadsByRequirement, threadsById]
   )
   const allStreamLoadingStates = useAllStreamLoadingStates()
   const threadStateSummaries = useThreadStateSummaries()
@@ -327,7 +334,6 @@ export function RemoteRequirementList({
     [threads, loadingThreadIds]
   )
   useEffect(() => {
-    let cancelled = false
     if (!enabled) {
       setRows([])
       setTotal(0)
@@ -338,35 +344,62 @@ export function RemoteRequirementList({
     }
     setLoading(true)
     setError("")
+    const controller = new AbortController()
     const request = import.meta.env.DEV
       ? Promise.resolve({
           total: mockRows.length,
           rows: mockRows.slice(page * pageSize, (page + 1) * pageSize)
         })
-      : (window.electron.ipcRenderer.invoke(
-          "requirements:remote-features",
-          page,
-          pageSize
-        ) as Promise<{ total: number; rows: RemoteFeature[] }>)
+      : (async (): Promise<{ total: number; rows: RemoteFeature[] }> => {
+          const baseUrl = import.meta.env.VITE_QUALITY_CONS_SERVICE_URL?.trim()
+          if (!baseUrl) throw new Error("未配置远端特性服务地址")
+          const url = new URL(
+            "services/v1/qualityconsserv/schedule/analysis/feature/info",
+            baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`
+          )
+          const response = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            credentials: "include",
+            body: JSON.stringify({
+              sysTyp: "PCC",
+              pageIndex: page,
+              pageSize,
+              versionMonthStart: versionMonth,
+              versionMonthEnd: versionMonth
+            }),
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+          })
+          if (!response.ok) throw new Error(`远端特性查询失败（${response.status}）`)
+          const data = (await response.json()) as {
+            success?: boolean
+            message?: string
+            result?: { total?: number; rows?: RemoteFeature[] }
+          }
+          if (!data.success || !data.result || !Array.isArray(data.result.rows)) {
+            throw new Error(data.message || "远端特性返回数据无效")
+          }
+          return { total: data.result.total ?? 0, rows: data.result.rows }
+        })()
     void request
       .then((result) => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         setRows(result.rows)
         setTotal(result.total)
         onTotalChange(result.total)
       })
       .catch((reason: unknown) => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         setRows([])
         setError(reason instanceof Error ? reason.message : "远端特性加载失败")
       })
       .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!controller.signal.aborted) setLoading(false)
       })
     return () => {
-      cancelled = true
+      controller.abort()
     }
-  }, [enabled, page, pageSize, retry, onTotalChange])
+  }, [enabled, page, pageSize, retry, onTotalChange, versionMonth])
   const normalizedQuery = query.trim().toLocaleLowerCase()
   const visible = rows.filter((row) => {
     if (
@@ -395,25 +428,43 @@ export function RemoteRequirementList({
     )
   })
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const currentPage = page + 1
+  const pageNumbers = Array.from(
+    new Set(
+      [1, totalPages, currentPage - 1, currentPage, currentPage + 1].filter(
+        (number) => number >= 1 && number <= totalPages
+      )
+    )
+  ).sort((a, b) => a - b)
   const openFeature = (feature: RemoteFeature): void => {
     if (busyId) return
-    onActivateFeature(feature.featureId || feature.subjSrlId)
-    const session = featureSessions.get(feature.featureId || feature.subjSrlId)
+    if (!documentUrl(feature.reqDocUrl)) {
+      setMissingDocumentFeature(feature)
+      return
+    }
+    const session = featureSessions.get(feature.featureId)
     const existing = session?.existing
     if (session?.target === "requirement" && existing) {
+      onActivateFeature(feature.featureId)
       onOpen(existing)
       return
     }
     if (session?.target === "design" || session?.target === "development") {
+      onActivateFeature(feature.featureId)
       void runAction(feature, session.target)
       return
     }
+    onActivateFeature(feature.featureId)
     setPendingFeature(feature)
   }
   const runAction = async (
     feature: RemoteFeature,
     target: "design" | "development"
   ): Promise<void> => {
+    if (!documentUrl(feature.reqDocUrl)) {
+      setMissingDocumentFeature(feature)
+      return
+    }
     setBusyId(feature.featureId)
     try {
       await onAction(feature, target)
@@ -427,6 +478,11 @@ export function RemoteRequirementList({
   const confirmCreate = async (): Promise<void> => {
     if (!pendingFeature) return
     const feature = pendingFeature
+    if (!documentUrl(feature.reqDocUrl)) {
+      setPendingFeature(null)
+      setMissingDocumentFeature(feature)
+      return
+    }
     setPendingFeature(null)
     setBusyId(feature.featureId)
     try {
@@ -449,7 +505,9 @@ export function RemoteRequirementList({
     setBusyId(pendingReset.feature.featureId)
     try {
       await onReset(pendingReset.feature, pendingReset.target)
-      toast.success(`${{ requirement: "需求", design: "设计", development: "开发" }[pendingReset.target]}已重置`)
+      toast.success(
+        `${{ requirement: "需求", design: "设计", development: "开发" }[pendingReset.target]}已重置`
+      )
       setPendingReset(null)
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : "重置失败")
@@ -461,13 +519,27 @@ export function RemoteRequirementList({
   return (
     <section className="flex min-h-0 flex-1 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-        <div className="mb-3 flex items-center gap-2.5 rounded-lg border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-foreground">
+        <div className="mb-3 flex items-center gap-2.5 overflow-x-auto rounded-lg border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-foreground">
           <Info className="size-4 shrink-0 text-primary" aria-hidden="true" />
-          <span>
+          <span className="whitespace-nowrap">
             数据来自<span className="font-semibold text-primary">需求价值回检平台</span>
             <span className="mx-2 text-border-emphasis">·</span>
             目前仅支持<span className="font-semibold text-primary">市场W+</span>系统
           </span>
+          <label htmlFor="remote-version-month" className="ml-auto shrink-0 whitespace-nowrap">
+            版本月份
+          </label>
+          <input
+            id="remote-version-month"
+            type="month"
+            value={versionMonth}
+            onChange={(event) => {
+              if (!event.target.value) return
+              setVersionMonth(event.target.value)
+              onPageChange(0)
+            }}
+            className="h-8 shrink-0 rounded-lg border border-border bg-background-elevated px-2"
+          />
         </div>
         {loading ? (
           <div className="flex justify-center py-20">
@@ -484,9 +556,10 @@ export function RemoteRequirementList({
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">
             {visible.map((feature) => {
               const url = documentUrl(feature.reqDocUrl)
-              const { existing, target: resetTarget } = featureSessions.get(
-                feature.featureId || feature.subjSrlId
-              ) ?? { existing: undefined, target: null }
+              const { existing, target: resetTarget } = featureSessions.get(feature.featureId) ?? {
+                existing: undefined,
+                target: null
+              }
               const sessionKind = resetTarget
                 ? ({ requirement: "需求", design: "设计", development: "开发" } as const)[
                     resetTarget
@@ -521,7 +594,7 @@ export function RemoteRequirementList({
                 )
               return (
                 <article
-                  key={feature.featureId || feature.subjSrlId}
+                  key={feature.featureId}
                   role="button"
                   tabIndex={0}
                   onClick={(event) => {
@@ -538,8 +611,7 @@ export function RemoteRequirementList({
                   }}
                   className={cn(
                     "flex min-h-[152px] cursor-pointer flex-col rounded-xl border border-border bg-background-elevated p-3 transition-colors hover:border-primary/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    activeFeatureId === (feature.featureId || feature.subjSrlId) &&
-                      "border-primary ring-1 ring-primary/30"
+                    activeFeatureId === feature.featureId && "border-primary ring-1 ring-primary/30"
                   )}
                 >
                   <div className="flex items-start gap-2">
@@ -590,18 +662,20 @@ export function RemoteRequirementList({
                         ? `${feature.busPerNm}/${feature.busPerId || "编号暂无"}`
                         : feature.busPerId || "暂无"}
                     </div>
-                    <div>
-                      创建时间：{[feature.crtDt, feature.crtTm].filter(Boolean).join(" ") || "暂无"}
-                    </div>
+                    <div>版本月份：{feature.versionMonth || "暂无"}</div>
                     <div className="truncate">
                       需求文档：
                       {url ? (
                         <a
                           href={url}
-                          target="_blank"
-                          rel="noreferrer"
                           className="text-primary hover:underline"
-                          onClick={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            void window.electron
+                              .openExternal(url)
+                              .catch(() => toast.error("打开需求文档失败"))
+                          }}
                         >
                           {feature.reqDocUrl}
                           <ExternalLink className="ml-1 inline size-3" />
@@ -642,7 +716,7 @@ export function RemoteRequirementList({
           <div className="py-20 text-center text-sm text-muted-foreground">暂无远端特性</div>
         )}
       </div>
-      <div className="flex shrink-0 items-center justify-end gap-2 pt-5 text-xs text-muted-foreground">
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 pt-5 text-xs text-muted-foreground">
         <span className="mr-2">共 {total} 条</span>
         <button
           type="button"
@@ -653,22 +727,28 @@ export function RemoteRequirementList({
         >
           <ChevronLeft className="size-4" />
         </button>
-        {Array.from({ length: totalPages }, (_, index) => index + 1).map((number) => (
-          <button
-            key={number}
-            type="button"
-            aria-current={number === page + 1 ? "page" : undefined}
-            disabled={loading}
-            onClick={() => onPageChange(number - 1)}
-            className={cn(
-              "size-8 rounded-lg border text-xs font-semibold",
-              number === page + 1
-                ? "border-primary/30 bg-primary/10 text-primary"
-                : "border-border bg-background-elevated text-muted-foreground"
-            )}
-          >
-            {number}
-          </button>
+        {pageNumbers.map((number, index) => (
+          <Fragment key={number}>
+            {index > 0 && number - pageNumbers[index - 1] > 1 ? (
+              <span className="flex size-8 items-center justify-center" aria-hidden="true">
+                <MoreHorizontal className="size-4" />
+              </span>
+            ) : null}
+            <button
+              type="button"
+              aria-current={number === page + 1 ? "page" : undefined}
+              disabled={loading}
+              onClick={() => onPageChange(number - 1)}
+              className={cn(
+                "size-8 rounded-lg border text-xs font-semibold",
+                number === page + 1
+                  ? "border-primary/30 bg-primary/10 text-primary"
+                  : "border-border bg-background-elevated text-muted-foreground"
+              )}
+            >
+              {number}
+            </button>
+          </Fragment>
         ))}
         <button
           type="button"
@@ -692,6 +772,24 @@ export function RemoteRequirementList({
           </SelectContent>
         </Select>
       </div>
+      <Dialog
+        open={Boolean(missingDocumentFeature)}
+        onOpenChange={(open) => {
+          if (!open) setMissingDocumentFeature(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>需求文档暂不可用</DialogTitle>
+            <DialogDescription className="leading-6">
+              该特性尚未提供需求文档链接，文档可能仍在准备中。请联系相关负责人确认，待链接就绪后再创建需求、设计或开发任务。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button onClick={() => setMissingDocumentFeature(null)}>知道了</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={Boolean(pendingFeature)}
         onOpenChange={(open) => {
@@ -807,7 +905,10 @@ export function RemoteRequirementList({
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              确认重置{pendingReset && { requirement: "需求", design: "设计", development: "开发" }[pendingReset.target]}？
+              确认重置
+              {pendingReset &&
+                { requirement: "需求", design: "设计", development: "开发" }[pendingReset.target]}
+              ？
             </DialogTitle>
             <DialogDescription className="leading-6">
               {pendingReset?.target === "requirement"
