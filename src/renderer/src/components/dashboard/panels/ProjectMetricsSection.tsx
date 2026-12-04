@@ -31,7 +31,10 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import { ProjectMetricOverview } from "./ProjectMetricOverview"
-import { PROJECT_CALENDAR_NOTE } from "../../../../../shared/project-metric-calendar"
+import {
+  isFutureProjectRange,
+  PROJECT_CALENDAR_NOTE
+} from "../../../../../shared/project-metric-calendar"
 import {
   PROJECT_METRIC_BY_KEY,
   PROJECT_METRIC_INDICATORS
@@ -875,6 +878,7 @@ export function ProjectMetricsSection({
   refreshKey: number
   dateBasis: NonNullable<ProjectMetricFilters["dateBasis"]>
 }): React.JSX.Element {
+  const emptyRange = isFutureProjectRange(range)
   const [percentile, setPercentile] = useState<ProjectMetricPercentile | null>(null)
   const [indicatorExporting, setIndicatorExporting] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -989,6 +993,7 @@ export function ProjectMetricsSection({
   )
 
   useEffect(() => {
+    if (emptyRange) return
     const requestId = ++summaryRequestId.current
     async function loadSummary(): Promise<void> {
       setSummaryLoading(true)
@@ -1009,9 +1014,10 @@ export function ProjectMetricsSection({
     return () => {
       summaryRequestId.current = requestId + 1
     }
-  }, [filters, refreshKey, retry])
+  }, [emptyRange, filters, refreshKey, retry])
 
   useEffect(() => {
+    if (emptyRange) return
     const requestId = ++projectsRequestId.current
     async function loadProjects(): Promise<void> {
       setProjectsLoading(true)
@@ -1037,7 +1043,7 @@ export function ProjectMetricsSection({
     return () => {
       projectsRequestId.current = requestId + 1
     }
-  }, [filters, listOptions, refreshKey, retry])
+  }, [emptyRange, filters, listOptions, refreshKey, retry])
 
   const totalPages = Math.max(1, Math.ceil((projects?.total ?? 0) / pageSize))
   const clearSample = (): void => {
@@ -1108,6 +1114,17 @@ export function ProjectMetricsSection({
     }
     setSortBy("deliveryDays")
     setSortOrder("desc")
+  }
+
+  if (emptyRange) {
+    return (
+      <section className="rounded-lg border border-border bg-card p-4">
+        <h2 className="text-sm font-semibold text-foreground">研发智能化应用广度与先进性</h2>
+        <p role="status" className="py-8 text-center text-xs text-muted-foreground">
+          当前范围内暂无项目数据
+        </p>
+      </section>
+    )
   }
 
   return (

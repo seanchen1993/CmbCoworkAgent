@@ -1306,8 +1306,6 @@ export function navigateRange(
       to = new Date(from)
       to.setDate(to.getDate() + 1)
       to.setMilliseconds(-1)
-      // Clamp to now
-      if (to > now) to = now
       break
     }
     case "week": {
@@ -1317,7 +1315,6 @@ export function navigateRange(
       to = new Date(from)
       to.setDate(to.getDate() + 7)
       to.setMilliseconds(-1)
-      if (to > now) to = now
       break
     }
     case "month": {
@@ -1327,13 +1324,13 @@ export function navigateRange(
       to = new Date(from)
       to.setMonth(to.getMonth() + 1)
       to.setMilliseconds(-1)
-      if (to > now) to = now
       break
     }
     default:
       return { from: currentFrom, to: now.toISOString() }
   }
 
+  if (from <= now && to > now) to = now
   return { from: from.toISOString(), to: to.toISOString() }
 }
 
