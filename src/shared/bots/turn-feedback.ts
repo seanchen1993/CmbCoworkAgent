@@ -73,7 +73,7 @@ export function isBotContinuationReceipt(result?: {
   content?: unknown
   is_error?: boolean
 }): boolean {
-  if (result?.is_error || typeof result?.content !== "string") return false
+  if (result?.is_error || typeof result?.content !== "string" || !result.content.includes(BOT_CONTINUATION_KIND)) return false
   try {
     const value = JSON.parse(result.content)
     return (

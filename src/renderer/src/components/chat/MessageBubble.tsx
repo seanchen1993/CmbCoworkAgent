@@ -1330,6 +1330,7 @@ function MessageBubbleImpl({
                 )
               }
 
+              if (showExecutionDetails && foldedToolCalls.has(toolId)) return null
               const presented =
                 presentation === "bot" &&
                 !showExecutionDetails &&

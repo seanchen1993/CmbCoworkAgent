@@ -216,11 +216,11 @@ async function main() {
           goal: "核对数据并回复结果。", contextMessageIds: []
         } }
       } else if (user.includes("LIVE_BUDGET")) {
-        const continuation = messages.slice(index + 1).some((m: any) => m.role === "tool" && text(m.content).includes('"kind":"bot-foreground-continuation"'))
+        const continuations = messages.slice(index + 1).filter((m: any) => m.role === "tool" && text(m.content).includes('"kind":"bot-foreground-continuation"')).length
         if (used.includes("bot_work_create")) throw Error("Budget continuation must not repeat acknowledgement")
         const retry = messages.slice(index + 1).some((m: any) => m.role === "user" && text(m.content).includes("[[CMB_TURN_COMPLETION_GATE_V1:"))
-        if (continuation && !retry) reply = "任务已派发。我用 finishTurn: true 结束本轮。"
-        else call = continuation ? { name: "bot_work_create", args: {
+        if (continuations >= 2 && !retry) reply = "任务已派发。我用 finishTurn: true 结束本轮。"
+        else call = continuations >= 2 ? { name: "bot_work_create", args: {
           requestKey: "budget-work", confirmation: { kind: "new", text: dataConfirmation }, title: "数据核对", goal: "核对数据，只回复结果。", contextMessageIds: []
         } } : { name: "execute", args: { command: `echo feedback_probe_${used.length}` } }
       } else if (user.includes("LIVE_DISPATCH_FAIL")) {
@@ -355,7 +355,8 @@ async function main() {
     console.log("stage: launch real App", dir)
     app = await _electron.launch({
       executablePath: binary,
-      args: [join(out, "main/index.js"), `--user-data-dir=${join(dir, "electron-profile")}`],
+      args: [...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
+        join(out, "main/index.js"), `--user-data-dir=${join(dir, "electron-profile")}`],
       cwd: root,
       env,
       timeout: 60000
@@ -667,11 +668,12 @@ async function main() {
     assert.doesNotMatch(JSON.stringify(budgetReplies), /finishTurn|Let me check|先确认服务健康/)
     assert.ok(!JSON.stringify(budgetReplies).includes("Foreground execution budget"))
     assert.ok(!JSON.stringify(budgetReplies).includes("bot-foreground-continuation"))
-    assert.equal(mainCalls("LIVE_BUDGET").length, 7)
+    assert.equal(mainCalls("LIVE_BUDGET").length, 8)
     await page.getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true }).click()
     const visible = await page.locator(".bots-conversation").innerText()
     assert.ok(!visible.includes("执行遇到问题"), "budget handoff is not a user-facing error")
     assert.ok(!visible.includes("Foreground execution budget"))
+    assert.equal(await chat.locator("[data-bot-continuation]").count(), 0)
     assert.doesNotMatch(visible, /finishTurn|Let me check|先确认服务健康/)
     await page.screenshot({ path: join(out, "artifacts/feedback-budget.png") })
     const beforeFailure = replies.length
@@ -684,13 +686,14 @@ async function main() {
       return (window as any).api.threads.getMessages(conversation.threadId)
     }, groupId)
     assert.ok(nativeMessages.some((m: any) => m.role === "tool" && m.name === "bot_work_create" && m.is_error), "genuine native tool error is preserved")
-    const budgetControl = nativeMessages.find((m: any) => m.role === "tool" && typeof m.content === "string" && m.content.includes('"kind":"bot-foreground-continuation"'))
-    assert.ok(budgetControl && !budgetControl.is_error)
-    assert.equal(JSON.parse(budgetControl.content).executed, false)
+    const budgetControls = nativeMessages.filter((m: any) => m.role === "tool" && typeof m.content === "string" && m.content.includes('"kind":"bot-foreground-continuation"'))
+    assert.equal(budgetControls.length, 2)
+    assert.ok(budgetControls.every((m: any) => !m.is_error && JSON.parse(m.content).executed === false))
     await page.getByRole("button", { name: "查看执行过程", exact: true }).click()
     await page.locator("[data-bot-continuation]").waitFor()
     await page.locator("[data-bot-continuation]").scrollIntoViewIfNeeded()
-    assert.match(await page.locator("[data-bot-continuation]").innerText(), /本次工具未执行/)
+    assert.equal(await chat.locator("[data-bot-continuation]").count(), 1)
+    assert.equal(await chat.locator("[data-bot-continuation]").innerText(), "正在安排后台处理。")
     await page.screenshot({ path: join(out, "artifacts/feedback-execution-details.png") })
     await page.getByRole("button", { name: "收起执行过程", exact: true }).click()
     await page.screenshot({ path: join(out, "artifacts/feedback-real-error.png") })
@@ -704,7 +707,7 @@ async function main() {
     assert.equal(mainCalls("LIVE_FINDING").length, 2)
     await page.locator(".bots-conversation").getByText(findingConfirmation, { exact: true }).waitFor()
     await page.screenshot({ path: join(out, "artifacts/feedback-findings.png") })
-    console.log("PASS: unified App/IM acknowledgement; 4 executed probes, 1 nonexecuted continuation; accepted receipt skips post-dispatch model; real failure and new findings stay visible")
+    console.log("PASS: unified App/IM acknowledgement; 4 executed probes and 2 continuation receipts shown as a single handoff note; real failure and new findings stay visible")
     dmBinding = { ...binding, id: "local-owner-dm-binding", kind: "dm", conversationKey: "local-private", peerLabel: "本人" }
     await app.evaluate(async (_, id) => (globalThis as any).__handoffApp.service.list(id), bots.service.id)
     await page.getByRole("button", { name: "前往私人主对话", exact: true }).click()

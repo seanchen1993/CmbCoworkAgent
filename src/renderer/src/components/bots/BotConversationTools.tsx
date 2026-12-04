@@ -511,7 +511,7 @@ export function BotConversationTools({
       if (isBotContinuationReceipt(result))
         return showExecutionDetails ? (
           <div className="bot-profile-event" role="note" data-bot-continuation>
-            已转入后台续办流程；本次工具未执行。
+            正在安排后台处理。
           </div>
         ) : null
       const browserHelpHistory = !showExecutionDetails ? botBrowserHelpHistory(tool, result) : null

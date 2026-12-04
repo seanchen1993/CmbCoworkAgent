@@ -4020,7 +4020,7 @@ export function ChatContainer({
 
   const { hiddenMessages: foldedMessageIds, foldedTools } = useMemo(
     () =>
-      surface === "bot" && !showExecutionDetails
+      surface === "bot"
         ? projectBotExecution(
             replayAliases.size ? displayMessages.filter((message) => !replayAliases.has(message.id)) : displayMessages,
             isLoading,
@@ -4028,7 +4028,7 @@ export function ChatContainer({
             inlineQuestionCallId,
             toolCallDisplayStates,
             desktopWorkId,
-            { results: toolResults, approvalKeys: pendingApprovalToolCallKeys }
+            { results: toolResults, approvalKeys: pendingApprovalToolCallKeys, showExecutionDetails }
           )
         : { hiddenMessages: new Set<string>(), foldedTools: new Set<string>() },
     [
