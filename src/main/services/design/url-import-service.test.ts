@@ -8,6 +8,7 @@ import type { DesignImportProgress, DesignImportRequest } from "../../../shared/
 
 const directories: string[] = []
 afterEach(async () => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   for (const directory of directories.splice(0))
     await fs.rm(directory, { recursive: true, force: true })
@@ -51,6 +52,97 @@ async function fixture(restrictedReason?: string) {
 }
 
 describe("design URL import lifecycle", () => {
+  it("forwards the remaining optional budget and coalesces live counts before validation", async () => {
+    const { service, request, dependencies } = await fixture()
+    vi.useFakeTimers()
+    const page = await dependencies.capture()
+    const start = Date.now()
+    dependencies.capture.mockImplementationOnce(async () => {
+      vi.setSystemTime(start + 12_000)
+      return page
+    })
+    let started!: (input: CaptureAssetOptions) => void
+    const localizing = new Promise<CaptureAssetOptions>((resolve) => {
+      started = resolve
+    })
+    let finish!: () => void
+    dependencies.localize.mockImplementation(async (input) => {
+      await new Promise<void>((resolve) => {
+        finish = resolve
+        started(input)
+      })
+      return { html: input.html, warnings: [], resources: [] }
+    })
+    const events: DesignImportProgress[] = []
+    const running = service.run(1, request, (event) => events.push(event))
+    const input = await localizing
+    const messages = () =>
+      events.filter(({ stage }) => stage === "saving_assets").map(({ message }) => message)
+    expect(input.optionalBudgetMs).toBe(28_000)
+    expect(input.preferSessionCache).toBe(false)
+    input.onProgress!({ completed: 0, total: 2 })
+    input.onProgress!({ completed: 1, total: 3 })
+    input.onProgress!({ completed: 2, total: 3 })
+    await vi.advanceTimersByTimeAsync(249)
+    expect(messages()).toEqual(["保存样式、图片和字体资源", "正在保存页面资源（0/2）"])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(messages().at(-1)).toBe("正在保存页面资源（2/3）")
+    input.onProgress!({ completed: 3, total: 3 })
+    finish()
+    expect((await running).status).toBe("completed")
+    expect(events.slice(-3).map(({ stage, message }) => [stage, message])).toEqual([
+      ["saving_assets", "正在保存页面资源（3/3）"],
+      ["validating", "验证页面快照和本地资源"],
+      ["completed", "页面和资源已还原"]
+    ])
+    await service.finish(1, request.requestId, false)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(["failed", "cancelled"])(
+    "clears pending asset counts when the job is %s",
+    async (status) => {
+      const { service, request, dependencies } = await fixture()
+      vi.useFakeTimers()
+      const page = await dependencies.capture()
+      const start = Date.now()
+      dependencies.capture.mockImplementationOnce(async () => {
+        vi.setSystemTime(start + 45_000)
+        return page
+      })
+      let started!: (input: CaptureAssetOptions) => void
+      const localizing = new Promise<CaptureAssetOptions>((resolve) => {
+        started = resolve
+      })
+      let fail!: (reason: Error) => void
+      dependencies.localize.mockImplementation(
+        (input) =>
+          new Promise((_, reject) => {
+            fail = reject
+            input.signal.addEventListener("abort", () => reject(input.signal.reason), {
+              once: true
+            })
+            started(input)
+          })
+      )
+      const events: DesignImportProgress[] = []
+      const running = service.run(1, request, (event) => events.push(event))
+      const input = await localizing
+      expect(input.optionalBudgetMs).toBe(0)
+      input.onProgress!({ completed: 0, total: 2 })
+      input.onProgress!({ completed: 1, total: 2 })
+      if (status === "cancelled") expect(service.cancel(1, request.requestId)).toBe(true)
+      else fail(new Error("localization failed"))
+      expect((await running).status).toBe(status)
+      expect(vi.getTimerCount()).toBe(0)
+      input.onProgress!({ completed: 2, total: 2 })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(events.at(-1)?.stage).toBe(status)
+      expect(events.map(({ message }) => message)).not.toContain("正在保存页面资源（1/2）")
+      expect(dependencies.validate).not.toHaveBeenCalled()
+    }
+  )
+
   it.skipIf(process.platform === "win32")(
     "preserves a selected workspace alias while rejecting an escaped artifact directory",
     async () => {
@@ -204,14 +296,51 @@ describe("design URL import lifecycle", () => {
 
   it("removes the installed package when validation fails and never publishes it", async () => {
     const { service, request, dependencies } = await fixture()
-    dependencies.validate.mockRejectedValue(new Error("snapshot validation failed"))
+    dependencies.validate.mockRejectedValue(
+      new Error(
+        "快照预览验证失败，正文、图片或资源不完整（远程资源 image https://user:pass@site.test/image?token=secret#key）"
+      )
+    )
     const progress: DesignImportProgress[] = []
     const result = await service.run(1, request, (event) => progress.push(event))
     expect(result.status).toBe("failed")
-    expect(result.error).toBe("snapshot validation failed")
+    expect(result.error).toBe(
+      "快照预览验证失败，正文、图片或资源不完整（远程资源 image https://site.test/image）"
+    )
+    expect(progress.at(-1)?.message).toBe(result.error)
     expect(progress.some((event) => event.stage === "completed")).toBe(false)
     expect(await service.finish(1, request.requestId, true)).toBe(false)
     expect(await fs.readdir(path.join(request.workspacePath, ".cmb-design"))).toEqual([])
+  })
+
+  it("reports the active stage when the overall deadline expires and removes the capture", async () => {
+    const { service, request, dependencies, dispose } = await fixture()
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    let validating!: () => void
+    const started = new Promise<void>((resolve) => {
+      validating = resolve
+    })
+    dependencies.validate.mockImplementation(
+      (_file, signal) =>
+        new Promise<void>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+          validating()
+        })
+    )
+    const progress = vi.fn()
+    const running = service.run(1, request, progress)
+    await started
+    await vi.advanceTimersByTimeAsync(60_000)
+    const result = await running
+    expect(result.status).toBe("failed")
+    expect(result.error).toContain("页面还原超过 60 秒（验证快照）")
+    expect(progress).toHaveBeenLastCalledWith({
+      requestId: request.requestId,
+      stage: "failed",
+      message: result.error
+    })
+    expect(await fs.readdir(path.join(request.workspacePath, ".cmb-design"))).toEqual([])
+    expect(dispose).toHaveBeenCalledOnce()
   })
 
   it("preserves the validation failure and releases the job if cleanup is also blocked", async () => {

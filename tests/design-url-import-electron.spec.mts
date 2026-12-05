@@ -7,7 +7,19 @@ import { createServer, type Server } from "node:http"
 import { once } from "node:events"
 import { build } from "esbuild"
 import { _electron as electron, type ElectronApplication } from "playwright"
-import type { DesignImportRequest, DesignImportResult } from "../src/shared/design-url-import"
+import type {
+  DesignImportProgress,
+  DesignImportRequest,
+  DesignImportResult
+} from "../src/shared/design-url-import"
+
+type CaptureTestGlobal = typeof globalThis & {
+  captureTest: {
+    current: import("electron").BrowserWindow
+    validate: (file: string, signal: AbortSignal) => Promise<void>
+    progress: Array<DesignImportProgress & { time: number }>
+  }
+}
 
 const root = process.cwd()
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "design-url-electron-"))
@@ -17,14 +29,50 @@ const bundleDirectory = await fs.mkdtemp(
   path.join(root, "node_modules/.cache/design-url-electron-")
 )
 let businessRequests = 0
+let blockedProbeRequests = 0
+const cacheRequests = new Map<string, number>()
+let recoverCached404 = false
 let application: ElectronApplication | undefined
 const listen = async (server: Server) => {
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`
 }
+function serveCacheAsset(
+  pathname: string,
+  request: import("node:http").IncomingMessage,
+  response: import("node:http").ServerResponse
+): boolean {
+  if (!pathname.startsWith("/capture-cache/") || !pathname.endsWith(".svg")) return false
+  cacheRequests.set(pathname, (cacheRequests.get(pathname) ?? 0) + 1)
+  if (pathname.includes("/slow-")) {
+    response.setHeader("cache-control", "no-store")
+    return true
+  }
+  if (pathname.endsWith("/private.svg")) {
+    response.setHeader("cache-control", "no-store")
+    const hasCookie = request.headers.cookie?.includes("asset_auth=cache-probe")
+    const hasSignedQuery = request.url?.endsWith("?signature=private-cache-probe")
+    if (!hasCookie || !hasSignedQuery) {
+      response.writeHead(403).end()
+      return true
+    }
+  } else {
+    const seconds = pathname.endsWith("/recovered.svg") ? 600 : 0
+    response.setHeader("cache-control", `max-age=${seconds}`)
+    response.setHeader("etag", `"${pathname}-${recoverCached404 ? "updated" : "initial"}"`)
+  }
+  if (pathname.endsWith("/recovered.svg") && !recoverCached404) {
+    response.writeHead(404).end("missing")
+    return true
+  }
+  response.setHeader("content-type", "image/svg+xml")
+  response.end('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>')
+  return true
+}
 const assets = createServer(async (request, response) => {
   const url = request.url || ""
+  if (serveCacheAsset(new URL(url, "http://assets.test").pathname, request, response)) return
   if (url === "/interactive") {
     response.setHeader("content-type", "text/html; charset=utf-8")
     response.end(`<html><body><input id="frame-combo" type="text" value="Dropdown"><div id="frame-menu" hidden>Frame options</div>
@@ -62,14 +110,86 @@ const assets = createServer(async (request, response) => {
     response.end("missing")
   }
 })
-const assetsOrigin = await listen(assets)
+let assetsOrigin: string
+let origin: string
 const website = createServer((request, response) => {
   const pathname = new URL(request.url || "/", "http://site.test").pathname
+  if (serveCacheAsset(pathname, request, response)) return
   response.setHeader("content-type", "text/html; charset=utf-8")
+  if (pathname === "/capture-cache/page") {
+    response.setHeader("set-cookie", "asset_auth=cache-probe; HttpOnly; Path=/; SameSite=Lax")
+    response.end(`<!doctype html><p>Cache probe</p>
+      <img src="/capture-cache/renderer-same.svg">
+      <img src="${assetsOrigin}/capture-cache/renderer-cross.svg">
+      <template>
+        <img src="/capture-cache/session-control.svg">
+        <img src="/capture-cache/cold.svg">
+        <img src="/capture-cache/recovered.svg">
+        <img src="/capture-cache/private.svg?signature=private-cache-probe">
+      </template>`)
+    return
+  }
+  if (pathname === "/capture-cache/soft-budget") {
+    response.end(`<!doctype html><p>Optional cutoff</p>
+      <style>.unused{background-image:url(/capture-cache/slow-background.svg)}</style>
+      <img width="8" height="8" style="margin-top:10000px" loading="lazy" src="/capture-cache/slow-image.svg">`)
+    return
+  }
+  if (pathname === "/capture-normalization") {
+    response.end(`<!doctype html><html><head>
+      <link rel="Stylesheet" href="/capture-style/theme.css"></head><body style="margin:0">
+      <main id="fixed" style="position:fixed;inset:0">FIXED_CONTENT
+        <canvas id="empty-canvas" width="0" height="0"></canvas>
+        <img id="empty-src" src=""><img id="fragment-src" src="#local">
+        <div id="shadow-host"></div>
+      </main>
+      <script>
+        document.getElementById('shadow-host').attachShadow({mode:'open'}).innerHTML=
+          '<img id="shadow-lazy" loading="lazy" style="position:absolute;top:4000px" width="8" height="8" src="/capture-style/tile.svg">';
+      </script></body></html>`)
+    return
+  }
+  if (pathname === "/capture-style/theme.css") {
+    response.setHeader("content-type", "text/css")
+    response.end('#fixed{background-image:image-set("tile.svg" type("image/svg+xml") 1x)}')
+    return
+  }
+  if (pathname === "/capture-style/tile.svg" || pathname === "/blocked-probe.svg") {
+    if (pathname === "/blocked-probe.svg") blockedProbeRequests++
+    response.setHeader("content-type", "image/svg+xml")
+    response.end(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>'
+    )
+    return
+  }
   if (pathname === "/interactive") {
     response.end(`<html><body><button id="toggle" aria-expanded="false">Dropdown</button><div id="menu" hidden>Options</div><iframe id="interactive-frame" src="${assetsOrigin}/interactive"></iframe><script>
       document.getElementById('toggle').onclick=()=>{const menu=document.getElementById('menu');menu.hidden=!menu.hidden;document.getElementById('toggle').setAttribute('aria-expanded',String(!menu.hidden))};
       </script></body></html>`)
+    return
+  }
+  if (pathname === "/live") {
+    response.end(`<main>LIVE_CONTENT</main><script>
+      let tick = 0;
+      setInterval(() => document.body.dataset.tick = String(++tick), 50);
+    </script>`)
+    return
+  }
+  if (pathname === "/parallel-frames") {
+    response.end(`<iframe src="/same"></iframe><iframe src="/same"></iframe><iframe src="/same"></iframe>
+      <script>
+        const pending = [];
+        let ready = false;
+        addEventListener('message', event => {
+          if (ready || event.data?.kind !== 'identify') return;
+          event.stopImmediatePropagation();
+          pending.push(event);
+          if (pending.length !== 3) return;
+          ready = true;
+          for (const message of pending)
+            dispatchEvent(new MessageEvent('message', {data: message.data, source: message.source}));
+        }, true);
+      </script>`)
     return
   }
   if (pathname === "/frames") {
@@ -135,9 +255,9 @@ const website = createServer((request, response) => {
       },100);
     </script></body></html>`)
 })
-const origin = await listen(website)
-
 try {
+  assetsOrigin = await listen(assets)
+  origin = await listen(website)
   const main = path.join(bundleDirectory, "main.cjs")
   await build({
     stdin: {
@@ -145,6 +265,8 @@ try {
       contents: `
     import { app, BrowserWindow, session } from 'electron';
     import { DesignUrlImportService, validateCapturedArtifact } from './src/main/services/design/url-import-service';
+    import { captureDesignPage } from './src/main/services/design/page-capture';
+    import { localizeCaptureAssets } from './src/main/services/design/capture-assets';
     import { controlDesignFrameInteractionRecording } from './src/main/services/design/interaction-recording';
     import { getBuiltinBrowserSession } from './src/main/browser/core/browser-profile-session';
     import { setGlobalBrowserService } from './src/main/browser/core/browser-service-registry';
@@ -153,7 +275,14 @@ try {
       const current = new BrowserWindow({show:false,webPreferences:{session:getBuiltinBrowserSession(),backgroundThrottling:false,contextIsolation:true,nodeIntegration:false,sandbox:true}});
       current.loadURL('about:blank');
       setGlobalBrowserService({getWebContents:()=>current.webContents});
-      globalThis.captureTest={service:new DesignUrlImportService(),validate:validateCapturedArtifact,record:controlDesignFrameInteractionRecording,current,profile:getBuiltinBrowserSession(),defaultSession:session.defaultSession,progress:[]};
+      const profile = getBuiltinBrowserSession();
+      const shortBudget = new DesignUrlImportService({
+        capture: captureDesignPage,
+        localize: (options) => localizeCaptureAssets({ ...options, optionalBudgetMs: 100 }),
+        validate: validateCapturedArtifact,
+        fetch: (url, init) => profile.fetch(url, init)
+      });
+      globalThis.captureTest={service:new DesignUrlImportService(),shortBudget,validate:validateCapturedArtifact,record:controlDesignFrameInteractionRecording,current,profile,defaultSession:session.defaultSession,progress:[]};
     });
   `
     },
@@ -184,51 +313,220 @@ try {
   await application.evaluate(async () => {
     while (!(globalThis as any).captureTest) await new Promise((resolve) => setTimeout(resolve, 10))
   })
-  const run = async (name: string, extra: Partial<DesignImportRequest> = {}) =>
+  const run = async (
+    name: string,
+    extra: Partial<DesignImportRequest> = {},
+    service: "service" | "shortBudget" = "service"
+  ) =>
     application!.evaluate(
-      async (_electron, request) => {
+      async (_electron, { request, service }) => {
         const test = (globalThis as any).captureTest
-        return test.service.run(11, request, (event: unknown) => test.progress.push(event))
+        return test[service].run(11, request, (event: object) =>
+          test.progress.push({ ...event, time: Date.now() })
+        )
       },
       {
-        requestId: name,
-        source: "url",
-        url: `${origin}/private?secret=not-in-manifest`,
-        workspacePath: temporary,
-        ...extra
+        service,
+        request: {
+          requestId: name,
+          source: "url",
+          url: `${origin}/private?secret=not-in-manifest`,
+          workspacePath: temporary,
+          ...extra
+        }
       }
     ) as Promise<DesignImportResult>
-  const finish = (requestId: string, keep = true) =>
+  const finish = (requestId: string, keep = true, service: "service" | "shortBudget" = "service") =>
     application!.evaluate(
       async (_electron, data) =>
-        (globalThis as any).captureTest.service.finish(11, data.requestId, data.keep),
-      { requestId, keep }
+        (globalThis as any).captureTest[data.service].finish(11, data.requestId, data.keep),
+      { requestId, keep, service }
     )
+
+  const cacheAsset = (name: string) => `${origin}/capture-cache/${name}.svg`
+  const requestsFor = (name: string) => cacheRequests.get(`/capture-cache/${name}.svg`) ?? 0
+  const cacheStatus = (url: string, cache: RequestCache) =>
+    application!.evaluate(async (_electron, { url, cache }) => {
+      const test = (globalThis as any).captureTest
+      const response = await test.profile.fetch(url, { cache, credentials: "include" })
+      await response.arrayBuffer()
+      return response.status
+    }, { url, cache })
+
+  await application.evaluate(async (_electron, url) => {
+    await (globalThis as CaptureTestGlobal).captureTest.current.loadURL(url)
+  }, `${origin}/capture-cache/page`)
+  assert.equal(requestsFor("renderer-same"), 1)
+  assert.equal(requestsFor("renderer-cross"), 1)
+  assert.equal(requestsFor("cold"), 0)
+  assert.equal(await cacheStatus(cacheAsset("session-control"), "default"), 200)
+  assert.equal(await cacheStatus(cacheAsset("recovered"), "default"), 404)
+  recoverCached404 = true
+  assert.equal(await cacheStatus(cacheAsset("recovered"), "force-cache"), 404)
+  assert.equal(requestsFor("recovered"), 1)
+
+  const cached = await run("asset-cache", { source: "current-browser" })
+  assert.equal(cached.status, "completed", JSON.stringify(cached))
+  assert.ok(!cached.warnings.some(({ code }) => code === "resource_missing"))
+  const cachedManifest = await fs.readFile(
+    path.join(path.dirname(cached.artifactPath!), "capture-manifest.json"), "utf8"
+  )
+  assert.doesNotMatch(cachedManifest + cached.html, /private-cache-probe|asset_auth|cache-probe/)
+  assert.deepEqual(
+    JSON.parse(cachedManifest).resources.map(({ source }: { source: string }) => source).sort(),
+    [
+      `${assetsOrigin}/capture-cache/renderer-cross.svg`,
+      ...["renderer-same", "session-control", "cold", "recovered", "private"].map(cacheAsset)
+    ].sort()
+  )
+  assert.equal(requestsFor("session-control"), 1, "Session-warmed stale asset should be reused")
+  assert.equal(requestsFor("cold"), 1)
+  assert.equal(requestsFor("recovered"), 2, "reload should recover the cached 404")
+  assert.equal(requestsFor("private"), 1, "Asset request should use HttpOnly credentials")
+  const rendererCacheRequests = {
+    sameOrigin: requestsFor("renderer-same") - 1,
+    crossOrigin: requestsFor("renderer-cross") - 1
+  }
+  for (const count of Object.values(rendererCacheRequests)) assert.ok(count === 0 || count === 1)
+  console.log("PASS asset cache, cached 404 recovery and authenticated fallback", {
+    rendererCacheRequests, sessionWarmedRequests: requestsFor("session-control") - 1
+  })
+  await finish("asset-cache", false)
+
+  const degraded = await run(
+    "asset-soft-budget", { url: `${origin}/capture-cache/soft-budget` }, "shortBudget"
+  )
+  assert.equal(degraded.status, "completed", JSON.stringify(degraded))
+  assert.equal(degraded.warnings.filter(({ code }) => code === "resource_soft_budget").length, 1)
+  assert.match(degraded.html!, /src="data:image\/svg\+xml/)
+  assert.match(degraded.html!, /url\(data:,\)/)
+  assert.doesNotMatch(degraded.html!, /\/capture-cache\/slow-/)
+  const placeholder = await application.evaluate(async ({ BrowserWindow }, filePath) => {
+    const preview = new BrowserWindow({ show: false, webPreferences: { sandbox: true } })
+    try {
+      await preview.loadFile(filePath)
+      return await preview.webContents.executeJavaScript(
+        'Array.from(document.images, (img) => [img.complete, img.naturalWidth, img.naturalHeight])'
+      )
+    } finally {
+      preview.destroy()
+    }
+  }, degraded.artifactPath!)
+  assert.deepEqual(placeholder, [[true, 1, 1]])
+  console.log("PASS real validator accepts the soft-budget image and CSS placeholders")
+  await finish("asset-soft-budget", false, "shortBudget")
 
   const validationDirectory = path.join(temporary, "validation")
   await fs.mkdir(validationDirectory)
   await fs.writeFile(path.join(validationDirectory, "empty.html"), "<html><body></body></html>")
-  await fs.writeFile(path.join(validationDirectory, "valid.html"), "<html><body>FRAME_CONTENT</body></html>")
-  await fs.writeFile(path.join(validationDirectory, "broken.html"), '<html><body><img src="missing.png"></body></html>')
+  await fs.writeFile(
+    path.join(validationDirectory, "valid.html"),
+    "<html><body>FRAME_CONTENT</body></html>"
+  )
+  await fs.writeFile(
+    path.join(validationDirectory, "broken.html"),
+    '<html><body><img src="missing.png"></body></html>'
+  )
+  const validateFile = (file: string): Promise<void> =>
+    application!.evaluate(
+      async (_electron, target) =>
+        (globalThis as CaptureTestGlobal).captureTest.validate(
+          target,
+          new AbortController().signal
+        ),
+      file
+    )
   for (const [name, parentStyle, frameStyle, source, valid] of [
     ["hidden", "", "visibility:hidden", "empty.html", true],
     ["inherited-hidden", "visibility:hidden", "", "empty.html", true],
     ["collapsed", "", "visibility:collapse", "empty.html", true],
     ["display-none", "", "display:none", "empty.html", true],
+    ["zero-width", "", "width:0", "empty.html", true],
+    ["zero-height", "", "height:0", "empty.html", true],
+    ["transparent", "", "opacity:0", "empty.html", true],
+    ["ancestor-transparent", "opacity:0", "opacity:1", "empty.html", true],
     ["visible-empty", "", "", "empty.html", false],
     ["visible-override", "visibility:hidden", "visibility:visible", "empty.html", false],
     ["visible-content", "", "", "valid.html", true],
-    ["visible-broken-image", "", "", "broken.html", false]
+    ["visible-broken-image", "", "", "broken.html", false],
+    ["below-fold-broken-image", "margin-top:3000px", "", "broken.html", false]
   ] as const) {
     const filePath = path.join(validationDirectory, `${name}.html`)
     await fs.writeFile(filePath, `<html><body><p>MAIN_CONTENT</p><div style="${parentStyle}"><iframe
       width="1" height="1" style="${frameStyle}" data-design-capture-frame="f_1" src="${source}"></iframe></div></body></html>`)
-    const validate = () => application!.evaluate(async (_electron, file) =>
-      (globalThis as any).captureTest.validate(file, new AbortController().signal), filePath)
-    if (valid) await validate()
-    else await assert.rejects(validate, /快照预览验证失败/)
+    if (valid) await validateFile(filePath)
+    else
+      await assert.rejects(
+        validateFile(filePath),
+        source === "broken.html"
+          ? /快照预览验证失败.*f_1.*第 1 张图片未能解码/
+          : /快照预览验证失败.*f_1.*缺少可见内容/
+      )
   }
+  await assert.rejects(
+    validateFile(path.join(validationDirectory, "missing-private-file.html")),
+    (error: Error) => {
+      assert.match(error.message, /快照预览验证失败.*页面加载/)
+      assert.doesNotMatch(error.message, /missing-private-file/)
+      return true
+    }
+  )
+  const remoteFile = path.join(validationDirectory, "remote.html")
+  await fs.writeFile(
+    remoteFile,
+    `<p>REMOTE_PROBE</p><img src="${origin}/blocked-probe.svg?token=private-token#fragment">`
+  )
+  await assert.rejects(validateFile(remoteFile), (error: Error) => {
+    assert.match(error.message, /快照预览验证失败.*远程资源 image .*\/blocked-probe\.svg/)
+    assert.doesNotMatch(error.message, /private-token|#fragment/)
+    return true
+  })
+  assert.equal(blockedProbeRequests, 0)
   console.log("PASS hidden helper frames do not fail validation; visible frames still require complete content")
+
+  const normalized = await run("normalized", { url: origin + "/capture-normalization" })
+  assert.equal(normalized.success, true, JSON.stringify(normalized))
+  assert.ok(normalized.warnings.some(({ code }) => code === "canvas_unreadable"))
+  assert.ok(!normalized.warnings.some(({ code }) => code === "resource_missing"))
+  assert.doesNotMatch(normalized.html!, /data-design-capture-sheet-base|loading="lazy"/)
+  const normalizedPreview = await application.evaluate(async ({ BrowserWindow }, filePath) => {
+    const preview = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true
+      }
+    })
+    try {
+      await preview.loadFile(filePath)
+      return await preview.webContents.executeJavaScript(`({
+        height: document.body.getBoundingClientRect().height,
+        fixed: document.getElementById('fixed').innerText.trim(),
+        canvas: document.getElementById('empty-canvas').tagName,
+        image: document.getElementById('shadow-lazy').naturalWidth,
+        empty: document.getElementById('empty-src').hasAttribute('src'),
+        fragment: document.getElementById('fragment-src').hasAttribute('src'),
+        background: getComputedStyle(document.getElementById('fixed')).backgroundImage
+      })`)
+    } finally {
+      preview.destroy()
+    }
+  }, normalized.artifactPath!)
+  const { background, ...markup } = normalizedPreview
+  assert.deepEqual(markup, {
+    height: 0,
+    fixed: "FIXED_CONTENT",
+    canvas: "CANVAS",
+    image: 8,
+    empty: false,
+    fragment: false
+  })
+  assert.match(background, /image-set.*\/assets\/[a-f0-9]+\.svg/)
+  await finish("normalized", false)
+  console.log(
+    "PASS fixed-root capture, empty canvas, lazy Shadow DOM image and inlined image-set CSS"
+  )
 
   const login = await run("login-required")
   assert.equal(login.status, "needs_user_action")
@@ -298,6 +596,25 @@ try {
   console.log("PASS current-page capture preserves tab storage, input state and open dialog/popover state")
 
   await application.evaluate(async (_electron, url) => {
+    await (globalThis as CaptureTestGlobal).captureTest.current.webContents.loadURL(url)
+  }, origin + "/live")
+  const live = await run("live-current-page", { source: "current-browser" })
+  assert.equal(live.success, true, JSON.stringify(live))
+  assert.ok(live.warnings.some(({ code }) => code === "render_unsettled"))
+  const settleTime = await application.evaluate(() => {
+    const events = (globalThis as CaptureTestGlobal).captureTest.progress.filter(
+      (event) => event.requestId === "live-current-page"
+    )
+    return (
+      events.find((event) => event.stage === "extracting")!.time -
+      events.find((event) => event.stage === "waiting_render")!.time
+    )
+  })
+  assert.ok(settleTime < 6_000, `Current page took ${settleTime}ms to begin extracting`)
+  await finish("live-current-page", false)
+  console.log("PASS live current-page capture uses the shorter settling window")
+
+  await application.evaluate(async (_electron, url) => {
     const test = (globalThis as any).captureTest
     await test.current.loadURL(url)
     await test.record(test.current.webContents, "start")
@@ -352,6 +669,16 @@ try {
   assert.doesNotMatch(allFrameHtml, /createObjectURL|src="https?:/)
   await finish("frame-tree")
   console.log("PASS same URL instances, cross-origin, srcdoc, nested frame capture and per-frame blobs")
+
+  const parallel = await run("parallel-frames", { url: origin + "/parallel-frames" })
+  assert.equal(parallel.success, true, JSON.stringify(parallel))
+  assert.ok(!parallel.warnings.some(({ code }) => code === "frame_unavailable"))
+  assert.equal(
+    (await fs.readdir(path.join(path.dirname(parallel.artifactPath!), "frames"))).length,
+    3
+  )
+  await finish("parallel-frames", false)
+  console.log("PASS child frame handshakes run concurrently after bridge installation")
 
   const pending = run("cancel-test", { url: origin + "/slow" })
   await new Promise((resolve) => setTimeout(resolve, 250))

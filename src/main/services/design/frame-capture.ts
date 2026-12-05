@@ -121,14 +121,20 @@ export async function captureFrameTree(
   const urls = new Map<WebFrameMain, string>()
   const snapshots = new Map<WebFrameMain, CapturedPageSnapshot>()
   const errors = new Map<string, string>()
-  const execute = async <T>(frame: WebFrameMain, code: string): Promise<T> => {
+  const execute = async <T>(
+    frame: WebFrameMain,
+    code: string,
+    options?: { timeout: number; timeoutMessage: string }
+  ): Promise<T> => {
     signal.throwIfAborted()
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)])
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(options?.timeout ?? 8_000)])
+    const evaluation = frame.executeJavaScript(code)
     return new Promise<T>((resolve, reject) => {
-      const abort = () => reject(deadline.reason)
+      const abort = () =>
+        reject(signal.aborted || !options ? deadline.reason : new Error(options.timeoutMessage))
       deadline.addEventListener("abort", abort, { once: true })
-      frame
-        .executeJavaScript(code)
+      if (deadline.aborted) abort()
+      evaluation
         .then((value) => resolve(value as T), reject)
         .finally(() => deadline.removeEventListener("abort", abort))
     })
@@ -139,26 +145,37 @@ export async function captureFrameTree(
         void frame.executeJavaScript(`window[${JSON.stringify(key)}]?.cleanup()`).catch(() => {})
   }
   try {
-    // Register all parent listeners first. At most two extraction tasks run at once.
-    for (const frame of selected) {
-      try {
-        await execute(frame, `(${installFrameCaptureBridge.toString()})(${JSON.stringify(key)})`)
-      } catch (error) {
-        if (frame === main) throw error
-        errors.set(ids.get(frame)!, String(error))
-      }
-    }
-    for (const frame of selected.slice(1)) {
-      try {
-        if (errors.has(ids.get(frame)!)) continue
-        await execute(
-          frame,
-          `(${identifyCaptureFrame.toString()})(${JSON.stringify(key)},${JSON.stringify(ids.get(frame))})`
-        )
-      } catch (error) {
-        errors.set(ids.get(frame)!, error instanceof Error ? error.message : "页面已关闭")
-      }
-    }
+    // Register all parent listeners before any child sends its handshake.
+    const children = selected.slice(1)
+    const bridge = `(${installFrameCaptureBridge.toString()})(${JSON.stringify(key)})`
+    await execute(main, bridge)
+    await Promise.all(
+      children.map(async (frame) => {
+        try {
+          await execute(frame, bridge)
+        } catch (error) {
+          signal.throwIfAborted()
+          errors.set(ids.get(frame)!, String(error))
+        }
+      })
+    )
+    await Promise.all(
+      children.map(async (frame) => {
+        const id = ids.get(frame)!
+        if (errors.has(id)) return
+        try {
+          const parentId = frame.parent && ids.get(frame.parent)
+          if (!parentId || errors.has(parentId)) throw new Error("上层嵌入页面不可读取")
+          await execute(
+            frame,
+            `(${identifyCaptureFrame.toString()})(${JSON.stringify(key)},${JSON.stringify(id)})`
+          )
+        } catch (error) {
+          signal.throwIfAborted()
+          errors.set(id, error instanceof Error ? error.message : "页面已关闭")
+        }
+      })
+    )
     let next = 0
     let totalBytes = 0
     let totalNodes = 0
@@ -196,7 +213,8 @@ export async function captureFrameTree(
     next = 1
     const mainSnapshot = await execute<CapturedPageSnapshot>(
       main,
-      `(${extractDesignPageSnapshot.toString()})(${JSON.stringify({ bridgeKey: key, allowedFrameIds: [...ids.values()] })})`
+      `(${extractDesignPageSnapshot.toString()})(${JSON.stringify({ bridgeKey: key, allowedFrameIds: [...ids.values()] })})`,
+      { timeout: 15_000, timeoutMessage: "提取主页面超时（15 秒）" }
     )
     snapshots.set(main, mainSnapshot)
     urls.set(main, main.url)

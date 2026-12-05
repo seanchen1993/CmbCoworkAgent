@@ -20,7 +20,7 @@ export function abortableCapture<T>(promise: Promise<T>, signal: AbortSignal): P
 }
 
 /** A bounded settling probe; long-polling and animations never block forever. */
-export async function waitForDesignPage(): Promise<boolean> {
+export async function waitForDesignPage(captureCurrentState = false): Promise<boolean> {
   const start = Date.now()
   let changed = Date.now()
   const observer = new MutationObserver(() => {
@@ -48,8 +48,9 @@ export async function waitForDesignPage(): Promise<boolean> {
           return rect.bottom > 0 && rect.top < innerHeight
         })
         .every((image) => image.complete)
-      if (meaningful && (imagesReady || Date.now() - start > 4000) && Date.now() - changed >= 800)
-        return true
+      const elapsed = Date.now() - start
+      if (meaningful && (imagesReady || elapsed > 4000) && Date.now() - changed >= 800) return true
+      if (captureCurrentState && meaningful && elapsed >= 2_000) return false
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
     return false
@@ -150,7 +151,11 @@ export async function captureDesignPage(
       )
     }
     progress("waiting_render", "等待页面内容、字体和图片渲染")
-    const settled = await execute<boolean>(`(${waitForDesignPage.toString()})()`)
+    const captureCurrentState =
+      request.source === "current-browser" && !options?.includeDesignStyles
+    const settled = await execute<boolean>(
+      `(${waitForDesignPage.toString()})(${captureCurrentState})`
+    )
     locked = true
     const url = contents.getURL()
     progress("extracting", "提取页面内容和样式")
