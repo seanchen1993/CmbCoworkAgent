@@ -191,7 +191,7 @@ import {
   getHookLoggingConfig
 } from "../storage"
 import { getDefaultModelConfig, getModelConfigByRef } from "../models/registry"
-import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback } from "../routing"
+import { resolveModel, rememberRoutingDecision, rememberRoutingFeedback, type RoutingResult } from "../routing"
 import { notifyIfBackground, stripThink } from "../services/notify"
 import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
 import { showPetCompletedTaskNotice } from "../pet"
@@ -346,14 +346,17 @@ import {
   type CoordinatorWorkerSnapshot
 } from "../agent/coordinator-worker-manager"
 import {
-  isRetryableApiError,
   isRetryableManagedProviderError,
   isEmptyModelResponseError,
   isResumableStreamFailure,
   extractErrorDetail,
+  getStatusInfo,
   type FailoverAttempt,
   type ApiErrorDetail
 } from "../agent/failover"
+import { formatGmt8Timestamp } from "../../shared/gmt8-time"
+import type { ModelRetryInfo } from "../../shared/model-retry-settings"
+import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import { runHooks, type HookContext, type HookResultCallback } from "../hooks/runner"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import {
@@ -488,6 +491,7 @@ import {
   createStandardTurnTrace,
   getHarnessAgentContext,
   getHarnessHookContext,
+  getStandardTurnFailoverAttempt,
   parseStandardThreadMetadata,
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
@@ -496,6 +500,7 @@ import {
   validateExplicitSkillReference,
   type HarnessAgentContext,
   type HarnessFeatureBindingContext,
+  type PreparedStandardTurnRouting,
   type PreparedUserPrompt,
   type PromptPreparationTurnState
 } from "../agent/standard-thread-turn"
@@ -5398,7 +5403,74 @@ function getCompletedTaskTitle(threadTitle: string | undefined, message: string)
  * (one active run per thread, so no cross-run contamination). Always cleared
  * after consumption / on turn end to avoid leaks and stale reuse.
  */
-const lastFetchErrorByChannel = new Map<string, FetchErrorInfo>()
+const lastFetchErrorByChannel = new Map<string, { error?: FetchErrorInfo }>()
+
+function prepareTurnModelFailoverAttempt(
+  routing: PreparedStandardTurnRouting,
+  modelId: string | undefined,
+  error: unknown,
+  channel: string
+): FailoverAttempt | undefined {
+  return getStandardTurnFailoverAttempt(routing, modelId, error, lastFetchErrorByChannel.get(channel)?.error)
+}
+
+function publishTurnModelFailover(
+  window: BrowserWindow,
+  channel: string,
+  threadId: string,
+  turnId: string,
+  usedModelId: string,
+  attempts: FailoverAttempt[]
+): RoutingResult {
+  const { modelId: failedModelId, maodouQuotaStatus } = attempts[0]
+  const usedConfig = getModelConfigByRef(usedModelId)
+  const routing = {
+    resolvedModelId: usedModelId,
+    resolvedTier: usedConfig?.tier ?? "premium",
+    routeReason: maodouQuotaStatus ? "maodou-quota-fallback" : `failover from ${failedModelId}`
+  }
+  const decision: RoutingResult = { ...routing, fallbackChain: [], layer: "pinned" }
+  rememberRoutingDecision(
+    threadId,
+    decision,
+    usedModelId,
+    maodouQuotaStatus !== undefined
+  )
+
+  let modelSwitchNotice: Message | undefined
+  if (maodouQuotaStatus) {
+    const id = `${MAODOU_SWITCH_NOTICE_ID_PREFIX}${turnId}`
+    try {
+      modelSwitchNotice = getThreadMessagesByIds(threadId, [id])[0]
+      if (!modelSwitchNotice) {
+        const created_at = new Date()
+        const reason = getStatusInfo(maodouQuotaStatus)?.label ?? "码豆额度不可用"
+        const target = usedConfig?.name || usedModelId
+        const notice: Message = {
+          id,
+          role: "system",
+          content: `${formatGmt8Timestamp(created_at)} · 码豆模型PRO 因${reason}（${maodouQuotaStatus} / XCDZB${maodouQuotaStatus}），已切换到默认模型「${target}」继续处理。`,
+          created_at
+        }
+        if (upsertThreadMessages(threadId, [notice], { preserveExistingOrder: true }) > 0) {
+          modelSwitchNotice = notice
+        }
+      }
+    } catch (error) {
+      console.warn(`[Agent][Failover] Could not persist model switch notice for thread ${threadId}`, error)
+    }
+  }
+
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "routing_result", ...routing, ...(modelSwitchNotice && { modelSwitchNotice }) }
+  })
+  safeSendToWindow(window, channel, {
+    type: "custom",
+    data: { type: "model_failover", attempts, activeModelId: usedModelId }
+  })
+  return decision
+}
 
 /**
  * Live reference to the current turn's failover attempts, keyed by channel.
@@ -5419,33 +5491,31 @@ function clearStreamFailureDiagnostics(channel: string): void {
  * stream events on the given channel. Used to display the inline "retrying…"
  * indicator in the chat view.
  */
-function buildModelRetryHooks(
+export function buildModelRetryHooks(
   window: BrowserWindow,
   channel: string,
   isActive: () => boolean = () => true
 ): ModelRetryHooks {
+  // Each candidate builds a fresh runtime. Its transport events and final
+  // diagnostics belong to that candidate, even if the previous one finishes late.
+  const diagnostics: { error?: FetchErrorInfo } = {}
+  if (isActive()) lastFetchErrorByChannel.set(channel, diagnostics)
+  const isCurrentCandidate = (): boolean => isActive() && lastFetchErrorByChannel.get(channel) === diagnostics
   const safeSend = (payload: unknown): void => {
     try {
-      if (!isActive()) return
+      if (!isCurrentCandidate()) return
       if (window.isDestroyed()) return
       safeSendToWindow(window, channel, payload)
     } catch {
       /* ignore — window may be gone */
     }
   }
+  const sendRetry = (info: ModelRetryInfo): void => {
+    safeSend({ type: "custom", data: { type: "model_retry", ...info } })
+  }
   return {
-    onRetry: (info) => {
-      safeSend({
-        type: "custom",
-        data: {
-          type: "model_retry",
-          attempt: info.attempt,
-          maxRetries: info.maxRetries,
-          reason: info.reason,
-          delayMs: info.delayMs
-        }
-      })
-    },
+    onRetry: sendRetry,
+    onRetryStart: sendRetry,
     onRetrySuccess: () => {
       safeSend({
         type: "custom",
@@ -5453,8 +5523,7 @@ function buildModelRetryHooks(
       })
     },
     onFetchError: (info) => {
-      if (!isActive()) return
-      lastFetchErrorByChannel.set(channel, info)
+      if (isCurrentCandidate()) diagnostics.error = info
     }
   }
 }
@@ -5469,7 +5538,8 @@ function notifyStreamDisconnectRetry(
   window: BrowserWindow,
   channel: string,
   attempt: number,
-  reason = "流连接中断，正在重连当前模型"
+  reason: string,
+  delayMs: number
 ): void {
   safeSendToWindow(window, channel, {
     type: "custom",
@@ -5479,7 +5549,9 @@ function notifyStreamDisconnectRetry(
       attempt,
       maxRetries: STREAM_DISCONNECT_MAX_RETRIES,
       reason,
-      delayMs: streamDisconnectRetryDelay(attempt)
+      delayMs,
+      phase: delayMs > 0 ? "waiting" : "requesting",
+      retryAt: delayMs > 0 ? Date.now() + delayMs : undefined
     }
   })
 }
@@ -5600,16 +5672,13 @@ export async function retryStreamAfterDisconnect<T>(
     console.warn(
       `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${emptyResponse ? "returned an empty response" : "stream disconnected"}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
     )
-    notifyStreamDisconnectRetry(
-      window,
-      channel,
-      nextRetries,
-      emptyResponse ? "模型返回空响应，正在重试当前模型" : undefined
-    )
+    const reason = emptyResponse ? "模型返回空响应" : "流连接中断"
+    notifyStreamDisconnectRetry(window, channel, nextRetries, reason, delayMs)
     await new Promise((resolve) => setTimeout(resolve, delayMs))
     if (abortSignal.aborted || !isActive()) throw retryError
 
     try {
+      notifyStreamDisconnectRetry(window, channel, nextRetries, reason, 0)
       const stream = await resume()
       if (abortSignal.aborted || !isActive()) throw retryError
       clearStreamDisconnectRetry(window, channel)
@@ -5650,13 +5719,13 @@ function resolveErrorDetailModelInfo(modelId: string | undefined): ErrorDetailMo
   }
 }
 
-function emitErrorDetail(
+export function emitErrorDetail(
   window: BrowserWindow,
   channel: string,
   error: unknown,
   extras?: ErrorDetailModelInfo & { coordinatorNotificationRunId?: string }
 ): ApiErrorDetail {
-  const fetchDetail = lastFetchErrorByChannel.get(channel)
+  const fetchDetail = lastFetchErrorByChannel.get(channel)?.error
   const attempts = lastFailoverByChannel.get(channel) ?? []
   clearStreamFailureDiagnostics(channel)
   const detail = extractErrorDetail(error, fetchDetail)
@@ -5695,19 +5764,6 @@ function sendHarnessAgentContextLoadError(
     type: "error",
     error: error instanceof Error ? error.message : "Harness 上下文加载失败，请重试。"
   })
-}
-
-/**
- * Max fetch attempts per model based on the current global routing mode.
- *
- * - pinned (no auto-routing): 7 attempts = 6 retries. User has committed to
- *   a single model; retry harder before giving up since there's no automatic
- *   fallback to another tier.
- * - auto: 6 attempts = 5 retries. Failover handles persistent failures by
- *   switching to the next candidate model, so each attempt retries a bit less.
- */
-function getMaxRetryAttemptsForRoutingMode(): number {
-  return getGlobalRoutingMode() === "pinned" ? 7 : 6
 }
 
 /**
@@ -9075,6 +9131,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             message: routingDecisionMessage || effectiveMessage,
             threadId,
             requestedModelId,
+            threadMetadata: runExecutionContext.source === "desktop" ? metadata : undefined,
             managedExecution,
             routingMode: runExecutionContext.modelRoutingMode ?? getGlobalRoutingMode()
           })
@@ -9344,7 +9401,6 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               retryHooks: buildModelRetryHooks(window, channel, () =>
                 isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -9438,13 +9494,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               usedModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = prepareTurnModelFailoverAttempt(preparedRouting, candidateId, err, channel)
+              if (!attempt) throw err
               lastInitializationError = err
-              failoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              failoverAttempts.push(attempt)
               console.warn(`[Agent][Failover] ${candidateId} failed: ${err}, trying next...`)
               // Keep isFirstAttempt=true: init-time errors (createAgentRuntime / agent.stream)
               // happen before any graph tick, so HumanMessage is NOT yet checkpointed.
@@ -9470,40 +9523,11 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // Notify frontend if failover happened — update model display + context window
           const notifyFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (failoverAttempts.length > 0 && usedModelId !== effectiveModelId) {
-              const usedCfg = getModelConfigByRef(usedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: usedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${failoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: failoverAttempts,
-                  activeModelId: usedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: usedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${failoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                usedModelId!
-              )
-              // Update effectiveModelId for downstream trace/feedback
-              effectiveModelId = usedModelId
-            }
+            if (!usedModelId || usedModelId === effectiveModelId || failoverAttempts.length === 0) return
+            invokeRoutingResult = publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "invoke"), usedModelId, failoverAttempts
+            )
+            effectiveModelId = usedModelId
           }
           notifyFailover()
 
@@ -10035,19 +10059,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             label: string
           ): Promise<boolean> => {
             if (isHookHaltError(error) || error instanceof StreamTranscriptRollbackError) throw error
-            if (!isRetryableApiError(error) || remainingCandidates.length === 0) {
-              return false
-            }
+            if (remainingCandidates.length === 0) return false
+            const attempt = prepareTurnModelFailoverAttempt(preparedRouting, usedModelId, error, channel)
+            if (!attempt) return false
             if (abortController.signal.aborted) throw error
 
-            const failedModelId = usedModelId ?? "unknown"
-            failoverAttempts.push({
-              modelId: failedModelId,
-              error: String(error),
-              timestamp: Date.now()
-            })
+            failoverAttempts.push(attempt)
             console.warn(
-              `[Agent][Failover] ${label} ${failedModelId} failed: ${error}, trying next...`
+              `[Agent][Failover] ${label} ${attempt.modelId} failed: ${error}, trying next...`
             )
 
             if (!abortController.signal.aborted) {
@@ -10151,19 +10170,14 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || remainingCandidates.length === 0) {
-                throw error
-              }
+              if (remainingCandidates.length === 0) throw error
+              const attempt = prepareTurnModelFailoverAttempt(preparedRouting, usedModelId, error, channel)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              const failedModelId = usedModelId ?? "unknown"
-              failoverAttempts.push({
-                modelId: failedModelId,
-                error: String(error),
-                timestamp: Date.now()
-              })
+              failoverAttempts.push(attempt)
               console.warn(
-                `[Agent][Failover] Mid-stream ${failedModelId} failed: ${error}, trying next...`
+                `[Agent][Failover] Mid-stream ${attempt.modelId} failed: ${error}, trying next...`
               )
 
               if (!abortController.signal.aborted) {
@@ -11204,7 +11218,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             if (!stopHookFired) {
               const stopFailureErrorCode = extractErrorDetail(
                 error,
-                lastFetchErrorByChannel.get(channel)
+                lastFetchErrorByChannel.get(channel)?.error
               ).code
               const stopFailureContext: HookContext = {
                 workspacePath: sessionWorkspacePath,
@@ -12235,6 +12249,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             threadId,
             continuation: "resume",
             requestedModelId: requestedModelIdResume,
+            threadMetadata: metadata,
             routingMode: getGlobalRoutingMode()
           })
           throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
@@ -12317,7 +12332,6 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               retryHooks: buildModelRetryHooks(window, channel, () =>
                 isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -12357,13 +12371,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               resumeErrorModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = prepareTurnModelFailoverAttempt(preparedResumeRouting, candidateId, err, channel)
+              if (!attempt) throw err
               lastInitializationError = err
-              resumeFailoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              resumeFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Resume] ${candidateId} failed: ${err}, trying next...`
               )
@@ -12391,38 +12402,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // Notify frontend + persist routing state if failover happened
           const notifyResumeFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (resumeFailoverAttempts.length > 0 && resumeUsedModelId !== effectiveResumeModelId) {
-              const usedCfg = getModelConfigByRef(resumeUsedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: resumeUsedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${resumeFailoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: resumeFailoverAttempts,
-                  activeModelId: resumeUsedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: resumeUsedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${resumeFailoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                resumeUsedModelId!
-              )
-            }
+            if (!resumeUsedModelId || resumeUsedModelId === effectiveResumeModelId || resumeFailoverAttempts.length === 0) return
+            publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "resume"), resumeUsedModelId, resumeFailoverAttempts
+            )
           }
           notifyResumeFailover()
 
@@ -12544,14 +12527,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || resumeRemainingCandidates.length === 0) throw error
+              if (resumeRemainingCandidates.length === 0) throw error
+              const attempt = prepareTurnModelFailoverAttempt(preparedResumeRouting, resumeUsedModelId, error, channel)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              resumeFailoverAttempts.push({
-                modelId: resumeUsedModelId ?? "unknown",
-                error: String(error),
-                timestamp: Date.now()
-              })
+              resumeFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Resume] Mid-stream ${resumeUsedModelId} failed: ${error}, trying next...`
               )
@@ -13442,6 +13423,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           threadId,
           continuation: "interrupt",
           requestedModelId: modelId ?? undefined,
+          threadMetadata: metadata,
           routingMode: getGlobalRoutingMode()
         })
         throwIfPhysicalStreamRunIsInactive(threadId, runToken, abortController.signal)
@@ -13509,7 +13491,6 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               retryHooks: buildModelRetryHooks(window, channel, () =>
                 isPhysicalStreamRunActive(threadId, runToken, abortController.signal)
               ),
-              maxRetryAttempts: getMaxRetryAttemptsForRoutingMode(),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -13546,13 +13527,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               interruptErrorModelId = candidateId
               break
             } catch (err) {
-              if (!isRetryableApiError(err)) throw err
+              const attempt = prepareTurnModelFailoverAttempt(preparedInterruptRouting, candidateId, err, channel)
+              if (!attempt) throw err
               lastInitializationError = err
-              intFailoverAttempts.push({
-                modelId: candidateId,
-                error: String(err),
-                timestamp: Date.now()
-              })
+              intFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Interrupt] ${candidateId} failed: ${err}, trying next...`
               )
@@ -13578,38 +13556,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
           // Notify frontend + persist routing state if failover happened
           const notifyIntFailover = (): void => {
             if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-            if (intFailoverAttempts.length > 0 && intUsedModelId !== effectiveInterruptModelId) {
-              const usedCfg = getModelConfigByRef(intUsedModelId)
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "routing_result",
-                  resolvedModelId: intUsedModelId,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${intFailoverAttempts[0].modelId}`
-                }
-              })
-              safeSendToWindow(window, channel, {
-                type: "custom",
-                data: {
-                  type: "model_failover",
-                  attempts: intFailoverAttempts,
-                  activeModelId: intUsedModelId
-                }
-              })
-              // P2: persist failover model + sticky in a single atomic write
-              rememberRoutingDecision(
-                threadId,
-                {
-                  resolvedModelId: intUsedModelId!,
-                  resolvedTier: usedCfg?.tier ?? "premium",
-                  routeReason: `failover from ${intFailoverAttempts[0].modelId}`,
-                  fallbackChain: [],
-                  layer: "pinned"
-                },
-                intUsedModelId!
-              )
-            }
+            if (!intUsedModelId || intUsedModelId === effectiveInterruptModelId || intFailoverAttempts.length === 0) return
+            publishTurnModelFailover(
+              window, channel, threadId, ensureTurnId(turnState, threadId, "interrupt"), intUsedModelId, intFailoverAttempts
+            )
           }
           notifyIntFailover()
 
@@ -13725,14 +13675,12 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               }
               clearStreamDisconnectRetry(window, channel)
               const error = retry.error
-              if (!isRetryableApiError(error) || intRemainingCandidates.length === 0) throw error
+              if (intRemainingCandidates.length === 0) throw error
+              const attempt = prepareTurnModelFailoverAttempt(preparedInterruptRouting, intUsedModelId, error, channel)
+              if (!attempt) throw error
               if (abortController.signal.aborted) throw error
 
-              intFailoverAttempts.push({
-                modelId: intUsedModelId ?? "unknown",
-                error: String(error),
-                timestamp: Date.now()
-              })
+              intFailoverAttempts.push(attempt)
               console.warn(
                 `[Agent][Failover][Interrupt] Mid-stream ${intUsedModelId} failed: ${error}, trying next...`
               )

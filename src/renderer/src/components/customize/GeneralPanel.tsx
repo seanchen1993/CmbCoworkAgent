@@ -41,6 +41,7 @@ import {
 } from "../../../../shared/agent-runtime-limits"
 import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { useAppStore } from "@/lib/store"
+import { ModelRetryPanel } from "./ModelRetryPanel"
 
 export function GeneralPanel({
   targetSection
@@ -552,6 +553,8 @@ export function GeneralPanel({
             </div>
           )}
         </section>
+
+        <ModelRetryPanel />
 
         <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">

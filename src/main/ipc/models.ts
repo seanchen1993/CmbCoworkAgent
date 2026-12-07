@@ -4756,7 +4756,7 @@ export function registerModelHandlers(
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 30_000)
       try {
-        const connection = getModelConnection(connectionConfig ?? { baseUrl, apiKey })
+        const connection = getModelConnection({ ...connectionConfig, baseUrl, apiKey })
         const res = await (connection.fetch ?? fetch)(url, {
           method: "POST",
           headers: {

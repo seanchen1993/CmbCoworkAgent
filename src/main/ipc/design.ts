@@ -131,6 +131,7 @@ import AdmZip from "adm-zip"
 import type { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage, AIMessage } from "@langchain/core/messages"
 import { deleteThreadCheckpoint, getOpenworkDir } from "../storage"
+import type { ModelRetryInfo } from "../../shared/model-retry-settings"
 import {
   closeCheckpointer,
   createAgentRuntime,
@@ -395,7 +396,7 @@ function validateDesignRunModel(
   return config
 }
 
-function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | null {
+function getModel(modelId?: string, retryHooks?: ModelRetryHooks, sessionId?: string): ChatOpenAI | null {
   const config = getDesignModelConfig(modelId)
   if (!config) return null
   const beforeAttempt = config.transport === "idle-gateway"
@@ -405,7 +406,8 @@ function getModel(modelId?: string, retryHooks?: ModelRetryHooks): ChatOpenAI | 
     config,
     retryHooks
       ? createRetryingFetch(retryHooks, DESIGN_MODEL_MAX_RETRY_ATTEMPTS, undefined, beforeAttempt)
-      : undefined
+      : undefined,
+    sessionId
   )
 }
 
@@ -2195,16 +2197,10 @@ function buildSelectedDesignSystemContext(designSystemId: string | undefined): s
 }
 
 function buildDesignModelRetryHooks(send: (data: object) => void): ModelRetryHooks {
+  const sendRetry = (info: ModelRetryInfo): void => send({ type: "model_retry", ...info })
   return {
-    onRetry: (info) => {
-      send({
-        type: "model_retry",
-        attempt: info.attempt,
-        maxRetries: info.maxRetries,
-        reason: info.reason,
-        delayMs: info.delayMs
-      })
-    },
+    onRetry: sendRetry,
+    onRetryStart: sendRetry,
     onRetrySuccess: () => {
       send({ type: "model_retry_clear" })
     }
@@ -2437,7 +2433,7 @@ export function registerDesignHandlers(): void {
         const controller = new AbortController()
         const selected = getDesignModelConfig(request.modelId)
         const model = selected ? getModelInstance({ ...selected, maxOutputTokens: Math.min(selected.maxOutputTokens ?? 8192, 8192) },
-          buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent)), 3) : null
+          buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent))) : null
         let localMetrics: DesignPatchMetrics | undefined
         if (!model || !request.patch) { activeSessions.delete(runId); throw new Error("未配置模型或局部修改目标无效") }
         const layout = resolveDesignLayout({
@@ -3276,7 +3272,7 @@ export function registerDesignHandlers(): void {
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), sessionId)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return
@@ -3368,7 +3364,7 @@ export function registerDesignHandlers(): void {
       const controller = new AbortController()
       activeSessions.set(sessionId, controller)
 
-      const model = getModel(modelId, buildDesignModelRetryHooks(send))
+      const model = getModel(modelId, buildDesignModelRetryHooks(send), tabId || sessionId)
       if (!model) {
         send({ type: "error", error: "No model configured. Please set up a model in Settings." })
         return

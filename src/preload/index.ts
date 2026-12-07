@@ -100,6 +100,11 @@ import {
 } from "../shared/close-to-tray"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL, type StartupView } from "../shared/startup-view"
 import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import {
+  MODEL_RETRY_SETTINGS_GET_CHANNEL,
+  MODEL_RETRY_SETTINGS_SET_CHANNEL,
+  type ModelRetrySettings
+} from "../shared/model-retry-settings"
 import type {
   Thread,
   Message,
@@ -441,6 +446,10 @@ const electronAPI = {
     ipcRenderer.invoke(GIT_CHANGE_NOTICE_SET_CHANNEL, enabled) as Promise<boolean>,
   getAgentRuntimeSettings: (): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_RUNTIME_SETTINGS_GET_CHANNEL) as Promise<AgentRuntimeSettings>,
+  getModelRetrySettings: (): Promise<ModelRetrySettings> =>
+    ipcRenderer.invoke(MODEL_RETRY_SETTINGS_GET_CHANNEL),
+  setModelRetrySettings: (value: ModelRetrySettings): Promise<ModelRetrySettings> =>
+    ipcRenderer.invoke(MODEL_RETRY_SETTINGS_SET_CHANNEL, value),
   setAgentToolStrategy: (value: AgentToolStrategy): Promise<AgentRuntimeSettings> =>
     ipcRenderer.invoke(AGENT_TOOL_STRATEGY_SET_CHANNEL, value) as Promise<AgentRuntimeSettings>,
   setAgentRuntimeRecursionLimit: (value: number): Promise<AgentRuntimeSettings> =>

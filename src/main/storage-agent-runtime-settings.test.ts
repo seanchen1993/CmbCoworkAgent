@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { MAX_MODEL_RETRY_TIMEOUT_MINUTES } from "../shared/model-retry-settings"
 import {
   AGENT_GRAPH_RECURSION_LIMIT_DEFAULT,
   WORKFLOW_WORKTREE_REMOVE_TIMEOUT_MINUTES_DEFAULT,
@@ -101,5 +102,53 @@ describe("stored agent runtime settings", () => {
     })
     const storage = await import("./storage")
     expect(() => storage.setStoredAgentToolStrategy("shell-first")).toThrow("disk full")
+  })
+
+  it("persists default and per-status model retry limits together", async () => {
+    const storage = await import("./storage")
+    expect(storage.getStoredModelRetrySettings()).toEqual({
+      maxRetries: null, statusOverrides: {}, unlimitedTimeoutMinutes: null
+    })
+    const settings = { maxRetries: 8, statusOverrides: { 429: -1, 432: 0 }, unlimitedTimeoutMinutes: 5 }
+    expect(storage.setStoredModelRetrySettings(settings)).toEqual(settings)
+    expect(storeMock.set).toHaveBeenLastCalledWith("modelRetry", settings)
+    expect(storage.getStoredModelRetrySettings()).toEqual(settings)
+    expect(() => storage.setStoredModelRetrySettings({
+      maxRetries: 2,
+      statusOverrides: { 200: -1 }
+    })).toThrow("Invalid model retry settings")
+    expect(storage.getStoredModelRetrySettings()).toEqual(settings)
+  })
+
+  it("shows stored legacy settings but requires a time limit before saving an unlimited rule", async () => {
+    const legacy = { maxRetries: -1, statusOverrides: { 432: 2 } }
+    storeMock.get.mockReturnValue(legacy)
+    const storage = await import("./storage")
+    expect(storage.getStoredModelRetrySettings(true)).toEqual({ ...legacy, unlimitedTimeoutMinutes: null })
+    expect(() => storage.setStoredModelRetrySettings(legacy)).toThrow("require a time limit")
+    expect(() => storage.setStoredModelRetrySettings({
+      maxRetries: 2, statusOverrides: { 432: -1 }, unlimitedTimeoutMinutes: null
+    })).toThrow("require a time limit")
+    expect(storeMock.set).not.toHaveBeenCalled()
+  })
+
+  it("reports unreadable model retry settings to the UI and keeps the runtime fallback", async () => {
+    storeMock.get.mockImplementation(() => { throw new Error("read failed") })
+    const storage = await import("./storage")
+    vi.spyOn(console, "warn").mockImplementation(() => {})
+    expect(storage.getStoredModelRetrySettings().maxRetries).toBeNull()
+    expect(() => storage.getStoredModelRetrySettings(true)).toThrow("read failed")
+    expect(storeMock.set).not.toHaveBeenCalled()
+  })
+
+  it("retains existing rules when reading the former maximum time limit", async () => {
+    const previous = { maxRetries: -1, statusOverrides: { 432: 3 },
+      unlimitedTimeoutMinutes: MAX_MODEL_RETRY_TIMEOUT_MINUTES + 1 }
+    storeMock.get.mockReturnValue(previous)
+    const storage = await import("./storage")
+    expect(storage.getStoredModelRetrySettings(true)).toEqual({
+      ...previous, unlimitedTimeoutMinutes: MAX_MODEL_RETRY_TIMEOUT_MINUTES
+    })
+    expect(() => storage.setStoredModelRetrySettings(previous)).toThrow("Invalid model retry settings")
   })
 })

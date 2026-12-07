@@ -14,6 +14,7 @@ export type BuiltinModelLockedField = "name" | "baseUrl" | "model" | "apiKey" | 
 
 // Pro already uses this persisted ID in defaults, overrides and thread metadata.
 export const MAODOU_PRO_MODEL_ID = "idle-ultra"
+export const MAODOU_PRO_MODEL_REF = `builtin:${MAODOU_PRO_MODEL_ID}` as const
 export const MAODOU_PRO_MODEL_NAME = "码豆模型PRO"
 export const IDLE_ULTRA_MODEL_ID = "maodou-ultra"
 export const IDLE_ULTRA_MODEL_NAME = "闲时模型 Ultra"

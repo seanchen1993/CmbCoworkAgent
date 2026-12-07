@@ -1,5 +1,6 @@
 import Store from "electron-store"
 import type { ChatProject } from "../../shared/chat-project"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 import { v4 as uuid } from "uuid"
 import { createThread as dbCreateThread } from "../db"
 import { getAgentModeFromMetadata } from "../agent/coordinator-mode"
@@ -12,6 +13,7 @@ import {
 import { getOpenworkDir } from "../storage"
 import type { Thread } from "../types"
 import { getDefaultModel } from "../ipc/models"
+import { getSelectableModelConfigOrDefault } from "../models/registry"
 import { resolveRecentWorkspacePath } from "../ipc/recent-workspace"
 import { validateWorkspaceDirectory } from "./workspace-validation"
 
@@ -22,10 +24,11 @@ const settingsStore = new Store({
 
 export async function createThreadService(
   metadata?: Record<string, unknown>,
-  options: { managedWorkspace?: boolean; newWorkspaceProject?: ChatProject } = {}
+  options: { managedWorkspace?: boolean; newWorkspaceProject?: ChatProject; preferMaodou?: boolean } = {}
 ): Promise<Thread> {
   const threadId = uuid()
   const nextMetadata: Record<string, unknown> = { ...(metadata ?? {}) }
+  delete nextMetadata.preferMaodou
   const harnessFeatureMetadata =
     nextMetadata.harnessFeature &&
     typeof nextMetadata.harnessFeature === "object" &&
@@ -116,10 +119,14 @@ export async function createThreadService(
 
   const hasModel = Object.prototype.hasOwnProperty.call(nextMetadata, "model")
   if (!hasModel) {
-    const defaultModelId = getDefaultModel()
+    const initialModel = options.preferMaodou
+      ? getSelectableModelConfigOrDefault(MAODOU_PRO_MODEL_REF)
+      : null
+    const defaultModelId = initialModel?.ref ?? getDefaultModel()
     if (defaultModelId) {
       nextMetadata.model = defaultModelId
     }
+    if (initialModel?.ref === MAODOU_PRO_MODEL_REF) nextMetadata.preferMaodou = true
   }
 
   const title = (nextMetadata.title as string) || `Thread ${new Date().toLocaleDateString()}`

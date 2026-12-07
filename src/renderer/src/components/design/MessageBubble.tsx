@@ -1,7 +1,8 @@
 import { memo, useState } from "react"
 import { ChevronDown, ChevronRight, Eye, Wrench } from "lucide-react"
 import { getToolLabel } from "@/lib/tool-labels"
-import type { DesignExecutionEvent, DesignModelRetryState, Message } from "./types"
+import { ModelRetryProgress } from "@/components/chat/ModelRetryProgress"
+import type { DesignExecutionEvent, Message } from "./types"
 import { DesignReasoning } from "./DesignReasoning"
 
 const MAX_VISIBLE_TOOL_CALLS = 60
@@ -479,39 +480,6 @@ function DesignExecutionPanel({
   )
 }
 
-function DesignModelRetryNotice({ retry }: { retry: DesignModelRetryState }) {
-  return (
-    <div style={{
-      display: "flex",
-      alignItems: "flex-start",
-      gap: 8,
-      marginBottom: 8,
-      padding: "7px 9px",
-      borderRadius: 9,
-      background: "color-mix(in srgb, var(--status-warning) 10%, var(--background-elevated))",
-      border: "1px solid var(--status-warning)",
-      color: "var(--status-warning)",
-      fontSize: 12,
-      lineHeight: 1.45,
-    }}>
-      <span style={{
-        width: 12,
-        height: 12,
-        marginTop: 3,
-        borderRadius: "50%",
-        border: "2px solid #f97316",
-        borderTopColor: "transparent",
-        flexShrink: 0,
-        animation: "spin 0.8s linear infinite",
-      }} />
-      <span>
-        模型暂时不可用（{retry.reason}），正在重试 {retry.attempt}/{retry.maxRetries}
-        {retry.delayMs > 0 ? `（等待 ${Math.round(retry.delayMs / 100) / 10}s）` : ""}...
-      </span>
-    </div>
-  )
-}
-
 export const MessageBubble = memo(function MessageBubble({
   message,
   hasLiveOutput = false
@@ -581,7 +549,7 @@ export const MessageBubble = memo(function MessageBubble({
             </div>
           )}
           {!isUser && message.modelRetry && (
-            <DesignModelRetryNotice retry={message.modelRetry} />
+            <div className="mb-2"><ModelRetryProgress retry={message.modelRetry} /></div>
           )}
           {message.content || fallbackContent}
           </div>

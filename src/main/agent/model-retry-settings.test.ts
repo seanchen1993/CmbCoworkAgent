@@ -1,0 +1,300 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  DEFAULT_MODEL_RETRY_SETTINGS,
+  MODEL_RETRY_FIXED_DELAY_MS,
+  MODEL_RETRY_UNLIMITED,
+  type ModelRetryInfo
+} from "../../shared/model-retry-settings"
+import * as storage from "../storage"
+import { createRetryingFetch, getModelInstance } from "./runtime"
+import { createDesignModel } from "../services/design/model"
+import { classifyApiError, isResumableStreamFailure, isRetryableApiError } from "./failover"
+
+const endpoint = "https://model.example.test/v1/chat/completions"
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.spyOn(Math, "random").mockReturnValue(0)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe("model HTTP retry settings", () => {
+  it.each(["socket", "dns", "timeout", "http"] as const)("hands an exhausted %s request to routing without a checkpoint replay", async (failure) => {
+    vi.useRealTimers()
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 0, statusOverrides: {}, unlimitedTimeoutMinutes: null
+    })
+    const send = vi.fn(async () => {
+      if (failure === "http") {
+        return Response.json({ error: { message: "socket hang up" } }, { status: 503 })
+      }
+      if (failure === "timeout") throw new DOMException("Per-attempt timeout", "TimeoutError")
+      const code = failure === "socket" ? "ECONNRESET" : "ENOTFOUND"
+      throw new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) })
+    })
+    vi.stubGlobal("fetch", send)
+    const model = getModelInstance({ id: "test", model: "test", apiKey: "fixture", baseUrl: endpoint })
+    const error = await model.invoke("hello").catch((cause: unknown) => cause)
+    expect(send).toHaveBeenCalledOnce()
+    expect(isResumableStreamFailure(error)).toBe(false)
+    expect(isRetryableApiError(error)).toBe(true)
+    expect(classifyApiError(error)).toBe(failure === "http" ? "server_error" : "network_error")
+  })
+
+  it.each([[undefined, 11], [3, 3]])(
+    "uses the default or caller-provided attempt count %s when no retry settings were saved",
+    async (maxAttempts, totalRequests) => {
+      vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue(DEFAULT_MODEL_RETRY_SETTINGS)
+      const fetchModel = vi.fn(async () => new Response(null, { status: 432 }))
+      vi.stubGlobal("fetch", fetchModel)
+      const request = createRetryingFetch(undefined, maxAttempts)(endpoint)
+      await vi.runAllTimersAsync()
+      expect((await request).status).toBe(432)
+      expect(fetchModel).toHaveBeenCalledTimes(totalRequests)
+    }
+  )
+
+  it.each([[432, 4], [429, 1], [503, 3], [480, 2]])(
+    "applies the status override before the default for HTTP %i",
+    async (status, attempts) => {
+      vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+        maxRetries: 2,
+        statusOverrides: { 432: 3, 429: 0, 480: 1 },
+        unlimitedTimeoutMinutes: null
+      })
+      const fetchModel = vi.fn(async () => new Response(null, { status }))
+      vi.stubGlobal("fetch", fetchModel)
+      const request = createRetryingFetch()(endpoint)
+      await vi.runAllTimersAsync()
+      expect((await request).status).toBe(status)
+      expect(fetchModel).toHaveBeenCalledTimes(attempts)
+    }
+  )
+
+  it("retries until success with a fixed delay after the sixth retry", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 0,
+      statusOverrides: { 432: MODEL_RETRY_UNLIMITED },
+      unlimitedTimeoutMinutes: 5
+    })
+    let attempts = 0
+    const fetchModel = vi.fn(async () => new Response(null, { status: ++attempts > 8 ? 200 : 432 }))
+    const onRetry = vi.fn<(info: ModelRetryInfo) => void>()
+    const onRetryStart = vi.fn<(info: ModelRetryInfo) => void>()
+    const onRetrySuccess = vi.fn()
+    vi.stubGlobal("fetch", fetchModel)
+    const request = createRetryingFetch({ onRetry, onRetryStart, onRetrySuccess })(endpoint)
+    await vi.runAllTimersAsync()
+    expect((await request).status).toBe(200)
+    expect(fetchModel).toHaveBeenCalledTimes(9)
+    expect(onRetry.mock.calls.map(([info]) => info.delayMs)).toEqual([
+      1000, 2000, 4000, 8000, 16000, 32000,
+      MODEL_RETRY_FIXED_DELAY_MS, MODEL_RETRY_FIXED_DELAY_MS
+    ])
+    expect(onRetry.mock.calls.every(([info]) => info.maxRetries === MODEL_RETRY_UNLIMITED)).toBe(true)
+    expect(onRetryStart).toHaveBeenCalledTimes(8)
+    expect(onRetryStart).toHaveBeenLastCalledWith(expect.objectContaining({
+      attempt: 8, phase: "requesting", delayMs: 0
+    }))
+    expect(onRetrySuccess).toHaveBeenCalledOnce()
+  })
+
+  it("cancels unlimited retries while waiting in the fixed-delay phase", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: MODEL_RETRY_UNLIMITED,
+      statusOverrides: {},
+      unlimitedTimeoutMinutes: 5
+    })
+    const controller = new AbortController()
+    const fetchModel = vi.fn(async () => new Response(null, { status: 429 }))
+    vi.stubGlobal("fetch", fetchModel)
+    const request = createRetryingFetch({
+      onRetry: ({ attempt }) => {
+        if (attempt === 7) setTimeout(() => controller.abort(), 250)
+      }
+    })(new Request(endpoint, { signal: controller.signal }))
+    const rejected = expect(request).rejects.toMatchObject({ name: "AbortError" })
+    await vi.runAllTimersAsync()
+    await rejected
+    expect(fetchModel).toHaveBeenCalledTimes(7)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("stops at the time limit when the next fixed or exponential wait would run past it", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: MODEL_RETRY_UNLIMITED,
+      statusOverrides: {},
+      unlimitedTimeoutMinutes: 1
+    })
+    const fetchModel = vi.fn(async () => new Response(null, { status: 429 }))
+    const onRetry = vi.fn<(info: ModelRetryInfo) => void>()
+    vi.stubGlobal("fetch", fetchModel)
+    const startedAt = Date.now()
+    const request = createRetryingFetch({ onRetry })(endpoint)
+    await vi.runAllTimersAsync()
+    const response = await request
+    expect(Date.now() - startedAt).toBe(60_000)
+    expect(fetchModel).toHaveBeenCalledTimes(6)
+    expect(onRetry).toHaveBeenLastCalledWith(expect.objectContaining({
+      phase: "waiting",
+      attempt: 6,
+      delayMs: 29_000,
+      retryAt: startedAt + 63_000,
+      deadlineAt: startedAt + 60_000
+    }))
+    expect(response.status).toBe(429)
+    expect(await response.json()).toMatchObject({
+      error: { code: "model_retry_time_limit_exceeded", message: expect.stringContaining("1 分钟") }
+    })
+  })
+
+  it("aborts an in-flight request at the same time limit", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 0,
+      statusOverrides: { 432: MODEL_RETRY_UNLIMITED },
+      unlimitedTimeoutMinutes: 1
+    })
+    const fetchModel = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 432, headers: { "x-request-id": "first" } }))
+      .mockImplementationOnce(async (_input, init) => new Promise((_resolve, reject) => {
+        const signal = init!.signal!
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      }))
+    vi.stubGlobal("fetch", fetchModel)
+    const startedAt = Date.now()
+    const request = createRetryingFetch()(endpoint)
+    await vi.runAllTimersAsync()
+    const response = await request
+    expect(Date.now() - startedAt).toBe(60_000)
+    expect(fetchModel).toHaveBeenCalledTimes(2)
+    expect(fetchModel.mock.calls[1][1]?.signal?.aborted).toBe(true)
+    expect(response.status).toBe(432)
+    expect(response.headers.get("x-request-id")).toBe("first")
+    expect(await response.json()).toMatchObject({ error: { code: "model_retry_time_limit_exceeded" } })
+  })
+
+  it.each(["agent", "design"] as const)("honors a 15 minute retry limit through the %s SDK", async (surface) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: MODEL_RETRY_UNLIMITED, statusOverrides: {}, unlimitedTimeoutMinutes: 15
+    })
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 429 })))
+    const config = { id: "test", model: "model", apiKey: "synthetic", baseUrl: endpoint }
+    const model = surface === "agent" ? getModelInstance(config) : createDesignModel(config, createRetryingFetch())
+    const started = Date.now()
+    const result = model.invoke("hello").then(() => null, error => ({ error, elapsed: Date.now() - started }))
+    await vi.advanceTimersByTimeAsync(15 * 60_000)
+    expect(await result).toMatchObject({
+      elapsed: 15 * 60_000, error: { message: expect.stringContaining("15 分钟") }
+    })
+  })
+
+  it("counts earlier finite retries toward a later timed HTTP rule", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 10, statusOverrides: { 429: MODEL_RETRY_UNLIMITED }, unlimitedTimeoutMinutes: 1
+    })
+    let attempts = 0
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: ++attempts <= 5 ? 503 : 429 })))
+    const started = Date.now()
+    const request = createRetryingFetch()(endpoint)
+    await vi.runAllTimersAsync()
+    expect(await (await request).json()).toMatchObject({ error: { code: "model_retry_time_limit_exceeded" } })
+    expect(Date.now() - started).toBe(60_000)
+    expect(attempts).toBe(6)
+  })
+
+  it("aborts a stalled JSON body even after the gateway has sent successful headers", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: -1, statusOverrides: {}, unlimitedTimeoutMinutes: 1
+    })
+    const cancel = vi.fn()
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), {
+        headers: { "content-type": "application/json" }
+      })))
+    const started = Date.now()
+    const result = createRetryingFetch()(endpoint)
+    await vi.runAllTimersAsync()
+    expect(Date.now() - started).toBe(60_000)
+    expect(await (await result).json()).toMatchObject({ error: { code: "model_retry_time_limit_exceeded" } })
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it("hands a live SSE body to its consumer as soon as retry headers arrive", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: -1, statusOverrides: {}, unlimitedTimeoutMinutes: 1
+    })
+    const live = new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } })
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(live))
+    const result = createRetryingFetch()(endpoint)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await result).toBe(live)
+    expect(vi.getTimerCount()).toBe(0)
+    await live.body?.cancel()
+  })
+
+  it("uses the finite defaults for a legacy unlimited setting without a time limit", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: MODEL_RETRY_UNLIMITED,
+      statusOverrides: { 432: MODEL_RETRY_UNLIMITED },
+      unlimitedTimeoutMinutes: null
+    })
+    const fetchModel = vi.fn(async () => new Response(null, { status: 432 }))
+    vi.stubGlobal("fetch", fetchModel)
+    const request = createRetryingFetch(undefined, 3)(endpoint)
+    await vi.runAllTimersAsync()
+    expect((await request).status).toBe(432)
+    expect(fetchModel).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    [434, { returnCode: "XCDZB434" }],
+    [435, { returnCode: "XCDZB435" }],
+    [434, { error: { code: "XCDZB434" } }],
+    [435, { error: { code: "XCDZB435" } }],
+    [485, { returnCode: "LAILAS1485", errorMsg: "输入参数异常" }],
+    [580, { returnCode: "XCDZB580", errorMsg: "任务上下文超过最大限度" }]
+  ])("preserves special gateway handling with an unlimited rule for HTTP %i", async (status, body) => {
+    vi.useRealTimers()
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: MODEL_RETRY_UNLIMITED,
+      statusOverrides: { [status]: MODEL_RETRY_UNLIMITED },
+      unlimitedTimeoutMinutes: 5
+    })
+    const fetchModel = vi.fn(async () => Response.json(body, { status }))
+    vi.stubGlobal("fetch", fetchModel)
+    // Abort if a regression attempts to retry instead of returning the response.
+    const controller = new AbortController()
+    const response = await createRetryingFetch({ onRetry: () => controller.abort() })(
+      endpoint, { signal: controller.signal }
+    )
+    expect(response.status).toBe(status)
+    expect(fetchModel).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { returnCode: "XCDZB434", errorMsg: "data:image/png;base64,AAAA" },
+    { error: { code: "XCDZB434", message: "data:image/png;base64,AAAA" } }
+  ])("preserves the exact quota code when removing image data from upstream envelopes", async (body) => {
+    vi.useRealTimers()
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue(DEFAULT_MODEL_RETRY_SETTINGS)
+    const fetchModel = vi.fn(async () => Response.json(body, { status: 434 }))
+    const onFetchError = vi.fn()
+    vi.stubGlobal("fetch", fetchModel)
+    const response = await createRetryingFetch({ onFetchError })(endpoint)
+    expect(response.status).toBe(434)
+    expect(await response.json()).toEqual({ error: { code: "XCDZB434", message: "码豆余额不足" } })
+    expect(onFetchError).toHaveBeenCalledWith(expect.objectContaining({
+      status: 434,
+      rawBody: JSON.stringify({ error: { code: "XCDZB434", message: "码豆余额不足" } })
+    }))
+  })
+})

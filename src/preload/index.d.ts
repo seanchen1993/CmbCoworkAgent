@@ -291,6 +291,7 @@ import type {
 } from "../shared/close-to-tray"
 import type { StartupView } from "../shared/startup-view"
 import type { AgentRuntimeSettings, AgentToolStrategy } from "../shared/agent-runtime-limits"
+import type { ModelRetrySettings } from "../shared/model-retry-settings"
 
 interface ElectronAPI {
   openExternal: (url: string) => Promise<void>
@@ -313,6 +314,8 @@ interface ElectronAPI {
   getGitChangeNoticeEnabled: () => Promise<boolean>
   setGitChangeNoticeEnabled: (enabled: boolean) => Promise<boolean>
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>
+  getModelRetrySettings: () => Promise<ModelRetrySettings>
+  setModelRetrySettings: (value: ModelRetrySettings) => Promise<ModelRetrySettings>
   setAgentToolStrategy: (value: AgentToolStrategy) => Promise<AgentRuntimeSettings>
   setAgentRuntimeRecursionLimit: (value: number) => Promise<AgentRuntimeSettings>
   setWorkflowWorktreeTimeoutMinutes: (value: number) => Promise<AgentRuntimeSettings>

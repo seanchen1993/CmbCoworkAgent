@@ -361,7 +361,9 @@ export function createElectronStream(options: ElectronStreamOptions) {
               typeof custom.attempt === "number" &&
               typeof custom.maxRetries === "number"
             ) {
-              retryBaseline = captureModelRetryBaseline(readMessages(manager.values))
+              if (custom.phase !== "requesting") {
+                retryBaseline = captureModelRetryBaseline(readMessages(manager.values))
+              }
               yield event
               continue
             }

@@ -63,16 +63,26 @@ import {
   getEnabledPluginSkillMiddlewareSources,
   getPlugins,
   getDisabledSkillDirs,
-  getGlobalRoutingMode
+  getGlobalRoutingMode,
+  getStoredModelRetrySettings
 } from "../storage"
+import {
+  MODEL_RETRY_DEFAULT_COUNT,
+  MODEL_RETRY_EXPONENTIAL_COUNT,
+  MODEL_RETRY_FIXED_DELAY_MS,
+  MODEL_RETRY_SDK_TIMEOUT_MS,
+  MODEL_ATTEMPT_TIMEOUT_MS,
+  MODEL_RETRY_UNLIMITED,
+  type ModelRetryInfo
+} from "../../shared/model-retry-settings"
 import { getAvailableModelConfigOrDefault, getModelConfigByRef } from "../models/registry"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
 import { getIdleModelServiceHoursRejection, getModelClientOptions } from "../models/connection"
 import type { IdleModelEnvironment, ModelTransport } from "../../shared/model-catalog"
 import {
   createCmbSummarizationMiddleware,
-  isCmbContextOverflow,
-  isGatewayContextOverflow
+  isGatewayContextOverflow,
+  isCmbContextOverflow
 } from "./context-summarization-middleware"
 import {
   createTurnCompletionGateMiddleware,
@@ -505,7 +515,14 @@ import {
   type WorkerValuesSnapshotContext
 } from "./coordinator-worker-stream"
 import { createSubagentSkillAttribution } from "./turn-attribution"
-import { buildOrderedChain, isRetryableApiError, isRetryableStatus } from "./failover"
+import {
+  buildOrderedChain,
+  getMaodouQuotaStatus,
+  getStatusInfo,
+  MODEL_FETCH_RETRIES_EXHAUSTED,
+  isRetryableApiError,
+  isRetryableStatus
+} from "./failover"
 import { resolveModel } from "../routing"
 import { patchRuntimeReadFileTool, resolveReadFileTraceContext } from "./read-file-tool"
 import { createWorkflowTool, formatActiveWorkflowError } from "./workflow/tool"
@@ -4334,12 +4351,8 @@ export async function retireThreadCheckpointers(threadId: string): Promise<void>
 // Single source of truth for same-model retry logic. SDK-level retry is
 // disabled (maxRetries: 0) so this is the only layer that retries.
 
-const DEFAULT_RETRY_MAX_ATTEMPTS = 6 // 1 initial + 5 retries (used when caller does not specify)
-const RETRY_BASE_DELAY_MS = 1000 // exponential: 1s, 2s, 4s, 8s
-/** Per-attempt timeout — guards against half-open / stalled connections
- *  (cases where TCP stays up but no bytes flow). Each attempt gets its own
- *  AbortController so a timeout on attempt N doesn't poison attempt N+1. */
-const PER_ATTEMPT_TIMEOUT_MS = 60_000
+const DEFAULT_RETRY_MAX_ATTEMPTS = MODEL_RETRY_DEFAULT_COUNT + 1
+const RETRY_BASE_DELAY_MS = 1000
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -4357,21 +4370,10 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function computeBackoffDelay(attempt: number): number {
-  // attempt is 1-based (1 = before first retry). 1s,2s,4s,8s with jitter 1x-2x.
+  if (attempt > MODEL_RETRY_EXPONENTIAL_COUNT) return MODEL_RETRY_FIXED_DELAY_MS
+  // attempt is 1-based (1 = before first retry).
   const base = RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1)
   return Math.round(base * (1 + Math.random()))
-}
-
-/** Info emitted to the UI before each retry wait. */
-export interface ModelRetryInfo {
-  /** 1-based attempt counter about to be retried (1 = first retry). */
-  attempt: number
-  /** Maximum number of retries that can occur. */
-  maxRetries: number
-  /** Human-readable reason (HTTP status or network error message). */
-  reason: string
-  /** Wait duration before the next attempt, in ms. */
-  delayMs: number
 }
 
 /** Raw error response captured at the fetch layer, before the SDK parses it. */
@@ -4388,8 +4390,9 @@ export interface FetchErrorInfo {
 /** Hooks invoked by the retrying fetch wrapper so the UI can display/clear status. */
 export interface ModelRetryHooks {
   onRetry?: (info: ModelRetryInfo) => void
-  /** Called when a retry attempt succeeds (fetch returns a non-retryable response).
-   *  The UI should clear the retry indicator immediately on this callback. */
+  /** Called just before the retry request is sent. */
+  onRetryStart?: (info: ModelRetryInfo) => void
+  /** Called when the retry sequence ends. */
   onRetrySuccess?: () => void
   /** Called when a non-retryable error HTTP response (>= 400) is about to be
    *  handed back to the SDK. Carries the raw body so the upper layer can show
@@ -4397,19 +4400,47 @@ export interface ModelRetryHooks {
   onFetchError?: (info: FetchErrorInfo) => void
 }
 
+const LAILAS_INPUT_ERROR_RETURN_CODE = "LAILAS1485"
+const LAILGW_RATE_LIMIT_RETURN_CODE = "LAILGW0429"
+
 /** LAILAS embeds the provider error as JSON text after a human-readable prefix. */
+function parseLailasErrorDetail(message: string): {
+  returnCode?: unknown
+  error?: { code?: unknown; param?: unknown; message?: unknown }
+} | undefined {
+  const start = message.indexOf("{")
+  return start >= 0 ? JSON.parse(message.slice(start)) : undefined
+}
+
+function isLailasRateLimitError(rawBody: string | undefined): boolean {
+  if (!rawBody) return false
+  try {
+    const body = rawBody.trimStart()
+    if (body.startsWith("输入参数异常.")) {
+      return parseLailasErrorDetail(body)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
+    }
+    const envelope = JSON.parse(body)
+    if (envelope?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE) return true
+    return (
+      envelope?.returnCode === LAILAS_INPUT_ERROR_RETURN_CODE &&
+      typeof envelope.errorMsg === "string" &&
+      parseLailasErrorDetail(envelope.errorMsg)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
+    )
+  } catch {
+    return false
+  }
+}
+
 function normalizeLailasInputOverflow(response: Response, rawBody: string): Response {
   try {
     const envelope = JSON.parse(rawBody)
     if (
-      envelope?.returnCode !== "LAILAS1485" ||
+      envelope?.returnCode !== LAILAS_INPUT_ERROR_RETURN_CODE ||
       envelope.error != null ||
       typeof envelope.errorMsg !== "string"
     ) return response
 
-    const start = envelope.errorMsg.indexOf("{")
-    if (start < 0) return response
-    const error = JSON.parse(envelope.errorMsg.slice(start))?.error
+    const error = parseLailasErrorDetail(envelope.errorMsg)?.error
     if (
       error?.code !== 400 ||
       error.param !== "input_tokens" ||
@@ -4432,15 +4463,26 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
   }
 }
 
+async function readModelErrorBody(response: Response): Promise<string | undefined> {
+  try {
+    return await response.clone().text()
+  } catch {
+    // Leave the original response available to the SDK.
+    return undefined
+  }
+}
+
 /**
  * Build a retrying fetch wrapper. Retries on:
  *   - Network errors thrown by fetch
  *   - HTTP errors allowed by the shared isRetryableStatus policy
+ *   - Explicit HTTP status overrides, subject to the gateway's error classification
+ *   - HTTP 485 with the gateway's LAILGW0429 rate-limit returnCode
  *   - Per-attempt timeout (half-open / stalled connection guard)
  * Does NOT retry on:
  *   - Parent signal abort (user cancelled) — propagated immediately
  *   - 2xx (including streaming 200 — returned immediately)
- *   - Non-retryable 4xx (400/401/403/404/...) — bubbled up to failover layer
+ *   - Non-retryable HTTP errors — bubbled up to failover layer
  *
  * Each attempt creates its own AbortController so a timeout on one attempt
  * does not poison the next one (avoids the "stuck signal" pitfall that
@@ -4452,38 +4494,94 @@ export function createRetryingFetch(
   capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
-  const totalAttempts = Math.max(1, maxAttempts)
-  const maxRetries = totalAttempts - 1
   return async (input, init) => {
     const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
     if (imageRequest?.rejection) return imageRequest.rejection
     const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
-    const parentSignal = (init?.signal ?? undefined) as AbortSignal | undefined
-    let lastError: unknown = undefined
+    const parentSignal = init?.signal === undefined && input instanceof Request
+      ? input.signal
+      : init?.signal ?? undefined
+    const settings = getStoredModelRetrySettings()
+    const timeoutMinutes = settings.unlimitedTimeoutMinutes
+    const retryCount = (count: number | null | undefined): number | undefined =>
+      count === MODEL_RETRY_UNLIMITED && timeoutMinutes === null ? undefined : count ?? undefined
+    const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
+    let pendingRetry: ModelRetryInfo | undefined
+    let firstRetryAt: number | undefined
+    let deadlineAt: number | undefined
+    let lastHttpFailure: { status: number; requestId?: string } | undefined
+
+    const clearRetry = (): void => {
+      if (!pendingRetry) return
+      pendingRetry = undefined
+      hooks?.onRetrySuccess?.()
+    }
+    const retryTimeExpired = (): boolean => deadlineAt !== undefined && Date.now() >= deadlineAt
+    const retryTimeoutResponse = (): Response => {
+      clearRetry()
+      const status = lastHttpFailure?.status ?? 504
+      const requestId = lastHttpFailure?.requestId
+      const rawBody = JSON.stringify({
+        error: {
+          code: "model_retry_time_limit_exceeded",
+          message: `模型重试已达到最长时限（${timeoutMinutes} 分钟）。`
+        }
+      })
+      hooks?.onFetchError?.({ status, requestId, rawBody })
+      return new Response(rawBody, {
+        status,
+        headers: { "content-type": "application/json", ...(requestId && { "x-request-id": requestId }) }
+      })
+    }
+
+    const waitBeforeRetry = async (
+      attempt: number,
+      maxRetries: number,
+      reason: string,
+      httpFailure?: typeof lastHttpFailure
+    ): Promise<void> => {
+      const now = Date.now()
+      firstRetryAt ??= now
+      if (maxRetries === MODEL_RETRY_UNLIMITED && timeoutMinutes !== null) {
+        deadlineAt ??= firstRetryAt + timeoutMinutes * 60_000
+      }
+      lastHttpFailure = httpFailure
+      const retryAt = now + computeBackoffDelay(attempt)
+      const delayMs = Math.max(0, Math.min(retryAt, deadlineAt ?? retryAt) - now)
+      pendingRetry = { attempt, maxRetries, reason, delayMs, phase: "waiting", retryAt, deadlineAt }
+      console.warn(`[Runtime] fetch ${reason}, retry ${attempt}/${maxRetries} after ${delayMs}ms`)
+      if (delayMs === 0) return
+      hooks?.onRetry?.(pendingRetry)
+      await sleep(delayMs, parentSignal)
+    }
 
     // Capture the raw error body before the SDK consumes it. The OpenAI SDK only
     // preserves a body that matches the `{error:{…}}` envelope, so for custom
     // gateway codes (480/485/…) or non-OpenAI bodies this clone is the only place
     // the real reason survives. Called both for non-retryable statuses and when
-    // the retry budget is exhausted on a retryable status (432/433/429/5xx).
-    const prepareErrorResponse = async (res: Response, upstreamImage = Boolean(imageRequest)): Promise<Response> => {
-      if (res.status !== 485 && !hooks?.onFetchError && !upstreamImage) return res
-      let rawBody: string | undefined
-      try {
-        rawBody = await res.clone().text()
-      } catch {
-        // The SDK can still consume the original response on the ordinary text path.
-      }
+    // the retry budget is exhausted.
+    const prepareErrorResponse = async (
+      res: Response,
+      capturedBody?: Promise<string | undefined>,
+      upstreamImage = Boolean(imageRequest)
+    ): Promise<Response> => {
+      parentSignal?.throwIfAborted()
+      const rawBody = await (capturedBody ?? readModelErrorBody(res))
+      parentSignal?.throwIfAborted()
+      const failure = { status: res.status, responseBody: rawBody }
+      const overflow = isCmbContextOverflow(failure)
+      const limit = overflow ? contextWindowFromError(rawBody) : undefined
+      const overflowMessage = "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
       if (upstreamImage || (rawBody && /data:image\//i.test(rawBody))) {
         // Some gateways echo the bare encoded pixels without a data URL prefix.
         // Keep the recovery signal and numeric limit, never the upstream error text.
-        const failure = { status: res.status, responseBody: rawBody }
-        const overflow = isCmbContextOverflow(failure)
-        const limit = overflow ? contextWindowFromError(rawBody) : undefined
+        const quotaStatus = getMaodouQuotaStatus(failure, { status: res.status, rawBody })
         const message = overflow
-          ? "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
-          : "图片请求失败（HTTP " + res.status + "）"
-        const code = overflow ? "context_length_exceeded" : MODEL_IMAGE_REQUEST_FAILED_CODE
+          ? overflowMessage
+          : getStatusInfo(quotaStatus)?.label ?? `图片请求失败（HTTP ${res.status}）`
+        const code = overflow
+          ? "context_length_exceeded"
+          : quotaStatus ? `XCDZB${quotaStatus}` : MODEL_IMAGE_REQUEST_FAILED_CODE
         const safeBody = JSON.stringify({ error: { code, message } })
         hooks?.onFetchError?.({ status: res.status, rawBody: safeBody })
         return new Response(safeBody, {
@@ -4493,21 +4591,45 @@ export function createRetryingFetch(
       }
       const requestId = res.headers.get("x-request-id") ?? undefined
       hooks?.onFetchError?.({ status: res.status, requestId, rawBody })
-      return res.status === 485 && rawBody ? normalizeLailasInputOverflow(res, rawBody) : res
+      if (!overflow || !rawBody) return res
+      // LangChain only receives the SDK's nested error. Preserve a recognized
+      // provider envelope when possible, otherwise carry the compaction signal across.
+      let envelope: { error?: unknown; returnCode?: unknown } | null = null
+      try {
+        envelope = JSON.parse(rawBody)
+      } catch {
+        // A gateway can return a plain-text overflow message.
+      }
+      if (isCmbContextOverflow(envelope?.error)) return res
+      if (res.status === 485 && !isGatewayContextOverflow(failure) &&
+          !isCmbContextOverflow({ code: envelope?.returnCode })) {
+        // Embedded LAILAS diagnostics can mention context length in an unrelated
+        // parameter error. Only the validated request-overflow shape is actionable.
+        return normalizeLailasInputOverflow(res, rawBody)
+      }
+      const headers = new Headers(res.headers)
+      headers.delete("content-length")
+      headers.delete("content-encoding")
+      headers.set("content-type", "application/json")
+      return Response.json({ error: { code: "context_length_exceeded", message: overflowMessage } }, {
+        status: res.status, statusText: res.statusText, headers
+      })
     }
 
-    for (let attempt = 1; attempt <= totalAttempts; attempt++) {
-      if (parentSignal?.aborted) throw new DOMException("Aborted", "AbortError")
+    for (let attempt = 1; ; attempt++) {
+      parentSignal?.throwIfAborted()
+      if (retryTimeExpired()) return retryTimeoutResponse()
       try {
         validateAccess?.()
       } catch {
+        clearRetry()
         return Response.json({ error: { message: "当前任务的图片读取权限已失效" } }, { status: 403 })
       }
       // Backoff can cross the closing boundary even on an already created model.
       const rejection = beforeAttempt?.()
       if (rejection) {
-        const response = await prepareErrorResponse(rejection, false)
-        if (attempt > 1) hooks?.onRetrySuccess?.()
+        const response = await prepareErrorResponse(rejection, undefined, false)
+        clearRetry()
         return response
       }
 
@@ -4522,7 +4644,9 @@ export function createRetryingFetch(
 
       const timeoutHandle = setTimeout(() => {
         attemptCtrl.abort(new DOMException("Per-attempt timeout", "TimeoutError"))
-      }, PER_ATTEMPT_TIMEOUT_MS)
+      }, deadlineAt === undefined
+        ? MODEL_ATTEMPT_TIMEOUT_MS
+        : Math.min(MODEL_ATTEMPT_TIMEOUT_MS, Math.max(0, deadlineAt - Date.now())))
 
       const cleanup = (): void => {
         clearTimeout(timeoutHandle)
@@ -4535,11 +4659,16 @@ export function createRetryingFetch(
         const attemptStartedAt = Date.now()
         // Observe only attempts submitted to fetch, after cancellation checks.
         const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
+        if (pendingRetry) {
+          hooks?.onRetryStart?.({ ...pendingRetry, phase: "requesting", delayMs: 0, retryAt: undefined })
+        }
+        parentSignal?.throwIfAborted()
+        if (retryTimeExpired()) return retryTimeoutResponse()
         const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
-
-        // The SDK owns successful streams after headers. For a 485 we still
-        // own the body while checking the gateway error, so keep it abortable.
-        if (res.status !== 485) cleanup()
+        if (retryTimeExpired()) {
+          void res.body?.cancel().catch(() => {})
+          return retryTimeoutResponse()
+        }
 
         // Ground truth for the streaming path: an SSE response announces itself as
         // content-type text/event-stream; application/json means the gateway buffered
@@ -4552,37 +4681,46 @@ export function createRetryingFetch(
           `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
         )
 
-        // 580 also represents context overflow. Let summarization reduce the
-        // request before trying it again instead of repeating an oversized body.
-        let contextOverflow = false
-        if (res.status === 580) {
-          try {
-            contextOverflow = isGatewayContextOverflow({
-              status: res.status,
-              responseBody: await res.clone().text()
-            })
-          } catch {
-            // Unreadable error bodies retain the normal server-error policy.
+        if (res.status < 400) {
+          let response = res
+          // Streaming successes go straight to the SDK. A buffered completion
+          // only succeeds once all its bytes arrive within the retry budget.
+          if (deadlineAt !== undefined && res.body &&
+              !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")) {
+            const body = res.body.pipeThrough(new TransformStream(), { signal: attemptCtrl.signal })
+            const bytes = await new Response(body).arrayBuffer()
+            if (retryTimeExpired()) return retryTimeoutResponse()
+            const headers = new Headers(res.headers)
+            headers.delete("content-encoding")
+            headers.delete("content-length")
+            response = new Response(bytes, { status: res.status, statusText: res.statusText, headers })
           }
-        }
-
-        // Success, non-retryable error, or overflow handled by summarization.
-        if (!isRetryableStatus(res.status) || contextOverflow) {
-          const response = res.status >= 400 ? await prepareErrorResponse(res) : res
-          if (res.status === 485) {
-            cleanup()
-            parentSignal?.throwIfAborted()
-          }
-          // Clear any previous retry indicator when this retry loop ends.
-          if (attempt > 1) hooks?.onRetrySuccess?.()
+          clearRetry()
           return response
         }
+        const retryLimit = retryCount(settings.statusOverrides[res.status])
+        const maxRetries = retryLimit ?? defaultMaxRetries
+        const retryableByDefault = isRetryableStatus(res.status)
+        let retryable = retryableByDefault || retryLimit !== undefined
+        let capturedBody: Promise<string | undefined> | undefined
+        if (retryable || res.status === 485) {
+          // Leave context overflow and Maodou quota errors to their existing handlers.
+          capturedBody = readModelErrorBody(res)
+          const rawBody = await capturedBody
+          const failure = { status: res.status, responseBody: rawBody }
+          retryable = (res.status !== 485 || isLailasRateLimitError(rawBody)) &&
+            !isCmbContextOverflow(failure) &&
+            !getMaodouQuotaStatus(failure, { status: res.status, rawBody })
+        }
+        parentSignal?.throwIfAborted()
+        if (retryTimeExpired()) return retryTimeoutResponse()
 
-        // Retryable HTTP status.
-        if (attempt >= totalAttempts) {
-          // Retry budget exhausted — capture the body so the real reason still
-          // reaches the UI, then return so the caller sees the real status.
-          return await prepareErrorResponse(res)
+        // Finish on success, a terminal response, or an exhausted retry count.
+        if (!retryable || (maxRetries !== MODEL_RETRY_UNLIMITED && attempt > maxRetries)) {
+          const response = await prepareErrorResponse(res, capturedBody)
+          if (retryTimeExpired()) return retryTimeoutResponse()
+          clearRetry()
+          return response
         }
 
         // Drain body to free the connection before retrying.
@@ -4591,51 +4729,38 @@ export function createRetryingFetch(
         } catch {
           /* ignore */
         }
+        cleanup()
+        parentSignal?.throwIfAborted()
 
-        const delay = computeBackoffDelay(attempt)
-        console.warn(
-          `[Runtime] fetch HTTP ${res.status}, retry ${attempt}/${maxRetries} after ${delay}ms`
-        )
-        hooks?.onRetry?.({
-          attempt,
-          maxRetries,
-          reason: `HTTP ${res.status}`,
-          delayMs: delay
+        await waitBeforeRetry(attempt, maxRetries, `HTTP ${res.status}`, {
+          status: res.status,
+          requestId: res.headers.get("x-request-id") ?? undefined
         })
-        await sleep(delay, parentSignal)
-        continue
       } catch (err) {
         cleanup()
 
         // Parent signal aborted (user cancel) — propagate immediately, no retry.
-        if (parentSignal?.aborted) throw err
+        if (parentSignal?.aborted) {
+          clearRetry()
+          throw err
+        }
+        if (retryTimeExpired()) return retryTimeoutResponse()
 
         // Distinguish per-attempt timeout from generic network errors for logging;
         // both are retryable.
         const isTimeout = err instanceof Error && err.name === "TimeoutError"
         const rawMsg = err instanceof Error ? err.message : String(err)
-        const reason = isTimeout ? `timeout after ${PER_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
+        const reason = isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
 
-        lastError = err
-        if (attempt >= totalAttempts) throw err
-
-        const delay = computeBackoffDelay(attempt)
-        console.warn(
-          `[Runtime] fetch ${isTimeout ? "timeout" : "network error"} "${reason}", retry ${attempt}/${maxRetries} after ${delay}ms`
-        )
-        hooks?.onRetry?.({
-          attempt,
-          maxRetries,
-          reason: reason || "network error",
-          delayMs: delay
-        })
-        await sleep(delay, parentSignal)
-        continue
+        if (defaultMaxRetries !== MODEL_RETRY_UNLIMITED && attempt > defaultMaxRetries) {
+          clearRetry()
+          throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
+        }
+        await waitBeforeRetry(attempt, defaultMaxRetries, reason || "network error")
+      } finally {
+        cleanup()
       }
     }
-
-    // Unreachable — loop always returns or throws.
-    throw lastError ?? new Error("retryingFetch: unexpected loop exit")
   }
 }
 
@@ -4901,10 +5026,8 @@ export function getModelInstance(
     ...(purpose === "bot-skill-dispatch" ? { disableStreaming: true } : {}),
     maxTokens: maxOutputTokens,
     ...samplingFields(resolvedModel, { temperature, topP }),
-    // SDK-level retry AND timeout disabled — unified retry + per-attempt
-    // timeout live in retryingFetch below. Setting SDK timeout here would
-    // create a shared AbortSignal that, once fired, permanently blocks all
-    // subsequent retry attempts at the fetch layer.
+    // The SDK otherwise aborts the entire fetch after ten minutes, including backoff.
+    timeout: MODEL_RETRY_SDK_TIMEOUT_MS,
     maxRetries: 0,
     modelKwargs: {
       parallel_tool_calls: purpose !== "bot-skill-dispatch",
@@ -5181,9 +5304,7 @@ export interface CreateAgentRuntimeOptions {
   abortSignal?: AbortSignal
   /** Optional hooks invoked when the model fetch layer retries / resolves. */
   retryHooks?: ModelRetryHooks
-  /** Max fetch attempts (1 initial + N-1 retries). Caller may vary this based
-   *  on routing mode — pinned mode benefits from more retries since there is
-   *  no failover fallback, while auto-routing can retry less and failover more. */
+  /** Fallback attempt budget (initial request included) when there is no configured retry count. */
   maxRetryAttempts?: number
   /** Callback invoked after each hook executes — used to emit results to the renderer. */
   onHookResult?: HookResultCallback

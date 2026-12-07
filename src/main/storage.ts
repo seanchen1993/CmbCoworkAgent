@@ -42,6 +42,12 @@ import { normalizeWorkspacePathKey } from "../shared/workspace-path"
 import { normalizeWindowCloseBehavior, type WindowCloseBehavior } from "../shared/close-to-tray"
 import { DEFAULT_STARTUP_VIEW, isStartupView, type StartupView } from "../shared/startup-view"
 import { isBotContextBudget, normalizeBotContextBudget } from "../shared/bots/context-budget"
+import {
+  DEFAULT_MODEL_RETRY_SETTINGS,
+  readModelRetrySettings,
+  requiresModelRetryTimeout,
+  type ModelRetrySettings
+} from "../shared/model-retry-settings"
 import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
@@ -2013,6 +2019,35 @@ function getSettingsStore(): Store {
     _settingsStore = new Store({ name: "settings", cwd: getOpenworkDir() })
   }
   return _settingsStore
+}
+
+const MODEL_RETRY_SETTINGS_KEY = "modelRetry"
+let modelRetrySettingsCache: ModelRetrySettings | undefined
+
+export function getStoredModelRetrySettings(strict = false): ModelRetrySettings {
+  if (modelRetrySettingsCache) return modelRetrySettingsCache
+  try {
+    const value = getSettingsStore().get(MODEL_RETRY_SETTINGS_KEY)
+    const settings = value === undefined ? DEFAULT_MODEL_RETRY_SETTINGS : readModelRetrySettings(value, "storage")
+    if (!settings) throw new Error("Invalid stored model retry settings")
+    modelRetrySettingsCache = settings
+    return settings
+  } catch (error) {
+    if (strict) throw error
+    console.warn("[Storage] Failed to load model retry settings; using defaults:", error)
+    return DEFAULT_MODEL_RETRY_SETTINGS
+  }
+}
+
+export function setStoredModelRetrySettings(value: unknown): ModelRetrySettings {
+  const settings = readModelRetrySettings(value)
+  if (!settings) throw new Error("Invalid model retry settings")
+  if (requiresModelRetryTimeout(settings) && settings.unlimitedTimeoutMinutes === null) {
+    throw new Error("Unlimited model retries require a time limit")
+  }
+  getSettingsStore().set(MODEL_RETRY_SETTINGS_KEY, settings)
+  modelRetrySettingsCache = settings
+  return settings
 }
 
 export function getStoredIdleModelUseUat(): boolean {
