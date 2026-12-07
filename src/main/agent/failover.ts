@@ -85,7 +85,7 @@ const NETWORK_CODES = new Set([
   "EPIPE",
   "EAI_AGAIN"
 ])
-const NETWORK_MESSAGE_TOKENS = ["fetch failed", "socket hang up", "network error", "timeout"]
+const NETWORK_MESSAGE_TOKENS = ["fetch failed", "socket hang up", "network error", "timeout", "request timed out"]
 
 const STREAM_DISCONNECT_CODES = new Set([
   "ECONNRESET",
@@ -212,11 +212,16 @@ export function isEmptyModelResponseError(error: unknown): boolean {
   )
 }
 
+export const MODEL_FETCH_RETRIES_EXHAUSTED = "MODEL_FETCH_RETRIES_EXHAUSTED"
+
 /**
  * Stream failures that can be recovered by re-running the current model from
  * the LangGraph checkpoint, without replaying the user's whole turn.
  */
 export function isResumableStreamFailure(error: unknown): boolean {
+  // A rejected HTTP request has already used the fetch policy. Only failures
+  // after a successful response can be replayed from the stream checkpoint.
+  if ((getStatusCode(error) ?? 0) >= 400 || findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)) return false
   return isStreamDisconnectLikeError(error) || isEmptyModelResponseError(error)
 }
 
@@ -242,6 +247,7 @@ export function classifyApiError(error: unknown): ApiErrorCode {
   if (status === 429) return "rate_limit"
   if (typeof status === "number" && status >= 500 && status < 600) return "server_error"
 
+  if (findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)) return "network_error"
   const code = (error as { code?: unknown }).code
   if (typeof code === "string" && NETWORK_CODES.has(code)) return "network_error"
   if (isStreamDisconnectLikeError(error)) return "network_error"
@@ -276,6 +282,7 @@ const RETRYABLE_NETWORK_CODES = new Set([
 // would re-mark those as retryable after that check already rejected them.
 const RETRYABLE_MESSAGE_PATTERNS = [
   "timeout",
+  "request timed out",
   "fetch failed",
   "rate limit",
   "network error",
@@ -313,21 +320,15 @@ export function isRetryableApiError(error: unknown): boolean {
   // AbortError — user cancelled, not retryable
   if (isAbortLikeError(error)) return false
 
-  if (isStreamDisconnectLikeError(error)) return true
-
-  // Empty model response — the upstream produced nothing; another attempt or
-  // another model is exactly what can fix it.
-  if (isEmptyModelResponseError(error)) return true
-
-  // Check HTTP status code (may be on error.status, error.response?.status, etc.)
+  // An explicit gateway rejection takes precedence over disconnect-like text in its body.
   const status = getStatusCode(error)
   if (status !== null) {
-    // 400 bad request / 401/403 auth — affects all models equally, not retryable
     if (NON_RETRYABLE_STATUS_CODES.has(status)) return false
-    // All other 4xx/5xx are potentially provider-specific, worth retrying
     if (status >= 400) return true
   }
 
+  if (isStreamDisconnectLikeError(error) || isEmptyModelResponseError(error)) return true
+  if (findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)) return true
   // Check network error codes
   const code = (error as { code?: string }).code
   if (code && RETRYABLE_NETWORK_CODES.has(code)) return true
@@ -395,7 +396,8 @@ export function getMaodouQuotaStatus(
   if (findErrorWithCode(error, code)) return status
   if (fetchDetail?.status !== status || !fetchDetail.rawBody) return
   try {
-    return JSON.parse(fetchDetail.rawBody)?.returnCode === code ? status : undefined
+    const body = JSON.parse(fetchDetail.rawBody)
+    return body?.returnCode === code || body?.error?.code === code ? status : undefined
   } catch {
     return undefined
   }

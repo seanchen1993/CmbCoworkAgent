@@ -52,6 +52,12 @@ describe("gateway errors", () => {
     }
   )
 
+  it.each([400, 401, 403, 434])("keeps terminal HTTP %i out of smart model failover", (status) => {
+    const upstream = Object.assign(new Error("socket hang up"), { status })
+    const wrapped = new Error("model request failed", { cause: upstream })
+    expect(isRetryableApiError(wrapped)).toBe(false)
+  })
+
   it("recognizes structured network failures and does not retry an unknown failure", () => {
     expect(isRetryableManagedProviderError({ code: "ECONNRESET" })).toBe(true)
     expect(isRetryableManagedProviderError({ code: "ETIMEDOUT" })).toBe(true)

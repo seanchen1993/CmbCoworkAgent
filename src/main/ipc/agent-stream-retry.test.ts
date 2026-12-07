@@ -11,6 +11,8 @@ import {
 } from "@langchain/core/messages"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
+  buildModelRetryHooks,
+  emitErrorDetail,
   persistAndForwardPhysicalRunStreamChunk,
   resetFailedStreamAttempt,
   retryStreamAfterDisconnect
@@ -49,6 +51,26 @@ function fakeWindow(sent: unknown[]): BrowserWindow {
     }
   } as unknown as BrowserWindow
 }
+
+it("keeps the previous candidate's HTTP error and late retry events out of the backup's diagnostics", () => {
+  const sent: unknown[] = []
+  const window = fakeWindow(sent)
+  const channel = "agent:failover-isolation"
+  const primary = buildModelRetryHooks(window, channel)
+  const firstError = { status: 503, requestId: "primary-503", rawBody: "primary unavailable" }
+  primary.onFetchError?.(firstError)
+  const backup = buildModelRetryHooks(window, channel)
+  primary.onFetchError?.(firstError)
+  primary.onRetrySuccess?.()
+  expect(sent).toHaveLength(0)
+  backup.onRetry?.({ attempt: 1, maxRetries: 2, reason: "network error", delayMs: 1000 })
+  expect(sent).toHaveLength(1)
+  const detail = emitErrorDetail(window, channel, new Error("socket hang up"))
+  expect(detail).toMatchObject({ code: "network_error", reason: "socket hang up" })
+  expect(detail.status).toBeUndefined()
+  expect(detail.requestId).toBeUndefined()
+  expect(detail.rawBody).toBeUndefined()
+})
 
 it("forwards queued completion retry notices from the active physical run", () => {
   const threadId = "completion-retry"
@@ -379,7 +401,17 @@ describe("retryStreamAfterDisconnect", () => {
           data: expect.objectContaining({
             type: "model_retry",
             attempt: 1,
-            reason: "模型返回空响应，正在重试当前模型"
+            reason: "模型返回空响应",
+            phase: "waiting"
+          })
+        }),
+        expect.objectContaining({
+          type: "custom",
+          data: expect.objectContaining({
+            type: "model_retry",
+            attempt: 1,
+            phase: "requesting",
+            delayMs: 0
           })
         })
       ])

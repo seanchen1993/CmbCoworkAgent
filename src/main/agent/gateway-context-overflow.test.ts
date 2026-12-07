@@ -286,7 +286,10 @@ describe("LAILAS gateway rate limits on ordinary model connections", () => {
       attempt: 1,
       maxRetries: 1,
       reason: "HTTP 485",
-      delayMs: 1000
+      delayMs: 1000,
+      phase: "waiting",
+      retryAt: expect.any(Number),
+      deadlineAt: undefined
     })
     expect(onRetrySuccess).toHaveBeenCalledOnce()
   })
@@ -358,17 +361,28 @@ afterEach(() => {
 
 describe("gateway context overflow through the real agent transport", () => {
   it.each([
-    { status: 485, environment: "production" as const },
-    { status: 580, environment: "production" as const },
-    { status: 485, environment: "uat" as const },
-    { status: 580, environment: "uat" as const }
+    { status: 485, environment: "production" as const, standardError: false },
+    { status: 580, environment: "production" as const, standardError: false },
+    { status: 485, environment: "uat" as const, standardError: false },
+    { status: 580, environment: "uat" as const, standardError: false },
+    { status: 500, environment: "production" as const, standardError: true },
+    { status: 580, environment: "production" as const, standardError: true },
+    { status: 429, environment: "production" as const, standardError: true },
+    { status: 500, environment: "custom" as const, standardError: false },
+    { status: 485, environment: "custom" as const, standardError: false },
+    { status: 400, environment: "custom" as const, standardError: false }
   ])(
-    "compacts and resends $environment status $status without an unchanged HTTP retry",
-    async ({ status, environment }) => {
+    "compacts and resends $environment status $status (standardError=$standardError) before retrying",
+    async ({ status, environment, standardError }) => {
       if (environment === "uat") {
         vi.setSystemTime(new Date("2026-11-03T12:00:00+08:00"))
       }
-      const environmentConfig = { ...config, idleModelEnvironment: environment }
+      vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+        maxRetries: -1, statusOverrides: {}, unlimitedTimeoutMinutes: 10
+      })
+      const environmentConfig = environment === "custom"
+        ? { ...customConfig, baseUrl: "https://model.example.cmbchina.cn/v1" }
+        : { ...config, idleModelEnvironment: environment }
       const requests: Array<{
         headers: Headers
         body: { stream?: boolean; messages: Array<{ role: string; content?: unknown }> }
@@ -376,7 +390,14 @@ describe("gateway context overflow through the real agent transport", () => {
       const send = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body))
         requests.push({ headers: new Headers(init?.headers), body })
-        if (requests.length === 1) return gatewayError(status)
+        if (requests.length === 1) {
+          if (environment === "custom") return Response.json({
+            returnCode: "context_length_exceeded", errorMsg: "maximum context length is 32000 tokens"
+          }, { status, headers: { "x-request-id": `gateway-${status}` } })
+          return standardError ? Response.json({
+            error: { code: "context_length_exceeded", message: "This model's maximum context length is 128000 tokens." }
+          }, { status, headers: { "x-request-id": `gateway-${status}` } }) : gatewayError(status)
+        }
         if (body.stream) return summaryResponse()
         return finalResponse()
       })
