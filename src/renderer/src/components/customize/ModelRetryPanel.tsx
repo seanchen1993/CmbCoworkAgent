@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react"
-import { ChevronDown, Loader2, Plus, Trash2 } from "lucide-react"
+import { ChevronDown, Hash, ListFilter, Loader2, Plus, RotateCw, Timer, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { SettingRowIcon } from "./SettingRowIcon"
 import {
   isModelRetryStatusKey,
   isModelRetryTimeoutMinutes,
@@ -16,6 +17,8 @@ import {
 } from "../../../../shared/model-retry-settings"
 
 const modes = { count: "按次数重试", timed: "限时持续重试", off: "不重试" } as const
+const settingRow = "grid grid-cols-[2rem_minmax(0,1fr)] items-start gap-x-3 gap-y-3 border-b border-border/60 px-5 py-5 @min-[640px]:grid-cols-[2rem_minmax(0,1fr)_250px] @min-[640px]:items-center"
+const controlColumn = "col-start-2 min-w-0 @min-[640px]:col-start-3"
 type Mode = keyof typeof modes
 type Policy = { mode: Mode; count: string }
 type Rule = Policy & { id: string; status: string; minutes: string }
@@ -99,24 +102,9 @@ export function ModelRetryPanel(): React.JSX.Element {
   }
 
   const timeHelp = (
-    <div id={prefix + "time-help"} className="text-xs leading-5 text-foreground/75">
-      <p>时限内不限重试次数，成功即停止。同一请求从第一次等待重试开始计时，切换错误码时继续计时。</p>
-      <p>从第 {MODEL_RETRY_EXPONENTIAL_COUNT + 1} 次重试起，每次等待 {MODEL_RETRY_FIXED_DELAY_MS / 1000} 秒。</p>
-    </div>
-  )
-  const timeField = (
-    <div className="space-y-1.5">
-      <label className="flex flex-wrap items-center gap-2 text-sm">
-        最长重试时间
-        <Input {...fieldProps("minutes", "time-help")} inputMode="numeric" className="w-20 bg-background-elevated"
-          aria-required placeholder="必填" value={draft?.minutes ?? ""}
-          onChange={e => draft && edit({ ...draft, minutes: e.target.value })} />
-        <span aria-hidden="true">分钟</span>
-        <span className="sr-only">（分钟）</span>
-      </label>
-      {fieldError("minutes")}
-      {timeHelp}
-    </div>
+    <p id={prefix + "time-help"} className="text-xs leading-5 text-muted-foreground">
+      时限内不限重试次数，成功即停止。同一请求从第一次等待重试开始计时，切换错误码时继续计时。
+    </p>
   )
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -169,54 +157,81 @@ export function ModelRetryPanel(): React.JSX.Element {
 
   return (
     <section className="@container overflow-hidden rounded-xl border border-border/70 bg-muted/20">
-      <header className="space-y-1 border-b border-border/60 bg-muted/35 px-5 py-4">
-        <h2 className="text-sm font-semibold">模型重试</h2>
-        <p className="text-xs leading-5 text-foreground/75">遇到网络波动或模型限流时，决定是否再次请求当前模型。</p>
+      <header className="border-b border-border/60 bg-muted/35 px-5 py-4">
+        <h2 className="text-sm font-semibold text-foreground">模型重试</h2>
       </header>
-      <form noValidate onSubmit={event => void save(event)} className="px-5 py-4">
+      <form noValidate onSubmit={event => void save(event)}>
         {draft ? (
-          <fieldset disabled={saving} className="min-w-0 space-y-4">
-            <fieldset className="space-y-2">
-              <legend className="mb-2 text-sm font-medium">默认处理方式</legend>
-              <div className="inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-background-interactive p-1">
+          <fieldset disabled={saving} className="min-w-0">
+            <div className={settingRow}>
+              <SettingRowIcon icon={RotateCw} />
+              <div className="min-w-0">
+                <div id={prefix + "mode-label"} className="text-sm font-medium text-foreground">默认处理方式</div>
+                <p id={prefix + "mode-help"} className="mt-1 text-xs leading-5 text-muted-foreground">
+                  遇到网络波动或模型限流时，决定是否再次请求当前模型。
+                  {draft.fallback.mode === "off" && "首次请求失败后，停止对当前模型的自动重试。"}
+                </p>
+              </div>
+              <div role="radiogroup" aria-labelledby={prefix + "mode-label"} aria-describedby={prefix + "mode-help"}
+                className={controlColumn + " flex w-fit max-w-full flex-wrap gap-1 rounded-lg bg-background-interactive p-1"}>
                 {(Object.keys(modes) as Mode[]).map(mode => (
                   <label key={mode} className="relative cursor-pointer">
                     <input type="radio" name={prefix + "default-mode"} checked={draft.fallback.mode === mode}
                       className="peer sr-only" onChange={() => edit({ ...draft, fallback: { ...draft.fallback, mode } })} />
-                    <span className="block rounded-md border border-transparent px-3 py-1.5 text-xs font-medium text-foreground/75 peer-checked:border-border-emphasis peer-checked:bg-background-elevated peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:outline-2 peer-focus-visible:outline-ring">
+                    <span className="block rounded-md border border-transparent px-2 py-1.5 text-xs font-medium text-muted-foreground peer-checked:border-border-emphasis peer-checked:bg-background-elevated peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:outline-2 peer-focus-visible:outline-ring">
                       {modes[mode]}
                     </span>
                   </label>
                 ))}
               </div>
-            </fieldset>
+            </div>
             {draft.fallback.mode === "count" && (
-              <div className="space-y-1.5">
-                <label className="flex items-center gap-2 text-sm">最多重试
-                  <Input {...fieldProps("count")} aria-label="最多重试次数" inputMode="numeric" className="w-20 bg-background-elevated"
-                    value={draft.fallback.count} onChange={e => edit({ ...draft, fallback: { ...draft.fallback, count: e.target.value } })} />
-                  <span aria-hidden="true">次</span>
-                </label>
-                {fieldError("count")}
-                <p className="text-xs leading-5 text-foreground/75">次数从首次失败后算起。前 {MODEL_RETRY_EXPONENTIAL_COUNT} 次逐步延长等待，之后每次间隔 {MODEL_RETRY_FIXED_DELAY_MS / 1000} 秒。</p>
+              <div className={settingRow}>
+                <SettingRowIcon icon={Hash} />
+                <div className="min-w-0 space-y-1">
+                  <label htmlFor={prefix + "count"} className="block text-sm font-medium text-foreground">最多重试次数</label>
+                  <p id={prefix + "count-help"} className="text-xs leading-5 text-muted-foreground">次数从首次失败后算起。前 {MODEL_RETRY_EXPONENTIAL_COUNT} 次逐步延长等待，之后每次间隔 {MODEL_RETRY_FIXED_DELAY_MS / 1000} 秒。</p>
+                </div>
+                <div className={controlColumn + " space-y-1.5"}>
+                  <div className="relative">
+                    <Input {...fieldProps("count", "count-help")} inputMode="numeric" className="pr-10"
+                      value={draft.fallback.count} onChange={e => edit({ ...draft, fallback: { ...draft.fallback, count: e.target.value } })} />
+                    <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">次</span>
+                  </div>
+                  {fieldError("count")}
+                </div>
               </div>
             )}
-            {draft.fallback.mode === "timed" && timeField}
-            {draft.fallback.mode === "off" && (
-              <p className="text-xs leading-5 text-foreground/75">首次请求失败后，停止对当前模型的自动重试。</p>
+            {draft.fallback.mode === "timed" && (
+              <div className={settingRow}>
+                <SettingRowIcon icon={Timer} />
+                <div className="min-w-0 space-y-1">
+                  <label htmlFor={prefix + "minutes"} className="block text-sm font-medium text-foreground">最长重试时间<span className="sr-only">（分钟）</span></label>
+                  {timeHelp}
+                </div>
+                <div className={controlColumn + " space-y-1.5"}>
+                  <div className="relative">
+                    <Input {...fieldProps("minutes", "time-help")} inputMode="numeric" className="pr-12"
+                      aria-required placeholder="必填" value={draft.minutes} onChange={e => edit({ ...draft, minutes: e.target.value })} />
+                    <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">分钟</span>
+                  </div>
+                  {fieldError("minutes")}
+                </div>
+              </div>
             )}
 
-            <div className="border-y border-border/70 py-1">
+            <div className="border-b border-border/60">
               <button type="button" aria-expanded={rulesOpen} aria-controls={prefix + "rules"}
-                className="flex w-full items-center justify-between gap-2 rounded-sm py-3 text-left text-sm font-medium focus-visible:outline-ring"
+                className="flex w-full items-center gap-3 px-5 py-5 text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                 onClick={() => setRulesOpen(!rulesOpen)}>
-                按错误码单独设置
-                <span className="flex items-center gap-2 text-xs font-normal text-foreground/75">
+                <SettingRowIcon icon={ListFilter} />
+                <span className="min-w-0 flex-1">按错误码单独设置</span>
+                <span className="flex shrink-0 items-center gap-2 text-xs font-normal text-muted-foreground">
                   {draft.rules.length > 0 ? `${draft.rules.length} 条规则` : "可选"}
                   <ChevronDown aria-hidden className={`size-4 ${rulesOpen ? "rotate-180" : ""}`} />
                 </span>
               </button>
-              <div id={prefix + "rules"} hidden={!rulesOpen} className="space-y-3 pb-3">
+              <div id={prefix + "rules"} hidden={!rulesOpen} className="space-y-3 px-5 pb-5 @min-[640px]:pl-16">
                 <p className="text-xs leading-5 text-foreground/75">匹配 HTTP 状态码时优先使用对应规则。一次请求的重试次数累计计算。</p>
                 {draft.rules.map((row, index) => (
                   <div key={row.id} className="flex flex-wrap items-end gap-2 rounded-md border border-border bg-background px-3 py-2.5">
@@ -265,8 +280,8 @@ export function ModelRetryPanel(): React.JSX.Element {
                 <p className="text-xs leading-5 text-foreground/75">HTTP 485 仅对网关限流生效。码豆额度用尽时切换模型，上下文超限时先压缩。</p>
               </div>
             </div>
-            {fieldError()}
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-end gap-3 px-5 py-4">
+              {fieldError()}
               <Button type="submit" variant="outline" size="sm" disabled={saving}>
                 {saving && <Loader2 aria-hidden className="size-4 animate-spin" />}
                 {saving ? "保存中…" : "保存"}
@@ -274,12 +289,12 @@ export function ModelRetryPanel(): React.JSX.Element {
             </div>
           </fieldset>
         ) : error ? (
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-5">
             {fieldError()}
             <Button type="button" variant="outline" size="sm" onClick={() => void load()}>重新读取</Button>
           </div>
         ) : (
-          <p role="status" className="flex items-center gap-2 text-xs text-foreground/75">
+          <p role="status" className="flex items-center gap-2 px-5 py-5 text-xs text-muted-foreground">
             <Loader2 aria-hidden className="size-4 animate-spin" />正在读取重试设置…
           </p>
         )}
