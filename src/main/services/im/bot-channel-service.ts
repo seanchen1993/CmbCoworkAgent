@@ -15,7 +15,7 @@ import type {
 } from "../../../shared/bots/im-channel"
 import type { ImGatewayWsClient } from "./gateway-ws-client"
 import { ImGatewayCommandError } from "./gateway-ws-client"
-import { buildImProactiveReplies } from "./reply-segmentation"
+import { buildImProactiveReplies, buildImProactiveSegments } from "./reply-segmentation"
 
 export type BotImGatewayClient = Pick<
   ImGatewayWsClient,
@@ -94,8 +94,13 @@ export class BotImChannelService {
     )
     this.releaseWorkInputs = botInteractionRoutes.setWorkInputs({
       feedback: (key, principal, conversation) => this.getHost().workUserInputImFeedback(key, principal, conversation),
-      reserveReference: (requestId, reference) => this.getHost().reserveWorkUserInputImReference(requestId, reference),
+      reserveReference: (requestId, reference, answers) => this.getHost().reserveWorkUserInputImReference(requestId, reference, answers),
+      recoverQuestion: (key, principal, conversation) => !this.stopped && this.client.getStatus().principalId === principal
+        ? this.getHost().recoveredGroupQuestion(key, principal, conversation, this.realm) : undefined,
+      answerRecovered: (response, principal, conversation) => !this.stopped && this.client.getStatus().principalId === principal &&
+        this.getHost().answerRecoveredGroupQuestion(response, principal, conversation, this.realm),
       hasCode: code => this.resolvedHost?.hasWorkUserInputCode(code) ?? false,
+      hasCard: tag => this.getHost().hasWorkUserInputCard(tag),
       sendText: (bindingId, deliveryId, text, isCurrent) =>
         this.sendSpaceNotification(bindingId, deliveryId, text, isCurrent)
     })
@@ -1012,6 +1017,8 @@ export class BotImChannelService {
   private async deliver(host: LocalBotHost, reply: NonNullable<ReturnType<LocalBotHost["beginImDelivery"]>>): Promise<void> {
     const epoch = this.epoch
     let release: (() => void) | undefined
+    let groupText = false, segmentIndex = 0
+    let messages: ReturnType<typeof buildImProactiveReplies> = []
     try {
       console.info("[Bot IM] reply delivery started", {
         deliveryId: reply.id,
@@ -1024,6 +1031,7 @@ export class BotImChannelService {
         !registered ||
         registered.realm !== this.realm ||
         registered.principal !== this.identity() ||
+        registered.binding.version !== reply.grantVersion ||
         registered.binding.state !== "active" ||
         !registered.binding.conversationKey
       ) {
@@ -1035,12 +1043,15 @@ export class BotImChannelService {
         if (epoch !== this.epoch) throw new Error("IM 连接已变化")
         if (!host.mayDeliverImReply(reply.id)) return
       }
-      const workspace = reply.workId
+      const workspace = reply.workId && !reply.textRetry
         ? host.getWork(reply.botId, reply.workId).workspace?.path
         : undefined
       // An explicit desktop post is the user’s own text, including any paths they chose to send.
       const text = reply.fromApp ? reply.text : botImReplyText(reply.text, reply.files, workspace ? [workspace] : [])
-      const messages = text.trim()
+      groupText = registered.binding.kind === "group" && !reply.files?.length && !reply.fromApp
+      messages = reply.textRetry
+        ? buildImProactiveSegments(`${reply.id}:retry:${reply.textRetry.attempt}`, registered.binding.conversationKey, reply.textRetry.segments, "markdown")
+        : text.trim()
         ? buildImProactiveReplies({
             // A retained pre-upgrade reply may already have an unredacted text receipt.
             // Version only changed text; keep attachment IDs stable so files are never resent.
@@ -1050,7 +1061,8 @@ export class BotImChannelService {
             format: reply.fromApp ? "text" : "markdown"
           })
         : []
-      for (const message of messages) {
+      for (; segmentIndex < messages.length; segmentIndex++) {
+        const message = messages[segmentIndex]
         if (this.stopped || epoch !== this.epoch) throw new Error("IM 连接已变化")
         if (!host.mayDeliverImReply(reply.id)) return
         const markdown =
@@ -1129,11 +1141,15 @@ export class BotImChannelService {
         error instanceof ImGatewayCommandError && error.resultUnknown
           ? "unknown"
           : error instanceof ImGatewayCommandError && error.permanent
-            ? reply.fileDeliveryId
+            ? reply.fileDeliveryId || error.reasonCode === "PLATFORM_PERMANENT_FAILURE"
               ? "failed"
               : "blocked"
             : "pending",
-        error instanceof ImGatewayCommandError ? error.reasonCode : undefined
+        error instanceof ImGatewayCommandError ? error.reasonCode : undefined,
+        groupText && error instanceof ImGatewayCommandError && error.permanent && !error.resultUnknown &&
+          error.reasonCode === "PLATFORM_PERMANENT_FAILURE" && segmentIndex < messages.length
+          ? { attempt: reply.textRetry?.attempt ?? 0, segments: messages.slice(segmentIndex).map(message => message.message.content) }
+          : undefined
       )
       this.reportError(error)
     } finally {

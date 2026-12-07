@@ -1,5 +1,5 @@
 import type { RemoteImCardReceiptV1 } from "../../../shared/im-gateway-contract"
-import { BIZ_RETRY_CHOICE_KEY, BIZ_RETRY_MESSAGE_KEY, buildExpiredCard } from "./card-builder"
+import { BIZ_RETRY_CHOICE_KEY, BIZ_RETRY_MESSAGE_KEY, buildAnsweredCard, buildExpiredCard } from "./card-builder"
 import { imCardPublisher, type ImCardPublisher } from "./card-publisher"
 import type { ImCommandRouter } from "./command-router"
 import { imEventStore, type ImEventStore } from "./event-store"
@@ -146,6 +146,23 @@ export class ImCardReceiptRouter {
     if (sessionSwitch !== undefined) return sessionSwitch
     const resolved = this.dependencies.cards.interactions.resolveTag(receipt.tag)
     if (!resolved) {
+      // A group work question can outlive the live card registry. Only its original
+      // opaque tag, account and conversation can reopen the persisted form.
+      const recovered = (receipt.kind === "user_input" || receipt.kind === undefined) && receipt.conversationKey
+        ? botInteractionRoutes.workInputs?.recoverQuestion?.({ cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey) : undefined
+      if (recovered && receipt.conversationKey) {
+        const message = await this.dependencies.userInput.resolveCardAnswers({ requestId: recovered.request.requestId,
+          principalId: receipt.principalId, conversationKey: receipt.conversationKey, feedback: receipt.feedback })
+        if (receipt.interactionId && !botInteractionRoutes.workInputs?.recoverQuestion?.(
+            { cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey))
+          this.dependencies.cards.closeForgotten(receipt.interactionId, buildAnsweredCard({ targetLabel: recovered.title, outcome: "已回答", answers: [] }))
+        return message
+      }
+      const durableFeedback = (receipt.kind === "user_input" || receipt.kind === undefined) && receipt.conversationKey
+        ? botInteractionRoutes.workInputs?.feedback({ cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey) : null
+      if (!durableFeedback && (receipt.kind === "user_input" || receipt.kind === undefined) &&
+          botInteractionRoutes.workInputs?.hasCard?.(receipt.tag))
+        return "这张卡片不属于当前招乎会话，操作没有生效。"
       // The card outlived its request: the desktop restarted, or the run ended
       // long ago. Close the card so the button stops looking live.
       //
@@ -163,8 +180,6 @@ export class ImCardReceiptRouter {
       // is still waiting — only that this card is no longer one it tracks — and
       // an approval never times out, so telling a reader it has ended can stop
       // them answering a gate that is still open.
-      const durableFeedback = (receipt.kind === "user_input" || receipt.kind === undefined) && receipt.conversationKey
-        ? botInteractionRoutes.workInputs?.feedback({ cardTag: receipt.tag }, receipt.principalId, receipt.conversationKey) : null
       return durableFeedback ?? "这张卡片已经失效，操作没有生效。如果任务仍在等待，请用消息里的短码回复。"
     }
 

@@ -16,6 +16,7 @@ export function BotWorkQuestions({
   tasks,
   groupId,
   workId,
+  checkSavedQuestion,
   works,
   onWork,
   onOpenApproval
@@ -25,6 +26,7 @@ export function BotWorkQuestions({
   tasks: readonly BotTask[]
   groupId?: string
   workId?: string
+  checkSavedQuestion?: boolean
   works?: BotWorkSummary[]
   onWork?(id: string): void
   onOpenApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
@@ -51,16 +53,16 @@ export function BotWorkQuestions({
   useEffect(() => () => { approvalOpening.current = null }, [botId, groupId])
 
   useEffect(() => {
-    if (!read || !answer || !tasks.some((task) =>
+    if (!read || !answer || (!checkSavedQuestion && !tasks.some((task) =>
       task.state === "waiting_user" && !botTaskGroupId(task) &&
       botTaskWorkFamily(task) && (task.botId === botId || task.origin.kind === "bot")
-    )) {
+    ))) {
       setQuestions((previous) => previous.length ? [] : previous)
       setLoadError(null)
       return
     }
     let active = true
-    void (groupId ? read(botId, groupId) : read(botId)).then((result) => {
+    void (workId ? read(botId, groupId, workId) : groupId ? read(botId, groupId) : read(botId)).then((result) => {
       if (!active) return
       setQuestions(result.filter((item) =>
         (!workId || (item.workId === workId && item.kind === "question")) &&
@@ -71,7 +73,7 @@ export function BotWorkQuestions({
       if (active) setLoadError("暂时无法读取待处理事项。")
     })
     return () => { active = false }
-  }, [read, answer, botId, groupId, workId, tasks, retry])
+  }, [read, answer, botId, groupId, workId, checkSavedQuestion, tasks, retry])
 
   const submit = async (response: UserInputResponse) => {
     if (!answer || !current || loadError || current.request.requestId !== response.requestId || submitting.current) return

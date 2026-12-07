@@ -244,13 +244,17 @@ export interface BotImClient {
     threadId: string,
     callId: string
   ): Promise<import("./mock-channel").BotFileDeliveryStatus[]>
-  retryFile?(botId: string, id: string): Promise<void>
+  retryFile?(botId: string, id: string, bindingId?: string): Promise<void>
+  retryGroupText?(botId: string, bindingId: string, receiptId: string): Promise<void>
+  exportDeliveredFile?(botId: string, bindingId: string, receiptId: string, snapshot: string): Promise<boolean>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
   sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent): Promise<void>
   setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
   dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
-  shareDetails?(botId: string, workId: string, messageId: string): Promise<{ summary: string; files: string[]; groupScopeId?: string }>
+  stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>
+  shareStage?(botId: string, source: BotGroupStageSource, bindingId: string, version: number, fingerprint: string): Promise<BotGroupDeliveryState>
+  shareDetails?(botId: string, workId: string, messageId: string): Promise<{ summary: string; files: string[]; groupScopeId?: string; replyBinding?: { id: string; version: number } }>
   shareWorkResult?(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number): Promise<BotGroupDeliveryState>
   stopConversation(botId: string, conversationId: string): Promise<void>
   conversationWorks?(
@@ -308,4 +312,18 @@ export interface BotGroupTarget {
   name: string
   description: string
   available: boolean
+}
+
+
+export interface BotGroupStageSource {
+  threadId: string
+  messageId: string
+  workId?: string
+}
+
+export interface BotStageShareDetails {
+  summary: string
+  fingerprint: string
+  groupScopeId?: string
+  replyBinding?: { id: string; version: number }
 }

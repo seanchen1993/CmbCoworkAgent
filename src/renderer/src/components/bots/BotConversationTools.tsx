@@ -4,6 +4,9 @@ import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { BotHistorySources } from "./BotHistorySources"
 import { BotWorkInstruction } from "./BotWorkInstruction"
 import { toast } from "sonner"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { botErrorMessage } from "@/lib/bot-error-message"
+import type { BotGroupStageSource, BotStageShareDetails } from "../../../../shared/bots/im-channel"
 import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref, parseBotWorkHref } from "../../../../shared/bots/work-history"
 import { parseBotThreadHistoryHref } from "../../../../shared/bots/thread-history"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -29,6 +32,7 @@ import type {
 import { useThreadContext, useThreadStateSelector } from "@/lib/thread-context"
 import {
   ChatHistorySourceContext,
+  ChatShareBotReplyContext,
   ChatPresentationContext,
   ChatDesktopWorkIdContext,
   ChatReplySourceContext,
@@ -82,6 +86,7 @@ export function BotConversationTools({
   groupId,
   imConversationId,
   publicationGroups,
+  publicationWorkId,
   conversationThreadId,
   projectMainThreadId,
   desktopWorkId,
@@ -103,6 +108,7 @@ export function BotConversationTools({
   client: BotClient
   botId: string
   groupId?: string
+  publicationWorkId?: string
   publicationGroups?: readonly BotImConversation[]
   imConversationId?: string
   projectMainThreadId?: string
@@ -137,6 +143,18 @@ export function BotConversationTools({
   const exchangeTrigger = useRef<HTMLButtonElement | null>(null)
   const threadId =
     conversationThreadId ?? (groupId ? `group-${groupId}-${botId}` : (bot?.threadId ?? null))
+  const [stageShare, setStageShare] = useState<{ botId: string; source: BotGroupStageSource; details: BotStageShareDetails } | null>(null)
+  const canShare = Boolean(!groupId && !projectMainThreadId && client.im?.stageDetails && client.im.shareStage &&
+    publicationGroups?.some(group => group.state === "active" && group.botId === botId && !group.spaceProjectId &&
+      group.contextMode !== "reuse_bot_thread"))
+  const shareReply = useCallback(async (messageId: string) => {
+    if (!canShare || !threadId || !client.im?.stageDetails) return
+    const source = { threadId, messageId, workId: publicationWorkId }
+    try {
+      const details = await client.im.stageDetails(botId, source)
+      setStageShare({ botId, source, details })
+    } catch (cause) { toast.error(botErrorMessage(cause, "无法读取这条回复，请重新打开对话。")) }
+  }, [botId, canShare, client, threadId, publicationWorkId])
   const context = useThreadContext()
   const savedExecutionDetails = useBotViewStore((state) =>
     Boolean(state.hosts[client.hostId]?.showExecutionDetails)
@@ -764,6 +782,7 @@ export function BotConversationTools({
   )
   return (
     <ChatHistorySourceContext.Provider value={groupId ? null : openHistorySource}>
+      <ChatShareBotReplyContext.Provider value={canShare ? shareReply : null}>
       <div className="bot-conversation-content" hidden={Boolean(exchangeId)}>
         <ChatToolPresentationContext.Provider value={presentTool}>
           <ChatMessagePresentationContext.Provider value={presentMessage}>
@@ -800,6 +819,16 @@ export function BotConversationTools({
           </ChatMessagePresentationContext.Provider>
         </ChatToolPresentationContext.Provider>
       </div>
+      </ChatShareBotReplyContext.Provider>
+      {stageShare?.botId === botId && stageShare.source.threadId === threadId && publicationGroups && (
+        <Dialog open onOpenChange={(open) => { if (!open) setStageShare(null) }}>
+          <DialogContent className="bot-dialog" data-bot-popup>
+            <DialogTitle>分享这条回复</DialogTitle>
+            <DialogDescription>群成员会收到下方正文。</DialogDescription>
+            <BotShareWorkResult client={client} stage={stageShare} groups={publicationGroups} onClose={() => setStageShare(null)} />
+          </DialogContent>
+        </Dialog>
+      )}
       {attachmentPreview && attachmentPreview.ownerThreadId === threadId &&
         attachmentPreview.client === client && attachmentPreview.botId === botId && !groupId && !imConversationId && (
         <BotFileDeliveryPreview

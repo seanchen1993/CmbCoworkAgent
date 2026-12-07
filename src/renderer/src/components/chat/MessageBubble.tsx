@@ -25,6 +25,7 @@ import {
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChatReplyActionsContext,
+  ChatShareBotReplyContext,
   ChatPresentationContext,
   ChatDesktopWorkIdContext,
   ChatActivityPresentationContext,
@@ -44,6 +45,7 @@ import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-resu
 import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
   Reply,
+  Share2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -423,6 +425,7 @@ function MessageBubbleImpl({
   const foldedToolCalls = useContext(ChatFoldedToolCallsContext)
   const presentTool = useContext(ChatToolPresentationContext)
   const presentMessage = useContext(ChatMessagePresentationContext)
+  const shareBotReply = useContext(ChatShareBotReplyContext)
   const presentUserImages = useContext(ChatUserImagePresentationContext)
   const presentUserText = useContext(ChatUserTextPresentationContext)
   const [collapsedTools, setCollapsedTools] = useState<Set<string>>(new Set())
@@ -1156,6 +1159,11 @@ function MessageBubbleImpl({
             >
               {copySuccess ? <Check className="size-3" /> : <Copy className="size-3" />}
             </button>
+            {shareBotReply && content && plainTextForCopy.trim() && !message.subagent_tool_call_id && !message.is_error &&
+              (!isStreaming || message.ordinal !== undefined) && (
+              <button type="button" aria-label="发到群" title="发到群" className="rounded p-1 hover:bg-accent"
+                onClick={() => shareBotReply(message.id)}><Share2 className="size-3" /></button>
+            )}
             {canForkFromMessage && (
               <button
                 type="button"

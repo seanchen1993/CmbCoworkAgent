@@ -1,3 +1,4 @@
+import { isAbsolute, parse, relative, sep } from "node:path"
 import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref } from "../../shared/bots/work-history"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotResultDelivery } from "../../shared/bots/work"
@@ -21,6 +22,21 @@ export interface BotWorkResultAttachment extends BotWorkResultAttachmentReferenc
   owner?: { workId: string; threadId: string; incarnation: string }
   finalMessageId?: string
   assistantMessageId?: string
+}
+
+/** Labels for the local share picker. The stable selection is the index in the reviewed packet. */
+export function groupAttachmentLabels(items: readonly BotWorkResultAttachment[], workspace?: string): string[] {
+  const names = items.map(({ file }) => file.name)
+  const labels = items.map(({ file }, index) => {
+    if (names.indexOf(file.name) === names.lastIndexOf(file.name)) return file.name
+    if (workspace && isAbsolute(workspace) && parse(workspace).root !== workspace && isAbsolute(file.filePath)) {
+      const path = relative(workspace, file.filePath)
+      if (!isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep) && path.includes(sep))
+        return path.split(sep).join("/")
+    }
+    return `${file.name}（附件 ${index + 1}，${file.size.toLocaleString("zh-CN")} 字节）`
+  })
+  return labels.map((label, i) => labels.indexOf(label) === labels.lastIndexOf(label) ? label : `${label}（附件 ${i + 1}）`)
 }
 
 export interface BotWorkResultExecutionEvidence {

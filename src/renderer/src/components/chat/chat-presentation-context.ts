@@ -25,6 +25,7 @@ export const ChatReplyActionsContext = createContext<{
 
 /** Presentation only. The existing message store and runtime remain the owners of turns. */
 export const ChatPresentationContext = createContext<"default" | "bot">("default")
+export const ChatShareBotReplyContext = createContext<((id: string) => void) | null>(null)
 export const ChatDesktopWorkIdContext = createContext<string | undefined>(undefined)
 
 /** The ordinary workbench always keeps its existing execution presentation. */

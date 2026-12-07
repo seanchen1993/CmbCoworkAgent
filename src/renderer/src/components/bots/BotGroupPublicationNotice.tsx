@@ -20,9 +20,9 @@ export function BotGroupPublicationNotice({
   useEffect(() => {
     if (open) void client.im?.dismissPublicationUpgrade?.(group.botId, group.id).catch(() => {})
   }, [client, group.botId, group.id, open])
-  return open ? (
+  return open && (group.publicationMode ?? "key_updates") === "key_updates" ? (
     <p role="status" className="bot-notice">
-      这里的讨论不再逐条发群，可在「本群招乎连接」中调整。
+      已改为「关键更新」。你在 App 发的消息不会逐条发到群里。可在「本群招乎连接」中调整。
       <button type="button" onClick={() => setOpen(false)}>
         知道了
       </button>

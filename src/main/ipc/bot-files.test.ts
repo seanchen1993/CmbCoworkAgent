@@ -26,6 +26,7 @@ const fixture = vi.hoisted(() => ({
   getGroup: vi.fn(),
   getWork: vi.fn(),
   imGateway: { binding: vi.fn() },
+  imDeliveredFile: vi.fn(),
   initializeWorkThread: vi.fn(),
   prepare: vi.fn(),
   open: vi.fn(),
@@ -1078,4 +1079,34 @@ describe("Bot file IPC group scope", () => {
     await expect(call("import", "a", "team")).rejects.toThrow("离开")
     expect(fixture.copy).not.toHaveBeenCalled()
   })
+})
+
+it("exports only the receipt-selected snapshot from a private workspace and revalidates its bytes and source", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "im-shared-delivery-")))
+  try {
+    const bytes = "verified report", digest = createHash("sha256").update(bytes).digest("hex")
+    const workspace = join(root, "private"), dir = join(workspace, ".bot-deliveries", digest)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, "report.md"), destination = join(root, "download.md")
+    await writeFile(path, bytes)
+    fixture.imDeliveredFile.mockImplementation((bot, group, receipt, source) => {
+      if (bot !== "a" || group !== "group" || receipt !== "receipt" || source !== path) throw new Error("没有此交付记录")
+      return { name: "report.md", size: bytes.length, filePath: join(workspace, "report.md"), attachmentPath: path }
+    })
+    const { openStableFileHandle } = await vi.importActual<typeof import("../services/stable-file-handle")>("../services/stable-file-handle")
+    const { exportBotFile } = await vi.importActual<typeof import("../bots/file-copy")>("../bots/file-copy")
+    fixture.stableOpen.mockImplementation(openStableFileHandle)
+    fixture.exportCopy.mockImplementation(exportBotFile)
+    fixture.save.mockResolvedValue({ canceled: false, filePath: destination })
+    const invoke = register()
+    await expect(invoke("export-im-delivery", "a", "group", "receipt", path)).resolves.toBe(true)
+    expect(await readFile(destination, "utf8")).toBe(bytes)
+    expect(fixture.imDeliveredFile).toHaveBeenCalledTimes(3)
+    await expect(invoke("export-im-delivery", "a", "elsewhere", "receipt", path)).rejects.toThrow(/交付记录/)
+    await expect(invoke("export-im-delivery", "a", "group", "receipt", join(workspace, "secret"))).rejects.toThrow(/交付记录/)
+    await expect(register("subframe")("export-im-delivery", "a", "group", "receipt", path)).rejects.toThrow(/本机桌面/)
+    await writeFile(path, "x".repeat(bytes.length))
+    await expect(invoke("export-im-delivery", "a", "group", "receipt", path)).rejects.toThrow(/字节已变化/)
+    expect(await readFile(destination, "utf8")).toBe(bytes)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

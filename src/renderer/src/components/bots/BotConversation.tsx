@@ -661,6 +661,7 @@ export function BotConversation({
       >
         <BotConversationTools
           publicationGroups={imGroups}
+          publicationWorkId={work?.id}
           client={client}
           botId={bot.id}
           conversationThreadId={threadId}

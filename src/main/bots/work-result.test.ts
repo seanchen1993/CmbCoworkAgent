@@ -9,6 +9,7 @@ import { BotStore } from "./store"
 import { LocalBotHost } from "./host"
 import { createBotDeliveryTools } from "./tools"
 import { projectWorkResultProcess } from "./work-result-process"
+import { groupAttachmentLabels } from "./work-result-settlement"
 import type { Message } from "../types"
 import type { BotTask, BotTaskState } from "../../shared/bots/contracts"
 import { parseBotFileDelivery } from "../../shared/bots/file-delivery"
@@ -60,6 +61,18 @@ function settle(
 }
 
 describe("private work result settlement", () => {
+  it("distinguishes same-name attachments in the group picker without revealing absolute paths", () => {
+    const files = ["草稿/账单.pdf", "已核对/账单.pdf", "../其他目录/账单.pdf", "说明.txt"].map((path, fileIndex) => ({
+      sourceTaskId: "task", callId: "files", fileIndex,
+      file: { name: path.split("/").pop()!, filePath: join("/private/project", path), size: 64 }
+    }))
+    expect(groupAttachmentLabels(files, "/private/project")).toEqual([
+      "草稿/账单.pdf", "已核对/账单.pdf", "账单.pdf（附件 3，64 字节）", "说明.txt"
+    ])
+    const noWorkspace = groupAttachmentLabels(files)
+    expect(new Set(noWorkspace).size).toBe(files.length)
+    expect(noWorkspace.join(" ")).not.toMatch(/private|其他目录/)
+  })
   function dispatched(delivery: import("../../shared/bots/work").BotResultDelivery) {
     const f = fixture()
     const parent = f.store.enqueue({ botId: f.bot.id, requestId: "request", message: "Prepare the requested report" })

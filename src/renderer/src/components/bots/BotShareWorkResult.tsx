@@ -1,91 +1,88 @@
 import { useState } from "react"
 import { ArrowUpRight } from "lucide-react"
+import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotImConversation, BotGroupDeliveryState } from "../../../../shared/bots/im-channel"
+import type { BotImConversation, BotGroupDeliveryState, BotGroupStageSource, BotStageShareDetails } from "../../../../shared/bots/im-channel"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
 
 const deliveryLabels: Record<BotGroupDeliveryState, string> = {
   queued: "已加入发送队列，可在群对话查看送达状态。",
-  accepted: "招乎已接收。",
+  accepted: "网关已接收。",
   unknown: "未能确认送达，请查看原群。",
-  failed: "有内容未能送达，可在群对话查看并重试。",
-  blocked: "原群无法送达，结果已保存在 App。"
+  failed: "有内容发送失败，请在目标群对话查看详情。",
+  blocked: "原群无法接收这份结果，结果已保存在 App。"
 }
 
-export function BotShareWorkResult({
-  client,
-  work,
-  groups
-}: {
+type ShareableWork = Pick<BotWorkSummary,
+  "id" | "botId" | "resultPublicationId" | "threadContext" | "source" | "spaceId" |
+  "deletionPending" | "deletionCommitted" | "conversation">
+type ShareSource =
+  | { work: ShareableWork; stage?: undefined; onClose?: undefined }
+  | { work?: undefined; stage: { botId: string; source: BotGroupStageSource; details: BotStageShareDetails }; onClose(): void }
+
+export function BotShareWorkResult({ client, work, stage, groups, onClose }: ShareSource & {
   client: BotClient
-  work: Pick<
-    BotWorkSummary,
-    | "id"
-    | "botId"
-    | "resultPublicationId"
-    | "threadContext"
-    | "source"
-    | "spaceId"
-    | "deletionPending"
-    | "deletionCommitted"
-    | "conversation"
-  >
   groups: readonly BotImConversation[]
 }) {
   const [packet, setPacket] = useState<{
     summary: string
     files: string[]
     groupScopeId?: string
-  }>()
-  const [target, setTarget] = useState<Pick<BotImConversation, "id" | "bindingVersion">>()
+    replyBinding?: { id: string; version: number }
+  } | undefined>(stage ? { ...stage.details, files: [] } : undefined)
   const [files, setFiles] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState("")
   const scope =
     packet?.groupScopeId ??
-    work.threadContext?.groupScopeId ??
-    (work.source?.personal ? undefined : work.source?.bindingId)
+    work?.threadContext?.groupScopeId ??
+    (work?.source?.personal ? undefined : work?.source?.bindingId)
   const targets = groups.filter(
     (group) =>
-      group.botId === work.botId &&
+      group.botId === (stage?.botId ?? work?.botId) &&
       group.state === "active" &&
       !group.spaceProjectId &&
       group.contextMode !== "reuse_bot_thread" &&
-      (!scope || scope === (group.groupScopeId ?? group.id))
+      (!scope || scope === (group.groupScopeId ?? group.id)) &&
+      (!packet?.replyBinding || (group.id === packet.replyBinding.id &&
+        group.bindingVersion === packet.replyBinding.version))
   )
-  const message = work.resultPublicationId
+  const [target, setTarget] = useState<Pick<BotImConversation, "id" | "bindingVersion"> | undefined>(
+    stage && targets.length === 1 ? targets[0] : undefined
+  )
+  const message = work?.resultPublicationId
   const api = client.im
   if (
-    !message ||
-    !api?.shareWorkResult ||
-    !api.shareDetails ||
-    !targets.length ||
-    work.spaceId ||
-    work.deletionPending ||
-    work.deletionCommitted ||
-    (work.conversation && work.conversation.state !== "bound")
+    !api || (stage ? !api.shareStage : !message || !api.shareWorkResult || !api.shareDetails) ||
+    work?.spaceId || work?.deletionPending || work?.deletionCommitted ||
+    (work?.conversation && work.conversation.state !== "bound")
   )
     return null
+  if (!targets.length) {
+    return scope && (packet || groups.some(group => scope === (group.groupScopeId ?? group.id))) ? <p className="bot-share-work-result" role="status">原群连接已变化，这份结果保留在 App 中。</p> : null
+  }
   const selectedGroup = targets.find(
     (group) => group.id === target?.id && group.bindingVersion === target.bindingVersion
   )
   const open = async () => {
+    if (!work || !message) return
     setBusy(true)
     setNotice("")
     try {
       const result = await api.shareDetails!(work.botId, work.id, message)
+      setPacket(result)
       const allowed = targets.filter(
-        (group) => !result.groupScopeId || result.groupScopeId === (group.groupScopeId ?? group.id)
+        (group) => (!result.groupScopeId || result.groupScopeId === (group.groupScopeId ?? group.id)) &&
+          (!result.replyBinding || (group.id === result.replyBinding.id && group.bindingVersion === result.replyBinding.version))
       )
       if (!allowed.length) {
-        setNotice("原群已解除接入，结果已保存在 App。")
+        setTarget(undefined)
         return
       }
-      setPacket(result)
       setFiles(result.files.map((_, i) => i))
       setTarget(allowed.length === 1 ? allowed[0] : undefined)
-    } catch {
-      setNotice("无法读取这份结果，请重新打开原任务。")
+    } catch (error) {
+      setNotice(botErrorMessage(error, "无法读取这份结果，请重新打开原任务。"))
     } finally {
       setBusy(false)
     }
@@ -94,18 +91,21 @@ export function BotShareWorkResult({
     if (!selectedGroup) return
     setBusy(true)
     try {
-      const status = await api.shareWorkResult!(
-        work.botId,
-        work.id,
-        message,
-        selectedGroup.id,
-        files,
-        selectedGroup.bindingVersion
-      )
+      let status: BotGroupDeliveryState
+      if (stage) {
+        if (!selectedGroup.bindingVersion) throw new Error("请刷新目标群的连接后再发送。")
+        status = await api.shareStage!(stage.botId, stage.source, selectedGroup.id,
+          selectedGroup.bindingVersion, stage.details.fingerprint)
+      } else {
+        if (!message) return
+        status = await api.shareWorkResult!(work.botId, work.id, message, selectedGroup.id, files, selectedGroup.bindingVersion)
+      }
       setNotice(deliveryLabels[status])
       setPacket(undefined)
-    } catch {
-      setNotice("发送未完成，请核对群连接后重试。")
+    } catch (error) {
+      setNotice(botErrorMessage(error, "发送未完成，请核对群连接。"))
+      setPacket(undefined)
+      setTarget(undefined)
     } finally {
       setBusy(false)
     }
@@ -148,7 +148,7 @@ export function BotShareWorkResult({
             </label>
           ))}
           <div>
-            <button type="button" disabled={busy} onClick={() => setPacket(undefined)}>
+            <button type="button" disabled={busy} onClick={onClose ?? (() => setPacket(undefined))}>
               取消
             </button>
             <button type="button" disabled={busy || !selectedGroup} onClick={() => void send()}>
@@ -156,6 +156,8 @@ export function BotShareWorkResult({
             </button>
           </div>
         </>
+      ) : stage ? (
+        <button type="button" onClick={onClose}>关闭</button>
       ) : (
         <button type="button" disabled={busy} onClick={() => void open()}>
           <ArrowUpRight size={14} /> 发到群

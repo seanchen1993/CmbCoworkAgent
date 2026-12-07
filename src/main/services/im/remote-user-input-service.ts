@@ -1,4 +1,4 @@
-import { botInteractionRoutes } from "./bot-interaction-route"
+import { botInteractionRoutes, type WorkInputImReference } from "./bot-interaction-route"
 import { randomBytes } from "node:crypto"
 import { existsSync, realpathSync, statSync } from "node:fs"
 import { parseStandardThreadMetadata } from "../../agent/standard-thread-turn"
@@ -70,6 +70,7 @@ interface RemoteUserInputSession {
   route: RemoteUserInputRoute
   code: string
   questionIndex: number
+  recovered?: true
   answers: Record<string, UserInputAnswer>
   /**
    * The outcome this session is about to publish on its card.
@@ -289,7 +290,7 @@ export class ImRemoteUserInputService {
     const parsed = input.argument.trim().match(/^([A-Fa-f0-9]{6})\s+([\s\S]+)$/u)
     if (!parsed) return "用法：/回答 <6位输入短码> <编号>，或 /回答 <短码> 其他 <内容>。"
     const code = parsed[1].toUpperCase()
-    const session = this.codes.get(code)
+    const session = this.codes.get(code) ?? this.recoveredSession({ code }, input.principalId, input.conversationKey)
     if (!session) return botInteractionRoutes.workInputs?.feedback({ code }, input.principalId, input.conversationKey) ??
       "输入短码不存在、已使用，或该问题已不在等待中。"
     if (
@@ -303,7 +304,7 @@ export class ImRemoteUserInputService {
       return session.route.spaceId ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
         : "该问题所属的 Bot 连接已变化，请重新发起。"
     const pending = this.dependencies.getPendingForThread(session.request.threadId)
-    if (!pending || pending.requestId !== session.request.requestId) {
+    if (!session.recovered && (!pending || pending.requestId !== session.request.requestId)) {
       this.removeSession(session.request.requestId)
       return "这项补充输入已在桌面处理或不再有效。"
     }
@@ -331,8 +332,8 @@ export class ImRemoteUserInputService {
 
     if (session.questionIndex < session.request.questions.length) {
       session.code = this.uniqueCode(code)
-      this.codes.set(session.code, session)
-      if (session.route.durableBindingId) botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { code: session.code })
+      if (!session.recovered) this.codes.set(session.code, session)
+      this.reserveCode(session)
       return [`已记录第 ${session.questionIndex} 题。`, "", renderQuestion(session)].join("\n")
     }
 
@@ -353,7 +354,9 @@ export class ImRemoteUserInputService {
     // Claimed before the call, not after: submitResponse closes the card through
     // its synchronous removal listener while still on the stack below.
     session.pendingCardOutcome = "已回答"
-    const submitted = this.dependencies.submitResponse(response, {
+    const submitted = session.recovered
+      ? botInteractionRoutes.workInputs?.answerRecovered?.(response, session.route.principalId, session.route.conversationKey)
+      : this.dependencies.submitResponse(response, {
       notifyRenderer: true,
       ...(session.request.kind === "bot_result_confirmation" && session.route.kind === "group" ? { verifiedGroupSender: true as const } : {}),
       reason: "已从招乎完成补充输入。"
@@ -409,6 +412,21 @@ export class ImRemoteUserInputService {
     )
   }
 
+  private recoveredSession(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): RemoteUserInputSession | undefined {
+    const saved = botInteractionRoutes.workInputs?.recoverQuestion?.(key, principalId, conversationKey)
+    if (!saved) return
+    return { request: saved.request, recovered: true, code: saved.code, answers: saved.answers,
+      questionIndex: Object.keys(saved.answers).length,
+      route: { principalId, conversationKey, threadId: saved.request.threadId, durableBindingId: saved.bindingId,
+        prefix: `【${saved.title}】`, kind: "group" } }
+  }
+
+  private reserveCode(session: RemoteUserInputSession): void {
+    if (!session.route.durableBindingId) return
+    const resumeInGroup = session.route.kind === "group" && !session.route.spaceId && !session.request.kind
+    botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { code: session.code }, resumeInGroup ? session.answers : undefined)
+  }
+
   /**
    * Applies a whole card form at once.
    *
@@ -428,7 +446,7 @@ export class ImRemoteUserInputService {
     if (!this.dependencies.getSettings().enabled) {
       return "招乎远程回答未开启，请回到桌面处理。"
     }
-    const session = this.sessions.get(input.requestId)
+    const session = this.sessions.get(input.requestId) ?? this.recoveredSession({ requestId: input.requestId }, input.principalId, input.conversationKey)
     if (!session) return botInteractionRoutes.workInputs?.feedback({ requestId: input.requestId }, input.principalId, input.conversationKey) ??
       "这项补充输入不存在、已提交，或已不在等待中。"
     if (
@@ -441,7 +459,7 @@ export class ImRemoteUserInputService {
       return session.route.spaceId ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
         : "该问题所属的 Bot 连接已变化，请重新发起。"
     const pending = this.dependencies.getPendingForThread(session.request.threadId)
-    if (!pending || pending.requestId !== session.request.requestId) {
+    if (!session.recovered && (!pending || pending.requestId !== session.request.requestId)) {
       this.removeSession(session.request.requestId)
       return "这项补充输入已在桌面处理或不再有效。"
     }
@@ -577,7 +595,7 @@ export class ImRemoteUserInputService {
     }
     this.sessions.set(request.requestId, session)
     this.codes.set(session.code, session)
-    if (route.durableBindingId) botInteractionRoutes.workInputs?.reserveReference(request.requestId, { code: session.code })
+    this.reserveCode(session)
 
     // Send one actionable question. Retain its text for an explicit switch or a failed card.
     let carded = false

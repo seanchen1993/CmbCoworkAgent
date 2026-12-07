@@ -89,6 +89,8 @@ export interface BotMockOutbox {
   progress?: number
   reasonCode?: string
   retryRequested?: boolean
+  /** Only the segments not yet accepted by the gateway, frozen at a definite rejection. */
+  textRetry?: BotGroupTextRetry
   receiptVersion?: number
   files?: import("./file-delivery").BotDeliveredFile[]
   workId?: string
@@ -96,10 +98,15 @@ export interface BotMockOutbox {
   state: "pending" | "sending" | "sent" | "accepted" | "unknown" | "blocked" | "failed"
   createdAt: number
 }
+export interface BotGroupTextRetry {
+  attempt: number
+  segments: string[]
+}
 export interface BotMockFeedEntry {
   /** A desktop user sent this message to the group through its Bot. */
   fromApp?: true
   retrying?: true
+  canRetryText?: boolean
   files?: import("./file-delivery").BotDeliveredFile[]
   threadId?: string
   delivery?: BotFileDeliveryStatus

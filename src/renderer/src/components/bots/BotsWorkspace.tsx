@@ -2511,6 +2511,11 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               {!activeWorkId && <BotWorkQuestions key={selected.id} client={client} botId={selected.id}
                 tasks={snapshot?.tasks ?? []} works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}
                 onWork={id => selectWork(id)} onOpenApproval={openWorkApproval} />}
+              {selectedWork?.boardStatus === "blocked" && selectedWork.blockedInfo?.kind === "user_input" &&
+                (selectedIm || selectedWork.threadContext?.groupScopeId) && selectedIm?.state !== "revoked" &&
+                !tasksByThread.get(selectedWork.threadId)?.some(task => task.state === "waiting_user") &&
+                <BotWorkQuestions key={selectedWork.id} client={client} botId={selected.id} workId={selectedWork.id}
+                  groupId={selectedIm?.id} tasks={tasks} checkSavedQuestion />}
               {activeWorkId && !selectedWork ? (
                 <div className="bot-empty" role="status">
                   {workDeletionPending ? (
@@ -2591,6 +2596,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                   shareResult={previewWork && <BotShareWorkResult key={previewWork.resultPublicationId} client={client} work={previewWork} groups={snapshot?.imConversations ?? []} />}
                   pendingQuestion={previewWork && !previewWork.deletionPending && !previewWork.deletionCommitted &&
                     selectedIm?.state !== "revoked" && <BotWorkQuestions client={client} botId={selected.id}
+                      checkSavedQuestion={previewWork.boardStatus === "blocked" && previewWork.blockedInfo?.kind === "user_input"}
                       tasks={snapshot?.tasks ?? []} groupId={selectedIm?.id} workId={preview.workId} />}
                   work={previewWork?.deletionCommitted ? null : previewWork}
                   activeTask={previewWork ? tasksByThread.get(previewWork.threadId)?.findLast((task) =>

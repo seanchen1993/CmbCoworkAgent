@@ -99,9 +99,9 @@ it("describes what group members receive when syncing, without implying access t
 })
 
 it.each([
-  ["app", "在 App 中和「小 R」讨论", "群里交办的任务，Bot 仍会回群答复"],
+  ["app", "在 App 中和「小 R」讨论", "Bot 回答群成员时，仍可能参考这里聊过的内容"],
   ["sync", "当前交流同步到「支付群」", "群成员会看到你的原话和 Bot 的回复"],
-  ["group", "发到「支付群」", undefined]
+  ["group", "发到「支付群」", "发到「支付群」 · 群成员可见"]
 ] as const)("labels the %s composer with the audience before sending", (intent, label, hint) => {
   const html = renderToStaticMarkup(createElement(ImGroupComposer, {
     client: { hostId: "local" } as BotClient, conversation: room, botName: bot.name, intent

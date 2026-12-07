@@ -68,6 +68,18 @@ function remoteQuestions() {
 }
 
 describe("M4 persisted work user input", () => {
+  it("opens the prior question table additively and keeps its saved question without inventing a working group code", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    cleanups.push(() => db.close())
+    db.run(`CREATE TABLE bot_work_user_inputs (request_id TEXT PRIMARY KEY, work_id TEXT, task_id TEXT,
+      expected_board_epoch INTEGER, binding_id TEXT, payload_json TEXT, state TEXT, response_json TEXT,
+      created_at INTEGER, resolved_at INTEGER, im_delivery TEXT)`)
+    const request = { requestId: "old", threadId: "work-thread", questions, createdAt: "2026-12-02T00:00:00Z" }
+    db.run(`INSERT INTO bot_work_user_inputs VALUES('old','work','task',1,'binding',?,'pending',NULL,1,NULL,'sent')`, [JSON.stringify(request)])
+    const store = new BotStore(db)
+    expect(store.getWorkUserInputByRequestId("old")).toMatchObject({ request, state: "pending", bindingId: "binding" })
+    expect(store.getWorkUserInputByRequestId("old")?.imProgress).toBeUndefined()
+  })
   it("B01 keeps the question open after restart without expiry and enqueues one deterministic resume", () => {
     const f = fixture()
     f.persist()

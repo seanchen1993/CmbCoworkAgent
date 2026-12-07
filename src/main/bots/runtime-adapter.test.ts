@@ -82,6 +82,9 @@ const fixture = vi.hoisted(() => ({
   steer: vi.fn(),
   activeLease: vi.fn<() => LocalThreadRunLease | undefined>(),
   pendingQuestion: vi.fn<() => UserInputRequest | null>(),
+  requestUserInput: vi.fn<typeof import("../services/user-input").requestUserInput>(),
+  sendGroupInteraction: vi.fn((_taskId: string, _id: string, _text: string) => true),
+  resolveResultConfirmation: vi.fn(),
   answerQuestion: vi.fn(),
   subscribeQuestion: vi.fn(),
   unsubscribeQuestion: vi.fn(),
@@ -259,6 +262,7 @@ vi.mock("../agent/thread-run-lease", () => ({
   onLocalThreadRunLeaseReleased: () => () => {}
 }))
 vi.mock("../services/user-input", () => ({
+  requestUserInput: fixture.requestUserInput,
   getPendingUserInputForThread: fixture.pendingQuestion,
   submitUserInputResponse: fixture.answerQuestion,
   subscribePendingUserInput: fixture.subscribeQuestion
@@ -443,7 +447,9 @@ function port(
         mockExecution: () => mock,
         groupReplyAllowed: () => true,
         groupQuestionDelivered: () => {},
-        sendGroupInteraction: () => true,
+        sendGroupInteraction: fixture.sendGroupInteraction,
+        pendingResultConfirmation: () => linked && ({ incarnation: verifiedWorkResultThread(linked).incarnation, attachments: [] }),
+        resolveResultConfirmation: fixture.resolveResultConfirmation,
         closeGroupInteraction: () => {},
         initializeMockThread: () => {},
         refreshWorkflows: fixture.refreshWorkflows,
@@ -1597,8 +1603,8 @@ describe("Bot Runtime integration", () => {
     expect(fixture.browserTools).not.toHaveBeenCalled()
   })
 
-  it.each(["current", "copied", "mismatched"] as const)(
-    "runs an App group-work supplement with its own authority (%s)",
+  it.each(["current", "copied", "mismatched", "confirmation"] as const)(
+    "routes a group work turn with its original authority (%s)",
     async (kind) => {
       const bindingId = "stable-group"
       const proof = {
@@ -1641,18 +1647,20 @@ describe("Bot Runtime integration", () => {
           botMockConversationId: proof.conversationId
         })
       })
-      const run = {
+      const run: BotTask = {
         ...task,
         workId: work.id,
         threadId: work.threadId,
         threadContext: context,
-        origin: {
+        ...(kind === "confirmation" ? { mockSource: proof } : {}),
+        origin: kind === "confirmation" ? { kind: "work_result", workId: work.id, workThreadId: work.threadId,
+          workTitle: work.title, executionTaskId: "execution", executionState: "completed", review: { phase: "confirm", requestTaskId: "request" } } : {
           kind: "user" as const,
           appGroupBindingId: kind === "mismatched" ? "other" : bindingId,
           ...(kind === "current" ? { groupReplySource: proof } : {})
         }
       }
-      const release = botInteractionRoutes.setTransport(() => true)
+      const release = botInteractionRoutes.setTransport(() => kind !== "confirmation")
       const gateway = {
         binding: vi.fn(() => ({
           id: bindingId,
@@ -1677,8 +1685,23 @@ describe("Bot Runtime integration", () => {
         work
       )!
       try {
+        if (kind === "confirmation") {
+          fixture.requestUserInput.mockImplementation(async params => {
+            expect(params).toMatchObject({ threadId: work.threadId, kind: "bot_result_confirmation", originalGroupSenderOnly: true })
+            const route = botInteractionRoutes.queuedWorkGroup(params.threadId)
+            expect(route).toMatchObject({ workId: work.id, durableBindingId: bindingId, conversationKey: "original-group", senderId: "requester" })
+            expect(await route?.sendQuestionText?.("user-input-request:confirm-result:0", "确认发送")).toBe(true)
+            return { requestId: "confirm-result", answers: { publish: { type: "option", questionId: "publish", optionIndex: 0,
+              ...params.questions[0].options[0] } } }
+          })
+        }
         const outcome = lease.execute(new AbortController().signal, vi.fn())
-        if (kind === "mismatched") {
+        if (kind === "confirmation") {
+          await expect(outcome).resolves.toMatchObject({ state: "completed" })
+          expect(fixture.sendGroupInteraction).toHaveBeenCalledExactlyOnceWith(run.id, "user-input-request:confirm-result:0", "确认发送")
+          expect(fixture.resolveResultConfirmation).toHaveBeenCalledExactlyOnceWith(run.id, true)
+          expect(fixture.start).not.toHaveBeenCalled()
+        } else if (kind === "mismatched") {
           await expect(outcome).rejects.toThrow(/来源证明/)
           expect(fixture.start).not.toHaveBeenCalled()
         } else {
@@ -1697,6 +1720,7 @@ describe("Bot Runtime integration", () => {
         }
         expect(gateway.personalBinding).not.toHaveBeenCalled()
       } finally {
+        fixture.requestUserInput.mockReset()
         lease.release()
         release()
       }
@@ -2497,6 +2521,46 @@ describe("Bot Runtime integration", () => {
       expect(fixture.start).not.toHaveBeenCalled()
     }
   )
+  it.each(["independent", "connect_current", "return"] as const)(
+    "reads the authorised input from the group delegation's actual sender directory (%s)", async mode => {
+      const { mkdtemp, mkdir, readFile, writeFile, rm } = await import("node:fs/promises")
+      const { tmpdir } = await import("node:os")
+      const { join } = await import("node:path")
+      const root = await mkdtemp(join(tmpdir(), "bot-group-peer-file-"))
+      const group = "original-group"
+      const scope = { threadId: "original", groupScopeId: group, nativeConversationId: "native-group", revision: 1 }
+      const current: BotTask = {
+        ...task, threadId: "app-peer-root-a", message: "请读取此次交办的 report.md",
+        threadContext: { ...scope, threadId: "app-peer-root-a", mode: "independent" },
+        origin: { kind: "bot", fromBotId: "b", rootTaskId: "root", sourceTaskId: "root", depth: 1,
+          expectsReply: mode !== "return", appGroupBindingId: group }
+      }
+      try {
+        for (const [id, value] of [["b", "原 Bot 的目录"], [`mock-${group}`, "本群目录"], ["a", "协作者的个人目录"]]) {
+          await mkdir(join(root, id))
+          await writeFile(join(root, id, "report.md"), value)
+        }
+        fixture.directory.mockImplementation((_root, _kind, id) => join(root, id))
+        fixture.thread.mockReturnValue(undefined)
+        fixture.getBot.mockImplementation(id => ({ ...bot, id, threadId: "original",
+          threadContext: { ...scope, mode: mode === "independent" ? "independent" : "connect_current" } }))
+        await port().acquire(bot, current)!.execute(new AbortController().signal, vi.fn())
+        const config = fixture.start.mock.calls[0][2] as AgentRunExecutionContext
+        const base = config.extraSystemPrompt!.match(/Host-confirmed sender workspace \(path base only, not permission to scan or use other files\): ("[^"\n]+")/)
+        expect(base).not.toBeNull()
+        expect(await readFile(join(JSON.parse(base![1]), "report.md"), "utf8"))
+          .toBe(mode === "connect_current" ? "原 Bot 的目录" : "本群目录")
+        expect(fixture.create.mock.calls[0][1]).toMatchObject({
+          botId: bot.id, workspacePath: join(root, `mock-${group}`), botMockBindingId: group
+        })
+        expect(config.remotePolicy).toMatchObject({ sharedTaskContext: true, disableMemoryInjection: true })
+        expect(config.additionalTools).toContain("collaboration")
+        expect(fixture.memorySnapshot).toHaveBeenCalledWith(bot.id, { groupId: group })
+        expect(fixture.browserTools.mock.calls[0][4]).toBe(`im-${group}--a--a--${current.threadId}`)
+      } finally { await rm(root, { recursive: true, force: true }) }
+    }
+  )
+
   it("retains an archived sender's existing path base", async () => {
     fixture.getBot.mockImplementation((id) => ({ ...bot, id, archived: true }))
     await port()

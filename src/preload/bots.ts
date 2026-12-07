@@ -87,13 +87,19 @@ export const localBotsApi: BotClient = {
   },
   im: {
     fileStatuses: (botId, threadId, callId) => ipcRenderer.invoke("bots:im:file-statuses", LOCAL_BOT_HOST_ID, botId, threadId, callId),
-    retryFile: (botId, id) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id),
+    retryFile: (botId, id, bindingId) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id, bindingId),
+    retryGroupText: (botId, bindingId, id) => ipcRenderer.invoke("bots:im:group-text-retry", LOCAL_BOT_HOST_ID, botId, bindingId, id),
+    exportDeliveredFile: (botId, bindingId, receiptId, snapshot) =>
+      ipcRenderer.invoke("bots:files:export-im-delivery", LOCAL_BOT_HOST_ID, botId, bindingId, receiptId, snapshot),
     exportFile: (botId, id, fileId, workId, suggestedName) =>
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
     sendConversation: (botId, id, requestId, text, intent) =>
       ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
+    stageDetails: (botId, source) => ipcRenderer.invoke("bots:im:stage-details", LOCAL_BOT_HOST_ID, botId, source),
+    shareStage: (botId, source, bindingId, version, fingerprint) =>
+      ipcRenderer.invoke("bots:im:share-stage", LOCAL_BOT_HOST_ID, botId, source, bindingId, version, fingerprint),
     shareDetails: (botId, workId, messageId) => ipcRenderer.invoke("bots:im:share-details", LOCAL_BOT_HOST_ID, botId, workId, messageId),
     shareWorkResult: (botId, workId, messageId, bindingId, indexes, expectedVersion) =>
       ipcRenderer.invoke("bots:im:share-result", LOCAL_BOT_HOST_ID, botId, workId, messageId, bindingId, indexes, expectedVersion),
@@ -120,7 +126,7 @@ export const localBotsApi: BotClient = {
   works: {
     eligibleForGroupImport: (botId, ids) => ipcRenderer.invoke("bots:work:eligible-for-group-import", LOCAL_BOT_HOST_ID, botId, ids),
     recentForGroupImport: (botId) => ipcRenderer.invoke("bots:work:recent-for-group-import", LOCAL_BOT_HOST_ID, botId),
-    pendingQuestions: (botId, groupId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId),
+    pendingQuestions: (botId, groupId, workId) => ipcRenderer.invoke("bots:work:pending-questions", LOCAL_BOT_HOST_ID, botId, groupId, workId),
     answerQuestion: (botId, taskId, response, groupId) =>
       ipcRenderer.invoke("bots:work:answer-question", LOCAL_BOT_HOST_ID, botId, taskId, response, groupId),
     control: (input) => ipcRenderer.invoke("bots:work:control", LOCAL_BOT_HOST_ID, input),

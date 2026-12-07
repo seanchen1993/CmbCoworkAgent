@@ -54,8 +54,6 @@ export class BotImGatewayStore {
         WHERE json_extract(mock_source_json,'$.transport')='im';`)
     if (!this.rows("PRAGMA table_info(bot_im_ingress)").some((row) => row.name === "needs_ack"))
       db.run("ALTER TABLE bot_im_ingress ADD COLUMN needs_ack INTEGER NOT NULL DEFAULT 0")
-    if (!this.rows("PRAGMA table_info(bot_im_routes)").some(row => row.name === "publication_mode"))
-      db.run("ALTER TABLE bot_im_routes ADD COLUMN publication_mode TEXT")
     // The host independently interrupts old tasks. A process restart is never a new execution grant.
     db.run(
       "UPDATE bot_im_ingress SET state='unknown',expires_at=0,needs_ack=1 WHERE state IN ('received','active')"
@@ -116,7 +114,7 @@ export class BotImGatewayStore {
       ])
     }
     this.db.run(
-      "INSERT INTO bot_im_routes(id,realm,principal,bot_id,binding_json,publication_mode) VALUES(?,?,?,?,?,'key_updates') ON CONFLICT(id) DO UPDATE SET binding_json=excluded.binding_json",
+      "INSERT INTO bot_im_routes(id,realm,principal,bot_id,binding_json) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET binding_json=excluded.binding_json",
       [id, realm, principal, binding.botId, JSON.stringify(binding)]
     )
     if (
@@ -223,7 +221,7 @@ export class BotImGatewayStore {
     // One local metadata query; no network calls or transcript scans per sidebar row.
     return this.rows(
       `SELECT r.id,r.bot_id,json_extract(r.binding_json,'$.id') AS binding_id,
-        json_extract(r.binding_json,'$.peerLabel') AS title,b.revoked,b.online,b.grant_version,b.created_at,r.publication_mode,
+        json_extract(r.binding_json,'$.peerLabel') AS title,b.revoked,b.online,b.grant_version,b.created_at,b.publication_mode,
         a.version,a.updated_at,a.preview,a.attention_version,a.seen_version,c.thread_id,
         CASE WHEN b.revoked THEN COALESCE(json_extract(i.target,'$.mode'),ctx.mode) ELSE ctx.mode END AS mode,
         ctx.scope_id,json_extract(i.target,'$.spaceConnect.projectId') AS space_project_id
@@ -262,7 +260,7 @@ export class BotImGatewayStore {
     return value === "sync_conversation" || value === "manual" ? value : "key_updates"
   }
   publicationMode(id: string): BotGroupPublicationMode {
-    return this.mode(this.rows("SELECT publication_mode FROM bot_im_routes WHERE id=?", [id])[0]?.publication_mode)
+    return this.mode(this.rows("SELECT publication_mode FROM bot_im_bindings WHERE id=?", [id])[0]?.publication_mode)
   }
   setPublicationMode(botId: string, id: string, mode?: BotGroupPublicationMode): void {
     if (mode !== undefined && mode !== this.mode(mode))
@@ -270,7 +268,7 @@ export class BotImGatewayStore {
     const route = this.binding(id)
     if (!route || route.binding.botId !== botId || route.binding.kind !== "group" || route.binding.state !== "active")
       throw new BotError("CONFLICT", "群连接已变化，请重新打开本群设置。")
-    this.db.run(`UPDATE bot_im_routes SET publication_mode=? WHERE id=? AND
+    this.db.run(`UPDATE bot_im_bindings SET publication_mode=? WHERE id=? AND
       ${mode === undefined ? "publication_mode IS NULL" : "publication_mode IS NOT ?"}`,
       mode === undefined ? ["key_updates", id] : [mode, id, mode])
     if (this.db.getRowsModified()) this.changed()

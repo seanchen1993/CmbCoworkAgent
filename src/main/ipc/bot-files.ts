@@ -21,6 +21,7 @@ import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import type { LocalBotHost } from "../bots/host"
 import { BotError } from "../../shared/bots/contracts"
 import { isDesktopOrSpaceWork } from "../../shared/bots/work"
+import { botImExternalId } from "../../shared/bots/im-channel"
 import { botIdentifier } from "../../shared/bots/validation"
 import { getThreadCore } from "../db"
 import { verifyWorkConversationThread } from "../bots/conversation-link-authority"
@@ -31,7 +32,7 @@ import {
   MAX_BOT_IMPORT_FILE_BYTES, publishStagedBotDeliveryFile, publishStagedBotImport, snapshotBotDeliveryFile,
   withBotDeliverySnapshotBatch
 } from "../bots/file-copy"
-import { usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
+import { botSnapshotSourceRoot, usesManagedWorkAttachmentStorage, withStagedWorkAttachments, workAttachmentStorage } from "../bots/attachment-storage"
 import { parseBotDeliveredFileSource, readDesktopBotDelivery, revalidateDesktopBotDelivery } from "../bots/delivery-receipt"
 import { EXTERNAL_FILE_READ_GRANT_TTL_MS, issueExternalFileReadGrant, revokeExternalFileReadGrantsForOwner } from "../services/external-file-read-tokens"
 import { requireThreadMutationLease, withThreadMutationLeaseLock, type ThreadMutationLease } from "./thread-run-mutation-lock"
@@ -775,6 +776,29 @@ export function registerBotFileHandlers(
     await exportBotFile(receipt.root, receipt.path, destination.filePath, undefined, {
       digest: receipt.digest, size: receipt.file.size, beforeCommit
     })
+    return true
+  })
+  ipcMain.handle("bots:files:export-im-delivery", async (event, hostId, botId, bindingId, receiptId, snapshot) => {
+    const window = desktopWindow(event)
+    const host = hostFor(hostId)
+    const bot = botIdentifier(botId), binding = botIdentifier(bindingId), receipt = botImExternalId(receiptId)
+    const path = fileId(snapshot)
+    const read = () => host.imDeliveredFile(bot, binding, receipt, path)
+    const file = read()
+    const digest = basename(dirname(path)), directory = dirname(dirname(path))
+    if (basename(directory) !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest))
+      throw new BotError("CONFLICT", "此附件没有可验证的交付副本。")
+    const root = botSnapshotSourceRoot(file, dirname(directory))
+    const destination = await dialog.showSaveDialog(window, { title: "保存工作成果", defaultPath: basename(path) })
+    if (destination.canceled || !destination.filePath) return false
+    const beforeCommit = () => {
+      desktopWindow(event)
+      const current = read()
+      if (current.size !== file.size || botSnapshotSourceRoot(current, dirname(directory)) !== root)
+        throw new BotError("CONFLICT", "附件已变化，请重新打开。")
+    }
+    beforeCommit()
+    await exportBotFile(root, path, destination.filePath, undefined, { digest, size: file.size, beforeCommit })
     return true
   })
   const groupContext = (hostId: unknown, groupId: unknown) => {

@@ -28,7 +28,8 @@ export function ImGroupComposer({ client, conversation, intent = "group", botNam
         {draft.sending ? <Loader2 size={17} className="animate-spin" /> : <ArrowUp size={18} />}
       </button>
       {(draft.error || draft.storageError) && <p role="alert">{draft.error || draft.storageError}</p>}
-      {intent === "app" && <p>这里的讨论不会自动发群。群里交办的任务，Bot 仍会回群答复。</p>}
+      {intent === "group" && <p>{label} · 群成员可见</p>}
+      {intent === "app" && <p>这里的原话不会自动发群。Bot 回答群成员时，仍可能参考这里聊过的内容。</p>}
       {intent === "sync" && <p>群成员会看到你的原话和 Bot 的回复。</p>}
       {intent !== "app" && !conversation.connected && <p role="status">{intent === "sync" ? "可以继续讨论，连接恢复后同步到群。" : "连接招乎后即可发送。"}</p>}
     </form>

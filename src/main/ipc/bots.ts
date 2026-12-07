@@ -353,8 +353,11 @@ export function registerBotHandlers(
       throw new BotError("INVALID_INPUT", "附件交付标识无效")
     return desktopHost(event, hostId).imFileStatuses(botIdentifier(botId), botIdentifier(threadId), callId)
   })
-  ipcMain.handle("bots:im:file-retry", (event, hostId, botId, id) =>
-    desktopHost(event, hostId).retryImFile(botIdentifier(botId), botImExternalId(id))
+  ipcMain.handle("bots:im:file-retry", (event, hostId, botId, id, bindingId) =>
+    desktopHost(event, hostId).retryImFile(botIdentifier(botId), botImExternalId(id), bindingId === undefined ? undefined : botIdentifier(bindingId))
+  )
+  ipcMain.handle("bots:im:group-text-retry", (event, hostId, botId, bindingId, id) =>
+    desktopHost(event, hostId).retryImGroupText(botIdentifier(botId), botIdentifier(bindingId), botImExternalId(id))
   )
   ipcMain.handle("bots:im:status", (event, hostId) => {
     desktopHost(event, hostId)
@@ -386,6 +389,19 @@ export function registerBotHandlers(
   })
   ipcMain.handle("bots:im:publication-seen", (event, hostId, botId, id) =>
     desktopHost(event, hostId).setGroupPublicationMode(botIdentifier(botId), botIdentifier(id)))
+  const stageSource = (source: Partial<import("../../shared/bots/im-channel").BotGroupStageSource> | null) => {
+    if (!isBotThreadMessageId(source?.threadId) || source.threadId.length > 256 || !isBotThreadMessageId(source.messageId))
+      throw new BotError("INVALID_INPUT", "请选择要分享的回复。")
+    return { threadId: source.threadId, messageId: source.messageId,
+      ...(source.workId === undefined ? {} : { workId: botIdentifier(source.workId) }) }
+  }
+  ipcMain.handle("bots:im:stage-details", (event, hostId, botId, source) =>
+    desktopHost(event, hostId).stageDetails(botIdentifier(botId), stageSource(source)))
+  ipcMain.handle("bots:im:share-stage", (event, hostId, botId, source, bindingId, version, fingerprint) => {
+    if (!Number.isSafeInteger(version) || version < 1 || typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint))
+      throw new BotError("INVALID_INPUT", "请重新选择回复和目标群。")
+    return desktopHost(event, hostId).shareStage(botIdentifier(botId), stageSource(source), botIdentifier(bindingId), version, fingerprint)
+  })
   ipcMain.handle("bots:im:share-details", (event, hostId, botId, workId, messageId) => {
     if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 512)
       throw new BotError("INVALID_INPUT", "请选择要分享的任务结果。")
@@ -632,8 +648,9 @@ export function registerBotHandlers(
   ipcMain.handle("bots:work:associations", (event, hostId, botId) =>
     desktopHost(event, hostId).associatedWorks(botIdentifier(botId))
   )
-  ipcMain.handle("bots:work:pending-questions", (event, hostId, botId, groupId) =>
-    desktopHost(event, hostId).pendingWorkQuestions(botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId))
+  ipcMain.handle("bots:work:pending-questions", (event, hostId, botId, groupId, workId) =>
+    desktopHost(event, hostId).pendingWorkQuestions(botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId),
+      workId === undefined ? undefined : botIdentifier(workId))
   )
   ipcMain.handle("bots:work:answer-question", (event, hostId, botId, taskId, response: unknown, groupId) => {
     const host = desktopHost(event, hostId)

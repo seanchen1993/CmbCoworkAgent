@@ -288,6 +288,16 @@ function peerSenderWorkspace(sender: BotDefinition, task: BotTask, host: LocalBo
     if (work.conversation) return linkedWorkWorkspace(work)
     if (work.workspace) return work.workspace.path
   }
+  const groupScope = task.threadContext?.groupScopeId ??
+    (task.mockSource?.transport === "im" && !task.mockSource.personal ? task.mockSource.bindingId : undefined)
+  if (groupScope && task.origin.kind === "bot") {
+    // A connected main Bot keeps its own directory. Every collaborator and
+    // nested return uses the group's directory, including App-only requests.
+    const mainSender = task.origin.expectsReply && !task.origin.upstreamTaskId &&
+      task.origin.sourceTaskId === task.origin.rootTaskId &&
+      usesBotMainThread(sender.threadContext?.mode) && sender.threadContext?.groupScopeId === groupScope
+    return botDirectory(join(getCmbCoworkAgentDataRoot(), "bots"), "workspaces", mainSender ? sender.id : `mock-${groupScope}`)
+  }
   if (
     task.mockSource?.transport === "im" &&
     (!task.mockSource.personal ||
@@ -1163,7 +1173,8 @@ export function createLocalBotRunPort(
               conversationKey: imBinding.binding.conversationKey,
               threadId: task.threadId,
               kind: imBinding.binding.kind,
-              ...(task.workId && (botTaskAcceptsUserInput(task) || isImWorkReply(task)) ? { workId: task.workId } : {}),
+              ...(task.workId && (botTaskAcceptsUserInput(task) || isImWorkReply(task) ||
+                (task.origin.kind === "work_result" && task.origin.review?.phase === "confirm")) ? { workId: task.workId } : {}),
               prefix: `【${spaceWork && imBinding.binding.kind === "dm" ? `[${projectName ?? "项目"}] ` : ""}${work?.title || bot.name}】`,
               ...(spaceWork ? {
                 durableBindingId: imBinding.id,
@@ -1324,6 +1335,9 @@ export function createLocalBotRunPort(
           // All entrances to a shared main thread use the same contextual tools. Local execution
           // and direct file access belong to scoped work, which has its own directory and grant.
           const sharedMain = scope?.mode === "reuse_bot_thread" && !work && task.threadId === bot.threadId
+          const collaborationTools = () => !scope?.groupScopeId || (scope.mode !== "reuse_bot_thread" &&
+            (task.origin.appGroupBindingId || (mock?.source.transport === "im" && !mock.source.personal)))
+            ? createBotCollaborationTools(task.id, getHost, signal) : []
           const knowledgeTools = projectIds.length
             ? [createBotProjectKnowledgeTool(projectIds, false, checkKnowledgeGrant)]
             : []
@@ -1850,7 +1864,8 @@ export function createLocalBotRunPort(
                     : message
             })
           const promptMemories = isBotMemoryEnabled(bot) ? memory.forPrompt(bot.id, memoryContext) : []
-          const copiedChat = !work && !reporting && !resultContext && scope?.mode === "independent"
+          const scopedPeerThread = task.threadId.startsWith("app-peer-") || task.threadId.startsWith("im-peer-")
+          const copiedChat = !work && !reporting && !resultContext && scope?.mode === "independent" && !scopedPeerThread
             ? getHost().threadContexts.copiedHistory(bot.id, task.threadId) : undefined
           const copiedHistoryTool = copiedChat?.messages.length && copiedChat.next
             ? [createCopiedChatTool(bot.id, task.threadId, getHost, signal)] : []
@@ -2242,7 +2257,7 @@ export function createLocalBotRunPort(
                                 ? createBotReturnFileTools(workspacePath, signal, captureReturnedFiles, peerDelivery,
                                   ...(storageRoot ? [storageRoot] as const : []))
                                 : []),
-                              ...(!scope?.groupScopeId ? createBotCollaborationTools(task.id, getHost, signal) : []),
+                              ...collaborationTools(),
                               ...createBotScheduleTools(bot, task, getHost, signal),
                               ...(!work &&
                               (task.origin.kind === "mock" || task.origin.kind === "user" || reporting)
@@ -2364,7 +2379,10 @@ export function createLocalBotRunPort(
                             browser,
                             signal,
                             waiting,
-                            work ? botWorkBrowserScope(work.id, bot.id) : bot.id,
+                            work ? botWorkBrowserScope(work.id, bot.id) : scope?.groupScopeId
+                              ? botImBrowserScope(scope.groupScopeId, bot.id, bot.id,
+                                  task.threadId.startsWith("app-peer-") ? task.threadId : undefined)
+                              : bot.id,
                             async (upload) => {
                               const { withToolFileWriteLock } = await import("../agent/runtime")
                               return withToolFileWriteLock(toolConcurrencyQueueId, upload)
@@ -2372,7 +2390,7 @@ export function createLocalBotRunPort(
                             browserHelpChanged,
                             retainedUpload
                           ),
-                          ...(!scope?.groupScopeId ? createBotCollaborationTools(task.id, getHost, signal) : []),
+                          ...collaborationTools(),
                           ...createBotScheduleTools(bot, task, getHost, signal)
                         ])],
                 toolConcurrencyQueueId,

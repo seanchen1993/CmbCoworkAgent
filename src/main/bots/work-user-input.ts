@@ -1,4 +1,5 @@
 import type { UserInputRequest, UserInputResponse } from "../types"
+import type { WorkInputProgress } from "../services/im/bot-interaction-route"
 
 type WorkUserInputState = "pending" | "answered_pending_resume" | "resumed" | "revoked"
 
@@ -11,6 +12,7 @@ export interface WorkUserInput {
   request: UserInputRequest
   state: WorkUserInputState
   response: UserInputResponse | null
+  imProgress?: WorkInputProgress
   createdAt: number
 }
 
@@ -24,6 +26,7 @@ export function workUserInputFromRow(row: Record<string, unknown>): WorkUserInpu
     request: JSON.parse(String(row.payload_json)),
     state: row.state as WorkUserInputState,
     response: row.response_json == null ? null : JSON.parse(String(row.response_json)),
+    ...(row.im_progress_json ? { imProgress: JSON.parse(String(row.im_progress_json)) } : {}),
     createdAt: Number(row.created_at)
   }
 }

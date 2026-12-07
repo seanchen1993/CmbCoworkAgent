@@ -1,3 +1,5 @@
+import type { UserInputRequest, UserInputResponse } from "../../types"
+
 /** Routes exist only for a live Bot run. Transport/binding/lease checks are repeated on answer. */
 export interface BotInteractionRoute {
   principalId: string
@@ -29,11 +31,16 @@ export interface BotInteractionRoute {
   }
 }
 export type WorkInputImReference = { code: string } | { cardTag: string }
+export type WorkInputProgress = { code: string; answers: UserInputResponse["answers"] }
+export type RecoveredGroupQuestion = WorkInputProgress & { request: UserInputRequest; bindingId: string; title: string }
 
 export interface DurableImWorkInputs {
   feedback(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): string | null
   hasCode(code: string): boolean
-  reserveReference(requestId: string, reference: WorkInputImReference): void
+  hasCard?(tag: string): boolean
+  reserveReference(requestId: string, reference: WorkInputImReference, answers?: UserInputResponse["answers"]): void
+  recoverQuestion?(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string): RecoveredGroupQuestion | undefined
+  answerRecovered?(response: UserInputResponse, principalId: string, conversationKey: string): boolean
   sendText(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean>
 }
 class BotInteractionRoutes {

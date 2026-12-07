@@ -1,5 +1,8 @@
 import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import type { BotWorkResultPublication } from "./work-result-settlement"
+import { botImReplyText } from "../services/im/bot-reply-text"
+import { segmentImMarkdownText } from "../services/im/reply-segmentation"
+import { IM_REPLY_MAX_SEGMENT_CHARACTERS } from "../../shared/im-gateway-contract"
 import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
 import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createHash, randomUUID } from "node:crypto"
@@ -8,6 +11,7 @@ import type { BotStore } from "./store"
 import { BotError, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
   BotFileDeliveryStatus,
+  BotGroupTextRetry,
   BotMockBinding,
   BotMockEvent,
   BotMockEventReceipt,
@@ -22,6 +26,14 @@ import {
   parseBotMockEvent,
   parseBotChannelSource as parseBotMockSource
 } from "./mock-channel-validation"
+
+// Old clients recorded a definite platform rejection as blocked. Other blocked and unknown
+// receipts can represent an expired grant or a message the group may already have received.
+const knownGroupTextFailure = `file_delivery_id IS NULL AND files_json IS NULL
+  AND (delivery_kind GLOB 'report:*' OR delivery_kind GLOB 'stage:*' OR delivery_kind='final')
+  AND state IN ('failed','blocked') AND reason_code='PLATFORM_PERMANENT_FAILURE'`
+const hasRetryableSegments = `(text_retry_json IS NOT NULL OR length(text)<=${IM_REPLY_MAX_SEGMENT_CHARACTERS})`
+const retryableGroupText = `${knownGroupTextFailure} AND ${hasRetryableSegments}`
 
 /** Shared external-audience execution store. The mock and authenticated IM transports use
  * separate tables and source proofs; renderer simulation APIs can only reach the mock instance.
@@ -115,11 +127,23 @@ export class BotMockChannelStore {
       this.run(
         "CREATE INDEX IF NOT EXISTS bot_mock_outbox_legacy_files ON bot_mock_outbox(created_at,id) WHERE files_json IS NOT NULL AND file_delivery_id IS NULL"
       )
-      if (this.transport === "im" && !columns.some(row => row.name === "publication_parent"))
-        this.run("ALTER TABLE bot_im_outbox ADD COLUMN publication_parent TEXT")
-      if (this.transport === "im")
-        this.run("CREATE INDEX IF NOT EXISTS bot_im_optional_parent ON bot_im_outbox(publication_parent) WHERE publication_parent IS NOT NULL")
       if (this.transport === "im") {
+        if (!columns.some(row => row.name === "text_retry_json"))
+          this.run("ALTER TABLE bot_im_outbox ADD COLUMN text_retry_json TEXT")
+        if (!columns.some(row => row.name === "publication_parent"))
+          this.run("ALTER TABLE bot_im_outbox ADD COLUMN publication_parent TEXT")
+        // The older App inserts five positional values into routes. Keep its shape and
+        // keep this local preference on the binding, whose writers name their columns.
+        if (!this.rows("PRAGMA table_info(bot_im_bindings)").some(row => row.name === "publication_mode"))
+          this.run("ALTER TABLE bot_im_bindings ADD COLUMN publication_mode TEXT")
+        if (this.rows("PRAGMA table_info(bot_im_routes)").some(row => row.name === "publication_mode")) {
+          this.run(`UPDATE bot_im_bindings AS b SET publication_mode=r.publication_mode
+            FROM bot_im_routes r WHERE b.id=r.id AND r.publication_mode IS NOT NULL`)
+          this.run("ALTER TABLE bot_im_routes DROP COLUMN publication_mode")
+        }
+        this.run("DROP INDEX IF EXISTS bot_im_optional_parent")
+        this.run(`CREATE INDEX IF NOT EXISTS bot_im_unsent_by_binding ON bot_im_outbox(binding_id)
+          WHERE state='pending' AND attempts=0`)
         if (!columns.some(column => column.name === "queue_seq")) {
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN queue_seq INTEGER")
           this.run("UPDATE bot_im_outbox SET queue_seq=rowid")
@@ -170,7 +194,7 @@ export class BotMockChannelStore {
     if (!keepPosition) {
       this.run(`UPDATE bot_im_outbox AS o SET publication_parent=(SELECT COALESCE(json_extract(t.mock_source_json,'$.desktopMessageId'),
           json_extract(t.origin_json,'$.groupReplySource.desktopMessageId')) FROM bot_tasks t WHERE t.id=o.source_task_id)
-        WHERE rowid=last_insert_rowid()`)
+        WHERE rowid=last_insert_rowid() AND delivery_kind NOT GLOB 'stage:*'`)
       this.run(`UPDATE bot_im_outbox SET state='blocked',reason_code='app_sync_disabled'
         WHERE rowid=last_insert_rowid() AND publication_parent IS NOT NULL AND EXISTS
         (SELECT 1 FROM bot_im_outbox post WHERE post.id=bot_im_outbox.publication_parent AND post.reason_code='app_sync_disabled')`)
@@ -295,6 +319,8 @@ export class BotMockChannelStore {
           this.now()
         ]
       )
+      if (this.transport === "im" && input.kind === "group")
+        this.run("UPDATE bot_im_bindings SET publication_mode='key_updates' WHERE id=?", [id])
       this.run("INSERT INTO bot_mock_conversations VALUES(?,?,?,?,0)", [
         conversationId,
         id,
@@ -810,15 +836,15 @@ export class BotMockChannelStore {
 
   withdrawOptionalPosts(bindingId: string, mode: BotGroupPublicationMode): void {
     if (mode !== "sync_conversation") {
-      this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='app_sync_disabled'
+      this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='app_sync_disabled'
         WHERE binding_id=? AND delivery_kind='app_sync' AND state='pending' AND attempts=0`, [bindingId])
       // A queued reply can already exist when its original App post is withdrawn.
-      this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='app_sync_disabled' WHERE binding_id=?
-        AND state='pending' AND attempts=0 AND publication_parent IN
-        (SELECT id FROM bot_mock_outbox WHERE binding_id=? AND delivery_kind='app_sync'
-        AND reason_code='app_sync_disabled')`, [bindingId, bindingId])
+      this.run(`UPDATE bot_im_outbox AS child INDEXED BY bot_im_unsent_by_binding
+        SET state='blocked',reason_code='app_sync_disabled' WHERE binding_id=? AND state='pending' AND attempts=0
+        AND publication_parent IS NOT NULL AND EXISTS (SELECT 1 FROM bot_im_outbox parent WHERE parent.id=child.publication_parent
+          AND parent.binding_id=child.binding_id AND parent.reason_code='app_sync_disabled')`, [bindingId])
     }
-    if (mode === "manual") this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='optional_withdrawn'
+    if (mode === "manual") this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='optional_withdrawn'
       WHERE binding_id=? AND delivery_kind LIKE 'group_update:%' AND state='pending' AND attempts=0`, [bindingId])
   }
   withdrawn(source: BotMockSource | undefined): boolean {
@@ -903,6 +929,18 @@ export class BotMockChannelStore {
       source.personal && task.workId
         ? ""
         : text.trim() || "本轮没有可确认的文字结果，请查看执行状态。"
+    // A user can share a saved reply before this turn settles. Keep one text delivery
+    // and let the normal finalization path deliver any newly available attachments.
+    const sharedTexts = this.transport === "im" && !source.personal && state === "completed" ?
+      this.rows(`SELECT text FROM bot_im_outbox WHERE source_task_id=? AND delivery_kind GLOB 'stage:*'
+        AND binding_id=? AND grant_version=?`, [task.id, source.bindingId, source.grantVersion]) : []
+    const publicText = sharedTexts.length ? botImReplyText(output, files, task.workId ?
+      [this.owner.getWork(task.botId, task.workId).workspace?.path ?? ""] : []) : undefined
+    const alreadyShared = sharedTexts.some(row => row.text === output || row.text === publicText)
+    if (alreadyShared && !files?.length) {
+      this.changed()
+      return
+    }
     this.enqueue(
       "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
       [
@@ -914,7 +952,7 @@ export class BotMockChannelStore {
         source.messageId ?? `app-${task.id}`,
         task.id,
         task.workId ?? null,
-        output.slice(0, 60000),
+        alreadyShared ? "" : output.slice(0, 60000),
         binding.revoked || binding.grantVersion !== source.grantVersion ? "blocked" : "pending",
         this.now()
       ]
@@ -1084,11 +1122,46 @@ export class BotMockChannelStore {
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [id,...base,item.sourceTaskId,publicWorkId,"",state,queuedAt,
           `report_file:${identity}`,files,`${id}:file:0`,createHash("sha256").update(item.callId).digest("hex"),item.owner?.threadId ?? packet.workThreadId])
     }
-    const states = this.rows("SELECT DISTINCT state FROM bot_mock_outbox WHERE id IN (SELECT value FROM json_each(?))",
+    const states = this.rows(`SELECT DISTINCT CASE WHEN ${knownGroupTextFailure} THEN 'failed' ELSE state END AS state
+      FROM bot_mock_outbox WHERE id IN (SELECT value FROM json_each(?))`,
       [JSON.stringify(receiptIds)]).map(row => row.state)
     this.changed()
     return states.includes("unknown") ? "unknown" : states.includes("blocked") ? "blocked" : states.includes("failed") ? "failed" :
       states.some(item => item === "pending" || item === "sending") ? "queued" : "accepted"
+  }
+
+  publishStage(botId: string, target: { bindingId: string; grantVersion: number; conversationId: string },
+    source: import("../../shared/bots/im-channel").BotGroupStageSource,
+    stage: { taskId: string; summary: string; workspace?: string; groupScopeId?: string; replyBinding?: { id: string; version: number } }): BotGroupDeliveryState {
+    const { bindingId, grantVersion, conversationId } = target
+    const key = createHash("sha256").update(JSON.stringify([source.threadId, source.messageId, bindingId, grantVersion])).digest("hex")
+    const id = `im-stage-${key}`
+    // An explicitly shared reply may already be in this same group's normal conversation.
+    const receipt = (receiptId: string) => this.rows(`SELECT id,text,publication_parent,reason_code,
+      CASE WHEN ${knownGroupTextFailure} THEN 'failed' ELSE state END AS state
+      FROM bot_mock_outbox WHERE id=? AND binding_id=? AND grant_version=?`, [receiptId, bindingId, grantVersion])[0]
+    let previous = receipt(id)
+    if (!previous && stage.replyBinding) {
+      const auto = receipt(`mock-reply-${stage.taskId}`)
+      if (auto && auto.reason_code !== "app_sync_disabled" && auto.reason_code !== "optional_withdrawn" &&
+          (auto.text === stage.summary || botImReplyText(String(auto.text), [], stage.workspace ? [stage.workspace] : []) === stage.summary))
+        previous = auto
+    }
+    if (previous) {
+      if (previous.publication_parent && previous.state === "pending")
+        this.run("UPDATE bot_im_outbox SET publication_parent=NULL WHERE id=?", [previous.id])
+      const state = String(previous.state)
+      return state === "pending" || state === "sending" ? "queued" :
+        state === "failed" || state === "unknown" || state === "blocked" ? state : "accepted"
+    }
+    // A one-way publication is independent of the optional mirror of the original App input.
+    this.enqueue(`INSERT INTO bot_mock_outbox
+      (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?)`, [id, botId, bindingId, grantVersion, conversationId,
+      `app-${key}`, stage.replyBinding ? stage.taskId : id, stage.groupScopeId ? source.workId ?? null : null,
+      stage.summary, this.now(), `stage:${key}`])
+    this.changed()
+    return "queued"
   }
 
   confirmedGroupUpdate(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string; summary: string }): void {
@@ -1240,6 +1313,14 @@ ${help.instruction.slice(0, 500)}
     })
     return attempts.filter(item => latest.get(item.key) === item.order).map(item => item.status)
   }
+  retainedGroupFile(botId: string, bindingId: string, receiptId: string, snapshot: string) {
+    const row = this.rows(`SELECT o.files_json FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id
+      WHERE o.id=? AND o.bot_id=? AND b.bot_id=o.bot_id AND b.kind='group' AND b.id=?`,
+      [receiptId, botId, bindingId])[0]
+    const file = parseBotFileDelivery(row?.files_json)?.find(item => item.attachmentPath === snapshot)
+    if (!file?.attachmentPath) throw new BotError("NOT_FOUND", "此附件不在本群的交付记录中。")
+    return { ...file, attachmentPath: file.attachmentPath }
+  }
   private retrying(row: Record<string, unknown>): boolean {
     return (row.state === "pending" || row.state === "sending") &&
       (Number(row.attempts) > 0 || Boolean(row.retry_requested))
@@ -1257,11 +1338,12 @@ ${help.instruction.slice(0, 500)}
         }
       : undefined
   }
-  retryFile(botId: string, id: string): void {
+  retryFile(botId: string, id: string, bindingId?: string): void {
     const row = this.rows(
       `SELECT o.*,b.revoked,b.online,b.grant_version AS current_version FROM bot_mock_outbox o
-      JOIN bot_mock_bindings b ON b.id=o.binding_id WHERE o.id=? AND o.bot_id=? AND o.file_delivery_id IS NOT NULL`,
-      [id, botId]
+      JOIN bot_mock_bindings b ON b.id=o.binding_id AND b.bot_id=o.bot_id WHERE o.id=? AND o.bot_id=? AND o.file_delivery_id IS NOT NULL
+      AND (? IS NULL OR (b.id=? AND b.kind='group'))`,
+      [id, botId, bindingId ?? null, bindingId ?? null]
     )[0]
     if (!row || row.state !== "failed" || row.revoked || row.grant_version !== row.current_version)
       throw new BotError(
@@ -1273,6 +1355,33 @@ ${help.instruction.slice(0, 500)}
       [nextImDeliveryOrder(), id], true
     )
     this.changed()
+  }
+  retryGroupText(botId: string, bindingId: string, grantVersion: number, receiptId: string): void {
+    this.transaction(() => {
+      const condition = `id=? AND bot_id=? AND binding_id=? AND grant_version=? AND ${retryableGroupText}
+        AND EXISTS (SELECT 1 FROM bot_mock_bindings b WHERE b.id=bot_mock_outbox.binding_id
+        AND b.bot_id=bot_mock_outbox.bot_id AND b.kind='group' AND b.revoked=0 AND b.grant_version=bot_mock_outbox.grant_version)`
+      const args = [receiptId, botId, bindingId, grantVersion]
+      const row = this.transport === "im" && this.rows(`SELECT text_retry_json,work_id,text FROM bot_mock_outbox WHERE ${condition}`, args)[0]
+      if (!row)
+        throw new BotError("CONFLICT", "只有本群已确认发送失败的正文可以重试，请查看最新送达状态。")
+      let retry: BotGroupTextRetry
+      if (row.text_retry_json) {
+        retry = JSON.parse(String(row.text_retry_json))
+      } else {
+        // Historical rejections did not identify the rejected segment. One segment is
+        // unambiguous. Retrying a longer legacy message could repeat its accepted prefix.
+        const workspace = row.work_id ? this.owner.getWork(botId, String(row.work_id)).workspace?.path : undefined
+        const text = botImReplyText(String(row.text), [], workspace ? [workspace] : [])
+        const segments = segmentImMarkdownText(text)
+        if (segments.length !== 1) throw new BotError("CONFLICT", "旧记录无法确认哪一段发送失败，请先到招乎群核对。")
+        retry = { attempt: 0, segments }
+      }
+      this.enqueue(`UPDATE bot_mock_outbox SET queue_seq=MAX(?,(SELECT MAX(queue_seq)+1 FROM bot_mock_outbox)),
+        state='pending',retry_requested=1,next_attempt_at=0,reason_code=NULL,text_retry_json=? WHERE ${condition}`,
+        [nextImDeliveryOrder(), JSON.stringify({ ...retry, attempt: retry.attempt + 1 }), ...args], true)
+      this.changed()
+    })
   }
   receiptVersion(id: string, version: number): void {
     if (!Number.isSafeInteger(version) || version < 0) return
@@ -1373,6 +1482,7 @@ ${help.instruction.slice(0, 500)}
       sourceTaskId: String(row.source_task_id),
       ...((row.delivery_kind === "app_message" || row.delivery_kind === "app_sync") ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
+      ...(row.text_retry_json ? { textRetry: JSON.parse(String(row.text_retry_json)) as BotGroupTextRetry } : {}),
       ...(row.file_delivery_id
         ? {
             fileDeliveryId: String(row.file_delivery_id),
@@ -1399,7 +1509,7 @@ ${help.instruction.slice(0, 500)}
        ORDER BY o.queue_seq,o.rowid LIMIT 1`, [channelKey])
     return row ? Number(row.queue_seq) : null
   }
-  beginDelivery(lane?: "text" | "file"): (BotMockOutbox & { deliveryOrder?: number }) | null {
+  beginDelivery(lane?: "text" | "file"): (BotMockOutbox & { deliveryOrder?: number; grantVersion?: number }) | null {
     return this.transaction(() => {
       const ordered = this.transport === "im"
       if (ordered) this.splitLegacyFiles()
@@ -1417,7 +1527,7 @@ ${help.instruction.slice(0, 500)}
         row.id
       ])
       this.changed()
-      return { ...this.outbox({ ...row, state: "sending" }), ...(ordered ? { deliveryOrder: Number(row.queue_seq) } : {}) }
+      return { ...this.outbox({ ...row, state: "sending" }), ...(ordered ? { deliveryOrder: Number(row.queue_seq), grantVersion: Number(row.grant_version) } : {}) }
     })
   }
   mayDeliver(id: string): boolean {
@@ -1437,12 +1547,12 @@ ${help.instruction.slice(0, 500)}
     }
     return false
   }
-  delivered(id: string, state: BotMockOutbox["state"], reason?: string): void {
+  delivered(id: string, state: BotMockOutbox["state"], reason?: string, rejectedText?: BotGroupTextRetry): void {
     this.run(
       `UPDATE bot_mock_outbox SET state=?,reason_code=?,attempts=attempts+1,
       next_attempt_at=CASE WHEN ?='pending' THEN ?+MIN(300000,5000*(1 << MIN(attempts,6))) ELSE 0 END
-      WHERE id=? AND state='sending'`,
-      [state, reason ?? null, state, this.now(), id]
+      ${rejectedText ? ",text_retry_json=?" : ""} WHERE id=? AND state='sending'`,
+      [state, reason ?? null, state, this.now(), ...(rejectedText ? [JSON.stringify(rejectedText)] : []), id]
     )
     this.changed()
   }
@@ -1458,8 +1568,8 @@ ${help.instruction.slice(0, 500)}
     )
     this.run("UPDATE bot_mock_outbox SET state='blocked' WHERE delivery_kind LIKE 'browser_help:%' AND state IN ('pending','sending')")
     if (this.transport === "im") {
-      // Live approval handles and answer codes expire. A persisted, still-open question
-      // remains actionable in the App. Keep its receipt and original destination.
+      // Preserve the original text when its answer code and progress can be restored.
+      // An older question without that checkpoint can still be answered from the App.
       const pendingQuestion = `SELECT 1 FROM bot_work_user_inputs i JOIN bot_work_items w ON w.id=i.work_id
         WHERE i.work_id=o.work_id AND i.task_id=o.source_task_id AND i.binding_id=o.binding_id
         AND i.state='pending' AND w.board_epoch=i.expected_board_epoch AND w.board_status='blocked'
@@ -1470,7 +1580,7 @@ ${help.instruction.slice(0, 500)}
       this.run(`UPDATE bot_im_outbox AS o SET text='请使用 App 的同事打开「'||
         (SELECT title FROM bot_work_items WHERE id=o.work_id)||'」回答待处理的问题。'
         WHERE state='pending' AND attempts=0 AND delivery_kind LIKE 'group_action:user-input-request:%'
-        AND EXISTS (${pendingQuestion})`)
+        AND EXISTS (${pendingQuestion} AND i.im_progress_json IS NULL)`)
     }
     this.run("UPDATE bot_mock_outbox SET state=?,attempts=MAX(attempts,1) WHERE state='sending'", [
       this.transport === "im" ? "pending" : "unknown"
@@ -1488,6 +1598,7 @@ ${help.instruction.slice(0, 500)}
       for (const row of batch) {
         if (row.recorded != null) continue
         const task = this.owner.getTask(String(row.id))
+        if (this.transport === "im" && this.owner.retainedGroupWorkQuestion(task)) continue
         this.settle(
           task,
           "interrupted",
@@ -1529,7 +1640,10 @@ ${help.instruction.slice(0, 500)}
       )
   }
   history(botId: string, bindingId: string, before?: string) {
-    this.get(botId, bindingId)
+    const binding = this.get(botId, bindingId)
+    const textRetryStatus = this.transport === "im" && binding.kind === "group"
+      ? `CASE WHEN ${knownGroupTextFailure} THEN CASE WHEN ${hasRetryableSegments} THEN 1 ELSE -1 END ELSE 0 END`
+      : "0"
     let time = Number.MAX_SAFE_INTEGER,
       key = "\uffff"
     if (before)
@@ -1550,31 +1664,37 @@ ${help.instruction.slice(0, 500)}
       }
     const rows = this.rows(
       `SELECT * FROM (
-        SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested
+        SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested,0 AS can_retry_text,NULL AS grant_version
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
-        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
+        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested,(${textRetryStatus}),grant_version FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
       ) ORDER BY created_at DESC,id DESC LIMIT 41`,
       [bindingId, time, time, key, bindingId, time, time, key]
     )
-    const items: BotMockFeedEntry[] = rows.slice(0, 40).map((row) => ({
-      id: String(row.id),
-      kind: row.kind === "app" ? "user" : row.kind as "user" | "bot",
-      ...(row.kind === "app" ? { fromApp: true as const } : {}),
-      ...(row.files_json
-        ? {
-            files: parseBotFileDelivery(row.files_json) ?? [],
-            threadId: String(row.thread_id),
-            delivery: this.fileStatus(row)
-          }
-        : {}),
-      text: row.kind === "app" ? appGroupMessageBody(String(row.text)) : String(row.text),
-      senderId: row.kind === "app" ? "App" : String(row.sender),
-      replyToMessageId: row.reply == null ? null : String(row.reply),
-      state: row.state as BotMockFeedEntry["state"],
-      ...(this.retrying(row) ? { retrying: true } : {}),
-      ...(row.work_id ? { workId: String(row.work_id) } : {}),
-      createdAt: Number(row.created_at)
-    }))
+    const items: BotMockFeedEntry[] = rows.slice(0, 40).map((row) => {
+      const priorGrant = this.transport === "im" && row.grant_version != null && (binding.revoked || row.grant_version !== binding.grantVersion)
+      const textFailure = !priorGrant && !!row.can_retry_text
+      const state = priorGrant && row.state === "failed" ? "blocked" : textFailure ? "failed" : row.state as BotMockFeedEntry["state"]
+      return {
+        id: String(row.id),
+        kind: row.kind === "app" ? "user" : row.kind as "user" | "bot",
+        ...(row.kind === "app" ? { fromApp: true as const } : {}),
+        ...(row.files_json
+          ? {
+              files: parseBotFileDelivery(row.files_json) ?? [],
+              threadId: String(row.thread_id),
+              delivery: this.fileStatus({ ...row, state })
+            }
+          : {}),
+        text: row.kind === "app" ? appGroupMessageBody(String(row.text)) : String(row.text),
+        senderId: row.kind === "app" ? "App" : String(row.sender),
+        replyToMessageId: row.reply == null ? null : String(row.reply),
+        state,
+        ...(textFailure ? { canRetryText: row.can_retry_text === 1 } : {}),
+        ...(this.retrying(row) ? { retrying: true } : {}),
+        ...(row.work_id ? { workId: String(row.work_id) } : {}),
+        createdAt: Number(row.created_at)
+      }
+    })
     const last = items.at(-1)
     return {
       items,

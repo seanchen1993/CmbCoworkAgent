@@ -15,7 +15,7 @@ imRemoteUserInputService.dispose()
 const cleanups: (() => void)[] = []
 afterEach(() => cleanups.splice(0).reverse().forEach((cleanup) => cleanup()))
 
-async function pending(multiple: boolean, group = false, resultConfirmation = false) {
+async function pending(multiple: boolean, group = false, resultConfirmation = false, textOnly = false) {
   const threadId = `im-choice-${Math.random()}`
   const submitted: UserInputResponse[] = []
   const notices: string[] = []
@@ -32,10 +32,12 @@ async function pending(multiple: boolean, group = false, resultConfirmation = fa
       return accepted
     }
   })
-  const releaseTransport = botInteractionRoutes.setTransport(() => true)
+  const releaseTransport = botInteractionRoutes.setTransport(() => !textOnly)
   const releaseRoute = botInteractionRoutes.register({
     principalId: "p", conversationKey: "c", realm: "r", kind: group ? "group" : "dm", prefix: "Bot", threadId, isCurrent: () => true,
-    ...(group ? {botBindingRef:"binding:room:1", ...(resultConfirmation ? { senderId: "original-member" } : {})} : {})
+    ...(group ? {botBindingRef:"binding:room:1", ...(resultConfirmation ? { senderId: "original-member" } : {})} : {}),
+    ...(textOnly ? { workId: "group-work", sendAppApprovalNotice: () => false,
+      sendQuestionText: async (_id: string, text: string) => { notices.push(text); return true } } : {})
   })
   cleanups.push(() => { service.dispose(); releaseRoute(); releaseTransport(); cancelUserInputsForThread(threadId, "cleanup") })
   const question = { id: "format", header: "格式", question: "选择格式", allowMultiple: multiple || undefined,
@@ -53,15 +55,17 @@ async function pending(multiple: boolean, group = false, resultConfirmation = fa
   return { service, answer, card, result, request, submitted, question, publish }
 }
 
-it("requires the original authenticated group member to confirm this delivery", async () => {
-  const ctx = await pending(false, true, true)
+it.each([false, true])("requires the original authenticated group member to confirm this delivery (text-only=%s)", async textOnly => {
+  const ctx = await pending(false, true, true, textOnly)
   const reply = (botSenderId: string) => ctx.service.resolveAnswer({ principalId: "p", conversationKey: "c",
     botSenderId, argument: "AABB01 1" })
+  expect(await ctx.service.resolveAnswer({ principalId: "p", conversationKey: "other-group", botSenderId: "original-member", argument: "AABB01 1" })).toContain("不属于")
   expect(await reply("different-member")).toContain("群成员")
   expect(ctx.submitted).toHaveLength(0)
   expect(submitUserInputResponse({ requestId: ctx.request.requestId, answers: {} }, { desktopMainFrame: true })).toBe(false)
   expect(await reply("original-member")).toContain("任务将继续")
   expect((await ctx.result).answers.format).toMatchObject({ type: "option", optionIndex: 0 })
+  expect(await reply("original-member")).not.toContain("任务将继续")
   expect(ctx.submitted).toHaveLength(1)
 })
 

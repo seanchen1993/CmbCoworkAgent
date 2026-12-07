@@ -167,6 +167,7 @@ export function BotImConversation({
   const [moreBusy, setMoreBusy] = useState(false)
   const [gap, setGap] = useState(false)
   const [retry, setRetry] = useState(0)
+  const [retryingText, setRetryingText] = useState<string>()
   const [presented, setPresented] = useState<BotConversationActivity>()
   const [latestVisible, setLatestVisible] = useState(true)
   const windowRef = useRef<{ items: BotMockFeedEntry[]; before: string | null }>({
@@ -175,6 +176,20 @@ export function BotImConversation({
   })
   const mounted = useRef(true),
     epoch = useRef(0)
+  const retryText = async (receiptId: string) => {
+    if (!writableGroup || conversation.spaceProjectId || !client.im?.retryGroupText || retryingText) return
+    const current = epoch.current
+    setRetryingText(receiptId)
+    setControlError(null)
+    try {
+      await client.im.retryGroupText(bot.id, conversation.id, receiptId)
+      if (mounted.current && epoch.current === current) setRetry(value => value + 1)
+    } catch (error) {
+      if (mounted.current && epoch.current === current) setControlError(botErrorMessage(error))
+    } finally {
+      if (mounted.current) setRetryingText(undefined)
+    }
+  }
   const openHistory = async (href: string) => {
     const source = parseBotWorkHistoryHref(href),
       currentEpoch = epoch.current
@@ -341,7 +356,7 @@ export function BotImConversation({
           <MoreHorizontal size={17} />
         </button>
       </div>
-      <BotGroupPublicationNotice key={conversation.id} client={client} group={conversation} />
+      {appView && <BotGroupPublicationNotice key={conversation.id} client={client} group={conversation} />}
       {controlError && (
         <div className="bot-notice" role="alert">
           {controlError}
@@ -442,6 +457,7 @@ export function BotImConversation({
           if (entry.fromApp && entry.state === "pending") stateLabel = "等待发送"
           if (entry.fromApp && entry.state === "sending") stateLabel = "正在发送"
           if (entry.retrying) stateLabel = "正在重试发送"
+          else if (entry.canRetryText === false) stateLabel = "旧记录未注明哪一段发送失败，请先在招乎群核对。"
           else if ((entry.fromApp || entry.kind === "bot") && entry.state === "failed") stateLabel = "发送失败，请检查招乎连接"
           const date = new Date(entry.createdAt).toLocaleDateString()
           const newDate =
@@ -517,6 +533,11 @@ export function BotImConversation({
                     <div className="bot-im-message-meta">
                       {!entry.files?.length && stateLabel && (
                         <span>{stateLabel}</span>
+                      )}
+                      {entry.canRetryText && writableGroup && !conversation.spaceProjectId && client.im?.retryGroupText && (
+                        <button type="button" disabled={!!retryingText} onClick={() => void retryText(entry.id)}>
+                          重试发送 <RefreshCw size={13} />
+                        </button>
                       )}
                       {entry.workId && (
                         <button onClick={() => onWork(entry.workId!)}>

@@ -123,6 +123,7 @@ import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
 import { botInteractionRoutes, type WorkInputImReference } from "../services/im/bot-interaction-route"
 import type { WorkImPush } from "./work-im-sync"
+import type { WorkUserInput } from "./work-user-input"
 import { workTitleCandidates } from "./work-recall"
 import type { BotWorkDeletionIdentity, BotWorkDeletionReceipt } from "./work-deletion"
 import type { BotWorkResultDecision, BotWorkResultReviewAlternative } from "./work-result-review"
@@ -532,6 +533,13 @@ export class LocalBotHost {
     this.requireRunning()
     this.store.setGroupPublicationMode(botId, bindingId, mode)
     this.changed()
+  }
+  stageDetails(botId: string, source: import("../../shared/bots/im-channel").BotGroupStageSource) {
+    return this.store.stageDetails(botId, source)
+  }
+  shareStage(botId: string, source: import("../../shared/bots/im-channel").BotGroupStageSource, bindingId: string,
+    version: number, fingerprint: string) {
+    return this.updateImState(() => this.store.shareStage(botId, source, bindingId, version, fingerprint))
   }
   shareDetails(botId: string, workId: string, messageId: string) {
     return this.store.shareDetails(botId, workId, messageId)
@@ -1222,12 +1230,12 @@ export class LocalBotHost {
       }
     }
   }
-  pendingWorkQuestions(botId: string, groupId?: string): BotWorkInteraction[] {
+  pendingWorkQuestions(botId: string, groupId?: string, workId?: string): BotWorkInteraction[] {
     const bot = this.getBot(botId)
     const scope = this.workQuestionScope(bot, groupId)
     const interactions: BotWorkInteraction[] = []
     for (const { task: activeTask, lease } of this.active.values()) {
-      if (!botTaskWorkFamily(activeTask) || botTaskAudience(activeTask) !== scope.audience ||
+      if (!botTaskWorkFamily(activeTask) || (workId && botTaskWorkFamily(activeTask) !== workId) || botTaskAudience(activeTask) !== scope.audience ||
           (activeTask.workId && activeTask.botId !== bot.id)) continue
       const request = this.runtime.pendingUserInput?.(activeTask)
       const requestIds = lease.approvalRequestIds
@@ -1246,11 +1254,33 @@ export class LocalBotHost {
         })
       }
     }
+    if (workId) {
+      const recovered = this.scopedRecoveredGroupQuestion(bot, scope, workId)
+      if (recovered) interactions.push(recovered)
+    }
     return interactions
+  }
+  private scopedRecoveredGroupQuestion(bot: BotDefinition, scope: { threadId: string; audience: string }, workId: string): BotWorkQuestion | undefined {
+    if (!scope.audience.startsWith("im:") || bot.archived || bot.deleting) return
+    const input = this.store.getPendingWorkUserInput(workId)
+    if (!input || this.active.has(input.taskId)) return
+    const work = this.store.boardSettlementWork(workId, bot.id)
+    if (!work || work.spaceId || work.parentThreadId !== scope.threadId || work.audienceKey !== scope.audience ||
+        work.state !== "active" || work.deletionPending || work.deletionCommitted ||
+        (work.conversation && work.conversation.state !== "bound") || !this.currentWorkQuestionBinding(input, work)) return
+    return { kind: "question", workId, taskId: input.taskId, workTitle: work.title, askedBy: bot.name, request: input.request }
   }
   answerWorkQuestion(botId: string, taskId: string, response: UserInputResponse, groupId?: string): void {
     const bot = this.getBot(botId)
-    this.answerWorkInteraction(this.workInteraction(bot, taskId, this.workQuestionScope(bot, groupId)), response, groupId)
+    const scope = this.workQuestionScope(bot, groupId)
+    if (!this.active.has(taskId)) {
+      const input = this.store.getWorkUserInputByRequestId(response.requestId)
+      if (input?.taskId === taskId && this.scopedRecoveredGroupQuestion(bot, scope, input.workId)?.request.requestId === response.requestId) {
+        this.boardAnswerQuestion(input.workId, taskId, response)
+        return
+      }
+    }
+    this.answerWorkInteraction(this.workInteraction(bot, taskId, scope), response, groupId)
   }
   private answerWorkInteraction(context: ReturnType<LocalBotHost["workInteraction"]>, response: UserInputResponse, groupId?: string) {
     const task = context?.task
@@ -1806,10 +1836,51 @@ export class LocalBotHost {
   finishWorkUserInputDelivery(requestId: string, bindingId: string, delivered: boolean) {
     this.store.finishWorkUserInputDelivery(requestId, bindingId, delivered)
   }
-  reserveWorkUserInputImReference(requestId: string, reference: WorkInputImReference) {
-    this.store.reserveWorkUserInputImReference(requestId, reference)
+  reserveWorkUserInputImReference(requestId: string, reference: WorkInputImReference, answers?: UserInputResponse["answers"]) {
+    this.store.reserveWorkUserInputImReference(requestId, reference, answers)
+  }
+  private currentWorkQuestionBinding(input: WorkUserInput, work: BotWorkItem,
+    route = input.bindingId ? this.imGateway.binding(input.bindingId) : undefined) {
+    if (input.request.kind || input.request.originalGroupSenderOnly || work.state !== "active" ||
+        (work.conversation && work.conversation.state !== "bound")) return
+    if (route?.binding.kind !== "group" || route.binding.state !== "active") return
+    let task: BotTask
+    try { task = this.store.getTask(input.taskId) } catch (error) {
+      if (error instanceof BotError && error.code === "NOT_FOUND") return
+      throw error
+    }
+    const bot = this.store.getBot(route.binding.botId)
+    if (bot.archived || bot.deleting) return
+    const source = task.mockSource ?? task.origin.groupReplySource
+    if (task.workId !== work.id || task.threadId !== work.threadId || route.binding.botId !== work.botId ||
+        task.spaceId || source?.personal || source?.transport !== "im" ||
+        source.bindingId !== route.id || route.binding.version !== source.grantVersion || !this.store.im.groupReplyAllowed(task)) return
+    const context = this.store.contexts.forBinding(work.botId, route.id)
+    const scope = work.threadContext?.groupScopeId
+    if (work.audienceKey !== `im:${scope ?? route.id}` || (context && !context.connected) ||
+        (scope && context?.groupScopeId !== scope)) return
+    return route
+  }
+  recoveredGroupQuestion(key: { requestId: string } | WorkInputImReference, principal: string, conversationKey: string, realm: string) {
+    const input = "requestId" in key ? this.store.getWorkUserInputByRequestId(key.requestId) : this.store.workUserInputForImReference(key)
+    if (!input?.imProgress || input.state !== "pending" || this.active.has(input.taskId) ||
+        ("code" in key && input.imProgress.code !== key.code) ||
+        this.store.getPendingWorkUserInput(input.workId)?.requestId !== input.requestId) return
+    const binding = input.bindingId && this.imGateway.binding(input.bindingId)
+    if (!binding || binding.realm !== realm || binding.principal !== principal || binding.binding.conversationKey !== conversationKey) return
+    const work = this.store.boardSettlementWork(input.workId, binding.binding.botId)
+    if (!work || !this.currentWorkQuestionBinding(input, work, binding)) return
+    return { ...input.imProgress, request: input.request, bindingId: binding.id, title: work.title,
+      taskId: input.taskId, workId: work.id }
+  }
+  answerRecoveredGroupQuestion(response: UserInputResponse, principal: string, conversationKey: string, realm: string): boolean {
+    const saved = this.recoveredGroupQuestion({ requestId: response.requestId }, principal, conversationKey, realm)
+    if (!saved) return false
+    this.boardAnswerQuestion(saved.workId, saved.taskId, response)
+    return this.store.getWorkUserInputByRequestId(response.requestId)?.state === "resumed"
   }
   hasWorkUserInputCode(code: string) { return !!this.store.workUserInputForImReference({ code }) }
+  hasWorkUserInputCard(cardTag: string) { return !!this.store.workUserInputForImReference({ cardTag }) }
   workUserInputImFeedback(key: { requestId: string } | WorkInputImReference, principalId: string, conversationKey: string) {
     const input = "requestId" in key
       ? this.store.getWorkUserInputByRequestId(key.requestId) : this.store.workUserInputForImReference(key)
@@ -1818,6 +1889,8 @@ export class LocalBotHost {
     if (!route || route.principal !== principalId || route.binding.conversationKey !== conversationKey) return null
     if (input.state === "resumed" || input.state === "answered_pending_resume") return "该问题已在桌面或招乎处理完成。"
     if (input.state === "revoked") return "该任务已结束或取消，问题已失效。"
+    if ("code" in key && input.imProgress && input.imProgress.code !== key.code)
+      return "这个答题码已使用。请用群里最新的答题码继续。"
     const work = this.store.boardSettlementWork(input.workId, route.binding.botId)
     if (work?.spaceId && !this.store.spaceImTargets(work.spaceId, work.botId).some(item => item.id === route.id))
       return "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
@@ -1908,12 +1981,19 @@ export class LocalBotHost {
     // Local browser help can change without an IM outbox write.
     if (workId) this.changed()
   }
+  imDeliveredFile(botId: string, bindingId: string, receiptId: string, snapshot: string) {
+    return this.store.im.retainedGroupFile(botId, bindingId, receiptId, snapshot)
+  }
   imFileStatuses(botId: string, threadId: string, callId: string) {
     return this.store.im.fileStatuses(botId, threadId, callId)
   }
-  retryImFile(botId: string, id: string): void {
+  retryImFile(botId: string, id: string, bindingId?: string): void {
     this.requireRunning()
-    this.updateImState(() => this.store.im.retryFile(botId, id))
+    this.updateImState(() => this.store.im.retryFile(botId, id, bindingId))
+  }
+  retryImGroupText(botId: string, bindingId: string, receiptId: string): void {
+    this.requireRunning()
+    this.updateImState(() => this.store.retryImGroupText(botId, bindingId, receiptId))
   }
   updateImFileReceiptVersion(id: string, version: number): void {
     this.store.im.receiptVersion(id, version)
@@ -1933,8 +2013,8 @@ export class LocalBotHost {
   mayDeliverImReply(id: string) {
     return this.updateImState(() => this.store.im.mayDeliver(id))
   }
-  settleImDelivery(id: string, state: Parameters<BotStore["im"]["delivered"]>[1], reason?: string): void {
-    this.updateImState(() => this.store.im.delivered(id, state, reason))
+  settleImDelivery(id: string, state: Parameters<BotStore["im"]["delivered"]>[1], reason?: string, rejectedText?: import("../../shared/bots/mock-channel").BotGroupTextRetry): void {
+    this.updateImState(() => this.store.im.delivered(id, state, reason, rejectedText))
   }
   mockBindings(botId: string, before?: string) {
     this.requireRunning()
@@ -2558,7 +2638,7 @@ export class LocalBotHost {
 
   private refreshBoardWait(task: BotTask): void {
     const workId = task.workId
-    if (!workId || (task.mockSource && !(task.spaceId && task.mockSource.transport === "im")) ||
+    if (!workId || (task.mockSource && (task.mockSource.transport !== "im" || (!task.spaceId && task.mockSource.personal))) ||
         task.claimedBoardEpoch == null) return
     const now = this.store.boardTimestamp()
     const work = this.store.boardSettlementWork(workId, task.botId)
@@ -2570,9 +2650,13 @@ export class LocalBotHost {
       .find(run => run.question)
     const question = asking?.question
     if (asking && question && !question.kind && canAnswerWorkRequest(question, asking.task)) {
+      const route = botInteractionRoutes.queuedWorkGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId)
+      const proof = asking.task.mockSource ?? asking.task.origin.groupReplySource
+      const nativeBindingId = !route && !work.spaceId && proof?.transport === "im" && !proof.personal &&
+        this.store.im.groupReplyAllowed(asking.task) ? proof.bindingId : undefined
       if (this.store.recordWorkUserInput({ requestId: question.requestId, workId, taskId: asking.task.id,
         expectedBoardEpoch: work.boardEpoch,
-        bindingId: (botInteractionRoutes.queuedWorkGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId))?.durableBindingId,
+        bindingId: route?.durableBindingId ?? nativeBindingId,
         payload: question })) {
         this.runtime.bindWorkUserInputResponse?.(question.requestId, response => {
           const accepted = this.store.resolveLiveWorkUserInput(response)
@@ -2582,6 +2666,8 @@ export class LocalBotHost {
         return
       }
     }
+    // An original-sender sign-off owns its own publication receipt and recovery.
+    if (!work.spaceId && task.mockSource && question?.kind) return
     const browser = runs.find(run => run.browserHelp)?.browserHelp
     if (question || browser) {
       const kind = question ? "user_input" : "browser"
@@ -4215,6 +4301,12 @@ export class LocalBotHost {
         false, this.runtime.independentResultPublication
       )
       if (!task) return
+      if (!this.store.groupPeerCanRun(task)) {
+        // Retain the assignment while keeping its content out of a private or replaced thread.
+        this.store.transition(task.id, "cancelled", "原群协作连接已变化，请在原任务中查看。")
+        this.changed()
+        continue
+      }
       // A review may have queued before a follow-up reached its submit hook.
       // Yield before taking the lease, preserving the original result and budget.
       if (task.origin.kind === "work_result" && task.origin.review?.phase === "review" &&
