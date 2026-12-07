@@ -6702,7 +6702,11 @@ export function ChatContainer({
     [sideComposer, threadId, workspacePath]
   )
   const botCaret = botInputRef.current?.selectionStart ?? input.length
-  const allowWorkspaceImages = surface === "default" && !managedTurn && !readOnly
+  const desktopImageSurface =
+    surface === "default" ||
+    surface === "harness-project" ||
+    surface === "harness-feature-session"
+  const allowWorkspaceImages = desktopImageSurface && !managedTurn && !readOnly
   const imageDraftIdentity = currentThread && threadDraftIncarnation(currentThread)
   const imageDraftBinding = imageDraftIdentity?.token ?? imageDraftIdentity?.legacyCreatedAt
   const imageIncarnation = imageDraftIdentity && threadIncarnationKey(imageDraftIdentity)
@@ -6712,7 +6716,7 @@ export function ChatContainer({
   const presentUserImages = useCallback((message: Message) => {
     // A re-linked thread may contain inputs owned by an earlier work of the same Bot.
     if (!(linkedImageHistory && message.botHistoryInputOrigin?.hasInputImages) &&
-        (surface !== "default" || managedUpload)) {
+        (!desktopImageSurface || managedUpload)) {
       const managedImages = parentImagePresentation?.(message)
       if (managedImages != null || surface !== "bot" || !desktopWorkId) return managedImages
     }
@@ -6720,7 +6724,10 @@ export function ChatContainer({
     const request = { threadId, messageId: message.id, incarnation: imageIncarnation, workspacePath: workspacePath ?? null }
     return <MessageImageGallery sourceKey={JSON.stringify([request, desktopWorkId])}
       read={() => window.api.file.readMessageChatImages(request)} />
-  }, [threadId, imageIncarnation, workspacePath, surface, managedUpload, desktopWorkId, linkedImageHistory, parentImagePresentation])
+  }, [
+    threadId, imageIncarnation, workspacePath, surface, desktopImageSurface, managedUpload,
+    desktopWorkId, linkedImageHistory, parentImagePresentation
+  ])
   useEffect(() => {
     if (!allowWorkspaceImages || historyOnly || restoredBotDraft || historyLoading || !currentThread ||
         currentThread.metadata?.botId || currentThread.metadata?.botWorkId ||

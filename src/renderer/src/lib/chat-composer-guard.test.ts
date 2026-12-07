@@ -626,6 +626,7 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     "btwAvailable",
     "isBtwInput",
     "slash",
+    "desktopImageSurface",
     "allowWorkspaceImages",
     "atFileMentions"
   ]
