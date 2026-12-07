@@ -7,8 +7,9 @@ import {
 } from "../../shared/model-retry-settings"
 import * as storage from "../storage"
 import { createRetryingFetch, getModelInstance } from "./runtime"
+import { runWorkflowSubagent } from "./workflow/subagent"
 import { createDesignModel } from "../services/design/model"
-import { classifyApiError, isResumableStreamFailure, isRetryableApiError } from "./failover"
+import { classifyApiError, extractErrorDetail, getMaodouQuotaStatus, isResumableStreamFailure, isRetryableApiError } from "./failover"
 
 const endpoint = "https://model.example.test/v1/chat/completions"
 
@@ -44,6 +45,31 @@ describe("model HTTP retry settings", () => {
     expect(isResumableStreamFailure(error)).toBe(false)
     expect(isRetryableApiError(error)).toBe(true)
     expect(classifyApiError(error)).toBe(failure === "http" ? "server_error" : "network_error")
+  })
+
+  it("does not start a fresh workflow session for a final HTTP error mentioning structured_output", async () => {
+    vi.useRealTimers()
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 0, statusOverrides: {}, unlimitedTimeoutMinutes: null
+    })
+    const send = vi.fn(async () => Response.json({ error: { message: "structured_output rate limit" } }, { status: 429 }))
+    vi.stubGlobal("fetch", send)
+    const model = getModelInstance({ id: "test", model: "test", apiKey: "fixture", baseUrl: endpoint })
+    const createRuntime = vi.fn(async () => ({
+      stream: async () => {
+        await model.invoke("hello")
+        throw new Error("expected the model to reject the request")
+      }
+    }))
+    await expect(runWorkflowSubagent({
+      parentThreadId: "test", defaultModelId: "test", createRuntime,
+      cleanupThread: async () => {}, isResumableStreamFailure
+    }, {
+      runId: "wf_retry", agentIndex: 0, prompt: "hello", label: "test", schema: { type: "object" },
+      signal: new AbortController().signal
+    })).rejects.toMatchObject({ status: 429 })
+    expect(send).toHaveBeenCalledOnce()
+    expect(createRuntime).toHaveBeenCalledOnce()
   })
 
   it.each([[undefined, 11], [3, 3]])(
@@ -175,6 +201,68 @@ describe("model HTTP retry settings", () => {
     expect(onRetry).toHaveBeenLastCalledWith(expect.objectContaining({ deadlineAt: start + minutes * 60_000 }))
     expect(response.status).toBe(next)
     expect(await response.json()).toMatchObject({ error: { message: `模型重试已达到最长时限（${minutes} 分钟）。` } })
+  })
+
+  it("releases the timed deadline when the next HTTP rule has a retry count", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 10, statusOverrides: { 429: { timeoutMinutes: 1 }, 503: 10 }, unlimitedTimeoutMinutes: null
+    })
+    const statuses = [429, 503, 503, 503, 503, 503, 200]
+    const send = vi.fn(async () => new Response(null, { status: statuses.shift() }))
+    const onRetry = vi.fn<(info: ModelRetryInfo) => void>()
+    vi.stubGlobal("fetch", send)
+    const request = createRetryingFetch({ onRetry })(endpoint)
+    await vi.runAllTimersAsync()
+    expect((await request).status).toBe(200)
+    expect(send).toHaveBeenCalledTimes(7)
+    expect(onRetry.mock.calls[0][0].deadlineAt).toBeDefined()
+    expect(onRetry.mock.calls.slice(1).every(([info]) => info.deadlineAt === undefined)).toBe(true)
+  })
+
+  it("restores the parent's retry notice after cancelling a child during network backoff", async () => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue(DEFAULT_MODEL_RETRY_SETTINGS)
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async input => { throw new Error(String(input)) }))
+    const hooks = { onRetry: vi.fn<(info: ModelRetryInfo) => void>(), onRetrySuccess: vi.fn() }
+    const parent = new AbortController()
+    const child = new AbortController()
+    const parentRequest = createRetryingFetch(hooks)("parent", { signal: parent.signal })
+    const childRequest = createRetryingFetch(hooks)("child", { signal: child.signal })
+    await vi.advanceTimersByTimeAsync(0)
+    child.abort()
+    await expect(childRequest).rejects.toMatchObject({ name: "AbortError" })
+    expect(hooks.onRetrySuccess).not.toHaveBeenCalled()
+    expect(hooks.onRetry.mock.calls.map(([info]) => info.reason)).toEqual(["parent", "child", "parent"])
+    parent.abort()
+    await expect(parentRequest).rejects.toMatchObject({ name: "AbortError" })
+    expect(hooks.onRetrySuccess).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("associates the raw gateway response only with the SDK error from that request", async () => {
+    vi.useRealTimers()
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: 0, statusOverrides: {}, unlimitedTimeoutMinutes: null
+    })
+    const upstream = (code: string, message: string) => Response.json({ returnCode: code, errorMsg: message }, {
+      status: 434, headers: { "x-request-id": "same-id" }
+    })
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(upstream("XCDZB434", "quota reached"))
+      .mockResolvedValueOnce(upstream("OTHER", "second request"))
+      .mockRejectedValueOnce(new TypeError("fetch failed")))
+    const model = getModelInstance({ id: "test", model: "test", apiKey: "fixture", baseUrl: endpoint })
+    const invoke = () => model.invoke("hello").catch((error: unknown) => error)
+    const [quota, other] = await Promise.all([invoke(), invoke()])
+    const network = await invoke()
+    expect(extractErrorDetail(network)).toMatchObject({ code: "network_error" })
+    expect(extractErrorDetail(network).rawBody).toBeUndefined()
+    expect(extractErrorDetail(network).status).toBeUndefined()
+    expect(extractErrorDetail(network).requestId).toBeUndefined()
+    const wrapped = new Error("wrapped", { cause: quota })
+    expect(getMaodouQuotaStatus(wrapped)).toBe(434)
+    expect(getMaodouQuotaStatus(other)).toBeUndefined()
+    expect(extractErrorDetail(wrapped)).toMatchObject({ rawBody: expect.stringContaining("quota reached"), requestId: "same-id" })
+    expect(extractErrorDetail(other).rawBody).toContain("second request")
   })
 
   it("aborts an in-flight request at the same time limit", async () => {

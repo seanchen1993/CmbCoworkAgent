@@ -1,3 +1,4 @@
+import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
@@ -520,6 +521,7 @@ import {
   getStatusInfo,
   MODEL_FETCH_RETRIES_EXHAUSTED,
   isRetryableApiError,
+  isResumableStreamFailure,
   isRetryableStatus
 } from "./failover"
 import { resolveModel } from "../routing"
@@ -4360,16 +4362,7 @@ function computeBackoffDelay(attempt: number): number {
   return Math.round(base * (1 + Math.random()))
 }
 
-/** Raw error response captured at the fetch layer, before the SDK parses it. */
-export interface FetchErrorInfo {
-  /** HTTP status of the failing response (485, 432, …). */
-  status: number
-  /** Upstream request id (x-request-id), when present. */
-  requestId?: string
-  /** Raw response body text — the only schema-independent source of the real
-   *  reason. Surfaced even when the SDK drops a non-OpenAI error envelope. */
-  rawBody?: string
-}
+export type { FetchErrorInfo } from "../models/model-fetch-error"
 
 /** Hooks invoked by the retrying fetch wrapper so the UI can display/clear status. */
 export interface ModelRetryHooks {
@@ -4382,6 +4375,15 @@ export interface ModelRetryHooks {
    *  handed back to the SDK. Carries the raw body so the upper layer can show
    *  the real reason regardless of the body schema. */
   onFetchError?: (info: FetchErrorInfo) => void
+}
+
+// A parent, worker and compaction request may share the same UI hooks. Keep the
+// latest notice visible until its request ends, then restore any other active one.
+const visibleModelRetries = new WeakMap<ModelRetryHooks, Set<ModelRetryInfo>>()
+
+function publishModelRetry(hooks: ModelRetryHooks, info: ModelRetryInfo): void {
+  if (info.phase === "requesting") hooks.onRetryStart?.(info)
+  else hooks.onRetry?.(info)
 }
 
 const LAILAS_INPUT_ERROR_RETURN_CODE = "LAILAS1485"
@@ -4495,10 +4497,34 @@ export function createRetryingFetch(
     let activeTimeoutMinutes: number | undefined
     let lastHttpFailure: { status: number; requestId?: string } | undefined
 
+    const showRetry = (info: ModelRetryInfo): void => {
+      if (hooks) {
+        const active = visibleModelRetries.get(hooks) ?? new Set<ModelRetryInfo>()
+        if (pendingRetry) active.delete(pendingRetry)
+        active.add(info)
+        visibleModelRetries.set(hooks, active)
+      }
+      pendingRetry = info
+      if (hooks) publishModelRetry(hooks, info)
+    }
     const clearRetry = (): void => {
-      if (!pendingRetry) return
+      if (!hooks || !pendingRetry) return
+      const active = visibleModelRetries.get(hooks)
+      if (!active) return
+      const wasVisible = Array.from(active).at(-1) === pendingRetry
+      active.delete(pendingRetry)
       pendingRetry = undefined
-      hooks?.onRetrySuccess?.()
+      if (!wasVisible) return
+      const previous = Array.from(active).at(-1)
+      if (previous) publishModelRetry(hooks, previous)
+      else {
+        visibleModelRetries.delete(hooks)
+        hooks.onRetrySuccess?.()
+      }
+    }
+    const captureError = (response: Response, detail: FetchErrorInfo): Response => {
+      hooks?.onFetchError?.(detail)
+      return recordModelFetchError(response, detail)
     }
     const retryTimeExpired = (): boolean => deadlineAt !== undefined && Date.now() >= deadlineAt
     const retryTimeoutResponse = (): Response => {
@@ -4511,11 +4537,10 @@ export function createRetryingFetch(
           message: `模型重试已达到最长时限（${activeTimeoutMinutes} 分钟）。`
         }
       })
-      hooks?.onFetchError?.({ status, requestId, rawBody })
-      return new Response(rawBody, {
+      return captureError(new Response(rawBody, {
         status,
         headers: { "content-type": "application/json", ...(requestId && { "x-request-id": requestId }) }
-      })
+      }), { status, requestId, rawBody })
     }
 
     const waitBeforeRetry = async (
@@ -4530,14 +4555,16 @@ export function createRetryingFetch(
       if (maxRetries === MODEL_RETRY_UNLIMITED && timeoutMinutes !== null) {
         activeTimeoutMinutes = timeoutMinutes
         deadlineAt = firstRetryAt + timeoutMinutes * 60_000
+      } else {
+        activeTimeoutMinutes = undefined
+        deadlineAt = undefined
       }
       lastHttpFailure = httpFailure
       const retryAt = now + computeBackoffDelay(attempt)
       const delayMs = Math.max(0, Math.min(retryAt, deadlineAt ?? retryAt) - now)
-      pendingRetry = { attempt, maxRetries, reason, delayMs, phase: "waiting", retryAt, deadlineAt }
       console.warn(`[Runtime] fetch ${reason}, retry ${attempt}/${maxRetries} after ${delayMs}ms`)
       if (delayMs === 0) return
-      hooks?.onRetry?.(pendingRetry)
+      showRetry({ attempt, maxRetries, reason, delayMs, phase: "waiting", retryAt, deadlineAt })
       await sleep(delayMs, parentSignal)
     }
 
@@ -4569,15 +4596,14 @@ export function createRetryingFetch(
           ? "context_length_exceeded"
           : quotaStatus ? `XCDZB${quotaStatus}` : MODEL_IMAGE_REQUEST_FAILED_CODE
         const safeBody = JSON.stringify({ error: { code, message } })
-        hooks?.onFetchError?.({ status: res.status, rawBody: safeBody })
-        return new Response(safeBody, {
+        return captureError(new Response(safeBody, {
           status: res.status,
           headers: { "content-type": "application/json" }
-        })
+        }), { status: res.status, rawBody: safeBody })
       }
       const requestId = res.headers.get("x-request-id") ?? undefined
-      hooks?.onFetchError?.({ status: res.status, requestId, rawBody })
-      if (!overflow || !rawBody) return res
+      const detail = { status: res.status, requestId, rawBody }
+      if (!overflow || !rawBody) return captureError(res, detail)
       // LangChain only receives the SDK's nested error. Preserve a recognized
       // provider envelope when possible, otherwise carry the compaction signal across.
       let envelope: { error?: unknown; returnCode?: unknown } | null = null
@@ -4586,24 +4612,27 @@ export function createRetryingFetch(
       } catch {
         // A gateway can return a plain-text overflow message.
       }
-      if (isCmbContextOverflow(envelope?.error)) return res
+      if (isCmbContextOverflow(envelope?.error)) return captureError(res, detail)
       if (res.status === 485 && !isGatewayContextOverflow(failure) &&
           !isCmbContextOverflow({ code: envelope?.returnCode })) {
         // Embedded LAILAS diagnostics can mention context length in an unrelated
         // parameter error. Only the validated request-overflow shape is actionable.
-        return normalizeLailasInputOverflow(res, rawBody)
+        return captureError(normalizeLailasInputOverflow(res, rawBody), detail)
       }
       const headers = new Headers(res.headers)
       headers.delete("content-length")
       headers.delete("content-encoding")
       headers.set("content-type", "application/json")
-      return Response.json({ error: { code: "context_length_exceeded", message: overflowMessage } }, {
+      return captureError(Response.json({ error: { code: "context_length_exceeded", message: overflowMessage } }, {
         status: res.status, statusText: res.statusText, headers
-      })
+      }), detail)
     }
 
     for (let attempt = 1; ; attempt++) {
-      parentSignal?.throwIfAborted()
+      if (parentSignal?.aborted) {
+        clearRetry()
+        parentSignal.throwIfAborted()
+      }
       if (retryTimeExpired()) return retryTimeoutResponse()
       try {
         validateAccess?.()
@@ -4646,7 +4675,7 @@ export function createRetryingFetch(
         // Observe only attempts submitted to fetch, after cancellation checks.
         const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
         if (pendingRetry) {
-          hooks?.onRetryStart?.({ ...pendingRetry, phase: "requesting", delayMs: 0, retryAt: undefined })
+          showRetry({ ...pendingRetry, phase: "requesting", delayMs: 0, retryAt: undefined })
         }
         parentSignal?.throwIfAborted()
         if (retryTimeExpired()) return retryTimeoutResponse()
@@ -4747,6 +4776,7 @@ export function createRetryingFetch(
         await waitBeforeRetry(attempt, defaultMaxRetries, reason || "network error", settings.unlimitedTimeoutMinutes)
       } finally {
         cleanup()
+        if (parentSignal?.aborted) clearRetry()
       }
     }
   }
@@ -6572,7 +6602,7 @@ The workspace root is: ${fileRoot}`
               console.warn("[Workflow] Subagent checkpoint delete failed:", error)
             }
           },
-          isRetryableApiError,
+          isResumableStreamFailure,
           // A run is "awaiting approval" while any of its subagent threads has a
           // pending approval. Matches on the subagent's runtime thread (the entry's
           // routing threadId is the PARENT, which is why the earlier threadId-prefix
