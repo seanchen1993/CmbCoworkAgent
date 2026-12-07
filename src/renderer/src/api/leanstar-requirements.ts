@@ -1,3 +1,4 @@
+
 import {
   createRequirementSpaceMockImage,
   REQUIREMENT_SPACE_MOCK,
@@ -53,6 +54,26 @@ export type RequirementDetail = {
   code?: string
   title?: string
   description?: string
+  creatorId?: string | null
+  creatorName?: string | null
+  ownerId?: string | null
+  ownerName?: string | null
+  participants?: Array<{
+    userId?: string | null
+    userName?: string | null
+    enterpriseId?: string | null
+    relatedCode?: string | null
+    relatedType?: string | null
+    participantType?: string | null
+    openId?: string | null
+    employeeId?: string | null
+  }>
+  implementDevopsOrgs?: Array<{
+    implementDevopsOrgId?: string | null
+    implementDevopsOrgName?: string | null
+    implementParentOrgName?: string | null
+    pathName?: string | null
+  }>
   [key: string]: unknown
 }
 
@@ -228,7 +249,7 @@ export const leanstarRequirementsApi = {
         content:
           REQUIREMENT_SPACE_MOCK_ENABLED && page === 1
             ? [REQUIREMENT_SPACE_MOCK, ...(resultPage.content ?? [])]
-            : resultPage.content,
+            : resultPage.content ?? [],
         total: total + (REQUIREMENT_SPACE_MOCK_ENABLED ? 1 : 0)
       }
     })

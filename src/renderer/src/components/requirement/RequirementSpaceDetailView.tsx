@@ -39,6 +39,7 @@ import {
 } from "@/lib/requirement-rich-component-cache"
 import { REQUIREMENT_ACTION_HINTS, RequirementActionButton } from "./RequirementActionButton"
 import { RequirementSpaceStatusTag } from "./RequirementSpaceStatusTag"
+import { RequirementSpacePeople } from "./RequirementSpacePeople"
 
 function isPermissionDeniedError(reason: unknown): boolean {
   if ((reason as { code?: unknown })?.code === "LRDFA02") return true
@@ -152,6 +153,7 @@ export function RequirementSpaceDetailView({
   useEffect(() => {
     let cancelled = false
     const code = requirement.sourceName.trim()
+    setDetail(null)
     void Promise.allSettled([
       leanstarRequirementsApi.getRequirementDetail(code),
       leanstarRequirementsApi.getRequirementDocumentContent(code)
@@ -307,7 +309,7 @@ export function RequirementSpaceDetailView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background-elevated">
-      <header className="flex h-8 shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-5">
+      <header className="flex min-h-12 shrink-0 items-center gap-3 border-b border-border bg-background-elevated px-5 py-1">
         <Button
           type="button"
           variant="ghost"
@@ -318,19 +320,20 @@ export function RequirementSpaceDetailView({
         >
           <ArrowLeft className="size-4" />
         </Button>
-        <div className="min-w-0 flex gap-2 items-center">
+        <div className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
           <h2 className="truncate text-sm font-semibold text-foreground">{title}</h2>
           {requirement.status ? <RequirementSpaceStatusTag status={requirement.status} /> : null}
-          <p className="text-[11px] text-muted-foreground">
+          <RequirementSpacePeople detail={detail} />
+          <span className="text-[11px] text-muted-foreground">
             需求空间3.0 · {requirement.sourceName}
-          </p>
+          </span>
           {requirement.owner ? (
-            <p className="text-[11px] text-muted-foreground">
+            <span className="text-[11px] text-muted-foreground">
               需求用户：{requirement.owner.name} / {requirement.owner.id}
-            </p>
+            </span>
           ) : null}
         </div>
-        <div className="ml-auto">
+        <div className="shrink-0">
           <RequirementDevelopmentActions
             requirement={requirement}
             onStartDevelopment={onStartDevelopment}

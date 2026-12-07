@@ -6,8 +6,6 @@ import {
   normalizeMarketVersion
 } from "../customize/MarketPanel/MarketUpdateBadge"
 import {
-  enableRequirementSessionExperts,
-  getRequirementSessionCapabilities,
   getRequirementSessionSkillNames,
   REQUIREMENT_BOUND_SKILLS
 } from "./requirement-session-capabilities"
@@ -108,16 +106,9 @@ export async function createRequirementWithSkills(
   options: {
     selectedSkillPaths?: readonly string[]
     onSkillStatusChange?: (skillId: string, status: RequirementSkillStatus) => void
-    onExpertsEnabled?: (experts: string[]) => void
   } = {}
 ) {
-  const capabilities = getRequirementSessionCapabilities()
-  await Promise.all([
-    ensureRequirementSkills(options.onSkillStatusChange ?? (() => {})),
-    enableRequirementSessionExperts(capabilities.experts).then(() =>
-      options.onExpertsEnabled?.(capabilities.experts)
-    )
-  ])
+  await ensureRequirementSkills(options.onSkillStatusChange ?? (() => {}))
   const [localSkills, pluginSkills, disabledSkillIds] = await Promise.all([
     window.api.skills.list(),
     window.api.skills.listPlugins(),

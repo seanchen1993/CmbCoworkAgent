@@ -14,11 +14,12 @@ import {
 } from "./RequirementQuickStartPreparationDialog"
 import { RequirementConversationView } from "./RequirementConversationView"
 import { RequirementHistoryView } from "./RequirementHistoryView"
+import { REQUIREMENT_SPACE_STATUS_LABELS } from "./RequirementSpaceStatusTag"
 import {
   remoteFeatureRelationId,
   type RemoteFeature,
   type RemoteResetTarget
-} from "./RemoteRequirementList"
+} from "./remote-feature"
 import { RequirementListLoading } from "./RequirementListLoading"
 import { RequirementSpaceDetailView } from "./RequirementSpaceDetailView"
 import { SystemSelectionDialog } from "./SystemSelectionDialog"
@@ -126,31 +127,6 @@ function readRemoteListSelection(): { featureId: string | null; page: number; pa
 }
 
 type CurrentRequirementUser = { id: string; name: string }
-
-const REQUIREMENT_SPACE_STATUS_LABELS: Record<string, string> = {
-  CREATED: "已创建",
-  IN_ANALYSIS: "分析中",
-  TO_BE_SUPPLEMENTED: "待补充",
-  TO_BE_REVIEWED: "待评审",
-  IN_REVIEW: "评审中",
-  REVIEWED: "评审通过",
-  TO_BE_CHECKED: "待送审",
-  CHECKING: "审批中",
-  CHECKED_FAILURE: "审批不通过",
-  CHECKED_SUCCESS: "审批通过",
-  PROJECT_INITIATING: "立项中",
-  PROJECT_REJECTED: "立项不通过",
-  IN_OPERATION: "实施中",
-  ABANDONED: "已删除",
-  ARCHIVED: "已归档",
-  PARTIALLY_RELEASED: "部分上线",
-  RELEASED: "已交付",
-  COMPLETED: "已完成",
-  UNKNOWN: "未知",
-  // 兼容旧接口曾返回的状态值。
-  DEVELOPING: "开发中",
-  CHECKING_SUCCESS: "审批通过"
-}
 
 function appendRichComponentDescriptions(
   markdown: string,

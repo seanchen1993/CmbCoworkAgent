@@ -1,4 +1,4 @@
-import { BadgeCheck, FileText, type LucideIcon } from "lucide-react"
+import { FileText, type LucideIcon } from "lucide-react"
 import { invalidateSkillCatalog } from "@/lib/app-catalog-cache"
 import { REQUIREMENT_DEFAULT_SKILL_NAMES } from "../../../../shared/requirement-skills"
 
@@ -7,14 +7,6 @@ export type RequirementSessionCapabilityItem = {
   label: string
   icon: LucideIcon
 }
-
-export const REQUIREMENT_BOUND_EXPERTS: RequirementSessionCapabilityItem[] = [
-  {
-    id: "analyst",
-    label: "需求分析师",
-    icon: BadgeCheck
-  }
-]
 
 export const REQUIREMENT_BOUND_SKILLS: RequirementSessionCapabilityItem[] = [
   {
@@ -27,13 +19,11 @@ export const REQUIREMENT_BOUND_SKILLS: RequirementSessionCapabilityItem[] = [
 export const REQUIREMENT_WORKBENCH_SKILL_ID = "requirement-workbench"
 
 export type RequirementSessionCapabilities = {
-  experts: string[]
   skills: string[]
 }
 
 export function getRequirementSessionCapabilities(): RequirementSessionCapabilities {
   return {
-    experts: REQUIREMENT_BOUND_EXPERTS.map((item) => item.id),
     skills: REQUIREMENT_DEFAULT_SKILL_NAMES
   }
 }
@@ -63,10 +53,6 @@ export function getRequirementSessionSkillNames(
   ])]
 }
 
-export async function enableRequirementSessionExperts(experts: readonly string[]): Promise<void> {
-  await Promise.all(experts.map((name) => window.api.expertAgents.setEnabled(name, true)))
-}
-
 export async function enableRequirementSessionSkills(skills: readonly string[]): Promise<void> {
   await Promise.all(skills.map((skillId) => window.api.skills.setDisabledState(skillId, false)))
   invalidateSkillCatalog()
@@ -74,9 +60,6 @@ export async function enableRequirementSessionSkills(skills: readonly string[]):
 
 export async function ensureRequirementSessionCapabilities(): Promise<RequirementSessionCapabilities> {
   const capabilities = getRequirementSessionCapabilities()
-  await Promise.all([
-    enableRequirementSessionExperts(capabilities.experts),
-    enableRequirementSessionSkills(capabilities.skills)
-  ])
+  await enableRequirementSessionSkills(capabilities.skills)
   return capabilities
 }

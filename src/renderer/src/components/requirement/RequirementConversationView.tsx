@@ -77,16 +77,14 @@ const LEGACY_REQUIREMENT_WORKBENCH_SKILL_INSTRUCTION =
 // new conversation opens. Keep the one-shot draft outside the component so it
 // survives that remount, then delete it as soon as the target thread consumes it.
 const pendingNewConversationPrompts = new Map<string, string>()
-type PreviewTab = "expert-process" | "source" | "prd"
+type PreviewTab = "source" | "prd"
 type PrototypeRoute = "design" | "skip" | null
-const EMPTY_SUBAGENTS: ThreadState["subagents"] = []
 const EMPTY_QUEUED_MESSAGES: ThreadState["queuedMessages"] = []
 const EMPTY_WORKSPACE_FILES: ThreadState["workspaceFiles"] = []
 const selectWorkspacePath = (state: ThreadState): ThreadState["workspacePath"] =>
   state.workspacePath
 const selectWorkspaceFiles = (state: ThreadState): ThreadState["workspaceFiles"] =>
   state.workspaceFiles
-const selectSubagents = (state: ThreadState): ThreadState["subagents"] => state.subagents
 const selectScheduledTaskLoading = (state: ThreadState): boolean => state.scheduledTaskLoading
 const selectQueueAutoDrainSuppressed = (state: ThreadState): boolean =>
   state.queueAutoDrainSuppressed
@@ -241,9 +239,6 @@ function RequirementConversationSession({
   const createThread = useAppStore((state) => state.createThread)
   const deleteThread = useAppStore((state) => state.deleteThread)
   const setShowHarnessBoardView = useAppStore((state) => state.setShowHarnessBoardView)
-  const openSubagentFocusView = useAppStore((state) => state.openSubagentFocusView)
-  const subagentFocusView = useAppStore((state) => state.subagentFocusView)
-  const productModeActive = useAppStore((state) => state.mainView === "design")
   const patchThreadMetadata = useAppStore((state) => state.patchThreadMetadata)
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
     activeThreadId && requirement.threadIds.includes(activeThreadId)
@@ -267,7 +262,6 @@ function RequirementConversationSession({
   const threadWorkspacePath = useThreadStateSelector(threadId, selectWorkspacePath)
   const workspaceFiles =
     useThreadStateSelector(threadId, selectWorkspaceFiles) ?? EMPTY_WORKSPACE_FILES
-  const subagents = useThreadStateSelector(threadId, selectSubagents) ?? EMPTY_SUBAGENTS
   const scheduledTaskLoading =
     useThreadStateSelector(threadId, selectScheduledTaskLoading) ?? false
   const queueAutoDrainSuppressed =
@@ -278,8 +272,6 @@ function RequirementConversationSession({
     useThreadStateSelector(threadId, selectQueuedMessages) ?? EMPTY_QUEUED_MESSAGES
   const messageCount = useThreadStateSelector(threadId, selectMessageCount) ?? 0
   const setWorkspaceFiles = threadActions?.setWorkspaceFiles
-  const expertProcessThreadId = threadId
-  const observedSubagentStatesRef = useRef(new Map<string, string>())
   // ChatContainer treats this stream state as the source of truth for an active turn.
   const streamLoading = useThreadStreamLoading(threadId ?? "")
   const conversationLoading = streamLoading || scheduledTaskLoading
@@ -376,61 +368,6 @@ function RequirementConversationSession({
     setFunctionWorkspaceOpen(open)
     if (open) setRightPanelCollapsed(false)
   }, [])
-  const focusExpertProcess = useCallback((): boolean => {
-    if (!expertProcessThreadId || subagents.length === 0) return false
-    const isAnalyst = (item: (typeof subagents)[number]): boolean => {
-      const identity = `${item.subagentType ?? ""} ${item.name}`.toLowerCase()
-      return identity.includes("analyst")
-    }
-    const runningSubagents = subagents.filter((item) => item.status === "running")
-    const subagent =
-      runningSubagents.find(isAnalyst) ??
-      runningSubagents[0] ??
-      [...subagents].reverse().find(isAnalyst) ??
-      subagents[subagents.length - 1]
-
-    openSubagentFocusView({
-      threadId: expertProcessThreadId,
-      subagentId: subagent.id,
-      name: subagent.name,
-      description: subagent.description,
-      status: subagent.status
-    })
-    return true
-  }, [expertProcessThreadId, openSubagentFocusView, subagents])
-  useEffect(() => {
-    if (!productModeActive) return
-    const previous = observedSubagentStatesRef.current
-    const runningSubagents = subagents.filter((item) => item.status === "running")
-    const started =
-      runningSubagents.find((item) => {
-        const identity = `${item.subagentType ?? ""} ${item.name}`.toLowerCase()
-        return identity.includes("analyst")
-      }) ?? runningSubagents[0]
-
-    if (started && previous.get(started.id) !== "running" && focusExpertProcess()) {
-      setPreviewTab("expert-process")
-    }
-
-    observedSubagentStatesRef.current = new Map(
-      subagents.map((subagent) => [subagent.id, subagent.status])
-    )
-  }, [focusExpertProcess, productModeActive, subagents])
-  useEffect(() => {
-    if (
-      !productModeActive ||
-      previewTab !== "expert-process" ||
-      subagentFocusView?.threadId === expertProcessThreadId
-    )
-      return
-    focusExpertProcess()
-  }, [
-    expertProcessThreadId,
-    focusExpertProcess,
-    previewTab,
-    productModeActive,
-    subagentFocusView?.threadId
-  ])
   const sourceFiles = useMemo(
     () =>
       workspaceFiles.filter(
@@ -886,7 +823,6 @@ function RequirementConversationSession({
     restoredManifestThreadRef.current = null
     publishRequestQueuedRef.current = false
     setPublishRequestQueued(false)
-    observedSubagentStatesRef.current.clear()
   }, [requirement.id, threadId])
 
   useEffect(() => {
@@ -900,18 +836,13 @@ function RequirementConversationSession({
           ? "skip"
           : null
     setPrototypeRoute(route)
-    const restoredTab: PreviewTab = prdGenerationCompleted
-      ? "prd"
-      : subagents.length > 0
-        ? "expert-process"
-        : "source"
+    const restoredTab: PreviewTab = prdGenerationCompleted ? "prd" : "source"
     setPreviewTab(restoredTab)
   }, [
     manifestBelongsToCurrentThread,
     manifestThreadId,
     prdGenerationCompleted,
     requirementSpaceManifest,
-    subagents.length
   ])
 
   useEffect(() => {
@@ -1538,14 +1469,8 @@ function RequirementConversationSession({
             generatedPrototypeCount={generatedPrototypeCount}
             skippedPrototypeCount={skippedPrototypeCount}
             prdPreviewReloadToken={prdPreviewReloadToken}
-            showExpertProcess={
-              subagents.length > 0 && subagentFocusView?.threadId === expertProcessThreadId
-            }
             onPreviewTabChange={setPreviewTab}
             onFunctionWorkspaceChange={handleFunctionWorkspaceChange}
-            onFocusExpertProcess={() => {
-              focusExpertProcess()
-            }}
             onRefreshStatus={handleRefreshStatus}
             onCollapse={() => setRightPanelCollapsed(true)}
             onReloadSource={loadSourcePreview}

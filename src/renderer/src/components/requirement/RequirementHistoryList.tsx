@@ -246,6 +246,11 @@ export function RequirementHistoryList({
     !requirements.some(
       (item) => item.origin === "local" && (!systemId || item.systemId === systemId)
     )
+  const spaceListIsEmpty =
+    sourceFilter === "space" &&
+    !query.trim() &&
+    !mineOnly &&
+    (serverTotal ?? visibleItems.length) === 0
   const confirmDelete = async (): Promise<void> => {
     if (!toDelete) return
     setIsDeleting(true)
@@ -491,7 +496,7 @@ export function RequirementHistoryList({
                 从第一个需求特性开始
               </h2>
               <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">
-                归档原始需求，与专家协作梳理 PRD、原型和功能清单，让后续设计与开发都有清晰的起点。
+                归档原始需求，梳理 PRD、原型和功能清单，让后续设计与开发都有清晰的起点。
               </p>
               <Button
                 type="button"
@@ -501,6 +506,18 @@ export function RequirementHistoryList({
                 <FilePlus2 className="size-4" />
                 创建第一个需求特性
               </Button>
+            </div>
+          ) : spaceListIsEmpty ? (
+            <div className="flex h-full min-h-[360px] flex-col items-center justify-center px-6 text-center">
+              <div className="flex size-16 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="size-7" strokeWidth={1.7} />
+              </div>
+              <h2 className="mt-5 text-lg font-semibold tracking-tight text-foreground">
+                暂无需求空间3.0数据
+              </h2>
+              <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">
+                正常情况下此处应显示需求数据。当前账号尚未获得访问权限，我们已向上游工程效能团队反馈，请等待权限支持。
+              </p>
             </div>
           ) : (
             <div className="flex min-h-[300px] flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-background-elevated text-sm text-muted-foreground">

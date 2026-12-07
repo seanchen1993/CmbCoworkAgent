@@ -12,10 +12,10 @@ export const REQUIREMENT_SPACE_MOCK: ProductRequirement = {
   id: "mock-space-001",
   code: REQUIREMENT_SPACE_MOCK_CODE,
   title: "【Mock】需求空间3.0功能验证需求",
-  status: "DEVELOPING",
+  status: "IN_ANALYSIS",
   priority: "P1",
-  ownerSapId: "mock-user-001",
-  ownerName: "测试用户",
+  ownerSapId: "mock-owner-002",
+  ownerName: "李四",
   createTime: "2026-11-12T10:30:00",
   functionRequirements: [
     { code: "MOCK-FR-001", title: "富文本附件预览" },
@@ -34,7 +34,55 @@ export const REQUIREMENT_SPACE_MOCK_COMPONENT: RichComponent = {
 export const REQUIREMENT_SPACE_MOCK_DETAIL: RequirementDetail = {
   code: REQUIREMENT_SPACE_MOCK_CODE,
   title: REQUIREMENT_SPACE_MOCK.title,
-  description: "用于验证需求空间3.0详情页、设计入口和项目模式文件附件。"
+  description: "用于验证需求空间3.0详情页、设计入口和项目模式文件附件。",
+  creatorId: "mock-creator-001",
+  creatorName: "章三",
+  ownerId: "mock-owner-002",
+  ownerName: "李四",
+  participants: [
+    {
+      userId: "mock-participant-003",
+      userName: "王五",
+      enterpriseId: "mock-enterprise-001",
+      relatedCode: REQUIREMENT_SPACE_MOCK_CODE,
+      relatedType: "PR",
+      participantType: "GENERAL",
+      openId: "mock-open-id-003",
+      employeeId: "mock-participant-003"
+    },
+    {
+      userId: "mock-participant-004",
+      userName: "赵六",
+      relatedCode: REQUIREMENT_SPACE_MOCK_CODE,
+      relatedType: "PR",
+      participantType: "GENERAL",
+      employeeId: "mock-participant-004"
+    },
+    {
+      userId: "mock-participant-005",
+      userName: "孙七",
+      relatedCode: REQUIREMENT_SPACE_MOCK_CODE,
+      relatedType: "PR",
+      participantType: "GENERAL",
+      employeeId: "mock-participant-005"
+    },
+    {
+      userId: "mock-participant-006",
+      userName: "周八",
+      relatedCode: REQUIREMENT_SPACE_MOCK_CODE,
+      relatedType: "PR",
+      participantType: "GENERAL",
+      employeeId: "mock-participant-006"
+    }
+  ],
+  implementDevopsOrgs: [
+    {
+      implementDevopsOrgId: "mock-org-001",
+      implementDevopsOrgName: "示例开发组",
+      implementParentOrgName: "示例研发部",
+      pathName: "示例组织/示例研发部/示例开发组"
+    }
+  ]
 }
 
 export const REQUIREMENT_SPACE_MOCK_DOCUMENT: RequirementDocumentContent = {
@@ -47,8 +95,8 @@ export const REQUIREMENT_SPACE_MOCK_DOCUMENT: RequirementDocumentContent = {
     "| --- | --- |",
     "| 文档编号 | MOCK-SPACE-001 |",
     "| 版本 | V1.0 |",
-    "| 申请部门 | 财富平台部 |",
-    "| 业务联系人 | 测试用户 |",
+    "| 申请部门 | 示例业务部 |",
+    "| 业务联系人 | 李四 |",
     "| 保密级别 | 内部 |",
     "",
     "## 需求说明",

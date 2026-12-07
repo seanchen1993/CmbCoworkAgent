@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowRight,
-  BadgeCheck,
   Building2,
   Check,
   ChevronsUpDown,
@@ -35,7 +34,6 @@ import { MAX_ATTACHMENT_FILE_BYTES } from "../../../../shared/file-attachment"
 import {
   getRequirementSessionCapabilities,
   isRequirementSkillOrChild,
-  REQUIREMENT_BOUND_EXPERTS,
   REQUIREMENT_BOUND_SKILLS
 } from "./requirement-session-capabilities"
 import type { DesignSystemInfo } from "../design/types"
@@ -158,7 +156,6 @@ export function NewRequirementDialog({
   const [workDir, setWorkDir] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [preparingSkill, setPreparingSkill] = useState(false)
-  const [enabledExperts, setEnabledExperts] = useState<Set<string>>(new Set())
   const [skillStatuses, setSkillStatuses] = useState<Record<string, RequirementSkillStatus>>({})
   const [availableSkills, setAvailableSkills] = useState<SkillMetadata[]>([])
   const [selectedSkillPaths, setSelectedSkillPaths] = useState<string[]>([])
@@ -190,14 +187,11 @@ export function NewRequirementDialog({
     if (!open) return
     setSelectedSkillPaths((current) => current.length ? [] : current)
     let cancelled = false
-    void Promise.all([window.api.expertAgents.list(), window.api.skills.list(), window.api.skills.listPlugins(), window.api.skills.getDisabled()])
-      .then(([experts, skills, pluginSkills, disabledSkillIds]) => {
+    void Promise.all([window.api.skills.list(), window.api.skills.listPlugins(), window.api.skills.getDisabled()])
+      .then(([skills, pluginSkills, disabledSkillIds]) => {
         if (cancelled) return
         const disabledSkills = new Set(disabledSkillIds.map(normalizeSkillId))
         setAvailableSkills([...skills, ...pluginSkills].filter((skill) => !isSkillDisabled(skill, disabledSkills)))
-        setEnabledExperts(
-          new Set(experts.filter((expert) => expert.enabled).map((expert) => expert.name))
-        )
         setSkillStatuses(
           Object.fromEntries(
             REQUIREMENT_BOUND_SKILLS.map((boundSkill) => {
@@ -212,7 +206,7 @@ export function NewRequirementDialog({
           )
         )
       })
-      .catch((error) => console.warn("[Requirement] 读取本地专家/技能状态失败：", error))
+      .catch((error) => console.warn("[Requirement] 读取本地技能状态失败：", error))
     return () => {
       cancelled = true
     }
@@ -368,8 +362,7 @@ export function NewRequirementDialog({
         }
       }, {
         selectedSkillPaths,
-        onSkillStatusChange: updateSkillStatus,
-        onExpertsEnabled: (experts) => setEnabledExperts(new Set(experts))
+        onSkillStatusChange: updateSkillStatus
       })
       setPreparingSkill(false)
 
@@ -619,32 +612,6 @@ export function NewRequirementDialog({
                 onUrlsChange={setBackgroundUrls}
               />
               <div className="space-y-4">
-                <section className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4">
-                  <div className="mb-3 flex items-center gap-2">
-                    <BadgeCheck className="size-4 text-primary" />
-                    <h3 className="text-sm font-semibold text-foreground">已绑定专家</h3>
-                    <span className="text-[12px] font-normal text-muted-foreground">
-                      自动启用，无需你手动操作
-                    </span>
-                  </div>
-                  {REQUIREMENT_BOUND_EXPERTS.map((expert) => {
-                    const Icon = expert.icon
-                    return (
-                      <div
-                        key={expert.id}
-                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-background-elevated px-2.5 py-2 text-sm font-semibold text-foreground"
-                      >
-                        <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
-                          <Icon className="size-3.5" />
-                        </span>
-                        {expert.label}
-                        {enabledExperts.has(expert.id) ? (
-                          <Check className="size-4 shrink-0 text-emerald-600" aria-label="已启用" />
-                        ) : null}
-                      </div>
-                    )
-                  })}
-                </section>
                 <section className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4">
                   <div className="mb-3 flex items-center gap-2">
                     <Sparkles className="size-4 text-primary" />

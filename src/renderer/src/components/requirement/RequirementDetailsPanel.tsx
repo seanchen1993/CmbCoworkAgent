@@ -15,7 +15,6 @@ import {
   Trash2,
   WandSparkles
 } from "lucide-react"
-import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -63,7 +62,7 @@ function normalizeClickableRequirementUrl(value: string): string {
   return value.trim().replace(/[。！？，；、]+$/u, "")
 }
 
-export type RequirementPreviewTab = "expert-process" | "source" | "prd"
+export type RequirementPreviewTab = "source" | "prd"
 export type RequirementPrototypeStatus = {
   functionInfo: RequirementPrdManifest["functions"][number]
   prototypePath: string
@@ -100,10 +99,8 @@ type RequirementDetailsPanelProps = {
   generatedPrototypeCount: number
   skippedPrototypeCount: number
   prdPreviewReloadToken: number
-  showExpertProcess: boolean
   onPreviewTabChange: (tab: RequirementPreviewTab) => void
   onFunctionWorkspaceChange: (open: boolean) => void
-  onFocusExpertProcess: () => void
   onRefreshStatus: () => void | Promise<void>
   onCollapse: () => void
   onReloadSource: () => void | Promise<void>
@@ -391,10 +388,8 @@ export function RequirementDetailsPanel({
   generatedPrototypeCount,
   skippedPrototypeCount,
   prdPreviewReloadToken,
-  showExpertProcess,
   onPreviewTabChange,
   onFunctionWorkspaceChange,
-  onFocusExpertProcess,
   onRefreshStatus: handleRefreshStatus,
   onCollapse,
   onReloadSource: loadSourcePreview,
@@ -571,12 +566,9 @@ export function RequirementDetailsPanel({
         value={previewTab}
         onValueChange={(value) => {
           const nextTab: RequirementPreviewTab =
-            value === "expert-process" ? "expert-process" : value === "prd" ? "prd" : "source"
+            value === "prd" ? "prd" : "source"
           onPreviewTabChange(nextTab)
           setSelectedFunction(null)
-          if (nextTab === "expert-process") {
-            onFocusExpertProcess()
-          }
         }}
         className="flex min-h-0 flex-1 flex-col"
       >
@@ -590,11 +582,6 @@ export function RequirementDetailsPanel({
                 {
                   value: "source",
                   label: "初始需求信息",
-                  enabled: true
-                },
-                {
-                  value: "expert-process",
-                  label: "专家思考过程",
                   enabled: true
                 },
                 {
@@ -814,30 +801,6 @@ export function RequirementDetailsPanel({
         ) : null}
 
         <TabsContent
-          value="expert-process"
-          className={cn(
-            "m-0 min-h-0 flex-1 overflow-hidden bg-background-elevated",
-            (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
-          )}
-        >
-          {showExpertProcess ? (
-            <SubagentStreamPanel showCloseButton={false} />
-          ) : (
-            <div className="flex h-full min-h-[260px] items-center justify-center px-6 py-10 text-center">
-              <div className="flex max-w-xs flex-col items-center">
-                <div className="mb-4 flex size-14 items-center justify-center rounded-full border border-status-info/25 bg-status-info/10 text-status-info">
-                  <Brain className="size-7" strokeWidth={1.7} />
-                </div>
-                <div className="text-sm font-semibold text-foreground">暂无专家执行记录</div>
-                <div className="mt-1.5 text-xs leading-5 text-muted-foreground">
-                  Agent 分析启动后，执行过程会显示在这里；简单需求可能直接完成，不产生专家思考记录
-                </div>
-              </div>
-            </div>
-          )}
-        </TabsContent>
-
-        <TabsContent
           value="source"
           className={cn(
             "m-0 min-h-0 flex-1 overflow-y-auto bg-background-elevated",
@@ -878,7 +841,7 @@ export function RequirementDetailsPanel({
                         等模型。
                       </li>
                       <li>
-                        开启 YOLO 模式（对话框右上角 →
+                        开启 YOLO 模式（中间底部的输入对话框的右上角 →
                         更多会话设置）后，文件写入将自动执行，无需逐次审批。
                       </li>
                     </ol>
