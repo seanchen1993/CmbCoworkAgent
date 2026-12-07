@@ -26,6 +26,7 @@ export type RequirementUserSettings = {
   selectedSystemId: string | null
   selectedDeployUnit?: { deployUnit: string; deployUnitName: string } | null
   deployUnits?: { deployUnit: string; deployUnitName: string }[]
+  deployUnitAliases?: Record<string, string>
   lastSelectedSkillNames: string[]
   customSystems: unknown[]
   quickStart: {
@@ -112,17 +113,33 @@ function readSettings(storage: Storage): RequirementUserSettings {
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
       selectedDeployUnit: (() => {
         const unit = current.selectedDeployUnit
-        return unit && typeof unit === "object" && !Array.isArray(unit) &&
+        return unit &&
+          typeof unit === "object" &&
+          !Array.isArray(unit) &&
           typeof (unit as Record<string, unknown>).deployUnit === "string" &&
           typeof (unit as Record<string, unknown>).deployUnitName === "string"
-          ? unit as { deployUnit: string; deployUnitName: string }
+          ? (unit as { deployUnit: string; deployUnitName: string })
           : null
       })(),
       deployUnits: Array.isArray(current.deployUnits)
-        ? current.deployUnits.filter((unit): unit is { deployUnit: string; deployUnitName: string } =>
-            !!unit && typeof unit === "object" &&
-            typeof unit.deployUnit === "string" && typeof unit.deployUnitName === "string")
+        ? current.deployUnits.filter(
+            (unit): unit is { deployUnit: string; deployUnitName: string } =>
+              !!unit &&
+              typeof unit === "object" &&
+              typeof unit.deployUnit === "string" &&
+              typeof unit.deployUnitName === "string"
+          )
         : [],
+      deployUnitAliases:
+        current.deployUnitAliases &&
+        typeof current.deployUnitAliases === "object" &&
+        !Array.isArray(current.deployUnitAliases)
+          ? Object.fromEntries(
+              Object.entries(current.deployUnitAliases).filter(
+                ([id, alias]) => Boolean(id) && typeof alias === "string"
+              )
+            )
+          : {},
       lastSelectedSkillNames: Array.isArray(current.lastSelectedSkillNames)
         ? current.lastSelectedSkillNames.filter((name): name is string => typeof name === "string")
         : [],
@@ -158,12 +175,14 @@ function readSettings(storage: Storage): RequirementUserSettings {
     LEGACY_CUSTOM_SYSTEMS_KEY,
     LEGACY_PERSONA_KEY,
     LEGACY_SKIP_PERSONA_KEY
-  ]) storage.removeItem(key)
+  ])
+    storage.removeItem(key)
   return migrated
 }
 
 function validRelations(value: Record<string, unknown> | null): RequirementRelations | null {
-  if (value?.version !== 1 || !value.requirements || typeof value.requirements !== "object") return null
+  if (value?.version !== 1 || !value.requirements || typeof value.requirements !== "object")
+    return null
   return value as RequirementRelations
 }
 
@@ -216,7 +235,9 @@ export function initializeRequirementProductState(storage?: Storage): void {
       navigation = { target: "design", entries }
     } else {
       const requirementId = targetStorage.getItem(LEGACY_REQUIREMENT_NAVIGATION_KEY)
-      const developmentIntent = parseObject(targetStorage.getItem(LEGACY_DEVELOPMENT_NAVIGATION_KEY))
+      const developmentIntent = parseObject(
+        targetStorage.getItem(LEGACY_DEVELOPMENT_NAVIGATION_KEY)
+      )
       if (requirementId) navigation = { target: "requirement", requirementId }
       else if (developmentIntent) {
         navigation = {
@@ -229,7 +250,8 @@ export function initializeRequirementProductState(storage?: Storage): void {
       LEGACY_DESIGN_NAVIGATION_KEY,
       LEGACY_REQUIREMENT_NAVIGATION_KEY,
       LEGACY_DEVELOPMENT_NAVIGATION_KEY
-    ]) targetStorage.removeItem(key)
+    ])
+      targetStorage.removeItem(key)
     useRequirementProductStore.setState({ settings, relations, navigation, hydrated: true })
   } finally {
     initializing = false
@@ -264,7 +286,10 @@ export function getRequirementRelations(
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">
 ): RequirementRelations {
   if (storage && !isDefaultStorage(storage)) {
-    return validRelations(parseObject(storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY))) ?? defaultRelations()
+    return (
+      validRelations(parseObject(storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY))) ??
+      defaultRelations()
+    )
   }
   return ensureHydrated().relations
 }
@@ -282,10 +307,7 @@ export function removeRequirementRelations(requirementId: string): void {
   })
 }
 
-export function linkRemoteFeatureToRequirement(
-  requirementId: string,
-  featureId: string
-): void {
+export function linkRemoteFeatureToRequirement(requirementId: string, featureId: string): void {
   commitRequirementRelations((current) => {
     const existing = current.requirements[requirementId] ?? {
       designSessions: {},
@@ -316,7 +338,8 @@ export function commitRequirementRelations(
   if (!isDefaultStorage(targetStorage)) {
     const current = getRequirementRelations(targetStorage)
     const next = updater(current)
-    if (next !== current) targetStorage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
+    if (next !== current)
+      targetStorage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
     return
   }
   initializeRequirementProductState()

@@ -223,6 +223,7 @@ export function RequirementEntryView({
   const [requirementSpaceLoading, setRequirementSpaceLoading] = useState(false)
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
   const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
+  const [requirementSpaceKeywords, setRequirementSpaceKeywords] = useState("")
   const [requirementListSelection, setRequirementListSelection] = useState(
     readRequirementListSelection
   )
@@ -274,6 +275,7 @@ export function RequirementEntryView({
       window.sessionStorage.setItem(REQUIREMENT_SPACE_LIST_QUERY_KEY, title)
       requirementSpaceLoadedRef.current = false
       setRequirementSpacePage(0)
+      setRequirementSpaceKeywords(title)
       setSourceFilter("space")
       setScreen("history")
     }
@@ -508,7 +510,8 @@ export function RequirementEntryView({
       .listDeliveryRequirements(
         implementGroupDevopsOrgId,
         requirementSpacePage + 1,
-        requirementSpacePageSize
+        requirementSpacePageSize,
+        requirementSpaceKeywords
       )
       .then((page) => {
         if (cancelled) return []
@@ -567,6 +570,7 @@ export function RequirementEntryView({
     requirementSpaceRetryToken,
     requirementSpacePage,
     requirementSpacePageSize,
+    requirementSpaceKeywords,
     requirementsLoaded,
     screen,
     sourceFilter
@@ -1123,6 +1127,13 @@ export function RequirementEntryView({
   ): Promise<void> => {
     if (systemChangeSavingRef.current) return
     if (systemId === requirement.systemId) {
+      const systemName = getRequirementSystemName(systemId)
+      setRequirements((current) =>
+        current.map((item) => (item.systemId === systemId ? { ...item, system: systemName } : item))
+      )
+      setSelectedRequirement((current) =>
+        current?.systemId === systemId ? { ...current, system: systemName } : current
+      )
       setSystemChangeTarget(null)
       return
     }
@@ -1130,6 +1141,7 @@ export function RequirementEntryView({
     try {
       const system = getSelectedRequirementSystem(systemId)
       if (!system) throw new Error("选择的系统不存在")
+      const systemName = getRequirementSystemName(systemId)
       const result = await window.api.requirements.updateSystem({ reqId: requirement.id, systemId })
       if (!result.success || !result.requirement) {
         throw new Error(result.error || "更换需求系统失败")
@@ -1137,14 +1149,14 @@ export function RequirementEntryView({
       await Promise.allSettled(
         getRequirementThreadIds(requirement).map((threadId) =>
           useAppStore.getState().patchThreadMetadata(threadId, {
-            set: { requirementSystem: system.name }
+            set: { requirementSystem: systemName }
           })
         )
       )
-      const updated = fromPersistedRequirement(result.requirement, system.name)
+      const updated = fromPersistedRequirement(result.requirement, systemName)
       replaceRequirement(updated)
       setSystemChangeTarget(null)
-      toast.success(`已将需求更换到「${system.name}」`)
+      toast.success(`已将需求更换到「${systemName}」`)
     } finally {
       systemChangeSavingRef.current = false
     }
@@ -1163,6 +1175,12 @@ export function RequirementEntryView({
           sourceFilter={sourceFilter}
           requirementSpaceLoading={requirementSpaceLoading || spaceTreeLoading}
           requirementSpaceError={requirementSpaceError}
+          onSearchQueryChange={(keywords) => {
+            if (keywords === requirementSpaceKeywords) return
+            requirementSpaceLoadedRef.current = false
+            setRequirementSpacePage(0)
+            setRequirementSpaceKeywords(keywords)
+          }}
           spaceOrgLocked={spaceNamespaces.some(
             (node) => (node.originOrgId ?? node.devopsOrgId) === currentUserOriginOrgId
           )}

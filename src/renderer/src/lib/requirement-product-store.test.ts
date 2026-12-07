@@ -94,6 +94,23 @@ describe("requirement product lazy hydration", () => {
     expect(useRequirementProductStore.getState().settings.lastSelectedSkillNames).toEqual(["second"])
   })
 
+  it("restores deploy unit aliases from user settings", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+    updateRequirementSettings((current) => ({
+      ...current,
+      deployUnitAliases: { "unit-1": "市场系统" }
+    }))
+
+    resetRequirementProductStoreForTests()
+    initializeRequirementProductState()
+
+    expect(useRequirementProductStore.getState().settings.deployUnitAliases).toEqual({
+      "unit-1": "市场系统"
+    })
+  })
+
   it("persists a remote origin on a local requirement until that requirement is deleted", () => {
     const storage = createStorage()
     vi.stubGlobal("localStorage", storage)

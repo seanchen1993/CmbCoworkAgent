@@ -261,10 +261,17 @@ export const leanstarRequirementsApi = {
   listDeliveryRequirements(
     implementGroupDevopsOrgId: string,
     page = 1,
-    size = 15
+    size = 15,
+    keywords = ""
   ): Promise<PageResponse<ProductRequirement>> {
     if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
-      const items = implementGroupDevopsOrgId === "mock-org-001" ? REQUIREMENT_SPACE_MOCK_ITEMS : []
+      const items = (
+        implementGroupDevopsOrgId === "mock-org-001" ? REQUIREMENT_SPACE_MOCK_ITEMS : []
+      ).filter((item) =>
+        `${item.code} ${item.title} ${item.ownerName ?? ""}`
+          .toLocaleLowerCase()
+          .includes(keywords.trim().toLocaleLowerCase())
+      )
       return Promise.resolve({
         content: items.slice((page - 1) * size, page * size),
         total: items.length
@@ -275,6 +282,7 @@ export const leanstarRequirementsApi = {
       body: JSON.stringify({
         implementGroupDevopsOrgId,
         category: "BY_REQUIREMENT",
+        keywords,
         page,
         size
       })

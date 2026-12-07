@@ -33,6 +33,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils"
 import { createRequirementWithSkills, type RequirementSkillStatus } from "./requirement-creation"
 import { fromPersistedRequirement, type RequirementRecord } from "./requirement-data"
+import { displayRequirementSystemName } from "./requirement-store"
 import { MAX_ATTACHMENT_FILE_BYTES } from "../../../../shared/file-attachment"
 import {
   getRequirementSessionCapabilities,
@@ -390,7 +391,7 @@ export function NewRequirementDialog({
           .map((skill) => skill.name)
       }))
 
-      const requirement = fromPersistedRequirement(persistedRequirement, system.name)
+      const requirement = fromPersistedRequirement(persistedRequirement, displayRequirementSystemName(system))
       onOpenChange(false)
       // Every new requirement starts with a visible workbench prompt. For a
       // text requirement, use the prompt to begin discovery from the user's
@@ -454,7 +455,7 @@ export function NewRequirementDialog({
                   <div className="min-w-0 flex-1">
                     <div className="text-xs font-medium text-muted-foreground">发布单元</div>
                     <div className="truncate text-sm font-semibold text-foreground">
-                      {system.id} · {system.name}
+                      {system.id} · {displayRequirementSystemName(system)}
                     </div>
                   </div>
                   <Button
@@ -669,8 +670,8 @@ export function NewRequirementDialog({
                       自动安装最新版本，无需你手动操作
                     </span>
                   </div>
-                  <div className="mt-3 space-y-1 border-t border-border pt-3">
-                    <label className="text-xs">选择要在当前需求中额外开启的技能</label>
+                  <div className="mt-3 border-t border-border pt-3">
+                    <div className="mb-3 text-sm">选择要在当前需求中额外开启的技能</div>
                     <Popover
                       open={skillSelectOpen}
                       onOpenChange={(nextOpen) => {

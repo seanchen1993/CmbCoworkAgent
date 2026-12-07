@@ -6,7 +6,11 @@ import type { RequirementSourceFilter } from "./requirement-history-filter"
 
 export const ALL_REQUIREMENT_SYSTEMS_VALUE = "all"
 
-export type RequirementSystemInfo = DesignSystemInfo & { theme?: string }
+export type RequirementSystemInfo = DesignSystemInfo & { theme?: string; alias?: string }
+
+export function displayRequirementSystemName(system: { name: string; alias?: string }): string {
+  return system.alias ? `${system.name}（${system.alias}）` : system.name
+}
 
 function readCustomSystems(): RequirementSystemInfo[] {
   try {
@@ -40,10 +44,14 @@ function findSystem(systems: DesignSystemInfo[], systemId: string | null): Desig
   return systems.find((system) => system.id === systemId) ?? null
 }
 
-function deployUnitSystem(unit: { deployUnit: string; deployUnitName: string }): RequirementSystemInfo {
+function deployUnitSystem(
+  unit: { deployUnit: string; deployUnitName: string },
+  alias?: string
+): RequirementSystemInfo {
   return {
     id: unit.deployUnit,
     name: unit.deployUnitName || unit.deployUnit,
+    alias,
     description: "",
     category: "发布单元",
     ownership: "user",
@@ -53,10 +61,13 @@ function deployUnitSystem(unit: { deployUnit: string; deployUnitName: string }):
 
 const savedSettings = getRequirementSettings()
 const savedDeployUnit = savedSettings.selectedDeployUnit
-const savedDeployUnits = Array.from(new Map([
-  ...(savedSettings.deployUnits ?? []),
-  ...(savedDeployUnit ? [savedDeployUnit] : [])
-].map((unit) => [unit.deployUnit, unit])).values())
+const savedDeployUnits = Array.from(
+  new Map(
+    [...(savedSettings.deployUnits ?? []), ...(savedDeployUnit ? [savedDeployUnit] : [])].map(
+      (unit) => [unit.deployUnit, unit]
+    )
+  ).values()
+)
 const savedDeployUnitIds = new Set(savedDeployUnits.map((unit) => unit.deployUnit))
 
 type RequirementStore = {
@@ -75,12 +86,15 @@ type RequirementStore = {
   setRequirementSystemOptions: (systems: Array<{ id: string; name: string }>) => void
   addCustomSystem: (name: string) => RequirementSystemInfo
   upsertDeployUnit: (unit: HarnessDeployUnitSearchItem) => void
+  setDeployUnitAlias: (systemId: string, alias: string) => void
 }
 
 export const useRequirementStore = create<RequirementStore>((set) => ({
   systemList: [
     ...readCustomSystems().filter((system) => !savedDeployUnitIds.has(system.id)),
-    ...savedDeployUnits.map(deployUnitSystem)
+    ...savedDeployUnits.map((unit) =>
+      deployUnitSystem(unit, savedSettings.deployUnitAliases?.[unit.deployUnit])
+    )
   ],
   requirementSystemOptions: [],
   systemsLoaded: false,
@@ -109,9 +123,10 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
       updateRequirementSettings((current) => ({
         ...current,
         selectedSystemId,
-        selectedDeployUnit: selected?.category === "发布单元"
-          ? { deployUnit: selected.id, deployUnitName: selected.name }
-          : null
+        selectedDeployUnit:
+          selected?.category === "发布单元"
+            ? { deployUnit: selected.id, deployUnitName: selected.name }
+            : null
       }))
       return { selectedSystemId }
     })
@@ -157,17 +172,40 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
     set((state) => ({ systemList: [...state.systemList, system] }))
     return system
   },
-  upsertDeployUnit: (unit) => set((state) => {
-    const system = deployUnitSystem(unit)
-    updateRequirementSettings((current) => ({
-      ...current,
-      deployUnits: [
-        ...(current.deployUnits ?? []).filter((item) => item.deployUnit !== unit.deployUnit),
-        { deployUnit: unit.deployUnit, deployUnitName: unit.deployUnitName }
-      ]
-    }))
-    return { systemList: [...state.systemList.filter((item) => item.id !== system.id), system] }
-  })
+  upsertDeployUnit: (unit) =>
+    set((state) => {
+      const system = deployUnitSystem(
+        unit,
+        getRequirementSettings().deployUnitAliases?.[unit.deployUnit]
+      )
+      updateRequirementSettings((current) => ({
+        ...current,
+        deployUnits: [
+          ...(current.deployUnits ?? []).filter((item) => item.deployUnit !== unit.deployUnit),
+          { deployUnit: unit.deployUnit, deployUnitName: unit.deployUnitName }
+        ]
+      }))
+      return { systemList: [...state.systemList.filter((item) => item.id !== system.id), system] }
+    }),
+  setDeployUnitAlias: (systemId, alias) =>
+    set((state) => {
+      const normalized = alias.trim()
+      const system = state.systemList.find(
+        (item) => item.id === systemId && item.category === "发布单元"
+      )
+      if (!system || (system.alias ?? "") === normalized) return state
+      updateRequirementSettings((current) => {
+        const deployUnitAliases = { ...current.deployUnitAliases }
+        if (normalized) deployUnitAliases[systemId] = normalized
+        else delete deployUnitAliases[systemId]
+        return { ...current, deployUnitAliases }
+      })
+      return {
+        systemList: state.systemList.map((item) =>
+          item.id === systemId ? { ...item, alias: normalized } : item
+        )
+      }
+    })
 }))
 
 export function getSelectedRequirementSystem(systemId: string | null): DesignSystemInfo | null {
@@ -175,5 +213,6 @@ export function getSelectedRequirementSystem(systemId: string | null): DesignSys
 }
 
 export function getRequirementSystemName(systemId: string): string {
-  return findSystem(useRequirementStore.getState().systemList, systemId)?.name ?? systemId
+  const system = findSystem(useRequirementStore.getState().systemList, systemId)
+  return system ? displayRequirementSystemName(system) : systemId
 }

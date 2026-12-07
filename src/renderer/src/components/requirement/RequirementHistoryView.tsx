@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useMemo, useState } from "react"
-import { Command, Plus, Search } from "lucide-react"
+import { Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -30,6 +30,7 @@ export function RequirementHistoryView({
   sourceFilter,
   requirementSpaceLoading,
   requirementSpaceError,
+  onSearchQueryChange,
   spaceOrgLocked,
   spaceNamespaces,
   selectedSpaceOrgId,
@@ -55,6 +56,7 @@ export function RequirementHistoryView({
   sourceFilter: RequirementSourceFilter
   requirementSpaceLoading: boolean
   requirementSpaceError: string | null
+  onSearchQueryChange: (keywords: string) => void
   spaceOrgLocked: boolean
   spaceNamespaces: NamespaceTreeNode[]
   selectedSpaceOrgId: string
@@ -132,7 +134,7 @@ export function RequirementHistoryView({
       filterRequirements(requirements, {
         currentUser,
         mineOnly,
-        query: deferredQuery,
+        query: sourceFilter === "space" ? "" : deferredQuery,
         sourceFilter,
         systemId: listSystemFilterId
       }),
@@ -150,7 +152,7 @@ export function RequirementHistoryView({
                   全部需求/特性
                 </h1>
                 <span className="rounded-md bg-muted px-2 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
-                  {sourceFilter === "space" && !query.trim() && !mineOnly
+                  {sourceFilter === "space" && !mineOnly
                     ? requirementSpaceTotal
                     : visibleRequirements.length}
                 </span>
@@ -222,6 +224,7 @@ export function RequirementHistoryView({
                 onSubmit={(event) => {
                   event.preventDefault()
                   setQuery(searchInput)
+                  onSearchQueryChange(searchInput.trim())
                 }}
               >
                 <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -231,14 +234,13 @@ export function RequirementHistoryView({
                   value={searchInput}
                   onChange={(event) => {
                     setSearchInput(event.target.value)
-                    setQuery(event.target.value)
                   }}
-                  placeholder="搜索 系统 / 需求 / 用户"
-                  aria-label="搜索系统、需求或用户"
+                  placeholder="输入关键词后按 Enter 搜索"
+                  aria-label="输入关键词后按 Enter 搜索系统、需求或用户"
                   className="h-9 rounded-lg border-0 bg-background-interactive pl-9 pr-12 text-xs shadow-none"
                 />
                 <span className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-[11px] text-muted-foreground">
-                  <Command className="size-3" />K
+                  Enter
                 </span>
               </form>
               {sourceFilter === "local" && (
@@ -271,7 +273,7 @@ export function RequirementHistoryView({
                   query={deferredQuery}
                   loading={requirementSpaceLoading}
                   errorMessage={requirementSpaceError}
-                  total={!deferredQuery.trim() && !mineOnly ? requirementSpaceTotal : undefined}
+                  total={!mineOnly ? requirementSpaceTotal : undefined}
                   page={requirementSpacePage}
                   activeRequirementId={activeSpaceRequirementId || activeRequirementId}
                   onActivate={onActivateRequirement}
