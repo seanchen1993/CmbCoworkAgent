@@ -10,6 +10,8 @@ import type {
   DesignSessionSnapshot,
   TabState
 } from "../../shared/managed-design-session"
+import { createDesignState } from "../../shared/managed-design-session"
+import type { DesignPackageStageResult } from "../../shared/design-package"
 import { getModelInstance, type createAgentRuntime } from "../agent/runtime"
 import { LocalSandbox } from "../agent/local-sandbox"
 import { DesignPatchScopeError } from "../services/design/patch-context"
@@ -28,6 +30,10 @@ const mocks = vi.hoisted(() => ({
   runtime: vi.fn(),
   patch: vi.fn(),
   validate: vi.fn(),
+  fromWebContents: vi.fn(),
+  showOpenDialog: vi.fn(),
+  commitImportedDesign: vi.fn(),
+  workspaceSetting: null as string | null,
   deps: null as DesignRunDependencies | null,
   snapshot: null as DesignSessionSnapshot | null
 }))
@@ -39,13 +45,13 @@ vi.mock("electron", () => ({
       mocks.handlers.set(name, handler)
   },
   app: { on: vi.fn(), getPath: () => mocks.root, getAppPath: () => mocks.root },
-  BrowserWindow: { fromWebContents: () => null, getAllWindows: () => [] },
-  dialog: {}
+  BrowserWindow: { fromWebContents: mocks.fromWebContents, getAllWindows: () => [] },
+  dialog: { showOpenDialog: mocks.showOpenDialog }
 }))
 vi.mock("electron-store", () => ({
   default: class {
-    get() {
-      return null
+    get(key: string) {
+      return key === "workspacePath" ? mocks.workspaceSetting : null
     }
   }
 }))
@@ -75,7 +81,11 @@ vi.mock("../services/design/model-config", () => ({
 vi.mock("../agent/approval-decision-broker", () => ({
   approvalDecisionBroker: { subscribePending: vi.fn(), subscribeRemoved: vi.fn() }
 }))
-vi.mock("../services/design/session-store", () => ({ DesignSessionStore: class {} }))
+vi.mock("../services/design/session-store", () => ({
+  DesignSessionStore: class {
+    canvasOutbox() { return [] }
+  }
+}))
 vi.mock("../services/design/run-manager", () => ({
   DesignRunManager: class {
     constructor(_store: unknown, deps: DesignRunDependencies) {
@@ -84,6 +94,9 @@ vi.mock("../services/design/run-manager", () => ({
     get() {
       return mocks.snapshot
     }
+    syncArtifacts = vi.fn()
+    assertNoPendingEdit = vi.fn()
+    commitImportedDesign = mocks.commitImportedDesign
   }
 }))
 vi.mock("./design-url-import", () => ({ registerDesignUrlImportHandlers: vi.fn() }))
@@ -114,6 +127,9 @@ beforeEach(() => {
   mocks.root = fs.mkdtempSync(path.join(os.tmpdir(), "design-iteration-"))
   temporary.push(mocks.root)
   mocks.handlers.clear()
+  mocks.fromWebContents.mockReset().mockReturnValue(null)
+  mocks.showOpenDialog.mockReset()
+  mocks.workspaceSetting = null
   mocks.validate.mockResolvedValue({ ok: true, issues: [] })
   turns = []
   turnErrors = []
@@ -143,6 +159,60 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe("local design import workspace", () => {
+  function openWindow() {
+    const sender = { id: 1, isDestroyed: () => false, mainFrame: {}, on: vi.fn(), once: vi.fn() }
+    mocks.fromWebContents.mockReturnValue({ webContents: sender, isDestroyed: () => false })
+    return { sender, senderFrame: sender.mainFrame }
+  }
+
+  function setSnapshot(workspacePath: string | null) {
+    const id = "ds_local_import"
+    mocks.snapshot = {
+      id, workspacePath, activeRunId: null, seq: 0, lastSeenSeq: 0, state: createDesignState(),
+      meta: { id, title: "Local import", createdAt: 1, updatedAt: 1 }
+    }
+    return id
+  }
+
+  it.each([null, ""])("can stage and commit to an open session with workspace %j after selection", async (workspacePath) => {
+    const event = openWindow()
+    const sessionId = setSnapshot(workspacePath)
+    mocks.handlers.get("design:session-open")!(event, sessionId)
+    mocks.workspaceSetting = mocks.root
+    const html = path.join(mocks.root, "local.htm")
+    fs.writeFileSync(html, "<h1>Local page</h1>")
+    mocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [html] })
+    const request = { requestId: "local-pick", workspacePath: mocks.root, sessionId }
+    const stage = await mocks.handlers.get("design:stage-import-package")!(event, request) as DesignPackageStageResult
+    expect(stage).toMatchObject({ success: true, defaultEntryPath: "local.htm" })
+    mocks.commitImportedDesign.mockReturnValue({ ...mocks.snapshot, workspacePath: mocks.root })
+    const committed = await mocks.handlers.get("design:commit-import-package")!(event, {
+      stageId: stage.stageId, entryPath: "local.htm", sessionId, createNew: false, workspacePath: mocks.root
+    })
+    expect(committed).toMatchObject({ success: true, snapshot: { id: sessionId, workspacePath: mocks.root } })
+    expect(mocks.commitImportedDesign).toHaveBeenCalledWith(sessionId,
+      expect.objectContaining({ createNew: false, html: "<h1>Local page</h1>", workspacePath: mocks.root }))
+    expect(mocks.showOpenDialog).toHaveBeenCalledOnce()
+  })
+
+  it("requires the session subscription and prefers its bound workspace over the global setting", async () => {
+    const event = openWindow()
+    const boundWorkspace = path.join(mocks.root, "bound")
+    fs.mkdirSync(boundWorkspace)
+    const sessionId = setSnapshot(boundWorkspace)
+    mocks.workspaceSetting = mocks.root
+    const request = { requestId: "local-pick", workspacePath: mocks.root, sessionId }
+    const stage = mocks.handlers.get("design:stage-import-package")!
+    await expect(stage(event, request)).resolves.toMatchObject({ success: false, error: "此窗口未打开设计会话" })
+    mocks.handlers.get("design:session-open")!(event, sessionId)
+    await expect(stage(event, request)).resolves.toMatchObject({ success: false, error: "导入任务工作目录已切换" })
+    expect(mocks.showOpenDialog).not.toHaveBeenCalled()
+    mocks.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
+    await expect(stage(event, { ...request, workspacePath: boundWorkspace })).resolves.toMatchObject({ canceled: true })
+  })
 })
 
 async function edit(turn: (typeof turns)[number], before: string, after: string) {

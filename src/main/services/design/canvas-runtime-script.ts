@@ -4,6 +4,8 @@ import { DESIGN_PREVIEW_NAVIGATION_SCRIPT } from "../../../renderer/src/lib/desi
 import { designLivePatchRuntime } from "../../../renderer/src/lib/design-live-patch"
 import { designDirectEditRuntime } from "../../../renderer/src/lib/design-direct-edit-runtime"
 import { draftRuntime } from "../../../renderer/src/lib/design-progressive-preview"
+import { snapshotDesignConversionPreview } from "../../../shared/design-conversion-preview"
+import { DESIGN_CONVERSION_HTML_MAX_BYTES } from "../../../shared/design-canvas"
 
 /** Closure-free host bridge executed inside the single-layer cross-origin canvas iframe. */
 function designCanvasBridge(
@@ -12,7 +14,9 @@ function designCanvasBridge(
   livePatchFnSource: string,
   draftFnSource: string,
   directEditFnSource: string,
-  commentHoverStyle: string
+  commentHoverStyle: string,
+  conversionPreviewSource: string,
+  conversionPreviewMaxBytes: number
 ): void {
   const w = window as unknown as {
     __cmbCanvasInstalled?: boolean
@@ -537,6 +541,16 @@ function designCanvasBridge(
     if (event.source !== window.parent || !msg || msg.previewInstanceId !== previewInstanceId) {
       return
     }
+    if (msg.type === "__design_query_conversion_preview") {
+      const revision = Number(root.dataset.designArtifactRevision || 0)
+      const snapshot = !isDraft && revision === msg.artifactRevision
+        ? new Function("doc", "maxBytes", "return (" + conversionPreviewSource + ")(doc,maxBytes)")(
+            document, conversionPreviewMaxBytes
+          )
+        : null
+      postToParent({ type: "__design_conversion_preview_reply", requestId: msg.requestId, snapshot })
+      return
+    }
     if (msg.type === "__design_scroll_to") {
       window.scrollTo(Number(msg.x) || 0, Number(msg.y) || 0)
       return
@@ -718,7 +732,9 @@ export function buildDesignCanvasRuntimeScript(): string {
     JSON.stringify(designLivePatchRuntime.toString()),
     JSON.stringify(draftRuntime.toString()),
     JSON.stringify(designDirectEditRuntime.toString()),
-    JSON.stringify(DESIGN_COMMENT_HOVER_STYLE)
+    JSON.stringify(DESIGN_COMMENT_HOVER_STYLE),
+    JSON.stringify(snapshotDesignConversionPreview.toString()),
+    JSON.stringify(DESIGN_CONVERSION_HTML_MAX_BYTES)
   ].join(",")
   cachedCanvasRuntimeScript = `;(${designCanvasBridge.toString()})(${args});\n`
   return cachedCanvasRuntimeScript

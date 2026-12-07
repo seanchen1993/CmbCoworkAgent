@@ -37,7 +37,7 @@ function getPathName(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || filePath
 }
 
-type CreationMethod = DesignSessionKind | "fig" | "dom_canvas"
+type CreationMethod = DesignSessionKind | "fig"
 
 const CREATION_METHODS: Array<{
   id: CreationMethod
@@ -58,18 +58,15 @@ const CREATION_METHODS: Array<{
     id: "fig", label: "导入 .fig 到画布", description: "选择本地 Figma 文件和需要导入的页面或画板。", icon: FileCode2
   },
   {
-    id: "dom_canvas", label: "导入网页到画布", description: "确认浏览器中的网页，或从本地 HTML / ZIP 创建画板。", icon: ExternalLink
-  },
-  {
     id: "import_url",
-    label: "通过内置浏览器打开",
-    description: "打开网页后，选择基于此页编辑或添加为页面参考。",
+    label: "从网页导入",
+    description: "在内置浏览器中选择网页，导入为 HTML、矢量画布或参考。",
     icon: ExternalLink
   },
   {
     id: "import_html",
     label: "导入 HTML / ZIP",
-    description: "选择本地 HTML 或 ZIP 项目包，独立保存图片、字体和脚本资源。",
+    description: "选择本地 HTML 或 ZIP，然后选择 HTML 设计或矢量画布。",
     icon: FileCode2
   },
   {
@@ -98,7 +95,6 @@ export function DesignCreationPage({
   onImportPrototypeZip,
   onCreateCanvas,
   onImportFig,
-  onImportDomCanvas,
   canvasBusy = false
 }: {
   onBack: () => void
@@ -118,7 +114,6 @@ export function DesignCreationPage({
   onImportPrototypeZip: () => void
   onCreateCanvas?: () => void
   onImportFig?: () => void
-  onImportDomCanvas?: (designSystemId: string | null) => void
   canvasBusy?: boolean
 }): React.JSX.Element {
   const selectedDesignSystem = designSystemGroups
@@ -214,7 +209,6 @@ export function DesignCreationPage({
   const handleCreationMethodClick = (nextMethod: CreationMethod): void => {
     if (nextMethod === "canvas") onCreateCanvas?.()
     if (nextMethod === "fig") onImportFig?.()
-    if (nextMethod === "dom_canvas") onImportDomCanvas?.(selectedDesignSystemId)
     if (nextMethod === "import_url") onImportUrl()
     if (nextMethod === "import_html") onImportHtml()
     if (nextMethod === "prototype_zip") onImportPrototypeZip()
@@ -312,7 +306,7 @@ export function DesignCreationPage({
           <section className="mt-6">
             <h2 className="mb-3 text-sm font-semibold text-foreground">创建方式</h2>
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-              {CREATION_METHODS.filter((item) => (item.id !== "canvas" || onCreateCanvas) && (item.id !== "fig" || onImportFig) && (item.id !== "dom_canvas" || onImportDomCanvas)).map((item) => {
+              {CREATION_METHODS.filter((item) => (item.id !== "canvas" || onCreateCanvas) && (item.id !== "fig" || onImportFig)).map((item) => {
                 const Icon = item.icon
                 const active = item.id === "prompt"
                 return (

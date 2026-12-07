@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { realpath } from "node:fs/promises"
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron"
 import {
   canvasBatchFingerprint,
@@ -29,6 +30,9 @@ import { CanvasFigImporter, type decodeFigInView } from "../services/design/canv
 
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
 import { runDomCompiler } from "../services/design/canvas/dom-compiler-host"
+import type { HtmlSessionSource } from "../services/design/canvas/html-session-input"
+import type { DesignPackageService } from "../services/design/design-package"
+import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 import type { CompiledDomScene } from "../services/design/canvas/dom-to-scene"
 
 interface CanvasLease extends CanvasAttachment {
@@ -578,6 +582,8 @@ export function registerDesignCanvasHandlers(options: {
   watch?: (sender: Electron.WebContents, id: string) => void
   patchViewport?: (id: string, state: CanvasViewportState) => void
   readViewport?: (id: string) => CanvasViewportState | undefined
+  copyStagedEntry?: DesignPackageService["copyStagedEntry"]
+  readHtmlSession?: (source: HtmlSessionSource) => DesignSessionSnapshot
 }) {
   const controller = new DesignCanvasController(options.documents, options.host, {
     patch: options.patchViewport,
@@ -664,7 +670,9 @@ export function registerDesignCanvasHandlers(options: {
     senderWindow(event, options.isOwner)
     importer.cancelJob(event.sender.id, request?.jobId)
   })
-  const domImporter = new CanvasDomImporter({ compiler: options.decoderOptions })
+  const domImporter = new CanvasDomImporter({
+    compiler: options.decoderOptions, copyStagedEntry: options.copyStagedEntry
+  })
   const domWatchers = new WeakSet<Electron.WebContents>()
   const progressFor = (sender: Electron.WebContents, jobId: string) => (message: string) => {
     if (!sender.isDestroyed()) sender.send(CANVAS_API.domImportProgress, { jobId, message })
@@ -674,9 +682,22 @@ export function registerDesignCanvasHandlers(options: {
     if (!domWatchers.has(event.sender)) {
       const id = event.sender.id
       domWatchers.add(event.sender)
-      event.sender.once("destroyed", () => domImporter.cancelOwner(id))
+      const cleanup = () => domImporter.cancelOwner(id)
+      event.sender.once("destroyed", cleanup)
+      event.sender.on("render-process-gone", cleanup)
+      event.sender.on("did-start-navigation", (_event, _url, inPlace, main) => {
+        if (main && !inPlace) cleanup()
+      })
     }
-    return domImporter.stage(owner, request, request?.workspacePath ?? options.workspace(), progressFor(event.sender, request?.requestId))
+    const source = request?.source
+    let session: DesignSessionSnapshot | undefined
+    if (source?.type === "html-session") {
+      requireOpen(event, source.sessionId)
+      session = options.readHtmlSession?.(source)
+      if (!session?.workspacePath) throw new Error("当前设计工作目录不可用")
+    }
+    return domImporter.stage(owner, request, session?.workspacePath ?? request?.workspacePath ?? options.workspace(),
+      progressFor(event.sender, request?.requestId), session)
   })
   ipcMain.handle(CANVAS_API.renderDomImport, (event, request: { jobId: string; entry: string }) => {
     senderWindow(event, options.isOwner)
@@ -689,15 +710,22 @@ export function registerDesignCanvasHandlers(options: {
   ipcMain.handle(CANVAS_API.commitDomImport, (event, request: CanvasDomImportCommit) => {
     if (request?.mode === "insert") {
       const owner = requireOpen(event, request.sessionId)
-      return domImporter.commit(event.sender.id, request, (data, signal) =>
-        controller.insertDomArtboard(owner, request, data.compiled, signal, options.decoderOptions))
+      return domImporter.commit(event.sender.id, request, async (data, signal) => {
+        const workspace = await realpath(data.workspace)
+        if (request.expectedWorkspacePath && await realpath(request.expectedWorkspacePath) !== workspace)
+          throw new Error("画布工作目录已切换，请重新导入")
+        signal.throwIfAborted()
+        return controller.insertDomArtboard(owner, { ...request, expectedWorkspacePath: workspace },
+          data.compiled, signal, options.decoderOptions)
+      })
     }
     senderWindow(event, options.isOwner)
     if (request?.mode !== "new") throw new Error("无效的画布导入方式")
     return domImporter.commit(event.sender.id, request, async (data, signal) => {
       signal.throwIfAborted()
-      const designSystem = request.designSystemId ? options.resolveDesignSystem?.(request.designSystemId) : undefined
-      if (request.designSystemId && !designSystem) throw new Error("设计系统不可用")
+      const designSystem = data.conversion ? data.designSystem
+        : request.designSystemId ? options.resolveDesignSystem?.(request.designSystemId) : undefined
+      if (!data.conversion && request.designSystemId && !designSystem) throw new Error("设计系统不可用")
       const snapshot = await options.documents.create({
         workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId),
         source: data.source, title: data.title, scene: JSON.stringify(data.compiled.scene),

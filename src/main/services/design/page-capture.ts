@@ -116,6 +116,9 @@ export async function captureDesignPage(
     const current = browser?.getWebContents()
     if (!current || !/^https?:\/\//i.test(current.getURL()))
       throw new Error("请先在内置浏览器中打开要还原的网页")
+    if (request.documentGeneration !== undefined &&
+      request.documentGeneration !== browser?.getState().documentGeneration)
+      throw new Error("网页已切换，请重新确认当前页面")
     if (canvas) validateCanvasWebUrl(current.getURL())
     contents = current
     httpStatus = browser?.getDocumentHttpStatus?.(contents) ?? httpStatus
@@ -245,7 +248,8 @@ export async function captureDesignPage(
     const url = contents.getURL()
     progress("extracting", "提取页面内容和样式")
     if (canvas) validateCanvasWebUrl(url)
-    frames = await captureFrameTree(contents, combined, canvas ? { failedFrameIds } : undefined)
+    frames = await captureFrameTree(contents, combined, canvas ? { failedFrameIds } : undefined,
+      !canvas && request.includeInteractionRecording !== false)
     const snapshot = frames.snapshot
     if (canvas) validateCanvasWebUrl(snapshot.url)
     else if (!/^https?:\/\//i.test(snapshot.url)) throw new Error("仅支持抓取 HTTP 或 HTTPS 网页")

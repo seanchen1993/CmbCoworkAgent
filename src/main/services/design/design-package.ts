@@ -3,6 +3,7 @@ import fsp from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import type { DesignArtifactPackageRef } from "../../../shared/design-package"
+import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle"
 import { rankTemplateEntryPages } from "./template-packages"
 import {
   DEFAULT_PACKAGE_SIZE_LIMITS,
@@ -95,7 +96,7 @@ export interface DesignArtifactLayout {
 
 function readPackageRefFromMetadataFile(metadataPath: string): DesignArtifactPackageRef | null {
   try {
-    if (!fs.existsSync(metadataPath) || !fs.statSync(metadataPath).isFile()) return null
+    if (!fs.lstatSync(metadataPath).isFile()) return null
     const parsed = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as {
       artifactPackage?: DesignArtifactPackageRef | null
     }
@@ -266,6 +267,54 @@ export async function prepareDesignPackageFiles(sourcePath: string, filesDir: st
   return { ...prepared, pages, defaultEntryPath: isZip ? pages[0] : path.basename(sourcePath) }
 }
 
+export function assertDesignPackagePath(root: string, target: string, allowMissing = false): void {
+  const relative = path.relative(root, target)
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep))
+    throw new Error("设计文件路径超出工作目录")
+  let current = root
+  for (const part of ["", ...relative.split(path.sep).filter(Boolean)]) {
+    if (part) current = path.join(current, part)
+    try {
+      if (fs.lstatSync(current).isSymbolicLink())
+        throw new Error("设计文件路径不可包含符号链接")
+    } catch (error) {
+      if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return
+      throw error
+    }
+  }
+}
+
+export async function copyDesignPackageFiles(
+  root: string, files: Iterable<string>, directory: string, signal: AbortSignal
+): Promise<string[]> {
+  const limits = DEFAULT_PACKAGE_SIZE_LIMITS
+  const copied: string[] = []
+  let totalBytes = 0
+  for (const relative of files) {
+    signal.throwIfAborted()
+    const name = normalizePackageRelativePath(relative)
+    const source = path.join(root, name)
+    assertDesignPackagePath(root, source)
+    if (copied.length >= limits.maxFiles) throw new Error("设计页面资源超出数量限制")
+    const opened = await openStableFileHandle(root, source, { rejectLeafSymlink: true })
+    try {
+      const limit = Math.min(limits.maxTotalBytes - totalBytes,
+        /\.html?$/i.test(name) ? limits.maxHtmlBytes : limits.maxFileBytes)
+      if (opened.size > limit) throw new Error("设计页面资源超出大小限制")
+      const bytes = await readStableFileHandleBounded(opened, limit)
+      signal.throwIfAborted()
+      const destination = path.join(directory, name)
+      await fsp.mkdir(path.dirname(destination), { recursive: true })
+      await fsp.writeFile(destination, bytes, { flag: "wx", signal })
+      copied.push(name)
+      totalBytes += bytes.length
+    } finally {
+      await opened.close()
+    }
+  }
+  return copied
+}
+
 interface StagedPackageImport {
   stageId: string
   ownerId: number
@@ -283,6 +332,7 @@ interface StagedPackageImport {
   outOfScopeAssets: string[]
   warnings: string[]
   timer: ReturnType<typeof setTimeout>
+  copying?: Promise<unknown>
 }
 
 export interface StagedCommitResult {
@@ -373,7 +423,8 @@ export class DesignPackageService {
   async stageImport(
     ownerId: number,
     sourcePath: string,
-    workspacePath: string
+    workspacePath: string,
+    signal?: AbortSignal
   ): Promise<{
     stageId: string
     sourceKind: "html" | "zip"
@@ -407,7 +458,8 @@ export class DesignPackageService {
 
     try {
       const { files, totalBytes, missingAssets, outOfScopeAssets, pages, defaultEntryPath } =
-        await prepareDesignPackageFiles(resolvedSource, filesDir)
+        await prepareDesignPackageFiles(resolvedSource, filesDir, signal)
+      signal?.throwIfAborted()
       const audit = auditPackageDependencies(filesDir, defaultEntryPath, files)
       const mergedMissing = Array.from(new Set([...missingAssets, ...audit.missingAssets]))
       const mergedOutOfScope = Array.from(new Set([...outOfScopeAssets, ...audit.outOfScopeAssets]))
@@ -469,8 +521,36 @@ export class DesignPackageService {
     if (!item || item.ownerId !== ownerId) return false
     clearTimeout(item.timer)
     this.staged.delete(stageId)
+    await item.copying?.catch(() => undefined)
     await removeDirectoryWithRetry(item.stageDir).catch(() => undefined)
     return true
+  }
+
+  async copyStagedEntry(
+    ownerId: number, stageId: string, entry: string, workspace: string,
+    directory: string, signal: AbortSignal
+  ): Promise<Awaited<ReturnType<typeof prepareDesignPackageFiles>> & { title: string }> {
+    const stage = this.requireStage(ownerId, stageId, workspace)
+    if (!stage.pages.includes(entry)) throw new Error("无效的离线页面入口")
+    const root = path.join(fs.realpathSync(stage.workspaceRoot), path.relative(stage.workspaceRoot, stage.filesDir))
+    assertDesignPackagePath(fs.realpathSync(stage.workspaceRoot), root)
+    const copying = copyDesignPackageFiles(root, stage.files, directory, signal)
+    stage.copying = copying
+    try {
+      const files = await copying
+      if (this.staged.get(stageId) !== stage) throw new Error("导入任务已取消")
+      return { ...stage, files, title: stage.label }
+    } finally {
+      stage.copying = undefined
+    }
+  }
+
+  private requireStage(ownerId: number, stageId: string, workspace: string): StagedPackageImport {
+    const stage = this.staged.get(stageId)
+    if (!stage || stage.ownerId !== ownerId) throw new Error("导入任务已过期或不存在，请重新选择文件")
+    if (!sameDirectory(stage.workspaceRoot, workspace)) throw new Error("导入任务工作目录已切换")
+    if (stage.copying) throw new Error("正在读取导入文件，请稍后重试")
+    return stage
   }
 
   async cancelOwner(ownerId: number): Promise<void> {
@@ -489,16 +569,18 @@ export class DesignPackageService {
       workspacePath: string
     }
   ): Promise<StagedCommitResult> {
-    const stage = this.staged.get(input.stageId)
-    if (!stage || stage.ownerId !== ownerId) {
-      throw new Error("导入任务已过期或不存在，请重新选择文件")
-    }
+    const stage = this.requireStage(ownerId, input.stageId, input.workspacePath)
     const normalizedEntry = normalizePackageRelativePath(input.entryPath)
     if (!stage.pages.includes(normalizedEntry)) {
       throw new Error(`选择的入口页面不存在于当前包中：${input.entryPath}`)
     }
 
     const entryInStage = path.join(stage.filesDir, normalizedEntry)
+    const canonicalWorkspace = fs.realpathSync(stage.workspaceRoot)
+    for (const file of stage.files) {
+      assertDesignPackagePath(canonicalWorkspace, path.join(canonicalWorkspace,
+        path.relative(stage.workspaceRoot, stage.filesDir), file))
+    }
     const entryStat = fs.lstatSync(entryInStage)
     if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
       throw new Error("入口 HTML 文件无效")
@@ -511,9 +593,6 @@ export class DesignPackageService {
       throw new Error("入口 HTML 内容为空")
     }
 
-    clearTimeout(stage.timer)
-    this.staged.delete(stage.stageId)
-
     const { artifactsRoot } = this.ensureArtifactsRoot(input.workspacePath)
     const safeSessionDir = makeSafeDesignPackageId(`${input.sessionId}_design-main`)
     const artifactDir = path.join(artifactsRoot, safeSessionDir)
@@ -521,10 +600,19 @@ export class DesignPackageService {
     const versionDir = path.join(artifactDir, "packages", version)
     const installedFilesDir = path.join(versionDir, "files")
     const entryFilePath = path.join(installedFilesDir, normalizedEntry)
+    assertDesignPackagePath(fs.realpathSync(artifactsRoot),
+      path.join(fs.realpathSync(artifactsRoot), path.relative(artifactsRoot, versionDir)), true)
+    const audit = auditPackageDependencies(stage.filesDir, normalizedEntry, stage.files)
 
-    await moveDirectorySafe(stage.stageDir, versionDir)
+    clearTimeout(stage.timer)
+    this.staged.delete(stage.stageId)
+    try {
+      await moveDirectorySafe(stage.stageDir, versionDir)
+    } catch (error) {
+      await removeDirectoryWithRetry(stage.stageDir).catch(() => undefined)
+      throw error
+    }
 
-    const audit = auditPackageDependencies(installedFilesDir, normalizedEntry, stage.files)
     const missingAssets = Array.from(
       new Set([...(normalizedEntry === stage.defaultEntryPath ? stage.missingAssets : []), ...audit.missingAssets])
     )

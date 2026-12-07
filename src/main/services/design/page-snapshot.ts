@@ -19,8 +19,10 @@ export async function extractDesignPageSnapshot(options?: {
   bridgeKey: string
   allowedFrameIds: string[]
   canvas?: boolean
+  includeInteractionRecording?: boolean
 }): Promise<CapturedPageSnapshot> {
-  const recording = (window as unknown as { __cmbDesignClickRecording?: DesignClickRecording }).__cmbDesignClickRecording
+  const recording = options?.includeInteractionRecording === false ? undefined :
+    (window as unknown as { __cmbDesignClickRecording?: DesignClickRecording }).__cmbDesignClickRecording
   recording?.stop()
   const startUrl = location.href
   const yieldCapture = async () => {

@@ -195,6 +195,7 @@ interface BrowserSession {
   deviceScaleFactor: number
   deviceViewport: BrowserDeviceViewport | null
   documentHttpStatus?: number
+  documentGeneration: number
   error?: string
 }
 
@@ -477,6 +478,7 @@ export class BrowserService {
   }
 
   private activeSession: BrowserSession | null = null
+  private documentGeneration = 0
   private pendingDeviceViewport: BrowserDeviceSize | undefined
   private readonly downloadRecords: BrowserDownloadRecord[] = []
   private hasUnreadCompletedDownload = false
@@ -1062,6 +1064,7 @@ export class BrowserService {
     return {
       sessionId,
       url: isDestroyed ? "" : webContents.getURL(),
+      documentGeneration: session.documentGeneration,
       title: isDestroyed ? "" : webContents.getTitle(),
       isLoading: isDestroyed ? false : webContents.isLoading(),
       canGoBack: isDestroyed ? false : webContents.canGoBack(),
@@ -1128,6 +1131,7 @@ export class BrowserService {
       workspacePath: workspacePath ?? null,
       consoleEntries: [],
       nextConsoleEntryId: 1,
+      documentGeneration: ++this.documentGeneration,
       viewportRevision: 0,
       viewportId: null,
       userZoomFactor: 1,
@@ -1164,6 +1168,12 @@ export class BrowserService {
       void installScriptRecorderForSubtree(webContents.mainFrame)
     }
 
+    webContents.on("did-start-navigation", (event) => {
+      if (!event.isMainFrame) return
+      session.documentGeneration = ++this.documentGeneration
+      if (!event.isSameDocument) session.documentHttpStatus = undefined
+      emit()
+    })
     webContents.on("did-start-loading", () => {
       session.error = undefined
       session.consoleEntries = []

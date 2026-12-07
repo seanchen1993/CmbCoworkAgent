@@ -23,6 +23,7 @@ import type {
   DesignAssetPreviewTicket,
   DesignPreviewVariationId,
   DesignPackageCommitParams,
+  DesignPackageStageRequest,
   DesignPackageStageResult
 } from "../shared/design-package"
 import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
@@ -5143,6 +5144,8 @@ const api = {
         requestId,
         keep
       )) satisfies DesignUrlImportApi["finishUrlImport"],
+    commitUrlImport: ((requestId, commit) =>
+      ipcRenderer.invoke("design:commit-url-import", requestId, commit)) satisfies DesignUrlImportApi["commitUrlImport"],
     prepareUrlImportForEditing: ((requestId, sessionId) =>
       ipcRenderer.invoke(
         "design:prepare-url-import-for-editing",
@@ -5163,16 +5166,8 @@ const api = {
       ipcRenderer.on("design:import-url-progress", listener)
       return () => ipcRenderer.removeListener("design:import-url-progress", listener)
     }) satisfies DesignUrlImportApi["onUrlImportProgress"],
-    pickImportHtmlOrZip: (): Promise<{
-      canceled: boolean
-      filePath?: string
-      error?: string
-    }> => ipcRenderer.invoke("design:pick-import-html-or-zip"),
-    stageImportPackage: (
-      filePath: string,
-      workspacePath?: string
-    ): Promise<DesignPackageStageResult> =>
-      ipcRenderer.invoke("design:stage-import-package", { filePath, workspacePath }),
+    stageImportPackage: (request: DesignPackageStageRequest): Promise<DesignPackageStageResult> =>
+      ipcRenderer.invoke("design:stage-import-package", request),
     cancelImportPackage: (stageId: string): Promise<{ canceled: boolean }> =>
       ipcRenderer.invoke("design:cancel-import-package", { stageId }),
     commitImportPackage: (

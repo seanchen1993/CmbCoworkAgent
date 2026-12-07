@@ -42,6 +42,7 @@ export interface BrowserConsoleEntry {
 
 export interface BrowserState {
   sessionId: string
+  documentGeneration?: number
   url: string
   title: string
   isLoading: boolean

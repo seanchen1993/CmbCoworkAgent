@@ -1,14 +1,21 @@
-import { ipcMain, type WebContents } from "electron"
+import { BrowserWindow, ipcMain, type WebContents } from "electron"
 import { randomUUID } from "node:crypto"
 import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { DesignUrlImportService } from "../services/design/url-import-service"
 import { controlDesignFrameInteractionRecording } from "../services/design/interaction-recording"
 import {
   DESIGN_IMPORT_PROGRESS_CHANNEL,
-  type DesignImportRequest
+  type DesignImportRequest,
+  type DesignUrlImportCommit,
 } from "../../shared/design-url-import"
+import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 
-export function registerDesignUrlImportHandlers(getWorkspace: () => string): void {
+export function registerDesignUrlImportHandlers(
+  getWorkspace: () => string,
+  adopt?: (ownerId: number, input: DesignUrlImportCommit,
+    paths: { artifactPath: string; editingPath?: string }) => DesignSessionSnapshot,
+  isOwner?: (window: BrowserWindow) => boolean
+): void {
   const service = new DesignUrlImportService()
   const owners = new Set<number>()
   let recordingOwner: number | undefined
@@ -78,6 +85,13 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
   ipcMain.handle("design:finish-url-import", (event, requestId: string, keep: boolean) =>
     service.finish(event.sender.id, requestId, keep === true)
   )
+  ipcMain.handle("design:commit-url-import", (event, requestId: string, commit: DesignUrlImportCommit) => {
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!adopt || !owner || owner.isDestroyed() || owner.webContents !== event.sender ||
+      event.senderFrame !== event.sender.mainFrame || (isOwner && !isOwner(owner)))
+      throw new Error("导入请求来自无效窗口")
+    return service.adopt(event.sender.id, requestId, (paths) => adopt(event.sender.id, commit, paths))
+  })
   ipcMain.handle(
     "design:prepare-url-import-for-editing",
     (event, requestId: string, sessionId: string) =>

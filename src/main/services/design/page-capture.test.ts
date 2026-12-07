@@ -110,7 +110,8 @@ it("tracks a failed child navigation by its frame-tree ID", async () => {
   })
   const page = await captureDesignPage(request, new AbortController().signal, vi.fn(), { canvas: true })
   expect(runtime.frameFromId).toHaveBeenCalledExactlyOnceWith(7, 9)
-  expect(runtime.captureFrames).toHaveBeenCalledWith(contents, expect.any(AbortSignal), { failedFrameIds: new Set([42]) })
+  expect(runtime.captureFrames).toHaveBeenCalledWith(contents, expect.any(AbortSignal),
+    { failedFrameIds: new Set([42]) }, false)
   page.dispose()
   expect(contents.listenerCount("did-fail-provisional-load")).toBe(0)
 })
@@ -139,4 +140,13 @@ it("captures a current page when the browser only exposes web contents", async (
     new AbortController().signal, vi.fn(), { canvas: true })
   expect(page.snapshot.restrictedReason).toBeUndefined()
   page.dispose()
+})
+
+it("rejects a restricted-page retry after the same URL has been reloaded", async () => {
+  const { contents } = fixture()
+  runtime.browser.mockReturnValue({ getWebContents: () => contents, getState: () => ({ documentGeneration: 4 }) })
+  await expect(captureDesignPage({
+    ...request, source: "current-browser", documentGeneration: 3, allowRestrictedPage: true
+  }, new AbortController().signal, vi.fn(), { canvas: true })).rejects.toThrow("网页已切换")
+  expect(contents.executeJavaScriptInIsolatedWorld).not.toHaveBeenCalled()
 })

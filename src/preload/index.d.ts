@@ -22,6 +22,7 @@ import type {
   DesignAssetPreviewTicket,
   DesignPreviewVariationId,
   DesignPackageCommitParams,
+  DesignPackageStageRequest,
   DesignPackageStageResult
 } from "../shared/design-package"
 import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
@@ -2426,19 +2427,12 @@ interface CustomAPI {
     importFromUrl: DesignUrlImportApi["importFromUrl"]
     cancelUrlImport: DesignUrlImportApi["cancelUrlImport"]
     finishUrlImport: DesignUrlImportApi["finishUrlImport"]
+    commitUrlImport: DesignUrlImportApi["commitUrlImport"]
     prepareUrlImportForEditing: DesignUrlImportApi["prepareUrlImportForEditing"]
     onUrlImportProgress: DesignUrlImportApi["onUrlImportProgress"]
     openImportBrowser: DesignUrlImportApi["openImportBrowser"]
     controlImportInteractions: DesignUrlImportApi["controlImportInteractions"]
-    pickImportHtmlOrZip: () => Promise<{
-      canceled: boolean
-      filePath?: string
-      error?: string
-    }>
-    stageImportPackage: (
-      filePath: string,
-      workspacePath?: string
-    ) => Promise<DesignPackageStageResult>
+    stageImportPackage: (request: DesignPackageStageRequest) => Promise<DesignPackageStageResult>
     cancelImportPackage: (stageId: string) => Promise<{ canceled: boolean }>
     commitImportPackage: (
       params: DesignPackageCommitParams

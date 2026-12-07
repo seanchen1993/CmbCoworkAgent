@@ -386,7 +386,6 @@ export function DesignSystemLibraryDialog({
       onConfirm: () => {
         void extract("current-browser")
       },
-      onConfirmRestricted: () => {},
       onCancel: cancel,
       onEditUrl: cancel
     })

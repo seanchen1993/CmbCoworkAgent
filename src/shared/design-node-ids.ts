@@ -100,7 +100,7 @@ export function designSourceNodes(html: string): DesignSourceNode[] {
   return result
 }
 
-export function decorateDesignNodes(html: string): string {
+export function decorateDesignNodes(html: string, options?: { preview?: boolean }): string {
   const edits = designSourceNodes(html)
     .filter((n) => !designAttr(n.element, "data-design-node"))
     .map((n) => ({
@@ -110,7 +110,11 @@ export function decorateDesignNodes(html: string): string {
       id: n.id
     }))
   return applyHtmlSourceEdits(html, edits.map(edit => ({
-    start: edit.offset, end: edit.offset, value: ` data-design-node="${edit.id}"`
+    start: edit.offset,
+    end: edit.offset,
+    // A snapshot can remove the preview's ID while preserving IDs assigned by the page.
+    value: ` data-design-node="${edit.id}"` +
+      (options?.preview ? ` data-design-preview-node="${edit.id}"` : "")
   })))
 }
 

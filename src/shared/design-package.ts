@@ -27,6 +27,12 @@ export interface DesignPackageStageResult {
   error?: string
 }
 
+export interface DesignPackageStageRequest {
+  requestId: string
+  workspacePath: string
+  sessionId?: string
+}
+
 export interface DesignPackageCommitParams {
   stageId: string
   entryPath: string

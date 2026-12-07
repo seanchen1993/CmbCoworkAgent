@@ -254,7 +254,11 @@ function AssetDesignPreviewContext({
     const frameTarget = splitFrameNodeId(appliedPatch?.targetIds[0])
     const delta =
       appliedPatch?.mode === "live" && artifactRevision === live.current.revision + 1
-        ? createDesignLiveDelta(decorateDesignNodes(live.current.html), decorateDesignNodes(html), frameTarget ?? undefined)
+        ? createDesignLiveDelta(
+            decorateDesignNodes(live.current.html, { preview: true }),
+            decorateDesignNodes(html, { preview: true }),
+            frameTarget ?? undefined
+          )
         : null
     if (!delta) {
       const frame = requestAnimationFrame(() => latest.current.onAssetResync?.())

@@ -3,10 +3,12 @@ import { basename, join } from "node:path"
 import { mkdir, mkdtemp, readdir, lstat } from "node:fs/promises"
 import type {
   CanvasDiagnostic,
+  CanvasDomSource,
   CanvasDomImportRequest,
   CanvasDomImportStage,
   CanvasDomImportCommit
 } from "../../../../shared/design-canvas"
+import { DESIGN_CONVERSION_HTML_MAX_BYTES } from "../../../../shared/design-canvas"
 import { getBuiltinBrowserSession } from "../../../browser/core/browser-profile-session"
 import { abortableCapture, captureDesignPage } from "../page-capture"
 import { capturePublicUrl, localizeCaptureAssets } from "../capture-assets"
@@ -22,6 +24,10 @@ import { captureOfflineDom } from "./dom-capture"
 import { runDomCompiler } from "./dom-compiler-host"
 import { canvasCaptureFetch, publicCaptureMessage } from "./dom-origin"
 import type { CompiledDomScene } from "./dom-to-scene"
+import type { DesignSystemInfo } from "../../../../shared/design-system"
+import type { DesignPackageService } from "../design-package"
+import { prepareHtmlSessionInput, type HtmlSessionSource } from "./html-session-input"
+import type { DesignSessionSnapshot } from "../../../../shared/managed-design-session"
 
 const TTL = 10 * 60_000
 type Progress = (message: string) => void
@@ -33,6 +39,8 @@ interface Job {
   prepared?: Prepared
   source: "html" | "url"
   title: string
+  designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
+  conversion?: boolean
   abort: AbortController
   timer: ReturnType<typeof setTimeout>
   pending?: Promise<CanvasDomImportStage>
@@ -50,6 +58,7 @@ export class CanvasDomImporter {
   constructor(
     private readonly options: {
       compiler?: Parameters<typeof runDomCompiler>[2]
+      copyStagedEntry?: DesignPackageService["copyStagedEntry"]
     } = {}
   ) {}
 
@@ -80,7 +89,8 @@ export class CanvasDomImporter {
     owner: BrowserWindow,
     request: CanvasDomImportRequest,
     workspace: string,
-    progress: Progress
+    progress: Progress,
+    session?: DesignSessionSnapshot
   ): Promise<CanvasDomImportStage> {
     this.evictReceipts()
     if (
@@ -89,7 +99,7 @@ export class CanvasDomImporter {
       this.jobs.has(request?.requestId) ||
       typeof request?.requestId !== "string" ||
       !/^[\w-]{1,128}$/.test(request.requestId) ||
-      !["local", "url", "current-browser"].includes(request?.source?.type)
+      !["local", "url", "current-browser", "staged-package", "html-session"].includes(request?.source?.type)
     )
       throw new Error("无效的画布导入请求")
     const ownerId = owner.webContents.id
@@ -97,8 +107,9 @@ export class CanvasDomImporter {
     const job: Job = {
       owner: ownerId,
       workspace,
-      source: request.source.type === "local" ? "html" : "url",
+      source: request.source.type === "url" || request.source.type === "current-browser" ? "url" : "html",
       title: "网页画板",
+      conversion: request.source.type === "html-session",
       abort: new AbortController(),
       timer: setTimeout(() => this.cancel(ownerId, id), TTL).unref()
     }
@@ -108,6 +119,19 @@ export class CanvasDomImporter {
       job,
       async (signal) => {
         job.directory = await mkdtemp(join(await this.scratchRoot(), "job-"))
+        if (request.source.type === "html-session") {
+          if (!session) throw new Error("当前 HTML 设计不可用")
+          return this.captureHtmlSession(id, job, session, request.source, signal, progress)
+        }
+        if (request.source.type === "staged-package") {
+          if (!this.options.copyStagedEntry) throw new Error("本地导入暂不可用")
+          progress("读取已选择的离线页面")
+          const prepared = await this.options.copyStagedEntry(ownerId, request.source.stageId,
+            request.source.entryPath, workspace, job.directory, signal)
+          job.prepared = prepared
+          job.title = prepared.title
+          return this.captureLocal(id, job, request.source.entryPath, signal, progress)
+        }
         if (request.source.type !== "local")
           return this.captureWeb(id, job, request.source, signal, progress)
         progress("选择 HTML 或 ZIP")
@@ -133,7 +157,7 @@ export class CanvasDomImporter {
           }
         return this.captureLocal(id, job, prepared.defaultEntryPath, signal, progress)
       },
-      false
+      request.source.type !== "local"
     )
   }
 
@@ -162,7 +186,7 @@ export class CanvasDomImporter {
         signal.throwIfAborted()
         if (result.status !== "choose-entry") await this.removeScratch(job)
         signal.throwIfAborted()
-        if (result.status === "cancelled") this.forget(id, job)
+        if (result.status === "cancelled" || result.status === "needs_user_action") this.forget(id, job)
         return result
       })
       .catch(async (error) => {
@@ -208,10 +232,25 @@ export class CanvasDomImporter {
     return this.compile(id, job, { files, entry }, diagnostics, deadline, progress)
   }
 
+  private async captureHtmlSession(
+    id: string, job: Job, session: DesignSessionSnapshot, source: HtmlSessionSource,
+    signal: AbortSignal, progress: Progress
+  ) {
+    job.title = session.meta.title
+    const systemId = session.state.selectedDesignSystemId ?? session.meta.designSystemId
+    if (systemId) job.designSystem = {
+      id: systemId, name: session.meta.designSystemName ?? systemId,
+      category: session.meta.designSystemCategory ?? undefined
+    }
+    progress("准备当前 HTML 和本地资源")
+    const input = await prepareHtmlSessionInput(session, source, job.directory!, signal)
+    return this.compile(id, job, input, [], signal, progress)
+  }
+
   private async captureWeb(
     id: string,
     job: Job,
-    source: Exclude<CanvasDomImportRequest["source"], { type: "local" }>,
+    source: Extract<CanvasDomSource, { type: "url" | "current-browser" }>,
     signal: AbortSignal,
     progress: Progress
   ) {
@@ -225,14 +264,18 @@ export class CanvasDomImporter {
           requestId: id,
           source: source.type,
           url: source.type === "url" ? source.url : undefined,
+          documentGeneration: source.type === "current-browser" ? source.documentGeneration : undefined,
           workspacePath: job.workspace
         },
         deadline,
         (_stage, message) => progress(publicCaptureMessage(message)),
         { canvas: true }
       )
-      if (page.snapshot.restrictedReason)
-        throw new Error(page.snapshot.restrictedReason.replace("，或明确选择还原此页面", ""))
+      if (page.snapshot.restrictedReason) {
+        const error = publicCaptureMessage(page.snapshot.restrictedReason.replace("，或明确选择还原此页面", ""))
+        if (source.type === "url") throw new Error(error)
+        if (source.allowRestrictedPage !== true) return { status: "needs_user_action", error } as const
+      }
       progress("保存离线资源")
       const assets = await localizeCaptureAssets({
         html: page.snapshot.html,
@@ -284,9 +327,12 @@ export class CanvasDomImporter {
   ): Promise<CanvasDomImportStage> {
     progress("提取离线页面图层")
     const captured = await captureOfflineDom(
-      { ...input, directory: job.directory!, title: job.title },
+      { ...input, directory: job.directory!, title: job.title,
+        maxEntryBytes: job.conversion ? DESIGN_CONVERSION_HTML_MAX_BYTES : undefined },
       signal
     )
+    if (job.conversion && captured.snapshot.children.length === 0)
+      throw new Error("当前 HTML 没有可转换的可见内容，请等待预览加载后重试")
     progress("编译可编辑画板")
     const { preview, ...compiled } = await runDomCompiler(
       {
@@ -301,7 +347,7 @@ export class CanvasDomImporter {
       .slice(0, 150)
       .map((item) => ({ ...item, message: publicCaptureMessage(item.message) }))
     compiled.diagnostics = diagnostics
-    job.title = captured.snapshot.title
+    if (!job.conversion) job.title = captured.snapshot.title
     job.ready = { compiled, preview: preview ?? captured.preview }
     return {
       status: "ready",
@@ -318,11 +364,12 @@ export class CanvasDomImporter {
     owner: number,
     request: CanvasDomImportCommit,
     work: (
-      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title">,
+      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title" | "designSystem" | "conversion">,
       signal: AbortSignal
     ) => Promise<T>
   ): Promise<T> {
     const job = this.get(owner, request.jobId)
+    if (job.conversion && request.mode !== "new") throw new Error("HTML 设计只能转换为新画布")
     if (typeof request.commandId !== "string" || !/^[\w-]{1,128}$/.test(request.commandId))
       throw new Error("无效的画布命令 ID")
     const fingerprint = JSON.stringify([
@@ -336,7 +383,8 @@ export class CanvasDomImporter {
     }
     if (!job.ready || job.pending || job.committing) throw new Error("画布导入任务未就绪")
     const pending = work(
-      { ...job.ready, source: job.source, workspace: job.workspace, title: job.title },
+      { ...job.ready, source: job.source, workspace: job.workspace, title: job.title,
+        designSystem: job.designSystem, conversion: job.conversion },
       job.abort.signal
     )
     job.committing = pending

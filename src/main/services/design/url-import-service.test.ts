@@ -52,6 +52,22 @@ async function fixture(restrictedReason?: string) {
 }
 
 describe("design URL import lifecycle", () => {
+  it("keeps an unsuccessful adoption cancellable and a successful adoption durable", async () => {
+    const { service, request } = await fixture()
+    const captured = await service.run(1, request, () => undefined)
+    expect(captured.success).toBe(true)
+    expect(() => service.adopt(2, request.requestId, () => undefined)).toThrow("已过期")
+    expect(() => service.adopt(1, request.requestId, () => { throw new Error("write failed") }))
+      .toThrow("write failed")
+    expect(await service.finish(1, request.requestId, false)).toBe(true)
+    await expect(fs.stat(captured.artifactPath!)).rejects.toMatchObject({ code: "ENOENT" })
+    const retry = { ...request, requestId: "retry" }
+    const result = await service.run(1, retry, () => undefined)
+    expect(service.adopt(1, retry.requestId, paths => paths.artifactPath)).toBe(result.artifactPath)
+    expect(await service.finish(1, retry.requestId, false)).toBe(false)
+    await expect(fs.readFile(result.artifactPath!, "utf8")).resolves.toContain("captured")
+  })
+
   it("forwards the remaining optional budget and coalesces live counts before validation", async () => {
     const { service, request, dependencies } = await fixture()
     vi.useFakeTimers()

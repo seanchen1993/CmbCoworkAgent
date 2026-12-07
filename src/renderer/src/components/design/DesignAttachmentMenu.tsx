@@ -137,7 +137,7 @@ export function DesignAttachmentMenu({
             <>
               <DropdownMenuSeparator />
               <DropdownMenuItem disabled={importDisabled} onSelect={selectAfterClose(onImportUrl)}>
-                <span aria-hidden="true">🌐</span>通过内置浏览器打开
+                <span aria-hidden="true">🌐</span>从网页导入
               </DropdownMenuItem>
               <DropdownMenuItem disabled={importDisabled} onSelect={selectAfterClose(onImportHtml)}>
                 <span aria-hidden="true">📄</span>导入 HTML / ZIP

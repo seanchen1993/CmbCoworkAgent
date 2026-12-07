@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { BrowserWindow } from "electron"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { CanvasDomImporter } from "./dom-import"
 import { writeZipFromDirectoryStreaming } from "../streaming-zip"
+import { createDesignState, type DesignSessionSnapshot } from "../../../../shared/managed-design-session"
 
 const runtime = vi.hoisted(() => ({
   root: "",
@@ -145,5 +146,30 @@ describe("staged DOM import lifecycle", () => {
     await expect(
       importer.commit(1, { mode: "new", jobId: "expired", commandId: "create" }, vi.fn())
     ).rejects.toThrow("已过期")
+  })
+
+  it("compiles an HTML session offline and keeps its title and design system on the new Canvas", async () => {
+    const snapshot: DesignSessionSnapshot = {
+      id: "ds_original", workspacePath: runtime.root, seq: 3, lastSeenSeq: 3, activeRunId: null,
+      meta: { id: "ds_original", title: "Source design", createdAt: 1, updatedAt: 1, designSystemName: "Library" },
+      state: { ...createDesignState(), html: "<h1>Current HTML</h1>", selectedDesignSystemId: "library", artifactRevision: 3 }
+    }
+    runtime.capture.mockImplementationOnce(async ({ directory, entry }) => {
+      expect(await readFile(join(directory, entry), "utf8")).toContain("Current HTML")
+      return { snapshot: { title: "Different document title", bounds, children: [{}] }, assets: {}, diagnostics: [] }
+    })
+    const stage = await importer.stage(owner(1), { requestId: "convert", source: {
+      type: "html-session", sessionId: snapshot.id, expectedArtifactRevision: 3, variationId: null
+    } }, runtime.root, () => undefined, snapshot)
+    expect(stage).toMatchObject({ status: "ready", title: snapshot.meta.title })
+    const commit = { jobId: "convert", commandId: "convert", mode: "new" as const }
+    const create = vi.fn().mockResolvedValue({ status: "created" })
+    await expect(importer.commit(1, commit, create)).resolves.toEqual({ status: "created" })
+    await expect(importer.commit(1, commit, create)).resolves.toEqual({ status: "created" })
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      title: "Source design", workspace: runtime.root, designSystem: { id: "library", name: "Library" }
+    }), expect.any(AbortSignal))
+    expect(snapshot.state.html).toBe("<h1>Current HTML</h1>")
+    expect(await readdir(join(runtime.root, "canvas-dom-import"))).toEqual([])
   })
 })

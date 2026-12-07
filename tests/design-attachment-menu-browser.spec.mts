@@ -132,7 +132,7 @@ try {
   assert.equal((await events()).at(-1)?.menuMounted, false)
   for (const [label, kind] of [
     ["导入 HTML / ZIP", "html"],
-    ["通过内置浏览器打开", "url"]
+    ["从网页导入", "url"]
   ]) {
     await trigger.click()
     await menu.getByRole("menuitem", { name: label, exact: true }).click()

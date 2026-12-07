@@ -133,6 +133,7 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
   return (
     a.sessionId === b.sessionId &&
     a.url === b.url &&
+    a.documentGeneration === b.documentGeneration &&
     a.title === b.title &&
     a.isLoading === b.isLoading &&
     a.canGoBack === b.canGoBack &&
@@ -1103,7 +1104,7 @@ export function BrowserPanel({
         )}
       </BrowserDeviceToolbar>
 
-      <BrowserPageConfirmationBar loading={state.isLoading} url={state.url} />
+      <BrowserPageConfirmationBar loading={state.isLoading} url={state.url} documentGeneration={state.documentGeneration} />
 
       {visibleError && (
         <div className="flex shrink-0 items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-2 text-xs text-destructive">

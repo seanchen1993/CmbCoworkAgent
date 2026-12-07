@@ -204,6 +204,7 @@ try {
   await page.getByRole("button", { name: "内置浏览器当前页", exact: true }).click()
   await page.getByRole("radio", { name: "仅提取样式" }).check()
   await page.getByRole("button", { name: "确认浏览器页面", exact: true }).click()
+  assert.equal(await page.getByRole("button", { name: "录制交互", exact: true }).count(), 0)
   await page.getByRole("button", { name: "确认页面并提取规范", exact: true }).click()
   assert.equal(
     await page.evaluate(() => (window as any).lastExtractionRequest.source),

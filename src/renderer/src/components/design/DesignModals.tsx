@@ -1,15 +1,11 @@
-import { useEffect, useLayoutEffect, useRef } from "react"
+import { useEffect, useRef } from "react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import type { CanvasDomImportStage, CanvasImportStageSummary } from "../../../../shared/design-canvas"
+import type { CanvasImportStageSummary } from "../../../../shared/design-canvas"
 import { useState } from "react"
 import type { DesignSystemInfo } from "./types"
 import type { DesignPackageStageResult } from "../../../../shared/design-package"
 
-import type { DesignSessionSnapshot } from "../../../../shared/managed-design-session"
-import { formatBrowserPageConfirmationError } from "@/lib/browser-page-confirmation"
-import { blockDesignCanvas, useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
-import { getDesignSessionClient } from "./session-client"
-import { isCanvasImportUrl } from "./use-canvas-dom-browser-import"
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 
 type ExportFormat = "html" | "package"
 
@@ -247,9 +243,9 @@ export function CreateDesignModal({
             }}
           >
             <span style={{ fontSize: 20 }}>{loadingKind === "url" ? "⏳" : "🌐"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>通过内置浏览器打开</span>
+            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>从网页导入</span>
             <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-              打开目标网页，选择基于此页编辑或添加为页面参考。
+              在内置浏览器中选择网页和导入目标。
             </span>
           </button>
           <button
@@ -299,150 +295,6 @@ export function CreateDesignModal({
             <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
               解析 Pixso 导出的图片与跳转信息，生成可预览 HTML。
             </span>
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-export function ImportUrlModal({
-  open,
-  url,
-  loading,
-  onUrlChange,
-  onConfirm,
-  onClose
-}: {
-  open: boolean
-  url: string
-  loading?: boolean
-  onUrlChange: (v: string) => void
-  onConfirm: () => void
-  onClose: () => void
-}) {
-  if (!open) return null
-  const isValid = (() => {
-    try {
-      const parsed = new URL(url)
-      return parsed.protocol === "http:" || parsed.protocol === "https:"
-    } catch {
-      return false
-    }
-  })()
-  const title = "🌐 通过内置浏览器打开"
-  const description = "输入链接，在内置浏览器中完成登录并进入目标页面，再选择基于此页面编辑或添加为页面参考。"
-  const confirmLabel = loading ? "打开中..." : "在内置浏览器中打开"
-
-  return (
-    <div
-      data-cmb-modal-dialog="true"
-      role="dialog"
-      aria-modal="true"
-      aria-label="通过内置浏览器打开"
-      onKeyDown={(event) => { if (event.key === "Escape") onClose() }}
-      className="bg-black/40"
-      style={{
-        position: "fixed",
-        inset: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 1000
-      }}
-      onClick={onClose}
-    >
-      <div
-        style={{
-          background: "var(--background-elevated)",
-          border: "1px solid var(--border)",
-          borderRadius: 14,
-          padding: 24,
-          width: 540,
-          maxWidth: "calc(100vw - 32px)",
-          maxHeight: "90vh",
-          overflowY: "auto",
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-          boxShadow: "0 8px 40px rgba(0,0,0,0.18)"
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--foreground)" }}>{title}</h3>
-          <button
-            onClick={onClose}
-            style={{
-              background: "none",
-              border: "none",
-              fontSize: 18,
-              cursor: "pointer",
-              color: "var(--muted-foreground)",
-              lineHeight: 1
-            }}
-          >
-            ×
-          </button>
-        </div>
-        <p style={{ margin: 0, fontSize: 13, color: "var(--muted-foreground)" }}>{description}</p>
-        <input
-          value={url}
-          disabled={loading}
-          onChange={(e) => onUrlChange(e.target.value)}
-          placeholder="https://example.com/page"
-          autoFocus
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && isValid && !loading) onConfirm()
-          }}
-          style={{
-            border: `1px solid ${isValid || !url ? "var(--border)" : "var(--status-critical)"}`,
-            borderRadius: 8,
-            padding: "10px 12px",
-            background: "var(--background-secondary)",
-            color: "var(--foreground)",
-            fontSize: 13,
-            fontFamily: "inherit",
-            outline: "none"
-          }}
-        />
-        {url && !isValid && (
-          <p className="m-0 border-s-2 border-status-critical ps-2 text-xs text-foreground">
-            请输入有效的 URL（以 http:// 或 https:// 开头）
-          </p>
-        )}
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button
-            onClick={onClose}
-            style={{
-              padding: "8px 18px",
-              borderRadius: 8,
-              border: "1px solid var(--border)",
-              background: "var(--background-elevated)",
-              color: "var(--foreground)",
-              fontSize: 13,
-              cursor: "pointer",
-              fontFamily: "inherit"
-            }}
-          >
-            取消
-          </button>
-          <button
-            onClick={onConfirm}
-            disabled={!isValid || loading}
-            style={{
-              padding: "8px 18px",
-              borderRadius: 8,
-              border: "none",
-              background: isValid && !loading ? "var(--foreground)" : "var(--border-emphasis)",
-              color: isValid && !loading ? "var(--background)" : "var(--muted-foreground)",
-              fontSize: 13,
-              cursor: isValid && !loading ? "pointer" : "default",
-              fontFamily: "inherit",
-              fontWeight: 500
-            }}
-          >
-            {confirmLabel}
           </button>
         </div>
       </div>
@@ -667,11 +519,16 @@ function ExportDesignForm({
   )
 }
 
+export type LocalImportTarget = "html" | "canvas" | "insert"
+
 type ImportPackageEntryModalProps = {
   open: boolean
   stage: DesignPackageStageResult | null
   confirming: boolean
-  onConfirm: (entryPath: string) => void
+  insert?: boolean
+  progress?: string
+  error?: string
+  onConfirm: (choice: { target: LocalImportTarget; entryPath: string }) => void
   onClose: () => void
 }
 
@@ -684,9 +541,15 @@ export function ImportPackageEntryModal({ open, stage, ...props }: ImportPackage
 function ImportPackageEntryForm({
   stage,
   confirming,
+  insert = false,
+  progress,
+  error,
   onConfirm,
   onClose
 }: Omit<ImportPackageEntryModalProps, "open" | "stage"> & { stage: DesignPackageStageResult }) {
+  useDesignCanvasOcclusion(insert)
+  const [target, setTarget] = useState<LocalImportTarget>(insert ? "insert" : "html")
+  const title = insert ? "插入 HTML / ZIP 画板" : "确认导入 HTML / ZIP"
   const pages = stage.pages ?? []
   const [selectedEntry, setSelectedEntry] = useState(stage.defaultEntryPath || pages[0] || "")
   const totalMb = ((stage.totalBytes ?? 0) / (1024 * 1024)).toFixed(2)
@@ -708,7 +571,7 @@ function ImportPackageEntryForm({
       }}
       onClick={onClose}
     >
-      <div
+      <div role="dialog" aria-modal="true" aria-label={title}
         style={{
           background: "var(--background-elevated)",
           borderRadius: 10,
@@ -726,7 +589,7 @@ function ImportPackageEntryForm({
       >
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "var(--foreground)" }}>选择项目包入口页面</h3>
+            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "var(--foreground)" }}>{title}</h3>
             <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.5 }}>
               {stage.label || "ZIP 项目包"} · 共 {stage.fileCount ?? 0} 个文件 · {totalMb} MB
             </p>
@@ -747,7 +610,16 @@ function ImportPackageEntryForm({
           </button>
         </div>
 
-        <div
+        {!insert && (
+          <fieldset disabled={confirming} className="flex flex-wrap gap-4 text-sm">
+            <legend className="mb-2">导入目标</legend>
+            <label><input type="radio" name="package-target" checked={target === "html"}
+              onChange={() => setTarget("html")} /> 导入为 HTML</label>
+            <label><input type="radio" name="package-target" checked={target === "canvas"}
+              onChange={() => setTarget("canvas")} /> 转为矢量画布</label>
+          </fieldset>
+        )}
+        {pages.length > 1 && <div role="group" aria-label="入口页面"
           style={{
             display: "flex",
             flexDirection: "column",
@@ -779,6 +651,7 @@ function ImportPackageEntryForm({
                   type="radio"
                   name="package-entry"
                   checked={active}
+                  disabled={confirming}
                   onChange={() => setSelectedEntry(page)}
                 />
                 <span style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", wordBreak: "break-all" }}>
@@ -787,7 +660,7 @@ function ImportPackageEntryForm({
               </label>
             )
           })}
-        </div>
+        </div>}
 
         {(missing.length > 0 || outOfScope.length > 0) && (
           <div
@@ -806,6 +679,8 @@ function ImportPackageEntryForm({
           </div>
         )}
 
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {confirming && progress && <p role="status" className="text-sm">{progress}</p>}
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 4 }}>
           <button
             type="button"
@@ -829,7 +704,7 @@ function ImportPackageEntryForm({
           <button
             type="button"
             disabled={!selectedEntry || confirming}
-            onClick={() => selectedEntry && onConfirm(selectedEntry)}
+            onClick={() => onConfirm({ target, entryPath: selectedEntry })}
             style={{
               flex: 1,
               height: 42,
@@ -843,7 +718,7 @@ function ImportPackageEntryForm({
               fontFamily: "inherit"
             }}
           >
-            {confirming ? "正在导入..." : "确认导入并加载"}
+            {confirming ? "正在导入…" : insert ? "插入画板" : "确认导入"}
           </button>
         </div>
       </div>
@@ -962,165 +837,4 @@ function CanvasFigImportForm({
       </div>
     </>
   )
-}
-
-export function CanvasDomImportModal({
-  workspacePath, target, designSystemId, initialUrl, onOpenBrowser, onClose, onCreated
-}: {
-  workspacePath: string
-  target?: { sessionId: string; revision: number }
-  designSystemId?: string | null
-  initialUrl: string
-  onOpenBrowser: (url: string) => void
-  onClose: () => void
-  onCreated: (snapshot: DesignSessionSnapshot) => void | Promise<void>
-}) {
-  const api = window.api.design.canvas
-  const [mode, setMode] = useState<"browser" | "local">("browser")
-  const [url, setUrl] = useState(initialUrl)
-  const [stage, setStage] = useState<CanvasDomImportStage>()
-  const [entry, setEntry] = useState("")
-  const [preview, setPreview] = useState("")
-  const [message, setMessage] = useState("")
-  const [error, setError] = useState("")
-  const [busy, setBusy] = useState(false)
-  const [committing, setCommitting] = useState(false)
-  const [baseRevision, setBaseRevision] = useState(target?.revision ?? 0)
-  const active = useRef<string | undefined>(undefined)
-  const previewUrl = useRef<string | undefined>(undefined)
-  useDesignCanvasOcclusion(true)
-  useLayoutEffect(() => () => {
-    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current)
-    const jobId = active.current
-    active.current = undefined
-    if (jobId) void api.cancelDomImport({ jobId }).catch(() => undefined)
-  }, [api])
-  function accept(next: CanvasDomImportStage) {
-    setStage(next)
-    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current)
-    previewUrl.current = next.status === "ready"
-      ? URL.createObjectURL(new Blob([Uint8Array.from(next.preview)], { type: "image/png" }))
-      : undefined
-    setPreview(previewUrl.current ?? "")
-    if (next.status === "choose-entry") setEntry(next.defaultEntry)
-    if (next.status === "cancelled") active.current = undefined
-  }
-
-  async function captureLocal() {
-    if (active.current) return
-    const requestId = crypto.randomUUID()
-    active.current = requestId
-    setError("")
-    setMessage("")
-    setBusy(true)
-    const release = blockDesignCanvas()
-    try {
-      const result = await api.stageDomImport({ requestId, source: { type: "local" }, workspacePath })
-      if (active.current === requestId) accept(result)
-    } catch (reason) {
-      if (active.current === requestId) {
-        setError(formatBrowserPageConfirmationError(reason))
-        active.current = undefined
-        void api.cancelDomImport({ jobId: requestId }).catch(() => undefined)
-      }
-    } finally { release(); setBusy(false) }
-  }
-
-  async function renderEntry(jobId: string) {
-    setBusy(true)
-    setError("")
-    try {
-      const result = await api.renderDomImport({ jobId, entry })
-      if (active.current === jobId) accept(result)
-    } catch (reason) {
-      if (active.current === jobId) {
-        active.current = undefined
-        void api.cancelDomImport({ jobId }).catch(() => undefined)
-        setError(formatBrowserPageConfirmationError(reason))
-        setStage(undefined)
-      }
-    } finally { setBusy(false) }
-  }
-
-  async function commit(jobId: string) {
-    setCommitting(true)
-    setError("")
-    try {
-      const attachment = target && getDesignSessionClient().getCanvasAttachment(target.sessionId)
-      if (target && !attachment) throw new Error("当前画布视图不可用")
-      const result = await api.commitDomImport(attachment ? {
-        ...attachment, mode: "insert", jobId, commandId: jobId, baseRevision, expectedWorkspacePath: workspacePath
-      } : { mode: "new", jobId, commandId: jobId, designSystemId })
-      if (active.current !== jobId) return
-      if (result.status === "conflict") {
-        setBaseRevision(result.revision)
-        setError("画布已更新。可将此预览重新插入到最新修订。")
-      } else if (result.status === "busy") {
-        setError("请先完成画布中的编辑，再重试插入。")
-      } else {
-        active.current = undefined
-        onClose()
-        if (result.status === "created") await onCreated(result.session)
-      }
-    } catch (reason) { if (active.current === jobId) setError(formatBrowserPageConfirmationError(reason)) }
-    finally { setCommitting(false) }
-  }
-
-  const choosing = stage?.status === "choose-entry"
-  const ready = stage?.status === "ready"
-  useEffect(() => {
-    if (mode !== "local") return
-    return api.onDomImportProgress(({ jobId, message }) => {
-      if (jobId === active.current) setMessage(message)
-    })
-  }, [api, mode])
-  const invalidUrl = mode === "browser" && !isCanvasImportUrl(url)
-  return <Dialog open onOpenChange={open => { if (!open && !committing) onClose() }}>
-    <DialogContent className="max-h-[85vh] overflow-y-auto">
-      <DialogTitle>{target ? "插入网页画板" : "导入网页到画布"}</DialogTitle>
-      <DialogDescription>将网页内容转换为可编辑图层。</DialogDescription>
-      {!choosing && !ready && <div className="space-y-3">
-        <div role="group" aria-label="页面来源" className="flex gap-2">
-          <button type="button" aria-pressed={mode === "browser"} disabled={busy}
-            className="rounded border px-3 py-2 text-sm aria-pressed:border-primary"
-            onClick={() => { setMode("browser"); setError("") }}>内置浏览器</button>
-          <button type="button" aria-pressed={mode === "local"} disabled={busy}
-            className="rounded border px-3 py-2 text-sm aria-pressed:border-primary"
-            onClick={() => { setMode("local"); setError("") }}>本地 HTML / ZIP</button>
-        </div>
-        {mode === "browser" && <label className="grid gap-1 text-sm">网页链接（可选）
-          <input type="url" value={url} aria-invalid={invalidUrl} onChange={event => setUrl(event.target.value)}
-            onKeyDown={event => { if (event.key === "Enter" && !invalidUrl) onOpenBrowser(url) }}
-            className="rounded border bg-background p-2" placeholder="https://intranet.example" />
-        </label>}
-        {mode === "browser" && <p className="text-sm text-muted-foreground">
-          {invalidUrl ? "请输入不含账号密码的 HTTP 或 HTTPS 链接。" : "也可以留空，在浏览器里打开或继续使用已有页面。"}
-        </p>}
-      </div>}
-      {choosing && <label className="grid gap-1 text-sm">项目页面
-        <select className="rounded border bg-background p-2" value={entry} disabled={busy} onChange={event => setEntry(event.target.value)}>
-          {stage.entries.map(path => <option key={path} value={path}>{path}</option>)}
-        </select>
-      </label>}
-      {ready && <div className="space-y-2 text-sm">
-        <div>{stage.title} · {stage.width} × {stage.height}</div>
-        {preview && <img src={preview} alt="画板预览" className="max-h-56 w-full object-contain" />}
-        {stage.diagnostics.length > 0 && <ul className="max-h-28 list-disc overflow-y-auto pl-5 text-muted-foreground">
-          {stage.diagnostics.map((item, index) => <li key={index}>{item.message}</li>)}
-        </ul>}
-      </div>}
-      {busy && message && <p role="status" className="text-sm text-muted-foreground">{message}</p>}
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <div className="flex justify-end gap-3">
-        <button type="button" disabled={committing} onClick={onClose}>取消</button>
-        <button type="button" className="rounded bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50"
-          disabled={busy || committing || invalidUrl}
-          onClick={() => ready ? void commit(stage.jobId) : choosing ? void renderEntry(stage.jobId)
-            : mode === "local" ? void captureLocal() : onOpenBrowser(url)}>
-          {ready ? target ? "插入画板" : "创建画布" : choosing ? "预览页面"
-            : mode === "local" ? "选择文件" : "在内置浏览器中打开"}
-        </button>
-      </div>
-    </DialogContent>
-  </Dialog>
 }

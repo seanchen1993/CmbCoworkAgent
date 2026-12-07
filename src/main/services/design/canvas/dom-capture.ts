@@ -88,6 +88,7 @@ function cleanHtml(html: string, report: (url: string) => void, script: () => vo
       }
       if (
         ["script", "base", "object", "embed", "template"].includes(el.tagName) ||
+        el.attrs.some(({ name }) => ["data-design-host-runtime", "data-design-editor-mode", "data-design-host-overlay"].includes(name)) ||
         (el.tagName === "meta" && get("http-equiv")) ||
         (el.tagName === "link" && !rel.includes("stylesheet"))
       )
@@ -117,6 +118,7 @@ export async function captureOfflineDom(
     files: readonly string[]
     entry: string
     title: string
+    maxEntryBytes?: number
     viewport?: { width: number; height: number }
   },
   signal: AbortSignal
@@ -210,7 +212,8 @@ export async function captureOfflineDom(
           return new Response(null, { status: 404 })
         }
         const stat = await lstat(file.file)
-        if (!stat.isFile() || stat.size > 10 * 1024 * 1024)
+        const maxBytes = (file.name === input.entry ? input.maxEntryBytes : undefined) ?? 10 * 1024 * 1024
+        if (!stat.isFile() || stat.size > maxBytes)
           return new Response(null, { status: 404 })
         let bytes = await readFile(file.file, { signal: deadline })
         if (file.type === "text/html")

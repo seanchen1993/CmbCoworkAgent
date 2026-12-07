@@ -50,6 +50,7 @@ describe("canvas IPC", () => {
     const sender = {
       mainFrame: {},
       once: vi.fn(),
+      on: vi.fn(),
       isDestroyed: () => false,
       getZoomFactor: () => 1,
       id: 9,
@@ -77,10 +78,13 @@ describe("canvas IPC", () => {
     const importer = vi.spyOn(CanvasDomImporter.prototype, "stage").mockResolvedValue({ status: "cancelled" })
     try {
       await expect(stage({ sender, senderFrame: sender.mainFrame }, request)).resolves.toEqual({ status: "cancelled" })
-      expect(importer).toHaveBeenCalledWith(sender.owner, request, "/local", expect.any(Function))
+      expect(importer).toHaveBeenCalledWith(sender.owner, request, "/local", expect.any(Function), undefined)
     } finally {
       importer.mockRestore()
     }
+    expect(() => stage({ sender, senderFrame: sender.mainFrame }, {
+      requestId: "conversion", source: { type: "html-session", sessionId: "ds_other" }
+    })).toThrow("未打开")
     const commit = handlers.get(CANVAS_API.commitDomImport)!
     expect(() => commit({ sender, senderFrame: sender.mainFrame }, { mode: "insert", sessionId: "ds_other" }))
       .toThrow("未打开")

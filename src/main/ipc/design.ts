@@ -53,6 +53,7 @@ import {
   DESIGN_ASSET_SCHEME,
   type DesignArtifactPackageRef,
   type DesignPackageCommitParams,
+  type DesignPackageStageRequest,
   type DesignPackageStageResult
 } from "../../shared/design-package"
 import {
@@ -2229,12 +2230,14 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   shutdownCanvas(): Promise<void>
 } {
   const watchedAssetOwners = new WeakSet<WebContents>()
+  const packagePickers = new Map<number, Map<string, AbortController>>()
   const watchAssetOwner = (sender: WebContents | undefined): number => {
     if (!sender || sender.isDestroyed()) return 0
     const ownerId = sender.id
     if (!watchedAssetOwners.has(sender)) {
       watchedAssetOwners.add(sender)
       const cleanup = () => {
+        for (const picker of packagePickers.get(ownerId)?.values() ?? []) picker.abort()
         designAssetRegistry.revokeOwner(ownerId)
         void designPackageService.cancelOwner(ownerId)
       }
@@ -2782,7 +2785,23 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     canPreview: (senderId) => galleryOwners.has(senderId),
     watch: subscribeSession,
     patchViewport: (id, canvasViewport) => manager.patchUi(id, { canvasViewport }),
-    readViewport: (id) => manager.get(id).state.canvasViewport
+    readViewport: (id) => manager.get(id).state.canvasViewport,
+    copyStagedEntry: designPackageService.copyStagedEntry.bind(designPackageService),
+    readHtmlSession: (source) => {
+      designPackageService.assertSessionAvailable(source.sessionId)
+      manager.assertNoPendingEdit(source.sessionId)
+      const snapshot = manager.get(source.sessionId)
+      const { state } = snapshot
+      if (state.canvas || !state.html.trim()) throw new Error("当前设计没有可转换的 HTML")
+      if (snapshot.activeRunId || ["generating", "asking", "questions_ready"].includes(state.generationState))
+        throw new Error("请等待当前设计生成完成")
+      if (source.expectedArtifactRevision !== (state.artifactRevision ?? 0) ||
+        (source.expectedTweakRevision !== undefined && source.expectedTweakRevision !== (state.tweaks?.revision ?? 0)))
+        throw new Error("设计内容已更新，请重新转换")
+      return snapshot.workspacePath ? snapshot : {
+        ...snapshot, workspacePath: resolveWorkspaceForImport()
+      }
+    }
   })
   void canvasDocuments.replay().catch((error) => console.warn("[Design Canvas] Startup recovery failed", error))
   app.on("will-quit", () => manager.interruptAll())
@@ -3051,7 +3070,40 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   registerDesignUrlImportHandlers(() => {
     const stored = designAgentStore.get("workspacePath", null)
     return typeof stored === "string" && stored ? stored : app.getPath("userData")
-  })
+  }, (owner, commit, capture) => {
+    if (commit?.mode === "create") {
+      const { seed } = commit
+      const capturePath = capture.editingPath ?? capture.artifactPath
+      const workspace = seed.workspacePath
+      if (seed.meta.kind !== "import_url" || seed.state.canvas || !workspace ||
+        fs.realpathSync(path.dirname(path.dirname(capturePath))) !==
+          path.join(fs.realpathSync(workspace), ".cmb-design"))
+        throw new Error("网页导入会话无效")
+      if (capture.editingPath) {
+        if (seed.state.artifactPath !== capture.editingPath ||
+          path.basename(path.dirname(capture.editingPath)) !== `${seed.id}_design-main`)
+          throw new Error("网页导入产物路径无效")
+      } else {
+        if (seed.state.html || seed.state.artifactPath || seed.state.attachedFiles?.length !== 1 ||
+          seed.state.attachedFiles[0].filePath !== capture.artifactPath)
+          throw new Error("网页参考路径无效")
+        validateSelection(seed.state)
+      }
+      return manager.create(seed)
+    }
+    if (commit?.mode !== "attach" || capture.editingPath ||
+      commit.attachment?.filePath !== capture.artifactPath || !subscribers.get(owner)?.has(commit.sessionId))
+      throw new Error("网页参考所属会话无效")
+    designPackageService.assertSessionAvailable(commit.sessionId)
+    const existing = manager.get(commit.sessionId)
+    if (existing.state.canvas || !existing.workspacePath ||
+      fs.realpathSync(path.dirname(path.dirname(capture.artifactPath))) !==
+        path.join(fs.realpathSync(existing.workspacePath), ".cmb-design"))
+      throw new Error("网页参考所属工作目录已切换")
+    return manager.patch(existing.id, {
+      attachedFiles: [...(existing.state.attachedFiles ?? []), commit.attachment]
+    })
+  }, isCanvasOwner)
 
   const resolveWorkspaceForImport = (requested?: string, sessionId?: string | null): string => {
     if (typeof requested === "string" && requested.trim()) return requested.trim()
@@ -3067,29 +3119,64 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     return typeof stored === "string" && stored.trim() ? stored.trim() : app.getPath("userData")
   }
 
-  ipcMain.handle("design:pick-import-html-or-zip", async (event) => {
+  const packageImportOwner = (event: IpcMainInvokeEvent) => {
     const owner = BrowserWindow.fromWebContents(event.sender)
-    const options: Electron.OpenDialogOptions = {
-      title: "导入 HTML / ZIP",
-      properties: ["openFile"],
-      filters: [{ name: "HTML / ZIP", extensions: ["html", "htm", "zip"] }],
-    }
-    const picked = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options)
-    if (picked.canceled || !picked.filePaths[0]) return { canceled: true }
-    return { canceled: false, filePath: picked.filePaths[0] }
-  })
+    if (!owner || owner.isDestroyed() || owner.webContents !== event.sender ||
+      event.senderFrame !== event.sender.mainFrame || (isCanvasOwner && !isCanvasOwner(owner)))
+      throw new Error("导入请求来自无效窗口")
+    return owner
+  }
+
+  const assertPackageImportWorkspace = (workspace: string, sessionWorkspace?: string | null) => {
+    const selected = sessionWorkspace?.trim() ? sessionWorkspace : designAgentStore.get("workspacePath", null)
+    if (typeof selected !== "string" || !selected ||
+      fs.realpathSync(selected) !== fs.realpathSync(workspace))
+      throw new Error("导入任务工作目录已切换")
+  }
 
   ipcMain.handle(
     "design:stage-import-package",
     async (
       event,
-      { filePath, workspacePath }: { filePath: string; workspacePath?: string }
+      request: DesignPackageStageRequest
     ): Promise<DesignPackageStageResult> => {
       try {
+        const owner = packageImportOwner(event)
+        if (typeof request?.requestId !== "string" || !/^[\w-]{1,128}$/.test(request.requestId) ||
+          typeof request.workspacePath !== "string" || !path.isAbsolute(request.workspacePath))
+          throw new Error("无效的本地导入请求")
         const ownerId = watchAssetOwner(event.sender)
-        const targetWorkspace = resolveWorkspaceForImport(workspacePath)
-        const staged = await designPackageService.stageImport(ownerId, filePath, targetWorkspace)
-        return { success: true, ...staged }
+        const verifyWorkspace = () => {
+          if (request.sessionId && !subscribers.get(ownerId)?.has(request.sessionId))
+            throw new Error("此窗口未打开设计会话")
+          assertPackageImportWorkspace(request.workspacePath,
+            request.sessionId ? manager.get(request.sessionId).workspacePath : null)
+        }
+        verifyWorkspace()
+        const pickers = packagePickers.get(ownerId) ?? new Map<string, AbortController>()
+        if (pickers.size) throw new Error("请先完成当前文件选择")
+        const abort = new AbortController()
+        pickers.set(request.requestId, abort)
+        packagePickers.set(ownerId, pickers)
+        try {
+          const picked = await dialog.showOpenDialog(owner, {
+            title: "导入 HTML / ZIP", properties: ["openFile"],
+            filters: [{ name: "HTML / ZIP", extensions: ["html", "htm", "zip"] }]
+          })
+          if (abort.signal.aborted || picked.canceled || !picked.filePaths[0])
+            return { success: false, canceled: true }
+          packageImportOwner(event)
+          verifyWorkspace()
+          const staged = await designPackageService.stageImport(ownerId, picked.filePaths[0],
+            request.workspacePath, abort.signal)
+          if (abort.signal.aborted) {
+            await designPackageService.cancelStage(ownerId, staged.stageId)
+            return { success: false, canceled: true }
+          }
+          return { success: true, ...staged }
+        } finally {
+          packagePickers.delete(ownerId)
+        }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : String(error) }
       }
@@ -3099,7 +3186,13 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   ipcMain.handle(
     "design:cancel-import-package",
     async (event, { stageId }: { stageId: string }) => {
+      packageImportOwner(event)
       if (!stageId) return { canceled: false }
+      const picker = packagePickers.get(event.sender.id)?.get(stageId)
+      if (picker) {
+        picker.abort()
+        return { canceled: true }
+      }
       return { canceled: await designPackageService.cancelStage(event.sender.id, stageId) }
     }
   )
@@ -3109,6 +3202,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     async (event, params: DesignPackageCommitParams) => {
       let releaseSession: (() => void) | undefined
       try {
+        packageImportOwner(event)
         const ownerId = watchAssetOwner(event.sender)
         const createNew = params.createNew || !params.sessionId
         const targetSessionId = createNew
@@ -3120,7 +3214,10 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         manager.assertNoPendingEdit(targetSessionId)
         let oldPackageRoot: string | null = null
         if (!createNew) {
+          if (!subscribers.get(ownerId)?.has(targetSessionId)) throw new Error("此窗口未打开设计会话")
           const existing = manager.get(targetSessionId)
+          if (existing.state.canvas) throw new Error("请通过画布入口导入页面")
+          assertPackageImportWorkspace(targetWorkspace, existing.workspacePath)
           if (
             existing.activeRunId ||
             existing.state.generationState === "generating" ||

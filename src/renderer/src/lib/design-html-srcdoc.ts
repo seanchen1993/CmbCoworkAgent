@@ -531,7 +531,15 @@ export async function buildDesignHtmlPreviewDocument({
       if (!resolved || !readTextFile) throw new Error("嵌入页面路径无效")
       const child = await readWithCache(resolved)
       if (child === null) throw new Error("嵌入页面文件缺失")
-      const prepared = await buildDesignHtmlPreviewDocument({ html: decorateDesignNodes(child), htmlPath: resolved, rootHtmlPath, ancestors: [...ancestors, htmlPath], resources, readTextFile, readDataUrlFile })
+      const prepared = await buildDesignHtmlPreviewDocument({
+        html: decorateDesignNodes(child, { preview: true }),
+        htmlPath: resolved,
+        rootHtmlPath,
+        ancestors: [...ancestors, htmlPath],
+        resources,
+        readTextFile,
+        readDataUrlFile
+      })
       frame.removeAttribute("src")
       frame.setAttribute("srcdoc", prepared)
       if (!isCapturedFrameScreenshot(child)) frame.setAttribute(CAPTURE_FRAME_PREVIEW_ATTRIBUTE, id)

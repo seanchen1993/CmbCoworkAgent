@@ -20,6 +20,32 @@ afterEach(() => {
 })
 
 describe("DesignPackageService & lifecycle", () => {
+  it("copies a staged page only for its owner and workspace, and preserves the stage for retry", async () => {
+    const workspace = makeTempDir()
+    const elsewhere = makeTempDir()
+    const scratch = makeTempDir()
+    const input = path.join(workspace, "test.htm")
+    fs.writeFileSync(input, '<link rel="stylesheet" href="./style.css"><h1>Selected page</h1>')
+    fs.writeFileSync(path.join(workspace, "style.css"), "h1 { color: red }")
+    const packages = new DesignPackageService()
+    const { stageId } = await packages.stageImport(1, input, workspace)
+    const signal = new AbortController().signal
+    const copy = (owner: number, root: string, entryPath = "test.htm") =>
+      packages.copyStagedEntry(owner, stageId, entryPath, root, scratch, signal)
+    await expect(copy(2, workspace)).rejects.toThrow("已过期")
+    await expect(copy(1, elsewhere)).rejects.toThrow("工作目录")
+    await expect(copy(1, workspace, "../test.htm")).rejects.toThrow("入口")
+    const copying = copy(1, workspace)
+    await expect(packages.commitStage(1, {
+      stageId, entryPath: "test.htm", sessionId: "ds_target", workspacePath: workspace
+    })).rejects.toThrow("正在读取")
+    expect((await copying).files).toEqual(expect.arrayContaining(["test.htm", "style.css"]))
+    expect(fs.readFileSync(path.join(scratch, "style.css"), "utf8")).toBe("h1 { color: red }")
+    await expect(packages.commitStage(1, {
+      stageId, entryPath: "test.htm", sessionId: "ds_target", workspacePath: workspace
+    })).resolves.toMatchObject({ html: expect.stringContaining("Selected page") })
+  })
+
   it("stages single HTML with transitive local deps and reports missing/out-of-scope assets", async () => {
     const root = makeTempDir()
     const siteDir = path.join(root, "site")

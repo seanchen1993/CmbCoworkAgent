@@ -1,3 +1,5 @@
+import type { DesignSessionSeed, DesignSessionSnapshot } from "./managed-design-session"
+
 export const DESIGN_IMPORT_PROGRESS_CHANNEL = "design:import-url-progress"
 
 export type DesignImportStage =
@@ -19,6 +21,8 @@ export interface DesignImportRequest {
   viewport?: { width: number; height: number }
   /** Explicitly capture a login/challenge page as the intended design. */
   allowRestrictedPage?: boolean
+  documentGeneration?: number
+  includeInteractionRecording?: boolean
 }
 
 export interface DesignImportProgress {
@@ -51,6 +55,10 @@ export interface DesignInteractionRecordingStatus {
   message?: string
 }
 
+export type DesignUrlImportCommit =
+  | { mode: "create"; seed: DesignSessionSeed }
+  | { mode: "attach"; sessionId: string; attachment: NonNullable<DesignSessionSnapshot["state"]["attachedFiles"]>[number] }
+
 export interface DesignUrlImportApi {
   controlImportInteractions: (
     action: "start" | "stop" | "clear" | "status"
@@ -58,6 +66,7 @@ export interface DesignUrlImportApi {
   importFromUrl: (request: DesignImportRequest | string) => Promise<DesignImportResult>
   cancelUrlImport: (requestId: string) => Promise<boolean>
   finishUrlImport: (requestId: string, keep: boolean) => Promise<boolean>
+  commitUrlImport: (requestId: string, commit: DesignUrlImportCommit) => Promise<DesignSessionSnapshot>
   prepareUrlImportForEditing: (
     requestId: string,
     sessionId: string

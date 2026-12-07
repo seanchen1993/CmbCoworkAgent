@@ -284,7 +284,21 @@ export type CanvasSessionStatus = {
 
 export { CANVAS_API } from "./design-canvas-app-ipc"
 
-export type CanvasDomSource = { type: "local" } | { type: "url"; url: string } | { type: "current-browser" }
+export const DESIGN_CONVERSION_HTML_MAX_BYTES = 15 * 1024 * 1024
+
+export type CanvasDomSource =
+  | { type: "local" }
+  | { type: "url"; url: string }
+  | { type: "current-browser"; allowRestrictedPage?: boolean; documentGeneration?: number }
+  | { type: "staged-package"; stageId: string; entryPath: string }
+  | {
+      type: "html-session"
+      sessionId: string
+      expectedArtifactRevision: number
+      expectedTweakRevision?: number
+      variationId: import("./design-package").DesignPreviewVariationId
+      renderedPreview?: { html: string; width: number; height: number }
+    }
 export interface CanvasDomImportRequest {
   requestId: string
   source: CanvasDomSource
@@ -293,6 +307,7 @@ export interface CanvasDomImportRequest {
 export type CanvasDomImportStage =
   | { status: "choose-entry"; jobId: string; entries: string[]; defaultEntry: string }
   | { status: "ready"; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array }
+  | { status: "needs_user_action"; error: string }
   | { status: "cancelled" }
 export type CanvasDomImportCommit = { jobId: string; commandId: string } & (
   | { mode: "new"; designSystemId?: string | null }

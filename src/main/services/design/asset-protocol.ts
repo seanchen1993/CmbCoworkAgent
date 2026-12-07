@@ -86,7 +86,7 @@ export function preparePreviewEntryHtml(
     return rawHtml
   }
 
-  let html = options.kind === "canvas" ? decorateDesignNodes(rawHtml) : rawHtml
+  let html = options.kind === "canvas" ? decorateDesignNodes(rawHtml, { preview: true }) : rawHtml
   const doc = parse(html, { sourceCodeLocationInfo: true })
   const all = htmlElements(doc)
   const edits: Array<{ start: number; end: number; value: string }> = []

@@ -232,6 +232,24 @@ export class DesignUrlImportService {
     return true
   }
 
+  adopt<T>(owner: number, requestId: string,
+    commit: (paths: { artifactPath: string; editingPath?: string }) => T
+  ): T {
+    const pending = this.pending.get(requestId)
+    if (!pending || pending.owner !== owner || pending.preparing)
+      throw new Error("页面还原任务已过期，请重新抓取")
+    const result = commit({
+      artifactPath: path.join(pending.directory, "index.html"),
+      editingPath: pending.editingDirectory ? path.join(pending.editingDirectory, "index.html") : undefined
+    })
+    clearTimeout(pending.timer)
+    this.pending.delete(requestId)
+    if (pending.editingDirectory) void removeCaptureDirectory(pending.directory).catch((error) => {
+      console.warn("[DesignUrlImport] Failed to clean adopted capture:", error)
+    })
+    return result
+  }
+
   /** Copy the complete capture into a new session's canonical artifact directory. */
   async prepareForEditing(owner: number, requestId: string, sessionId: string) {
     const pending = this.pending.get(requestId)

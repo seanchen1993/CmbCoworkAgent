@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { appendFileSync } from "node:fs"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -24,7 +24,7 @@ import { writeZipFromDirectoryStreaming } from "../src/main/services/design/stre
 
 import type { DesignCanvasController } from "../src/main/ipc/design-canvas"
 import type { DesignCanvasEditorHost } from "../src/main/services/design/canvas/editor-host"
-import type { DesignSessionSnapshot } from "../src/shared/managed-design-session"
+import type { DesignSessionSeed, DesignSessionSnapshot } from "../src/shared/managed-design-session"
 import type { BrowserWindow } from "electron"
 
 declare global {
@@ -35,6 +35,10 @@ declare global {
     replayStarts: number[]
     select(path: string): void
     current(url: string): Promise<void>
+    generation(): number
+    stagePackage(path: string): Promise<{ stageId: string }>
+    seedConversion(seed: DesignSessionSeed): DesignSessionSnapshot
+    readSession(id: string): DesignSessionSnapshot
   }
   interface Window {
     call(name: string, payload: unknown): Promise<unknown>
@@ -44,7 +48,7 @@ declare global {
 type CommitResult = CanvasDomCommitResult<DesignSessionSnapshot>
 
 const require = createRequire(import.meta.url)
-const directory = await mkdtemp(join(tmpdir(), "cmb-dom-import-"))
+const directory = await realpath(await mkdtemp(join(tmpdir(), "cmb-dom-import-")))
 const cache = resolve("node_modules/.cache")
 await mkdir(cache, { recursive: true })
 const bundle = await mkdtemp(join(cache, "canvas-dom-import-"))
@@ -189,6 +193,8 @@ try {
       const { NativeSqliteAdapter } = require("./src/main/db/native-sqlite-adapter");
       const { DesignSessionStore } = require("./src/main/services/design/session-store");
       const { DesignRunManager } = require("./src/main/services/design/run-manager");
+      const { DesignPackageService } = require("./src/main/services/design/design-package");
+      const { createDesignState } = require("./src/shared/managed-design-session");
       const { CanvasDocumentService } = require("./src/main/services/design/canvas/document-service");
       const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
       const { registerDesignCanvasHandlers } = require("./src/main/ipc/design-canvas");
@@ -222,7 +228,14 @@ try {
           webPreferences:{sandbox:true,preload:${JSON.stringify(preload)}} });
         let selected = ${JSON.stringify(zip)};
         dialog.showOpenDialog = async () => ({canceled:false,filePaths:[selected]});
+        const packages = new DesignPackageService();
         const controller = registerDesignCanvasHandlers({
+          copyStagedEntry: packages.copyStagedEntry.bind(packages),
+          readHtmlSession: source => {
+            const snapshot = manager.get(source.sessionId);
+            if (snapshot.state.artifactRevision !== source.expectedArtifactRevision) throw new Error("设计内容已更新");
+            return snapshot;
+          },
           documents,host,decoderOptions:{resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}},
           workspace:()=>${JSON.stringify(directory)},canOpen:(sender)=>sender===window.webContents.id,
           isOwner:owner=>owner===window,
@@ -233,6 +246,10 @@ try {
         globalThis.domFixture = {
           controller, host, window, documents, replayStarts,
           select: path => { selected = path },
+          generation: () => browser.getState().documentGeneration,
+          stagePackage: path => packages.stageImport(window.webContents.id, path, ${JSON.stringify(directory)}),
+          seedConversion: seed => manager.create({...seed, state: {...createDesignState(), ...seed.state}}),
+          readSession: id => manager.get(id),
           current: async url => {
             await browser.prepareTarget({visible:false});
             await browser.navigate(url);
@@ -282,7 +299,7 @@ try {
     call<CanvasDomImportStage>(CANVAS_API.stageDomImport, { requestId, source })
   async function stageWeb(
     requestId: string,
-    source: Exclude<CanvasDomSource, { type: "local" }>
+    source: Extract<CanvasDomSource, { type: "url" | "current-browser" }>
   ): Promise<Extract<CanvasDomImportStage, { status: "ready" }>> {
     const before = await app!.evaluate(() => globalThis.domFixture.replayStarts.length)
     const staged = await stage(requestId, source)
@@ -297,6 +314,62 @@ try {
       `Expected one offline replay with zero HTTP requests for ${requestId}`
     )
     return staged
+  }
+  const stagedPackage = await app.evaluate((_electron, file) => globalThis.domFixture.stagePackage(file), zip)
+  const localPackage = await withoutHttp("reuse staged ZIP", () => stage("staged-detail", {
+    type: "staged-package", stageId: stagedPackage.stageId, entryPath: "detail.html"
+  }))
+  assert.equal(localPackage.status, "ready")
+  const localPackageResult = await withoutHttp("commit staged ZIP", () => call<CommitResult>(CANVAS_API.commitDomImport, {
+    mode: "new", jobId: "staged-detail", commandId: "staged-detail"
+  }))
+  assert(localPackageResult.status === "created")
+  assert.match(await readFile(join(directory, ".cmb-design", localPackageResult.session.id, "revisions/0.json"), "utf8"), /Second page/)
+
+  for (const layout of ["flat", "package", "standalone"] as const) {
+    const sessionId = `ds_convert_${layout}`
+    const root = layout === "package"
+      ? join(directory, ".cmb-design", `${sessionId}_design-main`, "packages/pkg_test/files")
+      : join(directory, ".cmb-design", `${sessionId}_design-main`)
+    const entry = layout === "package" ? "pages/detail.html" : "index.html"
+    const artifactPath = layout === "standalone" ? undefined : join(root, entry)
+    const remote = origin(assetServer) + "/conversion-remote"
+    const localMarkup = `<h1>Latest ${layout}</h1><img src="${remote}"><div data-design-host-runtime="editor">HOST EDITOR</div>`
+    if (artifactPath) {
+      const localRoot = layout === "package" ? join(root, "pages") : root
+      await mkdir(join(localRoot, "assets"), { recursive: true })
+      await writeFile(join(localRoot, "assets", "hero.png"), png)
+      await writeFile(artifactPath, "<h1>Old disk version</h1>")
+    }
+    const before = await app.evaluate((_electron, seed) => globalThis.domFixture.seedConversion(seed as DesignSessionSeed), {
+      id: sessionId, workspacePath: directory,
+      meta: { id: sessionId, title: `Original ${layout}`, designSystemId: "fixture-system",
+        designSystemName: "Fixture system", createdAt: 1, updatedAt: 1 },
+      state: {
+        html: layout === "standalone" ? `<main></main><script>fetch("${remote}")</script>`
+          : `<title>Unrelated HTML title</title>${localMarkup}<img src="assets/hero.png">`,
+        artifactPath, artifactRevision: 7, selectedDesignSystemId: "fixture-system",
+        artifactPackage: layout === "package" ? { version: "pkg_test", entryPath: entry, assetCount: 1, sourceKind: "zip" } : undefined
+      }
+    })
+    const requestId = `convert-${layout}`
+    const conversion: Extract<CanvasDomSource, { type: "html-session" }> = {
+      type: "html-session", sessionId, variationId: null, expectedArtifactRevision: 7,
+      renderedPreview: layout === "standalone" ? { html: localMarkup, width: 800, height: 600 } : undefined
+    }
+    assert.equal((await withoutHttp("HTML session replay", () => stage(requestId, conversion))).status, "ready")
+    const commit = (): Promise<CommitResult> => call<CommitResult>(CANVAS_API.commitDomImport, { mode: "new", jobId: requestId, commandId: requestId })
+    const converted = await withoutHttp("HTML session commit", commit)
+    assert(converted.status === "created")
+    assert.deepEqual(await commit(), converted)
+    assert.equal(converted.session.meta.title, before.meta.title)
+    assert.equal(converted.session.meta.designSystemId, before.meta.designSystemId)
+    assert.equal(converted.session.workspacePath, before.workspacePath)
+    const saved = await readFile(join(directory, ".cmb-design", converted.session.id, "revisions/0.json"), "utf8")
+    assert.match(saved, new RegExp(`Latest ${layout}`))
+    assert.doesNotMatch(saved, /HOST EDITOR|Old disk version/)
+    if (artifactPath) assert.ok(Object.keys(JSON.parse(saved).assets).length > 0)
+    assert.deepEqual(await app.evaluate((_electron, id) => globalThis.domFixture.readSession(id), sessionId), before)
   }
   const selected = await stage("zip", { type: "local" })
   assert.equal(selected.status, "choose-entry")
@@ -467,9 +540,17 @@ try {
   assert.match(capturedScene, /嵌入内容暂不可读取/)
   await app!.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/restricted")
   const restrictedNavigations = siteHits.filter(path => path === "/restricted").length
-  await assert.rejects(stage("browser-restricted", { type: "current-browser" }), /HTTP 403/)
+  const restrictedGeneration = await app!.evaluate(() => globalThis.domFixture.generation())
+  assert.deepEqual(await stage("browser-restricted", { type: "current-browser", documentGeneration: restrictedGeneration }),
+    { status: "needs_user_action", error: "页面返回 HTTP 403，请在浏览器中检查登录或访问限制。" })
+  assert.equal((await stage("browser-restricted-confirmed", {
+    type: "current-browser", documentGeneration: restrictedGeneration, allowRestrictedPage: true
+  })).status, "ready")
   assert.equal(siteHits.filter(path => path === "/restricted").length, restrictedNavigations)
   await app!.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/web")
+  await assert.rejects(stage("browser-restricted-stale", {
+    type: "current-browser", documentGeneration: restrictedGeneration, allowRestrictedPage: true
+  }), /网页已切换/)
   await stageWeb("browser-recovered", { type: "current-browser" })
   const browserCreated = await call<CommitResult>(CANVAS_API.commitDomImport, {
     jobId: "browser-recovered", commandId: "browser-recovered", mode: "new",

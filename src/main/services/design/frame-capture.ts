@@ -114,7 +114,8 @@ export interface CaptureFrameTree {
 export async function captureFrameTree(
   contents: WebContents,
   signal: AbortSignal,
-  canvas?: { failedFrameIds: ReadonlySet<number> }
+  canvas?: { failedFrameIds: ReadonlySet<number> },
+  includeInteractionRecording = !canvas
 ): Promise<CaptureFrameTree> {
   const key = `__design_capture_${randomUUID().replaceAll("-", "")}`
   const main = contents.mainFrame
@@ -199,7 +200,8 @@ export async function captureFrameTree(
     const extractSource = `(${extractDesignPageSnapshot.toString()})(${JSON.stringify({
       bridgeKey: key,
       allowedFrameIds: [...ids.values()].filter((id) => !canvas || !errors.has(id)),
-      canvas: Boolean(canvas)
+      canvas: Boolean(canvas),
+      includeInteractionRecording
     })})`
     const extract = async () => {
       while (next < selected.length) {
