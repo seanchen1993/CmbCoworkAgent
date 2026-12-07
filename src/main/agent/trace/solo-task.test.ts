@@ -97,6 +97,8 @@ class FakeTracer {
 }
 
 const parent: TraceContext = {
+  botTrace: { botId: "bot", botTaskId: "dispatch", botChannel: "zhaohu_group", botRunKind: "work", botControlMode: "automatic" },
+  triggerSource: "internal_notification",
   traceId: "root-trace",
   threadId: "root-thread",
   rootNodeId: "trace:root-trace",
@@ -238,6 +240,8 @@ describe("SoloTaskTraceManager", () => {
         handoffAction: "task",
         handoffSourceAgent: "main",
         handoffTargetAgent: "Explore",
+        botTrace: parent.botTrace,
+        triggerSource: parent.triggerSource,
         harnessFeature: parent.harnessFeature,
         includeSkillEval: false
       }

@@ -184,12 +184,13 @@ export function restoreBotWorkPreviewPosition(
 }
 
 function GroupDetails({
-  group, bots, client, groupLabels, tasks, tab, onTabChange, onSettings, onOpenMember
+  group, bots, client, groupLabels, tasks, schedules, tab, onTabChange, onSettings, onOpenMember
 }: {
   group: BotGroup
   bots: BotDefinition[]
   client: BotClient
   groupLabels: ReadonlyMap<string, string>
+  schedules: BotSnapshot["schedules"]
   tasks: BotTask[]
   tab: typeof DEFAULT_BOT_VIEW.groupDetailTab
   onTabChange(tab: typeof DEFAULT_BOT_VIEW.groupDetailTab): void
@@ -237,6 +238,8 @@ function GroupDetails({
               description="成员共享记忆与本群记忆" onClick={() => setMemoryOpen(true)} />}
           </BotDetailCard>
         )}
+        {!memoryOpen && member && schedules.length > 0 && <BotSchedulePanel
+          botId={member.id} client={client} schedules={schedules} allowCreate={false} />}
       </TabsContent>
       <TabsContent value="files" className="mt-0">
         <GroupFiles group={group} bots={bots} client={client} tasks={tasks} />
@@ -2680,6 +2683,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
               <GroupDetails key={selectedGroup.id}
                 group={selectedGroup} bots={snapshot?.bots ?? []} client={client}
                 groupLabels={memoryGroupLabels}
+                schedules={(snapshot?.schedules ?? []).filter(s => s.audienceKey === `group:${selectedGroup.id}`)}
                 tasks={selectedGroup.memberIds.flatMap(id =>
                   tasksByThread.get(`group-${selectedGroup.id}-${id}`) ?? [])}
                 tab={view.groupDetailTab ?? "details"}

@@ -667,6 +667,7 @@ it("tracks new stage sessions under one owned managed run, distinguishes stoppin
     { threadId: "build", message: "推进", userMessageId: "stage-two" },
     {} as AgentRunDelivery
   )
+  expect(context).toMatchObject({ source: "desktop", botTrace: { botId: incoming.botId, botTaskId: incoming.id, botChannel: "zhaohu_group" } })
   const stopped = { ...run, status: "cancelled" } as Parameters<typeof publishFeatureRun>[0]
   publishFeatureRun(stopped)
   publishFeatureRun(stopped)

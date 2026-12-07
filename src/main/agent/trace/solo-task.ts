@@ -272,6 +272,9 @@ export class SoloTaskTraceManager {
           handoffSourceAgent: "main",
           handoffTargetAgent: targetAgent,
           harnessFeature: this.parent.harnessFeature,
+          conversation: this.parent.conversation,
+          botTrace: this.parent.botTrace,
+          triggerSource: this.parent.triggerSource,
           includeSkillEval: false
         },
         "SoloTask"

@@ -72,6 +72,32 @@ function collectKeys(value: unknown, target: string, found: unknown[] = []): unk
 }
 
 describe("阶段 1：只定位当页会话", () => {
+  it("loads only the five latest Bot previews and one lookahead, using the same order as older-turn pagination", () => {
+    const body = buildThreadListPreviewBody({
+      recentFirst: true,
+      threadIds: ["root"],
+      baseFilter: [{ exists: { field: "botId" } }],
+      accessFilter: null,
+      sourceIncludes: threadListPreviewSourceIncludes(["_raw", "traceId", "startedAt"])
+    })
+    expect(body).toMatchObject({
+      aggs: {
+        by_thread: {
+          aggs: {
+            traces: {
+              top_hits: {
+                size: 6,
+                sort: [{ startedAt: "desc" }, { traceId: "desc" }],
+                _source: {
+                  includes: ["traceId", "startedAt", "modelCallCount", "userInputRequestCount"]
+                }
+              }
+            }
+          }
+        }
+      }
+    })
+  })
   it("绝不挂 top_hits —— 这是 6 MiB 超限的直接来源", () => {
     const agg = threadListKeysAgg(300)
     expect(collectKeys(agg, "top_hits")).toEqual([])

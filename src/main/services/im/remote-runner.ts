@@ -22,6 +22,7 @@ import {
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
   resolveHarnessFeatureBindingContext,
+  traceConversationForThread,
   resolveStandardTurnRouting,
   type HarnessAgentContext,
   type RemoteTurnPolicy
@@ -391,6 +392,7 @@ export async function executePreparedRemoteStandardTurn(
     rawMessage,
     requestedModelId: typeof metadata.model === "string" ? metadata.model : undefined,
     options: {
+      conversation: traceConversationForThread(metadata),
       triggerSource: routingTaskSource,
       includeSkillEval: true,
       ...(harnessFeature ? { harnessFeature } : {})

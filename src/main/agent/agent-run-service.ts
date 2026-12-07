@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../../shared/bots/telemetry"
 import type { BotSkillDispatch } from "./bot-skill-dispatch"
 import type { BrowserWindow } from "electron"
 import { AsyncLocalStorage } from "node:async_hooks"
@@ -134,6 +135,8 @@ export interface AgentGoalControlResult {
  * that their lease or security policy belongs to the desktop.
  */
 export interface AgentRunExecutionContext {
+  /** Assigned by the Bot host, never accepted from an invoke payload. */
+  botTrace?: BotTraceAttribution
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
   source: StandardTurnSource

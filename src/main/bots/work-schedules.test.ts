@@ -9,7 +9,7 @@ import { parseSchedule } from "../../shared/bots/validation"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { BotStore } from "./store"
-import { createBotScheduleTools } from "./tools"
+import { createBotCollaborationTools, createBotScheduleTools } from "./tools"
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -80,6 +80,50 @@ const interval: BotScheduleInput = {
   enabled: true
 }
 const DAY = 24 * 60 * 60 * 1000
+
+it.each(["private", "group"])("saves a user-delegated %s routine once and rejects automatic re-delegation", async surface => {
+  const f = fixture({ acquire: (_bot, task) => task.origin.kind === "bot" && task.origin.requestedRoutine
+    ? { release() {}, execute: async () => { throw new Error("a fixed creation request needs no model call") } }
+    : null })
+  const b = f.store.create({ name: "B", instructions: "", color: "#123456", modelRef: null })
+  const userQuote = "请让 B 每十分钟检查报告"
+  const scheduledMessage = "请让 Owner 每十分钟检查报告"
+  const group = surface === "group" ? f.store.saveGroup({ name: "Ops", memberIds: [f.bot.id, b.id] }) : undefined
+  if (group) f.store.sendGroup({ groupId: group.id, requestId: "room", text: userQuote, targetBotIds: [f.bot.id] })
+  else f.host.send({ botId: f.bot.id, requestId: "dm", message: userQuote })
+  const root = f.store.recentTasks().find(t => group ? t.origin.kind === "group" : t.requestId === "dm")!
+  f.store.transition(root.id, "running")
+  const args = { botId: b.id, message: "创建这个安排", requestKey: "save", outputFiles: [],
+    routine: { name: interval.name, message: scheduledMessage, frequency: interval.frequency, intervalMinutes: 10, userQuote } }
+  const delegate = (id: string, target = b.id, quote = userQuote, requestKey = args.requestKey, minutes = 10) => {
+    const tool = createBotCollaborationTools(id, () => f.host, new AbortController().signal, !!group)
+      .find(tool => tool.name === "bot_delegate")!
+    return tool.invoke({ ...args, botId: target, requestKey, routine: { ...args.routine, userQuote: quote, intervalMinutes: minutes } })
+  }
+  expect(JSON.parse(await delegate(root.id, b.id, "转述的指令"))).toMatchObject({ ok: false })
+  const receipt = JSON.parse(await delegate(root.id))
+  expect(receipt).toHaveProperty("taskId")
+  expect(JSON.parse(await delegate(root.id, b.id, userQuote, "retry")).taskId).toBe(receipt.taskId)
+  expect(JSON.parse(await delegate(root.id, b.id, userQuote, "changed", 5))).toMatchObject({ ok: false })
+  await vi.waitFor(() => expect(f.store.getTask(receipt.taskId).state, f.store.getTask(receipt.taskId).error ?? "").toBe("completed"))
+  const [routine] = f.store.schedules()
+  expect(f.store.schedules()).toHaveLength(1)
+  expect(routine).toMatchObject({ ...interval, message: scheduledMessage, botId: b.id, sourceTaskId: receipt.taskId,
+    audienceKey: group ? `group:${group.id}` : "desktop" })
+  f.store.settle(root.id, "completed", null)
+  f.store.fireSchedule(routine, "2030-01-01T00:20:00Z")
+  const [tick] = f.triggers()
+  expect(tick).toMatchObject({ botId: b.id, message: scheduledMessage, origin: { kind: "schedule" } })
+  if (group) expect(tick.threadId).toBe(`group-${group.id}-${b.id}`)
+  f.store.transition(tick.id, "running")
+  expect(JSON.parse(await delegate(tick.id, f.bot.id, scheduledMessage))).toMatchObject({ ok: false, error: expect.stringContaining("用户直接") })
+  const follow = f.store.delegate(tick.id, f.bot.id, userQuote, "ordinary-peer-message")
+  f.store.transition(follow.id, "running")
+  expect(JSON.parse(await delegate(follow.id))).toMatchObject({ ok: false, error: expect.stringContaining("用户直接") })
+  const [scheduleTool] = createBotScheduleTools(f.bot, follow, () => f.host, new AbortController().signal)
+  await expect(scheduleTool.invoke({ action: "save", ...interval })).rejects.toThrow("用户直接交办")
+  expect(f.store.schedules()).toHaveLength(1)
+})
 
 it("pins a recurring skill and its workspace once and reuses both after edits, retries and restart", async () => {
   const f = fixture()

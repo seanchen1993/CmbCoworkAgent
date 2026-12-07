@@ -35,6 +35,7 @@ export function excludesTestProjects(channel: string, args: readonly unknown[]):
     "dashboard:uncommittedDetail": 2,
     "dashboard:nonGitAdoptionReports": 1,
     "dashboard:threadTraces": 1,
+    "dashboard:botTraceRelations": 1,
     "dashboard:exportUserTraces": 0,
     "dashboard:skillDetail": 2,
     "dashboard:exportSkillTraces": 0

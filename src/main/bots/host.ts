@@ -2897,7 +2897,8 @@ export class LocalBotHost {
     target: string,
     message: string,
     key: string,
-    outputFiles: string[] = []
+    outputFiles: string[] = [],
+    routineRequest?: { userQuote: string; schedule: BotScheduleInput }
   ): BotTask {
     this.requireRunning()
     if (
@@ -2905,7 +2906,7 @@ export class LocalBotHost {
       this.store.taskRootCancelled(this.store.getTask(taskId))
     )
       throw new BotError("CONFLICT", "任务已停止，不能继续交办")
-    const task = this.store.delegate(taskId, target, message, key, outputFiles)
+    const task = this.store.delegate(taskId, target, message, key, outputFiles, undefined, undefined, routineRequest)
     this.changed()
     this.steerUserMessage(task)
     this.wake()
@@ -4330,6 +4331,13 @@ export class LocalBotHost {
     return performance.now() >= this.settlementSlice.deadline ? this.settlementSlice.nextTurn : undefined
   }
 
+  private acceptPeerRoutine(task: BotTask, routine: BotScheduleInput) {
+    const saved = this.saveSchedule(task.botId, routine, undefined, task.id, { operationId: "peer:" + task.id })
+    const next = saved.nextRunAt && new Date(saved.nextRunAt).toLocaleString("zh-CN", { timeZone: saved.timezone, hour12: false })
+    return { state: "completed" as const, result: `已创建例行任务「${saved.name}」。${next ? `下次执行：${next}。` : ""}`,
+      explicitGroupMessages: true }
+  }
+
   private async execute(
     task: BotTask,
     lease: BotRunLease,
@@ -4357,16 +4365,20 @@ export class LocalBotHost {
           this.threadContexts.startPrivateHistory(bot, this.runtime.privateChatBoundary(bot))
         }
       }
-      const result = await lease.execute(controller.signal, (waiting) => {
-        if (controller.signal.aborted) return
-        waitingCount = Math.max(0, waitingCount + (waiting ? 1 : -1))
-        this.store.transition(task.id, waitingCount > 0 ? "waiting_user" : "running")
-        this.refreshBoardWait(task)
-        this.changed()
-        if (waitingCount > 0 && botTaskGroupId(task)) this.wake()
-        if (waitingCount === 0 && task.workId && this.active.get(task.id)?.steeringReady)
-          this.onSteeringReady(task.id)
-      })
+      const routine = task.origin.kind === "bot" && task.origin.expectsReply ? task.origin.requestedRoutine : undefined
+      controller.signal.throwIfAborted()
+      const result: Awaited<ReturnType<BotRunLease["execute"]>> = routine
+        ? this.acceptPeerRoutine(task, routine)
+        : await lease.execute(controller.signal, (waiting) => {
+            if (controller.signal.aborted) return
+            waitingCount = Math.max(0, waitingCount + (waiting ? 1 : -1))
+            this.store.transition(task.id, waitingCount > 0 ? "waiting_user" : "running")
+            this.refreshBoardWait(task)
+            this.changed()
+            if (waitingCount > 0 && botTaskGroupId(task)) this.wake()
+            if (waitingCount === 0 && task.workId && this.active.get(task.id)?.steeringReady)
+              this.onSteeringReady(task.id)
+          })
       if (result.state === "deferred") {
         deferredCheckpoint = result.checkpointId
         deferredFiles = result.files

@@ -195,10 +195,15 @@ export function botTaskStateLabel(state: BotTaskState): string {
   }[state]
 }
 
-export type BotTaskOrigin =
+export type BotTaskOrigin = {
+  /** Host-only lineage for telemetry. Never a delivery or authorization grant. */
+  traceChannel?: import("./telemetry").BotTraceAttribution["botChannel"]
+  traceSourceTaskId?: string
+} & (
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
       kind: "user"
+      controlMode?: "takeover"
       replyTo?: Pick<BotMessageReply, "id" | "ordinal" | "role"> & {
         /** Host-validated quote transferred from another thread; never a local jump target. */
         sourceThreadId?: string
@@ -251,6 +256,8 @@ export type BotTaskOrigin =
   | {
       kind: "bot"
       fromBotId: string
+      /** Exact routine authorized at the direct user turn; never inherited by children. */
+      requestedRoutine?: BotScheduleInput
       /** Captured by the host at delivery, never supplied by the receiving model. */
       fromBotName?: string
       rootTaskId: string
@@ -299,6 +306,7 @@ export type BotTaskOrigin =
       kind: "schedule"
       taskWakeup?: BotTaskWakeup & { scheduledAt: string; workId: string }
       scheduleId: string
+      groupId?: string
       sourceTaskId?: string
       /** Snapshot of the skill selected when this occurrence was scheduled. */
       explicitSkill?: import("./skill-selection").BotSkillSelection
@@ -308,6 +316,7 @@ export type BotTaskOrigin =
     }
   | { kind: "discussion"; groupId: string; messageId: string; round: number }
   | { kind: "group"; groupId: string; messageId: string }
+)
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
   return (
@@ -322,6 +331,7 @@ export function botTaskGroupId(task: Pick<BotTask, "origin">): string | undefine
   return task.origin.kind === "group" ||
     task.origin.kind === "discussion" ||
     task.origin.kind === "notification" ||
+    task.origin.kind === "schedule" ||
     task.origin.kind === "bot"
     ? task.origin.groupId
     : undefined

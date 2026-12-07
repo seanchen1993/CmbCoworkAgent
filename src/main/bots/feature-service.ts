@@ -1,4 +1,5 @@
 import type { BotWorkFeatureAttention, BotWorkFeatureSnapshot } from "../../shared/bots/work"
+import { botTraceForTask } from "./trace-attribution"
 import { botImCardRoute } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
@@ -786,6 +787,7 @@ export async function startFeatureTurn(
     handle = await startAgentRun(request, delivery, {
       ...base,
       source: "desktop",
+      botTrace: botTraceForTask(task),
       signal,
       ...(registered ? { allowDeferredUserInputRenderer: true } : {}),
       ...(source && !source.personal

@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import * as chatImages from "../chat-images"
 import { AsyncLocalStorageProviderSingleton } from "@langchain/core/singletons"
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { StreamConverter } from "../agent/stream-converter"
@@ -613,6 +614,7 @@ describe("Bot Runtime integration", () => {
     try {
       await lease.execute(new AbortController().signal, vi.fn())
       const options = fixture.start.mock.calls[0][2]
+      expect(options.botTrace).toMatchObject({ botId: current.botId, botTaskId: current.id })
       expect(options.remotePolicy).toMatchObject({
         sharedTaskContext: true,
         disableMemoryInjection: true
@@ -943,8 +945,16 @@ describe("Bot Runtime integration", () => {
     fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
       expect(context.resumeCheckpointId).toBe("original-checkpoint")
       expect(context.resumeBotChatImageMessageId).toBe(current.requestId)
-      fixture.imagesForRunningTask.mockImplementationOnce(() => { throw new Error("membership revoked") })
-      expect(context.validateBotChatImageAccess).toThrow("membership revoked")
+      const receipt = vi.spyOn(chatImages, "boundChatImageReceipt").mockReturnValueOnce({
+        source: "bot", images: [{ id: "admitted-image", filename: file.filename, slot: 0 }]
+      })
+      try {
+        fixture.imagesForRunningTask.mockImplementationOnce(() => { throw new Error("membership revoked") })
+        expect(context.validateBotChatImageAccess).toThrow("membership revoked")
+        expect(receipt).toHaveBeenCalledWith(current.threadId, current.requestId)
+      } finally {
+        receipt.mockRestore()
+      }
       resumed = true
       return { completion: Promise.resolve() }
     })

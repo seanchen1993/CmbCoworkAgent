@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../../../shared/bots/telemetry"
 /**
  * Agent Trace Collector
  *
@@ -35,6 +36,7 @@ import { v4 as uuid } from "uuid"
 import type {
   AgentTrace,
   TraceContext,
+  TraceConversation,
   TraceExecutionMode,
   TraceHarnessFeatureContext,
   TraceKind,
@@ -435,6 +437,8 @@ function hasToolNodeInput(input: unknown): boolean {
 // ─────────────────────────────────────────────────────────
 
 export interface TraceCollectorOptions extends Partial<TraceObservabilityContext> {
+  conversation?: TraceConversation
+  botTrace?: BotTraceAttribution
   traceId?: string
   triggerSource?: TraceTriggerSource
   harnessFeature?: TraceHarnessFeatureContext
@@ -698,6 +702,8 @@ export class TraceCollector {
   private modelId: string
   private modelName: string | undefined
   private routingTrace: RoutingTrace | undefined
+  private readonly conversation?: TraceConversation
+  private readonly botTrace?: BotTraceAttribution
   private readonly triggerSource: TraceTriggerSource
   private readonly harnessFeature: TraceHarnessFeatureContext | undefined
   private readonly harnessAdapterPromise: ReturnType<typeof getHarnessProjectAdapterSnapshot>
@@ -783,6 +789,11 @@ export class TraceCollector {
     })
     this.userMessage = clampText(userMessage, 64 * 1024)
     this.modelId = clampText(modelId, 1024)
+    const projectId = options.harnessFeature?.projectId ??
+      (options.conversation?.mode === "project" ? options.conversation.projectId : undefined)
+    if (projectId) this.conversation = { mode: "project", projectId: clampText(projectId, 1024) }
+    else if (options.conversation?.mode === "chat") this.conversation = options.conversation
+    this.botTrace = options.botTrace
     this.triggerSource = options.triggerSource ?? "chat"
     this.harnessFeature = options.harnessFeature
       ? {
@@ -891,6 +902,8 @@ export class TraceCollector {
       threadId: this.threadId,
       rootNodeId: this.rootNodeId,
       ...this.observability,
+      ...(this.conversation && { conversation: this.conversation }),
+      ...(this.botTrace && { botTrace: this.botTrace, triggerSource: this.triggerSource }),
       ...(this.harnessFeature ? { harnessFeature: { ...this.harnessFeature } } : {})
     }
   }
@@ -1807,9 +1820,11 @@ export class TraceCollector {
       ...(skillSource.length > 0 ? { skillSource } : {}),
       evolvedSkills: evolvedSkillsWithVersions,
       triggerSource: this.triggerSource,
+      ...this.botTrace,
+      ...(this.conversation && { conversationMode: this.conversation.mode }),
+      ...(this.conversation?.mode === "project" && { harnessProjectId: this.conversation.projectId }),
       ...(this.harnessFeature
         ? {
-            harnessProjectId: this.harnessFeature.projectId,
             harnessFeatureSlug: this.harnessFeature.slug,
             ...(this.harnessFeature.nodeName
               ? { harnessNodeName: this.harnessFeature.nodeName }
