@@ -470,6 +470,7 @@ export function RequirementEntryView({
       })
     return () => {
       cancelled = true
+      setSpaceTreeLoading(false)
       if (spaceTreeAttemptRef.current === requirementSpaceRetryToken) {
         spaceTreeAttemptRef.current = null
       }
@@ -562,6 +563,7 @@ export function RequirementEntryView({
       })
     return () => {
       cancelled = true
+      setRequirementSpaceLoading(false)
     }
   }, [
     currentUserOrgName,
