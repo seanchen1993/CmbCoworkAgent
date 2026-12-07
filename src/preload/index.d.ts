@@ -1158,7 +1158,7 @@ interface CustomAPI {
         createdAt: number
       }
     }>
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean }) => Promise<void>
+    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }) => Promise<boolean | void>
     hasBackgroundShell: (threadId: string) => Promise<boolean>
     onBackgroundShellChanged: (threadId: string, callback: (active: boolean) => void) => () => void
     cancelBackgroundShell: (threadId: string) => Promise<void>
@@ -1215,6 +1215,7 @@ interface CustomAPI {
       threadId: string,
       options?: { cursor?: string | null; limit?: number }
     ) => Promise<{ runs: unknown[]; nextCursor: string | null }>
+    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) => Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>
     getRun: (threadId: string, runId: string) => Promise<unknown | null>
     cancelRun: (threadId: string, runId?: string) => Promise<boolean>
     worktreeAction: (
@@ -1236,8 +1237,9 @@ interface CustomAPI {
     getAgentToolStream: (
       threadId: string,
       runId: string,
-      agentIndex: number
-    ) => Promise<unknown[] | null>
+      agentIndex: number,
+      runStartedAtMs?: number
+    ) => Promise<unknown[] | null | "superseded">
     hydrate: (threadId: string) => Promise<unknown>
     requestPendingNotification: (threadId: string) => Promise<void>
     suppressPendingNotification: (threadId: string, suppressed?: boolean) => Promise<void>
@@ -1323,6 +1325,7 @@ interface CustomAPI {
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     getHistory: (threadId: string) => Promise<unknown[]>
     getLatestCheckpoint: (threadId: string) => Promise<unknown | null>
+    getInterruptedTurnUserIds: (threadId: string) => Promise<string[]>
     getLatestCheckpointRuntimeState: (
       threadId: string,
       options?: { requestScope?: "foreground-hydration" }

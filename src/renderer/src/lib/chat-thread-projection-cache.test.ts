@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest"
 import type { Message } from "@/types"
+import { publishMessageDiscard } from "./message-discard-events"
+import { getWorkerToolUiKey } from "./worker-tool-result-key"
+import { MAX_COMPACT_READING_CHOICES } from "./compact-tool-reading"
 import {
   CHAT_THREAD_PROJECTION_CACHE_LIMIT,
   clearAllChatThreadProjectionRuntimesForTests,
@@ -110,5 +113,72 @@ describe("chat thread projection cache", () => {
     const deleted = getChatThreadProjectionRuntime("deleted-thread")
     clearChatThreadProjectionRuntime("deleted-thread")
     expect(getChatThreadProjectionRuntime("deleted-thread")).not.toBe(deleted)
+  })
+
+  it("retains a reader's choices per thread and invalidates discarded attempts while away", () => {
+    const historyKey = "history:question"
+    const key = getWorkerToolUiKey("historic", "reused", 0)
+    const child = getWorkerToolUiKey("attempt", "reused", 0)
+    const reading = getChatThreadProjectionRuntime("a").getCompactReading()
+    reading.setHistoryOpen(historyKey, true, "historic")
+    reading.setGroupOpen(key, key, true, new Set([child]))
+    const scroll = reading.readGroups().get(key)!.scroll
+    scroll.anchor = { key: child, offset: -12 }
+    reading.setGroupOpen(key, key, false, new Set([child]))
+    expect(reading.readGroups().get(key)?.scroll).toBe(scroll)
+    for (let index = 0; index < CHAT_THREAD_PROJECTION_CACHE_LIMIT; index++) {
+      expect(getChatThreadProjectionRuntime(`other-${index}`).getCompactReading().readGroups().size).toBe(0)
+    }
+    publishMessageDiscard("a", new Set(["attempt"]), 1)
+    const reopened = getChatThreadProjectionRuntime("a").getCompactReading()
+    expect(reopened.readHistories()?.has(historyKey)).toBe(true)
+    expect(reopened.readGroups().get(key)?.openDetails.size).toBe(0)
+    expect(reopened.readGroups().get(key)?.scroll.anchor).toBeUndefined()
+    expect(reopened.readGroups().get(key)?.scroll).not.toBe(scroll)
+    clearChatThreadProjectionRuntime("a")
+    expect(getChatThreadProjectionRuntime("a").getCompactReading().readGroups().size).toBe(0)
+  })
+
+  it("releases cold reading state and its discard listener after the reading window is full", () => {
+    const first = getChatThreadProjectionRuntime("old").getCompactReading()
+    first.setHistoryOpen("history:q", true, "q")
+    for (let index = 0; index < 48; index++) getChatThreadProjectionRuntime(`new-${index}`).getCompactReading()
+    publishMessageDiscard("old", new Set(["q"]), 1)
+    expect(first.readHistories()?.has("history:q")).toBe(true)
+    expect(getChatThreadProjectionRuntime("old").getCompactReading().readHistories()).toBeUndefined()
+  })
+
+  it("restores an expanded reply after projection eviction and forgets revised or discarded blocks", () => {
+    const before = getChatThreadProjectionRuntime("expanded-reply")
+    const text = "long reply\n\n".repeat(7_000)
+    before.getCompactReading().setMarkdownExpanded("reply", 1, text, true)
+    for (let index = 0; index < CHAT_THREAD_PROJECTION_CACHE_LIMIT; index++) {
+      getChatThreadProjectionRuntime(`other-${index}`)
+    }
+
+    const reopened = getChatThreadProjectionRuntime("expanded-reply")
+    expect(reopened).not.toBe(before)
+    const reading = reopened.getCompactReading()
+    expect(reading.isMarkdownExpanded("reply", 1, text)).toBe(true)
+    expect(reading.isMarkdownExpanded("reply", 0, text)).toBe(false)
+    expect(reading.isMarkdownExpanded("reply", 1, text.replace("long", "edit"))).toBe(false)
+
+    reading.setMarkdownExpanded("reply", 1, text, false)
+    expect(reading.isMarkdownExpanded("reply", 1, text)).toBe(false)
+    reading.setMarkdownExpanded("reply", 1, text, true)
+    publishMessageDiscard("expanded-reply", new Set(["reply"]), 1)
+    expect(reading.isMarkdownExpanded("reply", 1, text)).toBe(false)
+  })
+
+  it("bounds retained group and history choices and drops their identities when evicted", () => {
+    const reading = getChatThreadProjectionRuntime("many-choices").getCompactReading()
+    for (let index = 0; index <= MAX_COMPACT_READING_CHOICES; index += 1) {
+      reading.setHistoryOpen(`history:${index}`, true, `message-${index}`)
+      reading.setGroupOpen(`group-${index}`, `item-${index}`, true, new Set())
+    }
+    expect(reading.readHistories()?.size).toBe(MAX_COMPACT_READING_CHOICES)
+    expect(reading.readGroups().size).toBe(MAX_COMPACT_READING_CHOICES)
+    expect(reading.historyKeyFor("message-0")).toBeUndefined()
+    expect(reading.groupKeyFor("item-0")).toBeUndefined()
   })
 })

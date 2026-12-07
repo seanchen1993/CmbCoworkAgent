@@ -64,6 +64,7 @@ import {
   type CoordinatorWorkerView
 } from "@/lib/thread-context"
 import { getFileType } from "@/lib/file-types"
+import { copyFilePreviewContent } from "@/lib/copy-file-preview-content"
 import { getToolLabel } from "@/lib/tool-labels"
 import { orderSubagentsForDisplay } from "@/lib/subagent-state"
 import {
@@ -91,9 +92,13 @@ import {
   beginOpenResourcePreviewIntent,
   emitOpenResourcePreview,
   isCurrentOpenResourcePreviewIntent,
-  type OpenResourcePreviewDetail
+  type OpenResourcePreviewDetail,
+  type OpenResourcePreviewRequest
 } from "@/lib/resource-preview-events"
-import { TurnFilePreview, turnFilePreviewSessions } from "./TurnFilePreview"
+import { renderCompactPreviewFileIcon } from "./TurnPreviewTabOverview"
+import { TurnFilePreview, turnFilePreviewSessions, type TurnPreviewRequest } from "./TurnFilePreview"
+import { getThreadPreview, updateThreadPreview } from "./thread-preview-memory"
+import type { FileViewerReadingPosition } from "@/components/tabs/FileViewer"
 import { LazyFileViewer as FileViewer } from "@/components/tabs/lazy-file-viewer"
 import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import type { ResourcePanelInlinePreview } from "@/lib/resource-panel-overlay-events"
@@ -364,7 +369,11 @@ function ResizeHandle({ onDrag }: ResizeHandleProps): React.JSX.Element {
 interface RightPanelProps {
   threadId?: string | null
   moduleMode: RightModule
+  sideFileReading?: OrdinaryPreviewSession["reading"]
+  onOpenSideFile?: (request: OpenResourcePreviewRequest) => void
   previewOnly?: boolean
+  restoreThreadPreview?: boolean
+  compactSessionDiff?: boolean
   browserInitialUrl?: string | null
   inlinePreview?: ResourcePanelInlinePreview | null
   showSystemConstraints?: boolean
@@ -388,6 +397,15 @@ interface PreviewExternalAuthorization {
   toolCallId?: string
   botDeliverySource?: BotDeliveredFileSource
   markdownBasePath?: string
+}
+
+export interface OrdinaryPreviewSession {
+  threadId: string
+  workspacePath: string | null
+  path: string
+  pathKind: WorkspaceFilePreviewWorkspacePathKind
+  authorizationSource: Omit<PreviewExternalAuthorization, "grant" | "expiresAt"> | null
+  reading: { mode: "preview" | "source"; position?: FileViewerReadingPosition }
 }
 
 type SuccessfulToolFilePreviewGrant = Extract<
@@ -555,6 +573,10 @@ export function RightPanel({
   threadId,
   moduleMode,
   previewOnly = false,
+  restoreThreadPreview = false,
+  compactSessionDiff = false,
+  sideFileReading,
+  onOpenSideFile,
   browserInitialUrl = null,
   inlinePreview = null,
   showSystemConstraints = false,
@@ -617,7 +639,6 @@ export function RightPanel({
   const coordinatorWorkers =
     useThreadStateSelector(currentThreadId, (state) => state.coordinatorWorkers) ?? []
   const workspacePath = useThreadStateSelector(currentThreadId, (state) => state.workspacePath)
-  const previewOwner = useThreadActions(currentThreadId)
   const workPanelVisible = moduleMode === "work"
   const workPanelKey = useMemo(() => JSON.stringify([currentThreadId, workspacePath]), [currentThreadId, workspacePath])
   const [retainedWorkPanelKey, setRetainedWorkPanelKey] = useState<string | null>(null)
@@ -645,9 +666,13 @@ export function RightPanel({
   const containerRef = useRef<HTMLDivElement>(null)
   const workspacePanelRef = useRef<HTMLDivElement>(null)
 
-  const [previewPath, setPreviewPath] = useState<string | null>(null)
-  const [previewWorkspacePathKind, setPreviewWorkspacePathKind] =
-    useState<WorkspaceFilePreviewWorkspacePathKind>("relative")
+  const [openFile, setOpenFile] = useState<{
+    path: string
+    pathKind: WorkspaceFilePreviewWorkspacePathKind
+    reading?: OrdinaryPreviewSession["reading"]
+  } | null>(null)
+  const previewPath = openFile?.path ?? null
+  const previewWorkspacePathKind = openFile?.pathKind ?? "relative"
   const previewThreadIdRef = useRef<string | null>(null)
   const latestPreviewIntentIdRef = useRef(0)
   const [previewExternalAuthorization, setPreviewExternalAuthorization] =
@@ -665,9 +690,11 @@ export function RightPanel({
     },
     []
   )
-  const resolveCurrentExternalPreviewGrant = useCallback(async (): Promise<string> => {
+  const resolveCurrentExternalPreviewGrant = useCallback(async (expected: PreviewExternalAuthorization): Promise<string> => {
     const current = previewExternalAuthorizationRef.current
-    if (!current) throw new Error("当前外部文件预览没有可信来源授权")
+    if (!current || previewExternalAuthorizationIdentity(current) !== previewExternalAuthorizationIdentity(expected)) {
+      throw new Error("当前外部文件预览没有可信来源授权")
+    }
     const renewable = toHarnessArtifactPreviewAuthorization(current)
     const botDeliverySource = current.botDeliverySource
     const receiptGrantFresh = current.toolCallId || botDeliverySource
@@ -710,14 +737,14 @@ export function RightPanel({
           const latest = previewExternalAuthorizationRef.current
           if (
             !latest ||
+            previewExternalGrantRefreshPromiseRef.current?.marker !== marker ||
             (botDeliverySource ? latest !== current : previewExternalAuthorizationIdentity(latest) !== identity)
           ) {
             throw new Error("文件预览已切换，已忽略过期授权续签")
           }
           if (
             current.toolCallId &&
-            normalizeWorkspaceFileKey(refreshed.filePath) !==
-              normalizeWorkspaceFileKey(latest.filePath)
+            !isSameGitWorkspacePath(refreshed.filePath, latest.filePath)
           ) {
             throw new Error("工具文件预览来源已变化，已拒绝复用授权")
           }
@@ -743,17 +770,73 @@ export function RightPanel({
     return (await pending.promise).grant
   }, [replacePreviewExternalAuthorization])
   const [turnPreview, setTurnPreview] = useState<{
-    request: OpenResourcePreviewDetail; workspace: string | null
+    request: TurnPreviewRequest; workspace: string | null
   } | null>(null)
-  const showOrdinaryPreview = useCallback(() => {
-    const saved = previewOwner && turnFilePreviewSessions.get(previewOwner)
-    if (saved) saved.dormant = true
+  const controlledSideFile = Boolean(onOpenSideFile)
+  const previewOwner = useThreadActions(restoreThreadPreview || controlledSideFile ? null : currentThreadId)
+  const readTurnPreview = useCallback(() => {
+    if (restoreThreadPreview && !controlledSideFile) return getThreadPreview(currentThreadId)?.turn
+    return previewOwner ? turnFilePreviewSessions.get(previewOwner) : undefined
+  }, [controlledSideFile, currentThreadId, previewOwner, restoreThreadPreview])
+  const rememberOrdinaryPreview = useCallback((
+    threadId: string, path: string, pathKind: WorkspaceFilePreviewWorkspacePathKind,
+    authorization: PreviewExternalAuthorization | null, currentReading?: OrdinaryPreviewSession["reading"]
+  ) => {
+    const saved = getThreadPreview(threadId)
+    const previous = saved?.ordinary
+    const authorizationSource = authorization &&
+      (authorization.toolCallId || authorization.botDeliverySource ||
+        (authorization.projectId && authorization.slug))
+      ? {
+          threadId: authorization.threadId,
+          filePath: authorization.filePath,
+          toolCallId: authorization.toolCallId,
+          projectId: authorization.projectId,
+          slug: authorization.slug,
+          botDeliverySource: authorization.botDeliverySource,
+          markdownBasePath: authorization.markdownBasePath
+        }
+      : null
+    const reading = currentReading ?? (previous?.workspacePath === workspacePath && previous.path === path && previous.pathKind === pathKind
+      ? previous.reading : { mode: "preview" as const, position: { scroll: { top: 0, left: 0 } } })
+    const ordinary = !authorization || authorizationSource
+      ? { threadId, workspacePath, path, pathKind, authorizationSource, reading } : undefined
+    updateThreadPreview(threadId, {
+      turn: saved?.turn ? { ...saved.turn, dormant: true } : undefined,
+      ordinary
+    })
+    return ordinary?.reading
+  }, [workspacePath])
+  const showOrdinaryPreview = useCallback((
+    threadId: string,
+    path: string,
+    pathKind: WorkspaceFilePreviewWorkspacePathKind,
+    authorization: PreviewExternalAuthorization | null,
+    remember = true
+  ) => {
+    let reading: OrdinaryPreviewSession["reading"] | undefined
+    if (previewOwner) {
+      const saved = turnFilePreviewSessions.get(previewOwner)
+      if (saved) saved.dormant = true
+    } else if (remember && restoreThreadPreview && !controlledSideFile) {
+      reading = rememberOrdinaryPreview(threadId, path, pathKind, authorization)
+    }
     setTurnPreview(null)
-  }, [previewOwner])
+    previewThreadIdRef.current = threadId
+    setOpenFile(previous => !reading && (restoreThreadPreview || controlledSideFile) &&
+      previous?.path === path && previous.pathKind === pathKind ? previous : ({
+      path, pathKind, reading: reading ?? {
+        mode: previous?.reading?.mode ?? "preview",
+        position: { scroll: { top: 0, left: 0 } }
+      }
+    }))
+    previewExternalGrantRefreshPromiseRef.current = null
+    replacePreviewExternalAuthorization(authorization)
+  }, [controlledSideFile, previewOwner, replacePreviewExternalAuthorization, restoreThreadPreview, rememberOrdinaryPreview])
   const [previewReloadToken, setPreviewReloadToken] = useState(0)
   const reloadPreview = useCallback(() => setPreviewReloadToken((v) => v + 1), [])
   const refreshReviewedFile = useCallback((files: string[], lastFile: string) => {
-    const saved = previewOwner && turnFilePreviewSessions.get(previewOwner)
+    const saved = readTurnPreview()
     const current = saved?.state.tabs[saved.state.active]
     const root = workspacePathRef.current
     if (!root || saved?.dormant || !current?.absolutePath || current.patch) return
@@ -764,14 +847,32 @@ export function RightPanel({
       return resolved.inWorkspace && isSameGitWorkspacePath(resolved.fullPath, selectedPath)
     }
     if (matches(lastFile) || files.some(matches)) reloadPreview()
-  }, [previewOwner, reloadPreview])
-  const lastThreadIdRef = useRef<string | null>(null)
+  }, [readTurnPreview, reloadPreview])
+  const lastPreviewScopeRef = useRef<{
+    threadId: string | null; workspacePath: string | null; compact: boolean; module: RightModule
+  } | null>(null)
+  useLayoutEffect(() => () => {
+    lastPreviewScopeRef.current = null
+    previewExternalAuthorizationRef.current = null
+    previewExternalGrantRefreshPromiseRef.current = null
+  }, [])
+  const remembered = restoreThreadPreview && !controlledSideFile
+    ? getThreadPreview(currentThreadId)
+    : undefined
+  const rememberedOrdinaryPreview = remembered?.ordinary
+  const ordinaryPreviewForThread = rememberedOrdinaryPreview?.threadId === currentThreadId &&
+    rememberedOrdinaryPreview.workspacePath === workspacePath ? rememberedOrdinaryPreview : null
   // A thread switch renders before its cleanup effect runs. Gate the preview
   // synchronously so the new thread never receives the previous thread's path
   // or external capability during that transition frame.
+  // The main process can serve a relative file before its workspace reaches the renderer.
+  const workspaceHydrated = lastPreviewScopeRef.current?.workspacePath === null && workspacePath != null
   const previewPathForCurrentThread =
-    currentThreadId && previewThreadIdRef.current === currentThreadId ? previewPath : null
-  const rememberedPreview = previewOwner && turnFilePreviewSessions.get(previewOwner)
+    currentThreadId && previewThreadIdRef.current === currentThreadId &&
+    (lastPreviewScopeRef.current?.workspacePath === workspacePath || workspaceHydrated) ? previewPath : null
+  const selectedSideFileReading = previewPathForCurrentThread &&
+    resourcePreviewRequest?.filePath === previewPathForCurrentThread ? sideFileReading : undefined
+  const rememberedPreview = readTurnPreview()
   const turnPreviewForThread = turnPreview && turnPreview.request.threadId === currentThreadId &&
     turnPreview.workspace === (workspacePath ?? null) ? turnPreview.request
     : !previewPathForCurrentThread && rememberedPreview && !rememberedPreview.dormant &&
@@ -783,6 +884,12 @@ export function RightPanel({
     previewExternalAuthorization.filePath === previewPathForCurrentThread
       ? previewExternalAuthorization
       : null
+  const resolveExternalPreviewGrant = useCallback(() => {
+    if (!previewExternalAuthorizationForCurrentThread) {
+      return Promise.reject(new Error("当前外部文件预览没有可信来源授权"))
+    }
+    return resolveCurrentExternalPreviewGrant(previewExternalAuthorizationForCurrentThread)
+  }, [previewExternalAuthorizationForCurrentThread, resolveCurrentExternalPreviewGrant])
   const [tasksOpen, setTasksOpen] = useState(false)
   const [filesOpen, setFilesOpen] = useState(false)
   const [pluginRunArtifactsOpen, setPluginRunArtifactsOpen] = useState(false)
@@ -1433,24 +1540,22 @@ export function RightPanel({
       }
       latestPreviewIntentIdRef.current = intentId
       // A background result should preserve the explicit file tabs that the user left open.
-      const saved = previewOwner && turnFilePreviewSessions.get(previewOwner)
+      const saved = restoreThreadPreview ? getThreadPreview(currentThreadId) : undefined
+      const savedTurn = readTurnPreview()
       if ((moduleModeRef.current === "git" || moduleModeRef.current === "browser") &&
-          saved && !saved.dormant && saved.workspacePath === workspacePathRef.current) return
+          ((saved?.ordinary && saved.ordinary.workspacePath === workspacePath) ||
+            (savedTurn && savedTurn.workspacePath === workspacePath && !savedTurn.dormant))) return
       const shouldUseExternalAuthorization = Boolean(
         authorization &&
         !resolveResourcePreviewPaths(
           path,
-          workspacePathRef.current ?? null,
+          workspacePath,
           window.electron.process.platform,
           workspacePathKind
         ).inWorkspace
       )
-      previewThreadIdRef.current = currentThreadId
-      showOrdinaryPreview()
-      setPreviewPath(path)
-      setPreviewWorkspacePathKind(workspacePathKind)
-      previewExternalGrantRefreshPromiseRef.current = null
-      replacePreviewExternalAuthorization(
+      showOrdinaryPreview(
+        currentThreadId, path, workspacePathKind,
         authorization && shouldUseExternalAuthorization
           ? {
               threadId: currentThreadId,
@@ -1459,7 +1564,8 @@ export function RightPanel({
               expiresAt: authorization.expiresAt,
               toolCallId: authorization.toolCallId
             }
-          : null
+          : null,
+        switchToPreview
       )
       setPreviewReloadToken((version) => version + 1)
       if (!switchToPreview) return
@@ -1469,25 +1575,41 @@ export function RightPanel({
     [
       currentThreadId,
       onRequestPreviewMode,
-      previewOwner,
+      readTurnPreview,
+      restoreThreadPreview,
       showOrdinaryPreview,
-      replacePreviewExternalAuthorization
+      workspacePath
     ]
   )
 
-  useEffect(() => {
-    if (lastThreadIdRef.current !== currentThreadId) {
-      const previousThreadId = lastThreadIdRef.current
-      if (previousThreadId) beginOpenResourcePreviewIntent(previousThreadId)
-      lastThreadIdRef.current = currentThreadId
-      previewThreadIdRef.current = null
-      setTurnPreview(null)
-      setPreviewPath(null)
-      setPreviewWorkspacePathKind("relative")
-      previewExternalGrantRefreshPromiseRef.current = null
-      replacePreviewExternalAuthorization(null)
+  useLayoutEffect(() => {
+    const previous = lastPreviewScopeRef.current
+    const sameScope = previous?.threadId === currentThreadId && (previous.workspacePath === workspacePath || workspaceHydrated)
+    lastPreviewScopeRef.current = { threadId: currentThreadId, workspacePath, compact: restoreThreadPreview, module: moduleMode }
+    if (sameScope) {
+      // Classic previews keep the selected file, but closing the viewer ends its reading session.
+      if (!restoreThreadPreview && previous.module === "preview" && moduleMode !== "preview" && openFile?.reading) {
+        setOpenFile({ ...openFile, reading: { mode: "preview", position: { scroll: { top: 0, left: 0 } } } })
+      }
+      if (currentThreadId && restoreThreadPreview && (!previous.compact || workspaceHydrated) && !controlledSideFile) {
+        if (openFile && previewThreadIdRef.current === currentThreadId) {
+          rememberOrdinaryPreview(currentThreadId, openFile.path, openFile.pathKind,
+            previewExternalAuthorizationRef.current, openFile.reading)
+        } else if (ordinaryPreviewForThread) {
+          updateThreadPreview(currentThreadId, { ordinary: undefined })
+        }
+      }
+      return
     }
-  }, [currentThreadId, replacePreviewExternalAuthorization])
+    if (previous?.threadId) beginOpenResourcePreviewIntent(previous.threadId)
+    previewThreadIdRef.current = ordinaryPreviewForThread?.threadId ?? null
+    setTurnPreview(null)
+    setOpenFile(ordinaryPreviewForThread)
+    previewExternalGrantRefreshPromiseRef.current = null
+    const source = ordinaryPreviewForThread?.authorizationSource
+    // Returning to a file reauthorizes trusted external sources when read.
+    replacePreviewExternalAuthorization(source ? { ...source, grant: "", expiresAt: 0 } : null)
+  }, [controlledSideFile, currentThreadId, moduleMode, openFile, ordinaryPreviewForThread, rememberOrdinaryPreview, replacePreviewExternalAuthorization, restoreThreadPreview, workspaceHydrated, workspacePath])
 
   useEffect(() => {
     if (moduleMode !== "btw" && currentThreadId && !activeResourcePreviewRequest) {
@@ -1512,22 +1634,28 @@ export function RightPanel({
       markdownBasePath,
       intentId
     } = request
-    if (!isCurrentOpenResourcePreviewIntent(threadId, intentId, latestPreviewIntentIdRef.current)) {
+    // A selected side tab already accepted its request. Reuse it when the workspace loads.
+    if (!controlledSideFile &&
+        !isCurrentOpenResourcePreviewIntent(threadId, intentId, latestPreviewIntentIdRef.current)) {
       handleResourcePreviewRequestHandled()
       return
     }
     latestPreviewIntentIdRef.current = intentId
     if (request.turnFile || request.turnFileSource) {
+      if (restoreThreadPreview && !controlledSideFile) updateThreadPreview(threadId, { ordinary: undefined })
       previewThreadIdRef.current = null
       previewExternalGrantRefreshPromiseRef.current = null
       replacePreviewExternalAuthorization(null)
-      setPreviewPath(null)
-      setTurnPreview({ request, workspace: workspacePath ?? null })
+      setOpenFile(null)
+      setTurnPreview({
+        request: { threadId, filePath, workspacePathKind, intentId,
+          turnFile: request.turnFile, turnFileSource: request.turnFileSource },
+        workspace: workspacePath ?? null
+      })
       if (moduleModeRef.current !== "preview") onRequestPreviewMode?.()
       handleResourcePreviewRequestHandled()
       return
     }
-    showOrdinaryPreview()
     const deliverySource = botDeliverySource?.threadId === threadId ? botDeliverySource : undefined
     const shouldUseExternalAuthorization = Boolean(
       externalPreviewGrant &&
@@ -1538,11 +1666,8 @@ export function RightPanel({
           workspacePathKind
         ).inWorkspace)
     )
-    previewThreadIdRef.current = threadId
-    setPreviewPath(filePath)
-    setPreviewWorkspacePathKind(workspacePathKind)
-    previewExternalGrantRefreshPromiseRef.current = null
-    replacePreviewExternalAuthorization(
+    showOrdinaryPreview(
+      threadId, filePath, workspacePathKind,
       externalPreviewGrant && shouldUseExternalAuthorization
         ? {
             threadId,
@@ -1561,8 +1686,10 @@ export function RightPanel({
     handleResourcePreviewRequestHandled()
   }, [
     currentThreadId,
+    controlledSideFile,
     onRequestPreviewMode,
     activeResourcePreviewRequest,
+    restoreThreadPreview,
     showOrdinaryPreview,
     handleResourcePreviewRequestHandled,
     replacePreviewExternalAuthorization,
@@ -2211,17 +2338,27 @@ export function RightPanel({
               <TurnFilePreview
                 key={JSON.stringify([currentThreadId, workspacePath])}
                 request={turnPreviewForThread}
-                owner={previewOwner}
                 reloadToken={previewReloadToken}
                 onReload={reloadPreview}
                 workspacePath={workspacePath ?? null}
+                restoreThreadPreview={restoreThreadPreview}
+                compact={restoreThreadPreview || controlledSideFile}
+                compactSessionDiff={compactSessionDiff}
+                owner={previewOwner}
+                onOpenSideFile={onOpenSideFile}
+                sideFileReading={sideFileReading}
                 renderNavigation={(activePath, select, tree) => (
-                  <FilesContent
-                    key={turnPreviewForThread.threadId}
-                    threadId={turnPreviewForThread.threadId}
-                    visible
-                    preview={{ activePath, onSelect: select, tree }}
-                  />
+                  <Suspense fallback={<LazySectionFallback label="加载文件目录..." />}>
+                    <FilesContent
+                      key={turnPreviewForThread.threadId}
+                      threadId={turnPreviewForThread.threadId}
+                      visible
+                      preview={{
+                        activePath, onSelect: select, tree,
+                        renderFileIcon: restoreThreadPreview || controlledSideFile ? renderCompactPreviewFileIcon : undefined
+                      }}
+                    />
+                  </Suspense>
                 )}
                 onFullscreenChange={onPreviewFullscreenChange}
                 onHide={onRequestWorkMode}
@@ -2241,11 +2378,21 @@ export function RightPanel({
                 markdownBasePath={previewExternalAuthorizationForCurrentThread?.markdownBasePath}
                 resolveExternalPreviewGrant={
                   previewExternalAuthorizationForCurrentThread
-                    ? resolveCurrentExternalPreviewGrant
+                    ? resolveExternalPreviewGrant
                     : undefined
                 }
+                reading={selectedSideFileReading ?? openFile?.reading}
+                restoreReadingPositionOnLoad={restoreThreadPreview || controlledSideFile}
+                nativeWorkspacePaths={Boolean(selectedSideFileReading?.position)}
                 reloadToken={previewReloadToken}
-                onReload={reloadPreview}
+                onReload={() => {
+                  if (!restoreThreadPreview && !controlledSideFile) {
+                    setOpenFile(file => file?.reading ? {
+                      ...file, reading: { mode: file.reading.mode, position: { scroll: { top: 0, left: 0 } } }
+                    } : file)
+                  }
+                  reloadPreview()
+                }}
                 onFullscreenChange={onPreviewFullscreenChange}
                 onHidePreview={previewOnly ? undefined : onRequestWorkMode}
               />
@@ -2770,6 +2917,7 @@ let previewStatusPending = false
 const waitingPreviewTrees = new Set<() => void>()
 
 type FileTreePreviewNavigation = {
+  renderFileIcon?: (path: string) => React.JSX.Element
   activePath?: string | null
   onSelect: (relativePath: string) => void
   tree: { query: string }
@@ -2785,7 +2933,7 @@ function previewTreeRelativePath(filePath: string): string | undefined {
   return relative
 }
 
-function FilesContent({
+export function FilesContent({
   threadId,
   visible,
   preview
@@ -3079,6 +3227,7 @@ function FilesContent({
   )
 }
 
+const defaultPreviewFileIcon = (path: string) => <FileIcon name={path} isDir={false} />
 const previewFileTreeRow = "flex h-7 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md border border-transparent pr-1.5 text-left text-sm hover:bg-background-interactive focus-visible:outline-ring"
 const selectedPreviewFileTreeRow = "border-ring/70 bg-background-interactive text-foreground"
 
@@ -3585,7 +3734,7 @@ function PreviewTreeContents({
                       onClick={() => preview.onSelect(path)}
                       className={cn(previewFileTreeRow, "pl-1.5", path === activePath && selectedPreviewFileTreeRow)}
                     >
-                      <FileIcon name={path} isDir={false} />
+                      {(preview.renderFileIcon ?? defaultPreviewFileIcon)(path)}
                       <span className={cn("min-w-0 flex-1 truncate", fileTreeStatusColor(status))}>{path}</span>
                       <FileTreeStatusMark status={status} />
                     </button>
@@ -3824,10 +3973,14 @@ export function ResourcePreview({
   botDeliveryMarkdown,
   markdownBasePath,
   resolveExternalPreviewGrant,
+  reading,
+  restoreReadingPositionOnLoad,
+  nativeWorkspacePaths,
   reloadToken,
   onReload,
   onFullscreenChange,
-  onHidePreview
+  onHidePreview,
+  hidePreviewLabel = "隐藏预览并切换到工作目录"
 }: {
   filePath: string
   workspacePathKind: WorkspaceFilePreviewWorkspacePathKind
@@ -3837,14 +3990,24 @@ export function ResourcePreview({
   botDeliveryMarkdown?: BotDeliveredFileSource
   markdownBasePath?: string
   resolveExternalPreviewGrant?: () => Promise<string>
+  reading?: OrdinaryPreviewSession["reading"]
+  restoreReadingPositionOnLoad?: boolean
+  nativeWorkspacePaths?: boolean
   reloadToken: number
   onReload?: () => void
   onFullscreenChange?: (isFullscreen: boolean) => void
   onHidePreview?: () => void
+  hidePreviewLabel?: string
 }): React.JSX.Element {
-  const fileName = filePath.split(/[\\/]/).pop() || filePath
+  const fileName = filePath.split(nativeWorkspacePaths && window.electron.process.platform !== "win32" ? "/" : /[\\/]/).pop() || filePath
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [previewMode, setPreviewMode] = useState<"preview" | "source">("preview")
+  if (isFullscreen && !onFullscreenChange) setIsFullscreen(false)
+  const [previewMode, setPreviewMode] = useState(reading?.mode ?? "preview")
+  if (reading && reading.mode !== previewMode) setPreviewMode(reading.mode)
+  const changePreviewMode = (mode: "preview" | "source"): void => {
+    if (reading) reading.mode = mode
+    setPreviewMode(mode)
+  }
   const [copySuccess, setCopySuccess] = useState(false)
   const [savingDelivery, setSavingDelivery] = useState(false)
   const deliverySavePending = useRef(false)
@@ -3876,7 +4039,7 @@ export function ResourcePreview({
   )
   const canRevealInFolder = !botDeliveryMarkdown && (resolved.inWorkspace || hasExternalPreviewAuthorization)
   const isCopyableText = previewFileType.type === "code" || previewFileType.type === "text"
-  const canCopyContent = isCopyableText && (resolved.inWorkspace || Boolean(externalPreviewGrant))
+  const canCopyContent = isCopyableText && (resolved.inWorkspace || hasExternalPreviewAuthorization)
   const copyUnavailableReason = isCopyableText
     ? "外部文件未获得可信来源授权"
     : "当前文件类型不支持复制"
@@ -3951,49 +4114,17 @@ export function ResourcePreview({
     }
 
     try {
-      const requestToken =
-        globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      const lane = `right-panel-copy:${threadId}`
       const source = resolved.inWorkspace && !usesExternalPreviewAuthorization
-        ? { threadId, filePath: resolved.workspaceFilePath }
+        ? nativeWorkspacePaths
+          ? { threadId, filePath: previewFileSource.filePath, workspacePathKind: previewFileSource.workspacePathKind }
+          : { threadId, filePath: resolved.workspaceFilePath }
         : {
             externalGrant: resolveExternalPreviewGrant
               ? await resolveExternalPreviewGrant()
               : externalPreviewGrant!,
             filePath: previewFileSource.externalFullPath ?? resolved.fullPath
           }
-      const chunks: string[] = []
-      let totalBytes = 0
-      let offset = 0
-      let pageCount = 0
-      let complete = false
-      try {
-        while (pageCount < 64) {
-          const page = await window.api.workspace.readFilePreview({
-            source,
-            offset,
-            lane,
-            requestToken
-          })
-          if (!page.success) throw new Error(page.error || "复制失败，请重试")
-          pageCount += 1
-          totalBytes += page.contentBytes
-          if (totalBytes > 1024 * 1024) {
-            throw new Error("文件超过 1MiB，无法一次复制全部内容")
-          }
-          chunks.push(page.content)
-          if (!page.hasMore || page.nextOffset === null) {
-            complete = true
-            break
-          }
-          if (page.nextOffset <= offset) throw new Error("文件分页游标未推进")
-          offset = page.nextOffset
-        }
-        if (!complete) throw new Error("文件行数过多，超过复制分页上限")
-        await navigator.clipboard.writeText(chunks.join(""))
-      } finally {
-        void window.api.workspace.cancelFilePreview({ lanePrefix: lane, requestToken })
-      }
+      await copyFilePreviewContent(threadId, source)
       setCopySuccess(true)
       setTimeout(() => setCopySuccess(false), 2000)
       toast.success("文件内容已复制")
@@ -4004,7 +4135,8 @@ export function ResourcePreview({
   }, [
     canCopyContent,
     externalPreviewGrant,
-    previewFileSource.externalFullPath,
+    nativeWorkspacePaths,
+    previewFileSource,
     resolveExternalPreviewGrant,
     resolved,
     threadId,
@@ -4051,7 +4183,7 @@ export function ResourcePreview({
             <div className="inline-flex items-center rounded-md border border-border bg-background text-[11px]">
               <button
                 type="button"
-                onClick={() => setPreviewMode("preview")}
+                onClick={() => changePreviewMode("preview")}
                 aria-pressed={previewMode === "preview"}
                 className={cn(
                   "px-2 py-0.5 transition-colors",
@@ -4064,7 +4196,7 @@ export function ResourcePreview({
               </button>
               <button
                 type="button"
-                onClick={() => setPreviewMode("source")}
+                onClick={() => changePreviewMode("source")}
                 aria-pressed={previewMode === "source"}
                 className={cn(
                   "border-l border-border px-2 py-0.5 transition-colors",
@@ -4112,14 +4244,14 @@ export function ResourcePreview({
               )}
             </button>
           ) : null}
-          <button
+          {(onHidePreview || onFullscreenChange) && <button
             onClick={handleHidePreview}
             className="inline-flex items-center justify-center rounded-md px-1.5 py-1 text-[11px] text-muted-foreground hover:text-foreground hover:bg-background-interactive transition-colors"
-            title="隐藏预览并切换到工作目录"
-            aria-label="隐藏预览并切换到工作目录"
+            title={hidePreviewLabel}
+            aria-label={hidePreviewLabel}
           >
             <EyeOff className="size-3.5" />
-          </button>
+          </button>}
           {botDeliveryMarkdown ? <button
             data-testid="resource-preview-save-delivery"
             onClick={() => void saveDelivery()}
@@ -4148,6 +4280,7 @@ export function ResourcePreview({
       >
         <Suspense fallback={<LazySectionFallback label="加载文件预览..." />}>
           <FileViewer
+            key={JSON.stringify([threadId, workspacePath, filePath])}
             threadId={threadId}
             filePath={previewFileSource.filePath}
             externalFullPath={previewFileSource.externalFullPath}
@@ -4159,6 +4292,9 @@ export function ResourcePreview({
             reloadToken={reloadToken}
             workspacePath={workspacePath}
             previewMode={filePreviewMode}
+            readingPosition={reading?.position}
+            restoreReadingPositionOnLoad={restoreReadingPositionOnLoad}
+            nativeWorkspacePaths={nativeWorkspacePaths}
           />
         </Suspense>
       </div>
@@ -4274,7 +4410,7 @@ export const FileTree = memo(function FileTree({
         selectedPath={selectedPath}
         onFileSelect={onFileSelect}
         workspacePath={workspacePath}
-        preview={Boolean(preview)}
+        renderPreviewFileIcon={preview && (preview.renderFileIcon ?? defaultPreviewFileIcon)}
         activePath={activePath}
         activeTreePath={activeTreePath}
         statuses={statuses}
@@ -4294,7 +4430,7 @@ function FileTreeNodeList({
   selectedPath,
   onFileSelect,
   workspacePath,
-  preview,
+  renderPreviewFileIcon,
   activePath,
   activeTreePath,
   statuses
@@ -4307,11 +4443,12 @@ function FileTreeNodeList({
   selectedPath?: string | null
   onFileSelect?: (path: string) => void
   workspacePath: string
-  preview: boolean
+  renderPreviewFileIcon?: FileTreePreviewNavigation["renderFileIcon"]
   activePath?: string
   activeTreePath?: string
   statuses?: Record<string, string>
 }): React.JSX.Element {
+  const preview = Boolean(renderPreviewFileIcon)
   const activeChildPath = activeTreePath?.split("/").slice(0, depth + 2).join("/")
   const nodesPageKey = `${nodes.length}:${nodes[0]?.path ?? ""}:${nodes.at(-1)?.path ?? ""}:${activeChildPath ?? ""}`
   const activeChildIndex = useMemo(() => activeChildPath
@@ -4349,7 +4486,7 @@ function FileTreeNodeList({
           selectedPath={selectedPath}
           onFileSelect={onFileSelect}
           workspacePath={workspacePath}
-          preview={preview}
+          renderPreviewFileIcon={renderPreviewFileIcon}
           activePath={node.path === activeChildPath ? activePath : undefined}
           activeTreePath={node.path === activeChildPath ? activeTreePath : undefined}
           statuses={statuses}
@@ -4395,7 +4532,7 @@ const FileTreeNode = memo(
     selectedPath,
     onFileSelect,
     workspacePath,
-    preview,
+    renderPreviewFileIcon,
     activePath,
     activeTreePath,
     statuses
@@ -4409,7 +4546,7 @@ const FileTreeNode = memo(
     selectedPath?: string | null
     onFileSelect?: (path: string) => void
     workspacePath: string
-    preview: boolean
+    renderPreviewFileIcon?: FileTreePreviewNavigation["renderFileIcon"]
     activePath?: string
     activeTreePath?: string
     statuses?: Record<string, string>
@@ -4433,7 +4570,9 @@ const FileTreeNode = memo(
     )
     const isExpanded = expanded.has(node.path)
     const hasChildren = node.children.length > 0
-    const paddingLeft = preview ? 5 + depth * 12 : 8 + depth * 16
+    const preview = Boolean(renderPreviewFileIcon)
+    const compactTree = preview && renderPreviewFileIcon !== defaultPreviewFileIcon
+    const paddingLeft = preview ? (compactTree ? 8 : 5) + depth * 12 : 8 + depth * 16
     const selectionPath = preview ? node.file?.path ?? node.path : node.path
     const previewPath = preview && !node.is_dir ? previewTreeRelativePath(selectionPath) : undefined
     const status = previewPath ? previewStatusAt(statuses, previewPath) : undefined
@@ -4473,8 +4612,11 @@ const FileTreeNode = memo(
             isCurrent && selectedPreviewFileTreeRow,
             !preview && selectedPath === node.path && "bg-background-interactive text-foreground"
           )}
-          style={{ paddingLeft }}
+          style={{ paddingLeft, position: compactTree ? "relative" : undefined }}
         >
+          {compactTree && depth > 0 && (
+            <span aria-hidden className="compact-file-tree-guides" style={{ width: depth * 12 }} />
+          )}
           {/* Expand/collapse chevron for directories */}
           {node.is_dir && (!preview || hasChildren) ? (
             <span className="w-3.5 flex items-center justify-center shrink-0">
@@ -4490,7 +4632,7 @@ const FileTreeNode = memo(
           )}
 
           {/* Icon */}
-          {(!preview || !node.is_dir || !hasChildren) && (
+          {renderPreviewFileIcon && !node.is_dir ? renderPreviewFileIcon(node.name) : (!preview || !node.is_dir || !hasChildren) && (
             <FileIcon name={node.name} isDir={node.is_dir} isOpen={isExpanded} />
           )}
 
@@ -4517,7 +4659,7 @@ const FileTreeNode = memo(
             selectedPath={selectedPath}
             onFileSelect={onFileSelect}
             workspacePath={workspacePath}
-            preview={preview}
+            renderPreviewFileIcon={renderPreviewFileIcon}
             activePath={activePath}
             activeTreePath={activeTreePath}
             statuses={statuses}
@@ -4529,10 +4671,10 @@ const FileTreeNode = memo(
   (prevProps, nextProps) => {
     const wasExpanded = prevProps.expanded.has(prevProps.node.path)
     const isExpanded = nextProps.expanded.has(nextProps.node.path)
-    const statusPath = nextProps.preview && !nextProps.node.is_dir && nextProps.statuses !== prevProps.statuses
+    const statusPath = nextProps.renderPreviewFileIcon && !nextProps.node.is_dir && nextProps.statuses !== prevProps.statuses
       ? previewTreeRelativePath(nextProps.node.file?.path ?? nextProps.node.path) : undefined
     return (
-      (prevProps.node === nextProps.node || (nextProps.preview && !prevProps.node.is_dir && !nextProps.node.is_dir &&
+      (prevProps.node === nextProps.node || (Boolean(nextProps.renderPreviewFileIcon) && !prevProps.node.is_dir && !nextProps.node.is_dir &&
         prevProps.node.path === nextProps.node.path && prevProps.node.file?.path === nextProps.node.file?.path &&
         isMissingPreviewFile(prevProps.node.file) === isMissingPreviewFile(nextProps.node.file))) &&
       prevProps.revision === nextProps.revision &&
@@ -4544,7 +4686,7 @@ const FileTreeNode = memo(
       prevProps.onFileSelect === nextProps.onFileSelect &&
       prevProps.onToggle === nextProps.onToggle &&
       prevProps.workspacePath === nextProps.workspacePath &&
-      prevProps.preview === nextProps.preview &&
+      prevProps.renderPreviewFileIcon === nextProps.renderPreviewFileIcon &&
       prevProps.activePath === nextProps.activePath &&
       prevProps.activeTreePath === nextProps.activeTreePath &&
       (!isExpanded || prevProps.statuses === nextProps.statuses) &&

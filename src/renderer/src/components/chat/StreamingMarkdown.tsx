@@ -17,8 +17,10 @@ import {
 } from "react"
 import {
   buildStreamingMarkdownRenderPlan,
-  getStreamingMarkdownDelayMs
+  getStreamingMarkdownDelayMs,
+  MAX_STREAMING_MARKDOWN_RENDER_CHARS
 } from "../../lib/streaming-markdown-schedule"
+import { getCompactReading, peekCompactReading } from "@/lib/chat-thread-projection-cache"
 import {
   getMarkdownLanguageLabel,
   getMarkdownNodeText,
@@ -40,6 +42,7 @@ interface StreamingMarkdownProps {
   searchBlockIndex?: number
   searchLocation?: ChatSearchLocation
   botTranscript?: boolean
+  expansionMessageId?: string
 }
 
 function MarkdownCodeBlock({
@@ -118,7 +121,7 @@ function transformStreamingMarkdownUrl(value: string, key: string): string {
 // preserving the existing 50 ms cadence for short answers. Completion still
 // flushes immediately below and restores syntax highlighting.
 
-function useThrottledStreamingText(text: string, isStreaming: boolean): string {
+export function useThrottledStreamingText(text: string, isStreaming: boolean): string {
   const [throttled, setThrottled] = useState(text)
   const textRef = useRef(text)
   const flushedRef = useRef(text)
@@ -312,11 +315,17 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
   threadId,
   searchBlockIndex = 0,
   searchLocation,
-  botTranscript = false
+  botTranscript = false,
+  expansionMessageId
 }: StreamingMarkdownProps): React.JSX.Element {
   const text = useThrottledStreamingText(children, isStreaming)
-  const [expandedText, setExpandedText] = useState<string | null>(null)
-  const isExpanded = !isStreaming && expandedText === text
+  const [expandedText, setExpandedText] = useState<string | null>()
+  const isExpanded = useMemo(() => {
+    if (isStreaming) return false
+    if (expandedText !== undefined) return expandedText === text
+    return Boolean(threadId && expansionMessageId && text.length > MAX_STREAMING_MARKDOWN_RENDER_CHARS &&
+      peekCompactReading(threadId)?.isMarkdownExpanded(expansionMessageId, searchBlockIndex, text))
+  }, [expandedText, expansionMessageId, isStreaming, searchBlockIndex, text, threadId])
 
   // Per-token parent renders reuse this tree until the throttle fires. Extremely
   // long live answers use two bounded fragments: the stable head remains memoized
@@ -324,6 +333,12 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
   // explicitly expands the full document, avoiding a large synchronous done spike.
   const rendered = useMemo(() => {
     const plan = buildStreamingMarkdownRenderPlan(text, isStreaming, isExpanded)
+    const setExpanded = (expanded: boolean) => {
+      if (threadId && expansionMessageId) {
+        getCompactReading(threadId).setMarkdownExpanded(expansionMessageId, searchBlockIndex, text, expanded)
+      }
+      setExpandedText(expanded ? text : null)
+    }
     if (plan.renderFullDocument) {
       return (
         <>
@@ -333,7 +348,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
               data-chat-search-ignore
               type="button"
               className="mb-3 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground hover:bg-muted/70"
-              onClick={() => setExpandedText(null)}
+              onClick={() => setExpanded(false)}
             >
               收起长内容
             </button>
@@ -369,7 +384,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
               data-chat-search-expand-markdown
               aria-expanded={false}
               className="ml-2 underline underline-offset-2 hover:text-foreground"
-              onClick={() => setExpandedText(text)}
+              onClick={() => setExpanded(true)}
             >
               展开全文
             </button>
@@ -385,11 +400,12 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
         />
       </>
     )
-  }, [text, isStreaming, isExpanded, threadId, searchLocation, botTranscript])
+  }, [text, isStreaming, isExpanded, threadId, searchLocation, botTranscript, expansionMessageId, searchBlockIndex])
 
   return (
     <div
       className="streaming-markdown"
+      data-chat-expanded-markdown={Boolean(expansionMessageId && isExpanded) || undefined}
       data-chat-search-block-index={searchBlockIndex}
       data-bot-transcript={botTranscript || undefined}
     >

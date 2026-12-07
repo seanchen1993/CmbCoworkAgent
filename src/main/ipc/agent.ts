@@ -601,6 +601,8 @@ function canPreviewSystemPrompt(): boolean {
 
 // Track active runs for cancellation
 const activeRuns = new Map<string, AbortController>()
+// A finished model turn can retain its controller during auto-commit and final delivery.
+const completedForegroundRuns = new WeakSet<AbortController>()
 const desktopImageInvokes = new Map<string, Set<AbortController>>()
 const userStoppedDesktopSignals = new WeakSet<AbortSignal>()
 
@@ -1380,6 +1382,11 @@ function claimAgentThreadRunLease(
 
 export function isActiveAgentRunAborting(threadId: string): boolean {
   return activeRuns.get(threadId)?.signal.aborted === true
+}
+
+/** Only the foreground run can still be publishing this conversation's stop marker. */
+export function getAbortingForegroundSettlement(threadId: string): Promise<void> | undefined {
+  return isActiveAgentRunAborting(threadId) ? activeRunSettled.get(threadId) : undefined
 }
 
 /** Existing physical-run completions, including earlier runs that timed out during replacement. */
@@ -4189,6 +4196,7 @@ const pendingStreamTranscriptMessages = new Map<
     runToken: string
     messages: QueuedStreamTranscriptMessage[]
     timer?: ReturnType<typeof setTimeout>
+    filePreviewFlushed?: PromiseWithResolvers<void>
     requiredSnapshotProviderSourceId?: string
     requiredSnapshotProviderOccurrence?: number
   }
@@ -4499,7 +4507,47 @@ function flushPendingStreamTranscriptMessages(
     }
     if (options.throwOnError) throw error
     console.warn("[Agent] Failed to persist streamed transcript messages:", error)
+  } finally {
+    pending.filePreviewFlushed?.resolve()
   }
+}
+
+/** Wait for the normal transcript flush of a result that belongs to this file call. */
+export function waitForLiveToolResultForPreview(
+  threadId: string,
+  messageId: string,
+  toolCallId: string,
+  savedOrdinal?: number,
+  waitForStop?: boolean
+): Promise<void> | undefined {
+  const turn = turnStates.get(threadId)
+  if (!turn || !activeRuns.has(threadId) || !isCurrentRunMessageQueueOwner(threadId, turn.runToken)) return
+  const key = pendingStreamTranscriptKey(threadId, turn.runToken)
+  const pending = pendingStreamTranscriptMessages.get(key)
+  const resultIndex = pending?.messages.findLastIndex((message) =>
+    message.role === "tool" && message.tool_call_id === toolCallId
+  ) ?? -1
+  const stopping = waitForStop ? getAbortingForegroundSettlement(threadId) : undefined
+  if (resultIndex < 0 && !stopping) return
+  const request = pending?.messages.findLast((message, index) =>
+    index < resultIndex && message.role === "assistant" && message.tool_calls?.some((call) => call?.id === toolCallId)
+  )
+  const boundaryId = streamTranscriptBoundaries.get(key)?.id ?? turn.userMessageId ?? turn.fileChangeTurnId
+  const boundary = savedOrdinal !== undefined && boundaryId
+    ? getThreadTranscriptBoundaryOrdinal(threadId, boundaryId) : undefined
+  if (boundary !== undefined && savedOrdinal !== undefined && savedOrdinal <= boundary) return
+  if (request) {
+    const identity = streamTranscriptAssistantIdentities.get(key)
+    const occurrence = getMessageProviderOccurrence(request)
+    const requestId = identity?.rawId === request.id &&
+      (occurrence === undefined || occurrence === identity.providerOccurrence) ? identity.stableId : request.id
+    if (requestId !== messageId) return
+  } else if (boundary === undefined) {
+    return
+  }
+  if (!pending?.timer || resultIndex < 0) return stopping
+  pending.filePreviewFlushed ??= Promise.withResolvers<void>()
+  return pending.filePreviewFlushed.promise
 }
 
 function flushPendingStreamTranscriptMessagesForThread(
@@ -4655,6 +4703,7 @@ function discardPendingStreamTranscriptMessages(threadId: string, runToken: stri
   if (!pending) return []
   if (pending.timer) clearTimeout(pending.timer)
   pendingStreamTranscriptMessages.delete(pendingKey)
+  pending.filePreviewFlushed?.resolve()
   return [...new Set(pending.messages.map((message) => message.id))]
 }
 
@@ -4663,6 +4712,7 @@ function discardPendingStreamTranscriptMessagesForThread(threadId: string): void
     if (pending.threadId !== threadId) continue
     if (pending.timer) clearTimeout(pending.timer)
     pendingStreamTranscriptMessages.delete(key)
+    pending.filePreviewFlushed?.resolve()
   }
 }
 
@@ -4745,6 +4795,16 @@ function ownsPhysicalStreamRunLease(
   return (
     activeRuns.get(threadId) === controller && isCurrentRunMessageQueueOwner(threadId, runToken)
   )
+}
+
+function markForegroundModelWorkCompleted(
+  threadId: string,
+  runToken: string,
+  controller: AbortController
+): void {
+  if (!controller.signal.aborted && ownsPhysicalStreamRunLease(threadId, runToken, controller)) {
+    completedForegroundRuns.add(controller)
+  }
 }
 
 function throwIfPhysicalStreamRunIsInactive(
@@ -10632,6 +10692,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               workflowNotificationTerminalEligibleForManaged = true
             }
             if (invokeFinalOutcome === "success") {
+              markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
                 threadId,
                 workspacePath,
@@ -12600,6 +12661,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             const completionFailure = readTurnCompletionFailure(threadId, runToken)
             if (completionFailure) sendHookNotice(completionFailure)
             if (!completionFailure) {
+              markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
                 threadId,
                 workspacePath,
@@ -13777,6 +13839,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             const completionFailure = readTurnCompletionFailure(threadId, runToken)
             if (completionFailure) sendHookNotice(completionFailure)
             if (!completionFailure) {
+              markForegroundModelWorkCompleted(threadId, runToken, abortController)
               await finalizeAutoCommit({
                 threadId,
                 workspacePath,
@@ -14029,7 +14092,7 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
   // Handle cancellation
   ipcMain.handle(
     "agent:cancel",
-    async (event, { threadId, cancelWorkers = false }: AgentCancelParams) => {
+    async (event, { threadId, cancelWorkers = false, reportForeground = false }: AgentCancelParams) => {
       return withThreadRunMutationLock(threadId, async () => {
         const lease = getLocalThreadRunLease(threadId)
         if (lease && lease.owner !== "desktop") {
@@ -14111,7 +14174,9 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
         const cancelled = Boolean(controller && !cancelWorkers) || detachedShellCancelled || pendingImageInvokes.length > 0
         if (cancelled) handleAutoModeAgentCancelled(threadId)
         else if (workers.length > 0) handleAutoModeAgentCancelled(threadId, "background")
-        return cancelled
+        if (reportForeground !== true) return cancelled
+        const foregroundCancelled = Boolean(controller && !cancelWorkers && !completedForegroundRuns.has(controller))
+        return { cancelled, foregroundCancelled }
       })
     }
   )

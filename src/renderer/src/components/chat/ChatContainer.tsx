@@ -127,6 +127,24 @@ import {
 } from "@/lib/thread-context"
 import { filterCoordinatorNoiseMessages } from "@/lib/message-display-helpers"
 import { canChangeThreadAgentMode } from "@/lib/agent-mode-switch-availability"
+import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
+import {
+  compactSearchDismissalScope,
+  createCompactToolProjector,
+  type CompactSearchDismissal,
+  type CompactTurnOutcome
+} from "@/lib/compact-tool-projection"
+import {
+  readWithoutCompactReading,
+  subscribeWithoutCompactReading
+} from "@/lib/compact-tool-reading"
+import {
+  forgetCompactStopBeforeGuideReply,
+  readCompactStopsBeforeGuideReply,
+  rememberCompactStopBeforeGuideReply,
+  useCompactToolDisplay
+} from "@/lib/compact-tool-preference"
+import { findLegacyApprovalUserMessageId, getCompactToolResultStatus } from "@/lib/tool-call-display-state"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import {
   messageHasVisibleRow,
@@ -141,7 +159,10 @@ import {
 import { ModelSwitcher } from "./ModelSwitcher"
 import { BackgroundShellStopButton } from "./BackgroundShellStopButton"
 import { AgentModeSwitcher, type ChatAgentMode } from "./AgentModeSwitcher"
-import { WorkflowRunPanel, WorkflowHistoryButton } from "./WorkflowRunPanel"
+import { workflowOverviewLoaded, WorkflowCompactCard, WorkflowLaunchLink, WorkflowRunPanel, WorkflowHistoryButton } from "./WorkflowRunPanel"
+import { WorkflowRunsDialog } from "./WorkflowRunsDialog"
+import type { ArchivedWorkflowCard, WorkflowCardAttempt } from "../../../../shared/workflow-card"
+import { archivedWorkflowCardRequests, createWorkflowCardProjector, rememberCompletedWorkflowCard, type CompletedWorkflowCard } from "@/lib/workflow-run-view"
 import { BackgroundTaskStatus } from "./BackgroundTaskStatus"
 import { getCreatedTime } from "@/lib/message-bubble-timing"
 import { SandboxModeSwitcher } from "./SandboxModeSwitcher"
@@ -160,6 +181,7 @@ import {
 import type {
   GoalUiState,
   ForkableCheckpoint,
+  HITLRequest,
   Message,
   SkillMetadata,
   Thread,
@@ -181,12 +203,15 @@ import { ChatScrollNavigator } from "./ChatScrollNavigator"
 import { ChatScrollToBottomButton } from "./ChatScrollToBottomButton"
 import {
   ChatSearchOverlay,
+  isChatSearchRangeVisible,
   useChatSearchShortcut,
+  type ChatSearchReadingHit,
   type DurableChatSearchOptions,
   type DurableChatSearchMatch,
   type DurableChatSearchPage
 } from "./ChatSearchOverlay"
 import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
+import { captureReadingAnchor, trackChatWidthAnchor } from "./chat-scroll-width-anchor"
 import { WelcomeSkills } from "./WelcomeSkills"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
@@ -348,12 +373,14 @@ import {
   resolveChatReplayAliases
 } from "@/lib/chat-message-projection"
 import { createChatSearchIndexer } from "@/lib/chat-search-indexer"
+import { findChatSearchLocationRange } from "@/lib/chat-search-dom"
 import {
   createChatSearchPlan,
   appendChatSearchToolSummaries
 } from "../../../../shared/chat-search-plan"
 import {
   areChatSearchPlansEqual,
+  type ChatSearchLocation,
   type ChatSearchReveal
 } from "../../../../shared/chat-search-types"
 import { getChatThreadProjectionRuntime } from "@/lib/chat-thread-projection-cache"
@@ -463,6 +490,8 @@ interface PendingChatSessionAnchor extends ChatScrollSessionAnchor {
   threadId: string
   attempt: number
   stableFrames: number
+  loadingWindow?: boolean
+  searchHit?: { location: ChatSearchLocation; query: string; offsetFromViewportTop: number }
 }
 
 function interruptionNoticeCopy(
@@ -995,6 +1024,15 @@ const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
 
 const SIDE_COMPOSER_SLASH_COMMANDS = [BUILTIN_BROWSER_COMMAND]
 
+const compactToolViews = {
+  CompactToolGroup: React.lazy(() =>
+    import("./CompactToolGroup").then(module => ({ default: module.CompactToolGroup }))
+  ),
+  CompactWorkedHeader: React.lazy(() =>
+    import("./CompactToolGroup").then(module => ({ default: module.CompactWorkedHeader }))
+  ),
+  WorkflowCompactCard
+}
 const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGroupMentionInput")
   .then((module) => ({ default: module.BotPrivateMentionInput })))
 
@@ -1055,6 +1093,7 @@ interface ChatContainerProps {
   restoredBotDraftError?: string | null
   threadId: string
   surface?: ChatSurface
+  deferWorkflowCardReads?: boolean
   visible?: boolean
   hideWelcomeSkillTabs?: boolean
   readOnlyReason?: string | null
@@ -1851,6 +1890,7 @@ export function ChatContainer({
   threadId,
   surface = "default",
   visible = true,
+  deferWorkflowCardReads = false,
   hideWelcomeSkillTabs = false,
   readOnlyReason = null,
   historyOnly = false,
@@ -1911,7 +1951,6 @@ export function ChatContainer({
       if (height > 0) textarea.style.height = `${Math.min(height, 200)}px`
     }
   }, [])
-  useFloatingChatLayout(chatRootRef, threadId, adjustTextareaHeight)
   const [dismissedRemoteTipThreadIds, setDismissedRemoteTipThreadIds] = useState(
     loadRemoteThreadTipDismissals
   )
@@ -1920,6 +1959,19 @@ export function ChatContainer({
   if (chatScrollStateRef.current === null) {
     chatScrollStateRef.current = createChatScrollState(threadId)
   }
+  const compactDisclosureRef = useRef<{
+    opening: boolean
+    row: HTMLElement
+    rowHeight: number
+    group: HTMLElement | null
+    groupHeight: number
+    lastRowIndex?: number
+    settlingLayout?: boolean
+    viewport: HTMLElement
+    viewportHeight: number
+    viewportWidth: number
+  } | null>(null)
+  const detachedByCompactDisclosureRef = useRef(false)
   const pendingChatSessionAnchorRef = useRef<PendingChatSessionAnchor | null>(
     initialChatScrollSession?.anchor
       ? {
@@ -1930,12 +1982,21 @@ export function ChatContainer({
         }
       : null
   )
+  const [chatSessionAnchorPhase, setChatSessionAnchorPhase] = useState<"restoring" | "window-loaded" | "layout" | null>(
+    initialChatScrollSession?.anchor ? "restoring" : null
+  )
+  const clearPendingChatSessionAnchor = useCallback(() => {
+    if (!pendingChatSessionAnchorRef.current) return
+    pendingChatSessionAnchorRef.current = null
+    setChatSessionAnchorPhase(null)
+  }, [])
   const [chatScrollUiState, setChatScrollUiState] = useState(() => ({
     generation: chatScrollStateRef.current?.generation ?? 0,
     mode: chatScrollStateRef.current?.mode ?? "initializing",
     hasUnread: chatScrollStateRef.current?.hasUnread ?? false,
     unreadCount: chatScrollStateRef.current?.unreadCount ?? 0
   }))
+  const cancelWidthAnchorRef = useRef<((forgetAnchor?: boolean) => void) | undefined>(undefined)
   const pendingBottomScrollEffectRef = useRef<ChatScrollEffect | null>(null)
   const bottomScrollFrameRef = useRef<number | null>(null)
   const bottomSettleAttemptRef = useRef(0)
@@ -1965,6 +2026,7 @@ export function ChatContainer({
   const navigation = useThreadSearch((state) => state.navigation &&
     isThreadSearchSurface(state.navigation, threadId, surface, state.projectRoute) ? state.navigation : null)
   const [searchReveal, setSearchReveal] = useState<ChatSearchReveal | null>(null)
+  const readingSearchHitRef = useRef<ChatSearchReadingHit | null>(null)
   const searchIndexerRef = useRef<ReturnType<typeof createChatSearchIndexer> | null>(null)
   const searchLocalCorpus = useCallback((corpus: ChatSearchCorpus, query: string) => {
     searchIndexerRef.current ??= createChatSearchIndexer()
@@ -2480,6 +2542,7 @@ export function ChatContainer({
     messagesContentVersion,
     queuedMessages,
     queueAutoDrainSuppressed,
+    compactTurnOutcomes,
     toolCallStates,
     pendingApprovals,
     goalUi,
@@ -2549,6 +2612,7 @@ export function ChatContainer({
     reorderQueuedMessages,
     promoteQueuedMessage,
     setQueueAutoDrainSuppressed,
+    recordCompactTurnOutcome,
     refreshGoalUi,
     setError,
     clearError,
@@ -3525,6 +3589,11 @@ export function ChatContainer({
     return () => { visiblePushThread.current = null }
   }, [visible, historyOnly, threadId])
   const gitPushInFlightRef = useRef<Set<string>>(new Set())
+  const legacyApprovalOwnerRef = useRef<{
+    request: HITLRequest
+    readUserMessageId: () => string | undefined
+    trackCompactOutcome: boolean
+  } | null>(null)
   const handleApprovalDecision = useCallback(
     async (decision: ChatApprovalDecision): Promise<void> => {
       if (historyOnly || !pendingApproval) return
@@ -3610,6 +3679,9 @@ export function ChatContainer({
         removePendingApproval(pendingApproval.id)
         return
       }
+      const recordedOwner = legacyApprovalOwnerRef.current
+      const owner = recordedOwner?.request === pendingApproval ? recordedOwner : undefined
+      const ownerUserMessageId = owner?.readUserMessageId()
       setToolCallState(pendingApproval.tool_call?.id || "", {
         status:
           decision === "approve" ||
@@ -3624,6 +3696,8 @@ export function ChatContainer({
         const legacyDecision =
           decision === "approve_session" || decision === "approve_permanent" ? "approve" : decision
         await stream.submit(null, {
+          trackCompactOutcome: Boolean(ownerUserMessageId && owner?.trackCompactOutcome),
+          visibleUserMessageId: ownerUserMessageId,
           command: {
             resume: {
               decision: legacyDecision,
@@ -3976,13 +4050,106 @@ export function ChatContainer({
     threadProjectionRuntime.projectTimingMeta(displayMessages, displayMessagesStructureVersion)
 
   const presentedApproval = historyOnly ? null : pendingApproval
-  const { toolCallDisplayStates, pendingApprovalToolCallKeys } =
+  const compactPreference = useCompactToolDisplay(() => {
+    if (surface === "bot") return
+    if (pendingChatSessionAnchorRef.current?.loadingWindow) {
+      cancelMessageWindowLoad()
+      clearPendingChatSessionAnchor()
+    }
+    const range = readingSearchHitRef.current?.range
+    if (range && (range.collapsed || !scrollParent?.contains(range.commonAncestorContainer))) {
+      readingSearchHitRef.current = null
+    }
+    const state = chatScrollStateRef.current
+    if (!scrollParent || state?.threadId !== threadId ||
+        !isChatScrollDetached(state) || pendingChatSessionAnchorRef.current ||
+        pendingDurableHistoryAnchorRef.current || pendingDurableSearchRevealIdRef.current) return
+    const selected = searchOpen ? readingSearchHitRef.current : null
+    const origin = selected?.range.startContainer.parentElement
+    const row = origin?.closest<HTMLElement>("[data-chat-message-id]")
+    const isExcerpt = Boolean(origin?.closest("[data-chat-search-context-key]"))
+    let anchor: Pick<PendingChatSessionAnchor, "messageId" | "offsetFromViewportTop" | "searchHit"> | undefined
+    if (selected && (compactEnabled || isExcerpt) &&
+        row?.dataset.chatMessageId && scrollParent.contains(row) &&
+        isChatSearchRangeVisible(scrollParent, selected.range)) {
+      const hit = selected.range.getBoundingClientRect()
+      const viewport = scrollParent.getBoundingClientRect()
+      const inset = chatScrollInsets(scrollParent)
+      if (hit.top >= viewport.top + inset.top && hit.bottom <= viewport.bottom - inset.bottom) {
+        anchor = {
+          messageId: row.dataset.chatMessageId,
+          offsetFromViewportTop: row.getBoundingClientRect().top - viewport.top,
+          searchHit: {
+            location: selected.location, query: selected.query,
+            offsetFromViewportTop: hit.top - viewport.top
+          }
+        }
+      }
+    }
+    anchor ??= captureReadingAnchor(scrollParent)
+    if (!anchor) return
+    cancelWidthAnchorRef.current?.(true)
+    pendingChatSessionAnchorRef.current = { ...anchor, threadId, attempt: 0, stableFrames: 0 }
+    setChatSessionAnchorPhase("layout")
+  })
+  const compactEnabled = compactPreference && surface !== "bot"
+  const restoringChatSessionAnchor = compactEnabled && (
+    chatSessionAnchorPhase === "restoring" || chatSessionAnchorPhase === "window-loaded"
+  )
+  const hasDurableCompactHistory = compactEnabled && historyLoadedMessageCount > 0
+  const [restoredCompactStops, setRestoredCompactStops] =
+    useState<{ threadId: string; userMessageIds?: string[] }>()
+  const compactStopRestorePending = hasDurableCompactHistory && restoredCompactStops?.threadId !== threadId
+  useEffect(() => {
+    if (!hasDurableCompactHistory || !visible) return
+    let current = true
+    setRestoredCompactStops((previous) =>
+      previous?.threadId === threadId && previous.userMessageIds === undefined ? undefined : previous
+    )
+    async function restore(): Promise<void> {
+      try {
+        const userMessageIds = await window.api.threads.getInterruptedTurnUserIds(threadId)
+        if (!current) return
+        setRestoredCompactStops((previous) =>
+          previous?.threadId === threadId && previous.userMessageIds?.length === userMessageIds.length &&
+          previous.userMessageIds.every((id, index) => id === userMessageIds[index])
+            ? previous
+            : { threadId, userMessageIds }
+        )
+      } catch (error) {
+        if (!current) return
+        console.warn("[ChatContainer] Failed to restore stopped compact turns:", error)
+        // An unavailable lookup must not replace IDs from an earlier successful read.
+        setRestoredCompactStops((previous) => previous?.threadId === threadId ? previous : { threadId })
+      }
+    }
+    void restore()
+    return () => {
+      current = false
+    }
+  }, [hasDurableCompactHistory, threadId, visible])
+  const profileCompactStops = useMemo(
+    () => compactEnabled ? readCompactStopsBeforeGuideReply(threadId) : [],
+    [compactEnabled, compactTurnOutcomes, isLoading, threadId]
+  )
+  const projectedCompactTurnOutcomes = useMemo(() => {
+    if (!compactEnabled) return compactTurnOutcomes
+    const checkpointStops = restoredCompactStops?.threadId === threadId ? restoredCompactStops.userMessageIds : undefined
+    if (!checkpointStops?.length && !profileCompactStops.length) return compactTurnOutcomes
+    const outcomes = new Map<string, CompactTurnOutcome>(
+      [...checkpointStops ?? [], ...profileCompactStops].map((id) => [id, "interrupted"])
+    )
+    for (const [id, outcome] of compactTurnOutcomes ?? []) outcomes.set(id, outcome)
+    return outcomes
+  }, [compactEnabled, compactTurnOutcomes, profileCompactStops, restoredCompactStops, threadId])
+  const { toolCallDisplayStates, pendingApprovalToolCallKeys, completedTodoKeys, deliveredFileKeys } =
     threadProjectionRuntime.projectToolCallDisplayState({
       messages: toolDerivationMessages,
       projectionVersion: toolDerivationProjection.version,
       toolResults,
       toolCallStates,
       pendingApproval: presentedApproval,
+      compactEnabled,
       isLoading,
       compute: () => {
         const orderedToolCalls: Array<{
@@ -3991,12 +4158,22 @@ export function ChatContainer({
           historicalStatus?: ToolCallStatus
         }> = []
 
+        let deliveredFileKeys: Set<string> | undefined
         for (const message of toolDerivationMessages) {
           if (!Array.isArray(message.tool_calls)) continue
           message.tool_calls.forEach((toolCall, index) => {
             if (!toolCall?.id) return
+            const key = getWorkerToolUiKey(message.id, toolCall.id, index)
+            if (compactEnabled && toolCall.name === "bot_deliver_files" && message.botHistoryDeliveryScope &&
+                window.api?.bots?.authorizeDeliveredFile) {
+              const result = toolResults.get(key)
+              if (result && !result.is_error && parseBotHistoryFileDelivery(result.content, message.botHistoryDeliveryScope)
+                ?.some(file => file.attachmentPath)) {
+                (deliveredFileKeys ??= new Set()).add(key)
+              }
+            }
             orderedToolCalls.push({
-              key: getWorkerToolUiKey(message.id, toolCall.id, index),
+              key,
               call: toolCall,
               historicalStatus: message.legacy_checkpoint_tool_outcomes?.find((outcome) =>
                 outcome.assistantId === message.id && outcome.slot === index && outcome.callId === toolCall.id
@@ -4024,6 +4201,7 @@ export function ChatContainer({
 
         let activeAssigned = false
         const nextStates = new Map<string, ToolCallState>()
+        let completedTodoKeys: Set<string> | undefined
 
         for (const { key, call: toolCall, historicalStatus } of orderedToolCalls) {
           const baseState =
@@ -4035,7 +4213,10 @@ export function ChatContainer({
           let status: ToolCallStatus
 
           if (result !== undefined) {
-            status = result.is_error ? "failed" : "completed"
+            const compactStatus = compactEnabled
+              ? getCompactToolResultStatus(toolCall, result, historicalStatus ?? baseState?.status)
+              : undefined
+            status = compactStatus ?? (result.is_error ? "failed" : "completed")
           } else if (historicalStatus) {
             status = historicalStatus
           } else if (isTerminalToolCallStatus(baseState?.status)) {
@@ -4052,6 +4233,9 @@ export function ChatContainer({
             status = "queued"
           }
 
+          if (compactEnabled && toolCall.name === "write_todos" && status === "completed") {
+            (completedTodoKeys ??= new Set()).add(key)
+          }
           nextStates.set(key, {
             id: toolCall.id,
             status,
@@ -4069,7 +4253,9 @@ export function ChatContainer({
 
         return {
           toolCallDisplayStates: nextStates,
-          pendingApprovalToolCallKeys: approvalKeys
+          pendingApprovalToolCallKeys: approvalKeys,
+          completedTodoKeys,
+          deliveredFileKeys
         }
       }
     })
@@ -4152,6 +4338,23 @@ export function ChatContainer({
     historyGapBeforeRawMessageId,
     threadDisplayBaseline,
     threadMessages
+  ])
+  useLayoutEffect(() => {
+    // Resolve ownership before mutating the approval, only when it will actually resume.
+    legacyApprovalOwnerRef.current = surface !== "bot" && presentedApproval &&
+      !("_orchestratorRequestId" in presentedApproval) &&
+      (!historyWindowGap || historyGapMessageIndex !== undefined)
+      ? {
+          request: presentedApproval,
+          readUserMessageId: () => findLegacyApprovalUserMessageId(
+            displayMessages, pendingApprovalToolCallKeys, toolCallDisplayStates, historyGapMessageIndex ?? 0
+          ),
+          trackCompactOutcome: compactEnabled
+        }
+      : null
+  }, [
+    compactEnabled, displayMessages, displayMessagesStructureVersion, historyGapMessageIndex, historyWindowGap,
+    pendingApprovalToolCallKeys, presentedApproval, surface, toolCallDisplayStates
   ])
   const historyGapBeforeVisibleMessageId = useMemo(() => {
     if (historyGapMessageIndex === undefined) return null
@@ -4569,9 +4772,10 @@ export function ChatContainer({
   )
   const invalidateDurableMessageReveal = useCallback((): void => {
     durableMessageWindowGenerationRef.current += 1
+    if (compactEnabled || chatSessionAnchorPhase === "layout") clearPendingChatSessionAnchor()
     setPendingDurableRevealMessageId(null)
     cancelMessageWindowLoad()
-  }, [cancelMessageWindowLoad, setPendingDurableRevealMessageId])
+  }, [cancelMessageWindowLoad, chatSessionAnchorPhase, clearPendingChatSessionAnchor, compactEnabled, setPendingDurableRevealMessageId])
   const closeSearch = useCallback((): void => {
     invalidateDurableMessageReveal()
     stableSearchDocumentsRef.current = null
@@ -4633,6 +4837,7 @@ export function ChatContainer({
       pendingChatSessionAnchorRef.current = restored?.anchor
         ? { ...restored.anchor, threadId, attempt: 0, stableFrames: 0 }
         : null
+      setChatSessionAnchorPhase(restored?.anchor ? "restoring" : null)
       chatContentSnapshotRef.current = restored?.contentSnapshot ?? null
       pendingDurableSearchRevealIdRef.current = opened.pendingRevealMessageId
       setChatScrollUiState({
@@ -4668,15 +4873,325 @@ export function ChatContainer({
     }
     return indexById
   }, [displayMessages, displayMessagesStructureVersion, replayAliases, visibleMessageIndexes])
+  const compactProjector = useMemo(
+    () => compactEnabled ? createCompactToolProjector() : undefined,
+    [compactEnabled, threadId]
+  )
+  const compactReading = useMemo(
+    () => compactEnabled ? threadProjectionRuntime.getCompactReading() : undefined,
+    [compactEnabled, threadProjectionRuntime]
+  )
+  const readOpenToolHistories = compactReading?.readHistories ?? readWithoutCompactReading
+  const openToolHistories = useSyncExternalStore(
+    compactReading?.subscribe ?? subscribeWithoutCompactReading,
+    readOpenToolHistories,
+    readOpenToolHistories
+  )
+  const [dismissedCompactSearch, setDismissedCompactSearch] = useState<CompactSearchDismissal>()
+  const [fileAnchors, setFileAnchors] = useState<ReadonlyMap<string, boolean>>()
+  const [compactThread, setCompactThread] = useState(threadId)
+  if (compactEnabled ? compactThread !== threadId : fileAnchors || dismissedCompactSearch) {
+    setCompactThread(threadId)
+    setDismissedCompactSearch(undefined)
+    setFileAnchors(undefined)
+  }
+  const updateCompactFileAnchors = useCallback((anchors: ReadonlyMap<string, boolean>) => {
+    setFileAnchors(current => {
+      if (!anchors.size && !current) return current
+      if (current?.size === anchors.size && Array.from(anchors).every(([id, endsTurn]) => current.get(id) === endsTurn)) return current
+      return anchors
+    })
+  }, [])
+  const selectedCompactSearch = compactEnabled && (searchOpen || navigation) ? searchReveal : null
+  const canShowWorkflowCards = surface === "default" && !historyOnly && !managedTurn &&
+    (Boolean(workflowRun) || hasWorkflowPanelCapability(currentThread?.metadata))
+  const showCompactWorkflows = compactEnabled && canShowWorkflowCards
+  const [workflowDialog, setWorkflowDialog] = useState<{ threadId: string; runId?: string; trigger?: HTMLButtonElement } | null>(null)
+  if (workflowDialog && (!canShowWorkflowCards || workflowDialog.threadId !== threadId)) {
+    setWorkflowDialog(null)
+  }
+  const openWorkflowDetails = useCallback((runId?: string, trigger?: HTMLButtonElement) => {
+    setWorkflowDialog(current => !trigger && current?.threadId === threadId ? current : { threadId, runId, trigger })
+  }, [threadId])
+  const openWorkflowHistory = useCallback((trigger: HTMLButtonElement) =>
+    openWorkflowDetails(undefined, trigger), [openWorkflowDetails])
+  const closeWorkflowDetails = useCallback((open: boolean) => {
+    if (!open) setWorkflowDialog(null)
+  }, [])
+  // Restoring a hit on a mode switch can open its history without seeking to it.
+  // Its history and group are still dismissible until the next explicit search navigation.
+  const compactSearchVersion = selectedCompactSearch ? selectedCompactSearch.navigationVersion ?? 0 : undefined
+  const dismissal = selectedCompactSearch
+    ? compactSearchDismissalScope(compactSearchVersion, dismissedCompactSearch)
+    : undefined
+  const compactSearch = dismissal === "history" ? null : selectedCompactSearch
+  let compactSearchCall: string | undefined
+  if (compactSearch?.location.kind === "summary") {
+    const index = displayMessageProjection.indexById.get(compactSearch.messageId)
+    const slot = compactSearch.location.blockIndex
+    const call = index !== undefined ? displayMessages[index]?.tool_calls?.[slot] : undefined
+    if (call) compactSearchCall = getWorkerToolUiKey(compactSearch.messageId, call.id, slot)
+  }
+  const compactProjection = compactProjector?.({
+    enabled: true,
+    threadId,
+    messages: displayMessages,
+    visibleMessageIndexes,
+    changedMessages: displayMessageProjection.changedMessages,
+    structureVersion: displayMessagesStructureVersion,
+    contentVersion: displayMessagesContentVersion,
+    assistantReplayContent,
+    pendingApprovalToolCallKeys,
+    // Other chat surfaces do not own the workbench task panel.
+    completedTodoKeys: surface === "default" ? completedTodoKeys : undefined,
+    deliveredFileKeys,
+    revealToolCallKey: compactSearchCall,
+    workspacePath,
+    isLoading,
+    activeWorkUserMessageIds: stream?.getActiveWorkUserMessageIds(),
+    interrupted: currentThread?.status === "interrupted",
+    failed: currentThread?.status === "error",
+    turnOutcomes: projectedCompactTurnOutcomes,
+    gapIndex: historyGapMessageIndex,
+    openHistoryKeys: openToolHistories,
+    reading: compactReading,
+    fileAnchors,
+    revealMessageId: compactSearch?.messageId
+  })
+  const workflowRunId = workflowRun?.runId
+  const resumedStart = workflowRun?.resumed ? workflowRun.startedAtMs : undefined
+  const workflowRunning = workflowRun?.status === "running"
+  const workflowSites = showCompactWorkflows ? compactProjection?.workflowSites : undefined
+  // The exclusive durable prefix boundary is recorded for every fork, including non-Bot forks.
+  const copiedWorkflowBoundary = currentThread?.metadata?.cmb_bot_fork_delivery_boundary
+  const workflowForkBoundary = typeof currentThread?.metadata?.forkedFromThreadId === "string"
+    ? typeof copiedWorkflowBoundary === "number" ? copiedWorkflowBoundary : Number.POSITIVE_INFINITY
+    : undefined
+  const hasWorkflowSites = Boolean(workflowSites?.size)
+  const projectWorkflowCards = useMemo(
+    () => hasWorkflowSites ? createWorkflowCardProjector() : undefined,
+    [hasWorkflowSites, threadId]
+  )
+  const workflowCards = useMemo(() =>
+    projectWorkflowCards?.(workflowSites, toolResults, workflowRunId, workflowForkBoundary, threadId, { running: workflowRunning, resumedAt: resumedStart }),
+    [projectWorkflowCards, threadId, toolResults, workflowForkBoundary, workflowRunId, workflowRunning, resumedStart, workflowSites]
+  )
+  // A released interval can hide a newer resume only for an anchor before the contiguous tail.
+  const projectedWorkflowAnchor = workflowCards?.liveAnchor
+  const liveWorkflowAnchor = !historyWindowGap || (
+    projectedWorkflowAnchor !== undefined &&
+    projectedWorkflowAnchor >= (historyGapMessageIndex ?? Number.POSITIVE_INFINITY)
+  ) ? projectedWorkflowAnchor : undefined
+  // Keep the observed launch across presentation switches, scoped to this chat and workspace.
+  const workflowCardCache = useMemo(() => canShowWorkflowCards ? {
+    cards: new Map<string, CompletedWorkflowCard>(),
+    receipt: undefined as { runId: string; startedAtMs: number; callKey: string } | undefined
+  } : undefined, [canShowWorkflowCards, threadId, workspacePath])
+  const renderWorkflowContext = useCallback((callKey: string) => {
+    const draft = workflowCards?.drafts.get(callKey)
+    if (draft) return (
+      <span className="inline-flex shrink-0 items-center gap-2 text-muted-foreground">
+        {draft.ordinal && <span>第 {draft.ordinal} 稿</span>}
+        <span aria-hidden className={draft.superseded ? "size-2 rounded-full border border-muted-foreground" : "size-2 rounded-full border border-status-warning-foreground"} />
+      </span>
+    )
+    const launch = workflowCards?.byCall.get(callKey)
+    return launch ? (
+      <WorkflowLaunchLink launch={launch} threadId={threadId} live={liveWorkflowAnchor !== undefined && workflowCards?.liveCallKey === callKey}
+        completedCards={workflowCardCache?.cards} onDetails={openWorkflowDetails} />
+    ) : null
+  }, [threadId, workflowCards, workflowCardCache, liveWorkflowAnchor, openWorkflowDetails])
+  const workflowCallKey = liveWorkflowAnchor === undefined ? undefined : workflowCards?.liveCallKey
+  // A partial history window cannot disprove a launch we already observed.
+  const canResolveWorkflowReceipt = showCompactWorkflows && (!historyWindowGap || workflowCallKey !== undefined)
+  const workflowStartedAt = workflowRun?.startedAtMs
+  const terminalWorkflowRun = workflowRun?.status === "running" ? undefined : workflowRun
+  useLayoutEffect(() => {
+    if (!workflowCardCache) return
+    if (canResolveWorkflowReceipt) {
+      workflowCardCache.receipt = workflowCallKey && workflowRunId && workflowStartedAt !== undefined
+        ? { runId: workflowRunId, startedAtMs: workflowStartedAt, callKey: workflowCallKey } : undefined
+    }
+    const receipt = workflowCardCache.receipt
+    if (receipt && receipt.runId === workflowRunId && receipt.startedAtMs === workflowStartedAt) {
+      if (terminalWorkflowRun) rememberCompletedWorkflowCard(workflowCardCache.cards, receipt.callKey, terminalWorkflowRun)
+    } else if (resumedStart !== undefined && workflowRunId && workflowCardCache.cards.get(workflowRunId)?.startedAtMs !== resumedStart) {
+      workflowCardCache.cards.delete(workflowRunId)
+    }
+  }, [workflowCardCache, canResolveWorkflowReceipt, workflowCallKey, workflowRunId, workflowStartedAt, terminalWorkflowRun, resumedStart])
+  const completeHistoryStart = historyWindowGap ? historyGapMessageIndex ?? Infinity : 0
+  const requestedCards = useMemo(() => archivedWorkflowCardRequests(workflowCards?.cards, workflowSites,
+    completeHistoryStart, workflowRunId, workflowCardCache?.cards),
+    [workflowCards, workflowSites, completeHistoryStart, workflowRunId, workflowCardCache])
+  const stableRequests = useShallow((requests: Map<string, string>) => requests)(requestedCards)
+  const archiveRequests = useMemo(() => Array.from(stableRequests), [stableRequests])
+  const archiveReads = useMemo(() => new Map<string, Promise<ArchivedWorkflowCard | undefined>>(),
+    [threadId, workspacePath, showCompactWorkflows])
+  const [archive, setArchive] = useState<{
+    scope: typeof archiveReads
+    cards: ReadonlyMap<string, ArchivedWorkflowCard>
+  } | null>(null)
+  const [archiveRevision, setArchiveRevision] = useState(0)
+  const loadArchiveCards = useCallback((missing: [string, string][], afterOverview = false) => {
+    const attempts: Record<string, WorkflowCardAttempt> = {}
+    for (const [id, key] of missing) {
+      const [, , attempt] = JSON.parse(key) as [string, string, WorkflowCardAttempt | null]
+      if (attempt) attempts[id] = attempt
+    }
+    const batch = window.api.workflows.archivedCards(threadId, missing.map(([id]) => id), attempts, afterOverview)
+    for (const [id, attempt] of missing) {
+      const request = batch.then(cards => cards.find(card => card.runId === id)).catch(() => {
+        if (archiveReads.get(attempt) === request) archiveReads.delete(attempt)
+        return undefined
+      })
+      archiveReads.set(attempt, request)
+    }
+  }, [archiveReads, threadId])
+  useEffect(() => {
+    if (!visible || deferWorkflowCardReads || !stableRequests.size || !window.api.workflows?.archivedCards) return
+    let active = true
+    const refreshCard = async (event: Event) => {
+      const { threadId: owner, runId } = (event as CustomEvent<{ threadId: string; runId: string }>).detail
+      if (owner !== threadId) return
+      const attempt = stableRequests.get(runId)
+      if (!attempt) return
+      const pending = archiveReads.get(attempt)
+      if (await pending || !active) return
+      const current = archiveReads.get(attempt)
+      if (current && current !== pending) return
+      loadArchiveCards([[runId, attempt]], true)
+      setArchiveRevision(revision => revision + 1)
+    }
+    window.addEventListener(workflowOverviewLoaded, refreshCard)
+    return () => {
+      active = false
+      window.removeEventListener(workflowOverviewLoaded, refreshCard)
+    }
+  }, [archiveReads, stableRequests, threadId, visible, deferWorkflowCardReads, loadArchiveCards])
+  useEffect(() => {
+    for (const key of archiveReads.keys()) {
+      if (!archiveRequests.some(([, attempt]) => attempt === key)) archiveReads.delete(key)
+    }
+    if (!archiveRequests.length) {
+      setArchive(null)
+      return
+    }
+    if (!visible || deferWorkflowCardReads || !window.api.workflows?.archivedCards) return
+    let active = true
+    const missing = archiveRequests.filter(([, attempt]) => !archiveReads.has(attempt))
+    if (missing.length) loadArchiveCards(missing)
+    void Promise.all(archiveRequests.map(([, attempt]) => archiveReads.get(attempt))).then(results => {
+      if (!active) return
+      const cards = new Map<string, ArchivedWorkflowCard>()
+      results.forEach((card, index) => { if (card) cards.set(archiveRequests[index][1], card) })
+      setArchive({ scope: archiveReads, cards })
+    })
+    return () => { active = false }
+  }, [archiveRequests, archiveReads, visible, deferWorkflowCardReads, archiveRevision, loadArchiveCards])
+  const visibleArchiveCards = useMemo(() => {
+    if (archive?.scope !== archiveReads) return undefined
+    return new Map(archiveRequests.flatMap(([id, attempt]) => {
+      const card = archive.cards.get(attempt)
+      return card ? [[id, card] as const] : []
+    }))
+  }, [archive, archiveReads, archiveRequests])
+  const renderedIndexes = compactProjection?.visibleMessageIndexes ?? visibleMessageIndexes
+  const historyGapBeforeRenderedMessageId = useMemo(() => {
+    if (renderedIndexes === visibleMessageIndexes) return historyGapBeforeVisibleMessageId
+    if (historyGapMessageIndex === undefined) return null
+    const visibleBoundaryIndex = renderedIndexes.find((index) => index >= historyGapMessageIndex)
+    return visibleBoundaryIndex === undefined
+      ? null
+      : (displayMessages[visibleBoundaryIndex]?.id ?? null)
+  }, [displayMessages, displayMessagesStructureVersion, historyGapMessageIndex, renderedIndexes, visibleMessageIndexes, historyGapBeforeVisibleMessageId])
+  const compactSearchGroup = compactSearchCall && compactProjection?.groupByToolKey.get(compactSearchCall)
+  const compactSearchMessageIndex = compactSearch && displayMessageProjection.indexById.get(compactSearch.messageId)
+  const revealedHistoryKey = compactSearch &&
+    (compactSearchCall || (typeof compactSearchMessageIndex === "number" &&
+      !compactProjection?.rows.get(compactSearchMessageIndex)?.finalBody))
+    ? compactProjection?.historyByMessageId.get(compactSearch.messageId) : undefined
+  const toggleToolHistory = useCallback((key: string, open: boolean, messageId: string) => {
+    compactReading?.setHistoryOpen(key, open, messageId)
+    if (!open && revealedHistoryKey === key && compactSearchVersion !== undefined) {
+      setDismissedCompactSearch({ version: compactSearchVersion, scope: "history" })
+    }
+  }, [compactReading, compactSearchVersion, revealedHistoryKey])
+  const dismissCompactSearchGroup = useCallback(() => {
+    if (compactSearchVersion !== undefined) {
+      setDismissedCompactSearch({ version: compactSearchVersion, scope: "group" })
+    }
+  }, [compactSearchVersion])
+  const getRenderedOwner = useCallback((id: string) => {
+    const canonical = replayAliases.get(id) ?? id
+    return compactSearchGroup && compactSearch?.messageId === canonical
+      ? compactProjection?.ownerByGroupKey.get(compactSearchGroup)
+      : compactProjection?.ownerByMessageId.get(canonical)
+  }, [compactProjection, compactSearchGroup, compactSearch?.messageId, replayAliases])
+  const getRenderedIndex = useCallback((id: string): number | undefined => {
+    if (!compactProjection) return visibleMessageIndexById.get(id)
+    const owner = getRenderedOwner(id)
+    // Only navigation requests a virtual offset. Streaming edits need no new index map.
+    return owner === undefined ? undefined : renderedIndexes.indexOf(owner)
+  }, [compactProjection, getRenderedOwner, renderedIndexes, visibleMessageIndexById])
+  const getRenderedIndexRef = useRef(getRenderedIndex)
+  useLayoutEffect(() => {
+    getRenderedIndexRef.current = getRenderedIndex
+  }, [getRenderedIndex])
+
+  useLayoutEffect(() => {
+    if (surface !== "default" || !visible || !scrollParent ||
+        chatScrollUiState.mode !== "detached" || typeof ResizeObserver === "undefined") return
+    const readingAnchor = trackChatWidthAnchor(
+      scrollParent,
+      () => chatScrollStateRef.current?.mode === "detached" &&
+        !scrollbarUserIntentActiveRef.current &&
+        !pendingChatSessionAnchorRef.current &&
+        !pendingDurableHistoryAnchorRef.current &&
+        !pendingDurableSearchRevealIdRef.current,
+      (messageId) => {
+        const index = getRenderedIndexRef.current(messageId)
+        if (index !== undefined) virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: "auto" })
+      },
+      compactEnabled
+    )
+    cancelWidthAnchorRef.current = readingAnchor.cancel
+    return () => {
+      cancelWidthAnchorRef.current = undefined
+      readingAnchor.disconnect()
+    }
+  }, [chatScrollUiState.mode, compactEnabled, scrollParent, surface, threadId, visible])
+  const getRenderedId = useCallback((id: string): string => {
+    const owner = getRenderedOwner(id)
+    return owner === undefined ? replayAliases.get(id) ?? id : displayMessages[owner].id
+  }, [displayMessages, getRenderedOwner, replayAliases])
   const [releasedHistoryRevealRevision, setReleasedHistoryRevealRevision] = useState(0)
   const isMessageVirtualizationEnabled = shouldVirtualizeChatMessageList(
-    visibleMessageIndexes.length
+    renderedIndexes.length
   )
-  lastVisibleMessageIndexRef.current = visibleMessageIndexes.length - 1
+  lastVisibleMessageIndexRef.current = renderedIndexes.length - 1
   messageVirtualizationEnabledRef.current = isMessageVirtualizationEnabled
   useEffect(() => {
     pendingDurableHistoryAnchorRef.current = null
   }, [threadId])
+
+  const getCompactDisclosureDistance = useCallback((): number | null => {
+    const disclosure = compactDisclosureRef.current
+    if (!disclosure) return null
+    const { viewport, row, group } = disclosure
+    if (!row.isConnected || (group && !group.isConnected) ||
+        viewport.clientHeight !== disclosure.viewportHeight || viewport.clientWidth !== disclosure.viewportWidth) {
+      compactDisclosureRef.current = null
+      return null
+    }
+    const direction = disclosure.opening ? 1 : -1
+    const rowChanged = direction * (row.offsetHeight - disclosure.rowHeight) > 0
+    const countDelta = disclosure.lastRowIndex === undefined ? 0
+      : lastVisibleMessageIndexRef.current - disclosure.lastRowIndex
+    const changed = group
+      ? rowChanged && direction * (group.offsetHeight - disclosure.groupHeight) > 0
+      : rowChanged || direction * countDelta > 0
+    return changed ? viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight : null
+  }, [])
 
   const scheduleBottomScrollEffect = useCallback(
     (effect: ChatScrollEffect): void => {
@@ -4692,6 +5207,10 @@ export function ChatContainer({
         pendingBottomScrollEffectRef.current = null
         const state = chatScrollStateRef.current
         if (!pending || !state || pending.generation !== state.generation) return
+        if (pending.reason === "content-grown" && getCompactDisclosureDistance() !== null) {
+          applyChatScrollEvent({ type: "PROGRAMMATIC_SCROLL_END", generation: pending.generation })
+          return
+        }
 
         const viewport = getViewport()
         const lastVisibleIndex = lastVisibleMessageIndexRef.current
@@ -4779,7 +5298,7 @@ export function ChatContainer({
 
       bottomScrollFrameRef.current = window.requestAnimationFrame(run)
     },
-    [applyChatScrollEvent, getViewport, surface]
+    [applyChatScrollEvent, getCompactDisclosureDistance, getViewport, surface]
   )
 
   const runChatScrollTransition = useCallback(
@@ -4799,6 +5318,12 @@ export function ChatContainer({
 
   const dispatchChatScrollEvent = useCallback(
     (event: ChatScrollEvent): ChatScrollState => {
+      if (event.type === "USER_DETACH" || event.type === "RETURN_TO_BOTTOM" ||
+          event.type === "RESTORE_BEGIN" ||
+          (event.type === "BOTTOM_CONFIRMED" && detachedByCompactDisclosureRef.current)) {
+        compactDisclosureRef.current = null
+        detachedByCompactDisclosureRef.current = false
+      }
       let nextState = runChatScrollTransition(applyChatScrollEvent(event))
       // A real user gesture during page-anchor restoration owns the viewport. Cancel the restore
       // session immediately so its next animation frame cannot pull the reader back to the old
@@ -4837,7 +5362,7 @@ export function ChatContainer({
     durableMessageWindowGenerationRef.current = revealGeneration
     setPendingDurableRevealMessageId(null)
     cancelMessageWindowLoad()
-    pendingChatSessionAnchorRef.current = null
+    clearPendingChatSessionAnchor()
     // Persist the user's intent before waiting for disk. If the chat unmounts while the latest
     // page is loading (for example, a file tab opens), cleanup must save `following`, not the
     // detached state that existed before the click.
@@ -4869,6 +5394,7 @@ export function ChatContainer({
   }, [
     cancelActiveSearchNavigation,
     cancelMessageWindowLoad,
+    clearPendingChatSessionAnchor,
     dispatchChatScrollEvent,
     hasTargetedHistoryWindow,
     historyPageLoading,
@@ -4889,6 +5415,8 @@ export function ChatContainer({
       if (consumed !== null && isCurrentThreadSearchNavigation(consumed)) {
         finishThreadSearchNavigation(consumed)
         cancelMessageWindowLoad()
+      } else if (pendingChatSessionAnchorRef.current?.loadingWindow) {
+        cancelMessageWindowLoad()
       }
       const state = chatScrollStateRef.current
       if (state?.threadId === threadId) {
@@ -4896,19 +5424,25 @@ export function ChatContainer({
         let anchor: ChatScrollSessionAnchor | null = null
         // A durable reveal that is still loading owns the remount destination. Saving the old
         // viewport anchor here would race it and pull the reopened chat back to stale content.
-        if (viewport && isChatScrollDetached(state) && !pendingDurableSearchRevealIdRef.current) {
-          const viewportTop = viewport.getBoundingClientRect().top
-          let closestDistance = Number.POSITIVE_INFINITY
-          for (const candidate of viewport.querySelectorAll<HTMLElement>(
-            "[data-chat-message-id]"
-          )) {
-            const messageId = candidate.dataset.chatMessageId
-            if (!messageId) continue
-            const offsetFromViewportTop = candidate.getBoundingClientRect().top - viewportTop
-            const distance = Math.abs(offsetFromViewportTop)
-            if (distance >= closestDistance) continue
-            closestDistance = distance
-            anchor = { messageId, offsetFromViewportTop }
+        if (isChatScrollDetached(state) && !pendingDurableSearchRevealIdRef.current) {
+          const pendingAnchor = pendingChatSessionAnchorRef.current
+          if (pendingAnchor?.threadId === threadId) {
+            anchor = {
+              messageId: pendingAnchor.messageId,
+              offsetFromViewportTop: pendingAnchor.offsetFromViewportTop
+            }
+          } else if (viewport) {
+            const viewportTop = viewport.getBoundingClientRect().top
+            let closestDistance = Number.POSITIVE_INFINITY
+            for (const candidate of viewport.querySelectorAll<HTMLElement>("[data-chat-message-id]")) {
+              const messageId = candidate.dataset.chatMessageId
+              if (!messageId) continue
+              const offsetFromViewportTop = candidate.getBoundingClientRect().top - viewportTop
+              const distance = Math.abs(offsetFromViewportTop)
+              if (distance >= closestDistance) continue
+              closestDistance = distance
+              anchor = { messageId, offsetFromViewportTop }
+            }
           }
         }
         chatScrollSessionStore.save(sessionLease, {
@@ -4924,6 +5458,8 @@ export function ChatContainer({
       }
     }
   }, [cancelMessageWindowLoad, chatScrollSessionStore, getViewport, threadId])
+  // Sample the old viewport before the floating composer cleanup changes its layout.
+  useFloatingChatLayout(chatRootRef, threadId, adjustTextareaHeight)
   const searchDurableMessages = useCallback(
     (query: string, options: DurableChatSearchOptions): Promise<DurableChatSearchPage> => {
       return window.api.threads.searchMessages(threadId, query, {
@@ -4976,7 +5512,7 @@ export function ChatContainer({
       }
       const revealGeneration = durableMessageWindowGenerationRef.current + 1
       durableMessageWindowGenerationRef.current = revealGeneration
-      pendingChatSessionAnchorRef.current = null
+      clearPendingChatSessionAnchor()
       setPendingDurableRevealMessageId(match.messageId)
       dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
       pendingBottomScrollEffectRef.current = null
@@ -5014,6 +5550,7 @@ export function ChatContainer({
       return loaded
     },
     [
+      clearPendingChatSessionAnchor,
       dispatchChatScrollEvent,
       loadMessageWindowAround,
       setPendingDurableRevealMessageId,
@@ -5058,7 +5595,8 @@ export function ChatContainer({
       }
     }
     const cancelPendingHistoryAnchorFromUserGesture = (): void => {
-      pendingChatSessionAnchorRef.current = null
+      clearPendingChatSessionAnchor()
+      cancelWidthAnchorRef.current?.()
       cancelActiveSearchNavigation()
       invalidateDurableMessageReveal()
       const anchor = pendingDurableHistoryAnchorRef.current
@@ -5143,6 +5681,7 @@ export function ChatContainer({
         (event.key === " " && !event.shiftKey)
       if (!movesUp && !movesDown) return
       const target = event.target
+      if (event.key === " " && target instanceof Element && target.closest("button")) return
       if (
         target instanceof HTMLInputElement ||
         target instanceof HTMLTextAreaElement ||
@@ -5151,9 +5690,10 @@ export function ChatContainer({
         return
       }
       if (useAppStore.getState().showCustomizeView) return
-      if (!chatRootRef.current || chatRootRef.current.offsetParent === null) return
+      const root = chatRootRef.current
+      if (!root || root.offsetParent === null) return
       if (
-        !chatRootRef.current.contains(document.activeElement) &&
+        !root.contains(document.activeElement) &&
         document.activeElement !== document.body
       ) {
         return
@@ -5195,16 +5735,18 @@ export function ChatContainer({
       window.removeEventListener("pointercancel", cancelScrollbarPointerIntent, true)
       window.removeEventListener("blur", cancelScrollbarPointerIntent)
     }
-  }, [browsingWelcome, cancelActiveSearchNavigation, dispatchChatScrollEvent, invalidateDurableMessageReveal, scrollParent, trackTranscriptScroll])
+  }, [browsingWelcome, cancelActiveSearchNavigation, clearPendingChatSessionAnchor, dispatchChatScrollEvent,
+    invalidateDurableMessageReveal, scrollParent, trackTranscriptScroll])
 
   const scrollToMessageById = useCallback(
     (messageId: string, virtualBehavior: "smooth" | "auto" = "smooth"): void => {
-      const index = visibleMessageIndexById.get(messageId)
+      const index = getRenderedIndex(messageId)
       if (index === undefined) return
+      cancelWidthAnchorRef.current?.(true)
       cancelActiveSearchNavigation()
       invalidateDurableMessageReveal()
       dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
-      const targetElement = contentMessageRefs.current.get(replayAliases.get(messageId) ?? messageId)
+      const targetElement = contentMessageRefs.current.get(getRenderedId(messageId))
       const viewport = getViewport()
       const topInset = chatScrollInsets(viewport).top
       if (targetElement && viewport) {
@@ -5218,22 +5760,41 @@ export function ChatContainer({
       }
       virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: virtualBehavior, offset: -topInset })
     },
-    [cancelActiveSearchNavigation, dispatchChatScrollEvent, getViewport, invalidateDurableMessageReveal, replayAliases, visibleMessageIndexById]
+    [cancelActiveSearchNavigation, dispatchChatScrollEvent, getViewport, invalidateDurableMessageReveal, getRenderedId, getRenderedIndex]
   )
   const revealMessage = useCallback(
     (messageId: string): void => {
-      const index = visibleMessageIndexById.get(messageId)
+      const index = getRenderedIndex(messageId)
       if (index === undefined) return
+      cancelWidthAnchorRef.current?.(true)
       if (pendingDurableSearchRevealIdRef.current !== messageId) {
         invalidateDurableMessageReveal()
         dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
       }
-      const targetElement = contentMessageRefs.current.get(replayAliases.get(messageId) ?? messageId)
+      const targetElement = contentMessageRefs.current.get(getRenderedId(messageId))
       if (targetElement?.isConnected) return
       virtuosoRef.current?.scrollToIndex({ index, align: "center", behavior: "auto" })
     },
-    [dispatchChatScrollEvent, invalidateDurableMessageReveal, replayAliases, visibleMessageIndexById]
+    [dispatchChatScrollEvent, invalidateDurableMessageReveal, getRenderedId, getRenderedIndex]
   )
+  const handledCompactSearchRevealRef = useRef<number | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (compactSearch?.navigationVersion === undefined) {
+      handledCompactSearchRevealRef.current = undefined
+      return
+    }
+    if (handledCompactSearchRevealRef.current === compactSearch.navigationVersion) return
+    const list = virtuosoRef.current
+    const index = getRenderedIndex(compactSearch.messageId)
+    if (!list || index === undefined || index < 0) return
+    handledCompactSearchRevealRef.current = compactSearch.navigationVersion
+    // The overlay's first seek can still use the source row. A mixed row may
+    // stay mounted while the row containing its grouped tool is offscreen.
+    const ownerId = getRenderedId(compactSearch.messageId)
+    if (!contentMessageRefs.current.get(ownerId)?.isConnected) {
+      list.scrollToIndex({ index, align: "center", behavior: "auto" })
+    }
+  }, [compactSearch, compactSearchGroup, getRenderedId, getRenderedIndex, scrollParent])
   const replySelection = useRef(0)
   const cancelBotReply = useCallback(() => {
     replySelection.current++
@@ -5318,6 +5879,7 @@ export function ChatContainer({
     [surface, replySource, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
   )
   const handleScrollToQuestion = useCallback((): void => {
+    cancelWidthAnchorRef.current?.(true)
     cancelActiveSearchNavigation()
     invalidateDurableMessageReveal()
     dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
@@ -5364,7 +5926,88 @@ export function ChatContainer({
     isLoading
   ])
 
+  const handleCompactDisclosure = useCallback((messageId: string, opening: boolean, groupKey?: string) => {
+    // A new click supersedes any close animation still settling.
+    compactDisclosureRef.current = null
+    const state = chatScrollStateRef.current
+    if (state?.mode !== "following" &&
+        !(state?.mode === "detached" && !opening && detachedByCompactDisclosureRef.current)) return
+    const row = contentMessageRefs.current.get(messageId)
+    const viewport = getViewport()
+    if (!row || !viewport) return
+    const group = groupKey === undefined
+      ? null
+      : row.querySelector<HTMLElement>(`[data-compact-group="${CSS.escape(groupKey)}"]`)
+    if (groupKey !== undefined && !group) return
+    compactDisclosureRef.current = {
+      opening, row, rowHeight: row.offsetHeight, group, groupHeight: group?.offsetHeight ?? 0, viewport,
+      lastRowIndex: group ? undefined : lastVisibleMessageIndexRef.current,
+      viewportHeight: viewport.clientHeight,
+      viewportWidth: viewport.clientWidth
+    }
+  }, [getViewport])
+  useLayoutEffect(() => {
+    compactDisclosureRef.current = null
+    detachedByCompactDisclosureRef.current = false
+    return () => { compactDisclosureRef.current = null }
+  }, [threadId, compactEnabled])
+  useLayoutEffect(() => {
+    if (chatScrollStateRef.current?.mode === "following") compactDisclosureRef.current = null
+  }, [displayMessagesContentVersion, displayMessagesStructureVersion, isLoading, pendingApproval, pendingUserInput])
+
+  // Capped inner lists can change without resizing their transcript row. A
+  // resize of an unrelated row or of the viewport must not change follow mode.
+  const settleCompactDisclosure = useCallback((): boolean => {
+    const distance = getCompactDisclosureDistance()
+    if (distance === null) return false
+    const disclosure = compactDisclosureRef.current
+    if (!disclosure) return false
+    const settle = (gap: number): boolean => {
+      const mode = chatScrollStateRef.current?.mode
+      if (disclosure.opening && gap > CHAT_AT_BOTTOM_THRESHOLD_PX && mode === "following") {
+        dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
+        detachedByCompactDisclosureRef.current = true
+        return true
+      }
+      if (!disclosure.opening && gap <= CHAT_AT_BOTTOM_THRESHOLD_PX && mode === "detached") {
+        dispatchChatScrollEvent({ type: "BOTTOM_CONFIRMED" })
+        return true
+      }
+      return false
+    }
+    if (settle(distance)) return true
+    if (disclosure.group && (disclosure.opening || chatScrollStateRef.current?.mode !== "detached")) {
+      // Keep measuring this disclosure through animated or asynchronously loaded content.
+      // Future height changes must include a new change to this same element.
+      disclosure.rowHeight = disclosure.row.offsetHeight
+      disclosure.groupHeight = disclosure.group.offsetHeight
+    } else if (!disclosure.settlingLayout) {
+      // Virtuoso can publish the row or count change before the viewport clamps
+      // scrollTop. Keep that measurement through the virtual list's next layout.
+      disclosure.settlingLayout = true
+      let previousHeight = -1
+      let stableFrames = 0
+      let remainingFrames = disclosure.group ? CHAT_BOTTOM_SETTLE_MAX_FRAMES : CHAT_FOLLOW_SETTLE_MAX_FRAMES
+      const checkDisclosureLayout = () => {
+        if (compactDisclosureRef.current !== disclosure) return
+        const gap = getCompactDisclosureDistance()
+        if (gap === null || settle(gap)) return
+        const height = disclosure.viewport.scrollHeight
+        stableFrames = height === previousHeight ? stableFrames + 1 : 0
+        previousHeight = height
+        if (stableFrames < CHAT_SESSION_ANCHOR_STABLE_FRAMES && --remainingFrames > 0) {
+          requestAnimationFrame(checkDisclosureLayout)
+        } else {
+          compactDisclosureRef.current = null
+        }
+      }
+      requestAnimationFrame(checkDisclosureLayout)
+    }
+    return true
+  }, [dispatchChatScrollEvent, getCompactDisclosureDistance])
+
   const handleContentHeightChanged = useCallback((): void => {
+    if (settleCompactDisclosure()) return
     const state = chatScrollStateRef.current
     if (
       visibleMessageIndexes.length === 0 ||
@@ -5382,12 +6025,14 @@ export function ChatContainer({
   }, [
     chatScrollUiState.generation,
     dispatchChatScrollEvent,
+    settleCompactDisclosure,
     settleBotViewportBeforePaint,
     visibleMessageIndexes.length
   ])
 
   const handleVirtualAtBottomStateChange = useCallback(
     (atBottom: boolean): void => {
+      if (settleCompactDisclosure()) return
       const state = chatScrollStateRef.current
       // Virtuoso may report `true` when a row collapses or a late measurement shortens content.
       // That is layout, not proof that a detached reader intentionally returned to the bottom.
@@ -5400,15 +6045,15 @@ export function ChatContainer({
         })
       }
     },
-    [chatScrollUiState.generation, dispatchChatScrollEvent]
+    [chatScrollUiState.generation, dispatchChatScrollEvent, settleCompactDisclosure]
   )
 
   useLayoutEffect(() => {
     const messageId = pendingDurableSearchRevealIdRef.current
     if (!messageId || historyPageLoading || !scrollParent) return
-    const index = visibleMessageIndexById.get(messageId)
+    const index = getRenderedIndex(messageId)
     if (index === undefined) return
-    const visibleId = replayAliases.get(messageId) ?? messageId
+    const visibleId = getRenderedId(messageId)
     // A replacement window has its own measurement cache. Keep the seek
     // alive across its first height measurements until the real row mounts.
     const deadline = performance.now() + 3_000
@@ -5436,34 +6081,57 @@ export function ChatContainer({
     historyPageLoading,
     historyWindowRevision,
     releasedHistoryRevealRevision,
-    replayAliases,
+    getRenderedId,
     scrollParent,
     setPendingDurableRevealMessageId,
-    visibleMessageIndexById
+    getRenderedIndex
   ])
 
   useLayoutEffect(() => {
     const anchor = pendingChatSessionAnchorRef.current
-    if (
-      !anchor ||
-      anchor.threadId !== threadId ||
-      historyLoading ||
-      historyPageLoading ||
-      !scrollParent
-    ) {
+    if (!anchor || anchor.threadId !== threadId || !scrollParent) return
+    const restoringLayout = chatSessionAnchorPhase === "layout"
+    if (historyLoading || historyPageLoading) {
+      if (restoringChatSessionAnchor && historyRestorationFailed && !historyRestorationPending) {
+        clearPendingChatSessionAnchor()
+      }
       return
     }
-    const displayId = resolveDisplayMessageId(anchor.messageId)
-    const visibleIndex = visibleMessageIndexById.get(displayId)
-    if (visibleIndex === undefined) {
-      pendingChatSessionAnchorRef.current = null
+    const displayMessageId = resolveDisplayMessageId(anchor.messageId)
+    const displayId = getRenderedId(displayMessageId)
+    const visibleIndex = getRenderedIndex(displayMessageId)
+    if (visibleIndex === undefined || visibleIndex < 0) {
+      // The first page can publish before the rest of transcript hydration. A
+      // targeted window would take over that hydration's transcript update.
+      if (restoringChatSessionAnchor && chatSessionAnchorPhase === "restoring" && historyRestorationPending) return
+      if (restoringChatSessionAnchor && chatSessionAnchorPhase === "restoring" &&
+          !anchor.loadingWindow && surface === "default" &&
+          (historyHasMore || historyWindowGap) && !historyRestorationFailed) {
+        anchor.loadingWindow = true
+        const finishWindowLoad = (loaded: string | false): void => {
+          if (!chatViewMountedRef.current || pendingChatSessionAnchorRef.current !== anchor) return
+          anchor.loadingWindow = false
+          // A durable row can still be omitted by the display projection. Recheck
+          // after the transcript update before continuing to hide the message rows.
+          if (loaded) setChatSessionAnchorPhase("window-loaded")
+          else clearPendingChatSessionAnchor()
+        }
+        void loadMessageWindowAround({ messageId: anchor.messageId }, undefined, (messageId) => {
+          anchor.messageId = messageId
+        }).then(finishWindowLoad, () => finishWindowLoad(false))
+      } else if (!anchor.loadingWindow) {
+        clearPendingChatSessionAnchor()
+      }
       return
     }
 
     let frame: number | null = null
+    let lastSeekHeight = -1
+    let lastSeekTop = -1
+    let searchRange: Range | null = null
     const finish = (): void => {
       if (pendingChatSessionAnchorRef.current === anchor) {
-        pendingChatSessionAnchorRef.current = null
+        clearPendingChatSessionAnchor()
       }
     }
     const restore = (): void => {
@@ -5476,16 +6144,37 @@ export function ChatContainer({
         )
       if (viewport && target) {
         const viewportTop = viewport.getBoundingClientRect().top
-        const currentOffset = target.getBoundingClientRect().top - viewportTop
-        const delta = currentOffset - anchor.offsetFromViewportTop
+        const rect = target.getBoundingClientRect()
+        if (anchor.searchHit && (!searchRange || searchRange.collapsed ||
+            !target.contains(searchRange.commonAncestorContainer))) {
+          searchRange = findChatSearchLocationRange(target, anchor.searchHit.location, anchor.searchHit.query)
+        }
+        const hit = searchRange?.getBoundingClientRect()
+        const useHit = hit && hit.height > 0
+        const currentOffset = (useHit ? hit.top : rect.top) - viewportTop
+        const inset = useHit ? chatScrollInsets(viewport) : null
+        const offset = anchor.searchHit && useHit && inset
+          ? Math.max(inset.top, Math.min(anchor.searchHit.offsetFromViewportTop,
+            viewport.clientHeight - inset.bottom - hit.height))
+          : restoringLayout ? Math.max(anchor.offsetFromViewportTop, 1 - rect.height)
+          : anchor.offsetFromViewportTop
+        const desiredTop = viewport.scrollTop + currentOffset - offset
+        const delta = restoringLayout
+          ? Math.max(0, Math.min(viewport.scrollHeight - viewport.clientHeight, desiredTop)) - viewport.scrollTop
+          : currentOffset - offset
         if (Math.abs(delta) > 1) viewport.scrollTop += delta
         anchor.stableFrames = Math.abs(delta) <= 1 ? anchor.stableFrames + 1 : 0
         if (anchor.stableFrames >= CHAT_SESSION_ANCHOR_STABLE_FRAMES) {
           finish()
           return
         }
-      } else if (anchor.attempt === 0) {
-        virtuosoRef.current?.scrollToIndex({
+      } else if (viewport && virtuosoRef.current && (anchor.attempt === 0 || (
+          (restoringLayout || restoringChatSessionAnchor) &&
+          (viewport.scrollHeight !== lastSeekHeight || viewport.scrollTop !== lastSeekTop)
+      ))) {
+        lastSeekHeight = viewport.scrollHeight
+        lastSeekTop = viewport.scrollTop
+        virtuosoRef.current.scrollToIndex({
           index: visibleIndex,
           align: "start",
           behavior: "auto"
@@ -5499,18 +6188,29 @@ export function ChatContainer({
         finish()
       }
     }
-    frame = window.requestAnimationFrame(restore)
+    if (restoringLayout || restoringChatSessionAnchor) restore()
+    else frame = window.requestAnimationFrame(restore)
     return () => {
       if (frame !== null) window.cancelAnimationFrame(frame)
     }
   }, [
+    chatSessionAnchorPhase,
+    clearPendingChatSessionAnchor,
     getViewport,
+    historyHasMore,
     historyLoading,
     historyPageLoading,
+    historyRestorationFailed,
+    historyRestorationPending,
+    historyWindowGap,
+    getRenderedId,
+    loadMessageWindowAround,
     resolveDisplayMessageId,
+    restoringChatSessionAnchor,
     scrollParent,
+    surface,
     threadId,
-    visibleMessageIndexById
+    getRenderedIndex
   ])
 
   useEffect(() => {
@@ -5531,6 +6231,7 @@ export function ChatContainer({
 
   const loadEarlierHistoryPage = useCallback(async (): Promise<void> => {
     if (historyPageLoading || !historyHasMore) return
+    clearPendingChatSessionAnchor()
     const generation = chatScrollStateRef.current?.generation
     dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input", generation })
     dispatchChatScrollEvent({ type: "RESTORE_BEGIN", generation })
@@ -5577,6 +6278,7 @@ export function ChatContainer({
       toast.error(error instanceof Error ? error.message : "加载更早消息失败")
     }
   }, [
+    clearPendingChatSessionAnchor,
     dispatchChatScrollEvent,
     displayMessages.length,
     getViewport,
@@ -5591,7 +6293,7 @@ export function ChatContainer({
     if (!targetMessageId || historyPageLoading) return
     const revealGeneration = durableMessageWindowGenerationRef.current + 1
     durableMessageWindowGenerationRef.current = revealGeneration
-    pendingChatSessionAnchorRef.current = null
+    clearPendingChatSessionAnchor()
     setPendingDurableRevealMessageId(null)
     dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
     try {
@@ -5620,6 +6322,7 @@ export function ChatContainer({
       }
     }
   }, [
+    clearPendingChatSessionAnchor,
     dispatchChatScrollEvent,
     historyPageLoading,
     historyWindowGap?.reloadTargetMessageId,
@@ -5638,7 +6341,7 @@ export function ChatContainer({
     ) {
       return
     }
-    const displayId = resolveDisplayMessageId(anchor.messageId)
+    const displayId = getRenderedId(resolveDisplayMessageId(anchor.messageId))
     let frame: number | null = null
     const finishRestore = (): void => {
       if (pendingDurableHistoryAnchorRef.current !== anchor) return
@@ -5662,7 +6365,7 @@ export function ChatContainer({
           return
         }
       }
-      const visibleIndex = visibleMessageIndexById.get(displayId)
+      const visibleIndex = getRenderedIndex(anchor.messageId)
       if (!target && anchor.attempt === 0 && visibleIndex !== undefined) {
         virtuosoRef.current?.scrollToIndex({
           index: visibleIndex,
@@ -5687,9 +6390,10 @@ export function ChatContainer({
     getViewport,
     historyLoadedMessageCount,
     historyPageLoading,
+    getRenderedId,
     resolveDisplayMessageId,
     threadId,
-    visibleMessageIndexById
+    getRenderedIndex
   ])
 
   useEffect(() => {
@@ -6434,12 +7138,14 @@ export function ChatContainer({
       setMentionedFiles([])
       setSelectedSkill(null)
       insertLog("send: /goal resume")
-      await appendVisibleUserMessageWithTime("/goal resume")
+      const userMessage = await appendVisibleUserMessageWithTime("/goal resume")
       await stream.submit(
         {
           messages: [{ type: "human", content: "/goal resume" }]
         },
         {
+          trackCompactOutcome: compactEnabled,
+          visibleUserMessageId: userMessage.id,
           config: {
             configurable: { thread_id: threadId, model_id: currentModel }
           }
@@ -6450,6 +7156,7 @@ export function ChatContainer({
     }
   }, [
     clearError,
+    compactEnabled,
     currentModel,
     historyLoading,
     isLoading,
@@ -6586,6 +7293,10 @@ export function ChatContainer({
     imageQueueErrors.delete(threadId)
     if (threadContext.getThreadState(threadId).error === saved.message) clearError()
   }, [clearError, threadContext, threadId])
+  const reportQueuedImageFailure = useCallback((queuedId: string, attributedId?: string) => {
+    if (attributedId || compactEnabled) recordCompactTurnOutcome(attributedId ?? queuedId, "failed")
+    setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
+  }, [compactEnabled, recordCompactTurnOutcome, setError])
 
   const handleSubmit = async (e: Pick<Event, "preventDefault">, defaultText = ""): Promise<void> => {
     e.preventDefault()
@@ -7424,6 +8135,7 @@ export function ChatContainer({
             messages: [{ type: "human", content: fullMessage }]
           },
           {
+            trackCompactOutcome: compactEnabled,
             onPromptAccepted: (sideComposer || keepImageDraft || history) ? acceptedWorkspace => {
               if (sideUserMessageId && !isBtwSubmissionBlocked(threadId)) {
                 sidePromptAccepted = true
@@ -7927,7 +8639,7 @@ export function ChatContainer({
         switch (imageDeliveryAction(status)) {
           case "finish":
             deleteQueuedMessage(queued.id)
-            if (status === "failed") setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
+            if (status === "failed") reportQueuedImageFailure(queued.id)
             return false
           case "review":
             setImageQueueError(queued.id, status === "rejected" ? "图片消息已拒收。可编辑后重新发送，或移除这条消息。" :
@@ -7976,6 +8688,7 @@ export function ChatContainer({
           setQueuePumpTick(tick => tick + 1)
         }
         let acknowledged = false
+        let workUserMessageId: string | undefined
         try {
           const status = await runFrozenImageOutbox(entry, {
             status: () => window.api.file.chatImageSubmissionStatus(imageScope),
@@ -7986,6 +8699,8 @@ export function ChatContainer({
               clearFinishedWorkflowRun()
               let transportError: Error | undefined
               await stream.submit({ messages: [{ type: "human", content: request.message }] }, {
+                trackCompactOutcome: compactEnabled,
+                onCompactWorkFinished: id => { workUserMessageId = id },
                 onSubmitError: error => {
                   transportError = error instanceof Error ? error : new Error(String(error))
                 },
@@ -8008,7 +8723,7 @@ export function ChatContainer({
             finish: failed => {
               if (getQueuedMessage(entry.id) !== entry) return
               deleteQueuedMessage(entry.id)
-              if (failed) setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
+              if (failed) reportQueuedImageFailure(entry.id, workUserMessageId)
             }
           })
           if (isActiveImageReceipt(status)) {
@@ -8223,10 +8938,28 @@ export function ChatContainer({
       const startTime = Date.now()
       setActiveTurnStartTime(startTime)
       clearFinishedWorkflowRun()
+      const previousOutcome = projectedCompactTurnOutcomes?.get(queued.id)
+      const retryingAbnormalTurn = previousOutcome === "interrupted" || previousOutcome === "failed"
       let promptAccepted = false
       try {
         await stream.submit({ messages: [{ type: "human", content: fullMessage }] }, {
-          onPromptAccepted: sideComposer ? () => { promptAccepted = true } : undefined,
+          trackCompactOutcome: compactEnabled,
+          onPromptAccepted: () => {
+            promptAccepted = true
+            // Queued sends can reuse the ID of a previous run, even after a mode switch.
+            const stoppedGuideIds = forgetCompactStopBeforeGuideReply(threadId, queued.id)
+            const clearPreviousOutcome = retryingAbnormalTurn || compactStopRestorePending || stoppedGuideIds.length > 0
+            if (clearPreviousOutcome) {
+              // A pending history read may still see the old interruption.
+              const retriedIds = new Set([queued.id, ...stoppedGuideIds])
+              for (const id of retriedIds) recordCompactTurnOutcome(id, "retried")
+              setRestoredCompactStops((previous) =>
+                previous?.threadId === threadId && previous.userMessageIds?.some((id) => retriedIds.has(id))
+                  ? { threadId, userMessageIds: previous.userMessageIds.filter((id) => !retriedIds.has(id)) }
+                  : previous
+              )
+            }
+          },
           config: {
             configurable: {
               thread_id: threadId,
@@ -8245,6 +8978,10 @@ export function ChatContainer({
     },
     [
       agentMode,
+      compactEnabled,
+      projectedCompactTurnOutcomes,
+      compactStopRestorePending,
+      recordCompactTurnOutcome,
       appendVisibleUserMessageWithTime,
       canChangeAgentMode,
       clearFinishedWorkflowRun,
@@ -8260,6 +8997,7 @@ export function ChatContainer({
       models,
       prependQueuedMessage,
       removeLocalMessage,
+      reportQueuedImageFailure,
       setActiveTurnStartTime,
       setError,
       setImageQueueError,
@@ -8330,7 +9068,7 @@ export function ChatContainer({
               if (error) setImageQueueError(entry.id, error)
               else {
                 clearImageQueueError(entry.id)
-                if (status === "failed") setError("图片消息已接纳，但本次运行失败，请查看会话记录。")
+                if (status === "failed") reportQueuedImageFailure(entry.id)
               }
             })
           } else if (status === "unknown" && !threadContext.getThreadState(threadId).error &&
@@ -8358,7 +9096,7 @@ export function ChatContainer({
       if (timer) clearTimeout(timer)
     }
   }, [clearImageQueueError, deleteQueuedMessage, getQueuedMessage, imageReceiptCandidates, imageReceiptKey,
-    setError, setImageQueueError, submitReleaseVersion, threadContext, threadId])
+    reportQueuedImageFailure, setImageQueueError, submitReleaseVersion, threadContext, threadId])
 
   // Reconcile handed-off drafts against main-process state instead of guessing
   // from an idle transition. Durable messages leave the draft queue, messages
@@ -8785,7 +9523,21 @@ export function ChatContainer({
       // the moment they glance at an open file and back, undoing the suppression.
       setQueueAutoDrainSuppressed(true)
       try {
-        await Promise.all([stream?.stop(), window.api.agent.cancel(threadId)])
+        const trackCompactStop = compactEnabled || Boolean(stream?.getActiveUserMessageId())
+        let stoppedBeforeGuideReplyOrigin: string | undefined
+        const [stoppedUserMessageId, cancelled] = await Promise.all([
+          trackCompactStop
+            ? stream?.stopWithOutcome((_id, originId) => { stoppedBeforeGuideReplyOrigin = originId })
+            : stream?.stop(),
+          window.api.agent.cancel(threadId, trackCompactStop ? { reportForeground: true } : undefined)
+        ])
+        if (cancelled && stoppedUserMessageId) {
+          // A guide without a reply has no forkable checkpoint to restore this label.
+          if (stoppedBeforeGuideReplyOrigin) {
+            rememberCompactStopBeforeGuideReply(threadId, stoppedUserMessageId, stoppedBeforeGuideReplyOrigin)
+          }
+          recordCompactTurnOutcome(stoppedUserMessageId, "interrupted")
+        }
         if (isManagedRunSessionActive) {
           toast.success("已退出托管模式", { duration: 1200 })
         }
@@ -9767,9 +10519,36 @@ export function ChatContainer({
           />
         ) : null
       ) : workflowRun ? (
-        <WorkflowRunPanel threadId={threadId} run={workflowRun} />
+        liveWorkflowAnchor !== undefined ? (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {workflowRun.status === "running" && (
+              <button
+                type="button"
+                title="查看或取消当前工作流"
+                className="max-w-full truncate rounded-md px-2 py-1 text-xs text-foreground hover:bg-muted focus-visible:outline-foreground"
+                onClick={(event) => openWorkflowDetails(workflowRun.runId, event.currentTarget)}
+              >
+                工作流运行中 · {workflowRun.name}
+              </button>
+            )}
+            <WorkflowHistoryButton threadId={threadId} onOpen={openWorkflowHistory} />
+          </div>
+        ) : (
+          showCompactWorkflows ? (
+            <WorkflowCompactCard
+              threadId={threadId}
+              runId={workflowRun.runId}
+              name={workflowRun.name}
+              live
+              showHistory
+              onOpen={openWorkflowDetails}
+            />
+          ) : (
+            <WorkflowRunPanel threadId={threadId} run={workflowRun} />
+          )
+        )
       ) : hasWorkflowPanelCapability(currentThread?.metadata) ? (
-        <WorkflowHistoryButton threadId={threadId} />
+        <WorkflowHistoryButton threadId={threadId} onOpen={showCompactWorkflows ? openWorkflowHistory : undefined} />
       ) : null}
       {!historyOnly && hookInterruption && !isLoading && (
         <div className="flex items-start gap-3 rounded-md border border-status-warning/30 bg-status-warning/10 p-4">
@@ -9870,6 +10649,10 @@ export function ChatContainer({
       ref={chatRootRef}
       data-chat-thread-id={threadId}
       data-chat-surface={surface}
+      data-chat-workspace-read-preview={(surface === "default" || surface === "harness-project" ||
+        surface === "harness-feature-session") && !readOnly && !managedTurn &&
+        !restoredBotDraft && Boolean(currentThread) && !currentThread?.metadata?.botId &&
+        !currentThread?.metadata?.botWorkId && !currentThread?.metadata?.botLocalConversation || undefined}
       tabIndex={surface === "btw" ? -1 : undefined}
       style={{ "--chat-question-inset": `${userInputScrollPadding ?? 0}px` } as React.CSSProperties}
       className="relative flex flex-1 flex-col min-h-0 overflow-hidden"
@@ -9931,6 +10714,8 @@ export function ChatContainer({
         resolveDisplayMessageId={resolveDisplayMessageId}
         onCancelLocalSearch={cancelLocalSearch}
         searchLocalCorpus={searchLocalCorpus}
+        compactSearch={compactEnabled}
+        readingHitRef={readingSearchHitRef}
         onRevealSearchContext={setSearchReveal}
         externalNavigation={externalNavigation}
         onExternalNavigationFinished={(id, success) => {
@@ -10092,8 +10877,27 @@ export function ChatContainer({
       </Dialog>
 
       {skillIntentBanner}
+      {canShowWorkflowCards && workflowDialog?.threadId === threadId && (
+        <WorkflowRunsDialog
+          threadId={threadId}
+          open
+          suspended={!visible || deferWorkflowCardReads || showCustomizeView}
+          compact={compactEnabled}
+          initialRunId={workflowDialog.runId}
+          returnFocusTarget={workflowDialog.trigger}
+          fallbackFocusRef={inputRef}
+          liveDetails={workflowRun?.status === "running" && workflowRun.runId === workflowDialog.runId
+            ? <WorkflowRunPanel
+                threadId={threadId}
+                run={workflowRun}
+                hideHistory
+                onOpenAgent={() => closeWorkflowDetails(false)}
+              /> : undefined}
+          onOpenChange={closeWorkflowDetails}
+        />
+      )}
       {nuxDialog}
-      {visibleMessageIndexes.length > CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD && (
+      {renderedIndexes.length > CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD && (
         <TooltipProvider delayDuration={180}>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -10127,7 +10931,11 @@ export function ChatContainer({
           <>
             <ScrollArea
               data-chat-scroll
-              className={cn("flex-1 min-h-0", surface === "bot" && "bot-chat-scroll")}
+              className={cn(
+                "flex-1 min-h-0",
+                surface === "bot" && "bot-chat-scroll",
+                restoringChatSessionAnchor && "[&_:is([data-chat-message-row],[data-workflow-card-run-id])]:invisible"
+              )}
               ref={scrollRef}
             >
               <div data-chat-message-inset className={cn("px-4 pt-4", reserveLeftSpace && !sideComposer && "md:pl-[20px]")}>
@@ -10194,18 +11002,36 @@ export function ChatContainer({
                         }
                         canAnimateMessages={chatScrollUiState.mode === "following"}
                         messageAttempts={streamData.messageAttempts}
-                        searchReveal={searchOpen || externalNavigation ? searchReveal : null}
+                        searchReveal={!dismissal && (searchOpen || externalNavigation) ? searchReveal : null}
                         messages={displayMessages}
                         assistantReplayContent={assistantReplayContent}
                         visibleMessageIndexes={visibleMessageIndexes}
+                        compactViews={compactProjection ? compactToolViews : undefined}
+                        compactProjection={compactProjection}
+                        workflowCards={workflowCards?.cards}
+                        renderWorkflowContext={workflowCards ? renderWorkflowContext : undefined}
+                        onOpenWorkflowDetails={showCompactWorkflows ? openWorkflowDetails : undefined}
+                        liveWorkflowAnchor={liveWorkflowAnchor}
+                        liveWorkflowRunId={workflowRunId}
+                        completedWorkflowCards={workflowCardCache?.cards}
+                        archivedWorkflowCards={visibleArchiveCards}
+                        completedWorkflowTailStart={completeHistoryStart}
+                        compactReading={compactReading}
+                        businessIndexById={compactProjection ? visibleMessageIndexById : undefined}
+                        compactSearchCall={!dismissal && compactSearchGroup ? compactSearchCall : undefined}
+                        compactSearchGroup={dismissal ? undefined : compactSearchGroup}
+                        onDismissCompactSearchGroup={dismissCompactSearchGroup}
+                        onCompactDisclosure={handleCompactDisclosure}
+                        onToggleToolHistory={toggleToolHistory}
+                        onCompactFileAnchors={compactEnabled ? updateCompactFileAnchors : undefined}
                         lastUserMessageIndex={lastUserMessageIndex}
                         contentVersion={displayMessagesContentVersion}
                         onLoadEarlierHistoryPage={loadEarlierHistoryPage}
                         historyHasMore={historyHasMore}
                         historyPageLoading={historyPageLoading}
                         historyRemainingCount={historyRemainingCount}
-                        historyGapBeforeMessageId={historyGapBeforeVisibleMessageId}
-                        showReleasedHistoryAtEnd={Boolean(historyWindowGap && !historyGapBeforeVisibleMessageId)}
+                        historyGapBeforeMessageId={historyGapBeforeRenderedMessageId}
+                        showReleasedHistoryAtEnd={Boolean(historyWindowGap && !historyGapBeforeRenderedMessageId)}
                         canLoadReleasedHistory={Boolean(historyWindowGap?.reloadTargetMessageId)}
                         onLoadReleasedHistoryWindow={loadReleasedHistoryWindow}
                         onRestoreLatestHistoryWindow={scrollToConversationBottom}
@@ -10239,8 +11065,8 @@ export function ChatContainer({
                         navigatorVirtualRangeRef={virtualRangeRef}
                         initialTopMostItemIndex={
                           pendingDurableSearchRevealIdRef.current &&
-                          visibleMessageIndexById.has(pendingDurableSearchRevealIdRef.current)
-                            ? { index: visibleMessageIndexById.get(pendingDurableSearchRevealIdRef.current)!,
+                          getRenderedIndex(pendingDurableSearchRevealIdRef.current) !== undefined
+                            ? { index: getRenderedIndex(pendingDurableSearchRevealIdRef.current)!,
                                 align: "center", behavior: "auto" }
                             : chatScrollUiState.mode === "initializing" ||
                           chatScrollUiState.mode === "following"
@@ -10259,7 +11085,27 @@ export function ChatContainer({
                 </div>
               </div>
             </ScrollArea>
+            {restoringChatSessionAnchor && !historyLoading && (
+              <div
+                className="pointer-events-none absolute inset-x-0 top-1/3 flex items-center justify-center gap-2 text-sm text-muted-foreground"
+                role="status"
+              >
+                <Clock className="size-4" />
+                正在恢复阅读位置
+              </div>
+            )}
             <div data-chat-footer className="contents">
+            <div className="relative">
+              <ChatScrollToBottomButton
+                visible={composerReadOnly
+                  ? chatScrollUiState.mode === "detached" || (historyOnly && hasTargetedHistoryWindow)
+                  : (chatScrollUiState.mode === "detached" || hasTargetedHistoryWindow) &&
+                    (!sideComposer || (slash.mode.kind === "closed" && atFileMentions.mode.kind === "closed"))}
+                hasUnread={chatScrollUiState.hasUnread}
+                unreadCount={chatScrollUiState.unreadCount}
+                onScrollToBottom={scrollToConversationBottom}
+              />
+            </div>
             {!historyOnly && bizRetry && (
               <div className={cn("px-4 pb-2", reserveLeftSpace && "md:pl-[20px]")}>
                 <div className="mx-auto w-full max-w-3xl">
@@ -10628,12 +11474,6 @@ export function ChatContainer({
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
-                  <ChatScrollToBottomButton
-                    visible={chatScrollUiState.mode === "detached" || (historyOnly && hasTargetedHistoryWindow)}
-                    hasUnread={chatScrollUiState.hasUnread}
-                    unreadCount={chatScrollUiState.unreadCount}
-                    onScrollToBottom={scrollToConversationBottom}
-                  />
                   {historyOnly ? (
                     <p
                       role="status"
@@ -10645,13 +11485,6 @@ export function ChatContainer({
                 </div>
               ) : (
               <form onSubmit={handleSubmit} className="max-w-3xl mx-auto relative">
-                <ChatScrollToBottomButton
-                  visible={(chatScrollUiState.mode === "detached" || hasTargetedHistoryWindow) &&
-                    (!sideComposer || (slash.mode.kind === "closed" && atFileMentions.mode.kind === "closed"))}
-                  hasUnread={chatScrollUiState.hasUnread}
-                  unreadCount={chatScrollUiState.unreadCount}
-                  onScrollToBottom={scrollToConversationBottom}
-                />
                 <SlashCommandPopover
                   mode={slash.mode}
                   selectedIdx={slash.selectedIdx}

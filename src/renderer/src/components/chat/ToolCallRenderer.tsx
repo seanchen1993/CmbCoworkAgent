@@ -43,6 +43,8 @@ function tryRender(fn: () => React.ReactNode): React.ReactNode | typeof THROWN {
 }
 
 interface ToolCallRendererProps {
+  compactDetails?: boolean
+  initiallyExpanded?: boolean
   toolCall: ToolCall
   result?: string | unknown
   isError?: boolean
@@ -395,6 +397,8 @@ function TaskDisplay({
 }
 
 export function ToolCallRenderer({
+  compactDetails = false,
+  initiallyExpanded = false,
   toolCall,
   result,
   isError,
@@ -408,7 +412,8 @@ export function ToolCallRenderer({
   threadId,
   isStreaming = true
 }: ToolCallRendererProps) {
-  const [isExpanded, setIsExpanded] = useState(false)
+  const [expanded, setIsExpanded] = useState(initiallyExpanded)
+  const isExpanded = compactDetails || expanded
   void threadId
 
   // Defensive: ensure args is always an object
@@ -717,6 +722,7 @@ export function ToolCallRenderer({
       }
 
       default: {
+        if (compactDetails) return null // The full result appears once below.
         // Generic success for unknown tools
         if (typeof result === "string" && result.trim()) {
           return (
@@ -819,7 +825,7 @@ export function ToolCallRenderer({
       )}
     >
       {/* Header */}
-      <button
+      {!compactDetails && <button
         onClick={() => setIsExpanded(!isExpanded)}
         className="flex w-full items-center gap-2 px-3 py-2 hover:bg-background-interactive transition-colors"
       >
@@ -866,7 +872,7 @@ export function ToolCallRenderer({
             SYNCED
           </Badge>
         )}
-      </button>
+      </button>}
 
       {/* Approval UI */}
       {needsApproval ? (
@@ -959,11 +965,11 @@ export function ToolCallRenderer({
         <div className="border-t border-border px-3 py-2 space-y-2 overflow-hidden">
           {/* Formatted display first */}
           {formattedContent}
-          {formattedResult}
+          {(!compactDetails || !isError) && formattedResult}
 
           {/* Raw Arguments */}
           <div className="overflow-hidden w-full">
-            <div className="text-section-header mb-1">RAW ARGUMENTS</div>
+            <div className="text-section-header mb-1">{compactDetails ? "参数" : "RAW ARGUMENTS"}</div>
             <pre className="text-xs font-mono bg-background p-2 rounded-sm overflow-auto max-h-48 w-full whitespace-pre-wrap break-all">
               {safeStringify(args)}
             </pre>
@@ -972,7 +978,7 @@ export function ToolCallRenderer({
           {/* Raw Result */}
           {result !== undefined && (
             <div className="overflow-hidden w-full">
-              <div className="text-section-header mb-1">RAW RESULT</div>
+              <div className="text-section-header mb-1">{compactDetails ? (isError ? "错误" : "结果") : "RAW RESULT"}</div>
               <pre
                 className={cn(
                   "text-xs font-mono p-2 rounded-sm overflow-auto max-h-48 w-full whitespace-pre-wrap break-all",

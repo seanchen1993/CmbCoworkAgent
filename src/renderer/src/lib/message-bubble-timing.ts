@@ -33,7 +33,7 @@ export function getAssistantStartTime(message: Message): number | null {
   return toTime(message.start_at) ?? getCreatedTime(message)
 }
 
-function getEndTime(message: Message): number | null {
+export function getMessageEndTime(message: Message): number | null {
   return toTime(message.end_at) ?? toTime(message.created_at) ?? toTime(message.start_at)
 }
 
@@ -70,7 +70,7 @@ export function buildMessageBubbleTimingMeta(messages: Message[]): {
     const turnEndIndex = nextUserIndex === -1 ? messages.length - 1 : nextUserIndex - 1
     if (turnEndIndex < userIndex) continue
 
-    const turnEndTime = getEndTime(messages[turnEndIndex])
+    const turnEndTime = getMessageEndTime(messages[turnEndIndex])
     if (turnEndTime === null) continue
 
     let firstAssistantId: string | null = null

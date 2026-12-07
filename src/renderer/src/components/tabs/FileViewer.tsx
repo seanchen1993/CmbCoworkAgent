@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react"
 import type { BotFilePreviewTransport } from "../../../../shared/bots/contracts"
 import type { BotDeliveredFileSource } from "../../../../shared/bots/file-delivery"
 import { AlertCircle, ChevronLeft, ChevronRight, FileCode, Loader2 } from "lucide-react"
@@ -143,6 +143,9 @@ interface FileViewerProps {
   /** Add a gutter when this surface displays file source. */
   showSourceLineNumbers?: boolean
   readingPosition?: FileViewerReadingPosition
+  restoreReadingPositionOnLoad?: boolean
+  /** A workspace tab can use its explicitly selected absolute path for Markdown links. */
+  nativeWorkspacePaths?: boolean
   /** Fail-closed: only the workspace file tab may opt into isolated HTML/JS rendering. */
   htmlPreviewPolicy?: HtmlPreviewPolicy
   /** Stable per surface so a persisted file tab cancels the prior task's preview. */
@@ -214,6 +217,8 @@ export function FileViewer({
   previewMode,
   showSourceLineNumbers,
   readingPosition,
+  restoreReadingPositionOnLoad = true,
+  nativeWorkspacePaths,
   htmlPreviewPolicy,
   requestLane,
   textPreview,
@@ -428,6 +433,11 @@ export function FileViewer({
     },
     [loadTextPage, webSourceLike, TextPreview, textPreviewReadBudget]
   )
+  // Changing the tool display alone keeps the currently visible page.
+  const getSavedTextPage = useEffectEvent(() => {
+    if (!restoreReadingPositionOnLoad && readingPosition) readingPosition.page = undefined
+    return readingPosition?.page
+  })
 
   useEffect(() => {
     const generation = generationRef.current + 1
@@ -506,7 +516,7 @@ export function FileViewer({
           releasedMediaUrl = result.previewUrl
           setMedia(result)
         } else {
-          const saved = readingPosition?.page
+          const saved = getSavedTextPage()
           const offset = saved?.locations[saved.index].offset ?? 0
           let result = await loadTextPreview(offset, generation, requestToken, !forceReload)
           if (generation !== generationRef.current) return
@@ -823,8 +833,7 @@ export function FileViewer({
         <MarkdownPreview
           content={content}
           path={externalFullPath && !botDeliveryImage ? displayPath : (markdownBasePath ?? displayPath)}
-          // A tab with a reading position is an explicitly selected workspace file in the turn preview.
-          nativeWorkspacePaths={Boolean(readingPosition && workspacePathKind === "absolute" &&
+          nativeWorkspacePaths={Boolean(nativeWorkspacePaths && workspacePathKind === "absolute" &&
             !externalFullPath && !knowledgeBaseId && !markdownBasePath && !botDelivery)}
           showHeader={false}
           showModeToggle={false}

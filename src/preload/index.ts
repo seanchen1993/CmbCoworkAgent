@@ -795,9 +795,9 @@ const api = {
         }
       }>
     },
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean }): Promise<void> => {
+    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }): Promise<boolean | void> => {
       if (options?.cancelWorkers) {
-        return ipcRenderer.invoke("agent:cancel", { threadId, ...options }).then(() => undefined)
+        return ipcRenderer.invoke("agent:cancel", { threadId, cancelWorkers: true }).then(() => undefined)
       }
       const cancelledAt = Date.now()
       cancelledAgentAttentionThreads.set(threadId, cancelledAt)
@@ -808,8 +808,10 @@ const api = {
       }, CANCELLED_AGENT_ATTENTION_TTL_MS)
       return ipcRenderer
         .invoke("agent:cancel", { threadId, ...options })
-        .then((cancelled: unknown) => {
-          if (cancelled !== true) cancelledAgentAttentionThreads.delete(threadId)
+        .then((result: boolean | { cancelled: boolean; foregroundCancelled: boolean }) => {
+          const details = result && typeof result === "object" ? result : undefined
+          if (!(details?.cancelled ?? (result === true))) cancelledAgentAttentionThreads.delete(threadId)
+          return options?.reportForeground ? Boolean(details?.foregroundCancelled) : undefined
         })
         .catch((error) => {
           cancelledAgentAttentionThreads.delete(threadId)
@@ -993,6 +995,8 @@ const api = {
         limit: options?.limit
       }) as Promise<{ runs: unknown[]; nextCursor: string | null }>
     },
+    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) =>
+      ipcRenderer.invoke("workflow:archived-cards", { threadId, runIds, attempts, afterOverview }) as Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>,
     getRun: (threadId: string, runId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("workflow:get-run", { threadId, runId }) as Promise<unknown | null>
     },
@@ -1030,14 +1034,16 @@ const api = {
     getAgentToolStream: (
       threadId: string,
       runId: string,
-      agentIndex: number
-    ): Promise<unknown[] | null> => {
+      agentIndex: number,
+      runStartedAtMs?: number
+    ): Promise<unknown[] | null | "superseded"> => {
       // Lazily read ONE finished subagent's persisted complete tool flow on click.
       return ipcRenderer.invoke("workflow:get-agent-toolstream", {
         threadId,
         runId,
-        agentIndex
-      }) as Promise<unknown[] | null>
+        agentIndex,
+        runStartedAtMs
+      }) as Promise<unknown[] | null | "superseded">
     },
     hydrate: (threadId: string): Promise<unknown> => {
       return ipcRenderer.invoke("workflow:hydrate", { threadId }) as Promise<unknown>
@@ -1244,6 +1250,9 @@ const api = {
     },
     getLatestCheckpoint: (threadId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("threads:latest-checkpoint", threadId)
+    },
+    getInterruptedTurnUserIds: (threadId: string): Promise<string[]> => {
+      return ipcRenderer.invoke("threads:interrupted-turn-user-ids", threadId)
     },
     getLatestCheckpointRuntimeState: (
       threadId: string,
@@ -1667,6 +1676,7 @@ const api = {
     }
   },
   turnFiles: {
+    setCompactEditCapture: (enabled) => ipcRenderer.invoke("turnFiles:setCompactEditCapture", enabled),
     onRecovered: (callback) => {
       const handler = () => callback()
       ipcRenderer.on("turnFiles:recovered", handler)
@@ -1674,6 +1684,9 @@ const api = {
     },
     summaries: (thread, messageIds, leadingMessageId) =>
       ipcRenderer.invoke("turnFiles:summaries", thread, messageIds, leadingMessageId),
+    reviewForTool: (thread, messageId, toolCallId, includeEditPatch) =>
+      ipcRenderer.invoke("turnFiles:reviewForTool", thread, messageId, toolCallId, includeEditPatch),
+    compactWriteTargets: (thread, calls) => ipcRenderer.invoke("turnFiles:compactWriteTargets", thread, calls),
     files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
     fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
     workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),

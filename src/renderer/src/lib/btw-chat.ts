@@ -389,7 +389,12 @@ export function drainHiddenBtwQueue(id: string, context: ThreadContext) {
   drain()
 }
 
-export async function openBtw(parentId: string, modelId: string, first?: FirstQuestion) {
+export async function openBtw(
+  parentId: string,
+  modelId: string,
+  first?: FirstQuestion,
+  workflow?: { canActivate?: () => boolean; onActivate?: (id: string) => void }
+) {
   const fileCandidates = first ? [...new Set(extractAtFileMentions(first.text)
     .map(normalizeAtFileMentionPath)
     .filter(path => path && path.length <= BTW_FILE_CANDIDATE_PATH_LIMIT && !path.includes("\0") &&
@@ -399,11 +404,13 @@ export async function openBtw(parentId: string, modelId: string, first?: FirstQu
   }
   const app = useAppStore.getState()
   let activate = app.currentThreadId === parentId && app.mainView === "thread" && !app.showCustomizeView
+  if (workflow) activate &&= app.workflowAgentFocusView?.threadId === parentId
   // Creation may read a large parent transcript. Preserve navigation performed while it runs.
   const stopWatchingRoute = useAppStore.subscribe((state, prev) => {
     activate &&= state.currentThreadId === prev.currentThreadId && state.mainView === prev.mainView &&
       state.rightModule === prev.rightModule && state.rightPanelCollapsed === prev.rightPanelCollapsed &&
-      state.showCustomizeView === prev.showCustomizeView
+      state.showCustomizeView === prev.showCustomizeView &&
+      (!workflow || state.workflowAgentFocusView === prev.workflowAgentFocusView)
   })
   const stopWatchingSelection = useBtwChat.subscribe((state, prev) => {
     const fullViewChanged = state.fullSideView !== prev.fullSideView &&
@@ -419,17 +426,19 @@ export async function openBtw(parentId: string, modelId: string, first?: FirstQu
     stopWatchingOverlay()
   })
   if (isThreadRetired(parentId)) return
+  if (workflow?.canActivate) activate &&= workflow.canActivate()
   registerSideThreadSummary(thread)
   useBtwChat.setState(({ tabs, selected, fullSideView }) => ({
     tabs: [...tabs, { id, number: ordinal, parentId, firstInput: first?.text }],
     selected: activate || !selected[parentId] ? { ...selected, [parentId]: id } : selected,
-    fullSideView: activate && fullSideView?.parentId === parentId && fullSideView.showMain
+    fullSideView: activate && !workflow && fullSideView?.parentId === parentId && fullSideView.showMain
       ? { parentId, showMain: false }
       : fullSideView
   }))
   if (first) startFirstQuestion(id, first)
   if (activate) {
-    useAppStore.setState({ rightModule: "btw", rightPanelCollapsed: false })
+    if (workflow) workflow.onActivate?.(id)
+    else useAppStore.setState({ rightModule: "btw", rightPanelCollapsed: false })
   }
   return id
 }

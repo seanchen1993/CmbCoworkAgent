@@ -1,4 +1,7 @@
 import CodeHighlightWorker from "./code-highlight-worker?worker"
+import type { LanguageRegistration } from "shiki/core"
+
+import type { HighlightSection } from "./code-highlight-worker"
 
 interface PendingHighlight {
   resolve: (html: string) => void
@@ -14,6 +17,7 @@ interface HighlightWorkerResponse {
 }
 
 let worker: Worker | null = null
+const sentGrammars = new Set<string>()
 let nextRequestId = 1
 const pending = new Map<number, PendingHighlight>()
 
@@ -25,8 +29,10 @@ function rejectAll(error: Error): void {
 function getWorker(): Worker {
   if (worker) return worker
   const created = new CodeHighlightWorker({ name: "code-highlight" })
+  sentGrammars.clear()
   created.onmessage = (event: MessageEvent<HighlightWorkerResponse>) => {
     const response = event.data
+    if (!response.ok && worker === created) sentGrammars.clear()
     const request = pending.get(response.requestId)
     if (!request) return
     pending.delete(response.requestId)
@@ -46,14 +52,22 @@ function getWorker(): Worker {
 }
 
 export function requestCodeHighlight(
-  content: string,
-  language: string
+  content: string | HighlightSection[],
+  language: string,
+  grammar?: LanguageRegistration[]
 ): { promise: Promise<string>; cancel: () => void } {
   const requestId = nextRequestId++
   const activeWorker = getWorker()
   const promise = new Promise<string>((resolve, reject) => {
     pending.set(requestId, { resolve, reject })
-    activeWorker.postMessage({ type: "highlight", requestId, content, language })
+    const extraGrammar = grammar && !sentGrammars.has(language) ? grammar : undefined
+    try {
+      activeWorker.postMessage({ type: "highlight", requestId, content, language, grammar: extraGrammar })
+    } catch (error) {
+      pending.delete(requestId)
+      throw error
+    }
+    if (extraGrammar) sentGrammars.add(language)
   })
   return {
     promise,

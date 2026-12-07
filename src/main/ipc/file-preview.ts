@@ -305,7 +305,9 @@ function inlineMediaPolicy(mimeType: string, size: number): { allowed: boolean; 
 }
 
 export function registerWorkspaceFilePreviewHandlers(
-  ipcMain: IpcMain, getMainWindow: () => BrowserWindow | null = () => null
+  ipcMain: IpcMain,
+  getMainWindow: () => BrowserWindow | null = () => null,
+  canReadThreadHistory: (event: IpcMainInvokeEvent, threadId: string) => boolean = () => false
 ): void {
   ipcMain.handle("workspace:attachChatImage", async (event, request) => {
     assertChatAttachmentWindow(event, getMainWindow)
@@ -405,9 +407,16 @@ export function registerWorkspaceFilePreviewHandlers(
         return { success: false, error: "Invalid tool file preview authorization request" }
       }
 
+      if (!canReadThreadHistory(event, request.threadId)) {
+        return { success: false, error: "Access denied: tool file preview history is unavailable" }
+      }
       const workspacePath = await readThreadWorkspacePathInWorker(request.threadId).catch(
         () => null
       )
+      // Navigation or side-chat teardown can revoke access while the worker reads.
+      if (!canReadThreadHistory(event, request.threadId)) {
+        return { success: false, error: "Access denied: tool file preview history is unavailable" }
+      }
       const issued = authorizeTrustedToolFilePreview(
         request.threadId,
         request.toolCallId,

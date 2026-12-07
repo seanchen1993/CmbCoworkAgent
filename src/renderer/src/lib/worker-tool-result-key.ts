@@ -1,3 +1,4 @@
+import { getCreatedTime } from "./message-bubble-timing"
 import type { Message } from "../types"
 import { parseBotToolReceiptId, type BotToolReceipt } from "../../../shared/bots/turn-feedback"
 import {
@@ -12,6 +13,8 @@ export { getWorkerToolResultKey, getWorkerToolUiKey } from "../../../shared/tool
 export interface ToolResultAssociation {
   content: unknown
   is_error?: boolean
+  workflowReceiptTime?: number | null
+  workflowReceiptOrdinal?: number
   botReceipt?: BotToolReceipt
 }
 
@@ -33,6 +36,10 @@ export function buildToolResultAssociations(
     return {
       content: message.content,
       is_error: message.is_error ?? message.status === "error",
+      ...(toolName === "workflow" && {
+        workflowReceiptTime: getCreatedTime(message),
+        workflowReceiptOrdinal: message.ordinal
+      }),
       ...(botReceipt ? { botReceipt } : {})
     }
   })

@@ -422,7 +422,8 @@ import { createEagerMcpTool } from "../mcp/langchain-tool"
 import { waitForAbort } from "../utils/wait-for-abort"
 import {
   autoSelectPlaywrightInAppBrowserTab,
-  invokeMcpToolWithPlaywrightInAppBrowserSupport
+  invokeMcpToolWithPlaywrightInAppBrowserSupport,
+  shouldPreparePlaywrightInAppBrowser
 } from "../browser/cdp/playwright-mcp-bridge"
 import {
   DeepSeekChatOpenAICompletions,
@@ -1358,8 +1359,17 @@ Use these exact headings:
 
 Use concise, high-information bullets. Preserve exact user corrections, file paths, symbols, commands, test results, errors, identifiers, configuration values, Git state, and unresolved decisions when they matter. Explicitly preserve unresolved contradictions between user requirements, current source code, tests, compiled artifacts, workflow reports, and claimed verification results. Do not let a later conclusion hide conflicting evidence. Treat any <previous-summary> as authoritative context: retain facts that are still true, update changed facts, and remove stale facts. If the latest request is complete, say so under Next Step instead of inventing work. Preserve the user's language for user-facing details. Do not include private reasoning, generic narrative, a verbatim transcript, or full code unless exact code is essential.`
 
-function createEagerMcpTools(
-  capabilityService: McpCapabilityService,
+interface ScopedMcpCapabilityService extends McpCapabilityService {
+  invoke(
+    idOrAlias: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    options?: { requireBrowserTarget: true }
+  ): Promise<McpInvocationResult>
+}
+
+export function createEagerMcpTools(
+  capabilityService: ScopedMcpCapabilityService,
   tools: McpCapabilityTool[],
   context: { workspacePath: string; threadId?: string; inAppBrowserSignal?: AbortSignal }
 ): DynamicStructuredTool[] {
@@ -1369,15 +1379,21 @@ function createEagerMcpTools(
         listTools: capabilityService.listTools.bind(capabilityService),
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
-        invoke: async (_idOrAlias, args) =>
-          invokeMcpToolWithPlaywrightInAppBrowserSupport({
+        invoke: async (_idOrAlias, args) => {
+          if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
+            return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
+              requireBrowserTarget: true
+            })
+          }
+          return invokeMcpToolWithPlaywrightInAppBrowserSupport({
             tool,
             workspacePath: context.workspacePath,
             threadId: context.threadId,
             signal: context.inAppBrowserSignal,
             args,
             invoke: () => capabilityService.invoke(tool.capabilityId, args)
-          }),
+          })
+        },
         invalidate: capabilityService.invalidate.bind(capabilityService),
         close: capabilityService.close.bind(capabilityService)
       },
@@ -1455,7 +1471,7 @@ export function createScopedMcpCapabilityService(
     workspaceHookCwd?: string
     forceSyncWorkspaceHooks?: boolean
   }
-): McpCapabilityService {
+): ScopedMcpCapabilityService {
   const getEffectivePriority = (tool: McpCapabilityTool): number => {
     return tool.priority ?? (tool.sourceKind === "connector" ? 100 : 50)
   }
@@ -1665,7 +1681,7 @@ export function createScopedMcpCapabilityService(
       }
     },
     getTool: resolveScopedTool,
-    invoke: async (idOrAlias, args, callerSignal) => {
+    invoke: async (idOrAlias, args, callerSignal, options) => {
       const scopeSignal = baseContext.abortSignal
       const signal =
         scopeSignal && callerSignal && scopeSignal !== callerSignal
@@ -1744,7 +1760,7 @@ export function createScopedMcpCapabilityService(
                 candidate.providerKey === tool.providerKey && candidate.toolName === "browser_tabs"
             ) ?? null)
 
-      await autoSelectPlaywrightInAppBrowserTab({
+      const targetPrepared = await autoSelectPlaywrightInAppBrowserTab({
         tool,
         tabsTool,
         capabilityService: service,
@@ -1761,7 +1777,7 @@ export function createScopedMcpCapabilityService(
         threadId: baseContext.threadId,
         signal,
         args: effectiveArgs,
-        prepareBeforeInvoke: false,
+        prepareBeforeInvoke: options?.requireBrowserTarget === true && !targetPrepared,
         invoke: async () => {
           try {
             return await invokeTool(tool.capabilityId, effectiveArgs)

@@ -39,6 +39,7 @@ import {
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MAX,
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MIN
 } from "../../../../shared/agent-runtime-limits"
+import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { useAppStore } from "@/lib/store"
 
 export function GeneralPanel({
@@ -46,6 +47,7 @@ export function GeneralPanel({
 }: {
   targetSection?: string | null
 }): React.JSX.Element {
+  const compactToolDisplay = useCompactToolDisplay()
   const [closeBehavior, setCloseBehavior] = useState<WindowCloseBehavior | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -414,6 +416,28 @@ export function GeneralPanel({
         >
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">任务运行</h2>
+          </div>
+          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5">
+            <div>
+              <label htmlFor="compact-tool-display" className="text-sm font-medium text-foreground">
+                紧凑展示工具调用
+              </label>
+              <p id="compact-tool-display-hint" className="mt-1 text-xs leading-5 text-muted-foreground">
+                将连续的工具调用折叠为一行，点击可查看执行详情。
+              </p>
+            </div>
+            <Switch
+              id="compact-tool-display"
+              aria-describedby="compact-tool-display-hint"
+              checked={compactToolDisplay}
+              onCheckedChange={(enabled) => {
+                try {
+                  setCompactToolDisplay(enabled)
+                } catch {
+                  toast.error("工具展示设置保存失败")
+                }
+              }}
+            />
           </div>
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">

@@ -175,6 +175,10 @@
         "to": "licenses/ZCode-Git-Graph.txt"
       },
       {
+        "from": "resources/licenses/Material-Icon-Theme.txt",
+        "to": "licenses/Material-Icon-Theme.txt"
+      },
+      {
         "from": "resources/bin",
         "to": "bin"
       },

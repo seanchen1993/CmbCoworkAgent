@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { buildLineDiffRows, parseUnifiedDiffRows, savedPatchReviewRows } from "./diff-utils"
+import { buildLineDiffRows, countRequestedEditLines, parseUnifiedDiffRows, savedPatchReviewRows } from "./diff-utils"
 
 function countRows(
   rows: ReturnType<typeof buildLineDiffRows>,
@@ -47,6 +47,14 @@ describe("buildLineDiffRows", () => {
       { type: "add", text: "TWO" }
     ])
   })
+})
+
+it("estimates changed approval text while excluding unchanged lines and large inputs", () => {
+  expect(countRequestedEditLines("old\nkeep\n", "new\nkeep")).toEqual({ added: 1, removed: 1 })
+  expect(countRequestedEditLines("", "new\n")).toEqual({ added: 1, removed: 0 })
+  expect(countRequestedEditLines("old", "")).toEqual({ added: 0, removed: 1 })
+  expect(countRequestedEditLines(undefined, "new")).toBeUndefined()
+  expect(countRequestedEditLines("old", "new".repeat(20_000))).toBeUndefined()
 })
 
 it("displays historical hunk coordinates and literal lines without exposing patch headers", () => {

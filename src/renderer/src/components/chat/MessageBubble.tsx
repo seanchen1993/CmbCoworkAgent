@@ -1,6 +1,8 @@
+import "./compact-tool-group.css"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { readBtwReferences } from "../../../../shared/btw-references"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -18,10 +20,7 @@ import { getCollapsedToolCallSummary } from "../../../../shared/tool-call-summar
 import { formatBtwMessageForCopy } from "@/lib/btw-references"
 import { getSystemNoticePresentation, parseGoalNoticeText, systemNoticeBlockText } from "../../../../shared/goal-notice-presentation"
 import { stripThinkBlocksForDisplay } from "../../../../shared/think-block-display"
-import {
-  beginOpenResourcePreviewIntent,
-  emitOpenResourcePreview
-} from "@/lib/resource-preview-events"
+import { openToolFilePreview } from "@/lib/resource-preview-events"
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChatReplyActionsContext,
@@ -74,17 +73,19 @@ import {
   parseUserVisibleBuiltinBrowserContent,
   stripBuiltinBrowserPrompt
 } from "@/features/builtin-browser/chat-integration"
-import {
-  isCoordinatorWorkerToolName,
-  normalizeCoordinatorWorkerToolArgsForDisplay
-} from "@/lib/coordinator-worker-tool-args"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import { DurationShow } from "./DurationShow"
 import { formatMessageTimeLabel, getAssistantStartTime } from "@/lib/message-bubble-timing"
 import { CmbDevClawLogo } from "@/components/branding/CmbDevClawLogo"
 import { isGoalClearAlias, isGoalResumeDisplayText } from "../../../../shared/goal-slash"
 import { isImRemoteControlTranscriptMessageId } from "../../../../shared/im-remote-transcript"
-import { isResultlessCompletedToolCall } from "@/lib/tool-call-display-state"
+import {
+  getCompactToolResultStatus,
+  workflowDraftDiagnostic,
+  hydrateToolCall,
+  isResultlessCompletedToolCall,
+  normalizeToolCallForDisplay
+} from "@/lib/tool-call-display-state"
 import { normalizeVisibleReasoningText } from "@/lib/message-display-visibility"
 import {
   areMessageRenderFieldsEqual,
@@ -192,16 +193,6 @@ function extractMessagePlainText(
     .join("\n")
 }
 
-function normalizeToolCallForDisplay<T extends { name: string; args?: Record<string, unknown> }>(
-  toolCall: T
-): T {
-  if (!toolCall.args || !isCoordinatorWorkerToolName(toolCall.name)) return toolCall
-  return {
-    ...toolCall,
-    args: normalizeCoordinatorWorkerToolArgsForDisplay(toolCall.name, toolCall.args)
-  }
-}
-
 function isHtmlRenderToolCall(toolCall: { name: string; args?: Record<string, unknown> }): boolean {
   if (toolCall.name !== "write_file" && toolCall.name !== "edit_file") return false
   const args = toolCall.args || {}
@@ -225,20 +216,6 @@ function getToolPreviewPath(toolCall: {
   const path = (toolCall.args?.path ?? toolCall.args?.file_path) as string | undefined
   if (!path || !path.trim()) return null
   return path
-}
-
-function hydrateToolCall(
-  toolCall: { id: string; name: string; args?: Record<string, unknown> },
-  toolState?: ToolCallState
-): { id: string; name: string; args: Record<string, unknown> } {
-  return {
-    ...toolCall,
-    name: toolCall.name || toolState?.name || "execute",
-    args: {
-      ...(toolState?.args || {}),
-      ...(toolCall.args || {})
-    }
-  }
 }
 
 const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
@@ -353,11 +330,28 @@ interface ToolResultInfo {
   is_error?: boolean
 }
 
+const CompactWorkflowToolRow = React.lazy(() =>
+  import("./CompactToolGroup").then(({ CompactWorkflowToolRow }) => ({ default: CompactWorkflowToolRow }))
+)
+
+export interface CompactBubblePresentation {
+  renderWorkflowContext?: (callKey: string) => React.ReactNode
+  finalBody?: true
+  beforeContent?: React.ReactNode
+  hideReasoning?: boolean
+  hideBody?: boolean
+  hideAssistantHead?: boolean
+  toolOrder?: readonly number[]
+  tools?: ReadonlyMap<number, React.ReactNode> | "hide"
+}
+
 interface MessageBubbleProps {
+  compact?: CompactBubblePresentation
   fileCard?: React.ReactElement
   messageGeneration?: number
   messageRevision?: number
   searchLocation?: import("../../../../shared/chat-search-types").ChatSearchLocation
+  rememberMarkdownExpansion?: boolean
   message: Message
   previousMessage?: Message | null
   isStreaming?: boolean
@@ -385,6 +379,7 @@ interface MessageBubbleProps {
 const USER_MESSAGE_COLLAPSED_MAX_PX = 260
 
 function MessageBubbleImpl({
+  compact,
   fileCard,
   messageGeneration = 0,
   messageRevision = 0,
@@ -407,7 +402,8 @@ function MessageBubbleImpl({
   hasUserAfterHead = false,
   assistantDurationMs,
   userSendTimeLabel = null,
-  searchLocation
+  searchLocation,
+  rememberMarkdownExpansion = false
 }: MessageBubbleProps): React.JSX.Element | null {
   const replyActions = useContext(ChatReplyActionsContext)
   const presentation = useContext(ChatPresentationContext)
@@ -703,6 +699,7 @@ function MessageBubbleImpl({
     </div>
   )
 
+  const expansionMessageId = rememberMarkdownExpansion && presentation === "default" ? message.id : undefined
   const renderContent = (): React.ReactNode => {
     if (goalUserSetMessage) {
       return renderGoalUserSetContent(goalUserSetMessage)
@@ -766,6 +763,7 @@ function MessageBubbleImpl({
           isStreaming={isStreaming}
           botTranscript={presentation === "bot"}
           threadId={threadId}
+          expansionMessageId={expansionMessageId}
           searchLocation={searchLocation?.blockIndex === 0 ? searchLocation : undefined}
         >
           {displayContent}
@@ -814,6 +812,7 @@ function MessageBubbleImpl({
               isStreaming={isStreaming}
               botTranscript={presentation === "bot"}
               threadId={threadId}
+              expansionMessageId={expansionMessageId}
               searchBlockIndex={index}
               searchLocation={searchLocation?.blockIndex === index ? searchLocation : undefined}
             >
@@ -828,9 +827,8 @@ function MessageBubbleImpl({
     return renderedBlocks.length > 0 ? renderedBlocks : null
   }
 
-  const messageContent = renderContent()
+  const messageContent = compact?.hideBody ? null : renderContent()
   const content = previewNotice ? <>{messageContent}{previewNotice}</> : messageContent
-  const displayToolCalls = message.tool_calls?.map(normalizeToolCallForDisplay)
   const shouldShowAssistantActions =
     showAssistantMeta && !isLoading && Boolean(content || hasToolCalls)
   const canSetGoalFromMessage =
@@ -911,7 +909,10 @@ function MessageBubbleImpl({
   const presentedMessage = presentMessage?.(message)
   if (presentedMessage) return <>{presentedMessage}{fileCard}</>
 
-  if (!content && !hasToolCalls && !reasoningText) {
+  if (
+    !content && !hasToolCalls && !reasoningText &&
+    !compact?.beforeContent
+  ) {
     return fileCard ?? null
   }
 
@@ -1136,7 +1137,11 @@ function MessageBubbleImpl({
   const assistantBody = content ? (
     <div
       data-message-body
-      className="min-w-0 max-w-full overflow-hidden break-words rounded-lg px-3 [overflow-wrap:anywhere]"
+      data-compact-final-body={compact?.finalBody}
+      className={cn(
+        "min-w-0 max-w-full overflow-hidden break-words rounded-lg [overflow-wrap:anywhere]",
+        !compact && "px-3"
+      )}
     >
       <ChatMessageIdentityContext.Provider value={message.id}>
         {content}
@@ -1186,7 +1191,7 @@ function MessageBubbleImpl({
 
   return withReplyMenu(
     <div data-message-bubble="assistant" className="group overflow-hidden space-y-1.5">
-      {shouldShowMessageHead && (
+      {shouldShowMessageHead && !compact?.hideAssistantHead && (
         <div data-message-meta className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4">
           <CmbDevClawLogo className="size-5 shrink-0 object-contain" />
           <span className="text-xs font-medium text-muted-foreground">CMBDevClaw</span>
@@ -1204,11 +1209,13 @@ function MessageBubbleImpl({
       )}
       <div
         className={cn(
-          "flex-1 min-w-0 space-y-2 overflow-hidden",
+          "flex-1 min-w-0 overflow-hidden",
+          compact ? "compact-message-flow" : "space-y-2",
           presentation === "bot" && "bot-assistant-content"
         )}
       >
-        {reasoningText && showExecutionDetails && (
+        {compact?.beforeContent}
+        {reasoningText && !compact?.hideReasoning && showExecutionDetails && (
           <div className="px-3">
             <button
               type="button"
@@ -1235,7 +1242,7 @@ function MessageBubbleImpl({
             )}
           </div>
         )}
-        {reasoningText &&
+        {reasoningText && !compact?.hideReasoning &&
           !showExecutionDetails &&
           activityPresentation == null &&
           isStreaming &&
@@ -1255,9 +1262,16 @@ function MessageBubbleImpl({
         ) : (
           assistantBody
         )}
-        {hasToolCalls && (
-          <div className="space-y-2 overflow-hidden">
-            {displayToolCalls!.map((toolCall, index) => {
+        {hasToolCalls && compact?.tools !== "hide" && (
+          <div className={compact ? "compact-message-tools overflow-hidden" : "space-y-2 overflow-hidden"}>
+            {(compact?.toolOrder ?? message.tool_calls!).map((callOrSlot, position) => {
+              const index = typeof callOrSlot === "number" ? callOrSlot : position
+              const replacements = compact?.tools
+              if (replacements && replacements !== "hide" && replacements.has(index)) {
+                const row = replacements.get(index)
+                return row == null ? null : <React.Fragment key={index}>{row}</React.Fragment>
+              }
+              const toolCall = normalizeToolCallForDisplay(message.tool_calls![index])
               const toolId = getWorkerToolUiKey(message.id, toolCall.id, index)
               const toolState = toolCallStates?.get(toolId)
               const resolvedToolCall = hydrateToolCall(toolCall, toolState)
@@ -1417,33 +1431,70 @@ function MessageBubbleImpl({
               if (presentation === "bot" && !showExecutionDetails)
                 return null
 
+              if (compact && (resolvedToolCall.name === "workflow" || resolvedToolCall.name === "structured_output")) {
+                const displayStatus = (result && getCompactToolResultStatus(resolvedToolCall, result, inferredStatus)) ?? inferredStatus
+                const linkedRun = resolvedToolCall.name === "workflow" && displayStatus === "completed" && !result?.is_error
+                  ? compact.renderWorkflowContext?.(toolId) : null
+                return (
+                  <div key={toolId} className="group flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      {linkedRun ?? (
+                        <React.Suspense fallback={null}>
+                          <CompactWorkflowToolRow call={resolvedToolCall} result={result} status={displayStatus}
+                            draftContext={resolvedToolCall.name === "workflow" && workflowDraftDiagnostic(result?.content)
+                              ? compact.renderWorkflowContext?.(toolId) : undefined}
+                            expanded={isExpanded} onToggle={() => toggleToolExpansion(toolId, false)} />
+                        </React.Suspense>
+                      )}
+                    </div>
+                    <Dialog>
+                      <DialogTrigger asChild>
+                        <button type="button" title="查看原始调用记录" aria-label="查看原始调用记录"
+                          className="shrink-0 rounded p-1 text-muted-foreground hover:text-foreground [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
+                          <Info size={14} aria-hidden />
+                        </button>
+                      </DialogTrigger>
+                      <DialogContent aria-describedby={undefined} className="max-h-[85vh] max-w-2xl overflow-y-auto">
+                        <DialogTitle>原始调用记录</DialogTitle>
+                        <ToolCallRenderer compactDetails toolCall={resolvedToolCall} result={result?.content}
+                          isError={Boolean(result?.is_error) || displayStatus === "failed"} status={displayStatus} threadId={threadId} />
+                      </DialogContent>
+                    </Dialog>
+                  </div>
+                )
+              }
+
               // 工具执行完成后，显示折叠的标题
+              const compactFallback = Boolean(compact) && presentation === "default"
+              const fallbackStatus = result?.is_error ? "failed" : inferredStatus
               return (
                 <div
                   key={toolId}
-                  className="rounded-sm border overflow-hidden border-border bg-background-elevated"
+                  className={compactFallback ? "compact-tools" : "rounded-sm border overflow-hidden border-border bg-background-elevated"}
                 >
                   {/* 可折叠的工具标题 */}
-                  <div className="flex w-full items-center hover:bg-muted/50 transition-colors">
+                  <div className={compactFallback ? "compact-line" : "flex w-full items-center hover:bg-muted/50 transition-colors"}>
                     <button
                       type="button"
                       onClick={() => toggleToolExpansion(toolId, isHtmlTool)}
-                      className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2"
+                      aria-expanded={compactFallback ? isExpanded : undefined}
+                      className={compactFallback ? "compact-entry-toggle" : "flex min-w-0 flex-1 items-center gap-2 px-3 py-2"}
                     >
-                      {isExpanded ? (
+                      {!compactFallback && (isExpanded ? (
                         <ChevronDown className="size-4 text-muted-foreground shrink-0" />
                       ) : (
                         <ChevronRight className="size-4 text-muted-foreground shrink-0" />
-                      )}
+                      ))}
 
-                      <Wrench className="size-4 shrink-0 text-status-info" />
+                      <Wrench className={compactFallback ? "compact-leading-icon" : "size-4 shrink-0 text-status-info"} />
 
                       <span
                         data-chat-search-text
-                        className="text-xs font-medium min-w-0 truncate text-left"
+                        className={compactFallback ? "min-w-0 truncate" : "text-xs font-medium min-w-0 truncate text-left"}
                       >
                         {summary}
                       </span>
+                      {compactFallback && <ChevronRight aria-hidden className="compact-chevron" />}
                     </button>
                     <div className="flex items-center gap-2 shrink-0 pr-3">
                       {previewPath && isOk && (
@@ -1451,47 +1502,7 @@ function MessageBubbleImpl({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation()
-                            const intentId = beginOpenResourcePreviewIntent(threadId)
-                            void (async () => {
-                              const authorized =
-                                await window.api.workspace.authorizeToolFilePreview({
-                                  threadId,
-                                  toolCallId: resolvedToolCall.id
-                                })
-                              if (!authorized.success) {
-                                emitOpenResourcePreview({
-                                  threadId,
-                                  filePath: previewPath,
-                                  intentId,
-                                  toolCallId: resolvedToolCall.id
-                                })
-                                return
-                              }
-                              emitOpenResourcePreview({
-                                threadId,
-                                filePath: authorized.filePath,
-                                intentId,
-                                workspacePathKind: "absolute",
-                                toolCallId: resolvedToolCall.id,
-                                externalPreviewGrant: authorized.external
-                                  ? authorized.grant
-                                  : undefined,
-                                externalPreviewGrantExpiresAt: authorized.external
-                                  ? authorized.expiresAt
-                                  : undefined
-                              })
-                            })().catch((error) => {
-                              console.error(
-                                "[MessageBubble] Failed to authorize file preview:",
-                                error
-                              )
-                              emitOpenResourcePreview({
-                                threadId,
-                                filePath: previewPath,
-                                intentId,
-                                toolCallId: resolvedToolCall.id
-                              })
-                            })
+                            openToolFilePreview(threadId, resolvedToolCall.id, previewPath)
                           }}
                           className="inline-flex items-center justify-center rounded border border-border/70 bg-background px-1.5 py-1 text-muted-foreground hover:text-foreground hover:bg-accent/30 transition-colors"
                           title="在右侧资源预览中打开"
@@ -1502,7 +1513,11 @@ function MessageBubbleImpl({
                       )}
 
                       {/* 状态指示器 */}
-                      <div
+                      {compactFallback ? (
+                        fallbackStatus !== "completed" && <span className={fallbackStatus === "failed" ? "compact-issue" : "text-muted-foreground"}>
+                          {BOT_TOOL_STATUS_LABELS[fallbackStatus]}
+                        </span>
+                      ) : <div
                         className={`shrink-0 px-2 py-0.5 text-[10px] font-medium rounded ${
                           presentation === "bot" && inferredStatus === "completed"
                             ? "text-muted-foreground"
@@ -1512,18 +1527,19 @@ function MessageBubbleImpl({
                         {presentation === "bot"
                           ? BOT_TOOL_STATUS_LABELS[inferredStatus]
                           : statusMeta.label}
-                      </div>
+                      </div>}
                     </div>
                   </div>
 
                   {/* 展开的详细内容 */}
                   {isExpanded && (
-                    <div className="border-t border-border">
+                    <div className={compactFallback ? "my-2" : "border-t border-border"}>
                       <ToolCallRenderer
+                        compactDetails={compactFallback}
                         toolCall={resolvedToolCall}
                         result={result?.content}
                         isError={result?.is_error}
-                        status={inferredStatus}
+                        status={compactFallback ? fallbackStatus : inferredStatus}
                         needsApproval={false}
                         onApprovalDecision={undefined}
                         isStreaming={isStreaming}
@@ -1680,6 +1696,7 @@ function areMessageBubblePropsEqual(
   next: Readonly<MessageBubbleProps>
 ): boolean {
   return (
+    previous.compact === next.compact &&
     previous.fileCard === next.fileCard &&
     areMessageRenderFieldsEqual(previous.message, next.message) &&
     (previous.message === next.message ||
@@ -1697,6 +1714,7 @@ function areMessageBubblePropsEqual(
     previous.threadId === next.threadId &&
     previous.messageGeneration === next.messageGeneration &&
     previous.messageRevision === next.messageRevision &&
+    previous.rememberMarkdownExpansion === next.rememberMarkdownExpansion &&
     previous.isLoading === next.isLoading &&
     previous.hasUserAfterHead === next.hasUserAfterHead &&
     previous.assistantDurationMs === next.assistantDurationMs &&
