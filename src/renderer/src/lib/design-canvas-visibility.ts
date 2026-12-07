@@ -33,14 +33,24 @@ function rendered(element: HTMLElement) {
   return style.display !== "none" && style.visibility !== "hidden"
 }
 
-export function isDesignCanvasOccluded() {
+export function isDesignCanvasOccluded(bounds?: DOMRect) {
+  const intersects = (element: HTMLElement) => {
+    if (!bounds) return true
+    const rect = element.getBoundingClientRect()
+    return rect.left < bounds.right && rect.right > bounds.left &&
+      rect.top < bounds.bottom && rect.bottom > bounds.top
+  }
   return (
     tokens.size > 0 ||
     Array.from(document.querySelectorAll<HTMLElement>(OVERLAYS)).some((element) => {
-      if (!rendered(element)) return false
+      const content = element.matches("[data-radix-popper-content-wrapper]")
+        ? element.querySelector<HTMLElement>("[data-cmb-canvas-popover]") ?? element
+        : element
+      if (!rendered(content) || (content.hasAttribute("data-cmb-canvas-popover") && !intersects(content)))
+        return false
       return (
-        element.dataset.state !== "closed" ||
-        element
+        content.dataset.state !== "closed" ||
+        content
           .getAnimations({ subtree: true })
           .some((animation) => animation.playState === "running" || animation.pending)
       )

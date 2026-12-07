@@ -1,3 +1,4 @@
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import { useState, useEffect } from "react"
 import { Eye, EyeOff, Info, Loader2, Lock, Plus, RotateCcw, Trash2, Zap } from "lucide-react"
 import {
@@ -321,6 +322,7 @@ export function CustomModelDialog({
   onOpenChange,
   showRoutingTier = true
 }: CustomModelDialogProps): React.JSX.Element {
+  useDesignCanvasOcclusion(open)
   const [config, setConfig] = useState<CustomConfig>(() => emptyConfig(FALLBACK_LIMITS))
   const [showKey, setShowKey] = useState(false)
   const [saving, setSaving] = useState(false)

@@ -1,4 +1,3 @@
-import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import React from "react"
 import {
   Check,
@@ -307,7 +306,6 @@ export function ModelSelector({
   onAdd: () => void
 }) {
   const [open, setOpen] = React.useState(false)
-  useDesignCanvasOcclusion(open)
   const selected = findDesignCatalogModel(models, selectedId)
   const selectedLabel = selected
     ? `${selected.name || selected.model}${selected.inputModalities?.includes("image") ? "（支持图片）" : ""}`
@@ -351,7 +349,7 @@ export function ModelSelector({
           <ChevronDown size={12} />
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" sideOffset={6} className="w-[260px] p-2">
+      <PopoverContent data-cmb-canvas-popover align="start" sideOffset={6} className="w-[260px] p-2">
         <div className="max-h-56 space-y-0.5 overflow-y-auto">
           {models.length > 0 ? (
             models.map((model) => {

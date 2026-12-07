@@ -64,7 +64,7 @@ export const LayersPanel = defineComponent({
                     "aria-pressed": selected,
                     onClick: (event: MouseEvent) => editor.select([id], event.shiftKey),
                     onDblclick: () => {
-                      if (!node.locked) renaming.value = id
+                      if (!ui.readOnly && !node.locked) renaming.value = id
                     }
                   },
                   node.name
@@ -76,7 +76,7 @@ export const LayersPanel = defineComponent({
                 adapter.mutate([
                   { type: "update_node", nodeId: id, properties: { visible: !node.visible } }
                 ]),
-              ui.saving || node.locked
+              ui.saving || ui.readOnly || node.locked
             ),
             button(
               node.locked ? "解锁图层" : "锁定图层",
@@ -85,14 +85,14 @@ export const LayersPanel = defineComponent({
                 adapter.mutate([
                   { type: "update_node", nodeId: id, properties: { locked: !node.locked } }
                 ]),
-              ui.saving
+              ui.saving || ui.readOnly
             ),
             selected
               ? button(
                   "删除图层",
                   "×",
                   () => adapter.mutate([{ type: "delete_node", nodeId: id }]),
-                  ui.saving || node.locked
+                  ui.saving || ui.readOnly || node.locked
                 )
               : null
           ]

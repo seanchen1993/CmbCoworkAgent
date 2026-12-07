@@ -1,7 +1,10 @@
 export const CANVAS_API = {
+  pickImageAssets: "design:canvas-pick-image-assets",
+  placeImage: "design:canvas-place-image",
   create: "design:canvas-create",
   attach: "design:canvas-attach",
   setViewport: "design:canvas-set-viewport",
+  refresh: "design:canvas-refresh",
   flush: "design:canvas-flush",
   detach: "design:canvas-detach",
   preview: "design:canvas-preview",

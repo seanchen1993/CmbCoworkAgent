@@ -1,3 +1,4 @@
+import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
 export const DESIGN_CANVAS_SCHEME = "design-canvas"
 export const DESIGN_CANVAS_HOST = "editor"
@@ -66,7 +67,7 @@ export type CanvasOperation =
   | { type: "update_node"; nodeId: string; properties: CanvasProperties }
   | { type: "delete_node"; nodeId: string }
   | (CanvasCreate & { type: "create_vector"; svg: string })
-  | { type: "image_fill"; nodeId: string; bytes: Uint8Array }
+  | { type: "image_fill"; nodeId: string; bytes: Uint8Array; fillIndex?: number }
   | { type: "move_node"; nodeId: string; parentId: string; index?: number }
   | { type: "duplicate_node"; nodeId: string; parentId?: string; binding?: string }
   | { type: "bind_variable"; nodeId: string; field: string; variableId: string }
@@ -106,6 +107,14 @@ export interface CanvasNodeSummary {
   y: number
   width: number
   height: number
+  imageFillIndex?: number
+  locked?: boolean
+}
+
+export interface CanvasRunTarget {
+  startRevision: number
+  pageId: string
+  selectedNodeIds: string[]
 }
 
 export interface CanvasState {
@@ -143,7 +152,10 @@ export type CanvasCommand =
       canUndo?: boolean
       canRedo?: boolean
       message?: string
+      preserveView?: boolean
     }
+  | { type: "set_read_only"; value: boolean }
+  | { type: "set_target"; pageId: string; selectedNodeIds: string[] }
   | { type: "set_viewport"; viewport: CanvasViewportState }
   | { type: "ack_edit"; revision: number; canUndo: boolean; canRedo: boolean; message?: string }
   | { type: "import_fig"; bytes: Uint8Array }
@@ -269,6 +281,7 @@ export type CanvasEditorChange =
   | { type: "commit"; json: string; commandId: string; baseRevision: number }
   | { type: "history"; action: "undo" | "redo"; commandId: string; baseRevision: number }
   | { type: "viewport"; viewport: CanvasViewportState }
+  | { type: "image-selection"; canReplace: boolean }
 
 export type CanvasFontResult =
   | { fonts: Array<{ family: string; styles: string[] }> }
@@ -277,7 +290,8 @@ export type CanvasFontResult =
 export type CanvasSessionStatus = {
   sessionId: string
   attachmentId: string
-  status: "saving" | "committed" | "recovering" | "unavailable" | "error"
+  status: "saving" | "committed" | "recovering" | "unavailable" | "error" | "image-selection"
+  canReplaceImage?: boolean
   revision?: number
   message?: string
 }
@@ -310,15 +324,46 @@ export type CanvasDomImportStage =
   | { status: "needs_user_action"; error: string }
   | { status: "cancelled" }
 export type CanvasDomImportCommit = { jobId: string; commandId: string } & (
-  | { mode: "new"; designSystemId?: string | null }
+  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string }
   | ({ mode: "insert"; baseRevision: number; expectedWorkspacePath?: string } & CanvasAttachment)
 )
 export type CanvasDomInsertResult = { status: "inserted" | "conflict" | "busy"; revision: number }
 export type CanvasDomCommitResult<Session> = { status: "created"; session: Session } | CanvasDomInsertResult
 export interface CanvasDomImportProgress { jobId: string; message: string }
 
+export interface CanvasImageRef {
+  assetId: string
+  filename: string
+  mimeType: DesignPageAssetMimeType
+  width: number
+  height: number
+  bytes: number
+  role?: DesignPageAssetRole
+  note?: string
+}
+
+export type CanvasImageInput = Pick<CanvasImageRef, "assetId" | "role" | "note">
+
+export type CanvasImagePlacementTarget = { kind: "insert" } |
+  { kind: "replace"; nodeId: string; fillIndex: number }
+export interface CanvasImagePlacement extends CanvasAttachment {
+  commandId: string
+  baseRevision: number
+  pageId: string
+  assetId: string
+  target: CanvasImagePlacementTarget
+}
+
+export type CanvasImagePickerResult = { status: "cancelled" } | {
+  status: "ready"
+  assets: CanvasImageRef[]
+  placement?: Pick<CanvasImagePlacement, "baseRevision" | "pageId" | "target">
+}
+
 export interface DesignCanvasApi<Session> {
-  create(request: { workspacePath?: string; requestId: string; designSystemId?: string }): Promise<Session>
+  pickImageAssets(request: CanvasAttachment & { intent: "attach" | "insert" | "replace" }): Promise<CanvasImagePickerResult>
+  placeImage(request: CanvasImagePlacement): Promise<CanvasBatchResult>
+  create(request: { workspacePath?: string; requestId: string; designSystemId?: string; preferredModelId?: string }): Promise<Session>
   attach(request: {
     sessionId: string
     bounds: CanvasBounds
@@ -326,7 +371,8 @@ export interface DesignCanvasApi<Session> {
   }): Promise<CanvasAvailabilityStatus>
   setViewport(
     request: CanvasAttachment & { bounds: CanvasBounds; viewportSeq: number; visible: boolean }
-  ): Promise<void>
+  ): Promise<{ applied: boolean }>
+  refresh(request: CanvasAttachment): Promise<void>
   flush(request: CanvasAttachment): Promise<void>
   detach(request: CanvasAttachment): Promise<void>
   getPreview(request: { sessionId: string; revision?: number }): Promise<Uint8Array | null>
@@ -341,6 +387,7 @@ export interface DesignCanvasApi<Session> {
     jobId: string
     selectedIds: string[]
     commandId: string
+    preferredModelId?: string
   }): Promise<Session>
   cancelJob(request: { jobId: string }): Promise<void>
   stageDomImport(request: CanvasDomImportRequest): Promise<CanvasDomImportStage>

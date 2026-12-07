@@ -52,7 +52,7 @@ const CREATION_METHODS: Array<{
     icon: PencilLine
   },
   {
-    id: "canvas", label: "离线画布设计", description: "新建可编辑的矢量画布。", icon: PencilLine
+    id: "canvas", label: "新建空白画布", description: "打开可编辑的矢量画布，也可在工作区发起 AI 起稿。", icon: PencilLine
   },
   {
     id: "fig", label: "导入 .fig 到画布", description: "选择本地 Figma 文件和需要导入的页面或画板。", icon: FileCode2

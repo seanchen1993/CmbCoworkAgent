@@ -1,14 +1,19 @@
+import sharp from "sharp"
 import assert from "node:assert/strict"
 import { createRequire } from "node:module"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import { build } from "esbuild"
-import { _electron, type ElectronApplication, type Page } from "playwright"
+import { _electron, type ConsoleMessage, type ElectronApplication, type Page } from "playwright"
 import {
   CANVAS_API,
   DESIGN_CANVAS_PROTOCOL,
+  type CanvasAvailabilityStatus,
   type CanvasBatchRequest,
+  type CanvasBatchResult,
+  type CanvasImagePickerResult,
   type CanvasState
 } from "../src/shared/design-canvas"
 import type { DesignCanvasController } from "../src/main/ipc/design-canvas"
@@ -20,9 +25,19 @@ declare global {
     host: DesignCanvasEditorHost
     window: BrowserWindow
     controller: DesignCanvasController
+    overlaySenderId?: number
   }
   interface Window {
     canvasFixtureInvoke(channel: string, value: unknown): Promise<unknown>
+    canvasOverlay: {
+      attachment: CanvasAvailabilityStatus | null
+      appliedVisibility: boolean | null
+      hideRequests: number
+      failNextShow: boolean
+      failedShows: number
+      detached: boolean
+      unmount(): void
+    }
   }
 }
 
@@ -31,6 +46,9 @@ const directory = await mkdtemp(join(tmpdir(), "cmb-canvas-wave1-"))
 const workspace = directory
 const input = join(directory, "本地组件.fig")
 const html = join(directory, "main.html")
+const overlayHtml = join(directory, "overlay.html")
+const overlayBundle = join(directory, "overlay.js")
+const picture = join(directory, "picture.png")
 const preload = join(directory, "preload.cjs")
 const out = resolve("out")
 let bundleDirectory: string | undefined
@@ -42,6 +60,92 @@ try {
   bundleDirectory = await mkdtemp(join(cache, "design-canvas-session-electron-"))
   const entry = join(bundleDirectory, "main.cjs")
   await writeFile(html, '<meta charset="utf-8"><title>Wave 1 canvas harness</title>')
+  await writeFile(overlayHtml, `<!doctype html>
+    <meta charset="utf-8">
+    <style>
+      body { margin: 0; font: 14px sans-serif; }
+      .workspace { display: grid; height: 100vh; grid-template-columns: 320px minmax(0, 1fr); }
+      .sidebar { padding: 8px; }
+      .canvas-pane { display: flex; min-width: 0; min-height: 0; }
+      @media (max-width: 720px) {
+        .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: 56px minmax(0, 1fr); }
+      }
+      [data-slot="popover-content"] { width: 240px; min-height: 130px; background: white; }
+      [data-cmb-modal-dialog] { position: fixed; inset: 32px; overflow: auto; background: white; }
+      [data-cmb-modal-dialog] > button:last-child { position: absolute; top: 8px; right: 8px; }
+    </style>
+    <div id="root"></div><script src="overlay.js"></script>`)
+  await build({
+    bundle: true, platform: "browser", jsx: "automatic", outfile: overlayBundle,
+    alias: { "@": resolve("src/renderer/src") },
+    define: { "process.env.NODE_ENV": '"test"' },
+    stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
+      import { useState } from "react"
+      import { createRoot } from "react-dom/client"
+      import { ModelSelector } from "./src/renderer/src/components/design/DesignControls"
+      import { CustomModelDialog } from "./src/renderer/src/components/chat/CustomModelDialog"
+      import { DesignCanvasHost } from "./src/renderer/src/components/design/DesignCanvasHost"
+      import { CANVAS_API } from "./src/shared/design-canvas"
+      const invoke = window.canvasFixtureInvoke
+      const overlay = window.canvasOverlay = {
+        attachment: null, appliedVisibility: null, hideRequests: 0, failNextShow: false,
+        failedShows: 0, detached: false, unmount: () => root.unmount()
+      }
+      window.api = { models: {
+        getBuiltinConfigs: async () => [], getCustomConfigs: async () => [],
+        getTokenLimits: async () => ({
+          defaultMaxTokens: 128000, minMaxTokens: 32000, maxMaxTokens: 1000000,
+          defaultMaxOutputTokens: 8192, minMaxOutputTokens: 1, maxMaxOutputTokens: 100000,
+          defaultTemperature: 0.1, maxTemperature: 2, defaultTopP: 0.95, maxTopP: 1,
+          defaultTopK: 40, minTopK: 0, maxTopK: 1000
+        }), getDefault: async () => "", onChanged: () => () => {}
+      }, design: { sessions: {}, canvas: {
+        attach: async (value) => {
+          try { return overlay.attachment = await invoke(CANVAS_API.attach, value) }
+          catch (error) { console.error("Overlay canvas attach failed", error); throw error }
+        },
+        detach: async (value) => {
+          try {
+            await invoke(CANVAS_API.detach, value)
+            overlay.detached = true
+          } catch (error) { console.error("Overlay canvas detach failed", error); throw error }
+        },
+        refresh: (value) => invoke(CANVAS_API.refresh, value),
+        onStatus: () => () => {},
+        setViewport: async (value) => {
+          if (value.visible && overlay.failNextShow) {
+            overlay.failNextShow = false
+            overlay.failedShows++
+            throw new Error("Simulated viewport IPC failure")
+          }
+          if (!value.visible) overlay.hideRequests++
+          const result = await invoke(CANVAS_API.setViewport, value)
+          if (result.applied) overlay.appliedVisibility = value.visible
+          return result
+        }
+      } } }
+      const models = [
+        { id: "builtin:test", name: "测试模型", model: "test", available: true },
+        { id: "builtin:alternate", name: "备用模型", model: "alternate", available: true }
+      ]
+      function Fixture() {
+        const [dialog, setDialog] = useState(false)
+        const [model, setModel] = useState("builtin:test")
+        return <div className="workspace">
+          <div className="sidebar">
+            <ModelSelector models={models}
+              selectedId={model} onChange={setModel} onAdd={() => setDialog(true)} onEdit={() => setDialog(true)} />
+          </div>
+          <div className="canvas-pane">
+            <DesignCanvasHost active sessionId={new URL(location.href).searchParams.get("session")} revision={0} />
+          </div>
+          <CustomModelDialog open={dialog} onOpenChange={setDialog} showRoutingTier={false} />
+        </div>
+      }
+      const root = createRoot(document.getElementById("root"))
+      root.render(<Fixture />)
+    ` }
+  })
   await writeFile(
     preload,
     `const { contextBridge, ipcRenderer } = require("electron");
@@ -85,7 +189,8 @@ try {
         dialog.showOpenDialog = async () => ({ canceled:false,filePaths:[${JSON.stringify(input)}] });
         const controller = registerDesignCanvasHandlers({ documents, host,
           decoderOptions: { resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))} },
-          workspace: () => ${JSON.stringify(workspace)}, canOpen: (sender) => sender === window.webContents.id });
+          workspace: () => ${JSON.stringify(workspace)},
+          canOpen: (sender) => sender === window.webContents.id || sender === globalThis.canvasFixture.overlaySenderId });
         globalThis.canvasFixture = { window, host, controller };
         await window.loadFile(${JSON.stringify(html)});
       }).catch((error) => { console.error(error); app.exit(1); });
@@ -233,13 +338,159 @@ try {
       .revision,
     4
   )
-  const importedView = await invoke<{ status: string }>(CANVAS_API.attach, {
+  const importedView = await invoke<CanvasAvailabilityStatus>(CANVAS_API.attach, {
     ...attaching,
     sessionId: imported.id
   })
   assert.equal(importedView.status, "ready", JSON.stringify(importedView))
   assert.ok((await state()).nodes.some((node) => node.text === marker))
-  console.log("Wave 1 Electron canvas editing, visibility, restart and .fig import passed")
+  await invoke(CANVAS_API.detach, {
+    sessionId: imported.id,
+    attachmentId: importedView.attachmentId
+  })
+
+  const blank = await invoke<{ id: string }>(CANVAS_API.create, { requestId: "overlay-and-images" })
+  const [overlayPage, overlayWindowId] = await Promise.all([
+    app!.waitForEvent("window", { timeout: 15_000 }),
+    app!.evaluate(async ({ BrowserWindow }, [preloadPath, bootstrap]) => {
+      const window = new BrowserWindow({
+        width: 1100, height: 730, webPreferences: { sandbox: true, preload: preloadPath }
+      })
+      globalThis.canvasFixture.overlaySenderId = window.webContents.id
+      window.once("closed", () => { globalThis.canvasFixture.overlaySenderId = undefined })
+      await window.loadFile(bootstrap)
+      return window.id
+    }, [preload, html] as const)
+  ])
+  const rendererFailure = Promise.withResolvers<never>()
+  const reportPageError = (error: Error): void => {
+    rendererFailure.reject(new Error("Overlay renderer error: " + error.message, { cause: error }))
+  }
+  const reportConsoleError = (message: ConsoleMessage): void => {
+    if (message.type() === "error")
+      rendererFailure.reject(new Error("Overlay console error: " + message.text()))
+  }
+  overlayPage.on("pageerror", reportPageError)
+  overlayPage.on("console", reportConsoleError)
+  const verifyOverlay = async (): Promise<void> => {
+    const url = pathToFileURL(overlayHtml)
+    url.searchParams.set("session", blank.id)
+    await overlayPage.goto(url.href)
+    await overlayPage.waitForFunction(() => Boolean(window.canvasOverlay?.attachment))
+    const overlayAttachment = await overlayPage.evaluate(() => window.canvasOverlay.attachment)
+    assert.ok(overlayAttachment?.status === "ready", JSON.stringify(overlayAttachment))
+    const nativeContentsId = await app!.evaluate(() => globalThis.canvasFixture.host.webContents?.id)
+    assert.ok(nativeContentsId)
+    const waitVisibility = async (expected: boolean): Promise<void> => {
+      await overlayPage.waitForFunction(
+        (value) => window.canvasOverlay.appliedVisibility === value,
+        expected
+      )
+      assert.equal(await visible(), expected)
+      assert.equal(
+        await app!.evaluate(() => globalThis.canvasFixture.host.webContents?.id),
+        nativeContentsId
+      )
+      assert.deepEqual(
+        await overlayPage.evaluate(() => window.canvasOverlay.attachment),
+        overlayAttachment
+      )
+    }
+    const popover = overlayPage.locator("[data-cmb-canvas-popover]")
+    const sidebar = overlayPage.locator(".sidebar")
+    const model = sidebar.getByRole("button", { name: "测试模型", exact: true })
+    const waitForIntersection = async (expected: boolean): Promise<void> => {
+      await overlayPage.waitForFunction((value) => {
+        const overlay = document.querySelector("[data-cmb-canvas-popover]")?.getBoundingClientRect()
+        const canvas = document.querySelector("[data-testid='design-canvas-host']")?.getBoundingClientRect()
+        if (!overlay?.width || !overlay.height || overlay.top < 0 || !canvas?.width || !canvas.height)
+          return false
+        const intersects = overlay.left < canvas.right && overlay.right > canvas.left &&
+          overlay.top < canvas.bottom && overlay.bottom > canvas.top
+        return intersects === value
+      }, expected)
+    }
+    await waitVisibility(true)
+    const hideRequests = await overlayPage.evaluate(() => window.canvasOverlay.hideRequests)
+    await model.click()
+    await popover.waitFor()
+    await waitForIntersection(false)
+    await overlayPage.evaluate(() => new Promise<void>((done) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => done()))
+    }))
+    await waitVisibility(true)
+    assert.equal(await overlayPage.evaluate(() => window.canvasOverlay.hideRequests), hideRequests)
+    await overlayPage.keyboard.press("Escape")
+    await popover.waitFor({ state: "hidden" })
+
+    await app!.evaluate(({ BrowserWindow }, id) => {
+      BrowserWindow.fromId(id)!.setContentSize(600, 730)
+    }, overlayWindowId)
+    await overlayPage.waitForFunction(() => matchMedia("(max-width: 720px)").matches)
+    await model.click()
+    await waitForIntersection(true)
+    await waitVisibility(false)
+    await overlayPage.keyboard.press("Escape")
+    await popover.waitFor({ state: "hidden" })
+    await waitVisibility(true)
+
+    await model.click()
+    await waitVisibility(false)
+    await popover.getByRole("button", { name: "备用模型", exact: true }).click()
+    const selected = sidebar.getByRole("button", { name: "备用模型", exact: true })
+    await selected.waitFor()
+    await popover.waitFor({ state: "hidden" })
+    await waitVisibility(true)
+
+    await selected.click()
+    await waitVisibility(false)
+    await popover.getByRole("button", { name: "新增模型", exact: true }).click()
+    const dialog = overlayPage.getByRole("dialog", { name: "编辑模型配置" })
+    await dialog.waitFor()
+    await waitVisibility(false)
+    await overlayPage.evaluate(() => { window.canvasOverlay.failNextShow = true })
+    await dialog.getByRole("button", { name: "Close", exact: true }).click()
+    await dialog.waitFor({ state: "hidden" })
+    await overlayPage.waitForFunction(() => window.canvasOverlay.failedShows === 1)
+    await waitVisibility(true)
+
+    await overlayPage.evaluate(() => window.canvasOverlay.unmount())
+    await overlayPage.waitForFunction(() => window.canvasOverlay.detached)
+    assert.equal(await app!.evaluate(() => globalThis.canvasFixture.host.webContents?.id), undefined)
+  }
+  try {
+    await Promise.race([verifyOverlay(), rendererFailure.promise])
+  } finally {
+    overlayPage.off("pageerror", reportPageError)
+    overlayPage.off("console", reportConsoleError)
+    await app!.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id)?.destroy(), overlayWindowId)
+  }
+
+  const editable = await invoke<{ attachmentId: string }>(CANVAS_API.attach, { ...attaching, sessionId: blank.id })
+  const imageLease = { sessionId: blank.id, attachmentId: editable.attachmentId }
+  await sharp({ create: { width: 40, height: 20, channels: 4, background: "#dd2211" } }).png().toFile(picture)
+  await app!.evaluate(({ dialog }, file) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] })
+  }, picture)
+  const picked = await invoke<CanvasImagePickerResult>(CANVAS_API.pickImageAssets, { ...imageLease, intent: "insert" })
+  assert.ok(picked.status === "ready" && picked.placement)
+  const place = { ...imageLease, ...picked.placement, commandId: "picture", assetId: picked.assets[0].assetId }
+  const placed = await invoke<CanvasBatchResult>(CANVAS_API.placeImage, place)
+  assert.equal(placed.status, "committed")
+  assert.deepEqual(await invoke(CANVAS_API.placeImage, place), placed)
+  assert.equal((await waitForRevision(1)).nodes.find((node) => node.name === "picture.png")?.imageFillIndex, 0)
+  await sharp({ create: { width: 25, height: 30, channels: 4, background: "#22dd11" } }).png().toFile(picture)
+  const replacement = await invoke<CanvasImagePickerResult>(CANVAS_API.pickImageAssets, { ...imageLease, intent: "replace" })
+  assert.ok(replacement.status === "ready" && replacement.placement)
+  const replaced = await invoke<CanvasBatchResult>(CANVAS_API.placeImage,
+    { ...imageLease, ...replacement.placement, commandId: "replace", assetId: replacement.assets[0].assetId })
+  assert.equal(replaced.status, "committed")
+  const layer = (await waitForRevision(2)).nodes.find((node) => node.name === "picture.png")
+  assert.equal(layer?.width, 40)
+  assert.equal(layer?.height, 20)
+  await invoke(CANVAS_API.history, { ...imageLease, action: "undo", commandId: "undo-image", baseRevision: 2 })
+  assert.equal((await waitForRevision(3)).nodes.find((node) => node.name === "picture.png")?.imageFillIndex, 0)
+  console.log("Electron canvas editing, overlay recovery, image replacement, restart and .fig import passed")
 } finally {
   try {
     await app?.close()

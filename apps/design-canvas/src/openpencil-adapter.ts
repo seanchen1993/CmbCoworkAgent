@@ -409,19 +409,21 @@ function applyOperation(
       if (!(bytes instanceof Uint8Array) || bytes.length < 12 || bytes.length > 4 * 1024 * 1024)
         throw new Error("无效图片")
       checkCanvasImagePixels(bytes)
-      const hash = storeImage(bytes)
-      graph.updateNode(node.id, {
-        fills: [
-          {
-            type: "IMAGE",
-            color: { r: 1, g: 1, b: 1, a: 1 },
-            imageHash: hash,
-            imageScaleMode: "FILL",
-            opacity: 1,
-            visible: true
-          }
-        ]
-      })
+      if (operation.fillIndex !== undefined) {
+        const index = operation.fillIndex
+        const fill = Number.isSafeInteger(index) ? node.fills[index] : undefined
+        if (fill?.type !== "IMAGE") throw new Error("选中的图片填充已变更")
+        const imageHash = storeImage(bytes)
+        graph.updateNode(node.id, {
+          fills: node.fills.map((item, i) => i === index ? { ...fill, imageHash } : item)
+        })
+      } else {
+        const imageHash = storeImage(bytes)
+        graph.updateNode(node.id, { fills: [{
+          type: "IMAGE", color: { r: 1, g: 1, b: 1, a: 1 }, imageHash,
+          imageScaleMode: "FILL", opacity: 1, visible: true
+        }] })
+      }
       break
     }
     case "update_node":
@@ -462,11 +464,19 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   let dirty = false
   let domInsertLocked = false
   let animation = 0
-  const ui = reactive({ saving: false, canUndo: false, canRedo: false, version: 0, message: "" })
+  const ui = reactive({ readOnly: false, saving: false, canUndo: false, canRedo: false, version: 0, message: "" })
   const editing = () => editor.isInteractiveEditing() || !!editor.state.editingTextId
   const scene = () => exportSceneJson(editor.graph, editor.state.currentPageId, revision)
+  const reportImageSelection = () => {
+    const node = editor.state.selectedIds.size === 1
+      ? editor.graph.getNode([...editor.state.selectedIds][0]) : undefined
+    notify?.({ type: "image-selection", canReplace: Boolean(node && !node.locked &&
+      node.type !== "CANVAS" && node.fills.some((fill) => fill.type === "IMAGE")) })
+  }
+  const stopSelection = editor.onEditorEvent("selection:changed", reportImageSelection)
   const refresh = () => {
     ui.version++
+    reportImageSelection()
     if (notify)
       void diagnoseFonts(editor.graph)
         .then((diagnostics) => {
@@ -510,7 +520,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     notify?.({ type: "viewport", viewport: { x: panX, y: panY, zoom } })
   })
   const history = (action: "undo" | "redo") => {
-    if (editing() || dirty || ui.saving) return
+    if (ui.readOnly || editing() || dirty || ui.saving) return
     if (!notify) {
       if (action === "undo") editor.undoAction()
       else editor.redoAction()
@@ -521,7 +531,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     notify({ type: "history", action, baseRevision: revision, commandId: crypto.randomUUID() })
   }
   const mutate = (operations: CanvasOperation[]) => {
-    if (editing() || dirty || ui.saving) return
+    if (ui.readOnly || editing() || dirty || ui.saving) return
     try {
       editor.recordEdit({ label: "编辑画布", ownStep: true }, () => {
         const bindings = new Map<string, string>()
@@ -537,7 +547,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     revision,
     pageId: editor.state.currentPageId,
     nodes: [...editor.graph.getAllNodes()].map(
-      ({ id, parentId, type, name, text, layoutMode, x, y, width, height }) => ({
+      ({ id, parentId, type, name, text, layoutMode, x, y, width, height, fills, locked }) => ({
         id,
         parentId,
         type,
@@ -547,7 +557,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         x,
         y,
         width,
-        height
+        height, locked, imageFillIndex: fills.findIndex((fill) => fill.type === "IMAGE")
       })
     ),
     selection: [...editor.state.selectedIds],
@@ -619,6 +629,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     domInsertLocked = false
     ui.saving = false
     editor.replaceGraph(newGraph)
+    if (ui.readOnly) editor.setReadOnly(true)
     editor.releaseGraphResources(previous)
     editor.undo.clear()
     editor.clearSelection()
@@ -635,6 +646,18 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     switch (command.type) {
       case "get_state":
         return state()
+      case "set_read_only":
+        ui.readOnly = command.value
+        editor.setReadOnly(command.value)
+        return state()
+      case "set_target": {
+        const page = editor.graph.getNode(command.pageId)
+        if (page?.type === "CANVAS") editor.state.currentPageId = page.id
+        else if (revision !== 0) throw new Error("画布页面已不存在")
+        editor.select(command.selectedNodeIds.filter((id) => editor.graph.getNode(id)), false)
+        editor.requestRender()
+        return state()
+      }
       case "lock_dom_insert": {
         const before = state()
         if (editing() || dirty || ui.saving) return before
@@ -683,7 +706,17 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           ui.message = command.message ?? ""
           ui.canUndo = Boolean(command.canUndo)
           ui.canRedo = Boolean(command.canRedo)
-          return replace(loaded.graph, loaded.pageId, loaded.revision)
+          const selectedIds = [...editor.state.selectedIds]
+          const pageId = editor.state.currentPageId
+          const viewport = { panX: editor.state.panX, panY: editor.state.panY, zoom: editor.state.zoom }
+          const result = replace(loaded.graph,
+            command.preserveView && loaded.graph.getNode(pageId)?.type === "CANVAS" ? pageId : loaded.pageId,
+            loaded.revision)
+          if (!command.preserveView) return result
+          Object.assign(editor.state, viewport)
+          editor.select(selectedIds.filter((id) => loaded.graph.getNode(id)), false)
+          editor.requestRender()
+          return state()
         }
         return replace(
           loaded.graph,
@@ -760,6 +793,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     dispose() {
       stopHistory()
       stopViewport()
+      stopSelection()
       cancelAnimationFrame(animation)
       editor.releaseGraphResources()
       editor.dispose()

@@ -26,7 +26,14 @@ const fixture = await build({
           canvas: {
             attach: async () => ({ status: "ready", attachmentId: "lease", editorEpoch: "epoch", revision: 0 }),
             detach: async () => {},
-            setViewport: async (value) => window.viewports.push(value),
+            setViewport: async (value) => {
+              if (window.failNextShow && value.visible) {
+                window.failNextShow = false
+                throw new Error("Test: IPC failed before applying show")
+              }
+              window.viewports.push(value)
+              return { applied: true }
+            },
             getPreview: async () => Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRMsAAAAASUVORK5CYII="), (char) => char.charCodeAt(0)),
             onStatus: () => () => {}
           }
@@ -103,7 +110,7 @@ async function verifyCanvas(page: Page): Promise<void> {
   await page.getByRole("button", { name: /导入 .fig 到画布/ }).click()
   await page.getByRole("dialog").waitFor()
   await page.getByRole("button", { name: "关闭对话框" }).click()
-  await page.getByRole("button", { name: /离线画布设计/ }).click()
+  await page.getByRole("button", { name: /新建空白画布/ }).click()
   const host = page.getByTestId("design-canvas-host")
   await host.waitFor()
   assert.equal(await page.getByText("HTML 对话夹具").count(), 0)
@@ -124,6 +131,7 @@ async function verifyCanvas(page: Page): Promise<void> {
   assert.equal(await host.getAttribute("data-occluded"), "true")
   await page.getByRole("button", { name: "切换菜单" }).click()
   assert.equal(await host.getAttribute("data-occluded"), "true")
+  await page.evaluate(() => { Object.assign(window, { failNextShow: true }) })
   await page.getByRole("button", { name: "切换资源抽屉" }).click()
   await waitVisible(true)
   await page.getByRole("button", { name: "返回画廊" }).click()

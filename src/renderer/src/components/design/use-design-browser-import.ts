@@ -18,8 +18,8 @@ import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resou
 import { getDesignSessionClient } from "./session-client"
 
 export type DesignBrowserImportOrigin =
-  | { kind: "creation"; designSystemId: string | null }
-  | { kind: "html"; sessionId: string; designSystemId: string | null }
+  | { kind: "creation"; designSystemId: string | null; preferredModelId?: string }
+  | { kind: "html"; sessionId: string; designSystemId: string | null; preferredModelId?: string }
   | { kind: "canvas"; sessionId: string }
 
 export interface DesignBrowserImportStrategies {
@@ -258,7 +258,7 @@ export function useDesignBrowserImport({
           const result = origin.kind === "canvas"
             ? await insertImportedDom(attempt.id, origin.sessionId, workspace, matches, attempt)
             : await api.commitDomImport({ jobId: attempt.id, commandId: attempt.id, mode: "new",
-                designSystemId: origin.designSystemId })
+                designSystemId: origin.designSystemId, preferredModelId: origin.preferredModelId })
           if (!matches()) return
           if (result.status === "busy" || result.status === "conflict") {
             updateReady(result.status === "busy" ? "请先完成画布中的编辑，再重试。" : "画布已更新，请重试插入。",

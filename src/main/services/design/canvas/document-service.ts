@@ -1,8 +1,10 @@
+import { CanvasImageAssets, type inspectCanvasImage } from "./image-assets"
 import type { DesignSystemInfo } from "../../../../shared/design-system"
 import { realpath, stat } from "node:fs/promises"
 import type {
   CanvasBatchResult,
   CanvasDiagnostic,
+  CanvasImageInput,
   CanvasDomInsertResult,
   CanvasSourceKind,
   SerializedCanvasScene
@@ -22,13 +24,42 @@ export const EMPTY_CANVAS_SCENE: SerializedCanvasScene = {
 type CanvasSessionRegistry = Pick<DesignRunManager, "get" | "create" | "commitCanvas" | "remove">
 
 export class CanvasDocumentService {
+  private readonly images: CanvasImageAssets
+  private readonly starting = new Set<string>()
+  private readonly deleting = new Set<string>()
   private readonly tails = new Map<string, Promise<unknown>>()
 
   constructor(
     private readonly sessions: DesignSessionStore,
     private readonly manager: CanvasSessionRegistry,
-    readonly files = new CanvasDocumentStore()
-  ) {}
+    readonly files = new CanvasDocumentStore(),
+    private readonly busy: (id: string) => boolean = () => false,
+    private readonly defaultModel: (preferred?: string) => string | null = () => null
+  ) { this.images = new CanvasImageAssets(files) }
+
+  isReadOnly(id: string) {
+    return this.starting.has(id) || this.deleting.has(id) || this.busy(id)
+  }
+
+  assertEditable(id: string) {
+    if (this.isReadOnly(id)) throw new Error("画布正在生成或关闭，请稍候")
+  }
+
+  beginRunSubmission(id: string) {
+    this.assertEditable(id)
+    this.starting.add(id)
+    return () => this.starting.delete(id)
+  }
+
+  assertRunSubmissionAllowed(id: string) {
+    if (this.deleting.has(id) || this.busy(id)) throw new Error("画布正在生成或关闭，请稍候")
+  }
+
+  beginDelete(id: string) {
+    if (this.deleting.has(id)) throw new Error("画布正在删除")
+    this.deleting.add(id)
+    return () => this.deleting.delete(id)
+  }
 
   private enqueue<T>(id: string, task: () => Promise<T>): Promise<T> {
     const result = (this.tails.get(id) ?? Promise.resolve()).then(task)
@@ -50,6 +81,22 @@ export class CanvasDocumentService {
     if (session.meta.kind !== "canvas" || !head || !session.workspacePath)
       throw new Error("画布会话不存在")
     return { workspace: session.workspacePath, head }
+  }
+
+  installImages(id: string, images: Awaited<ReturnType<typeof inspectCanvasImage>>[], check: () => void) {
+    return this.enqueue(id, () => {
+      const assertCurrent = () => { this.assertEditable(id); check() }
+      assertCurrent()
+      return this.images.install(this.current(id).workspace, id, images, assertCurrent)
+    })
+  }
+
+  imageReferences(id: string, images: readonly CanvasImageInput[]) {
+    return this.images.references(this.current(id).workspace, id, images)
+  }
+
+  imageBytes(id: string, assetId: string) {
+    return this.images.bytes(this.current(id).workspace, id, assetId)
   }
 
   async replay() {
@@ -83,6 +130,7 @@ export class CanvasDocumentService {
   create(options: {
     requestId: string
     workspace: string
+    preferredModelId?: string
     source?: CanvasSourceKind
     title?: string
     designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
@@ -140,7 +188,7 @@ export class CanvasDocumentService {
             designSystemName: options.designSystem?.name,
             designSystemCategory: options.designSystem?.category
           },
-          state: { ...createDesignState(), canvas, selectedDesignSystemId: options.designSystem?.id ?? null }
+          state: { ...createDesignState(), canvas, selectedModelId: this.defaultModel(options.preferredModelId), selectedDesignSystemId: options.designSystem?.id ?? null }
         },
         false,
         {
@@ -200,6 +248,7 @@ export class CanvasDocumentService {
     const scene = parseCanvasScene(json)
     const hash = batch?.hash ?? canvasHash(JSON.stringify([baseRevision, json]))
     return this.enqueue(id, async () => {
+      if (!batch?.runId) this.assertEditable(id)
       batch?.signal?.throwIfAborted()
       const { workspace, head } = this.current(id)
       const receipt = this.checkCommand(id, commandId, hash, baseRevision, head)
@@ -232,6 +281,7 @@ export class CanvasDocumentService {
     expectedWorkspacePath?: string
   ): Promise<CanvasDomInsertResult> {
     return this.enqueue(id, async () => {
+      this.assertEditable(id)
       signal.throwIfAborted()
       const { head, workspace } = this.current(id)
       const receipt = this.sessions.canvasReceipt(id, commandId)
@@ -279,6 +329,7 @@ export class CanvasDocumentService {
     if (action !== "undo" && action !== "redo") throw new Error("无效的历史操作")
     const hash = canvasHash(JSON.stringify([action, baseRevision]))
     return this.enqueue(id, async () => {
+      this.assertEditable(id)
       const { workspace, head } = this.current(id)
       const receipt = this.checkCommand(id, commandId, hash, baseRevision, head)
       if (receipt) return receipt.revision
@@ -326,6 +377,7 @@ export class CanvasDocumentService {
 
   move(id: string, target: string) {
     return this.enqueue(id, async () => {
+      this.assertEditable(id)
       const { workspace, head } = this.current(id)
       const destination = await realpath(target)
       if (destination === workspace) return this.manager.get(id)
@@ -335,11 +387,13 @@ export class CanvasDocumentService {
       try {
         const copied = await this.files.read(destination, id, head.revision, head.sha256)
         await this.files.hydrate(destination, copied)
+        await this.images.verify(destination, id)
         const commit: CanvasCommit = {
           ...head,
           baseRevision: head.revision,
           oldWorkspace: workspace
         }
+        this.assertEditable(id)
         snapshot = this.manager.commitCanvas(id, commit, destination)
       } catch (error) {
         await this.files.remove(destination, id)

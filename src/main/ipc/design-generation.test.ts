@@ -73,6 +73,7 @@ vi.mock("../agent/runtime", async (original) => {
   }
 })
 vi.mock("../services/design/model-config", () => ({
+  resolveCanvasDefaultModel: () => null,
   getDesignModelConfig: (modelId?: string) => ({ ...modelConfig,
     ref: modelId === "custom:vision-alias" ? "custom:vision-id" : modelId,
     inputModalities: modelId === "custom:vision-alias" ? ["text", "image"] : ["text"]

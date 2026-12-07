@@ -61,7 +61,7 @@ async function mount() {
         event.preventDefault()
         event.stopImmediatePropagation()
         adapter.history(event.shiftKey || event.key.toLowerCase() === "y" ? "redo" : "undo")
-      } else if (adapter.ui.saving && event.key !== "Tab") {
+      } else if ((adapter.ui.saving || adapter.ui.readOnly) && event.key !== "Tab") {
         event.preventDefault()
         event.stopImmediatePropagation()
       }
@@ -100,7 +100,7 @@ async function mount() {
                   h(CanvasToolbar, { adapter }),
                   h(LayersPanel, { adapter }),
                   h("div", { class: "editor-stage", inert: adapter.ui.saving }, [surface()]),
-                  h(PropertiesPanel, { adapter })
+                  h("div", { inert: adapter.ui.readOnly, style: "display: contents" }, [h(PropertiesPanel, { adapter })])
                 ])
               : surface()
         }

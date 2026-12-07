@@ -1,4 +1,6 @@
-import { access, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
+import sharp from "sharp"
+import { inspectCanvasImage } from "./image-assets"
+import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -39,6 +41,31 @@ describe("canvas durable revisions", () => {
   afterEach(async () => {
     db.close()
     await rm(workspace, { force: true, recursive: true })
+  })
+
+  it("deduplicates normalized image assets, isolates sessions and verifies resources before moving", async () => {
+    const file = join(workspace, "image.png")
+    await sharp({ create: { width: 9, height: 7, channels: 4, background: "#ff003380" } }).png().toFile(file)
+    const link = join(workspace, "link.png")
+    await symlink(file, link)
+    await expect(inspectCanvasImage(link)).rejects.toThrow()
+    const image = await inspectCanvasImage(file)
+    const [ref] = await service.installImages(id, [image, image], () => undefined)
+    expect(ref).toMatchObject({ width: 9, height: 7, mimeType: "image/webp" })
+    expect(await sharp(await service.imageBytes(id, ref.assetId)).metadata()).toMatchObject({ hasAlpha: true })
+    const other = await service.create({ requestId: "other", workspace })
+    await expect(service.imageBytes(other.id, ref.assetId)).rejects.toThrow("不属于当前会话")
+    await expect(service.imageBytes(id, "../image")).rejects.toThrow()
+    const destination = await mkdir(join(workspace, "destination")).then(() => join(workspace, "destination"))
+    const asset = join(workspace, ".cmb-design", id, "assets", ref.assetId + ".webp")
+    await writeFile(asset, Buffer.alloc(ref.bytes))
+    await expect(service.move(id, destination)).rejects.toThrow("校验失败")
+    expect(service.current(id).workspace).toBe(await realpath(workspace))
+    await writeFile(asset, image.data)
+    await service.move(id, destination)
+    expect(await service.imageBytes(id, ref.assetId)).toEqual(Uint8Array.from(image.data))
+    await service.remove(id)
+    await expect(access(join(destination, ".cmb-design", id))).rejects.toThrow()
   })
 
   it("commits one CAS winner and remembers the receipt after restart", async () => {

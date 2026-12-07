@@ -15,6 +15,7 @@ interface CanvasExecutionOptions {
   signal: AbortSignal
   vision: boolean
   prompt: string
+  resolveImage?: (assetId: string) => Promise<Uint8Array>
   resume?: boolean
   scenario?: CanvasScenario
   preferences?: string
@@ -38,7 +39,7 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
     signal.throwIfAborted()
     if (("status" in selection && selection.status === "unavailable") ||
       ("status" in layout && layout.status === "unavailable")) throw new Error("当前画布不可用")
-    const tools = createCanvasAgentTools({ access: options.access, runId: options.runId, signal, vision })
+    const tools = createCanvasAgentTools({ access: options.access, runId: options.runId, signal, vision, resolveImage: options.resolveImage })
     const systemPrompt = buildCanvasPrompt({
       selection: "nodes" in selection ? selection.nodes : undefined,
       diagnostics: "layout" in layout ? checkCanvasLayout(layout.layout ?? []) : undefined,

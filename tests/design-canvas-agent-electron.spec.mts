@@ -31,6 +31,7 @@ interface AgentFixture {
   error?: string
   report: AgentReport
   snapshot: (id: string) => DesignSessionSnapshot
+  startBackground: (id: string) => Promise<{ during: boolean; screenshot: number; revision: number; layout: boolean }>
   host: import("../src/main/services/design/canvas/editor-host").DesignCanvasEditorHost
 }
 declare global { var agentFixture: AgentFixture }
@@ -61,6 +62,9 @@ try {
       const { CanvasDocumentService } = require("./src/main/services/design/canvas/document-service");
       const { DesignCanvasController } = require("./src/main/ipc/design-canvas");
       const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
+      const { CanvasExecutionHost } = require("./src/main/services/design/canvas/execution-host");
+      const { createCanvasAgentTools } = require("./src/main/services/design/canvas/agent-tools");
+      const { inspectCanvasImage } = require("./src/main/services/design/canvas/image-assets");
       const { executeCanvasAgent } = require("./src/main/services/design/canvas/agent-run");
       protocol.registerSchemesAsPrivileged([{ scheme:"design-canvas",
         privileges:{ standard:true,secure:true,supportFetchAPI:true,corsEnabled:true } }]);
@@ -82,6 +86,14 @@ try {
             const abort = new AbortController();
             controllers.set(runId, abort);
             try {
+              if (request.modelId === "background") {
+                try {
+                  const result = await fixture.runBackground(request, runId, abort.signal);
+                  fixture.background.resolve(result);
+                  emit({ type:"done", canvasSummary:"后台绘制完成" });
+                } catch (error) { fixture.background.reject(error); throw error; }
+                return;
+              }
               const access = canvas.openAgentAccess(request.designSessionId);
               if (!access) throw Error("No canvas attachment");
               const recorder = { ...access, capture: (...args) => {
@@ -151,7 +163,8 @@ try {
             } finally { controllers.delete(runId); }
           }
         });
-        const documents = new CanvasDocumentService(store, manager);
+        const documents = new CanvasDocumentService(store, manager, undefined,
+          (id) => manager.canvasBusy(id) && Boolean(fixture.background));
         const publish = documents.files.publish.bind(documents.files);
         documents.files.publish = async (...args) => {
           const result = await publish(...args);
@@ -174,10 +187,60 @@ try {
             canvas.setViewport(window, { sessionId:created.id, attachmentId:attached.attachmentId, bounds, viewportSeq:1, visible:true });
             return created.id;
           },
-          start: (id, mode) => manager.start({ kind:"canvas", designSessionId:id, requestId:mode,
-            modelId:mode, prompt:"绘制运营仪表盘" }),
+          start: async (id, mode) => {
+            await manager.waitForCanvas(id);
+            return manager.start({ kind:"canvas", designSessionId:id, requestId:mode, modelId:mode, prompt:"绘制运营仪表盘" });
+          },
           releaseManual: () => activeGate.resolve(),
-          stopBeforeCommit: (id) => { manager.stop(id); activeGate.resolve(); }
+          stopBeforeCommit: async (id) => { manager.stop(id); activeGate.resolve(); await manager.waitForCanvas(id); },
+          startBackground: async (id) => {
+            const file = ${JSON.stringify(join(work,"background.png"))};
+            await require("sharp")({create:{width:8,height:6,channels:4,background:"#33aaff"}}).png().toFile(file);
+            const [image] = await documents.installImages(id, [await inspectCanvasImage(file)], () => {});
+            fixture.background = Promise.withResolvers();
+            await canvas.prepareRun(window, id, (canvasTarget) => manager.start({
+              kind:"canvas", designSessionId:id, requestId:"background", modelId:"background", prompt:"后台绘制图片",
+              canvasTarget, canvasImages:[{assetId:image.assetId}]
+            }));
+            return fixture.background.promise;
+          },
+          runBackground: async (request, runId, signal) => {
+            const id = request.designSessionId;
+            const execution = new CanvasExecutionHost({
+              resourcesDir:${JSON.stringify(output)}, preloadPath:${JSON.stringify(join(output,"preload/design-canvas.js"))}
+            });
+            let during = false, screenshot = 0, layout = false;
+            await execution.run(id, request.canvasTarget, documents, signal, async (access) => {
+                const other = await documents.create({requestId:"another-visible-canvas",workspace:${JSON.stringify(work)}});
+                await canvas.attach(window, other.id, {x:0,y:0,width:1100,height:730}, 0);
+                const loaded = new Promise(resolve => window.webContents.once("did-finish-load", resolve));
+                window.webContents.reload();
+                await loaded;
+                const background = BrowserWindow.getAllWindows().find(candidate => execution.owns(candidate));
+                during = Boolean(background && !background.isVisible());
+                const result = await access.inspect({kind:"layout",nodeId:fixture.nodeId}, signal);
+                layout = "layout" in result && result.layout.some(layer => layer.type === "TEXT");
+                const png = await access.capture(fixture.nodeId, signal);
+                screenshot = "bytes" in png ? png.bytes.byteLength : 0;
+                const assetId = request.canvasImages[0].assetId;
+                const state = await access.inspect({kind:"state"}, signal);
+                const tools = createCanvasAgentTools({ access, signal, runId, resolveImage: (image) => {
+                  if (image !== assetId) throw Error("Unauthorized image");
+                  return documents.imageBytes(id, image);
+                } });
+                const filled = await tools.find(tool => tool.name === "canvas_batch_edit").invoke({
+                  type:"tool_call",name:"canvas_batch_edit",id:"background-image",args:{
+                  commandId:"background-image",baseRevision:state.revision,operations:[
+                    {type:"create_shape",shape:"RECTANGLE",parentId:state.pageId,binding:"picture",properties:{name:"后台图片"}},
+                    {type:"image_fill",nodeId:"$picture",assetId}
+                  ]}
+                }, { signal });
+                if (JSON.parse(filled.content).status !== "committed") throw Error(filled.content);
+                const reopened = await canvas.attach(window, id, {x:0,y:0,width:1100,height:730}, 0);
+                if (reopened.status !== "ready") throw Error(reopened.message);
+              });
+            return { during,screenshot,revision:(await host.command({type:"get_state"})).revision,layout };
+          }
         };
       }).catch((error) => { console.error(error); app.exit(1); });
     ` }
@@ -205,7 +268,7 @@ try {
   const snapshot = (): Promise<DesignSessionSnapshot> => app!.evaluate((_e, session) => globalThis.agentFixture.snapshot(session), id)
   const report = (): Promise<AgentReport> => app!.evaluate(() => globalThis.agentFixture.report)
   const start = (mode: "text" | "vision" | "cancel"): Promise<void> =>
-    app!.evaluate((_e, [session, scenario]) => { globalThis.agentFixture.start(session, scenario) }, [id, mode] as const)
+    app!.evaluate(async (_e, [session, scenario]) => { await globalThis.agentFixture.start(session, scenario) }, [id, mode] as const)
   const reached = (phase: string): Promise<void> => until(() => app!.evaluate((_e, current) => globalThis.agentFixture.phase === current, phase))
   const done = (): Promise<void> => until(async () => (await snapshot()).state.generationState === "done")
 
@@ -275,7 +338,12 @@ try {
     assert.ok(!state.nodes.some(({ name }) => name === "未保存图层"))
   }
   assert.deepEqual(await app.evaluate(() => globalThis.agentFixture.host.attemptedExternalUrls), [])
-  console.log("Wave 2A Electron progressive drawing, CAS, cancellation and vision passed")
+  const background = await app.evaluate((_electron, session) => globalThis.agentFixture.startBackground(session), id)
+  assert.equal(background.during, true)
+  assert.equal(background.layout, true)
+  assert.ok(background.screenshot > 24)
+  assert.equal(background.revision, 6)
+  console.log("Electron canvas progressive drawing, cancellation, vision, and hidden execution across switch/reload passed")
 } finally {
   try { await app?.close() }
   finally {

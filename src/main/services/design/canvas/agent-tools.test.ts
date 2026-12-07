@@ -6,7 +6,7 @@ import { buildCanvasPrompt, inferCanvasScenario } from "./canvas-prompt"
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRMsAAAAASUVORK5CYII=", "base64")
 
-function fixture(vision = false) {
+function fixture(vision = false, resolveImage?: (id: string) => Promise<Uint8Array>) {
   const abort = new AbortController()
   const lease = new AbortController()
   const access = {
@@ -19,7 +19,7 @@ function fixture(vision = false) {
     capture: vi.fn<CanvasAgentAccess["capture"]>(async () => ({ bytes: png, revision: 4 }))
   }
   const visionContext = vision ? createCanvasVisionContext() : undefined
-  const tools = createCanvasAgentTools({ access, runId: "run", signal: abort.signal, vision: visionContext })
+  const tools = createCanvasAgentTools({ access, runId: "run", signal: abort.signal, vision: visionContext, resolveImage })
   const call = (name: string, args: Record<string, unknown> = {}) => tools.find((item) => item.name === name)!
     .invoke({ type: "tool_call", name, id: "test-call", args })
   return { access, call, lease, abort, visionContext }
@@ -51,6 +51,24 @@ describe("in-process canvas agent", () => {
     await expect(call("canvas_batch_edit", { commandId: "x", baseRevision: 4, operations: Array(26).fill(operations[0]) }))
       .rejects.toThrow()
     expect(access.applyBatch).toHaveBeenCalledTimes(1)
+  })
+
+  it("resolves an authorized image in a text-only run and retains the bounded legacy input", async () => {
+    const assetId = "a".repeat(64)
+    const resolveImage = async (id: string) => {
+      if (id !== assetId) throw new Error("not authorized")
+      return Uint8Array.from(png)
+    }
+    const { call, access } = fixture(false, resolveImage)
+    const batch = (image: object) => call("canvas_batch_edit", { commandId: "image", baseRevision: 4,
+      operations: [{ type: "image_fill", nodeId: "card", ...image }] })
+    await batch({ assetId, fillIndex: 1 })
+    expect(access.applyBatch.mock.calls[0][0].operations[0]).toMatchObject({ bytes: Uint8Array.from(png), fillIndex: 1 })
+    await expect(batch({ assetId: "b".repeat(64) })).rejects.toThrow("not authorized")
+    await expect(batch({ assetId, imageBase64: png.toString("base64") })).rejects.toThrow("须提供一个")
+    await expect(batch({ imageBase64: "not@base64" })).rejects.toThrow()
+    await batch({ imageBase64: png.toString("base64") })
+    expect(access.applyBatch).toHaveBeenCalledTimes(2)
   })
 
   it("uses the same batch API for variable creation, mode and binding", async () => {

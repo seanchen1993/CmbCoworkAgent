@@ -247,6 +247,13 @@ export class DesignSessionClient {
       )
     })
   }
+  seedCanvasModel(id: string, selectedModelId: string, isCurrent: () => boolean) {
+    return this.enqueue(id, async () => {
+      return isCurrent() && this.get(id)?.state.selectedModelId === null
+        ? this.sendPatch(id, { selectedModelId }) : undefined
+    })
+  }
+
   patch(
     id: string,
     patch: Partial<TabState>,

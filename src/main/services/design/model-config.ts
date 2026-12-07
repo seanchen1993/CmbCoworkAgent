@@ -1,8 +1,9 @@
 import { normalizeDesignModelId } from "../../../shared/design-model-selection"
-import { isModelSelectable } from "../../../shared/model-catalog"
+import { isModelAvailable, isModelSelectable } from "../../../shared/model-catalog"
 import {
   getAvailableModelConfigOrDefault,
   getModelConfigByRef,
+  toModelRef,
   type ResolvedModelConfig
 } from "../../models/registry"
 
@@ -13,6 +14,12 @@ export function getDesignModelConfig(
   const ref = normalizeDesignModelId(modelId)
   const config = ref ? getModelConfigByRef(ref) : getAvailableModelConfigOrDefault()
   return config?.apiKey && isModelSelectable(config) ? { ...config, apiKey: config.apiKey } : null
+}
+
+export function resolveCanvasDefaultModel(preferred?: string): string | null {
+  const candidate = getModelConfigByRef(normalizeDesignModelId(preferred))
+  const model = isModelAvailable(candidate) ? candidate : getAvailableModelConfigOrDefault()
+  return model ? toModelRef(model) : null
 }
 
 /** Resolve the explicitly selected model configured for canvas design runs. */

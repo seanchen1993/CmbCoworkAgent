@@ -375,7 +375,7 @@ export class CanvasFigImporter {
     }
   }
 
-  async commitFigImport(owner: number, jobId: string, selectedIds: string[], commandId: string) {
+  async commitFigImport(owner: number, jobId: string, selectedIds: string[], commandId: string, preferredModelId?: string) {
     const job = this.jobs.get(jobId)
     if (!job || job.owner !== owner || job.expires < Date.now()) throw new Error("导入任务已失效")
     const fingerprint = JSON.stringify([commandId, selectedIds])
@@ -389,6 +389,7 @@ export class CanvasFigImporter {
     job.committing = this.documents
       .create({
         requestId: commandId,
+        preferredModelId,
         workspace: job.workspace,
         source: "fig",
         scene,

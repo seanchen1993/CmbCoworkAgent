@@ -1,3 +1,6 @@
+import { attachmentExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../shared/file-attachment"
+import { checkCanvasImagePixels } from "../../shared/design-canvas-image"
+import { CanvasExecutionHost } from "../services/design/canvas/execution-host"
 import { executeCanvasAgent } from "../services/design/canvas/agent-run"
 import type { CanvasScenario } from "../../shared/design-canvas"
 import { registerDesignCanvasHandlers } from "./design-canvas"
@@ -110,7 +113,7 @@ import {
 } from "../services/design/generation-prompt"
 import { DesignQuestionStream } from "../services/design/question-stream"
 import { createDesignModel } from "../services/design/model"
-import { getCanvasDesignModelConfig, getDesignModelConfig } from "../services/design/model-config"
+import { getCanvasDesignModelConfig, getDesignModelConfig, resolveCanvasDefaultModel } from "../services/design/model-config"
 import { createDesignReferenceImageMiddleware } from "../services/design/reference-image-middleware"
 import { createModelImageBlock, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import { getIdleModelServiceHoursRejection } from "../models/connection"
@@ -400,6 +403,30 @@ Your response must end with: </html>
 // ─────────────────────────────────────────────────────────
 // Model factory (same pattern as optimizer.ts)
 // ─────────────────────────────────────────────────────────
+
+function validateCanvasReferences(patch: Partial<Pick<TabState, "attachedFiles" | "attachedImage">>) {
+  const files = patch.attachedFiles
+  if (files != null && (!Array.isArray(files) || files.length > MAX_ATTACHMENT_PICKER_FILES ||
+      files.some((file) => !file || typeof file.filename !== "string" || file.filename.length > 512 ||
+        !attachmentExtensions.includes(path.extname(file.filename).toLowerCase()) ||
+        !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_ATTACHMENT_FILE_BYTES ||
+        typeof file.content !== "string" || !file.content.trim() || file.content.length > MAX_ATTACHMENT_TOTAL_CHARS) ||
+      files.reduce((sum, file) => sum + file.content.length, 0) > MAX_ATTACHMENT_TOTAL_CHARS)) throw new Error("画布文档附件无效或超限")
+  const image = patch.attachedImage
+  if (image != null) {
+    if (image.mimeType !== "image/webp" || typeof image.base64 !== "string" || image.base64.length > 5_592_408)
+      throw new Error("画布参考截图无效或超限")
+    const decoded = Buffer.from(image.base64, "base64")
+    if (decoded.length > 4 * 1024 * 1024 || decoded.toString("base64") !== image.base64 ||
+        decoded.toString("ascii", 0, 4) !== "RIFF" || decoded.toString("ascii", 8, 12) !== "WEBP")
+      throw new Error("画布参考截图无效")
+    checkCanvasImagePixels(decoded)
+  }
+  return {
+    documents: files?.map(({ filename, content }) => ({ filename, text: content })),
+    image: image ? { base64: image.base64, mimeType: "image/webp" as const } : undefined
+  }
+}
 
 function validateDesignRunModel(
   request: Pick<DesignRunRequest, "modelId" | "imageData" | "mimeType" | "pageAssetIds">
@@ -2321,10 +2348,12 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       return { error: error instanceof Error ? error.message : String(error) }
     }
   })
+  const canvasExecution = new CanvasExecutionHost()
   const subscribers = new Map<number, Set<string>>()
   const galleryOwners = new Set<number>()
   const publish = (change: DesignSessionChange) => {
     for (const window of BrowserWindow.getAllWindows()) {
+      if (canvasExecution.owns(window)) continue
       if (window.isDestroyed() || window.webContents.isDestroyed()) continue
       const subscribed = subscribers.get(window.webContents.id)?.has(change.id)
       try {
@@ -2336,10 +2365,14 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   }
   const sessionStore = new DesignSessionStore(getDb())
   const manager = new DesignRunManager(sessionStore, {
+    canvasSettled: (id) => { void canvasController.refreshSession(id) },
     assertSessionAvailable: (id) => designPackageService.assertSessionAvailable(id),
     validateRequest: (request) => {
-      if (request.kind === "canvas") getCanvasDesignModelConfig(request.modelId)
-      else validateDesignRunModel(request)
+      if (request.kind === "canvas") {
+        const model = getCanvasDesignModelConfig(request.modelId)
+        if (request.canvasReferences?.image && !model.inputModalities?.includes("image"))
+          throw new Error(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+      } else validateDesignRunModel(request)
     },
     resolvePageAssets: async (snapshot, assetIds) => resolveDesignPageAssets(resolveDesignLayout({
       sessionId: snapshot.id, workspacePath: snapshot.workspacePath,
@@ -2428,15 +2461,26 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     },
     execute: async (request, runId, emit, snapshot) => {
       if (request.kind === "canvas") {
-        const access = canvasController.openAgentAccess(snapshot.id, undefined, request.canvasAttachmentId)
-        if (!access) { emit({ type: "cancelled" }); return }
         const model = getCanvasDesignModelConfig(request.modelId)
         const controller = new AbortController()
         const threadId = `design_canvas_${runId}`
         activeSessions.set(runId, controller)
         try {
-          await executeCanvasAgent({
+          const images = await canvasDocuments.imageReferences(snapshot.id, request.canvasImages ?? [])
+          const allowedImages = new Set(images.map(({ assetId }) => assetId))
+          const references = request.canvasReferences
+          const prompt = [
+            request.prompt,
+            ...(references?.documents ?? []).map(({ filename, text }) => JSON.stringify({ document: filename, text })),
+            ...(images.length ? ["可用画布图片（使用 canvas_batch_edit 的 image_fill 与 assetId）：",
+              JSON.stringify(images)] : [])
+          ].join("\n\n")
+          await canvasExecution.run(snapshot.id, request.canvasTarget, canvasDocuments, controller.signal, (access) => executeCanvasAgent({
             runId, access, signal: controller.signal, prompt: request.prompt,
+            resolveImage: async (assetId) => {
+              if (!allowedImages.has(assetId)) throw new Error("本次运行未授权使用该图片")
+              return canvasDocuments.imageBytes(snapshot.id, assetId)
+            },
             scenario: request.canvasScenario, resume: request.resumeOnly,
             preferences: snapshot.state.messages.filter((message) => message.role === "user")
               .slice(-4).map((message) => message.content.slice(0, 1000)).join("\n"),
@@ -2458,12 +2502,17 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
                 retryHooks: buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent))
               })
               signal.throwIfAborted()
-              return agent.stream({ messages: [new HumanMessage(request.prompt)] }, {
+              const image = references?.image
+              const message = image ? new HumanMessage({ content: [
+                { type: "text", text: prompt },
+                createModelImageBlock(`data:${image.mimeType};base64,${image.base64}`)
+              ] }) : new HumanMessage(prompt)
+              return agent.stream({ messages: [message] }, {
                 configurable: { thread_id: threadId }, signal,
                 streamMode: "values", recursionLimit: getAgentGraphRecursionLimit()
               })
             }
-          })
+          }))
         } finally {
           activeSessions.delete(runId)
           await closeCheckpointer(threadId).catch((error) => console.warn("[Design Canvas] Checkpoint close failed", error))
@@ -2762,7 +2811,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       }
     },
   })
-  const canvasDocuments = new CanvasDocumentService(sessionStore, manager)
+  const canvasDocuments = new CanvasDocumentService(sessionStore, manager, undefined, (id) => manager.canvasBusy(id), resolveCanvasDefaultModel)
   const subscribeSession = (sender: Electron.WebContents, id: string) => {
     if (sender.isDestroyed()) return
     let ids = subscribers.get(sender.id)
@@ -2869,7 +2918,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   })
   ipcMain.handle(
     "design:session-patch",
-    (
+    async (
       _event,
       {
         id,
@@ -2885,6 +2934,26 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         const info = patch.selectedDesignSystemId ? getDesignSystemById(patch.selectedDesignSystemId).info : null
         if (patch.selectedDesignSystemId && !info) throw new Error("设计系统不可用")
         return manager.setCanvasDesignSystem(id, info ?? null)
+      }
+      if (current.canvas && !meta && Object.keys(patch).length &&
+          Object.keys(patch).every((key) => ["attachedFiles", "attachedImage", "attachedCanvasImages"].includes(key))) {
+        requireCanvasSubscriber(_event, id)
+        canvasDocuments.assertEditable(id)
+        validateCanvasReferences(patch)
+        const updates: Partial<TabState> = {}
+        if ("attachedFiles" in patch) updates.attachedFiles = patch.attachedFiles?.map((file) => ({
+          filename: file.filename, filePath: file.filename, mimeType: typeof file.mimeType === "string" ? file.mimeType : "",
+          content: file.content, size: file.size, truncated: file.truncated === true
+        })) ?? null
+        if ("attachedImage" in patch) {
+          const image = patch.attachedImage
+          updates.attachedImage = image ? { ...image, previewUrl: `data:${image.mimeType};base64,${image.base64}` } : null
+        }
+        if ("attachedCanvasImages" in patch)
+          updates.attachedCanvasImages = await canvasDocuments.imageReferences(id, patch.attachedCanvasImages ?? [])
+        requireCanvasSubscriber(_event, id)
+        canvasDocuments.assertEditable(id)
+        return manager.patch(id, updates)
       }
       if (current.canvas || patch.canvas || patch.canvasRun || meta?.canvas || meta?.kind === "canvas")
         throw new Error("画布文档状态由画布服务维护")
@@ -2921,12 +2990,16 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     designPackageService.assertSessionAvailable(id)
     return manager.patchHistory(id, operation, revision)
   })
-  function requireCanvasAttachment(event: IpcMainInvokeEvent, id: string) {
+  function requireCanvasSubscriber(event: IpcMainInvokeEvent, id: string) {
     const owner = BrowserWindow.fromWebContents(event.sender)
     if (!owner || owner.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame ||
       (isCanvasOwner && !isCanvasOwner(owner)) || !subscribers.get(event.sender.id)?.has(id))
       throw new Error("此窗口未打开画布会话")
-    const access = canvasController.openAgentAccess(id, owner)
+    return owner
+  }
+
+  function requireCanvasAttachment(event: IpcMainInvokeEvent, id: string) {
+    const access = canvasController.openAgentAccess(id, requireCanvasSubscriber(event, id))
     if (!access) throw new Error("请等离线画布加载完成后再提交")
     return access.attachmentId
   }
@@ -2939,15 +3012,28 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       const scenarios: CanvasScenario[] = ["web", "dashboard", "mobile", "poster", "slide"]
       if (request.canvasScenario && !scenarios.includes(request.canvasScenario))
         throw new Error("无效的画布场景")
-      return manager.start({ ...request, canvasAttachmentId: requireCanvasAttachment(event, request.designSessionId) })
+      const id = request.designSessionId
+      const owner = requireCanvasSubscriber(event, id)
+      const previous = sessionStore.findRequest(request.requestId)
+      if (previous) return manager.start(request)
+      return canvasController.prepareRun(owner, id, async (canvasTarget) => {
+        const current = manager.get(id).state
+        const canvasReferences = validateCanvasReferences(current)
+        const canvasImages = await canvasDocuments.imageReferences(id, current.attachedCanvasImages ?? [])
+        requireCanvasSubscriber(event, id)
+        canvasDocuments.assertRunSubmissionAllowed(id)
+        return manager.start({ ...request, canvasTarget, canvasReferences, canvasImages })
+      })
     }
     if (!state.html && !state.draftPreview) validateSelection(state)
     return manager.start(request)
   })
-  ipcMain.handle("design:session-stop", (event, id: string) => {
-    if (manager.get(id).state.canvas && !subscribers.get(event.sender.id)?.has(id))
-      throw new Error("此窗口未打开画布会话")
-    return manager.stop(id)
+  ipcMain.handle("design:session-stop", async (event, id: string) => {
+    if (!manager.get(id).state.canvas) return manager.stop(id)
+    requireCanvasSubscriber(event, id)
+    manager.stop(id)
+    await manager.waitForCanvas(id)
+    return manager.get(id)
   })
   ipcMain.handle("design:import-page-assets", async (event, request: DesignImportPageAssetsRequest): Promise<DesignImportPageAssetsResult> => {
     try {
@@ -2989,6 +3075,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         const owner = BrowserWindow.fromWebContents(event.sender)
         if (!owner || (isCanvasOwner && !isCanvasOwner(owner)) || event.senderFrame !== event.sender.mainFrame || !subscribers.get(event.sender.id)?.has(id))
           throw new Error("此窗口未打开画布会话")
+        canvasDocuments.assertEditable(id)
         await canvasController.flushSession(owner, id)
         return canvasDocuments.move(id, nextWorkspacePath)
       }
@@ -3031,7 +3118,14 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     "design:session-retry",
     (event, { id, requestId }: { id: string; requestId: string }) => {
       designPackageService.assertSessionAvailable(id)
-      return manager.retry(id, requestId, manager.get(id).state.canvas ? requireCanvasAttachment(event, id) : undefined)
+      if (!manager.get(id).state.canvas) return manager.retry(id, requestId)
+      const owner = requireCanvasSubscriber(event, id)
+      if (sessionStore.findRequest(requestId)) return manager.retry(id, requestId)
+      return canvasController.prepareRun(owner, id, (target) => {
+        requireCanvasSubscriber(event, id)
+        canvasDocuments.assertRunSubmissionAllowed(id)
+        return manager.retry(id, requestId, target)
+      })
     },
   )
   ipcMain.handle("design:session-delete", async (event, id: string) => {
@@ -3041,8 +3135,15 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     if (summary.meta.kind === "canvas") {
       const owner = BrowserWindow.fromWebContents(event.sender)
       if (!owner || (isCanvasOwner && !isCanvasOwner(owner)) || event.senderFrame !== event.sender.mainFrame) throw new Error("画布请求来自无效窗口")
-      await canvasController.closeSession(owner, id)
-      return canvasDocuments.remove(id)
+      const finishDelete = canvasDocuments.beginDelete(id)
+      try {
+        manager.stop(id)
+        await manager.waitForCanvas(id)
+        await canvasController.closeSession(owner, id)
+        return await canvasDocuments.remove(id)
+      } finally {
+        finishDelete()
+      }
     }
     const workspacePath = summary.workspacePath?.trim() || app.getPath("userData")
     {
@@ -5177,7 +5278,9 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     }
   )
   return { shutdownCanvas: async () => {
-    await Promise.all([canvasController.shutdownDomImports(), canvasController.shutdown()])
+    manager.interruptAll()
+    await Promise.all([canvasController.shutdownDomImports(), canvasController.shutdown(),
+      ...manager.list().filter((session) => session.kind === "canvas").map((session) => manager.waitForCanvas(session.id))])
   } }
 }
 

@@ -1,3 +1,4 @@
+import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
 import { randomUUID } from "node:crypto"
 import { HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { DynamicStructuredTool } from "@langchain/core/tools"
@@ -90,7 +91,8 @@ const operationSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("create_shape"), ...creation, shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]) }),
   z.object({ type: z.literal("create_text"), ...creation, properties: properties.extend({ text: z.string().max(4096) }) }),
   z.object({ type: z.literal("create_vector"), ...creation, svg: z.string().max(256_000) }),
-  z.object({ type: z.literal("image_fill"), nodeId: identifier, imageBase64: z.string().max(512_000) }),
+  z.object({ type: z.literal("image_fill"), nodeId: identifier, imageBase64: z.string().max(512_000).optional(),
+    assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(), fillIndex: z.number().int().nonnegative().optional() }),
   z.object({ type: z.literal("update_node"), nodeId: identifier, properties }),
   z.object({ type: z.literal("delete_node"), nodeId: identifier }),
   z.object({ type: z.literal("move_node"), nodeId: identifier, parentId: identifier, index: z.number().int().min(0).optional() }),
@@ -108,6 +110,7 @@ export function createCanvasAgentTools(context: {
   runId: string
   signal: AbortSignal
   vision?: ReturnType<typeof createCanvasVisionContext>
+  resolveImage?: (assetId: string) => Promise<Uint8Array>
   onLayout?: (diagnostics: CanvasLayoutDiagnostic[], revision: number) => Promise<void> | void
 }): DynamicStructuredTool[] {
   const { access } = context
@@ -118,12 +121,28 @@ export function createCanvasAgentTools(context: {
     args: { commandId: string; baseRevision: number; operations: z.infer<typeof operationSchema>[] },
     commandSignal?: AbortSignal
   ) => {
-    const operations = args.operations.map((op): CanvasOperation =>
-      op.type === "image_fill"
-        ? { type: op.type, nodeId: op.nodeId, bytes: Buffer.from(op.imageBase64, "base64") }
-        : op
-    )
-    return access.applyBatch({ ...args, protocol: DESIGN_CANVAS_PROTOCOL, operations }, signal(commandSignal), context.runId)
+    const abort = signal(commandSignal)
+    const operations: CanvasOperation[] = []
+    for (const op of args.operations) {
+      abort.throwIfAborted()
+      if (op.type !== "image_fill") { operations.push(op); continue }
+      if (Boolean(op.assetId) === Boolean(op.imageBase64))
+        throw new Error("图片填充须提供一个 assetId 或旧格式 imageBase64")
+      let bytes: Uint8Array
+      if (op.assetId) {
+        if (!context.resolveImage) throw new Error("本次运行未授权使用该图片")
+        bytes = await context.resolveImage(op.assetId)
+      } else {
+        const base64 = op.imageBase64!
+        const decoded = Buffer.from(base64, "base64")
+        if (decoded.toString("base64").replace(/=+$/, "") !== base64.replace(/=+$/, "") ||
+          !/^[a-zA-Z0-9+/]+={0,2}$/.test(base64)) throw new Error("图片编码无效")
+        bytes = Uint8Array.from(decoded)
+      }
+      checkCanvasImagePixels(bytes)
+      operations.push({ type: "image_fill", nodeId: op.nodeId, bytes, fillIndex: op.fillIndex })
+    }
+    return access.applyBatch({ ...args, protocol: DESIGN_CANVAS_PROTOCOL, operations }, abort, context.runId)
   }
 
   return [
@@ -167,7 +186,7 @@ export function createCanvasAgentTools(context: {
       }
     }),
     new DynamicStructuredTool({
-      name: "canvas_batch_edit", description: "Apply 1–25 operations atomically using baseRevision. Set binding on a creation, then use $binding in an ID field later in the same batch. Success persists one undo step.",
+      name: "canvas_batch_edit", description: "Apply 1–25 operations atomically using baseRevision. Use assetId for an attached image. Set binding on a creation, then use $binding in an ID field later in the same batch. Success persists one undo step.",
       schema: z.object({ ...batchFields, operations: z.array(operationSchema).min(1).max(25) }),
       func: (args, _manager, config) => sendBatch(args, config?.signal)
     }),

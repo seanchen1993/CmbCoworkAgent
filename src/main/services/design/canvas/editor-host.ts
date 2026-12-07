@@ -47,7 +47,7 @@ export class DesignCanvasEditorHost {
   private protocol: CanvasEditorProtocol | undefined
   private detaching: Promise<void> | undefined
 
-  constructor(private readonly options: { resourcesDir?: string; preloadPath?: string } = {}) {}
+  constructor(private readonly options: { resourcesDir?: string; preloadPath?: string; partition?: string; backgroundThrottling?: boolean } = {}) {}
 
   get webContents() {
     return this.active?.view.webContents
@@ -75,11 +75,12 @@ export class DesignCanvasEditorHost {
   ): Promise<CanvasEditorReadyPayload> {
     if (this.active || this.detaching)
       throw new Error("A canvas editor is already attached or closing")
-    this.protocol ??= installCanvasEditorProtocol(this.options.resourcesDir)
+    this.protocol ??= installCanvasEditorProtocol(this.options.resourcesDir, this.options.partition)
     const view = new WebContentsView({
       webPreferences: {
         session: this.protocol.session,
         preload: this.options.preloadPath ?? join(__dirname, "../preload/design-canvas.js"),
+        backgroundThrottling: this.options.backgroundThrottling ?? true,
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -134,7 +135,7 @@ export class DesignCanvasEditorHost {
         DESIGN_CANVAS_CHANNELS.change,
         (event, payload) => {
           if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
-          if (["dirty", "commit", "history", "context-lost", "viewport"].includes(payload.type))
+          if (["dirty", "commit", "history", "context-lost", "viewport", "image-selection"].includes(payload.type))
             options.onChange(payload)
         }
       )

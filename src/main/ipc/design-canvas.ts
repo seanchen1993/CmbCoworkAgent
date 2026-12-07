@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { realpath } from "node:fs/promises"
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron"
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
 import {
   canvasBatchFingerprint,
   CANVAS_API,
+  DESIGN_CANVAS_PROTOCOL,
   type CanvasAccessFailure,
   type CanvasAttachment,
   type CanvasCommand,
@@ -14,12 +15,21 @@ import {
   type CanvasBatchResult,
   type CanvasBounds,
   type CanvasEditorChange,
+  type CanvasImagePickerResult,
+  type CanvasImagePlacement,
+  type CanvasImagePlacementTarget,
+  type CanvasOperation,
   type CanvasDomImportCommit,
   type CanvasDomImportRequest,
   type CanvasDomInsertResult,
   type CanvasSessionStatus,
+  type CanvasRunTarget,
+  type CanvasState,
   type CanvasViewportState
 } from "../../shared/design-canvas"
+import { inspectCanvasImage } from "../services/design/canvas/image-assets"
+import { locateCanvasSpace } from "../services/design/canvas/canvas-space"
+import { DESIGN_PAGE_ASSET_MAX_FILES } from "../../shared/design-assets"
 import { canvasHash } from "../services/design/canvas/document-store"
 import type { CanvasDocumentService } from "../services/design/canvas/document-service"
 import {
@@ -47,6 +57,8 @@ interface CanvasLease extends CanvasAttachment {
   viewportTimer?: ReturnType<typeof setTimeout>
   viewport?: CanvasViewportState
   previewAttempt?: number
+  displayedRevision?: number
+  readOnly?: boolean
   removeCloseListener?: () => void
 }
 
@@ -91,7 +103,8 @@ export class DesignCanvasController {
     private readonly viewState?: {
       patch?: (id: string, state: CanvasViewportState) => void
       read?: (id: string) => CanvasViewportState | undefined
-    }
+    },
+    private readonly execution = false
   ) {}
 
   private duringTransition<T>(task: () => Promise<T>) {
@@ -132,7 +145,7 @@ export class DesignCanvasController {
     )
   }
 
-  private async load(lease: CanvasLease, message?: string) {
+  private async load(lease: CanvasLease, message?: string, preserveView = false) {
     const { head, json } = await this.documents.load(lease.sessionId)
     await this.host.command({
       type: "load_scene_json",
@@ -140,8 +153,9 @@ export class DesignCanvasController {
       durable: true,
       canUndo: head.cursor > 0,
       canRedo: head.cursor < head.tip,
-      message
+      message, preserveView
     })
+    lease.displayedRevision = head.revision
     return head
   }
 
@@ -156,6 +170,7 @@ export class DesignCanvasController {
     const viewport = this.viewState?.read?.(lease.sessionId)
     if (viewport) await this.host.command({ type: "set_viewport", viewport })
     lease.ready = true
+    await this.updateReadOnly(lease)
     this.show(lease)
     this.schedulePreview(lease, head.revision)
     return { ready, head }
@@ -223,7 +238,7 @@ export class DesignCanvasController {
       lease.seq >= update.viewportSeq ||
       typeof update.visible !== "boolean"
     )
-      return
+      return { applied: false }
     const { width, height } = window.getContentBounds()
     lease.bounds = normalizeCanvasBounds(
       update.bounds,
@@ -234,6 +249,60 @@ export class DesignCanvasController {
     lease.seq = update.viewportSeq
     lease.visible = update.visible
     this.show(lease)
+    return { applied: true }
+  }
+
+  private async updateReadOnly(lease: CanvasLease, value = this.documents.isReadOnly(lease.sessionId)) {
+    if (this.execution || lease.readOnly === value) return
+    await this.host.command({ type: "set_read_only", value })
+    lease.readOnly = value
+  }
+
+  refreshSession(id: string) {
+    const lease = this.lease
+    return lease?.sessionId === id ? this.refresh(lease.window, lease) : undefined
+  }
+
+  refresh(window: BrowserWindow, request: CanvasAttachment) {
+    const lease = this.valid(window, request)
+    if (!lease?.ready) return
+    return this.serialize(lease, async () => {
+      if (this.lease !== lease || !lease.ready) return
+      const revision = this.revision(lease.sessionId)
+      if (lease.displayedRevision !== revision && (lease.readOnly || this.documents.isReadOnly(lease.sessionId))) {
+        await this.load(lease, undefined, true)
+      }
+      await this.updateReadOnly(lease)
+    }).catch(() => this.recover(lease))
+  }
+
+  async prepareRun<T>(window: BrowserWindow, id: string, start: (target: CanvasRunTarget) => T | Promise<T>): Promise<T> {
+    const lease = this.lease
+    if (!lease?.ready || lease.window !== window || lease.sessionId !== id)
+      throw new Error("请等离线画布加载完成后再提交")
+    this.documents.assertEditable(id)
+    await this.sync(lease)
+    return this.serialize(lease, async () => {
+      this.documents.assertEditable(id)
+      if (this.lease !== lease || !lease.ready) throw new Error("画布会话已切换")
+      await this.updateReadOnly(lease, true)
+      let finishSubmission: (() => boolean) | undefined
+      try {
+        await this.documents.flush(id)
+        finishSubmission = this.documents.beginRunSubmission(id)
+        const state = await this.host.command({ type: "get_state" }) as CanvasState
+        if (this.lease !== lease || !lease.ready || lease.lifetime.signal.aborted || !("pageId" in state) || state.editing || state.saving ||
+            state.revision !== this.revision(id)) throw new Error("画布已变更，请重试")
+        return await start({ startRevision: state.revision, pageId: state.pageId, selectedNodeIds: state.selection.slice(0, 100) })
+      } finally {
+        finishSubmission?.()
+        if (this.lease === lease) await this.updateReadOnly(lease).catch(() => this.recover(lease))
+      }
+    })
+  }
+
+  async setExecutionTarget(target: CanvasRunTarget) {
+    await this.host.command({ type: "set_target", pageId: target.pageId, selectedNodeIds: target.selectedNodeIds })
   }
 
   private serialize<T>(lease: CanvasLease, task: () => Promise<T>) {
@@ -304,7 +373,9 @@ export class DesignCanvasController {
     const lease = this.lease
     if (lease?.sessionId !== id) return
     if (lease.window !== window) throw new Error("画布正在另一个窗口编辑")
-    await this.detach(window, lease)
+    await this.duringTransition(async () => {
+      if (this.lease === lease) await this.release(lease, false)
+    })
   }
 
   private persistViewport(lease: CanvasLease) {
@@ -321,6 +392,7 @@ export class DesignCanvasController {
   private recover(lease: CanvasLease) {
     if (this.lease !== lease || lease.closing || !lease.ready) return
     lease.ready = false
+    lease.readOnly = undefined
     lease.lifetime.abort()
     this.host.setVisible(false)
     this.status(lease, "recovering")
@@ -348,12 +420,20 @@ export class DesignCanvasController {
       canRedo: head.cursor < head.tip,
       message
     })
+    lease.displayedRevision = head.revision
   }
 
   private onChange(lease: CanvasLease, change: CanvasEditorChange) {
     if (this.lease !== lease || !lease.ready) return
     if (change.type === "context-lost") {
       this.recover(lease)
+      return
+    }
+    if (change.type === "image-selection") {
+      if (!this.execution && !lease.window.isDestroyed()) lease.window.webContents.send(CANVAS_API.status, {
+        sessionId: lease.sessionId, attachmentId: lease.attachmentId,
+        status: "image-selection", canReplaceImage: change.canReplace === true
+      } satisfies CanvasSessionStatus)
       return
     }
     if (change.type === "dirty") {
@@ -431,6 +511,7 @@ export class DesignCanvasController {
   ): Promise<CanvasDomInsertResult> {
     const lease = this.valid(window, request)
     if (!lease?.ready || lease.closing) throw new Error("画布视图不可用")
+    this.documents.assertEditable(lease.sessionId)
     if (!Number.isSafeInteger(request.baseRevision) || request.baseRevision < 0) throw new Error("画布修订无效")
     const combined = AbortSignal.any([signal, lease.lifetime.signal])
     const flushed = await this.host.command({ type: "flush_edit" })
@@ -507,9 +588,74 @@ export class DesignCanvasController {
     })
   }
 
+  async imagePlacement(window: BrowserWindow, request: CanvasAttachment,
+    intent: "insert" | "replace"): Promise<NonNullable<Extract<CanvasImagePickerResult, { status: "ready" }>["placement"]>> {
+    const lease = this.valid(window, request)
+    if (!lease?.ready) throw new Error("画布视图不可用")
+    this.documents.assertEditable(request.sessionId)
+    await this.sync(lease)
+    const state = await this.host.command({ type: "get_state" }) as CanvasState
+    const selected = state.selection.length === 1 ? state.nodes.find((node) => node.id === state.selection[0]) : undefined
+    let target: CanvasImagePlacementTarget = { kind: "insert" }
+    if (intent === "replace") {
+      if (!selected || selected.locked || (selected.imageFillIndex ?? -1) < 0)
+        throw new Error("请选择一个可编辑且包含图片填充的图层")
+      target = { kind: "replace", nodeId: selected.id, fillIndex: selected.imageFillIndex! }
+    }
+    return { baseRevision: state.revision, pageId: state.pageId, target }
+  }
+
+  async placeImage(window: BrowserWindow, request: CanvasImagePlacement): Promise<CanvasBatchResult> {
+    if (typeof request?.commandId !== "string" || !/^[\w-]{1,128}$/.test(request.commandId) ||
+        !Number.isSafeInteger(request.baseRevision) || request.baseRevision < 0 ||
+        typeof request.pageId !== "string" || request.pageId.length > 256 ||
+        typeof request.assetId !== "string" || !/^[a-f0-9]{64}$/.test(request.assetId) ||
+        (request.target?.kind !== "insert" && (request.target?.kind !== "replace" ||
+          typeof request.target.nodeId !== "string" || request.target.nodeId.length > 256 ||
+          !Number.isSafeInteger(request.target.fillIndex) || request.target.fillIndex < 0)))
+      throw new Error("画布图片命令无效")
+    const lease = this.valid(window, request)
+    const { sessionId, commandId, baseRevision, pageId, assetId, target } = request
+    if (!lease?.ready) return { status: "unavailable", revision: this.revision(sessionId) }
+    const fingerprint = canvasHash(JSON.stringify(["place-image", assetId, baseRevision, pageId,
+      target.kind, ...(target.kind === "replace" ? [target.nodeId, target.fillIndex] : [])]))
+    const prior = this.documents.batchReceipt(sessionId, commandId, fingerprint)
+    if (prior) return prior
+    this.documents.assertEditable(sessionId)
+    const [ref] = await this.documents.imageReferences(sessionId, [{ assetId }])
+    const bytes = await this.documents.imageBytes(sessionId, assetId)
+    const operations: CanvasOperation[] = []
+    if (target.kind === "replace") {
+      operations.push({ type: "image_fill", nodeId: target.nodeId, bytes, fillIndex: target.fillIndex })
+    } else {
+      const info = await this.host.command({ type: "inspect_canvas", query: { kind: "state" } })
+      if (!("pageId" in info) || info.pageId !== pageId || info.revision !== baseRevision)
+        return { status: "conflict", revision: this.revision(sessionId) }
+      const scale = Math.min(1, 800 / Math.max(ref.width, ref.height))
+      const width = Math.max(1, Math.round(ref.width * scale))
+      const height = Math.max(1, Math.round(ref.height * scale))
+      const position = locateCanvasSpace("occupiedBounds" in info ? info.occupiedBounds ?? [] : [], width, height)
+      if (!position) return { status: "rejected", revision: baseRevision, message: "当前画布没有足够空间" }
+      operations.push({ type: "create_shape", shape: "RECTANGLE", parentId: pageId, binding: "image",
+        properties: { name: ref.filename, width, height, ...position } },
+        { type: "image_fill", nodeId: "$image", bytes })
+    }
+    const result = await this.applyBatch(window, request, { protocol: DESIGN_CANVAS_PROTOCOL, commandId,
+      baseRevision, operations }, {
+      fingerprint,
+      check: async () => {
+        const state = await this.host.command({ type: "get_state" }) as CanvasState
+        return state.pageId === pageId && (!("nodeId" in target) ||
+          (state.selection.length === 1 && state.selection[0] === target.nodeId))
+      },
+      selectBinding: target.kind === "insert" ? "image" : undefined
+    })
+    return result
+  }
+
   /** Internal entry point for programmatic editing and integration tests. */
   applyBatch(window: BrowserWindow, request: CanvasAttachment, batch: CanvasBatchRequest,
-    options: { signal?: AbortSignal; runId?: string } = {}): Promise<CanvasBatchResult> {
+    options: { signal?: AbortSignal; runId?: string; fingerprint?: string; check?: () => Promise<boolean>; selectBinding?: string } = {}): Promise<CanvasBatchResult> {
     const lease = this.valid(window, request)
     if (!lease?.ready || lease.closing)
       return Promise.resolve({ status: "unavailable", revision: this.revision(request.sessionId) })
@@ -518,13 +664,15 @@ export class DesignCanvasController {
       const revision = this.revision(lease.sessionId)
       if (signal?.aborted) return { status: "cancelled", revision }
       if (this.lease !== lease || !lease.ready || lease.closing) return { status: "unavailable", revision }
+      if (!options.runId && this.documents.isReadOnly(lease.sessionId)) return { status: "busy", revision }
       let candidate = false
       let durable: CanvasBatchResult | undefined
       try {
-        const hash = canvasHash(canvasBatchFingerprint(batch))
+        const hash = options.fingerprint ?? canvasHash(canvasBatchFingerprint(batch))
         const replay = this.documents.batchReceipt(lease.sessionId, batch.commandId, hash)
         if (replay) return replay
-        if (batch.baseRevision !== revision) return { status: "conflict", revision }
+        if (batch.baseRevision !== revision || (options.check && !(await options.check())))
+          return { status: "conflict", revision }
         const result = (await this.host.command({ type: "batch_edit", batch }, { signal })) as CanvasBatchResult
         if (result.status === "busy") return { status: "busy", revision: this.revision(lease.sessionId) }
         if (result.status !== "committed") return result
@@ -537,6 +685,11 @@ export class DesignCanvasController {
         )
         durable = result
         await this.acknowledge(lease)
+        if (options.selectBinding && result.bindings[options.selectBinding]) {
+          const state = await this.host.command({ type: "get_state" }) as CanvasState
+          await this.host.command({ type: "set_target", pageId: state.pageId,
+            selectedNodeIds: [result.bindings[options.selectBinding]] })
+        }
         this.schedulePreview(lease, result.revision)
         return result
       } catch (error) {
@@ -550,6 +703,18 @@ export class DesignCanvasController {
         if (latest !== revision) return { status: "conflict", revision: latest }
         return { status: "rejected", revision: latest, message: error instanceof Error ? error.message : String(error) }
       }
+    })
+  }
+
+  async saveExecutionPreview(id: string) {
+    const lease = this.lease
+    if (!this.execution || !lease?.ready || lease.sessionId !== id) return
+    await this.serialize(lease, async () => {
+      if (!lease.ready || this.lease !== lease) return
+      const { head } = this.documents.current(id)
+      if (head.previewRevision === head.revision) return
+      const captured = await this.host.command({ type: "capture_png" }, { timeoutMs: 10_000 })
+      if ("bytes" in captured) await this.documents.savePreview(id, head.revision, captured.bytes)
     })
   }
 
@@ -596,12 +761,47 @@ export function registerDesignCanvasHandlers(options: {
     if (!options.canOpen(event.sender.id, id)) throw new Error("此窗口未打开画布会话")
     return window
   }
+  ipcMain.handle(CANVAS_API.pickImageAssets, async (event, request: CanvasAttachment & { intent: string }): Promise<CanvasImagePickerResult> => {
+    const window = requireOpen(event, request?.sessionId)
+    if (!["attach", "insert", "replace"].includes(request?.intent)) throw new Error("无效的图片操作")
+    const assertCurrent = () => {
+      requireOpen(event, request.sessionId)
+      options.documents.assertEditable(request.sessionId)
+      if (!controller.openAgentAccess(request.sessionId, window, request.attachmentId) || !request.attachmentId)
+        throw new Error("画布会话已切换")
+    }
+    assertCurrent()
+    const placement = request.intent === "attach" ? undefined :
+      await controller.imagePlacement(window, request, request.intent === "insert" ? "insert" : "replace")
+    const { workspace } = options.documents.current(request.sessionId)
+    const picked = await dialog.showOpenDialog(window, {
+      properties: request.intent === "attach" ? ["openFile", "multiSelections"] : ["openFile"],
+      filters: [{ name: "画布图片", extensions: ["png", "jpg", "jpeg", "webp"] }]
+    })
+    if (picked.canceled || picked.filePaths.length === 0) return { status: "cancelled" }
+    if (picked.filePaths.length > (placement ? 1 : DESIGN_PAGE_ASSET_MAX_FILES))
+      throw new Error(placement ? "请选择一张图片" : "最多选择 8 张图片")
+    const images: Awaited<ReturnType<typeof inspectCanvasImage>>[] = []
+    for (const file of picked.filePaths) {
+      assertCurrent()
+      images.push(await inspectCanvasImage(file))
+    }
+    const assets = await options.documents.installImages(request.sessionId, images, () => {
+      assertCurrent()
+      if (options.documents.current(request.sessionId).workspace !== workspace) throw new Error("画布工作区已变更")
+    })
+    return { status: "ready", assets, placement }
+  })
+  ipcMain.handle(CANVAS_API.placeImage, (event, request: CanvasImagePlacement) =>
+    controller.placeImage(requireOpen(event, request?.sessionId), request)
+  )
   ipcMain.handle(CANVAS_API.create, async (event, request) => {
     senderWindow(event, options.isOwner)
     const designSystem = request?.designSystemId ? options.resolveDesignSystem?.(request.designSystemId) : undefined
     if (request?.designSystemId && !designSystem) throw new Error("设计系统不可用")
     const snapshot = await options.documents.create({
       requestId: request?.requestId,
+      preferredModelId: typeof request?.preferredModelId === "string" ? request.preferredModelId : undefined,
       workspace: request?.workspacePath ?? options.workspace(),
       designSystem
     })
@@ -618,6 +818,9 @@ export function registerDesignCanvasHandlers(options: {
   )
   ipcMain.handle(CANVAS_API.setViewport, (event, request) =>
     controller.setViewport(senderWindow(event, options.isOwner), request)
+  )
+  ipcMain.handle(CANVAS_API.refresh, (event, request) =>
+    controller.refresh(requireOpen(event, request?.sessionId), request)
   )
   ipcMain.handle(CANVAS_API.flush, (event, request) =>
     controller.flush(senderWindow(event, options.isOwner), request)
@@ -661,7 +864,8 @@ export function registerDesignCanvasHandlers(options: {
       event.sender.id,
       request?.jobId,
       request?.selectedIds,
-      request?.commandId
+      request?.commandId,
+      typeof request?.preferredModelId === "string" ? request.preferredModelId : undefined
     )
     options.watch?.(event.sender, snapshot.id)
     return snapshot
@@ -729,6 +933,7 @@ export function registerDesignCanvasHandlers(options: {
       const snapshot = await options.documents.create({
         workspace: data.workspace, requestId: "dom_" + canvasHash(request.jobId + ":" + request.commandId),
         source: data.source, title: data.title, scene: JSON.stringify(data.compiled.scene),
+        preferredModelId: typeof request.preferredModelId === "string" ? request.preferredModelId : undefined,
         diagnostics: data.compiled.diagnostics, preview: data.preview, designSystem, signal
       })
       if (!event.sender.isDestroyed()) options.watch?.(event.sender, snapshot.id)

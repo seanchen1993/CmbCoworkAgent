@@ -406,7 +406,7 @@ try {
           attach: async () => ({ status: "ready", attachmentId: "lease", editorEpoch: "epoch", revision: 0 }),
           detach: async () => {},
           flush: async () => {},
-          setViewport: async () => {},
+          setViewport: async () => ({ applied: true }),
           onStatus: () => () => {},
           onDomImportProgress: (listener: (event: { jobId: string; message: string }) => void) => {
             domListeners.add(listener)
@@ -867,7 +867,7 @@ try {
     const canvas = { source: "blank" as const, revision: 0 }
     manager.create({
       id: canvasId, meta: { id: canvasId, title: "画布发送回归", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
-      state: { ...createDesignState(), selectedModelId: "builtin:test", canvas },
+      state: { ...createDesignState(), selectedModelId: null, canvas },
       workspacePath: "/workspace"
     }, false, { source: "blank", revision: 0, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
     manager.create({
@@ -876,7 +876,7 @@ try {
       workspacePath: "/workspace"
     })
     const input = page.locator(".design-composer-box textarea")
-    const send = page.getByRole("button", { name: "▶ 发送", exact: true })
+    const send = page.getByRole("button", { name: /^(AI 起稿|▶ 发送)$/ })
     const back = page.getByTitle("返回历史记录")
     const open = async (id: string) => {
       const card = page.locator(`[data-design-session-id="${id}"]`)
@@ -892,6 +892,8 @@ try {
     const deliverChange = deliver
     try {
       await open(canvasId)
+      await page.waitForFunction(() => !document.querySelector('[title="选择模型"]'))
+      assert.equal(manager.get(canvasId).state.selectedModelId, "builtin:test")
       assert.equal(await page.getByText(/保存设计失败/).count(), 0, "opening a vector canvas session must not trigger session-patch errors")
       const prompt = "绘制报表"
       await input.fill(prompt)

@@ -28,10 +28,12 @@ describe("canvas IPC", () => {
   it("allows authorized Canvas access with the Linux launch flag and checks IPC ownership", async () => {
     const documents = {
       current: vi.fn(),
+      isReadOnly: () => false,
       create: vi.fn().mockResolvedValue({ id: "ds_created" }),
       load: vi.fn().mockResolvedValue({ head: { revision: 3, cursor: 0, tip: 0 }, json: "{}" })
     }
     const host = {
+      detach: vi.fn(),
       attach: vi.fn().mockResolvedValue({ editorEpoch: "epoch" }),
       command: vi.fn(),
       setBounds: vi.fn(),
@@ -55,7 +57,7 @@ describe("canvas IPC", () => {
       getZoomFactor: () => 1,
       id: 9,
       owner: {
-        webContents: undefined as unknown, isDestroyed: () => false, once: vi.fn(),
+        webContents: undefined as unknown, isDestroyed: () => false, once: vi.fn(), removeListener: vi.fn(),
         getContentBounds: () => ({ width: 100, height: 100 })
       }
     }
@@ -66,12 +68,16 @@ describe("canvas IPC", () => {
     expect(() =>
       attach({ sender, senderFrame: sender.mainFrame }, { sessionId: "ds_other" })
     ).toThrow("未打开")
-    await expect(
-      attach({ sender, senderFrame: sender.mainFrame }, {
-        sessionId: "ds_allowed", bounds: { x: 0, y: 0, width: 100, height: 100 }, viewportSeq: 1
-      })
-    ).resolves.toMatchObject({ status: "ready", revision: 3 })
+    const senderEvent = { sender, senderFrame: sender.mainFrame }
+    const bounds = { x: 0, y: 0, width: 100, height: 100 }
+    const result = await attach(senderEvent, { sessionId: "ds_allowed", bounds, viewportSeq: 1 }) as { attachmentId: string }
+    expect(result).toMatchObject({ status: "ready", revision: 3 })
     expect(documents.load).toHaveBeenCalledWith("ds_allowed")
+    const viewport = handlers.get(CANVAS_API.setViewport)!
+    const update = { sessionId: "ds_allowed", attachmentId: result.attachmentId,
+      bounds, visible: true, viewportSeq: 2 }
+    expect(viewport({ sender, senderFrame: sender.mainFrame }, update)).toEqual({ applied: true })
+    expect(viewport({ sender, senderFrame: sender.mainFrame }, update)).toEqual({ applied: false })
     const stage = handlers.get(CANVAS_API.stageDomImport)!
     expect(() => stage({ sender, senderFrame: {} }, { source: { type: "url" } })).toThrow("无效窗口")
     const request = { requestId: "dom-job", source: { type: "url", url: "https://intranet.test/" } }

@@ -93,6 +93,12 @@ export class CanvasDocumentStore {
     return root
   }
 
+  async assetsDirectory(workspace: string, id: string, create = false) {
+    const directory = join(await this.root(workspace, id), "assets")
+    await ensureDirectory(directory, create)
+    return directory
+  }
+
   private async revisionFile(workspace: string, id: string, revision: number, create = false) {
     if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("画布修订号无效")
     const directory = join(await this.root(workspace, id, create), "revisions")
@@ -102,8 +108,7 @@ export class CanvasDocumentStore {
 
   async publish(workspace: string, id: string, revision: number, scene: SerializedCanvasScene) {
     const path = await this.revisionFile(workspace, id, revision, true)
-    const directory = join(await this.root(workspace, id), "assets")
-    await ensureDirectory(directory, true)
+    const directory = await this.assetsDirectory(workspace, id, true)
     const assets: Record<string, CanvasAssetRef> = Object.create(null)
     const images = scene.graph.images as
       | { entries?: Array<[string, { entries?: number[] }]> }

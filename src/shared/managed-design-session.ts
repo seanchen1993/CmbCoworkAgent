@@ -1,4 +1,4 @@
-import type { CanvasScenario } from "./design-canvas"
+import type { CanvasImageInput, CanvasRunTarget, CanvasScenario } from "./design-canvas"
 import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
@@ -34,8 +34,12 @@ export interface DesignRunRequest {
   kind: DesignRunKind
   prompt: string
   canvasScenario?: CanvasScenario
-  /** Bound by the main process to the current view when this turn starts. */
-  canvasAttachmentId?: string
+  canvasTarget?: CanvasRunTarget
+  canvasImages?: CanvasImageInput[]
+  canvasReferences?: {
+    documents?: Array<{ filename: string; text: string }>
+    image?: { base64: string; mimeType: "image/webp" }
+  }
   modelId?: string
   cleanUserMsg?: string
   isIteration?: boolean
@@ -196,6 +200,7 @@ export const DESIGN_UI_FIELDS = [
   "selectedDesignSystemId",
   "attachedImage",
   "attachedPageAssets",
+  "attachedCanvasImages",
   "attachedFiles",
   "codeContext",
   "designLink",
@@ -606,6 +611,7 @@ export function createDesignState(): TabState {
     selectedElement: null,
     attachedImage: null,
     attachedPageAssets: [],
+    attachedCanvasImages: [],
     selectedModelId: null,
     reloadKey: 0,
     selectedSkill: null,

@@ -107,6 +107,7 @@ export interface DesignRunDependencies {
     snapshot: DesignSessionSnapshot
   ) => DesignRunEvent
   publish: (change: DesignSessionChange) => void
+  canvasSettled?: (id: string) => void
   maxConcurrent?: number
 }
 
@@ -128,6 +129,7 @@ export class DesignRunManager {
   private readonly committedInSession = new Set<string>()
   private readonly unpersistedErrorSessions = new Set<string>()
   private readonly active = new Map<string, ActiveRun>()
+  private readonly settlingCanvas = new Map<string, Promise<void>>()
   private readonly queue: Array<() => void> = []
   private executing = 0
   private readonly editing = new Set<string>()
@@ -822,7 +824,7 @@ export class DesignRunManager {
     }
     const next = this.get(request.designSessionId)
     next.state.singleVariant = isSingleDesignVariant(next.state, next.meta)
-    if (next.activeRunId) throw new Error("当前设计仍在运行，请先停止或等待完成")
+    if (next.activeRunId || this.settlingCanvas.has(next.id)) throw new Error("当前设计仍在运行，请先停止或等待完成")
     const canvas = next.meta.kind === "canvas"
     if (canvas !== (request.kind === "canvas")) throw new Error("设计运行和会话类型不匹配")
     let recoveredDraft: DesignDraftPreview | null = null
@@ -833,7 +835,8 @@ export class DesignRunManager {
       request = {
         kind: "canvas", requestId: request.requestId, designSessionId: next.id,
         prompt: request.prompt, modelId: request.modelId, isIteration: next.state.canvas.revision > 0,
-        canvasScenario: request.canvasScenario, canvasAttachmentId: request.canvasAttachmentId,
+        canvasScenario: request.canvasScenario, canvasTarget: request.canvasTarget,
+        canvasImages: request.canvasImages, canvasReferences: request.canvasReferences,
         resumeOnly: request.resumeOnly, submittedUserMessage: request.submittedUserMessage,
         clearComposerOnStart: request.clearComposerOnStart
       }
@@ -886,6 +889,7 @@ export class DesignRunManager {
       next.state.inputValue = ""
       next.state.attachedImage = null
       next.state.attachedPageAssets = []
+      next.state.attachedCanvasImages = []
       next.state.attachedFiles = null
       next.state.codeContext = null
       next.state.selectedSkill = null
@@ -986,7 +990,7 @@ export class DesignRunManager {
   private execute(run: ActiveRun): void {
     if (this.active.get(run.request.designSessionId) !== run) return
     this.executing++
-    void Promise.resolve()
+    const completion = Promise.resolve()
       .then(() => {
         if (this.active.get(run.request.designSessionId) !== run) return
         return this.deps.execute(
@@ -1006,9 +1010,14 @@ export class DesignRunManager {
         if (this.active.get(run.request.designSessionId) === run) {
           this.receive(run, { type: "error", error: "生成任务未返回结果，请重试。" })
         }
+        if (run.request.kind === "canvas") {
+          this.settlingCanvas.delete(run.request.designSessionId)
+          this.deps.canvasSettled?.(run.request.designSessionId)
+        }
         this.executing--
         this.drain()
       })
+    if (run.request.kind === "canvas") this.settlingCanvas.set(run.request.designSessionId, completion)
   }
 
   private receive(run: ActiveRun, event: DesignRunEvent): void {
@@ -1495,17 +1504,26 @@ export class DesignRunManager {
     this.replayProjections()
   }
 
+  canvasBusy(id: string): boolean {
+    return this.active.get(id)?.request.kind === "canvas" || this.settlingCanvas.has(id)
+  }
+
+  async waitForCanvas(id: string): Promise<void> {
+    await this.settlingCanvas.get(id)
+  }
+
   stop(id: string): DesignSessionSnapshot {
     const run = this.active.get(id)
     if (run) {
       if (run.request.kind === "canvas") this.deps.abort(run.id)
       this.receive(run, { type: "cancelled" })
       if (run.request.kind !== "canvas") this.deps.abort(run.id)
+      else if (!this.settlingCanvas.has(id)) this.deps.canvasSettled?.(id)
     }
     return this.get(id)
   }
 
-  retry(id: string, requestId: string, canvasAttachmentId?: string): DesignSessionSnapshot {
+  retry(id: string, requestId: string, canvasTarget?: DesignRunRequest["canvasTarget"]): DesignSessionSnapshot {
     const request = this.store.latestRequest(id)
     if (!request) throw new Error("没有可重试的生成任务")
     const selectedModelId = this.get(id).state.selectedModelId
@@ -1514,7 +1532,7 @@ export class DesignRunManager {
       ...(selectedModelId ? { modelId: selectedModelId } : {}),
       requestId,
       freshAgentThread: request.kind === "agent",
-      ...(request.kind === "canvas" ? { canvasAttachmentId } : {}),
+      ...(request.kind === "canvas" ? { canvasTarget } : {}),
       resumeOnly: true,
       // Resume the page and its actual requirements, without reinjecting initial template HTML.
       resumeInstruction: request.resumeInstruction ?? request.cleanUserMsg ?? request.prompt

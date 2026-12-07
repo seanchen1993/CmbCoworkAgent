@@ -4944,9 +4944,12 @@ const api = {
   },
   design: {
     canvas: {
+      pickImageAssets: (request) => ipcRenderer.invoke(CANVAS_API.pickImageAssets, request),
+      placeImage: (request) => ipcRenderer.invoke(CANVAS_API.placeImage, request),
       create: (request) => ipcRenderer.invoke(CANVAS_API.create, request),
       attach: (request) => ipcRenderer.invoke(CANVAS_API.attach, request),
       setViewport: (request) => ipcRenderer.invoke(CANVAS_API.setViewport, request),
+      refresh: (request) => ipcRenderer.invoke(CANVAS_API.refresh, request),
       flush: (request) => ipcRenderer.invoke(CANVAS_API.flush, request),
       detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),
       getPreview: (request) => ipcRenderer.invoke(CANVAS_API.preview, request),

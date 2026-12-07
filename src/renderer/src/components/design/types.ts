@@ -1,4 +1,4 @@
-import type { CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
+import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import type { FileAttachment as BaseFileAttachment } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
@@ -403,6 +403,7 @@ export interface TabState {
   editModeAvailable: boolean
   selectedElement: { edId: string; tagName: string; styles: ElementStyles } | null
   attachedPageAssets?: DesignPageAssetRef[]
+  attachedCanvasImages?: CanvasImageRef[]
   attachedImage: { base64: string; mimeType: string; previewUrl: string } | null
   reloadKey: number
   selectedSkill: SkillInfo | null

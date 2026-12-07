@@ -30,7 +30,7 @@ export const CanvasToolbar = defineComponent({
               type: "button",
               "data-tool": id,
               "aria-pressed": editor.state.activeTool === id,
-              disabled: ui.saving,
+              disabled: ui.saving || ui.readOnly,
               onClick: () => editor.setTool(id)
             },
             label
@@ -65,7 +65,7 @@ export const CanvasToolbar = defineComponent({
           "button",
           {
             type: "button",
-            disabled: ui.saving || !ui.canUndo,
+            disabled: ui.saving || ui.readOnly || !ui.canUndo,
             onClick: () => adapter.history("undo")
           },
           "撤销"
@@ -74,7 +74,7 @@ export const CanvasToolbar = defineComponent({
           "button",
           {
             type: "button",
-            disabled: ui.saving || !ui.canRedo,
+            disabled: ui.saving || ui.readOnly || !ui.canRedo,
             onClick: () => adapter.history("redo")
           },
           "重做"

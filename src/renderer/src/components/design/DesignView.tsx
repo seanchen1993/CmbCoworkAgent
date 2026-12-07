@@ -1311,7 +1311,10 @@ export function DesignView({
 
   const [tabStates, setTabStates] = useState<Record<string, TabState>>(_init.tabStates)
   const [sessionReady, setSessionReady] = useState(false)
+  const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [canvasBusy, setCanvasBusy] = useState(false)
+  const canvasCreation = useRef<string | null>(null)
+  const [defaultModelId, setDefaultModelId] = useState("")
   const [figStage, setFigStage] = useState<CanvasImportStageSummary | null>(null)
   const [figJob, setFigJob] = useState<string | null>(null)
   const figJobRef = useRef<string | null>(null)
@@ -1324,6 +1327,7 @@ export function DesignView({
     setDeniedPreviewPath(null)
   }, [currentSessionId])
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([])
+  const modelDialogSession = useRef<string | null>(null)
   const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [modelDialogSelectedId, setModelDialogSelectedId] = useState<string | undefined>(undefined)
   const [allSkills, setAllSkills] = useState<SkillInfo[]>([])
@@ -1696,7 +1700,7 @@ export function DesignView({
     (tabId: string, patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>), meta?: Partial<SessionMeta>, render = true) => {
       const current = tabStatesRef.current[tabId] ?? makeTabState()
       const updates = typeof patch === "function" ? patch(current) : patch
-      if ((["inputValue", "attachedImage", "attachedPageAssets", "attachedFiles", "codeContext", "selectedSkill", "selectedModelId"] as const)
+      if ((["inputValue", "attachedImage", "attachedPageAssets", "attachedCanvasImages", "attachedFiles", "codeContext", "selectedSkill", "selectedModelId"] as const)
         .some((key) => key in updates && updates[key] !== current[key])) composerRevisionRef.current++
       if (updates.inputValue !== undefined && updates.inputValue !== current.inputValue)
         unsavedInputRevisionRef.current = ++inputRevisionRef.current
@@ -1949,7 +1953,9 @@ export function DesignView({
   }, [designMarketCreateNonce, refreshMarketAssets, setCurrentSessionId])
 
   const loadDesignModels = useCallback(async (): Promise<ModelOption[]> => {
-    const models = await window.api.models.list()
+    const catalog = await window.api.models.getCatalog?.()
+    const models = catalog?.models ?? await window.api.models.list()
+    setDefaultModelId(catalog?.defaultModelId ?? "")
     const options = models.map((model) => ({
       id: model.id,
       name: model.name,
@@ -1969,6 +1975,18 @@ export function DesignView({
     void loadProviders()
     return window.api.models.onChanged?.(() => void loadDesignModels())
   }, [loadDesignModels, loadModels, loadProviders])
+
+  useEffect(() => {
+    if (!currentSessionId || sessionOpening || !ts.canvas || ts.selectedModelId !== null) return
+    const options = availableModels.filter((model) => model.available === true)
+    const candidate = findDesignCatalogModel(options, getLastModelId()) ??
+      findDesignCatalogModel(options, defaultModelId) ?? options[0]
+    if (!candidate) return
+    const id = currentSessionId
+    void getDesignSessionClient().seedCanvasModel(id, candidate.id, () =>
+      currentSessionIdRef.current === id && tabStatesRef.current[activeTabId]?.selectedModelId === null
+    ).catch(console.error)
+  }, [activeTabId, availableModels, currentSessionId, defaultModelId, sessionOpening, ts.canvas, ts.selectedModelId])
 
   // ── Fetch available skills on mount ───────────────────────
   useEffect(() => {
@@ -2836,14 +2854,24 @@ export function DesignView({
   )
 
   const createOfflineCanvas = async () => {
+    if (canvasCreation.current) return
+    const requestId = crypto.randomUUID()
+    const epoch = sessionEpochRef.current
+    canvasCreation.current = requestId
+    const isCurrent = () => canvasCreation.current === requestId && sessionEpochRef.current === epoch
     setCanvasBusy(true)
     try {
       const snapshot = await window.api.design.canvas.create({ workspacePath: workspacePath ?? undefined,
-        requestId: crypto.randomUUID(), designSystemId: createDesignSystemId ?? undefined })
+        requestId, designSystemId: createDesignSystemId ?? undefined, preferredModelId: getLastModelId() ?? undefined })
       getDesignSessionClient().ingest(snapshot)
-      await openSession(snapshot.id)
-    } catch (error) { showToast(String(error)) }
-    finally { setCanvasBusy(false) }
+      if (isCurrent()) await openSession(snapshot.id, isCurrent)
+    } catch (error) { if (isCurrent()) showToast(String(error)) }
+    finally {
+      if (canvasCreation.current === requestId) {
+        canvasCreation.current = null
+        setCanvasBusy(false)
+      }
+    }
   }
 
   const stageOfflineFig = async () => {
@@ -3463,6 +3491,42 @@ export function DesignView({
     }
   }, [activeTabId, flushRunEditors, showToast, updateTs])
 
+  const pickCanvasImages = useCallback(async (intent: "attach" | "insert" | "replace") => {
+    const id = currentSessionIdRef.current
+    if (!id || attachmentLoadingRef.current || pendingSendRef.current) return
+    const client = getDesignSessionClient()
+    const attachment = client.getCanvasAttachment(id)
+    if (!attachment) { showToast("请等待画布加载完成"); return }
+    const opId = ++attachmentOpIdRef.current
+    const isCurrent = () => currentSessionIdRef.current === id && attachmentOpIdRef.current === opId
+    attachmentLoadingRef.current = true
+    setAttachmentLoading(true)
+    const release = blockDesignCanvas()
+    try {
+      const api = window.api.design.canvas
+      const result = await api.pickImageAssets({ ...attachment, intent })
+      if (!isCurrent() || result.status === "cancelled") return
+      if (result.placement) {
+        const placed = await api.placeImage({
+          ...attachment, ...result.placement, assetId: result.assets[0].assetId, commandId: crypto.randomUUID()
+        })
+        if (placed.status !== "committed") throw new Error(placed.status === "rejected" ? placed.message : "画布已变更或正在生成，请重试")
+        return
+      }
+      updateTs(activeTabId, (previous) => {
+        const images = previous.attachedCanvasImages ?? []
+        const merged = [...images, ...result.assets.filter((asset) => !images.some((item) => item.assetId === asset.assetId))]
+        if (merged.length > DESIGN_PAGE_ASSET_MAX_FILES) showToast("一次最多附加 8 张画布图片")
+        return { attachedCanvasImages: merged.slice(0, DESIGN_PAGE_ASSET_MAX_FILES) }
+      })
+    } catch (error) {
+      if (isCurrent()) showToast(error instanceof Error ? error.message : String(error))
+    } finally {
+      release()
+      if (isCurrent()) { attachmentLoadingRef.current = false; setAttachmentLoading(false) }
+    }
+  }, [activeTabId, showToast, updateTs])
+
   const handleDocAttach = useCallback(async (referenceImage = false) => {
     const sessionId = currentSessionIdRef.current
     if (!sessionId || attachmentLoadingRef.current || pendingSendRef.current) return
@@ -3470,6 +3534,7 @@ export function DesignView({
     const isCurrent = () => attachmentOpIdRef.current === opId && currentSessionIdRef.current === sessionId
     attachmentLoadingRef.current = true
     setAttachmentLoading(true)
+    const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
     try {
       const result = await window.api.file.select()
       if (!isCurrent() || result.canceled) return
@@ -3542,6 +3607,7 @@ export function DesignView({
     } catch (error) {
       if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
     } finally {
+      release?.()
       if (isCurrent()) {
         attachmentLoadingRef.current = false
         setAttachmentLoading(false)
@@ -4336,13 +4402,25 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const isCurrent = () => origin.isCurrent() && pendingSendRef.current === submission &&
       composerRevisionRef.current === composerRevision
     if (draft?.canvas) {
-      const prompt = draft.inputValue.trim()
+      const prompt = draft.inputValue.trim() || (draft.attachedCanvasImages?.length
+        ? "请将所附画布图片放到当前画布的合适位置。"
+        : draft.attachedImage ? "请参考截图在画布上起稿。" : "")
       if (!prompt || draft.generationState === "generating") return
       const modelId = normalizeDesignModelId(draft.selectedModelId) ?? undefined
       if (!modelId) {
         showToast("请先选择已配置的模型")
         return
       }
+      if (draft.attachedImage && !findDesignCatalogModel(availableModels, modelId)?.inputModalities?.includes("image")) {
+        showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+        return
+      }
+      const attachments = [
+        ...(draft.attachedFiles ?? []).map((file): MessageAttachment => ({ filename: file.filename, kind: "doc" })),
+        ...(draft.attachedCanvasImages ?? []).map((image): MessageAttachment => ({
+          filename: image.filename, kind: "doc", meta: `${image.width} × ${image.height}`
+        }))
+      ]
       pendingSendRef.current = submission
       try {
         await getDesignSessionClient().flushCanvas()
@@ -4350,7 +4428,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         await startManagedRun({ kind: "canvas", prompt, modelId }, {
           ...origin,
           isCurrent,
-          composerRequest: { requestId: submission.requestId, submittedUserMessage: { role: "user", content: prompt } }
+          composerRequest: { requestId: submission.requestId, submittedUserMessage: { role: "user", content: prompt, attachments, imageUrl: draft.attachedImage?.previewUrl } }
         })
       } catch (error) {
         if (origin.isCurrent()) showToast(error instanceof Error ? error.message : String(error))
@@ -4772,8 +4850,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isGenerating = ts.generationState === "generating"
   const isAsking = ts.generationState === "asking"
   const isBlocked = isGenerating || isAsking || ts.generationState === "questions_ready"
-  const canSend = Boolean(inputValue.trim() || (!isVectorCanvas && (ts.attachedImage || ts.attachedPageAssets?.length ||
-    ts.attachedFiles?.some((file) => file.sourceUrl))))
+  const canSend = Boolean(inputValue.trim() || ts.attachedImage || (isVectorCanvas
+    ? ts.attachedCanvasImages?.length : ts.attachedPageAssets?.length || ts.attachedFiles?.some((file) => file.sourceUrl)))
   const showPageTemplate = !isVectorCanvas && !hasExistingDesignArtifact(ts) && !ts.draftPreview
   const pageTemplate = ts.creationSelection?.template
   const hasPageTemplate =
@@ -5020,9 +5098,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     if (localImportRef.current || conversionRef.current || importingSource) return
     const sessionId = currentSessionIdRef.current
     const origin: DesignBrowserImportOrigin = creationPageOpen || !sessionId
-      ? { kind: "creation", designSystemId: createDesignSystemId }
+      ? { kind: "creation", designSystemId: createDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
       : isVectorCanvas ? { kind: "canvas", sessionId }
-        : { kind: "html", sessionId, designSystemId: ts.selectedDesignSystemId }
+        : { kind: "html", sessionId, designSystemId: ts.selectedDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
     return browserImport.open(origin, {
       resolveWorkspace: async () => (origin.kind !== "creation"
         ? getDesignSessionClient().get(origin.sessionId)?.workspacePath : null) ??
@@ -5087,7 +5165,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       setLocalImportProgress("正在保存画布…")
       const committed = target === "insert" && sessionId
         ? await insertImportedDom(job.id, sessionId, workspace, isCurrent, job)
-        : await api.commitDomImport({ mode: "new", jobId: job.id, commandId: job.id, designSystemId })
+        : await api.commitDomImport({ mode: "new", jobId: job.id, commandId: job.id, designSystemId, preferredModelId: getLastModelId() ?? undefined })
       if (committed.status === "created") client.ingest(committed.session)
       if (!isCurrent()) return
       if (committed.status === "busy") throw new Error("请先完成画布中的编辑，再重试插入。")
@@ -5171,7 +5249,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       if (!isCurrent()) return
       if (stage.status !== "ready") throw new Error("未能准备离线画布，请重试")
       setConversionProgress("正在保存画布…")
-      const result = await api.commitDomImport({ jobId: operation.id, commandId: operation.id, mode: "new" })
+      const result = await api.commitDomImport({ jobId: operation.id, commandId: operation.id, mode: "new", preferredModelId: getLastModelId() ?? undefined })
       if (result.status !== "created") throw new Error("未能创建矢量画布，请重试")
       client.ingest(result.session)
       if (!isCurrent()) return
@@ -5192,7 +5270,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     return (
       <>
         <DesignCreationPage
-          onBack={() => { cancelImports(); setCreationPageOpen(false) }}
+          onBack={() => { canvasCreation.current = null; setCanvasBusy(false); cancelImports(); setCreationPageOpen(false) }}
           workspacePath={workspacePath}
           workspaceLoading={workspaceLoading}
           onSelectWorkspace={() => void handleSelectWorkspace()}
@@ -5223,7 +5301,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           onCancel={cancelOfflineFig}
           onCommit={(stage, selectedIds) => {
             setCanvasBusy(true)
-            void window.api.design.canvas.commitImport({ jobId: stage.jobId, selectedIds, commandId: stage.jobId })
+            void window.api.design.canvas.commitImport({ jobId: stage.jobId, selectedIds, commandId: stage.jobId, preferredModelId: getLastModelId() ?? undefined })
               .then(async (snapshot) => {
                 getDesignSessionClient().ingest(snapshot)
                 setFigStage(null)
@@ -5336,6 +5414,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         selectedModelId={modelDialogSelectedId}
         showRoutingTier={false}
         onModelSaved={(modelId) => {
+          if (modelDialogSession.current !== currentSessionIdRef.current) return
           const normalized = normalizeDesignModelId(modelId)
           updateTs(activeTabId, { selectedModelId: normalized })
           try {
@@ -5417,6 +5496,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         <div style={S.titleActions}>
           {isVectorCanvas && currentSessionId && (
             <>
+              <button type="button" style={S.shareBtn} disabled={templateDisabled || attachmentLoading}
+                onClick={() => void pickCanvasImages("insert")}>插入本地图片</button>
+              <button type="button" style={S.shareBtn} disabled={templateDisabled || attachmentLoading || replaceableSession !== currentSessionId}
+                onClick={() => void pickCanvasImages("replace")}>替换图片填充</button>
               <button type="button" style={S.shareBtn} disabled={templateDisabled}
                 onClick={() => void openWebpageImport()}>插入网页画板</button>
               <button type="button" style={S.shareBtn} disabled={templateDisabled}
@@ -5703,6 +5786,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             )}
             <div className="design-composer-box">
               {/* Screenshot preview strip */}
+              {isVectorCanvas && <DesignPageAssetChips assets={ts.attachedCanvasImages ?? []} notes disabled={isBlocked}
+                onChange={(attachedCanvasImages) => updateTs(activeTabId, { attachedCanvasImages })} />}
               <DesignPageAssetChips assets={ts.attachedPageAssets ?? []} onChange={(attachedPageAssets) => updateTs(activeTabId, { attachedPageAssets })} />
               {ts.attachedImage && (
                 <div
@@ -5832,7 +5917,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   {ts.attachedFiles &&
                     ts.attachedFiles.map((f, idx) => (
                       <ContextPill
-                        key={f.filePath}
+                        key={isVectorCanvas ? `${f.filePath}:${idx}` : f.filePath}
                         icon={f.sourceUrl ? "🌐" : "📄"}
                         title={f.sourceUrl}
                         label={
@@ -5872,7 +5957,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 onChange={(e) => setInputValue(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  isVectorCanvas ? "描述要绘制的页面，或选中图层后描述局部修改…" : ts.attachedImage
+                  isVectorCanvas ? "AI 起稿：描述要绘制的页面，或选中图层后描述局部修改…" : ts.attachedImage
                     ? "补充说明，如「还原这个页面」或「修改颜色为蓝色」…（可选）"
                     : ts.draftPreview?.html.trim()
                       ? "补充修改要求，或点击继续生成…"
@@ -5887,9 +5972,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               />
               <div style={S.inputToolbar}>
                 <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                  {!isVectorCanvas && (
-                    <DesignAttachmentMenu
-                    attachmentLoading={attachmentLoading}
+                  <DesignAttachmentMenu
+                    onCanvasImages={isVectorCanvas ? () => void pickCanvasImages("attach") : undefined}
+                    attachmentLoading={attachmentLoading || (isVectorCanvas && isBlocked)}
                     importDisabled={Boolean(importingSource) || isBlocked}
                     showContextActions={ts.messages.length > 0}
                     onAssociateTemplate={
@@ -5905,8 +5990,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     onImportUrl={() => void openWebpageImport()}
                     onImportHtml={() => void handleImportHtmlFile("session")}
                     onAttachCode={() => setCodeModalOpen(true)}
-                    />
-                  )}
+                  />
                   <ModelSelector
                     models={availableModels}
                     selectedId={ts.selectedModelId}
@@ -5920,10 +6004,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       }
                     }}
                     onEdit={(id) => {
+                      modelDialogSession.current = currentSessionIdRef.current
                       setModelDialogSelectedId(id ?? ts.selectedModelId ?? undefined)
                       setModelDialogOpen(true)
                     }}
                     onAdd={() => {
+                      modelDialogSession.current = currentSessionIdRef.current
                       setModelDialogSelectedId(undefined)
                       setModelDialogOpen(true)
                     }}
@@ -5956,7 +6042,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         cursor: canSend ? "pointer" : "default"
                       }}
                     >
-                      ▶ 发送
+                      {isVectorCanvas && ts.messages.length === 0 ? "AI 起稿" : "▶ 发送"}
                     </button>
                   </div>
                 ) : (
@@ -5972,7 +6058,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                           : "default"
                     }}
                   >
-                    ▶ 发送
+                    {isVectorCanvas && ts.messages.length === 0 ? "AI 起稿" : "▶ 发送"}
                   </button>
                 )}
               </div>
@@ -5993,7 +6079,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {/* ── Right Canvas Panel ── */}
         {isVectorCanvas && currentSessionId ? (
           <DesignCanvasHost key={currentSessionId} sessionId={currentSessionId}
-            previewRevision={ts.canvas?.previewRevision} active={!sessionOpening} />
+            previewRevision={ts.canvas?.previewRevision} revision={ts.canvas?.revision} running={isGenerating} active={!sessionOpening}
+            onImageSelection={setReplaceableSession} />
         ) : <div style={S.rightPanel}>
           {/* Canvas Tab Bar */}
           <div style={{ ...S.canvasBar, overflowX: "auto" }}>
