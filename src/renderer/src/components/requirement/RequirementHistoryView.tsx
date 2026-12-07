@@ -29,6 +29,8 @@ export function RequirementHistoryView({
   currentUser,
   sourceFilter,
   requirementSpaceLoading,
+  requirementSpaceError,
+  spaceOrgLocked,
   spaceNamespaces,
   selectedSpaceOrgId,
   onSelectSpaceOrgId,
@@ -52,6 +54,8 @@ export function RequirementHistoryView({
   currentUser: RequirementUser | null
   sourceFilter: RequirementSourceFilter
   requirementSpaceLoading: boolean
+  requirementSpaceError: string | null
+  spaceOrgLocked: boolean
   spaceNamespaces: NamespaceTreeNode[]
   selectedSpaceOrgId: string
   onSelectSpaceOrgId: (id: string) => void
@@ -174,7 +178,7 @@ export function RequirementHistoryView({
                   )
                 })}
               </div>
-              {sourceFilter === "space" && (
+              {sourceFilter === "space" && !spaceOrgLocked && (
                 <RequirementSpaceTreeSelect
                   namespaces={spaceNamespaces}
                   selectedOrgId={selectedSpaceOrgId}
@@ -266,6 +270,7 @@ export function RequirementHistoryView({
                   currentUser={currentUser}
                   query={deferredQuery}
                   loading={requirementSpaceLoading}
+                  errorMessage={requirementSpaceError}
                   total={!deferredQuery.trim() && !mineOnly ? requirementSpaceTotal : undefined}
                   page={requirementSpacePage}
                   activeRequirementId={activeSpaceRequirementId || activeRequirementId}

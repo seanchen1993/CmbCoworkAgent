@@ -14,7 +14,7 @@ import {
 } from "./RequirementQuickStartPreparationDialog"
 import { RequirementConversationView } from "./RequirementConversationView"
 import { RequirementHistoryView } from "./RequirementHistoryView"
-import { REQUIREMENT_SPACE_STATUS_LABELS } from "./RequirementSpaceStatusTag"
+import { REQUIREMENT_SPACE_STATUS_LABELS } from "./requirement-space-status-labels"
 import {
   remoteFeatureRelationId,
   type RemoteFeature,
@@ -222,6 +222,7 @@ export function RequirementEntryView({
   const [requirementsLoaded, setRequirementsLoaded] = useState(false)
   const [requirementSpaceLoading, setRequirementSpaceLoading] = useState(false)
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
+  const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
   const [requirementListSelection, setRequirementListSelection] = useState(
     readRequirementListSelection
   )
@@ -245,6 +246,7 @@ export function RequirementEntryView({
   const [requirementSpaceRetryToken, setRequirementSpaceRetryToken] = useState(0)
   const [currentUser, setCurrentUser] = useState<CurrentRequirementUser | null>(null)
   const [currentUserOriginOrgId, setCurrentUserOriginOrgId] = useState("")
+  const [userInfoLoaded, setUserInfoLoaded] = useState(false)
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
   const spaceTreeAttemptRef = useRef<number | null>(null)
@@ -341,15 +343,19 @@ export function RequirementEntryView({
   }, [setSystemList])
 
   useEffect(() => {
-    void window.api.models.getUserInfo().then((userInfo) => {
-      if (!userInfo) return
-      setCurrentUser({
-        id: userInfo.sapId?.trim() || userInfo.ystId?.trim() || "current-user",
-        name: userInfo.userName?.trim() || userInfo.sapId?.trim() || "当前用户"
+    void window.api.models
+      .getUserInfo()
+      .then((userInfo) => {
+        if (!userInfo) return
+        setCurrentUser({
+          id: userInfo.sapId?.trim() || userInfo.ystId?.trim() || "current-user",
+          name: userInfo.userName?.trim() || userInfo.sapId?.trim() || "当前用户"
+        })
+        setCurrentUserOriginOrgId(userInfo.originOrgId?.trim() || "")
+        setCurrentUserOrgName(userInfo.orgName?.trim() || "")
       })
-      setCurrentUserOriginOrgId(userInfo.originOrgId?.trim() || "")
-      setCurrentUserOrgName(userInfo.orgName?.trim() || "")
-    })
+      .catch((error: unknown) => console.warn("加载用户信息失败", error))
+      .finally(() => setUserInfoLoaded(true))
   }, [])
 
   useEffect(() => {
@@ -416,6 +422,7 @@ export function RequirementEntryView({
     if (
       screen !== "history" ||
       !requirementsLoaded ||
+      !userInfoLoaded ||
       sourceFilter !== "space" ||
       selectedSpaceOrgId ||
       spaceTreeAttemptRef.current === requirementSpaceRetryToken
@@ -425,7 +432,7 @@ export function RequirementEntryView({
     let cancelled = false
     setSpaceTreeLoading(true)
     void leanstarRequirementsApi
-      .getNamespaceTree()
+      .getNamespaceTree(currentUser?.id === "current-user" ? "" : currentUser?.id)
       .then((tree) => {
         if (cancelled) return
         const accessible: NamespaceTreeNode[] = []
@@ -435,12 +442,16 @@ export function RequirementEntryView({
             visit(node.children ?? [])
           }
         }
-        visit(tree.namespaceTreeList ?? [])
+        for (const root of tree.namespaceTreeList ?? []) visit(root.children ?? [])
         setSpaceNamespaces(accessible)
         setSelectedSpaceOrgId((current) =>
           accessible.some((node) => node.devopsOrgId === current)
             ? current
-            : ((accessible.find((node) => node.selected) ?? accessible[0])?.devopsOrgId ?? "")
+            : ((
+                accessible.find(
+                  (node) => (node.originOrgId ?? node.devopsOrgId) === currentUserOriginOrgId
+                ) ?? accessible[0]
+              )?.devopsOrgId ?? "")
         )
       })
       .catch((error: unknown) => {
@@ -461,7 +472,16 @@ export function RequirementEntryView({
         spaceTreeAttemptRef.current = null
       }
     }
-  }, [screen, requirementsLoaded, sourceFilter, selectedSpaceOrgId, requirementSpaceRetryToken])
+  }, [
+    screen,
+    requirementsLoaded,
+    userInfoLoaded,
+    currentUserOriginOrgId,
+    currentUser,
+    sourceFilter,
+    selectedSpaceOrgId,
+    requirementSpaceRetryToken
+  ])
 
   useEffect(() => {
     if (
@@ -483,6 +503,7 @@ export function RequirementEntryView({
     }
     let cancelled = false
     setRequirementSpaceLoading(true)
+    setRequirementSpaceError(null)
     void leanstarRequirementsApi
       .listDeliveryRequirements(
         implementGroupDevopsOrgId,
@@ -525,6 +546,12 @@ export function RequirementEntryView({
           setTokenDialogOpen(true)
           return
         }
+        if (error instanceof Error && "code" in error && error.code === "LRDGH13") {
+          setRequirementSpaceError(error.message)
+          setRequirements((current) => current.filter((item) => item.origin !== "space"))
+          setRequirementSpaceTotal(0)
+          return
+        }
         console.warn("加载需求空间3.0列表失败", error)
       })
       .finally(() => {
@@ -556,6 +583,7 @@ export function RequirementEntryView({
       const result = await window.api.requirements.saveToken(token)
       if (!result.success) throw new Error(result.error || "保存 Token 失败")
       requirementSpaceLoadedRef.current = false
+      leanstarRequirementsApi.clearNamespaceTreeCache(currentUser?.id ?? "")
       setSelectedSpaceOrgId("")
       setTokenDialogOpen(false)
       setRequirementSpaceRetryToken((value) => value + 1)
@@ -1134,12 +1162,17 @@ export function RequirementEntryView({
           currentUser={currentUser}
           sourceFilter={sourceFilter}
           requirementSpaceLoading={requirementSpaceLoading || spaceTreeLoading}
+          requirementSpaceError={requirementSpaceError}
+          spaceOrgLocked={spaceNamespaces.some(
+            (node) => (node.originOrgId ?? node.devopsOrgId) === currentUserOriginOrgId
+          )}
           spaceNamespaces={spaceNamespaces}
           selectedSpaceOrgId={selectedSpaceOrgId}
           onSelectSpaceOrgId={(id) => {
             requirementSpaceLoadedRef.current = false
             setRequirementSpacePage(0)
             setRequirementSpaceTotal(0)
+            setRequirementSpaceError(null)
             setRequirements((current) => current.filter((item) => item.origin !== "space"))
             setSelectedSpaceOrgId(id)
           }}

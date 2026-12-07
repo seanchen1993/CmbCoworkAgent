@@ -1,13 +1,13 @@
 import {
   createRequirementSpaceMockImage,
-  REQUIREMENT_SPACE_MOCK,
-  REQUIREMENT_SPACE_MOCK_CODE,
   REQUIREMENT_SPACE_MOCK_COMPONENT,
   REQUIREMENT_SPACE_MOCK_DESCRIPTION,
   REQUIREMENT_SPACE_MOCK_DETAIL,
   REQUIREMENT_SPACE_MOCK_DOCUMENT,
   REQUIREMENT_SPACE_MOCK_ENABLED,
-  REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE
+  REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE,
+  REQUIREMENT_SPACE_MOCK_ITEMS,
+  getRequirementSpaceMockItem
 } from "./leanstar-requirements.mock"
 
 const LEANSTAR_GATEWAY_URL = import.meta.env.VITE_LEANSTAR_REVIEW_GATEWAY_URL?.trim() || ""
@@ -105,6 +105,7 @@ export function getDetailCode(detail?: ImplementationDetail): string {
 
 export type NamespaceTreeNode = {
   devopsOrgId: string
+  originOrgId?: string
   pathName: string
   pathId: string
   orgLevel?: string
@@ -157,6 +158,38 @@ type MultimodalComponentResponse = {
 
 type NamespaceTreeResponse = {
   namespaceTreeList?: NamespaceTreeNode[]
+}
+
+const NAMESPACE_TREE_CACHE_PREFIX = "leanstar:namespace-tree:v1:"
+
+function namespaceTreeCacheKey(userId: string): string {
+  return `${NAMESPACE_TREE_CACHE_PREFIX}${userId}`
+}
+
+function readNamespaceTreeCache(userId: string): NamespaceTreeResponse | null {
+  if (!userId || typeof window === "undefined") return null
+  try {
+    const cached = window.localStorage.getItem(namespaceTreeCacheKey(userId))
+    if (!cached) return null
+    const parsed: unknown = JSON.parse(cached)
+    return parsed &&
+      typeof parsed === "object" &&
+      "namespaceTreeList" in parsed &&
+      Array.isArray(parsed.namespaceTreeList)
+      ? (parsed as NamespaceTreeResponse)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function writeNamespaceTreeCache(userId: string, tree: NamespaceTreeResponse): void {
+  if (!userId || typeof window === "undefined" || !Array.isArray(tree.namespaceTreeList)) return
+  try {
+    window.localStorage.setItem(namespaceTreeCacheKey(userId), JSON.stringify(tree))
+  } catch {
+    // Storage may be unavailable or full; the network response remains usable.
+  }
 }
 
 function leanstarApiError(code: string, message?: string | null): Error & { code: string } {
@@ -231,12 +264,10 @@ export const leanstarRequirementsApi = {
     size = 15
   ): Promise<PageResponse<ProductRequirement>> {
     if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
+      const items = implementGroupDevopsOrgId === "mock-org-001" ? REQUIREMENT_SPACE_MOCK_ITEMS : []
       return Promise.resolve({
-        content:
-          implementGroupDevopsOrgId === "mock-org-001" && page === 1
-            ? [REQUIREMENT_SPACE_MOCK]
-            : [],
-        total: implementGroupDevopsOrgId === "mock-org-001" ? 1 : 0
+        content: items.slice((page - 1) * size, page * size),
+        total: items.length
       })
     }
     return request<DeliveryRequirementsResponse>("/api/delivery/requirements", {
@@ -249,7 +280,7 @@ export const leanstarRequirementsApi = {
       })
     }).then((result) => {
       if (result.returnCode && result.returnCode !== "SUC0000") {
-        throw new Error(result.errorMsg || `查询需求列表失败：${result.returnCode}`)
+        throw leanstarApiError(result.returnCode, result.errorMsg || "查询需求列表失败")
       }
       const resultPage = result.body ?? { content: [], total: 0 }
       const total = resultPage.totalElements ?? resultPage.total ?? 0
@@ -262,6 +293,9 @@ export const leanstarRequirementsApi = {
   },
 
   getImplementationDetail(code: string): Promise<{ subFrs?: ImplementationDetail[] }> {
+    if (REQUIREMENT_SPACE_MOCK_ENABLED && getRequirementSpaceMockItem(code)) {
+      return Promise.resolve({ subFrs: [] })
+    }
     return request<{ subFrs?: ImplementationDetail[] }>(
       `/api/requirement/product-requirements/${encodeURIComponent(code)}/impl-detail`,
       { method: "GET" }
@@ -270,8 +304,9 @@ export const leanstarRequirementsApi = {
 
   // 第三步：需求整体详情
   getRequirementDetail(code: string): Promise<RequirementDetail | null> {
-    if (REQUIREMENT_SPACE_MOCK_ENABLED && code === REQUIREMENT_SPACE_MOCK_CODE) {
-      return Promise.resolve(REQUIREMENT_SPACE_MOCK_DETAIL)
+    const mockItem = REQUIREMENT_SPACE_MOCK_ENABLED ? getRequirementSpaceMockItem(code) : undefined
+    if (mockItem) {
+      return Promise.resolve({ ...REQUIREMENT_SPACE_MOCK_DETAIL, code, title: mockItem.title })
     }
     return request<RequirementDetail | ApiDetailResponse>(
       `/api/requirement/product-requirements/${encodeURIComponent(code)}/detail`,
@@ -289,8 +324,9 @@ export const leanstarRequirementsApi = {
   },
 
   getRequirementDocumentContent(code: string): Promise<RequirementDocumentContent | null> {
-    if (REQUIREMENT_SPACE_MOCK_ENABLED && code === REQUIREMENT_SPACE_MOCK_CODE) {
-      return Promise.resolve(REQUIREMENT_SPACE_MOCK_DOCUMENT)
+    const mockItem = REQUIREMENT_SPACE_MOCK_ENABLED ? getRequirementSpaceMockItem(code) : undefined
+    if (mockItem) {
+      return Promise.resolve({ ...REQUIREMENT_SPACE_MOCK_DOCUMENT, code, title: mockItem.title })
     }
     return request<ApiDocumentContentResponse>(
       `/api/requirement/document-content/${encodeURIComponent(code)}`,
@@ -306,7 +342,7 @@ export const leanstarRequirementsApi = {
   downloadRichComponent(component: RichComponent, requirementCode: string): Promise<Blob> {
     if (
       REQUIREMENT_SPACE_MOCK_ENABLED &&
-      requirementCode === REQUIREMENT_SPACE_MOCK_CODE &&
+      Boolean(getRequirementSpaceMockItem(requirementCode)) &&
       component.id === REQUIREMENT_SPACE_MOCK_COMPONENT.id
     ) {
       return Promise.resolve(createRequirementSpaceMockImage())
@@ -360,10 +396,17 @@ export const leanstarRequirementsApi = {
     })
   },
 
-  getNamespaceTree(): Promise<NamespaceTreeResponse> {
-    return request<NamespaceTreeResponse>("/api/leanstar/namespaces/tree", {
-      method: "GET"
-    })
+  getNamespaceTree(userId = ""): Promise<NamespaceTreeResponse> {
+    const cached = readNamespaceTreeCache(userId)
+    const treePromise = cached
+      ? Promise.resolve(cached)
+      : request<NamespaceTreeResponse>("/api/leanstar/namespaces/tree", { method: "GET" }).then(
+          (result) => {
+            writeNamespaceTreeCache(userId, result)
+            return result
+          }
+        )
+    return treePromise
       .then((result) => ({
         ...result,
         namespaceTreeList: REQUIREMENT_SPACE_MOCK_ENABLED
@@ -376,5 +419,14 @@ export const leanstarRequirementsApi = {
         }
         throw error
       })
+  },
+
+  clearNamespaceTreeCache(userId: string): void {
+    if (!userId || typeof window === "undefined") return
+    try {
+      window.localStorage.removeItem(namespaceTreeCacheKey(userId))
+    } catch {
+      // Storage may be unavailable.
+    }
   }
 }

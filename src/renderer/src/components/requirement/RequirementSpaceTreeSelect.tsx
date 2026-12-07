@@ -3,10 +3,9 @@ import { Check, ChevronDown, Search } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import type { NamespaceTreeNode } from "@/api/leanstar-requirements"
 
-function spaceOptionLabel(node: NamespaceTreeNode): string {
+function spaceOptionParts(node: NamespaceTreeNode): { name: string; orgPath: string } {
   const segments = node.pathName.split("/").filter(Boolean)
-  const name = segments.pop() || node.devopsOrgId
-  return segments.length ? `${name}（${segments.join("/")}）` : name
+  return { name: segments.pop() || node.devopsOrgId, orgPath: segments.join("/") }
 }
 
 export function RequirementSpaceTreeSelect({
@@ -67,25 +66,36 @@ export function RequirementSpaceTreeSelect({
           />
         </div>
         <div id="requirement-space-options" role="listbox" className="max-h-64 overflow-y-auto">
-          {filteredSpaceNamespaces.map((node) => (
-            <button
-              key={node.devopsOrgId}
-              type="button"
-              role="option"
-              aria-selected={selectedOrgId === node.devopsOrgId}
-              onClick={() => {
-                onSelect(node.devopsOrgId)
-                setSpaceSelectOpen(false)
-                setSpaceQuery("")
-              }}
-              className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs outline-none hover:bg-accent focus:bg-accent"
-            >
-              <span className="min-w-0 flex-1 truncate" title={spaceOptionLabel(node)}>
-                {spaceOptionLabel(node)}
-              </span>
-              {selectedOrgId === node.devopsOrgId ? <Check className="size-3.5 shrink-0" /> : null}
-            </button>
-          ))}
+          {filteredSpaceNamespaces.map((node) => {
+            const { name, orgPath } = spaceOptionParts(node)
+            return (
+              <button
+                key={node.devopsOrgId}
+                type="button"
+                role="option"
+                aria-selected={selectedOrgId === node.devopsOrgId}
+                onClick={() => {
+                  onSelect(node.devopsOrgId)
+                  setSpaceSelectOpen(false)
+                  setSpaceQuery("")
+                }}
+                className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs outline-none hover:bg-accent focus:bg-accent"
+              >
+                <span
+                  className="flex min-w-0 flex-1 items-baseline"
+                  title={orgPath ? `${name}（${orgPath}）` : name}
+                >
+                  <span className="max-w-[45%] shrink-0 truncate font-medium">{name}</span>
+                  {orgPath && (
+                    <span className="min-w-0 truncate text-muted-foreground">（{orgPath}）</span>
+                  )}
+                </span>
+                {selectedOrgId === node.devopsOrgId ? (
+                  <Check className="size-3.5 shrink-0" />
+                ) : null}
+              </button>
+            )
+          })}
           {filteredSpaceNamespaces.length === 0 && (
             <div className="px-2 py-4 text-center text-xs text-muted-foreground">
               没有匹配的空间

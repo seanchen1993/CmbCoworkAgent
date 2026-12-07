@@ -321,12 +321,12 @@ export function RequirementSpaceDetailView({
           <ArrowLeft className="size-4" />
         </Button>
         <div className="flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
+          <span className="shrink-0 rounded-md border border-primary/25 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+            需求空间3.0
+          </span>
           <h2 className="truncate text-sm font-semibold text-foreground">{title}</h2>
           {requirement.status ? <RequirementSpaceStatusTag status={requirement.status} /> : null}
           <RequirementSpacePeople detail={detail} />
-          <span className="text-[11px] text-muted-foreground">
-            需求空间3.0 · {requirement.sourceName}
-          </span>
           {requirement.owner ? (
             <span className="text-[11px] text-muted-foreground">
               需求用户：{requirement.owner.name} / {requirement.owner.id}

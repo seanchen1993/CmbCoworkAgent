@@ -142,6 +142,7 @@ export function RequirementHistoryList({
   query,
   sourceFilter,
   loading,
+  errorMessage,
   serverTotal,
   serverPage,
   onServerPageChange,
@@ -164,6 +165,7 @@ export function RequirementHistoryList({
   query: string
   sourceFilter: RequirementSourceFilter
   loading: boolean
+  errorMessage?: string | null
   serverTotal?: number
   serverPage?: number
   onServerPageChange?: (page: number) => void
@@ -284,6 +286,19 @@ export function RequirementHistoryList({
         <div className="min-h-0 flex-1 overflow-y-auto pr-1">
           {loading ? (
             <RequirementListLoading label="正在加载需求空间3.0列表" />
+          ) : errorMessage ? (
+            <div
+              className="flex h-full min-h-[360px] flex-col items-center justify-center px-6 text-center"
+              role="alert"
+            >
+              <div className="flex size-16 items-center justify-center rounded-2xl bg-destructive/10 text-destructive">
+                <AlertTriangle className="size-7" strokeWidth={1.7} />
+              </div>
+              <h2 className="mt-5 text-lg font-semibold text-foreground">无法查看需求空间数据</h2>
+              <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">
+                {errorMessage}
+              </p>
+            </div>
           ) : pageItems.length ? (
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">
               {pageItems.map((item) => {
@@ -520,10 +535,10 @@ export function RequirementHistoryList({
                 <AlertTriangle className="size-7" strokeWidth={1.7} />
               </div>
               <h2 className="mt-5 text-lg font-semibold tracking-tight text-foreground">
-                暂无需求空间3.0数据
+                需求空间数据异常
               </h2>
               <p className="mt-2 max-w-md text-sm leading-6 text-muted-foreground">
-                正常情况下此处应显示需求数据。当前账号尚未获得访问权限，我们已向上游工程效能团队反馈，请等待权限支持。
+                此空间通常应包含需求数据，但当前没有返回任何记录。请联系开发人员协助排查。
               </p>
             </div>
           ) : (
@@ -536,7 +551,7 @@ export function RequirementHistoryList({
         <div
           className={cn(
             "shrink-0 flex-wrap items-center justify-end gap-2 pt-5 text-xs text-muted-foreground",
-            localListIsEmpty ? "hidden" : "flex"
+            localListIsEmpty || errorMessage ? "hidden" : "flex"
           )}
         >
           <span className="mr-2">共 {serverTotal ?? visibleItems.length} 条</span>

@@ -25,7 +25,10 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { isSkillDisabled, normalizeSkillId } from "@/lib/skill-ids"
-import { updateRequirementSettings, useRequirementProductStore } from "@/lib/requirement-product-store"
+import {
+  updateRequirementSettings,
+  useRequirementProductStore
+} from "@/lib/requirement-product-store"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import { createRequirementWithSkills, type RequirementSkillStatus } from "./requirement-creation"
@@ -38,7 +41,10 @@ import {
 } from "./requirement-session-capabilities"
 import type { DesignSystemInfo } from "../design/types"
 import type { SkillMetadata } from "../../types"
-import { getSkillDisplayLabel, getSourceLabel } from "../../features/slash-commands/skill-display-label"
+import {
+  getSkillDisplayLabel,
+  getSourceLabel
+} from "../../features/slash-commands/skill-display-label"
 import { RequirementWorkDirPicker } from "./RequirementWorkDirPicker"
 import {
   RequirementBackgroundMaterialsField,
@@ -123,7 +129,6 @@ function BrowserControlTag({
   )
 }
 
-
 function getRequirementTitleFromFileName(fileName: string): string {
   return fileName.replace(/\.[^.]+$/, "").trim() || "新需求草稿"
 }
@@ -159,7 +164,9 @@ export function NewRequirementDialog({
   const [skillStatuses, setSkillStatuses] = useState<Record<string, RequirementSkillStatus>>({})
   const [availableSkills, setAvailableSkills] = useState<SkillMetadata[]>([])
   const [selectedSkillPaths, setSelectedSkillPaths] = useState<string[]>([])
-  const lastSelectedSkillNames = useRequirementProductStore((state) => state.settings.lastSelectedSkillNames)
+  const lastSelectedSkillNames = useRequirementProductStore(
+    (state) => state.settings.lastSelectedSkillNames
+  )
   const [skillSelectOpen, setSkillSelectOpen] = useState(false)
   const [skillQuery, setSkillQuery] = useState("")
   const [dialogContent, setDialogContent] = useState<HTMLDivElement | null>(null)
@@ -185,13 +192,19 @@ export function NewRequirementDialog({
 
   useEffect(() => {
     if (!open) return
-    setSelectedSkillPaths((current) => current.length ? [] : current)
+    setSelectedSkillPaths((current) => (current.length ? [] : current))
     let cancelled = false
-    void Promise.all([window.api.skills.list(), window.api.skills.listPlugins(), window.api.skills.getDisabled()])
+    void Promise.all([
+      window.api.skills.list(),
+      window.api.skills.listPlugins(),
+      window.api.skills.getDisabled()
+    ])
       .then(([skills, pluginSkills, disabledSkillIds]) => {
         if (cancelled) return
         const disabledSkills = new Set(disabledSkillIds.map(normalizeSkillId))
-        setAvailableSkills([...skills, ...pluginSkills].filter((skill) => !isSkillDisabled(skill, disabledSkills)))
+        setAvailableSkills(
+          [...skills, ...pluginSkills].filter((skill) => !isSkillDisabled(skill, disabledSkills))
+        )
         setSkillStatuses(
           Object.fromEntries(
             REQUIREMENT_BOUND_SKILLS.map((boundSkill) => {
@@ -352,18 +365,22 @@ export function NewRequirementDialog({
                 attachments: attachmentPayload,
                 backgroundUrls: submittedBackgroundUrls
               }
-      const { requirement: persistedRequirement, installedSkills } = await createRequirementWithSkills({
-        systemId: system.id,
-        title: normalizedTitle,
-        workDir,
-        source: {
-          type: source,
-          ...sourcePayload
-        }
-      }, {
-        selectedSkillPaths,
-        onSkillStatusChange: updateSkillStatus
-      })
+      const { requirement: persistedRequirement, installedSkills } =
+        await createRequirementWithSkills(
+          {
+            systemId: system.id,
+            title: normalizedTitle,
+            workDir,
+            source: {
+              type: source,
+              ...sourcePayload
+            }
+          },
+          {
+            selectedSkillPaths,
+            onSkillStatusChange: updateSkillStatus
+          }
+        )
       setPreparingSkill(false)
 
       updateRequirementSettings((current) => ({
@@ -404,15 +421,18 @@ export function NewRequirementDialog({
     const defaultSkillPaths = availableSkills
       .filter((skill) => defaultSkillNames.includes(skill.name))
       .map((skill) => skill.path)
-    return availableSkills.filter((skill) =>
-      !defaultSkillPaths.some((path) => isRequirementSkillOrChild(skill.path, path))
+    return availableSkills.filter(
+      (skill) => !defaultSkillPaths.some((path) => isRequirementSkillOrChild(skill.path, path))
     )
   }, [availableSkills])
   const lastSelectedSkillSummary = lastSelectedSkillNames.join("、")
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !saving && onOpenChange(nextOpen)}>
-      <DialogContent ref={setDialogContent} className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[1100px]">
+      <DialogContent
+        ref={setDialogContent}
+        className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0 sm:max-w-[1100px]"
+      >
         <DialogHeader>
           <div className="px-6 pt-5">
             <DialogTitle>
@@ -619,40 +639,45 @@ export function NewRequirementDialog({
                       const Icon = skill.icon
                       const status = skillStatuses[skill.id]
                       return (
-                      <div
-                        key={skill.id}
-                        className="inline-flex items-center gap-2 rounded-lg border border-border bg-background-elevated px-2.5 py-2 text-sm font-semibold text-foreground"
-                      >
-                        <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
-                          <Icon className="size-3.5" />
-                        </span>
-                        {skill.label}
-                        {status?.phase === "installing" || status?.phase === "updating" ? (
-                          <span className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
-                            <Loader2 className="size-3.5 animate-spin" />
-                            {status.phase === "installing" ? "安装中" : "更新中"}
+                        <div
+                          key={skill.id}
+                          className="inline-flex items-center gap-2 rounded-lg border border-border bg-background-elevated px-2.5 py-2 text-sm font-semibold text-foreground"
+                        >
+                          <span className="flex size-6 items-center justify-center rounded-md bg-primary/10 text-primary">
+                            <Icon className="size-3.5" />
                           </span>
-                        ) : status?.phase === "installed" ? (
-                          <span className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-emerald-600">
-                            <Check className="size-4" aria-hidden="true" />
-                            {status.version}
-                          </span>
-                        ) : status?.phase === "failed" ? (
-                          <span className="ml-1 text-xs font-medium text-destructive">
-                            {status.action === "install" ? "安装失败" : "更新失败"}
-                          </span>
-                        ) : null}
-                      </div>
+                          {skill.label}
+                          {status?.phase === "installing" || status?.phase === "updating" ? (
+                            <span className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground">
+                              <Loader2 className="size-3.5 animate-spin" />
+                              {status.phase === "installing" ? "安装中" : "更新中"}
+                            </span>
+                          ) : status?.phase === "installed" ? (
+                            <span className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-emerald-600">
+                              <Check className="size-4" aria-hidden="true" />
+                              {status.version}
+                            </span>
+                          ) : status?.phase === "failed" ? (
+                            <span className="ml-1 text-xs font-medium text-destructive">
+                              {status.action === "install" ? "安装失败" : "更新失败"}
+                            </span>
+                          ) : null}
+                        </div>
                       )
                     })}
-                    <span className="text-[12px] text-muted-foreground">自动安装最新版本，无需你手动操作</span>
+                    <span className="text-[12px] text-muted-foreground">
+                      自动安装最新版本，无需你手动操作
+                    </span>
                   </div>
                   <div className="mt-3 space-y-1 border-t border-border pt-3">
                     <label className="text-xs">选择要在当前需求中额外开启的技能</label>
-                    <Popover open={skillSelectOpen} onOpenChange={(nextOpen) => {
-                      setSkillSelectOpen(nextOpen)
-                      if (!nextOpen) setSkillQuery("")
-                    }}>
+                    <Popover
+                      open={skillSelectOpen}
+                      onOpenChange={(nextOpen) => {
+                        setSkillSelectOpen(nextOpen)
+                        if (!nextOpen) setSkillQuery("")
+                      }}
+                    >
                       <PopoverTrigger asChild>
                         <button
                           type="button"
@@ -661,56 +686,107 @@ export function NewRequirementDialog({
                           aria-label="选择需求技能"
                           className="flex h-10 w-full items-center gap-2 rounded-md border border-input bg-background-elevated px-3 text-left text-sm shadow-sm outline-none transition-colors hover:bg-muted/30 focus-visible:ring-1 focus-visible:ring-ring"
                         >
-                          <span className={cn("min-w-0 flex-1 truncate", selectedSkillPaths.length === 0 && "text-muted-foreground")}>
+                          <span
+                            className={cn(
+                              "min-w-0 flex-1 truncate",
+                              selectedSkillPaths.length === 0 && "text-muted-foreground"
+                            )}
+                          >
                             {selectedSkillPaths.length > 0
-                              ? selectableSkills.filter((skill) => selectedSkillPaths.includes(skill.path)).map((skill) => skill.name).join("、")
+                              ? selectableSkills
+                                  .filter((skill) => selectedSkillPaths.includes(skill.path))
+                                  .map((skill) => skill.name)
+                                  .join("、")
                               : "请选择技能"}
                           </span>
                           <ChevronsUpDown className="size-4 shrink-0 text-muted-foreground" />
                         </button>
                       </PopoverTrigger>
-                      <PopoverContent portalContainer={dialogContent} align="start" sideOffset={6} className="w-[var(--radix-popover-trigger-width)] overflow-hidden p-0">
+                      <PopoverContent
+                        portalContainer={dialogContent}
+                        align="start"
+                        sideOffset={6}
+                        collisionPadding={12}
+                        className="z-[60] max-h-[var(--radix-popover-content-available-height)] w-[var(--radix-popover-trigger-width)] overflow-hidden p-0"
+                      >
                         <div className="relative border-b border-border p-2">
                           <Search className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                          <Input value={skillQuery} onChange={(event) => setSkillQuery(event.target.value)} placeholder="搜索技能" aria-label="搜索技能" className="h-9 bg-background-elevated pl-8" autoFocus />
+                          <Input
+                            value={skillQuery}
+                            onChange={(event) => setSkillQuery(event.target.value)}
+                            placeholder="搜索技能"
+                            aria-label="搜索技能"
+                            className="h-9 bg-background-elevated pl-8"
+                            autoFocus
+                          />
                         </div>
-                        <div role="listbox" aria-multiselectable="true" className="max-h-64 overscroll-contain overflow-y-auto p-1.5">
-                          {selectableSkills.filter((skill) =>
-                            [skill.name, skill.description].some((value) =>
-                              value.toLocaleLowerCase().includes(skillQuery.trim().toLocaleLowerCase())
+                        <div
+                          role="listbox"
+                          aria-multiselectable="true"
+                          className="max-h-[min(16rem,calc(var(--radix-popover-content-available-height)-3.5rem))] overscroll-contain overflow-y-auto p-1.5"
+                        >
+                          {selectableSkills
+                            .filter((skill) =>
+                              [skill.name, skill.description].some((value) =>
+                                value
+                                  .toLocaleLowerCase()
+                                  .includes(skillQuery.trim().toLocaleLowerCase())
+                              )
                             )
-                          ).map((skill) => {
-                            const selected = selectedSkillPaths.includes(skill.path)
-                            const sourceLabel = getSourceLabel(skill)
-                            return (
-                              <button
-                                key={skill.path}
-                                type="button"
-                                role="option"
-                                aria-selected={selected}
-                                onClick={() => setSelectedSkillPaths((current) => selected
-                                  ? current.filter((path) => path !== skill.path)
-                                  : [...current, skill.path]
-                                )}
-                                className={cn(
-                                  "flex w-full items-start gap-3 px-4 py-2 text-left transition-colors focus-visible:outline-none border-b",
-                                  selected ? "bg-muted" : "hover:bg-muted/60"
-                                )}
-                              >
-                                <span className="flex min-w-0 flex-1 flex-col">
-                                  <span className="flex min-w-0 items-center gap-3">
-                                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{getSkillDisplayLabel(skill.name)}</span>
-                                    {(skill.pluginName || skill.pluginId) && (
-                                      <span className="shrink-0 rounded-sm border border-sky-200 bg-sky-50 px-1 py-px text-[9px] font-medium leading-3 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">Plugin</span>
-                                    )}
-                                    <span className="max-w-[10rem] shrink-0 truncate text-xs text-muted-foreground/60" title={sourceLabel}>{sourceLabel}</span>
+                            .map((skill) => {
+                              const selected = selectedSkillPaths.includes(skill.path)
+                              const sourceLabel = getSourceLabel(skill)
+                              return (
+                                <button
+                                  key={skill.path}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={selected}
+                                  onClick={() =>
+                                    setSelectedSkillPaths((current) =>
+                                      selected
+                                        ? current.filter((path) => path !== skill.path)
+                                        : [...current, skill.path]
+                                    )
+                                  }
+                                  className={cn(
+                                    "flex w-full items-start gap-3 px-4 py-2 text-left transition-colors focus-visible:outline-none border-b",
+                                    selected ? "bg-muted" : "hover:bg-muted/60"
+                                  )}
+                                >
+                                  <span className="flex min-w-0 flex-1 flex-col">
+                                    <span className="flex min-w-0 items-center gap-3">
+                                      <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+                                        {getSkillDisplayLabel(skill.name)}
+                                      </span>
+                                      {(skill.pluginName || skill.pluginId) && (
+                                        <span className="shrink-0 rounded-sm border border-sky-200 bg-sky-50 px-1 py-px text-[9px] font-medium leading-3 text-sky-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300">
+                                          Plugin
+                                        </span>
+                                      )}
+                                      <span
+                                        className="max-w-[10rem] shrink-0 truncate text-xs text-muted-foreground/60"
+                                        title={sourceLabel}
+                                      >
+                                        {sourceLabel}
+                                      </span>
+                                    </span>
+                                    <span
+                                      className="truncate text-xs text-muted-foreground"
+                                      title={skill.description}
+                                    >
+                                      {skill.description}
+                                    </span>
                                   </span>
-                                  <span className="truncate text-xs text-muted-foreground" title={skill.description}>{skill.description}</span>
-                                </span>
-                                <Check className={cn("mt-0.5 size-4 shrink-0 text-primary", !selected && "invisible")} />
-                              </button>
-                            )
-                          })}
+                                  <Check
+                                    className={cn(
+                                      "mt-0.5 size-4 shrink-0 text-primary",
+                                      !selected && "invisible"
+                                    )}
+                                  />
+                                </button>
+                              )
+                            })}
                         </div>
                       </PopoverContent>
                     </Popover>
@@ -721,14 +797,21 @@ export function NewRequirementDialog({
                         size="sm"
                         className="mt-2 h-auto w-full justify-start rounded-lg bg-background-elevated px-3 py-2 text-left"
                         disabled={saving}
-                        onClick={() => setSelectedSkillPaths(selectableSkills
-                          .filter((skill) => lastSelectedSkillNames.includes(skill.name))
-                          .map((skill) => skill.path))}
+                        onClick={() =>
+                          setSelectedSkillPaths(
+                            selectableSkills
+                              .filter((skill) => lastSelectedSkillNames.includes(skill.name))
+                              .map((skill) => skill.path)
+                          )
+                        }
                       >
                         <History className="size-4" />
                         <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
                           <span>使用上次选择</span>
-                          <span className="w-full truncate text-xs font-normal text-muted-foreground" title={lastSelectedSkillSummary}>
+                          <span
+                            className="w-full truncate text-xs font-normal text-muted-foreground"
+                            title={lastSelectedSkillSummary}
+                          >
                             {lastSelectedSkillSummary}
                           </span>
                         </span>

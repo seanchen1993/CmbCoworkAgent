@@ -25,6 +25,7 @@ export const REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE: NamespaceTreeNode[] = [
         children: [
           {
             devopsOrgId: "mock-org-001",
+            originOrgId: "mock-org-001",
             pathName: "示例组织/示例研发部/示例开发组",
             pathId: "mock-root/mock-department/mock-org-001",
             orgLevel: "组",
@@ -38,6 +39,7 @@ export const REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE: NamespaceTreeNode[] = [
           },
           {
             devopsOrgId: "mock-org-002",
+            originOrgId: "mock-org-002",
             pathName: "示例组织/示例研发部/示例测试组",
             pathId: "mock-root/mock-department/mock-org-002",
             orgLevel: "组",
@@ -68,6 +70,43 @@ export const REQUIREMENT_SPACE_MOCK: ProductRequirement = {
     { code: "MOCK-FR-002", title: "项目模式携带PRD文件" },
     { code: "MOCK-FR-003", title: "继续设计与重置" }
   ]
+}
+
+export const REQUIREMENT_SPACE_MOCK_STATUSES = [
+  "CREATED",
+  "IN_ANALYSIS",
+  "TO_BE_SUPPLEMENTED",
+  "TO_BE_REVIEWED",
+  "IN_REVIEW",
+  "REVIEWED",
+  "TO_BE_CHECKED",
+  "CHECKING",
+  "CHECKED_FAILURE",
+  "CHECKED_SUCCESS",
+  "PROJECT_INITIATING",
+  "PROJECT_REJECTED",
+  "IN_OPERATION",
+  "PARTIALLY_RELEASED",
+  "RELEASED",
+  "COMPLETED",
+  "ARCHIVED",
+  "ABANDONED",
+  "UNKNOWN",
+  "DEVELOPING",
+  "CHECKING_SUCCESS"
+] as const
+
+export const REQUIREMENT_SPACE_MOCK_ITEMS: ProductRequirement[] =
+  REQUIREMENT_SPACE_MOCK_STATUSES.map((status, index) => ({
+    ...REQUIREMENT_SPACE_MOCK,
+    id: `mock-space-${String(index + 1).padStart(3, "0")}`,
+    code: `MOCK-SPACE-${String(index + 1).padStart(3, "0")}`,
+    title: `【Mock】${status} 状态需求`,
+    status
+  }))
+
+export function getRequirementSpaceMockItem(code: string): ProductRequirement | undefined {
+  return REQUIREMENT_SPACE_MOCK_ITEMS.find((item) => item.code === code)
 }
 
 export const REQUIREMENT_SPACE_MOCK_COMPONENT: RichComponent = {

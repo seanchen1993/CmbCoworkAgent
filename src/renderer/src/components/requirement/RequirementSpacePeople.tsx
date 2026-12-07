@@ -11,9 +11,45 @@ type Person = {
   role: string
 }
 
-const AVATAR_TONES = ["bg-blue-500", "bg-cyan-500", "bg-orange-500", "bg-emerald-500", "bg-violet-500"]
+const AVATAR_TONES = [
+  "bg-blue-500",
+  "bg-cyan-500",
+  "bg-orange-500",
+  "bg-emerald-500",
+  "bg-violet-500"
+]
 
-export function RequirementSpacePeople({ detail }: { detail: RequirementDetail | null }): React.JSX.Element | null {
+function PersonRow({ person, index }: { person: Person; index: number }): React.JSX.Element {
+  return (
+    <div className="flex min-w-0 items-center gap-2 py-1.5 text-xs">
+      <Avatar className="size-5 shrink-0">
+        <AvatarFallback
+          className={`${AVATAR_TONES[index % AVATAR_TONES.length]} text-[9px] text-white`}
+        >
+          {person.name.slice(0, 1)}
+        </AvatarFallback>
+      </Avatar>
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span
+          className="max-w-[55%] shrink-0 truncate font-medium text-foreground"
+          title={person.name}
+        >
+          {person.name}
+        </span>
+        <span className="min-w-0 truncate text-muted-foreground" title={person.id || "暂无"}>
+          {person.id || "暂无"}
+        </span>
+      </span>
+      <span className="shrink-0 text-muted-foreground">{person.role}</span>
+    </div>
+  )
+}
+
+export function RequirementSpacePeople({
+  detail
+}: {
+  detail: RequirementDetail | null
+}): React.JSX.Element | null {
   const [open, setOpen] = useState(false)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const clearCloseTimer = (): void => {
@@ -31,22 +67,28 @@ export function RequirementSpacePeople({ detail }: { detail: RequirementDetail |
   useEffect(() => clearCloseTimer, [])
 
   if (!detail) return null
-  const people: Person[] = []
+  const primaryPeople: Person[] = []
   if (detail.creatorName || detail.creatorId) {
-    people.push({ name: detail.creatorName?.trim() || "姓名暂无", id: detail.creatorId?.trim() || "", role: "创建人" })
-  }
-  if (detail.ownerName || detail.ownerId) {
-    people.push({ name: detail.ownerName?.trim() || "姓名暂无", id: detail.ownerId?.trim() || "", role: "负责人" })
-  }
-  for (const participant of detail.participants ?? []) {
-    people.push({
-      name: participant.userName?.trim() || "姓名暂无",
-      id: participant.userId?.trim() || "",
-      role: "参与人"
+    primaryPeople.push({
+      name: detail.creatorName?.trim() || "姓名暂无",
+      id: detail.creatorId?.trim() || "",
+      role: "创建人"
     })
   }
+  if (detail.ownerName || detail.ownerId) {
+    primaryPeople.push({
+      name: detail.ownerName?.trim() || "姓名暂无",
+      id: detail.ownerId?.trim() || "",
+      role: "负责人"
+    })
+  }
+  const participants: Person[] = (detail.participants ?? []).map((participant) => ({
+    name: participant.userName?.trim() || "姓名暂无",
+    id: participant.userId?.trim() || "",
+    role: "参与人"
+  }))
+  const people = [...primaryPeople, ...participants]
   const organizations = detail.implementDevopsOrgs ?? []
-  if (people.length === 0 && organizations.length === 0) return null
   const seen = new Set<string>()
   const avatars = people.filter((person) => {
     const key = person.id || person.name
@@ -68,14 +110,25 @@ export function RequirementSpacePeople({ detail }: { detail: RequirementDetail |
           className="flex shrink-0 items-center pl-2 outline-none focus-visible:rounded-md focus-visible:ring-2 focus-visible:ring-ring"
         >
           {avatars.slice(0, 5).map((person, index) => (
-            <Avatar key={person.id || person.name} className="-ml-2 size-6 border-2 border-background-elevated">
-              <AvatarFallback className={`${AVATAR_TONES[index % AVATAR_TONES.length]} text-[10px] text-white`}>
+            <Avatar
+              key={person.id || person.name}
+              className="-ml-2 size-6 border-2 border-background-elevated"
+            >
+              <AvatarFallback
+                className={`${AVATAR_TONES[index % AVATAR_TONES.length]} text-[10px] text-white`}
+              >
                 {person.name.slice(0, 1)}
               </AvatarFallback>
             </Avatar>
           ))}
-          {avatars.length > 5 ? <span className="-ml-1 rounded-full border-2 border-background-elevated bg-muted px-1 text-[10px] text-muted-foreground">+{avatars.length - 5}</span> : null}
-          {avatars.length === 0 ? <span className="text-xs text-muted-foreground">实施开发组</span> : null}
+          {avatars.length > 5 ? (
+            <span className="-ml-1 rounded-full border-2 border-background-elevated bg-muted px-1 text-[10px] text-muted-foreground">
+              +{avatars.length - 5}
+            </span>
+          ) : null}
+          {avatars.length === 0 ? (
+            <span className="text-xs text-muted-foreground">相关用户</span>
+          ) : null}
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -92,48 +145,78 @@ export function RequirementSpacePeople({ detail }: { detail: RequirementDetail |
           <TooltipProvider>
             <Tooltip>
               <TooltipTrigger asChild>
-              <span
-                tabIndex={0}
-                aria-label="一键拉群，敬请期待"
-                className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <button
-                  type="button"
-                  disabled
-                  aria-label="一键拉群"
-                  className="pointer-events-none flex h-7 items-center gap-1 rounded-md bg-muted px-2 text-[11px] text-muted-foreground opacity-60"
+                <span
+                  tabIndex={0}
+                  aria-label="一键拉群，敬请期待"
+                  className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <UsersRound className="size-3.5" />
-                  一键拉群
-                </button>
-              </span>
+                  <button
+                    type="button"
+                    disabled
+                    aria-label="一键拉群"
+                    className="pointer-events-none flex h-7 items-center gap-1 rounded-md bg-muted px-2 text-[11px] text-muted-foreground opacity-60"
+                  >
+                    <UsersRound className="size-3.5" />
+                    一键拉群
+                  </button>
+                </span>
               </TooltipTrigger>
-              <TooltipContent side="top" className="z-[90]">敬请期待</TooltipContent>
+              <TooltipContent side="top" className="z-[90]">
+                敬请期待
+              </TooltipContent>
             </Tooltip>
           </TooltipProvider>
         </div>
-        {people.map((person, index) => (
-          <div key={`${person.role}-${person.id}-${index}`} className="flex items-start gap-2 border-b border-border/60 py-2 text-xs last:border-0">
-            <Avatar className="size-5 shrink-0">
-              <AvatarFallback className={`${AVATAR_TONES[index % AVATAR_TONES.length]} text-[9px] text-white`}>
-                {person.name.slice(0, 1)}
-              </AvatarFallback>
-            </Avatar>
-            <div className="min-w-0 flex-1">
-              <div className="font-medium text-foreground">{person.name}<span className="ml-1.5 font-normal text-muted-foreground">· {person.role}</span></div>
-              <div className="break-all text-muted-foreground">用户编号：{person.id || "暂无"}</div>
-            </div>
-          </div>
+        {primaryPeople.map((person, index) => (
+          <PersonRow key={`${person.role}-${person.id}-${index}`} person={person} index={index} />
         ))}
+        <div className="mt-2 border-t border-border/70 pt-2">
+          <div className="mb-1 text-xs font-semibold text-foreground">
+            参与人 · {participants.length}
+          </div>
+          <p className="mb-2 text-[11px] text-muted-foreground">参与需求讨论与推进的相关人员</p>
+          {participants.length > 0 ? (
+            participants.map((person, index) => (
+              <PersonRow
+                key={`${person.role}-${person.id}-${index}`}
+                person={person}
+                index={primaryPeople.length + index}
+              />
+            ))
+          ) : (
+            <p className="py-2 text-xs leading-5 text-muted-foreground">
+              暂未添加参与人，可联系需求负责人在精益平台添加。
+            </p>
+          )}
+        </div>
         {organizations.length > 0 ? (
           <div className="mt-2 border-t border-border/70 pt-2">
-            <div className="mb-1 text-xs font-semibold text-foreground">实施开发组 · {organizations.length}</div>
+            <div className="mb-1 text-xs font-semibold text-foreground">
+              实施开发组 · {organizations.length}
+            </div>
             {organizations.map((organization, index) => (
-              <div key={`${organization.implementDevopsOrgId || "org"}-${index}`} className="py-1 text-xs">
-                <div className="font-medium text-foreground">{organization.implementDevopsOrgName || "名称暂无"}</div>
-                {organization.implementDevopsOrgId ? <div className="text-muted-foreground">组织编号：{organization.implementDevopsOrgId}</div> : null}
-                {organization.implementParentOrgName ? <div className="text-muted-foreground">上级组织：{organization.implementParentOrgName}</div> : null}
-                {organization.pathName ? <div className="break-all text-muted-foreground">组织路径：{organization.pathName}</div> : null}
+              <div
+                key={`${organization.implementDevopsOrgId || "org"}-${index}`}
+                className="py-1 text-xs"
+              >
+                <div className="font-medium text-foreground">
+                  {organization.implementDevopsOrgName || "名称暂无"}
+                </div>
+                {organization.implementDevopsOrgId ? (
+                  <div className="text-muted-foreground">
+                    组织编号：{organization.implementDevopsOrgId}
+                  </div>
+                ) : null}
+                {organization.implementParentOrgName ? (
+                  <div className="text-muted-foreground">
+                    上级组织：{organization.implementParentOrgName}
+                  </div>
+                ) : null}
+                {organization.pathName ? (
+                  <div className="break-all text-muted-foreground">
+                    组织路径：{organization.pathName}
+                  </div>
+                ) : null}
               </div>
             ))}
           </div>
