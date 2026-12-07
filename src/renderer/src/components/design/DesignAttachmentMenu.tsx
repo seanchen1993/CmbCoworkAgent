@@ -1,3 +1,5 @@
+import { useState } from "react"
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import { useRef, type CSSProperties } from "react"
 import { ChevronDown, Paperclip } from "lucide-react"
 import { hasOpenModalDialog } from "@/lib/modal-dialog"
@@ -62,6 +64,8 @@ export function DesignAttachmentMenu({
     actionAfterCloseRef.current = action
   }
 
+  const [nativeMenuOpen, setNativeMenuOpen] = useState(false)
+  useDesignCanvasOcclusion(nativeMenuOpen)
   return (
     <div
       role="group"
@@ -79,7 +83,7 @@ export function DesignAttachmentMenu({
         {attachmentLoading ? "⏳" : <Paperclip size={15} />}
         上传文件
       </button>
-      <DropdownMenu modal={false}>
+      <DropdownMenu modal={false} open={nativeMenuOpen} onOpenChange={setNativeMenuOpen}>
         <DropdownMenuTrigger asChild>
           <button
             type="button"

@@ -47,6 +47,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install design-canvas dependencies
+        run: npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
+
+      - name: Typecheck Design Canvas
+        run: npm --prefix apps/design-canvas run typecheck
+
       - name: Build
         run: npm run build
 
@@ -70,6 +76,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Install design-canvas dependencies
+        run: npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
 
       - name: Bot core regression
         run: npm run test:bot-integration:core

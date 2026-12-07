@@ -166,6 +166,22 @@ export async function validateCapturedArtifact(
   }
 }
 
+export async function writeLocalizedCapture(
+  directory: string,
+  assets: Pick<Awaited<ReturnType<typeof localizeCaptureAssets>>, "html" | "frames">,
+  signal: AbortSignal,
+  transform: (html: string) => string = html => html
+) {
+  const html = transform(assets.html)
+  for (const frame of assets.frames ?? []) {
+    if (!/^f_\d+$/.test(frame.id)) throw new Error("嵌入页面标识无效")
+    await fs.mkdir(path.join(directory, "frames"), { recursive: true })
+    await fs.writeFile(path.join(directory, "frames", `${frame.id}.html`), transform(frame.html), { signal })
+  }
+  await fs.writeFile(path.join(directory, "index.html"), html, { signal })
+  return html
+}
+
 export class DesignUrlImportService {
   private readonly jobs = new Map<string, ImportJob>()
   private readonly pending = new Map<
@@ -397,13 +413,7 @@ export class DesignUrlImportService {
       signal.throwIfAborted()
       page.assertCurrent()
       const warnings = [...page.snapshot.warnings, ...page.warnings, ...assets.warnings]
-      const html = installSnapshotRuntime(assets.html)
-      for (const frame of assets.frames ?? []) {
-        await fs.mkdir(path.join(staging, "frames"), { recursive: true })
-        await fs.writeFile(path.join(staging, "frames", `${frame.id}.html`), installSnapshotRuntime(frame.html), { signal })
-      }
-      const filePath = path.join(staging, "index.html")
-      await fs.writeFile(filePath, html, { signal })
+      const html = await writeLocalizedCapture(staging, assets, signal, installSnapshotRuntime)
       await fs.writeFile(path.join(staging, "source-preview.png"), page.screenshot, { signal })
       await fs.writeFile(
         path.join(staging, "capture-manifest.json"),

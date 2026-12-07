@@ -1,0 +1,529 @@
+import assert from "node:assert/strict"
+import { appendFileSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { createServer } from "node:http"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { build } from "esbuild"
+import { _electron, type ElectronApplication, type Page } from "playwright"
+import sharp from "sharp"
+import {
+  CANVAS_API,
+  DESIGN_CANVAS_CAPTURE_SCHEME,
+  DESIGN_CANVAS_SCHEME,
+  DESIGN_CANVAS_PROTOCOL,
+  type CanvasAvailabilityStatus,
+  type CanvasDomCommitResult,
+  type CanvasDomImportStage,
+  type CanvasDomInsertResult,
+  type CanvasDomSource,
+  type CanvasNodeSummary
+} from "../src/shared/design-canvas"
+import { writeZipFromDirectoryStreaming } from "../src/main/services/design/streaming-zip"
+
+import type { DesignCanvasController } from "../src/main/ipc/design-canvas"
+import type { DesignCanvasEditorHost } from "../src/main/services/design/canvas/editor-host"
+import type { DesignSessionSnapshot } from "../src/shared/managed-design-session"
+import type { BrowserWindow } from "electron"
+
+declare global {
+  var domFixture: {
+    controller: DesignCanvasController
+    host: DesignCanvasEditorHost
+    window: BrowserWindow
+    replayStarts: number[]
+    select(path: string): void
+    current(url: string): Promise<void>
+  }
+  interface Window {
+    call(name: string, payload: unknown): Promise<unknown>
+  }
+}
+
+type CommitResult = CanvasDomCommitResult<DesignSessionSnapshot>
+
+const require = createRequire(import.meta.url)
+const directory = await mkdtemp(join(tmpdir(), "cmb-dom-import-"))
+const cache = resolve("node_modules/.cache")
+await mkdir(cache, { recursive: true })
+const bundle = await mkdtemp(join(cache, "canvas-dom-import-"))
+const entry = join(bundle, "main.cjs")
+const preload = join(directory, "preload.cjs")
+const html = join(directory, "window.html")
+const requestLog = join(directory, "fixture-requests")
+const site = join(directory, "中文站点")
+const zip = join(directory, "package.zip")
+const out = resolve("out")
+let app: ElectronApplication | undefined
+const siteHits: string[] = []
+const assetHits: string[] = []
+let authenticatedImages = 0
+const png = await sharp({ create: { width: 20, height: 20, channels: 4, background: "#2288ff" } })
+  .png()
+  .toBuffer()
+const markup = (
+  asset: string,
+  extra = ""
+): string => `<!doctype html><title>Intranet dashboard</title>
+  <style>body{margin:0} section{display:flex;gap:8px;width:300px;height:24px;align-items:center}
+  section div{width:20px;height:20px;background:rgb(50,60,70)}</style>
+  <section><div></div><div></div></section><p>Editable dashboard</p><img width="20" height="20" src="${asset}">
+  <input type="hidden" value="hidden-secret"><input type="file" value="file-secret"><input type="password" style="display:none" value="password-secret">
+  <svg width="16" height="16" viewBox="0 0 16 16"><path fill="#aa1122" d="M0 0h16v16z"/></svg>${extra}`
+const assetServer = createServer((request, response) => {
+  const path = request.url ?? ""
+  assetHits.push(path)
+  appendFileSync(requestLog, "d")
+  if (path === "/dashboard" || path === "/private.png") {
+    if (!request.headers.cookie?.includes("fixture_sso=active")) {
+      response.writeHead(401).end("Sign-in required")
+      return
+    }
+    if (path === "/private.png") {
+      authenticatedImages++
+      response.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" }).end(png)
+      return
+    }
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(
+      markup(origin(siteServer) + "/asset-redirect", `
+        <link rel="stylesheet" href="/missing.css?token=query-secret">
+        <style>@import "/missing-import.css?token=query-secret";p{color:#222}</style>
+        <img width="20" height="20" src="/missing.png?token=query-secret">
+        <img width="20" height="20" src="/slow.png">
+        <iframe width="200" height="80" src="/broken-frame"></iframe>
+      `)
+    )
+    return
+  }
+  if (path === "/slow.png") return
+  if (path === "/broken-frame") {
+    request.socket.destroy()
+    return
+  }
+  response.writeHead(404, { "cache-control": "no-store" }).end("Resource unavailable")
+})
+const origin = (server: ReturnType<typeof createServer>): string => {
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("Missing fixture address")
+  return "http://127.0.0.1:" + address.port
+}
+const siteServer = createServer((request, response) => {
+  const path = request.url ?? ""
+  siteHits.push(path)
+  appendFileSync(requestLog, "a")
+  if (path === "/image.png") {
+    response.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" })
+    response.end(png)
+    return
+  }
+  if (path === "/redirect") {
+    response.writeHead(302, { Location: origin(assetServer) + "/dashboard" })
+    response.end()
+    return
+  }
+  if (path === "/ok-redirect") {
+    response.writeHead(302, { Location: "/web" })
+    response.end()
+    return
+  }
+  if (path === "/asset-redirect") {
+    response.writeHead(302, { Location: origin(assetServer) + "/private.png" })
+    response.end()
+    return
+  }
+  if (path === "/restricted") {
+    response.writeHead(403, { "content-type": "text/html" }).end("<p>Restricted dashboard</p>")
+    return
+  }
+  if (path === "/sign-in") response.setHeader("Set-Cookie", "fixture_sso=active; Path=/; HttpOnly")
+  response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+  response.end(markup("/image.png"))
+})
+const listen = (server: ReturnType<typeof createServer>): Promise<void> =>
+  new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolvePromise)
+  })
+async function pageInvoke<T>(page: Page, channel: string, request: unknown): Promise<T> {
+  return (await page.evaluate(({ name, payload }) => window.call(name, payload), {
+    name: channel,
+    payload: request
+  })) as T
+}
+
+async function withoutHttp<T>(phase: string, run: () => Promise<T>): Promise<T> {
+  const allowedBefore = siteHits.length
+  const disallowedBefore = assetHits.length
+  const result = await run()
+  assert.deepEqual(
+    { siteServer: siteHits.slice(allowedBefore), assetServer: assetHits.slice(disallowedBefore) },
+    { siteServer: [], assetServer: [] },
+    `Unexpected HTTP requests during ${phase}`
+  )
+  return result
+}
+
+try {
+  await writeFile(requestLog, "")
+  await writeFile(html, "<meta charset=utf-8><title>DOM import fixture</title>")
+  await writeFile(
+    preload,
+    `const { contextBridge, ipcRenderer } = require("electron");
+    contextBridge.exposeInMainWorld("call", (channel, value) => ipcRenderer.invoke(channel, value));`
+  )
+  await build({
+    platform: "node",
+    target: "node22",
+    bundle: true,
+    format: "cjs",
+    packages: "external",
+    external: ["electron"],
+    outfile: entry,
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+      const { app, BrowserWindow, dialog, protocol } = require("electron");
+      const { statSync } = require("node:fs");
+      const { DatabaseSync } = require("node:sqlite");
+      const { NativeSqliteAdapter } = require("./src/main/db/native-sqlite-adapter");
+      const { DesignSessionStore } = require("./src/main/services/design/session-store");
+      const { DesignRunManager } = require("./src/main/services/design/run-manager");
+      const { CanvasDocumentService } = require("./src/main/services/design/canvas/document-service");
+      const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
+      const { registerDesignCanvasHandlers } = require("./src/main/ipc/design-canvas");
+      const { BrowserService } = require("./src/main/browser/core/browser-service");
+      const { setGlobalBrowserService } = require("./src/main/browser/core/browser-service-registry");
+      protocol.registerSchemesAsPrivileged([
+        {scheme:${JSON.stringify(DESIGN_CANVAS_SCHEME)},privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}},
+        {scheme:${JSON.stringify(DESIGN_CANVAS_CAPTURE_SCHEME)},privileges:{standard:true,secure:true}}
+      ]);
+      // The fixture servers write one byte per received request before replying.
+      // Sample at replay navigation so the assertion has no IPC timing dependency.
+      const replayStarts = [];
+      app.on("web-contents-created", (_event, contents) => {
+        contents.on("did-start-navigation", (details) => {
+          if (details.isMainFrame && details.url.startsWith(${JSON.stringify(DESIGN_CANVAS_CAPTURE_SCHEME + "://")})) {
+            replayStarts.push(statSync(${JSON.stringify(requestLog)}).size);
+          }
+        });
+      });
+      app.setPath("userData", ${JSON.stringify(join(directory, "profile"))});
+      app.setPath("sessionData", ${JSON.stringify(join(directory, "profile"))});
+      app.whenReady().then(async () => {
+        const sqlite = new NativeSqliteAdapter(new DatabaseSync(${JSON.stringify(join(directory, "canvas.sqlite"))}));
+        const store = new DesignSessionStore(sqlite);
+        const manager = new DesignRunManager(store, {execute:async()=>{},abort:()=>{},finalize:x=>x,publish:()=>{}});
+        const documents = new CanvasDocumentService(store, manager);
+        const host = new DesignCanvasEditorHost({
+          resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas.js"))}
+        });
+        const window = new BrowserWindow({ width:1000,height:700,show:false,
+          webPreferences:{sandbox:true,preload:${JSON.stringify(preload)}} });
+        let selected = ${JSON.stringify(zip)};
+        dialog.showOpenDialog = async () => ({canceled:false,filePaths:[selected]});
+        const controller = registerDesignCanvasHandlers({
+          documents,host,decoderOptions:{resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}},
+          workspace:()=>${JSON.stringify(directory)},canOpen:(sender)=>sender===window.webContents.id,
+          isOwner:owner=>owner===window,
+          resolveDesignSystem:id=>id==="fixture-system"
+            ? {id,name:"Fixture system",description:"",category:"Test",path:"/fixture"} : undefined
+        });
+        const browser = new BrowserService(() => window);
+        globalThis.domFixture = {
+          controller, host, window, documents, replayStarts,
+          select: path => { selected = path },
+          current: async url => {
+            await browser.prepareTarget({visible:false});
+            await browser.navigate(url);
+            setGlobalBrowserService(browser);
+          }
+        };
+        await window.loadFile(${JSON.stringify(html)});
+      }).catch(error=>{console.error(error);app.exit(1);});
+    `
+    }
+  })
+
+  await Promise.all([listen(siteServer), listen(assetServer)])
+  await mkdir(site)
+  await writeFile(join(site, "image.png"), png)
+  await writeFile(
+    join(site, "index.html"),
+    markup(
+      "image.png",
+      `<img src="${origin(siteServer)}/offline-miss.png"><img src="${origin(assetServer)}/miss.png?private=query-secret"><script>fetch("${origin(assetServer)}/script")</script>`
+    )
+  )
+  await writeFile(join(site, "detail.html"), "<h1>Second page</h1>")
+  await writeZipFromDirectoryStreaming(site, zip)
+
+  async function boot(): Promise<Page> {
+    const env = { ...process.env }
+    delete env.ELECTRON_RUN_AS_NODE
+    const noSandbox = env.CMB_DESIGN_CANVAS_TEST_NO_SANDBOX === "1"
+    app = await _electron.launch({
+      executablePath: require("electron") as string,
+      args: noSandbox ? ["--no-sandbox", entry] : [entry],
+      env,
+      chromiumSandbox: true,
+      timeout: 25_000
+    })
+    assert.equal(await app.evaluate(({ app }) => app.commandLine.hasSwitch("no-sandbox")), noSandbox)
+    const page = await app.firstWindow()
+    await page.waitForFunction(() => typeof window.call === "function")
+    assert.match(await app.evaluate(() => process.versions.electron), /^39\./)
+    return page
+  }
+  let page = await boot()
+  const call = <T,>(channel: string, request: unknown): Promise<T> =>
+    pageInvoke<T>(page, channel, request)
+  const stage = (requestId: string, source: CanvasDomSource): Promise<CanvasDomImportStage> =>
+    call<CanvasDomImportStage>(CANVAS_API.stageDomImport, { requestId, source })
+  async function stageWeb(
+    requestId: string,
+    source: Exclude<CanvasDomSource, { type: "local" }>
+  ): Promise<Extract<CanvasDomImportStage, { status: "ready" }>> {
+    const before = await app!.evaluate(() => globalThis.domFixture.replayStarts.length)
+    const staged = await stage(requestId, source)
+    assert.equal(staged.status, "ready")
+    const starts = await app!.evaluate(
+      (_electron, index) => globalThis.domFixture.replayStarts.slice(index),
+      before
+    )
+    assert.deepEqual(
+      starts,
+      [siteHits.length + assetHits.length],
+      `Expected one offline replay with zero HTTP requests for ${requestId}`
+    )
+    return staged
+  }
+  const selected = await stage("zip", { type: "local" })
+  assert.equal(selected.status, "choose-entry")
+  assert.deepEqual(selected.entries, ["index.html", "detail.html"])
+  const local = await withoutHttp("ZIP replay", () =>
+    call<CanvasDomImportStage>(CANVAS_API.renderDomImport, {
+      jobId: "zip",
+      entry: "index.html"
+    })
+  )
+  assert.equal(local.status, "ready")
+  assert.ok(Object.keys(local.preview).length > 0)
+  assert.ok(
+    local.diagnostics.some((item: { code: string }) => item.code === "missing_external_asset")
+  )
+  assert.doesNotMatch(JSON.stringify(local.diagnostics), /query-secret|private=/)
+  assert.deepEqual(assetHits, [])
+
+  const created = await withoutHttp("ZIP commit", () =>
+    call<CommitResult>(CANVAS_API.commitDomImport, {
+      jobId: "zip",
+      commandId: "new-local",
+      mode: "new",
+      designSystemId: "fixture-system"
+    })
+  )
+  assert(created.status === "created")
+  assert.equal(created.session.meta.canvas?.source, "html")
+  assert.equal(created.session.state.selectedDesignSystemId, "fixture-system")
+  const id = created.session.id
+  const durable = join(directory, ".cmb-design", id)
+  const raw = await readFile(join(durable, "revisions/0.json"), "utf8")
+  assert.doesNotMatch(raw, /hidden-secret|file-secret|password-secret|query-secret/)
+  assert.match(raw, /Editable dashboard/)
+  assert.match(raw, /"type":"VECTOR"/)
+  assert.match(raw, /"layoutMode":"HORIZONTAL"/)
+  assert.equal(Object.keys(JSON.parse(raw).assets).length >= 1, true)
+  assert.ok((await readFile(join(durable, "previews/0.png"))).length > 100)
+
+  const bounds = { x: 0, y: 0, width: 900, height: 650 }
+  const attached = await withoutHttp("initial canvas attach", () =>
+    call<CanvasAvailabilityStatus>(CANVAS_API.attach, {
+      sessionId: id,
+      bounds,
+      viewportSeq: 1
+    })
+  )
+  assert.equal(attached.status, "ready")
+  const attachment = { sessionId: id, attachmentId: attached.attachmentId }
+  const initialEdit = await app!.evaluate(
+    (_electron, input) => {
+      const fixture = globalThis.domFixture
+      fixture.select(input.local)
+      return fixture.controller.applyBatch(fixture.window, input.attachment, {
+        baseRevision: 0,
+        protocol: input.protocol,
+        commandId: "prior-edit",
+        operations: [
+          {
+            type: "create_frame",
+            parentId: input.pageId,
+            properties: { name: "Prior edit", x: 2500 }
+          }
+        ]
+      })
+    },
+    {
+      local: join(site, "index.html"),
+      attachment,
+      protocol: DESIGN_CANVAS_PROTOCOL,
+      pageId: JSON.parse(raw).scene.pageId
+    }
+  )
+  assert.equal(initialEdit.status, "committed", JSON.stringify(initialEdit))
+  assert.equal(initialEdit.revision, 1)
+  const insertStage = await withoutHttp("local HTML replay", () =>
+    stage("single", { type: "local" })
+  )
+  assert.equal(insertStage.status, "ready")
+  const insert = (baseRevision: number): Promise<CanvasDomInsertResult> =>
+    call<CanvasDomInsertResult>(CANVAS_API.commitDomImport, {
+      ...attachment,
+      mode: "insert",
+      jobId: "single",
+      commandId: "insert-single",
+      baseRevision
+    })
+  assert.deepEqual(await insert(0), { status: "conflict", revision: 1 })
+  assert.deepEqual(await withoutHttp("artboard insert", () => insert(1)), {
+    status: "inserted",
+    revision: 2
+  })
+  assert.deepEqual(await insert(1), { status: "inserted", revision: 2 })
+  const layers = async (): Promise<CanvasNodeSummary[]> => {
+    const state = await app!.evaluate(() =>
+      globalThis.domFixture.host.command({ type: "get_state" })
+    )
+    if (!("nodes" in state)) throw new Error("Missing editor layers")
+    return state.nodes
+  }
+  const textCount = async (): Promise<number> =>
+    (await layers()).filter((node) => node.text === "Editable dashboard").length
+  assert.equal(await textCount(), 2)
+  await call(CANVAS_API.history, {
+    ...attachment,
+    action: "undo",
+    commandId: "undo",
+    baseRevision: 2
+  })
+  assert.equal(await textCount(), 1)
+  await call(CANVAS_API.history, {
+    ...attachment,
+    action: "redo",
+    commandId: "redo",
+    baseRevision: 3
+  })
+  assert.equal(await textCount(), 2)
+  assert.deepEqual(assetHits, [])
+
+  const imagesBefore = siteHits.filter((path) => path === "/image.png").length
+  await stageWeb("url", { type: "url", url: origin(siteServer) + "/ok-redirect" })
+  assert.ok(siteHits.includes("/ok-redirect"))
+  const imageRequests = siteHits.filter((path) => path === "/image.png").length - imagesBefore
+  // A no-store image may be fetched once more while Chromium clones the document for capture.
+  assert.ok(
+    imageRequests >= 1 && imageRequests <= 3,
+    `Unexpected capture image count: ${imageRequests}`
+  )
+  const webSession = await withoutHttp("URL commit", () =>
+    call<CommitResult>(CANVAS_API.commitDomImport, {
+      jobId: "url",
+      commandId: "web",
+      mode: "new"
+    })
+  )
+  assert(webSession.status === "created")
+  assert.equal(webSession.session.meta.canvas?.source, "url")
+  await app!.evaluate(
+    (_electron, url) => globalThis.domFixture.current(url),
+    origin(siteServer) + "/web"
+  )
+  await stageWeb("browser", { type: "current-browser" })
+  await call(CANVAS_API.cancelDomImport, { jobId: "browser" })
+  await app!.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/sign-in")
+  const authenticated = await stageWeb("sso", { type: "url", url: origin(siteServer) + "/redirect" })
+  assert.ok(siteHits.includes("/redirect"))
+  assert.ok(siteHits.includes("/asset-redirect"))
+  assert.ok(assetHits.includes("/dashboard"))
+  assert.ok(authenticatedImages >= 2, "live navigation and asset localization both send the SSO cookie")
+  for (const path of ["missing.css", "missing-import.css", "missing.png"]) {
+    assert.ok(authenticated.diagnostics.some((item) =>
+      item.code === "resource_missing" && item.message.includes(path)), path)
+  }
+  assert.ok(assetHits.filter((path) => path.startsWith("/missing.css?")).length >= 2,
+    "Canvas retries the failed linked stylesheet during asset localization")
+  assert.ok(authenticated.diagnostics.some(({ code }) => code === "resource_load_timeout"))
+  assert.ok(authenticated.diagnostics.some(({ code }) => code === "frame_unavailable" || code === "embedded_content"))
+  assert.doesNotMatch(JSON.stringify(authenticated.diagnostics), /query-secret/)
+  const sso = await withoutHttp("authenticated URL commit", () =>
+    call<CommitResult>(CANVAS_API.commitDomImport, {
+      jobId: "sso",
+      commandId: "authenticated-web",
+      mode: "new"
+    })
+  )
+  assert(sso.status === "created")
+  const capturedScene = await readFile(join(directory, ".cmb-design", sso.session.id, "revisions/0.json"), "utf8")
+  assert.match(capturedScene, /嵌入内容暂不可读取/)
+  await app!.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/restricted")
+  const restrictedNavigations = siteHits.filter(path => path === "/restricted").length
+  await assert.rejects(stage("browser-restricted", { type: "current-browser" }), /HTTP 403/)
+  assert.equal(siteHits.filter(path => path === "/restricted").length, restrictedNavigations)
+  await app!.evaluate((_electron, url) => globalThis.domFixture.current(url), origin(siteServer) + "/web")
+  await stageWeb("browser-recovered", { type: "current-browser" })
+  const browserCreated = await call<CommitResult>(CANVAS_API.commitDomImport, {
+    jobId: "browser-recovered", commandId: "browser-recovered", mode: "new",
+    designSystemId: "fixture-system"
+  })
+  assert.equal(browserCreated.status, "created")
+  assert.equal(browserCreated.session.meta.designSystemName, "Fixture system")
+  const browserCanvasId = browserCreated.session.id
+  const browserCanvas = await call<CanvasAvailabilityStatus>(CANVAS_API.attach, {
+    sessionId: browserCanvasId, bounds, viewportSeq: 1
+  })
+  assert.equal(browserCanvas.status, "ready")
+  const browserAttachment = { sessionId: browserCanvasId, attachmentId: browserCanvas.attachmentId }
+  await call(CANVAS_API.setViewport, { ...browserAttachment, bounds, viewportSeq: 2, visible: true })
+  await call(CANVAS_API.setViewport, { ...browserAttachment, bounds, viewportSeq: 3, visible: false })
+  assert.equal(await app!.evaluate(() => globalThis.domFixture.host.visible), false)
+  await stageWeb("browser-insert", { type: "current-browser" })
+  assert.deepEqual(await call<CanvasDomInsertResult>(CANVAS_API.commitDomImport, {
+    ...browserAttachment, jobId: "browser-insert", commandId: "browser-insert", mode: "insert",
+    baseRevision: 0, expectedWorkspacePath: browserCreated.session.workspacePath
+  }), { status: "inserted", revision: 1 })
+  await call(CANVAS_API.setViewport, { ...browserAttachment, bounds, viewportSeq: 4, visible: true })
+  assert.equal(await app!.evaluate(() => globalThis.domFixture.host.visible), true)
+  assert.equal(await textCount(), 2)
+  await assert.rejects(
+    stage("main-failure", { type: "url", url: origin(assetServer) + "/404" }),
+    /HTTP 404|ERR_HTTP_RESPONSE_CODE_FAILURE/
+  )
+  await app!.close()
+  app = undefined
+
+  page = await boot()
+  const reopened = await withoutHttp("canvas attach after restart", () =>
+    call<CanvasAvailabilityStatus>(CANVAS_API.attach, {
+      sessionId: id,
+      bounds,
+      viewportSeq: 1
+    })
+  )
+  assert.equal(reopened.status, "ready")
+  assert.equal(reopened.revision, 4)
+  assert.equal(await textCount(), 2)
+  console.log(
+    "Electron 39 DOM import, shared SSO, cross-origin redirects, resource warnings, offline replay, and durable undo/redo passed"
+  )
+} finally {
+  await app?.close()
+  siteServer.closeAllConnections()
+  assetServer.closeAllConnections()
+  await Promise.all(
+    [siteServer, assetServer].map(
+      (server) => new Promise<void>((resolvePromise) => server.close(() => resolvePromise()))
+    )
+  )
+  await rm(bundle, { recursive: true, force: true, maxRetries: 5 })
+  await rm(directory, { recursive: true, force: true, maxRetries: 5 })
+}

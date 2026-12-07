@@ -1,0 +1,70 @@
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #f3f4f6;
+}
+
+.design-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.editor-shell {
+  display: grid;
+  grid-template-columns: clamp(115px, 20%, 210px) minmax(0, 1fr) clamp(130px, 22%, 240px);
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+  font: 12px system-ui, sans-serif;
+  color: #162135;
+}
+.editor-toolbar, .editor-sidebar { background: #f9fafc; }
+.editor-toolbar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 6px;
+  border-bottom: 1px solid #d8dfe8;
+}
+.editor-shell button, .editor-shell input, .editor-shell select {
+  color: inherit;
+  font: inherit;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.editor-shell button {
+  cursor: pointer;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  white-space: nowrap;
+}
+.editor-shell button:hover, .editor-shell button[aria-pressed="true"], .layer-selected {
+  background: #dceaff;
+}
+.editor-shell button:disabled { opacity: .48; cursor: default; }
+.toolbar-divider { height: 18px; border-left: 1px solid #d8dfe8; margin: 0 3px; }
+.editor-message { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #8e4418; }
+.editor-sidebar { overflow: auto; padding: 8px; }
+.editor-layers { border-right: 1px solid #d8dfe8; }
+.editor-properties { border-left: 1px solid #d8dfe8; }
+.editor-stage { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.editor-stage canvas { width: 100%; height: 100%; }
+.editor-sidebar h2, .editor-sidebar h3 { margin: 6px 0; font-size: 12px; }
+.editor-sidebar section { padding: 6px 0; border-top: 1px solid #e3e8ef; }
+.editor-sidebar ul { list-style: none; padding: 0; margin: 0; }
+.page-picker, .editor-properties label { display: grid; gap: 3px; padding: 3px; }
+.editor-shell input, .editor-shell select { width: 100%; border: 1px solid #c9d4e4; border-radius: 3px; background: #fff; padding: 3px; }
+.property-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.layer-row { display: flex; align-items: center; }
+.layer-indent { width: 15px; flex-shrink: 0; }
+.layer-row .layer-name { text-align: left; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.layer-row button { padding-inline: 2px; }

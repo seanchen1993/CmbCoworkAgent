@@ -174,11 +174,11 @@ export function DesignSystemLibraryDialog({
     if (requestId) void window.api.design.cancelSystemExtraction(requestId).catch(() => {})
     setWorking(false)
   }
-  const clearBrowser = () => {
+  const clearBrowser = (closeDrawer = true) => {
     if (confirmationId.current) {
       clearBrowserPageConfirmation(confirmationId.current)
       confirmationId.current = null
-      closeResourcePanelOverlay("browser")
+      if (closeDrawer) closeResourcePanelOverlay("browser")
     }
     if (mounted.current) setBrowserActive(false)
   }
@@ -368,9 +368,9 @@ export function DesignSystemLibraryDialog({
     const id = crypto.randomUUID()
     confirmationId.current = id
     setBrowserActive(true)
-    const cancel = () => {
+    const cancel = ({ closeDrawer = true }: { closeDrawer?: boolean } = {}) => {
       stopCapture()
-      clearBrowser()
+      clearBrowser(closeDrawer)
     }
     setBrowserPageConfirmation({
       id,

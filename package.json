@@ -92,7 +92,8 @@
     "test:bot-im": "vitest run src/main/bots/im-channel.test.ts src/main/bots/im-wire.test.ts --maxWorkers=2 && tsx tests/bots-im-dialog-browser.spec.ts && tsx tests/bots-private-group-handoff-browser.spec.ts && tsx tests/bots-private-group-draft-browser.spec.ts",
     "test:bot-integration:boundaries": "tsx tests/bots-legacy-disconnection.spec.ts",
     "dev:mock-task-cards": "node -e \"const { spawnSync } = require('child_process'); process.env.CMB_TASK_CARDS_MOCK = '1'; const result = spawnSync('electron-vite', ['dev'], { stdio: 'inherit', shell: true, env: process.env }); process.exit(result.status ?? 1)\"",
-    "build": "electron-vite build",
+    "build:design-canvas": "npm --prefix apps/design-canvas run build",
+    "build": "npm run build:design-canvas && electron-vite build",
     "clean:win-code-exe": "node -e \"require('fs').rmSync('resources/bin/win32/codex.exe', { force: true })\"",
     "predist": "npm run clean:win-code-exe",
     "predist:win": "npm run clean:win-code-exe",
@@ -123,6 +124,7 @@
     },
     "files": [
       "out/",
+      "!out/design-canvas/**",
       "node_modules/",
       "package.json"
     ],
@@ -157,6 +159,7 @@
     },
     "linux": {
       "icon": "build/icon.png",
+      "executableArgs": ["--no-sandbox"],
       "target": [
         {
           "target": "deb",
@@ -164,12 +167,10 @@
             "x64"
           ]
         }
-      ],
-      "executableArgs": [
-        "--no-sandbox"
       ]
     },
     "extraResources": [
+      { "from": "out/design-canvas", "to": "design-canvas" },
       {
         "from": "resources/licenses/ZCode-Git-Graph.txt",
         "to": "licenses/ZCode-Git-Graph.txt"

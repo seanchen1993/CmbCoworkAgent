@@ -1,3 +1,4 @@
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import React from "react"
 import {
   Check,
@@ -306,6 +307,7 @@ export function ModelSelector({
   onAdd: () => void
 }) {
   const [open, setOpen] = React.useState(false)
+  useDesignCanvasOcclusion(open)
   const selected = findDesignCatalogModel(models, selectedId)
   const selectedLabel = selected
     ? `${selected.name || selected.model}${selected.inputModalities?.includes("image") ? "（支持图片）" : ""}`

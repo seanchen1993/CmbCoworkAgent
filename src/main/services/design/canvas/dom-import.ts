@@ -1,0 +1,397 @@
+import { app, dialog, type BrowserWindow } from "electron"
+import { basename, join } from "node:path"
+import { mkdir, mkdtemp, readdir, lstat } from "node:fs/promises"
+import type {
+  CanvasDiagnostic,
+  CanvasDomImportRequest,
+  CanvasDomImportStage,
+  CanvasDomImportCommit
+} from "../../../../shared/design-canvas"
+import { getBuiltinBrowserSession } from "../../../browser/core/browser-profile-session"
+import { abortableCapture, captureDesignPage } from "../page-capture"
+import { capturePublicUrl, localizeCaptureAssets } from "../capture-assets"
+import { writeLocalizedCapture } from "../url-import-service"
+import {
+  listPackageFilesRelative,
+  prepareDesignPackageFiles,
+  removeDirectoryWithRetry
+} from "../design-package"
+import { auditPackageDependencies } from "../package-dependencies"
+import { fetchCanvasAsset } from "./dom-asset-fetch"
+import { captureOfflineDom } from "./dom-capture"
+import { runDomCompiler } from "./dom-compiler-host"
+import { canvasCaptureFetch, publicCaptureMessage } from "./dom-origin"
+import type { CompiledDomScene } from "./dom-to-scene"
+
+const TTL = 10 * 60_000
+type Progress = (message: string) => void
+type Prepared = Awaited<ReturnType<typeof prepareDesignPackageFiles>>
+interface Job {
+  owner: number
+  workspace: string
+  directory?: string
+  prepared?: Prepared
+  source: "html" | "url"
+  title: string
+  abort: AbortController
+  timer: ReturnType<typeof setTimeout>
+  pending?: Promise<CanvasDomImportStage>
+  committing?: Promise<unknown>
+  ready?: { compiled: CompiledDomScene; preview: Uint8Array }
+  receipt?: { fingerprint: string; result: unknown }
+}
+
+export class CanvasDomImporter {
+  private readonly jobs = new Map<string, Job>()
+  private scratch?: Promise<string>
+  private readonly cleanup = new Set<Promise<void>>()
+  private closing = false
+
+  constructor(
+    private readonly options: {
+      compiler?: Parameters<typeof runDomCompiler>[2]
+    } = {}
+  ) {}
+
+  private scratchRoot() {
+    return (this.scratch ??= (async () => {
+      const root = join(app.getPath("sessionData"), "canvas-dom-import")
+      await mkdir(root, { recursive: true, mode: 0o700 })
+      if (!(await lstat(root)).isDirectory()) throw new Error("画布临时目录不可用")
+      for (const entry of await readdir(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.startsWith("job-")) continue
+        const path = join(root, entry.name)
+        const stat = await lstat(path).catch(() => undefined)
+        if (stat && Date.now() - stat.mtimeMs > 2 * TTL)
+          await removeDirectoryWithRetry(path).catch(() => undefined)
+      }
+      return root
+    })())
+  }
+
+  private get(owner: number, id: string) {
+    const job = this.jobs.get(id)
+    if (!job || job.owner !== owner || job.abort.signal.aborted)
+      throw new Error("画布导入任务已过期")
+    return job
+  }
+
+  stage(
+    owner: BrowserWindow,
+    request: CanvasDomImportRequest,
+    workspace: string,
+    progress: Progress
+  ): Promise<CanvasDomImportStage> {
+    this.evictReceipts()
+    if (
+      this.closing ||
+      this.jobs.size >= 8 ||
+      this.jobs.has(request?.requestId) ||
+      typeof request?.requestId !== "string" ||
+      !/^[\w-]{1,128}$/.test(request.requestId) ||
+      !["local", "url", "current-browser"].includes(request?.source?.type)
+    )
+      throw new Error("无效的画布导入请求")
+    const ownerId = owner.webContents.id
+    const id = request.requestId
+    const job: Job = {
+      owner: ownerId,
+      workspace,
+      source: request.source.type === "local" ? "html" : "url",
+      title: "网页画板",
+      abort: new AbortController(),
+      timer: setTimeout(() => this.cancel(ownerId, id), TTL).unref()
+    }
+    this.jobs.set(id, job)
+    return this.run(
+      id,
+      job,
+      async (signal) => {
+        job.directory = await mkdtemp(join(await this.scratchRoot(), "job-"))
+        if (request.source.type !== "local")
+          return this.captureWeb(id, job, request.source, signal, progress)
+        progress("选择 HTML 或 ZIP")
+        const picked = await abortableCapture(
+          dialog.showOpenDialog(owner, {
+            properties: ["openFile"],
+            filters: [{ name: "HTML / ZIP", extensions: ["html", "htm", "zip"] }]
+          }),
+          signal
+        )
+        if (picked.canceled || !picked.filePaths[0]) return { status: "cancelled" }
+        signal.throwIfAborted()
+        job.title = basename(picked.filePaths[0])
+        progress("准备离线页面")
+        const prepared = await prepareDesignPackageFiles(picked.filePaths[0], job.directory, signal)
+        job.prepared = prepared
+        if (prepared.pages.length > 1)
+          return {
+            status: "choose-entry",
+            jobId: id,
+            entries: prepared.pages,
+            defaultEntry: prepared.defaultEntryPath
+          }
+        return this.captureLocal(id, job, prepared.defaultEntryPath, signal, progress)
+      },
+      false
+    )
+  }
+
+  render(owner: number, id: string, entry: string, progress: Progress) {
+    const job = this.get(owner, id)
+    if (job.pending || job.ready || !job.prepared?.pages.includes(entry))
+      throw new Error("无效的离线页面入口")
+    return this.run(id, job, (signal) => this.captureLocal(id, job, entry, signal, progress))
+  }
+
+  private run(
+    id: string,
+    job: Job,
+    work: (signal: AbortSignal) => Promise<CanvasDomImportStage>,
+    timed = true
+  ) {
+    const signal = timed
+      ? AbortSignal.any([job.abort.signal, AbortSignal.timeout(60_000)])
+      : job.abort.signal
+    const next = Promise.resolve()
+      .then(() => {
+        signal.throwIfAborted()
+        return work(signal)
+      })
+      .then(async (result) => {
+        signal.throwIfAborted()
+        if (result.status !== "choose-entry") await this.removeScratch(job)
+        signal.throwIfAborted()
+        if (result.status === "cancelled") this.forget(id, job)
+        return result
+      })
+      .catch(async (error) => {
+        this.forget(id, job)
+        await this.removeScratch(job)
+        if (job.abort.signal.aborted) return { status: "cancelled" } as const
+        throw new Error(
+          publicCaptureMessage(error instanceof Error ? error.message : String(error))
+        )
+      })
+      .finally(() => {
+        job.pending = undefined
+      })
+    job.pending = next
+    return next
+  }
+
+  private captureLocal(
+    id: string,
+    job: Job,
+    entry: string,
+    signal: AbortSignal,
+    progress: Progress
+  ) {
+    const { files, missingAssets, outOfScopeAssets } = job.prepared!
+    const audit = auditPackageDependencies(job.directory!, entry, files)
+    const diagnostics: CanvasDiagnostic[] = [
+      ...new Set([
+        ...missingAssets,
+        ...outOfScopeAssets,
+        ...audit.missingAssets,
+        ...audit.outOfScopeAssets,
+        ...audit.warnings
+      ])
+    ]
+      .slice(0, 40)
+      .map((message) => ({
+        code: "package_dependency",
+        severity: "warning",
+        message: publicCaptureMessage(message)
+      }))
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+    return this.compile(id, job, { files, entry }, diagnostics, deadline, progress)
+  }
+
+  private async captureWeb(
+    id: string,
+    job: Job,
+    source: Exclude<CanvasDomImportRequest["source"], { type: "local" }>,
+    signal: AbortSignal,
+    progress: Progress
+  ) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+    const captureSession = getBuiltinBrowserSession()
+    let page: Awaited<ReturnType<typeof captureDesignPage>> | undefined
+    const directory = job.directory!
+    try {
+      page = await captureDesignPage(
+        {
+          requestId: id,
+          source: source.type,
+          url: source.type === "url" ? source.url : undefined,
+          workspacePath: job.workspace
+        },
+        deadline,
+        (_stage, message) => progress(publicCaptureMessage(message)),
+        { canvas: true }
+      )
+      if (page.snapshot.restrictedReason)
+        throw new Error(page.snapshot.restrictedReason.replace("，或明确选择还原此页面", ""))
+      progress("保存离线资源")
+      const assets = await localizeCaptureAssets({
+        html: page.snapshot.html,
+        frames: page.snapshot.frames,
+        pageUrl: page.snapshot.baseUrl ?? page.snapshot.url,
+        directory,
+        signal: deadline,
+        readBlob: page.readBlob,
+        optionalBudgetMs: 18_000,
+        bestEffortStylesheets: true,
+        fetch: canvasCaptureFetch((url, init) => fetchCanvasAsset(captureSession, url, init))
+      })
+      page.assertCurrent()
+      const viewport = page.viewport
+      const diagnostics = [...page.snapshot.warnings, ...page.warnings, ...assets.warnings].map(
+        (item) => ({
+          code: item.code,
+          severity: "warning" as const,
+          message: publicCaptureMessage(item.message)
+        })
+      )
+      job.title = publicCaptureMessage(page.snapshot.title) || capturePublicUrl(page.snapshot.url)
+      page.dispose()
+      page = undefined
+      await writeLocalizedCapture(directory, assets, deadline)
+      return await this.compile(
+        id,
+        job,
+        { files: listPackageFilesRelative(directory), entry: "index.html", viewport },
+        diagnostics,
+        deadline,
+        progress
+      )
+    } catch (error) {
+      deadline.throwIfAborted()
+      throw error
+    } finally {
+      page?.dispose()
+    }
+  }
+
+  private async compile(
+    id: string,
+    job: Job,
+    input: Pick<Parameters<typeof captureOfflineDom>[0], "files" | "entry" | "viewport">,
+    warnings: CanvasDiagnostic[],
+    signal: AbortSignal,
+    progress: Progress
+  ): Promise<CanvasDomImportStage> {
+    progress("提取离线页面图层")
+    const captured = await captureOfflineDom(
+      { ...input, directory: job.directory!, title: job.title },
+      signal
+    )
+    progress("编译可编辑画板")
+    const { preview, ...compiled } = await runDomCompiler(
+      {
+        type: "compile",
+        snapshot: captured.snapshot,
+        assets: captured.assets
+      },
+      signal,
+      this.options.compiler
+    )
+    const diagnostics = [...warnings, ...captured.diagnostics, ...compiled.diagnostics]
+      .slice(0, 150)
+      .map((item) => ({ ...item, message: publicCaptureMessage(item.message) }))
+    compiled.diagnostics = diagnostics
+    job.title = captured.snapshot.title
+    job.ready = { compiled, preview: preview ?? captured.preview }
+    return {
+      status: "ready",
+      jobId: id,
+      title: job.title,
+      width: captured.snapshot.bounds.width,
+      height: captured.snapshot.bounds.height,
+      diagnostics,
+      preview: job.ready.preview
+    }
+  }
+
+  async commit<T extends { status: string }>(
+    owner: number,
+    request: CanvasDomImportCommit,
+    work: (
+      data: NonNullable<Job["ready"]> & Pick<Job, "source" | "workspace" | "title">,
+      signal: AbortSignal
+    ) => Promise<T>
+  ): Promise<T> {
+    const job = this.get(owner, request.jobId)
+    if (typeof request.commandId !== "string" || !/^[\w-]{1,128}$/.test(request.commandId))
+      throw new Error("无效的画布命令 ID")
+    const fingerprint = JSON.stringify([
+      request.commandId,
+      request.mode,
+      request.mode === "insert" ? [request.sessionId, request.expectedWorkspacePath] : request.designSystemId ?? null
+    ])
+    if (job.receipt) {
+      if (job.receipt.fingerprint !== fingerprint) throw new Error("此导入任务已提交")
+      return job.receipt.result as T
+    }
+    if (!job.ready || job.pending || job.committing) throw new Error("画布导入任务未就绪")
+    const pending = work(
+      { ...job.ready, source: job.source, workspace: job.workspace, title: job.title },
+      job.abort.signal
+    )
+    job.committing = pending
+    try {
+      const result = await pending
+      if (result.status === "created" || result.status === "inserted") {
+        job.receipt = { fingerprint, result }
+        job.ready = undefined
+      }
+      return result
+    } finally {
+      job.committing = undefined
+    }
+  }
+
+  private evictReceipts() {
+    if (this.jobs.size < 8) return
+    for (const [id, job] of this.jobs) {
+      if (!job.receipt || job.committing) continue
+      this.forget(id, job)
+      break
+    }
+  }
+
+  private forget(id: string, job: Job) {
+    clearTimeout(job.timer)
+    if (this.jobs.get(id) === job) this.jobs.delete(id)
+  }
+
+  private async removeScratch(job: Job) {
+    if (!job.directory) return
+    const directory = job.directory
+    job.directory = undefined
+    await removeDirectoryWithRetry(directory).catch(() => undefined)
+  }
+
+  cancel(owner: number, id: string) {
+    const job = this.jobs.get(id)
+    if (!job || job.owner !== owner) return
+    job.abort.abort()
+    this.forget(id, job)
+    const clean = Promise.allSettled([job.pending, job.committing]).then(() =>
+      this.removeScratch(job)
+    )
+    this.cleanup.add(clean)
+    void clean.finally(() => this.cleanup.delete(clean))
+  }
+
+  cancelOwner(owner: number) {
+    for (const [id, job] of this.jobs) if (job.owner === owner) this.cancel(owner, id)
+  }
+
+  async shutdown() {
+    this.closing = true
+    for (const [id, job] of this.jobs) this.cancel(job.owner, id)
+    await Promise.allSettled(this.cleanup)
+  }
+}

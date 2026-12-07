@@ -54,6 +54,9 @@ jobs:
 
       - run: npm ci --include=optional
 
+      - name: Install design-canvas dependencies
+        run: npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
+
       - name: Enable and verify file symlinks on the ephemeral runner
         shell: pwsh
         run: |
@@ -451,6 +454,9 @@ jobs:
         if: runner.os == 'Linux'
         run: npm ci --ignore-scripts --include=optional
 
+      - name: Install design-canvas dependencies
+        run: npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
+
       - name: Verify sharp image codec
         shell: bash
         run: |
@@ -714,6 +720,7 @@ jobs:
         run: |
           test "$(node -p process.arch)" = arm64
           npm ci --include=optional
+          npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
           test "$(node -p "require('./package.json').build.electronVersion")" = "$(node -p "require('./node_modules/electron/package.json').version")"
 
       - name: Verify macOS updater regressions

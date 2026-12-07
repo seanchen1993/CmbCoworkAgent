@@ -1,0 +1,360 @@
+import type { DesignSystemInfo } from "../../../../shared/design-system"
+import { realpath, stat } from "node:fs/promises"
+import type {
+  CanvasBatchResult,
+  CanvasDiagnostic,
+  CanvasDomInsertResult,
+  CanvasSourceKind,
+  SerializedCanvasScene
+} from "../../../../shared/design-canvas"
+import { createDesignState } from "../../../../shared/managed-design-session"
+import type { DesignRunManager } from "../run-manager"
+import type { CanvasCommit, CanvasHead, DesignSessionStore } from "../session-store"
+import { CanvasDocumentStore, canvasHash, parseCanvasScene } from "./document-store"
+
+export const EMPTY_CANVAS_SCENE: SerializedCanvasScene = {
+  version: 1,
+  revision: 0,
+  pageId: "",
+  graph: {}
+}
+
+type CanvasSessionRegistry = Pick<DesignRunManager, "get" | "create" | "commitCanvas" | "remove">
+
+export class CanvasDocumentService {
+  private readonly tails = new Map<string, Promise<unknown>>()
+
+  constructor(
+    private readonly sessions: DesignSessionStore,
+    private readonly manager: CanvasSessionRegistry,
+    readonly files = new CanvasDocumentStore()
+  ) {}
+
+  private enqueue<T>(id: string, task: () => Promise<T>): Promise<T> {
+    const result = (this.tails.get(id) ?? Promise.resolve()).then(task)
+    const settled = result.catch(() => undefined)
+    this.tails.set(id, settled)
+    void settled.finally(() => {
+      if (this.tails.get(id) === settled) this.tails.delete(id)
+    })
+    return result
+  }
+
+  async flush(id: string) {
+    await this.tails.get(id)
+  }
+
+  current(id: string): { workspace: string; head: CanvasHead } {
+    const session = this.manager.get(id)
+    const head = this.sessions.canvasHead(id)
+    if (session.meta.kind !== "canvas" || !head || !session.workspacePath)
+      throw new Error("画布会话不存在")
+    return { workspace: session.workspacePath, head }
+  }
+
+  async replay() {
+    await Promise.all(
+      this.sessions
+        .canvasOutbox()
+        .map(({ id }) => id)
+        .filter((id, index, list) => list.indexOf(id) === index)
+        .map((id) => this.enqueue(id, () => this.project(id)))
+    )
+  }
+
+  private async project(id: string) {
+    for (const task of this.sessions.canvasOutbox().filter((task) => task.id === id)) {
+      try {
+        if (task.kind === "remove") {
+          const session = this.sessions.canvasHead(id) ? this.manager.get(id) : null
+          if (session?.workspacePath !== task.workspace) await this.files.remove(task.workspace, id)
+        } else {
+          const { workspace, head } = this.current(id)
+          if (workspace === task.workspace && head.revision === task.revision)
+            await this.files.project(workspace, id, head.revision, head.sha256)
+        }
+        this.sessions.completeCanvasProjection(id, task.kind, task.workspace, task.revision)
+      } catch (error) {
+        console.warn("[Design Canvas] Filesystem projection pending", id, error)
+      }
+    }
+  }
+
+  create(options: {
+    requestId: string
+    workspace: string
+    source?: CanvasSourceKind
+    title?: string
+    designSystem?: Pick<DesignSystemInfo, "id" | "name" | "category">
+    scene?: string
+    diagnostics?: CanvasDiagnostic[]
+    preview?: Uint8Array
+    signal?: AbortSignal
+  }) {
+    if (typeof options.requestId !== "string" || !/^[\w-]{1,128}$/.test(options.requestId))
+      throw new Error("无效的创建请求")
+    const id = "ds_canvas_" + canvasHash(options.requestId).slice(0, 32)
+    return this.enqueue(id, async () => {
+      options.signal?.throwIfAborted()
+      if (this.sessions.wasDeleted(id)) throw new Error("设计会话已删除")
+      const workspace = await realpath(options.workspace)
+      if (!(await stat(workspace)).isDirectory()) throw new Error("画布工作区不可用")
+      const existing = this.sessions.canvasHead(id)
+      if (existing) {
+        const session = this.manager.get(id)
+        if (session.workspacePath !== workspace || existing.source !== (options.source ?? "blank"))
+          throw new Error("创建请求 ID 已使用")
+        return session
+      }
+      const scene = options.scene ? parseCanvasScene(options.scene) : EMPTY_CANVAS_SCENE
+      options.signal?.throwIfAborted()
+      let sha256: string
+      try {
+        const published = await this.files.publish(workspace, id, 0, scene)
+        sha256 = published.sha256
+        options.signal?.throwIfAborted()
+        if (options.diagnostics)
+          await this.files.writeDiagnostics(workspace, id, 0, options.diagnostics)
+        if (options.preview) await this.files.writePreview(workspace, id, 0, options.preview)
+        options.signal?.throwIfAborted()
+      } catch (error) {
+        if (options.signal?.aborted)
+          await this.files.remove(workspace, id).catch(() => undefined)
+        throw error
+      }
+      const source = options.source ?? "blank"
+      const canvas = { source, revision: 0, previewRevision: options.preview ? 0 : undefined }
+      const now = Date.now()
+      const snapshot = this.manager.create(
+        {
+          id,
+          workspacePath: workspace,
+          meta: {
+            id,
+            kind: "canvas",
+            title: options.title || "离线画布",
+            createdAt: now,
+            updatedAt: now,
+            canvas,
+            designSystemId: options.designSystem?.id,
+            designSystemName: options.designSystem?.name,
+            designSystemCategory: options.designSystem?.category
+          },
+          state: { ...createDesignState(), canvas, selectedDesignSystemId: options.designSystem?.id ?? null }
+        },
+        false,
+        {
+          baseRevision: null,
+          revision: 0,
+          sha256,
+          source,
+          cursor: 0,
+          tip: 0,
+          previewRevision: canvas.previewRevision ?? null
+        }
+      )
+      await this.project(id)
+      return snapshot
+    })
+  }
+
+  load(id: string) {
+    return this.enqueue(id, async () => {
+      const { workspace, head } = this.current(id)
+      const doc = await this.files.read(workspace, id, head.revision, head.sha256)
+      return { head, json: JSON.stringify(await this.files.hydrate(workspace, doc)) }
+    })
+  }
+
+  private checkCommand(
+    id: string,
+    commandId: string,
+    hash: string,
+    baseRevision: number,
+    head: CanvasHead
+  ) {
+    if (typeof commandId !== "string" || !/^[\w-]{1,128}$/.test(commandId))
+      throw new Error("无效的画布命令 ID")
+    const receipt = this.sessions.canvasReceipt(id, commandId)
+    if (receipt) {
+      if (receipt.hash !== hash) throw new Error("画布命令 ID 已使用")
+      return receipt
+    }
+    if (baseRevision !== head.revision) throw new Error("画布修订冲突")
+    return null
+  }
+
+  batchReceipt(id: string, commandId: string, hash: string) {
+    const receipt = this.sessions.canvasReceipt(id, commandId)
+    if (receipt && receipt.hash !== hash) throw new Error("画布命令 ID 已使用")
+    return receipt?.result
+  }
+
+  commitCandidate(
+    id: string,
+    commandId: string,
+    baseRevision: number,
+    json: string,
+    batch?: { hash: string; result: CanvasBatchResult; runId?: string; signal?: AbortSignal }
+  ) {
+    const scene = parseCanvasScene(json)
+    const hash = batch?.hash ?? canvasHash(JSON.stringify([baseRevision, json]))
+    return this.enqueue(id, async () => {
+      batch?.signal?.throwIfAborted()
+      const { workspace, head } = this.current(id)
+      const receipt = this.checkCommand(id, commandId, hash, baseRevision, head)
+      if (receipt) return receipt.revision
+      if (scene.revision !== baseRevision + 1) throw new Error("画布候选修订无效")
+      const revision = head.revision + 1
+      const { sha256 } = await this.files.publish(workspace, id, revision, scene)
+      if (batch?.signal?.aborted) {
+        await this.files.discardRevision(workspace, id, revision)
+        batch.signal.throwIfAborted()
+      }
+      this.manager.commitCanvas(id, {
+        ...head,
+        baseRevision,
+        revision,
+        sha256,
+        cursor: head.cursor + 1,
+        tip: head.cursor + 1,
+        step: { before: baseRevision, after: revision },
+        receipt: { commandId, hash, result: batch?.result },
+        runId: batch?.runId
+      })
+      await this.project(id)
+      return revision
+    })
+  }
+
+  insertArtboard(id: string, commandId: string, baseRevision: number, fingerprint: string, signal: AbortSignal,
+    merge: (scene: SerializedCanvasScene) => Promise<{ scene: SerializedCanvasScene; diagnostics: CanvasDiagnostic[] }>,
+    expectedWorkspacePath?: string
+  ): Promise<CanvasDomInsertResult> {
+    return this.enqueue(id, async () => {
+      signal.throwIfAborted()
+      const { head, workspace } = this.current(id)
+      const receipt = this.sessions.canvasReceipt(id, commandId)
+      if (receipt) {
+        if (receipt.hash !== fingerprint) throw new Error("画布命令 ID 已使用")
+        return { status: "inserted", revision: receipt.revision }
+      }
+      if (expectedWorkspacePath !== undefined && workspace !== expectedWorkspacePath)
+        throw new Error("画布工作目录已切换，请重新导入")
+      if (head.revision !== baseRevision) return { status: "conflict", revision: head.revision }
+      const current = await this.files.read(workspace, id, head.revision, head.sha256)
+      const candidate = await merge(await this.files.hydrate(workspace, current))
+      const revision = head.revision + 1
+      const scene = parseCanvasScene(JSON.stringify(candidate.scene))
+      if (scene.revision !== revision) throw new Error("画布候选修订无效")
+      signal.throwIfAborted()
+      try {
+        const { sha256 } = await this.files.publish(workspace, id, revision, scene)
+        await this.files.writeDiagnostics(workspace, id, revision, candidate.diagnostics)
+        signal.throwIfAborted()
+        this.manager.commitCanvas(id, {
+          ...head, baseRevision, revision, sha256, cursor: head.cursor + 1, tip: head.cursor + 1,
+          step: { before: baseRevision, after: revision }, receipt: { commandId, hash: fingerprint }
+        })
+      } catch (error) {
+        const latest = this.sessions.canvasHead(id)
+        if (!latest || latest.revision < revision) {
+          await Promise.allSettled([
+            this.files.discardRevision(workspace, id, revision), this.files.discardDiagnostics(workspace, id, revision)
+          ])
+        }
+        if (latest && latest.revision !== baseRevision) {
+          const committed = this.sessions.canvasReceipt(id, commandId)
+          if (committed?.hash === fingerprint) return { status: "inserted", revision: committed.revision }
+          return { status: "conflict", revision: latest.revision }
+        }
+        throw error
+      }
+      await this.project(id)
+      return { status: "inserted", revision }
+    })
+  }
+
+  history(id: string, action: "undo" | "redo", commandId: string, baseRevision: number) {
+    if (action !== "undo" && action !== "redo") throw new Error("无效的历史操作")
+    const hash = canvasHash(JSON.stringify([action, baseRevision]))
+    return this.enqueue(id, async () => {
+      const { workspace, head } = this.current(id)
+      const receipt = this.checkCommand(id, commandId, hash, baseRevision, head)
+      if (receipt) return receipt.revision
+      const undo = action === "undo"
+      const step = this.sessions.canvasHistory(id, undo ? head.cursor : head.cursor + 1)
+      if (!step || (undo ? head.cursor === 0 : head.cursor >= head.tip)) return head.revision
+      const source = await this.files.read(workspace, id, undo ? step.before : step.after)
+      const revision = head.revision + 1
+      const { sha256 } = await this.files.publish(
+        workspace,
+        id,
+        revision,
+        await this.files.hydrate(workspace, source)
+      )
+      this.manager.commitCanvas(id, {
+        ...head,
+        baseRevision,
+        revision,
+        sha256,
+        cursor: head.cursor + (undo ? -1 : 1),
+        receipt: { commandId, hash }
+      })
+      await this.project(id)
+      return revision
+    })
+  }
+
+  preview(id: string, revision?: number) {
+    const { workspace, head } = this.current(id)
+    const target = revision ?? head.previewRevision
+    return target == null || target > head.revision
+      ? null
+      : this.files.readPreview(workspace, id, target)
+  }
+
+  savePreview(id: string, revision: number, png: Uint8Array) {
+    return this.enqueue(id, async () => {
+      const { workspace, head } = this.current(id)
+      if (revision !== head.revision || head.previewRevision === revision) return
+      await this.files.writePreview(workspace, id, revision, png)
+      this.manager.commitCanvas(id, { ...head, baseRevision: revision, previewRevision: revision })
+      await this.project(id)
+    })
+  }
+
+  move(id: string, target: string) {
+    return this.enqueue(id, async () => {
+      const { workspace, head } = this.current(id)
+      const destination = await realpath(target)
+      if (destination === workspace) return this.manager.get(id)
+      await this.project(id)
+      await this.files.copy(workspace, destination, id)
+      let snapshot
+      try {
+        const copied = await this.files.read(destination, id, head.revision, head.sha256)
+        await this.files.hydrate(destination, copied)
+        const commit: CanvasCommit = {
+          ...head,
+          baseRevision: head.revision,
+          oldWorkspace: workspace
+        }
+        snapshot = this.manager.commitCanvas(id, commit, destination)
+      } catch (error) {
+        await this.files.remove(destination, id)
+        throw error
+      }
+      await this.project(id)
+      return snapshot
+    })
+  }
+
+  remove(id: string) {
+    return this.enqueue(id, async () => {
+      const { workspace } = this.current(id)
+      this.manager.remove(id, workspace)
+      await this.project(id)
+    })
+  }
+}

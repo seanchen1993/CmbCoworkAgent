@@ -54,9 +54,13 @@ function loadPreferredWidth(): number {
 /** The conversation stays mounted as the generation panel opens beside it. */
 export function DesignWorkspaceLayout({
   showPreview,
+  canvasOnly = false,
+  canvasMode = false,
   children
 }: {
   showPreview: boolean
+  canvasOnly?: boolean
+  canvasMode?: boolean
   children: [ReactNode, ReactNode]
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -105,14 +109,14 @@ export function DesignWorkspaceLayout({
       data-stacked={stacked}
     >
       <style>{workspaceStyles}</style>
-      <section
+      {!canvasOnly && <section
         className="design-chat-pane"
         aria-label="设计对话"
         style={{ width: showPreview && !stacked ? width : "100%" }}
       >
         {children[0]}
-      </section>
-      {showPreview && !stacked && (
+      </section>}
+      {showPreview && !canvasOnly && !stacked && (
         <ResizeHandle
           label="调整对话与页面宽度"
           value={width}
@@ -145,7 +149,7 @@ export function DesignWorkspaceLayout({
         />
       )}
       {showPreview && (
-        <section className="design-canvas-pane" aria-label="设计页面">
+        <section className="design-canvas-pane" aria-label={canvasOnly || canvasMode ? "矢量画布" : "设计页面"}>
           {children[1]}
         </section>
       )}

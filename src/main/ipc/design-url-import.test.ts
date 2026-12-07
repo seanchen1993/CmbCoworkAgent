@@ -142,4 +142,15 @@ describe("design browser opening", () => {
     expect(mocks.browser.requestPanel).not.toHaveBeenCalled()
     expect(mocks.browser.navigate).toHaveBeenCalledWith("https://example.com/page")
   })
+
+  it("does not navigate a replacement browser after an older target finishes preparing", async () => {
+    const preparation = Promise.withResolvers<void>()
+    mocks.browser.prepareTarget.mockReturnValueOnce(preparation.promise)
+    const open = mocks.handlers.get("design:open-import-browser")!
+    const pending = open({}, "https://example.com/old")
+    mocks.browser.getWebContents.mockReturnValue({ ...mocks.contents })
+    preparation.resolve()
+    expect(await pending).toEqual({ success: false, error: "打开网页的请求已结束" })
+    expect(mocks.browser.navigate).not.toHaveBeenCalled()
+  })
 })

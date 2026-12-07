@@ -243,7 +243,8 @@ export async function visitZipStreaming(
 export async function extractZipStreaming(
   zipPath: string,
   targetRootDir: string,
-  limits: PackageSizeLimits = DEFAULT_PACKAGE_SIZE_LIMITS
+  limits: PackageSizeLimits = DEFAULT_PACKAGE_SIZE_LIMITS,
+  signal?: AbortSignal
 ): Promise<{ files: string[]; totalBytes: number }> {
   fs.mkdirSync(targetRootDir, { recursive: true })
   const realRootDir = fs.realpathSync(targetRootDir)
@@ -251,7 +252,9 @@ export async function extractZipStreaming(
   const seenLower = new Set<string>()
   let totalBytes = 0
 
+  signal?.throwIfAborted()
   await visitZipStreaming(zipPath, limits, async (entry) => {
+    signal?.throwIfAborted()
     if (entry.isDirectory) return
     const key = entry.relativePath.toLowerCase()
     if (seenLower.has(key)) {
@@ -280,23 +283,28 @@ export async function extractZipStreaming(
 
     await new Promise<void>((resolve, reject) => {
       let done = false
+      const cancel = () => abort(signal?.reason)
       const abort = (err: unknown) => {
         if (done) return
         done = true
         const destroyable = readStream as NodeJS.ReadableStream & { destroy?: () => void }
+        signal?.removeEventListener("abort", cancel)
         destroyable.destroy?.()
+        writeStream.once("close", () => reject(err instanceof Error ? err : new Error(String(err))))
         writeStream.destroy()
-        reject(err instanceof Error ? err : new Error(String(err)))
       }
 
       readStream.on("error", abort)
       writeStream.on("error", abort)
-      writeStream.on("finish", () => {
+      writeStream.on("close", () => {
         if (!done) {
           done = true
+          signal?.removeEventListener("abort", cancel)
           resolve()
         }
       })
+      signal?.addEventListener("abort", cancel, { once: true })
+      if (signal?.aborted) cancel()
 
       readStream.on("data", (chunk: Buffer) => {
         entryBytes += chunk.length
@@ -330,6 +338,7 @@ export async function extractZipStreaming(
     files.push(entry.relativePath)
   })
 
+  signal?.throwIfAborted()
   files.sort()
   return { files, totalBytes }
 }

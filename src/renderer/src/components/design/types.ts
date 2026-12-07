@@ -1,3 +1,4 @@
+import type { CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import type { FileAttachment as BaseFileAttachment } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
@@ -66,7 +67,7 @@ export type GenerationState =
   | "error"
   | "cancelled"
   | "interrupted"
-export type DesignSessionKind = "prompt" | "import_url" | "import_html" | "prototype_zip"
+export type DesignSessionKind = "prompt" | "import_url" | "import_html" | "prototype_zip" | "canvas"
 export type AnswerValue = string | string[]
 
 /** Structured selection values emitted by the standalone design creation page. */
@@ -257,7 +258,7 @@ export interface FloatingPanelPosition {
 }
 
 export interface DesignSourceInfo {
-  kind: Exclude<DesignSessionKind, "prompt">
+  kind: "import_url" | "import_html" | "prototype_zip"
   label: string
   detail?: string
 }
@@ -348,6 +349,9 @@ export interface DesignApprovalRequest {
 }
 
 export interface TabState {
+  canvas?: CanvasSessionMeta
+  canvasRun?: CanvasRunProgress
+  canvasViewport?: CanvasViewportState
   assetBackedPreview?: boolean
   singleVariant?: boolean
   creationSelection?: DesignCreationSelection | null
@@ -420,6 +424,7 @@ export interface TabState {
 }
 
 export interface SessionMeta {
+  canvas?: CanvasSessionMeta
   generationState?: GenerationState | "waiting_approval"
   unread?: boolean
   lastActivitySeq?: number

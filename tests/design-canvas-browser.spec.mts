@@ -1,0 +1,160 @@
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { resolve } from "node:path"
+import { build } from "esbuild"
+import { chromium, type Browser, type Page } from "playwright"
+
+const origin = "https://canvas-fixture.invalid"
+const fixture = await build({
+  stdin: {
+    resolveDir: process.cwd(),
+    loader: "tsx",
+    contents: `
+      import React, { useState } from "react"
+      import { createRoot } from "react-dom/client"
+      import { DesignCreationPage } from "./src/renderer/src/components/design/DesignCreationPage"
+      import { DesignGallery } from "./src/renderer/src/components/design/DesignGallery"
+      import { DesignWorkspaceLayout } from "./src/renderer/src/components/design/DesignWorkspaceLayout"
+      import { DesignCanvasHost } from "./src/renderer/src/components/design/DesignCanvasHost"
+      import { blockDesignCanvas } from "./src/renderer/src/lib/design-canvas-visibility"
+      window.viewports = []
+      window.api = {
+        design: {
+          sessions: {},
+          listTemplates: async () => [],
+          listImportedTemplates: async () => [],
+          canvas: {
+            attach: async () => ({ status: "ready", attachmentId: "lease", editorEpoch: "epoch", revision: 0 }),
+            detach: async () => {},
+            setViewport: async (value) => window.viewports.push(value),
+            getPreview: async () => Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRMsAAAAASUVORK5CYII="), (char) => char.charCodeAt(0)),
+            onStatus: () => () => {}
+          }
+        },
+        requirements: { getToken: async () => ({ success: true, token: "fixture" }) }
+      }
+      let releaseDrawer
+      function Fixture() {
+        const [screen, setScreen] = useState("create")
+        const [session, setSession] = useState(null)
+        const [modal, setModal] = useState(false)
+        const [menu, setMenu] = useState(false)
+        return <div style={{display:"flex",flexDirection:"column",height:650}}>
+          {screen === "create" && <DesignCreationPage
+            onBack={() => setScreen("gallery")} onEnterDesign={() => {}}
+            workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
+            designSystemGroups={[]} selectedDesignSystemId={null} onDesignSystemChange={() => {}}
+            onOpenSystemLibrary={() => {}} importingSource={null}
+            onImportUrl={() => {}} onImportHtml={() => {}} onImportPrototypeZip={() => {}}
+            onImportFig={() => setModal(true)}
+            onCreateCanvas={() => {
+              setSession({ id:"ds_canvas_fixture", kind:"canvas", title:"本地组件", createdAt:1, updatedAt:1,
+                canvas:{ source:"blank", revision:1, previewRevision:1 } })
+              setScreen("canvas")
+            }} />}
+          {screen === "gallery" && <DesignGallery sessionIndex={session ? [session] : []}
+            onOpen={() => setScreen("canvas")} onNew={() => setScreen("create")} onDelete={() => {}}
+            workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}} onManageSystems={() => {}} />}
+          {screen === "canvas" && <>
+            <div>
+              <button onClick={() => setScreen("gallery")}>返回画廊</button>
+              <button onClick={() => setModal(!modal)}>切换对话框</button>
+              <button onClick={() => setMenu(!menu)}>切换菜单</button>
+              <button onClick={() => { if (releaseDrawer) { releaseDrawer(); releaseDrawer = undefined }
+                else releaseDrawer = blockDesignCanvas() }}>切换资源抽屉</button>
+            </div>
+            <DesignWorkspaceLayout canvasOnly showPreview>
+              <div>HTML 对话夹具</div>
+              <DesignCanvasHost active sessionId={session.id} previewRevision={session.canvas.previewRevision} />
+            </DesignWorkspaceLayout>
+          </>}
+          {modal && <div role="dialog"><button onClick={() => setModal(false)}>关闭对话框</button></div>}
+          {menu && <div role="menu" data-state="open">浮层菜单</div>}
+        </div>
+      }
+      createRoot(document.getElementById("root")).render(<Fixture />)
+    `
+  },
+  bundle: true,
+  write: false,
+  format: "iife",
+  platform: "browser",
+  jsx: "automatic",
+  alias: { "@": resolve("src/renderer/src") },
+  define: {
+    "process.env.NODE_ENV": '"test"',
+    "import.meta.env": JSON.stringify({ DEV: false, VITE_LEANSTAR_REVIEW_GATEWAY_URL: origin })
+  }
+})
+async function verifyCanvas(page: Page): Promise<void> {
+  await page.route(`${origin}/**`, (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (path === "/api/leanstar/namespaces/tree") {
+      return route.fulfill({ json: { namespaceTreeList: [] } })
+    }
+    return path === "/app.js"
+      ? route.fulfill({ contentType: "text/javascript", body: fixture.outputFiles[0].text })
+      : route.fulfill({
+          contentType: "text/html; charset=utf-8",
+          body: '<!doctype html><div id="root"></div><script src="/app.js"></script>'
+        })
+  })
+  await page.goto(origin)
+  await page.getByRole("button", { name: /导入 .fig 到画布/ }).click()
+  await page.getByRole("dialog").waitFor()
+  await page.getByRole("button", { name: "关闭对话框" }).click()
+  await page.getByRole("button", { name: /离线画布设计/ }).click()
+  const host = page.getByTestId("design-canvas-host")
+  await host.waitFor()
+  assert.equal(await page.getByText("HTML 对话夹具").count(), 0)
+  const waitVisible = async (visible: boolean): Promise<void> => {
+    await page.waitForFunction(
+      (desired) =>
+        (window as unknown as { viewports: Array<{ visible: boolean }> }).viewports.at(-1)
+          ?.visible === desired,
+      visible
+    )
+  }
+  await waitVisible(true)
+  await page.getByRole("button", { name: "切换对话框" }).click()
+  await waitVisible(false)
+  await page.getByRole("button", { name: "切换菜单" }).click()
+  await page.getByRole("button", { name: "切换资源抽屉" }).click()
+  await page.getByRole("button", { name: "关闭对话框" }).click()
+  assert.equal(await host.getAttribute("data-occluded"), "true")
+  await page.getByRole("button", { name: "切换菜单" }).click()
+  assert.equal(await host.getAttribute("data-occluded"), "true")
+  await page.getByRole("button", { name: "切换资源抽屉" }).click()
+  await waitVisible(true)
+  await page.getByRole("button", { name: "返回画廊" }).click()
+  await page.getByRole("img", { name: "矢量画布预览" }).waitFor()
+  assert.ok(await page.getByText("矢量画布", { exact: true }).count())
+  await page.getByText("本地组件", { exact: true }).click()
+  await host.waitFor()
+}
+
+let browser: Browser | undefined
+try {
+  const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  browser = await chromium.launch({
+    headless: true,
+    executablePath:
+      process.env.CHROMIUM_EXECUTABLE_PATH || (existsSync(chrome) ? chrome : undefined)
+  })
+  const page = await browser.newPage()
+  const pageFailure = Promise.withResolvers<never>()
+  const onPageError = (error: Error): void => {
+    pageFailure.reject(
+      new Error("Uncaught canvas fixture error: " + error.message, { cause: error })
+    )
+  }
+  page.on("pageerror", onPageError)
+  try {
+    await Promise.race([pageFailure.promise, verifyCanvas(page)])
+  } finally {
+    page.off("pageerror", onPageError)
+  }
+  console.log("Wave 1 Chromium canvas creation, Gallery and occlusion passed")
+} finally {
+  await browser?.close()
+}

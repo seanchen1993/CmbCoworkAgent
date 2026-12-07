@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { WebContents, WebFrameMain } from "electron"
 import { extractDesignPageSnapshot, type CapturedPageSnapshot } from "./page-snapshot"
+import { validateCanvasWebUrl } from "./canvas/dom-origin"
 
 /** Installed in each frame before the child handshake. WindowProxy identity maps
  * repeated URLs and unnamed/cross-origin frames to their actual owning element. */
@@ -16,7 +17,12 @@ export function installFrameCaptureBridge(key: string): void {
         if (element instanceof HTMLIFrameElement && element.contentWindow === event.source) {
           slots.set(element, String(event.data.frameId))
           element.contentWindow?.postMessage(
-            { captureKey: key, kind: "identified", frameId: event.data.frameId },
+            {
+              captureKey: key,
+              kind: "identified",
+              frameId: event.data.frameId,
+              hasNetworkSource: !element.hasAttribute("srcdoc") && /^https?:\/\//i.test(element.src)
+            },
             "*"
           )
           return
@@ -34,7 +40,7 @@ export function installFrameCaptureBridge(key: string): void {
   }
 }
 
-export function identifyCaptureFrame(key: string, frameId: string): Promise<void> {
+export function identifyCaptureFrame(key: string, frameId: string): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup()
@@ -48,7 +54,7 @@ export function identifyCaptureFrame(key: string, frameId: string): Promise<void
         event.data.frameId === frameId
       ) {
         cleanup()
-        resolve()
+        resolve(event.data.hasNetworkSource === true)
       }
     }
     const cleanup = () => {
@@ -99,6 +105,7 @@ export function captureFrameOwnerRect(
 
 export interface CaptureFrameTree {
   snapshot: CapturedPageSnapshot
+  viewport: { width: number; height: number }
   readBlob: (url: string, frameId?: string) => Promise<string | null>
   assertCurrent: () => void
   dispose: () => void
@@ -106,7 +113,8 @@ export interface CaptureFrameTree {
 
 export async function captureFrameTree(
   contents: WebContents,
-  signal: AbortSignal
+  signal: AbortSignal,
+  canvas?: { failedFrameIds: ReadonlySet<number> }
 ): Promise<CaptureFrameTree> {
   const key = `__design_capture_${randomUUID().replaceAll("-", "")}`
   const main = contents.mainFrame
@@ -121,6 +129,13 @@ export async function captureFrameTree(
   const urls = new Map<WebFrameMain, string>()
   const snapshots = new Map<WebFrameMain, CapturedPageSnapshot>()
   const errors = new Map<string, string>()
+  const assertCanvasChildAvailable = (frame: WebFrameMain, hasNetworkSource = false) => {
+    if (!canvas) return
+    const url = frame.url
+    if (canvas.failedFrameIds.has(frame.frameTreeNodeId) || (url === "about:blank" && hasNetworkSource))
+      throw new Error("嵌入页面加载失败")
+    if (url !== "about:blank" && url !== "about:srcdoc") validateCanvasWebUrl(url)
+  }
   const execute = async <T>(
     frame: WebFrameMain,
     code: string,
@@ -152,6 +167,7 @@ export async function captureFrameTree(
     await Promise.all(
       children.map(async (frame) => {
         try {
+          assertCanvasChildAvailable(frame)
           await execute(frame, bridge)
         } catch (error) {
           signal.throwIfAborted()
@@ -166,10 +182,11 @@ export async function captureFrameTree(
         try {
           const parentId = frame.parent && ids.get(frame.parent)
           if (!parentId || errors.has(parentId)) throw new Error("上层嵌入页面不可读取")
-          await execute(
+          const hasNetworkSource = await execute<boolean>(
             frame,
             `(${identifyCaptureFrame.toString()})(${JSON.stringify(key)},${JSON.stringify(id)})`
           )
+          assertCanvasChildAvailable(frame, hasNetworkSource)
         } catch (error) {
           signal.throwIfAborted()
           errors.set(id, error instanceof Error ? error.message : "页面已关闭")
@@ -179,17 +196,23 @@ export async function captureFrameTree(
     let next = 0
     let totalBytes = 0
     let totalNodes = 0
+    const extractSource = `(${extractDesignPageSnapshot.toString()})(${JSON.stringify({
+      bridgeKey: key,
+      allowedFrameIds: [...ids.values()].filter((id) => !canvas || !errors.has(id)),
+      canvas: Boolean(canvas)
+    })})`
     const extract = async () => {
       while (next < selected.length) {
         const frame = selected[next++],
           id = ids.get(frame)!
         if (errors.has(id)) continue
         try {
+          assertCanvasChildAvailable(frame)
           const url = frame.url
-          const snapshot = await execute<CapturedPageSnapshot>(
-            frame,
-            `(${extractDesignPageSnapshot.toString()})(${JSON.stringify({ bridgeKey: key, allowedFrameIds: [...ids.values()] })})`
-          )
+          const snapshot = await execute<CapturedPageSnapshot>(frame, extractSource)
+          assertCanvasChildAvailable(frame)
+          if (canvas && snapshot.url !== "about:blank" && snapshot.url !== "about:srcdoc")
+            validateCanvasWebUrl(snapshot.url)
           if (frame.isDestroyed() || frame.detached || frame.url !== url)
             throw new Error("采集期间嵌入页面发生跳转")
           if (snapshot.restrictedReason && frame !== main)
@@ -213,7 +236,7 @@ export async function captureFrameTree(
     next = 1
     const mainSnapshot = await execute<CapturedPageSnapshot>(
       main,
-      `(${extractDesignPageSnapshot.toString()})(${JSON.stringify({ bridgeKey: key, allowedFrameIds: [...ids.values()] })})`,
+      extractSource,
       { timeout: 15_000, timeoutMessage: "提取主页面超时（15 秒）" }
     )
     snapshots.set(main, mainSnapshot)
@@ -230,7 +253,7 @@ export async function captureFrameTree(
       "({width:innerWidth,height:innerHeight})"
     )
     for (const [frame, id] of ids) {
-      if (!errors.has(id) || !frame.parent) continue
+      if (canvas || !errors.has(id) || !frame.parent) continue
       try {
         const owner = await execute<ReturnType<typeof captureFrameOwnerRect>>(
           frame.parent,
@@ -292,6 +315,7 @@ export async function captureFrameTree(
     for (const child of mainSnapshot.frames) mainSnapshot.warnings.push(...child.warnings)
     return {
       snapshot: mainSnapshot,
+      viewport,
       readBlob: async (url, frameId = "main") => {
         const frame = [...ids].find(([, id]) => id === frameId)?.[0]
         if (!frame || !snapshots.has(frame)) return null

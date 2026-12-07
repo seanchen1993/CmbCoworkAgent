@@ -253,6 +253,19 @@ async function moveDirectorySafe(sourceDir: string, targetDir: string): Promise<
   }
 }
 
+export async function prepareDesignPackageFiles(sourcePath: string, filesDir: string, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const isZip = /\.zip$/i.test(sourcePath)
+  if (!isZip && !/\.html?$/i.test(sourcePath)) throw new Error("请选择 .html、.htm 或 .zip 文件")
+  const prepared = isZip
+    ? { ...await extractZipStreaming(sourcePath, filesDir, undefined, signal), missingAssets: [], outOfScopeAssets: [] }
+    : copySingleHtmlWithDependencies(sourcePath, filesDir)
+  signal?.throwIfAborted()
+  const pages = rankTemplateEntryPages(prepared.files)
+  if (!pages.length) throw new Error("压缩包或文件中未找到 HTML 入口页面")
+  return { ...prepared, pages, defaultEntryPath: isZip ? pages[0] : path.basename(sourcePath) }
+}
+
 interface StagedPackageImport {
   stageId: string
   ownerId: number
@@ -393,29 +406,8 @@ export class DesignPackageService {
     fs.mkdirSync(filesDir, { recursive: true })
 
     try {
-      let files: string[]
-      let totalBytes: number
-      let missingAssets: string[] = []
-      let outOfScopeAssets: string[] = []
-
-      if (isZip) {
-        const extracted = await extractZipStreaming(resolvedSource, filesDir)
-        files = extracted.files
-        totalBytes = extracted.totalBytes
-      } else {
-        const copied = copySingleHtmlWithDependencies(resolvedSource, filesDir)
-        files = copied.files
-        totalBytes = copied.totalBytes
-        missingAssets = copied.missingAssets
-        outOfScopeAssets = copied.outOfScopeAssets
-      }
-
-      const pages = rankTemplateEntryPages(files)
-      if (!pages.length) {
-        throw new Error("压缩包或文件中未找到 HTML 入口页面")
-      }
-
-      const defaultEntryPath = isHtml ? path.basename(resolvedSource) : pages[0]
+      const { files, totalBytes, missingAssets, outOfScopeAssets, pages, defaultEntryPath } =
+        await prepareDesignPackageFiles(resolvedSource, filesDir)
       const audit = auditPackageDependencies(filesDir, defaultEntryPath, files)
       const mergedMissing = Array.from(new Set([...missingAssets, ...audit.missingAssets]))
       const mergedOutOfScope = Array.from(new Set([...outOfScopeAssets, ...audit.outOfScopeAssets]))

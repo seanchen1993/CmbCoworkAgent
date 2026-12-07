@@ -1,5 +1,5 @@
 import { captureFrameTree, type CaptureFrameTree } from "./frame-capture"
-import { BrowserWindow, type WebContents } from "electron"
+import { BrowserWindow, webFrameMain, type DownloadItem, type WebContents } from "electron"
 import { getBuiltinBrowserSession } from "../../browser/core/browser-profile-session"
 import { getGlobalBrowserService } from "../../browser/core/browser-service-registry"
 import type {
@@ -9,6 +9,7 @@ import type {
 } from "../../../shared/design-url-import"
 import { type CapturedPageSnapshot } from "./page-snapshot"
 import { extractDesignStyleSnapshot, type DesignStyleSnapshot } from "./system-style-snapshot"
+import { validateCanvasWebUrl } from "./canvas/dom-origin"
 
 export function abortableCapture<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason)
@@ -59,9 +60,38 @@ export async function waitForDesignPage(captureCurrentState = false): Promise<bo
   }
 }
 
+async function loadCanvasPage(contents: WebContents, url: string, signal: AbortSignal): Promise<boolean> {
+  const pendingResources = Promise.withResolvers<false>()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const onDomReady = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => pendingResources.resolve(false), 4_000)
+  }
+  const onNavigation = (_event: Electron.Event, _url: string, inPlace: boolean, main: boolean) => {
+    if (main && !inPlace) clearTimeout(timer)
+  }
+  contents.on("dom-ready", onDomReady)
+  contents.on("did-start-navigation", onNavigation)
+  try {
+    signal.throwIfAborted()
+    const loaded = await abortableCapture(
+      Promise.race([contents.loadURL(url).then(() => true), pendingResources.promise]),
+      signal
+    )
+    signal.throwIfAborted()
+    if (!loaded && contents.isLoading()) contents.stop()
+    return loaded
+  } finally {
+    clearTimeout(timer)
+    contents.removeListener("dom-ready", onDomReady)
+    contents.removeListener("did-start-navigation", onNavigation)
+  }
+}
+
 export interface DesignCapturedPage {
   styles?: DesignStyleSnapshot
   snapshot: CapturedPageSnapshot
+  viewport?: { width: number; height: number }
   screenshot: Buffer
   warnings: DesignImportWarning[]
   readBlob: (url: string, frameId?: string) => Promise<string | null>
@@ -73,24 +103,32 @@ export async function captureDesignPage(
   request: DesignImportRequest,
   signal: AbortSignal,
   progress: (stage: DesignImportProgress["stage"], message: string) => void,
-  options?: { includeDesignStyles: boolean }
+  options?: { includeDesignStyles?: boolean; canvas?: boolean }
 ): Promise<DesignCapturedPage> {
+  signal.throwIfAborted()
+  const canvas = options?.canvas
   let frames: CaptureFrameTree | undefined
   let window: BrowserWindow | null = null
   let contents: WebContents
+  let httpStatus = 200
   if (request.source === "current-browser") {
-    const current = getGlobalBrowserService()?.getWebContents()
+    const browser = getGlobalBrowserService()
+    const current = browser?.getWebContents()
     if (!current || !/^https?:\/\//i.test(current.getURL()))
       throw new Error("请先在内置浏览器中打开要还原的网页")
+    if (canvas) validateCanvasWebUrl(current.getURL())
     contents = current
+    httpStatus = browser?.getDocumentHttpStatus?.(contents) ?? httpStatus
   } else {
+    if (canvas) validateCanvasWebUrl(request.url!)
+    const browserSession = getBuiltinBrowserSession()
     window = new BrowserWindow({
       show: false,
       useContentSize: true,
       width: request.viewport?.width ?? 1440,
       height: request.viewport?.height ?? 1000,
       webPreferences: {
-        session: getBuiltinBrowserSession(),
+        session: browserSession,
         backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
@@ -100,22 +138,63 @@ export async function captureDesignPage(
     })
     contents = window.webContents
     contents.setWindowOpenHandler(() => ({ action: "deny" }))
-    contents.setUserAgent(getBuiltinBrowserSession().getUserAgent())
+    contents.setUserAgent(browserSession.getUserAgent())
   }
   const ownedWindow = window
   const failure = new AbortController()
   const combined = AbortSignal.any([signal, failure.signal])
   let locked = request.source === "current-browser"
   let disposed = false
-  let httpStatus = 200
-  const onNavigation = (_event: unknown, _url: string, _inPlace: boolean, main: boolean) => {
-    if (main && locked) failure.abort(new Error("抓取期间页面发生跳转，请重新抓取当前页"))
+  let unavailableFrame = false
+  const failedFrameIds = new Set<number>()
+  const onNavigation = (event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>) => {
+    if (event.isMainFrame && locked) failure.abort(new Error("抓取期间页面发生跳转，请重新抓取当前页"))
+    if (!canvas || event.isSameDocument) return
+    if (event.isMainFrame) {
+      failedFrameIds.clear()
+      unavailableFrame = false
+    } else if (event.frame) {
+      failedFrameIds.delete(event.frame.frameTreeNodeId)
+    }
+  }
+  const onFrameLoadFailed = (
+    _event: Electron.Event, code: number, _description: string, _url: string,
+    main: boolean, processId: number, routingId: number
+  ) => {
+    // ERR_ABORTED also fires for replaced navigations and when the capture stops loading resources.
+    if (main || code === -3) return
+    const frame = webFrameMain.fromId(processId, routingId)
+    if (frame && !frame.detached && !frame.isDestroyed()) failedFrameIds.add(frame.frameTreeNodeId)
+    else unavailableFrame = true
+  }
+  const onFrameNavigate = (event: Electron.Event<{ url: string; isMainFrame: boolean }>) => {
+    if (!event.isMainFrame && ["about:blank", "about:srcdoc"].includes(event.url)) return
+    try {
+      validateCanvasWebUrl(event.url)
+    } catch (error) {
+      event.preventDefault()
+      if (event.isMainFrame) failure.abort(error)
+      else unavailableFrame = true
+    }
+  }
+  const captureSession = canvas && ownedWindow ? contents.session : undefined
+  const denyDownload = (event: Electron.Event, _item: DownloadItem, source: WebContents) => {
+    if (source === contents) event.preventDefault()
   }
   const onGone = () => failure.abort(new Error("抓取页面已关闭或渲染进程退出"))
   const onNavigated = (_event: unknown, _url: string, status: number) => {
     httpStatus = status
   }
   contents.on("did-start-navigation", onNavigation)
+  if (canvas) {
+    contents.on("did-fail-load", onFrameLoadFailed)
+    contents.on("did-fail-provisional-load", onFrameLoadFailed)
+  }
+  if (captureSession) {
+    contents.on("will-frame-navigate", onFrameNavigate)
+    contents.on("will-redirect", onFrameNavigate)
+    captureSession.prependListener("will-download", denyDownload)
+  }
   contents.on("did-navigate", onNavigated)
   contents.on("render-process-gone", onGone)
   contents.on("destroyed", onGone)
@@ -124,6 +203,11 @@ export async function captureDesignPage(
     disposed = true
     frames?.dispose()
     contents.removeListener("did-start-navigation", onNavigation)
+    contents.removeListener("did-fail-load", onFrameLoadFailed)
+    contents.removeListener("did-fail-provisional-load", onFrameLoadFailed)
+    contents.removeListener("will-frame-navigate", onFrameNavigate)
+    contents.removeListener("will-redirect", onFrameNavigate)
+    captureSession?.removeListener("will-download", denyDownload)
     contents.removeListener("did-navigate", onNavigated)
     contents.removeListener("render-process-gone", onGone)
     contents.removeListener("destroyed", onGone)
@@ -143,33 +227,36 @@ export async function captureDesignPage(
       "loading",
       request.source === "current-browser" ? "读取内置浏览器当前页" : "使用浏览器登录态加载网页"
     )
+    let loaded = true
     if (ownedWindow) {
-      const loadDeadline = AbortSignal.timeout(30_000)
-      await abortableCapture(
-        contents.loadURL(request.url!),
-        AbortSignal.any([combined, loadDeadline])
-      )
+      const loadDeadline = AbortSignal.any([combined, AbortSignal.timeout(30_000)])
+      if (canvas) loaded = await loadCanvasPage(contents, request.url!, loadDeadline)
+      else await abortableCapture(contents.loadURL(request.url!), loadDeadline)
+    } else if (canvas) {
+      loaded = !contents.isLoading()
     }
     progress("waiting_render", "等待页面内容、字体和图片渲染")
     const captureCurrentState =
       request.source === "current-browser" && !options?.includeDesignStyles
-    const settled = await execute<boolean>(
+    const settled = loaded && await execute<boolean>(
       `(${waitForDesignPage.toString()})(${captureCurrentState})`
     )
     locked = true
     const url = contents.getURL()
     progress("extracting", "提取页面内容和样式")
-    frames = await captureFrameTree(contents, combined)
+    if (canvas) validateCanvasWebUrl(url)
+    frames = await captureFrameTree(contents, combined, canvas ? { failedFrameIds } : undefined)
     const snapshot = frames.snapshot
-    if (!/^https?:\/\//i.test(snapshot.url)) throw new Error("仅支持抓取 HTTP 或 HTTPS 网页")
+    if (canvas) validateCanvasWebUrl(snapshot.url)
+    else if (!/^https?:\/\//i.test(snapshot.url)) throw new Error("仅支持抓取 HTTP 或 HTTPS 网页")
     if (Buffer.byteLength(snapshot.html) > 15 * 1024 * 1024)
       throw new Error("页面快照超过 15MB，请缩小页面范围")
-    if (!snapshot.textLength && !snapshot.restrictedReason && !/<(?:img|svg|canvas|video|iframe)\b/i.test(snapshot.html))
-      throw new Error("页面没有可还原的正文或图像")
     if ([401, 403, 429].includes(httpStatus))
       snapshot.restrictedReason ||= `页面返回 HTTP ${httpStatus}，请在浏览器中检查登录或访问限制。`
     else if (httpStatus >= 400) throw new Error(`页面加载失败：HTTP ${httpStatus}`)
-    const screenshot = (await abortableCapture(contents.capturePage(), combined)).toPNG()
+    if (!snapshot.textLength && !snapshot.restrictedReason && !/<(?:img|svg|canvas|video|iframe)\b/i.test(snapshot.html))
+      throw new Error("页面没有可还原的正文或图像")
+    const screenshot = canvas ? Buffer.alloc(0) : (await abortableCapture(contents.capturePage(), combined)).toPNG()
     const styles = options?.includeDesignStyles
       ? await execute<DesignStyleSnapshot>(`(${extractDesignStyleSnapshot.toString()})()`)
       : undefined
@@ -179,14 +266,17 @@ export async function captureDesignPage(
       if (contents.isDestroyed() || contents.getURL() !== url)
         throw new Error("来源页面已改变，请重新抓取")
     }
+    const warnings: DesignImportWarning[] = []
+    if (!loaded) warnings.push({ code: "resource_load_timeout", message: "部分网页资源加载未完成，已保留可读取的页面内容。" })
+    else if (!settled) warnings.push({ code: "render_unsettled", message: "页面仍在变化，已保存当前可见状态。" })
+    if (unavailableFrame) warnings.push({ code: "frame_unavailable", message: "部分嵌入页面地址不可读取，已保留布局占位。" })
     assertCurrent()
     return {
+      viewport: canvas ? frames.viewport : undefined,
       styles,
       snapshot,
       screenshot,
-      warnings: settled
-        ? []
-        : [{ code: "render_unsettled", message: "页面仍在变化，已保存当前可见状态。" }],
+      warnings,
       assertCurrent,
       readBlob: frames.readBlob,
       dispose: () => {

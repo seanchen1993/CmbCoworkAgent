@@ -1,0 +1,434 @@
+export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
+export const DESIGN_CANVAS_SCHEME = "design-canvas"
+export const DESIGN_CANVAS_HOST = "editor"
+export const DESIGN_CANVAS_ORIGIN = `${DESIGN_CANVAS_SCHEME}://${DESIGN_CANVAS_HOST}`
+export const DESIGN_CANVAS_PROTOCOL = "design-canvas/1"
+
+export { DESIGN_CANVAS_CHANNELS } from "./design-canvas-editor-ipc"
+
+export interface CanvasDocumentRef {
+  sessionId: string
+  engineVersion: string
+  revision: number
+  documentRef: string
+}
+
+export interface CanvasProperties {
+  name?: string
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  cornerRadius?: number
+  layoutMode?: "NONE" | "HORIZONTAL" | "VERTICAL" | "WRAP"
+  itemSpacing?: number
+  text?: string
+  fontSize?: number
+  fontFamily?: string
+  fontWeight?: number
+  textAlignHorizontal?: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFIED"
+  opacity?: number
+  visible?: boolean
+  locked?: boolean
+  paddingTop?: number
+  paddingBottom?: number
+  paddingLeft?: number
+  paddingRight?: number
+  fill?: string
+  stroke?: string
+  strokeWeight?: number
+  shadow?: CanvasShadow
+  fills?: Array<{ color: string; opacity?: number }>
+  strokes?: Array<{ color: string; opacity?: number; weight: number }>
+  effects?: CanvasShadow[]
+}
+
+export interface CanvasShadow {
+  color: string
+  x: number
+  y: number
+  blur: number
+  kind?: "DROP_SHADOW" | "INNER_SHADOW"
+}
+
+export type CanvasVariableType = "COLOR" | "FLOAT" | "BOOLEAN" | "STRING"
+
+interface CanvasCreate {
+  parentId: string
+  binding?: string
+  properties?: CanvasProperties
+}
+
+export type CanvasOperation =
+  | (CanvasCreate & { type: "create_frame" })
+  | (CanvasCreate & { type: "create_shape"; shape: "RECTANGLE" | "ELLIPSE" | "LINE" })
+  | (CanvasCreate & { type: "create_text"; properties: CanvasProperties & { text: string } })
+  | { type: "update_node"; nodeId: string; properties: CanvasProperties }
+  | { type: "delete_node"; nodeId: string }
+  | (CanvasCreate & { type: "create_vector"; svg: string })
+  | { type: "image_fill"; nodeId: string; bytes: Uint8Array }
+  | { type: "move_node"; nodeId: string; parentId: string; index?: number }
+  | { type: "duplicate_node"; nodeId: string; parentId?: string; binding?: string }
+  | { type: "bind_variable"; nodeId: string; field: string; variableId: string }
+  | { type: "create_variable_collection"; name: string; binding?: string }
+  | { type: "create_variable_mode"; collectionId: string; name: string; binding?: string }
+  | {
+      type: "create_variable"
+      collectionId: string
+      name: string
+      variableType: CanvasVariableType
+      value: string | number | boolean
+      binding?: string
+    }
+  | { type: "set_variable"; variableId: string; modeId: string; value: string | number | boolean }
+  | { type: "apply_variable_mode"; nodeId: string; collectionId: string; modeId: string }
+
+export interface CanvasBatchRequest {
+  protocol: typeof DESIGN_CANVAS_PROTOCOL
+  commandId: string
+  baseRevision: number
+  operations: CanvasOperation[]
+}
+
+export type CanvasBatchResult =
+  | { status: "committed"; revision: number; bindings: Record<string, string> }
+  | { status: "conflict" | "busy" | "unavailable" | "cancelled"; revision: number }
+  | { status: "rejected"; revision: number; message: string }
+
+export interface CanvasNodeSummary {
+  id: string
+  parentId: string | null
+  type: string
+  name: string
+  text: string
+  layoutMode: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface CanvasState {
+  revision: number
+  pageId: string
+  nodes: CanvasNodeSummary[]
+  selection: string[]
+  editing?: boolean
+  saving?: boolean
+  canUndo: boolean
+  canRedo: boolean
+}
+
+export type CanvasCommand =
+  | {
+      type:
+        | "get_state"
+        | "flush_edit"
+        | "lock_dom_insert"
+        | "unlock_dom_insert"
+        | "undo"
+        | "redo"
+        | "export_scene_json"
+        | "export_fig"
+        | "capture_png"
+        | "dispose"
+    }
+  | { type: "batch_edit"; batch: CanvasBatchRequest }
+  | { type: "inspect_canvas"; query: CanvasInspection }
+  | { type: "capture_target_png"; nodeId?: string }
+  | {
+      type: "load_scene_json"
+      json: string
+      durable?: boolean
+      canUndo?: boolean
+      canRedo?: boolean
+      message?: string
+    }
+  | { type: "set_viewport"; viewport: CanvasViewportState }
+  | { type: "ack_edit"; revision: number; canUndo: boolean; canRedo: boolean; message?: string }
+  | { type: "import_fig"; bytes: Uint8Array }
+
+export interface CanvasCommandRequest {
+  editorEpoch: string
+  requestId: string
+  command: CanvasCommand
+}
+
+export type CanvasCommandValue =
+  | CanvasState
+  | CanvasBatchResult
+  | CanvasInspectionValue
+  | { revision: number; bytes: Uint8Array }
+  | { json: string }
+  | { bytes: Uint8Array }
+  | { state: CanvasState; diagnostics: string[] }
+  | { disposed: true }
+
+export type CanvasCommandResponse = {
+  editorEpoch: string
+  requestId: string
+} & ({ ok: true; value: CanvasCommandValue } | { ok: false; error: string })
+
+export interface CanvasEditorReadyPayload {
+  editorEpoch: string
+  engineVersion: string
+  canvasKitLoaded: boolean
+  loadedFonts: string[]
+  error?: string
+}
+
+export interface DesignCanvasBridge {
+  change(payload: CanvasEditorChange & { editorEpoch: string }): void
+  requestFonts(editorEpoch: string, family?: string, style?: string): Promise<CanvasFontResult>
+  ready(payload: CanvasEditorReadyPayload): void
+  onCommand(listener: (request: CanvasCommandRequest) => void): () => void
+  sendResult(response: CanvasCommandResponse): void
+  cancel(listener: (requestId: string) => void): () => void
+}
+
+/** Sort object keys so a replay does not depend on IPC caller property order. */
+export function canvasBatchFingerprint(batch: CanvasBatchRequest): string {
+  return JSON.stringify(batch, (_key, value: unknown) =>
+    value instanceof Uint8Array
+      ? Array.from(value)
+      : value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+        : value
+  )
+}
+
+export type CanvasSourceKind = "blank" | "fig" | "html" | "url"
+
+export interface CanvasSessionMeta {
+  source: CanvasSourceKind
+  revision: number
+  previewRevision?: number
+}
+
+export interface SerializedCanvasScene {
+  version: 1
+  revision: number
+  pageId: string
+  graph: Record<string, unknown>
+}
+
+export interface CanvasAssetRef {
+  sha256: string
+  ext: "png" | "jpg" | "gif" | "webp" | "bin"
+  bytes: number
+}
+
+export interface CanvasDocument {
+  schemaVersion: 1
+  engineVersion: string
+  sessionId: string
+  revision: number
+  scene: SerializedCanvasScene
+  assets: Record<string, CanvasAssetRef>
+}
+
+export interface CanvasDiagnostic {
+  code: string
+  severity: "info" | "warning" | "error"
+  message: string
+  nodeId?: string
+}
+
+export interface CanvasImportStageSummary {
+  jobId: string
+  fileName: string
+  pages: Array<{ id: string; name: string; frames: Array<{ id: string; name: string }> }>
+  diagnostics: CanvasDiagnostic[]
+  preview?: Uint8Array
+}
+
+export type CanvasAvailabilityStatus =
+  | { status: "ready"; attachmentId: string; editorEpoch: string; revision: number }
+  | { status: "unavailable"; message: string }
+
+export interface CanvasViewportState {
+  x: number
+  y: number
+  zoom: number
+}
+
+export interface CanvasAttachment {
+  sessionId: string
+  attachmentId: string
+}
+
+export interface CanvasBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export type CanvasEditorChange =
+  | { type: "dirty" | "context-lost" }
+  | { type: "commit"; json: string; commandId: string; baseRevision: number }
+  | { type: "history"; action: "undo" | "redo"; commandId: string; baseRevision: number }
+  | { type: "viewport"; viewport: CanvasViewportState }
+
+export type CanvasFontResult =
+  | { fonts: Array<{ family: string; styles: string[] }> }
+  | { bytes: Uint8Array | null }
+
+export type CanvasSessionStatus = {
+  sessionId: string
+  attachmentId: string
+  status: "saving" | "committed" | "recovering" | "unavailable" | "error"
+  revision?: number
+  message?: string
+}
+
+export { CANVAS_API } from "./design-canvas-app-ipc"
+
+export type CanvasDomSource = { type: "local" } | { type: "url"; url: string } | { type: "current-browser" }
+export interface CanvasDomImportRequest {
+  requestId: string
+  source: CanvasDomSource
+  workspacePath?: string
+}
+export type CanvasDomImportStage =
+  | { status: "choose-entry"; jobId: string; entries: string[]; defaultEntry: string }
+  | { status: "ready"; jobId: string; title: string; width: number; height: number; diagnostics: CanvasDiagnostic[]; preview: Uint8Array }
+  | { status: "cancelled" }
+export type CanvasDomImportCommit = { jobId: string; commandId: string } & (
+  | { mode: "new"; designSystemId?: string | null }
+  | ({ mode: "insert"; baseRevision: number; expectedWorkspacePath?: string } & CanvasAttachment)
+)
+export type CanvasDomInsertResult = { status: "inserted" | "conflict" | "busy"; revision: number }
+export type CanvasDomCommitResult<Session> = { status: "created"; session: Session } | CanvasDomInsertResult
+export interface CanvasDomImportProgress { jobId: string; message: string }
+
+export interface DesignCanvasApi<Session> {
+  create(request: { workspacePath?: string; requestId: string; designSystemId?: string }): Promise<Session>
+  attach(request: {
+    sessionId: string
+    bounds: CanvasBounds
+    viewportSeq: number
+  }): Promise<CanvasAvailabilityStatus>
+  setViewport(
+    request: CanvasAttachment & { bounds: CanvasBounds; viewportSeq: number; visible: boolean }
+  ): Promise<void>
+  flush(request: CanvasAttachment): Promise<void>
+  detach(request: CanvasAttachment): Promise<void>
+  getPreview(request: { sessionId: string; revision?: number }): Promise<Uint8Array | null>
+  history(
+    request: CanvasAttachment & { action: "undo" | "redo"; commandId: string; baseRevision: number }
+  ): Promise<number>
+  stageImport(request: {
+    workspacePath?: string
+    requestId: string
+  }): Promise<CanvasImportStageSummary | null>
+  commitImport(request: {
+    jobId: string
+    selectedIds: string[]
+    commandId: string
+  }): Promise<Session>
+  cancelJob(request: { jobId: string }): Promise<void>
+  stageDomImport(request: CanvasDomImportRequest): Promise<CanvasDomImportStage>
+  renderDomImport(request: { jobId: string; entry: string }): Promise<CanvasDomImportStage>
+  commitDomImport(request: CanvasDomImportCommit): Promise<CanvasDomCommitResult<Session>>
+  cancelDomImport(request: { jobId: string }): Promise<void>
+  onDomImportProgress(listener: (progress: CanvasDomImportProgress) => void): () => void
+  onStatus(listener: (status: CanvasSessionStatus) => void): () => void
+  onJobProgress(
+    listener: (progress: { jobId: string; phase: "choosing" | "decoding" | "ready" }) => void
+  ): () => void
+}
+
+export { CANVAS_DECODER_CHANNELS } from "./design-canvas-decoder-ipc"
+
+export interface CanvasDecodeResult {
+  scene: string
+  pages: CanvasImportStageSummary["pages"]
+  diagnostics: CanvasDiagnostic[]
+  preview?: Uint8Array
+}
+
+export interface CanvasRunProgress {
+  runId: string
+  startRevision: number
+  latestRevision: number
+  committedBatches: number
+}
+
+export type CanvasScenario = "web" | "dashboard" | "mobile" | "poster" | "slide"
+
+export interface CanvasAgentNode extends CanvasNodeSummary {
+  bounds: CanvasBounds
+  childCount: number
+  locked: boolean
+  visible: boolean
+  properties: CanvasProperties
+}
+
+export interface CanvasLayoutNode {
+  id: string
+  parentId: string | null
+  type: string
+  name: string
+  bounds: CanvasBounds
+  boundsInParent?: CanvasBounds
+  layoutSize?: Pick<CanvasBounds, "width" | "height">
+  layoutMode?: string
+  absolute?: boolean
+  clipsContent?: boolean
+  masked?: boolean
+  visible?: boolean
+  textTruncated?: boolean
+  textOverflow?: boolean
+  clippedBy?: string
+}
+
+export interface CanvasLayoutDiagnostic {
+  nodeId: string
+  relatedNodeId?: string
+  kind: "overlap" | "clip" | "overflow" | "text_truncation"
+  severity: "error" | "warning"
+  bounds: CanvasBounds
+  message: string
+}
+
+export interface CanvasNodeQuery {
+  nodeIds?: string[]
+  parentId?: string
+  namePattern?: string
+  depth?: number
+  limit?: number
+}
+
+export type CanvasInspection =
+  | { kind: "state" }
+  | { kind: "selection" }
+  | ({ kind: "nodes" } & CanvasNodeQuery)
+  | { kind: "layout"; nodeId?: string }
+
+export interface CanvasPageSummary {
+  id: string
+  name: string
+  childCount: number
+}
+
+export interface CanvasInspectionValue {
+  kind: CanvasInspection["kind"]
+  revision: number
+  pageId: string
+  selection?: string[]
+  pages?: CanvasPageSummary[]
+  artboards?: Array<{ id: string; name: string; bounds: CanvasBounds }>
+  nodeCount?: number
+  artboardCount?: number
+  occupiedBounds?: CanvasBounds[]
+  variables?: {
+    collections: Array<{ id: string; name: string; modes: Array<{ id: string; name: string }> }>
+    variables: Array<{ id: string; collectionId: string; name: string; type: string }>
+  }
+  nodes?: CanvasAgentNode[]
+  layout?: CanvasLayoutNode[]
+  truncated?: boolean
+}
+
+export type CanvasAccessFailure = { status: "unavailable" | "busy" | "cancelled"; revision: number }

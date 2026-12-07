@@ -47,6 +47,7 @@ export interface CaptureAssetOptions {
   signal: AbortSignal
   fetch: (url: string, init: RequestInit) => Promise<Response>
   readBlob?: (url: string, frameId?: string) => Promise<string | null>
+  bestEffortStylesheets?: boolean
   preferSessionCache?: boolean
   optionalBudgetMs?: number
   onProgress?: (counts: { completed: number; total: number }) => void
@@ -363,7 +364,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
   }
 
   const missing = (binding: AssetBinding, source: string, reason: string) => {
-    if (binding.priority === "stylesheet")
+    if (binding.priority === "stylesheet" && !options.bestEffortStylesheets)
       throw new Error(`无法保存关键样式：${source}（${reason}）`)
     warn("resource_missing", `资源未能保存：${source}（${reason}）`)
   }
@@ -396,7 +397,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
     let task = tasks.get(key)
     if (!task) {
       if (tasks.size >= limit.count) {
-        if (binding.priority === "stylesheet")
+        if (binding.priority === "stylesheet" && !options.bestEffortStylesheets)
           throw new Error("样式资源数量超过限制，请缩小页面范围")
         warn("resource_limit", "资源数量达到上限，部分资源未保存。")
         return
@@ -431,35 +432,40 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
       warn("css_parse", "部分样式无法解析，已省略以避免残留远程引用。")
       return { bindings: [], render: () => "" }
     }
-    const urls = new Map<cssTree.Url | cssTree.StringNode, boolean>()
+    const urls = new Map<cssTree.Url | cssTree.StringNode, (() => void) | undefined>()
     cssTree.walk(ast, {
       visit: "Atrule",
-      enter(node) {
+      enter(node, item, list) {
         if (node.name.toLowerCase() === "import" && node.prelude?.type === "AtrulePrelude") {
           const first = node.prelude.children.first
-          if (first?.type === "String" || first?.type === "Url") urls.set(first, true)
+          if (first?.type === "String" || first?.type === "Url")
+            urls.set(first, () => list.remove(item))
         }
       }
     })
     cssTree.walk(ast, {
       enter(node) {
-        if (node.type === "Url" && !urls.has(node)) urls.set(node, false)
+        if (node.type === "Url" && !urls.has(node)) urls.set(node, undefined)
         if (node.type === "Function" && /^(?:-webkit-)?image-set$/i.test(node.name))
           node.children.forEach((candidate) => {
-            if (candidate.type === "String") urls.set(candidate, false)
+            if (candidate.type === "String") urls.set(candidate, undefined)
           })
       }
     })
     const bindings: AssetBinding[] = []
-    for (const [node, imported] of urls) {
+    for (const [node, removeImport] of urls) {
       if (!node.value || node.value.startsWith("#")) continue
       bindings.push({
         value: node.value,
         base,
         owner,
         parent,
-        priority: imported ? "stylesheet" : "optional",
+        priority: removeImport ? "stylesheet" : "optional",
         replace: (file) => {
+          if (!file && removeImport && options.bestEffortStylesheets) {
+            removeImport()
+            return
+          }
           node.value = file
             ? parent
               ? path.posix.basename(file)
@@ -494,6 +500,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
           signal.throwIfAborted()
           settle(task)
           missing(binding, assetSource(task.url), publicAssetError(error, task.url))
+          binding.asset = undefined
         }
       })
     if (owner === "main") await Promise.all(preparations)
@@ -634,6 +641,11 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
             image,
             priority,
             replace: (file) => {
+              if (!file && stylesheet && options.bestEffortStylesheets) {
+                const parent = element.parentNode
+                if (parent) parent.childNodes = parent.childNodes.filter((child) => child !== element)
+                return
+              }
               attr.value = file ? prefix + file : imagePlaceholder
             }
           })

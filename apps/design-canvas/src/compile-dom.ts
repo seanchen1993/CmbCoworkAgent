@@ -1,0 +1,56 @@
+import "@open-pencil/core/runtime-assets/install"
+import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
+import {
+  compileDomToScene,
+  mergeDomArtboard
+} from "../../../src/main/services/design/canvas/dom-to-scene"
+import type {
+  CanvasDomCompilerRequest,
+  CanvasDomCompilerResult
+} from "../../../src/shared/design-canvas-dom-ipc"
+import { domSceneEngine } from "./dom-scene-engine"
+import { diagnoseFonts, prepareOfflineFonts } from "./offline-fonts"
+import { loadSceneJson } from "./scene-json"
+
+declare global {
+  interface Window {
+    canvasDomCompiler: {
+      run(
+        epoch: string,
+        compile: (request: CanvasDomCompilerRequest) => Promise<CanvasDomCompilerResult>
+      ): void
+    }
+  }
+}
+
+window.canvasDomCompiler.run(
+  new URL(location.href).searchParams.get("epoch") ?? "",
+  async (request) => {
+    if (request.type === "merge")
+      return mergeDomArtboard(request.target, request.imported, request.commandId, domSceneEngine)
+    const compiled = compileDomToScene(request.snapshot, request.assets, domSceneEngine)
+    const { graph, pageId } = loadSceneJson(JSON.stringify(compiled.scene))
+    const scale = Math.min(
+      1,
+      1000 / Math.max(request.snapshot.bounds.width, request.snapshot.bounds.height, 1)
+    )
+    try {
+      await prepareOfflineFonts()
+      compiled.diagnostics.push(...(await diagnoseFonts(graph)))
+      const preview = await headlessRenderNodes(graph, pageId, [compiled.artboardId], {
+        format: "PNG",
+        scale
+      })
+      if (preview?.byteLength && preview.byteLength <= 8 * 1024 * 1024)
+        return { ...compiled, preview }
+    } catch {
+      // A sanitized offline capture is available if CanvasKit cannot render a preview.
+    }
+    compiled.diagnostics.push({
+      code: "preview_fallback",
+      severity: "info",
+      message: "预览使用离线网页截图"
+    })
+    return compiled
+  }
+)

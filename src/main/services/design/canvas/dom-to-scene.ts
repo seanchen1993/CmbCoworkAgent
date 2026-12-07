@@ -1,0 +1,496 @@
+import type {
+  CanvasBounds,
+  CanvasDiagnostic,
+  SerializedCanvasScene
+} from "../../../../shared/design-canvas"
+import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
+import { locateCanvasSpace } from "./canvas-space"
+
+const MiB = 1024 * 1024
+export const DOM_SCENE_LIMITS = {
+  nodes: 8_000,
+  depth: 64,
+  sceneNodes: 50_000,
+  document: 32 * MiB,
+  assets: 256 * MiB,
+  captureAssets: 6 * MiB,
+  asset: 4 * MiB,
+  svg: 128_000,
+  diagnostics: 150
+}
+
+type Color = { r: number; g: number; b: number; a: number }
+type Properties = Record<string, unknown>
+type Layer = {
+  id: string
+  type: string
+  parentId: string | null
+  childIds: string[]
+} & CanvasBounds
+type LayerKind = "FRAME" | "RECTANGLE" | "ELLIPSE" | "TEXT"
+export interface DomSnapshotNode {
+  kind: "box" | "text" | "svg"
+  name: string
+  bounds: CanvasBounds
+  style: Record<string, string>
+  children?: DomSnapshotNode[]
+  text?: string
+  svg?: string
+  asset?: string
+  backgroundAsset?: string
+  fallback?: string
+}
+export interface CanvasDomSnapshot {
+  title: string
+  bounds: CanvasBounds
+  children: DomSnapshotNode[]
+}
+export interface DomAsset {
+  hash: string
+  bytes: Uint8Array
+}
+export interface DomSceneBuilder {
+  pageId: string
+  create(type: LayerKind, parent: string, properties: Properties): string
+  get(id: string): CanvasBounds
+  update(id: string, properties: Properties): void
+  layout(id: string): void
+  svg(parent: string, source: string, bounds: CanvasBounds): string | undefined
+  image(asset: DomAsset): void
+  serialize(): SerializedCanvasScene
+}
+export interface DomSceneEngine {
+  create(title: string): DomSceneBuilder
+  validate(scene: SerializedCanvasScene): void
+  occupied(scene: SerializedCanvasScene): CanvasBounds[]
+}
+
+export interface CompiledDomScene {
+  scene: SerializedCanvasScene
+  artboardId: string
+  diagnostics: CanvasDiagnostic[]
+}
+
+function diagnostic(list: CanvasDiagnostic[], code: string, message: string, nodeId?: string) {
+  if (list.length < DOM_SCENE_LIMITS.diagnostics)
+    list.push({ code, severity: "warning", message, nodeId })
+}
+
+function px(value = "") {
+  return /^(?:-?[\d.]+px|0)$/.test(value) ? Number.parseFloat(value) || 0 : 0
+}
+function color(value = ""): Color | undefined {
+  const parts = value.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/
+  )
+  if (!parts || Number(parts[4] ?? 1) === 0) return undefined
+  return { r: +parts[1] / 255, g: +parts[2] / 255, b: +parts[3] / 255, a: Number(parts[4] ?? 1) }
+}
+const solid = (color: Color) => ({ type: "SOLID", color, opacity: 1, visible: true })
+const white = { r: 1, g: 1, b: 1, a: 1 }
+
+function validateBounds(bounds: CanvasBounds) {
+  if (
+    ![bounds.x, bounds.y, bounds.width, bounds.height].every(
+      (n) => Number.isFinite(n) && Math.abs(n) <= 100_000
+    ) ||
+    bounds.width < 0 ||
+    bounds.height < 0
+  )
+    throw new Error("画布页面尺寸超出限制")
+}
+function relative(box: CanvasBounds, origin: CanvasBounds): CanvasBounds {
+  validateBounds(box)
+  return { ...box, x: box.x - origin.x, y: box.y - origin.y }
+}
+
+function flex(style: DomSnapshotNode["style"]): Properties | undefined {
+  if (!["flex", "inline-flex"].includes(style.display)) return
+  if (!["row", "column"].includes(style.flexDirection) || style.flexWrap === "wrap-reverse") return
+  const main = {
+    normal: "MIN",
+    "flex-start": "MIN",
+    start: "MIN",
+    center: "CENTER",
+    "flex-end": "MAX",
+    end: "MAX",
+    "space-between": "SPACE_BETWEEN"
+  }[style.justifyContent]
+  const cross = {
+    normal: "STRETCH",
+    stretch: "STRETCH",
+    "flex-start": "MIN",
+    start: "MIN",
+    center: "CENTER",
+    "flex-end": "MAX",
+    end: "MAX",
+    baseline: "BASELINE"
+  }[style.alignItems]
+  if (!main || !cross) return
+  const row = style.flexDirection === "row"
+  return {
+    layoutMode: row ? "HORIZONTAL" : "VERTICAL",
+    layoutWrap: style.flexWrap === "wrap" ? "WRAP" : "NO_WRAP",
+    layoutDirection: style.direction === "rtl" ? "RTL" : "LTR",
+    primaryAxisSizing: "FIXED",
+    counterAxisSizing: "FIXED",
+    primaryAxisAlign: main,
+    counterAxisAlign: cross,
+    counterAxisAlignContent: style.alignContent === "space-between" ? "SPACE_BETWEEN" : "AUTO",
+    itemSpacing: px(row ? style.columnGap : style.rowGap),
+    counterAxisSpacing: px(row ? style.rowGap : style.columnGap),
+    paddingTop: px(style.paddingTop),
+    paddingRight: px(style.paddingRight),
+    paddingBottom: px(style.paddingBottom),
+    paddingLeft: px(style.paddingLeft)
+  }
+}
+function matches(a: CanvasBounds, b: CanvasBounds) {
+  return (
+    Math.max(
+      Math.abs(a.x - b.x),
+      Math.abs(a.y - b.y),
+      Math.abs(a.x + a.width - b.x - b.width),
+      Math.abs(a.y + a.height - b.y - b.height)
+    ) <= 2
+  )
+}
+
+export function compileDomToScene(
+  snapshot: CanvasDomSnapshot,
+  assets: Readonly<Record<string, DomAsset>>,
+  engine: DomSceneEngine
+): CompiledDomScene {
+  validateBounds(snapshot.bounds)
+  const graph = engine.create(snapshot.title)
+  const diagnostics: CanvasDiagnostic[] = []
+  const artboardId = graph.create("FRAME", graph.pageId, {
+    ...snapshot.bounds,
+    x: 0,
+    y: 0,
+    name: snapshot.title,
+    clipsContent: true,
+    fills: [solid(white)]
+  })
+  let count = 0
+  let bytes = 0
+  const images = new Set<string>()
+  function image(ref: string | undefined, mode: string) {
+    if (!ref || !Object.hasOwn(assets, ref)) return
+    const asset = assets[ref]
+    if (!images.has(asset.hash)) {
+      if (
+        asset.bytes.length > DOM_SCENE_LIMITS.asset ||
+        bytes + asset.bytes.length > DOM_SCENE_LIMITS.captureAssets
+      ) {
+        diagnostic(diagnostics, "image_budget", "图片超出画布导入大小限制")
+        return
+      }
+      try {
+        checkCanvasImagePixels(asset.bytes)
+      } catch {
+        diagnostic(diagnostics, "image_budget", "图片格式无效或超过像素限制")
+        return
+      }
+      bytes += asset.bytes.length
+      images.add(asset.hash)
+      graph.image(asset)
+    }
+    return {
+      type: "IMAGE",
+      color: white,
+      opacity: 1,
+      visible: true,
+      imageHash: asset.hash,
+      imageScaleMode: mode
+    }
+  }
+  function visit(
+    node: DomSnapshotNode,
+    parent: string,
+    origin: CanvasBounds,
+    depth: number
+  ): string {
+    if (++count > DOM_SCENE_LIMITS.nodes || depth > DOM_SCENE_LIMITS.depth)
+      throw new Error("页面图层数量或深度超出限制")
+    const box = relative(node.bounds, origin)
+    const style = node.style
+    if (node.kind === "svg" && node.svg && node.svg.length <= DOM_SCENE_LIMITS.svg) {
+      const vector = graph.svg(parent, node.svg, box)
+      if (vector) return vector
+    }
+    const bg = color(style.backgroundColor)
+    const fg = color(style.color)
+    const raster = image(
+      node.asset ?? node.fallback,
+      style.objectFit === "contain" ? "FIT" : "FILL"
+    )
+    const background = image(
+      node.backgroundAsset,
+      style.backgroundSize === "contain" ? "FIT" : "FILL"
+    )
+    const layout = flex(style)
+    const radii = [
+      "borderTopLeftRadius",
+      "borderTopRightRadius",
+      "borderBottomRightRadius",
+      "borderBottomLeftRadius"
+    ].map((key) => px(style[key]))
+    const rounded =
+      style.borderTopLeftRadius === "50%" ||
+      radii.every((r) => r >= Math.min(box.width, box.height) / 2)
+    const type =
+      node.kind === "text"
+        ? "TEXT"
+        : node.children?.length || layout
+          ? "FRAME"
+          : rounded && box.width > 0 && box.height > 0
+            ? "ELLIPSE"
+            : "RECTANGLE"
+    const sides = ["Top", "Right", "Bottom", "Left"]
+    const weights = sides.map((side) => px(style["border" + side + "Width"]))
+    const border = sides.map((side) => color(style["border" + side + "Color"])).find(Boolean)
+    const fills =
+      type === "TEXT"
+        ? [solid(fg ?? { r: 0, g: 0, b: 0, a: 1 })]
+        : [bg && solid(bg), background, raster].filter(Boolean)
+    const effects = (style.boxShadow?.match(/(?:\([^)]*\)|[^,])+/g) ?? [])
+      .slice(0, 8)
+      .flatMap((shadow) => {
+        const tint = color(shadow.match(/rgba?\([^)]*\)/)?.[0])
+        const lengths = (shadow.match(/-?[\d.]+px/g) ?? []).map(px)
+        if (!tint || lengths.length < 2) return []
+        return [
+          {
+            type: shadow.includes("inset") ? "INNER_SHADOW" : "DROP_SHADOW",
+            offset: { x: lengths[0], y: lengths[1] },
+            radius: lengths[2] ?? 0,
+            spread: lengths[3] ?? 0,
+            color: tint,
+            visible: true
+          }
+        ]
+      })
+    const id = graph.create(type, parent, {
+      ...box,
+      name: node.name.slice(0, 160),
+      fills,
+      effects,
+      opacity: style.opacity && Number.isFinite(+style.opacity) ? +style.opacity : 1,
+      clipsContent:
+        type === "FRAME" &&
+        [style.overflowX, style.overflowY].some((x) =>
+          ["hidden", "clip", "scroll", "auto"].includes(x)
+        ),
+      cornerRadius: radii[0],
+      independentCorners: radii.some((r) => r !== radii[0]),
+      topLeftRadius: radii[0],
+      topRightRadius: radii[1],
+      bottomRightRadius: radii[2],
+      bottomLeftRadius: radii[3],
+      ...(border && weights.some(Boolean)
+        ? {
+            strokes: [{ ...solid(border), weight: Math.max(...weights), align: "INSIDE" }],
+            independentStrokeWeights: weights.some((w) => w !== weights[0]),
+            borderTopWeight: weights[0],
+            borderRightWeight: weights[1],
+            borderBottomWeight: weights[2],
+            borderLeftWeight: weights[3],
+            strokesIncludedInLayout: true
+          }
+        : {}),
+      ...(type === "TEXT"
+        ? {
+            text: (node.text ?? "").slice(0, 16_384),
+            fontSize: px(style.fontSize) || 14,
+            fontFamily: style.fontFamily?.split(",")[0].replace(/["']/g, "").trim() || "Inter",
+            fontWeight: Number(style.fontWeight) || 400,
+            italic: /italic|oblique/.test(style.fontStyle ?? ""),
+            textAlignHorizontal:
+              { center: "CENTER", right: "RIGHT", justify: "JUSTIFIED", end: "RIGHT" }[
+                style.textAlign
+              ] ?? "LEFT",
+            textDirection: style.direction === "rtl" ? "RTL" : "LTR",
+            lineHeight: px(style.lineHeight)
+              ? { value: px(style.lineHeight), unit: "PIXELS" }
+              : null,
+            letterSpacing: { value: px(style.letterSpacing), unit: "PIXELS" }
+          }
+        : {})
+    })
+    if (node.kind === "svg")
+      diagnostic(
+        diagnostics,
+        "svg_fallback",
+        raster ? "SVG 已保存为图片" : "SVG 无法转换，已保留占位",
+        id
+      )
+    if (node.asset && !raster) diagnostic(diagnostics, "missing_image", "图片无法导入", id)
+    if (
+      (style.transform && style.transform !== "none") ||
+      style.backgroundImage?.includes("gradient(") ||
+      (style.filter && style.filter !== "none") ||
+      (style.borderTopStyle && !["none", "solid"].includes(style.borderTopStyle))
+    )
+      diagnostic(diagnostics, "approximated_style", "部分 CSS 样式使用了近似画布效果", id)
+    const children = (node.children ?? []).map((child) => ({
+      node: child,
+      id: visit(child, id, node.bounds, depth + 1),
+      bounds: relative(child.bounds, node.bounds)
+    }))
+    if (["flex", "inline-flex"].includes(style.display) && children.length) {
+      const compatible =
+        layout &&
+        children.every(
+          ({ node: child }) =>
+            (child.style.order ?? "0") === "0" &&
+            (!child.style.transform || child.style.transform === "none")
+        )
+      if (compatible) {
+        graph.update(id, layout)
+        for (const child of children) {
+          const align = {
+            "flex-start": "MIN",
+            center: "CENTER",
+            "flex-end": "MAX",
+            stretch: "STRETCH",
+            baseline: "BASELINE"
+          }[child.node.style.alignSelf]
+          graph.update(child.id, {
+            layoutPositioning: ["absolute", "fixed"].includes(child.node.style.position)
+              ? "ABSOLUTE"
+              : "AUTO",
+            layoutAlignSelf: align ?? "AUTO"
+          })
+        }
+        graph.layout(id)
+      }
+      if (
+        !compatible ||
+        !matches(graph.get(id), box) ||
+        children.some((child) => !matches(graph.get(child.id), child.bounds))
+      ) {
+        graph.update(id, { ...box, layoutMode: "NONE", layoutWrap: "NO_WRAP" })
+        for (const child of children)
+          graph.update(child.id, { ...child.bounds, layoutPositioning: "ABSOLUTE" })
+        diagnostic(diagnostics, "layout_fallback", "弹性布局与原页面几何不匹配，已保留绝对位置", id)
+      }
+    }
+    return id
+  }
+  for (const node of snapshot.children) visit(node, artboardId, snapshot.bounds, 1)
+  const scene = graph.serialize()
+  checkSceneBudget(scene)
+  engine.validate(scene)
+  return { scene, artboardId, diagnostics }
+}
+
+type EncodedMap<T> = { $canvasType: "map"; entries: [string, T][] }
+type EncodedBytes = { $canvasType: "bytes"; entries: number[] }
+const encodedMap = <T>(entries: [string, T][]): EncodedMap<T> => ({ $canvasType: "map", entries })
+function entries<T>(field: unknown): [string, T][] {
+  const map = field as EncodedMap<T> | undefined
+  if (map?.$canvasType !== "map" || !Array.isArray(map.entries)) throw new Error("画布场景映射无效")
+  return map.entries
+}
+function checkSceneBudget(scene: SerializedCanvasScene) {
+  if (entries(scene.graph.nodes).length > DOM_SCENE_LIMITS.sceneNodes)
+    throw new Error("画布节点数量超出限制")
+  const assets = entries<EncodedBytes>(scene.graph.images)
+  if (
+    assets.reduce((sum, [, asset]) => sum + asset.entries.length, 0) > DOM_SCENE_LIMITS.assets ||
+    new TextEncoder().encode(JSON.stringify(scene)).length > DOM_SCENE_LIMITS.document
+  )
+    throw new Error("画布文档或资源超出限制")
+}
+
+export function mergeDomArtboard(
+  target: SerializedCanvasScene,
+  compiled: CompiledDomScene,
+  commandId: string,
+  engine: DomSceneEngine
+): CompiledDomScene {
+  const base = target.graph.rootId ? target : engine.create("Page 1").serialize()
+  engine.validate(base)
+  const nodes = new Map(entries<Layer>(base.graph.nodes))
+  const page = nodes.get(base.pageId)
+  const incoming = new Map(entries<Layer>(compiled.scene.graph.nodes))
+  const artboard = incoming.get(compiled.artboardId)
+  if (page?.type !== "CANVAS" || artboard?.type !== "FRAME")
+    throw new Error("画布页面或导入画板无效")
+  const at = locateCanvasSpace(engine.occupied(base), artboard.width, artboard.height)
+  if (!at) throw new Error("当前页面没有可放置画板的位置")
+  const images = new Map(entries<EncodedBytes>(base.graph.images))
+  const hashes = new Map<string, string>()
+  for (const [key, data] of entries<EncodedBytes>(compiled.scene.graph.images)) {
+    let id = key
+    for (let suffix = 1; ; suffix++) {
+      const stored = images.get(id)
+      if (!stored) {
+        images.set(id, data)
+        break
+      }
+      if (
+        stored.entries.length === data.entries.length &&
+        stored.entries.every((byte, index) => byte === data.entries[index])
+      )
+        break
+      id = key + "_" + suffix
+    }
+    hashes.set(key, id)
+  }
+  const taken = new Set(nodes.keys())
+  for (const [id] of entries(base.graph.variables)) taken.add(id)
+  for (const [id, collection] of entries<{ modes?: { modeId: string }[] }>(
+    base.graph.variableCollections
+  )) {
+    taken.add(id)
+    for (const mode of collection.modes ?? []) taken.add(mode.modeId)
+  }
+  const ids = new Map<string, string>()
+  const pending = [artboard.id]
+  while (pending.length) {
+    const source = pending.pop()!
+    const node = incoming.get(source)
+    if (!node || ids.has(source)) throw new Error("导入画板层级无效")
+    let id = "dom_" + commandId + "_" + ids.size
+    while (taken.has(id)) id += "_"
+    taken.add(id)
+    ids.set(source, id)
+    pending.push(...node.childIds.slice().reverse())
+  }
+  function rewrite(key: string, value: unknown) {
+    if (typeof value !== "string") return value
+    if (key === "imageHash") return hashes.get(value) ?? value
+    if (key === "sourceNodeId") return ids.get(value) ?? value
+    return value
+  }
+  for (const [source, id] of ids) {
+    const node = JSON.parse(JSON.stringify(incoming.get(source), rewrite)) as Layer
+    nodes.set(id, {
+      ...node,
+      id,
+      parentId: source === artboard.id ? page.id : ids.get(node.parentId!)!,
+      childIds: node.childIds.map((child) => ids.get(child)!),
+      ...(source === artboard.id ? at : {})
+    })
+  }
+  const artboardId = ids.get(artboard.id)!
+  nodes.set(page.id, { ...page, childIds: [...page.childIds, artboardId] })
+  const scene: SerializedCanvasScene = {
+    version: 1,
+    revision: target.revision + 1,
+    pageId: base.pageId,
+    graph: { ...base.graph, nodes: encodedMap([...nodes]), images: encodedMap([...images]) }
+  }
+  checkSceneBudget(scene)
+  engine.validate(scene)
+  return {
+    scene,
+    artboardId,
+    diagnostics: compiled.diagnostics.map((item) => ({
+      ...item,
+      nodeId: item.nodeId ? ids.get(item.nodeId) : undefined
+    }))
+  }
+}

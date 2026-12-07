@@ -1,3 +1,4 @@
+import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
@@ -2380,6 +2381,7 @@ interface CustomAPI {
     cancelByThread: (threadId: string) => Promise<boolean>
   }
   design: {
+    canvas: DesignCanvasApi<DesignSessionSnapshot>
     importTemplate: DesignTemplateApi["importTemplate"]
     updateTemplateAssociation: DesignTemplateApi["updateTemplateAssociation"]
     listImportedTemplates: DesignTemplateApi["listImportedTemplates"]

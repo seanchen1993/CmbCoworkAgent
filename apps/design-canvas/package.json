@@ -1,0 +1,24 @@
+{
+  "name": "@cmbdevclaw/design-canvas",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@fontsource/inter": "5.3.0",
+    "@fontsource/noto-sans-sc": "5.3.1",
+    "@open-pencil/canvaskit": "0.17.0",
+    "@open-pencil/core": "0.17.0",
+    "@open-pencil/scene-graph": "0.17.0",
+    "@open-pencil/vue": "0.17.0",
+    "vue": "3.5.47"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.1.1",
+    "typescript": "5.9.3",
+    "vite": "7.2.6"
+  }
+}

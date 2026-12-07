@@ -17,6 +17,34 @@ async function directory() {
 }
 
 describe("captured design resources", () => {
+  it("keeps the page and working stylesheet when Canvas stylesheets fail", async () => {
+    const output = await directory()
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/ok.css")) {
+        return new Response('@import "/missing-import.css?token=secret";p{color:green}', {
+          headers: { "content-type": "text/css" }
+        })
+      }
+      return new Response(null, { status: 404 })
+    })
+    const result = await localizeCaptureAssets({
+      html: `<link rel="stylesheet" href="/missing.css?token=secret">
+        <link rel="stylesheet" href="/ok.css"><p>Keep this</p>`,
+      pageUrl: "https://site.test/page",
+      directory: output,
+      signal: new AbortController().signal,
+      bestEffortStylesheets: true,
+      fetch
+    })
+    expect(result.html).toContain("Keep this")
+    expect(result.html.match(/rel="stylesheet"/g)).toHaveLength(1)
+    expect(result.resources).toHaveLength(1)
+    const savedSheet = await fs.readFile(path.join(output, result.resources[0].file), "utf8")
+    expect(savedSheet).toBe("p{color:green}")
+    expect(result.warnings.filter(({ code }) => code === "resource_missing")).toHaveLength(2)
+    expect(JSON.stringify(result.warnings)).not.toContain("token=secret")
+  })
+
   it("saves recursive CSS, inline styles, fonts and images with local references and deduplication", async () => {
     const output = await directory()
     const responses: Record<string, [string, string]> = {
@@ -545,7 +573,7 @@ it("cuts off queued and active optional work, keeps completed assets, and reserv
   })
   const cancelLate = vi.fn()
   const cancelBody = vi.fn()
-  const fetch = vi.fn(async (url: string, _init: RequestInit) => {
+  const fetch = vi.fn(async (url: string) => {
     switch (new URL(url).pathname) {
       case "/main.css":
         return stylesheet("p{background:url(/css-pending)}")

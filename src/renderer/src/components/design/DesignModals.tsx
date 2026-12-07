@@ -1,6 +1,15 @@
+import { useEffect, useLayoutEffect, useRef } from "react"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import type { CanvasDomImportStage, CanvasImportStageSummary } from "../../../../shared/design-canvas"
 import { useState } from "react"
 import type { DesignSystemInfo } from "./types"
 import type { DesignPackageStageResult } from "../../../../shared/design-package"
+
+import type { DesignSessionSnapshot } from "../../../../shared/managed-design-session"
+import { formatBrowserPageConfirmationError } from "@/lib/browser-page-confirmation"
+import { blockDesignCanvas, useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
+import { getDesignSessionClient } from "./session-client"
+import { isCanvasImportUrl } from "./use-canvas-dom-browser-import"
 
 type ExportFormat = "html" | "package"
 
@@ -840,4 +849,278 @@ function ImportPackageEntryForm({
       </div>
     </div>
   )
+}
+
+interface CanvasFigImportModalProps {
+  stage: CanvasImportStageSummary | null
+  pendingJob: string | null
+  busy: boolean
+  onCancel: (jobId: string) => void
+  onCommit: (stage: CanvasImportStageSummary, selectedIds: string[]) => void
+}
+
+export function CanvasFigImportModal({
+  stage,
+  pendingJob,
+  busy,
+  onCancel,
+  onCommit
+}: CanvasFigImportModalProps) {
+  const job = stage?.jobId ?? pendingJob
+  return (
+    <Dialog
+      open={Boolean(job)}
+      onOpenChange={(open) => {
+        if (!open && job && !busy) onCancel(job)
+      }}
+    >
+      <DialogContent className="max-h-[82vh] overflow-y-auto">
+        <CanvasFigImportForm
+          key={stage?.jobId}
+          stage={stage}
+          busy={busy}
+          onCancel={() => job && onCancel(job)}
+          onCommit={onCommit}
+        />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function CanvasFigImportForm({
+  stage,
+  busy,
+  onCancel,
+  onCommit
+}: Omit<CanvasFigImportModalProps, "pendingJob" | "onCancel"> & { onCancel: () => void }) {
+  const [selected, setSelected] = useState(() => stage?.pages.map((page) => page.id) ?? [])
+  const preview = useRef<HTMLImageElement>(null)
+  const bytes = stage?.preview
+  useEffect(() => {
+    const image = preview.current
+    if (!bytes || !image) return
+    const url = URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type: "image/png" }))
+    image.src = url
+    return () => {
+      image.removeAttribute("src")
+      URL.revokeObjectURL(url)
+    }
+  }, [bytes])
+  const toggle = (id: string) =>
+    setSelected((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id]
+    )
+  return (
+    <>
+      <DialogTitle>导入 .fig 到画布</DialogTitle>
+      <DialogDescription>{stage?.fileName ?? "选择或读取本地设计文件…"}</DialogDescription>
+      {bytes && <img ref={preview} alt="导入预览" className="max-h-36 w-full object-contain" />}
+      {stage?.pages.map((page) => (
+        <div key={page.id} className="space-y-1">
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={selected.includes(page.id)}
+              onChange={() => toggle(page.id)}
+              disabled={busy}
+            />
+            {page.name}
+          </label>
+          {!selected.includes(page.id) &&
+            page.frames.map((frame) => (
+              <label key={frame.id} className="ml-5 flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={selected.includes(frame.id)}
+                  onChange={() => toggle(frame.id)}
+                  disabled={busy}
+                />
+                {frame.name}
+              </label>
+            ))}
+        </div>
+      ))}
+      {!!stage?.diagnostics.length && (
+        <ul className="list-disc pl-5 text-sm text-muted-foreground">
+          {stage.diagnostics.map((diagnostic, index) => (
+            <li key={index}>{diagnostic.message}</li>
+          ))}
+        </ul>
+      )}
+      <div className="flex justify-end gap-3">
+        <button type="button" disabled={busy} onClick={onCancel}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="rounded bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50"
+          disabled={busy || !stage || !selected.length}
+          onClick={() => stage && onCommit(stage, selected)}
+        >
+          {busy ? "正在导入…" : "导入所选图层"}
+        </button>
+      </div>
+    </>
+  )
+}
+
+export function CanvasDomImportModal({
+  workspacePath, target, designSystemId, initialUrl, onOpenBrowser, onClose, onCreated
+}: {
+  workspacePath: string
+  target?: { sessionId: string; revision: number }
+  designSystemId?: string | null
+  initialUrl: string
+  onOpenBrowser: (url: string) => void
+  onClose: () => void
+  onCreated: (snapshot: DesignSessionSnapshot) => void | Promise<void>
+}) {
+  const api = window.api.design.canvas
+  const [mode, setMode] = useState<"browser" | "local">("browser")
+  const [url, setUrl] = useState(initialUrl)
+  const [stage, setStage] = useState<CanvasDomImportStage>()
+  const [entry, setEntry] = useState("")
+  const [preview, setPreview] = useState("")
+  const [message, setMessage] = useState("")
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [committing, setCommitting] = useState(false)
+  const [baseRevision, setBaseRevision] = useState(target?.revision ?? 0)
+  const active = useRef<string | undefined>(undefined)
+  const previewUrl = useRef<string | undefined>(undefined)
+  useDesignCanvasOcclusion(true)
+  useLayoutEffect(() => () => {
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current)
+    const jobId = active.current
+    active.current = undefined
+    if (jobId) void api.cancelDomImport({ jobId }).catch(() => undefined)
+  }, [api])
+  function accept(next: CanvasDomImportStage) {
+    setStage(next)
+    if (previewUrl.current) URL.revokeObjectURL(previewUrl.current)
+    previewUrl.current = next.status === "ready"
+      ? URL.createObjectURL(new Blob([Uint8Array.from(next.preview)], { type: "image/png" }))
+      : undefined
+    setPreview(previewUrl.current ?? "")
+    if (next.status === "choose-entry") setEntry(next.defaultEntry)
+    if (next.status === "cancelled") active.current = undefined
+  }
+
+  async function captureLocal() {
+    if (active.current) return
+    const requestId = crypto.randomUUID()
+    active.current = requestId
+    setError("")
+    setMessage("")
+    setBusy(true)
+    const release = blockDesignCanvas()
+    try {
+      const result = await api.stageDomImport({ requestId, source: { type: "local" }, workspacePath })
+      if (active.current === requestId) accept(result)
+    } catch (reason) {
+      if (active.current === requestId) {
+        setError(formatBrowserPageConfirmationError(reason))
+        active.current = undefined
+        void api.cancelDomImport({ jobId: requestId }).catch(() => undefined)
+      }
+    } finally { release(); setBusy(false) }
+  }
+
+  async function renderEntry(jobId: string) {
+    setBusy(true)
+    setError("")
+    try {
+      const result = await api.renderDomImport({ jobId, entry })
+      if (active.current === jobId) accept(result)
+    } catch (reason) {
+      if (active.current === jobId) {
+        active.current = undefined
+        void api.cancelDomImport({ jobId }).catch(() => undefined)
+        setError(formatBrowserPageConfirmationError(reason))
+        setStage(undefined)
+      }
+    } finally { setBusy(false) }
+  }
+
+  async function commit(jobId: string) {
+    setCommitting(true)
+    setError("")
+    try {
+      const attachment = target && getDesignSessionClient().getCanvasAttachment(target.sessionId)
+      if (target && !attachment) throw new Error("当前画布视图不可用")
+      const result = await api.commitDomImport(attachment ? {
+        ...attachment, mode: "insert", jobId, commandId: jobId, baseRevision, expectedWorkspacePath: workspacePath
+      } : { mode: "new", jobId, commandId: jobId, designSystemId })
+      if (active.current !== jobId) return
+      if (result.status === "conflict") {
+        setBaseRevision(result.revision)
+        setError("画布已更新。可将此预览重新插入到最新修订。")
+      } else if (result.status === "busy") {
+        setError("请先完成画布中的编辑，再重试插入。")
+      } else {
+        active.current = undefined
+        onClose()
+        if (result.status === "created") await onCreated(result.session)
+      }
+    } catch (reason) { if (active.current === jobId) setError(formatBrowserPageConfirmationError(reason)) }
+    finally { setCommitting(false) }
+  }
+
+  const choosing = stage?.status === "choose-entry"
+  const ready = stage?.status === "ready"
+  useEffect(() => {
+    if (mode !== "local") return
+    return api.onDomImportProgress(({ jobId, message }) => {
+      if (jobId === active.current) setMessage(message)
+    })
+  }, [api, mode])
+  const invalidUrl = mode === "browser" && !isCanvasImportUrl(url)
+  return <Dialog open onOpenChange={open => { if (!open && !committing) onClose() }}>
+    <DialogContent className="max-h-[85vh] overflow-y-auto">
+      <DialogTitle>{target ? "插入网页画板" : "导入网页到画布"}</DialogTitle>
+      <DialogDescription>将网页内容转换为可编辑图层。</DialogDescription>
+      {!choosing && !ready && <div className="space-y-3">
+        <div role="group" aria-label="页面来源" className="flex gap-2">
+          <button type="button" aria-pressed={mode === "browser"} disabled={busy}
+            className="rounded border px-3 py-2 text-sm aria-pressed:border-primary"
+            onClick={() => { setMode("browser"); setError("") }}>内置浏览器</button>
+          <button type="button" aria-pressed={mode === "local"} disabled={busy}
+            className="rounded border px-3 py-2 text-sm aria-pressed:border-primary"
+            onClick={() => { setMode("local"); setError("") }}>本地 HTML / ZIP</button>
+        </div>
+        {mode === "browser" && <label className="grid gap-1 text-sm">网页链接（可选）
+          <input type="url" value={url} aria-invalid={invalidUrl} onChange={event => setUrl(event.target.value)}
+            onKeyDown={event => { if (event.key === "Enter" && !invalidUrl) onOpenBrowser(url) }}
+            className="rounded border bg-background p-2" placeholder="https://intranet.example" />
+        </label>}
+        {mode === "browser" && <p className="text-sm text-muted-foreground">
+          {invalidUrl ? "请输入不含账号密码的 HTTP 或 HTTPS 链接。" : "也可以留空，在浏览器里打开或继续使用已有页面。"}
+        </p>}
+      </div>}
+      {choosing && <label className="grid gap-1 text-sm">项目页面
+        <select className="rounded border bg-background p-2" value={entry} disabled={busy} onChange={event => setEntry(event.target.value)}>
+          {stage.entries.map(path => <option key={path} value={path}>{path}</option>)}
+        </select>
+      </label>}
+      {ready && <div className="space-y-2 text-sm">
+        <div>{stage.title} · {stage.width} × {stage.height}</div>
+        {preview && <img src={preview} alt="画板预览" className="max-h-56 w-full object-contain" />}
+        {stage.diagnostics.length > 0 && <ul className="max-h-28 list-disc overflow-y-auto pl-5 text-muted-foreground">
+          {stage.diagnostics.map((item, index) => <li key={index}>{item.message}</li>)}
+        </ul>}
+      </div>}
+      {busy && message && <p role="status" className="text-sm text-muted-foreground">{message}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <div className="flex justify-end gap-3">
+        <button type="button" disabled={committing} onClick={onClose}>取消</button>
+        <button type="button" className="rounded bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50"
+          disabled={busy || committing || invalidUrl}
+          onClick={() => ready ? void commit(stage.jobId) : choosing ? void renderEntry(stage.jobId)
+            : mode === "local" ? void captureLocal() : onOpenBrowser(url)}>
+          {ready ? target ? "插入画板" : "创建画布" : choosing ? "预览页面"
+            : mode === "local" ? "选择文件" : "在内置浏览器中打开"}
+        </button>
+      </div>
+    </DialogContent>
+  </Dialog>
 }

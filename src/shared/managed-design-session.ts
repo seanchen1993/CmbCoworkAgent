@@ -1,3 +1,4 @@
+import type { CanvasScenario } from "./design-canvas"
 import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
@@ -26,12 +27,15 @@ import type { DesignEditCommand, DesignEditableDocument } from "./design-edit"
 import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
 
 export type { TabState, Message, SessionMeta }
-export type DesignRunKind = "questions" | "agent" | "image" | "patch"
+export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas"
 export interface DesignRunRequest {
   requestId: string
   designSessionId: string
   kind: DesignRunKind
   prompt: string
+  canvasScenario?: CanvasScenario
+  /** Bound by the main process to the current view when this turn starts. */
+  canvasAttachmentId?: string
   modelId?: string
   cleanUserMsg?: string
   isIteration?: boolean
@@ -80,6 +84,7 @@ export function buildDesignDraftResumePrompt(
 }
 export interface DesignRunEvent {
   type: string
+  canvasSummary?: string
   preview?: DesignDraftPreview
   tweaks?: DesignTweaksState | null
   metrics?: DesignGenerationMetrics
@@ -165,6 +170,7 @@ export interface DesignSessionApi {
   onChange: (listener: (change: DesignSessionChange) => void) => () => void
 }
 export const DESIGN_UI_FIELDS = [
+  "canvasViewport",
   "inputValue",
   "zoom",
   "tweaksOn",

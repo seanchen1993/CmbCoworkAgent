@@ -77,6 +77,7 @@ export function deviceViewportMatchesRequested(
 
 function safeDownloadFileName(fileName: string): string {
   const leafName = basename(win32.basename(fileName.trim()))
+  // eslint-disable-next-line no-control-regex -- Download filenames must exclude ASCII control characters.
   const sanitized = leafName.replace(/[<>:"/\\|?*\u0000-\u001f]/gu, "_").replace(/[ .]+$/gu, "")
   if (!sanitized || sanitized === "." || sanitized === "..") return "download"
 
@@ -110,7 +111,8 @@ function configureAutomaticBrowserDownloads(
   configuredDownloadSessions.add(browserSession)
   const activePaths = new Set<string>()
 
-  browserSession.on("will-download", (_event, item) => {
+  browserSession.on("will-download", (event, item) => {
+    if (event.defaultPrevented) return
     const savePath = resolveAvailableBrowserDownloadPath(
       app.getPath("downloads"),
       item.getFilename(),
@@ -192,6 +194,7 @@ interface BrowserSession {
   userZoomFactor: number
   deviceScaleFactor: number
   deviceViewport: BrowserDeviceViewport | null
+  documentHttpStatus?: number
   error?: string
 }
 
@@ -1079,6 +1082,12 @@ export class BrowserService {
     return webContents.isDestroyed() ? null : webContents
   }
 
+  getDocumentHttpStatus(contents: WebContents): number | undefined {
+    const session = this.getActiveSession()
+    if (session?.view.webContents === contents) return session.documentHttpStatus
+    return undefined
+  }
+
   disposeAll(): string | null {
     const disposedSessionId = this.disposeActiveSession()
     if (disposedSessionId) this.emitState(disposedSessionId)
@@ -1202,7 +1211,8 @@ export class BrowserService {
       })
       emit()
     })
-    webContents.on("did-navigate", (_event, url) => {
+    webContents.on("did-navigate", (_event, url, status) => {
+      session.documentHttpStatus = status > 0 ? status : undefined
       session.error = undefined
       // Chromium stores page zoom per origin. Every cross-origin navigation can
       // therefore replace the active device-preview zoom with that origin's saved

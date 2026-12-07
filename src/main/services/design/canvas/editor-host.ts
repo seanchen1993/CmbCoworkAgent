@@ -1,0 +1,360 @@
+import { randomUUID } from "node:crypto"
+import { join } from "node:path"
+import { ipcMain, WebContentsView, type BrowserWindow, type IpcMainEvent } from "electron"
+import {
+  canvasBatchFingerprint,
+  DESIGN_CANVAS_CHANNELS,
+  DESIGN_CANVAS_HOST,
+  DESIGN_CANVAS_ORIGIN,
+  DESIGN_CANVAS_SCHEME,
+  type CanvasBounds,
+  type CanvasEditorChange,
+  type CanvasCommand,
+  type CanvasCommandResponse,
+  type CanvasCommandValue,
+  type CanvasEditorReadyPayload
+} from "../../../../shared/design-canvas-poc"
+import { CanvasFontCatalog } from "./font-catalog"
+import { installCanvasEditorProtocol, type CanvasEditorProtocol } from "./editor-protocol"
+
+interface CommandOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+interface ActiveEditor {
+  parent: BrowserWindow
+  view: WebContentsView
+  epoch: string
+  removeListeners: Array<() => void>
+  pending: Map<string, (response?: CanvasCommandResponse, error?: Error) => void>
+  receipts: Map<string, { fingerprint: string; value: CanvasCommandValue }>
+  tail: Promise<unknown>
+  closing: boolean
+  closed?: () => void
+  rejectReady: (error: Error) => void
+}
+
+interface EditorAttachmentOptions {
+  bounds: CanvasBounds
+  onChange: (change: CanvasEditorChange) => void
+  onClosed: () => void
+}
+
+export class DesignCanvasEditorHost {
+  private readonly fonts = new CanvasFontCatalog()
+  private active: ActiveEditor | undefined
+  private protocol: CanvasEditorProtocol | undefined
+  private detaching: Promise<void> | undefined
+
+  constructor(private readonly options: { resourcesDir?: string; preloadPath?: string } = {}) {}
+
+  get webContents() {
+    return this.active?.view.webContents
+  }
+
+  get attemptedExternalUrls(): readonly string[] {
+    return this.protocol?.attemptedExternalUrls ?? []
+  }
+
+  get visible() {
+    return this.active?.view.getVisible() ?? false
+  }
+
+  setBounds(bounds: CanvasBounds) {
+    if (bounds.width > 0 && bounds.height > 0) this.active?.view.setBounds(bounds)
+  }
+
+  setVisible(visible: boolean) {
+    this.active?.view.setVisible(visible)
+  }
+
+  async attach(
+    parent: BrowserWindow,
+    options?: EditorAttachmentOptions
+  ): Promise<CanvasEditorReadyPayload> {
+    if (this.active || this.detaching)
+      throw new Error("A canvas editor is already attached or closing")
+    this.protocol ??= installCanvasEditorProtocol(this.options.resourcesDir)
+    const view = new WebContentsView({
+      webPreferences: {
+        session: this.protocol.session,
+        preload: this.options.preloadPath ?? join(__dirname, "../preload/design-canvas.js"),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false
+      }
+    })
+    const epoch = randomUUID()
+    const ready = Promise.withResolvers<CanvasEditorReadyPayload>()
+    const active: ActiveEditor = {
+      parent,
+      view,
+      epoch,
+      removeListeners: [],
+      pending: new Map(),
+      receipts: new Map(),
+      tail: Promise.resolve(),
+      closing: false,
+      closed: options?.onClosed,
+      rejectReady: ready.reject
+    }
+    this.active = active
+
+    const listen = <T>(channel: string, handler: (event: IpcMainEvent, value: T) => void) => {
+      ipcMain.on(channel, handler)
+      active.removeListeners.push(() => ipcMain.removeListener(channel, handler))
+    }
+    listen<CanvasEditorReadyPayload>(DESIGN_CANVAS_CHANNELS.ready, (event, payload) => {
+      if (!this.accept(active, event, payload?.editorEpoch)) return
+      if (
+        !payload.canvasKitLoaded ||
+        typeof payload.engineVersion !== "string" ||
+        !Array.isArray(payload.loadedFonts)
+      ) {
+        ready.reject(new Error(payload.error || "CanvasKit is unavailable"))
+      } else {
+        ready.resolve(payload)
+      }
+    })
+    listen<CanvasCommandResponse>(DESIGN_CANVAS_CHANNELS.result, (event, response) => {
+      if (
+        this.accept(active, event, response?.editorEpoch) &&
+        typeof response.requestId === "string" &&
+        typeof response.ok === "boolean"
+      ) {
+        active.pending.get(response.requestId)?.(response)
+      }
+    })
+
+    if (options) {
+      listen<CanvasEditorChange & { editorEpoch: string }>(
+        DESIGN_CANVAS_CHANNELS.change,
+        (event, payload) => {
+          if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
+          if (["dirty", "commit", "history", "context-lost", "viewport"].includes(payload.type))
+            options.onChange(payload)
+        }
+      )
+      let pendingFonts = 0
+      listen<{ editorEpoch: string; requestId: string; family?: string; style?: string }>(
+        DESIGN_CANVAS_CHANNELS.fontRequest,
+        (event, payload) => {
+          if (
+            !this.accept(active, event, payload?.editorEpoch) ||
+            active.closing ||
+            typeof payload.requestId !== "string" ||
+            payload.requestId.length > 128 ||
+            pendingFonts >= 16
+          )
+            return
+          pendingFonts++
+          void this.fonts
+            .request(payload.family, payload.style)
+            .catch(() => ({ bytes: null }))
+            .then((result) => {
+              if (this.active === active && !active.view.webContents.isDestroyed())
+                active.view.webContents.send(
+                  DESIGN_CANVAS_CHANNELS.fontResult,
+                  active.epoch,
+                  payload.requestId,
+                  result
+                )
+            })
+            .catch(() => undefined)
+            .finally(() => pendingFonts--)
+        }
+      )
+      view.setVisible(false)
+    }
+    const contents = view.webContents
+    contents.setWindowOpenHandler(() => ({ action: "deny" }))
+    contents.on("will-frame-navigate", (event) => event.preventDefault())
+    contents.on("will-redirect", (event) => event.preventDefault())
+    contents.on("console-message", (event) => {
+      // CSP may reject a request before webRequest sees it.
+      if (event.message.includes("Content Security Policy")) {
+        const blocked = event.message.match(/['"](https?:\/\/[^'"\s]+)['"]/i)?.[1]
+        if (blocked) this.protocol?.recordExternalAttempt(blocked)
+      }
+    })
+    contents.once("destroyed", () => this.close(active))
+    contents.once("render-process-gone", () => this.close(active))
+    const timeout = setTimeout(
+      () => ready.reject(new Error("Canvas editor startup timed out")),
+      30_000
+    )
+    try {
+      parent.contentView.addChildView(view)
+      const { width, height } = parent.getContentBounds()
+      const bounds = options?.bounds ?? { x: 0, y: 0, width, height }
+      view.setBounds({
+        ...bounds,
+        width: Math.max(1, bounds.width),
+        height: Math.max(1, bounds.height)
+      })
+      const [, payload] = await Promise.all([
+        contents.loadURL(
+          `${DESIGN_CANVAS_ORIGIN}/index.html?epoch=${epoch}${options ? "&managed=1" : ""}`
+        ),
+        ready.promise
+      ])
+      return payload
+    } catch (error) {
+      this.close(active)
+      throw error
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+
+  private accept(active: ActiveEditor, event: IpcMainEvent, epoch: string | undefined): boolean {
+    if (
+      this.active !== active ||
+      epoch !== active.epoch ||
+      event.sender !== active.view.webContents ||
+      !event.senderFrame ||
+      event.senderFrame !== active.view.webContents.mainFrame
+    )
+      return false
+    let url: URL
+    try {
+      url = new URL(event.senderFrame.url)
+    } catch {
+      return false
+    }
+    return (
+      url.protocol === `${DESIGN_CANVAS_SCHEME}:` &&
+      url.host === DESIGN_CANVAS_HOST &&
+      url.pathname === "/index.html"
+    )
+  }
+
+  command(command: CanvasCommand, options: CommandOptions = {}): Promise<CanvasCommandValue> {
+    const active = this.active
+    if (!active || active.closing || command.type === "dispose") {
+      return Promise.reject(new Error("Canvas editor is unavailable"))
+    }
+    const next = active.tail.then(async () => {
+      options.signal?.throwIfAborted()
+      if (this.active !== active || active.closing) throw new Error("Canvas editor was disposed")
+      if (command.type === "batch_edit") {
+        const fingerprint = canvasBatchFingerprint(command.batch)
+        const receipt = active.receipts.get(command.batch.commandId)
+        if (receipt?.fingerprint === fingerprint) return receipt.value
+        const value = await this.send(active, command, options)
+        if ("status" in value && value.status === "committed") {
+          active.receipts.set(command.batch.commandId, { fingerprint, value })
+        }
+        return value
+      }
+      const value = await this.send(active, command, options)
+      if (command.type === "load_scene_json" || command.type === "import_fig")
+        active.receipts.clear()
+      return value
+    })
+    active.tail = next.catch(() => undefined)
+    return next
+  }
+
+  private send(
+    active: ActiveEditor,
+    command: CanvasCommand,
+    options: CommandOptions
+  ): Promise<CanvasCommandValue> {
+    const requestId = randomUUID()
+    const contents = active.view.webContents
+    return new Promise((resolve, reject) => {
+      const finish = (response?: CanvasCommandResponse, failure?: Error) => {
+        if (!active.pending.delete(requestId)) return
+        clearTimeout(timer)
+        options.signal?.removeEventListener("abort", cancel)
+        if (response?.ok) resolve(response.value)
+        else reject(failure ?? new Error(response?.error || "Canvas command failed"))
+      }
+      const interrupt = (error: Error) => {
+        if (!active.pending.has(requestId)) return
+        try {
+          if (!contents.isDestroyed()) contents.send(DESIGN_CANVAS_CHANNELS.cancel, requestId)
+        } finally {
+          finish(undefined, error)
+          // There is no durable receipt for an interrupted PoC renderer. Retire it so a
+          // subsequent command cannot run against an unknown revision.
+          this.close(active)
+        }
+      }
+      const cancel = () => interrupt(new Error("Canvas command cancelled"))
+      const timer = setTimeout(
+        () => interrupt(new Error(`Canvas command timed out: ${command.type}`)),
+        options.timeoutMs ?? 30_000
+      )
+      active.pending.set(requestId, finish)
+      options.signal?.addEventListener("abort", cancel, { once: true })
+      try {
+        contents.send(DESIGN_CANVAS_CHANNELS.command, {
+          editorEpoch: active.epoch,
+          requestId,
+          command
+        })
+      } catch (error) {
+        finish(undefined, error instanceof Error ? error : new Error(String(error)))
+        this.close(active)
+      }
+    })
+  }
+
+  detach(): Promise<void> {
+    if (this.detaching) return this.detaching
+    const active = this.active
+    if (!active) return Promise.resolve()
+    active.closing = true
+    // Cancel long imports instead of waiting for a worker to finish on quit.
+    for (const id of active.pending.keys()) {
+      if (active.view.webContents.isDestroyed()) break
+      try {
+        active.view.webContents.send(DESIGN_CANVAS_CHANNELS.cancel, id)
+      } catch {
+        break
+      }
+    }
+    this.detaching = this.send(active, { type: "dispose" }, { timeoutMs: 2_000 })
+      .catch(() => undefined)
+      .then(() => this.close(active))
+      .finally(() => {
+        this.detaching = undefined
+      })
+    return this.detaching
+  }
+
+  private close(active: ActiveEditor): void {
+    if (this.active !== active) return
+    this.active = undefined
+    const error = new Error("Canvas editor was disposed")
+    active.rejectReady(error)
+    for (const remove of active.removeListeners) remove()
+    for (const settle of active.pending.values()) settle(undefined, error)
+    if (!active.parent.isDestroyed()) active.parent.contentView.removeChildView(active.view)
+    if (!active.view.webContents.isDestroyed())
+      active.view.webContents.close({ waitForBeforeUnload: false })
+    if (!active.closing) active.closed?.()
+  }
+
+  async dispose(): Promise<void> {
+    await this.detach()
+    this.protocol?.dispose()
+    this.protocol = undefined
+  }
+}
+
+let host: DesignCanvasEditorHost | undefined
+
+export function getDesignCanvasEditorHost(): DesignCanvasEditorHost {
+  return (host ??= new DesignCanvasEditorHost())
+}
+
+export async function disposeDesignCanvasEditorHost(): Promise<void> {
+  await host?.dispose()
+  host = undefined
+}

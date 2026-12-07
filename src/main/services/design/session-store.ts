@@ -1,3 +1,4 @@
+import type { CanvasBatchResult, CanvasSourceKind } from "../../../shared/design-canvas"
 import type { DesignUiPatch } from "../../../shared/design-ui-patch"
 import type { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
 import type {
@@ -26,6 +27,21 @@ export interface DesignEditReceipt {
   hash: string
   revision: number
 }
+export interface CanvasHead {
+  source: CanvasSourceKind
+  revision: number
+  sha256: string
+  cursor: number
+  tip: number
+  previewRevision: number | null
+}
+export interface CanvasCommit extends CanvasHead {
+  runId?: string
+  baseRevision: number | null
+  receipt?: { commandId: string; hash: string; result?: CanvasBatchResult }
+  step?: { before: number; after: number }
+  oldWorkspace?: string
+}
 export interface DesignSessionSummary {
   id: string
   seq: number
@@ -45,6 +61,23 @@ export class DesignSessionStore {
         id TEXT PRIMARY KEY, seq INTEGER NOT NULL, meta TEXT NOT NULL,
         state TEXT NOT NULL, workspace_path TEXT, active_run_id TEXT,
         last_seen_seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS design_canvas_head (
+        session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, schema_version INTEGER NOT NULL,
+        source TEXT NOT NULL, scene_sha256 TEXT NOT NULL, history_cursor INTEGER NOT NULL,
+        history_tip INTEGER NOT NULL, preview_revision INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS design_canvas_history (
+        session_id TEXT NOT NULL, step INTEGER NOT NULL, before_revision INTEGER NOT NULL,
+        after_revision INTEGER NOT NULL, PRIMARY KEY(session_id, step)
+      );
+      CREATE TABLE IF NOT EXISTS design_canvas_receipts (
+        session_id TEXT NOT NULL, command_id TEXT NOT NULL, hash TEXT NOT NULL,
+        revision INTEGER NOT NULL, result TEXT, PRIMARY KEY(session_id, command_id)
+      );
+      CREATE TABLE IF NOT EXISTS design_canvas_outbox (
+        session_id TEXT NOT NULL, kind TEXT NOT NULL, workspace_path TEXT NOT NULL,
+        revision INTEGER NOT NULL, PRIMARY KEY(session_id, kind, workspace_path)
       );
       CREATE TABLE IF NOT EXISTS design_session_ui (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS design_messages (
@@ -201,17 +234,74 @@ export class DesignSessionStore {
   }
 
   /** Message projection, journal cursor and run status advance in one transaction. */
+  canvasHead(id: string): CanvasHead | null {
+    const row = this.rows("SELECT * FROM design_canvas_head WHERE session_id=?", [id])[0]
+    return row ? {
+      source: row.source as CanvasSourceKind, revision: Number(row.revision),
+      sha256: String(row.scene_sha256), cursor: Number(row.history_cursor),
+      tip: Number(row.history_tip), previewRevision: row.preview_revision == null ? null : Number(row.preview_revision)
+    } : null
+  }
+
+  canvasReceipt(id: string, commandId: string) {
+    const row = this.rows("SELECT hash, revision, result FROM design_canvas_receipts WHERE session_id=? AND command_id=?", [id, commandId])[0]
+    return row ? { hash: String(row.hash), revision: Number(row.revision),
+      result: typeof row.result === "string" ? JSON.parse(row.result) as CanvasBatchResult : undefined } : null
+  }
+
+  canvasHistory(id: string, step: number) {
+    const row = this.rows("SELECT before_revision, after_revision FROM design_canvas_history WHERE session_id=? AND step=?", [id, step])[0]
+    return row ? { before: Number(row.before_revision), after: Number(row.after_revision) } : null
+  }
+
+  canvasOutbox() {
+    return this.rows("SELECT * FROM design_canvas_outbox").map((row) => ({
+      id: String(row.session_id), kind: String(row.kind), workspace: String(row.workspace_path), revision: Number(row.revision)
+    }))
+  }
+
+  completeCanvasProjection(id: string, kind: string, workspace: string, revision: number) {
+    this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind=? AND workspace_path=? AND revision=?", [id, kind, workspace, revision])
+  }
+
+  private saveCanvas(id: string, workspace: string, commit: CanvasCommit) {
+    const actual = this.canvasHead(id)?.revision ?? null
+    if (actual !== commit.baseRevision || this.wasDeleted(id)) throw new Error("画布修订冲突")
+    this.db.run(`INSERT INTO design_canvas_head VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision,
+      scene_sha256=excluded.scene_sha256, history_cursor=excluded.history_cursor,
+      history_tip=excluded.history_tip, preview_revision=excluded.preview_revision`,
+      [id, commit.revision, commit.source, commit.sha256, commit.cursor, commit.tip, commit.previewRevision])
+    if (commit.step) {
+      this.db.run("DELETE FROM design_canvas_history WHERE session_id=? AND step>=?", [id, commit.cursor])
+      this.db.run("INSERT INTO design_canvas_history VALUES (?, ?, ?, ?)", [id, commit.cursor, commit.step.before, commit.step.after])
+    }
+    if (commit.receipt)
+      this.db.run("INSERT INTO design_canvas_receipts VALUES (?, ?, ?, ?, ?)", [id, commit.receipt.commandId, commit.receipt.hash, commit.revision,
+        commit.receipt.result ? JSON.stringify(commit.receipt.result) : null])
+    this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'project', ?, ?)", [id, workspace, commit.revision])
+    if (commit.oldWorkspace) {
+      this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project' AND workspace_path=?", [id, commit.oldWorkspace])
+      this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, ?)", [id, commit.oldWorkspace, commit.revision])
+    }
+  }
+
   save(
     snapshot: DesignSessionSnapshot,
     events: unknown[],
     request?: DesignRunRequest,
     completedRun?: { id: string; status: string },
     patchJournal?: DesignPatchJournal,
-    editReceipt?: DesignEditReceipt
+    editReceipt?: DesignEditReceipt,
+    canvasCommit?: CanvasCommit
   ): void {
     const { messages, ...state } = snapshot.state
     this.db.run("BEGIN IMMEDIATE")
     try {
+      if (canvasCommit) {
+        if (!snapshot.workspacePath) throw new Error("画布工作区不可用")
+        this.saveCanvas(snapshot.id, snapshot.workspacePath, canvasCommit)
+      }
       const previous = this.rows(
         "SELECT json_extract(state, '$.html') AS html, json_extract(state, '$.artifactPackage.version') AS packageVersion, json_extract(meta, '$.lastSubmittedAt') AS lastSubmittedAt FROM design_sessions WHERE id=?",
         [snapshot.id]
@@ -391,7 +481,7 @@ export class DesignSessionStore {
     return row ? { sessionId: String(row.session_id), runId: String(row.id) } : null
   }
 
-  remove(id: string): void {
+  remove(id: string, canvasWorkspace?: string): void {
     this.db.run("BEGIN IMMEDIATE")
     try {
       for (const table of [
@@ -402,10 +492,15 @@ export class DesignSessionStore {
         "design_draft_previews",
         "design_patch_journal",
         "design_artifact_outbox",
-        "design_edit_receipts"
+        "design_edit_receipts",
+        "design_canvas_head",
+        "design_canvas_history",
+        "design_canvas_receipts"
       ]) {
         this.db.run(`DELETE FROM ${table} WHERE session_id = ?`, [id])
       }
+      this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project'", [id])
+      if (canvasWorkspace) this.db.run("INSERT OR REPLACE INTO design_canvas_outbox VALUES (?, 'remove', ?, 0)", [id, canvasWorkspace])
       this.db.run("DELETE FROM design_sessions WHERE id = ?", [id])
       this.db.run("INSERT OR IGNORE INTO design_session_tombstones VALUES (?)", [id])
       this.db.run("COMMIT")

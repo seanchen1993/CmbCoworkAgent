@@ -7,14 +7,20 @@ export interface BrowserPageConfirmation {
   activeAction?: "primary" | "secondary"
   restrictedLabel?: string
   cancelLabel?: string
-  phase: "opening" | "ready" | "capturing"
+  phase: "opening" | "ready" | "capturing" | "editing"
   message: string
   error?: string
   restricted?: boolean
+  allowInteractionRecording?: boolean
   onConfirm: () => void
-  onConfirmRestricted: () => void
-  onCancel: () => void
+  onConfirmRestricted?: () => void
+  onCancel: (options?: { closeDrawer?: boolean }) => void
   onEditUrl: () => void
+}
+
+export function formatBrowserPageConfirmationError(error: unknown, fallback = "操作失败，请重试"): string {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : ""
+  return message.replace(/^(?:Error: )?Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim() || fallback
 }
 
 let confirmation: BrowserPageConfirmation | null = null

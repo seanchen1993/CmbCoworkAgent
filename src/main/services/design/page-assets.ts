@@ -4,7 +4,7 @@ import path from "node:path"
 import sharp from "sharp"
 import {
   DESIGN_PAGE_ASSET_MAX_BYTES, DESIGN_PAGE_ASSET_MAX_FILES, DESIGN_PAGE_ASSET_MAX_PIXELS,
-  DESIGN_PAGE_ASSET_SESSION_QUOTA, type DesignPageAsset, type DesignPageAssetMimeType,
+  DESIGN_PAGE_ASSET_SESSION_QUOTA, type DesignPageAsset, type DesignPageAssetMimeType, type DesignPageAssetRef,
   type ResolvedDesignPageAsset
 } from "../../../shared/design-assets"
 import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle"
@@ -154,10 +154,17 @@ export async function importDesignPageAssets(
   return [...new Set(inspected.map(({ asset }) => asset.assetId))].map((id) => known.get(id)!)
 }
 
+export function toDesignPageAssetRef(asset: DesignPageAsset): DesignPageAssetRef {
+  const { assetId, relativeSrc, filename, mimeType, width, height, bytes, role, note } = asset
+  return { assetId, relativeSrc, filename, mimeType, width, height, bytes,
+    ...(role !== undefined && { role }), ...(note !== undefined && { note }) }
+}
+
 export function resolveDesignPageAssets(
   layout: DesignArtifactLayout, assetIds: readonly string[]
 ): ReadonlyMap<string, ResolvedDesignPageAsset> {
-  const assets = new Map(readManifest(layout.artifactsRoot, manifestPath(layout)).map(({ assetId, sha256: _hash, ...asset }) => [assetId, asset]))
+  const assets = new Map(readManifest(layout.artifactsRoot, manifestPath(layout))
+    .map(toDesignPageAssetRef).map(({ assetId, ...asset }) => [assetId, asset]))
   return new Map([...new Set(assetIds)].map((id) => {
     const asset = assets.get(id)
     if (!asset) throw new Error("页面图片不存在或不属于当前设计")

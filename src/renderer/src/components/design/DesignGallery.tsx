@@ -1,3 +1,4 @@
+import { useCanvasPreview } from "./use-canvas-preview"
 import { useState } from "react"
 import type { SessionMeta } from "./types"
 import { compareDesignSessionOrder } from "../../../../shared/design-session-order"
@@ -8,10 +9,17 @@ function getPathName(filePath: string | null): string {
 }
 
 function getSessionKindLabel(kind: SessionMeta["kind"] | undefined): string {
+  if (kind === "canvas") return "矢量画布"
   if (kind === "import_url") return "URL 导入"
   if (kind === "import_html") return "HTML 导入"
   if (kind === "prototype_zip") return "原型导入"
   return "Prompt"
+}
+
+function CanvasGalleryPreview({ meta }: { meta: SessionMeta }) {
+  const preview = useCanvasPreview(meta.id, meta.canvas?.previewRevision)
+  return preview ? <img src={preview} alt="矢量画布预览" className="h-full w-full object-contain" /> :
+    <span className="text-muted-foreground">矢量画布</span>
 }
 
 export function DesignGallery({
@@ -218,7 +226,7 @@ export function DesignGallery({
                   display: "flex", alignItems: "center", justifyContent: "center",
                   padding: 14,
                 }}>
-                  {meta.thumbnailText ? (
+                  {meta.kind === "canvas" ? <CanvasGalleryPreview meta={meta} /> : meta.thumbnailText ? (
                     <div style={{
                       width: "100%",
                       height: "100%",

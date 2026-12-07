@@ -15,7 +15,11 @@ export interface CapturedPageSnapshot {
 }
 
 /** Executed in an isolated world. All helpers must remain inside this function. */
-export async function extractDesignPageSnapshot(options?: { bridgeKey: string; allowedFrameIds: string[] }): Promise<CapturedPageSnapshot> {
+export async function extractDesignPageSnapshot(options?: {
+  bridgeKey: string
+  allowedFrameIds: string[]
+  canvas?: boolean
+}): Promise<CapturedPageSnapshot> {
   const recording = (window as unknown as { __cmbDesignClickRecording?: DesignClickRecording }).__cmbDesignClickRecording
   recording?.stop()
   const startUrl = location.href
@@ -84,9 +88,12 @@ export async function extractDesignPageSnapshot(options?: { bridgeKey: string; a
   }
   const captureSheet = (sheet: CSSStyleSheet, target: Element) => {
     try {
+      const rules = [...sheet.cssRules]
+      // A failed link can expose an empty CSSOM sheet. Keep its URL for asset localization.
+      if (options?.canvas && target.tagName === "LINK" && !rules.length) return
       const style = document.createElement("style")
       const css = absoluteCss(
-        [...sheet.cssRules].map((rule) => rule.cssText).join("\n"),
+        rules.map((rule) => rule.cssText).join("\n"),
         sheet.href || document.baseURI,
         style
       )
@@ -279,6 +286,7 @@ export async function extractDesignPageSnapshot(options?: { bridgeKey: string; a
           /^(?:nonce|integrity|crossorigin|srcdoc|ping|autofocus|autoplay|action|formaction|target)$/i.test(
             attr.name
           ) ||
+          // eslint-disable-next-line no-control-regex -- Scheme checks strip ASCII control characters.
           /^(?:javascript|vbscript):/i.test(attr.value.replace(/[\s\u0000-\u001f]/g, ""))
         )
           node.removeAttribute(attr.name)

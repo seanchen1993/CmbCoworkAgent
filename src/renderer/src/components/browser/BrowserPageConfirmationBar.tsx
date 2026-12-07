@@ -1,6 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
 import type { DesignInteractionRecordingStatus } from "../../../../shared/design-url-import"
 import {
+  formatBrowserPageConfirmationError,
   getBrowserPageConfirmation,
   subscribeBrowserPageConfirmation
 } from "@/lib/browser-page-confirmation"
@@ -17,14 +18,16 @@ export function BrowserPageConfirmationBar({ loading, url }: { loading: boolean;
   })
   const [recordingBusy, setRecordingBusy] = useState(false)
   const id = confirmation?.id
+  const allowRecording = confirmation?.allowInteractionRecording !== false
   useEffect(() => {
-    if (!id) return
+    if (!id || !allowRecording) return
     let active = true,
       polling = false
     setRecording({ recording: false, count: 0 })
     setRecordingBusy(false)
     const timer = setInterval(async () => {
-      if (polling || getBrowserPageConfirmation()?.phase !== "ready") return
+      const current = getBrowserPageConfirmation()
+      if (polling || current?.id !== id || current.phase !== "ready") return
       polling = true
       try {
         const status = await window.api.design.controlImportInteractions("status")
@@ -47,10 +50,11 @@ export function BrowserPageConfirmationBar({ loading, url }: { loading: boolean;
       clearInterval(timer)
       void window.api.design.controlImportInteractions("clear").catch(() => {})
     }
-  }, [id])
-  if (!confirmation) return null
+  }, [id, allowRecording])
+  if (!confirmation || confirmation.phase === "editing") return null
   const capturing = confirmation.phase === "capturing"
   const disabled = confirmation.phase !== "ready" || loading || !/^https?:\/\//i.test(url)
+  const actionDisabled = disabled || (allowRecording && recordingBusy)
   return (
     <section
       aria-label={confirmation.confirmLabel || "确认页面并还原"}
@@ -64,18 +68,18 @@ export function BrowserPageConfirmationBar({ loading, url }: { loading: boolean;
       </p>
       {confirmation.error && (
         <p role="alert" className="mt-2 text-destructive">
-          {confirmation.error}
+          {formatBrowserPageConfirmationError(confirmation.error)}
         </p>
       )}
-      {(recording.recording || recording.count > 0 || recording.message) && (
+      {allowRecording && (recording.recording || recording.count > 0 || recording.message) && (
         <p role="status" className="mt-2 text-muted-foreground">
           {recording.recording ? "录制中：依次操作需要保留的控件，每次等待变化完成后再继续。" : ""}
           {`已记录 ${recording.count} 次操作变化。`}
-          {recording.message}
+          {recording.message && formatBrowserPageConfirmationError(recording.message)}
         </p>
       )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <button
+        {allowRecording && <button
           type="button"
           disabled={disabled || recordingBusy}
           aria-pressed={recording.recording}
@@ -102,10 +106,10 @@ export function BrowserPageConfirmationBar({ loading, url }: { loading: boolean;
               : recording.count
                 ? "重新录制"
                 : "录制交互"}
-        </button>
+        </button>}
         <button
           type="button"
-          disabled={disabled || recordingBusy}
+          disabled={actionDisabled}
           onClick={confirmation.onConfirm}
           className="rounded-md bg-foreground px-3 py-2 font-medium text-background disabled:opacity-50"
         >
@@ -116,7 +120,7 @@ export function BrowserPageConfirmationBar({ loading, url }: { loading: boolean;
         {confirmation.secondaryAction && (
           <button
             type="button"
-            disabled={disabled || recordingBusy}
+            disabled={actionDisabled}
             onClick={confirmation.secondaryAction.onConfirm}
             className="rounded-md border border-border px-3 py-2 font-medium disabled:opacity-50"
           >
@@ -135,12 +139,12 @@ export function BrowserPageConfirmationBar({ loading, url }: { loading: boolean;
         </button>
         <button
           type="button"
-          onClick={confirmation.onCancel}
+          onClick={() => confirmation.onCancel()}
           className="rounded-md border border-border px-3 py-2"
         >
           {capturing ? confirmation.cancelLabel || "取消还原" : "取消"}
         </button>
-        {confirmation.restricted && !capturing && (
+        {confirmation.restricted && confirmation.onConfirmRestricted && !capturing && (
           <button
             type="button"
             disabled={disabled}

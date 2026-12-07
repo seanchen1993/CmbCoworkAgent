@@ -130,7 +130,18 @@ export default defineConfig({
       }
     }
   },
-  preload: {},
+  preload: {
+    build: {
+      lib: {
+        entry: {
+          index: "src/preload/index.ts",
+          "design-canvas": "src/preload/design-canvas.ts",
+          "design-canvas-import": "src/preload/design-canvas-import.ts"
+        },
+        formats: ["cjs"]
+      }
+    }
+  },
   renderer: {
     cacheDir: resolve("node_modules/.vite/renderer"),
     // Run the same Virtuoso transform in dev instead of pre-bundling past it.

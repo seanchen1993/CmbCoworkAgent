@@ -14,3 +14,13 @@ export function getDesignModelConfig(
   const config = ref ? getModelConfigByRef(ref) : getAvailableModelConfigOrDefault()
   return config?.apiKey && isModelSelectable(config) ? { ...config, apiKey: config.apiKey } : null
 }
+
+/** Resolve the explicitly selected model configured for canvas design runs. */
+export function getCanvasDesignModelConfig(
+  modelId?: string | null
+): ResolvedModelConfig & { apiKey: string } {
+  if (!normalizeDesignModelId(modelId)) throw new Error("请先选择已配置的模型")
+  const config = getDesignModelConfig(modelId)
+  if (!config) throw new Error("所选画布模型不可用，请在设置中检查配置")
+  return config
+}

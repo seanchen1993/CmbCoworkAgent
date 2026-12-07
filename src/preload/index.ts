@@ -1,3 +1,5 @@
+import { CANVAS_API } from "../shared/design-canvas-app-ipc"
+import type { DesignCanvasApi } from "../shared/design-canvas"
 import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
@@ -4940,6 +4942,37 @@ const api = {
     }
   },
   design: {
+    canvas: {
+      create: (request) => ipcRenderer.invoke(CANVAS_API.create, request),
+      attach: (request) => ipcRenderer.invoke(CANVAS_API.attach, request),
+      setViewport: (request) => ipcRenderer.invoke(CANVAS_API.setViewport, request),
+      flush: (request) => ipcRenderer.invoke(CANVAS_API.flush, request),
+      detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),
+      getPreview: (request) => ipcRenderer.invoke(CANVAS_API.preview, request),
+      history: (request) => ipcRenderer.invoke(CANVAS_API.history, request),
+      stageImport: (request) => ipcRenderer.invoke(CANVAS_API.stageImport, request),
+      commitImport: (request) => ipcRenderer.invoke(CANVAS_API.commitImport, request),
+      cancelJob: (request) => ipcRenderer.invoke(CANVAS_API.cancelJob, request),
+      stageDomImport: (request) => ipcRenderer.invoke(CANVAS_API.stageDomImport, request),
+      renderDomImport: (request) => ipcRenderer.invoke(CANVAS_API.renderDomImport, request),
+      commitDomImport: (request) => ipcRenderer.invoke(CANVAS_API.commitDomImport, request),
+      cancelDomImport: (request) => ipcRenderer.invoke(CANVAS_API.cancelDomImport, request),
+      onDomImportProgress: (listener) => {
+        const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress)
+        ipcRenderer.on(CANVAS_API.domImportProgress, receive)
+        return () => ipcRenderer.removeListener(CANVAS_API.domImportProgress, receive)
+      },
+      onStatus: (listener) => {
+        const receive = (_event: Electron.IpcRendererEvent, status: Parameters<typeof listener>[0]) => listener(status)
+        ipcRenderer.on(CANVAS_API.status, receive)
+        return () => ipcRenderer.removeListener(CANVAS_API.status, receive)
+      },
+      onJobProgress: (listener) => {
+        const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress)
+        ipcRenderer.on(CANVAS_API.jobProgress, receive)
+        return () => ipcRenderer.removeListener(CANVAS_API.jobProgress, receive)
+      }
+    } satisfies DesignCanvasApi<DesignSessionSnapshot>,
     importTemplate: ((source, designSystemKey) =>
       ipcRenderer.invoke(
         "design:import-template",

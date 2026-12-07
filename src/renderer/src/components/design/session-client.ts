@@ -1,3 +1,4 @@
+import type { CanvasAttachment } from "../../../../shared/design-canvas"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import { isDesignUiPatch } from "../../../../shared/design-ui-patch"
 import {
@@ -44,7 +45,25 @@ export class DesignSessionClient {
   private readonly versions = new Map<string, number>()
   private readonly openVersions = new Map<string, number>()
 
+  private canvasAttachment?: CanvasAttachment
+
   constructor(private readonly api: DesignSessionApi) {}
+
+  setCanvasAttachment(attachment: CanvasAttachment) {
+    this.canvasAttachment = attachment
+  }
+
+  getCanvasAttachment(sessionId: string) {
+    return this.canvasAttachment?.sessionId === sessionId ? this.canvasAttachment : undefined
+  }
+
+  clearCanvasAttachment(attachment: CanvasAttachment) {
+    if (this.canvasAttachment?.attachmentId === attachment.attachmentId) this.canvasAttachment = undefined
+  }
+
+  async flushCanvas() {
+    if (this.canvasAttachment) await window.api.design.canvas.flush(this.canvasAttachment)
+  }
 
   connect(): void {
     if (this.connected) return

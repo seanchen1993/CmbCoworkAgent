@@ -83,6 +83,7 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
     (event, requestId: string, sessionId: string) =>
       service.prepareForEditing(event.sender.id, requestId, sessionId)
   )
+  let browserOpenRequest = 0
   ipcMain.handle("design:open-import-browser", async (_event, url: string) => {
     try {
       const parsed = new URL(url)
@@ -92,7 +93,12 @@ export function registerDesignUrlImportHandlers(getWorkspace: () => string): voi
       if (!browser) throw new Error("内置浏览器尚未初始化")
       // The renderer opens the panel and owns visibility through its bounds.
       // Preparing a target may finish after the user has already closed it.
-      await browser.prepareTarget({ visible: false })
+      const request = ++browserOpenRequest
+      const preparation = browser.prepareTarget({ visible: false })
+      const contents = browser.getWebContents()
+      await preparation
+      if (request !== browserOpenRequest || browser.getWebContents() !== contents)
+        throw new Error("打开网页的请求已结束")
       const state = await browser.navigate(parsed.href)
       if (state.error) throw new Error(state.error)
       return { success: true }

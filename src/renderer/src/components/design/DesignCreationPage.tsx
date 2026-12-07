@@ -37,8 +37,10 @@ function getPathName(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || filePath
 }
 
+type CreationMethod = DesignSessionKind | "fig" | "dom_canvas"
+
 const CREATION_METHODS: Array<{
-  id: DesignSessionKind
+  id: CreationMethod
   label: string
   description: string
   icon: typeof PencilLine
@@ -48,6 +50,15 @@ const CREATION_METHODS: Array<{
     label: "从描述开始",
     description: "输入目标和页面要求，进入问答生成流程。",
     icon: PencilLine
+  },
+  {
+    id: "canvas", label: "离线画布设计", description: "新建可编辑的矢量画布。", icon: PencilLine
+  },
+  {
+    id: "fig", label: "导入 .fig 到画布", description: "选择本地 Figma 文件和需要导入的页面或画板。", icon: FileCode2
+  },
+  {
+    id: "dom_canvas", label: "导入网页到画布", description: "确认浏览器中的网页，或从本地 HTML / ZIP 创建画板。", icon: ExternalLink
   },
   {
     id: "import_url",
@@ -84,7 +95,11 @@ export function DesignCreationPage({
   importingSource,
   onImportUrl,
   onImportHtml,
-  onImportPrototypeZip
+  onImportPrototypeZip,
+  onCreateCanvas,
+  onImportFig,
+  onImportDomCanvas,
+  canvasBusy = false
 }: {
   onBack: () => void
   onEnterDesign: (selection: DesignCreationSelection) => void
@@ -101,6 +116,10 @@ export function DesignCreationPage({
   onImportUrl: () => void
   onImportHtml: () => void
   onImportPrototypeZip: () => void
+  onCreateCanvas?: () => void
+  onImportFig?: () => void
+  onImportDomCanvas?: (designSystemId: string | null) => void
+  canvasBusy?: boolean
 }): React.JSX.Element {
   const selectedDesignSystem = designSystemGroups
     .flatMap((group) => group.items)
@@ -120,7 +139,7 @@ export function DesignCreationPage({
   const [requirementUploading, setRequirementUploading] = useState(false)
   const [requirementError, setRequirementError] = useState<string | null>(null)
 
-  const busy = workspaceLoading || importingSource !== null
+  const busy = workspaceLoading || importingSource !== null || canvasBusy
   const canStart = !busy && !requirementUploading && templatePicker.canConfirm
 
   const selectRequirementFile = async (): Promise<void> => {
@@ -192,7 +211,10 @@ export function DesignCreationPage({
       designSystemId: selectedDesignSystemId
     })
   }
-  const handleCreationMethodClick = (nextMethod: DesignSessionKind): void => {
+  const handleCreationMethodClick = (nextMethod: CreationMethod): void => {
+    if (nextMethod === "canvas") onCreateCanvas?.()
+    if (nextMethod === "fig") onImportFig?.()
+    if (nextMethod === "dom_canvas") onImportDomCanvas?.(selectedDesignSystemId)
     if (nextMethod === "import_url") onImportUrl()
     if (nextMethod === "import_html") onImportHtml()
     if (nextMethod === "prototype_zip") onImportPrototypeZip()
@@ -290,7 +312,7 @@ export function DesignCreationPage({
           <section className="mt-6">
             <h2 className="mb-3 text-sm font-semibold text-foreground">创建方式</h2>
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-              {CREATION_METHODS.map((item) => {
+              {CREATION_METHODS.filter((item) => (item.id !== "canvas" || onCreateCanvas) && (item.id !== "fig" || onImportFig) && (item.id !== "dom_canvas" || onImportDomCanvas)).map((item) => {
                 const Icon = item.icon
                 const active = item.id === "prompt"
                 return (

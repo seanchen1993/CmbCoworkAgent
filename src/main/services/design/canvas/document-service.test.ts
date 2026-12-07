@@ -1,0 +1,152 @@
+import { access, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { NativeSqliteAdapter } from "../../../db/native-sqlite-adapter"
+import { DesignRunManager } from "../run-manager"
+import { DesignSessionStore } from "../session-store"
+import { CanvasDocumentService, EMPTY_CANVAS_SCENE } from "./document-service"
+import { canvasHash } from "./document-store"
+
+const candidate = (revision: number, pageId = "page") =>
+  JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision, pageId })
+
+describe("canvas durable revisions", () => {
+  let workspace: string
+  let db: NativeSqliteAdapter
+  let store: DesignSessionStore
+  let service: CanvasDocumentService
+  let id: string
+
+  function connect() {
+    db = new NativeSqliteAdapter(new DatabaseSync(join(workspace, "design.sqlite")))
+    store = new DesignSessionStore(db)
+    const manager = new DesignRunManager(store, {
+      execute: async () => undefined,
+      abort: () => undefined,
+      finalize: (event) => event,
+      publish: () => undefined
+    })
+    service = new CanvasDocumentService(store, manager)
+  }
+
+  beforeEach(async () => {
+    workspace = await mkdtemp(join(tmpdir(), "cmb-canvas-service-"))
+    connect()
+    id = (await service.create({ requestId: "unit", workspace })).id
+  })
+  afterEach(async () => {
+    db.close()
+    await rm(workspace, { force: true, recursive: true })
+  })
+
+  it("commits one CAS winner and remembers the receipt after restart", async () => {
+    const first = service.commitCandidate(id, "first", 0, candidate(1))
+    const competing = service.commitCandidate(id, "competing", 0, candidate(1, "other"))
+    await expect(first).resolves.toBe(1)
+    await expect(competing).rejects.toThrow("修订冲突")
+    db.close()
+    connect()
+    expect(store.get(id)?.meta.canvas?.revision).toBe(1)
+    await expect(service.commitCandidate(id, "first", 0, candidate(1))).resolves.toBe(1)
+    await expect(
+      service.commitCandidate(id, "first", 0, candidate(1, "different"))
+    ).rejects.toThrow("已使用")
+    expect((await service.load(id)).head).toMatchObject({ revision: 1, cursor: 1, tip: 1 })
+  })
+
+  it("undoes and redoes monotonically and retires redo on a new edit", async () => {
+    await service.commitCandidate(id, "edit", 0, candidate(1))
+    await expect(service.history(id, "undo", "undo", 1)).resolves.toBe(2)
+    expect(JSON.parse((await service.load(id)).json).pageId).toBe("")
+    await expect(service.history(id, "redo", "redo", 2)).resolves.toBe(3)
+    expect(JSON.parse((await service.load(id)).json).pageId).toBe("page")
+    await service.history(id, "undo", "undo-again", 3)
+    await service.commitCandidate(id, "branch", 4, candidate(5, "branch"))
+    await expect(service.history(id, "redo", "discarded", 5)).resolves.toBe(5)
+  })
+
+  it("does not advance the database on disk failure and replays a failed projection", async () => {
+    vi.spyOn(service.files, "publish").mockRejectedValueOnce(new Error("disk full"))
+    await expect(service.commitCandidate(id, "retry", 0, candidate(1))).rejects.toThrow("disk full")
+    expect(store.canvasHead(id)?.revision).toBe(0)
+    const projection = vi
+      .spyOn(service.files, "project")
+      .mockRejectedValueOnce(new Error("sharing violation"))
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    try {
+      await expect(service.commitCandidate(id, "retry", 0, candidate(1))).resolves.toBe(1)
+      expect(store.canvasOutbox()).toHaveLength(1)
+      await service.replay()
+      expect(projection).toHaveBeenCalledTimes(2)
+      expect(store.canvasOutbox()).toEqual([])
+    } finally {
+      warning.mockRestore()
+    }
+  })
+
+  it("keeps a stale artboard candidate retryable and commits a single history step", async () => {
+    const merge = vi.fn(async scene => ({ scene: { ...scene, pageId: "imported", revision: scene.revision + 1 }, diagnostics: [] }))
+    const signal = new AbortController().signal
+    await service.commitCandidate(id, "edit", 0, candidate(1))
+    await expect(service.insertArtboard(id, "import", 0, "import-hash", signal, merge))
+      .resolves.toEqual({ status: "conflict", revision: 1 })
+    expect(merge).not.toHaveBeenCalled()
+    await expect(service.insertArtboard(id, "import", 1, "import-hash", signal, merge))
+      .resolves.toEqual({ status: "inserted", revision: 2 })
+    await service.history(id, "undo", "undo-import", 2)
+    expect(JSON.parse((await service.load(id)).json).pageId).toBe("page")
+    await service.history(id, "redo", "redo-import", 3)
+    expect(JSON.parse((await service.load(id)).json).pageId).toBe("imported")
+    await expect(service.insertArtboard(id, "import", 1, "import-hash", signal, merge))
+      .resolves.toEqual({ status: "inserted", revision: 2 })
+    expect(merge).toHaveBeenCalledTimes(1)
+  })
+
+  it("checks the pinned workspace after a queued move", async () => {
+    const target = join(workspace, "moved")
+    await mkdir(target)
+    const origin = await realpath(workspace)
+    const move = service.move(id, target)
+    const merge = vi.fn()
+    const insert = service.insertArtboard(id, "import", 0, "hash", new AbortController().signal, merge, origin)
+    await expect(insert).rejects.toThrow("画布工作目录已切换")
+    await move
+    expect(merge).not.toHaveBeenCalled()
+    expect((await service.load(id)).head.revision).toBe(0)
+  })
+
+  it("removes unpublished import files when new canvas creation is cancelled", async () => {
+    const controller = new AbortController()
+    const requestId = "cancelled-import"
+    const newId = "ds_canvas_" + canvasHash(requestId).slice(0, 32)
+    const publish = service.files.publish.bind(service.files)
+    vi.spyOn(service.files, "publish").mockImplementationOnce(async (...args) => {
+      const result = await publish(...args)
+      controller.abort(new Error("import cancelled"))
+      return result
+    })
+    await expect(service.create({ requestId, workspace, signal: controller.signal }))
+      .rejects.toThrow("import cancelled")
+    expect(store.canvasHead(newId)).toBeNull()
+    await expect(access(join(workspace, ".cmb-design", newId))).rejects.toThrow("ENOENT")
+  })
+
+  it("moves the canvas tree and tombstones the session before cleanup", async () => {
+    const destination = join(workspace, "目标工作区")
+    await mkdir(destination)
+    const original = await service.files.root(workspace, id)
+    await service.move(id, destination)
+    expect((await service.load(id)).head.revision).toBe(0)
+    await expect(access(original)).rejects.toThrow()
+    const remove = service.files.remove.bind(service.files)
+    vi.spyOn(service.files, "remove").mockImplementation(async (...args) => {
+      expect(store.wasDeleted(id)).toBe(true)
+      return remove(...args)
+    })
+    await service.remove(id)
+    expect(store.canvasHead(id)).toBeNull()
+    await expect(service.create({ requestId: "unit", workspace })).rejects.toThrow("已删除")
+  })
+})

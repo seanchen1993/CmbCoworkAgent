@@ -45,6 +45,21 @@ function fixture() {
 }
 
 describe("design view reconnect", () => {
+  it("keeps durable canvas metadata separate from the lightweight viewport patch", async () => {
+    const h = fixture()
+    const canvas = { revision: 2, previewRevision: 1, source: "fig" as const }
+    await h.client.initialize([])
+    h.client.ingest({
+      ...snapshot(1, "矢量画布"),
+      meta: { ...snapshot(1, "矢量画布").meta, kind: "canvas", canvas },
+      state: { ...createDesignState(), canvas }
+    })
+    const viewport = { x: -200, y: 56, zoom: 1.5 }
+    h.change({ id: "ds_a", seq: 2, baseSeq: 1, meta: h.client.get("ds_a")!.meta, uiPatch: { canvasViewport: viewport } })
+    expect(h.client.get("ds_a")?.state).toMatchObject({ canvas, canvasViewport: viewport, html: "" })
+    expect(h.client.list()[0].kind).toBe("canvas")
+  })
+
   it("coalesces typing including clearing a draft, and flushes before closing a session", async () => {
     vi.useFakeTimers()
     try {

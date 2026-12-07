@@ -1,0 +1,159 @@
+import { SceneGraph } from "@open-pencil/scene-graph"
+
+const MAX_JSON_LENGTH = 32 * 1024 * 1024
+const MAX_NODES = 50_000
+
+function encode(_key: string, value: unknown): unknown {
+  if (value instanceof Map) return { $canvasType: "map", entries: [...value] }
+  if (value instanceof Set) return { $canvasType: "set", entries: [...value] }
+  if (value instanceof Uint8Array) return { $canvasType: "bytes", entries: Array.from(value) }
+  return value
+}
+
+function decode(_key: string, value: unknown): unknown {
+  if (!value || typeof value !== "object" || !("$canvasType" in value)) return value
+  const { $canvasType, entries } = value as { $canvasType: string; entries: unknown }
+  if (!Array.isArray(entries)) throw new Error("Invalid encoded scene field")
+  switch ($canvasType) {
+    case "map":
+      return new Map(entries)
+    case "set":
+      return new Set(entries)
+    case "bytes":
+      if (entries.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
+        throw new Error("Invalid scene bytes")
+      }
+      return Uint8Array.from(entries)
+    default:
+      throw new Error("Unknown encoded scene field")
+  }
+}
+
+type GraphFields = Pick<
+  SceneGraph,
+  | "rootId"
+  | "nodes"
+  | "images"
+  | "variables"
+  | "variableCollections"
+  | "documentKind"
+  | "documentColorSpace"
+  | "enabledLibraries"
+  | "figKiwiVersion"
+  | "figSchemaDeflated"
+>
+
+export function exportSceneJson(graph: SceneGraph, pageId: string, revision: number): string {
+  const {
+    rootId,
+    nodes,
+    images,
+    variables,
+    variableCollections,
+    documentKind,
+    documentColorSpace,
+    enabledLibraries,
+    figKiwiVersion,
+    figSchemaDeflated
+  } = graph
+  const json = JSON.stringify(
+    {
+      version: 1,
+      revision,
+      pageId,
+      graph: {
+        rootId,
+        nodes,
+        images,
+        variables,
+        variableCollections,
+        documentKind,
+        documentColorSpace,
+        enabledLibraries,
+        figKiwiVersion,
+        figSchemaDeflated
+      } satisfies GraphFields
+    },
+    encode
+  )
+  if (json.length > MAX_JSON_LENGTH) throw new Error("Scene JSON exceeds the PoC size limit")
+  return json
+}
+
+export function loadSceneJson(json: string): {
+  graph: SceneGraph
+  pageId: string
+  revision: number
+} {
+  if (typeof json !== "string" || json.length > MAX_JSON_LENGTH)
+    throw new Error("Invalid scene JSON size")
+  const data = JSON.parse(json, decode) as {
+    version?: number
+    revision: number
+    pageId: string
+    graph?: GraphFields
+  }
+  if (!data || data.version !== 1 || !Number.isSafeInteger(data.revision) || data.revision < 0) {
+    throw new Error("Unsupported scene document")
+  }
+
+  const source = data.graph
+  if (
+    !source ||
+    !(source.nodes instanceof Map) ||
+    source.nodes.size > MAX_NODES ||
+    !(source.images instanceof Map) ||
+    !(source.variables instanceof Map) ||
+    !(source.variableCollections instanceof Map) ||
+    !(source.enabledLibraries instanceof Map) ||
+    !["design", "board"].includes(source.documentKind) ||
+    !["srgb", "display-p3"].includes(source.documentColorSpace) ||
+    (source.figSchemaDeflated !== null && !(source.figSchemaDeflated instanceof Uint8Array))
+  ) {
+    throw new Error("Invalid scene graph")
+  }
+  const root = source.nodes.get(source.rootId)
+  if (
+    root?.type !== "FRAME" ||
+    root.parentId !== null ||
+    source.nodes.get(data.pageId)?.type !== "CANVAS"
+  ) {
+    throw new Error("Invalid scene root or page")
+  }
+
+  // Restore the engine indexes from the graph, never from the serialized input.
+  const graph = new SceneGraph()
+  const seen = new Set<string>()
+  const pending = [root.id]
+  while (pending.length) {
+    const current = pending.pop()!
+    const node = source.nodes.get(current)
+    if (!node || node.id !== current || seen.has(current) || !Array.isArray(node.childIds)) {
+      throw new Error("Invalid or cyclic scene hierarchy")
+    }
+    seen.add(current)
+    for (const childId of node.childIds) {
+      if (source.nodes.get(childId)?.parentId !== current) throw new Error("Invalid scene parent")
+      pending.push(childId)
+    }
+    if (node.type === "CONNECTOR") graph.connectorIds.add(current)
+    if (node.type === "INSTANCE" && node.componentId) {
+      const instances = graph.instanceIndex.get(node.componentId) ?? new Set<string>()
+      instances.add(current)
+      graph.instanceIndex.set(node.componentId, instances)
+    }
+  }
+  if (seen.size !== source.nodes.size) throw new Error("Disconnected scene layers")
+
+  graph.rootId = source.rootId
+  graph.nodes = source.nodes
+  graph.images = source.images
+  graph.variables = source.variables
+  graph.variableCollections = source.variableCollections
+  graph.enabledLibraries = source.enabledLibraries
+  graph.documentKind = source.documentKind
+  graph.documentColorSpace = source.documentColorSpace
+  graph.figKiwiVersion = source.figKiwiVersion
+  graph.figSchemaDeflated = source.figSchemaDeflated
+  return { graph, pageId: data.pageId, revision: data.revision }
+}

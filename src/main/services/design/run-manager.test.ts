@@ -598,6 +598,25 @@ describe("background design conversations", () => {
     h.finishes.get("supplement")!()
   })
 
+  it.each(["下一条需求", ""])("keeps the newer draft %j when iteration rolls back", async (inputValue) => {
+    const h = harness()
+    h.create()
+    h.manager.patchUi("ds_a", { inputValue: "提交的需求" })
+    const started = h.manager.start({
+      requestId: "composer-rollback", designSessionId: "ds_a", kind: "agent",
+      prompt: "提交的需求", clearComposerOnStart: true,
+      submittedUserMessage: { role: "user", content: "提交的需求" },
+      rollback: { inputValue: "提交的需求" }
+    })
+    expect(started.state.inputValue).toBe("")
+    expect(started.state.messages.at(-2)?.id).toBe("composer-rollback")
+    await Promise.resolve()
+    h.manager.patchUi("ds_a", { inputValue })
+    h.emitters.get("composer-rollback")!({ type: "error", error: "模拟失败" })
+    h.finishes.get("composer-rollback")!()
+    expect(h.store.get("ds_a")?.state.inputValue).toBe(inputValue)
+  })
+
   it("does not persist a recovered draft when start validation rejects it", async () => {
     const recoverDraft = vi.fn(() => ({ ...preview("legacy", 0, true), html: html(true) }))
     const h = harness({ recoverDraft, validateRequest: (request) => {
@@ -1508,4 +1527,86 @@ it("requires a committed entry for a page asset and routes metadata-only submiss
   await Promise.resolve()
   h.emitters.get("assets-retry")?.({ type: "error", error: "fixture" })
   h.finishes.get("assets-retry")?.()
+})
+
+describe("managed canvas runs", () => {
+  function canvasHarness() {
+    const h = harness({
+      finalize: vi.fn(() => { throw new Error("HTML finalization must not run for canvas") }),
+      recoverDraft: vi.fn(() => { throw new Error("Canvas runs do not recover HTML drafts") })
+    })
+    const id = "ds_canvas"
+    const canvas = { source: "blank" as const, revision: 0 }
+    h.manager.create({
+      id, meta: { id, title: "画布", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
+      state: { ...createDesignState(), canvas }, workspacePath: "/workspace"
+    }, false, { source: "blank", revision: 0, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
+    const start = async (requestId: string) => {
+      h.manager.patchUi(id, { inputValue: "绘制仪表盘" })
+      const snapshot = h.manager.start({ designSessionId: id, requestId, kind: "canvas",
+        prompt: "绘制仪表盘", modelId: "custom:intranet", clearComposerOnStart: true,
+        submittedUserMessage: { role: "user", content: "绘制仪表盘" } })
+      expect(snapshot.state.inputValue).toBe("")
+      expect(snapshot.state.messages.at(-2)?.id).toBe(requestId)
+      await Promise.resolve()
+      return { runId: snapshot.activeRunId!, emit: h.emitters.get(requestId)! }
+    }
+    const commit = (runId: string | undefined) => {
+      const head = h.store.canvasHead(id)!
+      return h.manager.commitCanvas(id, { ...head, runId,
+        revision: head.revision + 1, baseRevision: head.revision, sha256: "candidate",
+        cursor: head.cursor + 1, tip: head.cursor + 1, step: { before: head.revision, after: head.revision + 1 } })
+    }
+    return { ...h, id, start, commit }
+  }
+
+  it("completes with canvas revisions and no HTML output or projection", async () => {
+    const h = canvasHarness()
+    const { emit, runId } = await h.start("canvas-ready")
+    h.commit(runId)
+    h.commit(runId)
+    emit({ type: "done", canvasSummary: "仪表盘已绘制" })
+    const done = h.manager.get(h.id)
+    expect(done.activeRunId).toBeNull()
+    expect(done.state).toMatchObject({ generationState: "done", html: "",
+      canvas: { revision: 2 }, canvasRun: { committedBatches: 2, latestRevision: 2 } })
+    expect(done.state.messages.at(-1)?.content).toBe("仪表盘已绘制")
+    expect(h.store.pendingProjections()).toEqual([])
+    expect(h.deps.finalize).not.toHaveBeenCalled()
+    expect(h.deps.recoverDraft).not.toHaveBeenCalled()
+  })
+
+  it("stops and retries from the committed revision without counting manual edits", async () => {
+    const h = canvasHarness()
+    const { emit, runId } = await h.start("partial")
+    h.commit(runId)
+    h.commit(undefined)
+    const stopped = h.manager.stop(h.id)
+    expect(stopped.state.canvas?.revision).toBe(2)
+    expect(stopped.state.canvasRun?.committedBatches).toBe(1)
+    expect(stopped.state.messages.at(-1)?.content).toContain("已保留 1 批修改")
+    expect(h.deps.abort).toHaveBeenCalledWith(runId)
+    expect(() => h.commit(runId)).toThrow("画布运行已结束")
+    emit({ type: "done", canvasSummary: "迟到的结束信号" })
+    expect(h.manager.get(h.id).state.generationState).toBe("cancelled")
+    h.finishes.get("partial")?.()
+    const retried = h.manager.retry(h.id, "retry-canvas", "next-lease")
+    await Promise.resolve()
+    expect(retried.state.canvas?.revision).toBe(2)
+    expect(retried.state.canvasRun).toMatchObject({ committedBatches: 0, startRevision: 2 })
+    expect(h.store.latestRequest(h.id)).toMatchObject({ kind: "canvas", resumeOnly: true, canvasAttachmentId: "next-lease" })
+    h.emitters.get("retry-canvas")?.({ type: "done" })
+    expect(h.manager.get(h.id).state.generationState).toBe("done")
+  })
+
+  it("retains committed canvas data on model errors and rejects HTML requests for canvas sessions", async () => {
+    const h = canvasHarness()
+    expect(() => h.manager.start({ designSessionId: h.id, requestId: "wrong", kind: "agent", prompt: "生成 HTML" }))
+      .toThrow("会话类型不匹配")
+    const { emit, runId } = await h.start("broken")
+    h.commit(runId)
+    emit({ type: "error", error: "内网模型暂时不可用" })
+    expect(h.manager.get(h.id).state).toMatchObject({ generationState: "error", html: "", canvas: { revision: 1 } })
+    expect(h.manager.get(h.id).state.messages.at(-1)?.content).toMatch(/内网模型暂时不可用.*已保留 1 批/)
+  })
 })
