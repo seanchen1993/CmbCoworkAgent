@@ -12,9 +12,11 @@ export const MAX_MODEL_RETRY_TIMEOUT_MINUTES = Math.floor(
   (MODEL_RETRY_SDK_TIMEOUT_MS - MODEL_ATTEMPT_TIMEOUT_MS) / 60_000
 )
 
+export type ModelRetryStatusRule = number | { readonly timeoutMinutes: number }
+
 export interface ModelRetrySettings {
   readonly maxRetries: number | null
-  readonly statusOverrides: Readonly<Record<string, number>>
+  readonly statusOverrides: Readonly<Record<string, ModelRetryStatusRule>>
   readonly unlimitedTimeoutMinutes: number | null
 }
 
@@ -47,13 +49,6 @@ export function isModelRetryTimeoutMinutes(value: unknown): value is number {
     value >= 1 && value <= MAX_MODEL_RETRY_TIMEOUT_MINUTES
 }
 
-export function requiresModelRetryTimeout(
-  settings: Pick<ModelRetrySettings, "maxRetries" | "statusOverrides">
-): boolean {
-  return settings.maxRetries === MODEL_RETRY_UNLIMITED ||
-    Object.values(settings.statusOverrides).includes(MODEL_RETRY_UNLIMITED)
-}
-
 export function readModelRetrySettings(value: unknown, source: "input" | "storage" = "input"): ModelRetrySettings | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null
   const { maxRetries, statusOverrides, unlimitedTimeoutMinutes: minutes } = value as Partial<ModelRetrySettings>
@@ -62,11 +57,25 @@ export function readModelRetrySettings(value: unknown, source: "input" | "storag
     ? MAX_MODEL_RETRY_TIMEOUT_MINUTES : minutes
   if ((maxRetries !== null && !isModelRetryCount(maxRetries)) ||
       !statusOverrides || typeof statusOverrides !== "object" || Array.isArray(statusOverrides) ||
-      Object.entries(statusOverrides).some(([key, count]) =>
-        !isModelRetryStatusKey(key) || !isModelRetryCount(count)
-      ) ||
       (unlimitedTimeoutMinutes != null && !isModelRetryTimeoutMinutes(unlimitedTimeoutMinutes))) {
     return null
   }
-  return { maxRetries, statusOverrides, unlimitedTimeoutMinutes: unlimitedTimeoutMinutes ?? null }
+  const rules: Record<string, ModelRetryStatusRule> = {}
+  for (const [status, rule] of Object.entries(statusOverrides)) {
+    if (!isModelRetryStatusKey(status)) return null
+    if (isModelRetryCount(rule)) {
+      // Older versions stored one timeout for all unlimited rules.
+      rules[status] = rule === MODEL_RETRY_UNLIMITED && unlimitedTimeoutMinutes != null
+        ? { timeoutMinutes: unlimitedTimeoutMinutes } : rule
+    } else if (rule && typeof rule === "object" && !Array.isArray(rule) && isModelRetryTimeoutMinutes(rule.timeoutMinutes)) {
+      rules[status] = { timeoutMinutes: rule.timeoutMinutes }
+    } else {
+      return null
+    }
+  }
+  return {
+    maxRetries,
+    statusOverrides: rules,
+    unlimitedTimeoutMinutes: maxRetries === MODEL_RETRY_UNLIMITED ? unlimitedTimeoutMinutes ?? null : null
+  }
 }

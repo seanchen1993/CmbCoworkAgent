@@ -11,13 +11,14 @@ import {
   MODEL_RETRY_EXPONENTIAL_COUNT,
   MODEL_RETRY_FIXED_DELAY_MS,
   MODEL_RETRY_UNLIMITED,
-  type ModelRetrySettings
+  type ModelRetrySettings,
+  type ModelRetryStatusRule
 } from "../../../../shared/model-retry-settings"
 
 const modes = { count: "按次数重试", timed: "限时持续重试", off: "不重试" } as const
 type Mode = keyof typeof modes
 type Policy = { mode: Mode; count: string }
-type Rule = Policy & { id: string; status: string }
+type Rule = Policy & { id: string; status: string; minutes: string }
 type FieldError = { field?: string; message: string }
 
 function policy(count: number | null): Policy {
@@ -31,8 +32,9 @@ function toDraft(settings: ModelRetrySettings) {
   return {
     fallback: policy(settings.maxRetries),
     minutes: settings.unlimitedTimeoutMinutes?.toString() ?? "",
-    rules: Object.entries(settings.statusOverrides).map(([status, count]) => ({
-      ...policy(count), id: status, status
+    rules: Object.entries(settings.statusOverrides).map(([status, rule]) => ({
+      ...policy(typeof rule === "number" ? rule : MODEL_RETRY_UNLIMITED),
+      id: status, status, minutes: typeof rule === "number" ? "" : String(rule.timeoutMinutes)
     }))
   }
 }
@@ -42,6 +44,13 @@ function retryCount({ mode, count }: Policy): number {
   if (mode === "timed") return MODEL_RETRY_UNLIMITED
   const value = Number(count)
   return /^\d+$/.test(count) && Number.isSafeInteger(value) && value > 0 ? value : NaN
+}
+
+function timeoutError(minutes: string): string | undefined {
+  if (!minutes) return "请填写最长重试时间。"
+  if (Number(minutes) > MAX_MODEL_RETRY_TIMEOUT_MINUTES) return `最长可设置为 ${MAX_MODEL_RETRY_TIMEOUT_MINUTES} 分钟。`
+  if (!/^\d+$/.test(minutes) || !isModelRetryTimeoutMinutes(Number(minutes))) return "请输入大于 0 的整数分钟数。"
+  return undefined
 }
 
 export function ModelRetryPanel(): React.JSX.Element {
@@ -74,12 +83,12 @@ export function ModelRetryPanel(): React.JSX.Element {
     if (draft) edit({ ...draft, rules: draft.rules.map(row => row.id === id ? { ...row, ...change } : row) })
   }
 
-  function fieldProps(field: string) {
+  function fieldProps(field: string, help?: string) {
     return {
       id: prefix + field,
       name: field,
       "aria-invalid": error?.field === field || undefined,
-      "aria-describedby": error?.field === field ? prefix + "error" : undefined
+      "aria-describedby": [help && prefix + help, error?.field === field && prefix + "error"].filter(Boolean).join(" ") || undefined
     }
   }
 
@@ -89,23 +98,24 @@ export function ModelRetryPanel(): React.JSX.Element {
     )
   }
 
-  const needsTime = draft?.fallback.mode === "timed" || draft?.rules.some(row => row.mode === "timed")
+  const timeHelp = (
+    <div id={prefix + "time-help"} className="text-xs leading-5 text-foreground/75">
+      <p>时限内不限重试次数，成功即停止。同一请求从第一次等待重试开始计时，切换错误码时继续计时。</p>
+      <p>从第 {MODEL_RETRY_EXPONENTIAL_COUNT + 1} 次重试起，每次等待 {MODEL_RETRY_FIXED_DELAY_MS / 1000} 秒。</p>
+    </div>
+  )
   const timeField = (
     <div className="space-y-1.5">
       <label className="flex flex-wrap items-center gap-2 text-sm">
         最长重试时间
-        <Input {...fieldProps("minutes")} inputMode="numeric" className="w-20 bg-background-elevated"
-          aria-describedby={prefix + "time-help" + (error?.field === "minutes" ? " " + prefix + "error" : "")}
+        <Input {...fieldProps("minutes", "time-help")} inputMode="numeric" className="w-20 bg-background-elevated"
           aria-required placeholder="必填" value={draft?.minutes ?? ""}
           onChange={e => draft && edit({ ...draft, minutes: e.target.value })} />
         <span aria-hidden="true">分钟</span>
         <span className="sr-only">（分钟）</span>
       </label>
       {fieldError("minutes")}
-      <div id={prefix + "time-help"} className="text-xs leading-5 text-foreground/75">
-        <p>时限内不限重试次数，成功即停止。从第一次等待重试开始计时，同一请求的所有限时规则共用这段时间。</p>
-        <p>从第 {MODEL_RETRY_EXPONENTIAL_COUNT + 1} 次重试起，每次等待 {MODEL_RETRY_FIXED_DELAY_MS / 1000} 秒。</p>
-      </div>
+      {timeHelp}
     </div>
   )
 
@@ -121,20 +131,24 @@ export function ModelRetryPanel(): React.JSX.Element {
 
     const count = retryCount(draft.fallback)
     if (Number.isNaN(count)) return invalid("count", "请输入大于 0 的整数次数。")
-    const statusOverrides: Record<string, number> = {}
+    const minutes = draft.fallback.mode === "timed" ? Number(draft.minutes) : null
+    if (minutes !== null) {
+      const message = timeoutError(draft.minutes)
+      if (message) return invalid("minutes", message)
+    }
+    const statusOverrides: Record<string, ModelRetryStatusRule> = {}
     for (const rule of draft.rules) {
       if (!isModelRetryStatusKey(rule.status)) return invalid("rule-status-" + rule.id, "请输入 400 到 599 之间的 HTTP 状态码。")
       if (Object.hasOwn(statusOverrides, rule.status)) return invalid("rule-status-" + rule.id, `HTTP ${rule.status} 已有规则，请换一个状态码。`)
       const limit = retryCount(rule)
       if (Number.isNaN(limit)) return invalid("rule-count-" + rule.id, "请输入大于 0 的整数次数。")
-      statusOverrides[rule.status] = limit
-    }
-    const minutes = needsTime ? Number(draft.minutes) : null
-    if (minutes !== null && (!/^\d+$/.test(draft.minutes) || !isModelRetryTimeoutMinutes(minutes))) {
-      const message = minutes > MAX_MODEL_RETRY_TIMEOUT_MINUTES
-        ? `最长可设置为 ${MAX_MODEL_RETRY_TIMEOUT_MINUTES} 分钟。`
-        : draft.minutes ? "请输入大于 0 的整数分钟数。" : "请填写最长重试时间。"
-      return invalid("minutes", message)
+      if (rule.mode === "timed") {
+        const message = timeoutError(rule.minutes)
+        if (message) return invalid("rule-minutes-" + rule.id, message)
+        statusOverrides[rule.status] = { timeoutMinutes: Number(rule.minutes) }
+      } else {
+        statusOverrides[rule.status] = limit
+      }
     }
     setSaving(true)
     setError(null)
@@ -227,22 +241,30 @@ export function ModelRetryPanel(): React.JSX.Element {
                           onChange={e => updateRule(row.id, { count: e.target.value })} />
                       </label>
                     )}
+                    {row.mode === "timed" && (
+                      <label className="w-28 space-y-1 text-xs text-foreground/75">
+                        <span>最长时间（分钟）</span>
+                        <Input {...fieldProps("rule-minutes-" + row.id, "time-help")} aria-label={`规则 ${index + 1} 的最长重试时间（分钟）`}
+                          className="bg-background-elevated text-foreground" inputMode="numeric" aria-required
+                          placeholder="必填" value={row.minutes} onChange={e => updateRule(row.id, { minutes: e.target.value })} />
+                      </label>
+                    )}
                     <Button type="button" variant="ghost" size="icon" aria-label={`删除规则 ${index + 1}`}
                       onClick={() => edit({ ...draft, rules: draft.rules.filter(rule => rule.id !== row.id) })}>
                       <Trash2 className="size-4 text-foreground/75" />
                     </Button>
-                    {error?.field && [`rule-status-${row.id}`, `rule-count-${row.id}`].includes(error.field) && (
+                    {error?.field && [`rule-status-${row.id}`, `rule-count-${row.id}`, `rule-minutes-${row.id}`].includes(error.field) && (
                       <div className="w-full">{fieldError(error.field)}</div>
                     )}
                   </div>
                 ))}
                 <Button type="button" variant="outline" size="sm" onClick={() => edit({
-                  ...draft, rules: [...draft.rules, { id: crypto.randomUUID(), status: "", ...policy(null) }]
+                  ...draft, rules: [...draft.rules, { id: crypto.randomUUID(), status: "", minutes: "", ...policy(null) }]
                 })}><Plus aria-hidden className="size-3.5" />添加规则</Button>
+                {draft.fallback.mode !== "timed" && draft.rules.some(row => row.mode === "timed") && timeHelp}
                 <p className="text-xs leading-5 text-foreground/75">HTTP 485 仅对网关限流生效。码豆额度用尽时切换模型，上下文超限时先压缩。</p>
               </div>
             </div>
-            {needsTime && draft.fallback.mode !== "timed" && timeField}
             {fieldError()}
             <div className="flex justify-end">
               <Button type="submit" variant="outline" size="sm" disabled={saving}>
