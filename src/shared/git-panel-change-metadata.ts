@@ -1,8 +1,8 @@
 /** Read-only snapshot metadata. Git operations use their existing status and path rules. */
 export interface GitPanelChangeMetadata {
-  /** Raw porcelain index/worktree columns, including their spaces. */
+  /** Porcelain index/worktree columns for the displayed path, including their spaces. */
   xy?: string
-  /** Another porcelain record at this path, such as a staged deletion under an untracked file. */
+  /** An additional change at this path, such as a staged deletion under an untracked file. */
   companionXY?: string
   /** The displayed move pairs two entries by content rather than a Git rename record. */
   inferredMove?: boolean

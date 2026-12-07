@@ -17,7 +17,7 @@ import {
   isGitPanelConflictXY,
   type GitPanelFileStatus
 } from "../../shared/git-panel-change-metadata"
-import type { GitPanelOperationOptions } from "../../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelRejectOptions } from "../../shared/git-panel-repository"
 import { openStableWritableFileHandle } from "../services/stable-file-handle"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
 
@@ -1105,7 +1105,7 @@ async function cleanUntrackedPaths(
       remainingPaths,
       GIT_PANEL_REJECT_FS_CONCURRENCY,
       async (targetPath) => {
-        await rm(path.join(worktreePath, targetPath), { force: true, recursive: true })
+        await rm(path.join(worktreePath, targetPath), { force: true })
       }
     )
   } catch (error) {
@@ -1126,7 +1126,9 @@ async function cleanUntrackedPaths(
   }
 }
 
-async function assertRejectPathSafe(worktreePath: string, relPath: string): Promise<void> {
+async function assertRejectPathSafe(
+  worktreePath: string, relPath: string, options?: { fileOnly: boolean }
+): Promise<void> {
   if (normalizeGitRelativePath(relPath) === ".") {
     const current = await lstat(worktreePath).catch(() => null)
     if (current?.isSymbolicLink()) {
@@ -1138,7 +1140,13 @@ async function assertRejectPathSafe(worktreePath: string, relPath: string): Prom
   const targetPath = resolveWorktreeRelativeCandidate(worktreePath, relPath)
   if (!targetPath) throw new Error(`非法文件路径：${relPath}`)
   const absPath = path.join(worktreePath, targetPath)
-  const current = await lstat(absPath).catch(() => null)
+  const current = await lstat(absPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null
+    throw error
+  })
+  if (options?.fileOnly && current?.isDirectory()) {
+    throw new Error(`文件位置已有目录，请先移开目录再回退：${targetPath}`)
+  }
   if (current?.isSymbolicLink()) {
     throw new Error(`不能回退符号链接文件：${targetPath}`)
   }
@@ -1180,7 +1188,11 @@ async function buildRejectPlan(
       continue
     }
 
-    if (entry.status === "added" || entry.status === "untracked" || entry.status === "copied") {
+    // A staged addition has no HEAD version, including AD when its working file is gone.
+    if (
+      entry.xy[0] === "A" || entry.status === "added" ||
+      entry.status === "untracked" || entry.status === "copied"
+    ) {
       cleanTargets.add(currentPath)
       continue
     }
@@ -1354,9 +1366,31 @@ async function unstageNewPaths(root: string, files: string[]): Promise<void> {
   await runGitWithChunkedLiteralPathspecs(root, ["rm", "--cached", "-f", "--ignore-unmatch"], files)
 }
 
+async function findCaseRenameDestinations(root: string, plan: GitPanelRejectPlan): Promise<string[]> {
+  const restored = new Map(plan.restoreTargets.map(file => [file.toLowerCase(), file]))
+  const candidates: string[] = []
+  for (const file of plan.cleanTargets) {
+    const original = restored.get(file.toLowerCase())
+    if (!original || original === file) continue
+    const fromDir = path.dirname(original)
+    const toDir = path.dirname(file)
+    if (fromDir !== toDir) {
+      const dirs = await Promise.all([fromDir, toDir].map(async dir =>
+        lstat(path.join(root, dir), { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null
+          throw error
+        })
+      ))
+      if (dirs[0] && dirs[1] && dirs[0].dev === dirs[1].dev && dirs[0].ino === dirs[1].ino) {
+        throw new Error("父目录也发生了大小写改名，请先恢复目录名再回退文件")
+      }
+    }
+    candidates.push(file)
+  }
+  return candidates
+}
+
 async function discardAuthorizedNewFiles(root: string, files: string[]): Promise<void> {
-  if (!files.length) return
-  await unstageNewPaths(root, files)
   await runWithConcurrency(files, GIT_PANEL_REJECT_FS_CONCURRENCY, async (file) => {
     await assertExactRejectTarget(root, file)
     try {
@@ -1370,7 +1404,7 @@ async function discardAuthorizedNewFiles(root: string, files: string[]): Promise
 async function rejectWorktreePaths(params: {
   threadId: string
   filePaths?: string[]
-  options?: GitPanelOperationOptions
+  options?: GitPanelRejectOptions
   event: IpcMainInvokeEvent
   access?: ExternalPanelAccess
 }): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> {
@@ -1399,12 +1433,13 @@ async function rejectWorktreePaths(params: {
     const worktreePath = target.worktreePath
     const gitRoot = target.gitRoot
     const external = options?.panelRepository === true
-    if (external) assertExactPanelFiles(worktreePath, filePaths)
+    const exactPaths = external || options?.repositoryRelativePaths === true
+    if (exactPaths) assertExactPanelFiles(worktreePath, filePaths)
     releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
     const explicitSelections = hasExplicitSelection
       ? (filePaths || [])
           .map((rawPath) => {
-            if (external) return { rawPath, primaryPath: rawPath, basenameFallbackPath: null }
+            if (exactPaths) return { rawPath, primaryPath: rawPath, basenameFallbackPath: null }
             const primaryPath = explicitPathToWorktreeRelativePath(
               workspacePath,
               worktreePath,
@@ -1440,7 +1475,7 @@ async function rejectWorktreePaths(params: {
     )
 
     for (const targetPath of targetPaths) {
-      await assertRejectPathSafe(worktreePath, targetPath)
+      await assertRejectPathSafe(worktreePath, targetPath, { fileOnly: exactPaths })
       if (external) await assertExactRejectTarget(worktreePath, targetPath)
     }
 
@@ -1498,7 +1533,21 @@ async function rejectWorktreePaths(params: {
     )
     logGitTimestamp(threadId, "安全检查开始")
     for (const targetPath of [...plan.restoreTargets, ...plan.cleanTargets]) {
-      await assertRejectPathSafe(gitRoot, targetPath)
+      await assertRejectPathSafe(gitRoot, targetPath, { fileOnly: true })
+    }
+    const caseRenames = await findCaseRenameDestinations(gitRoot, plan)
+    const renameSources = changedEntries.flatMap(entry =>
+      entry.status === "renamed" && entry.previousPath ? [entry.previousPath] : []
+    )
+    if (renameSources.length) {
+      // A path expanded from a rename may have been reused since the user opened the panel.
+      // Include ignored files, while letting Git distinguish a case-only rename on Windows.
+      const untracked = await runGitWithChunkedLiteralPathspecs(
+        gitRoot, ["ls-files", "--others", "-z"], renameSources, { silent: true }
+      )
+      if (untracked.some(output => output.length > 0)) {
+        throw new Error("改名前的路径已有新文件，请先移开该文件或刷新后分别回退")
+      }
     }
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
@@ -1510,11 +1559,24 @@ async function rejectWorktreePaths(params: {
       `restore 完成：${plan.restoreTargets.length} 个文件，耗时 ${formatDurationMs(restoreStartedAt)}`
     )
     const cleanStartedAt = Date.now()
+    await unstageNewPaths(gitRoot, plan.cleanTargets)
+    let filesToDelete = plan.cleanTargets
+    if (caseRenames.length) {
+      // On a case-insensitive volume the restored name and the cleanup name can
+      // refer to one file. Only delete the latter if Git sees that exact directory
+      // entry as untracked after restoring HEAD and removing the destination index entry.
+      const result = await runGitWithChunkedLiteralPathspecs(
+        gitRoot, ["-c", "core.ignorecase=false", "ls-files", "--others", "-z"], caseRenames,
+        { silent: true }
+      )
+      const untracked = new Set(result.flatMap(chunk => chunk.split("\0")))
+      const candidates = new Set(caseRenames)
+      filesToDelete = filesToDelete.filter(file => !candidates.has(file) || untracked.has(file))
+    }
     if (external) {
-      await discardAuthorizedNewFiles(gitRoot, plan.cleanTargets)
+      await discardAuthorizedNewFiles(gitRoot, filesToDelete)
     } else {
-      await unstageNewPaths(gitRoot, plan.cleanTargets)
-      await cleanUntrackedPaths(gitRoot, plan.cleanTargets, { skipNormalize: true })
+      await cleanUntrackedPaths(gitRoot, filesToDelete, { skipNormalize: true })
     }
     logGitStep(
       threadId,
@@ -1845,7 +1907,7 @@ export function registerGitPanelHandlers(ipcMain: IpcMain, access?: ExternalPane
         threadId,
         filePaths,
         options
-      }: { threadId: string; filePaths?: string[]; options?: GitPanelOperationOptions }
+      }: { threadId: string; filePaths?: string[]; options?: GitPanelRejectOptions }
     ) => {
       try {
         logGitStep(threadId, "reject_all", `开始回退，选择文件数：${filePaths?.length ?? "全部"}`)

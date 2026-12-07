@@ -2,7 +2,7 @@ import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -1821,7 +1821,7 @@ interface CustomAPI {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions
+      options?: GitPanelRejectOptions
     ) => Promise<{
       success: boolean
       revertedFileCount?: number

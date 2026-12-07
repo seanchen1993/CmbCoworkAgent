@@ -116,6 +116,7 @@ async function rejectChanges(params: {
   worktreePath?: string
   filePaths?: string[]
   metadataFilePaths?: string[]
+  repositoryRelativePaths?: boolean
 }): Promise<{ success: boolean; error?: string; revertedFileCount?: number }> {
   const {
     workspacePath,
@@ -140,7 +141,7 @@ async function rejectChanges(params: {
   return await handler(null, {
     threadId: "thread-test",
     filePaths,
-    options: { worktreePath }
+    options: { worktreePath, repositoryRelativePaths: params.repositoryRelativePaths }
   }) as { success: boolean; error?: string; revertedFileCount?: number }
 }
 
@@ -152,6 +153,78 @@ afterEach(() => {
 })
 
 describe("git panel reject handlers", () => {
+  it("does not expand a stale file selection to a newly created untracked directory", async () => {
+    const repo = createRepo("gitpanel-stale-reject-directory-")
+    commitFile(repo, "seed", "base\n")
+    mkdirSync(join(repo, "draft"))
+    writeFileSync(join(repo, "draft", "keep.txt"), "keep this\n")
+    const index = gitIn(repo, ["ls-files", "--stage"])
+
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["draft"], repositoryRelativePaths: true
+    })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain("目录")
+    expect(readFileSync(join(repo, "draft", "keep.txt"), "utf8")).toBe("keep this\n")
+    expect(gitIn(repo, ["ls-files", "--stage"])).toBe(index)
+  })
+
+  it("keeps a repeated checkout prefix in a panel-relative file selection", async () => {
+    const { workspace, repo } = createNestedRepo("gitpanel-reject-prefix-", "app")
+    commitFile(repo, "app/doc.txt", "nested base\n")
+    commitFile(repo, "doc.txt", "root base\n")
+    writeFileSync(join(repo, "doc.txt"), "keep index\n")
+    gitIn(repo, ["add", "doc.txt"])
+    writeFileSync(join(repo, "doc.txt"), "keep worktree\n")
+    writeFileSync(join(repo, "app/doc.txt"), "revert me\n")
+
+    const result = await rejectChanges({
+      workspacePath: workspace, worktreePath: repo, filePaths: ["app/doc.txt"],
+      repositoryRelativePaths: true
+    })
+
+    expect(result.success, result.error).toBe(true)
+    expect(readFileSync(join(repo, "app/doc.txt"), "utf8")).toBe("nested base\n")
+    expect(readFileSync(join(repo, "doc.txt"), "utf8")).toBe("keep worktree\n")
+    expect(gitIn(repo, ["show", ":doc.txt"]).trim()).toBe("keep index")
+  }, 30_000)
+
+  it("preserves an ignored file recreated at a rename source after selection", async () => {
+    const repo = createRepo("gitpanel-reject-reused-path-")
+    commitFile(repo, "old.txt", "base\n")
+    commitFile(repo, ".gitignore", "old.txt\n")
+    gitIn(repo, ["mv", "old.txt", "new.txt"])
+    writeFileSync(join(repo, "old.txt"), "independent\n")
+    const before = gitIn(repo, ["ls-files", "--stage"])
+
+    const result = await rejectChanges({ workspacePath: repo, filePaths: ["old.txt", "new.txt"] })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain("已有新文件")
+    expect(readFileSync(join(repo, "old.txt"), "utf8")).toBe("independent\n")
+    expect(readFileSync(join(repo, "new.txt"), "utf8")).toBe("base\n")
+    expect(gitIn(repo, ["ls-files", "--stage"])).toBe(before)
+  }, 30_000)
+
+  it("preserves an ignored directory occupying the source of a staged rename", async () => {
+    const repo = createRepo("gitpanel-reject-directory-")
+    writeFileSync(join(repo, ".gitignore"), "keep.local\n")
+    commitFile(repo, "old.txt", "base\n")
+    gitIn(repo, ["mv", "old.txt", "new.txt"])
+    mkdirSync(join(repo, "old.txt"))
+    writeFileSync(join(repo, "old.txt", "keep.local"), "independent\n")
+    const before = gitIn(repo, ["ls-files", "--stage"])
+
+    const result = await rejectChanges({ workspacePath: repo, filePaths: ["old.txt", "new.txt"] })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain("目录")
+    expect(readFileSync(join(repo, "old.txt", "keep.local"), "utf8")).toBe("independent\n")
+    expect(readFileSync(join(repo, "new.txt"), "utf8")).toBe("base\n")
+    expect(gitIn(repo, ["ls-files", "--stage"])).toBe(before)
+  }, 30_000)
+
   it("does not clean new worktree metadata when Git context changes during reject", async () => {
     const repo = createRepo("gitpanel-reject-context-race-")
     commitFile(repo, "tracked.txt", "base\n")
@@ -290,6 +363,26 @@ describe("git panel reject handlers", () => {
     expect(readFileSync(join(repo, "same.txt"), "utf8")).toBe("original\n")
     expect(readFileSync(join(repo, "unselected.txt"), "utf8")).toBe("keep\n")
   })
+
+  it("discards a staged addition removed from the worktree in a mixed selection", async () => {
+    const repo = createRepo("gitpanel-reject-added-deleted-")
+    commitFile(repo, "tracked.txt", "original\n")
+    writeFileSync(join(repo, "tracked.txt"), "change\n")
+    writeFileSync(join(repo, "new.txt"), "temporary\n")
+    writeFileSync(join(repo, "other.txt"), "keep staged\n")
+    gitIn(repo, ["add", "--", "new.txt", "other.txt"])
+    rmSync(join(repo, "new.txt"))
+    writeFileSync(join(repo, "other.txt"), "keep working\n")
+    expect(gitIn(repo, ["status", "--porcelain", "-z", "--", "new.txt"])).toBe("AD new.txt\0")
+
+    const result = await rejectChanges({ workspacePath: repo, filePaths: ["tracked.txt", "new.txt"] })
+    expect(result.success, result.error).toBe(true)
+    expect(gitIn(repo, ["status", "--porcelain", "-z"])).toBe("AM other.txt\0")
+    expect(readFileSync(join(repo, "tracked.txt"), "utf8")).toBe("original\n")
+    expect(existsSync(join(repo, "new.txt"))).toBe(false)
+    expect(gitIn(repo, ["show", ":other.txt"])).toBe("keep staged\n")
+    expect(readFileSync(join(repo, "other.txt"), "utf8")).toBe("keep working\n")
+  }, 30_000)
 
   it("restores or removes unmerged paths according to HEAD", async () => {
     const repo = createRepo("gitpanel-reject-conflict-head-")

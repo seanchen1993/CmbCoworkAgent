@@ -1379,7 +1379,13 @@ export async function collectChangedFileEntriesFromStatus(
   worktreePath: string,
   statusOutput: string,
   trackedFiles: string[],
-  options?: { filterByTracked?: boolean; signal?: AbortSignal }
+  options?: {
+    filterByTracked?: boolean
+    signal?: AbortSignal
+    combineMoves?: boolean
+    silent?: boolean
+    checkCommitRenameSources?: boolean
+  }
 ): Promise<GitPanelChangedFile[]> {
   const signal = options?.signal
   const pathContext = await createGitStatusPathContext(worktreePath, signal)
@@ -1392,6 +1398,7 @@ export async function collectChangedFileEntriesFromStatus(
 
   const filterByTracked = Boolean(options?.filterByTracked) && trackedSet.size > 0
   const changedMap = new Map<string, GitPanelChangedFile>()
+  const indexedRenames: Array<{ file: GitPanelChangedFile; source: string; destinationXY: string }> = []
   const parsedEntries = await parsePorcelainPathEntries(statusOutput, signal)
 
   for (let index = 0; index < parsedEntries.length; index += 1) {
@@ -1420,9 +1427,45 @@ export async function collectChangedFileEntriesFromStatus(
     const projected = { ...entry, path: selectedPath, previousPath: mappedPreviousPath }
     if (existing?.xy && existing.xy !== entry.xy) projected.companionXY = existing.xy
     changedMap.set(selectedPath, projected)
+    if (projected.xy?.[0] === "R" && projected.previousPath) {
+      indexedRenames.push({
+        file: projected,
+        source: projected.previousPath,
+        destinationXY: "A" + projected.xy[1]
+      })
+    }
   }
 
-  return Array.from(changedMap.values())
+  if (options?.checkCommitRenameSources) {
+    // The caller sends physical paths, so a stale rename selection that expanded to
+    // both names is indistinguishable from selecting both rows. Fail before staging
+    // an untracked replacement, including ignored files omitted from normal status.
+    for (const paths of chunkGitPathspecs(indexedRenames.map((rename) => rename.source))) {
+      const untracked = await runGitWithLiteralPathspecs(
+        worktreePath, ["ls-files", "--others", "--directory", "-z"], paths, { silent: true }
+      )
+      if (untracked) throw new Error("重命名的原路径已有新内容。请分别选择文件提交，或先移走原路径的新内容后刷新")
+    }
+  }
+  // A staged rename and an untracked replacement at its old name share a path.
+  // Show what Git would report for each path on its own so selecting the destination
+  // never stages or restores the unrelated replacement. Keep both out of move inference.
+  const separateRenames = indexedRenames.filter((rename) => {
+    const source = changedMap.get(rename.source)
+    if (source?.xy !== "??") return false
+    source.companionXY = "D "
+    return true
+  })
+  const entries = Array.from(changedMap.values())
+  const files = options?.combineMoves
+    ? await combineFilesystemMovesForDisplay(worktreePath, entries, { silent: options.silent })
+    : entries
+  for (const { file, destinationXY } of separateRenames) {
+    file.xy = destinationXY
+    file.status = getGitPanelFileStatus(destinationXY)
+    delete file.previousPath
+  }
+  return files
 }
 
 async function getHeadBlobHash(
@@ -1750,15 +1793,64 @@ async function runGitWithLiteralPathspecs(
   return runGit(worktreePath, ["--literal-pathspecs", ...args, "--", ...pathspecs], options)
 }
 
-export async function pathExistsForGitAdd(worktreePath: string, relPath: string): Promise<boolean> {
+async function getGitAddEntry(worktreePath: string, relPath: string) {
   try {
     // Git tracks the symlink directory entry itself. stat() follows the target and
     // therefore misclassifies a dangling symlink as a deletion; lstat() preserves
     // Git's filesystem semantics and lets `git add` stage the link value.
-    await fs.lstat(path.join(worktreePath, relPath))
-    return true
-  } catch {
-    return false
+    return await fs.lstat(path.join(worktreePath, relPath))
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === "ENOENT" || code === "ENOTDIR") return null
+    throw error
+  }
+}
+
+export async function pathExistsForGitAdd(worktreePath: string, relPath: string): Promise<boolean> {
+  return Boolean(await getGitAddEntry(worktreePath, relPath))
+}
+
+async function assertCommitFileSelection(
+  worktreePath: string, files: string[], directories: string[], env?: NodeJS.ProcessEnv
+): Promise<void> {
+  const refuse = (file: string): never => {
+    throw new Error(`文件与目录的变更范围重叠，请先分开处理再提交：${file}`)
+  }
+  // A Git submodule is a single index entry despite having a directory on disk.
+  for (const paths of chunkGitPathspecs(directories)) {
+    const entries = await runGitWithLiteralPathspecs(
+      worktreePath, ["ls-files", "--stage", "-z"], paths, { env, silent: true }
+    )
+    const gitlinks = new Set(entries.split("\0")
+      .filter(row => row.startsWith("160000 "))
+      .map(row => row.slice(row.indexOf("\t") + 1)))
+    for (const file of paths) if (!gitlinks.has(file)) refuse(file)
+  }
+
+  // Git add/commit can silently replace an ancestor file or an entire tracked tree,
+  // even with --literal-pathspecs. Inspect both index and worktree changes before
+  // touching the real index. Untracked directory traversal and rename detection are unnecessary.
+  const selected = new Set(files)
+  const parents = new Set<string>()
+  for (const file of files) {
+    for (let i = file.indexOf("/"); i >= 0; i = file.indexOf("/", i + 1)) parents.add(file.slice(0, i))
+  }
+  const roots = new Set(files.map(file => file.split("/", 1)[0]))
+  const context = await createGitStatusPathContext(worktreePath)
+  for (const paths of chunkGitPathspecs([...roots])) {
+    const status = await runGitWithLiteralPathspecs(
+      worktreePath, ["-c", "status.renames=false", "status", "--porcelain", "-z", "--untracked-files=no"],
+      paths, { env, silent: true }
+    )
+    for (const record of status.split("\0")) {
+      if (!record) continue
+      const [changed] = gitOutputPathToWorktreeRelativePath(context, record.slice(3))
+      if (!changed || selected.has(changed)) continue
+      if (parents.has(changed)) refuse(changed)
+      for (let i = changed.indexOf("/"); i >= 0; i = changed.indexOf("/", i + 1)) {
+        if (selected.has(changed.slice(0, i))) refuse(changed)
+      }
+    }
   }
 }
 
@@ -1802,16 +1894,20 @@ async function stageFilesForCommit(
   )
   const existingPathspecs: string[] = []
   const removedPathspecs: string[] = []
+  const directories: string[] = []
 
   await Promise.all(
     normalizedPathspecs.map(async (pathspec) => {
-      if (await pathExistsForGitAdd(worktreePath, pathspec)) {
+      const entry = await getGitAddEntry(worktreePath, pathspec)
+      if (entry) {
         existingPathspecs.push(pathspec)
+        if (entry.isDirectory()) directories.push(pathspec)
       } else {
         removedPathspecs.push(pathspec)
       }
     })
   )
+  await assertCommitFileSelection(worktreePath, normalizedPathspecs, directories, env)
 
   if (existingPathspecs.length > 0) {
     // 示例：git -C <repo> --literal-pathspecs add -- test/fibonacci.js
@@ -3044,16 +3140,12 @@ export async function buildGitPanelState(
     }),
     collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent })
   ])
-  const rawChangedFileEntries = await collectChangedFileEntriesFromStatus(
+  const changedFileEntries = await collectChangedFileEntriesFromStatus(
     worktreePath,
     statusOut,
     normalizedTrackedFiles,
-    { filterByTracked, signal: options?.signal }
+    { filterByTracked, signal: options?.signal, combineMoves: options?.combineMoves !== false, silent }
   )
-  const changedFileEntries =
-    options?.combineMoves === false
-      ? rawChangedFileEntries
-      : await combineFilesystemMovesForDisplay(worktreePath, rawChangedFileEntries, { silent })
   const changedFiles = includeChangedFiles ? getChangedFilesFromEntries(changedFileEntries) : []
 
   if (changedFileEntries.length === 0) {
@@ -3214,6 +3306,7 @@ async function getChangedFileEntriesForGitOps(
     combineMoves?: boolean
     signal?: AbortSignal
     statusMaxBufferBytes?: number
+    checkCommitRenameSources?: boolean
   }
 ): Promise<GitPanelChangedFile[]> {
   // commit/push 场景只需要“文件列表”即可，不做重型 diff 计算。
@@ -3239,16 +3332,15 @@ async function getChangedFileEntriesForGitOps(
     excludeDirs: filterByTracked ? undefined : GIT_PANEL_EXCLUDED_UNTRACKED_DIRS,
     maxBufferBytes: options?.statusMaxBufferBytes
   })
-  const rawEntries = await collectChangedFileEntriesFromStatus(
+  return collectChangedFileEntriesFromStatus(
     worktreePath,
     statusOut,
     normalizedTrackedFiles,
-    { filterByTracked, signal: options?.signal }
+    {
+      filterByTracked, signal: options?.signal, combineMoves: options?.combineMoves !== false,
+      checkCommitRenameSources: options?.checkCommitRenameSources, silent
+    }
   )
-  if (options?.combineMoves === false) {
-    return rawEntries
-  }
-  return combineFilesystemMovesForDisplay(worktreePath, rawEntries, { silent })
 }
 
 function normalizeSelectedChangedFileEntries(
@@ -3447,7 +3539,10 @@ export async function resolveSelectedChangedFilesForGitOps(
   const changedEntries = await getChangedFileEntriesForGitOps(
     worktreePath,
     hasExplicitSelection ? selectedFilePaths : trackedFiles,
-    { includeAllWhenNoTracked: !hasExplicitSelection, combineMoves: options?.combineMoves }
+    {
+      includeAllWhenNoTracked: !hasExplicitSelection, combineMoves: options?.combineMoves,
+      checkCommitRenameSources: true
+    }
   )
   const safeEntries = options?.excludeNewIgnored
     ? await excludeNewIgnoredEntriesFromAgentCommit(worktreePath, changedEntries)

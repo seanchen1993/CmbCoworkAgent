@@ -20,3 +20,8 @@ export interface GitPanelPushOptions extends GitPanelOperationOptions {
   approvalRequestId?: string
   pushRequest?: GitPushRequest
 }
+
+export interface GitPanelRejectOptions extends GitPanelOperationOptions {
+  /** File selections from a scoped panel are already relative to its selected checkout. */
+  repositoryRelativePaths?: boolean
+}

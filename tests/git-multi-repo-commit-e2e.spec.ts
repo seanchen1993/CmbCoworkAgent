@@ -316,6 +316,30 @@ async function verifyAuthorizedPanel(
   await file("workspace-only.txt").getByText("未跟踪", { exact: true }).first().waitFor()
   await file("tracked.txt").getByText("修改", { exact: true }).first().waitFor()
   await file("external-only.txt").waitFor({ state: "hidden" })
+  await page.getByRole("button", { name: "全部回退", exact: true }).click()
+  const reject = page.getByRole("dialog").filter({ hasText: "选择要回退的文件" })
+  await reject.getByRole("checkbox", { name: "全选", exact: true, checked: true }).uncheck()
+  const nestedCopy = reject.locator("label").filter({
+    has: page.locator('[title="main/workspace-only.txt"]')
+  })
+  await nestedCopy.getByRole("checkbox").check()
+  await reject.getByRole("button", { name: "确认回退", exact: true }).click()
+  await reject.waitFor({ state: "hidden" })
+  assert(!existsSync(join(mainRepository, "main", "workspace-only.txt")),
+    "子仓库批量回退保留文件路径中与仓库同名的首段")
+  assert(readFileSync(join(mainRepository, "workspace-only.txt"), "utf8") === "workspace only\n",
+    "子仓库批量回退保留仓库根目录的同名未选文件")
+  mkdirSync(join(mainRepository, "main"), { recursive: true })
+  writeFileSync(join(mainRepository, "main", "workspace-only.txt"), "nested again\n")
+  await page.getByRole("button", { name: "刷新", exact: true }).click()
+  await file("main/workspace-only.txt").click()
+  await page.getByText("nested again", { exact: true }).waitFor()
+  await page.getByRole("button", { name: "回退文件", exact: true }).click()
+  await page.getByRole("button", { name: "确认回退", exact: true }).click()
+  await file("main/workspace-only.txt").waitFor({ state: "hidden" })
+  assert(!existsSync(join(mainRepository, "main", "workspace-only.txt")) &&
+    readFileSync(join(mainRepository, "workspace-only.txt"), "utf8") === "workspace only\n",
+    "子仓库单文件回退只删除详情中展示的嵌套路径")
   await file("tracked.txt").click()
   const workspaceLine = page.getByText("pending in main checkout", { exact: true })
   await workspaceLine.waitFor()
@@ -441,11 +465,14 @@ async function verifyExternalTaskBinding(
   remote: string
 ): Promise<void> {
   writeFileSync(join(mainRepository, "workspace-only.txt"), "workspace only\n")
+  mkdirSync(join(mainRepository, "main"), { recursive: true })
+  writeFileSync(join(mainRepository, "main", "workspace-only.txt"), "nested only\n")
   writeFileSync(join(linkedWorktree, "linked-only.txt"), "linked only\n")
   writeFileSync(join(external, "external-only.txt"), "external only\n")
   git(external, ["add", "--", "external-only.txt"])
   writeFileSync(join(external, "external-only.txt"), "updated external only\n")
   writeFileSync(join(external, "tracked.txt"), "reviewed external change\n")
+  await page.getByRole("button", { name: "查看 tracked.txt 的 diff", exact: true }).first().waitFor()
   const repositories = page.getByRole("button", { name: /^操作仓库/ })
   await repositories.click()
   const repositoryMenu = page.getByRole("dialog")

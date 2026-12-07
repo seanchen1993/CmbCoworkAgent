@@ -437,6 +437,7 @@ function GitPanelWorkspaceView({
   }, [authorizedPath, readTarget])
   const commitSnapshot = useRef<GitPanelSnapshot>({})
   const rejectSnapshot = useRef<GitPanelSnapshot>({})
+  const rejectRepositoryPath = useRef<string | null>(null)
   const showCustomizeView = useAppStore((state) => state.showCustomizeView)
   const metaRequestIdRef = useRef(0)
   const diffRequestIdRef = useRef(0)
@@ -873,7 +874,7 @@ function GitPanelWorkspaceView({
     }
   }, [onConfirmedCheckout, workspacePath, repositoryRoots])
 
-  const formatFilesForRejectDialog = useCallback(
+  const workspaceFilesForRejectDialog = useCallback(
     (files: GitRejectFile[]): GitRejectFile[] => {
       if (!activeRepository) return files
       return files.map((file) => ({
@@ -1302,6 +1303,11 @@ function GitPanelWorkspaceView({
   const runReject = useCallback(
     async (filePaths: string[]) => {
       if (!threadId) return
+      if (rejectRepositoryPath.current !== (activeRepository?.path ?? null)) {
+        setRejectDialogOpen(false)
+        showToast("操作仓库已变化，请重新选择回退文件", "error")
+        return
+      }
       if (filePaths.length === 0) {
         showToast("请至少选择 1 个文件", "error")
         return
@@ -1314,7 +1320,11 @@ function GitPanelWorkspaceView({
       if (hasCheckoutRefresh(operationScope.current.diffPendingRoots, actionRepository) ||
           !allowGitWrite(actionRepository)) return
       const operation = captureOperation(actionRepository)
-      const requestFilePaths = toRepositoryRelativePaths(filePaths, actionRepository)
+      // A scoped dialog already uses repository-relative paths, including paths
+      // whose first component happens to match the repository's display path.
+      const requestFilePaths = activeRepository
+        ? filePaths
+        : toRepositoryRelativePaths(filePaths, actionRepository)
 
       setRunning("reject")
       setError(null)
@@ -1324,7 +1334,7 @@ function GitPanelWorkspaceView({
         const result = await window.api.workspace.rejectWorktreeChanges(
           threadId,
           requestFilePaths,
-          writeTarget(actionRepository, rejectSnapshot.current)
+          { ...writeTarget(actionRepository, rejectSnapshot.current), repositoryRelativePaths: true }
         )
         if (!result.success) throw new Error(result.error || "回滚失败")
         if (!operation.finishedInCurrentCheckout("文件已回退", false)) return
@@ -1343,6 +1353,7 @@ function GitPanelWorkspaceView({
       }
     },
     [
+      activeRepository,
       captureOperation,
       writeTarget,
       threadId,
@@ -1358,8 +1369,9 @@ function GitPanelWorkspaceView({
   const openRejectDialog = useCallback(() => {
     if (!threadId || hasCheckoutRefresh(operationScope.current.diffPendingRoots, activeRepository)) return
     const requestId = ++rejectDialogRequestIdRef.current
+    rejectRepositoryPath.current = activeRepository?.path ?? null
     rejectSnapshot.current = panelWriteSnapshot(diffState)
-    const initialFiles = formatFilesForRejectDialog(visibleDiffFiles)
+    const initialFiles = workspaceFilesForRejectDialog(visibleDiffFiles)
     setRejectDialogFiles(initialFiles)
     setRejectDialogOmittedFileCount(activeRepository ? 0 : (diffState?.omittedFileCount ?? 0))
     setRejectDialogLoading(true)
@@ -1386,9 +1398,8 @@ function GitPanelWorkspaceView({
           return
         }
         rejectSnapshot.current = panelWriteSnapshot(result)
-        const nextFiles = formatFilesForRejectDialog(result.files ?? [])
         setRejectDialogOmittedFileCount(result.omittedFileCount ?? 0)
-        setRejectDialogFiles(nextFiles)
+        setRejectDialogFiles(result.files ?? [])
         setRejectDialogSelectionSeed((seed) => seed + 1)
         setRejectDialogLoading(false)
       })
@@ -1402,7 +1413,7 @@ function GitPanelWorkspaceView({
     activeRepository,
     diffState,
     readTarget,
-    formatFilesForRejectDialog,
+    workspaceFilesForRejectDialog,
     showToast,
     visibleDiffFiles
   ])
@@ -1557,7 +1568,7 @@ function GitPanelWorkspaceView({
         const result = await window.api.workspace.rejectWorktreeChanges(
           threadId,
           requestFilePaths,
-          writeTarget(actionRepository, file)
+          { ...writeTarget(actionRepository, file), repositoryRelativePaths: true }
         )
         if (!result.success) throw new Error(result.error || "文件回退失败")
         if (!operation.finishedInCurrentCheckout(`已回退文件：${filePath}`, false)) return

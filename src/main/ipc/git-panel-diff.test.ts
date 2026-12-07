@@ -17,6 +17,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -571,6 +572,26 @@ describe("buildGitPanelState — lazy mode (includeDiffs:false)", () => {
       rmSync(localRepo, { recursive: true, force: true })
     }
   })
+
+  it("refuses a stale rename commit selection when the old name is recreated", async () => {
+    const localRepo = createRepo("gitpanel-stale-rename-")
+    try {
+      writeFileSync(join(localRepo, "source.txt"), "original\n")
+      gitIn(localRepo, ["add", "."])
+      gitIn(localRepo, ["commit", "-qm", "base"])
+      gitIn(localRepo, ["mv", "source.txt", "destination.txt"])
+      const selected = ["source.txt", "destination.txt"]
+      expect(await resolveSelectedChangedFilesForGitOps(localRepo, selected)).toEqual(selected)
+      writeFileSync(join(localRepo, "source.txt"), "unrelated replacement\n")
+      await expect(resolveSelectedChangedFilesForGitOps(localRepo, selected)).rejects.toThrow("原路径")
+      writeFileSync(join(localRepo, ".gitignore"), "source.txt\n")
+      expect(gitIn(localRepo, ["status", "--porcelain"])).not.toContain("?? source.txt")
+      await expect(resolveSelectedChangedFilesForGitOps(localRepo, selected)).rejects.toThrow("原路径")
+      expect(readFileSync(join(localRepo, "source.txt"), "utf8")).toBe("unrelated replacement\n")
+    } finally {
+      rmSync(localRepo, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("does not widen a copied destination to its independently modified source", { timeout: 30_000 }, async () => {
     const localRepo = createRepo("gitpanel-selected-indexed-copy-")

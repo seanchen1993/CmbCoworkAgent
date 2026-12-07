@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
@@ -36,6 +36,7 @@ vi.mock("../services/task-commit-binding", () => ({
 vi.mock("../db", async (load) => ({
   ...(await load<typeof import("../db")>()),
   getDb: () => ({ run: mock.dbRun, exec: () => [] }),
+  updateThread: (_threadId: string, patch: { metadata?: string }) => ({ ...mock.thread(), ...patch }),
   getThreadCore: mock.thread
 }))
 vi.mock("../thread-metadata-hydration/client", async (load) => ({
@@ -125,6 +126,175 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
       { path: sibling, branch: "sibling", source: "workspace" },
       { path: target, branch: git(target, "symbolic-ref", "--short", "HEAD"), source: "authorized" }
     ])
+  })
+
+  describe.each(["workspace", "authorized"])("%s file and directory replacements", (mode) => {
+    it.each(["file", "directory"])("discards a case-only %s rename without deleting the restored file", async kind => {
+      const repo = mkdtempSync(path.join(container, "reject-case-"))
+      git(repo, "init", "-q")
+      git(repo, "config", "user.name", "Test")
+      git(repo, "config", "user.email", "fixture@example.invalid")
+      git(repo, "config", "core.autocrlf", "false")
+      const oldName = kind === "file" ? "old.txt" : "src/file.txt"
+      const newName = kind === "file" ? "OLD.txt" : "SRC/file.txt"
+      mkdirSync(path.dirname(path.join(repo, oldName)), { recursive: true })
+      writeFileSync(path.join(repo, oldName), "base\n")
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "base")
+      const head = git(repo, "rev-parse", "HEAD")
+      const before = git(repo, "ls-files", "--stage")
+      git(repo, "mv", kind === "file" ? oldName : "src", "temporary")
+      git(repo, "mv", "temporary", kind === "file" ? newName : "SRC")
+      const sharesDirectory = kind === "directory" && existsSync(path.join(repo, "src"))
+      writeFileSync(path.join(repo, newName), "edited target\n")
+      const renamed = git(repo, "ls-files", "--stage")
+      const workspacePath = mode === "authorized" ? workspace : repo
+      mock.projection.mockResolvedValue({ metadata: { workspacePath } })
+      mock.thread.mockReturnValue({ metadata: JSON.stringify({ workspacePath }), created_at: 1 })
+      mock.binding.mockResolvedValue({ workspacePath, version: "v1", repositoryPaths: [repo] })
+      const scope = { worktreePath: repo, panelRepository: mode === "authorized" }
+      const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
+      expect(list.files).toMatchObject([{ path: newName, previousPath: oldName }])
+      const result = await invoke("rejectWorktreeChanges", {
+        filePaths: [oldName, newName],
+        options: { ...scope, repositoryRelativePaths: true, panelBindingVersion: list.panelBindingVersion, panelRevision: list.panelRevision }
+      })
+      expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+      if (sharesDirectory) {
+        expect(result.success).toBe(false)
+        expect(git(repo, "ls-files", "--stage")).toBe(renamed)
+        expect(readFileSync(path.join(repo, newName), "utf8")).toBe("edited target\n")
+      } else {
+        expect(result.success, result.error).toBe(true)
+        expect(readdirSync(repo)).toContain(oldName.split("/")[0])
+        if (kind === "file") expect(readdirSync(repo)).not.toContain(newName)
+        expect(readFileSync(path.join(repo, oldName), "utf8")).toBe("base\n")
+        expect(git(repo, "ls-files", "--stage")).toBe(before)
+        expect(git(repo, "status", "--porcelain", "--untracked-files=all")).toBe("")
+      }
+    })
+
+    it("commits a tracked gitlink as one selected file", async () => {
+      const repo = mkdtempSync(path.join(container, "commit-gitlink-"))
+      const submodule = path.join(repo, "lib")
+      mkdirSync(submodule)
+      for (const cwd of [repo, submodule]) {
+        git(cwd, "init", "-q")
+        git(cwd, "config", "user.name", "Test")
+        git(cwd, "config", "user.email", "fixture@example.invalid")
+      }
+      writeFileSync(path.join(submodule, "nested.txt"), "base")
+      git(submodule, "add", ".")
+      git(submodule, "commit", "-qm", "base")
+      git(repo, "add", "lib")
+      git(repo, "commit", "-qm", "track lib")
+      writeFileSync(path.join(submodule, "nested.txt"), "changed")
+      git(submodule, "commit", "-qam", "bump lib")
+      const workspacePath = mode === "authorized" ? workspace : repo
+      mock.projection.mockResolvedValue({ metadata: { workspacePath } })
+      mock.thread.mockReturnValue({ metadata: JSON.stringify({ workspacePath }), created_at: 1 })
+      mock.binding.mockResolvedValue({ workspacePath, version: "v1", repositoryPaths: [repo] })
+      const scope = { worktreePath: repo, panelRepository: mode === "authorized" }
+      const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
+      const result = await invoke("commitWorktree", {
+        options: { ...scope, panelBindingVersion: list.panelBindingVersion, panelRevision: list.panelRevision },
+        message: "C-1 #comment fix:lib #CMBDevClaw", filePaths: ["lib"]
+      })
+      expect(result.success, result.error).toBe(true)
+      expect(git(repo, "ls-tree", "HEAD", "lib")).toBe(`160000 commit ${git(submodule, "rev-parse", "HEAD")}\tlib`)
+    })
+
+    it.each(["file-to-directory", "directory-to-file"])("keeps unselected paths out of %s commits", async (direction) => {
+      const repo = mkdtempSync(path.join(container, "commit-dir-replacement-"))
+      git(repo, "init", "-q")
+      git(repo, "config", "user.name", "Test")
+      git(repo, "config", "user.email", "fixture@example.invalid")
+      const file = path.join(repo, "docs")
+      const child = path.join(file, "keep.txt")
+      const hadDirectory = direction === "directory-to-file"
+      if (hadDirectory) mkdirSync(file)
+      writeFileSync(hadDirectory ? child : file, "base\n")
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "base")
+      rmSync(file, { recursive: true })
+      if (!hadDirectory) mkdirSync(file)
+      writeFileSync(hadDirectory ? file : child, "preserve this edit\n")
+      const workspacePath = mode === "authorized" ? workspace : repo
+      mock.projection.mockResolvedValue({ metadata: { workspacePath } })
+      mock.thread.mockReturnValue({ metadata: JSON.stringify({ workspacePath }), created_at: 1 })
+      mock.binding.mockResolvedValue({ workspacePath, version: "v1", repositoryPaths: [repo] })
+      const scope = { worktreePath: repo, panelRepository: mode === "authorized" }
+      const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
+      expect(list.files.map((f: { path: string }) => f.path).sort()).toEqual(["docs", "docs/keep.txt"])
+      const head = git(repo, "rev-parse", "HEAD")
+      const index = git(repo, "ls-files", "--stage")
+
+      const selected = hadDirectory ? ["docs"] : ["docs", "docs/keep.txt"]
+      for (const row of selected) {
+        const result = await invoke("commitWorktree", {
+          options: { ...scope, panelBindingVersion: list.panelBindingVersion, panelRevision: list.panelRevision },
+          message: "C-1 #comment fix:one file #CMBDevClaw", filePaths: [row]
+        })
+        expect(result.success).toBe(false)
+        expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+        expect(git(repo, "ls-files", "--stage")).toBe(index)
+        expect(readFileSync(hadDirectory ? file : child, "utf8")).toBe("preserve this edit\n")
+      }
+    })
+  })
+
+  describe.each(["workspace", "authorized"])("%s rename with a recreated source", (mode) => {
+    it.each(["commitWorktree", "rejectWorktreeChanges"])("isolates either selected row for %s", async (action) => {
+      for (const selected of ["destination.txt", "source.txt"]) {
+        const repo = mkdtempSync(path.join(container, "rename-replaced-"))
+        git(repo, "init", "-q")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "fixture@example.invalid")
+        git(repo, "config", "core.autocrlf", "false")
+        writeFileSync(path.join(repo, "source.txt"), "original\n")
+        git(repo, "add", "source.txt")
+        git(repo, "commit", "-qm", "base")
+        git(repo, "mv", "source.txt", "destination.txt")
+        writeFileSync(path.join(repo, "destination.txt"), "edited destination\n")
+        writeFileSync(path.join(repo, "source.txt"), "independent replacement\n")
+        expect(git(repo, "status", "--porcelain", "-z")).toContain("RM destination.txt\0source.txt\0")
+        const authorized = mode === "authorized"
+        const workspacePath = authorized ? workspace : repo
+        mock.projection.mockResolvedValue({ metadata: { workspacePath } })
+        mock.thread.mockReturnValue({ metadata: JSON.stringify({ workspacePath }), created_at: 1 })
+        mock.binding.mockResolvedValue({ workspacePath, version: "v1", repositoryPaths: [repo] })
+        const scope = { worktreePath: repo, panelRepository: authorized }
+        const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
+        expect(list.files).toMatchObject([
+          { path: "destination.txt", xy: "AM", status: "added" },
+          { path: "source.txt", xy: "??", companionXY: "D " }
+        ])
+        expect(list.files[0].previousPath).toBeUndefined()
+        const writeOptions = authorized
+          ? { ...scope, panelBindingVersion: list.panelBindingVersion, panelRevision: list.panelRevision }
+          : scope
+        const result = await invoke(action, {
+          options: writeOptions, message: "C-1 #comment fix:selected row #CMBDevClaw", filePaths: [selected]
+        })
+        expect(result.success, result.error).toBe(true)
+        if (action === "commitWorktree") {
+          expect(git(repo, "diff", "HEAD^", "HEAD", "--name-only")).toBe(selected)
+        } else if (selected === "destination.txt") {
+          expect(existsSync(path.join(repo, selected))).toBe(false)
+          expect(git(repo, "ls-files", "--stage", "--", selected)).toBe("")
+        } else {
+          expect(readFileSync(path.join(repo, selected), "utf8")).toBe("original\n")
+          expect(git(repo, "show", ":source.txt")).toBe("original")
+        }
+        if (selected === "destination.txt") {
+          expect(readFileSync(path.join(repo, "source.txt"), "utf8")).toBe("independent replacement\n")
+          expect(git(repo, "ls-files", "--stage", "--", "source.txt")).toBe("")
+        } else {
+          expect(readFileSync(path.join(repo, "destination.txt"), "utf8")).toBe("edited destination\n")
+          expect(git(repo, "show", ":destination.txt")).toBe("original")
+        }
+      }
+    })
   })
 
   it("commits and discards only selected external files and rejects stale or widened writes", async () => {
