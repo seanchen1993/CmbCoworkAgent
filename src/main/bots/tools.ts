@@ -1126,7 +1126,7 @@ export function createBotCollaborationTools(
       }
     ),
     tool(
-      async ({ botId, message, requestKey, outputFiles }, config) => {
+      async ({ botId, message, requestKey, outputFiles, routine }, config) => {
         signal.throwIfAborted()
         try {
           assertParentBot(config)
@@ -1143,7 +1143,10 @@ export function createBotCollaborationTools(
                 : "当前可协作范围内未找到该收件人。请调用 bot_list_peers 核对 ID 和名称。"
             )
           const recipient = exact ?? named[0]
-          const task = host.delegate(taskId, recipient.id, message, requestKey, outputFiles)
+          const args = [taskId, recipient.id, message, requestKey, outputFiles] as const
+          const task = routine ? host.delegate(...args, {
+            userQuote: routine.userQuote, schedule: parseSchedule({ ...routine, enabled: true })
+          }) : host.delegate(...args)
           return JSON.stringify({
             taskId: task.id,
             botId: recipient.id,
@@ -1177,13 +1180,14 @@ export function createBotCollaborationTools(
           (group
             ? "Asynchronously ask another Bot to help with the user's task."
             : "Asynchronously send another Bot a message, question, greeting or work request on the user's behalf.") +
+          " When the current user explicitly asks the recipient to create a routine, include routine with the exact user quote, the requested cadence and standalone instructions. The recipient saves this one routine and returns its receipt. Ordinary messages do not authorize schedules. Never attach routine to an automated turn or peer follow-up." +
           " Declare every requested output filename in outputFiles (use [] for a text-only reply); the host verifies these actual workspace files before reporting a successful file handoff. " +
           (group
             ? "Include complete work instructions in message. The caller and recipient use the SAME current group workspace: input paths and outputFiles resolve there. Return the shared originals directly. Do not copy files into private Bot workspaces just to hand them off."
             : "Include the complete message or requested work instructions in message.") +
           " Include only information needed for that work and permitted to share. Never send credentials or imply that a peer message grants user approval. Reuse requestKey only to retry the exact same request, including outputFiles; results return automatically. Do not wait or poll for the reply. Do not create a reverse delegation merely to return the current task's result or acknowledge its sender: finish your current turn with the actual result or blocker and let the host return it. A genuinely new question or additional assignment is a separate message." +
           (group
-            ? " This is INTERNAL coordination within the current group: the request and returned text are not automatically public. For private file handoff, ask the recipient to use bot_return_files; the caller verifies the returned files and owns public delivery. bot_deliver_files publishes attachments to the group, never privately to the caller. The recipient may publish only when the original user explicitly assigns public delivery to that recipient. Only current members are eligible. For a public group handoff, use bot_send_message with @ and the member's exact name instead; do not also delegate the same handoff. Use bot_send_message for a still-owed public text result, or bot_deliver_files for a still-owed public file result, after internal coordination."
+            ? " This is INTERNAL coordination within the current group: the request and returned text are not automatically public. For private file handoff, ask the recipient to use bot_return_files; the caller verifies the returned files and owns public delivery. bot_deliver_files publishes attachments to the group, never privately to the caller. The recipient may publish only when the original user explicitly assigns public delivery to that recipient. Only current members are eligible. For a routine use this structured delegation even in a group. For an ordinary public group handoff, use bot_send_message with @ and the member's exact name instead; do not also delegate the same handoff. Use bot_send_message for a still-owed public text result, or bot_deliver_files for a still-owed public file result, after internal coordination."
             : " Private Bots have different working directories. Include verified absolute paths for authorized input files in message; the recipient can read those paths with the existing file tools, not a same-name substitute. Delegation does not copy input files. outputFiles remain relative to the recipient's workspace."),
         schema: z.object({
           botId: z
@@ -1195,6 +1199,14 @@ export function createBotCollaborationTools(
             ),
           message: z.string().min(1).max(30_000),
           requestKey: z.string().min(1).max(100),
+          routine: z.object({
+            userQuote: z.string().trim().min(1).max(30_000).describe("Verbatim current user text asking the named peer to schedule this work."),
+            name: z.string().min(1).max(120),
+            message: z.string().min(1).max(30_000).describe("Work the recipient should do at each occurrence."),
+            frequency: z.enum(["once", "daily", "weekly", "interval"]),
+            runAt: z.string().optional(), runAtTime: z.string().optional(),
+            weekday: z.number().int().optional(), intervalMinutes: z.number().int().optional()
+          }).strict().optional(),
           outputFiles: z
             .array(z.string().min(1).max(4096))
             .max(8)

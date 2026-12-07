@@ -241,6 +241,8 @@ export type BotTaskOrigin = {
   | {
       kind: "bot"
       fromBotId: string
+      /** Exact routine authorized at the direct user turn; never inherited by children. */
+      requestedRoutine?: BotScheduleInput
       /** Captured by the host at delivery, never supplied by the receiving model. */
       fromBotName?: string
       rootTaskId: string
@@ -288,6 +290,7 @@ export type BotTaskOrigin = {
   | {
       kind: "schedule"
       scheduleId: string
+      groupId?: string
       sourceTaskId?: string
       /** Snapshot of the skill selected when this occurrence was scheduled. */
       explicitSkill?: import("./skill-selection").BotSkillSelection
@@ -312,6 +315,7 @@ export function botTaskGroupId(task: Pick<BotTask, "origin">): string | undefine
   return task.origin.kind === "group" ||
     task.origin.kind === "discussion" ||
     task.origin.kind === "notification" ||
+    task.origin.kind === "schedule" ||
     task.origin.kind === "bot"
     ? task.origin.groupId
     : undefined

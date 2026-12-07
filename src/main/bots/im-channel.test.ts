@@ -1927,6 +1927,36 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.errors).toEqual([])
   })
 
+  it.each(["dm", "group"] as const)("runs a delegated routine only in its originating IM %s", async kind => {
+    let peerId = ""
+    const userQuote = "请让 Peer 每天检查报告"
+    const f = fixture(async (task, host) => {
+      if (task.origin.kind === "mock") {
+        host.delegate(task.id, peerId, "按请求建立安排", "routine", [], { userQuote,
+          schedule: { name: "检查报告", message: "检查报告", frequency: "daily", runAtTime: "09:00", enabled: true } })
+      }
+      return { state: "completed", result: task.origin.kind === "schedule" ? "本次报告已检查" : "已收到" }
+    }, undefined, () => true, undefined, undefined, 2, undefined, { persist() {}, async announce() {} })
+    peerId = f.store.create({ name: "Peer", instructions: "", color: "#123456", modelRef: null }).id
+    const binding = await f.binding(kind)
+    const other = await f.binding("group")
+    await f.service.receive(f.event(binding, "start-routine", userQuote))
+    await eventually(() => f.store.schedules().length === 1)
+    const [routine] = f.store.schedules()
+    expect(routine.botId).toBe(peerId)
+    await eventually(() => f.calls.some(task => task.origin.kind === "bot" && !task.origin.expectsReply))
+    const next = new Date(Date.parse(routine.nextRunAt!) + 86400000).toISOString()
+    f.store.fireSchedule(routine, next)
+    f.host.resume()
+    await eventually(() => f.calls.some(task => task.origin.kind === "schedule"))
+    const tick = f.calls.find(task => task.origin.kind === "schedule")!
+    expect(tick.threadId).toBe(f.store.getTask(routine.sourceTaskId!).threadId)
+    expect(f.store.im.continuationOwner(tick)).toBe(f.bot.id)
+    await eventually(() => f.client.submitReply.mock.calls.some(([r]) =>
+      r.conversationKey === binding.conversationKey && r.message.content.includes("本次报告已检查")))
+    expect(f.service.history(f.bot.id, other.id).items).toHaveLength(0)
+  })
+
   it("returns asynchronous Bot collaboration to its original IM group without touching private threads", async () => {
     let peerId = ""
     const f = fixture(async (task, host) => {

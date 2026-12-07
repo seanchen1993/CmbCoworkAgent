@@ -70,6 +70,7 @@ import type {
 import {
   botIdentifier,
   parseCreateBot,
+  parseSchedule,
   parseBotSkillNames,
   parseBotRequestChecks,
   parseGroupMessage,
@@ -7398,7 +7399,8 @@ export class BotStore {
     key: string,
     outputFiles: string[] = [],
     feedbackForTaskId?: string,
-    feedbackMessageId?: string
+    feedbackMessageId?: string,
+    routineRequest?: { userQuote: string; schedule: BotScheduleInput }
   ): BotTask {
     const outputs = parseBotOutputFiles(outputFiles)
     return this.transaction(() => {
@@ -7423,11 +7425,37 @@ export class BotStore {
         )
           throw new BotError("CONFLICT", "群内交办仅限当前群成员")
       }
+      let requestedRoutine: BotScheduleInput | undefined
+      if (routineRequest) {
+        // Only the actual incoming message is evidence. In a group, source.message
+        // also contains prior Bot messages and quoted conversation history.
+        let userText: string | undefined
+        if (source.origin.kind === "group") {
+          const row = this.rows("SELECT text FROM bot_group_messages WHERE id=? AND group_id=? AND author_bot_id IS NULL",
+            [source.origin.messageId, groupId])[0]
+          if (row) userText = String(row.text)
+        } else if ((source.origin.kind === "user" && !source.origin.traceSourceTaskId) ||
+            (source.origin.kind === "mock" && source.mockSource?.transport === "im")) {
+          userText = this.replyInputBody(source.message, source.origin)
+        }
+        if (!this.hasDirectUserRequest(source.id) || source.workId || source.spaceId || feedbackForTaskId || outputs.length ||
+            (source.threadContext?.groupScopeId && !source.mockSource) ||
+            !routineRequest.userQuote.trim() || !userText?.includes(routineRequest.userQuote.trim()))
+          throw new BotError("CONFLICT", "请从用户直接提出定时安排的消息交办，并引用本次请求原文")
+        const target = this.getBot(targetBotId)
+        const named = routineRequest.userQuote.toLowerCase()
+        if (![target.name, target.id].some(value => named.includes(value.toLowerCase())))
+          throw new BotError("CONFLICT", "请引用用户指定执行 Bot 的原始安排")
+        requestedRoutine = parseSchedule(routineRequest.schedule)
+      }
       const depthSource = this.workflowHandoffSource(source)
       if (!depthSource) throw new BotError("CONFLICT", "Workflow 协作来源已失效")
       const depth = feedbackForTaskId ? 1 : depthSource.origin.kind === "bot" ? depthSource.origin.depth + 1 : 1
       if (depth > 4) throw new BotError("CONFLICT", "协作层数已达上限，请汇总进展交由用户决定")
-      const requestId = `delegate-${source.id}-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`
+      // A retried tool call may choose a fresh requestKey. One original instruction
+      // to one recipient still authorizes just one routine, even across a restart.
+      const identity = routineRequest ? targetBotId : key
+      const requestId = `${routineRequest ? "delegate-routine" : "delegate"}-${source.id}-${createHash("sha256").update(identity).digest("hex").slice(0, 24)}`
       let rootTaskId = (source.origin.kind === "bot" || source.origin.kind === "notification")
         ? source.origin.rootTaskId ?? source.id : source.id
       const prior = this.rows("SELECT id FROM bot_tasks WHERE request_id=?", [requestId])[0]
@@ -7446,6 +7474,8 @@ export class BotStore {
       if (prior) {
         const previous = this.getTask(String(prior.id))
         const origin = previous.origin
+        if (origin.kind === "bot" && JSON.stringify(origin.requestedRoutine) !== JSON.stringify(requestedRoutine))
+          throw new BotError("CONFLICT", "同一交办的例行安排已改变")
         if ((feedbackForTaskId || (origin.kind === "bot" && origin.feedbackForTaskId)) &&
           (origin.kind !== "bot" || origin.feedbackForTaskId !== feedbackForTaskId ||
           previous.botId !== targetBotId || previous.message !== message))
@@ -7472,6 +7502,7 @@ export class BotStore {
           kind: "bot",
           fromBotId: source.botId,
           fromBotName: this.getBot(source.botId).name,
+          ...(requestedRoutine ? { requestedRoutine } : {}),
           rootTaskId,
           ...(source.mockSource?.transport === "im" ? { sourceTaskId: source.id } : {}),
           ...(source.workId ? { returnWorkId: source.workId } : {}),
@@ -7989,6 +8020,7 @@ export class BotStore {
           message,
           JSON.stringify({
             ...replyOrigin,
+            requestedRoutine: undefined,
             outputFiles: undefined,
             replyFiles: verifiedFiles,
             replyOutputBindings,
@@ -10642,6 +10674,9 @@ export class BotStore {
   private bindRoutineWork(schedule: BotSchedule, bot: BotDefinition, source?: BotTask, workspace?: BotWorkWorkspace,
     group?: ReturnType<BotStore["desktopWorkGroup"]>): BotSchedule {
     if (schedule.workId || schedule.workMonitor || schedule.fixedReminder) return schedule
+    // A peer in a shared room or IM continuation must run in that same conversation.
+    if (source?.origin.kind === "bot" && source.origin.requestedRoutine && (source.mockSource || source.origin.groupId))
+      return schedule
     // A legacy routine can be edited while its old main-thread turn is still active.
     const parentThread = group?.threadId ?? source?.threadId ?? bot.threadId
     if (schedule.version > 1 && this.hasPendingScheduleTurn(schedule.id, parentThread)) return schedule
@@ -10700,6 +10735,7 @@ export class BotStore {
       const requested = followUpRequest?.input
       const requestedReminder = requested && "kind" in requested ? requested : undefined
       const toolExecution = execution && "source" in execution ? execution : undefined
+      const peerRoutine = source?.origin.kind === "bot" && source.origin.expectsReply ? source.origin.requestedRoutine : undefined
       if (existing && (!prior || prior.botId !== botId || prior.version !== existing.version))
         throw new BotError("CONFLICT", "例行任务已改变，请刷新后重试")
       const toolEdit = existing?.tool
@@ -10732,7 +10768,7 @@ export class BotStore {
           !(prior?.desktopWork || prior?.workMonitor || prior?.fixedReminder)))
         throw new BotError("CONFLICT", "原例行的编辑范围已变化")
       if ((execution && existing) || (prior?.desktopWork && source?.workId && prior.workId !== source.workId) ||
-          (sourceTaskId && execution && toolExecution?.source.taskId !== sourceTaskId))
+          (sourceTaskId && execution && !peerRoutine && toolExecution?.source.taskId !== sourceTaskId))
         throw new BotError("CONFLICT", "工作例行的执行目标和渠道不能变更")
       if (followUpRequest && (execution || (sourceTaskId && followUpRequest.source.taskId !== sourceTaskId) ||
           (prior && !(requestedReminder ? prior.fixedReminder : prior.workMonitor))))
@@ -10745,7 +10781,20 @@ export class BotStore {
           ["frequency", "runAt", "runAtTime", "weekday", "intervalMinutes"] as const
         ).some((key) => prior[key] !== input[key])
       const changedExecution = prior && (changedTiming || prior.message !== input.message)
-      if (source) {
+      const peerGroup = peerRoutine && source ? botTaskGroupId(source) : undefined
+      if (peerRoutine && source) {
+        if (source.state !== "running" || source.botId !== botId || this.taskRootCancelled(source) ||
+            prior || followUpRequest || (!imSource && source.threadContext?.groupScopeId) ||
+            !execution || !("operationId" in execution) ||
+            execution.operationId !== "peer:" + source.id || execution.workId || group ||
+            JSON.stringify(input) !== JSON.stringify(peerRoutine))
+          throw new BotError("CONFLICT", "只能按原用户交办创建这一条例行任务")
+        if (peerGroup) {
+          const room = this.getGroup(peerGroup)
+          if (room.deleting || !room.memberIds.includes(botId)) throw new BotError("CONFLICT", "Bot 已离开原群聊")
+        }
+        if (imSource) this.im.execution(source)
+      } else if (source) {
         if (source.botId !== botId || !this.hasWorkUserRequest(source.id))
           throw new BotError("CONFLICT", "例行任务需要当前用户直接交办")
         if (source.mockSource ? source.mockSource.transport !== "im" : !source.workId || source.origin.kind !== "user")
@@ -10758,11 +10807,11 @@ export class BotStore {
       const toolSource = toolExecution?.source ?? followUpRequest?.source ?? toolEdit?.source
       const userRequest = source ?? (toolSource ? this.scheduleToolUserRequest(bot, toolSource) : undefined)
       const scopeThreadId = prior ? this.scheduleThread(prior, bot.threadId)
-        : group?.threadId ?? (imSource ? this.external(imSource).thread(imSource) : userRequest?.threadId ?? bot.threadId)
+        : peerRoutine && source ? source.threadId : group?.threadId ?? (imSource ? this.external(imSource).thread(imSource) : userRequest?.threadId ?? bot.threadId)
       const scheduleContext = this.contexts.get(botId, scopeThreadId)
       if (prior && input.enabled && (scheduleContext?.revision ?? 0) !== (prior.contextRevision ?? 0))
         throw new BotError("CONFLICT", "原例行任务的会话范围已变化，请在目标会话重新创建。")
-      const audience = prior?.audienceKey ?? (userRequest ? this.taskWorkAudience(userRequest)
+      const audience = prior?.audienceKey ?? (peerGroup ? `group:${peerGroup}` : userRequest ? this.taskWorkAudience(userRequest)
         : scheduleContext?.groupScopeId ? `im:${scheduleContext.groupScopeId}` : group?.scope.audienceKey ?? "desktop")
       const originalSourceTaskId = prior ? prior.sourceTaskId : userRequest?.id
       const workId = prior ? prior.workId : execution?.workId ?? source?.workId
@@ -10987,6 +11036,14 @@ export class BotStore {
       let fixedReminderTaskId: string | undefined
       let observationTaskId: string | undefined
       const source = latest.sourceTaskId ? this.getTask(latest.sourceTaskId) : undefined
+      const peerGroup = source?.origin.kind === "bot" && source.origin.requestedRoutine ? source.origin.groupId : undefined
+      if (peerGroup) {
+        const room = this.getGroup(peerGroup)
+        if (room.deleting || !room.memberIds.includes(bot.id)) {
+          this.pauseUnavailableWorkSchedule(latest)
+          return
+        }
+      }
       let scheduleSource = source?.mockSource
       if (!scheduleSource && latest.groupWorkSchedule && latest.workId) {
         try {
@@ -11072,6 +11129,7 @@ export class BotStore {
             {
               kind: "schedule",
               scheduleId: latest.id,
+              ...(peerGroup ? { groupId: peerGroup } : {}),
               ...(latest.explicitSkill ? { explicitSkill: latest.explicitSkill } : {}),
               ...(latest.delivery ? { delivery: latest.delivery } : {}),
               ...(source ? { sourceTaskId: source.id } : {}),
@@ -11196,6 +11254,7 @@ export class BotStore {
         }
         const stoppedHandoffs = new Set<string>()
         for (const id of prior.memberIds.filter((id) => !group.memberIds.includes(id))) {
+          this.db.run("DELETE FROM bot_schedules WHERE bot_id=? AND json_extract(payload,'$.audienceKey')=?", [id, `group:${group.id}`])
           for (const row of this.rows(
             "SELECT * FROM bot_tasks WHERE bot_id=? AND state='queued' AND json_extract(origin_json,'$.groupId')=?",
             [id, group.id]
@@ -11266,6 +11325,7 @@ export class BotStore {
     this.transaction(() => {
       if (!this.getGroup(id).deleting) throw new BotError("CONFLICT", "尚未开始删除群聊")
       this.deleteReactionScopes("group", [id])
+      this.db.run("DELETE FROM bot_schedules WHERE json_extract(payload,'$.audienceKey')=?", [`group:${id}`])
       this.db.run("DELETE FROM bot_workflow_refs WHERE source_task_id IN (SELECT id FROM bot_tasks WHERE json_extract(origin_json,'$.groupId')=?)", [id])
       this.db.run("DELETE FROM bot_tasks WHERE json_extract(origin_json,'$.groupId')=?", [id])
       this.db.run("DELETE FROM bot_commands WHERE group_id=?", [id])

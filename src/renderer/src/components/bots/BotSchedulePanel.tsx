@@ -137,7 +137,7 @@ export function BotSchedulePanel({
                     ? edit(schedule, event.currentTarget, action)
                     : void update(() =>
                         client.saveSchedule(
-                          botId,
+                          schedule.botId,
                           { ...schedule, enabled: action === "resume" },
                           {
                             id: schedule.id,
@@ -169,7 +169,7 @@ export function BotSchedulePanel({
       {editing && (
         <BotScheduleEditor
           client={client}
-          botId={botId}
+          botId={editing.schedule === "new" ? botId : editing.schedule.botId}
           target={editing}
           groupId={groupId}
           work={work}

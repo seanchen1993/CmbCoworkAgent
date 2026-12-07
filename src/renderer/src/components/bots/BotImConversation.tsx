@@ -665,7 +665,7 @@ export function BotImConversationDetails({
                 emptyMessage={conversation.state === "active" && !bot.archived && !bot.deleting
                   ? "在群里安排一项定期工作，或点击 + 创建。" : "暂无历史例行任务"}
                 schedules={schedules.filter(
-                  (item) => item.botId === bot.id && item.audienceKey === `im:${conversation.groupScopeId ?? conversation.id}`
+                  (item) => item.audienceKey === `im:${conversation.groupScopeId ?? conversation.id}`
                 )}
               />
             </div>
