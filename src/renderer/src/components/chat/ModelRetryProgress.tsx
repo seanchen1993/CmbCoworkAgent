@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react"
-import { Loader2 } from "lucide-react"
 import { MODEL_RETRY_UNLIMITED, type ModelRetryInfo } from "../../../../shared/model-retry-settings"
 
 function formatRemaining(ms: number): string {
@@ -10,7 +9,10 @@ function formatRemaining(ms: number): string {
   return remainder ? `${minutes} 分 ${remainder} 秒` : `${minutes} 分钟`
 }
 
-export function ModelRetryProgress({ retry }: { retry: ModelRetryInfo }): React.JSX.Element {
+export function ModelRetryProgress({ retry, surface = "chat" }: {
+  retry: ModelRetryInfo
+  surface?: "chat" | "design"
+}): React.JSX.Element {
   const { attempt, maxRetries, reason, delayMs, phase, retryAt, deadlineAt } = retry
   const [clock, setClock] = useState(Date.now)
   useEffect(() => {
@@ -23,27 +25,26 @@ export function ModelRetryProgress({ retry }: { retry: ModelRetryInfo }): React.
   const waiting = phase === "waiting" || (phase === undefined && delayMs > 0)
   const finalWait = waiting && retryAt !== undefined && deadlineAt !== undefined && retryAt >= deadlineAt
   const remaining = retryAt === undefined ? delayMs : Math.min(delayMs, retryAt - clock)
+  const action = maxRetries === MODEL_RETRY_UNLIMITED ? `进行第 ${attempt} 次重试` : `重试 ${attempt}/${maxRetries}`
   const stage = finalWait ? "即将达到重试时限"
-    : !waiting ? "正在重新请求模型"
-    : remaining > 0 ? `${formatRemaining(remaining)}后重试` : "即将重试"
-  const count = maxRetries === MODEL_RETRY_UNLIMITED ? `第 ${attempt} 次` : `第 ${attempt} / ${maxRetries} 次`
+    : !waiting ? `正在${action}`
+    : remaining > 0 ? `等待 ${formatRemaining(remaining)}后${action}` : `即将${action}`
   // Announce the schedule once per phase. The visible timer can be read on demand.
-  const announcement = finalWait ? "等待重试时限结束"
-    : waiting ? `将在 ${formatRemaining(delayMs)}后重试` : "正在重新请求模型"
+  const announcement = waiting && !finalWait ? `将在 ${formatRemaining(delayMs)}后${action}` : stage
   const endTime = deadlineAt === undefined ? "" : new Date(deadlineAt).toLocaleTimeString("zh-CN", { hour12: false })
 
   return (
-    <div className="flex items-start gap-2 rounded-md border border-status-warning/25 bg-status-warning/[0.06] px-3 py-2 text-xs leading-5 text-foreground">
-      <Loader2 aria-hidden="true" className="mt-0.5 size-4 shrink-0 animate-spin text-status-warning motion-reduce:animate-none" />
+    <div className={`flex items-start gap-2 border text-xs ${surface === "design"
+      ? "mb-2 rounded-[9px] border-status-warning bg-[color-mix(in_srgb,var(--status-warning)_10%,var(--background-elevated))] px-[9px] py-[7px] leading-[1.45] text-status-warning"
+      : "rounded-md border-status-warning/30 bg-status-warning/10 px-3 py-2 text-status-warning-foreground"}`}>
+      <span aria-hidden="true" className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent motion-reduce:animate-none" />
       <span role="status" aria-atomic="true" className="sr-only">
-        {reason}，{announcement}。{!finalWait && count}{endTime && `，重试截至 ${endTime}`}。
+        {reason}，{announcement}{endTime && `，重试截至 ${endTime}`}。
       </span>
-      <div aria-live="off" className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-        <span className="font-medium">{stage}</span>
-        {!finalWait && <span className="tabular-nums text-foreground/75">{count}</span>}
-        {deadlineAt !== undefined && <span role="timer" className="tabular-nums text-foreground/75">剩余 {formatRemaining(deadlineAt - clock)}</span>}
-        <span className="min-w-0 break-words text-foreground/75">{reason}</span>
-      </div>
+      <span aria-live="off" className="min-w-0 flex-1 break-words">
+        模型暂时不可用（{reason}），{stage}
+        {deadlineAt !== undefined && <>（<span role="timer">剩余 {formatRemaining(deadlineAt - clock)}</span>）</>}…
+      </span>
     </div>
   )
 }

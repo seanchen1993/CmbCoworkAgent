@@ -549,7 +549,7 @@ export const MessageBubble = memo(function MessageBubble({
             </div>
           )}
           {!isUser && message.modelRetry && (
-            <div className="mb-2"><ModelRetryProgress retry={message.modelRetry} /></div>
+            <ModelRetryProgress retry={message.modelRetry} surface="design" />
           )}
           {message.content || fallbackContent}
           </div>
