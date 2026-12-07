@@ -295,9 +295,6 @@ export function RequirementEntryView({
   const selectedSystemId = useRequirementStore((state) => state.selectedSystemId)
   const setSelectedSystemId = useRequirementStore((state) => state.setSelectedSystemId)
   const setSystemList = useRequirementStore((state) => state.setSystemList)
-  const selectedSystem = useRequirementStore((state) =>
-    getSelectedRequirementSystem(state.selectedSystemId)
-  )
   const draftSystem = useRequirementStore(() => getSelectedRequirementSystem(draftSystemId))
   const createThread = useAppStore((state) => state.createThread)
   const deleteThread = useAppStore((state) => state.deleteThread)
@@ -521,12 +518,14 @@ export function RequirementEntryView({
 
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
-    setDraftSystemId(selectedSystemId)
-    if (!selectedSystem) {
+    const selected = getSelectedRequirementSystem(selectedSystemId)
+    if (selected?.category === "发布单元") {
+      setDraftSystemId(selectedSystemId)
+      setRequirementDialogOpen(true)
+    } else {
+      setDraftSystemId(null)
       setSystemDialogOpen(true)
-      return
     }
-    setRequirementDialogOpen(true)
   }
 
   const createRemoteRequirement = async (feature: RemoteFeature): Promise<void> => {
@@ -1233,11 +1232,11 @@ export function RequirementEntryView({
             setSystemDialogOpen(false)
             setRequirementDialogOpen(true)
           }}
-          title={requirementDialogOpen ? "切换业务系统" : "新增需求 · 选择业务系统"}
+          title={requirementDialogOpen ? "切换发布单元" : "新增需求 · 选择发布单元"}
           description={
             requirementDialogOpen
-              ? "切换后，本次需求将关联新的业务系统；已填写的内容会保留。"
-              : "请选择已有系统，或在下方新增系统。"
+              ? "切换后，本次需求将关联新的发布单元；已填写的内容会保留。"
+              : "搜索并选择一个发布单元。"
           }
           confirmLabel={requirementDialogOpen ? "确认切换" : "确认并创建需求"}
         />
@@ -1252,8 +1251,8 @@ export function RequirementEntryView({
               toast.error(error instanceof Error ? error.message : "更换需求系统失败")
             )
           }}
-          title="更换需求系统"
-          description={`为「${systemChangeTarget.title}」选择新的业务系统。需求内容和关联会话会保留。`}
+          title="更换发布单元"
+          description={`为「${systemChangeTarget.title}」选择新的发布单元。需求内容和关联会话会保留。`}
           confirmLabel="确认更换"
         />
       ) : null}

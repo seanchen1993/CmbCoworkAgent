@@ -24,6 +24,8 @@ export type RequirementPersona = "business" | "design" | "development"
 export type RequirementUserSettings = {
   version: 1
   selectedSystemId: string | null
+  selectedDeployUnit?: { deployUnit: string; deployUnitName: string } | null
+  deployUnits?: { deployUnit: string; deployUnitName: string }[]
   lastSelectedSkillNames: string[]
   customSystems: unknown[]
   quickStart: {
@@ -108,6 +110,19 @@ function readSettings(storage: Storage): RequirementUserSettings {
       version: 1,
       selectedSystemId:
         typeof current.selectedSystemId === "string" ? current.selectedSystemId : null,
+      selectedDeployUnit: (() => {
+        const unit = current.selectedDeployUnit
+        return unit && typeof unit === "object" && !Array.isArray(unit) &&
+          typeof (unit as Record<string, unknown>).deployUnit === "string" &&
+          typeof (unit as Record<string, unknown>).deployUnitName === "string"
+          ? unit as { deployUnit: string; deployUnitName: string }
+          : null
+      })(),
+      deployUnits: Array.isArray(current.deployUnits)
+        ? current.deployUnits.filter((unit): unit is { deployUnit: string; deployUnitName: string } =>
+            !!unit && typeof unit === "object" &&
+            typeof unit.deployUnit === "string" && typeof unit.deployUnitName === "string")
+        : [],
       lastSelectedSkillNames: Array.isArray(current.lastSelectedSkillNames)
         ? current.lastSelectedSkillNames.filter((name): name is string => typeof name === "string")
         : [],

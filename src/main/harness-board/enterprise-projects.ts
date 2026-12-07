@@ -530,29 +530,30 @@ function makeMockEnterpriseProjectDetailResult(
 }
 
 function makeMockDeployUnitSearchResult(): HarnessDeployUnitSearchResult {
+  const deployUnits: HarnessDeployUnitSearchItem[] = [
+    {
+      deployUnit: "LF39.18_WealthBoxApi",
+      deployUnitName: "财富管理服务接口",
+      ownerId: "80280631",
+      ownerName: "陈强"
+    },
+    {
+      deployUnit: "LF39.18_WealthBoxWeb",
+      deployUnitName: "财富管理服务前端",
+      ownerId: "80280631",
+      ownerName: "陈强"
+    },
+    {
+      deployUnit: "LF39.18_WealthBoxJob",
+      deployUnitName: "财富管理服务批处理",
+      ownerId: "80280632",
+      ownerName: "李敏"
+    }
+  ]
   return {
-    total: 3,
+    total: deployUnits.length,
     hasMore: false,
-    deployUnits: [
-      {
-        deployUnit: "LF39.18_WealthBoxApi",
-        deployUnitName: "财富管理服务接口",
-        ownerId: "80280631",
-        ownerName: "陈强"
-      },
-      {
-        deployUnit: "LF39.18_WealthBoxWeb",
-        deployUnitName: "财富管理服务前端",
-        ownerId: "80280631",
-        ownerName: "陈强"
-      },
-      {
-        deployUnit: "LF39.18_WealthBoxJob",
-        deployUnitName: "财富管理服务批处理",
-        ownerId: "80280632",
-        ownerName: "李敏"
-      }
-    ]
+    deployUnits
   }
 }
 
@@ -781,7 +782,7 @@ export async function searchDeployUnits(
     return { deployUnits: [], total: 0, hasMore: false }
   }
 
-  if (isKnowledgeMockEnabled()) {
+  if (import.meta.env.DEV || isKnowledgeMockEnabled()) {
     return makeMockDeployUnitSearchResult()
   }
 

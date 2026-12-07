@@ -432,12 +432,9 @@ export function NewRequirementDialog({
                     <Building2 className="size-4" />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-muted-foreground">业务系统</div>
+                    <div className="text-xs font-medium text-muted-foreground">发布单元</div>
                     <div className="truncate text-sm font-semibold text-foreground">
-                      {system.name}
-                    </div>
-                    <div className="mt-0.5 text-xs text-muted-foreground">
-                      默认沿用上次选择的系统
+                      {system.id} · {system.name}
                     </div>
                   </div>
                   <Button
@@ -447,7 +444,7 @@ export function NewRequirementDialog({
                     disabled={saving}
                     onClick={onChangeSystem}
                   >
-                    切换系统
+                    切换发布单元
                   </Button>
                 </div>
               </div>
@@ -762,7 +759,7 @@ export function NewRequirementDialog({
           <Button type="button" onClick={() => void handleConfirm()} disabled={saving}>
             {saving ? <Loader2 className="size-4 animate-spin" /> : null}
             {preparingSkill
-              ? "正在准备专家和技能..."
+              ? "正在准备技能..."
               : source === "file"
                 ? "上传并开始沟通"
                 : source === "link"
