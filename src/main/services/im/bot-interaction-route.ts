@@ -14,6 +14,7 @@ export interface BotInteractionRoute {
   durableBindingId?: string
   spaceId?: string
   onQuestionDelivered?: (requestId: string) => void
+  sendAppApprovalNotice?: (requestId: string) => boolean
   sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
   onQuestionUndeliverable?: (requestId: string) => void
   /** Present only on a project execution delegated from this Bot conversation. */
@@ -82,6 +83,12 @@ class BotInteractionRoutes {
   }
   has(threadId: string): boolean {
     return this.registered(threadId) !== undefined
+  }
+  /** A frozen Bot group can enqueue a text question offline. Never use this as approval authority. */
+  queuedWorkGroup(threadId: string): BotInteractionRoute | null {
+    const route = this.registered(threadId)
+    if (route?.kind !== "group" || route.spaceId || !route.workId || !route.sendAppApprovalNotice) return null
+    try { return route.isCurrent() ? route : null } catch { return null }
   }
   get(threadId: string): BotInteractionRoute | null {
     const route = this.registered(threadId)

@@ -441,6 +441,10 @@ function port(
         getWork: () => linked,
         workPromptGoal: promptGoal,
         mockExecution: () => mock,
+        groupReplyAllowed: () => true,
+        groupQuestionDelivered: () => {},
+        sendGroupInteraction: () => true,
+        closeGroupInteraction: () => {},
         initializeMockThread: () => {},
         refreshWorkflows: fixture.refreshWorkflows,
         acceptWorkflow: fixture.acceptWorkflow,
@@ -1592,6 +1596,112 @@ describe("Bot Runtime integration", () => {
     expect(fixture.memorySnapshot).toHaveBeenCalled()
     expect(fixture.browserTools).not.toHaveBeenCalled()
   })
+
+  it.each(["current", "copied", "mismatched"] as const)(
+    "runs an App group-work supplement with its own authority (%s)",
+    async (kind) => {
+      const bindingId = "stable-group"
+      const proof = {
+        transport: "im" as const,
+        bindingId,
+        grantVersion: 1,
+        conversationId: "conversation",
+        audienceKey: `im:${bindingId}`,
+        eventId: "admitted-event",
+        messageId: "original-inbound",
+        senderId: "requester"
+      }
+      const context = {
+        threadId: "bot-work-local-supplement",
+        revision: 1,
+        mode: "independent" as const,
+        groupScopeId: bindingId,
+        nativeConversationId: proof.conversationId
+      }
+      const work = {
+        id: "group-work",
+        botId: bot.id,
+        threadId: "bot-work-local-supplement",
+        parentThreadId: "parent",
+        source: proof,
+        threadContext: context,
+        audienceKey: proof.audienceKey,
+        title: "核对账单",
+        state: "active",
+        workspace: { kind: "directory", path: metadata().workspacePath }
+      } as BotWorkItem
+      fixture.thread.mockReturnValue({
+        metadata: JSON.stringify({
+          ...metadata(),
+          botWorkId: work.id,
+          botAudienceKey: work.audienceKey,
+          botMockTransport: "im",
+          botMockBindingId: bindingId,
+          botMockGrantVersion: 1,
+          botMockConversationId: proof.conversationId
+        })
+      })
+      const run = {
+        ...task,
+        workId: work.id,
+        threadId: work.threadId,
+        threadContext: context,
+        origin: {
+          kind: "user" as const,
+          appGroupBindingId: kind === "mismatched" ? "other" : bindingId,
+          ...(kind === "current" ? { groupReplySource: proof } : {})
+        }
+      }
+      const release = botInteractionRoutes.setTransport(() => true)
+      const gateway = {
+        binding: vi.fn(() => ({
+          id: bindingId,
+          realm: "realm",
+          principal: "owner",
+          binding: {
+            id: "external-group",
+            kind: "group",
+            version: 1,
+            state: "active",
+            conversationKey: "original-group"
+          }
+        })),
+        event: vi.fn(() => ({
+          payload: { route: { senderId: "requester" }, event: { eventId: "original-event" } }
+        })),
+        personalBinding: vi.fn()
+      }
+      const lease = port(work, undefined, gateway as unknown as LocalBotHost["imGateway"]).acquire(
+        bot,
+        run,
+        work
+      )!
+      try {
+        const outcome = lease.execute(new AbortController().signal, vi.fn())
+        if (kind === "mismatched") {
+          await expect(outcome).rejects.toThrow(/来源证明/)
+          expect(fixture.start).not.toHaveBeenCalled()
+        } else {
+          await expect(outcome).resolves.toMatchObject({ state: "completed" })
+          const route = botInteractionRoutes.get(work.threadId)
+          if (kind === "current")
+            expect(route).toMatchObject({
+              conversationKey: "original-group",
+              senderId: "requester",
+              workId: work.id,
+              durableBindingId: bindingId,
+              sendQuestionText: expect.any(Function),
+              sendAppApprovalNotice: expect.any(Function)
+            })
+          else expect(route).toBeNull()
+        }
+        expect(gateway.personalBinding).not.toHaveBeenCalled()
+      } finally {
+        lease.release()
+        release()
+      }
+    }
+  )
 
   it.each(["main", "work"] as const)("keeps project %s turns outside the Bot's personal IM route", async kind => {
     const personalBinding = vi.fn()

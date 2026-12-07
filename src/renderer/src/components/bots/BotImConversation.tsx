@@ -1,3 +1,4 @@
+import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import { BotDeliveredFile } from "./BotDeliveredFile"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
@@ -63,7 +64,7 @@ const stateLabels: Record<string, string> = {
   pending: "等待回传",
   sending: "正在回传",
   blocked: "回传已停止",
-  unknown: "送达未确认，请查看招乎会话",
+  unknown: "未能确认送达，请查看招乎会话",
   outcome_unknown: "结果待核对"
 }
 const imConversationStatus = (value: Conversation) =>
@@ -120,7 +121,9 @@ export function BotImConversation({
   )
   const writableGroup = !!client.im?.sendConversation && conversation.state === "active" &&
     !bot.archived && !bot.deleting && conversation.contextMode !== "reuse_bot_thread" && (conversation.threadId !== bot.threadId || conversation.contextMode === "connect_current")
-  const executionThreadId = showExecutionDetails ? conversation.threadId : undefined
+  const [appViewId, setAppViewId] = useState<string | null>(null)
+  const appView = appViewId === conversation.id && writableGroup && !conversation.spaceProjectId
+  const executionThreadId = showExecutionDetails || appView ? conversation.threadId : undefined
   const executionReady = useThreadStateSelector(
     executionThreadId ?? null,
     (state) =>
@@ -130,8 +133,8 @@ export function BotImConversation({
   const [controlError, setControlError] = useState<string | null>(null)
   const groupTasks = tasks.filter(
     (task) =>
-      task.mockSource?.transport === "im" &&
-      task.mockSource.bindingId === conversation.id &&
+      ((task.mockSource?.transport === "im" && task.mockSource.bindingId === conversation.id) ||
+        (appView && task.origin.kind === "user" && task.origin.appGroupBindingId === conversation.id)) &&
       task.botId === bot.id &&
       !task.workId &&
       !("rootWorkId" in task.origin && task.origin.rootWorkId)
@@ -330,10 +333,15 @@ export function BotImConversation({
           />
           {imConversationStatus(conversation)}
         </span>
+        {writableGroup && !conversation.spaceProjectId && conversation.threadId &&
+          <button type="button" aria-pressed={appView} onClick={() => setAppViewId(appView ? null : conversation.id)}>
+            {appView ? "返回群聊" : "在 App 和 Bot 聊"}
+          </button>}
         <button onClick={onManage} aria-label="管理群接入">
           <MoreHorizontal size={17} />
         </button>
       </div>
+      <BotGroupPublicationNotice key={conversation.id} client={client} group={conversation} />
       {controlError && (
         <div className="bot-notice" role="alert">
           {controlError}
@@ -352,7 +360,8 @@ export function BotImConversation({
             name={conversation.title}
           />
           <BotConversationTools
-            executionDetails
+            publicationGroups={[conversation]}
+            executionDetails={showExecutionDetails}
             client={client}
             botId={bot.id}
             imConversationId={conversation.id}
@@ -365,13 +374,13 @@ export function BotImConversation({
               key={executionThreadId}
               threadId={executionThreadId}
               surface="bot"
-              readOnlyReason="请使用群消息输入框。当前审批可在这里处理。"
+              readOnlyReason={appView ? "可在下方继续处理，当前审批也可在这里完成。" : "请使用群消息输入框。当前审批可在这里处理。"}
               allowUserInputInReadOnly
               managedTurn={{
                 busy:
                   backgroundBusy || activeTasks.some((task) => task.threadId === executionThreadId),
                 cancel: stop,
-                composerReadOnlyReason: "群消息通过群输入框发送",
+                composerReadOnlyReason: "请使用下方输入框。",
                 submit: async () => {
                   throw new Error("请使用群消息输入框")
                 },
@@ -552,7 +561,7 @@ export function BotImConversation({
           </button>
         </div>
       )}
-      {writableGroup ? <ImGroupComposer client={client} conversation={conversation} /> : (
+      {writableGroup ? <ImGroupComposer client={client} conversation={conversation} botName={bot.name} intent={appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"} /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />
         <span>

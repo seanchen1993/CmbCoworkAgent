@@ -22,6 +22,11 @@ export function usesBotMainThread(mode: unknown): mode is "connect_current" | "r
   return mode === "connect_current" || mode === "reuse_bot_thread"
 }
 
+/** Local to this Bot binding. The gateway does not interpret publication preferences. */
+export type BotGroupPublicationMode = "key_updates" | "sync_conversation" | "manual"
+export type BotGroupComposerIntent = "group" | "app" | "sync"
+export type BotGroupDeliveryState = "queued" | "accepted" | "unknown" | "blocked" | "failed"
+
 export type BotGroupContextSelection =
   | { mode: "connect_current" }
   | { mode: "independent"; includeWorkspaceFiles?: true }
@@ -112,6 +117,9 @@ export interface BotImConversation {
   id: string
   botId: string
   bindingId: string
+  bindingVersion?: number
+  publicationMode?: BotGroupPublicationMode
+  showPublicationUpgrade?: boolean
   /** Local stable scope. The visible binding id still identifies this entrance. */
   groupScopeId?: string
   spaceProjectId?: string
@@ -239,7 +247,11 @@ export interface BotImClient {
   retryFile?(botId: string, id: string): Promise<void>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
-  sendConversation?(botId: string, bindingId: string, requestId: string, text: string): Promise<void>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent): Promise<void>
+  setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
+  dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
+  shareDetails?(botId: string, workId: string, messageId: string): Promise<{ summary: string; files: string[]; groupScopeId?: string }>
+  shareWorkResult?(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number): Promise<BotGroupDeliveryState>
   stopConversation(botId: string, conversationId: string): Promise<void>
   conversationWorks?(
     botId: string,

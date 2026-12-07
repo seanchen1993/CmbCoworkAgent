@@ -291,6 +291,7 @@ export function BotWorkPreview({
   activeTask,
   backLabel,
   pendingQuestion,
+  shareResult,
   onBack,
   onOpen,
   onOpenMain,
@@ -303,6 +304,7 @@ export function BotWorkPreview({
   directoryError: string | null
   activeTask?: ActivePreviewTask
   backLabel: string
+  shareResult?: React.ReactNode
   pendingQuestion?: React.ReactNode
   onBack(): void
   onOpen(): void
@@ -462,6 +464,7 @@ export function BotWorkPreview({
           </span>
         )}
         {pendingQuestion}
+        {shareResult}
         {work?.resultNeedsUser && onOpenMain && (
           <p className="bot-work-preview-note">
             <span className="min-w-0 break-words">{work.resultNeedsUser}</span>

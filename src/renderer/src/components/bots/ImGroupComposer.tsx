@@ -1,17 +1,17 @@
 import { useEffect } from "react"
 import { ArrowUp, Loader2 } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotImConversation } from "../../../../shared/bots/im-channel"
-import { EMPTY_GROUP_DRAFT, groupDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
+import type { BotImConversation, BotGroupComposerIntent } from "../../../../shared/bots/im-channel"
+import { EMPTY_GROUP_DRAFT, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 
-export function ImGroupComposer({ client, conversation }: { client: BotClient; conversation: BotImConversation }) {
-  const key = groupDraftKey(client.hostId, conversation.id)
+export function ImGroupComposer({ client, conversation, intent = "group", botName = "Bot" }: { client: BotClient; conversation: BotImConversation; intent?: BotGroupComposerIntent; botName?: string }) {
+  const key = imDraftKey(client.hostId, conversation.id, intent)
   const draft = useBotGroupDrafts(state => state.drafts[key] ?? EMPTY_GROUP_DRAFT)
   useEffect(() => useBotGroupDrafts.getState().restore(key), [key])
-  const label = `发到「${conversation.title}」`
-  const canSend = conversation.connected && !draft.sending && !!draft.text.trim()
+  const label = intent === "app" ? `在 App 中和「${botName}」讨论` : intent === "sync" ? `当前交流同步到「${conversation.title}」` : `发到「${conversation.title}」`
+  const canSend = (intent !== "group" || conversation.connected) && !draft.sending && !!draft.text.trim()
   const send = () => {
-    if (canSend) void sendImGroupDraft(client, conversation.botId, conversation.id)
+    if (canSend) void sendImGroupDraft(client, conversation.botId, conversation.id, intent)
   }
   return (
     <form className="bot-group-composer bot-im-compose" aria-label={label}
@@ -24,11 +24,13 @@ export function ImGroupComposer({ client, conversation }: { client: BotClient; c
             send()
           }
         }} />
-      <button className="bot-group-send" type="submit" aria-label={`发送到${conversation.title}`} disabled={!canSend}>
+      <button className="bot-group-send" type="submit" aria-label={label} disabled={!canSend}>
         {draft.sending ? <Loader2 size={17} className="animate-spin" /> : <ArrowUp size={18} />}
       </button>
       {(draft.error || draft.storageError) && <p role="alert">{draft.error || draft.storageError}</p>}
-      {!conversation.connected && <p role="status">连接招乎后即可发送。</p>}
+      {intent === "app" && <p>这里的讨论不会自动发群。群里交办的任务，Bot 仍会回群答复。</p>}
+      {intent === "sync" && <p>群成员会看到你的原话和 Bot 的回复。</p>}
+      {intent !== "app" && !conversation.connected && <p role="status">{intent === "sync" ? "可以继续讨论，连接恢复后同步到群。" : "连接招乎后即可发送。"}</p>}
     </form>
   )
 }

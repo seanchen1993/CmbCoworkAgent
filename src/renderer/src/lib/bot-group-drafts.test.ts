@@ -1,7 +1,7 @@
 import { insertGroupMention } from "./bot-group-mentions"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotClient, BotGroup } from "../../../shared/bots/contracts"
-import { groupDraftKey, sendGroupDraft, sendImGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
+import { groupDraftKey, imDraftKey, sendGroupDraft, sendImGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
 
@@ -26,6 +26,23 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("durable group drafts", () => {
+  it("keeps unsent App discussion out of both public composers across settings changes and restart", async () => {
+    const send = vi.fn().mockResolvedValue(undefined)
+    const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    const local = imDraftKey("local", "room", "app")
+    const sync = imDraftKey("local", "room", "sync")
+    const group = imDraftKey("local", "room", "group")
+    for (const [key, text] of [[local, "内部排查"], [sync, "同步给群"], [group, "明确发群"]])
+      useBotGroupDrafts.getState().edit(key, { text })
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().prune("local", ["room"])
+    for (const key of [local, sync, group]) useBotGroupDrafts.getState().restore(key)
+    await sendImGroupDraft(client, "bot", "room", "sync")
+    expect(send).toHaveBeenCalledExactlyOnceWith("bot", "room", expect.any(String), "同步给群", "sync")
+    expect(useBotGroupDrafts.getState().drafts[local].text).toBe("内部排查")
+    expect(useBotGroupDrafts.getState().drafts[group].text).toBe("明确发群")
+  })
+
   it("retries the same App post after a lost receipt without changing the other group's draft", async () => {
     const send = vi.fn().mockRejectedValueOnce(new Error("回执未收到")).mockResolvedValue(undefined)
     const client = {hostId:"local", im:{sendConversation:send}} as unknown as BotClient

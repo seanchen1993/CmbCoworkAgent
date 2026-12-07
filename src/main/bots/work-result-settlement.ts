@@ -70,6 +70,8 @@ export interface BotWorkResultReviewRecord {
 }
 
 export interface BotWorkResultPublication {
+  /** Frozen at review. Reconnecting the work cannot make an earlier group result private. */
+  groupAudience?: { scopeId: string; reply?: { bindingId: string; grantVersion: number } }
   id: string
   botId: string
   workId: string

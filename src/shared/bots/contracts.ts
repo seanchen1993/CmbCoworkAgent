@@ -196,6 +196,10 @@ export function botTaskStateLabel(state: BotTaskState): string {
 }
 
 export type BotTaskOrigin = {
+  /** Host-selected App working entrance. Never authorizes a post to IM. */
+  appGroupBindingId?: string
+  /** Frozen reply destination of an outstanding group request. Never an execution permit. */
+  groupReplySource?: BotMockSource
   /** Host-only lineage for telemetry. Never a delivery or authorization grant. */
   traceChannel?: import("./telemetry").BotTraceAttribution["botChannel"]
   traceSourceTaskId?: string

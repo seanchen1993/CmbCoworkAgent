@@ -65,6 +65,7 @@ import {
   GROUP_IMPORT_RECENT_WORK,
   isDesktopOrSpaceWork,
   isLocalBotWork,
+  isAppGroupWorkRequest,
   type BotSkillWorkspaceTarget,
   type BotWorkWorkspacePort,
   type BotWorkItem,
@@ -524,8 +525,29 @@ export class LocalBotHost {
     return this.store.hasUnread()
   }
 
-  sendImConversation(botId: string, bindingId: string, requestId: string, text: string) {
+  groupReplyAllowed(task: BotTask) {
+    return this.store.im.groupReplyAllowed(task)
+  }
+  setGroupPublicationMode(botId: string, bindingId: string, mode?: import("../../shared/bots/im-channel").BotGroupPublicationMode) {
     this.requireRunning()
+    this.store.setGroupPublicationMode(botId, bindingId, mode)
+    this.changed()
+  }
+  shareDetails(botId: string, workId: string, messageId: string) {
+    return this.store.shareDetails(botId, workId, messageId)
+  }
+  shareWorkResult(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number) {
+    this.requireRunning()
+    return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
+  }
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
+    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group") {
+    this.requireRunning()
+    if (intent === "app" || intent === "sync") {
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent))
+      return
+    }
+    if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
     this.store.sendImConversation(botId, bindingId, requestId, text)
     this.changed()
     this.wake()
@@ -609,13 +631,12 @@ export class LocalBotHost {
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前执行已停止")
     const task = this.store.getTask(taskId)
     if (task.mockSource) this.store.external(task.mockSource).execution(task)
-    else if (
-      task.origin.kind === "mock" ||
-      (task.workId &&
-        !usesBotMainThread(task.threadContext?.mode) &&
-        this.store.getWork(task.botId, task.workId).source)
-    )
-      throw new BotError("CONFLICT", "模拟来源证明缺失")
+    else {
+      const work = task.workId ? this.store.getWork(task.botId, task.workId) : undefined
+      if (task.origin.kind === "mock" || (work?.source && !usesBotMainThread(task.threadContext?.mode) &&
+          !isAppGroupWorkRequest(task, work)))
+        throw new BotError("CONFLICT", "外部渠道来源证明缺失")
+    }
     if (botTaskGroupId(task)) throw new BotError("CONFLICT", "请在私聊主会话中管理独立工作")
     return task
   }
@@ -2471,6 +2492,21 @@ export class LocalBotHost {
     return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, config.mainThreadId!))
   }
 
+  reportGroupDeliveryChange(taskId: string, change: { kind: "blocker" | "deadline"; fact: string }, summary: string) {
+    const task = this.workToolSource(taskId)
+    if (change.kind === "deadline" || !this.runtime.pendingUserInput?.(task))
+      this.store.im.confirmedGroupUpdate(task, { ...change, summary })
+    return { recorded: true }
+  }
+  sendGroupInteraction(taskId: string, requestId: string, text: string) {
+    return this.store.im.groupInteraction(this.store.getTask(taskId), requestId, text)
+  }
+  closeGroupInteraction(taskId: string, requestId: string) {
+    this.store.im.closeGroupInteraction(taskId, requestId)
+  }
+  groupQuestionDelivered(taskId: string) {
+    this.store.im.questionTakesPrecedence(taskId)
+  }
   reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport) {
     const task = this.workToolSource(taskId)
     const work = this.boardLifecycle.workForSettlement(task)
@@ -2536,7 +2572,8 @@ export class LocalBotHost {
     if (asking && question && !question.kind && canAnswerWorkRequest(question, asking.task)) {
       if (this.store.recordWorkUserInput({ requestId: question.requestId, workId, taskId: asking.task.id,
         expectedBoardEpoch: work.boardEpoch,
-        bindingId: botInteractionRoutes.get(question.threadId)?.durableBindingId, payload: question })) {
+        bindingId: (botInteractionRoutes.queuedWorkGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId))?.durableBindingId,
+        payload: question })) {
         this.runtime.bindWorkUserInputResponse?.(question.requestId, response => {
           const accepted = this.store.resolveLiveWorkUserInput(response)
           if (accepted) this.changed()

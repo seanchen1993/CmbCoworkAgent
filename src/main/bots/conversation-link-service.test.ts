@@ -1494,8 +1494,9 @@ describe("IM work in the ordinary workbench", () => {
     const followup = x.host.send({ botId: x.bot.id, workId: opened!.work.id,
       requestId: "workbench-followup", message: "继续完善" })
     expect(followup.threadId).toBe(opened!.work.threadId)
-    expect(followup.mockSource).toEqual(opened!.work.source)
-    expect(x.host.mockExecution(followup)?.source).toEqual(opened!.work.source)
+    expect(followup.mockSource).toBeUndefined()
+    expect(followup.origin.groupReplySource).toEqual(opened!.work.source)
+    expect(x.host.mockExecution(followup)).toBeUndefined()
     x.store.transition(followup.id, "running")
     x.store.settle(followup.id, "completed", null, "第二轮结果")
     const row = x.db.prepare("SELECT binding_id,work_id,text FROM bot_im_outbox WHERE source_task_id=?", [followup.id])

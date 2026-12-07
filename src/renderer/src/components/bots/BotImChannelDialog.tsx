@@ -679,6 +679,7 @@ export function BotImChannelDialog({
         </header>
         <div className="bot-im-connect-body">
           {group && <BotImGroupConnection group={group} bot={bot} status={status}
+            saveMode={api.setPublicationMode && (mode => api.setPublicationMode!(bot.id, group.id, mode))}
             binding={groupBinding} busy={busy} refreshing={refreshing} waitingReceipt={!!followingGroupId && !!groupBinding && !!status?.available}
             onRefresh={refresh} onSettings={onOpenSettings && (() => { onClose(); onOpenSettings() })}
             onDisconnect={binding => action(async () => {

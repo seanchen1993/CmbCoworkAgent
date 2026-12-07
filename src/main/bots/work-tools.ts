@@ -64,6 +64,10 @@ export function createBotWorkTools(
     kind: z.enum(["new", "continue", "scheduled"]),
     text: z.string()
   }).optional().catch(undefined).describe("One short sentence as this Bot would say it to the user, honoring its configured tone and form of address and the user's requested language. Say what business outcome you will provide. A revision identifies the original item; for a schedule include {nextRun} for the host-confirmed time. No process narration, execution claims or technical controls. Published only on matching acceptance.")
+  const deliveryChange = z.object({
+    kind: z.enum(["blocker", "deadline"]),
+    fact: z.string().trim().min(1).max(300)
+  }).strict()
   const finding = z.string().optional().describe("Optional single short, user-facing fact already established by an earlier tool in this turn. Omit for plans, progress, acceptance or routing details.")
   const conversation = z.object({
     kind: z.literal("local_thread"),
@@ -216,7 +220,8 @@ export function createBotWorkTools(
     )] : []),
     ...(task.workId && allowWorkOutcome ? [tool(
       async (input, config) => invoke("bot_work_report_outcome", config, host =>
-        host.reportBoardOutcome(taskId, input)),
+        input.deliveryChange ? host.reportGroupDeliveryChange(taskId, deliveryChange.parse(input.deliveryChange), input.summary)
+          : host.reportBoardOutcome(taskId, input)),
       {
         name: "bot_work_report_outcome",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
@@ -225,6 +230,9 @@ export function createBotWorkTools(
           status: z.enum(["in_progress", "blocked", "in_review", "complete_request"]),
           summary: z.string().trim().min(1).max(2000),
           evidence: z.string().trim().min(1).max(6000).optional(),
+          ...(!task.spaceId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? {
+            deliveryChange: deliveryChange.optional().describe("Only for a VERIFIED change to a delivery already promised to this group. fact is the concrete missing prerequisite or new committed deadline. Use summary as one short business-facing update. Ordinary progress, guesses, and questions or approvals already shown do not qualify.")
+          } : {}),
           waitingExternal: z.boolean().optional(),
           waitingOn: z.string().trim().min(1).max(600).optional(),
           blockedReason: z.string().trim().min(1).max(1000).optional(),

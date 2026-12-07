@@ -1,3 +1,5 @@
+import { BotShareWorkResult } from "./BotShareWorkResult"
+import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CircleAlert, Loader2, X } from "lucide-react"
@@ -608,7 +610,9 @@ export function BotConversation({
     )
   return (
     <>
-      {!projectId && !work && <BotContextBanner bot={bot} />}
+      {ordinaryGroup && destination && <BotGroupPublicationNotice key={destination.id} client={client} group={destination} />}
+      {!projectId && !work && <BotContextBanner bot={bot} sync={destination?.publicationMode === "sync_conversation"} />}
+      {work?.resultPublicationId && <BotShareWorkResult key={work.resultPublicationId} client={client} work={work} groups={imGroups} />}
       {skillDraft?.draft.botExplicitSkill && workDirectory && (
         <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
           error={skillDraft.error} retry={skillDraft.retry}
@@ -656,6 +660,7 @@ export function BotConversation({
         refreshKey={`${running?.id ?? ""}:${running?.state ?? "idle"}:${workReactionsReadOnly}`}
       >
         <BotConversationTools
+          publicationGroups={imGroups}
           client={client}
           botId={bot.id}
           conversationThreadId={threadId}
@@ -680,7 +685,8 @@ export function BotConversation({
             allowUserInputInReadOnly={directGroup}
             managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
               composerHeader: destination && !bot.archived && !bot.deleting
-                ? <ImGroupComposer client={client} conversation={destination} />
+                ? <ImGroupComposer client={client} conversation={destination} botName={bot.name}
+                    intent={ordinaryGroup ? destination.publicationMode === "sync_conversation" ? "sync" : "app" : "group"} />
                 : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
             composerNotice={<>
               {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
@@ -707,7 +713,7 @@ export function BotConversation({
             </>}
             readOnlyReason={
               work?.boardStatus === "cancelled" ? "任务已取消。"
-                : directGroup ? "当前消息会发到招乎群。"
+                : directGroup ? "请使用上方输入框。"
                 : bot.archived ? "Bot 已归档，恢复后可以继续对话。"
                 : work?.boardStatus === "done" && !workDirectory ? "任务已完成。可在任务看板重新打开。"
                 : work?.state === "completed" ? "任务已完成。打开任务菜单，选择「继续处理」。"

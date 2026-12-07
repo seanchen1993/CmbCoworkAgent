@@ -52,6 +52,7 @@ interface RemoteApprovalRoute {
   prefix: string
   botEventId?: string
   botBindingRef?: string
+  sendAppApprovalNotice?: (requestId: string) => boolean
   kind?: "dm" | "group"
   isCurrent?: () => boolean
 }
@@ -585,10 +586,18 @@ export class ImRemoteApprovalService {
 
   private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<void> {
     const settings = this.dependencies.getSettings()
-    if (!settings.enabled || !settings.remoteApprovalEnabled) return
+    const group = botInteractionRoutes.queuedWorkGroup(registration.threadId)
+    if (!settings.enabled || !settings.remoteApprovalEnabled || (group && !botInteractionRoutes.available(group))) {
+      group?.sendAppApprovalNotice?.(registration.request.id)
+      return
+    }
     const route = this.resolveRoute(registration.threadId)
     if (!route) return
     const presentation = presentationFor(registration.request, route.workspacePath)
+    if (!presentation.approvable && route.sendAppApprovalNotice) {
+      route.sendAppApprovalNotice(registration.request.id)
+      return
+    }
     let code: RemoteApprovalCode | null = null
     if (presentation.approvable) {
       code = {
@@ -814,6 +823,11 @@ export class ImRemoteApprovalService {
     route: RemoteApprovalRoute,
     reason: string
   ): Promise<void> {
+    if (route.sendAppApprovalNotice) {
+      if (this.dependencies.broker.get(registration.request.id) && route.isCurrent?.() !== false)
+        route.sendAppApprovalNotice(registration.request.id)
+      return
+    }
     const queued = await this.dependencies.events.enqueueProactiveReplies(
       buildImProactiveReplies({
         deliveryId: `approval-request:${registration.request.id}`,

@@ -238,6 +238,13 @@ export function isLocalBotWork(work: Pick<BotWorkItem, "source" | "audienceKey" 
     ? work.source.transport === "im" && work.source.audienceKey === work.audienceKey
     : work.audienceKey === "desktop"
 }
+/** A host-admitted App request may use the original work, without an IM execution grant. */
+export function isAppGroupWorkRequest(task: BotTask, work: BotWorkItem): boolean {
+  const scope = work.threadContext?.groupScopeId
+  return !!scope && !task.mockSource && !work.spaceId && task.botId === work.botId &&
+    task.workId === work.id && task.threadId === work.threadId && task.origin.appGroupBindingId === scope &&
+    task.threadContext?.groupScopeId === scope && work.audienceKey === `im:${scope}`
+}
 /** The parent freezes delivery requirements at dispatch. It cannot choose another audience. */
 export interface BotResultDelivery {
   review?: "independent" | "combine"

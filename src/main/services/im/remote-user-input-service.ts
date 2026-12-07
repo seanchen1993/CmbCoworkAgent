@@ -300,7 +300,7 @@ export class ImRemoteUserInputService {
     }
 
     if (session.route.isCurrent && !session.route.isCurrent())
-      return session.route.sendQuestionText ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
+      return session.route.spaceId ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
         : "该问题所属的 Bot 连接已变化，请重新发起。"
     const pending = this.dependencies.getPendingForThread(session.request.threadId)
     if (!pending || pending.requestId !== session.request.requestId) {
@@ -438,7 +438,7 @@ export class ImRemoteUserInputService {
       return "该表单不属于当前招乎会话。"
     }
     if (session.route.isCurrent && !session.route.isCurrent())
-      return session.route.sendQuestionText ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
+      return session.route.spaceId ? "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
         : "该问题所属的 Bot 连接已变化，请重新发起。"
     const pending = this.dependencies.getPendingForThread(session.request.threadId)
     if (!pending || pending.requestId !== session.request.requestId) {
@@ -502,7 +502,8 @@ export class ImRemoteUserInputService {
       if (!this.isStillPending(session) || session.route.isCurrent?.() === false) continue
       try {
         if (session.route.sendQuestionText) {
-          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:0`, renderQuestion(session))) resent += 1
+          const index = session.route.spaceId ? 0 : session.questionIndex
+          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:${index}`, renderQuestion(session))) resent += 1
           else failed += 1
           continue
         }
@@ -550,11 +551,15 @@ export class ImRemoteUserInputService {
   private async handlePending(request: Readonly<UserInputRequest>): Promise<void> {
     const settings = this.dependencies.getSettings()
     if (request.questions.length === 0) return
+    const queue = botInteractionRoutes.queuedWorkGroup(request.threadId)
     if (!settings.enabled) {
-      botInteractionRoutes.get(request.threadId)?.onQuestionUndeliverable?.(request.requestId)
+      const route = queue ?? botInteractionRoutes.get(request.threadId)
+      route?.onQuestionUndeliverable?.(request.requestId)
       return
     }
-    const route = this.resolveRoute(request.threadId)
+    const offline = !!queue && !botInteractionRoutes.available(queue)
+    const route = offline ? { ...queue, isCurrent: () => botInteractionRoutes.queuedWorkGroup(request.threadId) === queue }
+      : this.resolveRoute(request.threadId)
     if (!route) {
       this.dependencies.warn(
         "Remote user-input request has no authorized IM execution route.",
@@ -574,15 +579,12 @@ export class ImRemoteUserInputService {
     this.codes.set(session.code, session)
     if (route.durableBindingId) botInteractionRoutes.workInputs?.reserveReference(request.requestId, { code: session.code })
 
-    // The card goes first so the reader acts on it rather than on a notice that
-    // repeats it. It does not replace the notice: a card can be accepted by the
-    // platform and still render as nothing, silently on both sides, and a run
-    // waiting on an answer has no timeout. The card earns a shorter notice.
+    // Send one actionable question. Retain its text for an explicit switch or a failed card.
     let carded = false
     try {
       // Group card callbacks carry the Bot principal, not the clicking member. The
       // authenticated /回答 route carries the sender needed for a personal sign-off.
-      if (request.kind !== "bot_result_confirmation" || route.kind !== "group")
+      if (!offline && (request.kind !== "bot_result_confirmation" || route.kind !== "group"))
         carded = await this.publishCard(session)
     } catch (error) {
       this.dependencies.warn("Remote user-input card could not be published.", error)

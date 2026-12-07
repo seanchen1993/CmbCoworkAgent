@@ -1,7 +1,7 @@
 import { botTraceForTask } from "./trace-attribution"
 import { botTaskAudience } from "../../shared/bots/contracts"
 import { admittedWorkDelivery, botPublicationLease } from "./work-result-settlement"
-import { isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
+import { isAppGroupWorkRequest, isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, matchesBotWorkAudience } from "../../shared/bots/work"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
@@ -1111,7 +1111,7 @@ export function createLocalBotRunPort(
           }
           if (resultRepair && !repairAllowed()) return { state: "superseded" }
           reviewOwned = Boolean(task.workId && getHost().workResultReviewActiveForExecution?.(task.id))
-          if ((work?.source || task.origin.kind === "mock") && !task.mockSource)
+          if ((task.origin.kind === "mock" || (work?.source && !isAppGroupWorkRequest(task, work))) && !task.mockSource)
             throw new Error("外部渠道来源证明缺失")
           const mock = task.mockSource ? getHost().mockExecution(task) : undefined
           const simulated = Boolean(mock && mock.source.transport !== "im")
@@ -1130,27 +1130,25 @@ export function createLocalBotRunPort(
           const spaceWork = work?.spaceId ? work : undefined
           const spaceBinding = spaceWork?.syncToGroup
             ? host.spaceImTargets(spaceWork.spaceId!, bot.id)[0] : undefined
+          const replySource = task.mockSource ?? (task.workId || task.origin.kind === "work_result" ? task.origin.groupReplySource : undefined)
           const imBinding = !botInteractionRoutes.enabled()
             ? null
             : spaceWork
               ? spaceBinding
-              : task.mockSource?.transport === "im"
-              ? host.imGateway.binding(task.mockSource.bindingId)
-              : !task.spaceId && !task.mockSource && !botTaskGroupId(task) && !work?.spaceId &&
+              : replySource?.transport === "im"
+              ? host.groupReplyAllowed(task) ? host.imGateway.binding(replySource.bindingId) : null
+              : !task.spaceId && !task.origin.appGroupBindingId && !task.threadContext?.groupScopeId && !task.mockSource && !botTaskGroupId(task) && !work?.spaceId &&
                   currentThreadMetadata.botSpaceId == null
                 ? host.imGateway.personalBinding(bot.id, task.createdAt)
                 : null
           const imEvent =
-            imBinding && task.mockSource?.transport === "im" && task.mockSource.eventId
-              ? host.imGateway.event(task.mockSource.eventId)
+            imBinding && replySource?.transport === "im" && replySource.eventId
+              ? host.imGateway.event(replySource.eventId)
               : null
-          const allowImInput = Boolean(
-            imBinding?.binding.conversationKey &&
-            botInteractionRoutes.available({
-              realm: imBinding.realm,
-              principalId: imBinding.principal
-            })
-          )
+          // Older Bot gateways can deliver an authenticated text question without supporting cards.
+          const canQueueGroupInput = work && !spaceWork && replySource?.transport === "im" && !replySource.personal
+          const allowImInput = Boolean(imBinding?.binding.conversationKey && (canQueueGroupInput ||
+            botInteractionRoutes.available({ realm: imBinding.realm, principalId: imBinding.principal })))
           if (allowImInput && imBinding?.binding.conversationKey) {
             const isSpaceRouteCurrent = () => {
               if (!spaceWork) return true
@@ -1175,12 +1173,24 @@ export function createLocalBotRunPort(
                 sendQuestionText: (deliveryId: string, text: string) =>
                   botInteractionRoutes.workInputs?.sendText(imBinding.id, deliveryId, text,
                     () => !signal.aborted && isSpaceRouteCurrent()) ?? Promise.resolve(false)
-              } : work && imBinding.binding.kind === "dm" ? { durableBindingId: imBinding.id } : {}),
+              } : work && imBinding.binding.kind === "dm" ? { durableBindingId: imBinding.id } :
+                work && imBinding.binding.kind === "group" ? {
+                  durableBindingId: imBinding.id,
+                  onQuestionDelivered: () => host.groupQuestionDelivered(task.id),
+                  onQuestionUndeliverable: (id: string) => host.sendGroupInteraction(task.id, `user-input-request:${id}:0`,
+                    `「${work.title}」等待答复。请使用 App 的同事打开原任务查看。`),
+                  sendQuestionText: async (id: string, text: string) => host.sendGroupInteraction(task.id, id, text),
+                  sendAppApprovalNotice: (id: string) => host.sendGroupInteraction(task.id, `approval-request:${id}`,
+                    `「${work.title}」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。`)
+                } : {}),
               ...botImCardRoute(imBinding.binding, imEvent?.payload.event.eventId),
               senderId:
-                imBinding.binding.kind === "group" ? imEvent?.payload.route.senderId : undefined,
+                imBinding.binding.kind === "group"
+                  ? imEvent?.payload.route.senderId ?? replySource?.senderId ??
+                    (replySource?.desktopMessageId ? imBinding.principal : undefined)
+                  : undefined,
               isCurrent: () => {
-                if (signal.aborted || !isSpaceRouteCurrent()) return false
+                if (signal.aborted || !isSpaceRouteCurrent() || (replySource && !host.groupReplyAllowed(task))) return false
                 const current = host.imGateway.binding(imBinding.id)
                 if (
                   current?.binding.state !== "active" ||
@@ -1201,7 +1211,7 @@ export function createLocalBotRunPort(
             const names = packet.attachments.map(item => item.file.name)
             const question = {
               id: "publish", header: "发送确认",
-              question: `「${work.title}」的成果已准备好${names.length ? `（${names.join("、")}）` : ""}。${task.mockSource?.transport === "im" && !task.mockSource.personal ? "请发起人在原招乎群确认是否发送。" : "现在发回原会话吗？"}`,
+              question: `「${work.title}」的成果已准备好${names.length ? `（${names.join("、")}）` : ""}。${replySource?.transport === "im" && !replySource.personal ? "请发起人在原招乎群确认是否发送。" : "现在发回原会话吗？"}`,
               options: [{ label: "确认发送", description: "发送这次已准备好的结果。" },
                 { label: "暂不发送", description: "成果保留在原任务中。" }]
             }
@@ -1209,7 +1219,7 @@ export function createLocalBotRunPort(
             try {
               const response = await requestUserInput({ threadId: task.threadId, questions: [question],
                 kind: "bot_result_confirmation", allowDeferredRenderer: true, abortSignal: signal,
-                originalGroupSenderOnly: task.mockSource?.transport === "im" && !task.mockSource.personal && Boolean(task.mockSource.eventId) })
+                originalGroupSenderOnly: replySource?.transport === "im" && !replySource.personal && Boolean(replySource.eventId) })
               signal.throwIfAborted()
               const answer = response.answers[question.id]
               host.resolveResultConfirmation(task.id, !("autoResolved" in response) && !response.ignored &&
@@ -2073,7 +2083,7 @@ export function createLocalBotRunPort(
                     const forwardedFollowUp = task.origin.kind === "work" && task.origin.dispatch === "follow_up"
                     const assigned = forwardedFollowUp || (task.origin.kind === "work" && task.origin.dispatch === "create") ||
                       (task.origin.kind === "user" && work?.completionPolicy !== "auto_on_criteria" &&
-                        (task.requestId === `work-start-${work?.id}` || work?.resultReviewState))
+                        (task.requestId === `work-start-${work?.id}` || work?.resultReviewState || task.origin.groupReplySource))
                     if (assigned) armParentDelivery()
                     // A Hook rewrite does not carry a verified mapping to the original selection.
                     // Keep selected identities out of the user text, memory, and attachment receipt.
@@ -2195,6 +2205,8 @@ export function createLocalBotRunPort(
                   },
                   onWaitEnd: (event) => {
                     if (event.kind === "approval") approvalRequestIds.delete(event.id)
+                    if (work && !spaceWork && replySource?.transport === "im" && !replySource.personal)
+                      host.closeGroupInteraction(task.id, event.id)
                     waiting(false)
                   }
                 },

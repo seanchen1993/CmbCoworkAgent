@@ -45,7 +45,9 @@ export function needsPendingCommitToSteer(source: BotTask, incoming: BotTask): b
 function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
   const original = source.mockSource
   const next = incoming.mockSource
-  if (!original || !next) return original === next
+  if (!original || !next) return original === next &&
+    source.origin.appGroupBindingId === incoming.origin.appGroupBindingId &&
+    JSON.stringify(source.origin.groupReplySource) === JSON.stringify(incoming.origin.groupReplySource)
   if (original.transport === "im" && next.transport === "im" && isWorkUserRevision(incoming)) {
     return (
       original.bindingId === next.bindingId &&

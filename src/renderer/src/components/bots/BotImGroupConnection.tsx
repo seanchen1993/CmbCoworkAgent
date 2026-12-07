@@ -1,7 +1,7 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import { ArrowRight, RefreshCw } from "lucide-react"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
-import { usesBotMainThread, type BotImBinding, type BotImConversation } from "../../../../shared/bots/im-channel"
+import { usesBotMainThread, type BotImBinding, type BotImConversation, type BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 
 interface Props {
   group: BotImConversation
@@ -11,6 +11,7 @@ interface Props {
   busy: boolean
   refreshing: boolean
   waitingReceipt: boolean
+  saveMode?(mode: BotGroupPublicationMode): Promise<void>
   onRefresh(): void
   onSettings?: () => void
   onDisconnect(binding: BotImBinding): void
@@ -19,9 +20,21 @@ interface Props {
 
 export function BotImGroupConnection({
   group, bot, status, binding, busy, refreshing, waitingReceipt, onRefresh, onSettings,
-  onDisconnect, onReconnect
+  onDisconnect, onReconnect, saveMode
 }: Props) {
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState("")
+  const publicationId = useId()
+  const mode = group.publicationMode ?? "key_updates"
+  const changeMode = async (value: BotGroupPublicationMode) => {
+    if (!saveMode || saving || mode === value) return
+    setSaving(true)
+    setSaveError("")
+    try { await saveMode(value) }
+    catch { setSaveError("设置未保存，请重试。") }
+    finally { setSaving(false) }
+  }
   const revoked = group.state === "revoked" || binding?.state === "revoked"
   const online = !revoked && group.connected && status?.available && binding?.state === "active"
   const wrongAccount = status?.available && binding === null
@@ -49,6 +62,9 @@ export function BotImGroupConnection({
   const canReconnect = revoked && !mainInUse && botAvailable && status?.available && binding?.state === "revoked" && !waitingReceipt
   const canDisconnect = !revoked && status?.available && binding?.state === "active"
   const confirming = canDisconnect && confirmVersion === binding.version
+  const appChatMessages = group.contextMode === "connect_current"
+    ? `你在 App 里直接发给「${bot.name}」的消息`
+    : "你在本群的 App 对话里发的消息"
 
   return <section className="bot-im-group-connection" aria-label="本群连接状态">
     <div className="bot-im-group-connection-card">
@@ -67,7 +83,28 @@ export function BotImGroupConnection({
       </div>
     </div>
     <p>{message}</p>
-    {!revoked && group.contextMode === "connect_current" && <p>本群已接到「{bot.name}」的主对话。在 App 里给它发消息，本群也能收到。</p>}
+    {!revoked && !legacy && !group.spaceProjectId && saveMode && <fieldset className="bot-group-publication-options" disabled={saving || busy}>
+      <legend>App 里的哪些消息会发到本群？</legend>
+      {([
+        ["key_updates", "关键更新", "群里交办的事，Bot 只报重点，比如有了结果、需要大家确认，或预计完成时间变了。"],
+        ["sync_conversation", "同步工作交流", `除了关键更新，群里还能看到${appChatMessages}和 Bot 的回复。`],
+        ["manual", "手动汇报", "你来决定哪些进展发到群里。群里交办的事，需要确认时 Bot 会来问，有了结果也会告诉大家。"]
+      ] as const).map(([value, title, description]) => {
+        const descriptionId = `${publicationId}-${value}`
+        return <label key={value}>
+          <input type="radio" name={`group-publication-${group.id}`} aria-label={title}
+            aria-describedby={descriptionId} checked={mode === value} onChange={() => void changeMode(value)} />
+          <span><strong>{title}</strong><small id={descriptionId}>{description}</small></span>
+        </label>
+      })}
+      {saveError && <p role="alert">{saveError}</p>}
+    </fieldset>}
+    {!revoked && !group.spaceProjectId && group.contextMode === "connect_current" && <p>
+      {mode === "sync_conversation"
+        ? "开启同步前的聊天记录不会补发。"
+        : "你和 Bot 在 App 聊的原话不会自动发群。"}
+      有人在群里提问时，Bot 可能提到你们在 App 聊过的事。
+    </p>}
     {!revoked && legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
     {needsSettings && onSettings && <button type="button" className="bot-im-connect-button bot-im-connect-primary"
       onClick={onSettings}>{wrongAccount || status.connected ? "查看招乎设置" : "去连接招乎"} <ArrowRight size={14} aria-hidden="true" /></button>}

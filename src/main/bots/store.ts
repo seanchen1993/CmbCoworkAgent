@@ -4,7 +4,7 @@ import {
   formatBotWorkFollowupClockHint, type BotTaskReminder, type BotWorkFollowupInput
 } from "./task-wakeup"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
-import { usesBotMainThread } from "../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
@@ -960,9 +960,9 @@ export class BotStore {
     const tasks = this.rows(
       `SELECT * FROM bot_tasks WHERE state IN ('queued','running','waiting_user')
       AND work_id IS NULL AND json_extract(origin_json,'$.rootWorkId') IS NULL
-      AND json_extract(mock_source_json,'$.transport')='im'
-      AND json_extract(mock_source_json,'$.bindingId')=?`,
-      [id]
+      AND ((json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.bindingId')=?)
+        OR (bot_id=? AND json_extract(origin_json,'$.kind')='user' AND json_extract(origin_json,'$.appGroupBindingId')=?))`,
+      [id, botId, id]
     ).map((row) => this.task(row))
     const threads = this.rows(
       "SELECT thread_id FROM bot_im_context_conversations WHERE binding_id=? AND bot_id=?",
@@ -983,7 +983,11 @@ export class BotStore {
   revokeImChannel(botId: string, id: string, version: number) {
     this.transaction(() => {
       const current = this.im.get(botId, id)
-      if (!current.revoked) this.im.revoke(botId, id, version)
+      if (!current.revoked) {
+        if (current.kind === "group" && !this.contexts.intent(id)?.target.spaceConnect)
+          this.retainQueuedGroupResults(botId, id, version)
+        this.im.revoke(botId, id, version)
+      }
       if (current.kind === "group") {
         if (this.contexts.intent(id)?.target.spaceConnect) this.releaseSpaceMainGroup(id)
         else this.contexts.releaseDisconnectedMain(this.getBot(botId))
@@ -991,6 +995,33 @@ export class BotStore {
         this.revokeSpaceImPushes("binding_id=?", [id])
       }
     })
+  }
+
+  // Older clients queued even the local review and publication under the IM execution grant.
+  // Preserve just those result steps before revoking the group's outstanding execution rights.
+  private retainQueuedGroupResults(botId: string, bindingId: string, version: number) {
+    const queued = this.rows(`SELECT t.* FROM bot_tasks t JOIN bot_work_items w
+      ON w.id=json_extract(t.origin_json,'$.workId') AND w.bot_id=t.bot_id
+      AND w.parent_thread_id=t.thread_id AND w.thread_id=json_extract(t.origin_json,'$.workThreadId')
+      WHERE t.bot_id=? AND t.state='queued' AND t.work_id IS NULL AND w.space_id IS NULL
+      AND json_extract(t.origin_json,'$.kind')='work_result'
+      AND json_extract(t.origin_json,'$.review.phase') IN ('review','publish')
+      AND json_extract(t.mock_source_json,'$.transport')='im'
+      AND json_extract(t.mock_source_json,'$.bindingId')=?
+      AND json_extract(t.mock_source_json,'$.grantVersion')=?`, [botId, bindingId, version])
+    for (const row of queued) {
+      const task = this.task(row)
+      if (!task.mockSource || task.origin.kind !== "work_result") continue
+      const work = this.getWork(botId, task.origin.workId)
+      if (!this.matchesTaskWorkAudience(work, task)) continue
+      this.restoreNativeGroupWork(work, bindingId)
+      const scope = work.threadContext?.groupScopeId ?? bindingId
+      const context = this.contexts.forNewTask(botId, work.parentThreadId, task.threadId)
+      this.db.run(`UPDATE bot_tasks SET origin_json=?,mock_source_json=NULL,
+        thread_context_json=COALESCE(thread_context_json,?) WHERE id=?`,
+        [JSON.stringify({ ...task.origin, appGroupBindingId: scope, groupReplySource: task.mockSource }),
+          context ? JSON.stringify(context) : null, task.id])
+    }
   }
 
   /** Explicit binding revocation ends its execution authority, unlike a temporary permit/connection loss. */
@@ -1045,6 +1076,71 @@ export class BotStore {
     }
   }
 
+  /** Resolve the owner's local working entrance separately from an IM execution permit. */
+  private appGroup(botId: string, bindingId: string) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    if (bot.archived || bot.deleting || this.contexts.intent(bindingId)?.target.spaceConnect)
+      throw new BotError("CONFLICT", "请返回当前 Bot 的群会话。")
+    const ctx = this.contexts.forBinding(botId, bindingId)
+    if (ctx?.mode === "reuse_bot_thread" || (group.threadId === bot.threadId && ctx?.mode !== "connect_current"))
+      throw new BotError("CONFLICT", "请先解除这个旧版共享连接，再重新接入本群。")
+    if (!ctx?.groupScopeId) {
+      // Some pre-context groups only have their native, dedicated IM conversation.
+      this.restoreNativeGroupContext(botId, bindingId, group.threadId)
+    }
+    return group
+  }
+
+  private restoreNativeGroupContext(botId: string, bindingId: string, threadId: string) {
+    this.db.run(`INSERT OR IGNORE INTO bot_thread_contexts(thread_id,bot_id,mode,scope_id,group_key,group_label)
+      SELECT c.thread_id,b.bot_id,'independent',b.id,b.channel_key,b.label FROM bot_im_bindings b
+      JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
+      JOIN bots bot ON bot.id=b.bot_id WHERE b.id=? AND b.bot_id=? AND b.kind='group'
+      AND c.thread_id=? AND c.thread_id!=bot.thread_id`, [bindingId, botId, threadId])
+  }
+
+  private restoreNativeGroupWork(work: BotWorkItem, bindingId: string) {
+    if (work.threadContext || work.audienceKey !== `im:${bindingId}` || work.spaceId) return
+    this.restoreNativeGroupContext(work.botId, bindingId, work.parentThreadId)
+    const context = this.contexts.forNewTask(work.botId, work.parentThreadId, work.threadId)
+    if (context?.groupScopeId !== bindingId) throw new BotError("CONFLICT", "原任务的群会话已变化。")
+    work.threadContext = context
+    this.db.run("UPDATE bot_work_items SET thread_context_json=? WHERE id=? AND thread_context_json IS NULL",
+      [JSON.stringify(context), work.id])
+  }
+
+  setGroupPublicationMode(botId: string, bindingId: string, mode?: BotGroupPublicationMode) {
+    this.transaction(() => {
+      this.appGroup(botId, bindingId)
+      this.imGateway.setPublicationMode(botId, bindingId, mode)
+      if (mode) this.im.withdrawOptionalPosts(bindingId, mode)
+    })
+  }
+
+  private pendingGroupReply(work: BotWorkItem): BotMockSource | undefined {
+    const review = this.workResultReview(work.id)
+    const row = review && !["settled", "retired"].includes(review.phase)
+      ? this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?",
+          [review.executionTaskId, work.botId, work.id])[0]
+      : this.rows(`SELECT * FROM bot_tasks WHERE work_id=? AND bot_id=? AND state IN ('queued','running','waiting_user')
+          AND (mock_source_json IS NOT NULL OR json_type(origin_json,'$.groupReplySource')='object')
+          ORDER BY created_at DESC,rowid DESC LIMIT 1`, [work.id, work.botId])[0] ??
+        // An active assignment retains its commissioning request. An imported copy
+        // has its own workspace scope, but has no work-start request from any group.
+        this.rows("SELECT * FROM bot_tasks WHERE request_id=? AND bot_id=? AND work_id=? AND mock_source_json IS NOT NULL",
+          [`work-start-${work.id}`, work.botId, work.id])[0]
+    if (row) {
+      const request = this.task(row)
+      const proof = request.mockSource ?? request.origin.groupReplySource
+      if (proof?.transport === "im" && !proof.personal && this.matchesTaskWorkAudience(work, request)) return proof
+    }
+    // These two receipts identify an actual inbound request and survive task pruning.
+    // A copied work only has a desktopWorkId, which cannot by itself authorize a public report.
+    const original = work.source
+    return original?.transport === "im" && !original.personal && (original.eventId || original.desktopMessageId)
+      ? original : undefined
+  }
   /** Upgrade retained groups once, without replaying a message or granting execution. */
   private restoreImConversationActivities(): void {
     this.transaction(() => {
@@ -1783,7 +1879,7 @@ export class BotStore {
       const work = this.getBoardWorkIfAttached(input.workId)
       if (!work || work.deletionPending || work.deletionCommitted || work.boardEpoch !== input.expectedBoardEpoch ||
           work.boardStatus !== "blocked" || work.blockedInfo?.requestId !== input.requestId) return false
-      this.saveWorkUserInputResponse(response, "resumed")
+      this.saveWorkUserInputResponse(input, response, "resumed")
       this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress")
       return true
     })
@@ -1796,16 +1892,17 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务状态已变化，该问题已失效。")
       if (!validWorkUserInputResponse(input.request, response))
         throw new BotError("INVALID_INPUT", "请检查问题的答案后重新提交。")
-      this.saveWorkUserInputResponse(response, "answered_pending_resume")
+      this.saveWorkUserInputResponse(input, response, "answered_pending_resume")
       this.enqueueWorkUserInputResume(input, response)
     })
   }
 
-  private saveWorkUserInputResponse(response: UserInputResponse, state: "resumed" | "answered_pending_resume"): void {
+  private saveWorkUserInputResponse(input: WorkUserInput, response: UserInputResponse, state: "resumed" | "answered_pending_resume"): void {
     const now = this.now()
     this.db.run(`UPDATE bot_work_user_inputs SET state=?,response_json=?,resolved_at=?
       WHERE request_id=? AND state='pending'`, [state,
       JSON.stringify({ ...response, submittedAt: formatHookDateTime(now) }), now, response.requestId])
+    if (input.bindingId) this.im.closeGroupInteraction(input.taskId, input.requestId)
   }
 
   private enqueueWorkUserInputResume(input: WorkUserInput, response: UserInputResponse): void {
@@ -1821,6 +1918,22 @@ export class BotStore {
           work.blockedInfo?.requestId === input.requestId) ||
           (work.boardStatus === "in_progress" && work.boardEpoch === input.expectedBoardEpoch + 1)))
       throw new BotError("CONFLICT", "任务状态已变化，该问题已失效。")
+    let groupReply: Pick<BotTaskOrigin, "appGroupBindingId" | "groupReplySource"> | undefined
+    if (input.bindingId && !work.spaceId && this.imGateway.binding(input.bindingId)?.binding.kind === "group") {
+      const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
+        [input.taskId, work.botId, work.id, work.threadId])[0]
+      const original = row && this.task(row)
+      const proof = original?.mockSource ?? original?.origin.groupReplySource
+      this.restoreNativeGroupWork(work, input.bindingId)
+      const context = this.contexts.forBinding(work.botId, input.bindingId)
+      if (!original || proof?.bindingId !== input.bindingId || !context?.connected ||
+          context.groupScopeId !== work.threadContext?.groupScopeId || !this.im.groupReplyAllowed(original)) {
+        this.revokeWorkUserInputs(work.id, input.requestId)
+        this.noteWorkActivity(work.id, "原群连接已变化，请在 App 的原任务中继续处理。", true, undefined)
+        return
+      }
+      groupReply = { appGroupBindingId: context.groupScopeId, groupReplySource: proof }
+    }
     if (work.boardStatus === "blocked")
       this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", {
         bumpEpoch: true, clearDispatchStop: true
@@ -1830,7 +1943,7 @@ export class BotStore {
       UNION ALL SELECT 1 FROM bot_exchange_archive WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1 LIMIT 1`,
       [input.taskId, input.taskId]).length > 0
     this.enqueue({ botId: work.botId, workId: work.id, requestId, message: "用户已回答重启前的任务提问。" },
-      { kind: "work", sourceTaskId: input.taskId,
+      { kind: "work", sourceTaskId: input.taskId, ...groupReply,
         ...(groupRequest ? { projectGroupRequest: true } : {}),
         resumedUserInput: { requestId: input.requestId, payload: input.request, response: saved } })
     this.finishWorkUserInputResume(input.requestId)
@@ -3159,6 +3272,72 @@ export class BotStore {
         (packet.responseMessageId ?? packet.id) !== work.resultPublicationId) return undefined
     return packet
   }
+  private shareableResult(botId: string, workId: string, messageId: string) {
+    const work = this.getWork(botId, workId)
+    if (work.spaceId || work.deletionPending || work.deletionCommitted || !isLocalBotWork(work) ||
+        (work.conversation && work.conversation.state !== "bound"))
+      throw new BotError("CONFLICT", "任务会话已变化，请重新选择结果。")
+    const savedId = messageId.startsWith("work-result-publication-") ? messageId
+      : this.workCommandReceipt<string>(`group-report:${work.id}:${messageId}`, work.id)
+    const packet = savedId && this.workCommandReceipt<boolean>(`published:${savedId}`, savedId)
+      ? this.workCommandReceipt<BotWorkResultPublication>(`prepared-publication:${savedId}`, savedId) ??
+        this.workCommandReceipt<BotWorkResultPublication>(`publication:${savedId}`, savedId)
+      : this.acknowledgedWorkPacket(work)
+    if (!packet || packet.workId !== work.id || packet.botId !== botId || packet.workThreadId !== work.threadId ||
+        packet.incarnation !== this.workResultReview(work.id)?.incarnation || (packet.responseMessageId !== messageId && packet.id !== messageId))
+      throw new BotError("CONFLICT", "请选择原任务中已经确认的结果。")
+    let audience = packet.groupAudience
+    if (!audience) {
+      // Older saved results can outlive both the execution and a connect_current binding.
+      const receipt = this.rows(`SELECT audience_key FROM bot_exchange_records WHERE id=? AND bot_id=? AND work_id=? AND thread_id=? LIMIT 1`,
+        [packet.executionTaskId, botId, work.id, work.threadId])[0]
+      const original = String(receipt?.audience_key ?? "")
+      const scopeId = original.startsWith("im:") ? original.slice(3) :
+        work.threadContext?.groupScopeId ?? (work.source?.personal ? undefined : work.source?.bindingId)
+      if (scopeId) audience = { scopeId }
+    }
+    return { work, packet, audience }
+  }
+  shareDetails(botId: string, workId: string, messageId: string) {
+    const { packet, audience } = this.shareableResult(botId, workId, messageId)
+    return { summary: this.groupReportText(packet), files: packet.attachments.map(item => item.file.name), groupScopeId: audience?.scopeId }
+  }
+  shareWorkResult(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number): BotGroupDeliveryState {
+    return this.transaction(() => {
+      const { work, packet, audience } = this.shareableResult(botId, workId, messageId)
+      const group = this.appGroup(botId, bindingId)
+      if (expectedVersion !== undefined && expectedVersion !== group.scope.grantVersion)
+        throw new BotError("CONFLICT", "群连接已变化，请重新选择要发送的群。")
+      const groupScope = this.contexts.forBinding(botId, bindingId)?.groupScopeId ?? bindingId
+      const scope = audience?.scopeId
+      if ((scope && scope !== groupScope) || (!scope && work.audienceKey !== "desktop"))
+        throw new BotError("CONFLICT", "这份结果无法从当前对话发到所选群。")
+      if (audience?.reply && (audience.reply.bindingId !== bindingId || audience.reply.grantVersion !== group.scope.grantVersion))
+        throw new BotError("CONFLICT", "原群的绑定已变化，结果已保存在 App。")
+      if (attachmentIndexes !== undefined && (!Array.isArray(attachmentIndexes) || attachmentIndexes.length > packet.attachments.length ||
+          attachmentIndexes.some(i => !Number.isInteger(i) || i < 0 || i >= packet.attachments.length)))
+        throw new BotError("INVALID_INPUT", "请从这份结果里选择附件。")
+      const selected = new Set(attachmentIndexes)
+      const attachments = attachmentIndexes === undefined ? packet.attachments : packet.attachments.filter((_, i) => selected.has(i))
+      for (const item of attachments) {
+        if (!item.owner) continue
+        const sibling = this.getWork(botId, item.owner.workId)
+        if (sibling.threadId !== item.owner.threadId || sibling.parentThreadId !== work.parentThreadId ||
+            sibling.audienceKey !== work.audienceKey || sibling.deletionPending || sibling.deletionCommitted ||
+            verifiedWorkResultThread(sibling).incarnation !== item.owner.incarnation)
+          throw new BotError("CONFLICT", "关联成果的原会话已变化，请重新选择要发送的附件。")
+      }
+      return this.im.publishGroupPacket({ ...packet, attachments }, group.scope, this.groupReportText(packet), undefined, scope ? work.id : null)
+    })
+  }
+
+  private groupReportText(packet: BotWorkResultPublication) {
+    const summary = packet.responseMessageId ? normalWorkResultSummary(packet.summary, packet.workId, packet) : packet.summary
+    return packet.moreAttachments
+      ? `${summary}\n\n${workResultMoreAttachmentsLabel(packet.moreAttachments.count)}。请在 App 中打开原任务。`
+      : summary
+  }
+
   publishedWorkDelivery(work: BotWorkSummary) {
     const packet = this.acknowledgedWorkPacket(work)
     if (!packet) return undefined
@@ -4414,6 +4593,12 @@ export class BotStore {
 
   hasWorkUserRequest(taskId: string): boolean {
     const task = this.getTask(taskId)
+    if (!task.mockSource && task.origin.appGroupBindingId && task.workId) {
+      const work = this.getWork(task.botId, task.workId)
+      return task.state === "running" && (task.origin.kind === "user" || task.origin.kind === "work") &&
+        work.threadId === task.threadId && !work.spaceId && this.matchesTaskWorkAudience(work, task) &&
+        work.threadContext?.groupScopeId === task.origin.appGroupBindingId
+    }
     if (!task.mockSource) return this.hasDirectUserRequest(taskId)
     this.external(task.mockSource).execution(task)
     return (
@@ -4429,6 +4614,20 @@ export class BotStore {
       ? this.spaceImGroup(source.bindingId, task.botId) : null
     return matchesBotWorkAudience(work, spaceGrant && spaceGrant.spaceId === task.spaceId ? undefined : source,
       task.threadContext, task.spaceId)
+  }
+
+  // Disk-local settlement may finish a previously authorized request after connect_current
+  // releases the work to the desktop. Execution, repair and new requests use the live audience.
+  private matchesWorkResultAudience(work: BotWorkItem, task: BotTask): boolean {
+    if (this.matchesTaskWorkAudience(work, task)) return true
+    const source = task.mockSource ?? task.origin.groupReplySource
+    if (work.spaceId || task.spaceId || work.botId !== task.botId || source?.transport !== "im" || source.personal)
+      return false
+    try {
+      this.im.validateSource(source, work.botId, false)
+      const binding = this.im.get(work.botId, source.bindingId)
+      return binding.revoked || binding.grantVersion !== source.grantVersion
+    } catch { return false }
   }
 
   private taskWorkAudience(task: BotTask): string {
@@ -5730,7 +5929,30 @@ export class BotStore {
       // is only a reply destination for requests actually admitted from that group.
       if (targetWork?.userControl && origin.kind === "user" && !mockSource && !input.skillDraftFromMain)
         origin = { ...origin, controlMode: "takeover" }
-      if (!mockSource && targetWork?.source && !usesBotMainThread(targetWork.threadContext?.mode)) {
+      if (!mockSource && targetWork && !targetWork.spaceId && origin.kind === "user" &&
+          (targetWork.threadContext?.groupScopeId || (targetWork.source?.transport === "im" && !targetWork.source.personal))) {
+        const bindingId = targetWork.threadContext?.groupScopeId ?? targetWork.source!.bindingId
+        this.restoreNativeGroupWork(targetWork, bindingId)
+        const current = this.contexts.get(input.botId, targetWork.parentThreadId)
+        if (current?.groupScopeId !== bindingId || !current.connected || current.mode === "reuse_bot_thread")
+          throw new BotError("CONFLICT", "原群已断开，请先在本群招乎连接中恢复接入。")
+        origin = { ...origin, appGroupBindingId: bindingId, groupReplySource: this.pendingGroupReply(targetWork) }
+      }
+      if (!mockSource && !origin.appGroupBindingId && "sourceTaskId" in origin && origin.sourceTaskId) {
+        const parent = this.getTask(origin.sourceTaskId)
+        if (parent.origin.appGroupBindingId && parent.botId === input.botId) {
+          const scope = parent.threadContext?.groupScopeId ?? parent.origin.appGroupBindingId
+          const continuing = targetWork && origin.kind === "work" && origin.dispatch === "follow_up" &&
+            targetWork.threadContext?.groupScopeId === scope
+          const repairing = origin.kind === "work" && origin.dispatch === "repair" &&
+            parent.origin.kind === "work_result" && parent.origin.workId === targetWork?.id
+          origin = { ...origin, appGroupBindingId: scope,
+            groupReplySource: continuing ? this.pendingGroupReply(targetWork) : parent.workId || repairing ? parent.origin.groupReplySource : undefined }
+        }
+      }
+      const localGroupThread = !mockSource && !targetWork && origin.kind === "user" && origin.appGroupBindingId
+        ? this.appGroup(input.botId, origin.appGroupBindingId).threadId : undefined
+      if (!mockSource && !origin.appGroupBindingId && targetWork?.source && !usesBotMainThread(targetWork.threadContext?.mode)) {
         // Legacy work items reuse the original delivery grant even for a fresh desktop input.
         if (origin.kind === "user" && targetWork.source.transport === "im")
           origin = { ...origin, traceChannel: "app_private" }
@@ -5793,7 +6015,7 @@ export class BotStore {
           throw new BotError("CONFLICT", "模拟渠道受众不一致")
       } else if (
         origin.kind === "mock" ||
-        (targetWork?.source && !targetWork.threadContext?.groupScopeId)
+        (targetWork?.source && !targetWork.threadContext?.groupScopeId && !origin.appGroupBindingId)
       )
         throw new BotError("CONFLICT", "模拟来源证明缺失")
       const prior = this.rows("SELECT * FROM bot_tasks WHERE request_id=?", [input.requestId])[0]
@@ -5804,9 +6026,10 @@ export class BotStore {
         if (
           prior.bot_id !== input.botId ||
           (origin.kind === "user" && !targetWork && !mockSource &&
-            prior.thread_id !== (projectThreadId ?? this.getBot(input.botId).threadId)) ||
+            prior.thread_id !== (localGroupThread ?? projectThreadId ?? this.getBot(input.botId).threadId)) ||
           JSON.stringify(this.task(prior).mockSource) !== JSON.stringify(mockSource) ||
           prior.message !== input.message ||
+          previousOrigin.appGroupBindingId !== origin.appGroupBindingId ||
           previousReply !== input.replyToId ||
           canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill) !==
             canonicalBotMessageInput(
@@ -5951,7 +6174,7 @@ export class BotStore {
             (mockSource ? this.external(mockSource).thread(mockSource) : undefined) ??
             (botTaskGroupId({ origin })
               ? `group-${botTaskGroupId({ origin })}-${bot.id}`
-              : projectThreadId ?? (boardWork?.spaceId ? boardWork.parentThreadId : bot.threadId)),
+              : localGroupThread ?? projectThreadId ?? (boardWork?.spaceId || (origin.kind === "work_result" && boardWork?.threadContext?.groupScopeId) ? boardWork!.parentThreadId : bot.threadId)),
           work?.id ?? null,
           mockSource ? JSON.stringify(mockSource) : null,
           boardWork?.boardEpoch ?? null,
@@ -5964,7 +6187,7 @@ export class BotStore {
       const context = work
         ? work.threadContext
         : this.contexts.forNewTask(bot.id, String(createdThread.thread_id), String(createdThread.thread_id))
-      if (!work && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock") &&
+      if (!work && !localGroupThread && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock") &&
           (mockSource?.transport !== "im" || mockSource.personal ||
             this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
         throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
@@ -6030,6 +6253,8 @@ export class BotStore {
         this.noteActivity("project", project.mainThreadId, input.message, origin.kind === "mock")
       } else if (mockSource?.transport === "im" && !mockSource.personal)
         this.noteActivity("im", mockSource.bindingId, input.message, true)
+      else if (origin.kind === "user" && origin.appGroupBindingId && createdThread.thread_id !== bot.threadId)
+        this.noteActivity("im", origin.appGroupBindingId, input.message, false)
       else if (
         !botTaskGroupId({ origin }) &&
         !projectThreadId &&
@@ -8591,7 +8816,12 @@ export class BotStore {
       const origin = priorTask.origin
       const delivery = origin.kind === "work" && origin.dispatch !== "repair" ? origin.delivery
         : origin.kind === "schedule" && origin.explicitSkill ? origin.delivery : undefined
-      const held = Boolean(priorTask.workId && (delivery?.confirmBeforeSending || delivery?.review || (origin.kind === "work" && origin.dispatch === "repair")))
+      const localWorkDelivery = priorTask.workId && origin.groupReplySource && origin.kind === "user"
+        ? this.workResultReview(priorTask.workId)?.delivery : undefined
+      const held = Boolean(priorTask.workId && (delivery?.confirmBeforeSending || delivery?.review ||
+        localWorkDelivery?.confirmBeforeSending || localWorkDelivery?.review ||
+        (origin.kind === "work" && origin.dispatch === "repair") ||
+        (origin.kind === "user" && origin.controlMode === "takeover" && origin.appGroupBindingId)))
       const publicFiles = !priorTask.workId ? files
         : !held && state === "completed" && !inputRejected && !priorTask.injectedInto &&
           files?.length && delivery?.requiredFiles?.length &&
@@ -8645,11 +8875,14 @@ export class BotStore {
           isRetryableApiError(cause) ? "可以稍后重试，详情请在 App 查看。" : undefined
         )
       }
-      const quietDelivery = silentCompletion || (state === "completed" && silentFinal && !publicFiles?.length)
-      if (task.mockSource && !reviewExecution && !alreadySettled && !quietDelivery) {
+      const emptyAppReply = !task.workId && !task.mockSource && task.origin.kind === "user" &&
+        task.origin.groupReplySource && !visibleResult?.trim()
+      const quietDelivery = silentCompletion || (state === "completed" && (silentFinal || emptyAppReply) && !publicFiles?.length)
+      const replySource = task.mockSource ?? task.origin.groupReplySource
+      if (replySource && !reviewExecution && !alreadySettled && !quietDelivery) {
         if (!held || ["failed", "interrupted", "outcome_unknown"].includes(state)) {
           const reply = held ? `任务${botTaskStateLabel(state)}，请在原任务查看详情。` : imReplyText
-          this.external(task.mockSource).settle(task, state, reply, held ? undefined : publicFiles, dispatchAcknowledged)
+          this.external(replySource).settle(task, state, reply, held ? undefined : publicFiles, dispatchAcknowledged)
         }
       }
       const silentDiscussion =
@@ -8731,6 +8964,9 @@ export class BotStore {
             visibleResult || error || botTaskStateLabel(state),
             true
           )
+      } else if (task.origin.appGroupBindingId && task.threadId !== this.getBot(task.botId).threadId) {
+        if (!alreadySettled && !silentCompletion)
+          this.noteActivity("im", task.origin.appGroupBindingId, visibleResult || error || botTaskStateLabel(state), true)
       } else if (!groupId && !alreadySettled && !silentCompletion && !task.threadId.startsWith("bot-space-"))
         this.noteActivity(
           "bot",
@@ -8943,7 +9179,9 @@ export class BotStore {
         this.workDeletionRecord(botId, workId) ||
         (work.conversation && work.conversation.state !== "bound")) return undefined
     if (work.source) {
-      try { this.im.validateSource(work.source, botId) } catch { return undefined }
+      // Result review belongs to this retained work. Every external operation still checks the live grant.
+      try { this.im.validateSource(work.source, botId, work.source.transport !== "im" || !!work.source.personal || !!work.spaceId) }
+      catch { return undefined }
     }
     return work
   }
@@ -9027,7 +9265,7 @@ export class BotStore {
       } else if (task.origin.kind === "schedule") {
         if (!unified || !task.origin.explicitSkill || !task.origin.delivery) return false
       } else if (task.origin.kind !== "user" ||
-          (!continuing && !explicitDesktopExecution && task.requestId !== `work-start-${work.id}`)) return false
+          (!continuing && !explicitDesktopExecution && !task.origin.groupReplySource && task.requestId !== `work-start-${work.id}`)) return false
       const instruction = this.preparedReviewInput(authorityTaskId, unified, true)?.trim()
       if (!instruction) return false
       const delivery = unified ? admittedWorkDelivery(instruction, {
@@ -9444,7 +9682,7 @@ export class BotStore {
       : this.reviewTarget(task.botId, task.origin.workId, true)
     if (!work || !review || review.phase !== "checking" || review.reviewTaskId !== task.id ||
         review.requestTaskId !== task.origin.review.requestTaskId || review.executionTaskId !== task.origin.executionTaskId ||
-        !this.matchesTaskWorkAudience(work, task) || work.threadId !== task.origin.workThreadId || work.parentThreadId !== task.threadId || !review.outcome) return undefined
+        !this.matchesWorkResultAudience(work, task) || work.threadId !== task.origin.workThreadId || work.parentThreadId !== task.threadId || !review.outcome) return undefined
     return { task, work, review, outcome: review.outcome }
   }
 
@@ -9697,6 +9935,7 @@ export class BotStore {
   canDispatchWorkResultRepair(taskId: string, incarnation?: string): boolean {
     const task = this.getTask(taskId)
     if (task.origin.kind !== "work" || task.origin.dispatch !== "repair" || !task.workId) return false
+    if (task.origin.groupReplySource && !this.im.groupReplyAllowed(task)) return false
     const work = this.reviewTarget(task.botId, task.workId)
     const review = work && this.workResultReview(work.id)
     return Boolean(work && review && !review.deliveryOnly && review.phase === "executing" && review.repairTaskId === task.id &&
@@ -9758,7 +9997,15 @@ export class BotStore {
     interimCallId?: string
   ): BotWorkResultPublication {
     const finalMessageId = this.workReviewResultMessageId(work.threadId, review)
+    const execution = !work.spaceId && this.rows(`SELECT json_extract(thread_context_json,'$.groupScopeId') AS scope,
+      COALESCE(mock_source_json,json_extract(origin_json,'$.groupReplySource')) AS proof
+      FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?`, [review.executionTaskId, work.botId, work.id])[0]
+    const destination: BotMockSource | undefined = execution && execution.proof ? JSON.parse(String(execution.proof)) : undefined
+    const reply = destination?.transport === "im" && !destination.personal ? destination : undefined
+    const scopeId = (execution && execution.scope ? String(execution.scope) : work.threadContext?.groupScopeId) ?? reply?.bindingId
     const publication: BotWorkResultPublication & { alternative?: BotWorkResultPublicationChoice } = {
+      ...(!work.spaceId && scopeId ? { groupAudience: { scopeId,
+        ...(reply ? { reply: { bindingId: reply.bindingId, grantVersion: reply.grantVersion } } : {}) } } : {}),
       id: `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-${interimCallId ? "draft-" +
         createHash("sha256").update(interimCallId).digest("hex") : result.kind === "interrupted" ? "interrupted" : "final"}`,
       botId: work.botId, workId: work.id, workThreadId: work.threadId, incarnation: review.incarnation,
@@ -10037,6 +10284,12 @@ export class BotStore {
           return { state: "publish", publication }
         }
         if (decision.kind === "repair") {
+          if (task.origin.groupReplySource && !this.im.groupReplyAllowed(task)) {
+            const publication = this.queueUnverifiedWorkReviewPublication(work, review, "blocked",
+              "原群连接已变化，已将现有成果保存在原任务。")
+            this.saveWorkResultReview(work.id, { ...review, phase: "settled" })
+            return { state: "publish", publication }
+          }
           if (review.deliveryOnly || context.settlingForServices) {
             if (reportRejectionInCurrentTurn) throw new BotError("CONFLICT", "等待用户接管，不能自动执行补修；请汇报已有成果和未解决的问题。")
             const publication = this.queueUnverifiedWorkReviewPublication(work, review, "blocked",
@@ -10161,7 +10414,7 @@ export class BotStore {
     if (task.origin.kind !== "work_result" || task.origin.review?.phase !== "publish" || task.state !== "running")
       return undefined
     const work = this.workForThread(task.botId, task.origin.workThreadId)
-    if (!work || work.id !== task.origin.workId || !this.matchesTaskWorkAudience(work, task) || work.dispatchStopped ||
+    if (!work || work.id !== task.origin.workId || !this.matchesWorkResultAudience(work, task) || work.dispatchStopped ||
         work.boardStatus === "cancelled" || (task.claimedBoardEpoch != null && work.boardEpoch !== task.claimedBoardEpoch) ||
         this.workDeletionRecord(task.botId, work.id) || work.parentThreadId !== task.threadId ||
         (work.conversation && work.conversation.state !== "bound")) return undefined
@@ -10276,6 +10529,15 @@ export class BotStore {
     if (changedOutbox || this.db.getRowsModified()) this.changed()
   }
 
+  private workResultFileExecution(work: BotWorkItem, item: BotWorkResultAttachment) {
+    const execution = this.getTask(item.sourceTaskId)
+    if (execution.botId !== work.botId || execution.workId !== (item.owner?.workId ?? work.id) ||
+        execution.threadId !== (item.owner?.threadId ?? work.threadId) ||
+        !matchesBotWorkAudience(work, execution.mockSource, execution.threadContext, execution.spaceId))
+      throw new BotError("CONFLICT", "成果附件与原群不一致。")
+    return execution
+  }
+
   acknowledgeWorkResultPublication(taskId: string): boolean {
     return this.transaction(() => {
       const publication = this.getWorkResultPublication(taskId)
@@ -10307,21 +10569,25 @@ export class BotStore {
         const mirroredText = publication.moreAttachments
           ? `${summary}\n\n${workResultMoreAttachmentsLabel(publication.moreAttachments.count)}。请在 CmbCowork 中打开原任务。`
           : summary
-        if (task.mockSource) {
+        const destination = task.mockSource ?? task.origin.groupReplySource
+        let activityText = summary
+        this.workCommand(`group-report:${publication.workId}:${publication.responseMessageId ?? publication.id}`, publication.workId, () => publication.id)
+        if (destination?.transport === "im" && !destination.personal && !task.spaceId) {
+          const proof = this.im.validateSource(destination, task.botId, false)
+          if (!this.im.withdrawn(proof)) {
+            if (publication.attachments.length && this.im.groupReplyAllowed(task)) {
+              const work = this.getWork(task.botId, publication.workId)
+              for (const item of publication.attachments) this.workResultFileExecution(work, item)
+            }
+            const state = this.im.publishGroupPacket(publication, proof, this.groupReportText(publication), proof.messageId)
+            if (state === "blocked") activityText = "原群已解除接入或更换了 Bot，结果保存在 App。"
+            else this.noteActivity("im", proof.bindingId, summary, true)
+          }
+        } else if (task.mockSource) {
           this.im.validateSource(task.mockSource, task.botId)
           this.im.settle(task, "completed", mirroredText)
           for (const item of publication.attachments) {
-            const execution = this.getTask(item.sourceTaskId)
-            if (
-              execution.workId !== (item.owner?.workId ?? publication.workId) || execution.threadId !== (item.owner?.threadId ?? publication.workThreadId) ||
-              !matchesBotWorkAudience(
-                this.getWork(task.botId, publication.workId),
-                execution.mockSource,
-                execution.threadContext,
-                execution.spaceId
-              )
-            )
-              throw new BotError("CONFLICT", "成果附件与原群不一致。")
+            const execution = this.workResultFileExecution(this.getWork(task.botId, publication.workId), item)
             this.im.publishFiles(execution, item.callId, [item.file], item.fileIndex)
           }
           if (!task.mockSource.personal) this.noteActivity("im", task.mockSource.bindingId, summary, true)
@@ -10330,9 +10596,9 @@ export class BotStore {
             threadId: publication.workThreadId,
             callIds: publication.attachments.map(attachment => attachment.callId), previousFiles
           })
-        if ((!task.mockSource || task.mockSource.personal) && !task.spaceId)
+        if ((!destination || destination.personal) && !task.spaceId && !task.origin.appGroupBindingId)
           this.noteActivity("bot", task.botId, summary, true)
-        this.noteWorkActivity(publication.workId, summary, true, task.mockSource)
+        this.noteWorkActivity(publication.workId, activityText, true, destination)
         const work = this.getBoardWorkIfAttached(publication.workId)
         if (work && task.claimedBoardEpoch === work.boardEpoch && task.boundBoardStatus === "in_progress" &&
             work.boardStatus === "in_progress" && publication.id.endsWith("-final")) {
@@ -10869,18 +11135,34 @@ export class BotStore {
       }
     }
     const execution = binding ? this.getTask(origin.executionTaskId) : undefined
-    const source = execution?.mockSource
+    let source = execution?.mockSource
+    if (execution?.origin.appGroupBindingId) origin = { ...origin, appGroupBindingId: execution.origin.appGroupBindingId,
+      groupReplySource: execution.origin.groupReplySource }
     if (binding) {
       const owner = this.getWork(String(row.target_bot_id), origin.workId)
       if (execution?.botId !== owner.botId || execution.workId !== owner.id || execution.threadId !== owner.threadId ||
-          !this.matchesTaskWorkAudience(owner, execution)) {
+          !this.matchesWorkResultAudience(owner, execution)) {
         this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
         return
       }
       if (source) {
-        try { this.im.validateSource(source, owner.botId) } catch {
-          this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
-          return
+        const groupReport = source.transport === "im" && !source.personal && !owner.spaceId
+        if (groupReport && (binding.phase !== "confirm" || !this.im.groupReplyAllowed(execution))) {
+          // Reviewing the original work and recording its result are local operations.
+          this.im.validateSource(source, owner.botId, false)
+          if (binding.phase === "confirm") {
+            this.noteWorkActivity(owner.id, "原群无法接收发送确认，成果已保存在 App。", true, source)
+            this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
+            return
+          }
+          this.restoreNativeGroupWork(owner, source.bindingId)
+          origin = { ...origin, appGroupBindingId: execution.threadContext?.groupScopeId ?? source.bindingId, groupReplySource: source }
+          source = undefined
+        } else {
+          try { this.im.validateSource(source, owner.botId) } catch {
+            this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
+            return
+          }
         }
       }
     }
@@ -12436,6 +12718,17 @@ export class BotStore {
     })
   }
 
+  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync") {
+    if (typeof text !== "string" || !text.trim() || text.length > 30000)
+      throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
+    return this.transaction(() => {
+      this.appGroup(botId, bindingId)
+      if (intent === "app")
+        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: text.trim() }, { kind: "user", appGroupBindingId: bindingId })
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true)
+      return this.getTask(receipt.targetTaskId)
+    })
+  }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string) {
     if (typeof text !== "string" || !text.trim() || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
@@ -12448,7 +12741,7 @@ export class BotStore {
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean) {
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false) {
     const fingerprint = createHash("sha256")
       .update(JSON.stringify([groupId, text]))
       .digest("hex")
@@ -12469,6 +12762,8 @@ export class BotStore {
         state: "queued"
       }
     }
+    if (sync && this.imGateway.publicationMode(groupId) !== "sync_conversation")
+      throw new BotError("CONFLICT", "群消息设置已变化，请确认输入框的发送位置。")
     const route = this.imGateway.binding(groupId)
     if (this.contexts.intent(groupId)?.target.spaceConnect && (!direct || !this.spaceImGroup(groupId, sender.id)))
       throw new BotError("CONFLICT", "请在该项目的主对话发往项目专属招乎群。")
@@ -12482,7 +12777,7 @@ export class BotStore {
       sender.hostId !== target.hostId
     )
       throw new BotError("CONFLICT", "群服务 Bot 已不可用")
-    if (!this.im.get(target.id, groupId).online)
+    if (!sync && !this.im.get(target.id, groupId).online)
       throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
     const group = this.desktopWorkGroup(target.id, groupId)
     if (direct && group.threadId === target.threadId && target.threadContext?.mode !== "connect_current")
@@ -12499,8 +12794,9 @@ export class BotStore {
     const message = direct ? text.trim() : `来自「${sender.name}」的交办：\n${text.trim()}`
     const task = this.enqueue(
       { botId: target.id, requestId: `im-handoff-${id}`, message },
-      { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
-      source
+      sync ? { kind: "user", appGroupBindingId: groupId, groupReplySource: source }
+        : { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
+      sync ? undefined : source
     )
     const receipt = {
       groupId,
@@ -12516,7 +12812,7 @@ export class BotStore {
       JSON.stringify(receipt),
       id
     ])
-    this.im.publishDesktopMessage(task, message, direct ? "app_message" : "handoff")
+    this.im.publishDesktopMessage(task, message, sync ? "app_sync" : direct ? "app_message" : "handoff")
     return receipt
   }
 

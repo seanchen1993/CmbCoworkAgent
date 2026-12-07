@@ -1,4 +1,5 @@
-import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody } from "../../shared/bots/im-channel"
+import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
+import type { BotWorkResultPublication } from "./work-result-settlement"
 import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
 import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } from "../../shared/bots/file-delivery"
 import { createHash, randomUUID } from "node:crypto"
@@ -114,6 +115,10 @@ export class BotMockChannelStore {
       this.run(
         "CREATE INDEX IF NOT EXISTS bot_mock_outbox_legacy_files ON bot_mock_outbox(created_at,id) WHERE files_json IS NOT NULL AND file_delivery_id IS NULL"
       )
+      if (this.transport === "im" && !columns.some(row => row.name === "publication_parent"))
+        this.run("ALTER TABLE bot_im_outbox ADD COLUMN publication_parent TEXT")
+      if (this.transport === "im")
+        this.run("CREATE INDEX IF NOT EXISTS bot_im_optional_parent ON bot_im_outbox(publication_parent) WHERE publication_parent IS NOT NULL")
       if (this.transport === "im") {
         if (!columns.some(column => column.name === "queue_seq")) {
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN queue_seq INTEGER")
@@ -163,6 +168,12 @@ export class BotMockChannelStore {
     this.run(sql, args)
     if (this.transport !== "im" || !this.db.getRowsModified()) return
     if (!keepPosition) {
+      this.run(`UPDATE bot_im_outbox AS o SET publication_parent=(SELECT COALESCE(json_extract(t.mock_source_json,'$.desktopMessageId'),
+          json_extract(t.origin_json,'$.groupReplySource.desktopMessageId')) FROM bot_tasks t WHERE t.id=o.source_task_id)
+        WHERE rowid=last_insert_rowid()`)
+      this.run(`UPDATE bot_im_outbox SET state='blocked',reason_code='app_sync_disabled'
+        WHERE rowid=last_insert_rowid() AND publication_parent IS NOT NULL AND EXISTS
+        (SELECT 1 FROM bot_im_outbox post WHERE post.id=bot_im_outbox.publication_parent AND post.reason_code='app_sync_disabled')`)
       this.run("UPDATE bot_im_outbox SET queue_seq=MAX(queue_seq,?) WHERE rowid=last_insert_rowid()", [nextImDeliveryOrder()])
     }
     for (const notify of this.outboxListeners) notify()
@@ -772,11 +783,12 @@ export class BotMockChannelStore {
       return receipt
     })
   }
-  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "handoff"): void {
-    const source = task.mockSource
+  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync" | "handoff"): void {
+    const source = kind === "app_sync" ? task.origin.groupReplySource : task.mockSource
     if (this.transport !== "im" || !source?.desktopMessageId)
       throw new BotError("CONFLICT", "群交办来源缺失")
-    this.execution(task)
+    if (kind === "app_sync") this.validateSource(source, task.botId)
+    else this.execution(task)
     this.enqueue(
       "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
       [
@@ -787,7 +799,7 @@ export class BotMockChannelStore {
         source.conversationId,
         `app-${task.id}`,
         task.id,
-        kind === "app_message" ? APP_GROUP_MESSAGE_PREFIX + text : text,
+        kind === "handoff" ? text : APP_GROUP_MESSAGE_PREFIX + text,
         "pending",
         this.now(),
         kind
@@ -796,6 +808,31 @@ export class BotMockChannelStore {
     this.changed()
   }
 
+  withdrawOptionalPosts(bindingId: string, mode: BotGroupPublicationMode): void {
+    if (mode !== "sync_conversation") {
+      this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='app_sync_disabled'
+        WHERE binding_id=? AND delivery_kind='app_sync' AND state='pending' AND attempts=0`, [bindingId])
+      // A queued reply can already exist when its original App post is withdrawn.
+      this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='app_sync_disabled' WHERE binding_id=?
+        AND state='pending' AND attempts=0 AND publication_parent IN
+        (SELECT id FROM bot_mock_outbox WHERE binding_id=? AND delivery_kind='app_sync'
+        AND reason_code='app_sync_disabled')`, [bindingId, bindingId])
+    }
+    if (mode === "manual") this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='optional_withdrawn'
+      WHERE binding_id=? AND delivery_kind LIKE 'group_update:%' AND state='pending' AND attempts=0`, [bindingId])
+  }
+  withdrawn(source: BotMockSource | undefined): boolean {
+    return Boolean(source?.desktopMessageId && this.rows("SELECT 1 FROM bot_mock_outbox WHERE id=? AND reason_code='app_sync_disabled'", [source.desktopMessageId]).length)
+  }
+  /** The original request owns the reply route, even when an App user continues its work. */
+  groupReplyAllowed(task: BotTask): boolean {
+    const source = task.mockSource ?? task.origin.groupReplySource
+    if (source?.transport !== "im" || this.withdrawn(source)) return false
+    try {
+      this.validateSource(source, this.continuationOwner(task))
+      return true
+    } catch { return false }
+  }
   openingReply(taskId: string, text: string): void {
     if (this.transport !== "im" || !text.trim()) return
     const task = this.owner.getTask(taskId)
@@ -808,6 +845,7 @@ export class BotMockChannelStore {
     )
       return
     const source = this.validateSource(task.mockSource, task.botId)
+    if (this.withdrawn(source)) return
     this.enqueue(
       "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       [
@@ -828,10 +866,11 @@ export class BotMockChannelStore {
     if (this.db.getRowsModified()) this.changed()
   }
   settle(task: BotTask, state: BotTaskState, text: string, files?: BotDeliveredFile[], dispatchAcknowledged = false): void {
-    if (!task.mockSource) return
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (!proof || this.withdrawn(proof)) return
     this.run("UPDATE bot_mock_outbox SET state='blocked' WHERE source_task_id=? AND delivery_kind LIKE 'browser_help:%' AND state IN ('pending','sending')", [task.id])
     const owner = this.continuationOwner(task)
-    const source = this.validateSource(task.mockSource, owner, false)
+    const source = this.validateSource(proof, owner, false)
     // A collaborator returns to its caller through the existing Bot reply outbox.
     if (task.origin.kind === "bot" && (task.origin.expectsReply || task.origin.upstreamTaskId))
       return
@@ -897,6 +936,7 @@ export class BotMockChannelStore {
     if (
       this.transport !== "im" ||
       task.mockSource ||
+      task.origin.appGroupBindingId || task.origin.groupReplySource || task.threadContext?.groupScopeId ||
       (task.workId
         ? !files?.length ||
           !work ||
@@ -969,9 +1009,11 @@ export class BotMockChannelStore {
     const work = task.workId ? this.owner.workForThread(task.botId, task.threadId) : null
     let bindingId: string, conversationId: string, messageId: string, version: number
     let state: "pending" | "blocked" = "pending"
-    if (task.mockSource?.transport === "im") {
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (this.withdrawn(proof)) return
+    if (proof?.transport === "im") {
       const owner = this.continuationOwner(task)
-      const source = this.validateSource(task.mockSource, owner, false)
+      const source = this.validateSource(proof, owner, false)
       const binding = this.get(owner, source.bindingId)
       if (binding.revoked || binding.grantVersion !== source.grantVersion) state = "blocked"
       bindingId = source.bindingId
@@ -980,7 +1022,7 @@ export class BotMockChannelStore {
       version = source.grantVersion
     } else {
       if (
-        task.mockSource ||
+        task.mockSource || task.origin.appGroupBindingId || task.threadContext?.groupScopeId ||
         (task.workId
           ? !work ||
             Boolean(work.source) ||
@@ -1005,6 +1047,89 @@ export class BotMockChannelStore {
       version = binding.grantVersion
     }
     return { bindingId, conversationId, messageId, version, state }
+  }
+  /** Queue the immutable, already approved packet. Each selected attachment has its own receipt. */
+  publishGroupPacket(packet: BotWorkResultPublication, target: {
+    bindingId: string; conversationId: string; grantVersion: number
+  }, text: string, replyTo?: string, publicWorkId: string | null = packet.workId): BotGroupDeliveryState {
+    const { bindingId, conversationId, grantVersion } = target
+    const binding = this.get(packet.botId, bindingId)
+    if (this.transport !== "im" || binding.kind !== "group" ||
+        !this.rows("SELECT id FROM bot_mock_conversations WHERE id=? AND binding_id=? AND bot_id=?",
+          [conversationId, bindingId, packet.botId]).length)
+      throw new BotError("CONFLICT", "这份结果的目标群已变化。")
+    const state = binding.revoked || binding.grantVersion !== grantVersion ? "blocked" : "pending"
+    const key = createHash("sha256").update(JSON.stringify([packet.id, bindingId, grantVersion])).digest("hex")
+    const task = this.rows("SELECT id FROM bot_exchange_records WHERE request_id=? AND bot_id=? LIMIT 1", [packet.id, packet.botId])[0]
+    // Old clients used the task's final receipt and the original tool-file identity.
+    const oldReceipt = (id: string) => this.rows(`SELECT id FROM bot_mock_outbox
+      WHERE id=? AND binding_id=? AND grant_version=? AND conversation_id=?`, [id, bindingId, grantVersion, conversationId])[0]
+    const receiptIds: string[] = []
+    const queuedAt = this.now()
+    const base = [packet.botId, bindingId, grantVersion, conversationId, replyTo ?? `app-${key}`]
+    const bodyId = task && oldReceipt(`mock-reply-${task.id}`) ? `mock-reply-${task.id}` : `im-report-${key}`
+    receiptIds.push(bodyId)
+    this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
+      (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, [bodyId, ...base, packet.executionTaskId, publicWorkId, text.slice(0,60000), state, queuedAt, `report:${key}`])
+    for (const item of packet.attachments) {
+      const oldFile = `im-file-${createHash("sha256").update(`${item.sourceTaskId}:${item.callId}:${item.fileIndex}`).digest("hex")}`
+      const identity = createHash("sha256").update(JSON.stringify([bindingId,grantVersion,item.sourceTaskId,item.callId,item.fileIndex])).digest("hex")
+      const id = oldReceipt(oldFile) ? oldFile : `im-report-file-${identity}`
+      const files = JSON.stringify({ kind: "bot-file-delivery", files: [item.file] })
+      if (!parseBotFileDelivery(files)) throw new BotError("CONFLICT", "已选附件的记录不完整。")
+      receiptIds.push(id)
+      this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
+        (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,files_json,file_delivery_id,call_key,thread_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [id,...base,item.sourceTaskId,publicWorkId,"",state,queuedAt,
+          `report_file:${identity}`,files,`${id}:file:0`,createHash("sha256").update(item.callId).digest("hex"),item.owner?.threadId ?? packet.workThreadId])
+    }
+    const states = this.rows("SELECT DISTINCT state FROM bot_mock_outbox WHERE id IN (SELECT value FROM json_each(?))",
+      [JSON.stringify(receiptIds)]).map(row => row.state)
+    this.changed()
+    return states.includes("unknown") ? "unknown" : states.includes("blocked") ? "blocked" : states.includes("failed") ? "failed" :
+      states.some(item => item === "pending" || item === "sending") ? "queued" : "accepted"
+  }
+
+  confirmedGroupUpdate(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string; summary: string }): void {
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (this.transport !== "im" || !task.workId || task.spaceId || proof?.personal || proof?.transport !== "im" ||
+        !this.groupReplyAllowed(task)) throw new BotError("CONFLICT", "这项工作没有有效的原群交办记录。")
+    const mode = this.owner.imGateway.publicationMode(proof.bindingId)
+    if (mode === "manual" || (change.kind === "blocker" && this.owner.getPendingWorkUserInput(task.workId))) return
+    const key = createHash("sha256").update(JSON.stringify([proof.bindingId,proof.grantVersion,task.workId,
+      proof.eventId ?? proof.desktopMessageId ?? proof.desktopWorkId,change.kind,change.fact.trim()])).digest("hex")
+    const target = this.deliveryTarget(task)
+    if (!target) return
+    this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,
+      reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [`im-update-${key}`,task.botId,target.bindingId,target.version,target.conversationId,target.messageId,
+        task.id,task.workId,change.summary,target.state,this.now(),`group_update:${change.kind}:${key}`])
+    if (this.db.getRowsModified()) this.changed()
+  }
+  groupInteraction(task: BotTask, requestId: string, text: string): boolean {
+    if (!task.workId || task.spaceId || !["running","waiting_user"].includes(task.state) ||
+        !this.groupReplyAllowed(task) || (task.mockSource ?? task.origin.groupReplySource)?.personal) return false
+    const destination = this.deliveryTarget(task)
+    if (!destination || destination.state === "blocked") return false
+    const key = createHash("sha256").update(JSON.stringify([destination.bindingId, destination.version, requestId])).digest("hex")
+    this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
+      (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?)`, [`im-action-${key}`,task.botId,destination.bindingId,destination.version,
+      destination.conversationId,destination.messageId,task.id,task.workId,text,this.now(),`group_action:${requestId}`])
+    this.questionTakesPrecedence(task.id)
+    return true
+  }
+  closeGroupInteraction(taskId: string, requestId: string): void {
+    const question = `group_action:user-input-request:${requestId}:`
+    this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='action_resolved'
+      WHERE source_task_id=? AND (substr(delivery_kind,1,length(?))=? OR delivery_kind=?)
+      AND state IN ('pending','sending')`,
+      [taskId, question, question, `group_action:approval-request:${requestId}`])
+  }
+  questionTakesPrecedence(taskId: string): void {
+    this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='actionable_question' WHERE source_task_id=?
+      AND state='pending' AND attempts=0 AND delivery_kind LIKE 'group_update:blocker:%'`, [taskId])
   }
   featureNotice(task: BotTask, key: string, text: string): void {
     const target = this.deliveryTarget(task)
@@ -1036,7 +1161,10 @@ export class BotMockChannelStore {
       : task.mockSource && !task.mockSource.personal
         ? "打开原招乎群聊会话"
         : "打开当前 Bot 会话"
-    const text = `【${name}】需要你操作浏览器
+    const source = task.mockSource ?? task.origin.groupReplySource
+    const text = source && !source.personal
+      ? `「${name}」需要由使用 App 的同事打开浏览器完成操作，再点击「归还并继续」。`
+      : `【${name}】需要你操作浏览器
 
 ${help.instruction.slice(0, 500)}
 
@@ -1243,7 +1371,7 @@ ${help.instruction.slice(0, 500)}
       conversationId: String(row.conversation_id),
       replyToMessageId: String(row.reply_to_message_id),
       sourceTaskId: String(row.source_task_id),
-      ...(row.delivery_kind === "app_message" ? { fromApp: true as const } : {}),
+      ...((row.delivery_kind === "app_message" || row.delivery_kind === "app_sync") ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
       ...(row.file_delivery_id
         ? {
@@ -1329,7 +1457,22 @@ ${help.instruction.slice(0, 500)}
       )[0].id
     )
     this.run("UPDATE bot_mock_outbox SET state='blocked' WHERE delivery_kind LIKE 'browser_help:%' AND state IN ('pending','sending')")
-    this.run("UPDATE bot_mock_outbox SET state=? WHERE state='sending'", [
+    if (this.transport === "im") {
+      // Live approval handles and answer codes expire. A persisted, still-open question
+      // remains actionable in the App. Keep its receipt and original destination.
+      const pendingQuestion = `SELECT 1 FROM bot_work_user_inputs i JOIN bot_work_items w ON w.id=i.work_id
+        WHERE i.work_id=o.work_id AND i.task_id=o.source_task_id AND i.binding_id=o.binding_id
+        AND i.state='pending' AND w.board_epoch=i.expected_board_epoch AND w.board_status='blocked'
+        AND w.detached=0 AND w.deleting=0 AND json_extract(w.blocked_info_json,'$.requestId')=i.request_id
+        AND o.delivery_kind='group_action:user-input-request:'||i.request_id||':0'`
+      this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='action_resolved'
+        WHERE state IN ('pending','sending') AND delivery_kind LIKE 'group_action:%' AND NOT EXISTS (${pendingQuestion})`)
+      this.run(`UPDATE bot_im_outbox AS o SET text='请使用 App 的同事打开「'||
+        (SELECT title FROM bot_work_items WHERE id=o.work_id)||'」回答待处理的问题。'
+        WHERE state='pending' AND attempts=0 AND delivery_kind LIKE 'group_action:user-input-request:%'
+        AND EXISTS (${pendingQuestion})`)
+    }
+    this.run("UPDATE bot_mock_outbox SET state=?,attempts=MAX(attempts,1) WHERE state='sending'", [
       this.transport === "im" ? "pending" : "unknown"
     ])
     if (this.db.getRowsModified()) this.changed()
@@ -1409,7 +1552,7 @@ ${help.instruction.slice(0, 500)}
       `SELECT * FROM (
         SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
-        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind='app_message' THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
+        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)
       ) ORDER BY created_at DESC,id DESC LIMIT 41`,
       [bindingId, time, time, key, bindingId, time, time, key]
     )

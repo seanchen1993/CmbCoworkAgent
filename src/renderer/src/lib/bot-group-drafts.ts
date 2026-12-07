@@ -1,3 +1,4 @@
+import type { BotGroupComposerIntent } from "../../../shared/bots/im-channel"
 import { botAttachmentIdentity } from "../../../shared/bots/input-files"
 import {
   rebaseGroupMentions,
@@ -110,16 +111,17 @@ export const useBotGroupDrafts = create<{
     }),
   prune: (hostId, groupIds) =>
     set((state) => {
-      const signature = JSON.stringify([...groupIds].sort())
+      const ids = groupIds.flatMap(id => [id, id + ":app", id + ":sync"])
+      const signature = JSON.stringify(ids.sort())
       if (prunedGroupSets.get(hostId) !== signature) {
         try {
-          pruneSavedGroupDrafts(hostId, groupIds)
+          pruneSavedGroupDrafts(hostId, ids)
           prunedGroupSets.set(hostId, signature)
         } catch {
           // Retry on the next authoritative snapshot; never drop an in-memory draft here.
         }
       }
-      const keep = new Set(groupIds.map((id) => groupDraftKey(hostId, id)))
+      const keep = new Set(ids.map((id) => groupDraftKey(hostId, id)))
       const prefix = JSON.stringify([hostId]).slice(0, -1) + ","
       const entries = Object.entries(state.drafts).filter(
         ([key]) => !key.startsWith(prefix) || keep.has(key)
@@ -221,16 +223,19 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
 }
 
 /** Scoped binding IDs keep desktop posts and their retry receipts in the audience that owns them. */
-export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string): Promise<void> {
+export const imDraftKey = (hostId: string, bindingId: string, intent: BotGroupComposerIntent) =>
+  groupDraftKey(hostId, intent === "group" ? bindingId : bindingId + ":" + intent)
+
+export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group"): Promise<void> {
   const send = client.im?.sendConversation
-  const key = groupDraftKey(client.hostId, bindingId)
+  const key = imDraftKey(client.hostId, bindingId, intent)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   const text = draft.text.trim()
   if (!send || !text || draft.sending) return
   const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
     id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision
   }
-  return deliverGroupDraft(key, draft, request, () => send(botId, bindingId, request.id, request.text))
+  return deliverGroupDraft(key, draft, request, () => intent === "group" ? send(botId, bindingId, request.id, request.text) : send(botId, bindingId, request.id, request.text, intent))
 }
 
 async function deliverGroupDraft(

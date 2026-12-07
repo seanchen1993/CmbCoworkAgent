@@ -72,7 +72,8 @@ import { BotActivity } from "./BotActivity"
 import { botConversationState } from "@/lib/bot-task-view"
 import { botActiveTaskCreatedAt } from "@/lib/bot-avatar-mood"
 import { projectPrivateBotMentions } from "@/lib/bot-private-mentions"
-import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
+import { BotShareWorkResult } from "./BotShareWorkResult"
+import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { BotMentionLabel } from "./BotMentionLabel"
 
 export function BotConversationTools({
@@ -80,6 +81,7 @@ export function BotConversationTools({
   botId,
   groupId,
   imConversationId,
+  publicationGroups,
   conversationThreadId,
   projectMainThreadId,
   desktopWorkId,
@@ -101,6 +103,7 @@ export function BotConversationTools({
   client: BotClient
   botId: string
   groupId?: string
+  publicationGroups?: readonly BotImConversation[]
   imConversationId?: string
   projectMainThreadId?: string
   conversationThreadId?: string
@@ -679,7 +682,7 @@ export function BotConversationTools({
       if (task?.origin.kind === "work_result") {
         const origin = task.origin
         const title = workTitles?.get(origin.workId) ?? origin.workTitle
-        return (
+        return (<>
           <button
             type="button"
             className="bot-exchange-link"
@@ -692,7 +695,10 @@ export function BotConversationTools({
             </span>
             <ChevronRight size={14} />
           </button>
-        )
+          {publicationGroups && !projectMainThreadId && task.state === "completed" && origin.review?.phase === "publish" &&
+            <BotShareWorkResult key={task.requestId} client={client} work={{ id: origin.workId, botId, resultPublicationId: task.requestId,
+              spaceId: null }} groups={publicationGroups} />}
+        </>)
       }
       if (task?.origin.kind === "schedule") {
         return (
@@ -739,7 +745,7 @@ export function BotConversationTools({
         </button>
       )
     },
-    [taskByMessage, onOpenWork, onPreviewWork, workTitles]
+    [taskByMessage, onOpenWork, onPreviewWork, workTitles, publicationGroups, projectMainThreadId, client, botId]
   )
   const presentFile = useCallback(
     (file: { filePath: string; threadId: string; label: ReactNode; messageId?: string }) => {

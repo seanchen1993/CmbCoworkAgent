@@ -4331,3 +4331,12 @@ button.bot-inline-mention:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.bot-share-work-result { margin: 4px 12px; font-size: 13px; }
+.bot-share-work-result label { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+.bot-share-work-result select { max-width: 100%; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; }
+.bot-share-work-result input { accent-color: var(--foreground); }
+.bot-share-work-result button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 6px; }
+.bot-share-work-result button:hover { background: var(--muted); }
+.bot-share-work-result p { color: var(--muted-foreground); }
+.bot-share-work-result .bot-share-body { max-height: 9em; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }

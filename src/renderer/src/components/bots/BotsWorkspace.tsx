@@ -1,3 +1,4 @@
+import { BotShareWorkResult } from "./BotShareWorkResult"
 import { BoardBotConversation } from "./BoardBotConversation"
 import type { BotConversationDestination } from "./view-store"
 import { BotConversation } from "./BotConversation"
@@ -2587,6 +2588,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                   foreground={foreground}
                   key={JSON.stringify([preview.hostId, preview.botId, preview.audience, preview.workId])}
                   title={preview.title}
+                  shareResult={previewWork && <BotShareWorkResult key={previewWork.resultPublicationId} client={client} work={previewWork} groups={snapshot?.imConversations ?? []} />}
                   pendingQuestion={previewWork && !previewWork.deletionPending && !previewWork.deletionCommitted &&
                     selectedIm?.state !== "revoked" && <BotWorkQuestions client={client} botId={selected.id}
                       tasks={snapshot?.tasks ?? []} groupId={selectedIm?.id} workId={preview.workId} />}

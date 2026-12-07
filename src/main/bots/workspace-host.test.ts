@@ -218,7 +218,10 @@ describe("fixed work workspace lifecycle", () => {
     })
     const pay = { kind: "project" as const, projectId: "pay", projectName: "支付", path: "/repos/pay" }
     const input = { ...f.input, workspace: { kind: "project" as const, projectId: "pay" } }
-    await expect(f.host.createWork(input)).rejects.toThrow("请先在项目中指定负责 Bot")
+    await expect(f.host.createWork(input)).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("为项目「pay」指定负责 Bot")
+    })
     const config = await f.host.setProjectConfig("pay", f.bot.id)
     await f.host.setProjectConfig("growth", f.bot.id)
     await expect(f.host.createWork(input)).rejects.toThrow("负责 Bot（Bot）")

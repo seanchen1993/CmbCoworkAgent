@@ -374,11 +374,28 @@ export function registerBotHandlers(
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().history(botId, botImExternalId(id), historyCursor(before))
   })
-  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text) =>
+  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent) =>
     desktopHost(event, hostId).sendImConversation(
-      botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text
+      botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent
     )
   )
+  ipcMain.handle("bots:im:publication-mode", (event, hostId, botId, id, mode) => {
+    if (mode !== "key_updates" && mode !== "sync_conversation" && mode !== "manual")
+      throw new BotError("INVALID_INPUT", "请选择有效的群消息设置。")
+    return desktopHost(event, hostId).setGroupPublicationMode(botIdentifier(botId), botIdentifier(id), mode)
+  })
+  ipcMain.handle("bots:im:publication-seen", (event, hostId, botId, id) =>
+    desktopHost(event, hostId).setGroupPublicationMode(botIdentifier(botId), botIdentifier(id)))
+  ipcMain.handle("bots:im:share-details", (event, hostId, botId, workId, messageId) => {
+    if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 512)
+      throw new BotError("INVALID_INPUT", "请选择要分享的任务结果。")
+    return desktopHost(event, hostId).shareDetails(botIdentifier(botId), botIdentifier(workId), messageId)
+  })
+  ipcMain.handle("bots:im:share-result", (event, hostId, botId, workId, messageId, bindingId, indexes, expectedVersion) => {
+    if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 512)
+      throw new BotError("INVALID_INPUT", "请选择要发送的任务结果。")
+    return desktopHost(event, hostId).shareWorkResult(botIdentifier(botId), botIdentifier(workId), messageId, botIdentifier(bindingId), indexes, expectedVersion)
+  })
   ipcMain.handle("bots:im:conversation-stop", (event, hostId, botId, id) =>
     desktopHost(event, hostId).stopImConversation(botIdentifier(botId), botIdentifier(id))
   )

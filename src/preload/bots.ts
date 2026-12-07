@@ -90,8 +90,13 @@ export const localBotsApi: BotClient = {
     retryFile: (botId, id) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id),
     exportFile: (botId, id, fileId, workId, suggestedName) =>
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
-    sendConversation: (botId, id, requestId, text) =>
-      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text),
+    sendConversation: (botId, id, requestId, text, intent) =>
+      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent),
+    setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
+    dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
+    shareDetails: (botId, workId, messageId) => ipcRenderer.invoke("bots:im:share-details", LOCAL_BOT_HOST_ID, botId, workId, messageId),
+    shareWorkResult: (botId, workId, messageId, bindingId, indexes, expectedVersion) =>
+      ipcRenderer.invoke("bots:im:share-result", LOCAL_BOT_HOST_ID, botId, workId, messageId, bindingId, indexes, expectedVersion),
     stopConversation: (botId, id) => ipcRenderer.invoke("bots:im:conversation-stop", LOCAL_BOT_HOST_ID, botId, id),
     conversationWorks: (botId, id, cursor, query) =>
       ipcRenderer.invoke("bots:im:conversation-works", LOCAL_BOT_HOST_ID, botId, id, cursor, query),
