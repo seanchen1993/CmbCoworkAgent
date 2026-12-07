@@ -1,3 +1,4 @@
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -1875,15 +1876,7 @@ const api = {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1903,15 +1896,7 @@ const api = {
         isGitRepo?: boolean
         taskId: string
         repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -1984,15 +1969,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -2010,15 +1987,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -2041,15 +2010,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }> => {
       return ipcRenderer.invoke("workspace:getGitPanelFileDiff", {
@@ -2061,15 +2022,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        file?: {
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }
+        file?: GitPanelFileDiffSummary
         error?: string
       }>
     },
@@ -2103,11 +2056,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -2118,11 +2067,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        }>
+        files: Array<GitPanelFileSummary>
         changedFilesTotal: number
         omittedFileCount: number
         hasPendingDiff: boolean

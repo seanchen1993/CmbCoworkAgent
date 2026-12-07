@@ -192,6 +192,33 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(await invoke("rejectWorktreeFile", { options: fresh, filePath: ".gitignore" })).toMatchObject({ success: false })
   })
 
+  it("keeps same-content authorized paths separate in the IPC list and count", async () => {
+    const repo = mkdtempSync(path.join(container, "authorized-move-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    git(repo, "config", "core.autocrlf", "false")
+    writeFileSync(path.join(repo, "old.txt"), "moved\n")
+    git(repo, "add", "old.txt")
+    git(repo, "commit", "-qm", "base")
+    rmSync(path.join(repo, "old.txt"))
+    writeFileSync(path.join(repo, "new.txt"), "moved\n")
+    mock.binding.mockResolvedValue({ workspacePath: workspace, version: "v1", repositoryPaths: [repo] })
+    const scope = { panelRepository: true, worktreePath: repo }
+    expect(await invoke("getGitPanelMeta", {
+      options: { ...scope, includePushability: false }
+    })).toMatchObject({ success: true, changedFilesTotal: 2 })
+    const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
+    expect(list).toMatchObject({ success: true, changedFilesTotal: 2 })
+    expect(list.files).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: "old.txt", status: "deleted", xy: " D" }),
+      expect.objectContaining({ path: "new.txt", status: "untracked", xy: "??" })
+    ]))
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    expect(await invoke("getGitPanelMeta", { options: { includePushability: false } }))
+      .toMatchObject({ success: true, changedFilesTotal: 1 })
+  })
+
   it("preserves the manual commit's original index on hook failure and honors a native index lock", async () => {
     const repo = mkdtempSync(path.join(container, "manual-hook-"))
     git(repo, "init", "-q")
@@ -275,7 +302,12 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     })
     expect(await invoke("getGitPanelDiffs", {
       options: { ...repository, includeCommitTarget: true, includeDiffs: false }
-    })).toMatchObject({ success: true, changedFiles: ["same.txt"], commitPreviewRevision: undefined })
+    })).toMatchObject({
+      success: true,
+      changedFiles: ["same.txt"],
+      files: [{ path: "same.txt", status: "modified", xy: " M" }],
+      commitPreviewRevision: undefined
+    })
     const detail = await invoke("getGitPanelFileDiff", {
       filePath: "same.txt", options: repository
     })
@@ -920,11 +952,48 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
     try {
       const preview = await buildGitPanelDiffState("task", context, options)
       expect(preview).toMatchObject({ success: true, changedFiles: ["same.txt"], unavailableFileCount: 1 })
-      expect(preview.files.map(file => file.path)).toEqual(["same.txt"])
+      expect(preview.files).toMatchObject([{ path: "same.txt", status: "modified", xy: " M" }])
       expect(git(target, "show", ":vanished.txt")).toBe("staged")
     } finally {
       git(target, "reset", "-q", "HEAD", "--", "vanished.txt")
     }
+  })
+
+  it("reviews and commits a visible copy without authorizing its omitted source", async () => {
+    const repo = mkdtempSync(path.join(container, "preview-copy-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "fixture@example.invalid")
+    git(repo, "config", "core.autocrlf", "false")
+    git(repo, "config", "status.renames", "copies")
+    writeFileSync(path.join(repo, "source.txt"), "original\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    writeFileSync(path.join(repo, "copy.txt"), "original\n")
+    writeFileSync(path.join(repo, "source.txt"), "staged\n")
+    git(repo, "add", ".")
+    writeFileSync(path.join(repo, "source.txt"), "unstaged\n")
+    mock.binding.mockResolvedValue({ version: "v1", workspacePath: workspace, repositoryPaths: [repo] })
+    const scope = { worktreePath: repo, commitBindingVersion: "v1" }
+    const list = await buildGitPanelDiffState("task", context, { ...scope, visibleFileLimit: 1 })
+    expect(list).toMatchObject({
+      success: true, omittedFileCount: 1, changedFiles: ["copy.txt"],
+      files: [{ path: "copy.txt", previousPath: "source.txt", xy: "C " }]
+    })
+    const reviewed = { ...scope, commitPreviewRevision: list.commitPreviewRevision }
+    const detail = await buildGitPanelFileDiffState("task", context, "source.txt", reviewed)
+    expect(detail.success).toBe(false)
+    const handler = vi.mocked(ipcMain.handle).mock.calls
+      .find(([name]) => name === "workspace:commitWorktree")![1]
+    const commit = (file: string) => handler({} as IpcMainInvokeEvent, {
+      threadId: "task", filePaths: [file],
+      message: "C-1 #comment fix:copy #CMBDevClaw", options: reviewed
+    })
+    expect(await commit("source.txt")).toMatchObject({ success: false })
+    expect(await commit("copy.txt")).toMatchObject({ success: true })
+    expect(git(repo, "diff", "HEAD^", "HEAD", "--name-only")).toBe("copy.txt")
+    expect(git(repo, "show", ":source.txt")).toBe("staged")
+    expect(readFileSync(path.join(repo, "source.txt"), "utf8")).toBe("unstaged\n")
   })
 
   it("only authorizes files displayed in this preview", async () => {

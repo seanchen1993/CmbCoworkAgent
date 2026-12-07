@@ -237,8 +237,10 @@ describe("git panel reject handlers", () => {
         ...errorSpy.mock.calls.flat()
       ].filter((value): value is string => typeof value === "string" && value.includes("[GitPanel][exec]"))
       expect(execLogs.some((line) => line.includes(" status --porcelain"))).toBe(true)
-      expect(execLogs.some((line) => line.includes(" restore --source HEAD --staged --worktree"))).toBe(true)
-      expect(execLogs.some((line) => line.includes(" reset HEAD"))).toBe(true)
+      expect(execLogs.some((line) =>
+        line.includes(" restore --source HEAD --staged --worktree") || line.includes(" checkout HEAD")
+      )).toBe(true)
+      expect(execLogs.some((line) => line.includes(" rm --cached -f --ignore-unmatch"))).toBe(true)
       expect(execLogs.some((line) => line.includes(" clean -f"))).toBe(true)
       expect(execLogs.some((line) => line.includes("[GitPanel][exec][ok]"))).toBe(true)
     } finally {
@@ -274,6 +276,101 @@ describe("git panel reject handlers", () => {
       "src/old.txt"
     ].sort())
   })
+
+  it("restores a staged deletion with an untracked replacement to its HEAD content", async () => {
+    const repo = createRepo("gitpanel-reject-overlap-")
+    commitFile(repo, "same.txt", "original\n")
+    gitIn(repo, ["rm", "--cached", "same.txt"])
+    writeFileSync(join(repo, "same.txt"), "replacement\n")
+    writeFileSync(join(repo, "unselected.txt"), "keep\n")
+    const result = await rejectChanges({ workspacePath: repo, filePaths: ["same.txt"] })
+    expect(result.success, result.error).toBe(true)
+    expect(result.revertedFileCount).toBe(1)
+    expect(gitIn(repo, ["status", "--porcelain", "--", "same.txt"])).toBe("")
+    expect(readFileSync(join(repo, "same.txt"), "utf8")).toBe("original\n")
+    expect(readFileSync(join(repo, "unselected.txt"), "utf8")).toBe("keep\n")
+  })
+
+  it("restores or removes unmerged paths according to HEAD", async () => {
+    const repo = createRepo("gitpanel-reject-conflict-head-")
+    commitFile(repo, "removed.txt", "base\n")
+    const branch = gitIn(repo, ["symbolic-ref", "--short", "HEAD"]).trim()
+    gitIn(repo, ["checkout", "-qb", "other"])
+    writeFileSync(join(repo, "removed.txt"), "theirs\n")
+    commitFile(repo, "both.txt", "their addition\n")
+    gitIn(repo, ["checkout", "-q", branch])
+    gitIn(repo, ["rm", "removed.txt"])
+    commitFile(repo, "both.txt", "our addition\n")
+    expect(() => gitIn(repo, ["merge", "other"])).toThrow()
+    const status = gitIn(repo, ["status", "--porcelain", "-z"])
+    expect(status).toContain("AA both.txt\0")
+    expect(status).toContain("DU removed.txt\0")
+    const lock = join(repo, ".git", "index.lock")
+    const indexBefore = gitIn(repo, ["ls-files", "-u"])
+    writeFileSync(lock, "other writer", { flag: "wx" })
+    try {
+      const locked = await rejectChanges({ workspacePath: repo, filePaths: ["removed.txt"] })
+      expect(locked.success).toBe(false)
+      expect(readFileSync(join(repo, "removed.txt"), "utf8")).toBe("theirs\n")
+      expect(gitIn(repo, ["ls-files", "-u"])).toBe(indexBefore)
+    } finally {
+      rmSync(lock)
+    }
+    const result = await rejectChanges({ workspacePath: repo, filePaths: ["both.txt", "removed.txt"] })
+    expect(result.success, result.error).toBe(true)
+    expect(readFileSync(join(repo, "both.txt"), "utf8")).toBe("our addition\n")
+    expect(existsSync(join(repo, "removed.txt"))).toBe(false)
+    expect(gitIn(repo, ["status", "--porcelain"])).toBe("")
+  })
+
+  it("reverts a copied destination while keeping the staged and unstaged source edits", async () => {
+    const repo = createRepo("gitpanel-reject-copy-")
+    commitFile(repo, "source.txt", "original\n")
+    gitIn(repo, ["config", "status.renames", "copies"])
+    writeFileSync(join(repo, "copy.txt"), "original\n")
+    writeFileSync(join(repo, "source.txt"), "staged\n")
+    gitIn(repo, ["add", "."])
+    writeFileSync(join(repo, "source.txt"), "unstaged\n")
+    expect(gitIn(repo, ["status", "--porcelain", "-z"])).toContain("C  copy.txt\0source.txt\0")
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["copy.txt"], metadataFilePaths: ["source.txt", "copy.txt"]
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(existsSync(join(repo, "copy.txt"))).toBe(false)
+    expect(gitIn(repo, ["show", ":source.txt"]).trim()).toBe("staged")
+    expect(readFileSync(join(repo, "source.txt"), "utf8")).toBe("unstaged\n")
+    expect(dbMock.getMetadata().llmModifiedFiles).toEqual(["source.txt"])
+    expect(dbMock.getMetadata().llmRecentlyRevertedFiles).toEqual(["copy.txt"])
+  })
+
+  it.each(["conflict.txt", "copy.txt"])("reverts only %s beside a same-content unmerged path", async selected => {
+    const repo = createRepo("gitpanel-reject-conflict-")
+    commitFile(repo, "conflict.txt", "base\n")
+    const branch = gitIn(repo, ["symbolic-ref", "--short", "HEAD"]).trim()
+    gitIn(repo, ["checkout", "-qb", "remove-file"])
+    gitIn(repo, ["rm", "conflict.txt"])
+    gitIn(repo, ["commit", "-qm", "remove file"])
+    gitIn(repo, ["checkout", "-q", branch])
+    commitFile(repo, "conflict.txt", "edited\n")
+    expect(() => gitIn(repo, ["merge", "remove-file"])).toThrow()
+    const head = gitIn(repo, ["rev-parse", "HEAD"])
+    const unmerged = gitIn(repo, ["ls-files", "-u", "--", "conflict.txt"])
+    expect(unmerged.trim()).not.toBe("")
+    writeFileSync(join(repo, "copy.txt"), "base\n")
+
+    const result = await rejectChanges({ workspacePath: repo, filePaths: [selected] })
+    expect(result.success, result.error).toBe(true)
+    expect(gitIn(repo, ["rev-parse", "HEAD"])).toBe(head)
+    expect(readFileSync(join(repo, "conflict.txt"), "utf8")).toBe("edited\n")
+    if (selected === "copy.txt") {
+      expect(existsSync(join(repo, "copy.txt"))).toBe(false)
+      expect(gitIn(repo, ["ls-files", "-u", "--", "conflict.txt"])).toBe(unmerged)
+    } else {
+      expect(gitIn(repo, ["ls-files", "-u", "--", "conflict.txt"])).toBe("")
+      expect(readFileSync(join(repo, "copy.txt"), "utf8")).toBe("base\n")
+      expect(gitIn(repo, ["status", "--porcelain", "--", "copy.txt"]).trim()).toBe("?? copy.txt")
+    }
+  }, 30_000)
 
   it("prefers the nested-repo relative path and keeps stage-level diagnostics", async () => {
     const { workspace, repo } = createNestedRepo("gitpanel-reject-workspace-", "OSA_Monitor")
@@ -315,7 +412,9 @@ describe("git panel reject handlers", () => {
         ...errorSpy.mock.calls.flat()
       ].filter((value): value is string => typeof value === "string" && value.includes("[GitPanel][exec]"))
       expect(execLogs.some((line) => line.includes(" status --porcelain"))).toBe(true)
-      expect(execLogs.some((line) => line.includes(" restore --source HEAD --staged --worktree"))).toBe(true)
+      expect(execLogs.some((line) =>
+        line.includes(" restore --source HEAD --staged --worktree") || line.includes(" checkout HEAD")
+      )).toBe(true)
 
       const stageLogs = logSpy.mock.calls
         .flat()

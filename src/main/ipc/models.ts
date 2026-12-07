@@ -8,6 +8,11 @@ import {
 } from "electron"
 import Store from "electron-store"
 import { userIdentityKey } from "../../shared/user-identity"
+import {
+  getGitPanelFileOperationPaths,
+  type GitPanelChangeMetadata,
+  type GitPanelFileStatus
+} from "../../shared/git-panel-change-metadata"
 import { isValidTaskCommitCard } from "../../shared/task-commit-binding"
 import { isBtwThreadId } from "../../shared/btw-chat"
 import { randomUUID } from "crypto"
@@ -308,19 +313,14 @@ export interface WorktreeInfo {
   createdAt?: Date
 }
 
-interface GitPanelFileDiff {
-  path: string
-  previousPath?: string
-  status: GitPanelFileStatus
+interface GitPanelFileDiff extends GitPanelChangedFile {
   diff: string
   diffLoaded?: boolean
   additions: number
   deletions: number
 }
 
-type GitPanelFileStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-
-export interface GitPanelChangedFile {
+export interface GitPanelChangedFile extends GitPanelChangeMetadata {
   path: string
   previousPath?: string
   status: GitPanelFileStatus
@@ -924,10 +924,11 @@ async function parsePorcelainPathEntries(
         files.push({
           path: normalizeGitRelativePath(rawPath),
           previousPath: normalizeGitRelativePath(previousPath),
+          xy: status,
           status: fileStatus
         })
       } else {
-        files.push({ path: normalizeGitRelativePath(rawPath), status: fileStatus })
+        files.push({ path: normalizeGitRelativePath(rawPath), xy: status, status: fileStatus })
       }
       parsedEntries += 1
       if (parsedEntries % GIT_STATUS_PROJECTION_YIELD_INTERVAL === 0) {
@@ -962,6 +963,7 @@ async function parsePorcelainPathEntries(
     files.push({
       path: normalizeGitRelativePath(rawPath),
       previousPath: previousPath ? normalizeGitRelativePath(previousPath) : undefined,
+      xy: status,
       status: getGitPanelFileStatus(status)
     })
     parsedEntries += 1
@@ -1408,17 +1410,16 @@ export async function collectChangedFileEntriesFromStatus(
     const mappedPreviousPath =
       pickBestWorktreeRelativePath(worktreePath, previousPathCandidates) ?? undefined
 
-    if (filterByTracked) {
-      const matched = pathCandidates.find((candidate) => trackedSet.has(candidate))
-      if (matched)
-        changedMap.set(matched, { ...entry, path: matched, previousPath: mappedPreviousPath })
-      continue
-    }
-
-    const best = pickBestWorktreeRelativePath(worktreePath, pathCandidates)
-    if (best) {
-      changedMap.set(best, { ...entry, path: best, previousPath: mappedPreviousPath })
-    }
+    const selectedPath = filterByTracked
+      ? pathCandidates.find((candidate) => trackedSet.has(candidate))
+      : pickBestWorktreeRelativePath(worktreePath, pathCandidates)
+    if (!selectedPath) continue
+    // Keep the existing last-record operation semantics when an untracked file replaces
+    // a staged deletion. Its independent index state still belongs on the same visible row.
+    const existing = changedMap.get(selectedPath)
+    const projected = { ...entry, path: selectedPath, previousPath: mappedPreviousPath }
+    if (existing?.xy && existing.xy !== entry.xy) projected.companionXY = existing.xy
+    changedMap.set(selectedPath, projected)
   }
 
   return Array.from(changedMap.values())
@@ -1463,12 +1464,15 @@ async function combineFilesystemMovesForDisplay(
   entries: GitPanelChangedFile[],
   options?: { silent?: boolean }
 ): Promise<GitPanelChangedFile[]> {
-  const deletedEntries = entries.filter(
-    (entry) => entry.status === "deleted" && !entry.previousPath
-  )
-  const newEntries = entries.filter(
-    (entry) => (entry.status === "untracked" || entry.status === "added") && !entry.previousPath
-  )
+  // One inferred move can only represent one simple new path and one simple deletion.
+  // Compound, unmerged and same-path records each have independent changes to expose.
+  const deletedEntries: GitPanelChangedFile[] = []
+  const newEntries: GitPanelChangedFile[] = []
+  for (const entry of entries) {
+    if (entry.previousPath || entry.companionXY) continue
+    if (entry.xy === " D" || entry.xy === "D ") deletedEntries.push(entry)
+    else if (entry.xy === "??" || entry.xy === " A" || entry.xy === "A ") newEntries.push(entry)
+  }
   if (deletedEntries.length === 0 || newEntries.length === 0) {
     return entries
   }
@@ -1476,29 +1480,39 @@ async function combineFilesystemMovesForDisplay(
     return entries
   }
 
-  const deletedByHash = new Map<string, GitPanelChangedFile[]>()
+  const matches = new Map<string, {
+    deleted: GitPanelChangedFile
+    added?: GitPanelChangedFile
+    ambiguous?: boolean
+  }>()
   await Promise.all(
     deletedEntries.map(async (entry) => {
       const hash = await getHeadBlobHash(worktreePath, entry.path, options)
       if (!hash) return
-      const bucket = deletedByHash.get(hash) ?? []
-      bucket.push(entry)
-      deletedByHash.set(hash, bucket)
+      const match = matches.get(hash)
+      if (match) match.ambiguous = true
+      else matches.set(hash, { deleted: entry })
     })
   )
 
-  const matchedDeleted = new Set<string>()
-  const replacements = new Map<string, GitPanelChangedFile>()
   for (const entry of newEntries) {
     const hash = await getWorktreeBlobHash(worktreePath, entry.path, options)
     if (!hash) continue
-    const candidates = deletedByHash.get(hash)
-    const previous = candidates?.find((candidate) => !matchedDeleted.has(candidate.path))
-    if (!previous) continue
-    matchedDeleted.add(previous.path)
-    replacements.set(entry.path, {
-      ...entry,
-      previousPath: previous.path,
+    const match = matches.get(hash)
+    if (!match || match.ambiguous) continue
+    if (match.added) match.ambiguous = true
+    else match.added = entry
+  }
+
+  const matchedDeleted = new Set<string>()
+  const replacements = new Map<string, GitPanelChangedFile>()
+  for (const { deleted, added, ambiguous } of matches.values()) {
+    if (ambiguous || !added) continue
+    matchedDeleted.add(deleted.path)
+    replacements.set(added.path, {
+      ...added,
+      previousPath: deleted.path,
+      inferredMove: true,
       status: "renamed"
     })
   }
@@ -3040,18 +3054,9 @@ export async function buildGitPanelState(
     options?.combineMoves === false
       ? rawChangedFileEntries
       : await combineFilesystemMovesForDisplay(worktreePath, rawChangedFileEntries, { silent })
-  const changedFiles = includeChangedFiles
-    ? Array.from(
-        new Set(
-          changedFileEntries.flatMap((entry) =>
-            entry.previousPath ? [entry.previousPath, entry.path] : [entry.path]
-          )
-        )
-      )
-    : []
-  const displayChangedFiles = changedFileEntries.map((entry) => entry.path)
+  const changedFiles = includeChangedFiles ? getChangedFilesFromEntries(changedFileEntries) : []
 
-  if (displayChangedFiles.length === 0) {
+  if (changedFileEntries.length === 0) {
     return {
       files: [],
       changedFiles: [],
@@ -3063,18 +3068,13 @@ export async function buildGitPanelState(
   }
 
   // 保留文件数量上限，避免超大仓库一次返回过多数据导致渲染阻塞。
-  const visibleChangedFiles = displayChangedFiles.slice(0, visibleFileLimit)
-  const statusByPath = new Map(changedFileEntries.map((entry) => [entry.path, entry.status]))
-  const previousPathByPath = new Map(
-    changedFileEntries.map((entry) => [entry.path, entry.previousPath])
-  )
-  const omittedFileCount = Math.max(0, displayChangedFiles.length - visibleChangedFiles.length)
+  const visibleChangedFiles = changedFileEntries.slice(0, visibleFileLimit)
+  const omittedFileCount = Math.max(0, changedFileEntries.length - visibleChangedFiles.length)
   const numstatPathspecs = Array.from(
     new Set(
-      visibleChangedFiles.flatMap((filePath) => {
-        const normalizedPath = normalizeGitRelativePath(filePath)
+      visibleChangedFiles.flatMap(({ path, previousPath }) => {
+        const normalizedPath = normalizeGitRelativePath(path)
         if (!normalizedPath) return []
-        const previousPath = previousPathByPath.get(normalizedPath)
         return previousPath ? [previousPath, normalizedPath] : [normalizedPath]
       })
     )
@@ -3132,12 +3132,12 @@ export async function buildGitPanelState(
   }
 
   const fileDiffs: GitPanelFileDiff[] = []
-  for (const filePath of visibleChangedFiles) {
-    const normalizedPath = normalizeGitRelativePath(filePath)
+  for (const entry of visibleChangedFiles) {
+    const normalizedPath = normalizeGitRelativePath(entry.path)
     if (!normalizedPath) {
       continue
     }
-    const fileStatus = statusByPath.get(normalizedPath) ?? "modified"
+    const fileStatus = entry.status
     const stats = numstatMap.get(normalizedPath) || { additions: 0, deletions: 0 }
     if (!includeDiffs) {
       let additions = stats.additions
@@ -3151,9 +3151,8 @@ export async function buildGitPanelState(
         }
       }
       fileDiffs.push({
+        ...entry,
         path: normalizedPath,
-        previousPath: previousPathByPath.get(normalizedPath),
-        status: fileStatus,
         diff: "",
         diffLoaded: false,
         additions,
@@ -3167,8 +3166,8 @@ export async function buildGitPanelState(
       status: fileStatus
     })
     fileDiffs.push({
+      ...entry,
       path: normalizedPath,
-      previousPath: previousPathByPath.get(normalizedPath),
       status: resolvedDiff?.status ?? fileStatus,
       diff: truncateGitPanelDiff(resolvedDiff?.diff || "", normalizedPath),
       diffLoaded: true,
@@ -3189,7 +3188,7 @@ export async function buildGitPanelState(
   return {
     files: fileDiffs,
     changedFiles,
-    changedFilesTotal: displayChangedFiles.length,
+    changedFilesTotal: changedFileEntries.length,
     omittedFileCount,
     skippedDirs,
     totals: {
@@ -3257,13 +3256,7 @@ function normalizeSelectedChangedFileEntries(
   changedEntries: GitPanelChangedFile[],
   selectedFilePaths?: string[]
 ): string[] {
-  const changedFiles = Array.from(
-    new Set(
-      changedEntries.flatMap((entry) =>
-        entry.previousPath ? [entry.previousPath, entry.path] : [entry.path]
-      )
-    )
-  )
+  const changedFiles = getChangedFilesFromEntries(changedEntries)
   if (!Array.isArray(selectedFilePaths)) {
     return changedFiles
   }
@@ -3273,9 +3266,8 @@ function normalizeSelectedChangedFileEntries(
   const normalizedChangedFiles = changedFiles.map(normalizeGitRelativePath)
   const entryByPath = new Map<string, GitPanelChangedFile>()
   for (const entry of changedEntries) {
-    entryByPath.set(normalizeGitRelativePath(entry.path), entry)
-    if (entry.previousPath) {
-      entryByPath.set(normalizeGitRelativePath(entry.previousPath), entry)
+    for (const path of getGitPanelFileOperationPaths(entry)) {
+      entryByPath.set(normalizeGitRelativePath(path), entry)
     }
   }
   const selectedSet = new Set<string>()
@@ -3464,13 +3456,7 @@ export async function resolveSelectedChangedFilesForGitOps(
 }
 
 function getChangedFilesFromEntries(changedEntries: GitPanelChangedFile[]): string[] {
-  return Array.from(
-    new Set(
-      changedEntries.flatMap((entry) =>
-        entry.previousPath ? [entry.previousPath, entry.path] : [entry.path]
-      )
-    )
-  )
+  return [...new Set(changedEntries.flatMap(getGitPanelFileOperationPaths))]
 }
 
 async function getPostCommitChangedFilesForMetadata(
@@ -3616,17 +3602,15 @@ export async function recordPublishedTaskCommit(
   })
 }
 
-async function getGitPanelSummaryQuick(worktreePath: string): Promise<{
+async function getGitPanelSummaryQuick(worktreePath: string, combineMoves = true): Promise<{
   hasPendingDiff: boolean
   changedFiles: number
 }> {
-  // header 的“N files”必须与下方文件列表（buildGitPanelState）完全同口径：
-  // 除了排除噪音目录、展开到文件级，还要做文件系统“移动”合并——
-  // 一次未暂存的重命名在 status 里是“删除旧路径 + 新增新路径”两条，列表会合并成 1 条
-  // 重命名；若 header 仍按 2 条计数，就会出现“数量对不上”。直接复用同一套实体收集逻辑。
+  // Count with the same noise filters and move policy as the corresponding list.
   const entries = await getChangedFileEntriesForGitOps(worktreePath, [], {
     silent: true,
     includeAllWhenNoTracked: true,
+    combineMoves,
     statusMaxBufferBytes: GIT_PANEL_STATUS_SUMMARY_MAX_BUFFER_BYTES
   })
   return {
@@ -3779,9 +3763,12 @@ export async function buildGitPanelMetaState(
   const summaryPromise =
     options?.includeSummary === false
       ? Promise.resolve({ hasPendingDiff: false, changedFiles: 0 })
-      : getCachedPromise(summaryCache, cacheKey, GIT_CONTEXT_CACHE_TTL_MS, () =>
-          getGitPanelSummaryQuick(workspacePath)
-        )
+      : options?.panelRepository
+        // An authorized panel counts exact paths. Keep its fresh read out of the workspace cache.
+        ? getGitPanelSummaryQuick(workspacePath, false)
+        : getCachedPromise(summaryCache, cacheKey, GIT_CONTEXT_CACHE_TTL_MS, () =>
+            getGitPanelSummaryQuick(workspacePath)
+          )
   const targetMatchesContext =
     getCacheKeyForPath(workspacePath) === getCacheKeyForPath(context.workspacePath)
   const isWorktreePromise = targetMatchesContext
@@ -4038,6 +4025,7 @@ export async function buildGitPanelDiffState(
     worktreePath?: string
     commitBindingVersion?: string
     includeCommitTarget?: boolean
+    panelRepository?: boolean
   }
 ): Promise<GitPanelDiffStatePayload> {
   if (!context.workspacePath) {
@@ -4088,7 +4076,7 @@ export async function buildGitPanelDiffState(
         : (options?.includeChangedFiles ?? true),
       statusUntrackedMode: options?.statusUntrackedMode,
       visibleFileLimit: options?.visibleFileLimit,
-      combineMoves: !target.external
+      combineMoves: !target.external && !options?.panelRepository
     }),
     getCacheKeyForPath(target.worktreePath) === getCacheKeyForPath(context.workspacePath)
       ? Promise.resolve(context.isWorktree)
@@ -4099,15 +4087,13 @@ export async function buildGitPanelDiffState(
   let unavailableFileCount = 0
   let previewToken: string | undefined
   if (revision && options?.commitBindingVersion) {
-    const visiblePaths = [...new Set(files.flatMap(file =>
-      file.previousPath ? [file.previousPath, file.path] : [file.path]
-    ))]
+    const visiblePaths = getChangedFilesFromEntries(files)
     const [, branch, parent] = JSON.parse(revision) as [string, string, string]
     const snapshot = await captureEligibleTaskCommitPreview(target.worktreePath, visiblePaths, parent)
     const eligible = new Set(snapshot.files)
-    files = files.filter(file => eligible.has(file.path) && (!file.previousPath || eligible.has(file.previousPath)))
+    files = files.filter(file => getGitPanelFileOperationPaths(file).every(path => eligible.has(path)))
     unavailableFileCount = state.files.length - files.length
-    changedFiles = [...new Set(files.flatMap(file => file.previousPath ? [file.previousPath, file.path] : [file.path]))]
+    changedFiles = getChangedFilesFromEntries(files)
     if (changedFiles.length) {
       previewToken = randomUUID()
       reviewedTaskCommits.set(previewToken, {
