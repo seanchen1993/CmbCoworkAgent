@@ -1,4 +1,5 @@
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -1659,6 +1660,7 @@ interface CustomAPI {
       error?: string
     }>
     listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope) => Promise<ManualCommitFiles>
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -1792,12 +1794,8 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ) => Promise<{
-      success: boolean
-      error?: string
-      warning?: string
-    }>
+      options?: GitPanelCommitOptions
+    ) => Promise<GitPanelCommitResult>
     pushWorktree: (
       threadId: string,
       options?: GitPanelPushOptions

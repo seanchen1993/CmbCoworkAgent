@@ -4,7 +4,8 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import * as taskCommit from "../services/task-bound-git-commit"
 import { buildGitPanelDiffState, buildGitPanelFileDiffState, registerModelHandlers } from "./models"
 import { prepareGitPanelWrite } from "../services/git-worktree-write-gate"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
@@ -116,6 +117,187 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     )![1]
     return handler(sender, { threadId: "task", ...input })
   }
+
+  // Use GIT_TRACE=<absolute writable file> with CMB_MULTI_COMMIT_PERF=1 so spawned
+  // Git processes are counted as well as the IPCs. Run in isolation for consistent timings.
+  it.skipIf(process.env.CMB_MULTI_COMMIT_PERF !== "1")("benchmarks the full multi-repository manual preview", async () => {
+    const trace = process.env.GIT_TRACE
+    if (!trace || !path.isAbsolute(trace)) throw new Error("An absolute GIT_TRACE file is required")
+    const cases = [
+      { repos: 1, filesPerRepo: 128 }, { repos: 8, filesPerRepo: 128 }, { repos: 8, filesPerRepo: 1250 }
+    ]
+    type Sample = { ms: number; commands: number; rootProbes: number; contentReads: number }
+    const results: Sample[][] = []
+    for (const { repos, filesPerRepo } of cases) {
+      const root = mkdtempSync(path.join(container, "preview-bench-"))
+      for (let i = 0; i < repos; i++) {
+        const checkout = path.join(root, `repo-${i}`)
+        mkdirSync(checkout)
+        git(checkout, "init", "-q")
+        writeFileSync(path.join(checkout, "file-0.txt"), "original\n")
+        git(checkout, "add", "file-0.txt")
+        git(checkout, "-c", "user.name=Benchmark", "-c", "user.email=benchmark@invalid.example", "commit", "-qm", "seed")
+        for (let n = 0; n < filesPerRepo; n++) {
+          writeFileSync(path.join(checkout, `file-${n}.txt`), "pending\n")
+        }
+      }
+      mock.projection.mockResolvedValue({ metadata: { workspacePath: root } })
+      mock.binding.mockResolvedValue(null)
+      const samples: Sample[] = []
+      for (let round = 0; round < 3; round++) {
+        const offset = readFileSync(trace).length
+        const start = performance.now()
+        const catalog = await invoke("listGitPanelRepositories") as Array<{ path: string }>
+        expect(catalog).toHaveLength(repos)
+        let nextRepo = 0
+        await Promise.all(Array.from({ length: Math.min(repos, 3) }, async () => {
+          while (nextRepo < catalog.length) {
+            const { path: worktreePath } = catalog[nextRepo++]
+            const preview = await invoke("getManualCommitFiles", { options: { worktreePath } })
+            expect(preview.success, preview.error).toBe(true)
+            expect(preview.files).toHaveLength(filesPerRepo)
+          }
+        }))
+        const ms = Math.round(performance.now() - start)
+        const lines = readFileSync(trace).subarray(offset).toString().split(/\r?\n/)
+          .filter(line => line.includes("built-in: git "))
+        expect(lines.length).toBeGreaterThan(0)
+        samples.push({
+          ms, commands: lines.length, rootProbes: lines.filter(line => line.includes("--show-toplevel")).length,
+          contentReads: lines.filter(line => /built-in: git (diff|show|cat-file|hash-object)\b/.test(line)).length
+        })
+      }
+      console.log("GIT_MULTI_COMMIT_PREVIEW_PERF", JSON.stringify({ repos, filesPerRepo, samples }))
+      results.push(samples)
+      // The benchmark can leave ten thousand fixture files in a single round.
+      // Clean them within its time budget instead of charging normal-suite teardown.
+      rmSync(root, { recursive: true, force: true })
+    }
+    const max = (samples: Sample[], field: "commands" | "rootProbes") =>
+      Math.max(...samples.map(sample => sample[field]))
+    expect(results.flat().every(sample => sample.contentReads === 0)).toBe(true)
+    expect(max(results[1], "commands")).toBeLessThanOrEqual(8 * (1 + max(results[0], "commands")))
+    expect(max(results[1], "rootProbes")).toBeLessThanOrEqual(8 * (1 + max(results[0], "rootProbes")))
+    expect(max(results[2], "commands")).toBeLessThanOrEqual(max(results[1], "commands") + 8)
+  }, 240_000)
+
+  it("commits independent manual selections and rejects replay or a changed checkout", async () => {
+    const work = mkdtempSync(path.join(container, "manual-work-"))
+    const external = mkdtempSync(path.join(container, "manual-extra-"))
+    for (const repo of [work, external]) {
+      git(repo, "init", "-q")
+      git(repo, "config", "user.name", "test")
+      git(repo, "config", "user.email", "test@invalid.example")
+      writeFileSync(path.join(repo, "same.txt"), "original\n")
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "base")
+      writeFileSync(path.join(repo, "same.txt"), "selected\n")
+      writeFileSync(path.join(repo, "unselected"), "indexed\n")
+      git(repo, "add", "unselected")
+      writeFileSync(path.join(repo, "unselected"), "working\n")
+    }
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: work } })
+    mock.binding.mockResolvedValue({ version: "v1", workspacePath: work, repositoryPaths: [external], cardNumber: "C-1" })
+    const listed = await invoke("listGitPanelRepositories")
+    expect(listed).toHaveLength(2)
+    const scopes = [{ worktreePath: work }, { worktreePath: external, panelRepository: true }]
+    const previews = await Promise.all(scopes.map(options => invoke("getManualCommitFiles", { options })))
+    for (const preview of previews) {
+      expect(preview.success, preview.error).toBe(true)
+      expect(preview.files.map((file: { path: string }) => file.path)).toEqual(["same.txt", "unselected"])
+      expect(preview.panelRevision).toBeTruthy()
+    }
+    expect(previews[1]).toMatchObject({ panelBindingVersion: "v1", panelCardNumber: "C-1" })
+    const message = "C-1 #comment fix:two repositories #CMBDevClaw"
+    const confirm = (index: number, preview = previews[index]) => invoke("commitWorktree", {
+      message, filePaths: ["same.txt"], options: {
+        ...scopes[index], manualCommitSelection: true, panelRevision: preview.panelRevision,
+        panelBindingVersion: preview.panelBindingVersion
+      }
+    })
+    const first = await confirm(0)
+    expect(first).toMatchObject({ success: true, commitSha: git(work, "rev-parse", "HEAD") })
+    git(external, "checkout", "-qb", "different-at-same-sha")
+    expect(await confirm(1)).toMatchObject({ success: false })
+    const retry = await invoke("getManualCommitFiles", { options: scopes[1] })
+    expect(await confirm(1, retry)).toMatchObject({ success: true, commitSha: git(external, "rev-parse", "HEAD") })
+    expect(await confirm(0)).toMatchObject({ success: false })
+    expect((await invoke("getManualCommitFiles", { options: { worktreePath: external } })).success).toBe(false)
+    for (const repo of [work, external]) {
+      expect(git(repo, "rev-list", "--count", "HEAD")).toBe("2")
+      expect(git(repo, "show", "--pretty=format:", "--name-only", "HEAD")).toBe("same.txt")
+      expect(git(repo, "show", ":unselected")).toBe("indexed")
+      expect(readFileSync(path.join(repo, "unselected"), "utf8")).toBe("working\n")
+    }
+  })
+
+  it("rejects a successful hook that stages an unselected path before a manual commit is published", async () => {
+    const repo = mkdtempSync(path.join(container, "manual-hook-range-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    writeFileSync(path.join(repo, "tracked"), "base\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "initial")
+    const head = git(repo, "rev-parse", "HEAD")
+    writeFileSync(path.join(repo, "tracked"), "chosen\n")
+    writeFileSync(path.join(repo, "other"), "unselected\n")
+    const hooks = path.join(repo, "custom hooks")
+    mkdirSync(hooks)
+    git(repo, "config", "core.hooksPath", hooks)
+    writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\ngit add -- other\n", { mode: 0o755 })
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    await invoke("listGitPanelRepositories")
+    const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
+    const index = git(repo, "ls-files", "--stage")
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment fix:hook selection #CMBDevClaw", filePaths: ["tracked"],
+      options: { worktreePath: repo, panelRevision: preview.panelRevision, manualCommitSelection: true }
+    })
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("选定文件范围") })
+    expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+    expect(git(repo, "ls-files", "--stage")).toBe(index)
+    const order = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]
+    for (const hook of order) {
+      writeFileSync(path.join(hooks, hook), `#!/bin/sh\necho ${hook} >> .git/hook-order\n`, { mode: 0o755 })
+    }
+    expect(await invoke("commitWorktree", {
+      message: "C-1 #comment fix:valid hooks #CMBDevClaw", filePaths: ["tracked"],
+      options: { worktreePath: repo, panelRevision: preview.panelRevision, manualCommitSelection: true }
+    })).toMatchObject({ success: true })
+    expect(readFileSync(path.join(repo, ".git", "hook-order"), "utf8").trim().split(/\r?\n/)).toEqual(order)
+  })
+
+  it.each(["host Git", "legacy POSIX argv"])("publishes a long explicit selection as one manual commit with %s", async transport => {
+    const repo = mkdtempSync(path.join(container, "manual-long-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    // Exercise the legacy POSIX route even on Windows. Its argv fixture must exceed
+    // the pathspec-file threshold but still fit the test host's native process limit.
+    const legacyArgv = transport === "legacy POSIX argv"
+    if (legacyArgv) {
+      const selector = vi.spyOn(taskCommit, "gitForCommitPathspecFile").mockResolvedValue(null)
+      onTestFinished(() => selector.mockRestore())
+    }
+    const suffix = "x".repeat(legacyArgv ? 6 : 67)
+    const paths = Array.from({ length: 500 }, (_, index) => `selected [${index}] ${suffix}.txt`)
+    for (const file of paths) writeFileSync(path.join(repo, file), file)
+    writeFileSync(path.join(repo, "other"), "not selected")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    await invoke("listGitPanelRepositories")
+    const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
+    expect(preview.files).toHaveLength(paths.length + 1)
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment feat:large selection #CMBDevClaw", filePaths: paths,
+      options: { worktreePath: repo, manualCommitSelection: true, panelRevision: preview.panelRevision }
+    })
+    expect(result.success, result.error).toBe(true)
+    if (legacyArgv) expect(taskCommit.gitForCommitPathspecFile).toHaveBeenCalledOnce()
+    expect(git(repo, "rev-list", "--count", "HEAD")).toBe("1")
+    expect(new Set(git(repo, "ls-tree", "-r", "--name-only", "-z", "HEAD").split("\0").filter(Boolean))).toEqual(new Set(paths))
+    expect(git(repo, "status", "--porcelain")).toBe("?? other")
+  }, 60_000)
 
   it("lists both sources with their branches, deduplicating an authorized workspace checkout", async () => {
     mock.projection.mockResolvedValue({ metadata: { workspacePath: sibling } })

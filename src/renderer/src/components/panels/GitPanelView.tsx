@@ -35,6 +35,7 @@ import { OpenInIdeButton } from "@/components/ui/open-in-ide-button"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { toast } from "sonner"
 import { GitCommitDialog } from "./GitCommitDialog"
+import { GitMultiRepositoryCommitDialog, type MultiRepositoryCommitDraft } from "./GitMultiRepositoryCommitDialog"
 import type { CommitType } from "./GitCommitDialog"
 import { GitPanelRepositoryPicker } from "./GitPanelRepositoryPicker"
 import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../../../../shared/git-panel-repository"
@@ -345,6 +346,7 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
   const [catalogError, setCatalogError] = useState("")
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [bindingRevision, setBindingRevision] = useState(0)
+  const [multiCommit, setMultiCommit] = useState<MultiRepositoryCommitDraft | null>(null)
   const request = useRef(0)
 
   const reloadCatalog = useCallback(() => {
@@ -397,10 +399,16 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
         workspacePath={authorized?.path ?? props.workspacePath}
         authorizedRepository={authorized}
         catalog={catalog}
+        onOpenMultiCommit={setMultiCommit}
         onReloadCatalog={reloadCatalog}
         onSelectRepository={select}
         initialRepositoryPath={authorized ? undefined : selected?.path}
       />
+      {multiCommit && <GitMultiRepositoryCommitDialog
+        threadId={threadId} workspacePath={props.workspacePath} catalog={catalog}
+        bindingRevision={bindingRevision} initialDraft={multiCommit}
+        onClose={() => setMultiCommit(null)} onCommitted={reloadCatalog}
+      />}
     </div>
   )
 }
@@ -413,11 +421,13 @@ function GitPanelWorkspaceView({
   onOpenFileFolder,
   catalog,
   onReloadCatalog,
+  onOpenMultiCommit,
   onSelectRepository,
   initialRepositoryPath
 }: GitPanelViewProps & {
   catalog: GitPanelRepository[]
   onReloadCatalog: () => void
+  onOpenMultiCommit: (draft: MultiRepositoryCommitDraft) => void
   onSelectRepository: (repository: GitPanelRepository | null) => void
   initialRepositoryPath?: string
   authorizedRepository?: GitPanelRepository
@@ -2296,7 +2306,7 @@ function GitPanelWorkspaceView({
               {hasGitRepo && (
                 <p className="mt-1.5 text-xs text-muted-foreground leading-5">
                   {hasMultipleRepositories
-                    ? "当前工作区包含多个 Git 仓库。请在下方“操作仓库”选择具体子仓库后提交、推送或回退；Pull 在“全部仓库”下会逐仓库执行。"
+                    ? "提交时可选择具体仓库或全部仓库。在下方选择子仓库可推送或回退，Pull 在“全部仓库”下会逐仓库执行。"
                     : isWorktreePath
                       ? "当前目录是独立 worktree，可直接执行提交与推送。建议保持一个任务一个 worktree。"
                       : "当前目录是 Git 仓库主目录。建议切换到独立 worktree 后再执行任务，更安全。"}
@@ -2310,7 +2320,7 @@ function GitPanelWorkspaceView({
                       <div className="flex items-center gap-1">
                         <button
                           onClick={openCommitDialog}
-                          disabled={running !== null || !isDiffReady || !hasPending || (!hasMultipleRepositories && activeRepositoryCheckoutPending)}
+                          disabled={running !== null || (catalog.length < 2 && (!isDiffReady || !hasPending || (!hasMultipleRepositories && activeRepositoryCheckoutPending)))}
                           title={isInitialDiffLoading ? "准备中..." : "Commit 提交"}
                           aria-label={isInitialDiffLoading ? "准备中" : "Commit 提交"}
                           className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-border px-2 text-[11px]  cursor-pointer  disabled:opacity-50 disabled:cursor-not-allowed hover:bg-background-interactive hover:text-foreground transition-colors"
@@ -2765,6 +2775,11 @@ function GitPanelWorkspaceView({
         commitHistory={commitHistory}
         preferredTaskText={branchName}
         repositories={repositories}
+        currentRepositoryLabel={authorizedPath ?? pickedWorkspace?.path ?? workspacePath ?? undefined}
+        onSelectAllRepositories={catalog.length > 1 ? () => {
+          setSubmitAction(null)
+          onOpenMultiCommit({ cardNumber: commitCardNumber, commitType, commitMessage, history: commitHistory })
+        } : undefined}
         repositoryPath={commitRepositoryPath}
         repositoryLoading={commitMetaLoading}
         isWorktree={

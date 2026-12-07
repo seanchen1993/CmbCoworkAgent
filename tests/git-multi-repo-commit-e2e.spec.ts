@@ -722,6 +722,73 @@ async function verifyAuthorizedPanelWrites(
     existsSync(join(external, "panel-local.tmp")), "忽略规则在授权仓库生效并保留本地文件")
 }
 
+async function verifyBatchManualCommit(
+  page: Page, workspace: string, external: string, linkedWorktree: string
+): Promise<void> {
+  const sameName = "batch-shared.txt"
+  const linkedHead = git(linkedWorktree, ["rev-parse", "HEAD"])
+  const externalHead = git(external, ["rev-parse", "HEAD"])
+  writeFileSync(join(workspace, sameName), "workspace selection\n")
+  writeFileSync(join(external, sameName), "authorized selection\n")
+  // A real failing hook makes only the external checkout fail the first attempt.
+  const hooks = join(external, ".git", "batch-hooks")
+  mkdirSync(hooks)
+  const rejectHook = join(hooks, "pre-commit")
+  writeFileSync(rejectHook, "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+  git(external, ["config", "core.hooksPath", hooks])
+
+  await page.getByRole("button", { name: "任务提交设置", exact: true }).click()
+  await saveExternalAuthorization(page, external, "QA-EXTERNAL")
+  await page.getByRole("button", { name: /^操作仓库/ }).click()
+  await page.getByRole("dialog").getByRole("button").filter({ hasText: external }).click()
+  await page.getByRole("button", { name: `查看 ${sameName} 的 diff`, exact: true }).waitFor()
+  await page.getByRole("button", { name: "Commit 提交", exact: true }).click()
+  const dialog = page.getByRole("dialog").filter({ hasText: "Git Commit" })
+  await dialog.locator("#git-commit-repository").click()
+  await page.getByRole("option", { name: "全部仓库", exact: true }).click()
+  const workspaceGroup = dialog.getByRole("group", { name: `仓库 ${workspace}`, exact: true })
+  const externalGroup = dialog.getByRole("group", { name: `仓库 ${external}`, exact: true })
+  const checkbox = (group: typeof workspaceGroup) =>
+    group.getByRole("checkbox", { name: `选择文件 ${sameName}`, exact: true })
+  await checkbox(workspaceGroup).waitFor()
+  await checkbox(externalGroup).waitFor()
+  const selectAll = dialog.getByRole("checkbox", { name: "选择全部仓库的文件" })
+  await selectAll.check()
+  assert(await checkbox(workspaceGroup).isChecked() && await checkbox(externalGroup).isChecked(),
+    "全选覆盖两个同名仓库的文件")
+  await selectAll.uncheck()
+  await checkbox(workspaceGroup).check()
+  assert(!await checkbox(externalGroup).isChecked(), "同名文件按仓库独立选择")
+  await checkbox(externalGroup).check()
+  await dialog.locator("#git-message").fill("manual multi checkout")
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "git-panel-multi-commit.png") })
+  await dialog.locator("#git-commit-button").click()
+  const reload = externalGroup.getByRole("button", { name: "重新加载此仓库" })
+  await reload.waitFor({ timeout: 60_000 })
+  const workspaceHead = git(workspace, ["rev-parse", "HEAD"])
+  assert(git(workspace, ["diff-tree", "--no-commit-id", "--name-only", "-r", workspaceHead]) === sameName &&
+    git(workspace, ["show", `HEAD:${sameName}`]) === "workspace selection", "工作区仅提交勾选文件")
+  assert(git(external, ["rev-parse", "HEAD"]) === externalHead &&
+    readFileSync(join(external, sameName), "utf8") === "authorized selection\n", "失败仓库保留待提交文件")
+  unlinkSync(rejectHook)
+  await reload.click()
+  await checkbox(externalGroup).check()
+  await dialog.locator("#git-commit-button").click()
+  await externalGroup.getByText(/已提交/).first().waitFor({ timeout: 60_000 })
+  assert(git(external, ["rev-parse", "HEAD^"]) === externalHead &&
+    git(external, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]) === sameName &&
+    git(external, ["show", `HEAD:${sameName}`]) === "authorized selection", "失败仓库重试只生成一个选定文件的提交")
+  assert(git(workspace, ["rev-parse", "HEAD"]) === workspaceHead &&
+    git(linkedWorktree, ["rev-parse", "HEAD"]) === linkedHead, "重试保留已成功仓库和未选工作树")
+  await page.keyboard.press("Escape")
+  await dialog.waitFor({ state: "hidden" })
+  await page.getByRole("button", { name: "QA-EXTERNAL", exact: true }).click()
+  const settings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
+  await settings.getByRole("button", { name: "撤销授权", exact: true }).click()
+  await settings.waitFor({ state: "hidden" })
+  log("PASS 全部仓库逐文件提交、部分失败与重试")
+}
+
 async function deleteWorkspaceThread(page: Page, threadId: string): Promise<void> {
   await page.evaluate<void, string>(async (id) => {
     await (window as unknown as WindowWithApi).api.threads.delete(id)
@@ -840,6 +907,7 @@ async function main(): Promise<void> {
       existsSync(join(mainRepository, "workspace-only.txt")) && existsSync(join(linkedWorktree, "linked-only.txt")),
       "授权仓库操作保留会话内主仓库和独立工作树的 HEAD 与待提交文件")
     await page.keyboard.press("Escape")
+    await verifyBatchManualCommit(page, mainRepository, external, linkedWorktree)
     await page.getByRole("tab", { name: "对话模式", exact: true }).click()
     await openChatSettings(page)
     const chatSettings = page.getByRole("dialog", { name: "本任务的 Git 提交" })

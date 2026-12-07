@@ -8,6 +8,8 @@ import {
 } from "electron"
 import Store from "electron-store"
 import { userIdentityKey } from "../../shared/user-identity"
+import type { GitPanelCommitOptions, ManualCommitFiles, ManualCommitScope } from "../../shared/git-panel-repository"
+import { prepareManualCommitHooks } from "./manual-commit-hooks"
 import {
   getGitPanelFileOperationPaths,
   type GitPanelChangeMetadata,
@@ -56,6 +58,7 @@ import {
 import {
   discoverWorkspaceGitRepositories,
   type DiscoveredGitRepository,
+  getGitRootForPath,
   resolveGitOperationPath
 } from "../services/git-repository-discovery"
 import { normalizeGitWorkspacePathKey, normalizeWorkspacePathKey } from "../../shared/workspace-path"
@@ -109,7 +112,8 @@ import {
 import {
   type TaskCommitCandidate,
   captureEligibleTaskCommitPreview,
-  executeTaskBoundGitCommit
+  executeTaskBoundGitCommit,
+  gitForCommitPathspecFile
 } from "../services/task-bound-git-commit"
 import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex } from "../services/task-commit-recovery"
 import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
@@ -1720,6 +1724,7 @@ async function runGit(
     maxBufferBytes?: number
     env?: NodeJS.ProcessEnv
     signal?: AbortSignal
+    executable?: string
   }
 ): Promise<string> {
   const signal = options?.signal ?? currentGitReadSignal()
@@ -1730,7 +1735,7 @@ async function runGit(
   const command = formatGitCommand(worktreePath, args)
   if (!silent) console.log(`[GitPanel][exec] ${command}`)
   try {
-    const { stdout } = await execFileAsync("git", baseArgs, {
+    const { stdout } = await execFileAsync(options?.executable ?? "git", baseArgs, {
       env: { ...GIT_BASE_ENV, ...options?.env },
       timeout: options?.timeoutMs ?? (signal ? 20_000 : undefined),
       maxBuffer: maxBufferBytes,
@@ -1750,7 +1755,7 @@ async function runGit(
     // 自动修复一次 safe.directory 后重试：
     // 保证正常用户路径能自愈，同时限制为“仅一次重试”避免无限循环。
     await addSafeDirectory(worktreePath)
-    const { stdout } = await execFileAsync("git", baseArgs, {
+    const { stdout } = await execFileAsync(options?.executable ?? "git", baseArgs, {
       env: { ...GIT_BASE_ENV, ...options?.env },
       timeout: options?.timeoutMs ?? (signal ? 20_000 : undefined),
       maxBuffer: maxBufferBytes,
@@ -1911,12 +1916,16 @@ async function stageFilesForCommit(
 
   if (existingPathspecs.length > 0) {
     // 示例：git -C <repo> --literal-pathspecs add -- test/fibonacci.js
-    await runGitWithLiteralPathspecs(worktreePath, ["add"], existingPathspecs, { env })
+    for (const chunk of chunkGitPathspecs(existingPathspecs)) {
+      await runGitWithLiteralPathspecs(worktreePath, ["add"], chunk, { env })
+    }
   }
 
   if (removedPathspecs.length > 0) {
     // 示例：git -C <repo> --literal-pathspecs update-index --remove -- fibonacci.js
-    await runGitWithLiteralPathspecs(worktreePath, ["update-index", "--remove"], removedPathspecs, { env })
+    for (const chunk of chunkGitPathspecs(removedPathspecs)) {
+      await runGitWithLiteralPathspecs(worktreePath, ["update-index", "--remove"], chunk, { env })
+    }
   }
 
   return { existingPathspecs, removedPathspecs }
@@ -1931,7 +1940,8 @@ async function commitAuthorizedPanelSelection(
   worktreePath: string,
   files: string[],
   message: string,
-  assertCurrent: () => Promise<void>
+  assertCurrent: () => Promise<void>,
+  manualSelection = false
 ): Promise<{ sha: string; warning?: string }> {
   const gitIndex = (await runGit(worktreePath, ["rev-parse", "--git-path", "index"], { silent: true }))
     .replace(/\r?\n$/, "")
@@ -1940,6 +1950,8 @@ async function commitAuthorizedPanelSelection(
   const reservation = await fs.open(lock, "wx")
   const candidate = index + ".panel-" + randomUUID()
   const env = { GIT_INDEX_FILE: candidate }
+  let temporary: string | undefined
+  let legacyPathspecArgv = false
   let committed = false
   let sha = ""
   let warning: string | undefined
@@ -1960,17 +1972,45 @@ async function commitAuthorizedPanelSelection(
       // An unborn checkout can legitimately have no index yet.
     }
     await stageFilesForCommit(worktreePath, files, env)
+    let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
+    let executable: string | undefined
+    let commitEnv: NodeJS.ProcessEnv = env
+    if (manualSelection) {
+      const root = await getGitRootForPath(worktreePath)
+      if (!root) throw new Error("目标仓库已不可用")
+      temporary = await fs.mkdtemp(path.join(path.dirname(index), "manual-commit-"))
+      const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
+      const config = await prepareManualCommitHooks(hooks, temporary)
+      commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
+      if (exceedsGitPathspecBudget(files)) {
+        const pathspecGit = await gitForCommitPathspecFile(root)
+        if (pathspecGit) {
+          executable = pathspecGit
+          const input = path.join(temporary, "selection")
+          await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
+          commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
+        } else {
+          legacyPathspecArgv = true
+        }
+      }
+      commitArgs = [...config, ...commitArgs]
+    }
     await assertCurrent()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
-    await runGitWithLiteralPathspecs(worktreePath, ["commit", "-m", message], files, { env })
+    await runGit(worktreePath, commitArgs, { env: commitEnv, executable })
     committed = true
     sha = (await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")).trim()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换")
     await fs.rename(candidate, index)
   } catch (error) {
+    if (legacyPathspecArgv && !committed && (error as NodeJS.ErrnoException).code === "E2BIG") {
+      throw new Error("所选文件的提交参数超过系统限制。请使用 Git 2.25 或更高版本一次提交所有选定文件。")
+    }
     if (!committed) throw error
     warning = `提交已创建，安装暂存区失败。请保留 ${candidate} 以恢复暂存区。`
   } finally {
+    if (temporary) await fs.rm(temporary, { recursive: true, force: true }).catch(error =>
+      console.warn("[GitPanel] failed to remove manual commit scratch directory", error))
     try {
       if (await ownsLock()) await fs.unlink(lock)
       if (!committed) await fs.rm(candidate, { force: true })
@@ -2350,18 +2390,10 @@ function isGitRebaseConflictError(error: unknown): boolean {
   )
 }
 
-async function resolveThreadWorkspaceContext(
+async function readThreadWorkspaceLocation(
   threadId: string,
   hydration?: { webContentsId?: number; requestScope?: string }
-): Promise<{
-  metadata: Record<string, unknown>
-  workspacePath: string | null
-  isWorktree: boolean
-  isGitRepo: boolean
-  worktreeBaseCommit: string | null
-  worktreeBranch: string | null
-  repositories: DiscoveredGitRepository[]
-}> {
+) {
   let metadata: Record<string, unknown> = {}
   try {
     const projection = await readThreadGitContextInWorker(
@@ -2382,9 +2414,24 @@ async function resolveThreadWorkspaceContext(
     }
   }
   const workspacePath = typeof metadata.workspacePath === "string" ? metadata.workspacePath : null
+  return { workspacePath, metadata }
+}
+
+async function resolveThreadWorkspaceContext(
+  threadId: string,
+  hydration?: { webContentsId?: number; requestScope?: string }
+): Promise<{
+  metadata: Record<string, unknown>
+  workspacePath: string | null
+  isWorktree: boolean
+  isGitRepo: boolean
+  worktreeBaseCommit: string | null
+  worktreeBranch: string | null
+  repositories: DiscoveredGitRepository[]
+}> {
+  const { metadata, workspacePath } = await readThreadWorkspaceLocation(threadId, hydration)
   const metadataMarkedWorktree = Boolean(metadata.isWorktree)
   const cachedGitContext = readThreadGitContextCache(metadata, workspacePath)
-
   let isGitRepo = false
   let detectedWorktree = false
   let repositories: DiscoveredGitRepository[] = []
@@ -2541,10 +2588,10 @@ export async function withAuthorizedGitPanelRead<T>(
 
 async function readPanelSnapshot<T>(
   worktreePath: string,
-  version: string,
+  version: string | undefined,
   expected: GitPanelSnapshot,
   read: () => Promise<T>
-): Promise<T & GitPanelSnapshot> {
+): Promise<T & { panelRevision: string; panelBindingVersion?: string }> {
   const revision = await readCommitPreviewRevision(worktreePath)
   if ((expected.panelRevision !== undefined && expected.panelRevision !== revision) ||
       (expected.panelBindingVersion !== undefined && expected.panelBindingVersion !== version)) {
@@ -2555,6 +2602,36 @@ async function readPanelSnapshot<T>(
     throw new Error("读取期间仓库分支或提交已变更，请刷新 Git 面板")
   }
   return { ...result, panelBindingVersion: version, panelRevision: revision }
+}
+
+async function manualWorkspaceTarget(workspacePath: string, requestedPath: string) {
+  if (!requestedPath || !path.isAbsolute(requestedPath)) {
+    throw new Error("所选仓库已不在当前工作区列表中，请刷新后重新选择")
+  }
+  const target = await resolveGitOperationPath(workspacePath, requestedPath)
+  if ("error" in target) throw new Error(target.error)
+  // A workspace inside an existing repo is itself a valid scope. Every discovered
+  // child must still be the checkout root, not a folder now belonging to its parent.
+  if (path.relative(workspacePath, requestedPath) &&
+      (path.relative(await fs.realpath(target.gitRoot), target.worktreePath) ||
+        await getGitRootForPath(path.dirname(requestedPath)))) {
+    throw new Error("所选仓库路径已变化，请刷新后重新选择")
+  }
+  return target
+}
+
+async function readManualCommitFiles(
+  repository: string, version?: string, panelCardNumber?: string
+): Promise<ManualCommitFiles> {
+  const result = await readPanelSnapshot(repository, version, {}, () =>
+    getChangedFileEntriesForGitOps(repository, [], {
+      includeAllWhenNoTracked: true, silent: true, combineMoves: version === undefined
+    }).then(files => ({ files }))
+  )
+  return {
+    ...result, success: true, panelCardNumber,
+    branch: describeCommitPreviewBranch(result.panelRevision)
+  }
 }
 
 export async function resolveAuthorizedGitPanelWrite(
@@ -3325,7 +3402,10 @@ async function getChangedFileEntriesForGitOps(
     return []
   }
 
-  const statusPathspecs = filterByTracked ? normalizedTrackedFiles : ["."]
+  // Keep rename/copy pairing intact while avoiding oversized native command lines.
+  // The projection below still restricts the result to the selected exact paths.
+  const statusPathspecs =
+    filterByTracked && !exceedsGitPathspecBudget(normalizedTrackedFiles) ? normalizedTrackedFiles : ["."]
   // 列目录场景排除 node_modules 等噪音目录，避免“提交全部”把依赖/构建产物一并暂存。
   const statusOut = await runStatusPorcelain(worktreePath, statusPathspecs, {
     silent,
@@ -4259,6 +4339,10 @@ function* chunkGitPathspecs(paths: string[]) {
   if (group.length) yield group
 }
 
+function exceedsGitPathspecBudget(files: string[]): boolean {
+  return files.reduce((total, file) => total + file.length * 2 + 3, 0) > 16_000
+}
+
 async function readReviewedFileDiff(
   scope: string,
   file: string,
@@ -4618,6 +4702,21 @@ export function registerModelHandlers(
   trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
 ): void {
   const workspaceScanCleanupOwners = new Set<number>()
+  // A panel enumerates its task's repositories once, then reads each checkout in
+  // parallel. Keep that membership per renderer and task; revalidate the live
+  // workspace, real checkout and branch on every manual write.
+  const manualCatalogs = new WeakMap<IpcMainInvokeEvent["sender"], Map<string, {
+    workspacePath: string
+    paths: Set<string>
+  }>>()
+  function assertManualCatalog(event: IpcMainInvokeEvent, threadId: string, workspacePath: string | null, requested?: string) {
+    const catalog = manualCatalogs.get(event.sender)?.get(threadId)
+    if (!workspacePath || !requested || !catalog || path.relative(catalog.workspacePath, workspacePath) ||
+        !catalog.paths.has(getCacheKeyForPath(requested))) {
+      throw new Error("所选仓库已不在当前工作区列表中，请刷新后重新选择")
+    }
+    return manualWorkspaceTarget(workspacePath, requested)
+  }
   // List all effective models.
   ipcMain.handle("models:list", () => {
     return getModelConfigs().map(toRendererModelConfig)
@@ -6009,6 +6108,25 @@ export function registerModelHandlers(
   )
 
   ipcMain.handle(
+    "workspace:getManualCommitFiles",
+    (event, { threadId, options }: { threadId: string; options: ManualCommitScope }) =>
+      gitReadRequestCoordinator.run(event.sender, "commit-preview", JSON.stringify(["manual", threadId, options?.worktreePath]), threadId, async () => {
+        try {
+          if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看提交文件")
+          if (options?.panelRepository) {
+            return await withAuthorizedGitPanelRead(threadId, options.worktreePath, (_scope, repository, version, card) =>
+              readManualCommitFiles(repository, version, card))
+          }
+          const { workspacePath } = await readThreadWorkspaceLocation(threadId)
+          const target = await assertManualCatalog(event, threadId, workspacePath, options?.worktreePath)
+          return await readManualCommitFiles(target.worktreePath)
+        } catch (error) {
+          return { success: false, files: [], error: error instanceof Error ? error.message : "读取提交文件失败" }
+        }
+      })
+  )
+
+  ipcMain.handle(
     "workspace:listGitPanelRepositories",
     (event, { threadId }: { threadId: string }) =>
       gitReadRequestCoordinator.run(event.sender, "panel", "repositories", threadId, async () => {
@@ -6017,7 +6135,16 @@ export function registerModelHandlers(
           webContentsId: event.sender.id,
           requestScope: "git-panel-repositories"
         })
-        return getGitPanelRepositories(threadId, context)
+        const repositories = await getGitPanelRepositories(threadId, context)
+        let byThread = manualCatalogs.get(event.sender)
+        if (!byThread) manualCatalogs.set(event.sender, byThread = new Map())
+        byThread.delete(threadId)
+        if (context.workspacePath) byThread.set(threadId, {
+          workspacePath: context.workspacePath,
+          paths: new Set(repositories.filter(repo => repo.source === "workspace").map(repo => getCacheKeyForPath(repo.path)))
+        })
+        if (byThread.size > 64) byThread.delete(byThread.keys().next().value!)
+        return repositories
       })
   )
 
@@ -6373,14 +6500,11 @@ export function registerModelHandlers(
         threadId: string
         message: string
         filePaths?: string[]
-        options?: GitPanelOperationOptions & {
-          agentInitiated?: boolean
-          commitBindingVersion?: string
-          commitPreviewRevision?: string
-        }
+        options?: GitPanelCommitOptions
       }
     ) => {
-      const preparation = prepareGitPanelWrite(options?.panelRepository ? "exclusive-panel" : "panel")
+      const manualSelection = options?.manualCommitSelection === true
+      const preparation = prepareGitPanelWrite(options?.panelRepository || manualSelection ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
       try {
         logGitStep(threadId, "commit", "开始提交")
@@ -6389,12 +6513,18 @@ export function registerModelHandlers(
           return { success: false, error: "当前任务不存在" }
         }
         const commitThreadIncarnation = captureThreadIncarnation(commitEntryThread)
-        const context = await resolveThreadWorkspaceContext(threadId)
+        const context = manualSelection
+          ? await readThreadWorkspaceLocation(threadId)
+          : await resolveThreadWorkspaceContext(threadId)
         if (!matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation)) {
           return { success: false, error: THREAD_INCARNATION_CHANGED_ERROR }
         }
         if (!context.workspacePath) return { success: false, error: "当前任务未配置工作区" }
         const workspacePath = context.workspacePath
+        if (manualSelection && (!trustedTaskRenderer(event) || !options?.panelRevision ||
+            options?.agentInitiated || options?.commitBindingVersion || options?.commitPreviewRevision)) {
+          throw new Error("请在手动提交窗口重新选择仓库和文件")
+        }
         const authorized = options?.panelRepository
           ? await resolveAuthorizedGitPanelWrite(threadId, options, trustedTaskRenderer(event))
           : undefined
@@ -6411,9 +6541,28 @@ export function registerModelHandlers(
             options?.worktreePath,
             options?.commitBindingVersion
           )
-        const target = authorized ? { ...authorized, external: true } : await resolveTarget()
+        const target = authorized ? { ...authorized, external: true }
+          : manualSelection ? { ...await assertManualCatalog(event, threadId, workspacePath, options?.worktreePath), external: false }
+            : await resolveTarget()
         if ("error" in target) return { success: false, error: target.error }
         const worktreePath = target.worktreePath
+        if (manualSelection) assertExactPanelFiles(worktreePath, filePaths)
+        const assertManualCurrent = async (): Promise<void> => {
+          const live = await readThreadWorkspaceLocation(threadId)
+          if (!matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation) ||
+              !live.workspacePath || path.relative(live.workspacePath, workspacePath)) {
+            throw new Error("任务工作区已变更，请刷新仓库列表")
+          }
+          if (authorized) {
+            await authorized.assertCurrent()
+          } else {
+            const current = await assertManualCatalog(event, threadId, live.workspacePath, options?.worktreePath)
+            if (path.relative(current.worktreePath, worktreePath) ||
+                options?.panelRevision !== await readCommitPreviewRevision(worktreePath)) {
+              throw new Error("当前仓库分支或提交已变更，请刷新后重新确认")
+            }
+          }
+        }
         const version = options?.commitBindingVersion
         const preview = version
           ? getTaskCommitPreview(options?.commitPreviewRevision, threadId, version, worktreePath)
@@ -6432,6 +6581,7 @@ export function registerModelHandlers(
           if (recoveryError) return { success: false, error: recoveryError }
         } else {
           releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
+          if (manualSelection) await assertManualCurrent()
         }
         const checkReviewedCommit = async (): Promise<void> => {
           if (!preview) return
@@ -6476,7 +6626,7 @@ export function registerModelHandlers(
         }
 
         const resolvedFiles = new Set(filesToCommit)
-        if (authorized && (resolvedFiles.size !== new Set(filePaths).size ||
+        if ((authorized || manualSelection) && (resolvedFiles.size !== new Set(filePaths).size ||
             !filePaths!.every((file) => resolvedFiles.has(file)))) {
           throw new Error("已选文件的提交范围已变化，请刷新后重新选择")
         }
@@ -6583,10 +6733,12 @@ export function registerModelHandlers(
           } catch (error) {
             console.warn("[GitPanel] failed to clear published file evidence", commitSha, error)
           }
-        } else if (authorized) {
+        } else if (manualSelection || authorized) {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
           const result = await commitAuthorizedPanelSelection(
-            worktreePath, filesToCommit, message, authorized.assertCurrent
+            worktreePath, filesToCommit, message,
+            manualSelection ? assertManualCurrent : authorized!.assertCurrent,
+            manualSelection
           )
           commitSha = result.sha
           warning = result.warning
@@ -6637,7 +6789,7 @@ export function registerModelHandlers(
           console.warn("[GitPanel] failed to record published commit", commitSha, error)
         }
         logGitStep(threadId, "commit", "提交成功")
-        return { success: true, warning }
+        return { success: true, commitSha, warning }
       } catch (e) {
         logGitStep(
           threadId,

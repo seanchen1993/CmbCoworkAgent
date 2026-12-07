@@ -1,4 +1,5 @@
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -1913,6 +1914,8 @@ const api = {
     },
     listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
       ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope): Promise<ManualCommitFiles> =>
+      ipcRenderer.invoke("workspace:getManualCommitFiles", { threadId, options }),
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -2163,18 +2166,14 @@ const api = {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ): Promise<{ success: boolean; error?: string; warning?: string }> => {
+      options?: GitPanelCommitOptions
+    ): Promise<GitPanelCommitResult> => {
       return ipcRenderer.invoke("workspace:commitWorktree", {
         threadId,
         message,
         filePaths,
         options
-      }) as Promise<{
-        success: boolean
-        error?: string
-        warning?: string
-      }>
+      }) as Promise<GitPanelCommitResult>
     },
     pushWorktree: (
       threadId: string,
