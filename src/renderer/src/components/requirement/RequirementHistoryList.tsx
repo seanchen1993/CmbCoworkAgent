@@ -149,6 +149,7 @@ export function RequirementHistoryList({
   onPageSizeChange,
   activeRequirementId,
   initialLocalPage,
+  onLocalPageChange,
   onActivate,
   mineOnly,
   systemId,
@@ -170,6 +171,7 @@ export function RequirementHistoryList({
   onPageSizeChange: (size: number) => void
   activeRequirementId?: string | null
   initialLocalPage?: number
+  onLocalPageChange?: (page: number) => void
   onActivate: (requirement: RequirementRecord, page: number) => void
   mineOnly: boolean
   systemId: string | null
@@ -264,10 +266,15 @@ export function RequirementHistoryList({
       setIsDeleting(false)
     }
   }
+  const changeLocalPage = (nextPage: number): void => {
+    setPageState({ filterKey, page: nextPage })
+    onLocalPageChange?.(nextPage)
+  }
   const changePageSize = (value: string): void => {
     const size = Number(value)
     if (!Number.isFinite(size) || size === pageSize) return
     setPageState({ filterKey, page: 1 })
+    onLocalPageChange?.(1)
     onPageSizeChange(size)
   }
 
@@ -539,7 +546,7 @@ export function RequirementHistoryList({
             onClick={() =>
               usesServerPagination
                 ? onServerPageChange(currentPage - 2)
-                : setPageState({ filterKey, page: currentPage - 1 })
+                : changeLocalPage(currentPage - 1)
             }
             className="flex size-8 items-center justify-center rounded-lg border border-border bg-background-elevated disabled:opacity-40"
             aria-label="上一页"
@@ -557,9 +564,7 @@ export function RequirementHistoryList({
                 type="button"
                 aria-current={number === currentPage ? "page" : undefined}
                 onClick={() =>
-                  usesServerPagination
-                    ? onServerPageChange(number - 1)
-                    : setPageState({ filterKey, page: number })
+                  usesServerPagination ? onServerPageChange(number - 1) : changeLocalPage(number)
                 }
                 className={cn(
                   "size-8 rounded-lg border text-xs font-semibold",
@@ -578,7 +583,7 @@ export function RequirementHistoryList({
             onClick={() =>
               usesServerPagination
                 ? onServerPageChange(currentPage)
-                : setPageState({ filterKey, page: currentPage + 1 })
+                : changeLocalPage(currentPage + 1)
             }
             className="flex size-8 items-center justify-center rounded-lg border border-border bg-background-elevated disabled:opacity-40"
             aria-label="下一页"

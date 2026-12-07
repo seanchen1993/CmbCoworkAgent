@@ -31,9 +31,7 @@ import {
   sortRequirementsByUpdatedAt,
   type RequirementRecord
 } from "./requirement-data"
-import {
-  ensureRequirementSessionCapabilities
-} from "./requirement-session-capabilities"
+import { ensureRequirementSessionCapabilities } from "./requirement-session-capabilities"
 import { createRequirementWithSkills } from "./requirement-creation"
 import {
   getRequirementSystemName,
@@ -64,12 +62,9 @@ import {
 import {
   leanstarRequirementsApi,
   type ProductRequirement,
+  type NamespaceTreeNode,
   type RichComponent
 } from "@/api/leanstar-requirements"
-import {
-  REQUIREMENT_SPACE_MOCK,
-  REQUIREMENT_SPACE_MOCK_ENABLED
-} from "@/api/leanstar-requirements.mock"
 import {
   buildRequirementDevelopmentPrompt,
   findRequirementDevelopmentThreads,
@@ -252,6 +247,10 @@ export function RequirementEntryView({
   const [currentUserOriginOrgId, setCurrentUserOriginOrgId] = useState("")
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
+  const spaceTreeAttemptRef = useRef<number | null>(null)
+  const [spaceNamespaces, setSpaceNamespaces] = useState<NamespaceTreeNode[]>([])
+  const [selectedSpaceOrgId, setSelectedSpaceOrgId] = useState("")
+  const [spaceTreeLoading, setSpaceTreeLoading] = useState(false)
 
   useEffect(() => {
     window.sessionStorage.setItem(
@@ -418,29 +417,71 @@ export function RequirementEntryView({
       screen !== "history" ||
       !requirementsLoaded ||
       sourceFilter !== "space" ||
+      selectedSpaceOrgId ||
+      spaceTreeAttemptRef.current === requirementSpaceRetryToken
+    )
+      return
+    spaceTreeAttemptRef.current = requirementSpaceRetryToken
+    let cancelled = false
+    setSpaceTreeLoading(true)
+    void leanstarRequirementsApi
+      .getNamespaceTree()
+      .then((tree) => {
+        if (cancelled) return
+        const accessible: NamespaceTreeNode[] = []
+        const visit = (nodes: NamespaceTreeNode[]): void => {
+          for (const node of nodes) {
+            if (node.accessible && node.devopsOrgId) accessible.push(node)
+            visit(node.children ?? [])
+          }
+        }
+        visit(tree.namespaceTreeList ?? [])
+        setSpaceNamespaces(accessible)
+        setSelectedSpaceOrgId((current) =>
+          accessible.some((node) => node.devopsOrgId === current)
+            ? current
+            : ((accessible.find((node) => node.selected) ?? accessible[0])?.devopsOrgId ?? "")
+        )
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        if (error instanceof Error && error.message.includes("Leanstar Access Token")) {
+          setTokenDraft("")
+          setTokenDialogOpen(true)
+        } else {
+          toast.error(error instanceof Error ? error.message : "加载空间列表失败")
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSpaceTreeLoading(false)
+      })
+    return () => {
+      cancelled = true
+      if (spaceTreeAttemptRef.current === requirementSpaceRetryToken) {
+        spaceTreeAttemptRef.current = null
+      }
+    }
+  }, [screen, requirementsLoaded, sourceFilter, selectedSpaceOrgId, requirementSpaceRetryToken])
+
+  useEffect(() => {
+    if (
+      screen !== "history" ||
+      !requirementsLoaded ||
+      sourceFilter !== "space" ||
       requirementSpaceLoadedRef.current
     )
       return
     requirementSpaceLoadedRef.current = true
-    const implementGroupDevopsOrgId = currentUserOriginOrgId
-    if (REQUIREMENT_SPACE_MOCK_ENABLED && requirementSpacePage === 0) {
-      const mockRequirement = fromRequirementSpaceItem(
-        REQUIREMENT_SPACE_MOCK,
-        implementGroupDevopsOrgId || "mock-org",
-        currentUserOrgName || "需求空间3.0"
-      )
-      setRequirementSpaceTotal((current) => Math.max(1, current))
-      setRequirements((current) => [
-        ...current.filter(
-          (item) => item.origin !== "space" || item.sourceName !== REQUIREMENT_SPACE_MOCK.code
-        ),
-        mockRequirement
-      ])
-    }
+    const selectedNamespace = spaceNamespaces.find(
+      (node) => node.devopsOrgId === selectedSpaceOrgId
+    )
+    const implementGroupDevopsOrgId = selectedNamespace?.devopsOrgId ?? ""
+    const spaceOrgName = selectedNamespace?.pathName.split("/").pop() || currentUserOrgName
     if (!implementGroupDevopsOrgId) {
       requirementSpaceLoadedRef.current = false
       return
     }
+    let cancelled = false
     setRequirementSpaceLoading(true)
     void leanstarRequirementsApi
       .listDeliveryRequirements(
@@ -449,12 +490,14 @@ export function RequirementEntryView({
         requirementSpacePageSize
       )
       .then((page) => {
+        if (cancelled) return []
         setRequirementSpaceTotal(page.total ?? page.content?.length ?? 0)
         return (page.content ?? []).map((item) =>
-          fromRequirementSpaceItem(item, implementGroupDevopsOrgId, currentUserOrgName)
+          fromRequirementSpaceItem(item, implementGroupDevopsOrgId, spaceOrgName)
         )
       })
       .then((spaceRequirements) => {
+        if (cancelled) return
         setRequirements((current) => [
           ...current.filter((item) => item.origin !== "space"),
           ...spaceRequirements
@@ -475,6 +518,7 @@ export function RequirementEntryView({
         setScreen("space-detail")
       })
       .catch((error: unknown) => {
+        if (cancelled) return
         requirementSpaceLoadedRef.current = false
         if (error instanceof Error && error.message.includes("Leanstar Access Token")) {
           setTokenDraft("")
@@ -483,10 +527,16 @@ export function RequirementEntryView({
         }
         console.warn("加载需求空间3.0列表失败", error)
       })
-      .finally(() => setRequirementSpaceLoading(false))
+      .finally(() => {
+        if (!cancelled) setRequirementSpaceLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [
     currentUserOrgName,
-    currentUserOriginOrgId,
+    selectedSpaceOrgId,
+    spaceNamespaces,
     requirementSpaceRetryToken,
     requirementSpacePage,
     requirementSpacePageSize,
@@ -506,6 +556,7 @@ export function RequirementEntryView({
       const result = await window.api.requirements.saveToken(token)
       if (!result.success) throw new Error(result.error || "保存 Token 失败")
       requirementSpaceLoadedRef.current = false
+      setSelectedSpaceOrgId("")
       setTokenDialogOpen(false)
       setRequirementSpaceRetryToken((value) => value + 1)
       toast.success("Token 已保存，正在重新加载需求空间数据")
@@ -1082,7 +1133,16 @@ export function RequirementEntryView({
           requirements={requirements}
           currentUser={currentUser}
           sourceFilter={sourceFilter}
-          requirementSpaceLoading={requirementSpaceLoading}
+          requirementSpaceLoading={requirementSpaceLoading || spaceTreeLoading}
+          spaceNamespaces={spaceNamespaces}
+          selectedSpaceOrgId={selectedSpaceOrgId}
+          onSelectSpaceOrgId={(id) => {
+            requirementSpaceLoadedRef.current = false
+            setRequirementSpacePage(0)
+            setRequirementSpaceTotal(0)
+            setRequirements((current) => current.filter((item) => item.origin !== "space"))
+            setSelectedSpaceOrgId(id)
+          }}
           requirementSpaceTotal={requirementSpaceTotal}
           requirementSpacePage={requirementSpacePage}
           activeRequirementId={selectedRequirement?.id ?? null}

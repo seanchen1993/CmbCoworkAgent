@@ -1,4 +1,5 @@
 import type {
+  NamespaceTreeNode,
   ProductRequirement,
   RequirementDetail,
   RequirementDocumentContent,
@@ -7,6 +8,51 @@ import type {
 
 export const REQUIREMENT_SPACE_MOCK_ENABLED = import.meta.env.DEV
 export const REQUIREMENT_SPACE_MOCK_CODE = "MOCK-SPACE-001"
+
+export const REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE: NamespaceTreeNode[] = [
+  {
+    devopsOrgId: "mock-root",
+    pathName: "示例组织",
+    pathId: "mock-root",
+    accessible: false,
+    children: [
+      {
+        devopsOrgId: "mock-department",
+        pathName: "示例组织/示例研发部",
+        pathId: "mock-root/mock-department",
+        orgLevel: "部门",
+        accessible: false,
+        children: [
+          {
+            devopsOrgId: "mock-org-001",
+            pathName: "示例组织/示例研发部/示例开发组",
+            pathId: "mock-root/mock-department/mock-org-001",
+            orgLevel: "组",
+            namespaceId: "mock-namespace-001",
+            namespaceEnabled: true,
+            namespaceType: "IT_GROUP",
+            accessible: true,
+            selected: true,
+            isOrgLeaf: true,
+            children: []
+          },
+          {
+            devopsOrgId: "mock-org-002",
+            pathName: "示例组织/示例研发部/示例测试组",
+            pathId: "mock-root/mock-department/mock-org-002",
+            orgLevel: "组",
+            namespaceId: "mock-namespace-002",
+            namespaceEnabled: true,
+            namespaceType: "IT_GROUP",
+            accessible: true,
+            isOrgLeaf: true,
+            children: []
+          }
+        ]
+      }
+    ]
+  }
+]
 
 export const REQUIREMENT_SPACE_MOCK: ProductRequirement = {
   id: "mock-space-001",

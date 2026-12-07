@@ -4,7 +4,10 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import type { NamespaceTreeNode } from "@/api/leanstar-requirements"
 import { RequirementHistoryList } from "./RequirementHistoryList"
+import { RequirementSpaceList } from "./RequirementSpaceList"
+import { RequirementSpaceTreeSelect } from "./RequirementSpaceTreeSelect"
 import type { RequirementRecord, RequirementUser } from "./requirement-data"
 import { useRequirementStore } from "./requirement-store"
 import { filterRequirements, type RequirementSourceFilter } from "./requirement-history-filter"
@@ -26,6 +29,9 @@ export function RequirementHistoryView({
   currentUser,
   sourceFilter,
   requirementSpaceLoading,
+  spaceNamespaces,
+  selectedSpaceOrgId,
+  onSelectSpaceOrgId,
   requirementSpaceTotal,
   requirementSpacePage,
   activeRequirementId,
@@ -46,6 +52,9 @@ export function RequirementHistoryView({
   currentUser: RequirementUser | null
   sourceFilter: RequirementSourceFilter
   requirementSpaceLoading: boolean
+  spaceNamespaces: NamespaceTreeNode[]
+  selectedSpaceOrgId: string
+  onSelectSpaceOrgId: (id: string) => void
   requirementSpaceTotal: number
   requirementSpacePage: number
   activeRequirementId?: string | null
@@ -79,6 +88,7 @@ export function RequirementHistoryView({
   const [searchInput, setSearchInput] = useState(initialQuery)
   const [query, setQuery] = useState(initialQuery)
   const [mineOnly, setMineOnly] = useState(false)
+  const [localPage, setLocalPage] = useState(initialLocalPage)
   const deferredQuery = useDeferredValue(query)
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
   const systemList = useRequirementStore((state) => state.systemList)
@@ -116,12 +126,12 @@ export function RequirementHistoryView({
   const visibleRequirements = useMemo(
     () =>
       filterRequirements(requirements, {
-            currentUser,
-            mineOnly,
-            query: deferredQuery,
-            sourceFilter,
-            systemId: listSystemFilterId
-          }),
+        currentUser,
+        mineOnly,
+        query: deferredQuery,
+        sourceFilter,
+        systemId: listSystemFilterId
+      }),
     [requirements, currentUser, mineOnly, deferredQuery, sourceFilter, listSystemFilterId]
   )
 
@@ -137,8 +147,8 @@ export function RequirementHistoryView({
                 </h1>
                 <span className="rounded-md bg-muted px-2 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
                   {sourceFilter === "space" && !query.trim() && !mineOnly
-                      ? requirementSpaceTotal
-                      : visibleRequirements.length}
+                    ? requirementSpaceTotal
+                    : visibleRequirements.length}
                 </span>
               </div>
               <div
@@ -164,6 +174,14 @@ export function RequirementHistoryView({
                   )
                 })}
               </div>
+              {sourceFilter === "space" && (
+                <RequirementSpaceTreeSelect
+                  namespaces={spaceNamespaces}
+                  selectedOrgId={selectedSpaceOrgId}
+                  loading={requirementSpaceLoading}
+                  onSelect={onSelectSpaceOrgId}
+                />
+              )}
               <div
                 className="flex h-9 items-center rounded-lg bg-background-interactive p-1"
                 aria-label="需求归属筛选"
@@ -241,31 +259,40 @@ export function RequirementHistoryView({
               )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <RequirementHistoryList
+              {sourceFilter === "space" ? (
+                <RequirementSpaceList
+                  requirements={requirements}
+                  visibleItems={visibleRequirements}
+                  currentUser={currentUser}
+                  query={deferredQuery}
+                  loading={requirementSpaceLoading}
+                  total={!deferredQuery.trim() && !mineOnly ? requirementSpaceTotal : undefined}
+                  page={requirementSpacePage}
+                  activeRequirementId={activeSpaceRequirementId || activeRequirementId}
+                  onActivate={onActivateRequirement}
+                  pageSize={pageSize}
+                  onPageSizeChange={onPageSizeChange}
+                  onPageChange={onRequirementSpacePageChange}
+                  mineOnly={mineOnly}
+                  onCreate={onNew}
+                  onOpen={onOpenRequirement}
+                  onDelete={onDeleteRequirement}
+                  onChangeSystem={onChangeRequirementSystem}
+                />
+              ) : (
+                <RequirementHistoryList
                   requirements={requirements}
                   visibleItems={visibleRequirements}
                   currentUser={currentUser}
                   query={deferredQuery}
                   sourceFilter={sourceFilter}
-                  loading={sourceFilter === "space" && requirementSpaceLoading}
-                  serverTotal={
-                    sourceFilter === "space" && !deferredQuery.trim() && !mineOnly
-                      ? requirementSpaceTotal
-                      : undefined
-                  }
-                  serverPage={sourceFilter === "space" ? requirementSpacePage : undefined}
-                  activeRequirementId={
-                    sourceFilter === "space"
-                      ? activeSpaceRequirementId || activeRequirementId
-                      : activeLocalRequirementId
-                  }
-                  initialLocalPage={initialLocalPage}
+                  loading={false}
+                  activeRequirementId={activeLocalRequirementId}
+                  initialLocalPage={localPage}
+                  onLocalPageChange={setLocalPage}
                   onActivate={onActivateRequirement}
                   pageSize={pageSize}
                   onPageSizeChange={onPageSizeChange}
-                  onServerPageChange={
-                    sourceFilter === "space" ? onRequirementSpacePageChange : undefined
-                  }
                   mineOnly={mineOnly}
                   systemId={listSystemFilterId}
                   onCreate={onNew}
@@ -273,6 +300,7 @@ export function RequirementHistoryView({
                   onDelete={onDeleteRequirement}
                   onChangeSystem={onChangeRequirementSystem}
                 />
+              )}
             </div>
           </div>
         </div>

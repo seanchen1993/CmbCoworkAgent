@@ -1,4 +1,3 @@
-
 import {
   createRequirementSpaceMockImage,
   REQUIREMENT_SPACE_MOCK,
@@ -7,7 +6,8 @@ import {
   REQUIREMENT_SPACE_MOCK_DESCRIPTION,
   REQUIREMENT_SPACE_MOCK_DETAIL,
   REQUIREMENT_SPACE_MOCK_DOCUMENT,
-  REQUIREMENT_SPACE_MOCK_ENABLED
+  REQUIREMENT_SPACE_MOCK_ENABLED,
+  REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE
 } from "./leanstar-requirements.mock"
 
 const LEANSTAR_GATEWAY_URL = import.meta.env.VITE_LEANSTAR_REVIEW_GATEWAY_URL?.trim() || ""
@@ -230,6 +230,15 @@ export const leanstarRequirementsApi = {
     page = 1,
     size = 15
   ): Promise<PageResponse<ProductRequirement>> {
+    if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
+      return Promise.resolve({
+        content:
+          implementGroupDevopsOrgId === "mock-org-001" && page === 1
+            ? [REQUIREMENT_SPACE_MOCK]
+            : [],
+        total: implementGroupDevopsOrgId === "mock-org-001" ? 1 : 0
+      })
+    }
     return request<DeliveryRequirementsResponse>("/api/delivery/requirements", {
       method: "POST",
       body: JSON.stringify({
@@ -246,11 +255,8 @@ export const leanstarRequirementsApi = {
       const total = resultPage.totalElements ?? resultPage.total ?? 0
       return {
         ...resultPage,
-        content:
-          REQUIREMENT_SPACE_MOCK_ENABLED && page === 1
-            ? [REQUIREMENT_SPACE_MOCK, ...(resultPage.content ?? [])]
-            : resultPage.content ?? [],
-        total: total + (REQUIREMENT_SPACE_MOCK_ENABLED ? 1 : 0)
+        content: resultPage.content ?? [],
+        total
       }
     })
   },
@@ -358,5 +364,17 @@ export const leanstarRequirementsApi = {
     return request<NamespaceTreeResponse>("/api/leanstar/namespaces/tree", {
       method: "GET"
     })
+      .then((result) => ({
+        ...result,
+        namespaceTreeList: REQUIREMENT_SPACE_MOCK_ENABLED
+          ? [...(result.namespaceTreeList ?? []), ...REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE]
+          : result.namespaceTreeList
+      }))
+      .catch((error: unknown) => {
+        if (REQUIREMENT_SPACE_MOCK_ENABLED) {
+          return { namespaceTreeList: REQUIREMENT_SPACE_MOCK_NAMESPACE_TREE }
+        }
+        throw error
+      })
   }
 }
