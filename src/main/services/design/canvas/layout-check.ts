@@ -30,6 +30,13 @@ export function checkCanvasLayout(
   graphOrNodes: readonly CanvasLayoutNode[] | { nodes: readonly CanvasLayoutNode[] },
   options: LayoutOptions = {}
 ): CanvasLayoutDiagnostic[] {
+  return scanCanvasLayout(graphOrNodes, options).diagnostics
+}
+
+export function scanCanvasLayout(
+  graphOrNodes: readonly CanvasLayoutNode[] | { nodes: readonly CanvasLayoutNode[] },
+  options: LayoutOptions = {}
+) {
   const nodes: readonly CanvasLayoutNode[] = "nodes" in graphOrNodes ? graphOrNodes.nodes : graphOrNodes
   const limit = Math.max(1, Math.min(200, options.limit ?? 80))
   const tolerance = Math.max(0, Math.min(10, options.tolerance ?? 1))
@@ -42,20 +49,24 @@ export function checkCanvasLayout(
   }
 
   const selected = options.nodeId ? byId.get(options.nodeId) : undefined
-  if (options.nodeId && !selected) return []
+  const counts = { error: 0, warning: 0, clip: 0, overflow: 0, overlap: 0, text_truncation: 0 }
+  if (options.nodeId && !selected) return { diagnostics: [], counts, scanTruncated: false }
   const queue = selected ? [selected] : nodes.filter((node) => !node.parentId || !byId.has(node.parentId))
   const seen = new Set<string>()
   const hard: CanvasLayoutDiagnostic[] = []
   const soft: CanvasLayoutDiagnostic[] = []
+  let scanTruncated = false
   const report = (node: CanvasLayoutNode, kind: CanvasLayoutDiagnostic["kind"],
     severity: CanvasLayoutDiagnostic["severity"], message: string, relatedNodeId?: string,
     bounds = node.bounds) => {
     const results = severity === "error" ? hard : soft
+    counts[severity]++
+    counts[kind]++
     if (results.length < limit)
       results.push({ nodeId: node.id, relatedNodeId, kind, severity, bounds, message })
   }
 
-  for (let i = 0; i < queue.length && hard.length < limit; i++) {
+  for (let i = 0; i < queue.length; i++) {
     const node = queue[i]
     if (seen.has(node.id) || node.visible === false || !usable(node.bounds)) continue
     seen.add(node.id)
@@ -79,15 +90,14 @@ export function checkCanvasLayout(
     const descendants = children.get(node.id) ?? []
     queue.push(...descendants)
     // Absolute layers, masks, lines, groups and section labels are frequently intentional overlays.
-    if (soft.length >= limit) continue
     const boxes = descendants.filter((child) => child.visible !== false && !child.absolute &&
       !child.masked && !IGNORE_OVERLAP.has(child.type) && usable(child.bounds))
       .map((child) => ({ child, bounds: child.boundsInParent ?? child.bounds }))
       .sort((a, b) => a.bounds.x - b.bounds.x)
     let compared = 0
-    for (let left = 0; left < boxes.length && compared < 20_000 && soft.length < limit; left++) {
+    for (let left = 0; left < boxes.length && compared < 20_000; left++) {
       const a = boxes[left]
-      for (let right = left + 1; right < boxes.length && compared < 20_000 && soft.length < limit; right++) {
+      for (let right = left + 1; right < boxes.length && compared < 20_000; right++) {
         const b = boxes[right]
         if (b.bounds.x >= a.bounds.x + a.bounds.width - tolerance) break
         compared++
@@ -99,6 +109,7 @@ export function checkCanvasLayout(
           report(b.child, "overlap", "warning", "同级图层部分重叠，请确认位置", a.child.id)
       }
     }
+    scanTruncated ||= compared >= 20_000
   }
-  return [...hard, ...soft].slice(0, limit)
+  return { diagnostics: [...hard, ...soft].slice(0, limit), counts, scanTruncated }
 }

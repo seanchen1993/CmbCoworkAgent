@@ -1,5 +1,6 @@
 import { DesignCanvasHost } from "./DesignCanvasHost"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
+import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
 import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasDiagnostic } from "../../../../shared/design-canvas"
 import { DESIGN_PAGE_ASSET_MAX_FILES, type DesignPageAssetRef } from "../../../../shared/design-assets"
 import { DesignPageAssetChips } from "./DesignPageAssetChips"
@@ -4402,9 +4403,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const isCurrent = () => origin.isCurrent() && pendingSendRef.current === submission &&
       composerRevisionRef.current === composerRevision
     if (draft?.canvas) {
-      const prompt = draft.inputValue.trim() || (draft.attachedCanvasImages?.length
-        ? "请将所附画布图片放到当前画布的合适位置。"
-        : draft.attachedImage ? "请参考截图在画布上起稿。" : "")
+      const prompt = canvasComposerPrompt(draft)
       if (!prompt || draft.generationState === "generating") return
       const modelId = normalizeDesignModelId(draft.selectedModelId) ?? undefined
       if (!modelId) {
@@ -4850,8 +4849,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isGenerating = ts.generationState === "generating"
   const isAsking = ts.generationState === "asking"
   const isBlocked = isGenerating || isAsking || ts.generationState === "questions_ready"
-  const canSend = Boolean(inputValue.trim() || ts.attachedImage || (isVectorCanvas
-    ? ts.attachedCanvasImages?.length : ts.attachedPageAssets?.length || ts.attachedFiles?.some((file) => file.sourceUrl)))
+  const canSend = Boolean(isVectorCanvas ? canvasComposerPrompt({ ...ts, inputValue }) :
+    inputValue.trim() || ts.attachedImage || ts.attachedPageAssets?.length || ts.attachedFiles?.some((file) => file.sourceUrl))
   const showPageTemplate = !isVectorCanvas && !hasExistingDesignArtifact(ts) && !ts.draftPreview
   const pageTemplate = ts.creationSelection?.template
   const hasPageTemplate =

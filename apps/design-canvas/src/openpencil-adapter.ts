@@ -9,6 +9,7 @@ import type { SceneGraph, SceneNode } from "@open-pencil/scene-graph"
 import { reactive } from "vue"
 import {
   canvasBatchFingerprint,
+  isCanvasBatchSizeAllowed,
   DESIGN_CANVAS_PROTOCOL,
   type CanvasBatchRequest,
   type CanvasBatchResult,
@@ -580,9 +581,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       batch.commandId.length > 128 ||
       !Number.isSafeInteger(batch.baseRevision) ||
       batch.baseRevision < 0 ||
-      !Array.isArray(batch.operations) ||
-      batch.operations.length < 1 ||
-      batch.operations.length > 25
+      !isCanvasBatchSizeAllowed(batch)
     ) {
       return reject("Invalid batch request")
     }

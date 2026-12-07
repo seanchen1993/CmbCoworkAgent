@@ -1,4 +1,6 @@
 import type { CanvasCommit } from "./session-store"
+import { classifyDesignContextError, DesignContextError } from "./context-meter"
+import { canvasTextPrefix } from "./canvas/context-documents"
 import type { ResolvedDesignPageAsset } from "../../../shared/design-assets"
 import { DESIGN_LIGHT_UI_FIELDS, isDesignUiPatch, type DesignUiPatch } from "../../../shared/design-ui-patch"
 import { randomUUID } from "node:crypto"
@@ -85,6 +87,7 @@ export interface DesignRunDependencies {
   resolvePageAssets?: (snapshot: DesignSessionSnapshot, assetIds: readonly string[]) => Promise<ReadonlyMap<string, ResolvedDesignPageAsset>>
   recoverDraft?: (snapshot: DesignSessionSnapshot) => DesignDraftPreview | null
   validateRequest?: (request: DesignRunRequest) => void
+  prepareCanvasDocuments?: (request: DesignRunRequest, snapshot: DesignSessionSnapshot) => DesignRunRequest["canvasDocuments"]
   loadDirectEdit?: () => Promise<DirectEditRuntime>
   assertSessionAvailable?: (id: string) => void
   maxCachedSessions?: number
@@ -115,9 +118,9 @@ const clone = <T>(value: T): T => structuredClone(value)
 const busy = (state: TabState): boolean =>
   state.generationState === "generating" || state.generationState === "asking"
 
-class DesignRunValidationError extends Error {
+class DesignRunValidationError extends DesignContextError {
   constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause })
+    super("entry_validation", cause instanceof Error ? cause.message : String(cause), { cause })
   }
 }
 
@@ -514,7 +517,10 @@ export class DesignRunManager {
       if (next.activeRunId !== canvasCommit.runId || !progress || progress.runId !== canvasCommit.runId)
         throw new Error("画布运行已结束")
       next.state.canvasRun = { ...progress, latestRevision: canvasCommit.revision,
-        committedBatches: progress.committedBatches + 1 }
+        committedBatches: progress.committedBatches + 1,
+        ...(canvasCommit.sectionId && { completedSections: [...new Set([
+          ...(progress.completedSections ?? []), canvasCommit.sectionId
+        ])] }) }
     }
     if (workspace) next.workspacePath = workspace
     return this.commit(next, [{ type: "edited", fields: ["canvas"] }], undefined, undefined,
@@ -831,12 +837,23 @@ export class DesignRunManager {
     let resumeDraft: DesignDraftPreview | null = null
     if (canvas) {
       if (!next.state.canvas || typeof request.prompt !== "string" || !request.prompt.trim() || request.prompt.length > 30_000)
-        throw new Error("请输入有效的画布设计要求")
+        throw new DesignRunValidationError("请输入有效的画布设计要求")
+      const documents = request.canvasDocuments ?? this.deps.prepareCanvasDocuments?.(request, next)
+      const prior = (next.state.canvasPreferences ?? next.state.messages
+        .filter((message) => message.role === "user")
+        .slice(-4).map((message) => message.content))
+        .slice(-4).map((preference) => canvasTextPrefix(preference.trim(), 480)).filter(Boolean)
+      const currentExcerpt = canvasTextPrefix(request.prompt.trim(), 480)
       request = {
         kind: "canvas", requestId: request.requestId, designSessionId: next.id,
         prompt: request.prompt, modelId: request.modelId, isIteration: next.state.canvas.revision > 0,
         canvasScenario: request.canvasScenario, canvasTarget: request.canvasTarget,
-        canvasImages: request.canvasImages, canvasReferences: request.canvasReferences,
+        canvasImages: request.canvasImages,
+        canvasReferences: documents ? (request.canvasReferences?.image ? { image: request.canvasReferences.image } : undefined) : request.canvasReferences,
+        canvasDocuments: documents,
+        canvasPreferences: request.resumeOnly && request.canvasPreferences
+          ? request.canvasPreferences
+          : prior.filter((preference) => preference !== currentExcerpt),
         resumeOnly: request.resumeOnly, submittedUserMessage: request.submittedUserMessage,
         clearComposerOnStart: request.clearComposerOnStart
       }
@@ -902,7 +919,16 @@ export class DesignRunManager {
     next.activeRunId = run.id
     if (canvas && next.state.canvas) {
       const revision = next.state.canvas.revision
-      next.state.canvasRun = { runId: run.id, startRevision: revision, latestRevision: revision, committedBatches: 0 }
+      const previous = next.state.canvasRun
+      const continuation = request.resumeOnly && previous?.latestRevision === revision ? previous : undefined
+      next.state.canvasRun = { runId: run.id, startRevision: revision, latestRevision: revision, committedBatches: 0,
+        documentIds: request.canvasDocuments?.map((doc) => doc.documentId) ?? continuation?.documentIds,
+        sections: continuation?.sections, completedSections: continuation?.completedSections,
+        referenceObserved: request.resumeOnly ? previous?.referenceObserved : undefined,
+        referenceNotes: request.resumeOnly ? previous?.referenceNotes : undefined }
+      const prior = next.state.canvasPreferences ?? request.canvasPreferences ?? []
+      const current = submittedUserMessage && canvasTextPrefix(submittedUserMessage.content.trim(), 480)
+      next.state.canvasPreferences = current ? [...prior.filter((item) => item !== current), current].slice(-4) : prior
     }
     next.state.lastCompletedRunId = null
     next.state.draftPreview = resumeDraft
@@ -1003,6 +1029,7 @@ export class DesignRunManager {
       .catch((error) => {
         this.receive(run, {
           type: "error",
+          errorCode: classifyDesignContextError(error),
           error: error instanceof Error ? error.message : String(error)
         })
       })
@@ -1022,6 +1049,18 @@ export class DesignRunManager {
 
   private receive(run: ActiveRun, event: DesignRunEvent): void {
     if (this.active.get(run.request.designSessionId) !== run) return
+    if (run.request.kind === "canvas" && (event.type === "canvas_plan" || event.type === "canvas_reference_observed")) {
+      const next = this.get(run.request.designSessionId)
+      if (next.state.canvasRun?.runId === run.id) {
+        next.state.canvasRun = {
+          ...next.state.canvasRun,
+          ...(event.type === "canvas_reference_observed" ? { referenceObserved: true } :
+            { sections: event.canvasSections, referenceNotes: event.canvasReferenceNotes ?? next.state.canvasRun.referenceNotes })
+        }
+        this.commit(next, [event])
+      }
+      return
+    }
     if (event.type === "model_activity") {
       if (event.activity) run.output.activity(event.activity)
       // Partial arguments are transient. Persist only the bounded, decoded output snapshot.
@@ -1179,13 +1218,17 @@ export class DesignRunManager {
       } else if (event.type === "done") {
         if (run.request.kind === "canvas") {
           const progress = state.canvasRun
+          if (progress && event.canvasOutcome) state.canvasRun = { ...progress, outcome: event.canvasOutcome }
           const summary = event.canvasSummary?.trim().slice(0, 4000)
           assistant.content = summary || (progress?.committedBatches
             ? `画布设计已完成，已保存 ${progress.committedBatches} 批修改。`
             : "画布检查已完成，本次未修改图层。")
-          state.generationState = "done"
-          state.lastCompletedRunId = run.id
-          state.retryPrompt = null
+          if (event.canvasOutcome === "partial") assistant.content = "画布仅部分完成，已保留已提交修改，可继续生成。\n" + assistant.content
+          state.generationState = event.canvasOutcome === "partial" ? "interrupted" : "done"
+          if (event.canvasOutcome !== "partial") {
+            state.lastCompletedRunId = run.id
+            state.retryPrompt = null
+          }
         } else if (run.request.kind === "questions") {
           // Streamed definitions stay stable so later snapshots cannot reset an
           // input's options or overwrite an answer entered while streaming.
@@ -1326,6 +1369,7 @@ export class DesignRunManager {
         terminal = true
       }
       if (event.type === "error" || event.type === "cancelled" || event.type === "interrupted") {
+        if (event.type === "error") assistant.errorCode = event.errorCode ?? classifyDesignContextError(event.error)
         state.patchStatus = null
         const draft = state.draftPreview
         if (run.request.rollback) {
@@ -1347,6 +1391,7 @@ export class DesignRunManager {
               ? "已停止生成，已保留现有记录。"
               : `${run.request.rollback ? "❌ 修改失败，已保留修改前版本。" : "❌"} ${event.error ?? "生成失败"}`
         if (run.request.kind === "canvas") {
+          if (state.canvasRun) state.canvasRun = { ...state.canvasRun, outcome: "partial" }
           const batches = state.canvasRun?.committedBatches ?? 0
           const label = event.type === "error" ? event.error ?? "画布运行失败" :
             event.type === "interrupted" ? "画布运行已中断" : "画布运行已停止"

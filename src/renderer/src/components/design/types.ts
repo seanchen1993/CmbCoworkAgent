@@ -40,6 +40,7 @@ export interface Message {
   isIteration?: boolean
   imageUrl?: string
   executionEvents?: DesignExecutionEvent[]
+  errorCode?: string
   modelRetry?: DesignModelRetryState | null
 }
 
@@ -351,6 +352,7 @@ export interface DesignApprovalRequest {
 export interface TabState {
   canvas?: CanvasSessionMeta
   canvasRun?: CanvasRunProgress
+  canvasPreferences?: string[]
   canvasViewport?: CanvasViewportState
   assetBackedPreview?: boolean
   singleVariant?: boolean

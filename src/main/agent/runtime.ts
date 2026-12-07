@@ -1,6 +1,8 @@
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
+import type { DesignHttpObservation } from "../services/design/context-meter"
+import { projectCanvasHistory } from "../services/design/canvas/history-projection"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
 import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
 import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
@@ -2528,6 +2530,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     summarizationMaxOutputTokens,
     summarizationOverflowMaxOutputTokens,
     onCompactionDiagnostic,
+    canvasContext,
     tools = [],
     systemPrompt,
     middleware: customMiddleware = [],
@@ -2738,6 +2741,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   }
   const mainSummarizationOptions = {
     chatImageMessageScope,
+    ...(canvasContext && { projectMessages: projectCanvasHistory, projectedImageTokens: canvasContext.imageTokens }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -4372,6 +4376,7 @@ export interface FetchErrorInfo {
 /** Hooks invoked by the retrying fetch wrapper so the UI can display/clear status. */
 export interface ModelRetryHooks {
   onRetry?: (info: ModelRetryInfo) => void
+  onHttpAttempt?: (observation: DesignHttpObservation) => void
   /** Called when a retry attempt succeeds (fetch returns a non-retryable response).
    *  The UI should clear the retry indicator immediately on this callback. */
   onRetrySuccess?: () => void
@@ -4433,14 +4438,22 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
+  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void; purpose?: string },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
   const totalAttempts = Math.max(1, maxAttempts)
   const maxRetries = totalAttempts - 1
   return async (input, init) => {
+    const body = typeof init?.body === "string" ? init.body : undefined
+    const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
+      try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
+      catch { /* Diagnostic hooks must never interfere with the request. */ }
+    }
     const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
-    if (imageRequest?.rejection) return imageRequest.rejection
+    if (imageRequest?.rejection) {
+      observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
+      return imageRequest.rejection
+    }
     const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
     const parentSignal = (init?.signal ?? undefined) as AbortSignal | undefined
     let lastError: unknown = undefined
@@ -4513,13 +4526,16 @@ export function createRetryingFetch(
         parentSignal?.removeEventListener("abort", onParentAbort)
       }
 
+      const attemptStartedAt = Date.now()
+      let observed = false
       try {
         const requestedStream =
           typeof init?.body === "string" && init.body.includes('"stream":true')
-        const attemptStartedAt = Date.now()
         // Observe only attempts submitted to fetch, after cancellation checks.
         const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
         const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
+        observed = true
+        observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
 
         // The SDK owns successful streams after headers. For a 485 we still
         // own the body while checking the gateway error, so keep it abortable.
@@ -4590,6 +4606,8 @@ export function createRetryingFetch(
         continue
       } catch (err) {
         cleanup()
+        if (!observed) observe({ attempt, elapsedMs: Date.now() - attemptStartedAt,
+          code: err instanceof Error && err.name === "TimeoutError" ? "model_timeout" : undefined })
 
         // Parent signal aborted (user cancel) — propagate immediately, no retry.
         if (parentSignal?.aborted) throw err
@@ -4869,7 +4887,7 @@ export function getModelInstance(
   const modelFetch = createRetryingFetch(
     retryHooks,
     maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, allowImages: purpose === "agent" &&
+    { threadId: captureThreadId, validateImageAccess, purpose, allowImages: purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -4984,6 +5002,7 @@ function applyDeployUnitMappingsToAgentmdLoadStatus(
 
 export interface CreateAgentRuntimeOptions {
   validateChatDocument?: () => void
+  canvasContext?: { imageTokens?: (messages: BaseMessage[]) => number }
   /** Optional working-context budget; does not change the provider output limit. */
   contextBudgetTokens?: number
   /** Internal inheritance override; absent on top-level runs to capture the global setting. */
@@ -7448,7 +7467,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     triggerTokens,
     keepTokens,
     inputBudgetTokens: mainModelInputBudget
-  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens, options.contextBudgetTokens)
+  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens,
+    options.contextBudgetTokens ?? (options.canvasContext ? 48_000 : undefined))
   const summaryMaxOutputTokens = Math.min(
     configuredMaxOutputTokens,
     CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS
@@ -7552,6 +7572,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       modelId: customConfig.id,
       model: customConfig.model
     }),
+    canvasContext: options.canvasContext,
     tools: mainTools,
     subagentDefaultTools: workerTools,
     subagents: coordinatorSubagents,

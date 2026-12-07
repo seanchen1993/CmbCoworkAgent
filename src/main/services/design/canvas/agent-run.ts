@@ -1,13 +1,18 @@
 import { AIMessage, ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
-import type { CanvasScenario } from "../../../../shared/design-canvas"
+import type {
+  CanvasContextDocument, CanvasRunProgress, CanvasScenario
+} from "../../../../shared/design-canvas"
 import { extractDesignPublicText } from "../../../../shared/design-live-output"
 import type { DesignRunEvent } from "../../../../shared/managed-design-session"
+import { DesignContextError } from "../context-meter"
 import {
-  createCanvasAgentTools, createCanvasVisionContext, type CanvasAgentAccess
+  canvasModelToolNames, createCanvasAgentTools, type CanvasAgentAccess
 } from "./agent-tools"
 import { buildCanvasPrompt, inferCanvasScenario } from "./canvas-prompt"
-import { checkCanvasLayout } from "./layout-check"
+import { createCanvasDocumentStore } from "./context-documents"
+import { checkCanvasLayout, scanCanvasLayout } from "./layout-check"
+import { createCanvasReferenceReader, createCanvasVisionContext, type CanvasReferenceReader } from "./vision"
 
 interface CanvasExecutionOptions {
   runId: string
@@ -16,14 +21,19 @@ interface CanvasExecutionOptions {
   vision: boolean
   prompt: string
   resolveImage?: (assetId: string) => Promise<Uint8Array>
+  documents?: readonly CanvasContextDocument[]
+  referenceImage?: { base64: string; mimeType: "image/webp" }
+  referenceReader?: CanvasReferenceReader
+  continuation?: CanvasRunProgress
   resume?: boolean
   scenario?: CanvasScenario
-  preferences?: string
+  preferences?: string | readonly string[]
   designSystemContext?: string
   emit: (event: DesignRunEvent) => void
   stream: (options: {
     systemPrompt: string
     tools: DynamicStructuredTool[]
+    allowedToolNames: string[]
     vision?: ReturnType<typeof createCanvasVisionContext>
     signal: AbortSignal
   }) => Promise<AsyncIterable<unknown>>
@@ -31,7 +41,15 @@ interface CanvasExecutionOptions {
 
 export async function executeCanvasAgent(options: CanvasExecutionOptions) {
   const signal = AbortSignal.any([options.access.signal, options.signal])
-  const vision = options.vision ? createCanvasVisionContext() : undefined
+  const initialRefUrl = options.vision && options.referenceImage && !options.continuation?.referenceObserved
+    ? `data:${options.referenceImage.mimeType};base64,${options.referenceImage.base64}`
+    : undefined
+  const referenceReader = options.vision
+    ? options.referenceReader ?? (options.referenceImage ? createCanvasReferenceReader(options.referenceImage) : undefined)
+    : undefined
+  const vision = options.vision ? createCanvasVisionContext(initialRefUrl, referenceReader,
+    () => options.emit({ type: "canvas_reference_observed" })) : undefined
+  const documentStore = options.documents?.length ? createCanvasDocumentStore(options.documents) : undefined
   try {
     signal.throwIfAborted()
     const selection = await options.access.inspect({ kind: "selection" }, signal)
@@ -39,24 +57,71 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
     signal.throwIfAborted()
     if (("status" in selection && selection.status === "unavailable") ||
       ("status" in layout && layout.status === "unavailable")) throw new Error("当前画布不可用")
-    const tools = createCanvasAgentTools({ access: options.access, runId: options.runId, signal, vision, resolveImage: options.resolveImage })
+
+    let plannedSections = options.continuation?.sections?.length ? [...options.continuation.sections] : undefined
+    const completedSections = new Set<string>(options.continuation?.completedSections ?? [])
+    let attemptedEdit = false
+    let latestRevision = "pageId" in layout ? layout.revision : options.continuation?.latestRevision ?? 0
+    const startRevision = latestRevision
+    let lastLayoutCheck: { revision: number; complete: boolean } | undefined
+
+    const trackedAccess: CanvasAgentAccess = {
+      ...options.access,
+      applyBatch: async (batch, batchSignal, runId) => {
+        attemptedEdit = true
+        const result = await options.access.applyBatch(batch, batchSignal, runId)
+        if (result.status === "committed") {
+          latestRevision = Math.max(latestRevision, result.revision)
+          if (batch.sectionId) completedSections.add(batch.sectionId)
+        }
+        return result
+      }
+    }
+
+    const tools = createCanvasAgentTools({
+      access: trackedAccess,
+      runId: options.runId,
+      signal,
+      vision,
+      resolveImage: options.resolveImage,
+      documents: documentStore,
+      onPlan: (sections, referenceNotes) => {
+        if (plannedSections?.length) return false
+        plannedSections = [...sections]
+        options.emit({ type: "canvas_plan", canvasSections: plannedSections, canvasReferenceNotes: referenceNotes })
+        return true
+      },
+      allowSection: (sectionId) => Boolean(plannedSections?.includes(sectionId)),
+      onLayout: (_diagnostics, revision, complete) => {
+        lastLayoutCheck = { revision, complete }
+      }
+    })
+    const allowedToolNames = canvasModelToolNames(tools, { vision: options.vision })
     const systemPrompt = buildCanvasPrompt({
       selection: "nodes" in selection ? selection.nodes : undefined,
       diagnostics: "layout" in layout ? checkCanvasLayout(layout.layout ?? []) : undefined,
       scenario: options.scenario ?? inferCanvasScenario(options.prompt),
-      designSystemContext: options.designSystemContext, preferences: options.preferences,
-      resume: options.resume, vision: options.vision
+      designSystemContext: options.designSystemContext,
+      designSystemManifest: documentStore?.manifest("design-system"),
+      continuation: options.continuation,
+      hasDocuments: Boolean(documentStore),
+      hasReferenceImage: Boolean(referenceReader),
+      preferences: options.preferences,
+      resume: options.resume,
+      vision: options.vision
     })
     const seenCalls = new Set<string>()
     const seenResults = new Set<string>()
     let summary = ""
-    const stream = await options.stream({ systemPrompt, tools, vision, signal })
+    let terminalOutputTruncated = false
+    const stream = await options.stream({ systemPrompt, tools, allowedToolNames, vision, signal })
     for await (const chunk of stream) {
       signal.throwIfAborted()
       // The runtime returns latest graph values; filter repeated accumulated tool events.
       const messages = (chunk as { messages?: unknown[] }).messages ?? []
       for (const message of messages) {
         if (AIMessage.isInstance(message)) {
+          terminalOutputTruncated = message.response_metadata?.finish_reason === "length"
           if (!message.tool_calls?.length) {
             summary = extractDesignPublicText(message.content).slice(0, 4000) || summary
           }
@@ -79,7 +144,25 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
       }
     }
     signal.throwIfAborted()
-    options.emit({ type: "done", canvasSummary: summary })
+    if (terminalOutputTruncated) throw new DesignContextError("output_truncated", "模型输出截断，已保存的画布修改可以继续生成。")
+    const hasPendingSections = Boolean(plannedSections?.some((section) => !completedSections.has(section)))
+    const wrote = latestRevision > startRevision
+    const completedWork = wrote || completedSections.size > 0
+    if (completedWork && !hasPendingSections && lastLayoutCheck?.revision !== latestRevision) {
+      const checked = await options.access.inspect({ kind: "layout" }, signal)
+      signal.throwIfAborted()
+      if ("layout" in checked && checked.layout) {
+        const result = scanCanvasLayout(checked.layout, { limit: 1 })
+        lastLayoutCheck = { revision: checked.revision,
+          complete: !checked.truncated && !result.scanTruncated && result.counts.error === 0 }
+      }
+    }
+    const verified = lastLayoutCheck?.revision === latestRevision && lastLayoutCheck.complete
+    const canvasOutcome: CanvasRunProgress["outcome"] = hasPendingSections ||
+      (completedWork && !verified) || (attemptedEdit && !completedWork)
+      ? "partial"
+      : completedWork ? "completed" : "inspection"
+    options.emit({ type: "done", canvasSummary: summary, canvasOutcome })
   } catch (error) {
     if (signal.aborted) options.emit({ type: "cancelled" })
     else throw error

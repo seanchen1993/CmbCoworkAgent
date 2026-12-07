@@ -2,7 +2,9 @@ import { attachmentExtensions, MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_
 import { checkCanvasImagePixels } from "../../shared/design-canvas-image"
 import { CanvasExecutionHost } from "../services/design/canvas/execution-host"
 import { executeCanvasAgent } from "../services/design/canvas/agent-run"
-import type { CanvasScenario } from "../../shared/design-canvas"
+import { buildCanvasUserPrompt, canvasTextPrefix, makeCanvasDocument } from "../services/design/canvas/context-documents"
+import { createDesignContextMeter, DesignContextError } from "../services/design/context-meter"
+import type { CanvasContextDocument, CanvasScenario } from "../../shared/design-canvas"
 import { registerDesignCanvasHandlers } from "./design-canvas"
 import { CanvasDocumentService } from "../services/design/canvas/document-service"
 import { sourceHash } from "../services/design/document-index"
@@ -411,21 +413,42 @@ function validateCanvasReferences(patch: Partial<Pick<TabState, "attachedFiles" 
         !attachmentExtensions.includes(path.extname(file.filename).toLowerCase()) ||
         !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_ATTACHMENT_FILE_BYTES ||
         typeof file.content !== "string" || !file.content.trim() || file.content.length > MAX_ATTACHMENT_TOTAL_CHARS) ||
-      files.reduce((sum, file) => sum + file.content.length, 0) > MAX_ATTACHMENT_TOTAL_CHARS)) throw new Error("画布文档附件无效或超限")
+      files.reduce((sum, file) => sum + file.content.length, 0) > MAX_ATTACHMENT_TOTAL_CHARS))
+    throw new DesignContextError("entry_validation", "画布文档附件无效或超限")
   const image = patch.attachedImage
   if (image != null) {
     if (image.mimeType !== "image/webp" || typeof image.base64 !== "string" || image.base64.length > 5_592_408)
-      throw new Error("画布参考截图无效或超限")
+      throw new DesignContextError("entry_validation", "画布参考截图无效或超限")
     const decoded = Buffer.from(image.base64, "base64")
     if (decoded.length > 4 * 1024 * 1024 || decoded.toString("base64") !== image.base64 ||
         decoded.toString("ascii", 0, 4) !== "RIFF" || decoded.toString("ascii", 8, 12) !== "WEBP")
-      throw new Error("画布参考截图无效")
+      throw new DesignContextError("entry_validation", "画布参考截图无效")
     checkCanvasImagePixels(decoded)
   }
   return {
-    documents: files?.map(({ filename, content }) => ({ filename, text: content })),
+    documents: files?.map(({ filename, content, truncated }) => ({
+      filename, text: content, ...(truncated ? { truncated: true } : {})
+    })),
     image: image ? { base64: image.base64, mimeType: "image/webp" as const } : undefined
   }
+}
+
+function buildCanvasDocuments(
+  designSystemId: string | undefined,
+  request: Pick<DesignRunRequest, "prompt" | "canvasReferences">
+): CanvasContextDocument[] {
+  const docs: CanvasContextDocument[] = []
+  const selected = getDesignSystemById(designSystemId)
+  if (selected.info && selected.content) {
+    docs.push(makeCanvasDocument("design-system", `${selected.info.name} (DESIGN.md)`, selected.content))
+  }
+  for (const doc of request.canvasReferences?.documents ?? []) {
+    if (selected.content === doc.text) continue
+    docs.push(makeCanvasDocument("requirement", doc.filename, doc.text, doc.truncated))
+  }
+  if (canvasTextPrefix(request.prompt, 1600).length < request.prompt.length)
+    docs.push(makeCanvasDocument("instruction", "本轮用户要求", request.prompt))
+  return docs
 }
 
 function validateDesignRunModel(
@@ -2178,17 +2201,12 @@ function buildSelectedDesignSkillContext(skillName: string, skillPath: string): 
     `Any user-visible progress notes or summaries you emit while using this skill must be written in Chinese.`
 }
 
-function buildSelectedDesignSystemContext(
-  designSystemId: string | undefined,
-  format: "html" | "canvas" = "html"
-): string {
+function buildSelectedDesignSystemContext(designSystemId: string | undefined): string {
   const selected = getDesignSystemById(designSystemId)
   if (!selected.info || !selected.content) return ""
   const system =
     `\n\n---\n[Active Design System: ${selected.info.name}]\n` +
     "The user selected this DESIGN.md for the current Design request. Treat it as the authoritative visual system for palette, typography, spacing, layout, components, motion and anti-patterns. Do not ask for another visual direction unless the user explicitly asks to switch.\n"
-  if (format === "canvas") return system + selected.content +
-    "\n\nUse native canvas variables for reusable tokens and preserve the user's language in visible labels."
   return system +
     `Because the selected design system already fixes the visual direction, generate exactly ONE canonical design artifact. Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", and do NOT present alternative versions.\n` +
     `Design system path: ${selected.info.path}\n\n` +
@@ -2206,8 +2224,12 @@ function createDesignRuntime(options: Parameters<typeof createAgentRuntime>[0]) 
   })
 }
 
-function buildDesignModelRetryHooks(send: (data: object) => void): ModelRetryHooks {
+function buildDesignModelRetryHooks(
+  send: (data: object) => void,
+  onHttpAttempt?: ModelRetryHooks["onHttpAttempt"]
+): ModelRetryHooks {
   return {
+    ...(onHttpAttempt ? { onHttpAttempt } : {}),
     onRetry: (info) => {
       send({
         type: "model_retry",
@@ -2365,6 +2387,8 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   }
   const sessionStore = new DesignSessionStore(getDb())
   const manager = new DesignRunManager(sessionStore, {
+    prepareCanvasDocuments: (request, snapshot) =>
+      buildCanvasDocuments(snapshot.state.selectedDesignSystemId ?? undefined, request),
     canvasSettled: (id) => { void canvasController.refreshSession(id) },
     assertSessionAvailable: (id) => designPackageService.assertSessionAvailable(id),
     validateRequest: (request) => {
@@ -2469,44 +2493,41 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
           const images = await canvasDocuments.imageReferences(snapshot.id, request.canvasImages ?? [])
           const allowedImages = new Set(images.map(({ assetId }) => assetId))
           const references = request.canvasReferences
-          const prompt = [
-            request.prompt,
-            ...(references?.documents ?? []).map(({ filename, text }) => JSON.stringify({ document: filename, text })),
-            ...(images.length ? ["可用画布图片（使用 canvas_batch_edit 的 image_fill 与 assetId）：",
-              JSON.stringify(images)] : [])
-          ].join("\n\n")
+          const documents = request.canvasDocuments ?? buildCanvasDocuments(snapshot.state.selectedDesignSystemId ?? undefined, request)
+          const prompt = buildCanvasUserPrompt(request.prompt, documents, images)
+          const meter = createDesignContextMeter(runId, "canvas", model.ref, () => {
+            try { return manager.get(snapshot.id).state.canvasRun } catch { return snapshot.state.canvasRun }
+          })
           await canvasExecution.run(snapshot.id, request.canvasTarget, canvasDocuments, controller.signal, (access) => executeCanvasAgent({
             runId, access, signal: controller.signal, prompt: request.prompt,
             resolveImage: async (assetId) => {
               if (!allowedImages.has(assetId)) throw new Error("本次运行未授权使用该图片")
               return canvasDocuments.imageBytes(snapshot.id, assetId)
             },
+            documents,
+            referenceImage: references?.image,
+            continuation: snapshot.state.canvasRun,
             scenario: request.canvasScenario, resume: request.resumeOnly,
-            preferences: snapshot.state.messages.filter((message) => message.role === "user")
-              .slice(-4).map((message) => message.content.slice(0, 1000)).join("\n"),
-            designSystemContext: buildSelectedDesignSystemContext(snapshot.state.selectedDesignSystemId ?? undefined, "canvas"),
+            preferences: request.canvasPreferences,
             vision: model.inputModalities?.includes("image") === true,
             emit,
-            stream: async ({ systemPrompt, tools, vision, signal }) => {
+            stream: async ({ systemPrompt, tools, allowedToolNames, vision, signal }) => {
               const agent = await createDesignRuntime({
                 threadId, workspacePath: snapshot.workspacePath ?? app.getPath("userData"),
                 modelId: model.ref,
                 baseSystemPrompt: systemPrompt,
                 additionalTools: tools,
-                allowedToolNames: tools.map((tool) => tool.name),
+                allowedToolNames,
                 allowedSkillNames: [], allowedExpertNames: [],
                 disableMcpTools: true, disableSubagents: true, disableMemoryInjection: true,
                 memoryEnabled: false, workflowEnabled: false,
-                mainMiddleware: vision ? [vision.middleware] : undefined,
+                canvasContext: { imageTokens: vision?.imageTokens },
+                mainMiddleware: vision ? [meter.middleware, vision.middleware] : [meter.middleware],
                 abortSignal: signal,
-                retryHooks: buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent))
+                retryHooks: buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent), (obs) => meter.http(obs))
               })
               signal.throwIfAborted()
-              const image = references?.image
-              const message = image ? new HumanMessage({ content: [
-                { type: "text", text: prompt },
-                createModelImageBlock(`data:${image.mimeType};base64,${image.base64}`)
-              ] }) : new HumanMessage(prompt)
+              const message = new HumanMessage(prompt)
               return agent.stream({ messages: [message] }, {
                 configurable: { thread_id: threadId }, signal,
                 streamMode: "values", recursionLimit: getAgentGraphRecursionLimit()
@@ -3022,7 +3043,14 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         const canvasImages = await canvasDocuments.imageReferences(id, current.attachedCanvasImages ?? [])
         requireCanvasSubscriber(event, id)
         canvasDocuments.assertRunSubmissionAllowed(id)
-        return manager.start({ ...request, canvasTarget, canvasReferences, canvasImages })
+        return manager.start({
+          ...request,
+          canvasTarget,
+          canvasReferences,
+          canvasDocuments: undefined,
+          canvasPreferences: undefined,
+          canvasImages
+        })
       })
     }
     if (!state.html && !state.draftPreview) validateSelection(state)
@@ -4390,6 +4418,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
         const shouldResetInitialCheckpoint = !hasExistingArtifactHtml && !htmlForIteration
 
         const repairProgressByThread = new Map<string, ReturnType<typeof createDesignRepairProgress>>()
+        const htmlMeter = createDesignContextMeter(sessionId, "html", resolvedConfig.ref)
         const createDesignAgentRuntimeForThread = (runtimeThreadId: string, validationRepair = false) => {
           let repairProgress = repairProgressByThread.get(runtimeThreadId)
           if (validationRepair && !repairProgress) {
@@ -4410,8 +4439,8 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
               : buildDesignCreationBasePrompt(workspacePath),
             mainFilesystemToolDescriptions: DESIGN_FILE_TOOL_DESCRIPTIONS,
             mainMiddleware: repairProgress
-              ? [repairProgress.middleware, referenceImageMiddleware]
-              : [referenceImageMiddleware],
+              ? [htmlMeter.middleware, repairProgress.middleware, referenceImageMiddleware]
+              : [htmlMeter.middleware, referenceImageMiddleware],
             extraSystemPrompt: (validationRepair ? DESIGN_VALIDATION_REPAIR_SYSTEM_PROMPT : resumeFromDraft ? DESIGN_DRAFT_RESUME_SYSTEM_PROMPT : isExistingDesignEdit ? DESIGN_ITERATION_SYSTEM_PROMPT : DESIGN_CREATION_SYSTEM_PROMPT + (templatePackage ? DESIGN_FRAMEWORK_EDITING_PROMPT : "")) + (enforceSingleVariant ? "\n\n" + SINGLE_DESIGN_VARIANT_PROMPT : "") + (templatePackage ? "\n\n## Selected template package\nUse the selected local template's framework, component library and theme. Its dependencies have already been copied by the host. Keep relative local script/style references instead of inlining vendor bundles or switching to remote CDNs. Produce exactly one complete HTML page, preserving React/Vue and JSX/Babel where present. These template rules override generic inline-only and variation instructions.\n" : "") + packageAssetPrompt + formatAssetContext(),
             allowedToolNames: assetRun ? ["read_file", "edit_file"] : undefined,
             disableSubagents: Boolean(assetRun) || validationRepair || !!resumeFromDraft || isExistingDesignEdit || (isNewDesign && !selectedSkill),
@@ -4419,7 +4448,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
             disableMcpTools: Boolean(assetRun) || validationRepair || !!resumeFromDraft || (isNewDesign && !selectedSkill && !/https?:\/\//i.test(prompt)),
             blockedToolNames: validationRepair || resumeFromDraft ? ["execute", "task_output", "code_exec", "write_todos", "write_file", "ls", "glob"] : isExistingDesignEdit ? ["execute", "task_output", "code_exec", "write_file"] : (isNewDesign && !selectedSkill) ? ["execute", "task_output", "code_exec", "write_todos"] : [],
             abortSignal: controller.signal,
-            retryHooks: buildDesignModelRetryHooks(send),
+            retryHooks: buildDesignModelRetryHooks(send, (obs) => htmlMeter.http(obs)),
             validateFileRead: assetRun ? (canonicalPath) => {
               if (isManagedPageAssetPath(canonicalPath) || !sameResolvedFilePath(canonicalPath, path.join(fs.realpathSync(path.dirname(candidateDraftPath)), path.basename(candidateDraftPath)))) {
                 return "此设计运行只可读取当前 HTML 草稿。页面图片使用宿主提供的相对路径。"

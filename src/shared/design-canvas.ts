@@ -84,17 +84,36 @@ export type CanvasOperation =
   | { type: "set_variable"; variableId: string; modeId: string; value: string | number | boolean }
   | { type: "apply_variable_mode"; nodeId: string; collectionId: string; modeId: string }
 
+export const CANVAS_BATCH_LIMIT = 25
+export const CANVAS_SECTION_BATCH_LIMIT = 80
+export const CANVAS_BATCH_MAX_BYTES = 1024 * 1024
+
 export interface CanvasBatchRequest {
   protocol: typeof DESIGN_CANVAS_PROTOCOL
   commandId: string
   baseRevision: number
   operations: CanvasOperation[]
+  sectionId?: string
 }
 
 export type CanvasBatchResult =
   | { status: "committed"; revision: number; bindings: Record<string, string> }
   | { status: "conflict" | "busy" | "unavailable" | "cancelled"; revision: number }
   | { status: "rejected"; revision: number; message: string }
+
+export function isCanvasBatchSizeAllowed(batch: CanvasBatchRequest): boolean {
+  if (batch.sectionId !== undefined && (typeof batch.sectionId !== "string" || !/^[\w-]{1,64}$/.test(batch.sectionId)))
+    return false
+  if (!Array.isArray(batch.operations) || !batch.operations.length ||
+      batch.operations.length > (batch.sectionId ? CANVAS_SECTION_BATCH_LIMIT : CANVAS_BATCH_LIMIT)) return false
+  let assetBytes = 0
+  const json = JSON.stringify(batch.operations, (_key, value: unknown) => {
+    if (!(value instanceof Uint8Array)) return value
+    assetBytes += value.byteLength
+    return undefined
+  })
+  return assetBytes <= 8 * CANVAS_BATCH_MAX_BYTES && new TextEncoder().encode(json).byteLength <= CANVAS_BATCH_MAX_BYTES
+}
 
 export interface CanvasNodeSummary {
   id: string
@@ -415,6 +434,20 @@ export interface CanvasRunProgress {
   startRevision: number
   latestRevision: number
   committedBatches: number
+  documentIds?: string[]
+  sections?: string[]
+  completedSections?: string[]
+  referenceObserved?: boolean
+  referenceNotes?: string
+  outcome?: "completed" | "inspection" | "partial"
+}
+
+export interface CanvasContextDocument {
+  documentId: string
+  filename: string
+  kind: "design-system" | "requirement" | "instruction"
+  text: string
+  truncated?: boolean
 }
 
 export type CanvasScenario = "web" | "dashboard" | "mobile" | "poster" | "slide"
@@ -424,7 +457,8 @@ export interface CanvasAgentNode extends CanvasNodeSummary {
   childCount: number
   locked: boolean
   visible: boolean
-  properties: CanvasProperties
+  properties?: CanvasProperties
+  nextTextOffset?: number
 }
 
 export interface CanvasLayoutNode {
@@ -460,6 +494,9 @@ export interface CanvasNodeQuery {
   namePattern?: string
   depth?: number
   limit?: number
+  offset?: number
+  detail?: boolean
+  textOffset?: number
 }
 
 export type CanvasInspection =
@@ -491,6 +528,7 @@ export interface CanvasInspectionValue {
   nodes?: CanvasAgentNode[]
   layout?: CanvasLayoutNode[]
   truncated?: boolean
+  nextOffset?: number
 }
 
 export type CanvasAccessFailure = { status: "unavailable" | "busy" | "cancelled"; revision: number }

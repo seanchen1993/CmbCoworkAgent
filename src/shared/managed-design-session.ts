@@ -1,4 +1,4 @@
-import type { CanvasImageInput, CanvasRunTarget, CanvasScenario } from "./design-canvas"
+import type { CanvasContextDocument, CanvasImageInput, CanvasRunProgress, CanvasRunTarget, CanvasScenario } from "./design-canvas"
 import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
@@ -36,8 +36,11 @@ export interface DesignRunRequest {
   canvasScenario?: CanvasScenario
   canvasTarget?: CanvasRunTarget
   canvasImages?: CanvasImageInput[]
+  canvasDocuments?: CanvasContextDocument[]
+  /** Host snapshot of earlier preferences, reused with the original prompt on retry. */
+  canvasPreferences?: string[]
   canvasReferences?: {
-    documents?: Array<{ filename: string; text: string }>
+    documents?: Array<{ filename: string; text: string; truncated?: boolean }>
     image?: { base64: string; mimeType: "image/webp" }
   }
   modelId?: string
@@ -89,6 +92,10 @@ export function buildDesignDraftResumePrompt(
 export interface DesignRunEvent {
   type: string
   canvasSummary?: string
+  canvasSections?: string[]
+  canvasReferenceNotes?: string
+  canvasOutcome?: CanvasRunProgress["outcome"]
+  errorCode?: string
   preview?: DesignDraftPreview
   tweaks?: DesignTweaksState | null
   metrics?: DesignGenerationMetrics

@@ -243,7 +243,7 @@ export class CanvasDocumentService {
     commandId: string,
     baseRevision: number,
     json: string,
-    batch?: { hash: string; result: CanvasBatchResult; runId?: string; signal?: AbortSignal }
+    batch?: { hash: string; result: CanvasBatchResult; runId?: string; signal?: AbortSignal; sectionId?: string }
   ) {
     const scene = parseCanvasScene(json)
     const hash = batch?.hash ?? canvasHash(JSON.stringify([baseRevision, json]))
@@ -253,6 +253,13 @@ export class CanvasDocumentService {
       const { workspace, head } = this.current(id)
       const receipt = this.checkCommand(id, commandId, hash, baseRevision, head)
       if (receipt) return receipt.revision
+      if (batch?.runId && batch.sectionId) {
+        const progress = this.manager.get(id).state.canvasRun
+        if (progress?.runId !== batch.runId || !progress.sections?.includes(batch.sectionId))
+          throw new Error("画布区块未登记")
+        if (progress.completedSections?.includes(batch.sectionId))
+          throw new Error("画布区块已完成，请直接定位图层修复")
+      }
       if (scene.revision !== baseRevision + 1) throw new Error("画布候选修订无效")
       const revision = head.revision + 1
       const { sha256 } = await this.files.publish(workspace, id, revision, scene)
@@ -269,7 +276,8 @@ export class CanvasDocumentService {
         tip: head.cursor + 1,
         step: { before: baseRevision, after: revision },
         receipt: { commandId, hash, result: batch?.result },
-        runId: batch?.runId
+        runId: batch?.runId,
+        sectionId: batch?.sectionId
       })
       await this.project(id)
       return revision

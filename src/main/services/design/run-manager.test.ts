@@ -1530,10 +1530,11 @@ it("requires a committed entry for a page asset and routes metadata-only submiss
 })
 
 describe("managed canvas runs", () => {
-  function canvasHarness() {
+  function canvasHarness(options: Partial<DesignRunDependencies> = {}) {
     const h = harness({
       finalize: vi.fn(() => { throw new Error("HTML finalization must not run for canvas") }),
-      recoverDraft: vi.fn(() => { throw new Error("Canvas runs do not recover HTML drafts") })
+      recoverDraft: vi.fn(() => { throw new Error("Canvas runs do not recover HTML drafts") }),
+      ...options
     })
     const id = "ds_canvas"
     const canvas = { source: "blank" as const, revision: 0 }
@@ -1541,24 +1542,81 @@ describe("managed canvas runs", () => {
       id, meta: { id, title: "画布", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
       state: { ...createDesignState(), canvas }, workspacePath: "/workspace"
     }, false, { source: "blank", revision: 0, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
-    const start = async (requestId: string) => {
+    const start = async (requestId: string, additions: Partial<DesignRunRequest> = {}) => {
       h.manager.patchUi(id, { inputValue: "绘制仪表盘" })
       const snapshot = h.manager.start({ designSessionId: id, requestId, kind: "canvas",
         prompt: "绘制仪表盘", modelId: "custom:intranet", clearComposerOnStart: true,
-        submittedUserMessage: { role: "user", content: "绘制仪表盘" } })
+        submittedUserMessage: { role: "user", content: "绘制仪表盘" }, ...additions })
       expect(snapshot.state.inputValue).toBe("")
       expect(snapshot.state.messages.at(-2)?.id).toBe(requestId)
       await Promise.resolve()
       return { runId: snapshot.activeRunId!, emit: h.emitters.get(requestId)! }
     }
-    const commit = (runId: string | undefined) => {
+    const commit = (runId: string | undefined, sectionId?: string) => {
       const head = h.store.canvasHead(id)!
-      return h.manager.commitCanvas(id, { ...head, runId,
+      return h.manager.commitCanvas(id, { ...head, runId, sectionId,
         revision: head.revision + 1, baseRevision: head.revision, sha256: "candidate",
         cursor: head.cursor + 1, tip: head.cursor + 1, step: { before: head.revision, after: head.revision + 1 } })
     }
     return { ...h, id, start, commit }
   }
+
+  it("persists document identity and completed sections without echoing the current prompt on retry", async () => {
+    const h = canvasHarness()
+    const docs = [{ documentId: "doc-id", kind: "requirement" as const, filename: "需求.md", text: "保留明细" }]
+    const before = h.manager.get(h.id)
+    h.manager.patch(h.id, { messages: [...before.state.messages, { role: "user", content: "保持蓝色" }] })
+    const first = await h.start("section-start", { canvasDocuments: docs })
+    expect(h.execute.mock.calls[0][0].canvasPreferences).toEqual(["保持蓝色"])
+    first.emit({ type: "canvas_plan", canvasSections: ["nav", "details"] })
+    h.commit(first.runId, "nav")
+    first.emit({ type: "done", canvasOutcome: "partial" })
+    expect(h.manager.get(h.id).state).toMatchObject({ generationState: "interrupted",
+      canvasRun: { documentIds: ["doc-id"], completedSections: ["nav"], outcome: "partial" } })
+    h.finishes.get("section-start")?.()
+    await h.manager.waitForCanvas(h.id)
+    const retry = h.manager.retry(h.id, "section-retry")
+    expect(retry.state.canvasRun).toMatchObject({ documentIds: ["doc-id"], startRevision: 1,
+      sections: ["nav", "details"], completedSections: ["nav"] })
+    await Promise.resolve()
+    expect(h.execute.mock.calls[1][0]).toMatchObject({ canvasDocuments: docs, canvasPreferences: ["保持蓝色"] })
+    h.commit(retry.activeRunId!, "details")
+    h.emitters.get("section-retry")?.({ type: "done", canvasOutcome: "completed" })
+    expect(h.manager.get(h.id).state.canvasRun).toMatchObject({ completedSections: ["nav", "details"], outcome: "completed" })
+    h.finishes.get("section-retry")?.()
+    await h.manager.waitForCanvas(h.id)
+  })
+
+  it("upgrades a legacy document-only request on retry and keeps its normalized copy on subsequent runs", async () => {
+    const h = canvasHarness()
+    const { emit } = await h.start("legacy-source", {
+      canvasReferences: { documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }] }
+    })
+    emit({ type: "error", error: "fixture" })
+    h.finishes.get("legacy-source")?.()
+    await h.manager.waitForCanvas(h.id)
+
+    const prepare = vi.fn((request: DesignRunRequest) => (request.canvasReferences?.documents ?? []).map((doc) => ({
+      ...doc, documentId: "legacy-doc", kind: "requirement" as const
+    })))
+    h.deps.prepareCanvasDocuments = prepare
+    h.manager.retry(h.id, "legacy-upgrade")
+    await Promise.resolve()
+    expect(h.store.latestRequest(h.id)).toMatchObject({ canvasDocuments: [
+      { documentId: "legacy-doc", filename: "需求.docx", text: "同一正文", truncated: true }
+    ] })
+    expect(h.store.latestRequest(h.id)?.canvasReferences).toBeUndefined()
+    h.emitters.get("legacy-upgrade")?.({ type: "error", error: "fixture" })
+    h.finishes.get("legacy-upgrade")?.()
+    await h.manager.waitForCanvas(h.id)
+    h.manager.retry(h.id, "legacy-replay")
+    await Promise.resolve()
+    expect(prepare).toHaveBeenCalledTimes(1)
+    expect(h.store.latestRequest(h.id)?.canvasDocuments?.[0].documentId).toBe("legacy-doc")
+    h.emitters.get("legacy-replay")?.({ type: "done", canvasOutcome: "inspection" })
+    h.finishes.get("legacy-replay")?.()
+    await h.manager.waitForCanvas(h.id)
+  })
 
   it("completes with canvas revisions and no HTML output or projection", async () => {
     const h = canvasHarness()

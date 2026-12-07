@@ -37,6 +37,7 @@ export interface CanvasHead {
 }
 export interface CanvasCommit extends CanvasHead {
   runId?: string
+  sectionId?: string
   baseRevision: number | null
   receipt?: { commandId: string; hash: string; result?: CanvasBatchResult }
   step?: { before: number; after: number }

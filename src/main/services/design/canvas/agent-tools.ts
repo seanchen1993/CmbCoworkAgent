@@ -1,17 +1,17 @@
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
-import { randomUUID } from "node:crypto"
-import { HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { DynamicStructuredTool } from "@langchain/core/tools"
-import { createMiddleware } from "langchain"
 import { z } from "zod"
 import {
-  DESIGN_CANVAS_PROTOCOL,
+  CANVAS_BATCH_LIMIT, CANVAS_SECTION_BATCH_LIMIT, CANVAS_BATCH_MAX_BYTES, DESIGN_CANVAS_PROTOCOL,
   type CanvasAccessFailure, type CanvasBatchRequest, type CanvasBatchResult,
   type CanvasInspection, type CanvasInspectionValue, type CanvasLayoutDiagnostic, type CanvasOperation
 } from "../../../../shared/design-canvas"
-import { createModelImageBlock } from "../../../models/image-request"
-import { checkCanvasLayout } from "./layout-check"
+import { scanCanvasLayout } from "./layout-check"
+import { canvasTextPrefix, type createCanvasDocumentStore } from "./context-documents"
+import { REFERENCE_TOOL, SCREENSHOT_TOOL, canvasCropSchema, type createCanvasVisionContext } from "./vision"
+import { DesignContextError } from "../context-meter"
 import { locateCanvasSpace } from "./canvas-space"
+export { createCanvasVisionContext } from "./vision"
 export { locateCanvasSpace } from "./canvas-space"
 
 export interface CanvasAgentAccess {
@@ -19,44 +19,6 @@ export interface CanvasAgentAccess {
   inspect(query: CanvasInspection, signal: AbortSignal): Promise<CanvasInspectionValue | CanvasAccessFailure>
   applyBatch(batch: CanvasBatchRequest, signal: AbortSignal, runId: string): Promise<CanvasBatchResult>
   capture(nodeId: string | undefined, signal: AbortSignal): Promise<{ revision: number; bytes: Uint8Array } | CanvasAccessFailure>
-}
-
-const SCREENSHOT_TOOL = "canvas_capture_screenshot"
-const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
-const MAX_PNG = 2 * 1024 * 1024
-
-// Only the latest screenshot lives in this run's memory. The checkpoint and tool log
-// hold an opaque ID. OpenAI-compatible gateways receive pixels in a user content block
-// after all tool replies, as the LangChain completions converter drops tool-role images.
-export function createCanvasVisionContext() {
-  let latest: { id: string; revision: number; url: string } | undefined
-  const store = (revision: number, bytes: Uint8Array) => {
-    const png = Buffer.from(bytes)
-    if (png.length > MAX_PNG || png.length < 24 || !png.subarray(0, 8).equals(PNG_MAGIC))
-      throw new Error("画布没有返回有效或有界的 PNG")
-    latest = { id: randomUUID(), revision, url: "data:image/png;base64," + png.toString("base64") }
-    return latest.id
-  }
-  const project = (messages: BaseMessage[]) => {
-    if (!latest) return messages
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i]
-      if (!ToolMessage.isInstance(message)) break
-      if (message.name === SCREENSHOT_TOOL && message.artifact?.canvasScreenshotId === latest.id) {
-        return [...messages, new HumanMessage({
-          content: [{ type: "text", text: "画布已提交修订 " + latest.revision + " 的验证截图" }, createModelImageBlock(latest.url)]
-        })]
-      }
-    }
-    return messages
-  }
-  return {
-    store, project,
-    middleware: createMiddleware({
-      name: "designCanvasScreenshot",
-      wrapModelCall: (request, handler) => handler({ ...request, messages: project(request.messages) })
-    })
-  }
 }
 
 const identifier = z.string().min(1).max(256)
@@ -78,32 +40,77 @@ const properties = z.object({
 const creation = { parentId: identifier, binding, properties: properties.optional() }
 const variableValue = z.union([z.string().max(4096), z.number(), z.boolean()])
 const variableOperations = [
-  z.object({ type: z.literal("create_variable_collection"), name: identifier, binding }),
-  z.object({ type: z.literal("create_variable_mode"), collectionId: identifier, name: identifier, binding }),
+  z.object({ type: z.literal("create_variable_collection"), name: identifier, binding }).strict(),
+  z.object({ type: z.literal("create_variable_mode"), collectionId: identifier, name: identifier, binding }).strict(),
   z.object({ type: z.literal("create_variable"), collectionId: identifier, name: identifier,
-    variableType: z.enum(["COLOR", "FLOAT", "BOOLEAN", "STRING"]), value: variableValue, binding }),
-  z.object({ type: z.literal("set_variable"), variableId: identifier, modeId: identifier, value: variableValue }),
-  z.object({ type: z.literal("bind_variable"), nodeId: identifier, field: identifier, variableId: identifier }),
-  z.object({ type: z.literal("apply_variable_mode"), nodeId: identifier, collectionId: identifier, modeId: identifier })
+    variableType: z.enum(["COLOR", "FLOAT", "BOOLEAN", "STRING"]), value: variableValue, binding }).strict(),
+  z.object({ type: z.literal("set_variable"), variableId: identifier, modeId: identifier, value: variableValue }).strict(),
+  z.object({ type: z.literal("bind_variable"), nodeId: identifier, field: identifier, variableId: identifier }).strict(),
+  z.object({ type: z.literal("apply_variable_mode"), nodeId: identifier, collectionId: identifier, modeId: identifier }).strict()
 ] as const
 const operationSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("create_frame"), ...creation }),
-  z.object({ type: z.literal("create_shape"), ...creation, shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]) }),
-  z.object({ type: z.literal("create_text"), ...creation, properties: properties.extend({ text: z.string().max(4096) }) }),
-  z.object({ type: z.literal("create_vector"), ...creation, svg: z.string().max(256_000) }),
+  z.object({ type: z.literal("create_frame"), ...creation }).strict(),
+  z.object({ type: z.literal("create_shape"), ...creation, shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]) }).strict(),
+  z.object({ type: z.literal("create_text"), ...creation, properties: properties.extend({ text: z.string().max(4096) }) }).strict(),
+  z.object({ type: z.literal("create_vector"), ...creation, svg: z.string().max(256_000) }).strict(),
   z.object({ type: z.literal("image_fill"), nodeId: identifier, imageBase64: z.string().max(512_000).optional(),
-    assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(), fillIndex: z.number().int().nonnegative().optional() }),
-  z.object({ type: z.literal("update_node"), nodeId: identifier, properties }),
-  z.object({ type: z.literal("delete_node"), nodeId: identifier }),
-  z.object({ type: z.literal("move_node"), nodeId: identifier, parentId: identifier, index: z.number().int().min(0).optional() }),
-  z.object({ type: z.literal("duplicate_node"), nodeId: identifier, parentId: identifier.optional(), binding }),
+    assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(), fillIndex: z.number().int().nonnegative().optional() }).strict(),
+  z.object({ type: z.literal("update_node"), nodeId: identifier, properties }).strict(),
+  z.object({ type: z.literal("delete_node"), nodeId: identifier }).strict(),
+  z.object({ type: z.literal("move_node"), nodeId: identifier, parentId: identifier, index: z.number().int().min(0).optional() }).strict(),
+  z.object({ type: z.literal("duplicate_node"), nodeId: identifier, parentId: identifier.optional(), binding }).strict(),
   ...variableOperations
 ])
-const batchFields = { commandId: z.string().regex(/^[\w-]{1,128}$/), baseRevision: z.number().int().nonnegative() }
+const sectionId = z.string().regex(/^[\w-]{1,64}$/)
+const batchFields = {
+  commandId: z.string().regex(/^[\w-]{1,128}$/), baseRevision: z.number().int().nonnegative(),
+  sectionId: sectionId.optional()
+}
+const wireOperation = z.object({
+  type: z.enum(operationSchema.options.map((variant) => variant.shape.type.value)),
+  properties: properties.optional(),
+  parentId: identifier.optional(), nodeId: identifier.optional(), binding,
+  shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]).optional(),
+  svg: z.string().max(256_000).optional(), imageBase64: z.string().max(512_000).optional(),
+  assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  fillIndex: z.number().int().nonnegative().optional(), index: z.number().int().nonnegative().optional(),
+  collectionId: identifier.optional(), modeId: identifier.optional(), variableId: identifier.optional(),
+  name: identifier.optional(), field: identifier.optional(),
+  variableType: z.enum(["COLOR", "FLOAT", "BOOLEAN", "STRING"]).optional(),
+  value: z.unknown().optional().describe("String, number or boolean, per variableType")
+}).strict()
+const wireBatch = z.object({ ...batchFields, operations: z.array(wireOperation).min(1).max(CANVAS_SECTION_BATCH_LIMIT) })
+const variableTypes = new Set<string>(variableOperations.map((variant) => variant.shape.type.value))
 const query = z.object({ nodeIds: z.array(identifier).min(1).max(100).optional(),
   parentId: identifier.optional(), namePattern: z.string().min(1).max(120).optional(),
-  depth: z.number().int().min(0).max(20).optional(), limit: z.number().int().min(1).max(100).default(30) })
+  depth: z.number().int().min(0).max(20).optional(), limit: z.number().int().min(1).max(100).default(12),
+  offset: z.number().int().nonnegative().optional(), detail: z.boolean().optional(),
+  textOffset: z.number().int().nonnegative().optional() })
 const target = z.object({ nodeId: identifier.optional() })
+
+function nodePage(nodes: CanvasInspectionValue["nodes"]) {
+  const page: NonNullable<typeof nodes> = []
+  let bytes = 0
+  for (const node of nodes ?? []) {
+    const size = Buffer.byteLength(JSON.stringify(node)) + 1
+    if (bytes + size > 1200 && page.length) break
+    page.push(node)
+    bytes += size
+  }
+  return page
+}
+
+export function canvasModelToolNames(
+  tools: DynamicStructuredTool[],
+  options: { vision?: boolean } = {}
+): string[] {
+  return tools
+    .filter(({ name }) =>
+      name !== "canvas_apply_variables" &&
+      (options.vision !== false || (name !== SCREENSHOT_TOOL && name !== REFERENCE_TOOL))
+    )
+    .map(({ name }) => name)
+}
 
 export function createCanvasAgentTools(context: {
   access: CanvasAgentAccess
@@ -111,23 +118,37 @@ export function createCanvasAgentTools(context: {
   signal: AbortSignal
   vision?: ReturnType<typeof createCanvasVisionContext>
   resolveImage?: (assetId: string) => Promise<Uint8Array>
-  onLayout?: (diagnostics: CanvasLayoutDiagnostic[], revision: number) => Promise<void> | void
+  documents?: ReturnType<typeof createCanvasDocumentStore>
+  onPlan?: (sections: string[], referenceNotes?: string) => boolean
+  allowSection?: (sectionId: string) => boolean
+  onLayout?: (diagnostics: CanvasLayoutDiagnostic[], revision: number, complete: boolean) => Promise<void> | void
 }): DynamicStructuredTool[] {
   const { access } = context
   const signal = (command?: AbortSignal) => AbortSignal.any(
     command ? [access.signal, context.signal, command] : [access.signal, context.signal]
   )
   const sendBatch = async (
-    args: { commandId: string; baseRevision: number; operations: z.infer<typeof operationSchema>[] },
+    args: z.infer<typeof wireBatch>,
     commandSignal?: AbortSignal
   ) => {
     const abort = signal(commandSignal)
+    const invalid = (message: string) => new DesignContextError("tool_arguments", message)
+    const limit = args.sectionId ? CANVAS_SECTION_BATCH_LIMIT : CANVAS_BATCH_LIMIT
+    if (args.operations.length > limit || Buffer.byteLength(JSON.stringify(args.operations)) > CANVAS_BATCH_MAX_BYTES)
+      throw invalid("画布操作批次超出大小限制")
+    if (args.sectionId && context.allowSection && !context.allowSection(args.sectionId))
+      throw invalid("请先登记区块或使用已登记的区块 ID")
+    let assetBytes = 0
     const operations: CanvasOperation[] = []
-    for (const op of args.operations) {
+    for (const [index, operation] of args.operations.entries()) {
       abort.throwIfAborted()
+      const parsed = operationSchema.safeParse(operation)
+      if (!parsed.success) throw invalid("操作 " + (index + 1) + " (" + operation.type + "): " +
+        parsed.error.issues.map((issue) => issue.path.join(".") + " " + issue.message).join("; ").slice(0, 500))
+      const op = parsed.data
       if (op.type !== "image_fill") { operations.push(op); continue }
       if (Boolean(op.assetId) === Boolean(op.imageBase64))
-        throw new Error("图片填充须提供一个 assetId 或旧格式 imageBase64")
+        throw invalid("图片填充须提供一个 assetId 或旧格式 imageBase64")
       let bytes: Uint8Array
       if (op.assetId) {
         if (!context.resolveImage) throw new Error("本次运行未授权使用该图片")
@@ -136,45 +157,64 @@ export function createCanvasAgentTools(context: {
         const base64 = op.imageBase64!
         const decoded = Buffer.from(base64, "base64")
         if (decoded.toString("base64").replace(/=+$/, "") !== base64.replace(/=+$/, "") ||
-          !/^[a-zA-Z0-9+/]+={0,2}$/.test(base64)) throw new Error("图片编码无效")
+          !/^[a-zA-Z0-9+/]+={0,2}$/.test(base64)) throw invalid("图片编码无效")
         bytes = Uint8Array.from(decoded)
       }
+      assetBytes += bytes.byteLength
+      if (assetBytes > 8 * CANVAS_BATCH_MAX_BYTES) throw invalid("单批画布图片超过 8 MiB")
       checkCanvasImagePixels(bytes)
       operations.push({ type: "image_fill", nodeId: op.nodeId, bytes, fillIndex: op.fillIndex })
     }
     return access.applyBatch({ ...args, protocol: DESIGN_CANVAS_PROTOCOL, operations }, abort, context.runId)
   }
 
-  return [
+  const tools: DynamicStructuredTool[] = [
     new DynamicStructuredTool({
-      name: "canvas_get_state", description: "Read the committed revision, active page, artboards and counts. Call before editing.",
-      schema: z.object({}),
-      func: async (_args, _manager, config) => {
+      name: "canvas_get_state", description: "Read revision, page, artboards, and counts.",
+      schema: z.object({ list: z.enum(["pages", "artboards", "variables", "collections"]).optional(),
+        offset: z.number().int().nonnegative().optional() }),
+      func: async ({ list, offset = 0 }, _manager, config) => {
         const value = await access.inspect({ kind: "state" }, signal(config?.signal))
         if ("status" in value) return value
-        const summary = { status: "ok", ...value }
-        delete summary.occupiedBounds
-        return summary
+        const { pageId, revision, nodeCount, artboardCount, artboards, pages, variables, selection } = value
+        const base = { status: "ok", pageId, revision, nodeCount, artboardCount }
+        if (list) {
+          const items = { pages, artboards, variables: variables?.variables, collections: variables?.collections }[list] ?? []
+          const count = list === "collections" ? 1 : 8
+          return { ...base, items: items.slice(offset, offset + count), nextOffset: offset + count < items.length ? offset + count : null }
+        }
+        return { ...base, artboards: artboards?.slice(0, 6).map((board) => ({ ...board, name: canvasTextPrefix(board.name, 72) })),
+          selection: selection?.slice(0, 12), pages: pages?.length, variables: variables?.variables.length,
+          collections: variables?.collections.length }
       }
     }),
     new DynamicStructuredTool({
-      name: "canvas_get_selection", description: "Read selected editable layers and their geometry and style properties.",
+      name: "canvas_get_selection", description: "Read selected layers.",
       schema: z.object({}),
       func: async (_args, _manager, config) => {
         const value = await access.inspect({ kind: "selection" }, signal(config?.signal))
-        return "status" in value ? value : { status: "ok", ...value }
+        if ("status" in value) return value
+        const nodes = nodePage(value.nodes)
+        return { ...value, status: "ok", selection: value.selection?.slice(0, 24), nodes,
+          truncated: Boolean(value.truncated || (value.nodes?.length ?? 0) > nodes.length || (value.selection?.length ?? 0) > 24) }
       }
     }),
     new DynamicStructuredTool({
-      name: "canvas_read_nodes", description: "Read at most limit matching nodes. namePattern is a case-insensitive literal substring. Depth 0 reads immediate children.",
+      name: "canvas_read_nodes", description: "Read matching nodes. Detail: up to 3 IDs; page via nextOffset or nextTextOffset.",
       schema: query,
       func: async (args, _manager, config) => {
+        if (args.detail && (!args.nodeIds?.length || args.nodeIds.length > 3) ||
+            args.textOffset !== undefined && (!args.detail || args.nodeIds?.length !== 1))
+          throw new DesignContextError("tool_arguments", "详情最多读取 3 个指定 ID。读取文本续页时请指定一个 ID。")
         const value = await access.inspect({ ...args, kind: "nodes" }, signal(config?.signal))
-        return "status" in value ? value : { status: "ok", ...value }
+        if ("status" in value) return value
+        const nodes = nodePage(value.nodes)
+        const nextOffset = nodes.length < (value.nodes?.length ?? 0) ? (args.offset ?? 0) + nodes.length : value.nextOffset
+        return { ...value, status: "ok", nodes, nextOffset, truncated: nextOffset !== undefined }
       }
     }),
     new DynamicStructuredTool({
-      name: "canvas_locate_space", description: "Find an unoccupied rectangle on the current page before drawing a new artboard.",
+      name: "canvas_locate_space", description: "Find free rectangle for a new artboard.",
       schema: z.object({ width: z.number().positive().max(16_384), height: z.number().positive().max(16_384),
         padding: z.number().min(0).max(1024).optional() }),
       func: async ({ width, height, padding }, _manager, config) => {
@@ -186,37 +226,76 @@ export function createCanvasAgentTools(context: {
       }
     }),
     new DynamicStructuredTool({
-      name: "canvas_batch_edit", description: "Apply 1–25 operations atomically using baseRevision. Use assetId for an attached image. Set binding on a creation, then use $binding in an ID field later in the same batch. Success persists one undo step.",
-      schema: z.object({ ...batchFields, operations: z.array(operationSchema).min(1).max(25) }),
+      name: "canvas_batch_edit", description: "Atomic CAS edit (1 undo step; max 80 ops with sectionId, else 25). Use $binding and assetId.",
+      schema: wireBatch,
       func: (args, _manager, config) => sendBatch(args, config?.signal)
     }),
     new DynamicStructuredTool({
-      name: "canvas_apply_variables", description: "Atomically create or update collections, modes, variables and bindings. Pass COLOR as hex, FLOAT as a number, BOOLEAN as a boolean, STRING as text. Supports the same CAS and $binding rules.",
-      schema: z.object({ ...batchFields, operations: z.array(z.discriminatedUnion("type", variableOperations)).min(1).max(25) }),
-      func: (args, _manager, config) => sendBatch(args, config?.signal)
-    }),
-    new DynamicStructuredTool({
-      name: "canvas_check_layout", description: "Inspect committed Auto Layout, clipping, overflow, overlap and truncation. Omit nodeId to check the current page.",
+      name: "canvas_check_layout", description: "Inspect Auto Layout, clipping, overflow, overlap, and truncation.",
       schema: target,
       func: async ({ nodeId }, _manager, config) => {
         const value = await access.inspect({ kind: "layout", nodeId }, signal(config?.signal))
         if ("status" in value) return value
-        const diagnostics = checkCanvasLayout(value.layout ?? [], { nodeId })
-        await context.onLayout?.(diagnostics, value.revision)
-        return { status: "ok", revision: value.revision, diagnostics, truncated: value.truncated ?? false }
-      }
-    }),
-    new DynamicStructuredTool({
-      name: SCREENSHOT_TOOL, description: "Capture a bounded PNG of a committed layer, frame or page. Models with image input receive a visual reference.",
-      schema: target, responseFormat: "content_and_artifact",
-      func: async ({ nodeId }, _manager, config) => {
-        if (!context.vision) return [JSON.stringify({ status: "skipped", reason: "model_lacks_vision" }), null]
-        const value = await access.capture(nodeId, signal(config?.signal))
-        if ("status" in value) return [JSON.stringify(value), null]
-        const canvasScreenshotId = context.vision.store(value.revision, value.bytes)
-        return [JSON.stringify({ status: "ok", revision: value.revision, mimeType: "image/png", bytes: value.bytes.byteLength }),
-          { canvasScreenshotId }]
+        if (nodeId && !value.layout?.some((node) => node.id === nodeId))
+          return { status: "not_found", revision: value.revision }
+        const { diagnostics, counts, scanTruncated } = scanCanvasLayout(value.layout ?? [], { nodeId, limit: 6 })
+        const truncated = Boolean(value.truncated || scanTruncated)
+        await context.onLayout?.(diagnostics, value.revision, !truncated && counts.error === 0)
+        return { status: "ok", revision: value.revision, counts, truncated,
+          diagnosticsTruncated: counts.error + counts.warning > diagnostics.length,
+          diagnostics: diagnostics.map(({ nodeId, relatedNodeId, kind, severity, bounds }) => ({
+            nodeId, relatedNodeId, kind, severity, bounds
+          })) }
       }
     })
   ]
+  if (context.documents) tools.push(new DynamicStructuredTool({
+    name: "canvas_read_document", description: "Read requirement or DESIGN.md page (1-based section or cursor).",
+    schema: z.object({ documentId: identifier, section: z.number().int().positive().optional(),
+      cursor: z.number().int().nonnegative().optional() }),
+    func: async ({ documentId, section, cursor }) => context.documents!.read(documentId, section, cursor)
+  }))
+  if (context.onPlan) tools.push(new DynamicStructuredTool({
+    name: "canvas_plan_sections", description: "Register section IDs before multi-section edits.",
+    schema: z.object({ sections: z.array(sectionId).min(1).max(24), referenceNotes: z.string().max(480).optional() }),
+    func: async ({ sections, referenceNotes }: { sections: string[]; referenceNotes?: string }) => ({
+      status: context.onPlan!([...new Set(sections)], referenceNotes && canvasTextPrefix(referenceNotes, 720)) ? "ok" : "plan_already_set"
+    })
+  }))
+
+  // Keep the legacy alias callable for integrations. The runtime allowlist omits it.
+  tools.push(new DynamicStructuredTool({
+    name: "canvas_apply_variables", description: "Compatibility alias for variable operations.",
+    schema: wireBatch,
+    func: (args, _manager, config) => {
+      if (args.operations.some((op) => !variableTypes.has(op.type)))
+        throw new DesignContextError("tool_arguments", "此工具仅支持变量操作")
+      return sendBatch(args, config?.signal)
+    }
+  }))
+  const vision = context.vision
+  tools.push(new DynamicStructuredTool({
+    name: SCREENSHOT_TOOL, description: "Capture committed canvas PNG.",
+    schema: target, responseFormat: "content_and_artifact",
+    func: async ({ nodeId }, _manager, config) => {
+      if (!vision) return [JSON.stringify({ status: "skipped", reason: "model_lacks_vision" }), null]
+      const value = await access.capture(nodeId, signal(config?.signal))
+      if ("status" in value) return [JSON.stringify(value), null]
+      const canvasScreenshotId = vision.store(value.revision, value.bytes)
+      return [JSON.stringify({ status: "ok", revision: value.revision, mimeType: "image/png", bytes: value.bytes.byteLength }),
+        { canvasScreenshotId }]
+    }
+  }))
+  if (vision?.reference) {
+    tools.push(new DynamicStructuredTool({
+      name: REFERENCE_TOOL, description: "Re-fetch reference image or normalized crop.",
+      schema: z.object({ crop: canvasCropSchema.optional() }), responseFormat: "content_and_artifact",
+      func: async ({ crop }) => {
+        const image = await vision.reference!(crop)
+        return [JSON.stringify({ status: "ok", width: image.width, height: image.height, crop }),
+          { canvasReferenceId: vision.storeReference(image.url) }]
+      }
+    }))
+  }
+  return tools
 }

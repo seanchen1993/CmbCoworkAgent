@@ -113,3 +113,43 @@ describe("in-process canvas agent", () => {
     expect(prompt).toContain("canvas_get_state and canvas_get_selection before retrying")
   })
 })
+
+describe("bounded Canvas tools", () => {
+  it("validates flat wire operations strictly and permits 80 operations in a registered section", async () => {
+    const { access, abort } = fixture()
+    const tools = createCanvasAgentTools({ access, runId: "run", signal: abort.signal,
+      onPlan: (sections) => sections[0] === "metrics", allowSection: (section) => section === "metrics" })
+    const invoke = (name: string, args: object) => tools.find((tool) => tool.name === name)!
+      .invoke({ type: "tool_call", name, id: name, args })
+    const operations = Array.from({ length: 80 }, () => ({ type: "create_frame", parentId: "page" }))
+    const args = { commandId: "batch", baseRevision: 4, sectionId: "metrics", operations }
+    expect(JSON.parse((await invoke("canvas_plan_sections", { sections: ["metrics"] })).content)).toEqual({ status: "ok" })
+    await expect(invoke("canvas_batch_edit", { ...args, sectionId: "missing" })).rejects.toMatchObject({ code: "tool_arguments" })
+    await expect(invoke("canvas_batch_edit", { ...args, operations: [{ type: "create_text", parentId: "page" }] }))
+      .rejects.toMatchObject({ code: "tool_arguments" })
+    await expect(invoke("canvas_batch_edit", { ...args, operations: [{ type: "delete_node", nodeId: "n", parentId: "unexpected" }] }))
+      .rejects.toMatchObject({ code: "tool_arguments" })
+    await expect(invoke("canvas_batch_edit", { ...args, operations: [...operations, operations[0]] })).rejects.toThrow()
+    await invoke("canvas_batch_edit", args)
+    expect(access.applyBatch).toHaveBeenCalledTimes(1)
+    expect(access.applyBatch.mock.calls[0][0]).toMatchObject({ sectionId: "metrics", operations })
+  })
+
+  it("independently reports truncated layout samples and disallows broad detailed reads", async () => {
+    const { call, access } = fixture()
+    access.inspect.mockImplementation(async (query) => ({
+      kind: query.kind, pageId: "page", revision: 4, layout: Array.from({ length: 30 }, (_, i) => ({
+        id: "text" + i, parentId: null, type: "TEXT", name: "文字",
+        bounds: { x: 0, y: i * 20, width: 100, height: 20 }, textTruncated: true
+      }))
+    }))
+    const output = (await call("canvas_check_layout")).content
+    expect(JSON.parse(output)).toMatchObject({ truncated: false, diagnosticsTruncated: true,
+      counts: { error: 0, warning: 30, text_truncation: 30 } })
+    expect(JSON.parse(output).diagnostics).toHaveLength(6)
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(1000)
+    await expect(call("canvas_read_nodes", { detail: true, nodeIds: ["a", "b", "c", "d"] })).rejects.toMatchObject({ code: "tool_arguments" })
+    await call("canvas_read_nodes", { detail: true, nodeIds: ["a", "b", "c"] })
+    expect(access.inspect.mock.lastCall?.[0]).toMatchObject({ kind: "nodes", detail: true, nodeIds: ["a", "b", "c"] })
+  })
+})

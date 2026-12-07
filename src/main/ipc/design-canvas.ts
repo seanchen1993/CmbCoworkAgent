@@ -5,6 +5,7 @@ import {
   canvasBatchFingerprint,
   CANVAS_API,
   DESIGN_CANVAS_PROTOCOL,
+  isCanvasBatchSizeAllowed,
   type CanvasAccessFailure,
   type CanvasAttachment,
   type CanvasCommand,
@@ -659,6 +660,8 @@ export class DesignCanvasController {
     const lease = this.valid(window, request)
     if (!lease?.ready || lease.closing)
       return Promise.resolve({ status: "unavailable", revision: this.revision(request.sessionId) })
+    if (!isCanvasBatchSizeAllowed(batch))
+      return Promise.resolve({ status: "rejected", revision: this.revision(request.sessionId), message: "画布批次超限" })
     const signal = options.signal
     return this.serialize(lease, async () => {
       const revision = this.revision(lease.sessionId)
@@ -681,7 +684,7 @@ export class DesignCanvasController {
         if (!("json" in snapshot)) throw new Error("画布未返回快照")
         await this.documents.commitCandidate(
           lease.sessionId, batch.commandId, batch.baseRevision, snapshot.json,
-          { hash, result, ...options }
+          { hash, result, sectionId: batch.sectionId, ...options }
         )
         durable = result
         await this.acknowledge(lease)

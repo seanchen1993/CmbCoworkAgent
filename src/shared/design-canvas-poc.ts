@@ -1,5 +1,6 @@
 export {
   canvasBatchFingerprint,
+  isCanvasBatchSizeAllowed,
   DESIGN_CANVAS_CHANNELS,
   DESIGN_CANVAS_HOST,
   DESIGN_CANVAS_ORIGIN,

@@ -32,23 +32,27 @@ function paintColor(color?: { r: number; g: number; b: number }) {
     .map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255).toString(16).padStart(2, "0")).join("") : undefined
 }
 
-function describe(editor: Editor, node: SceneNode): CanvasAgentNode {
+function describe(editor: Editor, node: SceneNode, detail = false, textOffset = 0): CanvasAgentNode {
   const { id, parentId, type, layoutMode, x, y, width, height, locked, visible } = node
   const name = node.name.slice(0, 240)
-  const text = node.text.slice(0, 1200)
+  const start = Math.min(textOffset, node.text.length)
+  let end = Math.min(start + (detail ? 180 : 72), node.text.length)
+  if (/[\uDC00-\uDFFF]/.test(node.text[end] ?? "")) end--
+  const text = node.text.slice(start, end)
   const { opacity, cornerRadius, itemSpacing, paddingBottom, paddingLeft, paddingRight, paddingTop } = node
   return { id, parentId, type, name, text, layoutMode, x, y, width, height, locked, visible,
     bounds: getAxisAlignedWorldBounds(node, editor.graph), childCount: node.childIds.length,
-    properties: {
-      name, x, y, width, height, opacity, cornerRadius, visible, locked,
+    ...(detail && end < node.text.length && { nextTextOffset: end }),
+    ...(detail && { properties: {
+      opacity, cornerRadius,
       fill: paintColor(node.fills.find((paint) => paint.type === "SOLID" && paint.visible)?.color),
       stroke: paintColor(node.strokes.find((paint) => paint.type === "SOLID" && paint.visible)?.color),
       strokeWeight: node.strokeWeight,
       ...(type === "FRAME" ? { layoutMode: layoutMode === "GRID" ? undefined : node.layoutWrap === "WRAP" ? "WRAP" : layoutMode,
         itemSpacing, paddingBottom, paddingLeft, paddingRight, paddingTop } : {}),
-      ...(type === "TEXT" ? { text, fontSize: node.fontSize, fontFamily: node.fontFamily,
+      ...(type === "TEXT" ? { fontSize: node.fontSize, fontFamily: node.fontFamily,
         fontWeight: node.fontWeight, textAlignHorizontal: node.textAlignHorizontal } : {})
-    }
+    } })
   }
 }
 
@@ -95,7 +99,10 @@ export function inspectCanvas(editor: Editor, revision: number, query: CanvasIns
   if (!root || root.id === graph.rootId) throw new Error("目标图层不存在")
   if (query.kind === "nodes") {
     const nodes: CanvasAgentNode[] = []
-    const limit = query.limit ?? 30
+    const detail = query.detail === true && Boolean(query.nodeIds?.length && query.nodeIds.length <= 3)
+    const limit = query.limit ?? 12
+    const offset = query.offset ?? 0
+    let matched = 0
     const pattern = query.namePattern?.toLocaleLowerCase()
     const seen = new Set(query.nodeIds)
     const entries = query.nodeIds && !query.parentId && query.depth === undefined
@@ -107,8 +114,9 @@ export function inspectCanvas(editor: Editor, revision: number, query: CanvasIns
     for (const { node, level } of entries) {
       if (level === 0 || (query.nodeIds && !seen.delete(node.id)) ||
         (pattern && !node.name.toLocaleLowerCase().includes(pattern))) continue
-      if (nodes.length >= limit) return { ...context, nodes, truncated: true }
-      nodes.push(describe(editor, node))
+      if (matched++ < offset) continue
+      if (nodes.length >= limit) return { ...context, nodes, truncated: true, nextOffset: offset + nodes.length }
+      nodes.push(describe(editor, node, detail, query.textOffset))
     }
     return { ...context, nodes }
   }

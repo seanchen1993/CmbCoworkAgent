@@ -1,4 +1,7 @@
-import type { CanvasLayoutDiagnostic, CanvasScenario } from "../../../../shared/design-canvas"
+import type { CanvasLayoutDiagnostic, CanvasRunProgress, CanvasScenario } from "../../../../shared/design-canvas"
+import { canvasTextPrefix, type createCanvasDocumentStore } from "./context-documents"
+
+export type CanvasDocumentManifest = ReturnType<ReturnType<typeof createCanvasDocumentStore>["manifest"]>
 
 const RULES: Record<CanvasScenario, string> = {
   web: "Web app: use a responsive content grid, a clear navigation hierarchy, reusable cards, and explicit empty/error states where the request calls for them.",
@@ -18,25 +21,57 @@ export function inferCanvasScenario(request: string): CanvasScenario {
 
 export function buildCanvasPrompt(input: {
   designSystemContext?: string
-  preferences?: string
+  designSystemManifest?: CanvasDocumentManifest
+  preferences?: string | readonly string[]
   scenario: CanvasScenario
   selection?: ReadonlyArray<{ id: string; name: string }>
   diagnostics?: readonly CanvasLayoutDiagnostic[]
+  continuation?: CanvasRunProgress
+  hasDocuments?: boolean
+  hasReferenceImage?: boolean
   vision: boolean
   resume?: boolean
 }) {
+  const preferenceText = Array.isArray(input.preferences)
+    ? input.preferences.map((item) => item.trim()).filter(Boolean).join("\n")
+    : typeof input.preferences === "string"
+      ? input.preferences.trim()
+      : ""
+  const designSection = input.designSystemManifest?.length
+    ? `[Selected design system digest — read full sections on demand with canvas_read_document]\n${JSON.stringify(input.designSystemManifest)}\nUse native canvas variables for reusable tokens and preserve the user's language in visible labels.`
+    : canvasTextPrefix(input.designSystemContext?.trim() ?? "", 1200) ||
+      "Use the user's visual requirements and consistent local defaults."
+  const pendingSections = (input.continuation?.sections ?? []).filter(
+    (section) => !input.continuation?.completedSections?.includes(section)
+  )
+  const continuationLines: string[] = []
+  if (input.continuation?.documentIds?.length) {
+    continuationLines.push(`Documents: ${JSON.stringify(input.continuation.documentIds)}`)
+  }
+  if (input.continuation?.sections?.length) {
+    continuationLines.push(
+      `Planned sections: ${JSON.stringify(input.continuation.sections)}; Completed: ${JSON.stringify(input.continuation.completedSections ?? [])}; Pending: ${JSON.stringify(pendingSections)}`
+    )
+  }
+  if (input.continuation?.latestRevision !== undefined && (input.resume || input.continuation?.sections?.length)) {
+    continuationLines.push(`Latest committed revision: ${input.continuation.latestRevision}`)
+  }
+  if (input.continuation?.referenceNotes)
+    continuationLines.push("Reference observations: " + canvasTextPrefix(input.continuation.referenceNotes, 720))
+
   return [
     `[Canvas tool and transaction contract]
-Edit the attached OpenPencil canvas using the canvas_* tools. Deliver native editable layers. Report what changed in Chinese; produce no HTML or files.
-Start by reading canvas_get_state and canvas_get_selection. When adding an artboard, call canvas_locate_space before scaffolding. Scaffold frames and Auto Layout first, then fill sections progressively in canvas_batch_edit calls of 1–25 operations. Use "$binding" only after its creation in the same batch. Each successful batch advances the committed revision and is one undo step. Use a new command ID for a changed request and reuse the original ID only for exact replay.
-Respect selected layers when the request is a local edit and preserve unrelated layers. On conflict, re-read canvas_get_state and canvas_get_selection before retrying. On busy, wait for an active manual interaction to finish and re-read. Stop if the canvas is unavailable or the run is cancelled.
-Run canvas_check_layout against the result after editing. ${input.vision ? "Use canvas_capture_screenshot for visual verification." : "This model has no vision input; verify with structured layout diagnostics."} Repair at most two rounds, recheck each, stop when clean, and report any intentional or remaining warnings.${input.resume ? " This is a retry: inspect the already committed layers and continue from them." : ""}`,
-    `[Selected design system and user requirements]
-${input.designSystemContext?.trim().slice(0, 24_000) || "Use the user's visual requirements and consistent local defaults."}
-${input.preferences?.trim().slice(0, 4000) || "Treat the user's message as the requirements for this run."}`,
+Edit the attached OpenPencil canvas using canvas_* tools. Deliver native editable layers. Report what changed in Chinese; produce no HTML or files.
+Read canvas_get_state for the page and revision before editing. Read selection and node details only for targeted changes. For details use { nodeIds, detail: true } (up to 3 IDs) and page via nextOffset.${input.hasDocuments ? " Use canvas_read_document to read relevant requirements and design rules from the manifest. Use nextCursor in the same section, then nextSection." : ""}
+When adding an artboard, call canvas_locate_space first. For multi-section builds, register stable section IDs with canvas_plan_sections, then commit each logical section atomically in canvas_batch_edit({ sectionId, ... }) (up to 80 ops = 1 undo step, or 25 ops without sectionId). Use "$binding" only after its creation in the same batch. Use a new commandId for changed operations and reuse the original commandId only for exact replay.
+Respect selected layers for local edits and preserve unrelated layers. On conflict, re-read canvas_get_state and canvas_get_selection before retrying. On busy, wait and re-read. Stop if cancelled or unavailable.
+Run canvas_check_layout after editing. ${input.vision ? `Use canvas_capture_screenshot for visual verification.${input.hasReferenceImage ? " Use canvas_read_reference_image({ crop }) for fine detail. Include concise visual observations as referenceNotes when planning sections." : ""}` : "This model has no vision input; verify with structured layout diagnostics."} Repair at most two rounds, recheck each, stop when clean, and report intentional or remaining warnings.${input.resume ? " This is a retry: inspect the already committed layers and continue from them." : ""}`,
+    `[Selected design system and user preferences]
+${designSection}
+${canvasTextPrefix(preferenceText, 1600) || "Treat the user's message as the requirements for this run."}`,
     `[Scenario and current canvas]
 ${RULES[input.scenario]}
-Selection at start (re-read if changed): ${JSON.stringify((input.selection ?? []).slice(0, 20).map(({ id, name }) => ({ id, name: name.slice(0, 120) })))}
-Recent diagnostics: ${JSON.stringify((input.diagnostics ?? []).slice(0, 12))}`
+Selection at start (re-read if changed): ${JSON.stringify((input.selection ?? []).slice(0, 6).map(({ id, name }) => ({ id, name: canvasTextPrefix(name, 64) })))}
+Recent diagnostics: ${JSON.stringify((input.diagnostics ?? []).slice(0, 4).map(({ nodeId, kind, severity }) => ({ nodeId, kind, severity })))}${continuationLines.length ? "\n[Continuation state]\n" + continuationLines.join("\n") : ""}`
   ].join("\n\n")
 }
