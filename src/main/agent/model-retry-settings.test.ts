@@ -153,6 +153,30 @@ describe("model HTTP retry settings", () => {
     })
   })
 
+  it.each([
+    [422, 422, 30], [429, 429, 5], [422, 429, 5], [429, 422, 30],
+    [503, 429, 5], [429, 503, 10]
+  ])("uses the matched time limit on HTTP %i followed by %i", async (first, next, minutes) => {
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+      maxRetries: MODEL_RETRY_UNLIMITED,
+      unlimitedTimeoutMinutes: 10,
+      statusOverrides: { 422: { timeoutMinutes: 30 }, 429: { timeoutMinutes: 5 } }
+    })
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: first }))
+      .mockImplementation(async () => new Response(null, { status: next }))
+    vi.stubGlobal("fetch", send)
+    const onRetry = vi.fn<(info: ModelRetryInfo) => void>()
+    const start = Date.now()
+    const request = createRetryingFetch({ onRetry })(endpoint)
+    await vi.runAllTimersAsync()
+    const response = await request
+    expect(Date.now() - start).toBe(minutes * 60_000)
+    expect(onRetry).toHaveBeenLastCalledWith(expect.objectContaining({ deadlineAt: start + minutes * 60_000 }))
+    expect(response.status).toBe(next)
+    expect(await response.json()).toMatchObject({ error: { message: `模型重试已达到最长时限（${minutes} 分钟）。` } })
+  })
+
   it("aborts an in-flight request at the same time limit", async () => {
     vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
       maxRetries: 0,

@@ -109,7 +109,7 @@ describe("stored agent runtime settings", () => {
     expect(storage.getStoredModelRetrySettings()).toEqual({
       maxRetries: null, statusOverrides: {}, unlimitedTimeoutMinutes: null
     })
-    const settings = { maxRetries: 8, statusOverrides: { 429: -1, 432: 0 }, unlimitedTimeoutMinutes: 5 }
+    const settings = { maxRetries: 8, statusOverrides: { 422: { timeoutMinutes: 30 }, 429: { timeoutMinutes: 5 }, 432: 0 }, unlimitedTimeoutMinutes: null }
     expect(storage.setStoredModelRetrySettings(settings)).toEqual(settings)
     expect(storeMock.set).toHaveBeenLastCalledWith("modelRetry", settings)
     expect(storage.getStoredModelRetrySettings()).toEqual(settings)
@@ -118,6 +118,20 @@ describe("stored agent runtime settings", () => {
       statusOverrides: { 200: -1 }
     })).toThrow("Invalid model retry settings")
     expect(storage.getStoredModelRetrySettings()).toEqual(settings)
+  })
+
+  it("migrates a shared timeout into each previously timed HTTP rule", async () => {
+    storeMock.get.mockReturnValue({ maxRetries: 10, statusOverrides: { 422: -1, 429: -1, 432: 0 }, unlimitedTimeoutMinutes: 30 })
+    const storage = await import("./storage")
+    expect(storage.getStoredModelRetrySettings(true)).toEqual({
+      maxRetries: 10, statusOverrides: { 422: { timeoutMinutes: 30 }, 429: { timeoutMinutes: 30 }, 432: 0 }, unlimitedTimeoutMinutes: null
+    })
+    for (const invalid of [0, 1.5, "5", MAX_MODEL_RETRY_TIMEOUT_MINUTES + 1, null]) {
+      expect(() => storage.setStoredModelRetrySettings({
+        maxRetries: -1, unlimitedTimeoutMinutes: 30, statusOverrides: { 422: { timeoutMinutes: invalid } }
+      })).toThrow("Invalid model retry settings")
+    }
+    expect(storeMock.set).not.toHaveBeenCalled()
   })
 
   it("shows stored legacy settings but requires a time limit before saving an unlimited rule", async () => {

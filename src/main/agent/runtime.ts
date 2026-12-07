@@ -4502,13 +4502,13 @@ export function createRetryingFetch(
       ? input.signal
       : init?.signal ?? undefined
     const settings = getStoredModelRetrySettings()
-    const timeoutMinutes = settings.unlimitedTimeoutMinutes
     const retryCount = (count: number | null | undefined): number | undefined =>
-      count === MODEL_RETRY_UNLIMITED && timeoutMinutes === null ? undefined : count ?? undefined
+      count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
     let pendingRetry: ModelRetryInfo | undefined
     let firstRetryAt: number | undefined
     let deadlineAt: number | undefined
+    let activeTimeoutMinutes: number | undefined
     let lastHttpFailure: { status: number; requestId?: string } | undefined
 
     const clearRetry = (): void => {
@@ -4524,7 +4524,7 @@ export function createRetryingFetch(
       const rawBody = JSON.stringify({
         error: {
           code: "model_retry_time_limit_exceeded",
-          message: `模型重试已达到最长时限（${timeoutMinutes} 分钟）。`
+          message: `模型重试已达到最长时限（${activeTimeoutMinutes} 分钟）。`
         }
       })
       hooks?.onFetchError?.({ status, requestId, rawBody })
@@ -4538,12 +4538,14 @@ export function createRetryingFetch(
       attempt: number,
       maxRetries: number,
       reason: string,
+      timeoutMinutes: number | null,
       httpFailure?: typeof lastHttpFailure
     ): Promise<void> => {
       const now = Date.now()
       firstRetryAt ??= now
       if (maxRetries === MODEL_RETRY_UNLIMITED && timeoutMinutes !== null) {
-        deadlineAt ??= firstRetryAt + timeoutMinutes * 60_000
+        activeTimeoutMinutes = timeoutMinutes
+        deadlineAt = firstRetryAt + timeoutMinutes * 60_000
       }
       lastHttpFailure = httpFailure
       const retryAt = now + computeBackoffDelay(attempt)
@@ -4698,7 +4700,9 @@ export function createRetryingFetch(
           clearRetry()
           return response
         }
-        const retryLimit = retryCount(settings.statusOverrides[res.status])
+        const rule = settings.statusOverrides[res.status]
+        const retryLimit = typeof rule === "object" ? MODEL_RETRY_UNLIMITED : retryCount(rule)
+        const timeoutMinutes = typeof rule === "object" ? rule.timeoutMinutes : settings.unlimitedTimeoutMinutes
         const maxRetries = retryLimit ?? defaultMaxRetries
         const retryableByDefault = isRetryableStatus(res.status)
         let retryable = retryableByDefault || retryLimit !== undefined
@@ -4732,7 +4736,7 @@ export function createRetryingFetch(
         cleanup()
         parentSignal?.throwIfAborted()
 
-        await waitBeforeRetry(attempt, maxRetries, `HTTP ${res.status}`, {
+        await waitBeforeRetry(attempt, maxRetries, `HTTP ${res.status}`, timeoutMinutes, {
           status: res.status,
           requestId: res.headers.get("x-request-id") ?? undefined
         })
@@ -4756,7 +4760,7 @@ export function createRetryingFetch(
           clearRetry()
           throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
         }
-        await waitBeforeRetry(attempt, defaultMaxRetries, reason || "network error")
+        await waitBeforeRetry(attempt, defaultMaxRetries, reason || "network error", settings.unlimitedTimeoutMinutes)
       } finally {
         cleanup()
       }

@@ -44,8 +44,8 @@ import { DEFAULT_STARTUP_VIEW, isStartupView, type StartupView } from "../shared
 import { isBotContextBudget, normalizeBotContextBudget } from "../shared/bots/context-budget"
 import {
   DEFAULT_MODEL_RETRY_SETTINGS,
+  MODEL_RETRY_UNLIMITED,
   readModelRetrySettings,
-  requiresModelRetryTimeout,
   type ModelRetrySettings
 } from "../shared/model-retry-settings"
 import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
@@ -2042,7 +2042,8 @@ export function getStoredModelRetrySettings(strict = false): ModelRetrySettings 
 export function setStoredModelRetrySettings(value: unknown): ModelRetrySettings {
   const settings = readModelRetrySettings(value)
   if (!settings) throw new Error("Invalid model retry settings")
-  if (requiresModelRetryTimeout(settings) && settings.unlimitedTimeoutMinutes === null) {
+  if ((settings.maxRetries === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null) ||
+      Object.values(settings.statusOverrides).includes(MODEL_RETRY_UNLIMITED)) {
     throw new Error("Unlimited model retries require a time limit")
   }
   getSettingsStore().set(MODEL_RETRY_SETTINGS_KEY, settings)
