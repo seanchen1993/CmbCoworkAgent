@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { lstat, mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -43,6 +44,40 @@ afterEach(async () => {
 })
 
 describe("selective thread ownership", () => {
+  it("recognizes cancelled target units until their published identity changes", async () => {
+    indexed("first")
+    const project = join("projects", "ws", "first")
+    const checkpoint = join("threads", "first.sqlite")
+    await mkdir(join(primary, project), { recursive: true })
+    const [owner] = await listThreadStorageOwners(primary)
+    const units = [project, owner.imageDir!, checkpoint]
+    for (const directory of [project, owner.imageDir!, "threads"]) {
+      await mkdir(join(library, directory), { recursive: true })
+    }
+    await writeFile(join(library, checkpoint), "cancelled copy")
+    const id = async (path: string) => {
+      const st = await lstat(path, { bigint: true })
+      return [st.dev, st.ino].join(":")
+    }
+    const primaryId = await id(primary)
+    const transaction = randomUUID()
+    const publication = Object.fromEntries(
+      await Promise.all(units.map(async (unit) => [unit, await id(join(library, unit))]))
+    )
+    await writeFile(join(primary, ".cmb-thread-abandoned-" + transaction + ".json"), JSON.stringify({
+      version: 1, phase: "cancelling", primaryId, transaction, target: library,
+      targetId: await id(library), publication,
+      owners: [{ ...owner, source: primary, rootId: primaryId }],
+      groups: [{ source: primary, units, snapshot: {
+        tree: { files: [], directories: [], directoryTimes: {} }, ids: {}, reclaimable: 0
+      } }]
+    }))
+    expect((await listThreadStorageOwners(primary))[0].blocker).toBeUndefined()
+    await rename(join(library, checkpoint), join(library, "archived"))
+    await writeFile(join(library, checkpoint), "different checkpoint")
+    expect((await listThreadStorageOwners(primary))[0].blocker).toContain("多个存储位置")
+  })
+
   it("indexes only database-owned history, includes worker projects and detects reincarnation", async () => {
     indexed("first")
     indexed("second")

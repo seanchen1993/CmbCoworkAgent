@@ -121,6 +121,7 @@ export async function releaseSourceSqliteFamily(
   let staged = await directoryMembers(pending)
   let committed = await directoryMembers(ready)
   if (!initial.length && !staged && !committed) return result
+  if (exactCopy?.publishedRemoval) await exactCopy.assertPublished()
   if (staged && committed) throw new Error("发现冲突的数据库清理凭据，已保全两个副本")
   const preserve = async (): Promise<CleanupResult> => {
     await exactCopy?.assertSource()
@@ -146,7 +147,12 @@ export async function releaseSourceSqliteFamily(
     )
     // Returning a previously staged inode changes ctime. Its contents, last write
     // and persistent file identity are still exactly the migration snapshot.
-    return (exactCopy?.publishedRemoval || data.readOnly === file.readOnly) &&
+    // A partially published file may still be writable until ReadOnly is
+    // restored. A newly set ReadOnly bit on a previously writable file is external.
+    const attributesMatch = exactCopy?.publishedRemoval
+      ? !data.readOnly || file.readOnly
+      : data.readOnly === file.readOnly
+    return attributesMatch &&
       data.id === file.id &&
       data.hash === file.hash &&
       (exactCopy?.publishedRemoval || data.modified === file.modified)

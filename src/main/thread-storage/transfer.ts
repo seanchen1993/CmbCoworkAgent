@@ -33,6 +33,7 @@ import {
 } from "../storage-migration/source-sqlite-release"
 import { WindowsStorageInspection } from "../storage-migration/windows-stream-inspection"
 import { withWindowsSharingRetry } from "../storage-migration/staged-file-rename"
+import { proveWithdrawalSource } from "./withdrawal-source-proof"
 import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
 import {
   setThreadStorageRoutes,
@@ -316,14 +317,82 @@ async function abandonedReceipts(primary: string) {
   return matches
 }
 
-async function deferredFor(primary: string, target: string) {
+async function deferredFor(primary: string, target: string, owners: Owner[]) {
   const targetId = await directoryIdentity(target)
+  const selected = new Set(owners.map((owner) => owner.id))
   return (await abandonedReceipts(primary)).filter(
     ({ journal }) =>
       journal.phase === "cancelling" &&
       same(journal.target, target) &&
-      journal.targetId === targetId
+      journal.targetId === targetId &&
+      journal.owners.some((owner) => selected.has(owner.id))
   )
+}
+
+export async function cancelledDestinationUnits(primary: string, online: string[]) {
+  const proofs = new Map<string, Set<string>>()
+  for (const { journal } of await abandonedReceipts(primary)) {
+    if (journal.phase !== "cancelling" || !journal.publication) continue
+    const root = online.find((path) => same(path, journal.target))
+    if (!root || (await directoryIdentity(root)) !== journal.targetId) continue
+    for (const group of journal.groups ?? []) {
+      for (const unit of group.units) {
+        const path = join(root, unit)
+        const expected = proofs.get(path) ?? new Set<string>()
+        expected.add(journal.publication[unit])
+        proofs.set(path, expected)
+      }
+    }
+  }
+  return async (root: string, name: string) => {
+    const path = join(root, name)
+    const expected = proofs.get(path)
+    if (!expected) return false
+    const current = await identity(path).catch(() => undefined)
+    return current !== undefined && expected.has(current)
+  }
+}
+
+// A cancelled batch can span several owners on the same source. Keep the original
+// transaction and inode proofs when retrying just part of that batch.
+function forReceiptOwners(j: Journal, owners: Owner[]): Journal {
+  if (owners.length === j.owners.length) return j
+  const publication: Record<string, string> = Object.create(null)
+  const groups: Group[] = []
+  for (const group of j.groups ?? []) {
+    const local = owners.filter((owner) => owner.source === group.source)
+    if (!local.length) continue
+    const dirs = new Set(ownedDirNames(local))
+    const units = group.units.filter((unit) =>
+      dirs.has(unit) || (dirname(unit) === "threads" && checkpointMatches(basename(unit), local))
+    )
+    const selected = new Set(units)
+    const included = (name: string) => {
+      for (let part = name; part !== "."; part = dirname(part)) {
+        if (selected.has(part)) return true
+      }
+      return false
+    }
+    const tree = group.snapshot.tree
+    const directories = tree.directories.filter(included)
+    const files = tree.files.filter((file) => included(file.name))
+    const ids: Record<string, string> = Object.create(null)
+    const directoryTimes: Record<string, number> = Object.create(null)
+    for (const name of directories) {
+      ids[name] = group.snapshot.ids[name]
+      directoryTimes[name] = tree.directoryTimes[name]
+    }
+    if (j.publication) {
+      for (const name of [...directories, ...files.map((file) => file.name)]) {
+        publication[name] = j.publication[name]
+      }
+    }
+    groups.push({
+      source: group.source, units,
+      snapshot: { tree: { directories, files, directoryTimes }, ids, reclaimable: 0 }
+    })
+  }
+  return { ...j, owners, groups, publication: j.publication && publication }
 }
 
 export async function listAbandonedThreadTransfers(primary: string) {
@@ -431,7 +500,7 @@ export async function previewThreadTransfer(
   await targetVacant(
     target,
     owners,
-    (await deferredFor(primary, target)).map((row) => row.journal)
+    (await deferredFor(primary, target, owners)).map((row) => row.journal)
   )
   const groups = await collect(primary, owners, false)
   const preview = totals(groups, owners.length)
@@ -477,7 +546,7 @@ export function prepareThreadTransfer(
     await targetVacant(
       target,
       owners,
-      (await deferredFor(primary, target)).map((row) => row.journal)
+      (await deferredFor(primary, target, owners)).map((row) => row.journal)
     )
     const groups = await collect(primary, owners, false)
     await checkTransferSpace(primary, target, owners, groups, totals(groups, owners.length).bytes)
@@ -743,6 +812,8 @@ async function releaseGroup(
   inspector: WindowsStorageInspection
 ) {
   const rootId = source ? j.owners.find((o) => o.source === root)!.rootId : j.targetId
+  const sourceId = j.owners.find((o) => o.source === group.source)!.rootId
+  const assertOriginalRoot = () => assertRoot(primary, group.source, sourceId)
   async function assertLocation(name: string) {
     await assertRoot(primary, root, rootId)
     for (let dir = dirname(name); dir !== "."; dir = dirname(dir)) {
@@ -774,6 +845,7 @@ async function releaseGroup(
         if (readOnly && stat.nlink !== 1n) throw new Error("待清理的只读文件含多个硬链接")
         if (readOnly) await handle.chmod(0o600)
         try {
+          await check()
           await unlink(path)
         } catch (error) {
           if (readOnly) await handle.chmod(0o444)
@@ -816,9 +888,18 @@ async function releaseGroup(
       }
       const target = await hashStableFile(j.target, file.name, undefined, true)
       if (target.hash !== file.hash || target.id !== j.publication?.[file.name]) continue
-      if (await inspector.mustPreserve(path)) continue
     }
-    await unlinkVerified(path, actual, () => assertLocation(file.name))
+    if ((!source && actual.readOnly && !file.readOnly) || (await inspector.mustPreserve(path))) {
+      if (source) continue
+      throw new Error("已保留含新增文件属性或数据流的目标文件：" + path)
+    }
+    const checkCopy = source ? undefined : await proveWithdrawalSource(
+      group.source, path, [file], assertOriginalRoot
+    )
+    await unlinkVerified(path, actual, async () => {
+      await assertLocation(file.name)
+      await checkCopy?.()
+    })
   }
   for (const [family, files] of families) {
     // Even if the original names disappeared, an interrupted release may still own
@@ -840,10 +921,17 @@ async function releaseGroup(
       if (copy.id !== j.publication?.[file.name] || copy.hash !== file.hash) break
       published.set(file.name, copy)
     }
+    let checkOriginalFamily: (() => Promise<void>) | undefined
     const assertPublished = async () => {
       await assertRoot(primary, j.target, j.targetId)
       if (!source && j.owners.some((owner) => same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
         throw new Error("目标会话库已重新启用，请保留现有数据")
+      }
+      if (!source) {
+        checkOriginalFamily ??= await proveWithdrawalSource(
+          group.source, join(root, family), files, assertOriginalRoot, family
+        )
+        await checkOriginalFamily()
       }
       for (const [name, copy] of published) {
         const path = join(j.target, name)
@@ -884,11 +972,12 @@ async function releaseGroup(
     if (!(await present(path))) continue
     await assertLocation(dir)
     const id = await directoryIdentity(path)
-    if (
-      id !== (source ? group.snapshot.ids[dir] : j.publication?.[dir]) ||
-      (await inspector.mustPreserve(path))
-    )
-      continue
+    if (id !== (source ? group.snapshot.ids[dir] : j.publication?.[dir])) continue
+    if (!source) await assertOriginalRoot()
+    if (await inspector.mustPreserve(path)) {
+      if (source) continue
+      throw new Error("已保留含新增文件属性或数据流的目标目录：" + path)
+    }
     await rmdir(path).catch((e: NodeJS.ErrnoException) => {
       if (e.code !== "ENOTEMPTY" && e.code !== "EEXIST") throw e
     })
@@ -979,9 +1068,16 @@ export function runPendingThreadTransfer(
     if (j.phase === "prepared") {
       await assertRoot(primary, j.target, j.targetId)
       signal?.throwIfAborted()
-      for (const { file, journal } of await deferredFor(primary, j.target)) {
-        await discardDestination(primary, journal)
-        await unlink(join(primary, file))
+      const selected = new Set(j.owners.map((owner) => owner.id))
+      for (const { file, journal } of await deferredFor(primary, j.target, j.owners)) {
+        const retry = journal.owners.filter((owner) => selected.has(owner.id))
+        const remaining = journal.owners.filter((owner) => !selected.has(owner.id))
+        await discardDestination(primary, forReceiptOwners(journal, retry))
+        if (remaining.length) {
+          await writeJsonAtomic(join(primary, file), forReceiptOwners(journal, remaining))
+        } else {
+          await unlink(join(primary, file))
+        }
       }
       await copy(primary, j, progress, signal)
     }
@@ -1126,6 +1222,9 @@ async function discardDestination(primary: string, j: Journal) {
         } finally {
           inspector.close()
         }
+        if ((await exists(dest)) && (await identity(dest)) === j.publication?.[unit]) {
+          throw new Error("目标副本有未能核验的文件，请归档后重试：" + dest)
+        }
       }
     }
   }
@@ -1145,7 +1244,7 @@ async function cancel(primary: string, j: Journal) {
       await discardDestination(primary, j)
     } catch {
       // Restore access to the source while keeping an exact receipt. The next
-      // transfer to this same verified volume replays its private cleanup first.
+      // transfer of these owners to this volume replays the private cleanup first.
       await rename(
         join(primary, journalName),
         join(primary, abandonedPrefix + j.transaction + ".json")

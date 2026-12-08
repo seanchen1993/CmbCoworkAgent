@@ -3,6 +3,7 @@ import { join, relative } from "node:path"
 import { WORKFLOW_RUN_ID_PATTERN } from "../agent/workflow/types"
 import { sanitizeHistoryPathComponent } from "../agent/context-history-path"
 import { readOwnerRows } from "./owner-projection"
+import { cancelledDestinationUnits } from "./transfer"
 import { imageDirectoryForIncarnation } from "./image-scope"
 import { threadStorageAssignments, threadStorageOwnerId, threadStorageRoots } from "./routes"
 import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
@@ -48,6 +49,7 @@ async function readOwners(primary: string, destination?: string): Promise<Thread
   const sourceRoots = onlineRoots.filter(
     (root) => !destination || relative(root, destination) !== ""
   )
+  const isCancelledCopy = await cancelledDestinationUnits(primary, sourceRoots)
   const assigned = new Map<string, string>()
   for (const row of rows) {
     const { thread_id: raw, title, created_at: created, token } = row
@@ -102,6 +104,7 @@ async function readOwners(primary: string, destination?: string): Promise<Thread
       const family = threadStorageOwnerId(id)
       const owner = owners.get(family)
       if (!owner) continue
+      if (relative(owner.root, root) && await isCancelledCopy(root, join("threads", item.name))) continue
       if (!id.startsWith(family) && id !== family) owner.blocker ??= sideThreadBlocker
       if (relative(assigned.get(family)!, root))
         owner.blocker ??= "多个存储位置含有该会话的数据，请先核对来源。"
@@ -141,6 +144,7 @@ async function readOwners(primary: string, destination?: string): Promise<Thread
             continue
           }
           if (relative(assigned.get(id)!, root)) {
+            if (await isCancelledCopy(root, join(workspaceDir, thread.name))) continue
             owner.blocker ??= "多个存储位置含有该会话的数据，请先核对来源。"
             continue
           }
@@ -164,6 +168,7 @@ async function readOwners(primary: string, destination?: string): Promise<Thread
       if (!id) continue
       const owner = owners.get(id)
       if (!owner) continue
+      if (relative(owner.root, root) && await isCancelledCopy(root, join("chat-images", entry.name))) continue
       if (entry.isSymbolicLink() || !entry.isDirectory() || relative(assigned.get(id)!, root)) {
         owner.blocker ??= "会话图片在异常目录或多个存储位置中，请先核对来源。"
       } else {

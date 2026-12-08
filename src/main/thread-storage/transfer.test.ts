@@ -14,6 +14,7 @@ import {
   rm,
   rmdir,
   symlink,
+  utimes,
   writeFile
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -231,7 +232,128 @@ describe("selective thread transfer", () => {
     expect(await get(source, history)).toBe("bytes")
     expect(existsSync(join(target, history))).toBe(false)
     expect(await get(target, extra)).toBe("external")
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow("请归档后重试")
+    await rename(join(target, extra), join(home, "archived-extra"))
+    await cleanAbandonedThreadTransfer(source, receipt.id)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
   }, 60_000)
+
+  it.each([history, db + "-wal"])(
+    "retains the published copy when the source loses %s before withdrawal", async (lost) => {
+      await put(source, lost, "only copy")
+      if (lost !== history) await put(source, db, "checkpoint")
+      await prepareThreadTransfer(source, [owner], target)
+      registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+      await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+      await rm(join(source, lost))
+      await cancelPendingThreadTransfer(source)
+      expect(hasPendingThreadTransfer(source)).toBe(false)
+      const [receipt] = await listAbandonedThreadTransfers(source)
+      expect(receipt.kind).toBe("destination")
+      await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow("归档目标副本")
+      expect(await get(target, lost)).toBe("only copy")
+      if (lost !== history) expect(await get(target, db)).toBe("checkpoint")
+      await put(source, lost, "only copy")
+      await cleanAbandonedThreadTransfer(source, receipt.id)
+      expect(await listAbandonedThreadTransfers(source)).toEqual([])
+      expect(existsSync(join(target, lost))).toBe(false)
+    }, 60_000
+  )
+
+  it("retains published files while their original library is offline", async () => {
+    const library = join(home, "old-library")
+    const detached = join(home, "offline")
+    await mkdir(library)
+    registry.libraries.add(library)
+    registry.mappings.set(owner.id, library)
+    await put(library, db, "checkpoint")
+    await put(library, history, "history")
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+    await rename(library, detached)
+    await cancelPendingThreadTransfer(source)
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    expect(receipt.kind).toBe("destination")
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow("归档目标副本")
+    expect(await get(target, history)).toBe("history")
+    expect(await get(target, db)).toBe("checkpoint")
+    await rename(detached, library)
+    await cleanAbandonedThreadTransfer(source, receipt.id)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+  }, 60_000)
+
+  it("keeps the original checkpoint election if source recovery timestamps change", async () => {
+    await put(source, db, "live")
+    await put(source, db + ".bak", "backup")
+    const backup = join(source, db + ".bak")
+    const original = new Date("2020-01-01")
+    await utimes(backup, original, original)
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+    const newer = new Date("2030-01-01")
+    await utimes(backup, newer, newer)
+    await cancelPendingThreadTransfer(source)
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    expect(receipt.kind).toBe("destination")
+    expect(await get(target, db)).toBe("live")
+    expect(await get(target, db + ".bak")).toBe("backup")
+    await utimes(backup, original, original)
+    await cleanAbandonedThreadTransfer(source, receipt.id)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+  }, 60_000)
+
+  it("moves current source edits directly after a fully verified withdrawal", async () => {
+    await put(source, history, "original history")
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+    await cancelPendingThreadTransfer(source)
+    expect(existsSync(join(target, history))).toBe(false)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+    await put(source, history, "updated history")
+    await prepareThreadTransfer(source, [owner], target)
+    await runPendingThreadTransfer(source)
+    expect(await get(target, history)).toBe("updated history")
+  }, 60_000)
+
+  it.runIf(process.platform === "win32").each([history, owner.projectDirs[0]])(
+    "keeps a newly added NTFS stream on published %s during cancellation",
+    async (name) => {
+      await put(source, history, "bytes")
+      await prepareThreadTransfer(source, [owner], target)
+      registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+      await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+      const stream = join(target, name) + ":user-note"
+      await writeFile(stream, "only on the target")
+      await cancelPendingThreadTransfer(source)
+      expect(await readFile(stream, "utf8")).toBe("only on the target")
+      const [receipt] = await listAbandonedThreadTransfers(source)
+      expect(receipt.kind).toBe("destination")
+      await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow("数据流")
+      expect(await get(source, history)).toBe("bytes")
+    }, 60_000
+  )
+
+  it.runIf(process.platform === "win32").each([history, db])(
+    "keeps a newly protected destination file %s until its ReadOnly bit is cleared", async (name) => {
+      await put(source, name, "bytes")
+      await prepareThreadTransfer(source, [owner], target)
+      registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+      await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+      const published = join(target, name)
+      await chmod(published, 0o444)
+      await cancelPendingThreadTransfer(source)
+      const [receipt] = await listAbandonedThreadTransfers(source)
+      expect(receipt.kind).toBe("destination")
+      expect((await lstat(published)).mode & 0o200).toBe(0)
+      await chmod(published, 0o600)
+      await cleanAbandonedThreadTransfer(source, receipt.id)
+      expect(existsSync(published)).toBe(false)
+    }, 60_000
+  )
 
   it("rechecks the identity when another disk takes the target location, then resumes when reconnected", async () => {
     await put(source, db, "data")
@@ -438,11 +560,17 @@ describe("selective thread transfer", () => {
     await rename(other, target)
     expect((await previewThreadTransfer(source, [owner], target)).bytes).toBe(19)
     await prepareThreadTransfer(source, [owner], target)
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("归档目标副本")
+    expect(await get(target, db)).toBe("data")
+    await rename(join(target, db), join(home, "archived.sqlite"))
     await runPendingThreadTransfer(source)
     expect(await get(target, db)).toBe("change after cancel")
   }, 60_000)
 
   it("retains a cancelled destination checkpoint together with its later WAL", async () => {
+    const retried = { id: "retried-session", projectDirs: [] }
+    const retriedDb = join("threads", retried.id + ".sqlite")
+    await put(source, retriedDb, "original checkpoint")
     await mkdir(dirname(join(source, db)), { recursive: true })
     const initial = new DatabaseSync(join(source, db))
     try {
@@ -450,7 +578,7 @@ describe("selective thread transfer", () => {
     } finally {
       initial.close()
     }
-    await prepareThreadTransfer(source, [owner], target)
+    await prepareThreadTransfer(source, [owner, retried], target)
     registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
     await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
     const detached = join(home, "detached")
@@ -462,12 +590,35 @@ describe("selective thread transfer", () => {
     await leaveLateWal(path)
     await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
     expect(await listAbandonedThreadTransfers(source)).toEqual([receipt])
+    const unrelated = { id: "other-session", projectDirs: [] }
+    const otherDb = join("threads", unrelated.id + ".sqlite")
+    await put(source, otherDb, "other checkpoint")
+    await prepareThreadTransfer(source, [unrelated], target)
+    await runPendingThreadTransfer(source)
+    expect(await get(target, otherDb)).toBe("other checkpoint")
+    expect(registry.mappings.get(unrelated.id)).toBe(target)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([receipt])
+    // Earlier explicit cleanup already verified and released this owner's old
+    // checkpoint before reaching the other owner's changed WAL.
+    expect(existsSync(join(target, retriedDb))).toBe(false)
+    await put(source, retriedDb, "after cancellation")
+    await prepareThreadTransfer(source, [retried], target)
+    await runPendingThreadTransfer(source)
+    expect(await get(target, retriedDb)).toBe("after cancellation")
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+    expect(await listAbandonedThreadTransfers(source)).toEqual([receipt])
     const reopened = new DatabaseSync(path, { readOnly: true })
     try {
       expect(reopened.prepare("SELECT count(*) AS count FROM messages").get()?.count).toBe(2)
     } finally {
       reopened.close()
     }
+    for (const suffix of ["", "-wal", "-shm"]) {
+      if (existsSync(path + suffix)) await rename(path + suffix, join(home, "archived.sqlite" + suffix))
+    }
+    await cleanAbandonedThreadTransfer(source, receipt.id)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+    expect(await get(target, retriedDb)).toBe("after cancellation")
   }, 60_000)
 
   it("rejects simultaneous preparations, and honours cancellation before publishing", async () => {
