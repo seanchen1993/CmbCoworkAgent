@@ -82,7 +82,7 @@ flowchart TD
 | 提交范围 | 用户手写 pathspec | 勾选文件提交 |
 | 提交消息 | 用户自由输入 | 任务卡片 + type + message + `#CMBDevClaw` |
 | 多仓库 | 用户自己 `cd` 到目标仓库 | 面板聚合展示，并要求选择操作仓库 |
-| 回退 | `checkout-index`、`reset`、逐文件替换或删除 | 支持单文件和批量回退 |
+| 回退 | `checkout-index`、`update-index --cacheinfo`、逐文件替换或删除 | 支持单文件和批量回退 |
 | 采纳统计 | 可能无法归因 | commit / push 后接入采纳与事件链路 |
 | UI 刷新 | 手动重新查看 | 文件变化通知触发刷新 |
 

@@ -877,36 +877,34 @@ async function restorePathsToHead(
     for (const chunk of chunkGitPathspecs(args, files)) {
       await beforeWrite()
       await runGit(root, [...args, "--", ...chunk], options)
-      // Check all files before touching the real index. A pathspec naming a staged
-      // directory would otherwise reset unrelated staged descendants as well.
-      const selected = new Set(chunk)
-      const indexed = await runGit(root, ["--literal-pathspecs", "ls-files", "-z", "--", ...chunk])
-      if (indexed.split("\0").some(file => file && !selected.has(file)))
-        throw new Error("暂存区文件范围已改变，请刷新后重新确认回退")
-      // A staged file may also occupy an ancestor of a reviewed blob. Resetting
-      // the child would remove the staged parent even if the worktree is a directory.
-      const parents = new Set<string>()
-      for (const file of chunk) {
-        for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) {
-          parents.add(dir)
-        }
+      const listing = await runGit(root, [
+        "--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...chunk
+      ], options)
+      const blobs = new Map<string, string>()
+      for (const record of listing.split("\0")) {
+        const entry = /^(100644|100755|120000) ([0-9a-f]+) 0\t([\s\S]+)$/.exec(record)
+        if (entry) blobs.set(entry[3], entry[1] + "," + entry[2] + "," + entry[3])
       }
-      if (parents.size) {
-        const roots = [...parents].filter(dir => !dir.includes("/"))
-        const added = await runGit(root, [
-          "--literal-pathspecs", "diff", "--cached", "--name-only", "--no-renames",
-          "--no-ext-diff", "--diff-filter=ATU", "-z", revision, "--", ...roots
-        ])
-        if (added.split("\0").some(file => parents.has(file)))
-          throw new Error("待回退文件的父路径已有其他暂存内容，请刷新后重新确认")
-      }
+      const entries: string[] = []
       for (const file of chunk) {
+        const blob = blobs.get(file)
+        if (!blob) throw new Error("无法确认待回退文件的 Git 对象：" + file)
+        entries.push(blob)
         const entry = await lstat(path.join(checkout, file))
         if (!entry.isFile() && !entry.isSymbolicLink()) throw new Error("请选择可逐个回退的文件")
         await assertRejectPathSafe(root, file, { fileOnly: true })
       }
-      await beforeWrite()
-      await runGit(root, ["--literal-pathspecs", "reset", "-q", revision, "--", ...chunk])
+      // --cacheinfo addresses exact entries. Without --replace Git rejects conflicting
+      // ancestors or descendants while holding its index lock, including late additions.
+      const update = ["update-index", "--add"]
+      for (const batch of chunkGitPathspecs(update, entries)) {
+        await beforeWrite()
+        try {
+          await runGit(root, [...update, ...batch.flatMap(blob => ["--cacheinfo", blob])])
+        } catch (error) {
+          throw new Error("无法更新所选文件的暂存区：" + getExecErrorText(error))
+        }
+      }
       // A real post-index-change hook can switch branches or replace any selected path.
       await beforeWrite()
       for (const file of chunk) {
@@ -1203,15 +1201,9 @@ async function resolvePanelWriteTarget(
 }
 
 async function buildAuthorizedRejectPlan(
-  target: PanelWriteTarget, entries: GitPanelChangedFile[], files: string[]
+  target: PanelWriteTarget, entries: GitPanelChangedFile[]
 ): Promise<GitPanelRejectPlan> {
-  const selected = new Set(files.map((file) =>
-    path.relative(target.gitRoot, path.join(target.worktreePath, file)).split(path.sep).join("/")
-  ))
   const touchedTargets = [...new Set(entries.flatMap(getGitPanelFileOperationPaths))]
-  if (touchedTargets.some((file) => !selected.has(file))) {
-    throw new Error("回退范围已变化，请刷新后重新确认")
-  }
   // A staged deletion and an untracked replacement can name the very same file.
   // HEAD determines whether discard must restore that file or remove it.
   const tracked = await getHeadBlobPaths(target.gitRoot, target.head, touchedTargets)
@@ -1418,8 +1410,14 @@ async function rejectWorktreePaths(params: {
     }
 
     const plan = external
-      ? await buildAuthorizedRejectPlan(target, changedEntries, targetPaths)
+      ? await buildAuthorizedRejectPlan(target, changedEntries)
       : await buildRejectPlan(gitRoot, changedEntries, reviewedHead ?? "HEAD")
+    const selected = new Set(exactPaths ? targetPaths.map((file) =>
+      path.relative(gitRoot, path.join(worktreePath, file)).split(path.sep).join("/")
+    ) : plan.touchedTargets)
+    if (exactPaths && plan.touchedTargets.some(file => !selected.has(file))) {
+      throw new Error("回退范围已变化，请刷新后重新确认")
+    }
     logGitStep(
       threadId,
       "reject_all",
@@ -1432,12 +1430,7 @@ async function rejectWorktreePaths(params: {
     if (changedEntries.some((entry) => ["A", "D", "R", "?"].includes(entry.xy[0]) || entry.xy[1] === "D")) {
       // Git can show the two spellings as independent rows when their contents differ.
       // Restoring or unlinking either name alone would also change the unchecked alias.
-      const selected = exactPaths
-        ? targetPaths.map((file) =>
-            path.relative(gitRoot, path.join(worktreePath, file)).split(path.sep).join("/")
-          )
-        : plan.touchedTargets
-      await findSelectedCaseRenameSources(gitRoot, gitRoot, new Set(selected), GIT_BASE_ENV)
+      await findSelectedCaseRenameSources(gitRoot, gitRoot, selected, GIT_BASE_ENV)
     }
     const caseRenames = await findCaseRenameDestinations(gitRoot, plan)
     const renameSources = changedEntries.flatMap(entry =>

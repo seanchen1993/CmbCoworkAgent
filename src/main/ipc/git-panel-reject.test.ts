@@ -258,7 +258,7 @@ describe("git panel reject handlers", () => {
       expect(readFileSync(join(repo, "file-100"), "utf8")).toBe("user edit\n")
       expect(gitIn(repo, ["show", ":file-100"])).toBe("user edit\n")
       expect(logs.mock.calls.some(([line]) =>
-        String(line).includes("reset -q " + head)
+        String(line).includes("read-tree " + head)
       )).toBe(true)
     } finally {
       logs.mockRestore()
@@ -483,6 +483,68 @@ describe("git panel reject handlers", () => {
     },
     30_000
   )
+
+  it("preserves index-only descendants of a stale exact workspace selection", async () => {
+    const repo = createRepo("gitpanel-reject-index-only-descendant-")
+    commitFile(repo, "tracked", "base\n")
+    writeFileSync(join(repo, "tracked"), "selected edit\n")
+    mkdirSync(join(repo, "draft"))
+    writeFileSync(join(repo, "draft", "item"), "only staged copy\n")
+    gitIn(repo, ["add", "--", "draft/item"])
+    rmSync(join(repo, "draft"), { recursive: true })
+    const index = gitIn(repo, ["ls-files", "--stage"])
+
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["tracked", "draft"], repositoryRelativePaths: true
+    })
+
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("回退范围") })
+    expect(gitIn(repo, ["ls-files", "--stage"])).toBe(index)
+    expect(gitIn(repo, ["show", ":draft/item"])).toBe("only staged copy\n")
+    expect(readFileSync(join(repo, "tracked"), "utf8")).toBe("selected edit\n")
+  })
+
+  it("restores both selected rename paths relative to a workspace subdirectory", async () => {
+    const repo = createRepo("gitpanel-reject-exact-rename-")
+    commitFile(repo, "sub/old", "reviewed\n")
+    gitIn(repo, ["mv", "sub/old", "sub/new"])
+
+    const result = await rejectChanges({
+      workspacePath: join(repo, "sub"), filePaths: ["old", "new"], repositoryRelativePaths: true
+    })
+
+    expect(result).toMatchObject({ success: true })
+    expect(readFileSync(join(repo, "sub", "old"), "utf8")).toBe("reviewed\n")
+    expect(existsSync(join(repo, "sub", "new"))).toBe(false)
+    expect(gitIn(repo, ["status", "--porcelain"])).toBe("")
+  })
+
+  it("preserves a conflicting staged descendant added just before the index write", async () => {
+    const repo = createRepo("gitpanel-reject-late-index-child-")
+    commitFile(repo, "chosen", "reviewed\n")
+    writeFileSync(join(repo, "chosen"), "working edit\n")
+    const blob = gitIn(repo, ["hash-object", "-w", "chosen"]).trim()
+    let changed = false
+    const log = vi.spyOn(console, "log").mockImplementation((line) => {
+      if (!changed && String(line).startsWith("[GitPanel][exec] ") &&
+          / update-index --add | reset -q /.test(String(line))) {
+        changed = true
+        gitIn(repo, ["update-index", "--force-remove", "--", "chosen"])
+        gitIn(repo, ["update-index", "--add", "--cacheinfo", "100644," + blob + ",chosen/child"])
+      }
+    })
+    try {
+      const result = await rejectChanges({
+        workspacePath: repo, filePaths: ["chosen"], repositoryRelativePaths: true
+      })
+      expect(changed).toBe(true)
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("暂存区") })
+      expect(gitIn(repo, ["rev-parse", ":chosen/child"]).trim()).toBe(blob)
+      expect(readFileSync(join(repo, "chosen"), "utf8")).toBe("working edit\n")
+    } finally {
+      log.mockRestore()
+    }
+  })
 
   it("does not expand a stale file selection to a newly created untracked directory", async () => {
     const repo = createRepo("gitpanel-stale-reject-directory-")
@@ -943,7 +1005,7 @@ describe("git panel reject handlers", () => {
         ...errorSpy.mock.calls.flat()
       ].filter((value): value is string => typeof value === "string" && value.includes("[GitPanel][exec]"))
       const mutatingLogs = execLogs.filter(
-        (line) => line.includes(" reset -q ") || line.includes(" checkout-index ")
+        (line) => line.includes(" update-index --add ") || line.includes(" checkout-index ")
       )
       expect(execLogs.some((line) => line.includes("-- src/App.vue"))).toBe(true)
       expect(mutatingLogs.some((line) => line.includes("-- OSA_Monitor/src/App.vue"))).toBe(false)
