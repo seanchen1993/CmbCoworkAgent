@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { lstat, mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdtemp, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -23,7 +23,7 @@ const indexed = (id: string, created = 1) => {
 }
 
 beforeEach(async () => {
-  primary = await mkdtemp(join(tmpdir(), "thread-owner-"))
+  primary = await realpath(await mkdtemp(join(tmpdir(), "thread-owner-")))
   library = join(primary, "lib")
   await mkdir(library)
   const db = openSqliteFile(join(primary, "cmbcoworkagent.sqlite"))
