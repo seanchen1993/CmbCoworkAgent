@@ -9,8 +9,10 @@ vi.mock("electron", () => ({
   app: { commandLine: { hasSwitch: () => true } }
 }))
 import { CANVAS_API } from "../../shared/design-canvas"
-import { normalizeCanvasBounds, registerDesignCanvasHandlers } from "./design-canvas"
+import { DesignCanvasController, normalizeCanvasBounds, registerDesignCanvasHandlers } from "./design-canvas"
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
+import { createCanvasThemeSnapshot } from "../../renderer/src/lib/design-canvas-theme"
+import { getThemeDefinition } from "../../renderer/src/lib/theme-registry"
 
 describe("canvas IPC", () => {
   it("clamps native bounds after applying browser zoom", () => {
@@ -25,9 +27,65 @@ describe("canvas IPC", () => {
     ).toThrow()
   })
 
+  it("keeps the latest theme on the lease across renderer recovery", async () => {
+    const head = { source: "blank", revision: 0, cursor: 0, tip: 0 }
+    const documents = {
+      current: () => ({ head }),
+      load: async () => ({ head, json: "{}" }),
+      isReadOnly: () => false
+    }
+    const started = Promise.withResolvers<void>()
+    const finishRecovery = Promise.withResolvers<{ editorEpoch: string }>()
+    const recovered = Promise.withResolvers<void>()
+    const window = {
+      getContentBounds: () => ({ width: 800, height: 600 }),
+      isDestroyed: () => false,
+      once: vi.fn(),
+      removeListener: vi.fn(),
+      webContents: {
+        isDestroyed: () => false,
+        getZoomFactor: () => 1,
+        send: (_channel: string, value: { status: string }) => {
+          if (value.status === "committed") recovered.resolve()
+        }
+      }
+    }
+    const host = {
+      attach: vi.fn<(owner: unknown, options: { onClosed: () => void }) => Promise<{ editorEpoch: string }>>()
+        .mockResolvedValueOnce({ editorEpoch: "first" })
+        .mockImplementationOnce(() => {
+          started.resolve()
+          return finishRecovery.promise
+        }),
+      command: vi.fn(), detach: vi.fn(), setTheme: vi.fn(),
+      setBounds: vi.fn(), setVisible: vi.fn()
+    }
+    const controller = new DesignCanvasController(documents as never, host as never)
+    const initial = createCanvasThemeSnapshot(getThemeDefinition("codex-light"))
+    const during = createCanvasThemeSnapshot(getThemeDefinition("codex-dark"))
+    const latest = createCanvasThemeSnapshot(getThemeDefinition("ayu-dark"))
+    const sessionId = "ds_recovery"
+    const attachment = await controller.attach(window as never, sessionId,
+      { x: 0, y: 0, width: 800, height: 600 }, 0, initial)
+    if (attachment.status !== "ready") throw new Error(attachment.message)
+    const lease = { sessionId, attachmentId: attachment.attachmentId }
+    host.attach.mock.calls[0][1].onClosed()
+    expect(controller.setTheme(window as never, { ...lease, sequence: 1, theme: during })).toEqual({ applied: true })
+    await started.promise
+    expect(host.attach.mock.calls[1][1]).toMatchObject({ theme: { sequence: 1, theme: during } })
+    expect(controller.setTheme(window as never, { ...lease, sequence: 2, theme: latest })).toEqual({ applied: true })
+    expect(controller.setTheme(window as never, { ...lease, sequence: 1, theme: during })).toEqual({ applied: false })
+    finishRecovery.resolve({ editorEpoch: "recovered" })
+    await recovered.promise
+    expect(host.setTheme).toHaveBeenLastCalledWith({ sequence: 2, theme: latest })
+    expect(host.command.mock.calls.map(([command]) => command.type)).toEqual([
+      "load_scene_json", "set_read_only", "load_scene_json", "set_read_only"
+    ])
+  })
+
   it("allows authorized Canvas access with the Linux launch flag and checks IPC ownership", async () => {
     const documents = {
-      current: vi.fn(),
+      current: vi.fn().mockReturnValue({ head: { source: "blank" } }),
       isReadOnly: () => false,
       create: vi.fn().mockResolvedValue({ id: "ds_created" }),
       load: vi.fn().mockResolvedValue({ head: { revision: 3, cursor: 0, tip: 0 }, json: "{}" })
@@ -37,6 +95,7 @@ describe("canvas IPC", () => {
       attach: vi.fn().mockResolvedValue({ editorEpoch: "epoch" }),
       command: vi.fn(),
       setBounds: vi.fn(),
+      setTheme: vi.fn(),
       setVisible: vi.fn()
     }
     registerDesignCanvasHandlers({
@@ -70,8 +129,27 @@ describe("canvas IPC", () => {
     ).toThrow("未打开")
     const senderEvent = { sender, senderFrame: sender.mainFrame }
     const bounds = { x: 0, y: 0, width: 100, height: 100 }
-    const result = await attach(senderEvent, { sessionId: "ds_allowed", bounds, viewportSeq: 1 }) as { attachmentId: string }
+    const light = createCanvasThemeSnapshot(getThemeDefinition("codex-light"))
+    const dark = createCanvasThemeSnapshot(getThemeDefinition("codex-dark"))
+    const requestBase = { sessionId: "ds_allowed", bounds, viewportSeq: 1 }
+    await expect(attach(senderEvent, { ...requestBase, theme: { ...light, colorScheme: "system" } }))
+      .rejects.toThrow("画布主题无效")
+    const result = await attach(senderEvent, { ...requestBase, theme: light }) as { attachmentId: string }
     expect(result).toMatchObject({ status: "ready", revision: 3 })
+    expect(host.attach).toHaveBeenCalledWith(sender.owner, expect.objectContaining({
+      theme: { sequence: 0, theme: light }, blankDocument: true
+    }))
+    const setTheme = handlers.get(CANVAS_API.setTheme)!
+    const themeRequest = { sessionId: "ds_allowed", attachmentId: result.attachmentId, sequence: 2, theme: dark }
+    expect(() => setTheme({ sender, senderFrame: {} }, themeRequest)).toThrow("无效窗口")
+    expect(() => setTheme(senderEvent, { ...themeRequest, sessionId: "ds_other" })).toThrow("未打开")
+    expect(setTheme(senderEvent, { ...themeRequest, attachmentId: "stale" })).toEqual({ applied: false })
+    expect(setTheme(senderEvent, { ...themeRequest, sequence: 2 ** 53 })).toEqual({ applied: false })
+    expect(setTheme(senderEvent, { ...themeRequest, theme: { ...dark, tokens: { ...dark.tokens, extra: "#000000" } } }))
+      .toEqual({ applied: false })
+    expect(setTheme(senderEvent, themeRequest)).toEqual({ applied: true })
+    expect(setTheme(senderEvent, { ...themeRequest, sequence: 1, theme: light })).toEqual({ applied: false })
+    expect(host.setTheme).toHaveBeenCalledExactlyOnceWith({ sequence: 2, theme: dark })
     expect(documents.load).toHaveBeenCalledWith("ds_allowed")
     const viewport = handlers.get(CANVAS_API.setViewport)!
     const update = { sessionId: "ds_allowed", attachmentId: result.attachmentId,

@@ -45,6 +45,12 @@ import type { HtmlSessionSource } from "../services/design/canvas/html-session-i
 import type { DesignPackageService } from "../services/design/design-package"
 import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 import type { CompiledDomScene } from "../services/design/canvas/dom-to-scene"
+import {
+  isCanvasThemeSequence,
+  isCanvasThemeSnapshot,
+  type CanvasThemeSnapshot,
+  type CanvasThemeUpdate
+} from "../../shared/design-canvas-theme"
 
 interface CanvasLease extends CanvasAttachment {
   window: BrowserWindow
@@ -61,6 +67,8 @@ interface CanvasLease extends CanvasAttachment {
   displayedRevision?: number
   readOnly?: boolean
   removeCloseListener?: () => void
+  theme?: CanvasThemeUpdate
+  blankDocument: boolean
 }
 
 export function normalizeCanvasBounds(
@@ -163,6 +171,8 @@ export class DesignCanvasController {
   private async init(lease: CanvasLease) {
     const ready = await this.host.attach(lease.window, {
       bounds: lease.bounds,
+      theme: lease.theme,
+      blankDocument: lease.blankDocument,
       onChange: (change) => this.onChange(lease, change),
       onClosed: () => this.recover(lease)
     })
@@ -181,10 +191,13 @@ export class DesignCanvasController {
     window: BrowserWindow,
     sessionId: string,
     bounds: CanvasBounds,
-    viewportSeq: number
+    viewportSeq: number,
+    theme?: CanvasThemeSnapshot
   ): Promise<CanvasAvailabilityStatus> {
     return this.duringTransition(async () => {
-      this.documents.current(sessionId)
+      if (theme !== undefined && (this.execution || !isCanvasThemeSnapshot(theme)))
+        throw new Error("画布主题无效")
+      const { head } = this.documents.current(sessionId)
       if (
         this.lease?.window !== undefined &&
         this.lease.window !== window &&
@@ -200,6 +213,8 @@ export class DesignCanvasController {
         seq: viewportSeq,
         bounds: normalizeCanvasBounds(bounds, width, height, window.webContents.getZoomFactor()),
         ready: false,
+        theme: theme && { sequence: 0, theme },
+        blankDocument: head.source === "blank",
         closing: false,
         visible: false,
         pending: Promise.resolve(),
@@ -226,6 +241,16 @@ export class DesignCanvasController {
         if (this.lease !== lease) window.removeListener("closed", close)
       }
     })
+  }
+
+  setTheme(window: BrowserWindow, update: CanvasAttachment & CanvasThemeUpdate) {
+    const lease = this.valid(window, update)
+    if (!lease?.theme || lease.closing || this.execution || Object.keys(update).length !== 4 ||
+      !isCanvasThemeSequence(update.sequence) || update.sequence <= lease.theme.sequence ||
+      !isCanvasThemeSnapshot(update.theme)) return { applied: false }
+    lease.theme = { sequence: update.sequence, theme: update.theme }
+    this.host.setTheme(lease.theme)
+    return { applied: true }
   }
 
   setViewport(
@@ -816,11 +841,15 @@ export function registerDesignCanvasHandlers(options: {
       requireOpen(event, request?.sessionId),
       request.sessionId,
       request.bounds,
-      request.viewportSeq
+      request.viewportSeq,
+      request.theme
     )
   )
   ipcMain.handle(CANVAS_API.setViewport, (event, request) =>
     controller.setViewport(senderWindow(event, options.isOwner), request)
+  )
+  ipcMain.handle(CANVAS_API.setTheme, (event, request) =>
+    controller.setTheme(requireOpen(event, request?.sessionId), request)
   )
   ipcMain.handle(CANVAS_API.refresh, (event, request) =>
     controller.refresh(requireOpen(event, request?.sessionId), request)

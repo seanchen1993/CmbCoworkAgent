@@ -2,14 +2,8 @@ import type { CSSProperties } from "react"
 
 export const S: Record<string, CSSProperties> = {
   root:              { display: "flex", flexDirection: "column", height: "100%", fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif", background: "var(--background-secondary)" },
-  titleBar:          { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 16px", height: 48, background: "var(--background-secondary)", flexShrink: 0 },
-  logo:              { width: 28, height: 28, borderRadius: "50%", background: "var(--primary)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--primary-foreground)", fontSize: 14 },
+  logo:              { width: 28, height: 28, borderRadius: "50%", background: "var(--design-ui-primary, var(--primary))", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--design-ui-primary-text, var(--primary-foreground))", fontSize: 14 },
   titleText:         { fontSize: 15, fontWeight: 500, color: "var(--foreground)" },
-  titleActions:      { display: "flex", alignItems: "center", gap: 8, minWidth: 0 },
-  workspaceBtn:      { display: "inline-flex", alignItems: "center", gap: 6, maxWidth: 240, padding: "6px 10px", fontSize: 12, fontWeight: 600, border: "1px solid var(--border)", borderRadius: 8, fontFamily: "inherit", minWidth: 0 },
-  workspaceIcon:     { fontSize: 12, lineHeight: 1, color: "inherit", flexShrink: 0 },
-  workspaceText:     { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" as const, minWidth: 0 },
-  shareBtn:          { padding: "6px 16px", fontSize: 13, fontWeight: 600, background: "var(--foreground)", color: "var(--background)", border: "none", borderRadius: 8, cursor: "pointer" },
   mainContent:       { display: "flex", flex: 1, overflow: "hidden" },
 
   leftPanel:         { width: 420, flexShrink: 0, display: "flex", flexDirection: "column", background: "var(--background-elevated)", borderRight: "1px solid var(--border)" },

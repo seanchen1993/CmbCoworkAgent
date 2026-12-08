@@ -28,6 +28,7 @@ const bundle = await build({
       import { useState } from "react"
       import { createRoot } from "react-dom/client"
       import { CodeModal } from "@/components/design/CodeModal"
+      import { ImportPackageEntryModal } from "@/components/design/DesignModals"
       import { BatchPrototypeDesignDialog } from "@/components/requirement/BatchPrototypeDesignDialog"
       import { applyThemePreference } from "@/lib/theme-preference"
 
@@ -42,10 +43,15 @@ const bundle = await build({
       function Fixture() {
         const [batchOpen, setBatchOpen] = useState(false)
         const [codeOpen, setCodeOpen] = useState(false)
+        const [importOpen, setImportOpen] = useState(false)
         return (
           <>
             <button onClick={() => setBatchOpen(true)}>打开批量设计</button>
             <button onClick={() => setCodeOpen(true)}>打开关联代码</button>
+            <button onClick={() => setImportOpen(true)}>打开画板导入</button>
+            <ImportPackageEntryModal open={importOpen} insert confirming={false}
+              stage={{ stageId: "fixture", pages: ["one.html", "two.html"] }}
+              onConfirm={() => setImportOpen(false)} onClose={() => setImportOpen(false)} />
             <BatchPrototypeDesignDialog
               open={batchOpen}
               onOpenChange={setBatchOpen}
@@ -209,6 +215,20 @@ try {
     ),
     ["note.custom"]
   )
+
+  for (const theme of ["codex-light", "codex-dark", "catppuccin-light", "ayu-dark"]) {
+    await setTheme(theme)
+    await page.getByRole("button", { name: "打开画板导入" }).click()
+    const dialog = page.getByRole("dialog", { name: "插入 HTML / ZIP 画板" })
+    const confirm = dialog.getByRole("button", { name: "插入画板" })
+    const colors = await confirm.evaluate((button) => {
+      const style = getComputedStyle(button)
+      return [style.color, style.backgroundColor] as const
+    })
+    assert.ok(contrast(...colors) >= 4.5, theme)
+    assert.equal(await confirm.evaluate((button) => getComputedStyle(button).height), "32px")
+    await dialog.getByRole("button", { name: "取消" }).click()
+  }
 
   const editorPage = await browser.newPage()
   editorPage.setDefaultTimeout(5000)

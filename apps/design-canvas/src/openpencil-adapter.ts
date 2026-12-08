@@ -1,6 +1,8 @@
 import { captureCanvasTarget, inspectCanvas } from "./agent-inspection"
 import { checkCanvasImagePixels } from "../../../src/shared/design-canvas-image"
 import { createDefaultEditorState, createDocumentGraph, createEditor } from "@open-pencil/core"
+import { PAGE_DEFAULT_BACKGROUNDS } from "@open-pencil/core/constants"
+import { getPageBackgrounds } from "@open-pencil/core/figma-api"
 import { createSVGNodes } from "@open-pencil/core/io/formats/svg"
 import { exportFigFile, parseFigFile } from "@open-pencil/core/io/formats/fig"
 import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
@@ -23,9 +25,16 @@ import {
 } from "../../../src/shared/design-canvas-poc"
 import { exportSceneJson, loadSceneJson } from "./scene-json"
 import { diagnoseFonts } from "./offline-fonts"
+import { canvasRgbHex, readableCanvasColor } from "../../../src/shared/design-canvas-theme"
+import type { CanvasPresentationTheme } from "./theme"
 export { prepareOfflineFonts as prepareCanvasEngine } from "./offline-fonts"
 
 const MAX_FIG_BYTES = 32 * 1024 * 1024
+
+function isDefaultLightPaint(color: { r: number; g: number; b: number; a: number }): boolean {
+  const defaultColor = PAGE_DEFAULT_BACKGROUNDS.light
+  return (["r", "g", "b", "a"] as const).every((key) => Math.abs(color[key] - defaultColor[key]) < 0.000001)
+}
 
 function solid(value: unknown) {
   if (typeof value !== "string" || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error("无效颜色")
@@ -459,6 +468,52 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     graph,
     state: reactive(createDefaultEditorState(graph.getPages()[0].id))
   })
+  let presentation: CanvasPresentationTheme | undefined
+  let pagePaint: {
+    fields: SceneNode["source"]["fig"]["rawNodeFields"]
+    color: ReturnType<typeof solid> | undefined
+    isDefault: boolean
+  } | undefined
+  let selection: { surface: string; theme: CanvasPresentationTheme; color: ReturnType<typeof solid>; foreground: ReturnType<typeof solid> } | undefined
+
+  function getRenderState() {
+    const state = editor.state
+    if (!presentation) return state
+    const { properties, blankDocument, theme } = presentation
+    const page = editor.graph.getNode(state.currentPageId)
+    const fields = page?.source.fig.rawNodeFields
+    if (!page || !fields) pagePaint = undefined
+    else if (pagePaint?.fields !== fields) {
+      const fills = getPageBackgrounds(page)
+      const paint = fills.find((fill) => fill.visible && fill.type === "SOLID")
+      pagePaint = {
+        fields,
+        color: paint && { ...paint.color, a: paint.color.a * paint.opacity },
+        isDefault: Boolean(fills.length === 1 && paint?.opacity === 1 && isDefaultLightPaint(paint.color))
+      }
+    }
+    const stored = fields?.backgroundPaints !== undefined || fields?.backgroundColor !== undefined
+    const themePasteboard = editor.graph.documentKind === "design" && (!stored || (blankDocument && pagePaint?.isDefault))
+    const pageColor = themePasteboard ? solid(properties["--design-ui-pasteboard"]) : pagePaint?.color ?? state.pageColor
+    const surface = canvasRgbHex([pageColor.r * 255, pageColor.g * 255, pageColor.b * 255])
+    if (selection?.surface !== surface || selection.theme !== presentation) {
+      const accent = readableCanvasColor(theme.tokens.primary, surface, 3)
+      selection = {
+        surface, theme: presentation, color: solid(accent),
+        foreground: solid(readableCanvasColor(theme.tokens.primaryForeground, accent))
+      }
+    }
+    return {
+      ...state,
+      pageColor,
+      selectionTheme: { color: selection.color, foreground: selection.foreground },
+      rulerTheme: {
+        background: solid(properties["--design-ui-toolbar"]),
+        tick: solid(properties["--design-ui-ring"]),
+        text: solid(properties["--design-ui-toolbar-text"])
+      }
+    }
+  }
   const receipts = new Map<string, { fingerprint: string; result: CanvasBatchResult }>()
   let revision = 0
   let remote = false
@@ -785,6 +840,11 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
 
   return {
     editor,
+    getRenderState,
+    setPresentationTheme(theme: CanvasPresentationTheme) {
+      presentation = theme
+      editor.requestRepaint()
+    },
     ui,
     mutate,
     history,

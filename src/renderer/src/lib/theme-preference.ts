@@ -7,6 +7,8 @@ import {
   type ThemeId,
   type ThemePalette
 } from "./theme-registry"
+import { canvasThemeProperties } from "../../../shared/design-canvas-theme"
+import { createCanvasThemeSnapshot } from "./design-canvas-theme"
 
 export type ThemePreference = ThemeId
 export type ThemeModePreference = "system" | ThemeColorScheme
@@ -183,6 +185,9 @@ export function applyThemePreference(theme: ThemePreference): void {
     [keyof ThemePalette, `--${string}`]
   >) {
     root.style.setProperty(cssVariable, definition.palette[paletteKey])
+  }
+  for (const [key, value] of Object.entries(canvasThemeProperties(createCanvasThemeSnapshot(definition)))) {
+    root.style.setProperty(key, value)
   }
 
   root.dataset.theme = definition.id

@@ -73,6 +73,7 @@ const bundle = await build({
     import { applyThemePreference } from './src/renderer/src/lib/theme-preference';
     import { DEFAULT_THEME_ID } from './src/renderer/src/lib/theme-registry';
     window.applyDesignTestTheme = (dark) => applyThemePreference(dark ? 'codex-dark' : DEFAULT_THEME_ID);
+    window.applyDesignTheme = applyThemePreference;
     function Fixture() {
       const [show, setShow] = useState(true);
       const [browserOpen, setBrowserOpen] = useState(false);
@@ -139,8 +140,14 @@ const bundle = await build({
 const reactRuntime = await build({ stdin: { contents: `import * as React from 'react'; import {createRoot} from 'react-dom/client'; window.React=React; window.ReactDOM={createRoot};`, resolveDir: process.cwd() }, bundle: true, write: false, platform: "browser", format: "iife" })
 const vueRuntime = process.env.DESIGN_VUE_RUNTIME ? readFileSync(process.env.DESIGN_VUE_RUNTIME, "utf8") : null
 const uiStyles = process.env.DESIGN_UI_STYLES
+const designChrome = readFileSync(resolve("src/renderer/src/components/design/design-chrome.css"), "utf8")
 const previewWorker = await build({ entryPoints: ["src/renderer/src/lib/design-preview-worker.ts"], bundle: true, write: false, format: "esm", platform: "browser" })
 const server = createServer((_request, response) => {
+  if (_request.url === "/design-chrome.css") {
+    response.setHeader("Content-Type", "text/css")
+    response.end(designChrome)
+    return
+  }
   if (_request.url === "/design-preview-worker.ts") { response.setHeader("Content-Type", "text/javascript"); response.end(previewWorker.outputFiles[0].contents); return }
   if (uiStyles && _request.url === "/ui.css") {
     response.setHeader("Content-Type", "text/css")
@@ -164,7 +171,7 @@ const server = createServer((_request, response) => {
   response.end(
     _request.url === "/app.js"
       ? bundle.outputFiles[0].contents
-      : `${uiStyles ? '<link rel="stylesheet" href="/ui.css">' : ''}<div id="root"></div><script src="/app.js"></script>`
+      : `${uiStyles ? '<link rel="stylesheet" href="/ui.css">' : ''}<link rel="stylesheet" href="/design-chrome.css"><div id="root"></div><script src="/app.js"></script>`
   )
 })
 await new Promise<void>((resolveReady) => server.listen(0, "127.0.0.1", resolveReady))
@@ -1072,6 +1079,7 @@ try {
     await previewFrame.getByText("detail.html", { exact: true }).waitFor()
     const htmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
     const original = manager.get(htmlId)
+    await page.getByRole("button", { name: "Share", exact: true }).waitFor()
     await page.getByRole("button", { name: "转为矢量画布", exact: true }).click()
     await page.getByTestId("design-canvas-host").waitFor()
     const convertedId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
@@ -1079,6 +1087,27 @@ try {
     assert.equal(manager.get(convertedId).meta.title, original.meta.title)
     assert.equal(manager.get(convertedId).workspacePath, original.workspacePath)
     assert.equal(manager.get(htmlId).state.html, original.state.html)
+    assert.equal(await page.getByRole("button", { name: "Share", exact: true }).count(), 0)
+    const header = page.locator(".design-chrome-titlebar")
+    const toolbarActions = header.getByRole("button", { name: /^(插入本地图片|替换图片填充|插入网页画板|插入 HTML \/ ZIP 画板)$/ })
+    for (const theme of ["codex-light", "codex-dark", "catppuccin-light", "ayu-dark"]) {
+      await page.evaluate((id) => Reflect.get(window, "applyDesignTheme")(id), theme)
+      const styles = await toolbarActions.evaluateAll((buttons) => buttons.map((button) => {
+        const style = getComputedStyle(button)
+        return [style.height, style.borderRadius, style.backgroundColor, style.color]
+      }))
+      assert.equal(styles.length, 4)
+      assert.ok(styles.every((style) => style[0] === "32px" && style[1] === "8px"))
+      assert.equal(new Set(styles.map((style) => style.slice(2).join("/"))).size, 1)
+    }
+    const viewport = page.viewportSize()!
+    await page.setViewportSize({ width: 560, height: viewport.height })
+    assert.ok(await header.evaluate((bar) => {
+      const buttons = [...bar.querySelectorAll("button")]
+      return new Set(buttons.map((button) => button.offsetTop)).size > 1 &&
+        buttons.every((button) => button.getBoundingClientRect().right <= bar.getBoundingClientRect().right)
+    }))
+    await page.setViewportSize(viewport)
     const convertedSource = (await snapshot()).stages.at(-1)?.source
     assert.equal(convertedSource?.type, "html-session")
     assert.match(convertedSource?.renderedPreview?.html ?? "", /<div id="runtime-page">detail.html<\/div>/)

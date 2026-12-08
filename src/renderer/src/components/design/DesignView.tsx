@@ -19,7 +19,7 @@ import { isSingleDesignVariant } from "../../../../shared/design-variation-polic
 import { withDesignSessionOrder } from "../../../../shared/design-session-order"
 import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from "react"
 import { v4 as uuid } from "uuid"
-import { ChevronDown, LayoutTemplate, Move, Redo2, Undo2, X } from "lucide-react"
+import { ChevronDown, Folder, LayoutTemplate, Move, Redo2, Undo2, X } from "lucide-react"
 import { DESIGN_PREVIEW_NAVIGATION_SCRIPT } from "@/lib/design-preview-navigation"
 import { buildDesignVariationDocument } from "@/lib/design-variation-document"
 import { getDesignPreviewViewportStyle } from "@/lib/design-preview-viewport"
@@ -1313,6 +1313,7 @@ export function DesignView({
   const [tabStates, setTabStates] = useState<Record<string, TabState>>(_init.tabStates)
   const [sessionReady, setSessionReady] = useState(false)
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
+  const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
   const [canvasBusy, setCanvasBusy] = useState(false)
   const canvasCreation = useRef<string | null>(null)
   const [defaultModelId, setDefaultModelId] = useState("")
@@ -5447,29 +5448,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         </div>
       )}
 
-      {/* Title Bar */}
-      <div style={S.titleBar}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button
-            type="button"
-            onClick={backToGallery}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 5,
-              padding: "4px 10px 4px 6px",
-              background: "none",
-              border: "1px solid var(--border)",
-              borderRadius: 8,
-              cursor: "pointer",
-              fontSize: 12,
-              fontWeight: 500,
-              color: "var(--muted-foreground)",
-              fontFamily: "inherit",
-              lineHeight: 1
-            }}
-            title="返回历史记录"
-          >
+      <header className="design-chrome-titlebar">
+        <div className="design-chrome-title">
+          <button type="button" className="design-chrome-control" onClick={backToGallery} title="返回历史记录">
             ← 我的设计
           </button>
           <div style={S.logo}>✦</div>
@@ -5492,104 +5473,77 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             </span>
           )}
         </div>
-        <div style={S.titleActions}>
+        <div className="design-chrome-actions">
           {isVectorCanvas && currentSessionId && (
             <>
-              <button type="button" style={S.shareBtn} disabled={templateDisabled || attachmentLoading}
-                onClick={() => void pickCanvasImages("insert")}>插入本地图片</button>
-              <button type="button" style={S.shareBtn} disabled={templateDisabled || attachmentLoading || replaceableSession !== currentSessionId}
-                onClick={() => void pickCanvasImages("replace")}>替换图片填充</button>
-              <button type="button" style={S.shareBtn} disabled={templateDisabled}
-                onClick={() => void openWebpageImport()}>插入网页画板</button>
-              <button type="button" style={S.shareBtn} disabled={templateDisabled}
-                onClick={() => void handleImportHtmlFile("insert")}>插入 HTML / ZIP 画板</button>
+              <div role="group" aria-label="画布图片" className="design-chrome-group">
+                <button type="button" className="design-chrome-control"
+                  disabled={templateDisabled || attachmentLoading || readyCanvasSession !== currentSessionId}
+                  onClick={() => void pickCanvasImages("insert")}>插入本地图片</button>
+                <button type="button" className="design-chrome-control"
+                  disabled={templateDisabled || attachmentLoading || readyCanvasSession !== currentSessionId || replaceableSession !== currentSessionId}
+                  onClick={() => void pickCanvasImages("replace")}>替换图片填充</button>
+              </div>
+              <div role="group" aria-label="插入画板" className="design-chrome-group">
+                <button type="button" className="design-chrome-control" disabled={templateDisabled}
+                  onClick={() => void openWebpageImport()}>插入网页画板</button>
+                <button type="button" className="design-chrome-control" disabled={templateDisabled}
+                  onClick={() => void handleImportHtmlFile("insert")}>插入 HTML / ZIP 画板</button>
+              </div>
             </>
           )}
           {!isVectorCanvas && ts.html.trim() && (
-            <button type="button" style={S.shareBtn} disabled={templateDisabled || Boolean(visibleDraft)}
+            <button type="button" className="design-chrome-control design-chrome-primary"
+              disabled={templateDisabled || Boolean(visibleDraft)}
               aria-busy={Boolean(conversionProgress)}
               onClick={() => void convertHtmlSession()}>
               <span aria-live="polite">{conversionProgress || "转为矢量画布"}</span>
             </button>
           )}
-          {(selectedDesignSystem || designSystemEditable) && (
+          <div className="design-chrome-group">
+            {(selectedDesignSystem || designSystemEditable) && (
+              <button
+                type="button"
+                className="design-chrome-control design-chrome-picker"
+                aria-haspopup="dialog"
+                aria-expanded={Boolean(systemLibrary?.sessionId === currentSessionId)}
+                aria-label={designSystemEditable
+                  ? `更换设计风格：${selectedDesignSystem?.name || "未选择"}`
+                  : `查看设计系统：${selectedDesignSystem?.name}`}
+                onClick={openSessionDesignSystem}
+                title={designSystemEditable ? (isVectorCanvas ? "选择画布设计系统" : "更换设计风格后将清除已选页面模板") : `设计系统: ${selectedDesignSystem?.path}`}
+              >
+                <LayoutTemplate size={14} aria-hidden="true" />
+                <span className="design-chrome-picker-label">
+                  {selectedDesignSystem?.name || "选择设计风格"}{selectedDesignSystem?.ownership === "user" ? ` · v${selectedDesignSystem.version || 1}` : ""}
+                </span>
+                {designSystemEditable && <ChevronDown size={12} aria-hidden="true" />}
+              </button>
+            )}
             <button
               type="button"
-              aria-label={designSystemEditable
-                ? `更换设计风格：${selectedDesignSystem?.name || "未选择"}`
-                : `查看设计系统：${selectedDesignSystem?.name}`}
-              onClick={openSessionDesignSystem}
-              title={designSystemEditable ? (isVectorCanvas ? "选择画布设计系统" : "更换设计风格后将清除已选页面模板") : `设计系统: ${selectedDesignSystem?.path}`}
-              style={{
-                maxWidth: 210,
-                height: 30,
-                padding: "0 10px",
-                border: "1px solid color-mix(in srgb, var(--status-nominal) 35%, var(--border))",
-                borderRadius: 8,
-                background: "var(--background-elevated)",
-                color: "var(--foreground)",
-                fontSize: 12,
-                fontWeight: 700,
-                fontFamily: "inherit",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                cursor: "pointer",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis"
-              }}
+              className="design-chrome-control design-chrome-picker"
+              onClick={handleSelectWorkspace}
+              disabled={workspaceLoading || isGenerating}
+              aria-busy={workspaceLoading}
+              data-attention={!workspacePath}
+              title={workspacePath ? `工作目录: ${workspacePath}（点击切换）` : "选择工作目录（用于保存设计产物）"}
             >
-              <span style={{ flexShrink: 0 }}>▦</span>
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                {selectedDesignSystem?.name || "选择设计风格"}{selectedDesignSystem?.ownership === "user" ? ` · v${selectedDesignSystem.version || 1}` : ""}
+              <Folder size={14} aria-hidden="true" />
+              <span className="design-chrome-picker-label">
+                {workspaceLoading ? "选择中..." : workspacePath ? getPathName(workspacePath) : "选择工作目录"}
               </span>
-              {designSystemEditable && <ChevronDown size={12} />}
             </button>
-          )}
-          <button
-            onClick={handleSelectWorkspace}
-            disabled={workspaceLoading || isGenerating}
-            style={{
-              ...S.workspaceBtn,
-              opacity: workspaceLoading ? 0.65 : 1,
-              cursor: workspaceLoading || isGenerating ? "default" : "pointer",
-              color: "var(--foreground)",
-              borderColor: workspacePath ? "var(--border)" : "var(--status-warning)",
-              background: "var(--background-elevated)"
-            }}
-            title={
-              workspacePath
-                ? `工作目录: ${workspacePath}（点击切换）`
-                : "选择工作目录（用于保存设计产物）"
-            }
-          >
-            <span style={S.workspaceIcon}>📁</span>
-            <span style={S.workspaceText}>
-              {workspaceLoading
-                ? "选择中..."
-                : workspacePath
-                  ? getPathName(workspacePath)
-                  : "选择工作目录"}
-            </span>
-          </button>
-          <button
-            type="button"
-            style={{
-              ...S.shareBtn,
-              cursor: ts.html ? "pointer" : "default",
-              opacity: ts.html ? 1 : 0.5
-            }}
-            onClick={() => {
-              void handleExportDesign(ts)
-            }}
-            disabled={!ts.html}
-            title={ts.html ? "导出设计" : "生成设计后即可导出"}
-          >
-            Share
-          </button>
+            {!isVectorCanvas && (
+              <button type="button" className="design-chrome-control"
+                onClick={() => void handleExportDesign(ts)}
+                disabled={!ts.html.trim()} title={ts.html.trim() ? "导出设计" : "生成设计后即可导出"}>
+                Share
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      </header>
 
       {requirementEntry ? (
         <RequirementDesignContextBar
@@ -6079,7 +6033,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {isVectorCanvas && currentSessionId ? (
           <DesignCanvasHost key={currentSessionId} sessionId={currentSessionId}
             previewRevision={ts.canvas?.previewRevision} revision={ts.canvas?.revision} running={isGenerating} active={!sessionOpening}
-            onImageSelection={setReplaceableSession} />
+            onImageSelection={setReplaceableSession} onReadyChange={setReadyCanvasSession} />
         ) : <div style={S.rightPanel}>
           {/* Canvas Tab Bar */}
           <div style={{ ...S.canvasBar, overflowX: "auto" }}>

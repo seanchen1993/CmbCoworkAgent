@@ -115,6 +115,16 @@ function contrast(first: number[], second: number[]): number {
 }
 
 describe("design mode dark-theme visibility policy", () => {
+  it("keeps design header controls on the shared semantic styles", () => {
+    const view = readFileSync(join(DESIGN_ROOT, "DesignView.tsx"), "utf8")
+    const css = readFileSync(join(DESIGN_ROOT, "design-chrome.css"), "utf8")
+    expect(view).not.toContain("S.shareBtn")
+    expect(css).toContain("var(--design-ui-primary-text")
+    expect(css).toContain(".design-chrome-control:focus-visible")
+    expect(css).toContain(".design-chrome-control:disabled")
+    expect(css).not.toMatch(/#(?:[\da-f]{3,8})\b|\brgba?\(/i)
+  })
+
   it("forbids fixed light canvases, black ink and hardcoded rgba backgrounds in Design Mode controls", () => {
     const violations = sources.flatMap((source) =>
       source.text.split("\n").flatMap((line, index) =>

@@ -68,7 +68,7 @@ export function BrowserPageConfirmationBar({ loading, url, documentGeneration }:
             <button key={item.id} type="button" aria-pressed={item.id === target?.id}
               disabled={confirmation.phase !== "ready"}
               onClick={() => confirmation.onSelectTarget?.(item.id)}
-              className="rounded px-2 py-1 text-muted-foreground aria-pressed:bg-background aria-pressed:font-semibold aria-pressed:text-foreground disabled:opacity-50">
+              className="design-chrome-control">
               {item.label}
             </button>
           ))}
@@ -78,7 +78,7 @@ export function BrowserPageConfirmationBar({ loading, url, documentGeneration }:
         {confirmation.message || target?.hint}
       </p>
       {confirmation.error && (
-        <p role="alert" className="mt-2 text-destructive">{formatBrowserPageConfirmationError(confirmation.error)}</p>
+        <p role="alert" className="mt-2 design-chrome-error">{formatBrowserPageConfirmationError(confirmation.error)}</p>
       )}
       {target?.recording && (recording.recording || recording.count > 0 || recording.message) && (
         <p role="status" className="mt-2 text-muted-foreground">
@@ -106,25 +106,25 @@ export function BrowserPageConfirmationBar({ loading, url, documentGeneration }:
                 if (stillSelected()) setRecordingBusy(false)
               }
             }}
-            className="rounded-md border border-border px-3 py-2 font-medium disabled:opacity-50">
+            className="design-chrome-control" aria-busy={recordingBusy}>
             {recordingBusy ? "正在准备…" : recording.recording ? "结束录制" : recording.count ? "重新录制" : "录制交互"}
           </button>
         )}
         <button type="button" disabled={actionDisabled} onClick={() => confirmation.onConfirm(document)}
-          className="rounded-md bg-foreground px-3 py-2 font-medium text-background disabled:opacity-50">
+          className="design-chrome-control design-chrome-primary" aria-busy={capturing}>
           {capturing ? confirmation.busyLabel ?? target?.busyLabel ?? "正在导入…" : confirmLabel}
         </button>
         {confirmation.onEditUrl && (
           <button type="button" disabled={confirmation.phase !== "ready"} onClick={confirmation.onEditUrl}
-            className="rounded-md border border-border px-3 py-2 disabled:opacity-50">修改链接</button>
+            className="design-chrome-control">修改链接</button>
         )}
         <button type="button" onClick={() => confirmation.onCancel()}
-          className="rounded-md border border-border px-3 py-2">
+          className="design-chrome-control">
           {capturing ? confirmation.cancelLabel || "取消导入" : "取消"}
         </button>
         {confirmation.restricted && sameBrowserDocument(confirmation.restricted, document) && !capturing && (
           <button type="button" disabled={actionDisabled} onClick={() => confirmation.onConfirm(document, true)}
-            className="py-1 text-muted-foreground underline">仍然导入当前页面</button>
+            className="design-chrome-control underline">仍然导入当前页面</button>
         )}
       </div>
     </section>

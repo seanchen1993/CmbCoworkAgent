@@ -1,4 +1,5 @@
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
+import type { CanvasEditorThemeUpdate, CanvasThemeSnapshot, CanvasThemeUpdate } from "./design-canvas-theme"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
 export const DESIGN_CANVAS_SCHEME = "design-canvas"
 export const DESIGN_CANVAS_HOST = "editor"
@@ -215,6 +216,7 @@ export interface DesignCanvasBridge {
   onCommand(listener: (request: CanvasCommandRequest) => void): () => void
   sendResult(response: CanvasCommandResponse): void
   cancel(listener: (requestId: string) => void): () => void
+  onTheme?(listener: (update: CanvasEditorThemeUpdate) => void): () => void
 }
 
 /** Sort object keys so a replay does not depend on IPC caller property order. */
@@ -387,7 +389,9 @@ export interface DesignCanvasApi<Session> {
     sessionId: string
     bounds: CanvasBounds
     viewportSeq: number
+    theme?: CanvasThemeSnapshot
   }): Promise<CanvasAvailabilityStatus>
+  setTheme(request: CanvasAttachment & CanvasThemeUpdate): Promise<{ applied: boolean }>
   setViewport(
     request: CanvasAttachment & { bounds: CanvasBounds; viewportSeq: number; visible: boolean }
   ): Promise<{ applied: boolean }>

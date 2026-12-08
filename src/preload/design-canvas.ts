@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron"
 import { DESIGN_CANVAS_CHANNELS } from "../shared/design-canvas-editor-ipc"
-import type { DesignCanvasBridge } from "../shared/design-canvas"
+import { DESIGN_CANVAS_HOST, DESIGN_CANVAS_SCHEME, type DesignCanvasBridge } from "../shared/design-canvas"
+import { isCanvasEditorThemeUpdate } from "../shared/design-canvas-theme"
 
 const bridge: DesignCanvasBridge = {
   change: (payload) => ipcRenderer.send(DESIGN_CANVAS_CHANNELS.change, payload),
@@ -45,9 +46,24 @@ const bridge: DesignCanvasBridge = {
   }
 }
 const { cancel, onCommand, ready, sendResult } = bridge
+const url = new URL(location.href)
+const epoch = url.searchParams.get("epoch")
+const managed = url.searchParams.has("managed")
+if (process.isMainFrame && url.protocol === DESIGN_CANVAS_SCHEME + ":" && url.host === DESIGN_CANVAS_HOST &&
+  url.pathname === "/index.html" && managed && url.searchParams.get("theme") === "1" && epoch) {
+  bridge.onTheme = (listener) => {
+    let sequence = -1
+    const receive = (_event: Electron.IpcRendererEvent, update: unknown) => {
+      if (!isCanvasEditorThemeUpdate(update) || update.editorEpoch !== epoch || update.sequence <= sequence) return
+      sequence = update.sequence
+      listener(update)
+    }
+    ipcRenderer.on(DESIGN_CANVAS_CHANNELS.themeUpdate, receive)
+    ipcRenderer.send(DESIGN_CANVAS_CHANNELS.themeRequest, epoch)
+    return () => ipcRenderer.removeListener(DESIGN_CANVAS_CHANNELS.themeUpdate, receive)
+  }
+}
 contextBridge.exposeInMainWorld(
   "designCanvasBridge",
-  new URL(location.href).searchParams.has("managed")
-    ? bridge
-    : { cancel, onCommand, ready, sendResult }
+  managed ? bridge : { cancel, onCommand, ready, sendResult }
 )

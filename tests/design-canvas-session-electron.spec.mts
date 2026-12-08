@@ -9,16 +9,24 @@ import { build } from "esbuild"
 import { _electron, type ConsoleMessage, type ElectronApplication, type Page } from "playwright"
 import {
   CANVAS_API,
+  DESIGN_CANVAS_CHANNELS,
   DESIGN_CANVAS_PROTOCOL,
   type CanvasAvailabilityStatus,
   type CanvasBatchRequest,
   type CanvasBatchResult,
+  type CanvasCommandValue,
   type CanvasImagePickerResult,
   type CanvasState
 } from "../src/shared/design-canvas"
+import { createCanvasThemeSnapshot } from "../src/renderer/src/lib/design-canvas-theme"
+import { getThemeDefinition } from "../src/renderer/src/lib/theme-registry"
+import { canvasThemeProperties, type CanvasThemeSnapshot } from "../src/shared/design-canvas-theme"
 import type { DesignCanvasController } from "../src/main/ipc/design-canvas"
 import type { DesignCanvasEditorHost } from "../src/main/services/design/canvas/editor-host"
+import type { CanvasHead } from "../src/main/services/design/session-store"
 import type { BrowserWindow } from "electron"
+
+type ThemePresentation = { scheme: string; toolbar: string; panel: string; ink: string }
 
 declare global {
   var canvasFixture: {
@@ -26,6 +34,7 @@ declare global {
     window: BrowserWindow
     controller: DesignCanvasController
     overlaySenderId?: number
+    readFigPaints(bytes: Uint8Array): Promise<unknown>
   }
   interface Window {
     canvasFixtureInvoke(channel: string, value: unknown): Promise<unknown>
@@ -50,6 +59,7 @@ const overlayHtml = join(directory, "overlay.html")
 const overlayBundle = join(directory, "overlay.js")
 const picture = join(directory, "picture.png")
 const preload = join(directory, "preload.cjs")
+const productionPreload = join(directory, "production-preload.cjs")
 const out = resolve("out")
 let bundleDirectory: string | undefined
 let app: ElectronApplication | undefined
@@ -111,6 +121,7 @@ try {
           } catch (error) { console.error("Overlay canvas detach failed", error); throw error }
         },
         refresh: (value) => invoke(CANVAS_API.refresh, value),
+        setTheme: (value) => invoke(CANVAS_API.setTheme, value),
         onStatus: () => () => {},
         setViewport: async (value) => {
           if (value.visible && overlay.failNextShow) {
@@ -146,15 +157,16 @@ try {
       root.render(<Fixture />)
     ` }
   })
-  await writeFile(
-    preload,
-    `const { contextBridge, ipcRenderer } = require("electron");
+  const testBridge = `{
+    const { contextBridge, ipcRenderer } = require("electron");
     const allowed = new Set(${JSON.stringify(Object.values(CANVAS_API))});
     contextBridge.exposeInMainWorld("canvasFixtureInvoke", (channel, value) => {
       if (!allowed.has(channel)) throw new Error("Unexpected test IPC");
       return ipcRenderer.invoke(channel, value);
-    });`
-  )
+    });
+  }`
+  await writeFile(preload, testBridge)
+  await writeFile(productionPreload, (await readFile(join(out, "preload/index.js"), "utf8")) + "\n" + testBridge)
   await build({
     platform: "node",
     target: "node22",
@@ -174,6 +186,7 @@ try {
       const { CanvasDocumentService } = require("./src/main/services/design/canvas/document-service");
       const { registerDesignCanvasHandlers } = require("./src/main/ipc/design-canvas");
       const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
+      const { decodeFigInView } = require("./src/main/services/design/canvas/fig-import");
       protocol.registerSchemesAsPrivileged([{ scheme:"design-canvas",
         privileges:{ standard:true,secure:true,supportFetchAPI:true,corsEnabled:true } }]);
       app.setPath("userData", ${JSON.stringify(join(directory, "profile"))});
@@ -185,13 +198,22 @@ try {
           resourcesDir: ${JSON.stringify(out)}, preloadPath: ${JSON.stringify(join(out, "preload/design-canvas.js"))}
         });
         const window = new BrowserWindow({ width:1100,height:730,show:false,webPreferences:{
-          sandbox:true,preload:${JSON.stringify(preload)} } });
+          sandbox:true,preload:${JSON.stringify(productionPreload)} } });
         dialog.showOpenDialog = async () => ({ canceled:false,filePaths:[${JSON.stringify(input)}] });
         const controller = registerDesignCanvasHandlers({ documents, host,
           decoderOptions: { resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))} },
           workspace: () => ${JSON.stringify(workspace)},
           canOpen: (sender) => sender === window.webContents.id || sender === globalThis.canvasFixture.overlaySenderId });
-        globalThis.canvasFixture = { window, host, controller };
+        globalThis.canvasFixture = { window, host, controller, readFigPaints: async (bytes) => {
+          const decoded = await decodeFigInView(Buffer.from(bytes), new AbortController().signal, {
+            resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}
+          });
+          return JSON.parse(decoded.scene).graph.nodes.entries.map(([, node]) => ({
+            name:node.name, type:node.type, fills:node.fills, strokes:node.strokes,
+            pagePaints:node.source.fig.rawNodeFields.backgroundPaints,
+            pageColor:node.source.fig.rawNodeFields.backgroundColor
+          }));
+        } };
         await window.loadFile(${JSON.stringify(html)});
       }).catch((error) => { console.error(error); app.exit(1); });
     `
@@ -232,13 +254,14 @@ try {
     throw new Error("No committed revision " + revision)
   }
   const bounds = { x: 0, y: 0, width: 1000, height: 640 }
+  const themeFor = (id: string): CanvasThemeSnapshot => createCanvasThemeSnapshot(getThemeDefinition(id))
   const marker = "离线设计验证"
   await boot()
   const created = await invoke<{ id: string }>(CANVAS_API.create, {
     workspacePath: workspace,
     requestId: "fixture"
   })
-  const attaching = { sessionId: created.id, bounds, viewportSeq: 0 }
+  const attaching = { sessionId: created.id, bounds, viewportSeq: 0, theme: themeFor("codex-light") }
   const attached = await invoke<{ status: string; attachmentId: string }>(
     CANVAS_API.attach,
     attaching
@@ -254,6 +277,47 @@ try {
   await invoke(CANVAS_API.setViewport, { ...lease, bounds, viewportSeq: 2, visible: true })
   assert.equal(await visible(), false)
   await invoke(CANVAS_API.setViewport, { ...lease, bounds, viewportSeq: 4, visible: true })
+  const readTheme = (): Promise<ThemePresentation | null> => app!.evaluate(async () => {
+    const { host } = globalThis.canvasFixture
+    const contents = host.webContents
+    if (!contents || contents.isDestroyed()) return null
+    return contents.executeJavaScript(`(() => {
+      const toolbar = document.querySelector(".editor-toolbar");
+      const panel = document.querySelector(".editor-properties");
+      return !toolbar || !panel ? null : {
+        scheme: getComputedStyle(document.documentElement).colorScheme,
+        toolbar: getComputedStyle(toolbar).backgroundColor,
+        panel: getComputedStyle(panel).backgroundColor,
+        ink: getComputedStyle(panel).color
+      };
+    })()`).catch(() => null)
+  })
+  const waitTheme = async (id: string): Promise<void> => {
+    const theme = themeFor(id)
+    const colors = canvasThemeProperties(theme)
+    const rgb = (color: string): string => "rgb(" + [1, 3, 5].map((index) => parseInt(color.slice(index, index + 2), 16)).join(", ") + ")"
+    const expected = {
+      scheme: theme.colorScheme, toolbar: rgb(colors["--design-ui-toolbar"]),
+      panel: rgb(colors["--design-ui-panel"]), ink: rgb(colors["--design-ui-panel-text"])
+    }
+    for (let i = 0; i < 120; i++) {
+      const actual = await readTheme()
+      if (JSON.stringify(actual) === JSON.stringify(expected)) return
+      await new Promise((done) => setTimeout(done, 50))
+    }
+    assert.deepEqual(await readTheme(), expected)
+  }
+  const capturePasteboard = (): Promise<number[]> => app!.evaluate(async () => {
+    const child = globalThis.canvasFixture.host.webContents!
+    const rect = await child.executeJavaScript(`(() => {
+      const stage = document.querySelector(".editor-stage").getBoundingClientRect();
+      return { x: Math.floor(stage.right - 24), y: Math.floor(stage.bottom - 24), width: 1, height: 1 };
+    })()`)
+    const image = await child.capturePage(rect, { stayHidden: true })
+    return [...image.toBitmap().subarray(0, 4)]
+  })
+  await waitTheme("codex-light")
+  const lightPixel = await capturePasteboard()
   const initial = await state()
   const batch: CanvasBatchRequest = {
     protocol: DESIGN_CANVAS_PROTOCOL,
@@ -264,7 +328,7 @@ try {
         type: "create_frame",
         parentId: initial.pageId,
         binding: "frame",
-        properties: { name: "可编辑画板", x: 60, y: 60, layoutMode: "VERTICAL" }
+        properties: { name: "可编辑画板", x: 60, y: 60, layoutMode: "VERTICAL", fill: "#335a9e" }
       },
       { type: "create_text", parentId: "$frame", properties: { text: marker, name: "标题" } }
     ]
@@ -296,6 +360,62 @@ try {
   assert.equal((await waitForRevision(3)).nodes.find((node) => node.name === "可编辑画板")?.x, 60)
   await invoke(CANVAS_API.history, { ...lease, action: "redo", commandId: "redo", baseRevision: 3 })
   assert.equal((await waitForRevision(4)).nodes.find((node) => node.name === "可编辑画板")?.x, 83)
+  const contentSnapshot = (): Promise<{ head: CanvasHead; scene: CanvasCommandValue; png: CanvasCommandValue }> => app!.evaluate(async (_electron, id) => {
+    const { host, controller } = globalThis.canvasFixture
+    return {
+      head: controller.documents.current(id).head,
+      scene: await host.command({ type: "export_scene_json" }),
+      png: await host.command({ type: "capture_png" })
+    }
+  }, created.id)
+  // Let the existing revision-4 preview finish before comparing the persisted head.
+  for (let i = 0; i < 80; i++) {
+    const previewRevision = await app!.evaluate((_electron, id) =>
+      globalThis.canvasFixture.controller.documents.current(id).head.previewRevision, created.id)
+    if (previewRevision === 4) break
+    await new Promise((done) => setTimeout(done, 50))
+  }
+  const before = await contentSnapshot()
+  const figPaints = async (): Promise<unknown> => app!.evaluate(async () => {
+    const { host, readFigPaints } = globalThis.canvasFixture
+    const fig = await host.command({ type: "export_fig" })
+    if (!("bytes" in fig)) throw new Error("Missing .fig bytes")
+    return readFigPaints(fig.bytes)
+  })
+  const beforeFig = await figPaints()
+  const applyTheme = (id: string, sequence: number): Promise<{ applied: boolean }> => page.evaluate(
+    (update) => window.api.design.canvas.setTheme(update),
+    { ...lease, sequence, theme: themeFor(id) }
+  )
+  assert.deepEqual(await applyTheme("codex-dark", 1), { applied: true })
+  await waitTheme("codex-dark")
+  const darkPixel = await capturePasteboard()
+  assert.ok(lightPixel.length === 4 && darkPixel.length === 4 && lightPixel[0] > darkPixel[0] + 80,
+    JSON.stringify({ lightPixel, darkPixel }))
+  assert.deepEqual(await applyTheme("catppuccin-light", 2), { applied: true })
+  await waitTheme("catppuccin-light")
+  assert.deepEqual(await applyTheme("ayu-dark", 3), { applied: true })
+  await waitTheme("ayu-dark")
+  assert.deepEqual(await applyTheme("codex-light", 2), { applied: false })
+  await app!.evaluate((_electron, [channel, theme]) => {
+    globalThis.canvasFixture.host.webContents!.mainFrame.send(channel, {
+      editorEpoch: "previous-epoch", sequence: 99, theme, blankDocument: true
+    })
+  }, [DESIGN_CANVAS_CHANNELS.themeUpdate, themeFor("codex-light")] as const)
+  await waitTheme("ayu-dark")
+  assert.deepEqual(await contentSnapshot(), before)
+  assert.deepEqual(await figPaints(), beforeFig)
+
+  const oldId = await app!.evaluate(() => {
+    const child = globalThis.canvasFixture.host.webContents!
+    const id = child.id
+    child.forcefullyCrashRenderer()
+    return id
+  })
+  assert.deepEqual(await applyTheme("catppuccin-light", 4), { applied: true })
+  await waitTheme("catppuccin-light")
+  assert.notEqual(await app!.evaluate(() => globalThis.canvasFixture.host.webContents?.id), oldId)
+  await waitForRevision(4)
   const exported = await app!.evaluate(() =>
     globalThis.canvasFixture.host.command({ type: "export_fig" })
   )
@@ -344,6 +464,15 @@ try {
   })
   assert.equal(importedView.status, "ready", JSON.stringify(importedView))
   assert.ok((await state()).nodes.some((node) => node.text === marker))
+  const importedLease = { sessionId: imported.id, attachmentId: importedView.attachmentId }
+  await invoke(CANVAS_API.setViewport, { ...importedLease, bounds, viewportSeq: 1, visible: true })
+  await waitTheme("codex-light")
+  const importedPagePixel = await capturePasteboard()
+  assert.deepEqual(await invoke(CANVAS_API.setTheme, {
+    ...importedLease, sequence: 1, theme: themeFor("codex-dark")
+  }), { applied: true })
+  await waitTheme("codex-dark")
+  assert.deepEqual(await capturePasteboard(), importedPagePixel)
   await invoke(CANVAS_API.detach, {
     sessionId: imported.id,
     attachmentId: importedView.attachmentId
@@ -490,7 +619,7 @@ try {
   assert.equal(layer?.height, 20)
   await invoke(CANVAS_API.history, { ...imageLease, action: "undo", commandId: "undo-image", baseRevision: 2 })
   assert.equal((await waitForRevision(3)).nodes.find((node) => node.name === "picture.png")?.imageFillIndex, 0)
-  console.log("Electron canvas editing, overlay recovery, image replacement, restart and .fig import passed")
+  console.log("Electron canvas theme, editing, overlay recovery, image replacement, restart and .fig import passed")
 } finally {
   try {
     await app?.close()

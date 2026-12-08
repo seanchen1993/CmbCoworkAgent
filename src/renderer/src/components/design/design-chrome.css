@@ -1,0 +1,141 @@
+.design-chrome-titlebar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-height: 48px;
+  padding: 7px 16px;
+  flex-shrink: 0;
+  background: var(--design-ui-toolbar, var(--background-secondary));
+}
+
+.design-chrome-title,
+.design-chrome-actions,
+.design-chrome-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.design-chrome-actions {
+  gap: 6px 10px;
+}
+
+.design-chrome-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--design-ui-border, var(--border-emphasis));
+  border-radius: 8px;
+  background: var(--design-ui-elevated, var(--background-elevated));
+  color: var(--design-ui-text, var(--foreground));
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.design-chrome-control svg {
+  flex: none;
+}
+.design-chrome-picker {
+  max-width: min(210px, 100%);
+}
+.design-chrome-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.design-chrome-icon {
+  width: 32px;
+  flex: none;
+  padding: 0;
+}
+.design-chrome-control[data-attention="true"] {
+  border-color: var(--design-ui-warning-border, var(--status-warning));
+}
+
+.design-chrome-control:hover:enabled {
+  background: var(--design-ui-hover, var(--background-interactive));
+  color: var(--design-ui-hover-text, var(--foreground));
+}
+
+.design-chrome-control:enabled:is(:active, [aria-expanded="true"], [aria-pressed="true"]) {
+  background: var(--design-ui-active, var(--accent));
+  color: var(--design-ui-active-text, var(--accent-foreground));
+  border-color: var(--design-ui-active-border, var(--border-emphasis));
+}
+
+.design-chrome-control:focus-visible,
+.design-chrome-field:focus-visible,
+.design-chrome-choice:focus-within {
+  outline: 2px solid var(--design-ui-elevated-ring, var(--ring));
+  outline-offset: 2px;
+}
+
+.design-chrome-titlebar .design-chrome-control:focus-visible {
+  outline-color: var(--design-ui-ring, var(--ring));
+}
+
+.design-chrome-primary,
+.design-chrome-primary:hover:enabled,
+.design-chrome-primary:enabled:active {
+  background: var(--design-ui-primary, var(--primary));
+  color: var(--design-ui-primary-text, var(--primary-foreground));
+}
+
+.design-chrome-primary:hover:enabled {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.design-chrome-primary:enabled:active {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.design-chrome-control:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.design-chrome-control[aria-busy="true"] {
+  cursor: wait;
+}
+.design-chrome-error {
+  color: var(--design-ui-error, var(--foreground));
+}
+.design-chrome-field {
+  border-color: var(--design-ui-input-border, var(--border-emphasis));
+}
+.design-chrome-canvas-preview {
+  background: var(--design-ui-pasteboard, var(--background-secondary));
+}
+
+.design-chrome-canvas-status,
+.design-chrome-canvas-banner {
+  padding: 8px 12px;
+  border: 1px solid var(--design-ui-divider, var(--border));
+  background: var(--design-ui-elevated, var(--background-elevated));
+  color: var(--design-ui-text, var(--foreground));
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.design-chrome-canvas-status {
+  position: relative;
+  max-width: min(420px, 100%);
+  border-radius: 8px;
+}
+.design-chrome-canvas-status .design-chrome-control {
+  margin-inline-start: 8px;
+}
+.design-chrome-canvas-banner {
+  flex-shrink: 0;
+}

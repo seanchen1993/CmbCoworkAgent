@@ -218,6 +218,10 @@ try {
                 await loaded;
                 const background = BrowserWindow.getAllWindows().find(candidate => execution.owns(candidate));
                 during = Boolean(background && !background.isVisible());
+                const child = background?.contentView.children.find(view => "webContents" in view);
+                if (!child || !await child.webContents.executeJavaScript(
+                  'typeof window.designCanvasBridge.onTheme === "undefined" && !document.documentElement.dataset.canvasTheme'
+                )) throw Error("Hidden execution must use the default presentation");
                 const result = await access.inspect({kind:"layout",nodeId:fixture.nodeId}, signal);
                 layout = "layout" in result && result.layout.some(layer => layer.type === "TEXT");
                 const png = await access.capture(fixture.nodeId, signal);

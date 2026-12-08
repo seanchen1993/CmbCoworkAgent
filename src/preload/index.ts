@@ -94,7 +94,6 @@ import type {
 import type { SubagentExportTarget } from "../shared/subagent-session-export"
 import type { UiGuideConfig, UiGuideState } from "../shared/ui-guides"
 import { contextBridge, ipcRenderer, shell } from "electron"
-import { randomUUID } from "node:crypto"
 import type { UpdateSourceInfo } from "../main/updater/channel-config"
 import { requirementsApi } from "./requirements-api"
 import {
@@ -615,7 +614,7 @@ async function invokeProjectAgent<T>(
   onEvent?: ProjectAgentRunListener
 ): Promise<T> {
   if (!onEvent) return ipcRenderer.invoke(channel, input)
-  const runId = randomUUID()
+  const runId = globalThis.crypto.randomUUID()
   const eventChannel = `${PROJECT_AGENT_RUN_CHANNEL}${runId}`
   const handler = (_event: unknown, payload: ProjectAgentRunEvent) => onEvent(payload)
   ipcRenderer.on(eventChannel, handler)
@@ -650,7 +649,7 @@ const api = {
       const ambientChannel = coordinatorInternalNotification
         ? `agent:stream:${threadId}:coordinator-internal`
         : `agent:stream:${threadId}`
-      const streamRequestId = randomUUID()
+      const streamRequestId = globalThis.crypto.randomUUID()
       const requestChannel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       const cleanup = listenForAgentStreamRequest(
         ambientChannel,
@@ -687,7 +686,7 @@ const api = {
         : coordinatorInternalNotification
           ? `agent:stream:${threadId}:coordinator-internal`
           : `agent:stream:${threadId}`
-      const streamRequestId = randomUUID()
+      const streamRequestId = globalThis.crypto.randomUUID()
       const requestChannel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       const cleanup = listenForAgentStreamRequest(
         ambientChannel,
@@ -726,7 +725,7 @@ const api = {
       onEvent?: (event: StreamEvent) => void
     ): (() => void) => {
       const ambientChannel = `agent:stream:${threadId}`
-      const streamRequestId = randomUUID()
+      const streamRequestId = globalThis.crypto.randomUUID()
       const requestChannel = resolveAgentStreamRequestChannel(ambientChannel, streamRequestId)
       const cleanup = listenForAgentStreamRequest(
         ambientChannel,
@@ -4949,6 +4948,7 @@ const api = {
       create: (request) => ipcRenderer.invoke(CANVAS_API.create, request),
       attach: (request) => ipcRenderer.invoke(CANVAS_API.attach, request),
       setViewport: (request) => ipcRenderer.invoke(CANVAS_API.setViewport, request),
+      setTheme: (request) => ipcRenderer.invoke(CANVAS_API.setTheme, request),
       refresh: (request) => ipcRenderer.invoke(CANVAS_API.refresh, request),
       flush: (request) => ipcRenderer.invoke(CANVAS_API.flush, request),
       detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),

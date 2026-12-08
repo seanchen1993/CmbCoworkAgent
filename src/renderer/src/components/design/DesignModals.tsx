@@ -355,9 +355,9 @@ function ExportDesignForm({
         zIndex: 1000,
         padding: 20
       }}
-      onClick={onClose}
+      onClick={exportingPackage ? undefined : onClose}
     >
-      <div
+      <div role="dialog" aria-modal="true" aria-label="导出设计"
         style={{
           background: "var(--background-elevated)",
           borderRadius: 8,
@@ -383,20 +383,8 @@ function ExportDesignForm({
             type="button"
             aria-label="关闭导出窗口"
             onClick={onClose}
-            style={{
-              display: "flex",
-              width: 28,
-              height: 28,
-              alignItems: "center",
-              justifyContent: "center",
-              background: "transparent",
-              border: "none",
-              borderRadius: 4,
-              fontSize: 22,
-              cursor: "pointer",
-              color: "var(--muted-foreground)",
-              lineHeight: 1
-            }}
+            className="design-chrome-control design-chrome-icon"
+            disabled={exportingPackage}
           >
             ×
           </button>
@@ -406,6 +394,7 @@ function ExportDesignForm({
           <label style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 650, color: "var(--foreground)" }}>文件名称</span>
             <input
+              className="design-chrome-field"
               autoFocus
               value={exportName}
               onChange={(event) => setExportName(event.target.value)}
@@ -420,11 +409,10 @@ function ExportDesignForm({
                 boxSizing: "border-box",
                 padding: "0 14px",
                 borderRadius: 6,
-                border: "1px solid var(--border-emphasis)",
+                border: "1px solid var(--design-ui-input-border, var(--border-emphasis))",
                 background: "var(--background-elevated)",
                 color: "var(--foreground)",
                 fontSize: 16,
-                outline: "none",
                 fontFamily: "inherit"
               }}
             />
@@ -433,6 +421,7 @@ function ExportDesignForm({
           <label style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <span style={{ fontSize: 13, fontWeight: 650, color: "var(--foreground)" }}>导出格式</span>
             <select
+              className="design-chrome-field"
               aria-label="导出格式"
               value={format}
               onChange={(event) => setFormat(event.target.value as ExportFormat)}
@@ -441,11 +430,10 @@ function ExportDesignForm({
                 boxSizing: "border-box",
                 padding: "0 14px",
                 borderRadius: 6,
-                border: "1px solid var(--border-emphasis)",
+                border: "1px solid var(--design-ui-input-border, var(--border-emphasis))",
                 background: "var(--background-elevated)",
                 color: "var(--foreground)",
                 fontSize: 16,
-                outline: "none",
                 fontFamily: "inherit",
                 cursor: "pointer"
               }}
@@ -479,18 +467,8 @@ function ExportDesignForm({
           <button
             type="button"
             onClick={onClose}
-            style={{
-              height: 48,
-              padding: "0 18px",
-              background: "var(--background-elevated)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
-              cursor: "pointer",
-              color: "var(--foreground)",
-              fontSize: 14,
-              fontWeight: 600,
-              fontFamily: "inherit"
-            }}
+            className="design-chrome-control"
+            disabled={exportingPackage}
           >
             取消
           </button>
@@ -498,18 +476,8 @@ function ExportDesignForm({
             type="button"
             onClick={() => onExport(format, trimmedName)}
             disabled={!trimmedName || exportingPackage}
-            style={{
-              flex: 1,
-              height: 48,
-              borderRadius: 6,
-              border: "none",
-              background: trimmedName && !exportingPackage ? "var(--foreground)" : "var(--muted)",
-              color: trimmedName && !exportingPackage ? "var(--background)" : "var(--muted-foreground)",
-              cursor: trimmedName && !exportingPackage ? "pointer" : "default",
-              fontFamily: "inherit",
-              fontSize: 15,
-              fontWeight: 700
-            }}
+            className="design-chrome-control design-chrome-primary flex-1"
+            aria-busy={exportingPackage}
           >
             {primaryLabel}
           </button>
@@ -569,7 +537,7 @@ function ImportPackageEntryForm({
         zIndex: 1000,
         padding: 20
       }}
-      onClick={onClose}
+      onClick={confirming ? undefined : onClose}
     >
       <div role="dialog" aria-modal="true" aria-label={title}
         style={{
@@ -598,13 +566,8 @@ function ImportPackageEntryForm({
             type="button"
             aria-label="关闭入口选择弹窗"
             onClick={onClose}
-            style={{
-              background: "transparent",
-              border: "none",
-              fontSize: 20,
-              cursor: "pointer",
-              color: "var(--muted-foreground)"
-            }}
+            className="design-chrome-control design-chrome-icon"
+            disabled={confirming}
           >
             ×
           </button>
@@ -634,17 +597,18 @@ function ImportPackageEntryForm({
             return (
               <label
                 key={page}
+                className="design-chrome-choice"
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: 10,
                   padding: "10px 12px",
                   borderRadius: 8,
-                  border: active ? "1px solid var(--status-info)" : "1px solid var(--border)",
-                  background: active ? "color-mix(in srgb, var(--status-info) 10%, var(--background-elevated))" : "var(--background-elevated)",
+                  border: active ? "1px solid var(--design-ui-active-border, var(--border-emphasis))" : "1px solid var(--border)",
+                  background: active ? "var(--design-ui-active, var(--accent))" : "var(--background-elevated)",
                   cursor: "pointer",
                   fontSize: 13,
-                  color: "var(--foreground)"
+                  color: active ? "var(--design-ui-active-text, var(--foreground))" : "var(--foreground)"
                 }}
               >
                 <input
@@ -679,25 +643,14 @@ function ImportPackageEntryForm({
           </div>
         )}
 
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {error && <p role="alert" className="text-sm design-chrome-error">{error}</p>}
         {confirming && progress && <p role="status" className="text-sm">{progress}</p>}
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 4 }}>
           <button
             type="button"
             onClick={onClose}
             disabled={confirming}
-            style={{
-              height: 42,
-              padding: "0 16px",
-              background: "var(--background-elevated)",
-              border: "1px solid var(--border)",
-              borderRadius: 6,
-              cursor: "pointer",
-              color: "var(--foreground)",
-              fontSize: 14,
-              fontWeight: 600,
-              fontFamily: "inherit"
-            }}
+            className="design-chrome-control"
           >
             取消
           </button>
@@ -705,18 +658,8 @@ function ImportPackageEntryForm({
             type="button"
             disabled={!selectedEntry || confirming}
             onClick={() => onConfirm({ target, entryPath: selectedEntry })}
-            style={{
-              flex: 1,
-              height: 42,
-              borderRadius: 6,
-              border: "none",
-              background: selectedEntry && !confirming ? "var(--foreground)" : "var(--muted)",
-              color: selectedEntry && !confirming ? "var(--background)" : "var(--muted-foreground)",
-              cursor: selectedEntry && !confirming ? "pointer" : "default",
-              fontSize: 14,
-              fontWeight: 700,
-              fontFamily: "inherit"
-            }}
+            className="design-chrome-control design-chrome-primary flex-1"
+            aria-busy={confirming}
           >
             {confirming ? "正在导入…" : insert ? "插入画板" : "确认导入"}
           </button>
@@ -823,12 +766,13 @@ function CanvasFigImportForm({
         </ul>
       )}
       <div className="flex justify-end gap-3">
-        <button type="button" disabled={busy} onClick={onCancel}>
+        <button type="button" className="design-chrome-control" disabled={busy} onClick={onCancel}>
           取消
         </button>
         <button
           type="button"
-          className="rounded bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50"
+          className="design-chrome-control design-chrome-primary"
+          aria-busy={busy}
           disabled={busy || !stage || !selected.length}
           onClick={() => stage && onCommit(stage, selected)}
         >

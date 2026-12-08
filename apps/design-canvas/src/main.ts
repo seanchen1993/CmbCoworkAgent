@@ -11,6 +11,8 @@ import enginePackage from "../node_modules/@open-pencil/core/package.json"
 import { CanvasToolbar } from "./components/CanvasToolbar"
 import { LayersPanel } from "./components/LayersPanel"
 import { PropertiesPanel } from "./components/PropertiesPanel"
+import { ThemedCanvasSurface } from "./components/ThemedCanvasSurface"
+import { subscribeCanvasTheme, type CanvasPresentationTheme } from "./theme"
 import { installHostFonts } from "./offline-fonts"
 import "./styles.css"
 
@@ -25,6 +27,14 @@ async function mount() {
   const params = new URL(location.href).searchParams
   const editorEpoch = params.get("epoch") ?? ""
   const managed = params.has("managed") && bridge
+  let theme: CanvasPresentationTheme | undefined
+  let updateEditorTheme: ((theme: CanvasPresentationTheme) => void) | undefined
+  const themeSubscription = managed && managed.onTheme
+    ? subscribeCanvasTheme(managed.onTheme, (update) => {
+        theme = update
+        updateEditorTheme?.(update)
+      })
+    : undefined
   const reportFailure = (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error)
     bridge?.ready({
@@ -39,11 +49,13 @@ async function mount() {
   }
 
   try {
-    const loadedFonts = await prepareCanvasEngine()
+    const [loadedFonts] = await Promise.all([prepareCanvasEngine(), themeSubscription?.ready])
     if (managed) installHostFonts(managed, editorEpoch)
     const adapter = createOpenPencilAdapter(
       managed ? (change) => managed.change({ ...change, editorEpoch }) : undefined
     )
+    updateEditorTheme = adapter.setPresentationTheme
+    if (theme) updateEditorTheme(theme)
     const contextLost = (event: Event) => {
       event.preventDefault()
       managed && managed.change({ type: "context-lost", editorEpoch })
@@ -73,27 +85,18 @@ async function mount() {
       defineComponent({
         setup() {
           provideEditor(adapter.editor)
-          const surface = () =>
-            h(
-              CanvasRoot,
-              {
-                onReady: () =>
-                  bridge?.ready({
-                    editorEpoch,
-                    engineVersion: enginePackage.version,
-                    canvasKitLoaded: true,
-                    loadedFonts
-                  }),
-                onFailed: (error: unknown) => {
-                  dispose()
-                  reportFailure(error)
-                }
-              },
-              {
-                default: () =>
-                  h(CanvasSurface, { class: "design-canvas", "aria-label": "设计画布" })
-              }
-            )
+          const onReady = () => bridge?.ready({
+            editorEpoch, engineVersion: enginePackage.version, canvasKitLoaded: true, loadedFonts
+          })
+          const onFailed = (error: unknown) => {
+            dispose()
+            reportFailure(error)
+          }
+          const surface = () => themeSubscription
+            ? h(ThemedCanvasSurface, { adapter, onReady, onFailed })
+            : h(CanvasRoot, { onReady, onFailed }, {
+                default: () => h(CanvasSurface, { class: "design-canvas", "aria-label": "设计画布" })
+              })
           return () =>
             managed
               ? h("div", { class: "editor-shell" }, [
@@ -112,6 +115,7 @@ async function mount() {
       disposed = true
       stopCommands?.()
       stopCancel?.()
+      themeSubscription?.dispose()
       window.removeEventListener("pagehide", dispose)
       window.removeEventListener("webglcontextlost", contextLost, true)
       window.removeEventListener("keydown", keys, true)
@@ -148,6 +152,7 @@ async function mount() {
     window.addEventListener("keydown", keys, true)
     app.mount("#app")
   } catch (error) {
+    themeSubscription?.dispose()
     reportFailure(error)
   }
 }

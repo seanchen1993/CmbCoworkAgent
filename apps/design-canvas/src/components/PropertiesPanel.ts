@@ -45,9 +45,9 @@ export const PropertiesPanel = defineComponent({
       const id = [...editor.state.selectedIds][0]
       const node = id ? editor.graph.getNode(id) : undefined
       if (!node)
-        return h("aside", { class: "editor-sidebar editor-properties" }, [
+        return h("aside", { class: "editor-sidebar editor-properties", "aria-label": "图层属性" }, [
           h("h2", "属性"),
-          h("p", "选择画布中的图层")
+          h("p", { class: "editor-empty" }, "选择画布中的图层")
         ])
       const disabled = node.locked || ui.saving
       const update = (properties: CanvasProperties) =>

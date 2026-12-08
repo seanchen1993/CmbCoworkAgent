@@ -130,7 +130,7 @@ export const LayersPanel = defineComponent({
               "ul",
               page.childIds.map((id) => layer(id, 0))
             )
-          : h("p", "绘制一个图层开始设计")
+          : h("p", { class: "editor-empty" }, "绘制一个图层开始设计")
       ])
     }
   }

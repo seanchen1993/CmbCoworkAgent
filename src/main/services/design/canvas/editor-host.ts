@@ -16,6 +16,11 @@ import {
 } from "../../../../shared/design-canvas-poc"
 import { CanvasFontCatalog } from "./font-catalog"
 import { installCanvasEditorProtocol, type CanvasEditorProtocol } from "./editor-protocol"
+import {
+  canvasThemeProperties,
+  type CanvasEditorThemeUpdate,
+  type CanvasThemeUpdate
+} from "../../../../shared/design-canvas-theme"
 
 interface CommandOptions {
   signal?: AbortSignal
@@ -33,10 +38,14 @@ interface ActiveEditor {
   closing: boolean
   closed?: () => void
   rejectReady: (error: Error) => void
+  theme?: CanvasEditorThemeUpdate
+  themeSubscribed: boolean
 }
 
 interface EditorAttachmentOptions {
   bounds: CanvasBounds
+  theme?: CanvasThemeUpdate
+  blankDocument?: boolean
   onChange: (change: CanvasEditorChange) => void
   onClosed: () => void
 }
@@ -69,6 +78,22 @@ export class DesignCanvasEditorHost {
     this.active?.view.setVisible(visible)
   }
 
+  setTheme(update: CanvasThemeUpdate): void {
+    const active = this.active
+    if (!active?.theme || active.closing || active.view.webContents.isDestroyed() ||
+      update.sequence <= active.theme.sequence) return
+    active.theme = { ...active.theme, ...update }
+    active.view.setBackgroundColor(canvasThemeProperties(update.theme)["--design-ui-pasteboard"])
+    if (active.themeSubscribed) this.sendTheme(active)
+  }
+
+  private sendTheme(active: ActiveEditor): void {
+    const contents = active.view.webContents
+    if (this.active !== active || active.closing || contents.isDestroyed()) return
+    const frame = contents.mainFrame
+    if (frame && !frame.detached) frame.send(DESIGN_CANVAS_CHANNELS.themeUpdate, active.theme)
+  }
+
   async attach(
     parent: BrowserWindow,
     options?: EditorAttachmentOptions
@@ -99,6 +124,8 @@ export class DesignCanvasEditorHost {
       receipts: new Map(),
       tail: Promise.resolve(),
       closing: false,
+      themeSubscribed: false,
+      theme: options?.theme && { ...options.theme, editorEpoch: epoch, blankDocument: options.blankDocument === true },
       closed: options?.onClosed,
       rejectReady: ready.reject
     }
@@ -107,6 +134,14 @@ export class DesignCanvasEditorHost {
     const listen = <T>(channel: string, handler: (event: IpcMainEvent, value: T) => void) => {
       ipcMain.on(channel, handler)
       active.removeListeners.push(() => ipcMain.removeListener(channel, handler))
+    }
+    if (active.theme) {
+      view.setBackgroundColor(canvasThemeProperties(active.theme.theme)["--design-ui-pasteboard"])
+      listen<string>(DESIGN_CANVAS_CHANNELS.themeRequest, (event, epoch) => {
+        if (!this.accept(active, event, epoch) || active.closing) return
+        active.themeSubscribed = true
+        this.sendTheme(active)
+      })
     }
     listen<CanvasEditorReadyPayload>(DESIGN_CANVAS_CHANNELS.ready, (event, payload) => {
       if (!this.accept(active, event, payload?.editorEpoch)) return
@@ -198,7 +233,7 @@ export class DesignCanvasEditorHost {
       })
       const [, payload] = await Promise.all([
         contents.loadURL(
-          `${DESIGN_CANVAS_ORIGIN}/index.html?epoch=${epoch}${options ? "&managed=1" : ""}`
+          `${DESIGN_CANVAS_ORIGIN}/index.html?epoch=${epoch}${options ? "&managed=1" : ""}${active.theme ? "&theme=1" : ""}`
         ),
         ready.promise
       ])
