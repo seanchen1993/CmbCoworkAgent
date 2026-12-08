@@ -2,7 +2,7 @@ import { assertWholeMoveWithThreadLibraries } from "../thread-storage/routes"
 import { activeMainProof } from "../storage-management/main-database-proof"
 import { renameWithSharingRetry } from "./staged-file-rename"
 import { restoreCopyLayout } from "./restore-copy-layout"
-import { publishedCleanupSignature, withdrawPublishedStorage } from "./withdraw-published-data"
+import { withdrawPublishedStorage } from "./withdraw-published-data"
 import { createHash, randomUUID } from "node:crypto"
 import { readFileSync, watch } from "node:fs"
 import { link, lstat, readFile, readdir, rename, rm, rmdir, statfs, unlink } from "node:fs/promises"
@@ -77,7 +77,6 @@ interface Journal {
   stageId: string
   payloadId?: string
   publishedHash?: string
-  publishedCleanupHash?: string
   retainedCancelledTarget?: string
   replayHash?: string
   gitCaptureWarning?: string
@@ -163,7 +162,7 @@ export function getStorageMigrationStatus(): StorageMigrationStatus {
     warning: [
       j.gitCaptureWarning,
       j.preservedHooksWarning,
-      j.retainedCancelledTarget && "撤回后保留了无法核验的目标文件：" + j.retainedCancelledTarget
+      j.retainedCancelledTarget && "迁移已撤回，目标副本保留在以下位置，核对后可手动处理：" + j.retainedCancelledTarget
     ].filter(Boolean).join("\n") || undefined,
     remainingFiles: j.remainingFiles
   }
@@ -256,8 +255,7 @@ function scanWithProgress(
   label: string,
   progress?: MigrationProgress,
   signal?: AbortSignal,
-  include?: (name: string) => boolean,
-  directoryIds?: Map<string, string>
+  include?: (name: string) => boolean
 ) {
   return scanStorageTree(
     root,
@@ -267,8 +265,7 @@ function scanWithProgress(
       ((count, total) => {
         if (total === undefined) progress(`正在列出${label}，已发现 ${count} 个文件`)
         else progress(`正在核对${label}（${count}/${total}）`, total ? count / total : undefined)
-      }),
-    directoryIds
+      })
   )
 }
 
@@ -468,17 +465,13 @@ async function copyAndValidate(
     publishedGitBucketName(mappedName(name), gitBucketMoves)
   )
   await restoreReadOnlyFiles(payloadPath(j), targetReadOnly, signal)
-  const directoryIds = new Map<string, string>()
-  const targetTree = await scanWithProgress(
-    payloadPath(j), "转换后的目标文件", progress, signal, undefined, directoryIds
-  )
+  const targetTree = await scanWithProgress(payloadPath(j), "转换后的目标文件", progress, signal)
   assertReadOnlyFiles(targetReadOnly, readOnlyNames(targetTree))
   const legacyRequirements = current.directories.find(name =>
     name.replace(/\\/g, "/").toLowerCase() === "designworkbench/requirements"
   )
   j.legacyRequirementsPromoted = !!legacyRequirements && mappedName(legacyRequirements) === "requirements"
   j.publishedHash = nonEventContentSignature(targetTree)
-  j.publishedCleanupHash = publishedCleanupSignature(targetTree, directoryIds)
   const destHashes = new Map(targetTree.files.map((file) => [file.name, file.hash]))
   const evidence = current.files
     .filter((file) => safeToRelease(file.name, file.hash))
@@ -535,27 +528,6 @@ function watchPublicationTree(root: string, side: "source" | "target", signal: A
   }
 }
 
-async function assertSourceMatchesReceipt(
-  j: Journal,
-  frozen: Awaited<ReturnType<typeof readReceiptData>>,
-  inspection: WindowsStorageInspection,
-  progress?: MigrationProgress
-): Promise<void> {
-  await assertSource(j)
-  // Byte hashes alone do not cover NTFS streams or ReadOnly attributes.
-  progress?.("正在复查源文件属性和数据流")
-  const sourceReadOnly = await inspection.assertTree(j.source)
-  if (frozen.targetReadOnly === undefined && sourceReadOnly.length)
-    throw new Error("旧版迁移未记录只读属性，请撤回此次迁移后重试")
-  assertReadOnlyFiles(readOnlyNames(frozen.tree), sourceReadOnly)
-  if (
-    JSON.stringify(frozen.tree) !==
-    JSON.stringify(await scanWithProgress(j.source, "提交前的源文件", progress))
-  ) {
-    throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
-  }
-}
-
 async function finishCommit(
   j: Journal,
   recovering: boolean,
@@ -579,7 +551,22 @@ async function finishCommit(
   const sourceWatch = !relative(getActiveRootForMigration(), j.source)
     ? watchPublicationTree(j.source, "source", watchSignal)
     : undefined
-  if (sourceWatch) await assertSourceMatchesReceipt(j, frozen, inspection, progress)
+  if (sourceWatch) {
+    await assertSource(j)
+    // Old receipts and ordinary stream hashes cannot prove the source has no NTFS ADS.
+    // This also covers a stream added during validation or before a commit-stage restart.
+    progress?.("正在复查源文件属性和数据流")
+    const sourceReadOnly = await inspection.assertTree(j.source)
+    if (frozen.targetReadOnly === undefined && sourceReadOnly.length)
+      throw new Error("旧版迁移未记录只读属性，请撤回此次迁移后重试")
+    assertReadOnlyFiles(readOnlyNames(frozen.tree), sourceReadOnly)
+    if (
+      JSON.stringify(frozen.tree) !==
+      JSON.stringify(await scanWithProgress(j.source, "提交前的源文件", progress))
+    ) {
+      throw new Error("发布前源数据或目标内容发生变化；未切换活动数据集")
+    }
+  }
   let verifiedGitRevision = targetWatch.gitRevision
   // A recovered live route can still write Git history. Its scan waits for admission to close.
   const publishedTree = await scanWithProgress(
@@ -738,8 +725,13 @@ export async function cancelStorageMigration(): Promise<StorageMigrationStatus> 
       throw new Error("已进入发布阶段，请恢复完成此次迁移")
     }
     await assertSource(j)
-    j.phase = "cancelling"
-    await save(j)
+    if (j.phase !== "cancelling") {
+      // The commit proof is obsolete once withdrawal is durable. Older cancelling
+      // journals that still have it may have moved a published tree back into staging.
+      delete j.publishedHash
+      j.phase = "cancelling"
+      await save(j)
+    }
     await finishCancellation(j)
     return getStorageMigrationStatus()
   })
@@ -764,18 +756,7 @@ async function finishCancellation(j: Journal): Promise<void> {
   await finishStorageGitBarrier(j.source)
   if (await exists(stagePath(j))) {
     await assertStage(j)
-    const retained = await withdrawPublishedStorage(
-      j,
-      payloadPath(j),
-      async (signal, inspection) => {
-        const frozen = await readReceiptData(j)
-        if (!frozen.targetReadOnly) throw new Error("迁移清单缺少文件属性凭据")
-        const source = watchPublicationTree(j.source, "source", signal)
-        await assertSourceMatchesReceipt(j, frozen, inspection)
-        source.assertUnchanged()
-        return source.assertUnchanged
-      }
-    )
+    const retained = await withdrawPublishedStorage(j, payloadPath(j))
     if (retained) {
       j.retainedCancelledTarget = retained
       await save(j)

@@ -13,6 +13,7 @@ import {
   link,
   mkdtemp,
   mkdir,
+  open,
   readFile,
   readdir,
   rename,
@@ -752,7 +753,9 @@ describe("offline storage migration", () => {
     expect(await filesystem.exists(join(state.control, manifest))).toBe(false)
     expect(await filesystem.exists(abandoned)).toBe(false)
     expect(await readFile(unrelated, "utf8")).toBe("user file")
-    expect(await readdir(parent)).toEqual([])
+    const [retained] = await readdir(parent)
+    expect(getStorageMigrationStatus().warning).toContain(join(parent, retained))
+    expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe("user content")
     await prepareStorageMigration(parent)
     expect(getStorageMigrationStatus().phase).toBe("prepared")
   }, 60000)
@@ -832,31 +835,51 @@ describe("offline storage migration", () => {
     expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe("user content")
   }, 60_000)
 
-  it("preserves the copy if the source changes after the withdrawal scan", async () => {
-    await prepareStorageMigration(parent)
-    await expect(
-      runPendingStorageMigration(undefined, (message) => {
-        if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
-      })
-    ).rejects.toThrow("pause after publication")
-    const original = filesystem.scanStorageTree
-    const scan = vi.spyOn(filesystem, "scanStorageTree").mockImplementation(async (...args) => {
-      const tree = await original(...args)
-      if (args[0] === state.source) await writeFile(join(state.source, "private-note.txt"), "")
-      return tree
-    })
+  it("preserves writes through an open file handle after withdrawing the published tree", async () => {
+    const { target } = await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+    })).rejects.toThrow("pause after publication")
+    const file = await open(join(target!, "private-note.txt"), "a")
     try {
       const status = await cancelStorageMigration()
       expect(status.phase).toBe("cancelled")
-      expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("")
       const [retained] = await readdir(parent)
       expect(status.warning).toContain(join(parent, retained))
+      await file.writeFile(" and late edit")
       expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe(
-        "user content"
+        "user content and late edit"
       )
     } finally {
-      scan.mockRestore()
+      await file.close()
     }
+  }, 60_000)
+
+  it("clears the validated private payload if cancellation starts before publication", async () => {
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在提交已校验")) throw new Error("pause before publication")
+    })).rejects.toThrow("pause before publication")
+    expect((await cancelStorageMigration()).phase).toBe("cancelled")
+    expect(await readdir(parent)).toEqual([])
+  }, 60_000)
+
+  it("retains a published tree moved back into staging by an older cancellation", async () => {
+    const { target } = await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+    })).rejects.toThrow("pause after publication")
+    const path = join(state.control, "migration.json")
+    const journal = JSON.parse(await readFile(path, "utf8"))
+    journal.phase = "cancelling"
+    await writeFile(path, JSON.stringify(journal))
+    const stage = join(parent, ".cmb-migration-" + journal.id)
+    await rename(target!, join(stage, "payload"))
+    const status = await cancelStorageMigration()
+    expect(status.phase).toBe("cancelled")
+    const [retained] = await readdir(parent)
+    expect(status.warning).toContain(join(parent, retained))
+    expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe("user content")
   }, 60_000)
 
   it("retains a replacement empty directory at the published target", async () => {
