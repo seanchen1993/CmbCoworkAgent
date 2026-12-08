@@ -855,7 +855,33 @@ async function runStatusPorcelainForPathspecs(
     }
   }
 
-  return uniqueChangedEntries(outputs.flatMap(parsePorcelainPathEntries))
+  const entries = uniqueChangedEntries(outputs.flatMap(parsePorcelainPathEntries))
+  if (outputs.length < 2) return entries
+
+  // A pathspec boundary can split one staged rename into a deletion and an
+  // addition. Recover selected pairs before planning writes to either name.
+  const deletions = new Map<string, GitPanelChangedFile>()
+  const additions = new Map<string, GitPanelChangedFile>()
+  for (const entry of entries) {
+    if (entry.xy[0] === "D") deletions.set(entry.path, entry)
+    if (entry.xy[0] === "A") additions.set(entry.path, entry)
+  }
+  if (!deletions.size || !additions.size) return entries
+  const trackedStatus = await runGit(
+    worktreePath, ["status", "--porcelain", "--untracked-files=no", "-z", "--", "."],
+    { silent: true, timeoutMs: 15_000 }
+  )
+  const selected = new Set(entries)
+  for (const rename of parsePorcelainPathEntries(trackedStatus)) {
+    if (rename.xy[0] !== "R" || !rename.previousPath) continue
+    const source = deletions.get(rename.previousPath)
+    const destination = additions.get(rename.path)
+    if (!source || !destination) continue
+    selected.delete(source)
+    selected.delete(destination)
+    selected.add(rename)
+  }
+  return [...selected]
 }
 
 function changedEntryMatchesPathspec(entry: GitPanelChangedFile, pathspec: string): boolean {

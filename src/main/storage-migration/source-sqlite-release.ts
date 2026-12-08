@@ -11,6 +11,12 @@ export function sqliteFamilyName(name: string): string | null {
   return stem && join(dirname(name), stem + ".sqlite")
 }
 
+export function sqliteFamilyReleasePaths(root: string, transaction: string, family: string) {
+  const key = createHash("sha256").update(family).digest("hex").slice(0, 24)
+  const pending = join(root, dirname(family), ".cmb-sqlite-release-" + transaction + "-" + key)
+  return { pending, ready: pending + ".ready" }
+}
+
 interface CleanupResult {
   removed: number
   kept: number
@@ -31,7 +37,7 @@ async function directoryMembers(directory: string): Promise<string[] | undefined
 async function returnStaged(
   directory: string,
   source: string,
-  expected: Set<string>,
+  expected: Map<string, FileEntry>,
   inspection: WindowsStorageInspection
 ): Promise<void> {
   const heldNames = (await directoryMembers(directory)) ?? []
@@ -41,8 +47,9 @@ async function returnStaged(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
       return undefined
     })
+    const held = await lstat(join(directory, name), { bigint: true })
+    if (!held.isFile() || [held.dev, held.ino].join(":") !== expected.get(name)?.id) return
     if (original) {
-      const held = await lstat(join(directory, name), { bigint: true })
       if (original.dev !== held.dev || original.ino !== held.ino) return
     }
   }
@@ -77,15 +84,19 @@ export async function releaseSourceSqliteFamily(
   family: string,
   files: FileEntry[],
   targetProven: boolean,
-  inspection: WindowsStorageInspection
+  inspection: WindowsStorageInspection,
+  exactCopy?: {
+    publishedRemoval?: boolean
+    assertSource(): Promise<void>
+    assertPublished(): Promise<void>
+    unlinkVerified(path: string, file: FileEntry): Promise<void>
+  }
 ): Promise<CleanupResult> {
   const source = join(root, dirname(family))
   const base = basename(family)
   const expected = new Map(files.map((file) => [basename(file.name), file]))
   const allowed = new Set(expected.keys())
-  const key = createHash("sha256").update(family).digest("hex").slice(0, 24)
-  const pending = join(source, ".cmb-sqlite-release-" + transaction + "-" + key)
-  const ready = pending + ".ready"
+  const { pending, ready } = sqliteFamilyReleasePaths(root, transaction, family)
   const result: CleanupResult = { removed: 0, kept: 0, retryable: 0 }
 
   // Probe the finite recovery family: a directory scan per shard would be quadratic
@@ -105,34 +116,40 @@ export async function releaseSourceSqliteFamily(
     )
     return names.filter((name): name is string => name !== undefined)
   }
+  await exactCopy?.assertSource()
   const initial = await visible()
   let staged = await directoryMembers(pending)
   let committed = await directoryMembers(ready)
   if (!initial.length && !staged && !committed) return result
   if (staged && committed) throw new Error("发现冲突的数据库清理凭据，已保全两个副本")
   const preserve = async (): Promise<CleanupResult> => {
-    if (staged) await returnStaged(pending, source, allowed, inspection)
+    await exactCopy?.assertSource()
+    if (staged) await returnStaged(pending, source, expected, inspection)
     // After the all-member commit, an interrupted purge may leave only sidecars.
     // Keep such a subset in its own directory, away from any newly created DB.
-    if (committed?.length === expected.size && !(await visible()).length)
-      await returnStaged(ready, source, allowed, inspection)
+    if (committed?.length === expected.size &&
+        (await directoryMembers(ready))?.length === expected.size && !(await visible()).length)
+      await returnStaged(ready, source, expected, inspection)
     result.kept = [...new Set([...initial, ...(staged ?? []), ...(committed ?? [])])].filter(
       (name) => allowed.has(name)
     ).length
+    if (exactCopy && !result.kept) result.retryable = 1
     return result
   }
 
   const verify = async (directory: string, name: string): Promise<FileEntry | undefined> => {
     const file = expected.get(name)
-    if (!file || file.readOnly) return undefined
+    if (!file || (!exactCopy && file.readOnly)) return undefined
     if (await inspection.mustPreserve(join(directory, name))) return undefined
-    const data = await hashStableFile(root, relative(root, join(directory, name)))
+    const data = await hashStableFile(
+      root, relative(root, join(directory, name)), undefined, Boolean(exactCopy)
+    )
     // Returning a previously staged inode changes ctime. Its contents, last write
     // and persistent file identity are still exactly the migration snapshot.
-    return !data.readOnly &&
+    return (exactCopy?.publishedRemoval || data.readOnly === file.readOnly) &&
       data.id === file.id &&
       data.hash === file.hash &&
-      data.modified === file.modified
+      (exactCopy?.publishedRemoval || data.modified === file.modified)
       ? data
       : undefined
   }
@@ -140,7 +157,7 @@ export async function releaseSourceSqliteFamily(
   if (
     !targetProven ||
     initial.some((name) => !expected.has(name)) ||
-    files.some((file) => file.name.endsWith("-journal"))
+    (!exactCopy && files.some((file) => file.name.endsWith("-journal")))
   )
     return preserve()
   try {
@@ -164,7 +181,11 @@ export async function releaseSourceSqliteFamily(
       const order = [...originals].sort(
         (a, b) => Number(/-(?:wal|shm|journal)$/.test(a)) - Number(/-(?:wal|shm|journal)$/.test(b))
       )
-      for (const name of order) await rename(join(source, name), join(pending, name))
+      for (const name of order) {
+        await exactCopy?.assertSource()
+        await directoryIdentity(pending)
+        await rename(join(source, name), join(pending, name))
+      }
       const members = await directoryMembers(pending)
       if (members?.length !== expected.size || (await visible()).length) return preserve()
       for (const name of members) {
@@ -173,6 +194,8 @@ export async function releaseSourceSqliteFamily(
         verified.set(name, file)
       }
       if ((await visible()).length) return preserve()
+      await exactCopy?.assertSource()
+      await exactCopy?.assertPublished()
       await rename(pending, ready)
       committed = members
       staged = undefined
@@ -200,12 +223,20 @@ export async function releaseSourceSqliteFamily(
     if ((await visible()).length) return preserve()
     for (const [name, file] of verified) {
       if (!(await isUnchanged(name, file))) throw new Error("暂存数据库已改变，已保留剩余文件")
-      await unlink(join(ready, name))
+      if (exactCopy) {
+        await directoryIdentity(ready)
+        await exactCopy.unlinkVerified(join(ready, name), file)
+      } else await unlink(join(ready, name))
       result.removed++
     }
     if (!(await inspection.mustPreserve(ready))) await rmdir(ready)
   } catch {
-    if (staged) await returnStaged(pending, source, allowed, inspection)
+    await exactCopy?.assertSource()
+    if (exactCopy && !result.removed) {
+      await preserve()
+    } else if (staged) {
+      await returnStaged(pending, source, expected, inspection)
+    }
     result.kept = files.length - result.removed
     result.retryable = result.kept
   }

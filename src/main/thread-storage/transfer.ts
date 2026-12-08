@@ -23,8 +23,14 @@ import {
   reserveSpace,
   restoreReadOnlyFiles,
   writeJsonAtomic,
+  type FileEntry,
   type TreeManifest
 } from "../storage-migration/filesystem"
+import {
+  releaseSourceSqliteFamily,
+  sqliteFamilyName,
+  sqliteFamilyReleasePaths
+} from "../storage-migration/source-sqlite-release"
 import { WindowsStorageInspection } from "../storage-migration/windows-stream-inspection"
 import { withWindowsSharingRetry } from "../storage-migration/staged-file-rename"
 import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
@@ -329,6 +335,24 @@ export async function listAbandonedThreadTransfers(primary: string) {
   }))
 }
 
+async function assertNoStagedSourceFamilies(primary: string, j: Journal, group: Group) {
+  const families = new Set<string>()
+  for (const unit of group.units) {
+    const family = dirname(unit) === "threads" && sqliteFamilyName(unit)
+    if (family) families.add(family)
+  }
+  if (!families.size) return
+  const sourceId = j.owners.find((owner) => owner.source === group.source)!.rootId
+  await assertRoot(primary, group.source, sourceId)
+  for (const family of families) {
+    const { pending, ready } = sqliteFamilyReleasePaths(group.source, j.transaction, family)
+    for (const directory of [pending, ready]) {
+      if (await exists(directory)) throw new Error("旧文件保留在暂存目录，请先恢复或归档：" + directory)
+    }
+  }
+  await assertRoot(primary, group.source, sourceId)
+}
+
 export function keepTransferredSourceCopies(primary: string, id: string) {
   return exclusive(primary, async () => {
     if (!uuid.test(id) || hasPendingThreadTransfer(primary)) throw new Error("清理凭据当前不可处理")
@@ -337,6 +361,7 @@ export function keepTransferredSourceCopies(primary: string, id: string) {
     const receipt = await readJournal(primary, file)
     if (receipt.transaction !== id || receipt.phase !== "committed")
       throw new Error("仅可保留已提交的旧副本")
+    for (const group of receipt.groups!) await assertNoStagedSourceFamilies(primary, receipt, group)
     // Explicitly relinquish reclamation authority. All source/target files stay as they are.
     await unlink(join(primary, file))
   })
@@ -733,8 +758,43 @@ async function releaseGroup(
     await verifyRoot()
     return false
   }
+  async function unlinkVerified(path: string, actual: FileEntry, check: () => Promise<void>) {
+    await withWindowsSharingRetry(async () => {
+      await check()
+      const handle = await open(path, "r")
+      try {
+        const stat = await handle.stat({ bigint: true })
+        if (
+          [stat.dev, stat.ino].join(":") !== actual.id ||
+          String(stat.ctimeNs) !== actual.changed ||
+          (await identity(path)) !== actual.id
+        )
+          throw new Error("待清理文件的身份或内容已改变")
+        const readOnly = process.platform === "win32" && !(stat.mode & 0o200n)
+        if (readOnly && stat.nlink !== 1n) throw new Error("待清理的只读文件含多个硬链接")
+        if (readOnly) await handle.chmod(0o600)
+        try {
+          await unlink(path)
+        } catch (error) {
+          if (readOnly) await handle.chmod(0o444)
+          throw error
+        }
+      } finally {
+        await handle.close()
+      }
+    })
+  }
+
   await verifyRoot()
+  const families = new Map<string, FileEntry[]>()
   for (const file of group.snapshot.tree.files) {
+    const family = dirname(file.name) === "threads" && sqliteFamilyName(file.name)
+    if (family) {
+      const members = families.get(family)
+      if (members) members.push(file)
+      else families.set(family, [file])
+      continue
+    }
     const path = join(root, file.name)
     if (!(await present(path))) continue
     await assertLocation(file.name)
@@ -758,30 +818,66 @@ async function releaseGroup(
       if (target.hash !== file.hash || target.id !== j.publication?.[file.name]) continue
       if (await inspector.mustPreserve(path)) continue
     }
-    await withWindowsSharingRetry(async () => {
-      await assertLocation(file.name)
-      const handle = await open(path, "r")
-      try {
-        const stat = await handle.stat({ bigint: true })
-        if (
-          [stat.dev, stat.ino].join(":") !== actual.id ||
-          String(stat.ctimeNs) !== actual.changed ||
-          (await identity(path)) !== actual.id
-        )
-          return
-        const readOnly = process.platform === "win32" && !(stat.mode & 0o200n)
-        if (readOnly && stat.nlink !== 1n) return
-        if (readOnly) await handle.chmod(0o600)
-        try {
-          await unlink(path)
-        } catch (error) {
-          if (readOnly) await handle.chmod(0o444)
-          throw error
-        }
-      } finally {
-        await handle.close()
+    await unlinkVerified(path, actual, () => assertLocation(file.name))
+  }
+  for (const [family, files] of families) {
+    // Even if the original names disappeared, an interrupted release may still own
+    // a pending or ready family in this directory.
+    const parent = join(root, dirname(family))
+    if (!(await present(parent))) continue
+    const parentId = await directoryIdentity(parent)
+    const assertSource = async () => {
+      await assertLocation(family)
+      if ((await directoryIdentity(parent)) !== parentId) {
+        throw new Error("待清理的会话数据库目录已改变")
       }
-    })
+    }
+    const published = new Map<string, FileEntry>()
+    for (const file of source ? files : []) {
+      await assertRoot(primary, j.target, j.targetId)
+      if (!(await exists(join(j.target, file.name)))) break
+      const copy = await hashStableFile(j.target, file.name, undefined, true)
+      if (copy.id !== j.publication?.[file.name] || copy.hash !== file.hash) break
+      published.set(file.name, copy)
+    }
+    const assertPublished = async () => {
+      await assertRoot(primary, j.target, j.targetId)
+      if (!source && j.owners.some((owner) => same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
+        throw new Error("目标会话库已重新启用，请保留现有数据")
+      }
+      for (const [name, copy] of published) {
+        const path = join(j.target, name)
+        const st = await lstat(path, { bigint: true })
+        if (
+          st.nlink !== 1n ||
+          String(st.ctimeNs) !== copy.changed ||
+          (await identity(path)) !== copy.id
+        ) {
+          throw new Error("目标会话数据库在清理期间已改变")
+        }
+      }
+    }
+    const result = await releaseSourceSqliteFamily(
+      root,
+      j.transaction,
+      family,
+      source ? files : files.map((file) => ({ ...file, id: j.publication![file.name] })),
+      !source || published.size === files.length,
+      inspector,
+      {
+        publishedRemoval: !source,
+        assertSource,
+        assertPublished,
+        unlinkVerified: (path, file) => unlinkVerified(path, file, async () => {
+          await assertSource()
+          await assertPublished()
+        })
+      }
+    )
+    await assertSource()
+    if (result.kept || result.retryable) {
+      throw new Error("已保留无法完整核验的会话数据库：" + join(root, family))
+    }
   }
   for (const dir of [...group.snapshot.tree.directories].reverse()) {
     const path = join(root, dir)
@@ -937,6 +1033,7 @@ async function releaseCommitted(primary: string, j: Journal) {
         if (await exists(join(group.source, unit)))
           throw new Error("会话已移动或删除，旧文件保留在 " + join(group.source, unit))
       }
+      await assertNoStagedSourceFamilies(primary, j, group)
       await assertRoot(primary, group.source, expected)
     }
     await assertRoot(primary, j.target, j.targetId)
@@ -970,7 +1067,45 @@ async function discardDestination(primary: string, j: Journal) {
   // publication identities and current assignments protect replacement sessions.
   if (j.owners.every((owner) => !same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
     for (const group of j.groups ?? []) {
+      const checkpoints: FileEntry[] = []
+      for (const file of group.snapshot.tree.files) {
+        if (
+          !j.publication?.[file.name] ||
+          dirname(file.name) !== "threads" ||
+          !sqliteFamilyName(file.name)
+        ) continue
+        const staged = join(payloadPath(j), file.name)
+        if (await exists(staged)) {
+          await checkStage(primary, j)
+          if (
+            !j.payloadId ||
+            (await directoryIdentity(payloadPath(j))) !== j.payloadId ||
+            (await identity(staged)) !== j.publication[file.name]
+          ) {
+            throw new Error("会话暂存文件身份已改变")
+          }
+          // A crash can leave both links from publication. Remove the known private link
+          // only when its exact published sibling exists; an unpublished file stays in staging.
+          const dest = join(j.target, file.name)
+          if (!(await exists(dest))) continue
+          if ((await identity(dest)) !== j.publication[file.name]) throw new Error("目标文件已改变")
+          await unlink(staged)
+        }
+        checkpoints.push(file)
+      }
+      if (checkpoints.length) {
+        const inspector = new WindowsStorageInspection()
+        try {
+          await releaseGroup(primary, j.target, {
+            ...group,
+            snapshot: { ...group.snapshot, tree: { files: checkpoints, directories: [], directoryTimes: {} } }
+          }, false, j, inspector)
+        } finally {
+          inspector.close()
+        }
+      }
       for (const unit of group.units) {
+        if (dirname(unit) === "threads" && sqliteFamilyName(unit)) continue
         const dest = join(j.target, unit)
         if (!(await exists(dest)) || (await identity(dest)) !== j.publication?.[unit]) continue
         const tree = group.snapshot.tree
@@ -1007,7 +1142,7 @@ async function cancel(primary: string, j: Journal) {
   await save(primary, j)
   if (j.stageId) {
     try {
-      await assertRoot(primary, j.target, j.targetId)
+      await discardDestination(primary, j)
     } catch {
       // Restore access to the source while keeping an exact receipt. The next
       // transfer to this same verified volume replays its private cleanup first.
@@ -1017,7 +1152,6 @@ async function cancel(primary: string, j: Journal) {
       )
       return
     }
-    await discardDestination(primary, j)
   }
   await unlink(join(primary, journalName))
 }

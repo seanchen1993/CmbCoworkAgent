@@ -268,6 +268,26 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(readFileSync(path.join(repo, ".git", "hook-order"), "utf8").trim().split(/\r?\n/)).toEqual(order)
   })
 
+  it.runIf(process.platform === "win32")("commits a manual selection with a long Git index directory", async () => {
+    const repo = mkdtempSync(path.join(container, "manual-deep-"))
+    const parent = mkdtempSync(path.join(container, "metadata-"))
+    const gitDir = path.join(parent, "g".repeat(Math.max(1, 247 - parent.length)))
+    git(repo, "-c", "core.longpaths=true", "init", "-q", "--separate-git-dir", gitDir)
+    git(repo, "-c", "core.longpaths=true", "config", "core.longpaths", "true")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    writeFileSync(path.join(repo, "selected.txt"), "selected")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    await invoke("listGitPanelRepositories")
+    const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment fix:long index #CMBDevClaw", filePaths: ["selected.txt"],
+      options: { worktreePath: repo, manualCommitSelection: true, panelRevision: preview.panelRevision }
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(git(repo, "show", "HEAD:selected.txt")).toBe("selected")
+  })
+
   it.each(["host Git", "legacy POSIX argv"])("publishes a long explicit selection as one manual commit with %s", async transport => {
     const repo = mkdtempSync(path.join(container, "manual-long-"))
     git(repo, "init", "-q")

@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process"
+import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
 import { existsSync, renameSync } from "node:fs"
 import {
@@ -16,6 +18,7 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { sqliteFamilyReleasePaths } from "../storage-migration/source-sqlite-release"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   cancelPendingThreadTransfer,
@@ -108,6 +111,16 @@ async function put(root: string, name: string, content: string) {
   await writeFile(join(root, name), content)
 }
 const get = (root: string, name: string) => readFile(join(root, name), "utf8")
+
+async function leaveLateWal(path: string) {
+  const writer = spawnSync(process.execPath, ["-e", `
+    const db = new (require("node:sqlite").DatabaseSync)(process.argv[1])
+    db.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO messages VALUES(2)")
+    process.kill(process.pid, "SIGKILL")
+  `, path], { windowsHide: true, timeout: 10_000 })
+  expect(writer.error).toBeUndefined()
+  expect((await lstat(path + "-wal")).size).toBeGreaterThan(0)
+}
 
 beforeEach(async () => {
   home = await realpath(await mkdtemp(join(tmpdir(), "cmb-thread-transfer-")))
@@ -255,7 +268,7 @@ describe("selective thread transfer", () => {
         if (when === "start") disconnect()
         if (when === "missing")
           io.onExists = (path) => {
-            if (path === join(oldLibrary, db)) disconnect()
+            if (path === join(oldLibrary, "threads")) disconnect()
           }
         if (when === "finish")
           io.onRoot = (path) => {
@@ -283,6 +296,92 @@ describe("selective thread transfer", () => {
       expect(await listAbandonedThreadTransfers(source)).toEqual([])
       expect(existsSync(join(oldLibrary, db))).toBe(false)
       expect(await get(target, db)).toBe("history")
+    },
+    60_000
+  )
+
+  it("preserves all source members if a published backup is replaced before cleanup", async () => {
+    await put(source, db, "main")
+    await put(source, db + ".bak", "backup")
+    await chmod(join(source, db + ".bak"), 0o444)
+    await prepareThreadTransfer(source, [owner], target)
+    await runPendingThreadTransfer(source, (message) => {
+      if (message.includes("释放")) renameSync(join(target, db + ".bak"), join(target, "original"))
+    })
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    await put(target, db + ".bak", "backup")
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+    expect(await get(source, db)).toBe("main")
+    expect(await get(source, db + ".bak")).toBe("backup")
+    await rm(join(target, db + ".bak"))
+    await rename(join(target, "original"), join(target, db + ".bak"))
+    await cleanAbandonedThreadTransfer(source, receipt.id)
+    expect(existsSync(join(source, db))).toBe(false)
+    expect(existsSync(join(source, db + ".bak"))).toBe(false)
+    expect(await get(target, db + ".bak")).toBe("backup")
+  }, 60_000)
+
+  it("keeps the old checkpoint readable when a late WAL appears before cleanup retry", async () => {
+    const oldLibrary = join(home, "oldLibrary")
+    registry.libraries.add(oldLibrary)
+    registry.mappings.set(owner.id, oldLibrary)
+    const path = join(oldLibrary, db)
+    await mkdir(dirname(path), { recursive: true })
+    const initial = new DatabaseSync(path)
+    try {
+      initial.exec("PRAGMA journal_mode=WAL; CREATE TABLE messages(id); INSERT INTO messages VALUES(1)")
+    } finally {
+      initial.close()
+    }
+    await prepareThreadTransfer(source, [owner], target)
+    const detached = join(home, "detached")
+    registry.set.mockImplementationOnce((_p, ids, dest) => {
+      for (const id of ids) registry.mappings.set(id, dest)
+      renameSync(oldLibrary, detached)
+    })
+    await runPendingThreadTransfer(source)
+    await rename(detached, oldLibrary)
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    await leaveLateWal(path)
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+    for (const [checkpoint, count] of [[path, 2], [join(target, db), 1]] as const) {
+      const reader = new DatabaseSync(checkpoint, { readOnly: true })
+      try {
+        expect(reader.prepare("SELECT count(*) AS count FROM messages").get()?.count).toBe(count)
+      } finally {
+        reader.close()
+      }
+    }
+    expect(await listAbandonedThreadTransfers(source)).toEqual([receipt])
+  }, 60_000)
+
+  it.each(["pending", "ready"] as const)(
+    "keeps the receipt for a %s SQLite release after the target owner is deleted",
+    async (phase) => {
+      const oldLibrary = join(home, "oldLibrary")
+      registry.libraries.add(oldLibrary)
+      registry.mappings.set(owner.id, oldLibrary)
+      await put(oldLibrary, db, "checkpoint")
+      await prepareThreadTransfer(source, [owner], target)
+      const detached = join(home, "detached")
+      registry.set.mockImplementationOnce((_p, ids, dest) => {
+        for (const id of ids) registry.mappings.set(id, dest)
+        renameSync(oldLibrary, detached)
+      })
+      await runPendingThreadTransfer(source)
+      const [receipt] = await listAbandonedThreadTransfers(source)
+      await rename(detached, oldLibrary)
+      const staged = sqliteFamilyReleasePaths(oldLibrary, receipt.id, db)[phase]
+      await mkdir(staged)
+      await rename(join(oldLibrary, db), join(staged, owner.id + ".sqlite"))
+      registry.mappings.delete(owner.id)
+      await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow("旧文件保留")
+      await expect(keepTransferredSourceCopies(source, receipt.id)).rejects.toThrow("旧文件保留")
+      expect(await listAbandonedThreadTransfers(source)).toEqual([receipt])
+      expect(await get(staged, owner.id + ".sqlite")).toBe("checkpoint")
+      await rename(staged, join(home, "archived"))
+      await cleanAbandonedThreadTransfer(source, receipt.id)
+      expect(await listAbandonedThreadTransfers(source)).toEqual([])
     },
     60_000
   )
@@ -341,6 +440,34 @@ describe("selective thread transfer", () => {
     await prepareThreadTransfer(source, [owner], target)
     await runPendingThreadTransfer(source)
     expect(await get(target, db)).toBe("change after cancel")
+  }, 60_000)
+
+  it("retains a cancelled destination checkpoint together with its later WAL", async () => {
+    await mkdir(dirname(join(source, db)), { recursive: true })
+    const initial = new DatabaseSync(join(source, db))
+    try {
+      initial.exec("PRAGMA journal_mode=WAL; CREATE TABLE messages(id); INSERT INTO messages VALUES(1)")
+    } finally {
+      initial.close()
+    }
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+    const detached = join(home, "detached")
+    await rename(target, detached)
+    await cancelPendingThreadTransfer(source)
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    await rename(detached, target)
+    const path = join(target, db)
+    await leaveLateWal(path)
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+    expect(await listAbandonedThreadTransfers(source)).toEqual([receipt])
+    const reopened = new DatabaseSync(path, { readOnly: true })
+    try {
+      expect(reopened.prepare("SELECT count(*) AS count FROM messages").get()?.count).toBe(2)
+    } finally {
+      reopened.close()
+    }
   }, 60_000)
 
   it("rejects simultaneous preparations, and honours cancellation before publishing", async () => {

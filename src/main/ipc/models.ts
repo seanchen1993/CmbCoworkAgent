@@ -9,6 +9,7 @@ import {
 import Store from "electron-store"
 import { userIdentityKey } from "../../shared/user-identity"
 import type { GitPanelCommitOptions, ManualCommitFiles, ManualCommitScope } from "../../shared/git-panel-repository"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
 import { prepareManualCommitHooks } from "./manual-commit-hooks"
 import {
   getGitPanelFileOperationPaths,
@@ -1978,7 +1979,7 @@ async function commitAuthorizedPanelSelection(
     if (manualSelection) {
       const root = await getGitRootForPath(worktreePath)
       if (!root) throw new Error("目标仓库已不可用")
-      temporary = await fs.mkdtemp(path.join(path.dirname(index), "manual-commit-"))
+      temporary = await createTemporaryDirectory(path.dirname(index), "manual-commit-")
       const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
       const config = await prepareManualCommitHooks(hooks, temporary)
       commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
