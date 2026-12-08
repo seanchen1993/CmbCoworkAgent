@@ -347,6 +347,7 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [bindingRevision, setBindingRevision] = useState(0)
   const [multiCommit, setMultiCommit] = useState<MultiRepositoryCommitDraft | null>(null)
+  const [commitRevision, setCommitRevision] = useState(0)
   const request = useRef(0)
 
   const reloadCatalog = useCallback(() => {
@@ -400,6 +401,7 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
         authorizedRepository={authorized}
         catalog={catalog}
         onOpenMultiCommit={setMultiCommit}
+        commitRevision={commitRevision}
         onReloadCatalog={reloadCatalog}
         onSelectRepository={select}
         initialRepositoryPath={authorized ? undefined : selected?.path}
@@ -407,7 +409,10 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
       {multiCommit && <GitMultiRepositoryCommitDialog
         threadId={threadId} workspacePath={props.workspacePath} catalog={catalog}
         bindingRevision={bindingRevision} initialDraft={multiCommit}
-        onClose={() => setMultiCommit(null)} onCommitted={reloadCatalog}
+        onClose={() => setMultiCommit(null)} onCommitted={() => {
+          setCommitRevision(revision => revision + 1)
+          reloadCatalog()
+        }}
       />}
     </div>
   )
@@ -422,12 +427,14 @@ function GitPanelWorkspaceView({
   catalog,
   onReloadCatalog,
   onOpenMultiCommit,
+  commitRevision,
   onSelectRepository,
   initialRepositoryPath
 }: GitPanelViewProps & {
   catalog: GitPanelRepository[]
   onReloadCatalog: () => void
   onOpenMultiCommit: (draft: MultiRepositoryCommitDraft) => void
+  commitRevision: number
   onSelectRepository: (repository: GitPanelRepository | null) => void
   initialRepositoryPath?: string
   authorizedRepository?: GitPanelRepository
@@ -689,7 +696,7 @@ function GitPanelWorkspaceView({
 
   useEffect(() => {
     void refresh({ meta: true, diff: true })
-  }, [refresh])
+  }, [refresh, commitRevision])
 
   useEffect(() => {
     if (!showCustomizeView && pendingRefreshRef.current) {

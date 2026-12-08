@@ -1,5 +1,5 @@
 import { execFileSync } from "child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join, toNamespacedPath } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -153,6 +153,90 @@ afterEach(() => {
 })
 
 describe("git panel reject handlers", () => {
+  it.runIf(process.platform === "win32")("requires both names for an unstaged physical case rename", async () => {
+    const repo = createRepo("gitpanel-reject-working-case-")
+    commitFile(repo, "readme.txt", "original\n")
+    gitIn(repo, ["config", "core.ignorecase", "false"])
+    renameSync(join(repo, "readme.txt"), join(repo, "middle"))
+    renameSync(join(repo, "middle"), join(repo, "README.txt"))
+    writeFileSync(join(repo, "README.txt"), "local edit\n")
+    for (const file of ["readme.txt", "README.txt"]) {
+      const result = await rejectChanges({ workspacePath: repo, filePaths: [file], repositoryRelativePaths: true })
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("大小写") })
+      expect(readFileSync(join(repo, "README.txt"), "utf8")).toBe("local edit\n")
+    }
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["readme.txt", "README.txt"], repositoryRelativePaths: true
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(gitIn(repo, ["status", "--porcelain"])).toBe("")
+    expect(readFileSync(join(repo, "readme.txt"), "utf8")).toBe("original\n")
+  })
+
+  it.each([
+    { external: false, staged: true },
+    { external: true, staged: true },
+    { external: false, staged: false },
+    { external: true, staged: false }
+  ])(
+    "preserves both versions of a split case-only rename on a one-sided reject (external: $external, staged: $staged)",
+    async ({ external, staged }) => {
+      const repo = createRepo("gitpanel-reject-split-case-")
+      commitFile(repo, "readme.txt", "original old file\n")
+      commitFile(repo, "other.txt", "base\n")
+      writeFileSync(join(repo, "other.txt"), "unsaved to Git\n")
+      gitIn(repo, ["mv", "readme.txt", "intermediate"])
+      gitIn(repo, ["mv", "intermediate", "README.txt"])
+      writeFileSync(join(repo, "README.txt"), "independent staged\n")
+      gitIn(repo, ["add", "README.txt"])
+      if (!staged) gitIn(repo, ["rm", "--cached", "README.txt"])
+      writeFileSync(join(repo, "README.txt"), "independent local-only changes\n")
+      const insensitive = existsSync(join(repo, "readme.txt"))
+      const index = gitIn(repo, ["ls-files", "--stage"])
+      expect(gitIn(repo, ["status", "--porcelain"])).toContain("D  readme.txt")
+      dbMock.setMetadata({ workspacePath: repo })
+      const handler = createRejectHandler({
+        authorizeWrite: async () => ({
+          worktreePath: repo,
+          gitRoot: repo,
+          head: gitIn(repo, ["rev-parse", "HEAD"]).trim()
+        }),
+        readHistory: vi.fn()
+      })
+      const reject = (files: string[]) =>
+        handler(null, {
+          threadId: "thread-test",
+          filePaths: files,
+          options: { worktreePath: repo, repositoryRelativePaths: true, panelRepository: external }
+        })
+      if (insensitive) {
+        for (const selected of ["readme.txt", "README.txt"]) {
+          expect(await reject(["other.txt", selected])).toMatchObject({
+            success: false,
+            error: expect.stringContaining("大小写")
+          })
+          expect(gitIn(repo, ["ls-files", "--stage"])).toBe(index)
+          expect(readFileSync(join(repo, "README.txt"), "utf8")).toBe(
+            "independent local-only changes\n"
+          )
+          expect(readFileSync(join(repo, "other.txt"), "utf8")).toBe("unsaved to Git\n")
+        }
+        expect(await reject(["other.txt", "readme.txt", "README.txt"])).toMatchObject({
+          success: true
+        })
+        expect(gitIn(repo, ["status", "--porcelain"])).toBe("")
+      } else {
+        expect(await reject(["readme.txt"])).toMatchObject({ success: true })
+        if (staged) expect(gitIn(repo, ["show", ":README.txt"])).toBe("independent staged\n")
+        expect(readFileSync(join(repo, "README.txt"), "utf8")).toBe(
+          "independent local-only changes\n"
+        )
+      }
+      expect(readFileSync(join(repo, "readme.txt"), "utf8")).toBe("original old file\n")
+    },
+    30_000
+  )
+
   it.runIf(process.platform === "win32").each([false, true])(
     "removes only the selected real nul file (external repository: %s)",
     async (external) => {

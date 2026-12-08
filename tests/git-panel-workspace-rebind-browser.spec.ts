@@ -60,8 +60,19 @@ const gitRoot = () => workspacePath === newWorkspace ? "/new-repo" : oldWorkspac
 const base = { success: true, isGitRepo: true, isWorktree: false, taskId: threadId, hasPendingDiff: true }
 window.api = {
   ide: { getSettings: async () => ({}) },
+  gitPanel: { getCommitHistory: async () => ({ success: true, records: [] }) },
+  taskCards: { list: async () => ({ success: true, cards: [] }) },
   autoCommit: { getWorkspaceCard: async () => ({ cardNumber: "" }) },
   workspace: {
+    getManualCommitFiles: async (_thread, options) => ({
+      success: true, files: [{ path: file, status: "modified" }],
+      panelRevision: "revision", panelBindingVersion: options.panelRepository ? "auth-v1" : undefined,
+      panelCardNumber: "CARD"
+    }),
+    commitWorktree: async () => {
+      file = "after-multi-commit.txt"
+      return { success: true, commitSha: "abc123" }
+    },
     listGitPanelRepositories: async () => {
       const entries = [
         { path: workspacePath, branch, source: "workspace" },
@@ -412,6 +423,18 @@ render()
     await page.evaluate("window.fixture.changeExternalFile(); window.fixture.filesChanged('/external')")
     await page.getByRole("button", { name: "查看 after-commit.txt 的 diff" }).waitFor()
     assert.equal(await page.getByRole("button", { name: "查看 topic.txt 的 diff" }).count(), 0)
+    // An external repo has no task-workspace watcher to report a completed commit.
+    await page.getByRole("button", { name: "Commit 提交" }).click()
+    await page.locator("#git-commit-repository").click()
+    await page.getByRole("option", { name: "全部仓库" }).click()
+    const allRepos = page.getByRole("dialog", { name: "全部仓库提交" })
+    await allRepos.getByRole("group", { name: "仓库 /external" })
+      .getByRole("checkbox", { name: "选择文件 after-commit.txt" }).check()
+    await allRepos.getByPlaceholder("请输入本次修改说明").fill("refresh committed files")
+    await allRepos.locator("#git-commit-button").click()
+    await allRepos.getByText("已完成本次提交（1 个仓库）").waitFor()
+    await page.keyboard.press("Escape")
+    await page.getByRole("button", { name: "查看 after-multi-commit.txt 的 diff" }).waitFor()
     await pushTrigger.click()
     await dialog.getByText("authorized pending commit").waitFor()
     await push.click()

@@ -11,6 +11,7 @@ import { userIdentityKey } from "../../shared/user-identity"
 import type { GitPanelCommitOptions, ManualCommitFiles, ManualCommitScope } from "../../shared/git-panel-repository"
 import { createTemporaryDirectory } from "../utils/temporary-directory"
 import { prepareManualCommitHooks } from "./manual-commit-hooks"
+import { findSelectedCaseRenameSources } from "./git-panel-case-rename"
 import {
   getGitPanelFileOperationPaths,
   type GitPanelChangeMetadata,
@@ -1390,6 +1391,7 @@ export async function collectChangedFileEntriesFromStatus(
     combineMoves?: boolean
     silent?: boolean
     checkCommitRenameSources?: boolean
+    projectPartialRenames?: boolean
   }
 ): Promise<GitPanelChangedFile[]> {
   const signal = options?.signal
@@ -1425,6 +1427,18 @@ export async function collectChangedFileEntriesFromStatus(
     const selectedPath = filterByTracked
       ? pathCandidates.find((candidate) => trackedSet.has(candidate))
       : pickBestWorktreeRelativePath(worktreePath, pathCandidates)
+    // A wide selection scans ".". Match the status Git would have returned for
+    // literal pathspecs when just one half of a staged rename was selected.
+    if (options?.projectPartialRenames && entry.xy?.[0] === "R" && mappedPreviousPath) {
+      const sourceSelected = trackedSet.has(mappedPreviousPath)
+      if (!selectedPath && sourceSelected) {
+        changedMap.set(mappedPreviousPath, { path: mappedPreviousPath, xy: "D ", status: "deleted" })
+      } else if (selectedPath && !sourceSelected) {
+        const xy = "A" + entry.xy[1]
+        changedMap.set(selectedPath, { path: selectedPath, xy, status: getGitPanelFileStatus(xy) })
+        continue
+      }
+    }
     if (!selectedPath) continue
     // Keep the existing last-record operation semantics when an untracked file replaces
     // a staged deletion. Its independent index state still belongs on the same visible row.
@@ -1893,7 +1907,8 @@ async function assertCommitFileSelection(
 async function stageFilesForCommit(
   worktreePath: string,
   pathspecs: string[],
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv,
+  scratch?: string
 ): Promise<{ existingPathspecs: string[]; removedPathspecs: string[] }> {
   const normalizedPathspecs = Array.from(
     new Set(pathspecs.map(normalizeGitRelativePath).filter(Boolean))
@@ -1914,35 +1929,77 @@ async function stageFilesForCommit(
     })
   )
   await assertCommitFileSelection(worktreePath, normalizedPathspecs, directories, env)
+  const config = scratch ? ["-c", "core.hooksPath=" + scratch] : []
 
   if (existingPathspecs.length > 0) {
     // 示例：git -C <repo> --literal-pathspecs add -- test/fibonacci.js
     for (const chunk of chunkGitPathspecs(existingPathspecs)) {
-      await runGitWithLiteralPathspecs(worktreePath, ["add"], chunk, { env })
+      await runGitWithLiteralPathspecs(worktreePath, [...config, "add"], chunk, { env })
     }
   }
 
   if (removedPathspecs.length > 0) {
     // 示例：git -C <repo> --literal-pathspecs update-index --remove -- fibonacci.js
     for (const chunk of chunkGitPathspecs(removedPathspecs)) {
-      await runGitWithLiteralPathspecs(worktreePath, ["update-index", "--remove"], chunk, { env })
+      await runGitWithLiteralPathspecs(worktreePath, [...config, "update-index", "--remove"], chunk, { env })
     }
   }
 
   return { existingPathspecs, removedPathspecs }
 }
 
-/** Git rewrites this working copy of the index during both staging and commit.
- * Hold the native index lock so another writer cannot lose its staging when the
- * successful commit's index is installed. A rejected native commit leaves the
- * actual index byte-for-byte unchanged, including partially staged files.
+async function resetSelectedIndex(
+  worktreePath: string, tree: string, files: string[], index: string, scratch: string
+): Promise<void> {
+  for (const chunk of chunkGitPathspecs(files)) {
+    await runGitWithLiteralPathspecs(worktreePath, [
+      "-c", "core.hooksPath=" + scratch, "reset", "-q", tree
+    ], chunk, { env: { GIT_INDEX_FILE: index }, silent: true })
+  }
+}
+
+async function prepareCaseRenameIndex(
+  root: string, worktreePath: string, files: string[], index: string, temporary: string
+): Promise<string> {
+  // Git normally refuses a partial commit during a merge or cherry-pick.
+  // Preserve that rule before publishing from the selection-only index.
+  for (const state of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
+    if (await getGitAddEntry(path.dirname(temporary), state)) {
+      throw new Error("当前 Git 操作尚未结束，无法提交部分文件")
+    }
+  }
+  const tree = (await runGit(worktreePath, ["-c", "core.hooksPath=" + temporary, "write-tree"], {
+    env: { GIT_INDEX_FILE: index }, silent: true
+  })).trim()
+  const selectionIndex = path.join(temporary, "selected-index")
+  const isolatedEnv = { GIT_INDEX_FILE: selectionIndex }
+  await runGit(worktreePath, ["-c", "core.hooksPath=" + temporary, "read-tree", "HEAD"], {
+    env: isolatedEnv, silent: true
+  })
+  await resetSelectedIndex(worktreePath, tree, files, selectionIndex, temporary)
+  const staged = await runGit(root, [
+    "diff", "--cached", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+    "--name-only", "-z"
+  ], { env: isolatedEnv, silent: true })
+  const [physicalRoot, physicalWorktree] = await Promise.all([fs.realpath(root), fs.realpath(worktreePath)])
+  const selected = new Set(files.map(file =>
+    path.relative(physicalRoot, path.join(physicalWorktree, file)).split(path.sep).join("/")
+  ))
+  if (staged.split("\0").some(file => file && !selected.has(file))) {
+    throw new Error("已选文件的提交范围已变化，请刷新后重新选择")
+  }
+  return selectionIndex
+}
+
+/** Run native Git and its commit hooks against a private index. Reserve the real
+ * index while applying the published selection to its original staged contents.
  */
-async function commitAuthorizedPanelSelection(
+async function commitSelectedPanelFiles(
   worktreePath: string,
   files: string[],
   message: string,
   assertCurrent: () => Promise<void>,
-  manualSelection = false
+  selectedPaths: ReadonlySet<string>
 ): Promise<{ sha: string; warning?: string }> {
   const gitIndex = (await runGit(worktreePath, ["rev-parse", "--git-path", "index"], { silent: true }))
     .replace(/\r?\n$/, "")
@@ -1950,7 +2007,6 @@ async function commitAuthorizedPanelSelection(
   const lock = index + ".lock"
   const reservation = await fs.open(lock, "wx")
   const candidate = index + ".panel-" + randomUUID()
-  const env = { GIT_INDEX_FILE: candidate }
   let temporary: string | undefined
   let legacyPathspecArgv = false
   let committed = false
@@ -1966,41 +2022,55 @@ async function commitAuthorizedPanelSelection(
       current.birthtimeNs === identity.birthtimeNs
   }
   try {
-    try {
+    const root = await getGitRootForPath(worktreePath)
+    if (!root) throw new Error("目标仓库已不可用")
+    temporary = await createTemporaryDirectory(path.dirname(index), "manual-commit-")
+    const workingIndex = path.join(temporary, "working-index")
+    const env = { GIT_INDEX_FILE: workingIndex }
+    if (await getGitAddEntry(path.dirname(index), path.basename(index))) {
       await fs.copyFile(index, candidate)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-      // An unborn checkout can legitimately have no index yet.
+      await fs.copyFile(candidate, workingIndex)
     }
-    await stageFilesForCommit(worktreePath, files, env)
+    const caseRenameSources = await findSelectedCaseRenameSources(root, worktreePath, selectedPaths, GIT_BASE_ENV)
+    for (const chunk of chunkGitPathspecs([...caseRenameSources])) {
+      await runGitWithLiteralPathspecs(worktreePath, [
+        "-c", "core.hooksPath=" + temporary, "update-index", "--force-remove"
+      ], chunk, { env, silent: true })
+    }
+    await stageFilesForCommit(worktreePath, files.filter(file => !caseRenameSources.has(file)), env, temporary)
     let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
     let executable: string | undefined
-    let commitEnv: NodeJS.ProcessEnv = env
-    if (manualSelection) {
-      const root = await getGitRootForPath(worktreePath)
-      if (!root) throw new Error("目标仓库已不可用")
-      temporary = await createTemporaryDirectory(path.dirname(index), "manual-commit-")
-      const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
-      const config = await prepareManualCommitHooks(hooks, temporary)
-      commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
-      if (exceedsGitPathspecBudget(files)) {
-        const pathspecGit = await gitForCommitPathspecFile(root)
-        if (pathspecGit) {
-          executable = pathspecGit
-          const input = path.join(temporary, "selection")
-          await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
-          commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
-        } else {
-          legacyPathspecArgv = true
-        }
-      }
-      commitArgs = [...config, ...commitArgs]
+    const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
+    const config = await prepareManualCommitHooks(hooks, temporary)
+    let commitEnv: NodeJS.ProcessEnv = {
+      ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks
     }
+    if (caseRenameSources.size) {
+      const selectionIndex = await prepareCaseRenameIndex(root, worktreePath, files, workingIndex, temporary)
+      commitEnv = { ...commitEnv, GIT_INDEX_FILE: selectionIndex }
+      commitArgs = ["commit", "-m", message]
+    } else if (exceedsGitPathspecBudget(files)) {
+      const pathspecGit = await gitForCommitPathspecFile(root)
+      if (pathspecGit) {
+        executable = pathspecGit
+        const input = path.join(temporary, "selection")
+        await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
+        commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
+      } else {
+        legacyPathspecArgv = true
+      }
+    }
+    commitArgs = [...config, ...commitArgs]
     await assertCurrent()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
     await runGit(worktreePath, commitArgs, { env: commitEnv, executable })
     committed = true
     sha = (await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")).trim()
+    if (!(await ownsLock())) throw new Error("暂存区锁已更换")
+    // Hooks run against Git's working index. Install only the committed paths in a
+    // copy of the original index so hook updates cannot replace unrelated staging.
+    if (!sha) throw new Error("无法读取已发布的提交")
+    await resetSelectedIndex(worktreePath, sha, files, candidate, temporary)
     if (!(await ownsLock())) throw new Error("暂存区锁已更换")
     await fs.rename(candidate, index)
   } catch (error) {
@@ -3405,8 +3475,8 @@ async function getChangedFileEntriesForGitOps(
 
   // Keep rename/copy pairing intact while avoiding oversized native command lines.
   // The projection below still restricts the result to the selected exact paths.
-  const statusPathspecs =
-    filterByTracked && !exceedsGitPathspecBudget(normalizedTrackedFiles) ? normalizedTrackedFiles : ["."]
+  const wideSelection = filterByTracked && exceedsGitPathspecBudget(normalizedTrackedFiles)
+  const statusPathspecs = filterByTracked && !wideSelection ? normalizedTrackedFiles : ["."]
   // 列目录场景排除 node_modules 等噪音目录，避免“提交全部”把依赖/构建产物一并暂存。
   const statusOut = await runStatusPorcelain(worktreePath, statusPathspecs, {
     silent,
@@ -3419,7 +3489,7 @@ async function getChangedFileEntriesForGitOps(
     normalizedTrackedFiles,
     {
       filterByTracked, signal: options?.signal, combineMoves: options?.combineMoves !== false,
-      checkCommitRenameSources: options?.checkCommitRenameSources, silent
+      checkCommitRenameSources: options?.checkCommitRenameSources, projectPartialRenames: wideSelection, silent
     }
   )
 }
@@ -6505,7 +6575,11 @@ export function registerModelHandlers(
       }
     ) => {
       const manualSelection = options?.manualCommitSelection === true
-      const preparation = prepareGitPanelWrite(options?.panelRepository || manualSelection ? "exclusive-panel" : "panel")
+      const explicitPanelSelection = Array.isArray(filePaths) && filePaths.length > 0 &&
+        !options?.agentInitiated && !options?.commitBindingVersion && !options?.commitPreviewRevision
+      const preparation = prepareGitPanelWrite(
+        options?.panelRepository || manualSelection || explicitPanelSelection ? "exclusive-panel" : "panel"
+      )
       let releaseWrite: (() => void) | undefined
       try {
         logGitStep(threadId, "commit", "开始提交")
@@ -6734,12 +6808,12 @@ export function registerModelHandlers(
           } catch (error) {
             console.warn("[GitPanel] failed to clear published file evidence", commitSha, error)
           }
-        } else if (manualSelection || authorized) {
+        } else if (explicitPanelSelection) {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
-          const result = await commitAuthorizedPanelSelection(
+          const result = await commitSelectedPanelFiles(
             worktreePath, filesToCommit, message,
-            manualSelection ? assertManualCurrent : authorized!.assertCurrent,
-            manualSelection
+            manualSelection ? assertManualCurrent : authorized?.assertCurrent ?? checkReviewedCommit,
+            new Set(filePaths!.flatMap(file => toWorktreeRelativePath(worktreePath, file)))
           )
           commitSha = result.sha
           warning = result.warning

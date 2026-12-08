@@ -20,6 +20,7 @@ import {
 import type { GitPanelOperationOptions, GitPanelRejectOptions } from "../../shared/git-panel-repository"
 import { openStableWritableFileHandle } from "../services/stable-file-handle"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
+import { findSelectedCaseRenameSources } from "./git-panel-case-rename"
 
 const execFileAsync = promisify(execFile)
 const GIT_COMMIT_HISTORY_LIMIT_PER_PROJECT = 80
@@ -789,7 +790,7 @@ async function runGitWithChunkedLiteralPathspecs(
 async function checkoutPathsFromHead(
   worktreePath: string,
   paths: string[],
-  options?: { threadId?: string; skipNormalize?: boolean }
+  options?: { threadId?: string; skipNormalize?: boolean; caseRename?: boolean }
 ): Promise<void> {
   let executablePaths: string[]
   if (options?.skipNormalize) {
@@ -803,7 +804,8 @@ async function checkoutPathsFromHead(
   }
   if (executablePaths.length === 0) return
   if (options?.threadId) logGitTimestamp(options.threadId, "checkout fallback 执行开始")
-  await runGitWithChunkedLiteralPathspecs(worktreePath, ["checkout", "HEAD"], executablePaths, {
+  const config = options?.caseRename ? ["-c", "core.ignorecase=true"] : []
+  await runGitWithChunkedLiteralPathspecs(worktreePath, [...config, "checkout", "HEAD"], executablePaths, {
     silent: true
   })
   if (options?.threadId) logGitTimestamp(options.threadId, "checkout fallback 执行完成")
@@ -1023,7 +1025,7 @@ async function normalizeExecutablePathspecs(
 async function restorePathsToHead(
   worktreePath: string,
   targetPaths: string[],
-  options?: { threadId?: string; skipNormalize?: boolean }
+  options?: { threadId?: string; skipNormalize?: boolean; caseRename?: boolean }
 ): Promise<void> {
   let paths: string[]
   if (options?.skipNormalize) {
@@ -1047,9 +1049,10 @@ async function restorePathsToHead(
 
   try {
     if (options?.threadId) logGitTimestamp(options.threadId, "restore 执行开始")
+    const config = options?.caseRename ? ["-c", "core.ignorecase=true"] : []
     await runGitWithChunkedLiteralPathspecs(
       worktreePath,
-      ["restore", "--source", "HEAD", "--staged", "--worktree"],
+      [...config, "restore", "--source", "HEAD", "--staged", "--worktree"],
       paths,
       { silent: true }
     )
@@ -1561,6 +1564,17 @@ async function rejectWorktreePaths(params: {
     for (const targetPath of [...plan.restoreTargets, ...plan.cleanTargets]) {
       await assertRejectPathSafe(gitRoot, targetPath, { fileOnly: true })
     }
+    let caseSources = new Set<string>()
+    if (changedEntries.some((entry) => ["A", "D", "R", "?"].includes(entry.xy[0]) || entry.xy[1] === "D")) {
+      // Git can show the two spellings as independent rows when their contents differ.
+      // Restoring or unlinking either name alone would also change the unchecked alias.
+      const selected = exactPaths
+        ? targetPaths.map((file) =>
+            path.relative(gitRoot, path.join(worktreePath, file)).split(path.sep).join("/")
+          )
+        : plan.touchedTargets
+      caseSources = await findSelectedCaseRenameSources(gitRoot, gitRoot, new Set(selected), GIT_BASE_ENV)
+    }
     const caseRenames = await findCaseRenameDestinations(gitRoot, plan)
     const renameSources = changedEntries.flatMap(entry =>
       entry.status === "renamed" && entry.previousPath ? [entry.previousPath] : []
@@ -1578,7 +1592,11 @@ async function rejectWorktreePaths(params: {
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
     await target.assertCurrent?.()
-    await restorePathsToHead(gitRoot, plan.restoreTargets, { threadId, skipNormalize: true })
+    const restoreOptions = { threadId, skipNormalize: true }
+    await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => !caseSources.has(file)), restoreOptions)
+    await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => caseSources.has(file)), {
+      ...restoreOptions, caseRename: true
+    })
     logGitStep(
       threadId,
       "reject_all",

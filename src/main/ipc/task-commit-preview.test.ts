@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
@@ -14,6 +14,7 @@ import * as gitProcess from "../services/git-graph-process"
 import { ApprovalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ApprovalRequest } from "../types"
 import { resolveGitOperationPath } from "../services/git-repository-discovery"
+import { findSelectedCaseRenameSources } from "./git-panel-case-rename"
 
 const mock = vi.hoisted(() => ({
   binding: vi.fn(),
@@ -231,42 +232,218 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     }
   })
 
-  it("rejects a successful hook that stages an unselected path before a manual commit is published", async () => {
-    const repo = mkdtempSync(path.join(container, "manual-hook-range-"))
+  it.each(["multi", "workspace", "authorized"])(
+    "rejects a successful hook that stages an unselected path for the %s panel",
+    async mode => {
+      const repo = mkdtempSync(path.join(container, "manual-hook-range-"))
+      git(repo, "init", "-q")
+      git(repo, "config", "user.name", "test")
+      git(repo, "config", "user.email", "test@invalid.example")
+      writeFileSync(path.join(repo, "tracked"), "base\n")
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "initial")
+      const head = git(repo, "rev-parse", "HEAD")
+      writeFileSync(path.join(repo, "tracked"), "chosen\n")
+      writeFileSync(path.join(repo, "other"), "staged\n")
+      git(repo, "add", "other")
+      writeFileSync(path.join(repo, "other"), "unselected\n")
+      const hooks = path.join(repo, "custom hooks")
+      mkdirSync(hooks)
+      git(repo, "config", "core.hooksPath", hooks)
+      writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\ngit add -- other\n", { mode: 0o755 })
+      const workspacePath = mode === "authorized" ? workspace : repo
+      mock.projection.mockResolvedValue({ metadata: { workspacePath } })
+      mock.binding.mockResolvedValue({ workspacePath, version: "v1", repositoryPaths: [repo] })
+      await invoke("listGitPanelRepositories")
+      const scope = { worktreePath: repo, panelRepository: mode === "authorized" }
+      const preview = await invoke("getManualCommitFiles", { options: scope })
+      const options = mode === "workspace" ? { worktreePath: repo } : {
+        ...scope, panelRevision: preview.panelRevision, panelBindingVersion: preview.panelBindingVersion,
+        manualCommitSelection: mode === "multi"
+      }
+      const index = readFileSync(path.join(repo, ".git", "index"))
+      const result = await invoke("commitWorktree", {
+        message: "C-1 #comment fix:hook selection #CMBDevClaw", filePaths: ["tracked"],
+        options
+      })
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("选定文件范围") })
+      expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+      expect(readFileSync(path.join(repo, ".git", "index"))).toEqual(index)
+      const order = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]
+      for (const hook of order) {
+        writeFileSync(path.join(hooks, hook), `#!/bin/sh\necho ${hook} >> .git/hook-order\n`, { mode: 0o755 })
+      }
+      expect(await invoke("commitWorktree", {
+        message: "C-1 #comment fix:valid hooks #CMBDevClaw", filePaths: ["tracked"],
+        options
+      })).toMatchObject({ success: true })
+      expect(readFileSync(path.join(repo, ".git", "hook-order"), "utf8").trim().split(/\r?\n/)).toEqual(order)
+      expect(git(repo, "show", "--format=", "--name-only", "HEAD")).toBe("tracked")
+      expect(git(repo, "show", ":other")).toBe("staged")
+      expect(readFileSync(path.join(repo, "other"), "utf8")).toBe("unselected\n")
+    }
+  )
+
+  it.runIf(process.platform === "win32").each([
+    ["workspace", "staged"], ["workspace", "untracked"], ["workspace", "working"],
+    ["authorized", "staged"], ["authorized", "untracked"], ["authorized", "working"]
+  ])(
+    "requires both sides for the %s panel with the destination %s after a case-only rename",
+    async (mode, destination) => {
+      const repo = mkdtempSync(path.join(container, "case-alias-side-"))
+      git(repo, "init", "-q")
+      git(repo, "config", "user.name", "test")
+      git(repo, "config", "user.email", "test@invalid.example")
+      git(repo, "config", "core.autocrlf", "false")
+      writeFileSync(path.join(repo, "readme.txt"), "original\n")
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "initial")
+      if (destination === "staged") {
+        git(repo, "mv", "readme.txt", "middle")
+        git(repo, "mv", "middle", "README.txt")
+        writeFileSync(path.join(repo, "README.txt"), "completely rewritten\n")
+        git(repo, "add", "README.txt")
+      } else {
+        if (destination === "working") git(repo, "config", "core.ignorecase", "false")
+        else git(repo, "rm", "--cached", "readme.txt")
+        renameSync(path.join(repo, "readme.txt"), path.join(repo, "middle"))
+        renameSync(path.join(repo, "middle"), path.join(repo, "README.txt"))
+      }
+      writeFileSync(path.join(repo, "README.txt"), "working content\n")
+      expect(git(repo, "status", "--porcelain")).toContain(
+        destination === "staged" ? "AM README.txt" : "?? README.txt"
+      )
+      const workspacePath = mode === "authorized" ? workspace : repo
+      mock.projection.mockResolvedValue({ metadata: { workspacePath } })
+      mock.binding.mockResolvedValue({ workspacePath, version: "v1", repositoryPaths: [repo] })
+      const scope = { worktreePath: repo, panelRepository: mode === "authorized" }
+      const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
+      const options = { ...scope, panelRevision: list.panelRevision, panelBindingVersion: list.panelBindingVersion }
+      const head = git(repo, "rev-parse", "HEAD")
+      const index = readFileSync(path.join(repo, ".git", "index"))
+      for (const file of ["readme.txt", "README.txt"]) {
+        const result = await invoke("commitWorktree", {
+          message: "C-1 #comment fix:one side #CMBDevClaw", filePaths: [file], options
+        })
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining("请同时选择") })
+        expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+        expect(readFileSync(path.join(repo, ".git", "index"))).toEqual(index)
+        expect(readFileSync(path.join(repo, "README.txt"), "utf8")).toBe("working content\n")
+      }
+      const both = await invoke("commitWorktree", {
+        message: "C-1 #comment fix:both sides #CMBDevClaw", filePaths: ["readme.txt", "README.txt"], options
+      })
+      expect(both.success, both.error).toBe(true)
+      expect(git(repo, "ls-tree", "--name-only", "HEAD")).toBe("README.txt")
+      expect(git(repo, "show", "HEAD:README.txt")).toBe("working content")
+      expect(git(repo, "status", "--porcelain")).toBe("")
+    }
+  )
+
+  it.each([false, true])("preserves unchecked staging from a post-index-change hook (case rename: %s)", async caseRename => {
+    const repo = mkdtempSync(path.join(container, "post-index-change-"))
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "test")
     git(repo, "config", "user.email", "test@invalid.example")
-    writeFileSync(path.join(repo, "tracked"), "base\n")
+    for (const file of ["chosen", "generated"]) writeFileSync(path.join(repo, file), "base\n")
     git(repo, "add", ".")
-    git(repo, "commit", "-qm", "initial")
+    git(repo, "commit", "-qm", "base")
+    writeFileSync(path.join(repo, "generated"), "original staging\n")
+    git(repo, "add", "generated")
+    writeFileSync(path.join(repo, "generated"), "working copy\n")
+    const files = caseRename ? ["chosen", "CHOSEN"] : ["chosen"]
+    if (caseRename) {
+      git(repo, "mv", "chosen", "middle")
+      git(repo, "mv", "middle", "CHOSEN")
+    }
+    writeFileSync(path.join(repo, files.at(-1)!), "chosen\n")
+    writeFileSync(path.join(repo, ".git", "hooks", "post-index-change"), [
+      "#!/bin/sh",
+      "if ! test -f .git/index-hook-ran; then",
+      "  touch .git/index-hook-ran",
+      "  git add -- generated",
+      "fi", ""
+    ].join("\n"), { mode: 0o755 })
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment fix:generated file #CMBDevClaw", filePaths: files,
+      options: { worktreePath: repo }
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(existsSync(path.join(repo, ".git", "index-hook-ran"))).toBe(true)
+    expect(git(repo, "show", "HEAD:generated")).toBe("base")
+    expect(git(repo, "show", "HEAD:" + files.at(-1))).toBe("chosen")
+    expect(git(repo, "show", ":generated")).toBe("original staging")
+    expect(readFileSync(path.join(repo, "generated"), "utf8")).toBe("working copy\n")
+  })
+
+  it.runIf(process.platform === "win32")("detects a selected alias after 21 MiB of unrelated status output", async () => {
+    const repo = mkdtempSync(path.join(container, "wide-case-status-"))
+    const folder = path.join(repo, "子目录")
+    mkdirSync(folder)
+    writeFileSync(path.join(folder, "FILE"), "selected rename\n")
+    const reader = vi.spyOn(gitProcess, "runGitProcessTree").mockImplementation(async (_args, options) => {
+      const noise = Buffer.from(("A  unrelated-" + "x".repeat(1000) + "\0").repeat(64))
+      for (let sent = 0; sent < 21 * 1024 * 1024; sent += noise.length) options.consume!(noise)
+      const selected = Buffer.from("D  子目录/file\0A  子目录/FILE\0")
+      // Split the multi-byte directory name across the process output chunks.
+      options.consume!(selected.subarray(0, 4))
+      options.consume!(selected.subarray(4))
+      return ""
+    })
+    try {
+      await expect(findSelectedCaseRenameSources(repo, repo, new Set(["子目录/FILE"]), {}))
+        .rejects.toThrow("请同时选择")
+    } finally {
+      reader.mockRestore()
+    }
+  })
+
+  it("commits a case-only rename without including or changing unrelated staging", async () => {
+    const repo = mkdtempSync(path.join(container, "manual-case-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    git(repo, "config", "core.autocrlf", "false")
+    writeFileSync(path.join(repo, "readme.txt"), "initial\n")
+    writeFileSync(path.join(repo, "other"), "initial\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
     const head = git(repo, "rev-parse", "HEAD")
-    writeFileSync(path.join(repo, "tracked"), "chosen\n")
-    writeFileSync(path.join(repo, "other"), "unselected\n")
-    const hooks = path.join(repo, "custom hooks")
-    mkdirSync(hooks)
-    git(repo, "config", "core.hooksPath", hooks)
-    writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\ngit add -- other\n", { mode: 0o755 })
+    git(repo, "mv", "readme.txt", "intermediate")
+    git(repo, "mv", "intermediate", "README.txt")
+    writeFileSync(path.join(repo, "README.txt"), "edited\n")
+    writeFileSync(path.join(repo, "other"), "staged\n")
+    git(repo, "add", "other")
+    writeFileSync(path.join(repo, "other"), "unstaged\n")
     mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
     await invoke("listGitPanelRepositories")
     const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
-    const index = git(repo, "ls-files", "--stage")
-    const result = await invoke("commitWorktree", {
-      message: "C-1 #comment fix:hook selection #CMBDevClaw", filePaths: ["tracked"],
-      options: { worktreePath: repo, panelRevision: preview.panelRevision, manualCommitSelection: true }
+    expect(preview.files).toContainEqual(expect.objectContaining({
+      path: "README.txt", previousPath: "readme.txt", status: "renamed"
+    }))
+    const confirm = () => invoke("commitWorktree", {
+      message: "C-1 #comment fix:case rename #CMBDevClaw", filePaths: ["readme.txt", "README.txt"],
+      options: { worktreePath: repo, manualCommitSelection: true, panelRevision: preview.panelRevision }
     })
-    expect(result).toMatchObject({ success: false, error: expect.stringContaining("选定文件范围") })
+    const hook = path.join(repo, ".git", "hooks", "pre-commit")
+    writeFileSync(hook, "#!/bin/sh\ngit add -- other\n", { mode: 0o755 })
+    const index = readFileSync(path.join(repo, ".git", "index"))
+    const refused = await confirm()
+    expect(refused).toMatchObject({ success: false, error: expect.stringContaining("选定文件范围") })
     expect(git(repo, "rev-parse", "HEAD")).toBe(head)
-    expect(git(repo, "ls-files", "--stage")).toBe(index)
-    const order = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]
-    for (const hook of order) {
-      writeFileSync(path.join(hooks, hook), `#!/bin/sh\necho ${hook} >> .git/hook-order\n`, { mode: 0o755 })
-    }
-    expect(await invoke("commitWorktree", {
-      message: "C-1 #comment fix:valid hooks #CMBDevClaw", filePaths: ["tracked"],
-      options: { worktreePath: repo, panelRevision: preview.panelRevision, manualCommitSelection: true }
-    })).toMatchObject({ success: true })
-    expect(readFileSync(path.join(repo, ".git", "hook-order"), "utf8").trim().split(/\r?\n/)).toEqual(order)
-  })
+    expect(readFileSync(path.join(repo, ".git", "index"))).toEqual(index)
+    writeFileSync(hook, "#!/bin/sh\necho ran > .git/checked-case-rename\n", { mode: 0o755 })
+    const result = await confirm()
+    expect(result.success, result.error).toBe(true)
+    expect(readFileSync(path.join(repo, ".git", "checked-case-rename"), "utf8").trim()).toBe("ran")
+    expect(git(repo, "ls-tree", "--name-only", "HEAD")).toBe("README.txt\nother")
+    expect(git(repo, "show", "HEAD:README.txt")).toBe("edited")
+    expect(git(repo, "show", "HEAD:other")).toBe("initial")
+    expect(git(repo, "show", ":other")).toBe("staged")
+    expect(readFileSync(path.join(repo, "other"), "utf8")).toBe("unstaged\n")
+    expect(git(repo, "status", "--porcelain")).toBe("MM other")
+  }, 60_000)
 
   it.runIf(process.platform === "win32")("commits a manual selection with a long Git index directory", async () => {
     const repo = mkdtempSync(path.join(container, "manual-deep-"))
@@ -317,6 +494,37 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(git(repo, "rev-list", "--count", "HEAD")).toBe("1")
     expect(new Set(git(repo, "ls-tree", "-r", "--name-only", "-z", "HEAD").split("\0").filter(Boolean))).toEqual(new Set(paths))
     expect(git(repo, "status", "--porcelain")).toBe("?? other")
+  }, 60_000)
+
+  it("preserves a recreated rename source when a large manual selection includes only its destination", async () => {
+    const repo = mkdtempSync(path.join(container, "manual-wide-rename-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    writeFileSync(path.join(repo, "source"), "original")
+    git(repo, "add", "source")
+    git(repo, "commit", "-qm", "initial")
+    git(repo, "mv", "source", "destination")
+    writeFileSync(path.join(repo, "source"), "independent")
+    const additional = Array.from({ length: 100 }, (_, index) => index + "-" + "a".repeat(85))
+    for (const file of additional) writeFileSync(path.join(repo, file), "selected")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    await invoke("listGitPanelRepositories")
+    const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
+    expect(preview.files).toContainEqual(expect.objectContaining({ path: "destination", status: "added" }))
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment fix:independent rename #CMBDevClaw",
+      filePaths: ["destination", ...additional],
+      options: { worktreePath: repo, manualCommitSelection: true, panelRevision: preview.panelRevision }
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(git(repo, "show", "HEAD:source")).toBe("original")
+    expect(git(repo, "show", "HEAD:destination")).toBe("original")
+    expect(readFileSync(path.join(repo, "source"), "utf8")).toBe("independent")
+    expect(git(repo, "ls-files", "--", "source")).toBe("")
+    expect(git(repo, "diff", "HEAD^", "HEAD", "--name-only").split("\n").sort()).toEqual(
+      ["destination", ...additional].sort()
+    )
   }, 60_000)
 
   it("lists both sources with their branches, deduplicating an authorized workspace checkout", async () => {
