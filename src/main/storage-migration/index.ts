@@ -901,7 +901,10 @@ async function releaseVerifiedFile(
   const original = join(j.source, file.name)
   const tokenName = releaseToken(j, file)
   const staged = join(j.source, tokenName)
-  if (!(await exists(staged))) {
+  const stagedAlready = await exists(staged)
+  const lockPath = stagedAlready ? staged : original
+  let lockId = file.id
+  if (!stagedAlready) {
     if (!(await exists(original))) return "absent"
     const before = await hashStableFile(j.source, file.name)
     if (
@@ -912,30 +915,39 @@ async function releaseVerifiedFile(
     )
       return "kept"
     if (await inspection.mustPreserve(original)) return "kept"
-    await rename(original, staged)
+  } else {
+    // A prior run can have captured a replacement in its rename. Verify the
+    // inode at this private name and return it to the user if the proof differs.
+    const entry = await lstat(staged, { bigint: true })
+    if (!entry.isFile()) return "kept"
+    lockId = [entry.dev, entry.ino].join(":")
   }
-  // A concurrent replacement between hashing and rename must never turn into an unlink
-  // of that replacement. A deterministic token also recovers a kill just after rename.
-  const moved = await hashStableFile(j.source, tokenName)
-  if (
-    moved.readOnly ||
-    moved.id !== file.id ||
-    moved.hash !== file.hash ||
-    (await inspection.mustPreserve(staged))
-  ) {
-    try {
-      await link(staged, original) // Exclusive publication: never overwrite a newly created file.
-      await unlink(staged)
-    } catch {
-      /* Preserve both entries if the original name is already taken. */
+  return inspection.withReleaseFiles([{ path: lockPath, id: lockId }], async () => {
+    if (!stagedAlready) await rename(original, staged)
+    // A concurrent replacement between hashing and rename must never turn into an unlink
+    // of that replacement. A deterministic token also recovers a kill just after rename.
+    const moved = await hashStableFile(j.source, tokenName)
+    if (
+      moved.readOnly ||
+      moved.id !== file.id ||
+      moved.hash !== file.hash ||
+      (await inspection.mustPreserve(staged))
+    ) {
+      try {
+        await link(staged, original) // Exclusive publication: never overwrite a newly created file.
+        await unlink(staged)
+      } catch {
+        /* Preserve both entries if the original name is already taken. */
+      }
+      return "kept"
     }
-    return "kept"
-  }
-  const final = await lstat(staged, { bigint: true })
-  if ([final.dev, final.ino].join(":") !== moved.id || String(final.ctimeNs) !== moved.changed)
-    return "kept"
-  await unlink(staged)
-  return "removed"
+    const final = await lstat(staged, { bigint: true })
+    if ([final.dev, final.ino].join(":") !== moved.id || String(final.ctimeNs) !== moved.changed)
+      return "kept"
+    inspection.assertActive()
+    await unlink(staged)
+    return "removed"
+  })
 }
 
 type FileProof = [

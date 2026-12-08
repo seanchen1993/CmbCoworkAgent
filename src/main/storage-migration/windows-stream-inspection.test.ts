@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, it } from "vitest"
@@ -34,6 +34,44 @@ it.runIf(process.platform === "win32")(
     }
   },
   30_000
+)
+
+it.runIf(process.platform === "win32")(
+  "rejects old writers and protects exactly the claimed source inodes until unlink",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "cmb-release-handles-")))
+    const inspector = new WindowsStorageInspection()
+    try {
+      const files = await Promise.all(["first", "second"].map(async (name) => {
+        const path = join(root, name)
+        await writeFile(path, name)
+        const st = await lstat(path, { bigint: true })
+        return { path, id: [st.dev, st.ino].join(":") }
+      }))
+      const writer = await open(files[1].path, "a")
+      const unexpected = async () => { throw Error("unexpected cleanup") }
+      try {
+        await expect(inspector.withReleaseFiles(files, unexpected)).rejects.toThrow("保留")
+        await writeFile(files[0].path, "released after partial failure")
+      } finally {
+        await writer.close()
+      }
+      await expect(inspector.withReleaseFiles([
+        { path: files[0].path, id: files[1].id }
+      ], unexpected)).rejects.toThrow("保留")
+      await inspector.withReleaseFiles(files, async () => {
+        const staged = join(root, "private")
+        await rename(files[0].path, staged)
+        for (const path of [staged, files[1].path])
+          await expect(open(path, "r+")).rejects.toMatchObject({ code: "EBUSY" })
+        await unlink(staged)
+      })
+      await writeFile(files[1].path, "released")
+    } finally {
+      await inspector.closeAndWait()
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 30_000
 )
 
 it.runIf(process.platform === "win32")(

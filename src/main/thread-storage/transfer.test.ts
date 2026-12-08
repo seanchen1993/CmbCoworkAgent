@@ -232,6 +232,31 @@ describe("selective thread transfer", () => {
     expect(existsSync(join(source, history))).toBe(false)
   }, 60_000)
 
+  it.runIf(process.platform === "win32").each([history, db + "-wal"])(
+    "preserves an old source writer through committed cleanup and retry for %s",
+    async (name) => {
+      const names = name === history ? [history] : [db, name]
+      for (const file of names) await put(source, file, "original")
+      await prepareThreadTransfer(source, [owner], target)
+      let writer: number | undefined
+      try {
+        await runPendingThreadTransfer(source, (message) => {
+          if (message.includes("释放")) writer = openSync(join(source, name), "a")
+        })
+        expect(registry.mappings.get(owner.id)).toBe(target)
+        const [receipt] = await listAbandonedThreadTransfers(source)
+        expect(receipt?.kind).toBe("source")
+        await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+        for (const file of names) expect(await get(source, file)).toBe("original")
+        writeSync(writer!, " late write")
+        expect(await get(source, name)).toBe("original late write")
+        expect(await get(target, name)).toBe("original")
+      } finally {
+        if (writer !== undefined) closeSync(writer)
+      }
+    }, 60_000
+  )
+
   it("keeps the old history when its committed target is truncated during release", async () => {
     await put(source, history, "original")
     await prepareThreadTransfer(source, [owner], target)

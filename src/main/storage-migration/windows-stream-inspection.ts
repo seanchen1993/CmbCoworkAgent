@@ -37,6 +37,14 @@ public static class StorageInspection {
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   static extern bool FindNextStreamW(IntPtr handle, out StreamInfo stream);
   [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr handle);
+  [StructLayout(LayoutKind.Sequential)]
+  struct FileInfo {
+    public uint attributes;
+    public System.Runtime.InteropServices.ComTypes.FILETIME created, accessed, modified;
+    public uint volume, sizeHigh, sizeLow, links, indexHigh, indexLow;
+  }
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out FileInfo info);
 
   static bool HasStreams(string path) {
     StreamInfo stream;
@@ -91,6 +99,7 @@ public static class StorageInspection {
   }
   public static void Run() {
     var held = new List<FileStream>();
+    var releasing = new List<FileStream>();
     string line;
     try {
       while ((line = Console.ReadLine()) != null) {
@@ -100,12 +109,30 @@ public static class StorageInspection {
             foreach (string path in value.Split('\0'))
               held.Add(File.Open(@"\\?\" + path, FileMode.Open, FileAccess.Read, FileShare.Read));
             Console.WriteLine("0");
+          } else if (line[0] == 'D') {
+            string[] fields = value.Split('\0');
+            for (int i = 0; i < fields.Length; i += 2) {
+              var handle = File.Open(@"\\?\" + fields[i], FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+              releasing.Add(handle);
+              FileInfo info;
+              if (!GetFileInformationByHandle(handle.SafeFileHandle, out info) ||
+                  info.volume + ":" + (((ulong)info.indexHigh << 32) | info.indexLow) != fields[i+1])
+                throw new IOException();
+            }
+            Console.WriteLine("0");
+          } else if (line[0] == 'U') {
+            foreach (var handle in releasing) handle.Dispose();
+            releasing.Clear();
+            Console.WriteLine("0");
           } else {
             Console.WriteLine(Inspect(@"\\?\" + value, line[0] == 'T'));
           }
         } catch { Console.WriteLine("E"); }
       }
-    } finally { foreach (var handle in held) handle.Dispose(); }
+    } finally {
+      foreach (var handle in held) handle.Dispose();
+      foreach (var handle in releasing) handle.Dispose();
+    }
   }
 }
 '@
@@ -158,7 +185,7 @@ export class WindowsStorageInspection {
 
   private async request(
     value: string,
-    operation: "T" | "F" | "H",
+    operation: "T" | "F" | "H" | "D" | "U",
     signal?: AbortSignal
   ): Promise<string> {
     signal?.throwIfAborted()
@@ -214,6 +241,23 @@ export class WindowsStorageInspection {
       const paths = files.slice(i, i + 128).map((file) => join(root, file.name))
       if ((await this.request(paths.join("\0"), "H", signal)) !== "0")
         throw new Error("无法锁定所选会话文件，请关闭正在写入这些文件的程序后重试")
+    }
+  }
+
+  // Source cleanup is serial per inspector. Allow its own rename/unlink while denying
+  // existing and new writers to each verified inode, including writers sharing delete.
+  async withReleaseFiles<T>(
+    files: ReadonlyArray<{ path: string; id: string }>,
+    action: () => Promise<T>
+  ): Promise<T> {
+    if (process.platform !== "win32" || !files.length) return action()
+    try {
+      const fields = files.flatMap((file) => [file.path, file.id])
+      if ((await this.request(fields.join("\0"), "D")) !== "0")
+        throw new Error("旧源文件正在使用或身份已改变，已保留文件供稍后重试")
+      return await action()
+    } finally {
+      if (!this.closed && (await this.request("", "U")) !== "0") await this.closeAndWait()
     }
   }
 

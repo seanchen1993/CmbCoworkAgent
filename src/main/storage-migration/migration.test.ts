@@ -1928,6 +1928,35 @@ describe("offline storage migration", () => {
   }, 30000)
 
   it.runIf(process.platform === "win32")(
+    "preserves share-delete writers when releasing whole-library originals",
+    async () => {
+      await prepareStorageMigration(parent)
+      await runPendingStorageMigration()
+      const log = join(state.source, "logs", "main.log")
+      const file = join(state.source, "cmbcoworkagent.sqlite")
+      const logWriter = await open(log, "a")
+      try {
+        const dbWriter = await open(file, "r+")
+        try {
+          expect((await releasePreviousStorage()).removedFiles).toBe(0)
+          expect((await getReleasableStorageCopies())[0].remainingFiles).toBe(2)
+          await logWriter.write(" late write")
+          expect(await readFile(log, "utf8")).toBe("old log late write")
+          expect(await readFile(join(state.active, "logs", "main.log"), "utf8")).toBe("old log")
+          expect(await stat(file)).toMatchObject({ size: (await dbWriter.stat()).size })
+        } finally {
+          await dbWriter.close()
+        }
+      } finally {
+        await logWriter.close()
+      }
+      expect((await releasePreviousStorage()).removedFiles).toBe(1)
+      expect(await readFile(log, "utf8")).toBe("old log late write")
+      expect(await getReleasableStorageCopies()).toEqual([])
+    }, 60_000
+  )
+
+  it.runIf(process.platform === "win32")(
     "only keeps genuinely locked source files in the cleanup retry list",
     async () => {
       await prepareStorageMigration(parent)

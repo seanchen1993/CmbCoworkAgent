@@ -1033,6 +1033,7 @@ async function releaseGroup(
         if (readOnly) await handle.chmod(0o600)
         try {
           await check()
+          inspector.assertActive()
           await unlink(path)
         } catch (error) {
           if (readOnly) await handle.chmod(0o444)
@@ -1087,10 +1088,12 @@ async function releaseGroup(
       if (source) continue
       throw new Error("已保留含新增文件属性或数据流的目标文件：" + path)
     }
-    await releaseVerified(path, actual, async () => {
+    const release = () => releaseVerified(path, actual, async () => {
       await assertLocation(file.name)
       await checkCopy()
     }, source ? undefined : file.name)
+    if (source) await inspector.withReleaseFiles([{ path, id: actual.id }], release)
+    else await release()
   }
   for (const [family, files] of families) {
     // A crash can publish only the first members. Verify the full source family

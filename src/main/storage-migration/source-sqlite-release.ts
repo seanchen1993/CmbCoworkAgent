@@ -168,30 +168,38 @@ export async function releaseSourceSqliteFamily(
     return preserve()
   try {
     const verified = new Map<string, FileEntry>()
+    const withSourceWritersExcluded = <T>(
+      paths: { path: string; id: string }[], action: () => Promise<T>
+    ) =>
+      exactCopy?.publishedRemoval ? action() : inspection.withReleaseFiles(paths, action)
     if (!committed) {
       const held = new Set(staged)
       const originals = new Set(initial)
       if ([...held].some((name) => !expected.has(name) || originals.has(name))) return preserve()
-      for (const [name] of expected) {
-        if (held.has(name)) {
-          if (!(await verify(pending, name))) return preserve()
-        } else if (!originals.has(name) || !(await verify(source, name))) return preserve()
+      const paths: { path: string; id: string }[] = []
+      for (const [name, file] of expected) {
+        const directory = held.has(name) ? pending : source
+        if ((!held.has(name) && !originals.has(name)) || !(await verify(directory, name)))
+          return preserve()
+        paths.push({ path: join(directory, name), id: file.id })
       }
-      if (!staged) {
-        await mkdir(pending, { mode: 0o700 })
-        await directoryIdentity(pending)
-        staged = []
-      }
-      // Claim database handles first. Moving a sidecar while its database is still open
-      // could split an uncheckpointed commit from the only process capable of reading it.
-      const order = [...originals].sort(
-        (a, b) => Number(/-(?:wal|shm|journal)$/.test(a)) - Number(/-(?:wal|shm|journal)$/.test(b))
-      )
-      for (const name of order) {
-        await exactCopy?.assertSource()
-        await directoryIdentity(pending)
-        await rename(join(source, name), join(pending, name))
-      }
+      await withSourceWritersExcluded(paths, async () => {
+        if (!staged) {
+          await mkdir(pending, { mode: 0o700 })
+          await directoryIdentity(pending)
+          staged = []
+        }
+        // Claim database handles first. Moving a sidecar while its database is still open
+        // could split an uncheckpointed commit from the only process capable of reading it.
+        const order = [...originals].sort(
+          (a, b) => Number(/-(?:wal|shm|journal)$/.test(a)) - Number(/-(?:wal|shm|journal)$/.test(b))
+        )
+        for (const name of order) {
+          await exactCopy?.assertSource()
+          await directoryIdentity(pending)
+          await rename(join(source, name), join(pending, name))
+        }
+      })
       const members = await directoryMembers(pending)
       if (members?.length !== expected.size || (await visible()).length) return preserve()
       for (const name of members) {
@@ -214,27 +222,37 @@ export async function releaseSourceSqliteFamily(
       (await inspection.mustPreserve(ready))
     )
       return preserve()
+    // Windows cannot rename a parent while a child is held open. Reacquire the
+    // complete ready family before unlinking its first member, also on crash recovery.
     for (const name of committed) {
-      const file = verified.get(name) ?? (await verify(ready, name))
+      const file = verified.get(name) ?? await verify(ready, name)
       if (!file || (await inspection.mustPreserve(join(ready, name)))) return preserve()
       verified.set(name, file)
     }
-    const isUnchanged = async (name: string, file: FileEntry) => {
-      const current = await lstat(join(ready, name), { bigint: true })
-      return (
-        file.id === [current.dev, current.ino].join(":") && file.changed === String(current.ctimeNs)
-      )
-    }
-    for (const [name, file] of verified) if (!(await isUnchanged(name, file))) return preserve()
-    if ((await visible()).length) return preserve()
-    for (const [name, file] of verified) {
-      if (!(await isUnchanged(name, file))) throw new Error("暂存数据库已改变，已保留剩余文件")
-      if (exactCopy) {
-        await directoryIdentity(ready)
-        await exactCopy.unlinkVerified(join(ready, name), file)
-      } else await unlink(join(ready, name))
-      result.removed++
-    }
+    const paths = [...verified].map(([name, file]) => ({ path: join(ready, name), id: file.id }))
+    const released = await withSourceWritersExcluded(paths, async () => {
+      const isUnchanged = async (name: string, file: FileEntry) => {
+        const current = await lstat(join(ready, name), { bigint: true })
+        return (
+          file.id === [current.dev, current.ino].join(":") && file.changed === String(current.ctimeNs)
+        )
+      }
+      for (const [name, file] of verified) if (!(await isUnchanged(name, file))) return false
+      if ((await visible()).length) return false
+      for (const [name, file] of verified) {
+        if (!(await isUnchanged(name, file))) throw new Error("暂存数据库已改变，已保留剩余文件")
+        if (exactCopy) {
+          await directoryIdentity(ready)
+          await exactCopy.unlinkVerified(join(ready, name), file)
+        } else {
+          inspection.assertActive()
+          await unlink(join(ready, name))
+        }
+        result.removed++
+      }
+      return true
+    })
+    if (!released) return preserve()
     if (!(await inspection.mustPreserve(ready))) await rmdir(ready)
   } catch {
     await exactCopy?.assertSource()
