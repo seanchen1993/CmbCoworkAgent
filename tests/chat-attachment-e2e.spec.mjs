@@ -39,7 +39,7 @@ try {
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
   const bytes = await sharp({ create: { width: 12, height: 6, channels: 3, background: "blue" } }).png().toBuffer()
-  const docx = visualDocx([bytes, bytes])
+  const docx = visualDocx([bytes, bytes, bytes, bytes])
   await writeFile(join(profile, "word.docx"), docx)
   await writeFile(join(profile, "script.html"), "<script>document.body.append('scripted report')</script>")
   const result = await page.evaluate(async ({ profile, png, docx, xlsx, inline }) => {
@@ -95,14 +95,14 @@ try {
   assert.equal(result.image.attachment.content, "")
   assert.equal(result.word.success, true, result.word.error)
   assert.match(result.word.attachment.content, /Row 1【图 1】[\s\S]*Row 2【图 2】/)
-  assert.deepEqual(result.word.attachment.embeddedImages.map(image => [image.width, image.height]), [[12, 6], [12, 6]])
+  assert.deepEqual(result.word.attachment.embeddedImages.map(image => [image.width, image.height]), [[12, 6], [12, 6], [12, 6], [12, 6]])
   assert.equal("documentImages" in result.word.attachment, false)
   assert.match(result.sheet.attachment.content, /C5 附近 【图 1】/)
   assert.match(result.sheet.attachment.visualNotice, /原生图表/)
   assert.equal(result.sheet.attachment.embeddedImages.length, 1)
   assert.equal(result.web.attachment.embeddedImages.length, 1)
   assert.match(result.web.attachment.visualNotice, /外部/)
-  assert.equal(result.atFile.embeddedImages.length, 2)
+  assert.equal(result.atFile.embeddedImages.length, 4)
   assert.match(result.atHtml.content, /scripted report/)
   assert.equal(result.bad.success, false)
   assert.equal(result.status, "missing")
@@ -180,10 +180,10 @@ async function verifyBotAttachmentPreviews(page, bytes, docx) {
       wrongGroup: await api.readAttachmentImages(bot.id, groupPhoto.botInputId).then(() => false, () => true)
     }
   }, { png: Array.from(bytes), document: Array.from(docx) })
-  assert.deepEqual(neighboringCounts, [1, 1, 1, 1, 2, 2])
+  assert.deepEqual(neighboringCounts, [1, 1, 1, 1, 4, 4])
   assert.equal(nextUpload, "next.png")
   assert.deepEqual(direct.map(image => image.filename), ["bot-photo.png"])
-  assert.equal(embedded.length, 2)
+  assert.equal(embedded.length, 4)
   assert.deepEqual(groupImages.map(image => image.filename), ["group-photo.png"])
   for (const image of [...direct, ...embedded, ...groupImages]) {
     assert.match(image.url, /^data:image\/webp;base64,/)
@@ -247,11 +247,16 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const filename = "sent-history.png"
     const question = "Describe the uploaded color swatch."
     const composer = chat.locator("textarea.composer-textarea")
-    await submitImage(page, composer, composer, filename, bytes, question)
+    await submitImage(page, composer, composer, filename, bytes, question, filename, 4)
     const message = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: question })
     await verifyQuestionImage(page, chat, 1, message, filename)
     await chat.getByText(answer, { exact: true }).first().waitFor({ timeout: 90_000 })
     assert.ok(receivedImage, "the submitted image also reached the model")
+    const currentImages = modelRequests.find(request => request.messages?.some(message =>
+      Array.isArray(message.content) && message.content.some(part => part.text?.includes(question))))
+      ?.messages.filter(message => message.role === "user").at(-1)?.content
+    assert.equal(currentImages?.filter(part => part.type === "image_url").length, 4,
+      "all four ordinary images must reach the real SDK HTTP request")
     await page.reload({ waitUntil: "domcontentloaded" })
     const saved = await page.evaluate(id => window.api.threads.get(id), threadId)
     await page.getByText(saved.title, { exact: true }).first().click()
@@ -260,11 +265,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const docQuestion = "Compare the figures in this report."
     const docName = "illustrated-report.docx"
     const other = await sharp({ create: { width: 5, height: 8, channels: 3, background: "red" } }).png().toBuffer()
-    await submitImage(page, composer, composer, docName, visualDocx([bytes, other]), docQuestion,
-      docName + " · 图 2")
+    await submitImage(page, composer, composer, docName, visualDocx([bytes, other, bytes, other]), docQuestion,
+      docName + " · 图 4")
     const docMessage = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: docQuestion })
     await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 1")
-    await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 2", [5, 8])
+    await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 4", [5, 8])
 
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
@@ -280,9 +285,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const botFilename = "bot-history.png"
     const botQuestion = "Inspect the Bot color swatch."
     await submitImage(page, bot.getByRole("button", { name: "添加文件", exact: true }),
-      botComposer, botFilename, bytes, botQuestion)
+      botComposer, botFilename, bytes, botQuestion, botFilename, 4)
     const botMessage = bot.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: botQuestion })
     await verifyInlineImage(page, botMessage, botFilename)
+    await botMessage.locator('button[aria-label^="预览图片 "]').nth(3).waitFor()
+    assert.equal(await botMessage.locator('button[aria-label^="预览图片 "]').count(), 4)
     await page.reload({ waitUntil: "domcontentloaded" })
     await openBot()
     await verifyInlineImage(page, botMessage, botFilename)
@@ -293,9 +300,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const groupFilename = "group-history.png"
     const groupQuestion = "Describe the group color swatch."
     await submitImage(page, groupComposer, groupComposer.getByRole("textbox"),
-      groupFilename, bytes, groupQuestion)
+      groupFilename, bytes, groupQuestion, groupFilename, 4)
     const groupMessage = page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupQuestion })
     await verifyInlineImage(page, groupMessage, groupFilename)
+    await groupMessage.locator('button[aria-label^="预览图片 "]').nth(3).waitFor()
+    assert.equal(await groupMessage.locator('button[aria-label^="预览图片 "]').count(), 4)
     await page.reload({ waitUntil: "domcontentloaded" })
     await page.getByText("Bots", { exact: true }).first().click()
     await openGroup()
@@ -337,7 +346,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
 
 async function verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests) {
   const requestOffset = modelRequests.length
-  const docx = visualDocx([bytes, bytes])
+  const docx = visualDocx([bytes, bytes, bytes, bytes])
   const alternateWorkspace = join(workspacePath, "project-alternate-workspace")
   await mkdir(alternateWorkspace)
   const result = await page.evaluate(
@@ -475,14 +484,14 @@ async function verifyProjectImageAttachments(page, workspacePath, bytes, modelRe
     }
   )
   assert.match(result.preview, /^data:image\/webp;base64,/)
-  assert.equal(result.wordCount, 2)
+  assert.equal(result.wordCount, 4)
   assert.equal(result.sheetCount, 1)
   assert.equal(result.htmlCount, 1)
   assert.equal(result.staleDraftRejected, true)
   assert.match(result.html, /Q2\s+317/)
   for (const [question, expected] of [
     ["Describe the project image.", 1],
-    ["Compare the project report figures.", 2]
+    ["Compare the project report figures.", 4]
   ]) {
     const matched = modelRequests.slice(requestOffset).some((request) => {
       const last = request.messages?.filter((message) => message.role === "user").at(-1)
@@ -521,7 +530,7 @@ async function verifyProjectImageAttachments(page, workspacePath, bytes, modelRe
       )
     return { counts: images.map((value) => value.length), foreignImages }
   }, result.messages)
-  assert.deepEqual(restored.counts, [1, 2])
+  assert.deepEqual(restored.counts, [1, 4])
   assert.equal(restored.foreignImages, 0)
   console.log(
     "Project images and document figures reached the model and survived reload with cross-thread isolation"
@@ -603,8 +612,8 @@ async function verifyFeatureImageAttachments(page, workspacePath, bytes, docx) {
     },
     { workspacePath, png: Array.from(bytes), docx: Array.from(docx) }
   )
-  assert.equal(result.documentImages, 2)
-  assert.equal(result.mentionImages, 2)
+  assert.equal(result.documentImages, 4)
+  assert.equal(result.mentionImages, 4)
   assert.match(result.preview, /^data:image\/webp;base64,/)
   assert.deepEqual(
     result.history,
@@ -693,15 +702,17 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   console.log("Ordinary and work images survived link, unlink, reload and reassociation with cross-thread isolation")
 }
 
-async function submitImage(page, drop, composer, filename, bytes, question, previewName = filename) {
-  const dataTransfer = await page.evaluateHandle(({ filename, bytes }) => {
+async function submitImage(page, drop, composer, filename, bytes, question, previewName = filename, copies = 1) {
+  const dataTransfer = await page.evaluateHandle(({ filename, bytes, copies }) => {
     const data = new DataTransfer()
-    data.items.add(new File([Uint8Array.from(bytes)], filename))
+    for (let index = 0; index < copies; index++)
+      data.items.add(new File([Uint8Array.from(bytes)], index ? `extra-${index}-${filename}` : filename))
     return data
-  }, { filename, bytes: Array.from(bytes) })
+  }, { filename, bytes: Array.from(bytes), copies })
   try {
     await drop.dispatchEvent("drop", { dataTransfer })
     await page.getByRole("button", { name: `预览图片 ${previewName}`, exact: true }).waitFor()
+    if (copies > 1) await page.getByRole("button", { name: `预览图片 extra-${copies - 1}-${filename}`, exact: true }).waitFor()
     await composer.fill(question)
     await composer.press("Enter")
   } finally {

@@ -1,3 +1,4 @@
+import { MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { visualDocx, visualXlsx } from "../../tests/support/document-attachment-fixtures.mjs"
 import { describe, expect, it } from "vitest"
 import { encode } from "iconv-lite"
@@ -140,8 +141,12 @@ describe("document visuals", () => {
     const parsed = await parseFileBytes("pictures.docx",
       buffer(visualDocx([image, image, image, image], { imageOnly: true })), undefined, true)
     expect(parsed.content).toContain("【图 1】")
-    expect(parsed.documentImages).toHaveLength(3)
-    expect(parsed.visualNotice).toContain("超过图片数量上限")
+    expect(parsed.documentImages).toHaveLength(4)
+    expect(parsed.visualNotice).toBeUndefined()
+    const protectedInput = await parseFileBytes("many.docx",
+      buffer(visualDocx(Array.from({ length: MAX_CHAT_IMAGE_REFERENCES + 1 }, () => image))), undefined, true)
+    expect(protectedInput.documentImages).toHaveLength(MAX_CHAT_IMAGE_REFERENCES)
+    expect(protectedInput.visualNotice).toContain("超过客户端图片处理上限")
     await expect(parseFileBytes("broken.docx",
       buffer(visualDocx([image], { missingRelationship: true })))).rejects.toThrow("无法解析 Word 文档")
     const missing = await parseFileBytes("broken.docx", buffer(visualDocx([null])))

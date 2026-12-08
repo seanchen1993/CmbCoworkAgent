@@ -100,7 +100,7 @@ try {
   assert.deepEqual(await events(), [])
 
   const upload = page.getByRole("button", { name: "上传文件", exact: true })
-  assert.match(await upload.getAttribute("title") ?? "", /文档或图片.*最多选 3 个文件/)
+  assert.match(await upload.getAttribute("title") ?? "", /文档或图片.*单张设计参考图/)
   await upload.click()
   assert.deepEqual((await events()).at(-1), { kind: "file", menuMounted: false, userActivation: true })
 

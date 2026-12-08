@@ -1,5 +1,5 @@
 import type { FileAttachment, SubmittedChatImage } from "./file-attachment"
-import { submittedAttachmentImages, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "./file-attachment"
+import { submittedAttachmentImages, MAX_CHAT_IMAGE_REFERENCES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "./file-attachment"
 
 const escXml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -10,7 +10,7 @@ export function chatImageMarker(image: Pick<SubmittedChatImage, "filename" | "sl
 
 /** Count the legacy document envelopes, skipping their opaque contents. Images use their sidecar. */
 export function chatAttachmentBudgetError(message: string, images: number | readonly SubmittedChatImage[] = 0): string | undefined {
-  if (typeof images !== "number" && (!Array.isArray(images) || images.length > MAX_ATTACHMENT_PICKER_FILES ||
+  if (typeof images !== "number" && (!Array.isArray(images) || images.length > MAX_CHAT_IMAGE_REFERENCES ||
       images.some(image => !image || typeof image.filename !== "string" || image.filename.length > 512 ||
         !Number.isInteger(image.slot)))) return "图片引用无效"
   const markers = new Set(typeof images === "number" ? [] : images.map(image => "\n" + chatImageMarker(image)))
@@ -34,7 +34,7 @@ export function chatAttachmentBudgetError(message: string, images: number | read
     opener.lastIndex = end + closing.length
     match = opener.exec(message)
   }
-  if (files > MAX_ATTACHMENT_PICKER_FILES) return "每条消息最多添加 3 个附件"
+  if (files > MAX_ATTACHMENT_PICKER_FILES) return `附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`
   if (chars > MAX_ATTACHMENT_TOTAL_CHARS) return "附件文本合计超过 24,000 字符"
   return undefined
 }

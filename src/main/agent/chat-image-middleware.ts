@@ -1,8 +1,9 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
-import { createMiddleware } from "langchain"
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
+import { countTokensApproximately, createMiddleware, SystemMessage } from "langchain"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
-import { ESTIMATED_TOKENS_PER_CHAT_IMAGE } from "../../shared/chat-image-budget"
-import { boundChatImageReceipt, readChatImage } from "../chat-images"
+import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
+import { boundChatImageReceipt, getChatImageSize, readChatImage } from "../chat-images"
 import {
   isDesktopChatImageScope,
   planChatImages,
@@ -11,20 +12,71 @@ import {
 
 export { isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-plan"
 
+export interface ChatImageBudgetOptions {
+  inputBudgetTokens?: number
+  limits?: ImageInputLimits
+}
+
+export interface ChatImageRequestContext {
+  systemMessage?: unknown
+  tools?: unknown[]
+  omitHistoryImages?: boolean
+}
+
+/** Transient request metadata, never stored in checkpoint messages or receipts. */
+export const CHAT_IMAGE_REQUEST_CONTEXT = Symbol("chatImageRequestContext")
+
+function requestPlan(
+  threadId: string,
+  messages: BaseMessage[],
+  scope: ChatImageMessageScope | undefined,
+  options: ChatImageBudgetOptions,
+  context: ChatImageRequestContext,
+  strict: boolean
+) {
+  if (!scope) return []
+  const counted = SystemMessage.isInstance(context.systemMessage)
+    ? [context.systemMessage, ...messages]
+    : messages
+  const tools = context.tools?.length ? (context.tools as Record<string, unknown>[]) : null
+  const sizes = new Map<string, number | undefined>()
+  return planChatImages(messages, scope, (id) => boundChatImageReceipt(threadId, id), {
+    ...options,
+    strict,
+    omitHistoryImages: context.omitHistoryImages,
+    textTokens: countTokensApproximately(counted, tools),
+    // Message dictionaries include tool calls and text escaping. Reserve framing and
+    // provider fields as well; the fetch guard verifies the final serialized body.
+    requestBytes:
+      Buffer.byteLength(
+        JSON.stringify({
+          messages: counted.map((message) => message.toDict()),
+          tools: tools?.map((tool) => convertToOpenAITool(tool))
+        })
+      ) + 4096,
+    imageSize: (ref) => {
+      if (!sizes.has(ref.id)) sizes.set(ref.id, getChatImageSize(threadId, ref.id))
+      return sizes.get(ref.id)
+    }
+  })
+}
+
 export function estimateChatImageTokens(
   threadId: string,
   messages: BaseMessage[],
-  scope?: ChatImageMessageScope
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {},
+  context: ChatImageRequestContext = {}
 ): number[] {
   const estimates = messages.map(() => 0)
-  const plan = planChatImages(messages, scope, (id) => boundChatImageReceipt(threadId, id))
+  const plan = requestPlan(threadId, messages, scope, options, context, false)
   for (const entry of plan) {
     if (entry.action !== "send") continue
     const message = messages[entry.index]
     const text = typeof message.content === "string" ? message.content : message.text
     estimates[entry.index] =
       entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).length *
-      ESTIMATED_TOKENS_PER_CHAT_IMAGE
+      resolveImageInputLimits(options.limits).estimatedTokensPerImage
   }
   return estimates
 }
@@ -40,13 +92,15 @@ function unavailableHistory(text: string) {
 export async function materializeChatImages(
   threadId: string,
   original: BaseMessage[],
-  scope?: ChatImageMessageScope
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {},
+  context: ChatImageRequestContext = {}
 ) {
   if (!scope) return original
   const desktop = isDesktopChatImageScope(scope)
   if (!desktop && !scope.messageId) return original
   const messages = [...original]
-  const plan = planChatImages(original, scope, (id) => boundChatImageReceipt(threadId, id))
+  const plan = requestPlan(threadId, original, scope, options, context, true)
   for (const { index, refs, required, action } of plan) {
     const message = messages[index]
     let text = typeof message.content === "string" ? message.content : message.text
@@ -104,13 +158,23 @@ export async function materializeChatImages(
   return messages
 }
 
-export function createChatImageMiddleware(threadId: string, scope?: ChatImageMessageScope) {
+export function createChatImageMiddleware(
+  threadId: string,
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {}
+) {
   return createMiddleware({
     name: "chatImageInput",
     wrapModelCall: async (request, handler) =>
       handler({
         ...request,
-        messages: await materializeChatImages(threadId, request.messages, scope)
+        messages: await materializeChatImages(threadId, request.messages, scope, options, {
+          ...(request as { [CHAT_IMAGE_REQUEST_CONTEXT]?: ChatImageRequestContext })[
+            CHAT_IMAGE_REQUEST_CONTEXT
+          ],
+          systemMessage: request.systemMessage,
+          tools: request.tools
+        })
       })
   })
 }

@@ -170,16 +170,26 @@ describe("builtin model registry", () => {
 
   it("uses text for Maodou and preserves image input for custom models", () => {
     configureIdleModel()
-    state.customConfigs = [{
-      id: "vision",
-      name: "Custom Vision",
-      model: "vision",
-      baseUrl: "https://custom.example.test/v1",
-      inputModalities: ["text", "image"]
-    }]
+    state.customConfigs = [
+      {
+        id: "vision",
+        name: "Custom Vision",
+        model: "vision",
+        baseUrl: "https://custom.example.test/v1",
+        inputModalities: ["text", "image"],
+        imageInputLimits: { maxImages: 12, estimatedTokensPerImage: 8192 }
+      }
+    ]
 
-    expect(getBuiltinModelConfigs().map((model) => model.inputModalities)).toEqual([["text"], ["text"]])
+    expect(getBuiltinModelConfigs().map((model) => model.inputModalities)).toEqual([
+      ["text"],
+      ["text"]
+    ])
     expect(getModelConfigByRef("custom:vision")?.inputModalities).toEqual(["text", "image"])
+    expect(getModelConfigByRef("custom:vision")?.imageInputLimits).toEqual({
+      maxImages: 12,
+      estimatedTokensPerImage: 8192
+    })
   })
 
   it("publishes canonical Maodou names and locks their display name and request model", () => {

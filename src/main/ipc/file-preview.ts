@@ -1,3 +1,4 @@
+import { MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
 import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent, type WebContents } from "electron"
 import path from "node:path"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
@@ -376,7 +377,7 @@ export function registerWorkspaceFilePreviewHandlers(
       return pinQueuedChatImages(request.threadId, root, request.messageId, request.ids, request.previousMessageId)
     }
     if (request.action === "unpin") return unpinQueuedChatImages(request.threadId, request.messageId, root)
-    if (request.action !== "discard" || !Array.isArray(request.ids) || request.ids.length > 3)
+    if (request.action !== "discard" || !Array.isArray(request.ids) || request.ids.length > MAX_CHAT_IMAGE_REFERENCES)
       throw new Error("图片草稿请求无效")
     for (const id of request.ids) {
       assertCurrent()

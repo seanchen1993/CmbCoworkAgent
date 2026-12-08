@@ -1,6 +1,10 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
-import { MAX_MODEL_REQUEST_IMAGES } from "../../shared/chat-image-budget"
+import {
+  MAX_MODEL_REQUEST_IMAGE_BYTES,
+  resolveImageInputLimits,
+  type ImageInputLimits
+} from "../../shared/chat-image-budget"
 import type { SubmittedChatImage } from "../../shared/file-attachment"
 
 type DesktopChatImageScope = "desktop" | { source: "desktop"; messageId?: string }
@@ -23,17 +27,30 @@ export interface ChatImagePlanEntry {
   action: "send" | "omit" | "unavailable"
 }
 
+export interface ChatImagePlanBudget {
+  limits?: ImageInputLimits
+  inputBudgetTokens?: number
+  textTokens?: number
+  requestBytes?: number
+  imageSize?: (ref: SubmittedChatImage) => number | undefined
+  omitHistoryImages?: boolean
+  /** Counting must retain the current group so compaction can reclaim text first. */
+  strict?: boolean
+}
+
 /** Plan from trusted receipts only; never read pixels or change checkpoint messages. */
 export function planChatImages(
   messages: BaseMessage[],
   scope: ChatImageMessageScope | undefined,
-  receiptForMessage: (messageId: string) => ImageReceipt | undefined
+  receiptForMessage: (messageId: string) => ImageReceipt | undefined,
+  budget: ChatImagePlanBudget = {}
 ): ChatImagePlanEntry[] {
   if (!scope) return []
   const desktop = isDesktopChatImageScope(scope)
   if (!desktop && !scope.messageId) return []
   const expectedSource = desktop ? undefined : "bot"
   const currentId = scope === "desktop" ? undefined : scope.messageId
+  const latestHumanIndex = messages.findLastIndex((message) => HumanMessage.isInstance(message))
   const candidates: Array<ChatImagePlanEntry & { exact: boolean }> = []
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]
@@ -48,7 +65,7 @@ export function planChatImages(
     if (!exact && !hasDeclaration && !hasMarker) continue
     const receipt = message.id ? receiptForMessage(message.id) : undefined
     const refs = receipt?.source === expectedSource ? [...(receipt?.images ?? [])] : []
-    const required = !desktop || scope === "desktop" || exact
+    const required = !desktop || exact || (scope === "desktop" && index === latestHumanIndex)
     if (!refs.length) {
       if (required && (exact || hasDeclaration)) throw new Error("本会话无法读取该图片，请重新添加")
       candidates.push({ index, refs, required, exact, action: "unavailable" })
@@ -61,22 +78,55 @@ export function planChatImages(
   candidates.sort(
     (left, right) => Number(right.exact) - Number(left.exact) || right.index - left.index
   )
+  const limits = resolveImageInputLimits(budget.limits)
   let count = 0
+  let imageBytes = 0
+  let requestBytes = budget.requestBytes ?? 0
+  let tokens = budget.textTokens ?? 0
+  let historyFull = budget.omitHistoryImages === true
   for (const entry of candidates) {
     if (entry.action !== "send") continue
-    if (count + entry.refs.length > MAX_MODEL_REQUEST_IMAGES) {
-      if (entry.required && (scope !== "desktop" || entry.refs.length > MAX_MODEL_REQUEST_IMAGES))
-        throw new Error("图片数量超限")
-      entry.action = "omit"
-      // Keep a contiguous newest history window instead of cherry-picking older groups.
-      count = MAX_MODEL_REQUEST_IMAGES
-      continue
-    }
     const message = messages[entry.index]
     const text = typeof message.content === "string" ? message.content : message.text
     if (entry.required && entry.refs.some((ref) => !text.includes(chatImageMarker(ref))))
       throw new Error("图片消息已改变，请重新添加图片")
-    count += entry.refs.length
+    // A historical marker removed by a hook cannot consume a pixel budget.
+    const selectedRefs = entry.refs.filter((ref) => text.includes(chatImageMarker(ref)))
+    const sizes = selectedRefs.map((ref) => budget.imageSize?.(ref))
+    const missingSize = budget.imageSize !== undefined && sizes.some((size) => size === undefined)
+    if (missingSize) {
+      if (entry.required) throw new Error("本会话无法读取该图片，请重新添加")
+      entry.action = "unavailable"
+      continue
+    }
+    const bytes = sizes.reduce<number>((sum, size) => sum + (size ?? 0), 0)
+    // Includes data URL/block wrappers and base64 expansion, without loading pixels.
+    const encodedBytes = sizes.reduce<number>(
+      (sum, size) => sum + 4 * Math.ceil((size ?? 0) / 3) + 256,
+      0
+    )
+    const imageTokens = selectedRefs.length * limits.estimatedTokensPerImage
+    const exceedsCount = count + selectedRefs.length > limits.maxImages
+    const exceedsBytes =
+      sizes.some((size) => (size ?? 0) > limits.maxImageBytes) ||
+      imageBytes + bytes > MAX_MODEL_REQUEST_IMAGE_BYTES ||
+      requestBytes + encodedBytes > limits.maxRequestBytes
+    const exceedsTokens = tokens + imageTokens > (budget.inputBudgetTokens ?? Infinity)
+    if (!entry.required && (historyFull || exceedsCount || exceedsBytes || exceedsTokens)) {
+      entry.action = "omit"
+      // Keep a contiguous newest history window instead of cherry-picking older groups.
+      historyFull = true
+      continue
+    }
+    if (entry.required && budget.strict) {
+      if (exceedsCount) throw new Error("当前图片数量超出模型或应用上限，请减少图片后重试")
+      if (exceedsBytes) throw new Error("当前图片或请求大小超出模型或应用上限，请减少图片后重试")
+      if (exceedsTokens) throw new Error("当前图片轮次超出模型上下文，请减少图片后重试")
+    }
+    count += selectedRefs.length
+    imageBytes += bytes
+    requestBytes += encodedBytes
+    tokens += imageTokens
   }
   return candidates.map(({ index, refs, required, action }) => ({ index, refs, required, action }))
 }

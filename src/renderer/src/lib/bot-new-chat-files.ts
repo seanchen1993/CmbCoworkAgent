@@ -3,14 +3,17 @@ import {
   isChatImagePath,
   isVisualDocumentPath,
   MAX_ATTACHMENT_FILE_BYTES,
+  attachmentSourceBudgetError,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES,
   type FileAttachment
 } from "../../../shared/file-attachment"
 
-export function validateNewChatFiles(files: readonly File[], existingCount = 0): void {
+export function validateNewChatFiles(files: readonly File[], existingCount = 0, existingBytes = 0): void {
   if (files.length + existingCount > MAX_ATTACHMENT_PICKER_FILES)
     throw new Error(`一次最多添加 ${MAX_ATTACHMENT_PICKER_FILES} 个附件。`)
+  const budgetError = attachmentSourceBudgetError(files, existingBytes)
+  if (budgetError) throw new Error(budgetError)
   if (files.some((file) => file.size > MAX_ATTACHMENT_FILE_BYTES))
     throw new Error("单个附件不能超过 5 MiB。")
 }
@@ -37,7 +40,7 @@ export class BotDraftFileTransfer {
     existing: readonly FileAttachment[],
     isCurrent: () => boolean
   ): Promise<FileAttachment[]> {
-    validateNewChatFiles(files, existing.length)
+    validateNewChatFiles(files, existing.length, existing.reduce((total, file) => total + file.size, 0))
     const scope = JSON.stringify([client.hostId, groupId ? "group" : "bot", groupId ?? botId])
     if (scope !== this.scope) {
       this.clear()

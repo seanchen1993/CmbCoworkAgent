@@ -9,7 +9,7 @@ import {
   attachmentMimeTypes,
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
-  MAX_CHAT_IMAGES
+  MAX_CHAT_IMAGE_REFERENCES
 } from "../shared/file-attachment"
 
 export { MAX_ATTACHMENT_FILE_BYTES } from "../shared/file-attachment"
@@ -235,7 +235,7 @@ async function parseDocx(buffer: Buffer, archive: AdmZip, images: DocumentImages
       const supported = ["image/png", "image/jpeg", "image/webp"].includes(image.contentType)
       let label: string
       if (!supported) label = images.omit("图片格式不支持")
-      else if (images.images.length >= MAX_CHAT_IMAGES) label = images.omit("超过图片数量上限")
+      else if (images.images.length >= MAX_CHAT_IMAGE_REFERENCES) label = images.omit("超过客户端图片处理上限")
       else {
         try {
           const bytes = await image.readAsBuffer()

@@ -65,7 +65,7 @@ export function DesignAttachmentMenu({
       <button
         type="button"
         aria-label="上传文件"
-        title="附加文档或图片（png / jpg / webp），单次最多选 3 个文件"
+        title="附加文档或图片（png / jpg / webp），图片作为单张设计参考图"
         disabled={attachmentLoading}
         onClick={onUploadFile}
         style={{ ...buttonStyle, opacity: attachmentLoading ? 0.5 : 1 }}

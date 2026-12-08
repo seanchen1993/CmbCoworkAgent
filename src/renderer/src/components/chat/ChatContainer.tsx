@@ -273,13 +273,14 @@ import {
   attachmentFallbackText,
   attachmentImages,
   submittedAttachmentImages,
-  MAX_CHAT_IMAGES,
+  MAX_CHAT_IMAGE_REFERENCES,
   chatImageExtensions,
   isChatImagePath,
   isVisualDocumentPath,
   chatUploadExtensions,
   chatUploadLabel,
   MAX_ATTACHMENT_FILE_BYTES,
+  attachmentSourceBudgetError,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_PICKER_FILES,
   type DraftAttachmentImage,
@@ -3015,6 +3016,10 @@ export function ChatContainer({
           ? await readForCurrentAttachmentDraft(isCurrent, inputsOrPicker) : inputsOrPicker
         if (!inputs || !isCurrent()) return
         const snapshot = attachmentsRef.current
+        const rawBudgetError = attachmentSourceBudgetError(
+          inputs.flatMap(input => input.kind === "file" ? [input.file] : []),
+          snapshot.reduce((total, file) => total + file.size, 0))
+        if (rawBudgetError) { setError(rawBudgetError); return }
         const added: FileAttachment[] = []
         let currentCount = snapshot.length + mentionedFilesRef.current.length
         let currentChars = snapshot.reduce((sum, a) => sum + a.content.length, 0) +
@@ -3111,11 +3116,13 @@ export function ChatContainer({
               setError("附件文字已达上限，请缩减文字附件后重试。")
               continue
             }
+            const totalError = attachmentSourceBudgetError([...snapshot, ...added, result.attachment])
+            if (totalError) { setError(totalError); continue }
             const attachment = remaining <= 0 && result.attachment.content.length
               ? { ...result.attachment, content: "", truncated: true }
               : result.attachment
-            if ([...snapshot, ...added, attachment].flatMap(attachmentImages).length > MAX_CHAT_IMAGES) {
-              setError("每条消息最多发送 3 张图片，含文档内嵌图片")
+            if ([...snapshot, ...added, attachment].flatMap(attachmentImages).length > MAX_CHAT_IMAGE_REFERENCES) {
+              setError(`图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
               continue
             }
             added.push(attachment.image ? { ...attachment, image: { ...attachment.image,
@@ -3137,10 +3144,10 @@ export function ChatContainer({
       } catch (err) {
         if (isCurrent()) setError(err instanceof Error ? err.message : "文件处理异常")
       } finally {
-        for (let offset = 0; offset < stagedImages.length; offset += MAX_CHAT_IMAGES) {
+        for (let offset = 0; offset < stagedImages.length; offset += MAX_CHAT_IMAGE_REFERENCES) {
           void window.api.file.updateImageOwners({ action: "discard", threadId,
             workspacePath: uploadDraft.workspacePath ?? null,
-            ids: stagedImages.slice(offset, offset + MAX_CHAT_IMAGES) }).catch(() => undefined)
+            ids: stagedImages.slice(offset, offset + MAX_CHAT_IMAGE_REFERENCES) }).catch(() => undefined)
         }
         if (ordinaryUploadPending.current === uploadDraft) {
           ordinaryUploadPending.current = null
@@ -3197,6 +3204,8 @@ export function ChatContainer({
             currentDraft.draftMentionedWorkspaceFiles !== existingMentions) return
           next = currentDraft.draftAttachments.map(file => file === replacement ? selected : file)
         } else next = [...attachmentsRef.current, ...files]
+        const budgetError = attachmentSourceBudgetError(next)
+        if (budgetError) throw new Error(budgetError)
         attachmentsRef.current = next
         setAttachments(next)
       } catch (error) {
@@ -3266,12 +3275,21 @@ export function ChatContainer({
           0,
           MAX_ATTACHMENTS - attachmentsRef.current.length - mentionedFilesRef.current.length
         )
-        const dropped = Array.from(files).slice(0, availableSlots)
+        if (files.length > availableSlots) {
+          setError(`附件超过客户端处理上限（${MAX_ATTACHMENTS} 个）`)
+          return
+        }
+        const dropped = Array.from(files)
         if (managedTurn?.attachFileBytes) {
           const attachBytes = managedTurn.attachFileBytes
           await addManagedAttachments(async (maxFiles, maxChars) => {
+            const selected = Array.from(files)
+            if (selected.length > maxFiles) throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENTS} 个）`)
+            const budgetError = attachmentSourceBudgetError(selected,
+              attachmentsRef.current.reduce((total, file) => total + file.size, 0))
+            if (budgetError) throw new Error(budgetError)
             const accepted: Array<{ fileName: string; bytes: ArrayBuffer }> = []
-            for (const file of Array.from(files).slice(0, maxFiles)) {
+            for (const file of selected) {
               if (file.size > MAX_ATTACHMENT_FILE_BYTES)
                 throw new Error(`文件"${file.name}"过大，单文件不超过 5MB`)
               accepted.push({ fileName: file.name, bytes: await file.arrayBuffer() })
@@ -7867,11 +7885,13 @@ export function ChatContainer({
           })
         : ""
 
+      const sourceBudgetError = attachmentSourceBudgetError(attachmentPayload ?? [])
+      if (sourceBudgetError) { setError(sourceBudgetError); return }
       if ((attachmentPayload ?? []).reduce((count, file) =>
         count + (file.botInputId ? file.embeddedImageCount ??
           (["image/png", "image/jpeg", "image/webp"].includes(file.mimeType) ? 1 : 0) :
-          attachmentImages(file).length), 0) > MAX_CHAT_IMAGES) {
-        setError("每条消息最多发送 3 张图片，含文档内嵌图片")
+          attachmentImages(file).length), 0) > MAX_CHAT_IMAGE_REFERENCES) {
+        setError(`图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
         return
       }
       const inputFileIds = surface === "bot" ? botInputFileIds(attachmentPayload ?? []) : []
@@ -8184,9 +8204,9 @@ export function ChatContainer({
       }
     } finally {
       releaseImageSource?.()
-      for (let offset = 0; offset < stagedMentionImages.length; offset += MAX_CHAT_IMAGES) {
+      for (let offset = 0; offset < stagedMentionImages.length; offset += MAX_CHAT_IMAGE_REFERENCES) {
         void window.api.file.updateImageOwners({ action: "discard", threadId, workspacePath: workspacePath ?? null,
-          ids: stagedMentionImages.slice(offset, offset + MAX_CHAT_IMAGES) }).catch(() => undefined)
+          ids: stagedMentionImages.slice(offset, offset + MAX_CHAT_IMAGE_REFERENCES) }).catch(() => undefined)
       }
       history?.discard()
       if (shouldLockSubmit) liveSubmitPreparingThreads.delete(threadId)
@@ -12240,8 +12260,12 @@ export function ChatContainer({
                             const attach = managedTurn.attachFileBytes
                             if (!attach) return
                             void addManagedAttachments(async (maxFiles, maxChars) => {
+                              if (files.length > maxFiles) throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENTS} 个）`)
+                              const budgetError = attachmentSourceBudgetError(files,
+                                attachmentsRef.current.reduce((total, file) => total + file.size, 0))
+                              if (budgetError) throw new Error(budgetError)
                               const bytes = [] as Array<{ fileName: string; bytes: ArrayBuffer }>
-                              for (const file of files.slice(0, maxFiles)) {
+                              for (const file of files) {
                                 if (file.size > MAX_ATTACHMENT_FILE_BYTES) throw new Error(`文件“${file.name}”过大，单文件不超过 5MB`)
                                 bytes.push({ fileName: file.name, bytes: await file.arrayBuffer() })
                               }
@@ -12292,7 +12316,7 @@ export function ChatContainer({
                                   setError("单文件不超过 5MB")
                                   return
                                 }
-                                void handleAttachmentInputs(files.slice(0, MAX_ATTACHMENTS)
+                                void handleAttachmentInputs(files
                                   .map(file => ({ kind: "file" as const, file })))
                               }
                         }

@@ -2,7 +2,7 @@ import { basename, extname, posix } from "node:path"
 import { DOMParser, type Options } from "@xmldom/xmldom"
 import type AdmZip from "adm-zip"
 import { utils } from "xlsx"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGES } from "../shared/file-attachment"
+import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 
 export interface DocumentImage {
   index: number
@@ -35,7 +35,7 @@ export class DocumentImages {
   add(mime: string, load: () => Buffer): string {
     const extension = formats[mime.toLowerCase()]
     if (!extension) return this.omit("图片格式不支持")
-    if (this.images.length >= MAX_CHAT_IMAGES) return this.omit("超过图片数量上限")
+    if (this.images.length >= MAX_CHAT_IMAGE_REFERENCES) return this.omit("超过客户端图片处理上限")
     let bytes: Buffer
     try {
       bytes = load()

@@ -125,7 +125,8 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
     return { session, close, errors }
   }
   const original = open(row, "/original")
-  original.session.publish({ draftInput: "compare", draftAttachments: [file, image] })
+  const images = [1, 2, 3, 4].map(index => ({ ...image, image: { ...image.image, id: `10000000-2000-4000-8000-00000000012${index}` } }))
+  original.session.publish({ draftInput: "compare", draftAttachments: [file, ...images] })
   original.close()
   expect(values.size).toBe(1)
   expect(original.errors).toEqual([])
@@ -136,7 +137,7 @@ it("restores cold ordinary image drafts only to their incarnation and workspace 
   expect(recreated.session.state().draftAttachments).toEqual([])
   recreated.close()
   const recovered = open(row, "/original")
-  expect(recovered.session.state().draftAttachments).toEqual([file, image])
+  expect(recovered.session.state().draftAttachments).toEqual([file, ...images])
   expect(recovered.session.state().draftInput).toBe("compare")
   recovered.session.publish({ draftAttachments: [], draftInput: "" })
   expect(values.size).toBe(0)
@@ -192,8 +193,8 @@ describe("drafts that remain with an unlinked native thread", () => {
   function associationFixture() {
     const original = fixture()
     const queuedMessages: QueuedMessage[] = []
-    const get = vi.fn(async (_threadId: string): Promise<Thread | null> => row)
-    const finish = vi.fn(async (_id: string, _error?: string) => {})
+    const get = vi.fn<(threadId: string) => Promise<Thread | null>>(async () => row)
+    const finish = vi.fn<(id: string, error?: string) => Promise<void>>(async () => {})
     const refresh = vi.fn(async () => {})
     vi.stubGlobal("window", { api: { threads: { get } } })
     const context = {

@@ -1,3 +1,4 @@
+import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises"
@@ -37,7 +38,11 @@ export function withBotImagePreview<T>(read: () => Promise<T>): Promise<T> {
   return previewReads.withKey("preview", read)
 }
 
-export async function readBotAttachmentImages(file: BotInputFile, lane: string): Promise<DraftAttachmentImage[]> {
+export async function readBotAttachmentImages(
+  file: BotInputFile,
+  lane: string,
+  budget = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
+): Promise<DraftAttachmentImage[]> {
   const { filename, size } = file.file
   const direct = Boolean(botImageMime(filename, size))
   if (!direct && !(file.attachment?.embeddedImageCount && isVisualDocumentPath(filename))) return []
@@ -47,8 +52,11 @@ export async function readBotAttachmentImages(file: BotInputFile, lane: string):
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   const images: DraftAttachmentImage[] = []
   const add = async (name: string, source: ArrayBuffer, label: string) => {
+    if (budget.remainingBytes <= 0) throw new Error("图片预览合计超过客户端字节上限")
     const { data } = await decodePreviewImage(name, source)
     if (!data) throw new Error("图片预览不可用")
+    if (data.byteLength > budget.remainingBytes) throw new Error("图片预览合计超过客户端字节上限")
+    budget.remainingBytes -= data.byteLength
     images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64") })
   }
   if (direct) await add(filename, bytes, filename)
@@ -60,6 +68,15 @@ export async function readBotAttachmentImages(file: BotInputFile, lane: string):
     for (const image of parsed.documentImages ?? [])
       await add("embedded" + image.extension, image.bytes, filename + " · 图片 " + (image.index + 1))
   }
+  return images
+}
+
+/** A message can contain several documents; their previews share one allocation budget. */
+export async function readBotMessageImages(files: readonly BotInputFile[]): Promise<DraftAttachmentImage[]> {
+  const budget = { remainingBytes: MAX_MODEL_REQUEST_IMAGE_BYTES }
+  const images: DraftAttachmentImage[] = []
+  for (const file of files)
+    images.push(...await readBotAttachmentImages(file, "bot-group-preview:" + file.id, budget))
   return images
 }
 

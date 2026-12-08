@@ -75,6 +75,7 @@ import {
 } from "@/lib/bot-group-history"
 import {
   MAX_ATTACHMENT_FILE_BYTES,
+  attachmentSourceBudgetError,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
   type DraftAttachmentImage,
@@ -242,7 +243,7 @@ export function BotGroupConversation({
       0, MAX_ATTACHMENT_TOTAL_CHARS - currentDraft.attachments.reduce((sum, file) => sum + file.content.length, 0)
     )
     if (count < 1) {
-      setError("一次最多添加 3 个附件。")
+      setError(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）。`)
       return
     }
     const generation = attachmentGeneration.current
@@ -258,15 +259,17 @@ export function BotGroupConversation({
         (dropped.length > count || dropped.some((file) => file.size > MAX_ATTACHMENT_FILE_BYTES))
       )
         throw new Error(`一次最多再添加 ${count} 个附件，单个拖入文件不能超过 5 MiB。`)
+      const budgetError = dropped && attachmentSourceBudgetError(dropped,
+        currentDraft.attachments.reduce((total, file) => total + file.size, 0))
+      if (budgetError) throw new Error(budgetError)
       const added = dropped
         ? await client.attachFileBytes(
             member.id,
-            await Promise.all(
-              dropped.map(async (file) => ({
-                fileName: file.name,
-                bytes: await file.arrayBuffer()
-              }))
-            ),
+            await (async () => {
+              const payload: Array<{ fileName: string; bytes: ArrayBuffer }> = []
+              for (const file of dropped) payload.push({ fileName: file.name, bytes: await file.arrayBuffer() })
+              return payload
+            })(),
             chars,
             group.id
           )
@@ -274,6 +277,8 @@ export function BotGroupConversation({
       if (!current()) return
       const latest = useBotGroupDrafts.getState().drafts[draftKey]
       if (!latest) return
+      const totalError = attachmentSourceBudgetError([...latest.attachments, ...added])
+      if (totalError) throw new Error(totalError)
       editDraft({ attachments: [...latest.attachments, ...added] })
     } catch (cause) {
       if (current()) setError(botErrorMessage(cause, "添加群附件失败，请重试"))

@@ -1,3 +1,4 @@
+import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
@@ -49,11 +50,11 @@ describe("new Bot chat attachment handoff", () => {
         client,
         "a",
         undefined,
-        [file, file],
+        Array(MAX_ATTACHMENT_PICKER_FILES).fill(file),
         [retained("b"), retained("c")],
         () => true
       )
-    ).rejects.toThrow("3")
+    ).rejects.toThrow(String(MAX_ATTACHMENT_PICKER_FILES))
     expect(attachFileBytes).not.toHaveBeenCalled()
   })
 
@@ -107,4 +108,15 @@ describe("new Bot chat attachment handoff", () => {
     await transfer.retain(client, "b", "group", [file], [], () => true)
     expect(attachFileBytes).toHaveBeenCalledTimes(2)
   })
+})
+
+
+it("rejects a large complete source selection before reading any File or calling IPC", async () => {
+  const arrayBuffer = vi.fn()
+  const files = Array.from({ length: 7 }, (_, i) => ({ name: `photo${i}.png`, size: 5 * 1024 * 1024, arrayBuffer }) as unknown as File)
+  const attachFileBytes = vi.fn()
+  await expect(new BotDraftFileTransfer().retain({ hostId: "local", attachFileBytes } as unknown as BotClient,
+    "owner", undefined, files, [], () => true)).rejects.toThrow("32 MiB")
+  expect(arrayBuffer).not.toHaveBeenCalled()
+  expect(attachFileBytes).not.toHaveBeenCalled()
 })

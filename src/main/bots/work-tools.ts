@@ -1,3 +1,4 @@
+import { MAX_ATTACHMENT_PICKER_FILES } from "../../shared/file-attachment"
 import { tool } from "langchain"
 import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
@@ -60,7 +61,7 @@ export function createBotWorkTools(
     threadId: z.string().min(1).max(256),
     incarnation: z.object({ token: z.string().min(1).max(4096).nullable(), legacyCreatedAt: z.number().int().nonnegative() })
   }).strict()
-  const inputFiles = z.array(id).max(3).default([]).describe(
+  const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).default([]).describe(
     "Selected input_id values from the current user's attachment blocks. The host transfers their retained bytes; do not paste attachment XML or substitute source paths. Omit when no attachment is needed."
   )
   const invoke = async (
@@ -160,10 +161,13 @@ export function createBotWorkTools(
             }
           ),
           tool(
-            async ({ remainingRequest: _remainingRequest, finding: _finding, confirmation: _confirmation, ...input }, config) =>
-              invoke("bot_feature_update", config, async (host) =>
+            async ({ remainingRequest, finding, confirmation, ...input }, config) => {
+              // Legacy schema fields are intentionally excluded from the native command.
+              void [remainingRequest, finding, confirmation]
+              return invoke("bot_feature_update", config, async (host) =>
                 (await import("./feature-command")).runBotFeatureCommand(host, taskId, input)
-              ),
+              )
+            },
             {
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },

@@ -1,5 +1,5 @@
 import { BotError } from "./contracts"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGES, type FileAttachment } from "../file-attachment"
+import { MAX_ATTACHMENT_FILE_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../file-attachment"
 
 export const BOT_INPUT_FILE_ID_PATTERN = /^input-[a-f0-9-]{36}$/
 
@@ -34,7 +34,7 @@ export function isBotImageInput(file: BotInputFile): boolean {
 export function botInputImageCount(file: BotInputFile): number {
   if (isBotImageInput(file)) return 1
   const count = file.attachment?.embeddedImageCount
-  return file.blockHash && count && Number.isInteger(count) && count > 0 && count <= MAX_CHAT_IMAGES
+  return file.blockHash && count && Number.isInteger(count) && count > 0 && count <= MAX_CHAT_IMAGE_REFERENCES
     ? count : 0
 }
 

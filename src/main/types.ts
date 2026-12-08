@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "../shared/chat-image-budget"
 import type { ThreadIncarnationSnapshot } from "../shared/thread-incarnation"
 import type { HookConfig } from "./hooks/types"
 import type { TranscriptReasoningUpdate } from "../shared/transcript-reasoning"
@@ -147,6 +148,7 @@ export interface Provider {
 
 // Model configuration
 export interface ModelConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
   id: string
   name: string

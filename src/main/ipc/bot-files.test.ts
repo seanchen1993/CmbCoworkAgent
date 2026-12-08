@@ -1,3 +1,4 @@
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_FILE_BYTES } from "../../shared/file-attachment"
 import { existsSync, readFileSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -230,7 +231,7 @@ it("queues history reads before opening snapshots without taking an image send s
   expect(await Promise.all(sends)).toHaveLength(3)
 })
 
-it.each(["private", "group"] as const)("issues an image receipt only to its %s owner", async scope => {
+it.each(["private", "group"] as const)("issues four ordered image receipts only to their %s owner", async scope => {
   const groupId = scope === "group" ? "g" : undefined
   const bytes = await pngBytes()
   const dir = await mkdtemp(join(tmpdir(), "bot-image-selection-"))
@@ -239,8 +240,8 @@ it.each(["private", "group"] as const)("issues an image receipt only to its %s o
     inputs.map((input: { attachment: object }) => ({ ...input.attachment,
       botInputId: "input-22222222-2222-2222-2222-222222222222" })))
   try {
-    const result = await register()("attach-bytes", "a", [{ fileName: "photo.png", bytes }], 0, groupId)
-    expect(result).toEqual([expect.objectContaining({ mimeType: "image/png", filePath: "", content: "" })])
+    const result = await register()("attach-bytes", "a", Array.from({ length: 4 }, (_, index) => ({ fileName: `photo${index}.png`, bytes })), 0, groupId)
+    expect(result).toEqual(Array.from({ length: 4 }, (_, index) => expect.objectContaining({ filename: `photo${index}.png`, mimeType: "image/png", filePath: "", content: "" })))
     const call = fixture.retainImageSelection.mock.calls[0]
     expect(call.slice(0, 3)).toEqual(["a", groupId, undefined])
     expect(await readFile(call[3][0].path)).toEqual(Buffer.from(bytes))
@@ -250,7 +251,7 @@ it.each(["private", "group"] as const)("issues an image receipt only to its %s o
     expect(fixture.parse).not.toHaveBeenCalled()
     const bad = [{ fileName: "draft.png", bytes }, { fileName: "empty.png", bytes: new ArrayBuffer(0) }]
     await expect(register()("attach-bytes", "a", bad, 500, groupId)).rejects.toThrow()
-    expect(await readdir(join(dir, "bot-image-inputs"))).toHaveLength(1)
+    expect(await readdir(join(dir, "bot-image-inputs"))).toHaveLength(4)
     expect(fixture.retainImageSelection).toHaveBeenCalledTimes(1)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
@@ -832,7 +833,7 @@ describe("Bot file IPC group scope", () => {
       botInputId: "input-11111111-1111-1111-1111-111111111111" })
     expect(result[0].content).toContain("# parsed report")
     expect(result[0].content.length).toBeLessThanOrEqual(500)
-    expect(fixture.stableClose).toHaveBeenCalledOnce()
+    expect(fixture.stableClose).toHaveBeenCalledTimes(2)
     expect(fixture.retainInputFile).toHaveBeenCalledWith("a", expect.objectContaining({
       filePath: "shared/copy.md"
     }), "/private/a/.bot-deliveries/hash/copy.md")
@@ -858,13 +859,13 @@ describe("Bot file IPC group scope", () => {
     const call = register()
     fixture.parse.mockRejectedValueOnce(new Error("parse failed"))
     await expect(call("attach", "a", 3, 500)).rejects.toThrow("parse failed")
-    expect(fixture.stableClose).toHaveBeenCalledOnce()
+    expect(fixture.stableClose).toHaveBeenCalledTimes(2)
     fixture.parse.mockImplementationOnce(async () => {
       fixture.getBot.mockReturnValue({ id: "a", threadId: "private-a", archived: true })
       return { content: "text", size: 4, filename: "report.md", truncated: false }
     })
     await expect(call("attach", "a", 3, 500)).rejects.toThrow("归档")
-    expect(fixture.stableClose).toHaveBeenCalledTimes(2)
+    expect(fixture.stableClose).toHaveBeenCalledTimes(4)
     expect(fixture.retainInputFile).not.toHaveBeenCalled()
   })
 
@@ -944,10 +945,10 @@ describe("Bot file IPC group scope", () => {
       call(
         "attach-bytes",
         "a",
-        Array.from({ length: 4 }, () => ({ fileName: "a.txt", bytes })),
+        Array.from({ length: MAX_ATTACHMENT_PICKER_FILES + 1 }, () => ({ fileName: "a.txt", bytes })),
         500
       )
-    ).rejects.toThrow("3 个文件")
+    ).rejects.toThrow(`${MAX_ATTACHMENT_PICKER_FILES} 个文件`)
     expect(fixture.copyBytes).toHaveBeenCalledTimes(1)
   })
 
@@ -1078,4 +1079,25 @@ describe("Bot file IPC group scope", () => {
     await expect(call("import", "a", "team")).rejects.toThrow("离开")
     expect(fixture.copy).not.toHaveBeenCalled()
   })
+})
+
+
+it("rejects aggregate dropped source bytes before decoding, parsing or retaining any file", async () => {
+  const bytes = new ArrayBuffer(MAX_ATTACHMENT_FILE_BYTES)
+  await expect(register()("attach-bytes", "a", Array.from({ length: 7 }, (_, i) => ({
+    fileName: `photo${i}.png`, bytes
+  })), 0)).rejects.toThrow("32 MiB")
+  expect(fixture.parse).not.toHaveBeenCalled()
+  expect(fixture.copyBytes).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it("checks selected source sizes before copying a batch and accepts the expanded attachment picker limit", async () => {
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: Array.from({ length: 7 }, (_, i) => `/selected/photo${i}.png`) })
+  fixture.stableOpen.mockResolvedValue({ size: MAX_ATTACHMENT_FILE_BYTES, handle: { close: fixture.stableClose } })
+  await expect(register()("attach", "a", MAX_ATTACHMENT_PICKER_FILES, 0)).rejects.toThrow("32 MiB")
+  expect(fixture.stableClose).toHaveBeenCalledTimes(7)
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.copy).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 })

@@ -24,7 +24,7 @@ import {
 } from "./context-summarization-middleware"
 import { BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
 import type { CompactionDiagnosticReport } from "../services/context-compaction-diagnostics"
-import type { ChatImageMessageScope } from "./chat-image-middleware"
+import { CHAT_IMAGE_REQUEST_CONTEXT, type ChatImageMessageScope, type ChatImageRequestContext } from "./chat-image-middleware"
 import {
   clearCurrentRunMessageQueue,
   createCurrentRunMessageQueueMiddleware,
@@ -36,7 +36,8 @@ type SummaryRequest = {
   messages: BaseMessage[]
   state: Record<string, unknown>
   runtime?: { signal?: AbortSignal; configurable?: Record<string, unknown> }
-  systemMessage?: undefined
+  systemMessage?: SystemMessage
+  [CHAT_IMAGE_REQUEST_CONTEXT]?: ChatImageRequestContext
   tools: unknown[]
 }
 
@@ -79,7 +80,7 @@ function createTestMiddleware(
     trigger?: { type: "messages" | "tokens" | "fraction"; value: number }
     stateOwnerConfigKey?: string
     maxInputTokens?: number
-    getImageTokenEstimates?: (messages: BaseMessage[]) => number[]
+    getImageTokenEstimates?: (messages: BaseMessage[], context?: ChatImageRequestContext) => number[]
     chatImageMessageScope?: ChatImageMessageScope
     onDiagnostic?: (report: CompactionDiagnosticReport) => void
     postCompactionInputBudgetTokens?: number
@@ -313,11 +314,35 @@ describe("CmbCowork context compaction middleware", () => {
       expect(handler).toHaveBeenCalledTimes(1)
       if (selected) {
         expect(reports[0].context.appendedEstimatedTokens).toBeGreaterThanOrEqual(4096)
-        expect(reports[0].context.selectedImageCount).toBe(1)
+        expect(reports[0].context.selectedImageMessageCount).toBe(1)
         expect(reports[0].context.estimatedImageTokens).toBe(4096)
       }
     }
   )
+
+  it("uses the complete request for usage-tail image selection and keeps provider usage as a floor", async () => {
+    const summary = vi.fn(async () => new AIMessage(validSummary("usage floor")))
+    const handler = vi.fn(async () => new AIMessage("handled"))
+    const systemMessage = new SystemMessage("system context")
+    const tools = [{ type: "function", function: { name: "search", parameters: { type: "object" } } }]
+    const estimates = vi.fn((messages: BaseMessage[], context?: ChatImageRequestContext) => {
+      expect(context?.systemMessage).toBe(systemMessage)
+      expect(context?.tools).toBe(tools)
+      // Selection depends on fixed request costs, not just this message's text.
+      return messages.map(message => message.id === "current" && context?.tools?.length ? 200 : 0)
+    })
+    const middleware = createTestMiddleware(summary, {
+      trigger: { type: "tokens", value: 1500 }, maxInputTokens: 32000,
+      getImageTokenEstimates: estimates
+    })
+    const messages = [new HumanMessage("old"), new AIMessage({ content: "answer",
+      usage_metadata: { input_tokens: 1200, output_tokens: 10, total_tokens: 1210 }
+    }), new HumanMessage({ id: "current", content: "inspect" })]
+    await middleware.wrapModelCall({ messages, state: {}, tools, systemMessage }, handler)
+    expect(summary).not.toHaveBeenCalled()
+    expect(estimates.mock.calls.every(([selected]) => selected === messages)).toBe(true)
+    expect(handler).toHaveBeenCalledOnce()
+  })
 
   it("does not summarize or rewrite history after a media payload rejection", async () => {
     const summary = vi.fn(async () => new AIMessage(validSummary("unused")))
@@ -399,6 +424,8 @@ describe("CmbCowork context compaction middleware", () => {
     expect(handler).toHaveBeenCalledTimes(2)
     expect(handler.mock.calls[1][0].messages).toContain(current)
     expect(handler.mock.calls[1][0].messages).not.toContain(messages[0])
+    expect(handler.mock.calls[0][0][CHAT_IMAGE_REQUEST_CONTEXT]?.omitHistoryImages).toBeUndefined()
+    expect(handler.mock.calls[1][0][CHAT_IMAGE_REQUEST_CONTEXT]?.omitHistoryImages).toBe(true)
     expect(reports[0].events).toContainEqual(expect.objectContaining({
       event: "force_history_before_current_image",
       details: { reason: "provider_overflow_within_keep_budget", cutoffIndex: 2 }
@@ -412,6 +439,7 @@ describe("CmbCowork context compaction middleware", () => {
     expect(summary).toHaveBeenCalledTimes(1)
     expect(handler).toHaveBeenCalledTimes(3)
     expect(handler.mock.calls[2][0].messages).toContain(current)
+    expect(handler.mock.calls[2][0][CHAT_IMAGE_REQUEST_CONTEXT]?.omitHistoryImages).toBeUndefined()
   })
 
   it.each(["overflow", "image", "auth"] as const)(
@@ -460,8 +488,8 @@ describe("CmbCowork context compaction middleware", () => {
         trigger: { type: "tokens", value: budget.triggerTokens }, maxInputTokens: 896_000,
         keepTokens: budget.keepTokens, postCompactionInputBudgetTokens: budget.inputBudgetTokens,
         chatImageMessageScope: { source: "desktop" },
-        getImageTokenEstimates: messages => messages.map(message =>
-          historyImage && message.id === "old" ? 4096 : 0),
+        getImageTokenEstimates: (messages, context) => messages.map(message =>
+          historyImage && message.id === "old" && !context?.omitHistoryImages ? 4096 : 0),
         onDiagnostic: report => { reports.push(report) }
       })
       await middleware.wrapModelCall({
@@ -469,8 +497,11 @@ describe("CmbCowork context compaction middleware", () => {
           new AIMessage("old answer"), new HumanMessage("continue")], state: {}, tools: []
       }, handler)
       expect(handler).toHaveBeenCalledTimes(2)
-      if (historyImage) expect(reports[0].context.tokenEstimationMultiplier).toBe(1)
-      else expect(reports[0].context.tokenEstimationMultiplier).toBeGreaterThan(1)
+      if (historyImage) {
+        expect(reports).toHaveLength(0)
+        expect(summary).not.toHaveBeenCalled()
+        expect(handler.mock.calls[1][0][CHAT_IMAGE_REQUEST_CONTEXT]?.omitHistoryImages).toBe(true)
+      } else expect(reports[0].context.tokenEstimationMultiplier).toBeGreaterThan(1)
     }
   )
 
@@ -3154,4 +3185,28 @@ Continue with the latest explicit user request. Reuse the recorded file paths, s
       expect(message.additional_kwargs.cmb_visible_user_message).toBe(visible)
     }
   )
+})
+
+
+describe("image omission after proactive compaction", () => {
+  it.each([1000, 100000])("tries history omission on proactive and no-progress paths (keep=%s)", async keepTokens => {
+    const summary = vi.fn(async () => new AIMessage(validSummary("review")))
+    const handler = vi.fn(async (request: SummaryRequest) => {
+      if (!request[CHAT_IMAGE_REQUEST_CONTEXT]?.omitHistoryImages)
+        throw new ContextOverflowError("historical pixels exceed provider context")
+      return new AIMessage("accepted without historical pixels")
+    })
+    const middleware = createTestMiddleware(summary, {
+      trigger: { type: "tokens", value: 1 }, keepTokens,
+      maxInputTokens: 32000,
+      chatImageMessageScope: { source: "desktop", messageId: "current" },
+      getImageTokenEstimates: (messages, context) => messages.map(message =>
+        message.id === "current" || (message.id === "history-image" && !context?.omitHistoryImages) ? 100 : 0)
+    })
+    const messages = [new HumanMessage("old text ".repeat(5000)), new AIMessage("old reply"),
+      new HumanMessage({id: "history-image", content: "history image marker"}), new AIMessage("image reply"),
+      new HumanMessage({id: "current", content: "current image marker"})]
+    await expect(middleware.wrapModelCall({messages, state: {}, tools: []}, handler)).resolves.toBeDefined()
+    expect(handler).toHaveBeenCalledTimes(2)
+  })
 })
