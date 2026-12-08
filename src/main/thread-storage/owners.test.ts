@@ -11,7 +11,7 @@ import * as appRoot from "../app-data-root"
 import { imageDirectoryName } from "./image-scope"
 import { readOwnerRows } from "./owner-projection"
 
-let primary: string, library: string
+let primary = "", library: string
 const assigned = new Map<string, string>()
 const indexed = (id: string, created = 1) => {
   const db = openSqliteFile(join(primary, "cmbcoworkagent.sqlite"))
@@ -23,7 +23,7 @@ const indexed = (id: string, created = 1) => {
 }
 
 beforeEach(async () => {
-  primary = await realpath(await mkdtemp(join(tmpdir(), "thread-owner-")))
+  primary = await mkdtemp(join(await realpath(tmpdir()), "thread-owner-"))
   library = join(primary, "lib")
   await mkdir(library)
   const db = openSqliteFile(join(primary, "cmbcoworkagent.sqlite"))
@@ -40,7 +40,8 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks()
   assigned.clear()
-  await rm(primary, { recursive: true, force: true })
+  if (primary) await rm(primary, { recursive: true, force: true })
+  primary = ""
 })
 
 describe("selective thread ownership", () => {
