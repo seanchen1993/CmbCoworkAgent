@@ -178,6 +178,12 @@ export function BotConversation({
     return true
   }, [])
   const dispatchSkill = useCallback(async (draft: QueuedMessage) => {
+    try {
+      draft = sender.prepareUnsentDraft(draft)
+    } catch (cause) {
+      setError(botErrorMessage(cause))
+      return
+    }
     const target = draft.botSkillTarget
     if (!target || target.kind === "main") return sender.send(draft, validateSkill)
     if (!client.works || sender.sending.has(draft.id)) return

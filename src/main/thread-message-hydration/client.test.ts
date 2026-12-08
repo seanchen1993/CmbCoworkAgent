@@ -44,7 +44,7 @@ beforeAll(async () => {
     format: "cjs",
     target: "node22"
   })
-})
+}, 30_000)
 
 afterAll(() => {
   rmSync(workerBuildDirectory, { recursive: true, force: true })
@@ -122,14 +122,18 @@ function createDatabase(): { database: DatabaseSync; path: string } {
   return { database, path }
 }
 
-function createWorkerClient(path: string): ThreadMessageHydrationClient {
+function createWorkerClient(
+  path: string,
+  checkpointDirectory?: (threadId: string) => string
+): ThreadMessageHydrationClient {
   const client = new ThreadMessageHydrationClient(
     async () =>
       new Worker(workerBundlePath, {
         name: "thread-message-hydration-test",
         resourceLimits: THREAD_MESSAGE_HYDRATION_WORKER_RESOURCE_LIMITS
       }),
-    () => path
+    () => path,
+    checkpointDirectory
   )
   clients.push(client)
   return client
@@ -258,6 +262,28 @@ afterEach(async () => {
 })
 
 describe("thread message hydration worker", () => {
+  it("checks the assignment inside the worker before opening a queued external path", async () => {
+    const { path } = createDatabase()
+    const client = createWorkerClient(path, () => join(path, "..", "old-library", "threads"))
+    await expect(client.readPage("moved")).rejects.toThrow("会话存储库已变更")
+  })
+
+  it("resolves each conversation independently and preserves offline-library errors", async () => {
+    const { database, path } = createDatabase()
+    insertShapeFixture(database)
+    const reads: string[] = []
+    const client = createWorkerClient(path, (id) => {
+      reads.push(id)
+      if (id === "moved") throw new Error("所选会话的存储库已离线")
+      return join(path, "..", "threads")
+    })
+
+    await expect(client.readPage("moved")).rejects.toThrow("所选会话的存储库已离线")
+    const page = await client.readPage("shape")
+    expect(page.messages.length).toBeGreaterThan(0)
+    expect(reads).toEqual(["moved", "shape"])
+  })
+
   it("runs oversized-row parsing inside a bounded worker heap", () => {
     expect(THREAD_MESSAGE_HYDRATION_WORKER_RESOURCE_LIMITS).toEqual({
       maxOldGenerationSizeMb: 256,

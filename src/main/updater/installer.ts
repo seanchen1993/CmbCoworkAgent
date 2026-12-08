@@ -7,6 +7,8 @@ import { getUpdatesDir } from "./downloader"
 import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
 import { canCompleteWithAsar } from "./update-marker"
 import { bashLoggingHeader, powerShellLoggingLauncher, withPowerShellLogging } from "./script-logging"
+import { windowsUpdateSuffix, windowsZipExtractionName } from "../storage-management/installation-paths"
+import { assertInstallationSwapSafe, assertUpdateTarget } from "./storage-compatibility"
 import { installMacAppUpdate } from "./macos-app-update"
 
 const isWindows = process.platform === "win32"
@@ -672,7 +674,7 @@ export function generateFullZipUpdatePs1(
   channel: "stable" | "staging" = "stable",
   minVersion: string = toVersion
 ): string {
-  const backupDir = `${appDir}.bak`
+  const backupDir = appDir + windowsUpdateSuffix.backup
   const markerPath = join(appDir, "resources", "update-marker.json")
   const exeBaseName = EXE_NAME.replace(".exe", "")
   const markerJson = makeUpdateMarkerJson(
@@ -693,8 +695,8 @@ $backupDir   = ${toPsString(backupDir)}
 $markerPath  = ${toPsString(markerPath)}
 $exePath     = ${toPsString(exePath)}
 $exeDir      = Split-Path -Parent $exePath
-$tempDir     = Join-Path $env:TEMP 'cmbdevclaw_update_tmp'
-$stageDir    = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + '.new')
+$tempDir     = Join-Path $env:TEMP ${toPsString(windowsZipExtractionName)}
+$stageDir    = Join-Path (Split-Path -Parent $appDir) ((Split-Path -Leaf $appDir) + ${toPsString(windowsUpdateSuffix.stage)})
 $stageMarkerPath = Join-Path $stageDir 'resources\\update-marker.json'
 $exeFileName = Split-Path -Leaf $exePath
 
@@ -780,8 +782,9 @@ Write-UpdateStage ("Restart spawned: pid={0}; startup self-check pending" -f $re
  * Execute ASAR replacement update.
  * Generates a platform-specific script, spawns it detached, and quits the app.
  */
-export function installAsarUpdate(newAsarPath: string, toVersion: string): void {
+export async function installAsarUpdate(newAsarPath: string, toVersion: string): Promise<void> {
   if (process.platform === "darwin") throw new Error("macOS 更新需要完整应用 ZIP")
+  await assertUpdateTarget(newAsarPath)
   const fromVersion = app.getVersion()
   updaterLog.log(`[Updater] Installing ASAR update: ${fromVersion} → ${toVersion}`)
   updaterLog.log("[Updater] New ASAR source:", newAsarPath)
@@ -814,17 +817,19 @@ export function installAsarUpdate(newAsarPath: string, toVersion: string): void 
  * - If the file is a .exe (Windows only): launches the NSIS setup installer directly.
  * - If the file is a .deb (Linux only): launches dpkg to install.
  */
-export function installFullUpdate(
+export async function installFullUpdate(
   filePath: string,
   toVersion: string,
   releaseVersion: string = toVersion,
   channel: "stable" | "staging" = "stable",
   minVersion: string = toVersion,
   expectedSha256?: string
-): void | Promise<void> {
+): Promise<void> {
   if (process.platform === "darwin") {
     return installMacAppUpdate(filePath, toVersion, expectedSha256 ?? "")
   }
+  if (isWindows) assertInstallationSwapSafe(getExePath())
+  await assertUpdateTarget(filePath, true)
   const ext = filePath.toLowerCase().split(".").pop()
 
   if (canCompleteWithAsar(toVersion, releaseVersion, minVersion)) {

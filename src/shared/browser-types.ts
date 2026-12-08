@@ -207,6 +207,7 @@ export interface ScriptRecordingStartOptions {
 
 export interface BrowserRecordingSession {
   id?: string
+  hasUnsavedResult?: boolean
   source: BrowserRecordingSource
   status: BrowserRecordingStatus
   threadId?: string
@@ -247,6 +248,7 @@ export interface BrowserScriptLibraryDeleteInput {
 }
 
 export interface BrowserScriptLibraryUpdateInput {
+  recordingSessionId?: string
   fileName: string
   script: string
   displayName?: string | null
@@ -277,6 +279,7 @@ export interface BrowserScriptExecutionState {
 }
 
 export interface BrowserScriptLibrarySaveInput {
+  recordingSessionId?: string
   description?: string | null
   displayName: string
   isEdited?: boolean

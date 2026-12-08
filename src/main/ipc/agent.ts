@@ -1,4 +1,5 @@
 import { waitForAbort } from "../utils/wait-for-abort"
+import { buildCoordinatorTurnContextPrompt, coordinatorMetadataFields } from "../agent/coordinator-turn-metadata"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import type { SubmittedChatImage } from "../../shared/file-attachment"
@@ -930,12 +931,7 @@ async function ensureThreadForkBoundaryMarkerEra(
   return graphInputUserId
 }
 
-const COORDINATOR_OWNED_THREAD_METADATA_KEYS = [
-  "coordinatorSelectedSkill",
-  "coordinatorExplicitSelectedSkill",
-  "coordinatorTurnPrompt",
-  "coordinatorNotificationSelectedSkills"
-] as const
+const COORDINATOR_OWNED_THREAD_METADATA_KEYS = Object.keys(coordinatorMetadataFields)
 
 function persistAgentOwnedMetadataFields(
   threadId: string,
@@ -3833,14 +3829,6 @@ ${terminalLines.join("\n")}`)
   return `## Current Coordinator Workers
 
 These worker states are restored from the coordinator worker manager and worker output files. Treat terminal states as already known from their task notifications. For running workers, wait for task notifications instead of polling.
-
-${sections.join("\n\n")}`
-}
-
-function buildCoordinatorTurnContextPrompt(workerContext: string): string | undefined {
-  const sections = [workerContext].filter(Boolean)
-  if (sections.length === 0) return undefined
-  return `This is internal coordinator state for the current turn only. Use it for orchestration decisions, but do not treat it as visible user input or repeat it verbatim unless it materially helps the user.
 
 ${sections.join("\n\n")}`
 }

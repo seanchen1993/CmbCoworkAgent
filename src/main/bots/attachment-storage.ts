@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto"
 import { mkdirSync, realpathSync } from "node:fs"
-import { mkdtemp, realpath, rm } from "node:fs/promises"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep, toNamespacedPath } from "node:path"
+import { realpath, rm } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
 import type { BotInputFile } from "../../shared/bots/input-files"
 import type { BotWorkItem } from "../../shared/bots/work"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
+import { reserveNewThreadStorage, threadStorageRoots } from "../thread-storage/routes"
 import { getThreadCore } from "../db"
 import { captureThreadIncarnation, matchesThreadIncarnation, type ThreadIncarnationRow } from "../services/thread-incarnation"
 import { getProjectThreadDataDirectorySync } from "../agent/context-history-path"
@@ -72,8 +74,9 @@ export function createBotInputHistoryResolver(
 function createWorkAttachmentStorage(workspace: string, threadId: string, key: string): string {
   const appRoot = getCmbCoworkAgentDataRoot()
   mkdirSync(appRoot, { recursive: true })
-  const root = realpathSync(appRoot)
-  const threadRoot = getProjectThreadDataDirectorySync(workspace, threadId, root)
+  const primary = realpathSync(appRoot)
+  const root = realpathSync(reserveNewThreadStorage(primary, threadId, () => Boolean(getThreadCore(threadId))))
+  const threadRoot = getProjectThreadDataDirectorySync(workspace, threadId, primary)
   let current = root
   for (const segment of relative(root, threadRoot).split(sep)) {
     current = join(current, segment)
@@ -87,10 +90,7 @@ function createWorkAttachmentStorage(workspace: string, threadId: string, key: s
 export async function withStagedWorkAttachments<T>(storage: string, run: (staging: string) => Promise<T>): Promise<T> {
   // Match the canonical paths returned by the import and snapshot writers, including Windows 8.3 aliases.
   const root = await realpath(storage)
-  const prefix = join(root, ".input-batch-")
-  // libuv's mkdtemp needs an explicit extended-length path on Windows.
-  const temporary = await mkdtemp(toNamespacedPath(prefix))
-  const staging = join(root, basename(temporary))
+  const staging = await createTemporaryDirectory(root, ".input-batch-")
   try {
     return await run(staging)
   } finally {
@@ -167,10 +167,13 @@ export function botSnapshotSourceRoot(
 }
 
 function validateManagedSnapshotRoot(path: string, root: string): void {
-  const base = join(realpathSync(getCmbCoworkAgentDataRoot()), "projects")
-  const parts = relative(base, root).split(sep)
-  if (parts.length !== 4 || parts[0] === ".." || isAbsolute(relative(base, root)) ||
-      parts[2] !== "attachments" ||
+  const primary = realpathSync(getCmbCoworkAgentDataRoot())
+  const managed = threadStorageRoots(primary).some(dataRoot => {
+    const suffix = relative(join(dataRoot, "projects"), root)
+    const parts = suffix.split(sep)
+    return parts.length === 4 && !isAbsolute(suffix) && parts[0] !== ".." && parts[2] === "attachments"
+  })
+  if (!managed ||
       realpathSync(root) !== root || dirname(dirname(dirname(path))) !== root ||
       basename(dirname(dirname(path))) !== ".bot-deliveries" ||
       !/^[a-f0-9]{64}$/.test(basename(dirname(path))) || relative(root, path).startsWith(".."))

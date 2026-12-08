@@ -70,6 +70,7 @@ import {
 } from "./service"
 import { initializeHarnessConfigV2 } from "./config-v2"
 import { onHarnessFeatureCatalogChange, onHarnessProjectInactive } from "./feature-catalog-lifecycle"
+import { convertHarnessProjects } from "../storage-migration/business-records"
 
 const automaticInput = () => ({
   adapterId: "plugin",
@@ -120,6 +121,20 @@ afterEach(() => rm(state.root, { recursive: true, force: true }))
 
 describe("create project in a managed directory", () => {
   const previewProjectId = "7adc35d3-dac4-4cb3-973c-8ccdd037ed2b"
+
+  it("relocates the writer's project store without rewriting the user's project description", async () => {
+    const description = "Examples under " + join(state.root, "docs")
+    const created = await createHarnessProject({ ...automaticInput(), description })
+    const raw = await readFile(storePath(), "utf8")
+    const hasOldRoot = (value: string) =>
+      value.replace(/\\+/g, "/").includes(state.root.replaceAll("\\", "/"))
+    expect(convertHarnessProjects(raw, state.root, { hasOldRoot })).toBe(raw)
+    const target = join(state.root, "..", "moved-home", "project-workspaces")
+    const moved = convertHarnessProjects(raw, state.root, { hasOldRoot, path: () => target })
+    expect(JSON.parse(moved).projects[0]).toMatchObject({
+      projectId: created.projectId, workspacePath: target, description
+    })
+  })
 
   it.each([{}, { workspacePath: "", projectDir: "" }])(
     "creates the default directory when no folder is selected (%j)",

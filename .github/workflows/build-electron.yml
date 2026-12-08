@@ -37,6 +37,121 @@ permissions:
   contents: write
 
 jobs:
+  windows-storage-volume:
+    name: Storage relocation and offline recovery (Windows)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create a separate NTFS test disk
+        shell: pwsh
+        run: |
+          ./tests/storage-test-volume-paths.spec.ps1
+          $id = [guid]::NewGuid().ToString('N')
+          $directory = Join-Path $env:RUNNER_TEMP "cmb-storage-volume-$id"
+          $image = Join-Path $directory 'target.vhdx'
+          $letter = 'RSTUVWXYZ'.ToCharArray() | Where-Object {
+            !(Get-PSDrive -Name $_ -ErrorAction SilentlyContinue)
+          } | Select-Object -First 1
+          if (!$letter) { throw 'No unused test drive letter available.' }
+          $target = "${letter}:\CmbStorageUat"
+          ./tests/storage-test-volume.ps1 -Action Create -ImagePath $image -MountRoot $target
+          "CMB_STORAGE_TEST_VHD_PATH=$image" >> $env:GITHUB_ENV
+          "CMB_STORAGE_TEST_TARGET_PARENT=$target" >> $env:GITHUB_ENV
+          "CMB_STORAGE_TEST_EVIDENCE=$directory/desktop.json" >> $env:GITHUB_ENV
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci --include=optional
+      - name: Type-check persisted record contracts
+        run: npm run typecheck:node
+      - name: Verify storage migration, historical formats and retry recovery
+        run: npx vitest run --maxWorkers=1 --hookTimeout=90000 src/main/storage-migration/
+      - name: Verify selective ownership, deferred cleanup and shared storage compatibility
+        run: >-
+          npx vitest run --maxWorkers=1 --testTimeout=30000 --hookTimeout=90000
+          --exclude "**/volume.windows.test.ts" src/main/thread-storage/
+          src/main/storage-checkpoint-routing.test.ts src/main/ipc/storage-management.test.ts
+          src/main/updater/storage-compatibility.test.ts
+      - name: Verify migration of a project created through Harness
+        run: npx vitest run src/main/harness-board/service-project-create.test.ts -t "relocates the writer"
+      - name: Verify custom Git hooks survive storage migration
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/storage-management/windows-git-hooks.test.ts
+          src/main/services/git-hook-migration.test.ts
+      - name: Verify Windows SQLite paths
+        run: npx vitest run src/main/db/sqlite-file.windows.test.ts
+      - run: npm run build
+
+      - name: Migrate, detach, reconnect and open historical data
+        shell: pwsh
+        run: |
+          $log = Join-Path (Split-Path $env:CMB_STORAGE_TEST_VHD_PATH) 'desktop.log'
+          $systemRoot = $env:SystemDrive + '\'
+          $targetRoot = [IO.Path]::GetPathRoot($env:CMB_STORAGE_TEST_TARGET_PARENT)
+          $sourceDisk = Get-Partition -DriveLetter ([char]$systemRoot[0]) | Get-Disk
+          $targetDisk = Get-Partition -DriveLetter ([char]$targetRoot[0]) | Get-Disk
+          if ($sourceDisk.Number -eq $targetDisk.Number) { throw 'Test requires separate disks.' }
+          $sourceTemp = Join-Path $systemRoot ('cmb-storage-source-' + [guid]::NewGuid().ToString('N'))
+          $env:TEMP = (New-Item -ItemType Directory -Path $sourceTemp).FullName
+          $env:TMP = $env:TEMP
+          Write-Host "Source $systemRoot (disk $($sourceDisk.Number)), target $targetRoot (disk $($targetDisk.Number))"
+          node tests/storage-migration-windows.spec.mjs 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path -LiteralPath $env:CMB_STORAGE_TEST_EVIDENCE -PathType Leaf)) {
+            throw 'The desktop did not produce its cross-volume acceptance evidence.'
+          }
+          $events = Get-Content (Join-Path (Split-Path $log) 'volume.ndjson') |
+            ForEach-Object { $_ | ConvertFrom-Json }
+          if (($events.action -join ',') -ne 'Create,Dismount,Remount,Dismount,Remount' -or
+              ($events.reachable -join ',') -ne 'True,False,True,False,True') {
+            throw 'Incomplete cold and live Windows volume detach and reconnect evidence.'
+          }
+
+      - name: Move selected sessions, reopen attachments and verify writes across physical detach
+        shell: pwsh
+        env:
+          CMB_SELECTIVE_TEST_VHD: "1"
+        run: |
+          npx vitest run --maxWorkers=1 src/main/thread-storage/volume.windows.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dir = Split-Path $env:CMB_STORAGE_TEST_VHD_PATH
+          $metrics = Get-Content -Raw (Join-Path $dir 'selective.json') | ConvertFrom-Json
+          if (!$metrics.physicalDetach -or $metrics.sourceDevice -eq $metrics.targetDevice) {
+            throw 'Missing selective cross-volume acceptance evidence.'
+          }
+
+      - name: Detach the test disk
+        if: always() && env.CMB_STORAGE_TEST_VHD_PATH != ''
+        shell: pwsh
+        run: |
+          $image = $env:CMB_STORAGE_TEST_VHD_PATH
+          if ((Get-DiskImage -ImagePath $image).Attached) {
+            ./tests/storage-test-volume.ps1 -Action Dismount -ImagePath $image `
+              -MountRoot $env:CMB_STORAGE_TEST_TARGET_PARENT
+          }
+
+      - name: Upload cross-volume acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-storage-volume-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/cmb-storage-volume-*/volume.ndjson
+            ${{ runner.temp }}/cmb-storage-volume-*/identity.json
+            ${{ runner.temp }}/cmb-storage-volume-*/desktop.log
+            ${{ runner.temp }}/cmb-storage-volume-*/desktop.json
+            ${{ runner.temp }}/cmb-storage-volume-*/selective.json
+          if-no-files-found: warn
+
   windows-attachment-regressions:
     if: github.event_name != 'workflow_dispatch' || inputs.platform != 'macos-arm64'
     name: Attachment regressions (Windows)
@@ -66,6 +181,10 @@ jobs:
       - name: Run attachment and symlink regressions
         run: >-
           npx vitest run --maxWorkers=2 --hookTimeout=35000
+          src/main/services/design/market-local-store.test.ts
+          src/main/ipc/requirements.test.ts
+          src/shared/requirement-storage-path.test.ts
+          src/renderer/src/lib/requirement-product-store.test.ts
           src/main/ipc/bot-attachment-storage.test.ts
           src/main/ipc/bot-files.test.ts
           src/main/ipc/attachment-security.test.ts
@@ -450,6 +569,12 @@ jobs:
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: npm ci --ignore-scripts --include=optional
+
+      - name: Verify custom Git hook ownership
+        if: github.event_name == 'workflow_dispatch'
+        run: >-
+          npx vitest run --maxWorkers=1
+          src/main/services/git-hook-service.test.ts -t "custom Git hook ownership"
 
       - name: Verify sharp image codec
         shell: bash

@@ -9,6 +9,8 @@ import {
   recordDurableRendererApprovedDirectory,
   recordDurableRendererApprovedFile
 } from "../services/renderer-file-read-auth"
+import { relocateRequirementPath } from "../../shared/managed-storage-path"
+import { activeManagedStorageMoves } from "../storage-migration/managed-paths"
 import {
   isSupportedRequirementBackgroundFileName,
   MAX_REQUIREMENT_BACKGROUND_FILE_BYTES,
@@ -823,6 +825,17 @@ async function readWorkspaceManifest(
     const raw: unknown = JSON.parse(content)
     if (!isRecord(raw) || !isRecord(raw.prd) || !Array.isArray(raw.functions)) {
       return { status: "invalid", error: "Manifest 的 prd 或 functions 字段格式不正确" }
+    }
+    // An external PRD can point to a prototype in a retired managed workspace. Resolve
+    // its operational fields in memory and leave the external file intact until an edit.
+    const moves = activeManagedStorageMoves()
+    for (const row of [raw.prd, ...raw.functions]) {
+      if (!isRecord(row)) continue
+      for (const key of ["file", "htmlFile"]) {
+        const value = row[key]
+        if (typeof value === "string" && path.isAbsolute(value))
+          row[key] = relocateRequirementPath(value, item.reqId, moves)
+      }
     }
     return { status: "ok", raw, manifest: normalizePrdManifest(raw) }
   } catch (error) {

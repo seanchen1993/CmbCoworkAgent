@@ -464,6 +464,10 @@ export function getBrowserScriptExecutionState(): BrowserScriptExecutionState {
   return cloneBrowserScriptExecutionState(browserScriptExecutionState)
 }
 
+export function hasActiveBrowserScriptExecution(): boolean {
+  return activeBrowserScriptExecution !== null
+}
+
 export function onBrowserScriptExecutionStateChange(
   listener: (state: BrowserScriptExecutionState) => void
 ): () => void {
@@ -502,7 +506,6 @@ export async function executeRecordingScriptInBuiltinBrowser(
     completedSteps,
     totalSteps
   })
-  emitBrowserScriptExecutionState(runningState)
 
   let browserConnection: PlaywrightBrowser | null = null
   let rejectCancellation: ((error: BrowserScriptExecutionCancelledError) => void) | null = null
@@ -539,6 +542,7 @@ export async function executeRecordingScriptInBuiltinBrowser(
   }
 
   try {
+    emitBrowserScriptExecutionState(runningState)
     const deviceViewport = extractScriptRecordingDeviceViewport(script)
     const { browser, context, page } = await connectInAppBrowser({
       threadId: input.threadId,
@@ -620,7 +624,9 @@ export async function executeRecordingScriptInBuiltinBrowser(
     // replays keep the CDP connection alive so the target does not accumulate a new
     // Playwright utility world for every run.
     if (browserConnection && executionController.cancelled) {
-      await invalidateSharedBrowserConnection(browserConnection)
+      await invalidateSharedBrowserConnection(browserConnection).catch((error) => {
+        console.warn(`${BROWSER_SCRIPT_EXECUTION_LOG_PREFIX} failed to close replay`, error)
+      })
     }
     if (activeBrowserScriptExecution === executionController) {
       activeBrowserScriptExecution = null

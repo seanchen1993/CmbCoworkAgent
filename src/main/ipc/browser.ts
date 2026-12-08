@@ -24,26 +24,34 @@ import {
   autoRegisterPlaywrightMcpConnector,
   syncPlaywrightMcpConnectorForBrowserCdpConfig
 } from "../browser/cdp/browser-playwright-mcp-connector"
-import { BrowserService } from "../browser/core/browser-service"
+import { BrowserService, hasActiveBrowserDownloads } from "../browser/core/browser-service"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
-import { registerBrowserProfileImportHandlers } from "./browser-profile-import"
+import {
+  hasRunningBrowserProfileImport,
+  registerBrowserProfileImportHandlers
+} from "./browser-profile-import"
 import {
   cancelRecordingScriptExecutionInBuiltinBrowser,
   executeRecordingScriptInBuiltinBrowser,
   getBrowserScriptExecutionState,
+  hasActiveBrowserScriptExecution,
   isBrowserScriptExecutionCancelledError,
   onBrowserScriptExecutionStateChange
 } from "../browser/record/common/browser-script-execution-service"
 import {
   deleteBrowserScriptLibraryEntry,
+  hasPendingBrowserScriptLibraryWrites,
   listBrowserScriptLibraryEntries,
   readBrowserScriptLibraryScript,
   saveBrowserScriptLibraryEntry,
   updateBrowserScriptLibraryEntry
 } from "../browser/record/common/browser-script-library-service"
 import {
+  discardScriptRecording,
   getScriptRecording,
+  getScriptRecordingMigrationBlocker,
   installScriptRecorderForSubtree,
+  markScriptRecordingSaved,
   onScriptRecordingChange,
   pauseScriptRecording,
   resumeScriptRecording,
@@ -57,6 +65,14 @@ import { getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../storage"
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
 
 export type GetMainWindow = () => BrowserWindow | null
+
+export function getBrowserMigrationBlocker(): string | undefined {
+  if (hasPendingBrowserScriptLibraryWrites()) return "正在写入浏览器脚本库，请稍后再迁移。"
+  if (hasActiveBrowserScriptExecution()) return "请先等待浏览器回放结束，或在浏览器工作台终止回放。"
+  if (hasActiveBrowserDownloads()) return "浏览器正在下载文件，请在下载结束后再迁移。"
+  if (hasRunningBrowserProfileImport()) return "浏览器正在导入配置，请在导入结束后再迁移。"
+  return getScriptRecordingMigrationBlocker()
+}
 
 export interface BrowserIpcContext {
   browserService: BrowserService
@@ -185,13 +201,16 @@ function registerBrowserScriptRecordingIpc({ browserService, ipcMain }: BrowserI
   )
 
   ipcMain.handle("browser:getScriptRecording", (): BrowserRecordingSession => getScriptRecording())
+  ipcMain.handle("browser:discardScriptRecording", (_event, id: string) => discardScriptRecording(id))
 }
 
 function registerBrowserScriptLibraryIpc({ ipcMain }: Pick<BrowserIpcContext, "ipcMain">): void {
   ipcMain.handle(
     "browser:saveScriptLibraryEntry",
     async (_event, input: BrowserScriptLibrarySaveInput) => {
-      return saveBrowserScriptLibraryEntry(input)
+      const entry = await saveBrowserScriptLibraryEntry(input)
+      markScriptRecordingSaved(input.recordingSessionId)
+      return entry
     }
   )
 
@@ -212,7 +231,8 @@ function registerBrowserScriptLibraryIpc({ ipcMain }: Pick<BrowserIpcContext, "i
   ipcMain.handle(
     "browser:updateScriptLibraryEntry",
     async (_event, input: BrowserScriptLibraryUpdateInput) => {
-      return updateBrowserScriptLibraryEntry(input)
+      await updateBrowserScriptLibraryEntry(input)
+      markScriptRecordingSaved(input.recordingSessionId)
     }
   )
 

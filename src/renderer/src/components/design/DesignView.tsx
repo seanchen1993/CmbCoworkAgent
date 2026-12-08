@@ -85,6 +85,7 @@ import { isChatImagePath } from "../../../../shared/file-attachment"
 import {
   buildNewDesignPrompt,
   shouldSkipDesignQuestions,
+  DESIGN_SYNCED_CONTEXT_HEADER,
   type DesignRunRequest,
   type DesignSessionSnapshot
 } from "../../../../shared/managed-design-session"
@@ -1895,8 +1896,10 @@ export function DesignView({
 
   useEffect(() => {
     let cancelled = false
-    window.api.workspace
-      .get()
+    if (currentSessionId) return
+    setWorkspacePath(null)
+    window.api.design
+      .getPreferredWorkspace()
       .then((path) => {
         if (!cancelled) setWorkspacePath(path)
       })
@@ -1906,7 +1909,7 @@ export function DesignView({
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [currentSessionId])
 
   const flushBeforeNavigation = useCallback(async () => {
     try {
@@ -2188,7 +2191,7 @@ export function DesignView({
       if (workspacePath) return true
       setWorkspaceLoading(true)
       try {
-        const selectedPath = await window.api.workspace.select()
+        const selectedPath = await window.api.design.getPreferredWorkspace() ?? await window.api.workspace.select()
         if (!selectedPath) {
           showToast(`${reason}前请先选择工作目录。`)
           return false
@@ -2664,7 +2667,7 @@ export function DesignView({
       if (importingSource) return { success: false, error: "请等待当前导入完成" }
       const ready = await ensureWorkspaceSelected("抓取网页")
       if (!ready) return { success: false, error: "请先选择工作目录" }
-      const workspace = workspacePath || (await window.api.workspace.get())
+      const workspace = workspacePath || (await window.api.design.getPreferredWorkspace())
       if (!workspace) {
         showToast("请先选择工作目录")
         return { success: false, error: "请先选择工作目录" }
@@ -4331,12 +4334,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           }
         }
         if (lines.length === 0) return ""
-        return (
-          "\n\n---\n[Workspace-synced context files]\n" +
-          "These files were copied into the current design workspace before this request. " +
-          "If you need to inspect or search the uploaded files, use these workspace paths instead of assuming the originals are present.\n" +
-          lines.join("\n")
-        )
+        return DESIGN_SYNCED_CONTEXT_HEADER + lines.join("\n")
       })()
       const workspaceFileSummarySuffix = selectedSkill
         ? (() => {

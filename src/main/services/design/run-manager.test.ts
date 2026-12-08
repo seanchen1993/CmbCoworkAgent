@@ -144,7 +144,9 @@ describe("background design conversations", () => {
   it("persists reasoning-only output across reopening, stop and a fresh retry without mixing it into the artifact", async () => {
     const h = harness()
     h.create()
+    expect(h.manager.hasActiveOperations()).toBe(false)
     const emit = await h.start()
+    expect(h.manager.hasActiveOperations()).toBe(true)
     emit({ type: "model_activity", activity: { scope: "ai", reasoning: "先分析需求" } })
     await vi.advanceTimersByTimeAsync(100)
     expect(h.manager.get("ds_a").state.liveOutput).toMatchObject({ phase: "thinking", text: "", chars: 0, reasoning: "先分析需求" })

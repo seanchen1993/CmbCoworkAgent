@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import path from "node:path"
 import type { CompactWriteCall } from "../../shared/turn-file-changes"
 import { setTimeout as delay } from "node:timers/promises"
@@ -24,7 +24,7 @@ import {
   type FileObservation
 } from "./turn-file-store"
 
-const db = new DatabaseSync(workerData as string)
+const db = openSqliteFile(workerData as string)
 const history = new NativeSqliteAdapter(db)
 // Match the main WAL connection and avoid syncing the WAL for each capture.
 db.exec("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=250")

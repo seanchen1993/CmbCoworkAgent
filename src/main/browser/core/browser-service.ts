@@ -57,6 +57,22 @@ const MIN_BROWSER_ZOOM_FACTOR = 0.25
 const MAX_BROWSER_ZOOM_FACTOR = 5
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
 const MAX_EXTRACTED_IFRAME_LINKS = 100
+const observedDownloadSessions = new WeakSet<Session>()
+let activeDownloadCount = 0
+
+export function hasActiveBrowserDownloads(): boolean {
+  return activeDownloadCount > 0
+}
+
+export function observeBrowserDownloads(session: Session): void {
+  if (observedDownloadSessions.has(session)) return
+  observedDownloadSessions.add(session)
+  session.on("will-download", (_event, item) => {
+    activeDownloadCount++
+    item.once("done", () => { activeDownloadCount-- })
+  })
+}
+
 // Opening and laying out BrowserPanel can take noticeably longer on Windows,
 // especially on the first replay while Electron is creating the target. Keep
 // this handshake long enough for the renderer's stabilized viewport syncs.
@@ -1264,6 +1280,7 @@ export class BrowserService {
 
   private configureSessionGuards(session: BrowserSession): void {
     const electronSession = session.view.webContents.session
+    observeBrowserDownloads(electronSession)
     electronSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
       callback(false)
     })

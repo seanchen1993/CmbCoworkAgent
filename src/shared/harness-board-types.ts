@@ -61,6 +61,24 @@ export interface HarnessRequestUserInputConfig {
   userMessage?: string
 }
 
+/** Fields captured by the main process when creating a feature session. */
+export interface HarnessFeatureSessionSnapshot {
+  launchStageName?: string
+  requestUserInputConfig: HarnessRequestUserInputConfig
+}
+
+export function snapshotHarnessFeaturePolicy(
+  feature: Record<string, unknown>,
+  config: HarnessRequestUserInputConfig,
+  stageName?: string
+): Record<string, unknown> {
+  const snapshot: HarnessFeatureSessionSnapshot = {
+    ...(stageName ? { launchStageName: stageName } : {}),
+    requestUserInputConfig: { ...config }
+  }
+  return { ...feature, ...snapshot }
+}
+
 export type HarnessBoardCompatibilityStatus =
   | "compatible"
   | "missing-plugin"

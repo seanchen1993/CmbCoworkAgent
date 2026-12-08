@@ -1,12 +1,17 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DesignRunDependencies } from "../services/design/run-manager"
+import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { createDesignState } from "../../shared/managed-design-session"
+import type { ManagedStorageMove } from "../../shared/managed-storage-path"
 import type {
   DesignRunEvent,
   DesignRunRequest,
+  DesignSessionSeed,
   DesignSessionSnapshot,
   TabState
 } from "../../shared/managed-design-session"
@@ -24,6 +29,12 @@ const referenceImageData = "UklGRhIAAABXRUJQVlA4TAUAAAAvAAAAAAA="
 const modelConfig = { id: "test", name: "自定义测试模型", model: "test", apiKey: "test", baseUrl: "http://mock.invalid/v1", maxOutputTokens: 4096 }
 const mocks = vi.hoisted(() => ({
   root: "",
+  selectedDataRoot: "",
+  moves: [] as ManagedStorageMove[],
+  marketDownloading: false,
+  migrateSeeds: vi.fn((seeds: DesignSessionSeed[]): unknown => seeds),
+  chosenWorkspace: "",
+  registerUrlImport: vi.fn<(getWorkspace: () => string) => () => boolean>(() => () => false),
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
   runtime: vi.fn(),
   patch: vi.fn(),
@@ -44,10 +55,18 @@ vi.mock("electron", () => ({
 }))
 vi.mock("electron-store", () => ({
   default: class {
-    get() {
-      return null
+    get(key: string) {
+      return key === "workspacePath" ? mocks.chosenWorkspace || null : null
     }
   }
+}))
+vi.mock("../storage-management/runtime-location", async (original) => ({
+  ...(await original<typeof import("../storage-management/runtime-location")>()),
+  windowsStorageLocation: () => ({
+    root: mocks.selectedDataRoot || mocks.root,
+    source: mocks.selectedDataRoot ? "selection" : "default",
+    managedMoves: mocks.moves
+  })
 }))
 vi.mock("../storage", async (original) => ({
   ...(await original<typeof import("../storage")>()),
@@ -84,11 +103,14 @@ vi.mock("../services/design/run-manager", () => ({
     get() {
       return mocks.snapshot
     }
+    hasActiveOperations() { return false }
+    create(seed: unknown) { return seed }
+    migrate = mocks.migrateSeeds
   }
 }))
-vi.mock("./design-url-import", () => ({ registerDesignUrlImportHandlers: vi.fn() }))
+vi.mock("./design-url-import", () => ({ registerDesignUrlImportHandlers: mocks.registerUrlImport }))
 vi.mock("./design-system-library", () => ({ registerDesignSystemLibraryHandlers: vi.fn() }))
-vi.mock("./design-market", () => ({ registerDesignMarketHandlers: vi.fn() }))
+vi.mock("./design-market", () => ({ registerDesignMarketHandlers: vi.fn(() => () => mocks.marketDownloading) }))
 vi.mock("../services/design/patch-executor", async (original) => ({
   ...(await original<typeof import("../services/design/patch-executor")>()),
   executeDesignPatch: mocks.patch
@@ -109,9 +131,14 @@ let onTurn: (turn: (typeof turns)[number]) => Promise<void>
 let replyText: string
 let turnErrors: unknown[]
 
+let designBusy: () => boolean
 beforeEach(() => {
+  mocks.marketDownloading = false
   vi.clearAllMocks()
   mocks.root = fs.mkdtempSync(path.join(os.tmpdir(), "design-iteration-"))
+  mocks.selectedDataRoot = ""
+  mocks.moves = []
+  mocks.chosenWorkspace = ""
   temporary.push(mocks.root)
   mocks.handlers.clear()
   mocks.validate.mockResolvedValue({ ok: true, issues: [] })
@@ -138,7 +165,7 @@ beforeEach(() => {
         yield ["values", { messages: [new AIMessage(replyText)] }]
       })()
   }))
-  registerDesignHandlers()
+  designBusy = registerDesignHandlers()
 })
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -334,6 +361,249 @@ describe("design screenshot delivery", () => {
     expect(turns.at(-1)?.options.threadId).toMatch(/_repair_\d+$/)
     expect(imageCounts.at(-1)).toBe(0)
   })
+})
+
+describe("default Design storage", () => {
+  it("blocks storage migration during a design market download", () => {
+    expect(designBusy()).toBe(false)
+    mocks.marketDownloading = true
+    expect(designBusy()).toBe(true)
+    mocks.marketDownloading = false
+    expect(designBusy()).toBe(false)
+  })
+
+  const invoke = (name: string, ...args: unknown[]) =>
+    mocks.handlers.get("design:" + name)!({}, ...args)
+  const seed = (id: string, workspacePath?: string) => ({
+    id,
+    meta: {},
+    state: { html: baseline },
+    workspacePath
+  })
+
+  it("preserves the original profile fallback before a storage selection", () => {
+    expect(invoke("preferred-workspace")).toBeNull()
+    expect(mocks.registerUrlImport.mock.calls[0][0]()).toBe(mocks.root)
+    expect(invoke("session-create", seed("ds_original"))).toMatchObject({
+      workspacePath: mocks.root
+    })
+    expect(invoke("save-variant", "original", baseline)).toMatchObject({
+      filePath: expect.stringContaining(path.join(mocks.root, "design-variants") + path.sep)
+    })
+  })
+
+  it.skipIf(process.platform !== "win32")(
+    "writes new sessions, imports and variants to the selected data volume while reopening profile-backed seeds",
+    async () => {
+      const oldEntry = path.join(mocks.root, ".cmb-design", "ds_legacy_design-main", "index.html")
+      fs.mkdirSync(path.dirname(oldEntry), { recursive: true })
+      fs.writeFileSync(oldEntry, baseline)
+      mocks.selectedDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "design-selected-"))
+      temporary.push(mocks.selectedDataRoot)
+      const workspace = path.join(mocks.selectedDataRoot, "design-workspace")
+      expect(invoke("preferred-workspace")).toBe(workspace)
+      expect(mocks.registerUrlImport.mock.calls[0][0]()).toBe(workspace)
+      expect(invoke("session-create", seed("ds_new"))).toMatchObject({ workspacePath: workspace })
+      const output = path.join(workspace, ".cmb-design", "ds_new_design-main", "index.html")
+      expect(invoke("save-artifact", { tabId: "ds_new_design-main", html: edited })).toMatchObject({
+        success: true,
+        filePath: output
+      })
+      expect(fs.readFileSync(output, "utf8")).toBe(edited)
+      expect(invoke("save-variant", "current", edited)).toMatchObject({
+        filePath: expect.stringContaining(path.join(workspace, "design-variants") + path.sep)
+      })
+      const staged = (await invoke("stage-import-package", { filePath: oldEntry })) as {
+        success: boolean
+        stageId: string
+      }
+      expect(staged.success).toBe(true)
+      expect(fs.readdirSync(path.join(workspace, ".cmb-design"))).toContain(
+        ".import-staging-" + staged.stageId
+      )
+      await mocks.handlers.get("design:cancel-import-package")!(
+        { sender: { id: 0 } },
+        { stageId: staged.stageId }
+      )
+      expect(invoke("sessions-migrate", [seed("ds_legacy")])).toMatchObject([
+        {
+          workspacePath: mocks.root,
+          state: { html: baseline, artifactPath: oldEntry }
+        }
+      ])
+      expect(invoke("read-artifact-file", { filePath: oldEntry })).toMatchObject({
+        success: true,
+        html: baseline
+      })
+      expect(invoke("read-artifact", { tabId: "ds_legacy_design-main" })).toMatchObject({
+        success: true,
+        filePath: oldEntry,
+        html: baseline
+      })
+      expect(
+        invoke("read-artifact", { tabId: "ds_legacy_design-main", workspacePath: workspace })
+      ).toMatchObject({ success: false })
+      expect(fs.readdirSync(path.join(mocks.root, ".cmb-design"))).toEqual([
+        "ds_legacy_design-main"
+      ])
+
+      mocks.chosenWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "design-explicit-"))
+      temporary.push(mocks.chosenWorkspace)
+      expect(invoke("preferred-workspace")).toBe(mocks.chosenWorkspace)
+      expect(invoke("session-create", seed("ds_external"))).toMatchObject({
+        workspacePath: mocks.chosenWorkspace
+      })
+      expect(invoke("session-create", seed("ds_explicit", mocks.root))).toMatchObject({
+        workspacePath: mocks.root
+      })
+    }
+  )
+
+  it.skipIf(process.platform !== "win32")(
+    "imports legacy renderer sessions from retired roots before projecting them into SQLite",
+    async () => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), "design-late-import-"))
+      temporary.push(temp)
+      const source = path.join(temp, "offline")
+      const target = path.join(temp, "active")
+      const external = path.join(temp, "checkout")
+      mocks.selectedDataRoot = target
+      mocks.moves = [{ source, target, legacyRequirementsPromoted: true }]
+      const id = "ds_historic"
+      const oldWorkspace = path.join(source, "designworkbench", "requirements", "req-7")
+      const workspace = path.join(target, "requirements", "req-7")
+      const entry = (base: string, name: string, artifactId = id) =>
+        path.join(base, ".cmb-design", artifactId + "_design-main", name)
+      const oldHtml = entry(oldWorkspace, "index.html")
+      const oldDraft = entry(oldWorkspace, ".draft-1.html")
+      const html = entry(workspace, "index.html")
+      const draft = entry(workspace, ".draft-1.html")
+      const attachment = path.join(source, "project-workspaces", "demo", "brief.md")
+      const userText = "Keep this historic path in prose: " + oldHtml
+      const legacy = (name: string, filePath: string) => ({
+        id: name,
+        workspacePath: mocks.root,
+        meta: { id: name, title: userText, createdAt: 1, updatedAt: 2, artifactPath: filePath },
+        state: { ...createDesignState(), artifactPath: filePath, html: "stale renderer preview" }
+      })
+      const profileSeed = legacy("ds_profile", entry(mocks.root, "index.html", "ds_profile"))
+      const externalSeed = legacy("ds_external", entry(external, "index.html", "ds_external"))
+      for (const file of [
+        html,
+        draft,
+        profileSeed.state.artifactPath,
+        externalSeed.state.artifactPath
+      ]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, baseline)
+      }
+      const state = legacy(id, oldHtml)
+      const unstarted = {
+        id: "ds_unstarted",
+        meta: { id: "ds_unstarted", title: "", createdAt: 1, updatedAt: 1 },
+        workspacePath: mocks.root,
+        state: { ...createDesignState(), creationSelection: { workspacePath: oldWorkspace } }
+      }
+      const incoming = {
+        ...state,
+        state: {
+          ...state.state,
+          artifactMetadata: { htmlPath: oldHtml, skillPath: path.join(source, "skills", "kit") },
+          attachedFiles: [{ filePath: attachment }, { filePath: path.join(external, "notes.md") }],
+          draftPreview: { runId: "r", revision: 1, html: baseline, draftPath: oldDraft },
+          messages: [
+            {
+              id: "m",
+              role: "assistant",
+              content: userText,
+              executionEvents: [
+                { kind: "tool_call", name: "write_file", args: { file_path: oldDraft } }
+              ]
+            }
+          ]
+        }
+      }
+      const { DesignRunManager } = await vi.importActual<
+        typeof import("../services/design/run-manager")
+      >("../services/design/run-manager")
+      const { DesignSessionStore } = await vi.importActual<
+        typeof import("../services/design/session-store")
+      >("../services/design/session-store")
+      const db = new NativeSqliteAdapter(new DatabaseSync(path.join(target, "design.sqlite")))
+      try {
+        const store = new DesignSessionStore(db)
+        const manager = new DesignRunManager(store, mocks.deps!)
+        mocks.migrateSeeds.mockImplementationOnce((seeds) => manager.migrate(seeds))
+        invoke("sessions-migrate", [
+          incoming,
+          profileSeed,
+          unstarted,
+          { ...externalSeed, state: { ...externalSeed.state, artifactPath: undefined } }
+        ])
+        const saved = store.get(id)!
+        expect(saved).toMatchObject({
+          workspacePath: workspace,
+          meta: { artifactPath: html, title: userText },
+          state: {
+            artifactPath: html,
+            html: baseline,
+            draftPreview: { draftPath: draft },
+            artifactMetadata: { htmlPath: html, skillPath: path.join(target, "skills", "kit") },
+            attachedFiles: [
+              { filePath: path.join(target, "project-workspaces", "demo", "brief.md") },
+              { filePath: path.join(external, "notes.md") }
+            ],
+            messages: [{ content: userText, executionEvents: [{ args: { file_path: draft } }] }]
+          }
+        })
+        expect(store.get("ds_profile")).toMatchObject({
+          workspacePath: mocks.root,
+          state: { html: baseline, artifactPath: profileSeed.state.artifactPath }
+        })
+        expect(store.get("ds_external")).toMatchObject({
+          workspacePath: external,
+          state: { html: baseline, artifactPath: externalSeed.state.artifactPath }
+        })
+        expect(store.get("ds_unstarted")).toMatchObject({
+          workspacePath: workspace,
+          state: { creationSelection: { workspacePath: workspace } }
+        })
+        expect(
+          invoke("save-artifact-file", {
+            workspacePath: saved.workspacePath,
+            filePath: saved.state.artifactPath,
+            html: edited
+          })
+        ).toMatchObject({ success: true, filePath: html })
+        expect(fs.readFileSync(html, "utf8")).toBe(edited)
+        // A process can exit after the database commits a new revision and before its projection.
+        const pendingHtml = edited.replace("</body>", "<p>pending projection</p></body>")
+        store.save({ ...saved, state: { ...saved.state, html: pendingHtml, artifactRevision: 2 } }, [])
+        expect(store.pendingProjections()).toEqual([{ id, revision: 2 }])
+        new DesignRunManager(store, mocks.deps!)
+        expect(store.pendingProjections()).toEqual([])
+        expect(fs.readFileSync(html, "utf8")).toContain("<p>pending projection</p>")
+        expect(fs.readFileSync(profileSeed.state.artifactPath, "utf8")).toBe(baseline)
+        expect(fs.existsSync(source)).toBe(false)
+      } finally {
+        db.close()
+      }
+    }
+  )
+
+  it.skipIf(process.platform !== "win32")(
+    "protects an external variant directory linked under the selected root",
+    () => {
+      mocks.selectedDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "design-selected-"))
+      temporary.push(mocks.selectedDataRoot)
+      const workspace = invoke("preferred-workspace") as string
+      const external = fs.mkdtempSync(path.join(os.tmpdir(), "design-external-"))
+      temporary.push(external)
+      fs.symlinkSync(external, path.join(workspace, "design-variants"), "junction")
+      expect(() => invoke("save-variant", "current", baseline)).toThrow("不是普通目录")
+      expect(fs.readdirSync(external)).toEqual([])
+    }
+  )
 })
 
 describe("existing page generation", () => {

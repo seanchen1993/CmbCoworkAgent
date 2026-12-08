@@ -96,7 +96,6 @@ import {
   waitForActiveAgentRunToSettle
 } from "./agent"
 import {
-  deleteThreadCheckpoint,
   deleteThreadWorkerCheckpoints,
   deleteThreadWorkflowCheckpoints,
   getThreadCheckpointPath,
@@ -316,6 +315,8 @@ import {
   sideThreadIds,
   unregisterSideThread
 } from "./btw-chat"
+import { getCmbCoworkAgentDataRoot } from "../app-data-root"
+import { forgetThreadStorage, hasLocalThreadReservation, reserveNewThreadStorage, threadStorageRoot } from "../thread-storage/routes"
 import { getBtwParentId } from "../../shared/btw-chat"
 import { createThreadService } from "../services/thread-service"
 import { collectReferencedTranscriptHashesFromPages } from "./thread-transcript-gc-scan"
@@ -1703,18 +1704,24 @@ async function cleanupFailedFork(
   targetThreadId: string,
   options: { rowCreated: boolean; workspacePath: string | null }
 ): Promise<void> {
+  let cleaned = true
   try {
-    deleteThreadCheckpoint(targetThreadId)
+    purgeThreadCheckpointArtifacts(targetThreadId)
   } catch (error) {
+    cleaned = false
     console.warn("[Threads] Failed to cleanup fork checkpoint:", error)
   }
   if (options.rowCreated) {
     try {
       const cleanImages = captureImageScopeCleanup(targetThreadId)
       dbDeleteThread(targetThreadId)
-      await cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
+      await cleanImages().catch(error => {
+        cleaned = false
+        console.warn("[Threads] 图片清理失败", error)
+      })
       clearTrustedToolFilePreviewSourcesForThread(targetThreadId)
     } catch (error) {
+      cleaned = false
       console.warn("[Threads] Failed to cleanup fork thread row:", error)
     }
   }
@@ -1722,9 +1729,11 @@ async function cleanupFailedFork(
     try {
       await deleteProjectThreadDataDirectory(options.workspacePath, targetThreadId)
     } catch (error) {
+      cleaned = false
       console.warn("[Threads] Failed to cleanup fork app-managed data:", error)
     }
   }
+  if (cleaned) forgetThreadStorage(getCmbCoworkAgentDataRoot(), targetThreadId)
 }
 
 async function verifyForkCheckpointPersisted(
@@ -1880,6 +1889,8 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
       return withThreadRunMutationLock(targetThreadId, async () => {
         let targetSaver: SqlJsSaver | null = null
         let rowCreated = false
+        // Fork writes attachments and checkpoints before publishing its main-database row.
+        reserveNewThreadStorage(getCmbCoworkAgentDataRoot(), targetThreadId)
         try {
           const checkpointMetadata = normalizeForkBoundaryMetadataForCheckpoint(
             tuple.metadata ?? fallbackForkCheckpointMetadata(),
@@ -1960,7 +1971,9 @@ export async function forkThread(params: ThreadForkParams): Promise<ThreadForkRe
           await verifyForkCheckpointPersisted(targetThreadId, forkCheckpoint.id)
 
           const row = await withSubagentTranscriptContentMutationLock(async () => {
-            dbCreateThread(targetThreadId, targetMetadata, { inheritWorkspaceProject: true })
+            dbCreateThread(targetThreadId, targetMetadata, {
+              inheritWorkspaceProject: true, storageAlreadyReserved: true
+            })
             rowCreated = true
             const updated = dbUpdateThread(targetThreadId, {
               thread_values: JSON.stringify(filteredThreadValues)
@@ -3111,7 +3124,8 @@ export type ThreadDeletionService = (
   event: IpcMainInvokeEvent,
   threadId: string,
   options?: ThreadDeleteOptions,
-  onSideThreadsDeleted?: (ids: string[]) => void
+  onSideThreadsDeleted?: (ids: string[]) => void,
+  onIncompleteCleanup?: () => void
 ) => Promise<void>
 
 function threadDeletionMetadata(row: ThreadSummaryRow): Record<string, unknown> {
@@ -4044,8 +4058,13 @@ export function registerThreadHandlers(
     metadata: Record<string, unknown>,
     options: ThreadDeleteOptions | undefined,
     assertOwnership: (row: ThreadSummaryRow, metadata: Record<string, unknown>) => void,
-    deletedSideThreadIds: string[]
+    deletedSideThreadIds: string[],
+    onIncompleteCleanup?: () => void
   ): Promise<void> => {
+    const primary = getCmbCoworkAgentDataRoot()
+    const externallyStored = threadStorageRoot(primary, threadId) !== primary
+    let cleaned = true
+    let imageCleanup: Promise<void> | undefined
     const { groupGuard, requireIdle } = options ?? {}
     const sideParentId = getBtwParentId(threadId)
     const isSideThread = sideParentId !== undefined && metadata.btwParentId === sideParentId
@@ -4238,7 +4257,7 @@ export function registerThreadHandlers(
           const stop = getSideThreadTeardownAttempt(id)
           if (stop) await stop.catch(() => undefined)
           try {
-            if (getThreadCore(id)) await deleteThread(event, id, { requireIdle })
+            if (getThreadCore(id)) await deleteThread(event, id, { requireIdle }, undefined, () => { cleaned = false })
           } catch (error) {
             if (getThreadCore(id)) throw error
           }
@@ -4246,11 +4265,15 @@ export function registerThreadHandlers(
         }
       }
 
+      // Recheck the assigned volume after stopping the runners and processing side threads.
+      // Keeping the live row lets the user reconnect the volume and retry the deletion.
+      threadStorageRoot(getCmbCoworkAgentDataRoot(), threadId)
       // Revoke remote access before deleting the local authority record. If the
       // durable revocation fails, abort deletion so an active grant can never
       // outlive a missing thread by accident.
       await imRemoteAccessService.disableThread(threadId)
       assertCanCommitDeletion()
+      threadStorageRoot(getCmbCoworkAgentDataRoot(), threadId)
       // Delete from our metadata store — the point of no return.
       const cleanImages = captureImageScopeCleanup(threadId)
       if (getThreadMessageCount(threadId) >= 1_000) {
@@ -4260,7 +4283,10 @@ export function registerThreadHandlers(
         // Avoid a worker startup per item in batches of empty/small tasks.
         dbDeleteThread(threadId)
       }
-      void cleanImages().catch(error => console.warn("[Threads] 图片清理失败", error))
+      imageCleanup = cleanImages().catch(error => {
+        cleaned = false
+        console.warn("[Threads] 图片清理失败", error)
+      })
       unregisterSideThread(threadId)
       pendingNotificationScheduler.clearClosedSideThreadState(threadId)
       clearTrustedToolFilePreviewSourcesForThread(threadId)
@@ -4315,6 +4341,7 @@ export function registerThreadHandlers(
       await retireThreadCheckpointers(threadId)
       console.log("[Threads] Retired thread checkpointers")
     } catch (e) {
+      cleaned = false
       console.warn("[Threads] Failed to retire thread checkpointers:", e)
     }
 
@@ -4334,12 +4361,14 @@ export function registerThreadHandlers(
       purgeThreadCheckpointArtifacts(threadId)
       console.log("[Threads] Purged thread checkpoint artifacts")
     } catch (e) {
+      cleaned = false
       console.warn("[Threads] Failed to purge thread checkpoint artifacts:", e)
     }
     try {
       const deletedWorkerCheckpoints = deleteThreadWorkerCheckpoints(threadId)
       console.log("[Threads] Deleted worker checkpoints", { deletedWorkerCheckpoints })
     } catch (e) {
+      cleaned = false
       console.warn("[Threads] Failed to delete worker checkpoints:", e)
     }
     // Workflow subagents self-clean their checkpoints in their finally; this
@@ -4349,6 +4378,7 @@ export function registerThreadHandlers(
       const deletedWorkflowCheckpoints = deleteThreadWorkflowCheckpoints(threadId)
       console.log("[Threads] Deleted workflow checkpoints", { deletedWorkflowCheckpoints })
     } catch (e) {
+      cleaned = false
       console.warn("[Threads] Failed to delete workflow checkpoints:", e)
     }
 
@@ -4363,6 +4393,7 @@ export function registerThreadHandlers(
         await deleteWorkflowRunsForThread(workspacePath, threadId)
         console.log("[Threads] Deleted workflow run artifacts")
       } catch (e) {
+        cleaned = false
         // The metadata row is already gone. A best-effort artifact cleanup
         // failure must not make the renderer treat this committed deletion as
         // retryable; a retry can only fail with "Thread not found".
@@ -4372,18 +4403,21 @@ export function registerThreadHandlers(
         await deleteProjectThreadDataDirectory(workspacePath, threadId)
         console.log("[Threads] Deleted app-managed thread history and large results")
       } catch (e) {
+        cleaned = false
         console.warn("[Threads] Failed to delete app-managed thread data:", e)
       }
       try {
         await deleteCoordinatorWorkerArtifacts(threadId, workspacePath)
         console.log("[Threads] Deleted coordinator worker artifacts")
       } catch (e) {
+        cleaned = false
         console.warn("[Threads] Failed to delete coordinator worker artifacts:", e)
       }
     } else {
       try {
         await coordinatorWorkerManager.forgetThreadAndDeleteArtifacts(threadId)
       } catch (e) {
+        cleaned = false
         // As above, post-commit cleanup is best-effort. Keep the successful DB
         // deletion as the IPC outcome even when artifact removal times out.
         console.warn("[Threads] Failed to delete coordinator worker artifacts:", e)
@@ -4402,9 +4436,20 @@ export function registerThreadHandlers(
     // epoch-checked batch of canonical->quarantine renames holds it.
     scheduleTranscriptBlobGc()
     await deletionCheckpoint
+    if (externallyStored || hasLocalThreadReservation(primary, threadId)) {
+      await imageCleanup
+      if (!cleaned) onIncompleteCleanup?.()
+      else if (!getThreadCore(threadId)) {
+        try { forgetThreadStorage(primary, threadId) }
+        catch (error) { console.warn("[Threads] 删除后清理会话库登记失败", error) }
+      }
+    }
   }
 
-  const deleteThread: ThreadDeletionService = async (event, threadId, rawOptions, onSideThreadsDeleted) => {
+  const deleteThread: ThreadDeletionService = async (
+    event: IpcMainInvokeEvent, threadId: string, rawOptions?: ThreadDeleteOptions,
+    onSideThreadsDeleted?: (ids: string[]) => void, onIncompleteCleanup?: () => void
+  ): Promise<void> => {
     const options = normalizeThreadDeleteOptions(rawOptions)
     const lease = requireThreadMutationLease(threadId)
     // Abort a parser before waiting for the same-thread mutation lock. Every
@@ -4483,7 +4528,9 @@ export function registerThreadHandlers(
       assertNoExternalThreadRunOwner(threadId, metadata, options?.requireIdle)
       const releaseShellBlock = LocalSandbox.blockNewBackgroundTasks(threadId)
       const deletedSideThreadIds: string[] = []
-      const deletion = performThreadDeletion(event, threadId, metadata, options, assertOwnership, deletedSideThreadIds).finally(releaseShellBlock)
+      const deletion = performThreadDeletion(
+        event, threadId, metadata, options, assertOwnership, deletedSideThreadIds, onIncompleteCleanup
+      ).finally(releaseShellBlock)
       deletingThreads.set(threadId, deletion)
       try {
         await deletion

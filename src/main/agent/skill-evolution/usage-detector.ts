@@ -1,4 +1,5 @@
 import { readContentFileSync } from "../../services/market-content"
+import { getCmbCoworkAgentDataRoot } from "../../app-data-root"
 import { posix as pathPosix, win32 as pathWin32 } from "path"
 import { getEnabledPluginSkillSourceMetadata, type PluginSkillSourceMetadata } from "../../storage"
 import { ensureVersionedSkillIdentifier, parseYamlFrontmatter } from "../../utils/skill-identifiers"
@@ -100,7 +101,10 @@ function resolveSkillInfo(
 
 function getLocalSkillRootDir(normalizedPath: string): string | null {
   const segments = normalizedPath.split("/").filter(Boolean)
-  const cowAgentIndex = segments.indexOf(".cmbcoworkagent")
+  const managedRoot = normalizePath(getCmbCoworkAgentDataRoot())
+  const cowAgentIndex = normalizedPath.startsWith(`${managedRoot}/`)
+    ? managedRoot.split("/").filter(Boolean).length - 1
+    : segments.indexOf(".cmbcoworkagent")
   if (cowAgentIndex < 0) return null
 
   const sourceDir = segments[cowAgentIndex + 1]

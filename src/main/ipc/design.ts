@@ -18,6 +18,8 @@ import {
   registerBuiltinTemplateBundle
 } from "../services/design/builtin-template-bundles"
 import { registerDesignUrlImportHandlers } from "./design-url-import"
+import { relocateLegacyDesignSeed } from "../storage-migration/design-sessions"
+import { windowsStorageLocation } from "../storage-management/runtime-location"
 import { registerDesignSystemLibraryHandlers } from "./design-system-library"
 import { registerDesignMarketHandlers } from "./design-market"
 import { DesignMarketLocalStore } from "../services/design/market-local-store"
@@ -131,6 +133,7 @@ import AdmZip from "adm-zip"
 import type { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage, AIMessage } from "@langchain/core/messages"
 import { deleteThreadCheckpoint, getOpenworkDir } from "../storage"
+import { managedDesignWorkspace } from "../services/design/default-workspace"
 import {
   closeCheckpointer,
   createAgentRuntime,
@@ -500,6 +503,27 @@ const activeDesignAgents = new Map<string, AbortController>()
 // Persistent store for reading workspace path (same key used by main settings)
 const designAgentStore = new Store({ name: "settings", cwd: getOpenworkDir() })
 
+function storedDesignWorkspace(): string | undefined {
+  const stored = designAgentStore.get("workspacePath", null)
+  return typeof stored === "string" ? stored.trim() || undefined : undefined
+}
+
+function preferredDesignWorkspace(): string | null {
+  return storedDesignWorkspace() ?? managedDesignWorkspace() ?? null
+}
+
+function resolveDesignWorkspace(requested?: string | null, filePath?: string | null): string {
+  if (typeof requested === "string" && requested.trim()) return requested.trim()
+  const profile = app.getPath("userData")
+  // Old clients can reopen a saved artifact by absolute path without naming its workspace.
+  if (typeof filePath === "string" && path.isAbsolute(filePath)) {
+    const relative = path.relative(path.join(profile, DESIGN_ARTIFACTS_DIR), filePath)
+    if (relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative))
+      return profile
+  }
+  return preferredDesignWorkspace() ?? profile
+}
+
 function makeDesignAgentThreadId(designSessionId: string | undefined, tabId: string): string {
   const safeSessionId = String(designSessionId || "session")
     .replace(/[^a-zA-Z0-9_-]/g, "_")
@@ -673,6 +697,7 @@ function makeSafeDesignId(tabId: string): string {
 }
 
 function candidateRepoResourceDirs(dirname: string): string[] {
+  if (app.isPackaged) return [path.join(process.resourcesPath, dirname)]
   return Array.from(new Set([
     path.join(process.cwd(), dirname),
     path.join(app.getAppPath(), dirname),
@@ -913,7 +938,7 @@ function resolveDesignLayout(input: {
 }): DesignArtifactLayout {
   return resolveDesignArtifactLayout({
     ...input,
-    fallbackRootDir: app.getPath("userData")
+    fallbackRootDir: resolveDesignWorkspace(input.workspacePath, input.artifactPath)
   })
 }
 
@@ -1068,9 +1093,7 @@ function backupExistingDesignArtifact(filePath: string, versionsDirOverride?: st
 }
 
 function resolveDesignArtifactFilePath(filePath: string, workspacePath?: string): { filePath?: string; error?: string } {
-  const workspace = typeof workspacePath === "string" && workspacePath.trim()
-    ? workspacePath.trim()
-    : app.getPath("userData")
+  const workspace = resolveDesignWorkspace(workspacePath, filePath)
 
   try {
     const workspaceRoot = path.resolve(workspace)
@@ -1116,6 +1139,11 @@ function readDesignArtifact(tabId: string, workspacePath?: string): DesignArtifa
   let layout: DesignArtifactLayout
   try {
     layout = resolveDesignLayout({ sessionId: tabId, workspacePath })
+    if (!fs.existsSync(layout.entryFilePath) && !workspacePath?.trim() && !storedDesignWorkspace() &&
+      path.resolve(layout.workspaceRoot) !== path.resolve(app.getPath("userData"))) {
+      const legacy = resolveDesignLayout({ sessionId: tabId, workspacePath: app.getPath("userData") })
+      if (fs.existsSync(legacy.entryFilePath)) layout = legacy
+    }
   } catch (err) {
     return { success: false, error: err instanceof Error ? err.message : String(err) }
   }
@@ -1742,9 +1770,7 @@ function resolveDesignContextDir(
   designSessionId: string | undefined,
   kind: "attachments" | "code"
 ): { dirPath?: string; error?: string } {
-  const workspace = typeof workspacePath === "string" && workspacePath.trim()
-    ? workspacePath.trim()
-    : app.getPath("userData")
+  const workspace = resolveDesignWorkspace(workspacePath)
   const safeSessionId = makeSafeDesignId(designSessionId || "session")
 
   try {
@@ -2241,7 +2267,8 @@ function sleepDesignRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
 // IPC Registration
 // ─────────────────────────────────────────────────────────
 
-export function registerDesignHandlers(): void {
+export function registerDesignHandlers(): () => boolean {
+  ipcMain.handle("design:preferred-workspace", () => preferredDesignWorkspace())
   const watchedAssetOwners = new WeakSet<WebContents>()
   const watchAssetOwner = (sender: WebContents | undefined): number => {
     if (!sender || sender.isDestroyed()) return 0
@@ -2709,18 +2736,22 @@ export function registerDesignHandlers(): void {
   )
   ipcMain.handle(
     "design:sessions-migrate",
-    (_event, seeds: DesignSessionSeed[]) =>
-      manager.migrate(seeds.map(prepareSeed)),
+    (_event, seeds: DesignSessionSeed[]) => {
+      const moves = seeds.length && process.platform === "win32" ? windowsStorageLocation().managedMoves ?? [] : []
+      return manager.migrate(seeds.map((seed) => {
+        const relocated = relocateLegacyDesignSeed(seed, app.getPath("userData"), moves)
+        return prepareSeed(relocated, true)
+      }))
+    },
   )
   ipcMain.handle("design:sessions-list", () => manager.list())
-  const prepareSeed = (seed: DesignSessionSeed): DesignSessionSeed => {
-    const storedWorkspace = designAgentStore.get("workspacePath", null)
-    const workspacePath =
-      seed.workspacePath ||
-      (typeof storedWorkspace === "string" ? storedWorkspace : null) ||
-      app.getPath("userData")
-    const artifact = seed.state.artifactPath
-      ? readSavedDesignArtifactFile(seed.state.artifactPath, workspacePath)
+  const prepareSeed = (seed: DesignSessionSeed, legacy = false): DesignSessionSeed => {
+    const workspacePath = legacy
+      ? seed.workspacePath?.trim() || storedDesignWorkspace() || app.getPath("userData")
+      : resolveDesignWorkspace(seed.workspacePath, seed.state.artifactPath)
+    const storedArtifact = seed.state.artifactPath || (legacy && seed.meta.artifactPath)
+    const artifact = storedArtifact
+      ? readSavedDesignArtifactFile(storedArtifact, workspacePath)
       : readDesignArtifact(`${seed.id}_design-main`, workspacePath)
     if (artifact.success && artifact.html) {
       seed.state.html = artifact.html
@@ -2883,10 +2914,7 @@ export function registerDesignHandlers(): void {
       manager.markRead(id, seq),
   )
 
-  registerDesignUrlImportHandlers(() => {
-    const stored = designAgentStore.get("workspacePath", null)
-    return typeof stored === "string" && stored ? stored : app.getPath("userData")
-  })
+  const importing = registerDesignUrlImportHandlers(() => resolveDesignWorkspace())
 
   const resolveWorkspaceForImport = (requested?: string, sessionId?: string | null): string => {
     if (typeof requested === "string" && requested.trim()) return requested.trim()
@@ -2898,8 +2926,7 @@ export function registerDesignHandlers(): void {
         // Session may not exist yet.
       }
     }
-    const stored = designAgentStore.get("workspacePath", null)
-    return typeof stored === "string" && stored.trim() ? stored.trim() : app.getPath("userData")
+    return resolveDesignWorkspace()
   }
 
   ipcMain.handle("design:pick-import-html-or-zip", async (event) => {
@@ -3706,7 +3733,7 @@ export function registerDesignHandlers(): void {
 
   ipcMain.handle("design:list-systems", async (): Promise<DesignSystemInfo[]> => listDesignSystems())
   registerDesignSystemLibraryHandlers(personalDesignSystemLibrary, getDesignSystemById, getModel)
-  registerDesignMarketHandlers({
+  const marketDownloadsActive = registerDesignMarketHandlers({
     localStore: marketLocalStore,
     systemLibrary: personalDesignSystemLibrary,
     readLocalSystem: getDesignSystemById,
@@ -3791,20 +3818,9 @@ export function registerDesignHandlers(): void {
         }
       }
 
-      // workspacePath: required by agent runtime for hooks & tools.
-      // Prefer the Design renderer's explicit selection, then fall back to the
-      // same global setting used by the Chat workspace picker.
-      const storedWorkspace = designAgentStore.get("workspacePath", null)
-      const explicitWorkspace =
-        typeof requestedWorkspacePath === "string" && requestedWorkspacePath.trim()
-          ? requestedWorkspacePath.trim()
-          : null
-      const storedWorkspacePath =
-        typeof storedWorkspace === "string" && storedWorkspace.trim()
-          ? storedWorkspace.trim()
-          : null
-      const workspacePath = explicitWorkspace ?? storedWorkspacePath ?? app.getPath("userData")
+      let workspacePath: string
       try {
+        workspacePath = resolveDesignWorkspace(requestedWorkspacePath, requestedArtifactPath ?? sourceArtifactPath)
         if (!fs.existsSync(workspacePath) || !fs.statSync(workspacePath).isDirectory()) {
           send({ type: "error", error: `Design workspace is not available: ${workspacePath}` })
           activeDesignAgents.delete(sessionId)
@@ -3812,7 +3828,7 @@ export function registerDesignHandlers(): void {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        send({ type: "error", error: `Design workspace is not accessible: ${workspacePath}\n${message}` })
+        send({ type: "error", error: `Design workspace is not accessible: ${message}` })
         activeDesignAgents.delete(sessionId)
         return
       }
@@ -4874,10 +4890,12 @@ export function registerDesignHandlers(): void {
   ipcMain.handle(
     "design:save-variant",
     (_event, variantId: string, html: string): { filePath: string } => {
-      const dir = path.join(app.getPath("userData"), "design-variants")
+      const dir = path.join(managedDesignWorkspace() ?? app.getPath("userData"), "design-variants")
       fs.mkdirSync(dir, { recursive: true })
+      if (!fs.lstatSync(dir).isDirectory()) throw new Error("设计变体目录不是普通目录：" + dir)
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)
       const filename = `variant-${variantId}-${ts}.html`
+      if (path.basename(filename) !== filename) throw new Error("设计变体文件名无效")
       const filePath = path.join(dir, filename)
       fs.writeFileSync(filePath, html, "utf-8")
       cleanupSavedVariants(dir)
@@ -4885,6 +4903,8 @@ export function registerDesignHandlers(): void {
       return { filePath }
     }
   )
+  return () => manager.hasActiveOperations() || designPackageService.hasActiveOperations() ||
+    activeSessions.size > 0 || activeDesignAgents.size > 0 || importing() || marketDownloadsActive()
 }
 
 // ─────────────────────────────────────────────────────────

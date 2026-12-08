@@ -92,6 +92,14 @@ const providerRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const stopRequestedRunIds = new Set<string>()
 const MANAGED_RUN_REASON_MAX_LENGTH = 1024
 
+export function hasManagedRunActivity(): boolean {
+  return (
+    featureLocks.hasPendingOperations() ||
+    managedRunStore.hasLiveRuns() ||
+    managedRunScheduler.hasStartDue()
+  )
+}
+
 /** Serialize a Bot submission with native starts while preserving independent manual sessions. */
 export function withIdleManagedFeature<T>(
   projectId: string,

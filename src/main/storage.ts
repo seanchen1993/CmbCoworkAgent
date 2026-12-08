@@ -6,7 +6,7 @@ import {
   isMarketMarkdownFile,
   resolveMarketRuntimePath
 } from "./services/market-content"
-import { basename, isAbsolute, join, relative, resolve } from "path"
+import { basename, dirname, isAbsolute, join, relative, resolve } from "path"
 import { createHash } from "crypto"
 import { v4 as uuid } from "uuid"
 import {
@@ -56,6 +56,9 @@ import {
 } from "../shared/agent-runtime-limits"
 import { app } from "electron"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
+import { activeManagedStorageMoves } from "./storage-migration/managed-paths"
+import { threadStorageRoot } from "./thread-storage/routes"
+import { storageRootReference } from "./storage-management/root-reference"
 import { resolveMcpConnectorKind } from "./mcp/connector-kind"
 import type {
   PluginHookMetadata,
@@ -162,16 +165,16 @@ export function getOptimizerCandidatesPath(): string {
   return join(getOpenworkDir(), "optimizer-candidates.json")
 }
 
-export function getThreadCheckpointDir(): string {
-  const dir = peekThreadCheckpointDir()
+export function getThreadCheckpointDir(threadId: string): string {
+  const dir = peekThreadCheckpointDir(threadId)
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true })
   }
   return dir
 }
 
-export function peekThreadCheckpointDir(): string {
-  return join(OPENWORK_DIR, "threads")
+export function peekThreadCheckpointDir(threadId: string): string {
+  return join(threadStorageRoot(OPENWORK_DIR, threadId), "threads")
 }
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/
@@ -188,7 +191,7 @@ interface ThreadCheckpointArtifactIndex {
   workflowThreadIdsByParent: Map<string, Set<string>>
 }
 
-let threadCheckpointArtifactIndex: ThreadCheckpointArtifactIndex | null = null
+const checkpointIndexes = new Map<string, ThreadCheckpointArtifactIndex>()
 let threadCheckpointArtifactDirectoryScanCount = 0
 
 function assertSafeThreadCheckpointId(threadId: string): void {
@@ -245,11 +248,15 @@ function registerCheckpointThreadId(index: ThreadCheckpointArtifactIndex, thread
   }
 }
 
+function checkpointDirectoryKey(directory: string): string {
+  return process.platform === "win32" ? directory.toLowerCase() : directory
+}
+
 function checkpointArtifactIndexForDirectory(directory: string): ThreadCheckpointArtifactIndex {
-  if (threadCheckpointArtifactIndex?.directory === directory) {
-    return threadCheckpointArtifactIndex
-  }
-  threadCheckpointArtifactIndex = {
+  const key = checkpointDirectoryKey(directory)
+  const cached = checkpointIndexes.get(key)
+  if (cached) return cached
+  const index: ThreadCheckpointArtifactIndex = {
     directory,
     scanned: false,
     threadIds: new Set(),
@@ -258,11 +265,12 @@ function checkpointArtifactIndexForDirectory(directory: string): ThreadCheckpoin
     workerThreadIdsByParent: new Map(),
     workflowThreadIdsByParent: new Map()
   }
-  return threadCheckpointArtifactIndex
+  checkpointIndexes.set(key, index)
+  return index
 }
 
-function ensureThreadCheckpointArtifactIndex(): ThreadCheckpointArtifactIndex {
-  const directory = getThreadCheckpointDir()
+function ensureThreadCheckpointArtifactIndex(threadId: string): ThreadCheckpointArtifactIndex {
+  const directory = getThreadCheckpointDir(threadId)
   const index = checkpointArtifactIndexForDirectory(directory)
   if (index.scanned) return index
 
@@ -329,7 +337,7 @@ function forgetCheckpointThreadId(index: ThreadCheckpointArtifactIndex, threadId
 // point. Merely keeping the generic registry is insufficient: parent cleanup
 // enumerates its family map before it can ask the registry about each member.
 subscribeSqliteQuarantineArtifacts((databasePath, artifactPath) => {
-  const index = threadCheckpointArtifactIndex
+  const index = checkpointIndexes.get(checkpointDirectoryKey(dirname(databasePath)))
   if (!index) return
 
   const databaseRelativePath = relative(index.directory, databasePath)
@@ -396,12 +404,12 @@ function deleteIndexedCheckpointArtifacts(
 /** Resolve a history lookup without creating directories or registering a checkpoint. */
 export function peekThreadCheckpointPath(threadId: string): string {
   assertSafeThreadCheckpointId(threadId)
-  return threadCheckpointPath(peekThreadCheckpointDir(), threadId)
+  return threadCheckpointPath(peekThreadCheckpointDir(threadId), threadId)
 }
 
 export function getThreadCheckpointPath(threadId: string): string {
   assertSafeThreadCheckpointId(threadId)
-  const directory = getThreadCheckpointDir()
+  const directory = getThreadCheckpointDir(threadId)
   registerCheckpointThreadId(checkpointArtifactIndexForDirectory(directory), threadId)
   return threadCheckpointPath(directory, threadId)
 }
@@ -418,13 +426,14 @@ export function deleteThreadCheckpoint(threadId: string): void {
   // never resurrect (not recovery candidates); their privacy cleanup belongs to
   // thread deletion — see purgeThreadCheckpointArtifacts.
   assertSafeThreadCheckpointId(threadId)
-  const directory = getThreadCheckpointDir()
+  const directory = getThreadCheckpointDir(threadId)
   const databasePath = threadCheckpointPath(directory, threadId)
   deleteSqliteDurableFileSync(databasePath)
-  if (threadCheckpointArtifactIndex?.directory === directory) {
-    threadCheckpointArtifactIndex.durableThreadIds.delete(threadId)
+  const index = checkpointIndexes.get(checkpointDirectoryKey(directory))
+  if (index) {
+    index.durableThreadIds.delete(threadId)
     const hasIndexedQuarantine =
-      (threadCheckpointArtifactIndex.quarantineFilenamesByThreadId.get(threadId)?.size ?? 0) > 0
+      (index.quarantineFilenamesByThreadId.get(threadId)?.size ?? 0) > 0
     const hasRegisteredQuarantine = listRegisteredSqliteQuarantineArtifacts(databasePath).length > 0
     // Workflow subagents call this hot path after every completed run. Do not
     // retain one family-index entry per historical subagent for the process
@@ -432,7 +441,7 @@ export function deleteThreadCheckpoint(threadId: string): void {
     // later privacy sweep. An unscanned index is safe too: its eventual one-time
     // directory scan rediscovers any crash-era quarantine files.
     if (!hasIndexedQuarantine && !hasRegisteredQuarantine) {
-      forgetCheckpointThreadId(threadCheckpointArtifactIndex, threadId)
+      forgetCheckpointThreadId(index, threadId)
     }
   }
 }
@@ -445,7 +454,7 @@ export function deleteThreadCheckpoint(threadId: string): void {
  * deleteThreadCheckpoint hot path. */
 export function purgeThreadCheckpointArtifacts(threadId: string): void {
   assertSafeThreadCheckpointId(threadId)
-  deleteIndexedCheckpointArtifacts(ensureThreadCheckpointArtifactIndex(), threadId)
+  deleteIndexedCheckpointArtifacts(ensureThreadCheckpointArtifactIndex(threadId), threadId)
 }
 
 /** Indexed sweep for prefix-scoped checkpoint cleanup: removes the live file,
@@ -453,8 +462,7 @@ export function purgeThreadCheckpointArtifacts(threadId: string): void {
  * as a leftover checkpoint) AND quarantine archives (transcript-bearing
  * `.corrupt.<ts>` / `.bak.<ts>` files). Returns the number of distinct
  * checkpoint thread ids removed. */
-function sweepCheckpointVariants(threadIds: Iterable<string>): number {
-  const index = ensureThreadCheckpointArtifactIndex()
+function sweepCheckpointVariants(index: ThreadCheckpointArtifactIndex, threadIds: Iterable<string>): number {
   let deletedCount = 0
   for (const threadId of Array.from(threadIds)) {
     if (deleteIndexedCheckpointArtifacts(index, threadId)) deletedCount += 1
@@ -470,8 +478,8 @@ export function deleteThreadWorkerCheckpoints(parentThreadId: string): number {
     )
   }
 
-  const index = ensureThreadCheckpointArtifactIndex()
-  return sweepCheckpointVariants(index.workerThreadIdsByParent.get(parentThreadId) ?? [])
+  const index = ensureThreadCheckpointArtifactIndex(parentThreadId)
+  return sweepCheckpointVariants(index, index.workerThreadIdsByParent.get(parentThreadId) ?? [])
 }
 
 /** Delete leftover workflow-subagent checkpoints for a thread. Workflow subagents
@@ -488,8 +496,8 @@ export function deleteThreadWorkflowCheckpoints(parentThreadId: string): number 
     )
   }
 
-  const index = ensureThreadCheckpointArtifactIndex()
-  return sweepCheckpointVariants(index.workflowThreadIdsByParent.get(parentThreadId) ?? [])
+  const index = ensureThreadCheckpointArtifactIndex(parentThreadId)
+  return sweepCheckpointVariants(index, index.workflowThreadIdsByParent.get(parentThreadId) ?? [])
 }
 
 /** Read-only diagnostic used by the checkpoint cleanup performance regression. */
@@ -4985,6 +4993,17 @@ function writeHooksAtomic(items: HookConfig[]): void {
   renameSync(tmp, HOOKS_FILE)
 }
 
+function checkEnabledGlobalHook(hook: HookConfig): void {
+  if (!hook.enabled || (hook.type ?? "command") !== "command" || !hook.command) return
+  for (const { source } of activeManagedStorageMoves()) {
+    if (storageRootReference(source)(hook.command)) {
+      throw new Error(
+        "这条 Hook 命令仍引用以前的数据目录。请先编辑命令，改为当前脚本位置或相对路径，再启用。"
+      )
+    }
+  }
+}
+
 export function upsertHook(config: HookUpsert & { id?: string }): string {
   getOpenworkDir()
   const items = getHooks()
@@ -5031,6 +5050,7 @@ export function upsertHook(config: HookUpsert & { id?: string }): string {
     createdAt: existing?.createdAt ?? now,
     updatedAt: now
   }
+  checkEnabledGlobalHook(next)
   const index = items.findIndex((i) => i.id === id)
   if (index >= 0) {
     items[index] = next
@@ -5051,9 +5071,12 @@ export function setHookEnabled(id: string, enabled: boolean): void {
   getOpenworkDir()
   const items = getHooks()
   if (!items.some((i) => i.id === id)) return
-  const next = items.map((i) =>
-    i.id === id ? { ...i, enabled, updatedAt: new Date().toISOString() } : i
-  )
+  const next = items.map((hook) => {
+    if (hook.id !== id) return hook
+    const updated = { ...hook, enabled, updatedAt: new Date().toISOString() }
+    checkEnabledGlobalHook(updated)
+    return updated
+  })
   writeHooksAtomic(next)
 }
 

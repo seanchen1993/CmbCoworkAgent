@@ -129,6 +129,10 @@ export class DesignRunManager {
   private readonly editing = new Set<string>()
   private lastSubmissionTime = 0
 
+  hasActiveOperations(): boolean {
+    return this.active.size > 0 || this.executing > 0 || this.editing.size > 0
+  }
+
   constructor(
     private readonly store: DesignSessionStore,
     private readonly deps: DesignRunDependencies

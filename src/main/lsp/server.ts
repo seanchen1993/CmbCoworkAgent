@@ -12,7 +12,7 @@ import {
   statSync
 } from "fs"
 import { createHash } from "crypto"
-import { homedir } from "os"
+import { getHistoricallyHomeStore } from "../storage-management/historical-stores"
 import AdmZip from "adm-zip"
 
 export interface JdtlsServerOptions {
@@ -37,14 +37,14 @@ const KNOWN_VSIX_FILENAMES = [
 
 /** Where user-provided VSIX files live */
 function getUserVsixDir(): string {
-  const dir = join(homedir(), ".cmbcoworkagent", "lsp-vsix")
+  const dir = getHistoricallyHomeStore("lsp-vsix")
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   return dir
 }
 
 /** Where we extract the VSIX contents (user data dir, persistent) */
 function getRuntimeDir(): string {
-  const dir = join(homedir(), ".cmbcoworkagent", "lsp-runtime")
+  const dir = getHistoricallyHomeStore("lsp-runtime")
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   return dir
 }
@@ -356,7 +356,7 @@ function getLombokJar(extensionDir: string): string | null {
 
 function getDataDir(projectRoot: string): string {
   const hash = createHash("sha256").update(projectRoot).digest("hex").slice(0, 12)
-  const dataDir = join(homedir(), ".cmbcoworkagent", "lsp-data", hash)
+  const dataDir = join(getHistoricallyHomeStore("lsp-data"), hash)
   if (!existsSync(dataDir)) {
     mkdirSync(dataDir, { recursive: true })
   }
@@ -374,7 +374,7 @@ export function spawnJdtls(options: JdtlsServerOptions): ChildProcess {
   const lombokJar = getLombokJar(extensionDir)
 
   // Shared index location: reuse Java class indexes across projects
-  const sharedIndexDir = join(homedir(), ".cmbcoworkagent", "lsp-shared-index")
+  const sharedIndexDir = getHistoricallyHomeStore("lsp-shared-index")
   if (!existsSync(sharedIndexDir)) mkdirSync(sharedIndexDir, { recursive: true })
 
   const args = [

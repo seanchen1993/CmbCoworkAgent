@@ -1,7 +1,8 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron"
 import { randomUUID } from "node:crypto"
 import { EventEmitter } from "node:events"
-import { readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -18,6 +19,7 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost } from "../bots/host"
 import { BotStore } from "../bots/store"
 import { renameBotWorkThread } from "../bots/work-management"
+import * as threadStorage from "../thread-storage/routes"
 import { getDbPath, getThreadCheckpointPath } from "../storage"
 import { readThreadHydrationProjection } from "../thread-metadata-hydration/reader"
 import { canRunSideThread, getSideThreadTeardown, getSideThreadTeardownAttempt, hasRegisteredSideThread, sideThreadIds } from "./btw-chat"
@@ -54,10 +56,10 @@ const fixture = vi.hoisted(() => ({
   disableRemoteAccess: vi.fn(async () => {})
 }))
 vi.mock("../app-data-root", async () => {
-  const { mkdtempSync } = await import("node:fs")
+  const { mkdtempSync, realpathSync } = await import("node:fs")
   const { tmpdir } = await import("node:os")
   const { join } = await import("node:path")
-  fixture.root = mkdtempSync(join(tmpdir(), "cmb-thread-deletion-ipc-"))
+  fixture.root = realpathSync.native(mkdtempSync(join(tmpdir(), "cmb-thread-deletion-ipc-")))
   return { getCmbCoworkAgentDataRoot: () => fixture.root }
 })
 vi.mock("electron", () => ({
@@ -278,6 +280,35 @@ describe("closing auxiliary conversations", () => {
     const { id } = await handlers.createBtw(handlers.event, { parentId, modelId: "" }) as { id: string }
     return { ...handlers, id, parentId }
   }
+
+  it.skipIf(process.platform !== "win32")("keeps an offline family's rows and releases its assignment after a successful retry", async () => {
+    const { id, parentId, event, invoke } = await openEmptySide()
+    const isolated = realpathSync.native(mkdtempSync(join(tmpdir(), "cmb-delete-library-")))
+    const parent = join(isolated, "libraries")
+    mkdirSync(parent)
+    vi.stubEnv("LOCALAPPDATA", join(isolated, "control"))
+    vi.stubEnv("CMB_COWORK_AGENT_HOME", "")
+    vi.stubEnv("CMB_STORAGE_RECOVERY_SESSION", "")
+    try {
+      const { registerFirstStorageRoot } = await import("../storage-management/location")
+      registerFirstStorageRoot(fixture.root)
+      const library = await threadStorage.registerThreadLibrary(fixture.root, parent)
+      threadStorage.setThreadStorageRoutes(fixture.root, [parentId], library)
+      renameSync(library, library + "-unmounted")
+      await expect(invoke(event, parentId)).rejects.toThrow("存储盘不可用")
+      expect(db.threadExists(parentId)).toBe(true)
+      expect(db.threadExists(id)).toBe(true)
+      expect(threadStorage.threadStorageAssignedRoot(fixture.root, parentId)).toBe(library)
+      renameSync(library + "-unmounted", library)
+      await expect(invoke(event, parentId)).resolves.toEqual({ deletedSideThreadIds: [id] })
+      expect(db.threadExists(parentId)).toBe(false)
+      expect(threadStorage.threadStorageAssignedRoot(fixture.root, parentId)).toBe(fixture.root)
+    } finally {
+      threadStorage.closeThreadStorageRegistry()
+      vi.unstubAllEnvs()
+      rmSync(isolated, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it("reclaims an unused tab's thread and transcript marker", async () => {
     const { id, parentId, event, closeBtw } = await openEmptySide()

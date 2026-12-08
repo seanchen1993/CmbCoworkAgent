@@ -12,7 +12,7 @@ import fs, {
 import { syncBuiltinESMExports } from "module"
 import { tmpdir } from "os"
 import { join, resolve } from "path"
-import { afterEach, beforeEach, describe, expect, test } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import {
   deleteWorkflowRunsForThread,
   countUnresolvedWorkflowWorktrees,
@@ -49,6 +49,7 @@ import {
   updateWorkflowWorktreeRecord,
   workflowResultFilePath
 } from "./run-store"
+import * as storageRoutes from "../../thread-storage/routes"
 import type { PersistedWorkflowRun, WorkflowWorktreeRecord } from "./types"
 
 function writeRun(
@@ -147,6 +148,77 @@ describe("workflow run storage location", () => {
     expect(getWorkflowRunsDir(workspace, threadId)).not.toBe(
       getLegacyWorkflowRunsDir(workspace, threadId)
     )
+  })
+
+  test("an open store verifies its disk before writing history or clearing a result", async () => {
+    const threadId = "thread-live-disk"
+    const runId = "wf_livedisk01"
+    const library = join(root, "library")
+    const detached = join(root, "detached")
+    const syncRoute = vi.spyOn(storageRoutes, "threadStorageRoot").mockReturnValue(library)
+    const asyncRoute = vi.spyOn(storageRoutes, "threadStorageRootAsync").mockResolvedValue(library)
+    try {
+      const dir = getManagedWorkflowRunsDir(workspace, threadId)
+      writeRun(dir, threadId, runId)
+      const initial = JSON.parse(readFileSync(join(dir, `${runId}.json`), "utf8"))
+      const store = createWorkflowRunStore({ workspacePath: workspace, threadId, initial })
+      expect(await store.whenInitialPersisted).toBe(true)
+      expect(await store.persistFullResult('"original"')).toBe(true)
+
+      renameSync(library, detached)
+      mkdirSync(dir, { recursive: true })
+      const sidecar = join(dir, `${runId}.result`)
+      writeFileSync(sidecar, "other disk")
+      asyncRoute.mockRejectedValue(new Error("offline"))
+      await expect(store.persistFullResult(null)).resolves.toBe(false)
+      await expect(store.persistFullResult('"replacement"')).resolves.toBe(false)
+      await expect(store.flush()).resolves.toBe(false)
+      expect(readFileSync(sidecar, "utf8")).toBe("other disk")
+      expect(existsSync(join(dir, `${runId}.json`))).toBe(false)
+
+      rmSync(library, { recursive: true })
+      renameSync(detached, library)
+      asyncRoute.mockResolvedValue(library)
+      await expect(store.flush()).resolves.toBe(true)
+      expect(readFileSync(sidecar, "utf8")).toBe('"original"')
+    } finally {
+      asyncRoute.mockRestore()
+      syncRoute.mockRestore()
+    }
+  })
+
+  test("a resumed store inherits its result while an older clear waits for disk identity", async () => {
+    const threadId = "thread-stale-result"
+    const runId = "wf_staleresult01"
+    const dir = getManagedWorkflowRunsDir(workspace, threadId)
+    writeRun(dir, threadId, runId)
+    const initial = JSON.parse(readFileSync(join(dir, `${runId}.json`), "utf8"))
+    const old = createWorkflowRunStore({ workspacePath: workspace, threadId, initial })
+    expect(await old.whenInitialPersisted).toBe(true)
+    expect(await old.persistFullResult('"inherited"')).toBe(true)
+
+    const checking = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const route = vi.spyOn(storageRoutes, "threadStorageRootAsync").mockImplementationOnce(
+      async (primary) => {
+        checking.resolve()
+        await release.promise
+        return primary
+      }
+    )
+    try {
+      const clear = old.persistFullResult(null)
+      await checking.promise
+      const replacement = createWorkflowRunStore({ workspacePath: workspace, threadId, initial })
+      release.resolve()
+      expect(await clear).toBe(true)
+      expect(await replacement.whenInitialPersisted).toBe(true)
+      expect(await replacement.flush()).toBe(true)
+      expect(readFileSync(join(dir, `${runId}.result`), "utf8")).toBe('"inherited"')
+    } finally {
+      release.resolve()
+      route.mockRestore()
+    }
   })
 
   test("user files alone do not pin a thread to legacy storage", () => {
@@ -1050,6 +1122,15 @@ describe("workflow run storage location", () => {
       new Date("2025-01-01T00:00:00.000Z")
     )
 
+    // Populate the durable index as well as the run files. A swallowed error
+    // updating runs.index must not make a partially completed prune pass.
+    await listWorkflowRunsPage(workspace, threadId)
+    const indexPath = join(dir, "runs.index")
+    const indexedIds = (): string[] =>
+      JSON.parse(readFileSync(indexPath, "utf8")).entries.map((entry: { runId: string }) => entry.runId)
+    expect(indexedIds()).toContain(oldRunId)
+
+    const forbidden: string[] = []
     const mutableFs = fs as unknown as Record<string, unknown>
     const names = [
       "existsSync",
@@ -1062,6 +1143,7 @@ describe("workflow run storage location", () => {
     const originals = new Map(names.map((name) => [name, mutableFs[name]]))
     for (const name of names) {
       mutableFs[name] = (): never => {
+        forbidden.push(name)
         throw new Error(`synchronous filesystem call during prune: ${name}`)
       }
     }
@@ -1072,6 +1154,8 @@ describe("workflow run storage location", () => {
       for (const [name, original] of originals) mutableFs[name] = original
       syncBuiltinESMExports()
     }
+    expect(forbidden).toEqual([])
+    expect(indexedIds()).toEqual([newRunId])
     expect(existsSync(join(dir, `${oldRunId}.json`))).toBe(false)
     expect(existsSync(join(dir, `${newRunId}.json`))).toBe(true)
   })

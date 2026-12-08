@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Code2,
   GitBranch,
+  HardDrive,
   HeartPulse,
   Loader2,
   Network,
@@ -29,6 +30,7 @@ import { cn } from "@/lib/utils"
 
 const SkillsPanel = lazy(() => import("./SkillsPanel").then((m) => ({ default: m.SkillsPanel })))
 const GeneralPanel = lazy(() => import("./GeneralPanel").then((m) => ({ default: m.GeneralPanel })))
+const StoragePanel = lazy(() => import("./StoragePanel").then((m) => ({ default: m.StoragePanel })))
 const AppearancePanel = lazy(() =>
   import("./AppearancePanel").then((m) => ({ default: m.AppearancePanel }))
 )
@@ -61,6 +63,7 @@ const ExpertTeamPanel = lazy(() =>
 
 type CustomizeTab =
   | "general"
+  | "storage"
   | "appearance"
   | "skills"
   | "connectors"
@@ -100,6 +103,7 @@ const MENU_GROUPS: MenuGroup[] = [
     items: [
       { tab: "general", label: "通用", icon: Settings2 },
       { tab: "appearance", label: "外观", icon: Palette },
+      { tab: "storage", label: "存储管理", icon: HardDrive },
       { tab: "skills", label: "技能", icon: Sparkles },
       { tab: "connectors", label: "MCP 连接器", icon: Plug },
       { tab: "plugins", label: "插件", icon: Puzzle },
@@ -274,6 +278,8 @@ export function CustomizeView(): React.JSX.Element {
       <Suspense fallback={<CustomizePanelFallback />}>
         {activeTab === "general" ? (
           <GeneralPanel targetSection={customizeInitialSection} />
+        ) : activeTab === "storage" ? (
+          <StoragePanel />
         ) : activeTab === "appearance" ? (
           <AppearancePanel />
         ) : activeTab === "skills" ? (

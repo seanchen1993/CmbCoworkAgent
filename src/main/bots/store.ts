@@ -1,3 +1,4 @@
+import { activeBotSkillPath, requestSkill, skillRequestFingerprints } from "./skill-request-identity"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import { BotWorkInvalidations } from "./work-invalidation"
@@ -1672,7 +1673,7 @@ export class BotStore {
   }
   private workCommandReceipt<T>(
     commandId: string,
-    fingerprint: string,
+    fingerprint: string | string[],
     source?: { taskId: string; callId: string; key: string }
   ): T | undefined {
     const old = this.rows(
@@ -1682,7 +1683,11 @@ export class BotStore {
       source ? [commandId, source.taskId, source.callId, source.key] : [commandId]
     )
     if (old.length) {
-      if (old.some((row) => row.fingerprint !== fingerprint))
+      const accepted = Array.isArray(fingerprint) ? fingerprint : [fingerprint]
+      if (
+        old.some((row) => row.fingerprint !== old[0].fingerprint) ||
+        !accepted.includes(String(old[0].fingerprint))
+      )
         throw new BotError("CONFLICT", "工作命令标识已用于不同内容")
       return JSON.parse(String(old[0].receipt)) as T
     }
@@ -1815,7 +1820,7 @@ export class BotStore {
 
   private workCommand<T>(
     commandId: string,
-    fingerprint: string,
+    fingerprint: string | string[],
     create: () => T,
     source?: { taskId: string; callId: string; key: string },
     operation?: BotDesktopOperationTarget | ((receipt: T) => BotDesktopOperationTarget)
@@ -1832,7 +1837,7 @@ export class BotStore {
         source?.taskId ?? null,
         source?.callId ?? null,
         source?.key ?? null,
-        fingerprint,
+        Array.isArray(fingerprint) ? fingerprint[0] : fingerprint,
         JSON.stringify(receipt),
         binding ? JSON.stringify(binding) : null
       ]
@@ -1971,27 +1976,27 @@ export class BotStore {
     const commandId = source
       ? `tool:${source.taskId}:${source.callId}`
       : `create:${input.operationId}`
-    const fields = [
-      input.botId,
-      input.title,
-      input.goal,
-      ids,
-      ...(source?.delivery ? [{ delivery: source.delivery }] : []),
-      ...(source?.namedSkill ? [{ namedSkill: source.namedSkill }] : []),
-      ...(input.workspace ? [input.workspace] : []),
-      ...(input.imConversationId ? [input.imConversationId] : []),
-      ...(input.inputFileIds?.length ? [{ inputFileIds: parseBotInputFileIds(input.inputFileIds) }] : []),
-      ...(input.explicitSkill ? [[input.explicitSkill.name, input.explicitSkill.path]] : [])
-    ]
-    const legacyFingerprint = createHash("sha256").update(JSON.stringify(fields)).digest("hex")
-    // An already submitted draft may retry after an upgrade. Recover only the
-    // exact old receipt and keep its original input, including its absent mentions.
-    const legacyReceipt = mentions.length && this.rows(
-      "SELECT 1 FROM bot_work_commands WHERE command_id=? AND fingerprint=?", [commandId, legacyFingerprint]
-    ).length
-    const fingerprint = mentions.length && !legacyReceipt
-      ? createHash("sha256").update(JSON.stringify([...fields, { mentions }])).digest("hex")
-      : legacyFingerprint
+    const fingerprints = (includeMentions: boolean) =>
+      skillRequestFingerprints(input.explicitSkill ?? source?.namedSkill, map => [
+        input.botId,
+        input.title,
+        input.goal,
+        ids,
+        ...(source?.delivery ? [{ delivery: source.delivery }] : []),
+        ...(source?.namedSkill ? [{ namedSkill: map(source.namedSkill) }] : []),
+        ...(input.workspace ? [input.workspace.kind === "directory" ? map(input.workspace) : input.workspace] : []),
+        ...(input.imConversationId ? [input.imConversationId] : []),
+        ...(input.inputFileIds?.length ? [{ inputFileIds: parseBotInputFileIds(input.inputFileIds) }] : []),
+        ...(input.explicitSkill ? [[input.explicitSkill.name, map(input.explicitSkill).path]] : []),
+        ...(includeMentions ? [{ mentions }] : [])
+      ])
+    const fingerprint = fingerprints(mentions.length > 0)
+    // Pre-mentions drafts can replay an existing receipt written by an older app.
+    if (mentions.length) {
+      const previous = this.rows("SELECT fingerprint FROM bot_work_commands WHERE command_id=?", [commandId])[0]
+      if (previous && fingerprints(false).includes(String(previous.fingerprint)))
+        fingerprint.push(String(previous.fingerprint))
+    }
     return { bot, sourceThread, mockSource, desktopGroup, ids, mentions, fingerprint, commandId }
   }
   /** Only acknowledged packets for an already audience-authorized work can be described as published. */
@@ -2136,20 +2141,15 @@ export class BotStore {
       (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
     )
       throw new BotError("INVALID_INPUT", "工作版本无效")
-    const fingerprint = createHash("sha256")
-      // Keep the existing fingerprint for ordinary sends and pre-upgrade retries.
-      .update(
-        JSON.stringify([
-          task.botId,
-          workId,
-          message,
-          ...(source.delivery ? [{ delivery: source.delivery }] : []),
-          ...(source.namedSkill ? [{ namedSkill: source.namedSkill }] : []),
-          ...(expectedVersion === undefined ? [] : [expectedVersion]),
-          ...(inputFileIds.length ? [{ inputFileIds: parseBotInputFileIds(inputFileIds) }] : [])
-        ])
-      )
-      .digest("hex")
+    const fingerprint = skillRequestFingerprints(source.namedSkill, map => [
+      task.botId,
+      workId,
+      message,
+      ...(source.delivery ? [{ delivery: source.delivery }] : []),
+      ...(source.namedSkill ? [{ namedSkill: map(source.namedSkill) }] : []),
+      ...(expectedVersion === undefined ? [] : [expectedVersion]),
+      ...(inputFileIds.length ? [{ inputFileIds: parseBotInputFileIds(inputFileIds) }] : [])
+    ])
     return { task, work, fingerprint }
   }
   workSendReceipt(
@@ -2233,8 +2233,8 @@ export class BotStore {
   }
   /** Reopen + enqueue atomically. A rejected assignment must not reopen completed work. */
   private skillRouteFingerprint(workId: string, message: string, inputFileIds: readonly string[], { delivery, namedSkill }: BotWorkDispatchSource) {
-    return createHash("sha256").update(JSON.stringify([workId, message, ...(inputFileIds.length ? [inputFileIds] : []),
-      ...(delivery ? [{ delivery }] : []), ...(namedSkill ? [{ namedSkill }] : [])])).digest("hex")
+    return skillRequestFingerprints(namedSkill, map => [workId, message, ...(inputFileIds.length ? [inputFileIds] : []),
+      ...(delivery ? [{ delivery }] : []), ...(namedSkill ? [{ namedSkill: map(namedSkill) }] : [])])
   }
   skillRouteReceipt(source: BotWorkDispatchSource, workId: string, message: string, inputFileIds: readonly string[]) {
     this.assertWorkAudience(this.getTask(source.taskId), workId)
@@ -3032,7 +3032,7 @@ export class BotStore {
           if (origin.explicitSkill) selections.set(id, origin.explicitSkill)
           else {
             const selected = parseSkillUseBlock(text)
-            if (selected) selections.set(id, { name: selected.skillName, path: selected.skillPath })
+            if (selected) selections.set(id, { name: selected.skillName, path: activeBotSkillPath(selected.skillPath) })
           }
         }
       }
@@ -4344,6 +4344,9 @@ export class BotStore {
       const prior = this.rows("SELECT * FROM bot_tasks WHERE request_id=?", [input.requestId])[0]
       if (prior) {
         const previousOrigin = this.task(prior).origin
+        const submitted = canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill)
+        const acceptedSkills = previousOrigin.kind === "user"
+          ? [previousOrigin.explicitSkill, requestSkill(previousOrigin)] : [undefined]
         const previousReply = previousOrigin.kind === "user" && !previousOrigin.replyTo?.sourceThreadId
           ? previousOrigin.replyTo?.id : undefined
         if (
@@ -4351,13 +4354,9 @@ export class BotStore {
           JSON.stringify(this.task(prior).mockSource) !== JSON.stringify(mockSource) ||
           prior.message !== input.message ||
           previousReply !== input.replyToId ||
-          canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill) !==
-            canonicalBotMessageInput(
-              String(prior.message),
-              previousOrigin.kind === "user" ? previousOrigin.mentions : undefined,
-              previousOrigin.kind === "user" ? previousOrigin.inputFileIds : undefined,
-              previousOrigin.kind === "user" ? previousOrigin.explicitSkill : undefined
-            ) ||
+          !acceptedSkills.some(skill => submitted === canonicalBotMessageInput(String(prior.message),
+            previousOrigin.kind === "user" ? previousOrigin.mentions : undefined,
+            previousOrigin.kind === "user" ? previousOrigin.inputFileIds : undefined, skill)) ||
           (prior.work_id ?? null) !== (input.workId ?? null)
         )
           throw new BotError("CONFLICT", "请求标识已用于另一条消息")
@@ -4953,7 +4952,7 @@ export class BotStore {
                     String(row.message),
                     origin?.kind === "user" ? origin.mentions : undefined,
                     origin?.kind === "user" ? origin.inputFileIds : undefined,
-                    origin?.kind === "user" ? origin.explicitSkill : undefined
+                    requestSkill(origin)
                   )
                 )
                 .digest("hex") === messageHash
@@ -5547,7 +5546,7 @@ export class BotStore {
                   String(row.message),
                   task.origin.kind === "user" ? task.origin.mentions : undefined,
                   task.origin.kind === "user" ? task.origin.inputFileIds : undefined,
-                  task.origin.kind === "user" ? task.origin.explicitSkill : undefined
+                  requestSkill(task.origin)
                 )
               )
               .digest("hex"),
@@ -9934,10 +9933,10 @@ export class BotStore {
         return schedule
       }
       if (!execution && !followUpRequest && !toolEdit) return save()
-      const fingerprint = toolEdit?.fingerprint ?? createHash("sha256").update(JSON.stringify(execution
-        ? [execution.workId, input, ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : []),
+      const fingerprint = toolEdit?.fingerprint ?? skillRequestFingerprints(toolExecution?.explicitSkill, map => execution
+        ? [execution.workId, input, ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [map(toolExecution.explicitSkill), toolExecution.workspace && map(toolExecution.workspace)] : []),
           ...(toolExecution?.delivery && Object.keys(toolExecution.delivery).length ? [toolExecution.delivery] : [])]
-        : [followUpRequest?.input, existing?.id, input])).digest("hex")
+        : [followUpRequest?.input, existing?.id, input])
       const command = toolSource ? `tool:${toolSource.taskId}:${toolSource.callId}`
         : execution && "operationId" in execution
           ? `desktop-work-schedule:${botId}:${execution.operationId}` : undefined

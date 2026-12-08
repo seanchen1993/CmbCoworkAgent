@@ -1,12 +1,14 @@
 import { execFile } from "child_process"
-import { mkdir, mkdtemp, realpath, rename, rm, stat } from "fs/promises"
-import { join } from "path"
+import { lstat, mkdir, realpath, rename, rm, stat } from "fs/promises"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
+import { join, parse, relative } from "path"
 import { promisify } from "util"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { withoutGitRepositoryOverrides } from "./git-environment"
 import { resolvePrivateGitExecutable } from "./git-push-executable"
 import type { KnowledgeWorkspaceRole } from "../../shared/knowledge-base-types"
 import { knowledgeDirectory } from "./knowledge-base-state"
+import { isKnowledgeGitPathError } from "./knowledge-sync-error"
 
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 120_000
@@ -108,12 +110,12 @@ async function git(
 ): Promise<string> {
   const windows = process.platform === "win32"
   const gitConfig = ["-c", `core.hooksPath=${windows ? "NUL" : "/dev/null"}`, "-c", "core.askPass="]
-  if (windows) gitConfig.push("-c", "core.longpaths=true")
+  if (windows) gitConfig.push("-c", "core.longpaths=true", "-C", cwd)
 
   const startedAt = performance.now()
   try {
     const { stdout } = await execFileAsync("git", [...gitConfig, ...args], {
-      cwd,
+      cwd: windows ? parse(cwd).root : cwd,
       env: {
         ...withoutGitRepositoryOverrides(process.env),
         GCM_INTERACTIVE: "never",
@@ -179,7 +181,7 @@ async function withPreferredRemote<T>(
   try {
     return await run(source.sshUrl, GIT_TIMEOUT_MS)
   } catch (sshError) {
-    if (isAborted(sshError, signal)) throw sshError
+    if (isAborted(sshError, signal) || isKnowledgeGitPathError(sshError)) throw sshError
     const fallback = https ? "HTTPS" : "配置的仓库地址"
     console.log(`[knowledge_manage] SSH ${operation}失败或超时，回退使用 ${fallback} 重试`, {
       ref: source.ref
@@ -257,8 +259,7 @@ async function getReusableLocalCommit(
   try {
     const topLevel = await git(["rev-parse", "--show-toplevel"], destination, signal)
     if ((await realpath(topLevel)) !== (await realpath(destination))) {
-      console.log("[knowledge_manage] 本地知识库不是目标仓库，回退重新克隆")
-      return null
+      throw new Error("本地知识库工作区与 Git 返回的目录不一致")
     }
     const changes = await knowledgeWorkspaceHasChanges(destination, signal)
     if (changes) {
@@ -272,7 +273,7 @@ async function getReusableLocalCommit(
         signal
       )
     } catch (error) {
-      if (isAborted(error, signal)) throw error
+      if (isAborted(error, signal) || isKnowledgeGitPathError(error)) throw error
       throw new KnowledgeRepositoryLocalChangesError("无法确认本地知识库 upstream，已暂停更新")
     }
     const ahead = await git(["rev-list", "--count", `${upstream}..HEAD`], destination, signal)
@@ -283,8 +284,20 @@ async function getReusableLocalCommit(
     const commit = await git(["rev-parse", "--verify", "HEAD^{commit}"], destination, signal)
     return commit
   } catch (error) {
-    if (isAborted(error, signal) || error instanceof KnowledgeRepositoryLocalChangesError)
+    if (
+      isAborted(error, signal) ||
+      isKnowledgeGitPathError(error) ||
+      error instanceof KnowledgeRepositoryLocalChangesError
+    )
       throw error
+    // An unreadable checkout may contain edits or unpushed commits. Keep it for retry.
+    const metadata = await lstat(join(destination, ".git")).catch(
+      (cause: NodeJS.ErrnoException) => {
+        if (cause.code !== "ENOENT") throw cause
+        return undefined
+      }
+    )
+    if (metadata) throw error
     console.log("[knowledge_manage] 本地知识库无法复用，回退重新克隆")
     return null
   }
@@ -342,14 +355,24 @@ export async function syncKnowledgeRepository(
       return { ...normalized, path: destination, commit: localCommit, updated: false }
     }
   }
-  const staging = await mkdtemp(join(root, ".sync-"))
-  const checkout = join(staging, "checkout")
+  const staging = await createTemporaryDirectory(root, ".sync-")
+  const checkout = join(staging, "new")
   const backup = join(staging, "previous")
   let hadPrevious = false
   let preserveBackup = false
   const clone = (url: string, timeout: number): Promise<string> =>
     runGit(
-      ["clone", "--depth", "1", "--single-branch", "--branch", normalized.ref, "--", url, checkout],
+      [
+        "clone",
+        "--depth",
+        "1",
+        "--single-branch",
+        "--branch",
+        normalized.ref,
+        "--",
+        url,
+        relative(root, checkout)
+      ],
       timeout
     )
   try {
@@ -362,6 +385,12 @@ export async function syncKnowledgeRepository(
       checkout,
       options.signal
     )
+    // A failed checkout can leave readable refs and an incomplete working tree.
+    if (await knowledgeWorkspaceHasChanges(checkout, options.signal)) {
+      throw Object.assign(new Error("知识库文件未完整检出，已暂停更新"), {
+        code: "KNOWLEDGE_INCOMPLETE_CHECKOUT"
+      })
+    }
     options.signal?.throwIfAborted()
     try {
       await rename(destination, backup)

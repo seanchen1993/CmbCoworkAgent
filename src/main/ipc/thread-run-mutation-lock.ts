@@ -21,18 +21,7 @@ const preemptibleBackgroundMutations = new Map<string, {
   completion: Promise<unknown>
 }>()
 const foregroundCheckpointOpens = new Map<string, number>()
-const publishingThreads = new Set<string>()
-
-export function stageThreadPublication(threadId: string): () => void {
-  publishingThreads.add(threadId)
-  return () => {
-    publishingThreads.delete(threadId)
-  }
-}
-
-export function isThreadPublicationPending(threadId: string): boolean {
-  return publishingThreads.has(threadId)
-}
+export { isThreadPublicationPending, stageThreadPublication } from "./thread-publication"
 
 export function registerBackgroundThreadMutationCancellation(
   cancel: (threadId: string) => Promise<void>

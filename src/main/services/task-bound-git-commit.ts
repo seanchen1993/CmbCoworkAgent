@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises"
 import path from "node:path"
 import { createInterface } from "node:readline"
 import { withoutGitRepositoryOverrides } from "./git-environment"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
 import { gitWorktreeWriteKey, prepareGitPanelWrite } from "./git-worktree-write-gate"
 
 export interface TaskCommitCandidate {
@@ -467,7 +468,7 @@ async function captureCommitPreview(
       files: [] as string[]
     }
   }
-  const temporary = await fs.mkdtemp(path.join(gitDir, "task-commit-preview-"))
+  const temporary = await createTemporaryDirectory(gitDir, "task-commit-preview-")
   try {
     // Do not fire repository hooks for a read-only preview's private index.
     const tree = await snapshotTree(root, path.join(temporary, "index"), parent, selected, [
@@ -582,7 +583,7 @@ async function commitWithIndexLock(
   const savedIndex = await fs.lstat(indexPath, { bigint: true })
   if (!savedIndex.isFile()) throw new Error("暂存区使用了特殊文件，请人工核对")
   if (await exists(lockPath)) throw new Error("Git 暂存区正由其他操作写入，请稍后重试")
-  const temporary = await fs.mkdtemp(path.join(gitDir, "task-commit-"))
+  const temporary = await createTemporaryDirectory(gitDir, "task-commit-")
   let ownsIndexLock = false
   let pendingIndex: { dev: bigint; ino: bigint } | undefined
   let keepIndexLock = false

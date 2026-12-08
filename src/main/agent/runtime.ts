@@ -48,6 +48,7 @@ import { buildPersonalIdentityPrompt, isPersonalMemoryEnabled } from "./personal
 import {
   getDbPath,
   getThreadCheckpointPath,
+  peekThreadCheckpointPath,
   deleteThreadCheckpoint,
   getEnabledSkillsSources,
   getEnabledSkillMiddlewareSources,
@@ -85,6 +86,7 @@ import {
   GOAL_GATE_PARENT_BOUNDARY_METADATA_KEY
 } from "./goals/internal-prompt"
 import { goalManager } from "./goals/runtime"
+import { threadArchiveAccess } from "../thread-storage/archive-read-alias"
 import { getProjectThreadDataDirectory } from "./context-history-path"
 import {
   withSubagentSessionCapture,
@@ -4062,6 +4064,7 @@ async function getCheckpointerInternal(
   }
   const cached = checkpointers.get(threadId)
   if (cached) {
+    peekThreadCheckpointPath(threadId)
     // Refresh LRU recency: move to the most-recently-used (end) position.
     checkpointers.delete(threadId)
     checkpointers.set(threadId, cached)
@@ -5701,6 +5704,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     largeToolResultsDir,
     workflowScriptsDir,
     internalArtifactRoots: [conversationHistoryPathPrefix, largeToolResultsDir],
+    threadArchive: threadArchiveAccess(projectThreadDataDirectory, threadId, workspacePath),
     skillHookKeys,
     skillUseTracker
   })

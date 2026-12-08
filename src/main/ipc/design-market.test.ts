@@ -61,6 +61,38 @@ function makeZipBuffer(files: Record<string, string>): Buffer {
 }
 
 describe("registerDesignMarketHandlers uninstall & delete IPC", () => {
+  it("keeps relocation busy until all downloads, including a rejected one, settle", async () => {
+    const dir = makeTempDir("dm-ipc-busy-")
+    const store = new DesignMarketLocalStore(path.join(dir, "market"))
+    const busy = registerDesignMarketHandlers({
+      localStore: store,
+      systemLibrary: () => new DesignSystemLibrary(path.join(dir, "systems")),
+      readLocalSystem: () => ({ error: "missing" }),
+      templatePackages: new DesignTemplatePackages(path.join(dir, "packages")),
+      templatePreview: new DesignTemplatePreview(),
+      transport: new DesignMarketHttpClient("http://127.0.0.1", () => "test"),
+      getActor: () => null
+    })
+    let cancelSystem!: () => void
+    let finishTemplate!: () => void
+    vi.spyOn(store, "downloadSystemVersion").mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { cancelSystem = () => reject(new Error("cancelled")) })
+    )
+    vi.spyOn(store, "downloadTemplateVersion").mockImplementationOnce(
+      () => new Promise((resolve) => { finishTemplate = () => resolve({ success: true }) })
+    )
+    expect(busy()).toBe(false)
+    const system = mocks.handlers.get("design-market:download-system")!({}, "system")
+    const template = mocks.handlers.get("design-market:download-template")!({}, "template")
+    expect(busy()).toBe(true)
+    cancelSystem()
+    await expect(system).resolves.toEqual({ success: false, error: "cancelled" })
+    expect(busy()).toBe(true)
+    finishTemplate()
+    await expect(template).resolves.toEqual({ success: true })
+    expect(busy()).toBe(false)
+  })
+
   it("cleans store, template packages, preview token and notifies listeners on uninstall", async () => {
     const actor: DesignMarketActor = { userId: "100001", userName: "林安" }
 

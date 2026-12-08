@@ -345,6 +345,8 @@ import {
   shutdownAllAgentTasks,
   waitForLiveToolResultForPreview
 } from "./ipc/agent"
+import { registerStorageManagement } from "./ipc/storage-management"
+import { storageUpdatePending } from "./updater"
 import { registerWorkflowHandlers } from "./ipc/workflows"
 import { registerThreadHandlers } from "./ipc/threads"
 import { invalidateGitPanelHeadCaches, registerModelHandlers } from "./ipc/models"
@@ -396,6 +398,7 @@ import { registerFeatureGateHandlers } from "./ipc/feature-gates"
 import { registerHarnessBoardHandlers } from "./ipc/harness-board"
 import { recoverManagedRunsAtStartup } from "./harness-board/managed-run-recovery"
 import { managedRunController } from "./harness-board/managed-run-controller"
+import { hasManagedRunActivity } from "./harness-board/auto-mode-controller"
 import { managedRunScheduler } from "./harness-board/managed-run-scheduler"
 import { createBrowserWindowAgentRunDelivery } from "./agent/agent-run-service"
 import { configureManagedRunProjectDirectories } from "./harness-board/managed-run-store"
@@ -422,7 +425,7 @@ import { closeHarnessEnterpriseProjectionWorker } from "./harness-board/enterpri
 import { closeHarnessJsonCodecWorker } from "./harness-board/json-codec-client"
 import { registerUserInputHandlers } from "./ipc/user-input"
 import { registerBuiltinRobotHandlers } from "./ipc/builtin-robot"
-import { registerBuiltinBrowserIpc } from "./ipc/browser"
+import { getBrowserMigrationBlocker, registerBuiltinBrowserIpc } from "./ipc/browser"
 import {
   beginBuiltinBrowserAppQuitCleanup,
   disposeBuiltinBrowserForMainWindowEvent
@@ -1053,7 +1056,8 @@ function prewarmRecentSandboxWorkspaces(): void {
 }
 
 // Native hosts must not participate in the desktop app's single-instance lifecycle.
-const gotTheLock = browserNativeMessagingHostLaunch ? false : app.requestSingleInstanceLock()
+const gotTheLock = !browserNativeMessagingHostLaunch &&
+  (app.hasSingleInstanceLock() || app.requestSingleInstanceLock())
 if (browserNativeMessagingHostLaunch) {
   void runBrowserNativeMessagingHost().then(
     () => app.exit(typeof process.exitCode === "number" ? process.exitCode : 0),
@@ -1185,7 +1189,16 @@ if (browserNativeMessagingHostLaunch) {
     if (harnessConfigAvailable) startHarnessStatusReporter()
 
     // Initialize database
-    await initializeDatabase()
+    try {
+      await initializeDatabase()
+    } catch (error) {
+      if (process.platform !== "win32") throw error
+      const { windowsStorageLocation } = await import("./storage-management/runtime-location")
+      if (windowsStorageLocation().generation === 0) throw error
+      const { showStorageStartupRecovery } = await import("./storage-management/startup")
+      await showStorageStartupRecovery(error)
+      return
+    }
     void import("./chat-images").then(images => images.sweepChatImageStorage())
       .catch(error => console.warn("[Main] 图片缓存清理失败", error))
     startChatProjectReporter()
@@ -1243,6 +1256,20 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
+    let designWorkActive = () => false
+    registerStorageManagement(
+      ipcMain,
+      trustedTaskRenderer,
+      () =>
+        getBrowserMigrationBlocker() ||
+        hasActiveForegroundRuns() ||
+        hasManagedRunActivity() || designWorkActive() || storageUpdatePending(),
+      () => {
+        setAppQuitting(true)
+        app.relaunch()
+        app.quit()
+      }
+    )
     registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer)
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
@@ -1265,7 +1292,7 @@ if (browserNativeMessagingHostLaunch) {
     registerCodeExecToolsHandlers(ipcMain)
     registerRoutingHandlers(ipcMain)
     registerDashboardHandlers(ipcMain)
-    registerDesignHandlers()
+    designWorkActive = registerDesignHandlers()
     registerRequirementHandlers(ipcMain, getChatWindow)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
@@ -1990,6 +2017,14 @@ if (browserNativeMessagingHostLaunch) {
         await flush()
         await flushTraceWriteQueue()
         await flushLogs()
+        if (process.platform === "win32") {
+          try {
+            const { recordCleanMainExit } = await import("./storage-management/clean-exit")
+            await recordCleanMainExit()
+          } catch (error) {
+            console.warn("[Storage] Clean exit verification skipped:", error)
+          }
+        }
         gracefulExit()
       }
     }
