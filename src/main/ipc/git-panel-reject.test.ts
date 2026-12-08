@@ -418,6 +418,34 @@ describe("git panel reject handlers", () => {
     expect(gitIn(repo, ["show", ":chosen.filtered"])).toBe("stored\n")
   })
 
+  it.runIf(process.platform === "win32")("restores through a private checkout past MAX_PATH", async () => {
+    const repo = createRepo("gitpanel-long-")
+    gitIn(repo, ["config", "core.longpaths", "false"])
+    const file = "f".repeat(Math.max(1, 241 - repo.length - 1))
+    commitFile(repo, file, "base\n")
+    writeFileSync(join(repo, file), "staged\n")
+    gitIn(repo, ["add", "--", file])
+    writeFileSync(join(repo, file), "working\n")
+    dbMock.setMetadata({ workspacePath: repo })
+    const revision = JSON.stringify([
+      realpathSync(join(repo, ".git")),
+      gitIn(repo, ["symbolic-ref", "HEAD"]).trim(),
+      gitIn(repo, ["rev-parse", "HEAD"]).trim()
+    ])
+    const result = await createRejectHandler()(null, {
+      threadId: "thread-test",
+      filePaths: [file],
+      options: {
+        repositoryRelativePaths: true,
+        panelRevision: JSON.stringify([realpathSync(repo), revision])
+      }
+    })
+    expect(result).toMatchObject({ success: true, revertedFileCount: 1 })
+    expect(readFileSync(join(repo, file), "utf8")).toBe("base\n")
+    expect(gitIn(repo, ["status", "--porcelain"])).toBe("")
+    expect(gitIn(repo, ["config", "--get", "core.longpaths"]).trim()).toBe("false")
+  }, 30_000)
+
   it("preserves a staged parent when restoring one reviewed child", async () => {
     const repo = createRepo("gitpanel-discard-staged-parent-")
     commitFile(repo, "parent/child", "base\n")

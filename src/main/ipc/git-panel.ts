@@ -868,6 +868,8 @@ async function restorePathsToHead(
     const checkout = path.join(scratch, "files")
     await mkdir(checkout)
     const config = ["-c", "core.hooksPath=" + scratch, "-c", "core.sparseCheckout=false"]
+    // The private checkout adds a directory prefix even when the worktree fits MAX_PATH.
+    if (process.platform === "win32") config.push("-c", "core.longpaths=true")
     const options = { indexFile: path.join(scratch, "index"), silent: true }
     const revision = source === "HEAD"
       ? (await runGit(root, ["rev-parse", "--verify", "HEAD"])).trim()
@@ -879,7 +881,7 @@ async function restorePathsToHead(
       await beforeWrite()
       await runGit(root, [...args, "--", ...chunk], options)
       const listing = await runGit(root, [
-        "--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...chunk
+        "--literal-pathspecs", ...config, "ls-files", "--stage", "-z", "--", ...chunk
       ], options)
       const blobs = new Map<string, string>()
       for (const record of listing.split("\0")) {
