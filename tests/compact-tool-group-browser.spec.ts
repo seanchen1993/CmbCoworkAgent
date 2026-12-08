@@ -23,6 +23,7 @@ declare global {
     sampleTimedReasoning: (finished?: boolean, mounted?: boolean) => void
     applyTestTheme: (id: string) => void
     sampleLiveCode: (failed: boolean, closedPending?: boolean) => void
+    sampleCommandBatch: (secondStatus: "queued" | "running" | "completed") => void
     sampleRetriedEdit: (completed: boolean, sameFileOnly?: boolean, legacy?: boolean, running?: boolean) => void
     sampleRedirectedEdits: (sameTarget: boolean, workspacePath?: string, useBatch?: boolean, deferBatch?: boolean, singleEdit?: boolean) => void
     sampleStandaloneFile: (tool: "edit_file" | "write_file", confirmed: boolean) => void
@@ -350,6 +351,19 @@ async function main() {
         const results=new Map([["read",{content:"result"}]])
         if (failed) results.set("code",{content:"script failed",is_error:true})
         root.render(<CompactToolGroup group={group} messages={messages} threadId="fixture" expanded={false} toolResults={results} toolStates={closedPending ? new Map([["code",{status:"running"}]]) : undefined}/>)
+      }
+      window.sampleCommandBatch = secondStatus => {
+        const calls = ["first", "second"].map(id => ({ id, name: "execute", args: { command: id } }))
+        const messages = [{ id: "batch", role: "assistant", content: "", tool_calls: calls }]
+        const items = calls.map((call, slot) => ({ key: getWorkerToolUiKey("batch", call.id, slot), messageIndex: 0, slot, category: "run" }))
+        const group = { key: "batch", kind: "group", items, running: secondStatus !== "completed",
+          statistics: "执行 2 命令", representative: items[0] }
+        const toolStates = new Map([[items[0].key, { status: secondStatus === "queued" ? "running" : "completed" }],
+          [items[1].key, { status: secondStatus }]])
+        const results = new Map()
+        if (secondStatus !== "queued") results.set(items[0].key, { content: "" })
+        if (secondStatus === "completed") results.set(items[1].key, { content: "" })
+        root.render(<CompactToolGroup group={group} messages={messages} threadId="batch" expanded toolStates={toolStates} toolResults={results} />)
       }
       const editMessages = [
         {id:"u",role:"user",content:"edit files"},
@@ -1380,6 +1394,18 @@ async function main() {
     await liveCode.getByText("return 1").waitFor()
     await page.evaluate(() => window.sampleLiveCode(true))
     await liveCode.getByText("执行失败").waitFor()
+    await page.evaluate(() => window.sampleCommandBatch("queued"))
+    const commands = page.locator('[data-compact-source-message-id="batch"]')
+    await commands.first().getByText("正在执行", { exact: true }).waitFor()
+    const second = commands.nth(1)
+    await second.getByRole("button", { name: /查看详情 · 等待执行 second/ }).click()
+    assert.equal(await second.getByText("没有输出。").count(), 0)
+    await page.evaluate(() => window.sampleCommandBatch("running"))
+    await second.getByText("正在执行", { exact: true }).waitFor()
+    assert.equal(await second.getByText("没有输出。").count(), 0)
+    await page.evaluate(() => window.sampleCommandBatch("completed"))
+    await second.getByText("已执行", { exact: true }).waitFor()
+    await second.getByText("没有输出。", { exact: true }).waitFor()
     await page.evaluate(() => window.sampleBtwReplay())
     const replayReasoning = page.locator('[data-compact-call-key="replay-reasoning"]')
     await replayReasoning.getByText("Checking the final detail", { exact: true }).waitFor()
