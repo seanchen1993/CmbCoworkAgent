@@ -757,6 +757,124 @@ describe("offline storage migration", () => {
     expect(getStorageMigrationStatus().phase).toBe("prepared")
   }, 60000)
 
+  it("retains the published tree with target-only changes when withdrawing a whole move", async () => {
+    const { target } = await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在复查源文件")) {
+        writeFileSync(join(target!, "private-note.txt"), "later target draft")
+        writeFileSync(join(target!, "added.txt"), "only on the target")
+      }
+    })).rejects.toThrow("目标数据")
+    expect(state.active).toBe(state.source)
+    const status = await cancelStorageMigration()
+    expect(status.phase).toBe("cancelled")
+    const [retained] = await readdir(parent)
+    expect(status.warning).toContain(join(parent, retained))
+    expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe("later target draft")
+    expect(await readFile(join(parent, retained, "added.txt"), "utf8")).toBe("only on the target")
+    expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("user content")
+  }, 60_000)
+
+  it("retains the readable published database if the source was truncated before withdrawal", async () => {
+    const { target } = await prepareStorageMigration(parent)
+    const name = "cmbcoworkagent.sqlite"
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在复查源文件")) writeFileSync(join(state.source, name), "")
+      })
+    ).rejects.toThrow("源数据")
+    const status = await cancelStorageMigration()
+    expect(status.phase).toBe("cancelled")
+    const [retained] = await readdir(parent)
+    expect(status.warning).toContain(join(parent, retained))
+    expect(await filesystem.exists(target!)).toBe(false)
+    expect(await readFile(join(state.source, name))).toHaveLength(0)
+    const db = openSqliteFile(join(parent, retained, name), { readOnly: true })
+    try {
+      expect(db.prepare("SELECT thread_id FROM threads").get()?.thread_id).toBe("old-1")
+    } finally {
+      db.close()
+    }
+  }, 60_000)
+
+  it("completes withdrawal when a regular file replaces the published directory", async () => {
+    const { target } = await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+      })
+    ).rejects.toThrow("pause after publication")
+    const archived = join(parent, "archived")
+    await rename(target!, archived)
+    await writeFile(target!, "replacement")
+    const status = await cancelStorageMigration()
+    expect(status.phase).toBe("cancelled")
+    expect(status.warning).toContain(target)
+    await runPendingStorageMigration()
+    expect(await readFile(target!, "utf8")).toBe("replacement")
+    expect(await readFile(join(archived, "private-note.txt"), "utf8")).toBe("user content")
+    expect(state.active).toBe(state.source)
+  }, 60_000)
+
+  it("retains a published copy when the source manifest is unavailable at withdrawal", async () => {
+    await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+      })
+    ).rejects.toThrow("pause after publication")
+    const manifest = (await readdir(state.control)).find((name) => name.endsWith(".manifest.json"))!
+    await rm(join(state.control, manifest))
+    const status = await cancelStorageMigration()
+    expect(status.phase).toBe("cancelled")
+    const [retained] = await readdir(parent)
+    expect(status.warning).toContain(join(parent, retained))
+    expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe("user content")
+  }, 60_000)
+
+  it("preserves the copy if the source changes after the withdrawal scan", async () => {
+    await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+      })
+    ).rejects.toThrow("pause after publication")
+    const original = filesystem.scanStorageTree
+    const scan = vi.spyOn(filesystem, "scanStorageTree").mockImplementation(async (...args) => {
+      const tree = await original(...args)
+      if (args[0] === state.source) await writeFile(join(state.source, "private-note.txt"), "")
+      return tree
+    })
+    try {
+      const status = await cancelStorageMigration()
+      expect(status.phase).toBe("cancelled")
+      expect(await readFile(join(state.source, "private-note.txt"), "utf8")).toBe("")
+      const [retained] = await readdir(parent)
+      expect(status.warning).toContain(join(parent, retained))
+      expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe(
+        "user content"
+      )
+    } finally {
+      scan.mockRestore()
+    }
+  }, 60_000)
+
+  it("retains a replacement empty directory at the published target", async () => {
+    await mkdir(join(state.source, "empty"))
+    const { target } = await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+    })).rejects.toThrow("pause after publication")
+    const dir = join(target!, "empty")
+    await rename(dir, join(temp, "original-empty"))
+    await mkdir(dir)
+    const replacement = await filesystem.directoryIdentity(dir)
+    const status = await cancelStorageMigration()
+    const [retained] = await readdir(parent)
+    expect(status.warning).toContain(join(parent, retained))
+    expect(await filesystem.directoryIdentity(join(parent, retained, "empty"))).toBe(replacement)
+  }, 60_000)
+
   it("retains the last checkpoint, attachment and changed database when their target proofs disappear", async () => {
     const shard = join("threads", "old-1.sqlite")
     await mkdir(join(state.source, "threads"))

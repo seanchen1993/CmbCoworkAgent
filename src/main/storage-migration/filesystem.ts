@@ -258,7 +258,8 @@ export async function scanStorageTree(
   root: string,
   signal?: AbortSignal,
   include?: (relativeName: string) => boolean,
-  progress?: (count: number, total?: number) => void
+  progress?: (count: number, total?: number) => void,
+  directoryIds?: Map<string, string>
 ): Promise<TreeManifest> {
   const manifest: TreeManifest = { files: [], directories: [], directoryTimes: Object.create(null) }
   const names: string[] = []
@@ -269,7 +270,8 @@ export async function scanStorageTree(
   async function visit(parent: string) {
     signal?.throwIfAborted()
     const dir = join(root, parent)
-    await directoryIdentity(dir)
+    const id = await directoryIdentity(dir)
+    directoryIds?.set(parent, id)
     const entries = await readdir(dir, { withFileTypes: true })
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {

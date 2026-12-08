@@ -178,6 +178,13 @@ jobs:
           node --input-type=module -e "import { mkdtemp, symlink, writeFile, lstat, rm } from 'node:fs/promises'; import { join } from 'node:path'; import { tmpdir } from 'node:os'; const root = await mkdtemp(join(tmpdir(), 'attachment-symlink-')); try { await writeFile(join(root, 'target'), 'test'); const link = join(root, 'link'); await symlink('target', link, 'file'); if (!(await lstat(link)).isSymbolicLink()) throw Error('Expected a file symlink'); } finally { await rm(root, { recursive: true, force: true }); }"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      - name: Check Windows reserved file names and Git Bash redirects
+        run: >-
+          npx vitest run --maxWorkers=2 --testTimeout=30000
+          src/shared/windows-device-path.test.ts
+          src/main/agent/local-sandbox-windows-device.test.ts
+          src/main/agent/windows-shell-null-redirect.test.ts
+
       - name: Run attachment and symlink regressions
         run: >-
           npx vitest run --maxWorkers=2 --hookTimeout=35000

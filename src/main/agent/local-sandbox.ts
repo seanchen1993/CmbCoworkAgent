@@ -6364,7 +6364,7 @@ export class LocalSandbox
     const redirect = await findBashNullRedirect(command)
     if (!redirect) return
     return {
-      output: `Command was not started: Git Bash would write to the Windows reserved name NUL. ${redirect.advice}`,
+      output: `Command was not started: this Git Bash input contains a possible redirection to the Windows reserved name NUL. ${redirect.advice}`,
       exitCode: 1,
       truncated: false,
       notExecuted: true

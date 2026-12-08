@@ -96,6 +96,7 @@ describe("Bash literal NUL write redirections", () => {
     "((x > nul))",
     "cmd /c 'echo hi >nul'",
     "cat <<'DOC'\ntrue >nul\nDOC",
+    "IFS= read -r line <<'DOC'\nexample >nul\nDOC\nprintf '%s\\n' \"$line\"",
     "true >$output",
     "true >dir*/nul",
     "true >null",
