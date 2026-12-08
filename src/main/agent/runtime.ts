@@ -1,4 +1,9 @@
-import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
+import {
+  createChatImageMiddleware,
+  estimateChatImageTokens,
+  isDesktopChatImageScope,
+  type ChatImageMessageScope
+} from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
@@ -2754,6 +2759,10 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   }
   const mainSummarizationOptions = {
     chatImageMessageScope,
+    ...(threadId && {
+      getImageTokenEstimates: (messages: BaseMessage[]) =>
+        estimateChatImageTokens(threadId, messages, chatImageMessageScope)
+    }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {

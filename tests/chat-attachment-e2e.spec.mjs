@@ -110,6 +110,31 @@ try {
   assert.match(result.imagePreview, /^data:image\/webp;base64,/)
   assert.equal(result.wrongWorkspace, true)
   assert.equal(result.removedPreview, true)
+  const highResolution = await sharp({
+    create: { width: 2300, height: 2800, channels: 3, background: "blue" }
+  }).png().toBuffer()
+  const oversized = await sharp({
+    create: { width: 4001, height: 4000, channels: 3, background: "blue" }
+  }).png().toBuffer()
+  const highResolutionResult = await page.evaluate(async ({ threadId, profile, png, oversized }) => {
+    const upload = (fileName, bytes) => window.api.file.parseBytes({
+      threadId, workspacePath: profile, fileName, bytes: Uint8Array.from(bytes).buffer
+    })
+    return {
+      accepted: await upload("high-resolution.png", png),
+      rejected: await upload("over-pixel-limit.png", oversized)
+    }
+  }, {
+    threadId: result.threadId, profile,
+    png: Array.from(highResolution), oversized: Array.from(oversized)
+  })
+  assert.equal(highResolutionResult.accepted.success, true, highResolutionResult.accepted.error)
+  assert.deepEqual(
+    [highResolutionResult.accepted.attachment.image.width, highResolutionResult.accepted.attachment.image.height],
+    [1682, 2048], "image resizing is a separate bounded import policy"
+  )
+  assert.equal(highResolutionResult.rejected.success, false)
+  assert.match(highResolutionResult.rejected.error, /1600 万像素/)
   console.log("HTML, DOCX, XLSX, PNG, workspace mentions, image validation and queue ownership passed through Electron IPC")
   await verifyBotAttachmentPreviews(page, bytes, docx)
   await verifySentImageHistory(page, profile, bytes)

@@ -23,6 +23,8 @@ import {
   SUMMARIZATION_STATE_OWNER_KEY
 } from "./context-summarization-middleware"
 import { BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
+import type { CompactionDiagnosticReport } from "../services/context-compaction-diagnostics"
+import type { ChatImageMessageScope } from "./chat-image-middleware"
 import {
   clearCurrentRunMessageQueue,
   createCurrentRunMessageQueueMiddleware,
@@ -77,6 +79,9 @@ function createTestMiddleware(
     trigger?: { type: "messages" | "tokens" | "fraction"; value: number }
     stateOwnerConfigKey?: string
     maxInputTokens?: number
+    getImageTokenEstimates?: (messages: BaseMessage[]) => number[]
+    chatImageMessageScope?: ChatImageMessageScope
+    onDiagnostic?: (report: CompactionDiagnosticReport) => void
     postCompactionInputBudgetTokens?: number
     modelProfile?: Record<string, unknown>
     truncateArgsSettings?: {
@@ -98,7 +103,9 @@ function createTestMiddleware(
     : undefined
   return createCmbSummarizationMiddleware({
     model: model as never,
-    chatImageMessageScope: "desktop",
+    chatImageMessageScope: options.chatImageMessageScope ?? "desktop",
+    getImageTokenEstimates: options.getImageTokenEstimates,
+    onDiagnostic: options.onDiagnostic,
     ...(fallbackModel ? { fallbackModel: fallbackModel as never } : {}),
     backend: (options.backend ?? createBackend()) as never,
     trigger: options.trigger ?? { type: "tokens", value: 1 },
@@ -187,7 +194,8 @@ describe("OpenAI-compatible context overflow classification", () => {
     Object.assign(new Error("prompt is too long: 130000 tokens > 128000 maximum"), {
       statusCode: 400
     }),
-    Object.assign(new Error("payload rejected"), { status: 413 }),
+    Object.assign(new Error("maximum context length is 128000 tokens"), { status: 413 }),
+    { status: 413, error: { code: "context_length_exceeded", message: "payload rejected" } },
     Object.assign(new Error("gateway response"), {
       status: 400,
       responseBody: '{"error":{"code":"context_length_exceeded"}}'
@@ -215,6 +223,12 @@ describe("OpenAI-compatible context overflow classification", () => {
     Object.assign(new Error("invalid API key"), { status: 401 }),
     Object.assign(new Error("rate limit exceeded"), { status: 429 }),
     new Error("maximum retries exceeded"),
+    Object.assign(new Error("payload rejected"), { status: 413 }),
+    Object.assign(new Error("Request Entity Too Large"), { statusCode: 413 }),
+    new Error("Request Entity Too Large"),
+    Object.assign(new Error("Input image exceeds pixel limit"), { status: 413 }),
+    Object.assign(new Error("unsupported image format"), { status: 400 }),
+    { status: 413, responseBody: '{"error":{"code":"image_too_large"}}' },
     { status: 485, errorMsg: "模型服务内部异常" },
     { status: 580, errorMsg: "模型服务内部异常" },
     { status: 500, errorMsg: "当前任务上下文超过最大限度" },
@@ -237,22 +251,191 @@ describe("OpenAI-compatible context overflow classification", () => {
 })
 
 describe("CmbCowork context compaction middleware", () => {
-  it("compacts older image turns before the fourth image reaches the task model", async () => {
-    const summary = vi.fn(async () => new AIMessage(validSummary("older images")))
-    const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>().mockResolvedValue(new AIMessage("handled"))
-    const middleware = createTestMiddleware(summary, { trigger: { type: "messages", value: 100 } })
-    const imageTurn = (id: string, count: number) => new HumanMessage({
-      id, content: id, additional_kwargs: { cmb_chat_images: Array(count).fill({ filename: "image.png" }) }
+  it.each([0, 1, 3, 4, 200])(
+    "does not compact 100k usage in an 896k window because history contains %s images",
+    async (imageCount) => {
+      const summary = vi.fn(async () => new AIMessage(validSummary("unused")))
+      const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>()
+        .mockResolvedValue(new AIMessage("handled"))
+      const selectedIds = new Set(
+        Array.from({ length: Math.min(imageCount, 3) }, (_, i) => `image-${imageCount - 1 - i}`)
+      )
+      const middleware = createTestMiddleware(summary, {
+        maxInputTokens: 896_000,
+        trigger: { type: "tokens", value: 672_000 },
+        getImageTokenEstimates: messages => messages.map(message =>
+          selectedIds.has(message.id ?? "") ? 4096 : 0)
+      })
+      const messages: BaseMessage[] = Array.from({ length: imageCount }, (_, i) =>
+        new HumanMessage({
+          id: `image-${i}`,
+          content: `image ${i}`,
+          additional_kwargs: { cmb_chat_images: [{ filename: "image.png" }] }
+        }))
+      const current = messages.pop() ?? new HumanMessage("continue")
+      messages.push(new AIMessage({
+        content: "previous answer",
+        usage_metadata: { input_tokens: 99_000, output_tokens: 1000, total_tokens: 100_000 }
+      }), current)
+      const before = JSON.stringify(messages)
+      await middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+      expect(summary).not.toHaveBeenCalled()
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(handler.mock.calls[0][0].messages).toEqual(messages)
+      expect(JSON.stringify(messages)).toBe(before)
+    }
+  )
+
+  it.each([true, false])(
+    "adds only selected new image estimates to provider usage (selected=%s)",
+    async selected => {
+      const summary = vi.fn(async () => new AIMessage(validSummary("preserve actual context")))
+      const handler = vi.fn(async () => new AIMessage("handled"))
+      const reports: CompactionDiagnosticReport[] = []
+      const middleware = createTestMiddleware(summary, {
+        maxInputTokens: 896_000,
+        trigger: { type: "tokens", value: 672_000 },
+        keepTokens: 1,
+        getImageTokenEstimates: messages => messages.map(message =>
+          selected && message.id === "new-image" ? 4096 : 0),
+        onDiagnostic: report => { reports.push(report) }
+      })
+      const current = new HumanMessage({
+        id: "new-image", content: "inspect this image",
+        additional_kwargs: { cmb_chat_images: [{ filename: "image.png" }] }
+      })
+      const messages = [new HumanMessage("earlier goal"), new AIMessage({
+        content: "earlier answer",
+        usage_metadata: { input_tokens: 669_000, output_tokens: 1000, total_tokens: 670_000 }
+      }), current]
+      await middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+      expect(summary).toHaveBeenCalledTimes(selected ? 1 : 0)
+      expect(handler).toHaveBeenCalledTimes(1)
+      if (selected) {
+        expect(reports[0].context.appendedEstimatedTokens).toBeGreaterThanOrEqual(4096)
+        expect(reports[0].context.selectedImageCount).toBe(1)
+        expect(reports[0].context.estimatedImageTokens).toBe(4096)
+      }
+    }
+  )
+
+  it("does not summarize or rewrite history after a media payload rejection", async () => {
+    const summary = vi.fn(async () => new AIMessage(validSummary("unused")))
+    const rejection = Object.assign(new Error("Input image exceeds pixel limit"), { status: 413 })
+    const handler = vi.fn(async () => { throw rejection })
+    const middleware = createTestMiddleware(summary, {
+      trigger: { type: "tokens", value: 672_000 }, maxInputTokens: 896_000
     })
-    const current = imageTurn("current", 2)
-    await middleware.wrapModelCall({
-      messages: [imageTurn("older", 2), new AIMessage("older answer"), current],
-      state: {}, tools: []
-    }, handler)
-    expect(summary).toHaveBeenCalled()
-    expect(handler.mock.calls[0][0].messages).toContain(current)
-    expect(handler.mock.calls[0][0].messages.some(message => message.id === "older")).toBe(false)
+    const messages = [new HumanMessage("inspect image")]
+    await expect(middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler))
+      .rejects.toBe(rejection)
+    expect(summary).not.toHaveBeenCalled()
+    expect(handler).toHaveBeenCalledTimes(1)
+    expect(messages[0].content).toBe("inspect image")
   })
+
+  it("does not count selected images before the latest usage twice", async () => {
+    const summary = vi.fn(async () => new AIMessage(validSummary("unused")))
+    const handler = vi.fn(async () => new AIMessage("handled"))
+    const middleware = createTestMiddleware(summary, {
+      trigger: { type: "tokens", value: 672_000 }, maxInputTokens: 896_000,
+      getImageTokenEstimates: messages => messages.map(message =>
+        message.id === "old-image" ? 4096 : 0)
+    })
+    const messages = [new HumanMessage({ id: "old-image", content: "old image" }),
+      new AIMessage({ content: "already saw it", usage_metadata: {
+        input_tokens: 669_000, output_tokens: 1000, total_tokens: 670_000
+      } }), new HumanMessage("continue")]
+    await middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+    expect(summary).not.toHaveBeenCalled()
+    expect(handler).toHaveBeenCalledTimes(1)
+  })
+
+  it("preserves an exact receipt-backed image without metadata before later human messages", async () => {
+    const summary = vi.fn(async () => new AIMessage(validSummary("preserve current image")))
+    const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>()
+      .mockResolvedValue(new AIMessage("handled"))
+    const middleware = createTestMiddleware(summary, {
+      trigger: { type: "tokens", value: 672_000 }, maxInputTokens: 896_000,
+      keepTokens: 1,
+      chatImageMessageScope: { source: "desktop", messageId: "exact-image" },
+      getImageTokenEstimates: messages => messages.map(message =>
+        message.id === "exact-image" ? 4096 : 0)
+    })
+    const current = new HumanMessage({ id: "exact-image", content: "image marker" })
+    const tail = new HumanMessage("later notification")
+    const messages = [new HumanMessage("earlier goal"), new AIMessage({
+      content: "earlier answer", usage_metadata: {
+        input_tokens: 669_000, output_tokens: 1000, total_tokens: 670_000
+      }
+    }), current, new AIMessage("tool results processed"), tail]
+    await middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+    expect(summary).toHaveBeenCalledTimes(1)
+    expect(handler.mock.calls[0][0].messages).toContain(current)
+    expect(handler.mock.calls[0][0].messages).toContain(tail)
+  })
+
+  it("compacts available history after a real overflow below the local keep budget", async () => {
+    const summary = vi.fn(async () => new AIMessage(validSummary("keep the current image")))
+    const reports: CompactionDiagnosticReport[] = []
+    const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>()
+      .mockRejectedValueOnce(new ContextOverflowError("real provider context overflow"))
+      .mockResolvedValue(new AIMessage("image accepted"))
+    const middleware = createTestMiddleware(summary, {
+      trigger: { type: "tokens", value: 672_000 }, maxInputTokens: 896_000,
+      keepTokens: 89_600,
+      onDiagnostic: report => { reports.push(report) },
+      chatImageMessageScope: { source: "desktop", messageId: "current" },
+      getImageTokenEstimates: messages => messages.map(message =>
+        message.id === "current" ? 4096 : 0)
+    })
+    const current = new HumanMessage({ id: "current", content: "image marker" })
+    const messages = [new HumanMessage("old goal"), new AIMessage("old answer"), current]
+    const result = await middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+    expect(result).toBeInstanceOf(Command)
+    expect(summary).toHaveBeenCalledTimes(1)
+    expect(handler).toHaveBeenCalledTimes(2)
+    expect(handler.mock.calls[1][0].messages).toContain(current)
+    expect(handler.mock.calls[1][0].messages).not.toContain(messages[0])
+    expect(reports[0].events).toContainEqual(expect.objectContaining({
+      event: "force_history_before_current_image",
+      details: { reason: "provider_overflow_within_keep_budget", cutoffIndex: 2 }
+    }))
+    expect(reports[0].events.some(event => event.event === "force_whole_conversation")).toBe(false)
+  })
+
+  it.each([false, true])(
+    "fails without looping when the image has no evictable raw history (prior summary=%s)",
+    async priorSummary => {
+      const summary = vi.fn(async () => new AIMessage(validSummary("must not run")))
+      const handler = vi.fn(async () => {
+        throw new ContextOverflowError("real provider context overflow")
+      })
+      const middleware = createTestMiddleware(summary, {
+        trigger: { type: "tokens", value: 672_000 }, maxInputTokens: 896_000,
+        keepTokens: 89_600,
+        chatImageMessageScope: { source: "desktop", messageId: "current" },
+        getImageTokenEstimates: messages => messages.map(message =>
+          message.id === "current" ? 4096 : 0)
+      })
+      const current = new HumanMessage({ id: "current", content: "image marker" })
+      const messages = priorSummary ? [new HumanMessage("already summarized"), current] : [current]
+      const state = priorSummary ? {
+        _summarizationEvent: {
+          cutoffIndex: 1,
+          summaryMessage: new HumanMessage({
+            content: validSummary("prior summary"),
+            additional_kwargs: { lc_source: "summarization" }
+          }),
+          filePath: null
+        }
+      } : {}
+      await expect(middleware.wrapModelCall({ messages, state, tools: [] }, handler))
+        .rejects.toThrow("当前图片轮次超出模型上下文")
+      expect(summary).not.toHaveBeenCalled()
+      expect(handler).toHaveBeenCalledTimes(1)
+    }
+  )
 
   it("restores a summarized HumanMessage through MemorySaver on the next invocation", async () => {
     const summaryModel = new FakeListChatModel({
