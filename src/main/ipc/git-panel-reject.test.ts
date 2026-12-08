@@ -1,5 +1,8 @@
 import { execFileSync } from "child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs"
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
+  readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync
+} from "fs"
 import { tmpdir } from "os"
 import { join, toNamespacedPath } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -219,7 +222,7 @@ describe("git panel reject handlers", () => {
     })
     expect(gitIn(repo, ["symbolic-ref", "HEAD"]).trim()).toBe("refs/heads/other")
     expect(result).toMatchObject({ success: false, error: expect.stringContaining("重新确认回退") })
-    expect(readFileSync(join(repo, "regular"), "utf8")).toBe("reviewed regular\n")
+    expect(readFileSync(join(repo, "regular"), "utf8")).toBe("edited regular\n")
     expect(readFileSync(join(repo, "NAME"), "utf8")).toBe("unpublished rename\n")
     expect(readdirSync(repo)).toContain("NAME")
   }, 30_000)
@@ -251,16 +254,123 @@ describe("git panel reject handlers", () => {
       })
       expect(result).toMatchObject({ success: false, error: expect.stringContaining("重新确认回退") })
       expect(gitIn(repo, ["symbolic-ref", "HEAD"]).trim()).toBe("refs/heads/other")
-      expect(readFileSync(join(repo, "file-000"), "utf8")).toBe("reviewed\n")
+      expect(readFileSync(join(repo, "file-000"), "utf8")).toBe("user edit\n")
       expect(readFileSync(join(repo, "file-100"), "utf8")).toBe("user edit\n")
       expect(gitIn(repo, ["show", ":file-100"])).toBe("user edit\n")
       expect(logs.mock.calls.some(([line]) =>
-        String(line).includes("restore --source " + head) || String(line).includes("checkout " + head)
+        String(line).includes("reset -q " + head)
       )).toBe(true)
     } finally {
       logs.mockRestore()
     }
   }, 60_000)
+
+  it.each([
+    { external: false, victim: "file-100" }, { external: true, victim: "file-100" },
+    { external: false, victim: "file-000" }, { external: true, victim: "file-000" }
+  ])("preserves a tracked file replaced by a directory during discard ($external, $victim)", async ({ external, victim }) => {
+    const repo = createRepo("gitpanel-discard-tracked-directory-")
+    const files = Array.from({ length: 101 }, (_, i) => "file-" + String(i).padStart(3, "0"))
+    for (const file of files) writeFileSync(join(repo, file), "base\n")
+    gitIn(repo, ["add", "."])
+    gitIn(repo, ["commit", "-qm", "base"])
+    const head = gitIn(repo, ["rev-parse", "HEAD"]).trim()
+    const ref = gitIn(repo, ["symbolic-ref", "HEAD"]).trim()
+    for (const file of files) writeFileSync(join(repo, file), "edit\n")
+    gitIn(repo, ["add", "."])
+    writeFileSync(join(repo, ".git", "hooks", "post-index-change"), [
+      "#!/bin/sh",
+      'if test "$(git show :file-000)" = base && ! test -d ' + victim + "; then",
+      "  mv " + victim + " .git/previous-file",
+      "  mkdir " + victim,
+      "  echo keep > " + victim + "/unselected",
+      "fi", ""
+    ].join("\n"), { mode: 0o755 })
+    dbMock.setMetadata({ workspacePath: repo })
+    const handler = createRejectHandler({
+      authorizeWrite: async () => ({ worktreePath: repo, gitRoot: repo, head }),
+      readHistory: vi.fn()
+    })
+    const revision = JSON.stringify([realpathSync(join(repo, ".git")), ref, head])
+    const result = await handler(null, {
+      threadId: "thread-test", filePaths: files,
+      options: {
+        worktreePath: repo, repositoryRelativePaths: true, panelRepository: external,
+        panelRevision: JSON.stringify([realpathSync(repo), revision])
+      }
+    })
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("目录") })
+    expect(readFileSync(join(repo, victim, "unselected"), "utf8").trim()).toBe("keep")
+    expect(gitIn(repo, ["show", ":file-100"]).trim()).toBe("edit")
+    expect(readdirSync(join(repo, ".git")).some(name => name.startsWith("panel-restore-"))).toBe(false)
+  }, 60_000)
+
+  it("uses the checkout filter when restoring a selected file", async () => {
+    const repo = createRepo("gitpanel-discard-filter-")
+    gitIn(repo, ["config", "filter.review.smudge", "sed s/stored/working/g"])
+    gitIn(repo, ["config", "filter.review.clean", "sed s/working/stored/g"])
+    commitFile(repo, ".gitattributes", "*.filtered filter=review\n")
+    commitFile(repo, "chosen.filtered", "working\n")
+    writeFileSync(join(repo, "chosen.filtered"), "edited\n")
+    expect(await rejectChanges({ workspacePath: repo, filePaths: ["chosen.filtered"] }))
+      .toMatchObject({ success: true })
+    expect(readFileSync(join(repo, "chosen.filtered"), "utf8")).toBe("working\n")
+    expect(gitIn(repo, ["show", ":chosen.filtered"])).toBe("stored\n")
+  })
+
+  it("preserves a staged parent when restoring one reviewed child", async () => {
+    const repo = createRepo("gitpanel-discard-staged-parent-")
+    commitFile(repo, "parent/child", "base\n")
+    const parent = join(repo, "parent")
+    const saved = join(repo, ".git", "original-dir")
+    renameSync(parent, saved)
+    writeFileSync(parent, "unchecked staging\n")
+    gitIn(repo, ["add", "-A", "--", "parent"])
+    rmSync(parent)
+    renameSync(saved, parent)
+    writeFileSync(join(parent, "child"), "working\n")
+    const index = gitIn(repo, ["ls-files", "--stage"])
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["parent/child"], repositoryRelativePaths: true
+    })
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("暂存") })
+    expect(gitIn(repo, ["ls-files", "--stage"])).toBe(index)
+    expect(readFileSync(join(parent, "child"), "utf8")).toBe("working\n")
+  })
+
+  it("restores a missing tracked symlink using the repository's checkout mode", async () => {
+    const repo = createRepo("gitpanel-discard-link-")
+    const nativeLinks = process.platform !== "win32"
+    gitIn(repo, ["config", "core.symlinks", String(nativeLinks)])
+    writeFileSync(join(repo, ".git", "link-text"), "target")
+    const blob = gitIn(repo, ["hash-object", "-w", "--", ".git/link-text"]).trim()
+    gitIn(repo, ["update-index", "--add", "--cacheinfo", "120000," + blob + ",chosen"])
+    gitIn(repo, ["commit", "-qm", "base"])
+    expect(await rejectChanges({ workspacePath: repo, filePaths: ["chosen"] }))
+      .toMatchObject({ success: true })
+    const chosen = join(repo, "chosen")
+    expect(lstatSync(chosen).isSymbolicLink()).toBe(nativeLinks)
+    expect(nativeLinks ? readlinkSync(chosen) : readFileSync(chosen, "utf8")).toBe("target")
+  })
+
+  it.runIf(process.platform === "win32")("restores a read-only file and preserves its other link", async () => {
+    const repo = createRepo("gitpanel-discard-readonly-")
+    commitFile(repo, "chosen", "base\n")
+    const chosen = join(repo, "chosen")
+    const alias = join(repo, "alias")
+    writeFileSync(chosen, "local\n")
+    linkSync(chosen, alias)
+    chmodSync(chosen, 0o444)
+    try {
+      expect(await rejectChanges({ workspacePath: repo, filePaths: ["chosen"] }))
+        .toMatchObject({ success: true })
+      expect(readFileSync(chosen, "utf8")).toBe("base\n")
+      expect(readFileSync(alias, "utf8")).toBe("local\n")
+      expect(lstatSync(alias).mode & 0o200).toBe(0)
+    } finally {
+      chmodSync(alias, 0o644)
+    }
+  })
 
   it.runIf(process.platform === "win32")("requires both names for an unstaged physical case rename", async () => {
     const repo = createRepo("gitpanel-reject-working-case-")
@@ -596,7 +706,7 @@ describe("git panel reject handlers", () => {
       ].filter((value): value is string => typeof value === "string" && value.includes("[GitPanel][exec]"))
       expect(execLogs.some((line) => line.includes(" status --porcelain"))).toBe(true)
       expect(execLogs.some((line) =>
-        line.includes(" restore --source HEAD --staged --worktree") || line.includes(" checkout HEAD")
+        line.includes(" checkout-index ")
       )).toBe(true)
       expect(execLogs.some((line) => line.includes(" rm --cached -f --ignore-unmatch"))).toBe(true)
       expect(execLogs.some((line) => line.includes("[GitPanel][exec][ok]"))).toBe(true)
@@ -790,7 +900,7 @@ describe("git panel reject handlers", () => {
       ].filter((value): value is string => typeof value === "string" && value.includes("[GitPanel][exec]"))
       expect(execLogs.some((line) => line.includes(" status --porcelain"))).toBe(true)
       expect(execLogs.some((line) =>
-        line.includes(" restore --source HEAD --staged --worktree") || line.includes(" checkout HEAD")
+        line.includes(" checkout-index ")
       )).toBe(true)
 
       const stageLogs = logSpy.mock.calls
@@ -833,7 +943,7 @@ describe("git panel reject handlers", () => {
         ...errorSpy.mock.calls.flat()
       ].filter((value): value is string => typeof value === "string" && value.includes("[GitPanel][exec]"))
       const mutatingLogs = execLogs.filter(
-        (line) => line.includes(" restore ") || line.includes(" checkout ")
+        (line) => line.includes(" reset -q ") || line.includes(" checkout-index ")
       )
       expect(execLogs.some((line) => line.includes("-- src/App.vue"))).toBe(true)
       expect(mutatingLogs.some((line) => line.includes("-- OSA_Monitor/src/App.vue"))).toBe(false)

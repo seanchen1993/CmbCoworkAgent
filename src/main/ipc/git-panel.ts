@@ -1,7 +1,12 @@
 import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { randomUUID } from "crypto"
 import { execFile, spawn } from "child_process"
-import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile, rm, stat, unlink } from "fs/promises"
+import { constants } from "node:fs"
+import {
+  appendFile, chmod, copyFile, link, lstat, mkdir, open, readFile, readlink, realpath,
+  rename, rm, stat, symlink, unlink, writeFile
+} from "fs/promises"
+import { createTemporaryDirectory } from "../utils/temporary-directory"
 import * as path from "path"
 import { promisify } from "util"
 import { getThreadCore } from "../db"
@@ -31,7 +36,6 @@ const GIT_EXEC_MAX_BUFFER_BYTES = 20 * 1024 * 1024
 const GIT_PANEL_REJECT_PATHSPEC_CHUNK_MAX_CHARS = 24_000
 const GIT_PANEL_REJECT_PATHSPEC_CHUNK_MAX_COUNT = 100
 const GIT_PANEL_REJECT_FS_CONCURRENCY = 8
-const GIT_RESTORE_MIN_VERSION = { major: 2, minor: 23 }
 const SKIPPED_DIR_SCAN_TIMEOUT_MS = 5_000
 
 const GIT_BASE_ENV: NodeJS.ProcessEnv = {
@@ -65,7 +69,6 @@ interface GitCommitHistoryInput {
 }
 
 let historyMutationQueue: Promise<void> = Promise.resolve()
-let gitRestoreSupportCache: boolean | null | undefined
 
 function enqueueHistoryMutation<T>(task: () => Promise<T>): Promise<T> {
   const next = historyMutationQueue.then(task, task)
@@ -491,20 +494,6 @@ function isDubiousOwnershipError(error: unknown): boolean {
   return getExecErrorText(error).toLowerCase().includes("detected dubious ownership")
 }
 
-function isPathspecNoMatchError(error: unknown): boolean {
-  return getExecErrorText(error).toLowerCase().includes("pathspec")
-}
-
-function isGitRestoreUnsupportedError(error: unknown): boolean {
-  const text = getExecErrorText(error).toLowerCase()
-  return (
-    text.includes("restore") &&
-    (text.includes("not a git command") ||
-      text.includes("unknown subcommand") ||
-      text.includes("unknown command"))
-  )
-}
-
 function quoteArg(value: string): string {
   if (/^[A-Za-z0-9_./:-]+$/.test(value)) return value
   return `"${value.replace(/"/g, '\\"')}"`
@@ -512,52 +501,6 @@ function quoteArg(value: string): string {
 
 function formatGitCommand(worktreePath: string, args: string[]): string {
   return `git -C ${quoteArg(worktreePath)} ${args.map((arg) => quoteArg(arg)).join(" ")}`
-}
-
-function parseGitVersion(output: string): { major: number; minor: number; patch: number } | null {
-  const match = output.match(/\bgit version\s+(\d+)\.(\d+)(?:\.(\d+))?/i)
-  if (!match) return null
-  return {
-    major: Number.parseInt(match[1], 10),
-    minor: Number.parseInt(match[2], 10),
-    patch: Number.parseInt(match[3] || "0", 10)
-  }
-}
-
-function isGitRestoreSupportedVersion(version: { major: number; minor: number }): boolean {
-  return (
-    version.major > GIT_RESTORE_MIN_VERSION.major ||
-    (version.major === GIT_RESTORE_MIN_VERSION.major &&
-      version.minor >= GIT_RESTORE_MIN_VERSION.minor)
-  )
-}
-
-async function detectGitRestoreSupport(): Promise<boolean | null> {
-  if (gitRestoreSupportCache !== undefined) return gitRestoreSupportCache
-
-  const command = "git --version"
-  console.log(`[GitPanel][exec] ${command}`)
-  try {
-    const { stdout } = await execFileAsync("git", ["--version"], {
-      encoding: "utf-8",
-      timeout: 10_000,
-      ...GIT_SPAWN_OPTIONS
-    })
-    const versionText = String(stdout || "").trim()
-    console.log(`[GitPanel][exec][ok] ${command}${versionText ? ` -> ${versionText}` : ""}`)
-    const version = parseGitVersion(versionText)
-    gitRestoreSupportCache = version ? isGitRestoreSupportedVersion(version) : null
-    if (gitRestoreSupportCache === false) {
-      console.warn(
-        `[GitPanel][exec][fallback] git restore requires Git ${GIT_RESTORE_MIN_VERSION.major}.${GIT_RESTORE_MIN_VERSION.minor}+; detected ${versionText || "unknown"}`
-      )
-    }
-    return gitRestoreSupportCache
-  } catch (error) {
-    console.error(`[GitPanel][exec][fail] ${command}\n${getExecErrorText(error)}`)
-    gitRestoreSupportCache = null
-    return gitRestoreSupportCache
-  }
 }
 
 async function addSafeDirectory(worktreePath: string): Promise<void> {
@@ -577,15 +520,16 @@ async function addSafeDirectory(worktreePath: string): Promise<void> {
 async function runGit(
   worktreePath: string,
   args: string[],
-  options?: { silent?: boolean; timeoutMs?: number; maxBufferBytes?: number }
+  options?: { silent?: boolean; timeoutMs?: number; maxBufferBytes?: number; indexFile?: string }
 ): Promise<string> {
   const maxBufferBytes = options?.maxBufferBytes ?? GIT_EXEC_MAX_BUFFER_BYTES
   const baseArgs = ["-C", worktreePath, ...args]
+  const env = options?.indexFile ? { ...GIT_BASE_ENV, GIT_INDEX_FILE: options.indexFile } : GIT_BASE_ENV
   const command = formatGitCommand(worktreePath, args)
   console.log(`[GitPanel][exec] ${command}`)
   try {
     const { stdout } = await execFileAsync("git", baseArgs, {
-      env: GIT_BASE_ENV,
+      env,
       timeout: options?.timeoutMs,
       maxBuffer: maxBufferBytes,
       ...GIT_SPAWN_OPTIONS
@@ -600,7 +544,7 @@ async function runGit(
     console.warn(`[GitPanel][exec][retry-safe-directory] ${command}`)
     await addSafeDirectory(worktreePath)
     const { stdout } = await execFileAsync("git", baseArgs, {
-      env: GIT_BASE_ENV,
+      env,
       timeout: options?.timeoutMs,
       maxBuffer: maxBufferBytes,
       ...GIT_SPAWN_OPTIONS
@@ -763,15 +707,6 @@ function chunkGitPathspecs(baseArgs: string[], pathspecs: string[]): string[][] 
   return chunks
 }
 
-function createPathspecNoMatchError(operation: string, paths: string[], cause: unknown): Error {
-  const sample = paths.slice(0, 8).join(", ")
-  const omitted = paths.length > 8 ? ` 等 ${paths.length} 个路径` : ""
-  const detail = getExecErrorText(cause)
-  return new Error(
-    [`Git ${operation} 路径不匹配：${sample}${omitted}`, detail].filter(Boolean).join("\n")
-  )
-}
-
 type CheckRejectTarget = () => Promise<unknown>
 
 async function runGitWithChunkedLiteralPathspecs(
@@ -789,38 +724,6 @@ async function runGitWithChunkedLiteralPathspecs(
     )
   }
   return results
-}
-
-interface RestoreOptions {
-  threadId?: string
-  skipNormalize?: boolean
-  caseRename?: boolean
-  source: string
-  beforeWrite: CheckRejectTarget
-}
-
-async function checkoutPathsFromHead(
-  worktreePath: string,
-  paths: string[],
-  options: RestoreOptions
-): Promise<void> {
-  let executablePaths: string[]
-  if (options?.skipNormalize) {
-    executablePaths = normalizeGitPathspecList(paths)
-  } else {
-    if (options?.threadId)
-      logGitTimestamp(options.threadId, "checkout fallback pathspec 规范化开始")
-    executablePaths = await normalizeExecutablePathspecs(worktreePath, paths)
-    if (options?.threadId)
-      logGitTimestamp(options.threadId, "checkout fallback pathspec 规范化完成")
-  }
-  if (executablePaths.length === 0) return
-  if (options?.threadId) logGitTimestamp(options.threadId, "checkout fallback 执行开始")
-  const config = options?.caseRename ? ["-c", "core.ignorecase=true"] : []
-  await runGitWithChunkedLiteralPathspecs(worktreePath, [...config, "checkout", options.source], executablePaths, {
-    silent: true, beforeWrite: options.beforeWrite
-  })
-  if (options?.threadId) logGitTimestamp(options.threadId, "checkout fallback 执行完成")
 }
 
 async function runStatusPorcelainForPathspecs(
@@ -951,149 +854,137 @@ async function isKnownWorktreePath(worktreePath: string, relPath: string): Promi
   }
 }
 
-async function getKnownWorktreePaths(
-  worktreePath: string,
-  relPaths: string[]
-): Promise<Set<string>> {
-  const normalizedPaths = normalizeGitPathspecList(relPaths)
-  const knownPaths = new Set<string>()
-  const missingPaths: string[] = []
-
-  for (const relPath of normalizedPaths) {
-    if (relPath === ".") {
-      knownPaths.add(relPath)
-      continue
-    }
-    try {
-      await stat(path.join(worktreePath, relPath))
-      knownPaths.add(relPath)
-    } catch {
-      missingPaths.push(relPath)
-    }
-  }
-
-  for (const chunk of chunkGitPathspecs(["ls-files", "-z"], missingPaths)) {
-    try {
-      const { stdout } = await execFileAsync(
-        "git",
-        ["-C", worktreePath, "--literal-pathspecs", "ls-files", "-z", "--", ...chunk],
-        {
-          env: GIT_BASE_ENV,
-          timeout: 10_000,
-          maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES,
-          ...GIT_SPAWN_OPTIONS
-        }
-      )
-      for (const rawPath of String(stdout || "").split("\0")) {
-        const normalized = normalizeGitRelativePath(rawPath)
-        if (normalized) knownPaths.add(normalized)
-      }
-    } catch {
-      // Keep the stat-based result; the caller will preserve the original path.
-    }
-  }
-
-  return knownPaths
-}
-
-async function normalizeExecutablePathspecs(
-  worktreePath: string,
-  pathspecs: string[]
-): Promise<string[]> {
-  const normalizedPathspecs = normalizeGitPathspecList(pathspecs)
-  const result: string[] = []
-  const fallbackPathsByPathspec = new Map<string, string>()
-
-  for (const pathspec of normalizedPathspecs) {
-    const fallbackPath = worktreeBasenamePrefixedPathToRelativePath(worktreePath, pathspec)
-    if (
-      fallbackPath &&
-      normalizeGitRelativePath(fallbackPath) !== normalizeGitRelativePath(pathspec)
-    ) {
-      fallbackPathsByPathspec.set(pathspec, fallbackPath)
-    }
-  }
-
-  const knownPaths =
-    fallbackPathsByPathspec.size > 0
-      ? await getKnownWorktreePaths(worktreePath, [
-          ...normalizedPathspecs,
-          ...fallbackPathsByPathspec.values()
-        ])
-      : null
-
-  for (const pathspec of normalizedPathspecs) {
-    const fallbackPath = fallbackPathsByPathspec.get(pathspec)
-    if (fallbackPath && knownPaths && !knownPaths.has(pathspec) && knownPaths.has(fallbackPath)) {
-      result.push(fallbackPath)
-      continue
-    }
-    result.push(pathspec)
-  }
-
-  return normalizeGitPathspecList(result)
-}
-
+// Git's forced checkout may recursively delete a directory that appeared at a selected file.
+// Materialize the reviewed blobs privately with Git's checkout filters and modes. Publish
+// each leaf with rename, which cannot replace a directory with a file, even after a race.
 async function restorePathsToHead(
-  worktreePath: string,
-  targetPaths: string[],
-  options: RestoreOptions
+  root: string, files: string[], source: string, beforeWrite: CheckRejectTarget
 ): Promise<void> {
-  let paths: string[]
-  if (options?.skipNormalize) {
-    paths = normalizeGitPathspecList(targetPaths)
-  } else {
-    if (options?.threadId) logGitTimestamp(options.threadId, "restore pathspec 规范化开始")
-    paths = await normalizeExecutablePathspecs(worktreePath, targetPaths)
-    if (options?.threadId) logGitTimestamp(options.threadId, "restore pathspec 规范化完成")
-  }
-  if (paths.length === 0) return
-
-  if (options?.threadId) logGitTimestamp(options.threadId, "restore 支持检测开始")
-  const restoreSupport = await detectGitRestoreSupport()
-  if (options?.threadId) logGitTimestamp(options.threadId, "restore 支持检测完成")
-  if (restoreSupport === false) {
-    if (options?.threadId) logGitTimestamp(options.threadId, "进入 checkout fallback 开始")
-    await checkoutPathsFromHead(worktreePath, paths, options)
-    if (options?.threadId) logGitTimestamp(options.threadId, "进入 checkout fallback 完成")
-    return
-  }
-
+  if (!files.length) return
+  const index = (await runGit(root, ["rev-parse", "--git-path", "index"])).trimEnd()
+  const scratch = await createTemporaryDirectory(path.dirname(path.resolve(root, index)), "panel-restore-")
   try {
-    if (options?.threadId) logGitTimestamp(options.threadId, "restore 执行开始")
-    const config = options?.caseRename ? ["-c", "core.ignorecase=true"] : []
-    await runGitWithChunkedLiteralPathspecs(
-      worktreePath,
-      [...config, "restore", "--source", options.source, "--staged", "--worktree"],
-      paths,
-      { silent: true, beforeWrite: options.beforeWrite }
-    )
-    if (options?.threadId) logGitTimestamp(options.threadId, "restore 执行完成")
-    return
-  } catch (error) {
-    if (isPathspecNoMatchError(error) && paths.length > 1) {
-      const missingPaths: string[] = []
-      for (const targetPath of paths) {
-        await restorePathsToHead(worktreePath, [targetPath], options).catch((singleError) => {
-          if (!isPathspecNoMatchError(singleError)) throw singleError
-          missingPaths.push(targetPath)
-        })
+    const checkout = path.join(scratch, "files")
+    await mkdir(checkout)
+    const config = ["-c", "core.hooksPath=" + scratch, "-c", "core.sparseCheckout=false"]
+    const options = { indexFile: path.join(scratch, "index"), silent: true }
+    const revision = source === "HEAD"
+      ? (await runGit(root, ["rev-parse", "--verify", "HEAD"])).trim()
+      : source
+    await runGit(root, [...config, "read-tree", revision], options)
+    const prefix = checkout.split(path.sep).join("/") + "/"
+    const args = ["--literal-pathspecs", ...config, "checkout-index", "--prefix=" + prefix]
+    for (const chunk of chunkGitPathspecs(args, files)) {
+      await beforeWrite()
+      await runGit(root, [...args, "--", ...chunk], options)
+      // Check all files before touching the real index. A pathspec naming a staged
+      // directory would otherwise reset unrelated staged descendants as well.
+      const selected = new Set(chunk)
+      const indexed = await runGit(root, ["--literal-pathspecs", "ls-files", "-z", "--", ...chunk])
+      if (indexed.split("\0").some(file => file && !selected.has(file)))
+        throw new Error("暂存区文件范围已改变，请刷新后重新确认回退")
+      // A staged file may also occupy an ancestor of a reviewed blob. Resetting
+      // the child would remove the staged parent even if the worktree is a directory.
+      const parents = new Set<string>()
+      for (const file of chunk) {
+        for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) {
+          parents.add(dir)
+        }
       }
-      if (missingPaths.length > 0) {
-        throw createPathspecNoMatchError("restore", missingPaths, error)
+      if (parents.size) {
+        const roots = [...parents].filter(dir => !dir.includes("/"))
+        const added = await runGit(root, [
+          "--literal-pathspecs", "diff", "--cached", "--name-only", "--no-renames",
+          "--no-ext-diff", "--diff-filter=ATU", "-z", revision, "--", ...roots
+        ])
+        if (added.split("\0").some(file => parents.has(file)))
+          throw new Error("待回退文件的父路径已有其他暂存内容，请刷新后重新确认")
       }
-      return
+      for (const file of chunk) {
+        const entry = await lstat(path.join(checkout, file))
+        if (!entry.isFile() && !entry.isSymbolicLink()) throw new Error("请选择可逐个回退的文件")
+        await assertRejectPathSafe(root, file, { fileOnly: true })
+      }
+      await beforeWrite()
+      await runGit(root, ["--literal-pathspecs", "reset", "-q", revision, "--", ...chunk])
+      // A real post-index-change hook can switch branches or replace any selected path.
+      await beforeWrite()
+      for (const file of chunk) {
+        const target = path.join(root, file)
+        await ensureRejectParent(root, file)
+        await assertRejectPathSafe(root, file, { fileOnly: true })
+        await publishRestoredFile(path.join(checkout, file), target)
+      }
     }
-    if (!isGitRestoreUnsupportedError(error)) throw error
-    console.warn(
-      `[GitPanel][exec][fallback] git restore unsupported; falling back to checkout HEAD for ${paths.length} pathspec(s)\n${getExecErrorText(error)}`
-    )
-    gitRestoreSupportCache = false
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
   }
+}
 
-  if (options?.threadId) logGitTimestamp(options.threadId, "进入 checkout fallback 开始")
-  await checkoutPathsFromHead(worktreePath, paths, options)
-  if (options?.threadId) logGitTimestamp(options.threadId, "进入 checkout fallback 完成")
+async function ensureRejectParent(root: string, file: string): Promise<void> {
+  let parent = root
+  for (const part of file.split("/").slice(0, -1)) {
+    parent = path.join(parent, part)
+    await mkdir(parent).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error
+    })
+    const entry = await lstat(parent)
+    if (!entry.isDirectory() || entry.isSymbolicLink())
+      throw new Error("待回退文件的父目录已改变：" + file)
+  }
+}
+
+async function publishRestoredFile(staged: string, target: string): Promise<void> {
+  try {
+    await replaceRestoredFile(staged, target)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error
+    // A linked worktree or nested mount can be on a different volume than its Git directory.
+    const scratch = await createTemporaryDirectory(path.dirname(target), ".panel-restore-")
+    try {
+      const local = path.join(scratch, "file")
+      if ((await lstat(staged)).isSymbolicLink()) await symlink(await readlink(staged), local)
+      else await copyFile(staged, local, constants.COPYFILE_EXCL)
+      await replaceRestoredFile(local, target)
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
+    }
+  }
+}
+
+async function replaceRestoredFile(staged: string, target: string): Promise<void> {
+  try {
+    await rename(staged, target)
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error
+    const entry = await lstat(target, { bigint: true })
+    if (!entry.isFile() || (entry.mode & 0o200n)) throw error
+    // Windows cannot replace a read-only file or one held open by our own handle.
+    // Retain its inode under a temporary link so other links keep their original mode.
+    const saved = entry.nlink > 1n ? path.join(path.dirname(staged), randomUUID()) : target
+    if (saved !== target) await link(target, saved)
+    try {
+      const handle = await open(saved, "r")
+      try {
+        const held = await handle.stat({ bigint: true })
+        if (!held.isFile() || entry.dev !== held.dev || entry.ino !== held.ino) throw error
+        await handle.chmod(0o600)
+      } finally {
+        await handle.close()
+      }
+      try {
+        await rename(staged, target)
+      } finally {
+        const original = await lstat(saved, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
+          if (e.code !== "ENOENT") throw e
+          return undefined
+        })
+        if (original?.dev === entry.dev && original.ino === entry.ino) await chmod(saved, 0o444)
+      }
+    } finally {
+      if (saved !== target) await unlink(saved)
+    }
+  }
 }
 
 async function removeRejectFiles(
@@ -1137,6 +1028,9 @@ async function assertRejectPathSafe(
   }
   if (current?.isSymbolicLink()) {
     throw new Error(`不能回退符号链接文件：${targetPath}`)
+  }
+  if (options?.fileOnly && current && !current.isFile()) {
+    throw new Error(`请选择普通文件：${targetPath}`)
   }
 }
 
@@ -1535,7 +1429,6 @@ async function rejectWorktreePaths(params: {
     for (const targetPath of [...plan.restoreTargets, ...plan.cleanTargets]) {
       await assertRejectPathSafe(gitRoot, targetPath, { fileOnly: true })
     }
-    let caseSources = new Set<string>()
     if (changedEntries.some((entry) => ["A", "D", "R", "?"].includes(entry.xy[0]) || entry.xy[1] === "D")) {
       // Git can show the two spellings as independent rows when their contents differ.
       // Restoring or unlinking either name alone would also change the unchecked alias.
@@ -1544,7 +1437,7 @@ async function rejectWorktreePaths(params: {
             path.relative(gitRoot, path.join(worktreePath, file)).split(path.sep).join("/")
           )
         : plan.touchedTargets
-      caseSources = await findSelectedCaseRenameSources(gitRoot, gitRoot, new Set(selected), GIT_BASE_ENV)
+      await findSelectedCaseRenameSources(gitRoot, gitRoot, new Set(selected), GIT_BASE_ENV)
     }
     const caseRenames = await findCaseRenameDestinations(gitRoot, plan)
     const renameSources = changedEntries.flatMap(entry =>
@@ -1563,13 +1456,7 @@ async function rejectWorktreePaths(params: {
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
     await assertReviewed()
-    const restoreOptions = {
-      threadId, skipNormalize: true, source: reviewedHead ?? "HEAD", beforeWrite: assertReviewed
-    }
-    await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => !caseSources.has(file)), restoreOptions)
-    await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => caseSources.has(file)), {
-      ...restoreOptions, caseRename: true
-    })
+    await restorePathsToHead(gitRoot, plan.restoreTargets, reviewedHead ?? "HEAD", assertReviewed)
     logGitStep(
       threadId,
       "reject_all",
