@@ -51,11 +51,14 @@ import {
   HarnessAgentContextUnavailableError,
   getHarnessAgentContext,
   getHarnessHookContext,
+  getStandardTurnFailoverAttempt,
   resolveStandardTurnRouting,
   prepareStandardThreadRuntimeFactory
 } from "./standard-thread-turn"
 import { prepareStandardUserPrompt, resolveNamedBotSkill, validateExplicitSkillReference } from "./standard-thread-turn"
 import { IdleModelServiceHoursError } from "../../shared/idle-model-service-window"
+import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import * as registry from "../models/registry"
 import { createHookScope } from "../hooks/scope"
 import { createSkillUseTracker } from "./skill-lifecycle/tracker"
 import { extractErrorDetail } from "./failover"
@@ -146,6 +149,83 @@ describe("model routing", () => {
     await expect(
       resolveStandardTurnRouting({ taskSource: "chat", threadId: "ordinary", routingMode: "pinned" })
     ).rejects.toBe(error)
+  })
+})
+
+describe("automatic Maodou selection for ordinary conversations", () => {
+  const pro: registry.ResolvedModelConfig = {
+    id: "idle-ultra", ref: MAODOU_PRO_MODEL_REF, source: "builtin", name: "码豆模型PRO",
+    model: "pro", baseUrl: "https://maodou.test/v1", apiKey: "test",
+    transport: "idle-gateway", tier: "premium"
+  }
+  const savedDefault: registry.ResolvedModelConfig = {
+    id: "default", ref: "custom:default", source: "custom", name: "Saved default",
+    model: "ordinary", baseUrl: "https://ordinary.test/v1", apiKey: "test", tier: "economy"
+  }
+  const request = {
+    taskSource: "chat", threadId: "new-thread", requestedModelId: pro.ref,
+    threadMetadata: { model: pro.ref, preferMaodou: true }
+  } as const
+
+  beforeEach(() => {
+    routingMocks.managedModel.mockReset()
+    routingMocks.resolveModel.mockReset()
+    vi.spyOn(registry, "getModelConfigByRef").mockImplementation((ref) =>
+      [pro, savedDefault].find((model) => model.ref === ref) ?? null
+    )
+    vi.spyOn(registry, "getDefaultModelConfig").mockReturnValue(savedDefault)
+  })
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each(["pinned", "auto"] as const)("tries Pro and only the saved default under %s routing", async (routingMode) => {
+    const route = await resolveStandardTurnRouting({ ...request, routingMode })
+    expect(route.orderedModelIds).toEqual([pro.ref, savedDefault.ref])
+    expect(route.result?.routeReason).toBe("maodou-first")
+    expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+    for (const status of [434, 435]) {
+      const code = `XCDZB${status}`
+      const error = new Error("Provider failure", { cause: { status, code } })
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, error)?.maodouQuotaStatus).toBe(status)
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, { status }, {
+        status, rawBody: JSON.stringify({ returnCode: code })
+      })?.maodouQuotaStatus).toBe(status)
+      expect(getStandardTurnFailoverAttempt(route, pro.ref, { status, code: "OTHER" })).toBeUndefined()
+    }
+    expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 503 })).toBeUndefined()
+    expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 429, code: "XCDZB435" })).toBeUndefined()
+  })
+
+  it("keeps using the saved downgrade for later turns and already queued requests", async () => {
+    const route = await resolveStandardTurnRouting({
+      ...request,
+      threadMetadata: { model: savedDefault.ref, preferMaodou: true },
+      continuation: "resume",
+      routingMode: "auto"
+    })
+    expect(route.orderedModelIds).toEqual([savedDefault.ref])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+
+  it("keeps Pro as the only candidate when the default uses the same quota", async () => {
+    vi.mocked(registry.getDefaultModelConfig).mockReturnValue({
+      ...pro, id: "maodou-ultra", ref: "builtin:maodou-ultra", model: "ultra"
+    })
+    const route = await resolveStandardTurnRouting(request)
+    expect(route.orderedModelIds).toEqual([pro.ref])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
+  })
+
+  it("keeps a manual model selection on the normal routing path", async () => {
+    routingMocks.resolveModel.mockResolvedValue({
+      resolvedModelId: "custom:manual",
+      resolvedTier: "premium",
+      layer: "pinned"
+    })
+    const route = await resolveStandardTurnRouting({
+      ...request, requestedModelId: "custom:manual", routingMode: "pinned"
+    })
+    expect(route.orderedModelIds).toEqual(["custom:manual"])
+    expect(route.maodouQuotaFallbackModelId).toBeUndefined()
   })
 })
 

@@ -1006,6 +1006,8 @@ export interface PluginDetail {
   hookCount: number
   hooks: PluginHookMetadata[]
   manifest: PluginManifest | null
+  inspectionError?: string
+  inspectionWarnings?: string[]
 }
 
 // LSP types

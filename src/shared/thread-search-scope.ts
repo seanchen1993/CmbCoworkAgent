@@ -14,6 +14,16 @@ function readMetadataObject(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+/** An unlinked local desktop conversation, independent of the selected agent mode. */
+export function hasOrdinaryLocalConversationShape(metadata: Record<string, unknown>): boolean {
+  if (metadata.threadType || metadata.heartbeat || metadata.heartbeatSession) return false
+  return ![
+    "botId", "botHostId", "botWorkId", "botGroupId", "botMockBindingId", "botLocalConversation",
+    "harnessFeature", "harnessProjectSession", "imDeliveryContext", "remoteImContext", "targetKind",
+    "remoteState", "remoteReadOnly", "remoteThread", "isHeartbeat", "scheduledTaskId", "partnerInputOnly"
+  ].some(key => metadata[key] != null)
+}
+
 export function isHarnessFeatureThread(thread: ThreadClassification | null | undefined): boolean {
   const feature = readMetadataObject(thread?.metadata?.harnessFeature)
   return typeof feature?.projectId === "string" && typeof feature?.slug === "string"

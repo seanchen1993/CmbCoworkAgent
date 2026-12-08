@@ -90,6 +90,15 @@ export const MAX_ATTACHMENT_FILE_BYTES = 5 * 1024 * 1024
 export const MAX_ATTACHMENT_TOTAL_CHARS = 24_000
 export const MAX_ATTACHMENT_PICKER_FILES = 3
 export const MAX_ATTACHMENT_FILE_NAME_LENGTH = 512
+export const MAX_REQUIREMENT_BACKGROUND_FILE_BYTES = 10 * 1024 * 1024
+export const MAX_REQUIREMENT_BACKGROUND_FILES = 10
+export const MAX_REQUIREMENT_BACKGROUND_URLS = 10
+export const REQUIREMENT_BACKGROUND_FILE_ACCEPT =
+  ".docx,.md,.txt,.html,.htm,.avif,.bmp,.gif,.heic,.heif,.jpg,.jpeg,.png,.svg,.webp"
+
+export function isSupportedRequirementBackgroundFileName(fileName: string): boolean {
+  return /\.(?:docx|md|txt|html?|avif|bmp|gif|heic|heif|jpe?g|png|svg|webp)$/i.test(fileName.trim())
+}
 
 export interface SelectedAttachmentFileGrant {
   filePath: string
@@ -116,6 +125,21 @@ export interface AttachmentBytesParseRequest {
   fileName: string
   bytes: ArrayBuffer
   maxLength?: number
+}
+
+export interface SelectedImageGrantParseRequest {
+  grant: string
+  filePath: string
+}
+
+export interface ParsedInlineImage {
+  filename: string
+  base64: string
+  mimeType: "image/webp"
+  previewUrl: string
+  width: number
+  height: number
+  size: number
 }
 
 /** Text extraction plus the retained original file's identity. */

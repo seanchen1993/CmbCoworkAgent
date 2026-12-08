@@ -1,3 +1,4 @@
+import { getModelFetchError } from "../models/model-fetch-error"
 import { isModelAvailable } from "../../shared/model-catalog"
 import { getModelConfigByRef, getModelConfigs, toModelRef } from "../models/registry"
 
@@ -52,6 +53,7 @@ const STATUS_CODE_INFO: Record<number, StatusInfo> = {
   },
   433: { category: "rate_limit", label: "输出 Token 数限流", hint: "请稍后重试" },
   434: { category: "invalid_request", label: "码豆余额不足", hint: "请充值后重试" },
+  435: { category: "invalid_request", label: "码豆使用达到限额", hint: "请更换模型或等待额度恢复" },
   480: { category: "invalid_request", label: "请求参数异常", hint: "请检查请求参数" },
   481: { category: "invalid_request", label: "目标模型不存在", hint: "请检查模型名称是否正确" },
   482: { category: "invalid_request", label: "模型不支持该用途", hint: "请更换模型或调整用途" },
@@ -84,7 +86,7 @@ const NETWORK_CODES = new Set([
   "EPIPE",
   "EAI_AGAIN"
 ])
-const NETWORK_MESSAGE_TOKENS = ["fetch failed", "socket hang up", "network error", "timeout"]
+const NETWORK_MESSAGE_TOKENS = ["fetch failed", "socket hang up", "network error", "timeout", "request timed out"]
 
 const STREAM_DISCONNECT_CODES = new Set([
   "ECONNRESET",
@@ -211,11 +213,16 @@ export function isEmptyModelResponseError(error: unknown): boolean {
   )
 }
 
+export const MODEL_FETCH_RETRIES_EXHAUSTED = "MODEL_FETCH_RETRIES_EXHAUSTED"
+
 /**
  * Stream failures that can be recovered by re-running the current model from
  * the LangGraph checkpoint, without replaying the user's whole turn.
  */
 export function isResumableStreamFailure(error: unknown): boolean {
+  // A rejected HTTP request has already used the fetch policy. Only failures
+  // after a successful response can be replayed from the stream checkpoint.
+  if ((getStatusCode(error) ?? 0) >= 400 || findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)) return false
   return isStreamDisconnectLikeError(error) || isEmptyModelResponseError(error)
 }
 
@@ -241,6 +248,7 @@ export function classifyApiError(error: unknown): ApiErrorCode {
   if (status === 429) return "rate_limit"
   if (typeof status === "number" && status >= 500 && status < 600) return "server_error"
 
+  if (findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)) return "network_error"
   const code = (error as { code?: unknown }).code
   if (typeof code === "string" && NETWORK_CODES.has(code)) return "network_error"
   if (isStreamDisconnectLikeError(error)) return "network_error"
@@ -268,8 +276,14 @@ const RETRYABLE_NETWORK_CODES = new Set([
   "EAI_AGAIN"
 ])
 
+// NOTE: no "terminated"/"disconnected" here on purpose. Stream-disconnect text is
+// matched earlier by isStreamDisconnectLikeError, which walks the cause chain and
+// lets cancellation win — a provider wrapping an AbortError in
+// TypeError("terminated") must stay non-retryable. A blunt substring match here
+// would re-mark those as retryable after that check already rejected them.
 const RETRYABLE_MESSAGE_PATTERNS = [
   "timeout",
+  "request timed out",
   "fetch failed",
   "rate limit",
   "network error",
@@ -307,21 +321,15 @@ export function isRetryableApiError(error: unknown): boolean {
   // AbortError — user cancelled, not retryable
   if (isAbortLikeError(error)) return false
 
-  if (isStreamDisconnectLikeError(error)) return true
-
-  // Empty model response — the upstream produced nothing; another attempt or
-  // another model is exactly what can fix it.
-  if (isEmptyModelResponseError(error)) return true
-
-  // Check HTTP status code (may be on error.status, error.response?.status, etc.)
+  // An explicit gateway rejection takes precedence over disconnect-like text in its body.
   const status = getStatusCode(error)
   if (status !== null) {
-    // 400 bad request / 401/403 auth — affects all models equally, not retryable
     if (NON_RETRYABLE_STATUS_CODES.has(status)) return false
-    // All other 4xx/5xx are potentially provider-specific, worth retrying
     if (status >= 400) return true
   }
 
+  if (isStreamDisconnectLikeError(error) || isEmptyModelResponseError(error)) return true
+  if (findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)) return true
   // Check network error codes
   const code = (error as { code?: string }).code
   if (code && RETRYABLE_NETWORK_CODES.has(code)) return true
@@ -376,6 +384,24 @@ function getStatusCode(error: unknown): number | null {
     current = detail.cause
   }
   return null
+}
+
+/** The Maodou quota responses are terminal for that account on this model. */
+export function getMaodouQuotaStatus(
+  error: unknown,
+  fetchDetail: { status: number; rawBody?: string } | undefined = getModelFetchError(error)
+): MaodouQuotaStatus | undefined {
+  const status = getStatusCode(error)
+  if ((status !== 434 && status !== 435) || isAbortLikeError(error)) return
+  const code = `XCDZB${status}`
+  if (findErrorWithCode(error, code)) return status
+  if (fetchDetail?.status !== status || !fetchDetail.rawBody) return
+  try {
+    const body = JSON.parse(fetchDetail.rawBody)
+    return body?.returnCode === code || body?.error?.code === code ? status : undefined
+  } catch {
+    return undefined
+  }
 }
 
 // ─── Structured error detail (for user-facing diagnostics) ───────────────────
@@ -518,7 +544,7 @@ function cleanProviderMessage(error: unknown): string | undefined {
  */
 export function extractErrorDetail(
   error: unknown,
-  fetchDetail?: { status?: number; requestId?: string; rawBody?: string }
+  fetchDetail: { status?: number; requestId?: string; rawBody?: string } | undefined = getModelFetchError(error)
 ): ApiErrorDetail {
   const deployUnitContextLimitError = findErrorWithCode(
     error,
@@ -619,10 +645,13 @@ export function extractErrorDetail(
 
 // ─── Failover attempt tracking ───────────────────────────────────────────────
 
+export type MaodouQuotaStatus = 434 | 435
+
 export interface FailoverAttempt {
   modelId: string
   error: string
   timestamp: number
+  maodouQuotaStatus?: MaodouQuotaStatus
 }
 
 // ─── Ordered failover chain builder ──────────────────────────────────────────

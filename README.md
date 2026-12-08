@@ -162,6 +162,10 @@ npm run dist
 
 Windows 打包会下载并校验固定版本的 MinGit，供系统 Git 较旧时执行任务提交。安装包包含完整的 MinGit 及其许可证。使用旧版 Git 进行本地开发或 E2E 测试前，运行 `npm run prepare:task-commit-git` 准备同一份运行时。[Git for Windows 官方发行包](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.1)
 
+Apple Silicon Mac（ARM64，macOS 13+）本地可使用 `npm run dist:mac` 生成 DMG 和应用 ZIP；CI、签名、公证及包内校验说明见 [macOS 打包说明](docs/macos-packaging.md)。
+
+macOS ARM64 也可通过 **Build Electron App** 构建面向在线更新的完整应用 ZIP 与元数据清单，并复用应用内“检查更新”完成下载、重启和整包替换；发布配置与验收步骤见 [macOS 在线更新发布](docs/macos-online-update.md)。
+
 ## 常用脚本
 
 | 命令 | 说明 |
@@ -169,6 +173,8 @@ Windows 打包会下载并校验固定版本的 MinGit，供系统 Git 较旧时
 | `npm run dev` | 启动开发环境（electron-vite） |
 | `npm run build` | 构建 main/preload/renderer |
 | `npm run dist` | 构建并使用 electron-builder 打包 |
+| `npm run dist:mac` | 构建 ARM64 macOS DMG 和应用 ZIP（ad-hoc 签名） |
+| `npm run test:mac-package -- /path/to/App.app` | 验证 macOS 包并启动窗口、终端 IPC |
 | `npm run lint` | ESLint 检查 |
 | `npm run typecheck` | TS 类型检查（node + web） |
 | `npm run format` | Prettier 格式化 |

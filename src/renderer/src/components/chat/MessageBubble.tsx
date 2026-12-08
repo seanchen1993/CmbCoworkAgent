@@ -17,6 +17,7 @@ import { useReasoningExpansion } from "./reasoning-expansion-context"
 import { getCollapsedToolCallSummary } from "../../../../shared/tool-call-summary"
 import { formatBtwMessageForCopy } from "@/lib/btw-references"
 import { getSystemNoticePresentation, parseGoalNoticeText, systemNoticeBlockText } from "../../../../shared/goal-notice-presentation"
+import { isMaodouSwitchNotice, summarizeMaodouSwitchNotice } from "../../../../shared/model-switch-notice"
 import { stripThinkBlocksForDisplay } from "../../../../shared/think-block-display"
 import {
   beginOpenResourcePreviewIntent,
@@ -71,6 +72,7 @@ import { MessageFeedbackDialog, type DislikeFeedbackPayload } from "./MessageFee
 import { BuiltinBrowserChip } from "@/features/builtin-browser/BuiltinBrowserChip"
 import { SkillChip } from "@/features/slash-commands/skill-chip"
 import { parseSkillUseBlock } from "@/features/slash-commands/skill-marker"
+import { getSkillDisplayLabel } from "@/features/slash-commands/skill-display-label"
 import {
   parseUserVisibleBuiltinBrowserContent,
   stripBuiltinBrowserPrompt
@@ -624,6 +626,18 @@ function MessageBubbleImpl({
       ? message.content.map(systemNoticeBlockText).filter(Boolean).join("\n")
       : message.content
     if (!text) return null
+    if (isMaodouSwitchNotice(message)) {
+      return (
+        <div className="my-2 flex justify-center px-2 text-xs leading-5 text-muted-foreground">
+          <span className="inline-flex min-w-0 items-center gap-1.5" title={text}>
+            <Info className="size-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
+            <span data-chat-search-text className="truncate">
+              {summarizeMaodouSwitchNotice(text)}
+            </span>
+          </span>
+        </div>
+      )
+    }
     const notice = getSystemNoticePresentation(text)
     if (!notice.text) return null
     const Icon = notice.tone === "success" ? Check : notice.goal ? Flag : Info
@@ -715,15 +729,17 @@ function MessageBubbleImpl({
 
     if (typeof displayMessageContent === "string") {
       const displayContent = displayMessageContent
+      const contextualSkillName =
+        message.contextLabel === "requirement-workbench" ? "requirement-workbench" : null
       // Empty content (after potentially stripping the trailing skill-use block below)
-      if (!displayContent.trim() && !historicalSkillName) {
+      if (!displayContent.trim() && !historicalSkillName && !contextualSkillName) {
         return null
       }
 
       // Use streaming markdown for assistant messages, plain text for user messages
       if (userText) {
         const { body, quotes, browserSelected } = userText
-        const skillName = historicalSkillName ?? userText.skillName
+        const skillName = historicalSkillName ?? contextualSkillName ?? userText.skillName
         return (
           <div
             data-user-message-text
@@ -747,7 +763,7 @@ function MessageBubbleImpl({
               </div>
             )}
             {skillName && (
-              <SkillChip label={skillName} compact className="mr-2" />
+              <SkillChip label={getSkillDisplayLabel(skillName)} compact className="mr-2" />
             )}
             {browserSelected && <BuiltinBrowserChip compact className="mr-2" />}
             <span
@@ -790,7 +806,11 @@ function MessageBubbleImpl({
                 className="whitespace-pre-wrap break-words text-[15px] leading-7 text-foreground/95 [overflow-wrap:anywhere]"
               >
                 {skillContent.skillName && (
-                  <SkillChip label={skillContent.skillName} compact className="mr-2" />
+                  <SkillChip
+                    label={getSkillDisplayLabel(skillContent.skillName)}
+                    compact
+                    className="mr-2"
+                  />
                 )}
                 {browserContent.browserSelected && <BuiltinBrowserChip compact className="mr-2" />}
                 <span

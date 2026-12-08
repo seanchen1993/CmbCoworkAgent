@@ -1,6 +1,16 @@
 import { execFile } from "node:child_process"
+import { createRequire } from "node:module"
 import path from "node:path"
-import { spawn, type IPty } from "node-pty"
+import type { IPty } from "node-pty"
+
+const appRoot = path.join(__dirname, "..", "..")
+// The bundled entry runs outside ASAR, while node-pty resolves its helper inside ASAR.
+const requirePty = createRequire(
+  process.platform === "darwin" && path.basename(appRoot) === "app.asar.unpacked"
+    ? path.join(appRoot, "..", "app.asar", "package.json")
+    : __filename
+)
+const { spawn } = requirePty("node-pty") as typeof import("node-pty")
 
 // One host per private terminal. Exiting also releases ConPTY's native worker
 // and pipes after a normal Git exit; no terminal replay or shared PTY registry.

@@ -5,7 +5,6 @@ import {
   IDLE_MODEL_OUTSIDE_HOURS_MESSAGE,
   isIdleModelOutsideServiceHours
 } from "../../shared/idle-model-service-window"
-import { modelInputModalities, type RemoteModelCatalog, type RemoteModelCatalogItem } from "../../shared/model-catalog"
 import {
   MAODOU_PRO_MODEL_ID,
   MAODOU_PRO_MODEL_NAME,
@@ -19,7 +18,9 @@ import {
   isModelAvailable,
   isModelSelectable,
   isValidSapId,
-  type BuiltinModelLockedField
+  modelInputModalities,
+  type BuiltinModelLockedField,
+  type RemoteModelCatalogItem
 } from "../../shared/model-catalog"
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -36,7 +37,6 @@ import {
   MIN_MAX_OUTPUT_TOKENS,
   MIN_MAX_TOKENS,
   MIN_TOP_K,
-  getBuiltinModelApiKey,
   getBuiltinModelOverrides,
   getCustomModelConfigs,
   getStoredDefaultModelId,
@@ -49,10 +49,7 @@ import {
   type StoredBuiltinModelOverride,
   type CustomModelConfig
 } from "../storage"
-import { fetchLatestJson } from "../updater/checker"
-import { resolveUpdateSource } from "../updater/channel-config"
 import { calculateSummarizationTriggerTokens } from "../../shared/model-token-budget"
-import { getHiddenEndpoint } from "../security/hidden-endpoints"
 
 export type ModelSource = "builtin" | "custom"
 export type BuiltinModelOrigin = "remote" | "fallback" | "local"
@@ -75,7 +72,6 @@ interface BuiltinModelDefinition extends CustomModelConfig {
   origin: BuiltinModelOrigin
 }
 
-const BUNDLED_CREDENTIAL_MODEL = "minimax-m2p5-229b-w8a8"
 const MAODOU_GATEWAY_MODELS = [
   {
     id: MAODOU_PRO_MODEL_ID,
@@ -91,21 +87,6 @@ const MAODOU_GATEWAY_MODELS = [
   }
 ] as const
 
-const FALLBACK_CATALOG: RemoteModelCatalogItem[] = [
-  {
-    id: "minimax-m2p5-229b-w8a8",
-    name: "MiniMax M2.5",
-    baseUrl: getHiddenEndpoint("modelMinimax"),
-    model: "minimax-m2p5-229b-w8a8",
-    tier: "premium"
-  }
-]
-
-const MODEL_CATALOG_REFRESH_MS = 30 * 60 * 1000
-let remoteDefinitions: BuiltinModelDefinition[] | null = null
-let catalogLoaded = false
-let catalogRequest: Promise<void> | null = null
-let refreshTimer: ReturnType<typeof setInterval> | null = null
 let serviceWindowTimer: ReturnType<typeof setTimeout> | null = null
 let lastServiceWindowOpen: boolean | undefined
 
@@ -281,32 +262,7 @@ function normalizeDefinition(
   return definition
 }
 
-function normalizeCatalog(catalog: unknown): BuiltinModelDefinition[] | null {
-  if (!catalog || typeof catalog !== "object") return null
-  const raw = catalog as Partial<RemoteModelCatalog>
-  if (raw.schemaVersion !== 1 || !Array.isArray(raw.models) || raw.models.length === 0) {
-    return null
-  }
-  for (const item of raw.models) {
-    if (item?.enabled !== undefined && typeof item.enabled !== "boolean") {
-      throw new Error("模型 enabled 参数必须是 true 或 false")
-    }
-  }
-  const enabled = raw.models.filter((item) => item?.enabled !== false)
-  if (enabled.length === 0) return null
-  const definitions = enabled.map((item) => normalizeDefinition(item, "remote"))
-  const ids = new Set<string>()
-  for (const item of definitions) {
-    if (ids.has(item.id)) throw new Error(`内置模型 ID 重复: ${item.id}`)
-    ids.add(item.id)
-  }
-  return definitions
-}
-
 function getBaseDefinitions(): BuiltinModelDefinition[] {
-  const definitions = remoteDefinitions?.length
-    ? remoteDefinitions
-    : FALLBACK_CATALOG.map((item) => normalizeDefinition(item, "fallback"))
   const environment = getStoredIdleModelUseUat()
     ? {
         idleModelEnvironment: "uat" as const,
@@ -319,8 +275,8 @@ function getBaseDefinitions(): BuiltinModelDefinition[] {
         apiKey: import.meta.env.MAIN_VITE_IDLE_MODEL_PROD_API_KEY
       }
   const baseUrl = (environment.baseUrl ?? "").trim()
-  if (!baseUrl) return definitions
-  const gatewayModels: BuiltinModelDefinition[] = MAODOU_GATEWAY_MODELS.map((preset) => ({
+  if (!baseUrl) return []
+  return MAODOU_GATEWAY_MODELS.map((preset) => ({
     ...normalizeDefinition(
       {
         ...preset,
@@ -340,8 +296,6 @@ function getBaseDefinitions(): BuiltinModelDefinition[] {
         ? IDLE_MODEL_UAT_NOTICE
         : preset.model === "ultra" ? IDLE_MODEL_NOTICE : undefined
   }))
-  const gatewayIds = new Set<string>(gatewayModels.map((item) => item.id))
-  return [...gatewayModels, ...definitions.filter((item) => !gatewayIds.has(item.id))]
 }
 
 function getLockedContextWindow(config: CustomModelConfig): number | undefined {
@@ -411,7 +365,6 @@ function normalizeOverride(
 export function getBuiltinModelConfigs(): ResolvedModelConfig[] {
   const overrides = getBuiltinModelOverrides()
   return getBaseDefinitions().map((base) => {
-    const isIdle = base.transport === "idle-gateway"
     let override: BuiltinModelOverride = {}
     try {
       const stored = overrides[base.id]
@@ -427,11 +380,7 @@ export function getBuiltinModelConfigs(): ResolvedModelConfig[] {
     return {
       ...base,
       ...override,
-      apiKey: isIdle
-        ? base.apiKey
-        : base.apiKey?.trim() ||
-          getBuiltinModelApiKey({ allowBundledFallback: base.model === BUNDLED_CREDENTIAL_MODEL }),
-      ...(isIdle && !isValidSapId(getUserInfo()?.sapId)
+      ...(!isValidSapId(getUserInfo()?.sapId)
         ? { unavailableReason: IDLE_MODEL_SAP_REQUIRED_MESSAGE }
         : isIdleModelOutsideServiceHours(base)
           ? { unavailableReason: IDLE_MODEL_OUTSIDE_HOURS_MESSAGE }
@@ -630,64 +579,13 @@ export function resetBuiltinModelOverride(id: string): void {
   persistBuiltinModelOverride(base, {})
 }
 
-function catalogSignature(): string {
-  return JSON.stringify(
-    getBaseDefinitions().map((item) => ({ ...item, apiKey: item.apiKey ? "<configured>" : "" }))
-  )
-}
-
-export async function refreshBuiltinModelCatalog(force = false): Promise<void> {
-  if (!force && catalogLoaded) return
-  if (catalogRequest) return catalogRequest
-  const request = (async () => {
-    const previous = catalogSignature()
-    const defaultBaseUrl = (import.meta.env.VITE_UPDATE_SERVER_URL as string | undefined) || ""
-    const source = resolveUpdateSource(defaultBaseUrl)
-    if (!source.baseUrl) {
-      catalogLoaded = true
-      remoteDefinitions = null
-      if (previous !== catalogSignature()) notifyModelChanges()
-      return
-    }
-    try {
-      const manifest = await fetchLatestJson(source.baseUrl, source.manifestFile)
-      remoteDefinitions = normalizeCatalog(manifest.modelCatalog)
-      catalogLoaded = true
-      const next = catalogSignature()
-      if (previous !== next) {
-        notifyModelChanges()
-      }
-      console.log(
-        `[Models] Catalog loaded: source=${remoteDefinitions ? "remote" : "fallback"} models=${getBaseDefinitions().length}`
-      )
-    } catch (error) {
-      catalogLoaded = true
-      console.warn(
-        "[Models] Failed to refresh remote model catalog; keeping current catalog:",
-        error
-      )
-    }
-  })()
-  catalogRequest = request
-  try {
-    await request
-  } finally {
-    if (catalogRequest === request) catalogRequest = null
-  }
-}
-
-export function startBuiltinModelCatalogRefresh(): Promise<void> {
-  const initialRefresh = refreshBuiltinModelCatalog()
-  if (refreshTimer) return initialRefresh
-  refreshTimer = setInterval(() => void refreshBuiltinModelCatalog(true), MODEL_CATALOG_REFRESH_MS)
+export function startBuiltinModelAvailabilityRefresh(): void {
+  if (serviceWindowTimer) return
   refreshServiceWindow()
   powerMonitor.on("resume", refreshServiceWindow)
-  return initialRefresh
 }
 
-export function stopBuiltinModelCatalogRefresh(): void {
-  if (refreshTimer) clearInterval(refreshTimer)
-  refreshTimer = null
+export function stopBuiltinModelAvailabilityRefresh(): void {
   if (serviceWindowTimer) clearTimeout(serviceWindowTimer)
   serviceWindowTimer = null
   if (lastServiceWindowOpen !== undefined) powerMonitor.removeListener("resume", refreshServiceWindow)

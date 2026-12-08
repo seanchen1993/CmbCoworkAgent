@@ -1,5 +1,5 @@
 import { getModelClientOptions } from "../models/connection"
-import { isModelAvailable } from "../../shared/model-catalog"
+import { isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 import { assertIdleModelServiceHours } from "../../shared/idle-model-service-window"
 import { createHash } from "crypto"
 import { SelectedModelUnavailableError } from "../models/selection-error"
@@ -103,7 +103,11 @@ export function resolveImageRoutingContinuity(threadId: string, continuation: Ro
   return undefined
 }
 
-function writeThreadRoutingState(threadId: string, patch: Partial<ThreadRoutingState>): void {
+function writeThreadRoutingState(
+  threadId: string,
+  patch: Partial<ThreadRoutingState>,
+  maodouQuotaFallbackModelId?: string
+): void {
   const row = getThreadCore(threadId)
   if (!row) return
   let meta: Record<string, unknown> = {}
@@ -114,6 +118,9 @@ function writeThreadRoutingState(threadId: string, patch: Partial<ThreadRoutingS
   }
   const prev = (meta.routingState as ThreadRoutingState | undefined) ?? {}
   meta.routingState = { ...prev, ...patch }
+  if (maodouQuotaFallbackModelId && meta.preferMaodou === true && meta.model === MAODOU_PRO_MODEL_REF) {
+    meta.model = maodouQuotaFallbackModelId
+  }
   updateThread(threadId, { metadata: JSON.stringify(meta) })
 }
 
@@ -139,7 +146,8 @@ export function setFailoverSticky(threadId: string | undefined, modelId: string)
 export function rememberRoutingDecision(
   threadId: string | undefined,
   result: RoutingResult,
-  failoverStickyModelId?: string
+  failoverStickyModelId?: string,
+  maodouQuotaFallback = false
 ): void {
   if (!threadId) return
   try {
@@ -155,7 +163,7 @@ export function rememberRoutingDecision(
         `[ROUTING] Failover sticky set for thread ${threadId}: ${failoverStickyModelId} (${FAILOVER_STICKY_TTL_MS / 60_000}min)`
       )
     }
-    writeThreadRoutingState(threadId, patch)
+    writeThreadRoutingState(threadId, patch, maodouQuotaFallback ? result.resolvedModelId : undefined)
   } catch (err) {
     console.warn(`[ROUTING] Failed to persist routing decision for thread ${threadId}:`, err)
   }

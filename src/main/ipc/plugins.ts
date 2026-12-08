@@ -633,16 +633,45 @@ export async function inspectPluginZip(buffer: ArrayBuffer): Promise<PluginDetai
     hooks: [],
     manifest: null
   }
-  if (!buffer) return empty
+  if (!buffer) return { ...empty, inspectionError: "没有收到 ZIP 文件内容，请重新选择文件。" }
   let tempDir: string | null = null
   try {
     const extracted = await extractZipToTemp(buffer, os.tmpdir(), "cmb-plugin-inspect-")
     if (!extracted.success) {
       console.warn("[Plugins] inspectZip extract failed:", extracted.error)
-      return empty
+      return { ...empty, inspectionError: `${extracted.error}。请调整 ZIP 后重新上传。` }
     }
     tempDir = extracted.tempDir
     const parsed = await parsePluginDir(extracted.pluginRoot)
+    const warnings: string[] = []
+    if (!parsed.manifest) {
+      const manifestPaths = [".codex-plugin/plugin.json", ".claude-plugin/plugin.json", "plugin.json"]
+      const foundPath = manifestPaths.find((relPath) => existsSync(path.join(extracted.pluginRoot, relPath)))
+      if (foundPath) {
+        warnings.push(`已找到 ${foundPath}，但内容无法识别。请检查 JSON 语法，并确认顶层 name 是非空字符串，例如 {"name":"my-plugin","version":"1.0.0"}。`)
+      } else {
+        warnings.push("插件目录中没有找到 plugin.json。请在 ZIP 根目录的 .codex-plugin/、.claude-plugin/ 或根目录放置 plugin.json；若 ZIP 含外层目录，请让插件文件都位于同一个外层目录下。")
+      }
+    } else if (!parsed.manifest.version?.trim()) {
+      warnings.push("已识别 plugin.json，但 version 缺失或不是非空字符串。请添加例如 \"version\": \"1.0.0\"。")
+    }
+    if (parsed.skillNames.length === 0) {
+      const declared = parsed.manifest?.skills
+      const declaredPaths = typeof declared === "string" ? [declared] : Array.isArray(declared) ? declared : []
+      const missingPaths = declaredPaths.filter((relPath) => {
+        const normalized = normalizePluginRelativePath(relPath)
+        return !normalized || !existsSync(path.join(extracted.pluginRoot, normalized))
+      })
+      const hasSkillFile = existsSync(path.join(extracted.pluginRoot, "SKILL.md"))
+      const hasSkillsDir = existsSync(path.join(extracted.pluginRoot, "skills"))
+      if (missingPaths.length) {
+        warnings.push(`plugin.json 的 skills 路径在 ZIP 中不存在或无效：${missingPaths.join("、")}。请改为相对于插件目录的真实路径，并确保对应目录包含 SKILL.md。`)
+      } else if (!hasSkillFile && !hasSkillsDir && !declaredPaths.length) {
+        warnings.push("插件目录中没有 SKILL.md 或 skills/ 目录，plugin.json 也未声明 skills 路径。请添加 skills/<技能名>/SKILL.md，或通过 plugin.json 的 skills 指向实际技能目录。")
+      } else {
+        warnings.push("已找到技能目录，但没有识别出可读取的 SKILL.md。请检查每个技能目录内的文件名是否准确为 SKILL.md、文件是否可读取；若使用自定义目录，请核对 plugin.json 的 skills 路径。")
+      }
+    }
     return {
       skills: parsed.skillNames,
       mcpServers: Object.keys(parsed.mcpConfigs),
@@ -651,11 +680,12 @@ export async function inspectPluginZip(buffer: ArrayBuffer): Promise<PluginDetai
       // Uninstalled plugins have no per-hook enable metadata; only the count
       // is meaningful here. The detail panel reads hookCount for the summary.
       hooks: [],
-      manifest: parsed.manifest
+      manifest: parsed.manifest,
+      inspectionWarnings: warnings
     }
   } catch (e) {
     console.warn("[Plugins] inspectZip failed:", e)
-    return empty
+    return { ...empty, inspectionError: `ZIP 解压或读取时出错：${e instanceof Error ? e.message : String(e)}。请确认文件可正常解压，且内部路径和文件内容有效。` }
   } finally {
     if (tempDir && existsSync(tempDir)) {
       rmSync(tempDir, { recursive: true, force: true })

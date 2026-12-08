@@ -543,8 +543,8 @@ function testClearOnEveryRunExit(): void {
   const diagnosticCleanupBody = agentIpc.slice(diagnosticCleanupStart, diagnosticCleanupStart + 240)
   assertIncludes(
     diagnosticCleanupBody,
-    "lastFetchErrorByChannel.delete(channel)",
-    "stream diagnostic cleanup releases fetch errors"
+    "retryCandidateByChannel.delete(channel)",
+    "stream diagnostic cleanup releases the retry event owner"
   )
   assertIncludes(
     diagnosticCleanupBody,
@@ -1268,8 +1268,13 @@ function testStreamTranscriptBuffersArePhysicalRunScoped(): void {
   )
   assertIncludes(
     agentIpc,
-    "if (!isActive()) return",
-    "model retry callbacks cannot update a replacement renderer run"
+    "isActive() && retryCandidateByChannel.get(channel) === candidate",
+    "model retry callbacks must own both the active run and the current model candidate"
+  )
+  assertIncludes(
+    agentIpc,
+    "if (!isCurrentCandidate()) return",
+    "stale model retries cannot update the replacement run or model in the renderer"
   )
   assertIncludes(
     agentIpc,
@@ -1343,10 +1348,15 @@ function testStreamTranscriptBuffersArePhysicalRunScoped(): void {
     assertSourceOrder(
       notifyBody,
       "if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return",
-      "safeSendToWindow(window, channel",
+      "publishTurnModelFailover(",
       `${notifyMarker} cannot overwrite replacement routing state`
     )
   }
+  assertIncludes(
+    agentIpc,
+    "invokeRoutingResult = publishTurnModelFailover(",
+    "end-of-turn routing feedback must use the tier of the model that took over"
+  )
 
   const disconnectRetryStart = agentIpc.indexOf("export async function retryStreamAfterDisconnect")
   const disconnectRetryBody = agentIpc.slice(disconnectRetryStart, disconnectRetryStart + 1800)
@@ -2048,9 +2058,9 @@ function testRetryReusesStableMessageId(): void {
   // appendMessage upserts by id (verified in thread-context.spec-adjacent code),
   // so reusing queued.id makes a retry replace the same bubble instead of
   // duplicating it.
-  assertIncludes(
+  assertMatches(
     chat,
-    "appendVisibleUserMessageWithTime(displayContent, { id: queued.id })",
+    /appendVisibleUserMessageWithTime\(\s*displayContent,\s*\{\s*id:\s*queued\.id\b/,
     "queued-send reuses queued.id for the optimistic bubble across retries"
   )
 }

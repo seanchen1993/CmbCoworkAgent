@@ -1,6 +1,7 @@
 import type { TraceConversation } from "./trace/types"
 import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
-import { toModelRef } from "../models/registry"
+import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
+import { isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { isDesktopChatImageScope } from "./chat-image-middleware"
 import { resolve } from "node:path"
@@ -43,7 +44,7 @@ import {
   applyPromptRewritePreservingGoalMarker,
   buildInternalGoalPromptFromHookResult
 } from "./goals/internal-prompt"
-import { buildOrderedChain } from "./failover"
+import { buildOrderedChain, getMaodouQuotaStatus, isRetryableApiError, type FailoverAttempt } from "./failover"
 import { getManagedRunModelOverride } from "../harness-board/managed-run-model"
 import { activateSkillLifecycle, formatSkillHookContext } from "./skill-lifecycle/activation"
 import { parseSkillUseBlock, type ParsedSkillUseBlock } from "./skill-lifecycle/marker"
@@ -54,7 +55,7 @@ import { resolveImageRoutingContinuity, resolveModel, type RoutingContext, type 
 import { getAgentModeFromMetadata, type AgentMode } from "./coordinator-mode"
 import { TraceCollector, type TraceCollectorOptions } from "./trace/collector"
 import { intersectSkillNames } from "../../shared/skill-selection"
-import { createAgentRuntime, type CreateAgentRuntimeOptions, type DeepAgent } from "./runtime"
+import { createAgentRuntime, type CreateAgentRuntimeOptions, type DeepAgent, type FetchErrorInfo } from "./runtime"
 import { assertLocalThreadRunLease, type LocalThreadRunOwner } from "./thread-run-lease"
 import { resolveHarnessExecutionStage } from "../services/harness-stage-attribution"
 import { isKnowledgeDepositionBlocked } from "../services/knowledge-base-manager"
@@ -772,6 +773,7 @@ export interface StandardTurnRoutingInput {
   message?: string
   threadId: string
   requestedModelId?: string
+  threadMetadata?: Record<string, unknown>
   managedExecution?: boolean
   continuation?: RoutingContext["continuation"]
   routingMode?: RoutingContext["routingMode"]
@@ -782,6 +784,7 @@ export interface PreparedStandardTurnRouting {
   effectiveModelId?: string
   primaryTier: "premium" | "economy"
   orderedModelIds: string[]
+  maodouQuotaFallbackModelId?: string
 }
 
 export async function resolveStandardTurnRouting(
@@ -820,6 +823,41 @@ export async function resolveStandardTurnRouting(
       orderedModelIds: [managedModelId]
     }
   }
+  const preferredModel = input.threadMetadata?.model
+  if (
+    input.taskSource === "chat" &&
+    !isBtwThreadId(input.threadId) &&
+    input.threadMetadata?.preferMaodou === true &&
+    typeof preferredModel === "string" &&
+    (!input.requestedModelId ||
+      input.requestedModelId === preferredModel ||
+      input.requestedModelId === MAODOU_PRO_MODEL_REF)
+  ) {
+    const preferredConfig = getModelConfigByRef(preferredModel)
+    const savedDefault = getDefaultModelConfig()
+    const fallback = isModelAvailable(savedDefault) && savedDefault.transport !== "idle-gateway"
+      ? savedDefault : null
+    const selectedConfig = isModelAvailable(preferredConfig) ? preferredConfig : fallback
+    if (selectedConfig) {
+      const effectiveModelId = selectedConfig.ref
+      const primaryTier = selectedConfig.tier ?? "premium"
+      const maodouQuotaFallbackModelId = effectiveModelId === MAODOU_PRO_MODEL_REF ? fallback?.ref : undefined
+      const fallbackChain = maodouQuotaFallbackModelId ? [maodouQuotaFallbackModelId] : []
+      return {
+        effectiveModelId,
+        primaryTier,
+        orderedModelIds: [effectiveModelId, ...fallbackChain],
+        maodouQuotaFallbackModelId,
+        result: {
+          resolvedModelId: effectiveModelId,
+          resolvedTier: primaryTier,
+          routeReason: effectiveModelId === MAODOU_PRO_MODEL_REF ? "maodou-first" : "thread-default-model",
+          fallbackChain,
+          layer: "pinned"
+        }
+      }
+    }
+  }
   const result = await resolveModel({
     taskSource: input.taskSource,
     message: input.message,
@@ -845,6 +883,23 @@ export async function resolveStandardTurnRouting(
       primaryTier,
       result?.layer !== "pinned"
     )
+  }
+}
+
+export function getStandardTurnFailoverAttempt(
+  routing: PreparedStandardTurnRouting,
+  failedModelId: string | undefined,
+  error: unknown,
+  fetchDetail?: FetchErrorInfo
+): FailoverAttempt | undefined {
+  const quotaSwitch = routing.maodouQuotaFallbackModelId && failedModelId === MAODOU_PRO_MODEL_REF
+  const maodouQuotaStatus = quotaSwitch ? getMaodouQuotaStatus(error, fetchDetail) : undefined
+  if (quotaSwitch ? !maodouQuotaStatus : !isRetryableApiError(error)) return
+  return {
+    modelId: failedModelId ?? "unknown",
+    error: String(error),
+    timestamp: Date.now(),
+    ...(maodouQuotaStatus && { maodouQuotaStatus })
   }
 }
 

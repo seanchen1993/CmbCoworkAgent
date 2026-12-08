@@ -111,7 +111,7 @@ export interface WorkflowSubagentDeps {
   }) => Promise<WorkflowSubagentRuntime>
   /** Tears down per-thread resources (checkpointer, sandbox ACLs). */
   cleanupThread: (threadId: string) => Promise<void>
-  isRetryableApiError: (error: unknown) => boolean
+  isResumableStreamFailure: (error: unknown) => boolean
   parentThreadId: string
   defaultModelId?: string
   traceContext?: TraceContext
@@ -156,12 +156,6 @@ interface StructuredOutputLogContext {
   label: string
   attempt: number
   threadId: string
-}
-
-/** A structured-output failure surfaced by runOnce (no schema-valid result after
- * the in-session tool-retries + nudge). Both messages mention `structured_output`. */
-function isStructuredOutputFailure(error: unknown): boolean {
-  return error instanceof Error && error.message.includes("structured_output")
 }
 
 /** A structured-output failure explicitly tagged "retry on a fresh session" (e.g. the
@@ -229,7 +223,7 @@ async function runWorkflowSubagentAttempts(
     } catch (error) {
       if (request.signal.aborted || isWorkflowAbortError(error)) throw new WorkflowAbortError()
       lastError = error
-      const retryable = deps.isRetryableApiError(error)
+      const retryable = deps.isResumableStreamFailure(error)
       // A structured-output failure (the model never produced a schema-valid
       // result even after the in-session tool-retries + nudge) is worth a retry on
       // a FRESH session: a clean transcript often succeeds where a poisoned one
@@ -237,11 +231,11 @@ async function runWorkflowSubagentAttempts(
       // one extra attempt — so a genuinely impossible schema can't loop.
       const schemaRetry =
         request.schema !== undefined &&
-        (isStructuredOutputRetryableError(error) || isStructuredOutputFailure(error))
+        (isStructuredOutputRetryableError(error) || isWorkflowStructuredOutputFatalError(error))
       if ((!retryable && !schemaRetry) || attempt >= WORKFLOW_SUBAGENT_MAX_RUNS) break
       console.warn(
         `[Workflow] Subagent ${request.label} attempt ${attempt} failed (${
-          retryable ? "retryable API" : "structured-output"
+          retryable ? "stream interrupted" : "structured-output"
         }), retrying on a fresh session:`,
         error instanceof Error ? error.message : error
       )
@@ -594,7 +588,7 @@ async function runOnce(
 
     if (request.schema) {
       if (!isStructuredAccepted(structured, request.schema)) {
-        throw new Error(
+        throw structuredOutputRetryableError(
           structured.called
             ? "subagent called structured_output but every attempt failed schema validation"
             : "subagent completed without calling the structured_output tool"

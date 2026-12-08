@@ -8,6 +8,7 @@ import {
   type ScriptRecordingVariable
 } from "../../../../shared/browser-script-recording"
 import type {
+  BrowserDeviceSize,
   BrowserRecordingSession,
   BrowserScriptExecutionState,
   BrowserScriptLibraryEntry
@@ -36,11 +37,11 @@ import {
 interface BrowserScriptRecordingControlsProps {
   browserCreated: boolean
   currentUrl?: string | null
+  getDeviceViewport?: () => BrowserDeviceSize | undefined
   threadId?: string | null
   workspacePath?: string | null
 }
 
-const RECORDING_POLL_MS = 800
 const EMPTY_SCRIPT_RECORDING: BrowserRecordingSession = {
   source: "script",
   status: "idle",
@@ -86,6 +87,7 @@ function waitForBrowserPanelRender(): Promise<void> {
 export function BrowserScriptRecordingControls({
   browserCreated,
   currentUrl,
+  getDeviceViewport,
   threadId,
   workspacePath
 }: BrowserScriptRecordingControlsProps): React.JSX.Element {
@@ -171,11 +173,12 @@ export function BrowserScriptRecordingControls({
 
       return generateScriptRecording(nextActions, {
         source: "script",
+        deviceViewport: scriptRecording.deviceViewport,
         variableActionIds: namedVariableActionIds,
         variableActionNames: nextVariableActionNames
       })
     },
-    [scriptRecording.actions]
+    [scriptRecording.actions, scriptRecording.deviceViewport]
   )
 
   const refreshScriptRecording = useCallback(async () => {
@@ -260,14 +263,8 @@ export function BrowserScriptRecordingControls({
   }, [])
 
   useEffect(() => {
-    if (scriptRecording.status !== "recording" || !recordingDialogOpen) return
-    const interval = window.setInterval(() => {
-      void refreshScriptRecording()
-    }, RECORDING_POLL_MS)
-    return () => {
-      window.clearInterval(interval)
-    }
-  }, [recordingDialogOpen, scriptRecording.status, refreshScriptRecording])
+    return window.api.browser.onScriptRecordingState(setScriptRecording)
+  }, [])
 
   useEffect(() => {
     const nextSelectionSyncKey = [
@@ -350,12 +347,12 @@ export function BrowserScriptRecordingControls({
     try {
       const nextSession = await window.api.browser.startScriptRecording({
         currentUrl: currentUrl ?? undefined,
+        deviceViewport: getDeviceViewport?.(),
         threadId: threadId ?? undefined
       })
       setScriptRecording(nextSession)
       setIsRecordingEdited(false)
       setHasPendingUnsaved(false)
-      toast.success("操作录制已开始。请直接在内置浏览器里操作页面。")
     } catch (error) {
       console.error(
         `[BrowserScriptRecordingControls] Failed to start script recording: ${formatError(error)}`
@@ -364,7 +361,7 @@ export function BrowserScriptRecordingControls({
     } finally {
       setIsBusy(false)
     }
-  }, [currentUrl, threadId])
+  }, [currentUrl, getDeviceViewport, threadId])
 
   const pauseScriptRecordingSession = useCallback(async () => {
     setIsBusy(true)
@@ -372,7 +369,6 @@ export function BrowserScriptRecordingControls({
       const nextSession = await window.api.browser.pauseScriptRecording()
       setScriptRecording(nextSession)
       setRecordingDialogOpen(true)
-      toast.success("操作录制已暂停")
     } catch (error) {
       console.error(
         `[BrowserScriptRecordingControls] Failed to pause script recording: ${formatError(error)}`
@@ -389,7 +385,6 @@ export function BrowserScriptRecordingControls({
       if (!(await persistActiveDraftIfNeeded())) return
       const nextSession = await window.api.browser.resumeScriptRecording()
       setScriptRecording(nextSession)
-      toast.success("操作录制已继续")
     } catch (error) {
       console.error(
         `[BrowserScriptRecordingControls] Failed to resume script recording: ${formatError(error)}`
@@ -404,15 +399,12 @@ export function BrowserScriptRecordingControls({
     setIsBusy(true)
     try {
       if (!(await persistActiveDraftIfNeeded())) return
-      const nextSession = await window.api.browser.stopScriptRecording()
+      const nextSession = await window.api.browser.stopScriptRecording({
+        deviceViewport: getDeviceViewport?.()
+      })
       setScriptRecording(nextSession)
       setHasPendingUnsaved(true)
       setRecordingDialogOpen(true)
-      if (nextSession.actions.length > 0) {
-        toast.success(`操作录制已停止，已生成 ${nextSession.actions.length} 个步骤。`)
-      } else {
-        toast.warning("操作录制已停止，但还没有采集到可生成自动化脚本的页面操作。")
-      }
     } catch (error) {
       console.error(
         `[BrowserScriptRecordingControls] Failed to stop script recording: ${formatError(error)}`
@@ -421,7 +413,7 @@ export function BrowserScriptRecordingControls({
     } finally {
       setIsBusy(false)
     }
-  }, [persistActiveDraftIfNeeded])
+  }, [getDeviceViewport, persistActiveDraftIfNeeded])
 
   const loadScriptLibraryEntries = useCallback(async (): Promise<BrowserScriptLibraryEntry[]> => {
     setIsScriptLibraryLoading(true)
@@ -947,6 +939,7 @@ export function BrowserScriptRecordingControls({
       try {
         const nextSession = await window.api.browser.startScriptRecording({
           threadId: threadId ?? undefined,
+          deviceViewport: getDeviceViewport?.(),
           seedScript: script,
           libraryFileName: entry.fileName,
           libraryDisplayName: entry.displayName
@@ -956,7 +949,6 @@ export function BrowserScriptRecordingControls({
         setHasPendingUnsaved(false)
         setScriptLibraryOpen(false)
         setRecordingDialogOpen(false)
-        toast.success(`${getRecordingLabel("script")}已从当前操作继续`)
       } catch (error) {
         console.error(
           `[BrowserScriptRecordingControls] Failed to continue library script ${entry.fileName}: ${formatError(error)}`
@@ -969,7 +961,7 @@ export function BrowserScriptRecordingControls({
         setLoadingLibraryAction(null)
       }
     },
-    [scriptSessionIsActive, threadId]
+    [getDeviceViewport, scriptSessionIsActive, threadId]
   )
 
   const markRecordingEdited = useCallback(() => {

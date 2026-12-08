@@ -1577,11 +1577,12 @@ export function registerTurnFileHandlers(
     if (!isId(thread) || !authorized(event, thread)) throw new Error("无法访问此会话的文件历史")
   }
 
-  ipc.handle("turnFiles:summaries", async (event, thread: unknown, messageIds: unknown) => {
+  ipc.handle("turnFiles:summaries", async (event, thread: unknown, messageIds: unknown, leadingMessageId?: unknown) => {
     access(event, thread)
     if (!Array.isArray(messageIds) || messageIds.length > 256 || !messageIds.every(isId))
       throw new Error("无效的轮次列表")
-    if (!messageIds.length) return []
+    if (leadingMessageId !== undefined && !isId(leadingMessageId)) throw new Error("无效的分页起始消息")
+    if (!messageIds.length && leadingMessageId === undefined) return []
     // Stop clears renderer loading before the last tool has finished recording its write.
     const settlement = stoppingRun?.(thread)
     if (settlement) {
@@ -1590,14 +1591,40 @@ export function registerTurnFileHandlers(
     }
     const db = getDb()
     const requested = new Set<string>(messageIds)
-    const anchors = new Map<string, string>([...requested].map((id) => [id, id]))
-    const guidePlaceholders = messageIds.map(() => "?").join(",")
+    let leadingUserId: string | undefined
+    if (leadingMessageId !== undefined) {
+      const found = db.exec(
+        `WITH preceding AS (
+           SELECT prior.message_id, prior.ordinal, first.ordinal AS page_ordinal
+           FROM thread_messages AS first
+           JOIN thread_messages AS prior ON prior.thread_id=first.thread_id
+           WHERE first.thread_id=? AND first.message_id=? AND first.role<>'user'
+             AND prior.role='user' AND (prior.ordinal, prior.message_id)<(first.ordinal, first.message_id)
+           ORDER BY prior.ordinal DESC, prior.message_id DESC LIMIT 1
+         )
+         SELECT message_id FROM preceding
+         WHERE NOT EXISTS (
+           SELECT 1 FROM thread_graph_transcript_boundaries AS boundary
+           WHERE boundary.thread_id=? AND boundary.ordinal>preceding.ordinal
+             AND boundary.ordinal<=preceding.page_ordinal AND boundary.graph_user_id GLOB ?
+         )`,
+        [thread, leadingMessageId, thread, `${INITIAL_NOTIFICATION_TRANSCRIPT_BOUNDARY_ID_PREFIX}*`]
+      )[0]?.values[0]?.[0]
+      if (typeof found === "string" && !requested.has(found)) {
+        leadingUserId = found
+        requested.add(found)
+      }
+    }
+    if (!requested.size) return []
+    const userIds = [...requested]
+    const anchors = new Map<string, string>(userIds.map((id) => [id, id]))
+    const guidePlaceholders = userIds.map(() => "?").join(",")
     const guidance = db.exec(
       `SELECT turn,last_guide FROM turn_file_guidance
        WHERE thread=? AND turn IN (${guidePlaceholders})
        UNION SELECT turn,last_guide FROM turn_file_guidance
        WHERE thread=? AND last_guide IN (${guidePlaceholders})`,
-      [thread, ...messageIds, thread, ...messageIds]
+      [thread, ...userIds, thread, ...userIds]
     )[0]?.values ?? []
     for (const [turn, guide] of guidance) {
       const turnId = String(turn)
@@ -1698,6 +1725,7 @@ export function registerTurnFileHandlers(
       return {
         ...summary,
         ...(anchorUserId !== summary.turnId && { anchorUserId }),
+        ...(anchorUserId === leadingUserId && { leadingMessageId }),
         ...(notificationBoundary && { notificationBoundary })
       }
     })

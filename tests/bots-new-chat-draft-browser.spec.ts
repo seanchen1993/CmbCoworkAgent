@@ -1,6 +1,6 @@
 /** Real new-chat components, synthetic transport/File and navigation; no app/model or user files. */
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { build } from "esbuild"
 import { chromium } from "playwright"
 const repo = process.cwd()
@@ -150,6 +150,62 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.goto("https://synthetic-fixture.invalid")
     await page.addScriptTag({ content: result.outputFiles[0].text })
     await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+
+    const toolbarStyles = await page.addStyleTag({
+      content:
+        readFileSync("src/renderer/src/components/bots/bots.css", "utf8") +
+        "\n*, ::before, ::after { box-sizing: border-box; }\n.bots-sidebar { transition: none; }"
+    })
+    const toolbarLayout = (width: number, inset: number, safePadding = 0) =>
+      page.evaluate(
+        ({ width, inset, safePadding }) => {
+          const workspace = document.querySelector<HTMLElement>(".bots-workspace")!
+          workspace.style.setProperty("--bot-sidebar-width", width + "px")
+          workspace.style.setProperty("--titlebar-inset-left", inset + "px")
+          workspace.style.setProperty("--sidebar-safe-padding", safePadding + "px")
+          return {
+            sidebar: workspace.querySelector(".bots-sidebar")!.getBoundingClientRect().toJSON(),
+            back: workspace.querySelector(".bot-toolbar-back")!.getBoundingClientRect().toJSON(),
+            search: workspace
+              .querySelector(".bot-toolbar-search")!
+              .getBoundingClientRect()
+              .toJSON(),
+            create: workspace
+              .querySelector('.bots-sidebar-toolbar button[aria-label="新建 Bot"]')!
+              .getBoundingClientRect()
+              .toJSON()
+          }
+        },
+        { width, inset, safePadding }
+      )
+
+    const windows = await toolbarLayout(218, 0)
+    assert.equal(windows.sidebar.right - windows.create.right, 15)
+    assert.equal(windows.search.left - windows.back.right, 8)
+    const macDefault = await toolbarLayout(218, 86)
+    assert.equal(macDefault.back.width, 36)
+    assert.ok(macDefault.back.left >= macDefault.sidebar.left + 86)
+    await page.getByRole("button", { name: "返回工作台", exact: true }).hover()
+    await page.getByRole("tooltip", { name: "返回工作台" }).waitFor({ state: "visible" })
+    const macScaled = await toolbarLayout(218, 115)
+    assert.equal(macScaled.back.width, 0)
+    assert.ok(macScaled.search.left >= macScaled.sidebar.left + 115)
+    await page.getByRole("tooltip", { name: "返回工作台" }).waitFor({ state: "hidden" })
+    const macVerySmall = await toolbarLayout(218, 129, 24)
+    assert.equal(macVerySmall.back.width, 0)
+    assert.ok(macVerySmall.search.top >= macVerySmall.sidebar.top + 60)
+    assert.equal(macVerySmall.search.top, macVerySmall.create.top)
+    const fractional = await toolbarLayout(180.5, 86)
+    assert.equal(fractional.back.width, 0)
+    assert.equal(fractional.search.width, 0)
+    assert.equal(fractional.create.width, 36)
+
+    await toolbarLayout(264, 86)
+    await page.getByRole("button", { name: "返回工作台", exact: true }).click()
+    await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
+    await toolbarStyles.evaluate((node) => node.remove())
+    await page.getByRole("button", { name: "新建 Bot", exact: true }).waitFor()
+
     await page.keyboard.press("Control+Shift+N")
     const draft = page.getByRole("textbox", { name: "新聊天草稿", exact: true })
     await draft.fill("Synthetic unsent draft retained during navigation")

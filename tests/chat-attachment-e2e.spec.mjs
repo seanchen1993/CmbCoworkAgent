@@ -893,7 +893,7 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   }, workspacePath)
   assert.equal(accepted.total, 1)
   assert.deepEqual(accepted.files.map(file => file.filename), ["send-now.png"])
-  assert.match(accepted.message, /^<builtin-browser-instructions>\s*\S[\s\S]*?<\/builtin-browser-instructions>\nFirst accepted image\b/)
+  assert.match(accepted.message, /^<builtin-browser-instructions>[\s\S]*?devclaw-in-app-browser 技能[\s\S]*?<\/builtin-browser-instructions>\nFirst accepted image\b/)
   await chat.locator('[data-chat-message-id="' + accepted.id + '"]').waitFor()
   await sending.waitFor({ state: "hidden" })
   assert.equal(await queue.count(), 0, "an acknowledged image is only shown in the transcript")

@@ -44,7 +44,19 @@ function publish(projectId: string, slugs: ReadonlySet<string>, change: "inspect
   }
 }
 
+const inactiveProjectListeners = new Set<(projectId: string) => void>()
+
+export function onHarnessProjectInactive(listener: (projectId: string) => void): () => void {
+  inactiveProjectListeners.add(listener)
+  return () => inactiveProjectListeners.delete(listener)
+}
+
+export function harnessProjectInactive(projectId: string): void {
+  for (const listener of inactiveProjectListeners) listener(projectId)
+}
+
 export function harnessProjectDeleted(projectId: string): void {
+  harnessProjectInactive(projectId)
   currentReads.delete(projectId)
   publish(projectId, new Set(), "deleted")
 }

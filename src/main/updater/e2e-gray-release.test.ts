@@ -12,7 +12,7 @@
  * Run with: `npm run test`
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest"
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest"
 import http from "http"
 import { mkdtempSync, rmSync } from "fs"
 import type { AddressInfo } from "net"
@@ -40,7 +40,11 @@ vi.mock("../storage", () => ({
 // SUT imports must come AFTER vi.mock calls
 import { checkForUpdate, fetchLatestJson } from "./checker"
 import { isSameStagingPayload } from "./gray-release"
-import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
+import {
+  clearPendingUpdateChain,
+  readPendingUpdateChain,
+  writePendingUpdateChain
+} from "./update-chain"
 
 let server: http.Server
 let baseUrl: string
@@ -79,11 +83,16 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  vi.unstubAllGlobals()
   await new Promise<void>((resolve) => server.close(() => resolve()))
   rmSync(chainTestRoot, { recursive: true, force: true })
 })
 
 beforeEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  // Legacy fixtures exercise the Windows ASAR/full-package contract on every CI host.
+  vi.stubGlobal("process", { ...process, platform: "win32", arch: "x64" })
   vi.spyOn(console, "log").mockImplementation(() => {})
   vi.spyOn(console, "warn").mockImplementation(() => {})
   // Reset to a known baseline so a leaky test can't cross-contaminate.
@@ -93,6 +102,10 @@ beforeEach(() => {
   expectedManifestFile = "cmbdevclaw-latest.json"
   splitManifestUtf8 = false
   clearPendingUpdateChain()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
 })
 
 // --- Manifest fixtures -----------------------------------------------------
@@ -133,6 +146,41 @@ const sales: UserInfoConfig = {
 // ---------------------------------------------------------------------------
 
 describe("E2E gray release — real HTTP server, real checkForUpdate", () => {
+  it("fetches the architecture-specific complete Mac bundle for a patch update", async () => {
+    vi.stubGlobal("process", { ...process, platform: "darwin", arch: "arm64" })
+    currentAppVersion = "1.4.0"
+    writePendingUpdateChain({
+      intermediateVersion: "1.4.0",
+      targetVersion: "1.4.2",
+      channel: "staging",
+      minVersion: "1.0.0"
+    })
+    expectedManifestFile = "cmbdevclaw-latest.selftest.json"
+    currentManifest = {
+      ...baseManifest,
+      version: "1.4.1",
+      platforms: {
+        "darwin-arm64": {
+          full: {
+            version: "1.4.1",
+            file: "CMBDevClaw-1.4.1-macos-arm64.zip",
+            sha256: "a".repeat(64),
+            size: 4096
+          }
+        }
+      }
+    }
+
+    const result = await checkForUpdate(baseUrl, { manifestFile: expectedManifestFile })
+    expect(result).toMatchObject({
+      version: "1.4.1",
+      updateType: "full",
+      downloadFile: "CMBDevClaw-1.4.1-macos-arm64.zip",
+      channel: "stable"
+    })
+    expect(readPendingUpdateChain()).toBeNull()
+  })
+
   it("preserves a navigation skill name split across UTF-8 response chunks", async () => {
     splitManifestUtf8 = true
     currentManifest = {

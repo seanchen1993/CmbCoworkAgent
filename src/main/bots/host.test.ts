@@ -5,6 +5,7 @@ import { BotStore } from "./store"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { parseCreateBot, parseSendBotMessage, parseUpdateBot } from "../../shared/bots/validation"
 import { BOT_ROUTINE_SILENT } from "../../shared/bots/routine-silence"
+import { DEFAULT_MODEL_RETRY_SETTINGS } from "../../shared/model-retry-settings"
 import { botContinuationMessageId } from "./continuation"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { groupMessageRecipients } from "../../renderer/src/lib/bot-group-mentions"
@@ -2427,8 +2428,14 @@ describe("Bot control state", () => {
     expect(db.recentTasks().every((task) => task.state === "completed")).toBe(true)
   })
 
-  it("fails after the original six fetch watchdog attempts and recovers on the same Bot host", async () => {
+  const firstFiveRetryDelays = [1_000, 2_000, 4_000, 8_000, 16_000]
+  it.each([
+    { label: "default ten retries", maxRetries: null, delays: [...firstFiveRetryDelays, 32_000, 60_000, 60_000, 60_000, 60_000] },
+    { label: "saved five retries", maxRetries: 5, delays: firstFiveRetryDelays }
+  ])("exhausts $label with independent watchdog signals and recovers on the same Bot host", async ({ maxRetries, delays }) => {
     const { getModelInstance } = await import("../agent/runtime")
+    const storage = await import("../storage")
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({ ...DEFAULT_MODEL_RETRY_SETTINGS, maxRetries })
     const retryNotices: Array<{ attempt: number; maxRetries: number; delayMs: number }> = []
     const attemptSignals: AbortSignal[] = []
     const parentSignals: AbortSignal[] = []
@@ -2494,19 +2501,20 @@ describe("Bot control state", () => {
         message: "Timeout probe"
       })
       await vi.waitFor(() => expect(fetchModel).toHaveBeenCalledTimes(1))
-      for (let attempt = 1; attempt <= 6; attempt++) {
+      const totalAttempts = delays.length + 1
+      for (let attempt = 1; attempt <= totalAttempts; attempt++) {
         expect(db.getTask(failed.id).state).toBe("running")
         await vi.advanceTimersByTimeAsync(60_000)
-        if (attempt < 6) {
+        if (attempt < totalAttempts) {
           expect(retryNotices).toHaveLength(attempt)
-          await vi.advanceTimersByTimeAsync(1_000 * 2 ** (attempt - 1))
+          await vi.advanceTimersByTimeAsync(delays[attempt - 1])
           expect(fetchModel).toHaveBeenCalledTimes(attempt + 1)
         }
       }
       await vi.waitFor(() => expect(db.getTask(failed.id).state).toBe("failed"))
       expect(db.getTask(failed.id).error).toBeTruthy()
-      expect(fetchModel).toHaveBeenCalledTimes(6)
-      expect(new Set(attemptSignals).size).toBe(6)
+      expect(fetchModel).toHaveBeenCalledTimes(totalAttempts)
+      expect(new Set(attemptSignals).size).toBe(totalAttempts)
       expect(
         attemptSignals.every(
           (signal) =>
@@ -2517,8 +2525,8 @@ describe("Bot control state", () => {
       ).toBe(true)
       expect(parentSignals[0].aborted).toBe(false)
       expect(retryNotices).toEqual(
-        [1, 2, 3, 4, 5].map((attempt) =>
-          expect.objectContaining({ attempt, maxRetries: 5, delayMs: 1_000 * 2 ** (attempt - 1) })
+        delays.map((delayMs, index) =>
+          expect.objectContaining({ attempt: index + 1, maxRetries: delays.length, delayMs })
         )
       )
 
@@ -2532,8 +2540,8 @@ describe("Bot control state", () => {
       expect(db.activities().find((activity) => activity.id === bot.id)?.preview).toBe("43")
       expect(db.getTask(failed.id).state).toBe("failed")
       expect(db.recentTasks()).toHaveLength(2)
-      expect(fetchModel).toHaveBeenCalledTimes(7)
-      expect(requestedModels).toEqual(Array(7).fill("o07-test-model"))
+      expect(fetchModel).toHaveBeenCalledTimes(totalAttempts + 1)
+      expect(requestedModels).toEqual(Array(totalAttempts + 1).fill("o07-test-model"))
       expect(parentSignals).toHaveLength(2)
     } finally {
       vi.useRealTimers()

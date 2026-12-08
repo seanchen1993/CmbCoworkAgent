@@ -40,6 +40,8 @@ import {
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MIN
 } from "../../../../shared/agent-runtime-limits"
 import { useAppStore } from "@/lib/store"
+import { ModelRetryPanel } from "./ModelRetryPanel"
+import { SettingRowIcon } from "./SettingRowIcon"
 
 export function GeneralPanel({
   targetSection
@@ -331,9 +333,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <PanelTopOpen className="size-4" />
-              </div>
+              <SettingRowIcon icon={PanelTopOpen} />
               <div>
                 <div className="text-sm font-medium text-foreground">启动时打开</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">下次启动应用时生效。</p>
@@ -362,9 +362,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <PanelTopClose className="size-4" />
-              </div>
+              <SettingRowIcon icon={PanelTopClose} />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-foreground">关闭主窗口时</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -417,9 +415,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-col gap-4 border-b border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <Settings2 className="size-4" />
-              </div>
+              <SettingRowIcon icon={Settings2} />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-foreground">工具使用策略</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -474,9 +470,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <Gauge className="size-4" />
-              </div>
+              <SettingRowIcon icon={Gauge} />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-foreground">单次任务运行上限</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -529,15 +523,15 @@ export function GeneralPanel({
           )}
         </section>
 
+        <ModelRetryPanel />
+
         <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">Git</h2>
           </div>
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <AlertCircle className="size-4" />
-              </div>
+              <SettingRowIcon icon={AlertCircle} />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-foreground">Git 变更提示</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -564,9 +558,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <TimerReset className="size-4" />
-              </div>
+              <SettingRowIcon icon={TimerReset} />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-foreground">Git 操作等待时间</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
@@ -615,9 +607,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-col gap-4 border-t border-border/60 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 items-start gap-3 sm:pr-8">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <Trash2 className="size-4" />
-              </div>
+              <SettingRowIcon icon={Trash2} />
               <div className="min-w-0">
                 <div className="text-sm font-medium text-foreground">删除等待时间</div>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">

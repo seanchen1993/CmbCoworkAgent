@@ -42,6 +42,12 @@ import { normalizeWorkspacePathKey } from "../shared/workspace-path"
 import { normalizeWindowCloseBehavior, type WindowCloseBehavior } from "../shared/close-to-tray"
 import { DEFAULT_STARTUP_VIEW, isStartupView, type StartupView } from "../shared/startup-view"
 import { isBotContextBudget, normalizeBotContextBudget } from "../shared/bots/context-budget"
+import {
+  DEFAULT_MODEL_RETRY_SETTINGS,
+  MODEL_RETRY_UNLIMITED,
+  readModelRetrySettings,
+  type ModelRetrySettings
+} from "../shared/model-retry-settings"
 import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
@@ -2015,6 +2021,36 @@ function getSettingsStore(): Store {
   return _settingsStore
 }
 
+const MODEL_RETRY_SETTINGS_KEY = "modelRetry"
+let modelRetrySettingsCache: ModelRetrySettings | undefined
+
+export function getStoredModelRetrySettings(strict = false): ModelRetrySettings {
+  if (modelRetrySettingsCache) return modelRetrySettingsCache
+  try {
+    const value = getSettingsStore().get(MODEL_RETRY_SETTINGS_KEY)
+    const settings = value === undefined ? DEFAULT_MODEL_RETRY_SETTINGS : readModelRetrySettings(value, "storage")
+    if (!settings) throw new Error("Invalid stored model retry settings")
+    modelRetrySettingsCache = settings
+    return settings
+  } catch (error) {
+    if (strict) throw error
+    console.warn("[Storage] Failed to load model retry settings; using defaults:", error)
+    return DEFAULT_MODEL_RETRY_SETTINGS
+  }
+}
+
+export function setStoredModelRetrySettings(value: unknown): ModelRetrySettings {
+  const settings = readModelRetrySettings(value)
+  if (!settings) throw new Error("Invalid model retry settings")
+  if ((settings.maxRetries === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null) ||
+      Object.values(settings.statusOverrides).includes(MODEL_RETRY_UNLIMITED)) {
+    throw new Error("Unlimited model retries require a time limit")
+  }
+  getSettingsStore().set(MODEL_RETRY_SETTINGS_KEY, settings)
+  modelRetrySettingsCache = settings
+  return settings
+}
+
 export function getStoredIdleModelUseUat(): boolean {
   try {
     return getSettingsStore().get("idleModelUseUat", false) === true
@@ -2685,15 +2721,21 @@ function normalizeMcpConnector(value: unknown): import("./types").McpConnectorCo
 
 export function getMcpConnectors(): import("./types").McpConnectorConfig[] {
   getOpenworkDir()
-  if (!existsSync(MCP_CONNECTORS_FILE)) return []
+  if (!existsSync(MCP_CONNECTORS_FILE)) {
+    return []
+  }
   try {
     const content = readFileSync(MCP_CONNECTORS_FILE, "utf-8")
     const parsed = JSON.parse(content) as unknown
-    if (!Array.isArray(parsed)) return []
+    if (!Array.isArray(parsed)) {
+      console.error(`[MCP] Invalid connector config: ${MCP_CONNECTORS_FILE}`)
+      return []
+    }
     return parsed
       .map((item) => normalizeMcpConnector(item))
       .filter((item): item is import("./types").McpConnectorConfig => item !== null)
-  } catch {
+  } catch (error) {
+    console.error(`[MCP] Failed to read connector config: ${MCP_CONNECTORS_FILE}`, error)
     return []
   }
 }
@@ -3183,13 +3225,24 @@ function parseBrowserCdpConfigRecord(parsed: Record<string, unknown>): BrowserCd
 
 export function getBrowserCdpConfig(): BrowserCdpConfig {
   getOpenworkDir()
-  if (!existsSync(BROWSER_CDP_CONFIG_FILE)) return defaultBrowserCdpConfig()
+  if (!existsSync(BROWSER_CDP_CONFIG_FILE)) {
+    const defaults = defaultBrowserCdpConfig()
+    console.info(`[BrowserCdpConfig] missing, using defaults: ${BROWSER_CDP_CONFIG_FILE}`)
+    return defaults
+  }
   try {
     const content = readFileSync(BROWSER_CDP_CONFIG_FILE, "utf-8")
     const parsed = JSON.parse(content) as Record<string, unknown>
-    return parseBrowserCdpConfigRecord(parsed)
-  } catch {
-    return defaultBrowserCdpConfig()
+    const config = parseBrowserCdpConfigRecord(parsed)
+    console.info(`[BrowserCdpConfig] loaded: enabled=${config.enabled}`)
+    return config
+  } catch (error) {
+    const defaults = defaultBrowserCdpConfig()
+    console.error(
+      `[BrowserCdpConfig] failed to read, using defaults: ${BROWSER_CDP_CONFIG_FILE}`,
+      error
+    )
+    return defaults
   }
 }
 

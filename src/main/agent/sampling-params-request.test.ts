@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { getModelInstance } from "./runtime"
 import * as storage from "../storage"
+import { getMaodouQuotaStatus } from "./failover"
 
 /**
  * Protocol-level guard for the temporary deepseek/minimax sampling-param filter:
@@ -56,37 +57,40 @@ async function requestBodyFor(model: string): Promise<Record<string, unknown>> {
 }
 
 describe("deepseek / minimax sampling params", () => {
-  it("never retries a 434 gateway balance error in the actual agent fetch pipeline", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] })
-    vi.setSystemTime(new Date("2026-11-03T22:30:00+08:00"))
-    vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })
-    const send = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      expect(String(input)).toContain("/chat/completions")
-      expect(init?.method).toBe("POST")
-      return new Response(JSON.stringify({ returnCode: "XCDZB434", errorMsg: "码豆余额不足" }), {
-        status: 434,
-        headers: { "content-type": "application/json", "x-request-id": "balance-test" }
+  it.each([[434, "码豆余额不足"], [435, "码豆使用达到限额"]] as const)(
+    "recognizes quota status %i through the actual agent fetch pipeline without resending",
+    async (status, errorMsg) => {
+      vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })
+      const send = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        expect(String(input)).toContain("/chat/completions")
+        expect(init?.method).toBe("POST")
+        return new Response(JSON.stringify({ returnCode: `XCDZB${status}`, errorMsg }), {
+          status,
+          headers: { "content-type": "application/json", "x-request-id": "quota-test" }
+        })
       })
-    })
-    vi.stubGlobal("fetch", send)
-    const onFetchError = vi.fn()
-    const model = getModelInstance(
-      { ...baseConfig, model: "ultra", transport: "idle-gateway" },
-      { onFetchError },
-      6,
-      "agent",
-      "agent-thread"
-    )
-    await expect(model.invoke("hi")).rejects.toMatchObject({
-      status: 434,
-      message: expect.stringContaining("余额不足")
-    })
-    expect(send).toHaveBeenCalledTimes(1)
-    expect(onFetchError).toHaveBeenCalledWith(
-      expect.objectContaining({ status: 434, requestId: "balance-test" })
-    )
-    expect(new Headers(send.mock.calls[0][1]?.headers).get("x-session-id")).toBe("agent-thread")
-  })
+      vi.stubGlobal("fetch", send)
+      const onFetchError = vi.fn()
+      const model = getModelInstance(
+        { ...baseConfig, model: "pro", transport: "idle-gateway" },
+        { onFetchError },
+        6,
+        "agent",
+        "agent-thread"
+      )
+      const error = await model.invoke("hi").catch((failure: unknown) => failure)
+      expect(error).toMatchObject({
+        status,
+        message: expect.stringContaining(errorMsg)
+      })
+      expect(getMaodouQuotaStatus(error, onFetchError.mock.calls[0]?.[0])).toBe(status)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(onFetchError).toHaveBeenCalledWith(
+        expect.objectContaining({ status, requestId: "quota-test" })
+      )
+      expect(new Headers(send.mock.calls[0][1]?.headers).get("x-session-id")).toBe("agent-thread")
+    }
+  )
   it("sends no temperature, top_p or top_k for deepseek", async () => {
     const body = await requestBodyFor("deepseek-v4-flash")
     expect(body).not.toHaveProperty("temperature")

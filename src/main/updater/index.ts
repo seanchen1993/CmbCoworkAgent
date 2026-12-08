@@ -291,12 +291,13 @@ export function registerUpdaterHandlers(): void {
       if (lastCheckResult.updateType === "asar") {
         installAsarUpdate(downloadedFilePath, lastCheckResult.version)
       } else {
-        installFullUpdate(
+        await installFullUpdate(
           downloadedFilePath,
           lastCheckResult.version,
           lastCheckResult.targetVersion,
           lastCheckResult.channel,
-          lastCheckResult.minVersion
+          lastCheckResult.minVersion,
+          lastCheckResult.downloadSha256
         )
       }
     } catch (err) {

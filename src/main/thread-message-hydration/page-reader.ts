@@ -1,6 +1,7 @@
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { decodeTranscriptRecoveryIntegrity } from "../../shared/transcript-recovery-integrity"
+import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import { hasPendingLegacyMessageTimes } from "../checkpointer/legacy-message-times"
 import { readLegacyReplayCheckpoint, readLegacyReplayCheckpointAncestors } from "../checkpointer/runtime-projection-store"
 import {
@@ -590,11 +591,19 @@ function readCandidates(
   }
 
   const quietToolNames = excludeQuietCoordinatorResults ? [...QUIET_COORDINATOR_TOOL_NAMES] : []
+  const excludeSwitchNotices =
+    recoveryCheckpointId || request.options.sideContextTextByteBudget !== undefined
+      ? "\n           AND (m.role <> 'system' OR m.message_id NOT GLOB ?)"
+      : ""
   // Filter before LIMIT and body-size estimation so hidden polls cannot break up side-context pages.
   const candidateBoundarySql = quietToolNames.length > 0
-    ? `${createdAtBoundarySql}\n           AND (m.role <> 'tool' OR COALESCE(m.name, '') NOT IN (${quietToolNames.map(() => "?").join(", ")}))`
-    : createdAtBoundarySql
-  const candidateBoundaryBindings = [...boundaryBindings, ...quietToolNames]
+    ? `${createdAtBoundarySql}${excludeSwitchNotices}\n           AND (m.role <> 'tool' OR COALESCE(m.name, '') NOT IN (${quietToolNames.map(() => "?").join(", ")}))`
+    : createdAtBoundarySql + excludeSwitchNotices
+  const candidateBoundaryBindings = [
+    ...boundaryBindings,
+    ...(excludeSwitchNotices ? [`${MAODOU_SWITCH_NOTICE_ID_PREFIX}*`] : []),
+    ...quietToolNames
+  ]
   const statement = database.prepare(
     hasAnchorMessageId
       ? `SELECT m.message_id, m.ordinal,

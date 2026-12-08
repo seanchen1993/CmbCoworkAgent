@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import { Command } from "@langchain/langgraph"
+import { DEFAULT_MODEL_RETRY_SETTINGS } from "../../shared/model-retry-settings"
 import { configureContextCompactionModel } from "./context-compaction"
 import { contextWindowFromError } from "./context-compaction-recovery"
 import * as storage from "../storage"
@@ -58,6 +59,11 @@ const modelError = {
 const lailasEnvelope = {
   returnCode: "LAILAS1485",
   errorMsg: "输入参数异常. " + JSON.stringify({ error: modelError })
+}
+const rateLimitError = { returnCode: "LAILGW0429", errorMsg: "过多的访问请求" }
+const wrappedRateLimitError = {
+  ...lailasEnvelope,
+  errorMsg: "输入参数异常. " + JSON.stringify(rateLimitError)
 }
 const customConfig = {
   id: "custom",
@@ -256,6 +262,76 @@ describe("LAILAS gateway errors on ordinary model connections", () => {
   })
 })
 
+describe("LAILAS gateway rate limits on ordinary model connections", () => {
+  it.each([
+    ["direct JSON", JSON.stringify(rateLimitError)],
+    ["wrapped JSON", JSON.stringify(wrappedRateLimitError)],
+    ["plain gateway error", wrappedRateLimitError.errorMsg]
+  ])("retries a 485 with the exact rate-limit returnCode in %s", async (_shape, rawBody) => {
+    const response = new Response(rawBody, { status: 485 })
+    const clone = vi.spyOn(response, "clone")
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response)
+      .mockImplementationOnce(async () => finalResponse())
+    vi.stubGlobal("fetch", send)
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const onRetry = vi.fn()
+    const onRetrySuccess = vi.fn()
+    const model = getModelInstance(customConfig, { onRetry, onRetrySuccess }, 2, "agent")
+
+    expect((await model.invoke("hello")).content).toBe("RECOVERED")
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls[1][1]?.body).toBe(send.mock.calls[0][1]?.body)
+    expect(clone).toHaveBeenCalledOnce()
+    expect(onRetry).toHaveBeenCalledExactlyOnceWith({
+      attempt: 1,
+      maxRetries: 1,
+      reason: "HTTP 485",
+      delayMs: 1000,
+      phase: "waiting",
+      retryAt: expect.any(Number),
+      deadlineAt: undefined
+    })
+    expect(onRetrySuccess).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ["a different code", 485, { ...rateLimitError, returnCode: "OTHER485" }],
+    ["the code mentioned only in a message", 485, { ...lailasEnvelope, errorMsg: "错误 LAILGW0429" }],
+    ["a different status", 480, rateLimitError]
+  ] as const)("returns the error for %s without retrying", async (_scenario, status, body) => {
+    const send = vi.fn(async () => Response.json(body, { status }))
+    vi.stubGlobal("fetch", send)
+    const onRetry = vi.fn()
+    const model = getModelInstance(customConfig, { onRetry }, 2, "agent")
+
+    await expect(model.invoke("hello")).rejects.toThrow()
+    expect(send).toHaveBeenCalledOnce()
+    expect(onRetry).not.toHaveBeenCalled()
+  })
+
+  it("preserves the final gateway response when the retry budget is exhausted", async () => {
+    const send = vi.fn(async () => Response.json(wrappedRateLimitError, {
+      status: 485,
+      headers: { "x-request-id": "final-request" }
+    }))
+    vi.stubGlobal("fetch", send)
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const onRetry = vi.fn()
+    const onFetchError = vi.fn()
+    const model = getModelInstance(customConfig, { onRetry, onFetchError }, 2, "agent")
+
+    await expect(model.invoke("hello")).rejects.toThrow()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(onRetry).toHaveBeenCalledOnce()
+    expect(onFetchError).toHaveBeenCalledExactlyOnceWith({
+      status: 485,
+      requestId: "final-request",
+      rawBody: JSON.stringify(wrappedRateLimitError)
+    })
+  })
+})
+
 function finalResponse(): Response {
   return new Response(
     JSON.stringify({
@@ -275,6 +351,7 @@ function finalResponse(): Response {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] })
   vi.setSystemTime(new Date("2026-11-03T22:30:00+08:00"))
+  vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue(DEFAULT_MODEL_RETRY_SETTINGS)
   vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })
 })
 
@@ -286,17 +363,28 @@ afterEach(() => {
 
 describe("gateway context overflow through the real agent transport", () => {
   it.each([
-    { status: 485, environment: "production" as const },
-    { status: 580, environment: "production" as const },
-    { status: 485, environment: "uat" as const },
-    { status: 580, environment: "uat" as const }
+    { status: 485, environment: "production" as const, standardError: false },
+    { status: 580, environment: "production" as const, standardError: false },
+    { status: 485, environment: "uat" as const, standardError: false },
+    { status: 580, environment: "uat" as const, standardError: false },
+    { status: 500, environment: "production" as const, standardError: true },
+    { status: 580, environment: "production" as const, standardError: true },
+    { status: 429, environment: "production" as const, standardError: true },
+    { status: 500, environment: "custom" as const, standardError: false },
+    { status: 485, environment: "custom" as const, standardError: false },
+    { status: 400, environment: "custom" as const, standardError: false }
   ])(
-    "compacts and resends $environment status $status without an unchanged HTTP retry",
-    async ({ status, environment }) => {
+    "compacts and resends $environment status $status (standardError=$standardError) before retrying",
+    async ({ status, environment, standardError }) => {
       if (environment === "uat") {
         vi.setSystemTime(new Date("2026-11-03T12:00:00+08:00"))
       }
-      const environmentConfig = { ...config, idleModelEnvironment: environment }
+      vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({
+        maxRetries: -1, statusOverrides: {}, unlimitedTimeoutMinutes: 10
+      })
+      const environmentConfig = environment === "custom"
+        ? { ...customConfig, baseUrl: "https://model.example.cmbchina.cn/v1" }
+        : { ...config, idleModelEnvironment: environment }
       const requests: Array<{
         headers: Headers
         body: { stream?: boolean; messages: Array<{ role: string; content?: unknown }> }
@@ -304,7 +392,14 @@ describe("gateway context overflow through the real agent transport", () => {
       const send = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body))
         requests.push({ headers: new Headers(init?.headers), body })
-        if (requests.length === 1) return gatewayError(status)
+        if (requests.length === 1) {
+          if (environment === "custom") return Response.json({
+            returnCode: "context_length_exceeded", errorMsg: "maximum context length is 32000 tokens"
+          }, { status, headers: { "x-request-id": `gateway-${status}` } })
+          return standardError ? Response.json({
+            error: { code: "context_length_exceeded", message: "This model's maximum context length is 128000 tokens." }
+          }, { status, headers: { "x-request-id": `gateway-${status}` } }) : gatewayError(status)
+        }
         if (body.stream) return summaryResponse()
         return finalResponse()
       })

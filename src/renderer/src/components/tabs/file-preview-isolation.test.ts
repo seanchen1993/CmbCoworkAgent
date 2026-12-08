@@ -196,9 +196,9 @@ describe("persisted active file preview isolation", () => {
     expect(filePreviewRequest).toContain('setMode("preview")')
     expect(filePreviewRequest).not.toContain('setMode("browser")')
     expect(htmlPreview).toContain("buildHtmlPreviewDocument")
-    expect(htmlPreview).toContain('sandbox="allow-scripts"')
+    expect(htmlPreview).toContain('visualEditEnabled ? "allow-same-origin" : "allow-scripts"')
     expect(htmlPreview).not.toContain("setSrcDocContent(content)")
-    expect(htmlPreview).not.toContain("allow-same-origin")
+    expect(htmlPreview).not.toContain("allow-modals")
     expect(htmlSrcDoc).toContain("\"default-src 'none'\"")
     expect(htmlSrcDoc).toContain("iframe, frame, fencedframe, object, embed")
     expect(htmlSrcDoc).toContain('content.replace(/<\\/style/gi, "\\\\3C /style")')
@@ -218,6 +218,29 @@ describe("persisted active file preview isolation", () => {
       "overflow-y-auto overflow-x-hidden right-panel-scroll bg-background flex-1 min-h-0"
     )
     expect(rightPanel).toContain("{onFullscreenChange ? (")
+  })
+
+  it("keeps an explicit overlay file request until the drawer closes", () => {
+    const handledRequest = resourcePanelOverlay.match(
+      /const clearHandledPreviewRequest = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[preview\.clear\]\)/
+    )?.[1]
+    const closeOverlay = resourcePanelOverlay.match(
+      /const close = useCallback\(\(\) => \{([\s\S]*?)\n  \}, \[detachBrowser, parentPreview\.clear, sidePreview\.clear\]\)/
+    )?.[1]
+
+    expect(handledRequest).toBeDefined()
+    expect(handledRequest).not.toContain("setFilePreview(null)")
+    expect(handledRequest).toContain("preview.clear()")
+    expect(closeOverlay).toBeDefined()
+    expect(closeOverlay).toContain("setFilePreview(null)")
+    expect(closeOverlay).toContain("setFilePreviewThreadId(null)")
+    expect(resourcePanelOverlay).toContain('if (mode === "preview") return')
+    expect(resourcePanelOverlay).toContain(
+      "onRequestPreviewMode={handlePreviewModeRequest}"
+    )
+    expect(resourcePanelOverlay).not.toContain(
+      'onRequestPreviewMode={() => selectMode("preview")}'
+    )
   })
 
   it("requires a trusted-source grant instead of exposing renderer path-to-token minting", () => {
@@ -270,10 +293,18 @@ describe("persisted active file preview isolation", () => {
   })
 
   it("keeps collapsed resource drawers from inheriting standard right-panel state", () => {
+    expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer) return null")
     expect(resourcePanelOverlay).toContain("if (!usePreviewDrawer || !drawerInScope) close()")
-    const directModeSelection = resourcePanelOverlay.match(/if \(standardRightPanelMounted[^\n]*\{([^}]+)\}/)?.[1]
+    const directModeSelection = resourcePanelOverlay.match(
+      /if \(standardRightPanelMounted[^\n]*\{([\s\S]*?)\n      \}/
+    )?.[1]
     expect(directModeSelection).toContain("close()")
     expect(directModeSelection).toContain("setRightModule(nextMode)")
+    expect(resourcePanelOverlay).toContain("setOpen(false)")
+    expect(resourcePanelOverlay).toContain("parentPreview.clear()")
+    expect(resourcePanelOverlay).toMatch(
+      /const close = useCallback\(\(\) => \{[\s\S]*?setOpen\(false\)[\s\S]*?detachBrowser\(\)/
+    )
   })
 
   it("keeps the resource drawer resizable and closes it only from the close button", () => {

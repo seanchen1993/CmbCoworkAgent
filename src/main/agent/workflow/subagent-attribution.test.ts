@@ -79,7 +79,7 @@ afterEach(async () => {
   rmSync(tracesDir, { recursive: true, force: true })
 })
 
-function currentAdoptionSnapshot(threadId: string) {
+function currentAdoptionSnapshot(threadId: string): AdoptionContext | undefined {
   const context = contexts.get(threadId)
   if (!context) return
   // Deployment metadata is resolved asynchronously; this test snapshots the attribution at write time.
@@ -111,7 +111,7 @@ async function runChild(options: {
     defaultModelId: "test",
     traceContext: parent?.getTraceContext(),
     cleanupThread: async () => undefined,
-    isRetryableApiError: () => false,
+    isResumableStreamFailure: () => false,
     createRuntime: async ({ threadId }) => ({
       stream: async () =>
         (async function* () {

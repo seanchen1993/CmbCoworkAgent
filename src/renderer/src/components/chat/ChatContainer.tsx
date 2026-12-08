@@ -199,6 +199,7 @@ import { toast } from "sonner"
 import { runChatGitPush } from "@/lib/chat-git-push"
 import { SlashCommandPopover } from "@/features/slash-commands/SlashCommandPopover"
 import { BUILTIN_BROWSER_COMMAND } from "@/features/builtin-browser/builtin-browser"
+import { getSkillDisplayLabel } from "@/features/slash-commands/skill-display-label"
 import { formatHookClockTime, HOOK_TIME_ZONE_LABEL } from "../../../../shared/hook-time"
 import {
   getBuiltinBrowserTitleSource,
@@ -333,6 +334,7 @@ import {
 import { GitBranchSwitcher } from "./GitBranchSwitcher"
 import { ProcessingDuration } from "./ProcessingDuration"
 import { ContextCompactionCard } from "./ContextCompactionCard"
+import { ModelRetryProgress } from "./ModelRetryProgress"
 import { HookLogModal } from "./HookLogViews"
 import {
   shouldHydrateDurableSearchMatch,
@@ -953,7 +955,13 @@ interface AgentStreamValues {
   todos?: Array<{ id?: string; content?: string; status?: string }>
 }
 
-export type ChatSurface = "btw" | "default" | "harness-project" | "harness-feature-session" | "bot"
+export type ChatSurface =
+  | "btw"
+  | "default"
+  | "harness-project"
+  | "harness-feature-session"
+  | "requirement-session"
+  | "bot"
 
 interface ChatSurfaceConfig {
   showWelcomeHeadline: boolean
@@ -964,6 +972,11 @@ interface ChatSurfaceConfig {
 const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
   btw: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
   bot: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
+  "requirement-session": {
+    showWelcomeHeadline: false,
+    showWelcomeSkillTabs: false,
+    showHarnessDialogTips: false
+  },
   default: {
     showWelcomeHeadline: true,
     showWelcomeSkillTabs: true,
@@ -1151,7 +1164,6 @@ const MAX_INPUT_CHARS = 24_000
 type PendingAttachmentInput =
   | ({ kind: "selected" } & SelectedAttachmentFileGrant)
   | { kind: "file"; file: File }
-
 // Distinguishes a live Enter/send that is still preparing its payload from other
 // users of the shared submit lock (notably the queue pump). A second Enter during
 // this preparation window is a duplicate gesture and must be rejected; a genuinely
@@ -2035,6 +2047,9 @@ export function ChatContainer({
   const [yoloModePending, setYoloModePending] = useState(false)
   const [yoloEnableConfirmOpen, setYoloEnableConfirmOpen] = useState(false)
   const [composerSettingsOpen, setComposerSettingsOpen] = useState(false)
+  const [commitSettingsContainer, setCommitSettingsContainer] = useState<HTMLDivElement | null>(null)
+  const composerSettingsTriggerRef = useRef<HTMLButtonElement>(null)
+  const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const yoloModeLoaded = yoloModeLoadState === "loaded"
   const yoloModeLoadFailed = yoloModeLoadState === "failed"
@@ -6304,7 +6319,10 @@ export function ChatContainer({
   }
 
   const appendVisibleUserMessageWithTime = useCallback(
-    async (content: string, options: { id?: string; hasChatImages?: boolean } = {}): Promise<Message> => {
+    async (
+      content: string,
+      options: { id?: string; hasChatImages?: boolean; contextLabel?: "requirement-workbench" } = {}
+    ): Promise<Message> => {
       const userStartAt = new Date()
       const userMessage: Message = {
         id: options.id ?? crypto.randomUUID(),
@@ -6313,7 +6331,8 @@ export function ChatContainer({
         content,
         created_at: userStartAt,
         start_at: userStartAt,
-        end_at: userStartAt
+        end_at: userStartAt,
+        contextLabel: options.contextLabel
       }
       appendMessage(userMessage)
       return userMessage
@@ -7100,6 +7119,9 @@ export function ChatContainer({
       const composedDraft: QueuedMessage = {
         id: crypto.randomUUID(),
         text: userText,
+        ...(surface === "requirement-session" && isFirstMessage
+          ? { contextLabel: "requirement-workbench" as const }
+          : {}),
         ...(selectedBotMentions.length ? { botMentions: parseBotMessageMentions(userText, selectedBotMentions) } : {}),
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
@@ -7295,7 +7317,12 @@ export function ChatContainer({
       if (shouldAppendVisibleUserMessage && !sideComposer) {
         // 同步维护顺序数组，支持 app 重启后按消息顺序恢复历史耗时。user message 在前端先 append，
         // checkpoint 恢复时 id 可能不一定完全一致；因此仍需要顺序数组作为兜底。
-        const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent)
+        const visibleUserMessagePromise = appendVisibleUserMessageWithTime(displayContent, {
+          contextLabel:
+            surface === "requirement-session" && isFirstMessage
+              ? "requirement-workbench"
+              : undefined
+        })
         visibleUserMessage = await visibleUserMessagePromise
       }
       const hookTurnId = sideUserMessageId ?? visibleUserMessage?.id
@@ -8131,7 +8158,10 @@ export function ChatContainer({
       // a stable id, each retry would call appendMessage with a FRESH uuid and leave
       // a new orphaned "ghost" user bubble behind every attempt (appendMessage upserts
       // by id, so re-using queued.id makes a retry replace the same bubble instead).
-      await appendVisibleUserMessageWithTime(displayContent, { id: queued.id })
+      await appendVisibleUserMessageWithTime(displayContent, {
+        id: queued.id,
+        contextLabel: queued.contextLabel
+      })
       if (isBtwSubmissionBlocked(threadId)) {
         removeLocalMessage(queued.id)
         prependQueuedMessage(queued)
@@ -9622,29 +9652,12 @@ export function ChatContainer({
       className="space-y-4 pt-4 pb-4"
     >
       {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
-      {modelRetry && (
+      {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
-          {surface === "bot" && modelRetry.retryKind === "transport"
-            ? <Clock aria-hidden="true" className="mt-0.5 size-3 shrink-0 text-status-warning" />
-            : <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />}
-          <div className="min-w-0 flex-1">
-            {modelRetry.retryKind === "completion_gate" ? (
-              // 门禁那边的 reason 已经是一句完整的话（含 n/m），不要再套一层「模型暂时不可用」：
-              // 这一类重试不是模型不可用，是模型答了但答得不成立。
-              <span>{modelRetry.reason}</span>
-            ) : (
-              <span>
-                模型暂时不可用（{modelRetry.reason}），正在重试 {modelRetry.attempt}/
-                {modelRetry.maxRetries}
-                {modelRetry.delayMs > 0 && (
-                  <>（等待 {Math.round(modelRetry.delayMs / 100) / 10}s）</>
-                )}
-                …
-              </span>
-            )}
-          </div>
+          <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />
+          <span>{modelRetry.reason}</span>
         </div>
-      )}
+      ) : <ModelRetryProgress retry={modelRetry} surface={surface === "bot" ? "bot" : "chat"} />)}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
           key={pendingUserInput?.requestId ?? "idle"}
@@ -10860,10 +10873,21 @@ export function ChatContainer({
                         }
                         onGitStatusChange={setGitWorkspaceStatus}
                       />
-                      {surface === "default" && !readOnly && workspacePath && !threadId.includes("__wf_") && (
-                        <TaskCommitBindingControl key={JSON.stringify([threadId, workspacePath])}
-                          threadId={threadId} />
-                      )}
+                      <TaskCommitBindingControl
+                        surface={surface}
+                        threadId={threadId}
+                        workspacePath={workspacePath}
+                        readOnly={readOnly}
+                        metadata={currentThread?.metadata}
+                        conversationSettings={{
+                          container: commitSettingsContainer,
+                          trigger: composerSettingsTriggerRef,
+                          close: () => {
+                            openingCommitSettingsRef.current = true
+                            setComposerSettingsOpen(false)
+                          }
+                        }}
+                      />
                       <GitBranchSwitcher
                         key={workspacePath}
                         workspacePath={workspacePath}
@@ -10924,6 +10948,7 @@ export function ChatContainer({
                               <PopoverTrigger asChild>
                                 <button
                                   type="button"
+                                  ref={composerSettingsTriggerRef}
                                   aria-label="更多会话设置"
                                   className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                                 >
@@ -10940,6 +10965,12 @@ export function ChatContainer({
                           align="end"
                           side="top"
                           sideOffset={8}
+                          onCloseAutoFocus={(event) => {
+                            if (openingCommitSettingsRef.current) {
+                              openingCommitSettingsRef.current = false
+                              event.preventDefault()
+                            }
+                          }}
                           className="w-[328px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border-border/60 bg-popover/95 p-1.5 shadow-2xl backdrop-blur-xl"
                         >
                           <div className="flex items-center gap-2 px-2 py-1.5">
@@ -11041,6 +11072,9 @@ export function ChatContainer({
                                   threadId={threadId}
                                   onOpenSettings={handleOpenRobotSettings}
                                 />
+                                {surface === "default" && (
+                                  <div className="contents" ref={setCommitSettingsContainer} />
+                                )}
                               </div>
                             </section>
 
@@ -11179,7 +11213,7 @@ export function ChatContainer({
                           )}
                         >
                           <SkillChip
-                            label={selectedSkill.name}
+                            label={getSkillDisplayLabel(selectedSkill.name)}
                             onRemove={() => setSelectedSkill(null)}
                           />
                           {restoredSkillUnavailable && (
