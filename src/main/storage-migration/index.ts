@@ -730,9 +730,11 @@ export async function cancelStorageMigration(): Promise<StorageMigrationStatus> 
     }
     await assertSource(j)
     if (j.phase !== "cancelling") {
-      // The commit proof is obsolete once withdrawal is durable. Older cancelling
-      // journals that still have it may have moved a published tree back into staging.
-      delete j.publishedHash
+      // A validated tree still in private staging has not been published by this
+      // cancellation. Otherwise keep the commit evidence across a restart even
+      // if the user has already moved the public directory to an unknown name.
+      if (j.publishedHash && (await exists(payloadPath(j)).catch(() => false)))
+        delete j.publishedHash
       j.phase = "cancelling"
       await save(j)
     }

@@ -54,9 +54,10 @@ export async function withdrawPublishedStorage(
     if (await exists(detached)) throw new Error("撤回副本位置冲突，已保留文件")
     await rename(stagedPayload, detached)
   }
-  if (!(await exists(detached))) return replacement
+  const unknown = replacement ?? (j.publishedHash ? { path: j.target, verified: false } : undefined)
+  if (!(await exists(detached))) return unknown
   if ((await directoryIdentity(detached).catch(() => undefined)) === j.payloadId) {
     return { path: detached, verified: true }
   }
-  return replacement
+  return unknown
 }

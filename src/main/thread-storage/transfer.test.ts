@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
-import { existsSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
 import {
   chmod,
   link,
@@ -266,6 +266,31 @@ describe("selective thread transfer", () => {
     expect(await listAbandonedThreadTransfers(source)).toEqual([])
   }, 60_000)
 
+  it.each(["removed", "replaced"])(
+    "keeps the original empty directory when its committed target is %s",
+    async (change) => {
+      const empty = join(owner.projectDirs[0], "notes", "empty")
+      const published = join(target, empty)
+      await mkdir(join(source, empty), { recursive: true })
+      await prepareThreadTransfer(source, [owner], target)
+      await runPendingThreadTransfer(source, (message) => {
+        if (!message.includes("释放")) return
+        if (change === "removed") rmdirSync(published)
+        else {
+          renameSync(published, join(home, "archived-empty"))
+          mkdirSync(published)
+        }
+      })
+      expect(registry.mappings.get(owner.id)).toBe(target)
+      expect((await lstat(join(source, empty))).isDirectory()).toBe(true)
+      const [receipt] = await listAbandonedThreadTransfers(source)
+      expect(receipt.kind).toBe("source")
+      await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+      expect((await lstat(join(source, empty))).isDirectory()).toBe(true)
+    },
+    60_000
+  )
+
   it("retains the published empty directory structure when its source is gone", async () => {
     const empty = join(owner.projectDirs[0], "notes", "empty")
     await mkdir(join(source, empty), { recursive: true })
@@ -307,6 +332,37 @@ describe("selective thread transfer", () => {
     expect(existsSync(visible)).toBe(false)
     expect(await listAbandonedThreadTransfers(source)).toEqual([])
   }, 60_000)
+
+  it.each(["archived", "unlinked"])(
+    "keeps the last backup when a partly published main link is %s",
+    async (action) => {
+      const backup = db + ".bak"
+      await put(source, db, "checkpoint")
+      await put(source, backup, "only backup")
+      await prepareThreadTransfer(source, [owner], target)
+      const { transaction } = JSON.parse(await get(source, ".cmb-thread-transfer.json"))
+      const stage = join(target, ".cmb-thread-stage-" + transaction)
+      const staged = join(stage, "payload", db)
+      const visible = join(target, db)
+      io.onExists = (path) => {
+        if (path === staged && existsSync(visible)) throw new Error("interrupted after link")
+      }
+      await expect(runPendingThreadTransfer(source)).rejects.toThrow("interrupted after link")
+      io.onExists = undefined
+      expect((await lstat(staged)).nlink).toBe(2)
+      if (action === "archived") await rename(visible, join(home, "archived-main.sqlite"))
+      else await rm(visible)
+      await rm(join(source, backup))
+      await cancelPendingThreadTransfer(source)
+      const [retained] = await listRetainedThreadCopies([target])
+      expect(await get(retained, backup)).toBe("only backup")
+      expect(await get(retained, db)).toBe("checkpoint")
+      if (action === "archived") expect(await get(home, "archived-main.sqlite")).toBe("checkpoint")
+      expect(existsSync(join(stage, "payload"))).toBe(false)
+      expect(await listAbandonedThreadTransfers(source)).toEqual([])
+    },
+    60_000
+  )
 
   it.each([history, db + "-wal"])(
     "retains the published copy when the source loses %s before withdrawal", async (lost) => {

@@ -1030,7 +1030,14 @@ async function releaseGroup(
       if (source) continue
       throw new Error("已保留含新增文件属性或数据流的目标目录：" + path)
     }
-    if (!source) {
+    if (source) {
+      // A committed target can lose an empty directory independently of its files.
+      // Leave the original in place until its published directory is accounted for.
+      await assertRoot(primary, j.target, j.targetId)
+      const copy = join(j.target, dir)
+      if (!(await exists(copy)) || (await directoryIdentity(copy)) !== j.publication?.[dir])
+        continue
+    } else {
       // An empty user directory may have disappeared at the source since publication.
       // Recreate its recorded name in the archive before releasing the public name.
       if ((await readdir(path)).length) continue
@@ -1052,7 +1059,7 @@ async function releaseGroup(
   await verifyRoot()
 }
 
-async function removeStage(primary: string, j: Journal, publicFamilies?: ReadonlySet<string>) {
+async function removeStage(primary: string, j: Journal) {
   if (!j.stageId || !(await exists(stagePath(j)))) return
   await checkStage(primary, j)
   const payload = payloadPath(j)
@@ -1094,11 +1101,16 @@ async function removeStage(primary: string, j: Journal, publicFamilies?: Readonl
         if (!partial && !entry) continue
         await assertAncestry()
         const st = await lstat(child, { bigint: true })
-        const family = entry && dirname(entry.name) === "threads" && sqliteFamilyName(entry.name)
-        // A private sibling may be the only backup after the user archives the
-        // public main. Preserve its current bytes even if the private copy changed.
-        if (entry && family && publicFamilies?.has(family)) {
-          const expected = j.publication?.[entry.name]
+        // Once publication started, a missing public name cannot establish whether
+        // a link was never made, was archived, or was unlinked with a writer open.
+        // Keep these inodes together, including still-private recovery siblings.
+        if (
+          j.phase === "cancelling" &&
+          j.publication &&
+          entry &&
+          dirname(entry.name) === "threads"
+        ) {
+          const expected = j.publication[entry.name]
           if (!expected || !st.isFile() || [st.dev, st.ino].join(":") !== expected)
             throw new Error("暂存数据库成员身份已改变，请核对后归档：" + child)
           await retainFile(primary, j, child, entry.name, expected)
@@ -1230,7 +1242,6 @@ async function discardDestination(primary: string, j: Journal) {
   if (!j.stageId) return
   await assertRoot(primary, j.target, j.targetId)
   if (await exists(stagePath(j))) await checkStage(primary, j)
-  const publicFamilies = new Set<string>()
   // A receipt from an offline cancellation may be replayed much later. Recorded
   // publication identities and current assignments protect replacement sessions.
   if (j.owners.every((owner) => !same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
@@ -1263,7 +1274,6 @@ async function discardDestination(primary: string, j: Journal) {
           if ((await identity(dest)) !== j.publication[file.name]) throw new Error("目标文件已改变")
           await unlink(staged)
         }
-        if (family) publicFamilies.add(family)
       }
       if (checkpoints.length) {
         const inspector = new WindowsStorageInspection()
@@ -1304,7 +1314,7 @@ async function discardDestination(primary: string, j: Journal) {
       }
     }
   }
-  await removeStage(primary, j, publicFamilies)
+  await removeStage(primary, j)
 }
 
 async function cancel(primary: string, j: Journal) {

@@ -800,25 +800,30 @@ describe("offline storage migration", () => {
     }
   }, 60_000)
 
-  it("completes withdrawal when a regular file replaces the published directory", async () => {
-    const { target } = await prepareStorageMigration(parent)
-    await expect(
-      runPendingStorageMigration(undefined, (message) => {
-        if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
-      })
-    ).rejects.toThrow("pause after publication")
-    const archived = join(parent, "archived")
-    await rename(target!, archived)
-    await writeFile(target!, "replacement")
-    const status = await cancelStorageMigration()
-    expect(status.phase).toBe("cancelled")
-    expect(status.warning).toContain("无法核实副本当前位置")
-    expect(status.warning).toContain(target)
-    await runPendingStorageMigration()
-    expect(await readFile(target!, "utf8")).toBe("replacement")
-    expect(await readFile(join(archived, "private-note.txt"), "utf8")).toBe("user content")
-    expect(state.active).toBe(state.source)
-  }, 60_000)
+  it.each(["empty", "replaced"])(
+    "reports the original target when the user archives it and its path is %s",
+    async (pathState) => {
+      const { target } = await prepareStorageMigration(parent)
+      await expect(
+        runPendingStorageMigration(undefined, (message) => {
+          if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+        })
+      ).rejects.toThrow("pause after publication")
+      const archived = join(parent, "archived")
+      await rename(target!, archived)
+      if (pathState === "replaced") await writeFile(target!, "replacement")
+      const status = await cancelStorageMigration()
+      expect(status.phase).toBe("cancelled")
+      expect(status.warning).toContain("无法核实副本当前位置")
+      expect(status.warning).toContain(target)
+      await runPendingStorageMigration()
+      if (pathState === "replaced") expect(await readFile(target!, "utf8")).toBe("replacement")
+      else expect(await filesystem.exists(target!)).toBe(false)
+      expect(await readFile(join(archived, "private-note.txt"), "utf8")).toBe("user content")
+      expect(state.active).toBe(state.source)
+    },
+    60_000
+  )
 
   it("withdraws to the source while a replacement volume occupies the original path", async () => {
     const { target } = await prepareStorageMigration(parent)
@@ -894,7 +899,9 @@ describe("offline storage migration", () => {
     await expect(runPendingStorageMigration(undefined, (message) => {
       if (message.startsWith("正在提交已校验")) throw new Error("pause before publication")
     })).rejects.toThrow("pause before publication")
-    expect((await cancelStorageMigration()).phase).toBe("cancelled")
+    const status = await cancelStorageMigration()
+    expect(status.phase).toBe("cancelled")
+    expect(status.warning).toBeUndefined()
     expect(await readdir(parent)).toEqual([])
   }, 60_000)
 
