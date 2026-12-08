@@ -3,6 +3,7 @@ import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync
 } from "fs"
+import * as files from "fs/promises"
 import { tmpdir } from "os"
 import { join, toNamespacedPath } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -35,6 +36,11 @@ const dbMock = vi.hoisted(() => {
       beforeGet = null
     }
   }
+})
+
+vi.mock("fs/promises", async (original) => {
+  const fs = await original<typeof import("fs/promises")>()
+  return { ...fs, rename: vi.fn(fs.rename), copyFile: vi.fn(fs.copyFile) }
 })
 
 vi.mock("electron", () => ({
@@ -304,6 +310,100 @@ describe("git panel reject handlers", () => {
     expect(gitIn(repo, ["show", ":file-100"]).trim()).toBe("edit")
     expect(readdirSync(join(repo, ".git")).some(name => name.startsWith("panel-restore-"))).toBe(false)
   }, 60_000)
+
+  it("publishes consecutive ordinary files without starting Git between them", async () => {
+    const repo = createRepo("gitpanel-discard-file-cost-")
+    const selected = ["first", "second", "third"]
+    for (const name of selected) writeFileSync(join(repo, name), "base\n")
+    gitIn(repo, ["add", "."])
+    gitIn(repo, ["commit", "-qm", "base"])
+    for (const name of selected) writeFileSync(join(repo, name), "edited\n")
+    dbMock.setMetadata({ workspacePath: repo })
+    const fs = await vi.importActual<typeof files>("fs/promises")
+    const log = vi.spyOn(console, "log").mockImplementation(() => {})
+    const counts: number[] = []
+    vi.mocked(files.rename).mockImplementation(async (from, to) => {
+      await fs.rename(from, to)
+      if (selected.some(name => to === join(repo, name))) {
+        counts.push(log.mock.calls.filter(([line]) => String(line).startsWith("[GitPanel][exec] ")).length)
+      }
+    })
+    try {
+      const revision = JSON.stringify([realpathSync(join(repo, ".git")),
+        gitIn(repo, ["symbolic-ref", "HEAD"]).trim(), gitIn(repo, ["rev-parse", "HEAD"]).trim()])
+      expect(await createRejectHandler()(null, {
+        threadId: "thread-test", filePaths: selected, options: {
+          repositoryRelativePaths: true, panelRevision: JSON.stringify([realpathSync(repo), revision])
+        }
+      })).toMatchObject({ success: true })
+      expect(counts).toHaveLength(selected.length)
+      expect(new Set(counts).size).toBe(1)
+    } finally {
+      log.mockRestore()
+      vi.mocked(files.rename).mockImplementation(fs.rename)
+    }
+  }, 30_000)
+
+  it.each(["branch switch between files", "branch switch after cross-volume copy", "authorization revoked"])(
+    "stops before publishing a tracked file on %s", async (boundary) => {
+      const repo = createRepo("gitpanel-discard-file-switch-")
+      for (const name of ["first", "second"]) commitFile(repo, name, "base\n")
+      gitIn(repo, ["branch", "other"])
+      const ref = gitIn(repo, ["symbolic-ref", "HEAD"]).trim()
+      const head = gitIn(repo, ["rev-parse", "HEAD"]).trim()
+      for (const name of ["first", "second"]) writeFileSync(join(repo, name), "local\n")
+      dbMock.setMetadata({ workspacePath: repo })
+      const fs = await vi.importActual<typeof files>("fs/promises")
+      const external = boundary === "authorization revoked"
+      let authorized = true
+      const assertBindingCurrent = () => {
+        if (!authorized) throw new Error("授权已变更")
+      }
+      const switchBranch = () => gitIn(repo, ["symbolic-ref", "HEAD", "refs/heads/other"])
+      vi.mocked(files.rename).mockImplementation(async (from, to) => {
+        if (boundary === "branch switch after cross-volume copy" && to === join(repo, "second") &&
+            String(from).includes(join(".git", "panel-restore-"))) {
+          throw Object.assign(new Error("different volume"), { code: "EXDEV" })
+        }
+        await fs.rename(from, to)
+        if (to === join(repo, "first")) {
+          if (boundary === "branch switch between files") switchBranch()
+          if (external) authorized = false
+        }
+      })
+      vi.mocked(files.copyFile).mockImplementation(async (from, to, mode) => {
+        await fs.copyFile(from, to, mode)
+        if (boundary === "branch switch after cross-volume copy" && String(from).endsWith("second")) switchBranch()
+      })
+      try {
+        const revision = JSON.stringify([realpathSync(join(repo, ".git")), ref, head])
+        const handler = createRejectHandler(external ? {
+          authorizeWrite: async () => ({
+            worktreePath: repo, gitRoot: repo, head, assertBindingCurrent,
+            assertCurrent: async () => assertBindingCurrent()
+          }),
+          readHistory: vi.fn()
+        } : undefined)
+        const result = await handler(null, {
+          threadId: "thread-test", filePaths: ["first", "second"], options: {
+            worktreePath: repo, repositoryRelativePaths: true, panelRepository: external,
+            panelRevision: external ? revision : JSON.stringify([realpathSync(repo), revision])
+          }
+        })
+        expect(result).toMatchObject({
+          success: false, error: expect.stringContaining(external ? "授权已变更" : "重新确认回退")
+        })
+        expect(gitIn(repo, ["symbolic-ref", "HEAD"]).trim()).toBe(external ? ref : "refs/heads/other")
+        expect(readFileSync(join(repo, "first"), "utf8")).toBe("base\n")
+        expect(readFileSync(join(repo, "second"), "utf8")).toBe("local\n")
+        expect(readdirSync(repo).some(name => name.startsWith(".panel-restore-"))).toBe(false)
+        expect(readdirSync(join(repo, ".git")).some(name => name.startsWith("panel-restore-"))).toBe(false)
+      } finally {
+        vi.mocked(files.rename).mockImplementation(fs.rename)
+        vi.mocked(files.copyFile).mockImplementation(fs.copyFile)
+      }
+    }, 30_000
+  )
 
   it("uses the checkout filter when restoring a selected file", async () => {
     const repo = createRepo("gitpanel-discard-filter-")

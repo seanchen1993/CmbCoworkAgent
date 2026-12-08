@@ -391,7 +391,7 @@ export async function fileGuard(
   const checks = options?.checkoutChecks
   let observed = checks?.get(parent)
   if (!observed) {
-    observed = await readCheckout(parent, undefined, verification)
+    observed = await observeGitCheckout(parent, undefined, verification)
     checks?.set(parent, observed)
   }
   return { ...target, ...observed.checkout }
@@ -405,7 +405,7 @@ export async function captureForWrite(
 ): Promise<{ context: FileGuard; verified: boolean }> {
   try {
     const parent = path.dirname(path.join(context.identity[0], relative))
-    const { checkout } = await readCheckout(parent, {
+    const { checkout } = await observeGitCheckout(parent, {
       // Date.now() is millisecond precision. Changes in that millisecond are ambiguous.
       startedNs: BigInt(startedAt) * 1_000_000n,
       repository: originalGitRoot
@@ -574,7 +574,7 @@ function readCheckoutGit(args: string[], key: string, check: CheckoutCheck): Pro
 }
 
 /** Read the files backend for ordinary Git repositories, submodules and linked worktrees. */
-async function readCheckout(
+export async function observeGitCheckout(
   parent: string,
   capture?: { startedNs: bigint; repository?: CaptureRepository | null },
   verification?: TurnFileVerification

@@ -2754,7 +2754,10 @@ export async function resolveAuthorizedGitPanelWrite(
   }
   await assertCurrent()
   const [, branchRef, head] = JSON.parse(options.panelRevision) as [string, string, string]
-  return { context, worktreePath, gitRoot: target.gitRoot, assertCurrent, branchRef, head }
+  return {
+    context, worktreePath, gitRoot: target.gitRoot, assertCurrent, branchRef, head,
+    assertBindingCurrent: () => assertPanelBinding(threadId, binding.version)
+  }
 }
 
 function prefixRepositoryPath(repo: DiscoveredGitRepository, filePath: string): string {

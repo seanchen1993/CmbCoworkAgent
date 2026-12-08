@@ -858,7 +858,8 @@ async function isKnownWorktreePath(worktreePath: string, relPath: string): Promi
 // Materialize the reviewed blobs privately with Git's checkout filters and modes. Publish
 // each leaf with rename, which cannot replace a directory with a file, even after a race.
 async function restorePathsToHead(
-  root: string, files: string[], source: string, beforeWrite: CheckRejectTarget
+  root: string, files: string[], source: string, beforeWrite: CheckRejectTarget,
+  beforeFileWrite: CheckRejectTarget
 ): Promise<void> {
   if (!files.length) return
   const index = (await runGit(root, ["rev-parse", "--git-path", "index"])).trimEnd()
@@ -909,9 +910,9 @@ async function restorePathsToHead(
       await beforeWrite()
       for (const file of chunk) {
         const target = path.join(root, file)
-        await ensureRejectParent(root, file)
+        await ensureRejectParent(root, file, beforeFileWrite)
         await assertRejectPathSafe(root, file, { fileOnly: true })
-        await publishRestoredFile(path.join(checkout, file), target)
+        await publishRestoredFile(path.join(checkout, file), target, beforeFileWrite)
       }
     }
   } finally {
@@ -919,22 +920,28 @@ async function restorePathsToHead(
   }
 }
 
-async function ensureRejectParent(root: string, file: string): Promise<void> {
+async function ensureRejectParent(root: string, file: string, beforeWrite: CheckRejectTarget) {
   let parent = root
   for (const part of file.split("/").slice(0, -1)) {
     parent = path.join(parent, part)
-    await mkdir(parent).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST") throw error
+    const entry = await lstat(parent).catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error
+      await beforeWrite()
+      await mkdir(parent).catch((conflict: NodeJS.ErrnoException) => {
+        if (conflict.code !== "EEXIST") throw conflict
+      })
+      return lstat(parent)
     })
-    const entry = await lstat(parent)
     if (!entry.isDirectory() || entry.isSymbolicLink())
       throw new Error("待回退文件的父目录已改变：" + file)
   }
 }
 
-async function publishRestoredFile(staged: string, target: string): Promise<void> {
+async function publishRestoredFile(
+  staged: string, target: string, beforeWrite: CheckRejectTarget
+): Promise<void> {
   try {
-    await replaceRestoredFile(staged, target)
+    await replaceRestoredFile(staged, target, beforeWrite)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error
     // A linked worktree or nested mount can be on a different volume than its Git directory.
@@ -943,14 +950,17 @@ async function publishRestoredFile(staged: string, target: string): Promise<void
       const local = path.join(scratch, "file")
       if ((await lstat(staged)).isSymbolicLink()) await symlink(await readlink(staged), local)
       else await copyFile(staged, local, constants.COPYFILE_EXCL)
-      await replaceRestoredFile(local, target)
+      await replaceRestoredFile(local, target, beforeWrite)
     } finally {
       await rm(scratch, { recursive: true, force: true })
     }
   }
 }
 
-async function replaceRestoredFile(staged: string, target: string): Promise<void> {
+async function replaceRestoredFile(
+  staged: string, target: string, beforeWrite: CheckRejectTarget
+): Promise<void> {
+  await beforeWrite()
   try {
     await rename(staged, target)
   } catch (error) {
@@ -966,11 +976,13 @@ async function replaceRestoredFile(staged: string, target: string): Promise<void
       try {
         const held = await handle.stat({ bigint: true })
         if (!held.isFile() || entry.dev !== held.dev || entry.ino !== held.ino) throw error
+        await beforeWrite()
         await handle.chmod(0o600)
       } finally {
         await handle.close()
       }
       try {
+        await beforeWrite()
         await rename(staged, target)
       } finally {
         const original = await lstat(saved, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
@@ -1161,6 +1173,7 @@ interface PanelWriteTarget {
   gitRoot: string
   head?: string
   assertCurrent?: () => Promise<void>
+  assertBindingCurrent?: () => void
 }
 
 interface ExternalPanelAccess {
@@ -1263,6 +1276,48 @@ async function findCaseRenameDestinations(root: string, plan: GitPanelRejectPlan
     candidates.push(file)
   }
   return candidates
+}
+
+// The checkout observation covers the worktree marker, HEAD, loose/packed refs and linked
+// worktree metadata. Recheck those filesystem identities immediately before each publication.
+// Git remains authoritative for other ref backends and when an observed input changes.
+async function prepareRejectFileCheck(
+  target: PanelWriteTarget,
+  options: GitPanelRejectOptions | undefined,
+  workspacePath: string,
+  sameThreadWorkspace: () => boolean,
+  fullCheck: CheckRejectTarget
+): Promise<CheckRejectTarget> {
+  const external = options?.panelRepository === true
+  if (!options?.panelRevision || (external && !target.assertBindingCurrent)) return fullCheck
+  const requested = options.worktreePath ?? workspacePath
+  // Resolving an implicit nested repository may require rediscovering sibling repositories.
+  if (!options.worktreePath && path.relative(workspacePath, target.worktreePath)) return fullCheck
+  try {
+    const physical = await realpath(target.worktreePath)
+    const workspace = external ? "" : await realpath(workspacePath)
+    const [scope, expected] = external
+      ? [physical, options.panelRevision]
+      : JSON.parse(options.panelRevision) as [string, string]
+    if (path.relative(scope, physical)) return fullCheck
+    const { observeGitCheckout } = await import("../services/turn-file-store")
+    const { checkout, check } = await observeGitCheckout(physical)
+    if (!checkout || JSON.stringify([checkout.gitDir, ...checkout.head]) !== expected) return fullCheck
+    return async () => {
+      try {
+        if (path.relative(physical, await realpath(requested)) ||
+            (!external && path.relative(workspace, await realpath(workspacePath)))) return fullCheck()
+        await check()
+      } catch {
+        return fullCheck()
+      }
+      if (external) target.assertBindingCurrent!()
+      else if (!sameThreadWorkspace()) return fullCheck()
+      return undefined
+    }
+  } catch {
+    return fullCheck
+  }
 }
 
 async function rejectWorktreePaths(params: {
@@ -1449,7 +1504,16 @@ async function rejectWorktreePaths(params: {
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
     await assertReviewed()
-    await restorePathsToHead(gitRoot, plan.restoreTargets, reviewedHead ?? "HEAD", assertReviewed)
+    const beforeFileWrite = await prepareRejectFileCheck(
+      target, options, workspacePath, () => {
+        const thread = getThreadCore(threadId)
+        return matchesThreadIncarnation(thread, expectedThreadIncarnation) &&
+          parseThreadMetadata(thread?.metadata).workspacePath === workspacePath
+      }, assertReviewed
+    )
+    await restorePathsToHead(
+      gitRoot, plan.restoreTargets, reviewedHead ?? "HEAD", assertReviewed, beforeFileWrite
+    )
     logGitStep(
       threadId,
       "reject_all",
@@ -1472,7 +1536,7 @@ async function rejectWorktreePaths(params: {
       filesToDelete = filesToDelete.filter(file => !candidates.has(file) || untracked.has(file))
     }
     if (filesToDelete.length) await assertReviewed()
-    await removeRejectFiles(gitRoot, filesToDelete, assertReviewed)
+    await removeRejectFiles(gitRoot, filesToDelete, beforeFileWrite)
     logGitStep(
       threadId,
       "reject_all",
