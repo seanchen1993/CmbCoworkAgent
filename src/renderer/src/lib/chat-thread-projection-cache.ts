@@ -11,6 +11,8 @@ import { buildMessageBubbleTimingMeta } from "@/lib/message-bubble-timing"
 import { buildToolResultAssociations } from "@/lib/worker-tool-result-key"
 import { mergeVisibleChatMessageIndexes } from "@/lib/chat-visible-index"
 import { createChatScrollQuestionRevisionProjector } from "@/components/chat/ChatScrollNavigator"
+import { CompactToolReadingStore } from "./compact-tool-reading"
+import { subscribeToMessageDiscard } from "./message-discard-events"
 
 export const CHAT_THREAD_PROJECTION_CACHE_LIMIT = 6
 
@@ -21,6 +23,7 @@ export interface StableMessageIndexProjection {
 }
 
 export interface ChatThreadProjectionRuntime {
+  getCompactReading: () => CompactToolReadingStore
   projectLiveDisplayMessages: ReturnType<typeof createLiveDisplayMessageProjector>
   chatMessageProjectors: WeakMap<Message[], ReturnType<typeof createChatMessageProjector>>
   projectReplayAliases: ReturnType<typeof createChatReplayAliasProjector>
@@ -62,12 +65,39 @@ export interface ChatThreadProjectionRuntime {
     toolResults: object
     toolCallStates: object
     pendingApproval: object | null | undefined
+    compactEnabled?: boolean
     isLoading: boolean
     compute: () => T
   }) => T
 }
 
-function createChatThreadProjectionRuntime(): ChatThreadProjectionRuntime {
+// Reader choices can outlive the much heavier transcript projections.
+const readingByThread = new Map<string, { store: CompactToolReadingStore; unsubscribe: () => void }>()
+const COMPACT_READING_THREAD_LIMIT = 48
+
+function forgetReading(threadId: string): void {
+  readingByThread.get(threadId)?.unsubscribe()
+  readingByThread.delete(threadId)
+}
+
+export function peekCompactReading(threadId: string): CompactToolReadingStore | undefined {
+  return readingByThread.get(threadId)?.store
+}
+
+export function getCompactReading(threadId: string): CompactToolReadingStore {
+  let saved = readingByThread.get(threadId)
+  if (saved) {
+    readingByThread.delete(threadId)
+  } else {
+    const store = new CompactToolReadingStore()
+    saved = { store, unsubscribe: subscribeToMessageDiscard(threadId, ids => store.discardMessages(ids)) }
+  }
+  readingByThread.set(threadId, saved)
+  if (readingByThread.size > COMPACT_READING_THREAD_LIMIT) forgetReading(readingByThread.keys().next().value!)
+  return saved.store
+}
+
+function createChatThreadProjectionRuntime(threadId: string): ChatThreadProjectionRuntime {
   let previousHookLogBuckets: readonly HookLogBucket[] | null = null
   let hookLogBucketMap = new Map<string, HookLogBucket>()
 
@@ -112,12 +142,14 @@ function createChatThreadProjectionRuntime(): ChatThreadProjectionRuntime {
         toolResults: object
         toolCallStates: object
         pendingApproval: object | null | undefined
+        compactEnabled?: boolean
         isLoading: boolean
       }
     | undefined
   let toolCallDisplayState: unknown
 
   return {
+    getCompactReading: () => getCompactReading(threadId),
     projectLiveDisplayMessages: createLiveDisplayMessageProjector(),
     chatMessageProjectors: new WeakMap(),
     projectReplayAliases: createChatReplayAliasProjector(),
@@ -250,6 +282,7 @@ function createChatThreadProjectionRuntime(): ChatThreadProjectionRuntime {
         input.toolResults === previousToolCallDisplayInput.toolResults &&
         input.toolCallStates === previousToolCallDisplayInput.toolCallStates &&
         input.pendingApproval === previousToolCallDisplayInput.pendingApproval &&
+        input.compactEnabled === previousToolCallDisplayInput.compactEnabled &&
         input.isLoading === previousToolCallDisplayInput.isLoading
       ) {
         return toolCallDisplayState as ReturnType<typeof input.compute>
@@ -271,7 +304,7 @@ export function getChatThreadProjectionRuntime(threadId: string): ChatThreadProj
     return cached
   }
 
-  const runtime = createChatThreadProjectionRuntime()
+  const runtime = createChatThreadProjectionRuntime(threadId)
   runtimeByThreadId.set(threadId, runtime)
   while (runtimeByThreadId.size > CHAT_THREAD_PROJECTION_CACHE_LIMIT) {
     const oldestThreadId = runtimeByThreadId.keys().next().value
@@ -282,9 +315,11 @@ export function getChatThreadProjectionRuntime(threadId: string): ChatThreadProj
 }
 
 export function clearChatThreadProjectionRuntime(threadId: string): void {
+  forgetReading(threadId)
   runtimeByThreadId.delete(threadId)
 }
 
 export function clearAllChatThreadProjectionRuntimesForTests(): void {
+  for (const threadId of readingByThread.keys()) forgetReading(threadId)
   runtimeByThreadId.clear()
 }

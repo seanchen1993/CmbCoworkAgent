@@ -10,6 +10,7 @@ export interface ResourcePanelInlinePreview {
 }
 
 export interface ResourcePanelOverlayOpenOptions {
+  ownerThreadId?: string
   /** Optional URL that the built-in browser should open when the overlay shows. */
   browserUrl?: string
   /** Optional inline text rendered by the preview module instead of a file. */
@@ -20,6 +21,7 @@ export interface ResourcePanelOverlayOpenOptions {
 
 export interface ResourcePanelOverlayOpenDetail {
   mode: ResourcePanelOverlayMode
+  ownerThreadId?: string
   browserUrl?: string
   inlinePreview?: ResourcePanelInlinePreview
   filePreview?: OpenResourcePreviewRequest
@@ -62,6 +64,7 @@ export function openResourcePanelOverlay(
 ): void {
   const detail: ResourcePanelOverlayOpenDetail = {
     mode,
+    ...(options?.ownerThreadId ? { ownerThreadId: options.ownerThreadId } : {}),
     ...(options?.browserUrl ? { browserUrl: options.browserUrl } : {}),
     ...(options?.inlinePreview ? { inlinePreview: options.inlinePreview } : {}),
     ...(options?.filePreview ? { filePreview: options.filePreview } : {})

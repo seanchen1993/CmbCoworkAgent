@@ -1,7 +1,9 @@
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -795,9 +797,9 @@ const api = {
         }
       }>
     },
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean }): Promise<void> => {
+    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }): Promise<boolean | void> => {
       if (options?.cancelWorkers) {
-        return ipcRenderer.invoke("agent:cancel", { threadId, ...options }).then(() => undefined)
+        return ipcRenderer.invoke("agent:cancel", { threadId, cancelWorkers: true }).then(() => undefined)
       }
       const cancelledAt = Date.now()
       cancelledAgentAttentionThreads.set(threadId, cancelledAt)
@@ -808,8 +810,10 @@ const api = {
       }, CANCELLED_AGENT_ATTENTION_TTL_MS)
       return ipcRenderer
         .invoke("agent:cancel", { threadId, ...options })
-        .then((cancelled: unknown) => {
-          if (cancelled !== true) cancelledAgentAttentionThreads.delete(threadId)
+        .then((result: boolean | { cancelled: boolean; foregroundCancelled: boolean }) => {
+          const details = result && typeof result === "object" ? result : undefined
+          if (!(details?.cancelled ?? (result === true))) cancelledAgentAttentionThreads.delete(threadId)
+          return options?.reportForeground ? Boolean(details?.foregroundCancelled) : undefined
         })
         .catch((error) => {
           cancelledAgentAttentionThreads.delete(threadId)
@@ -993,6 +997,8 @@ const api = {
         limit: options?.limit
       }) as Promise<{ runs: unknown[]; nextCursor: string | null }>
     },
+    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) =>
+      ipcRenderer.invoke("workflow:archived-cards", { threadId, runIds, attempts, afterOverview }) as Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>,
     getRun: (threadId: string, runId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("workflow:get-run", { threadId, runId }) as Promise<unknown | null>
     },
@@ -1030,14 +1036,16 @@ const api = {
     getAgentToolStream: (
       threadId: string,
       runId: string,
-      agentIndex: number
-    ): Promise<unknown[] | null> => {
+      agentIndex: number,
+      runStartedAtMs?: number
+    ): Promise<unknown[] | null | "superseded"> => {
       // Lazily read ONE finished subagent's persisted complete tool flow on click.
       return ipcRenderer.invoke("workflow:get-agent-toolstream", {
         threadId,
         runId,
-        agentIndex
-      }) as Promise<unknown[] | null>
+        agentIndex,
+        runStartedAtMs
+      }) as Promise<unknown[] | null | "superseded">
     },
     hydrate: (threadId: string): Promise<unknown> => {
       return ipcRenderer.invoke("workflow:hydrate", { threadId }) as Promise<unknown>
@@ -1244,6 +1252,9 @@ const api = {
     },
     getLatestCheckpoint: (threadId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("threads:latest-checkpoint", threadId)
+    },
+    getInterruptedTurnUserIds: (threadId: string): Promise<string[]> => {
+      return ipcRenderer.invoke("threads:interrupted-turn-user-ids", threadId)
     },
     getLatestCheckpointRuntimeState: (
       threadId: string,
@@ -1667,6 +1678,7 @@ const api = {
     }
   },
   turnFiles: {
+    setCompactEditCapture: (enabled) => ipcRenderer.invoke("turnFiles:setCompactEditCapture", enabled),
     onRecovered: (callback) => {
       const handler = () => callback()
       ipcRenderer.on("turnFiles:recovered", handler)
@@ -1674,6 +1686,9 @@ const api = {
     },
     summaries: (thread, messageIds, leadingMessageId) =>
       ipcRenderer.invoke("turnFiles:summaries", thread, messageIds, leadingMessageId),
+    reviewForTool: (thread, messageId, toolCallId, includeEditPatch) =>
+      ipcRenderer.invoke("turnFiles:reviewForTool", thread, messageId, toolCallId, includeEditPatch),
+    compactWriteTargets: (thread, calls) => ipcRenderer.invoke("turnFiles:compactWriteTargets", thread, calls),
     files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
     fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
     workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),
@@ -1862,15 +1877,7 @@ const api = {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1890,15 +1897,7 @@ const api = {
         isGitRepo?: boolean
         taskId: string
         repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -1915,6 +1914,8 @@ const api = {
     },
     listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
       ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope): Promise<ManualCommitFiles> =>
+      ipcRenderer.invoke("workspace:getManualCommitFiles", { threadId, options }),
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -1971,15 +1972,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1997,15 +1990,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }>
+        files: Array<GitPanelFileDiffSummary>
         changedFiles?: string[]
         changedFilesTotal?: number
         omittedFileCount?: number
@@ -2028,15 +2013,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }> => {
       return ipcRenderer.invoke("workspace:getGitPanelFileDiff", {
@@ -2048,15 +2025,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        file?: {
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-          diff: string
-          diffLoaded?: boolean
-          additions: number
-          deletions: number
-        }
+        file?: GitPanelFileDiffSummary
         error?: string
       }>
     },
@@ -2090,11 +2059,7 @@ const api = {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -2105,11 +2070,7 @@ const api = {
         isWorktree: boolean
         isGitRepo?: boolean
         taskId: string
-        files: Array<{
-          path: string
-          previousPath?: string
-          status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        }>
+        files: Array<GitPanelFileSummary>
         changedFilesTotal: number
         omittedFileCount: number
         hasPendingDiff: boolean
@@ -2205,18 +2166,14 @@ const api = {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ): Promise<{ success: boolean; error?: string; warning?: string }> => {
+      options?: GitPanelCommitOptions
+    ): Promise<GitPanelCommitResult> => {
       return ipcRenderer.invoke("workspace:commitWorktree", {
         threadId,
         message,
         filePaths,
         options
-      }) as Promise<{
-        success: boolean
-        error?: string
-        warning?: string
-      }>
+      }) as Promise<GitPanelCommitResult>
     },
     pushWorktree: (
       threadId: string,
@@ -2253,7 +2210,7 @@ const api = {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions
+      options?: GitPanelRejectOptions
     ): Promise<{ success: boolean; revertedFileCount?: number; error?: string }> => {
       return ipcRenderer.invoke("workspace:rejectWorktreeChanges", {
         threadId,

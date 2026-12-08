@@ -1,7 +1,9 @@
+import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
+import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -1158,7 +1160,7 @@ interface CustomAPI {
         createdAt: number
       }
     }>
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean }) => Promise<void>
+    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }) => Promise<boolean | void>
     hasBackgroundShell: (threadId: string) => Promise<boolean>
     onBackgroundShellChanged: (threadId: string, callback: (active: boolean) => void) => () => void
     cancelBackgroundShell: (threadId: string) => Promise<void>
@@ -1215,6 +1217,7 @@ interface CustomAPI {
       threadId: string,
       options?: { cursor?: string | null; limit?: number }
     ) => Promise<{ runs: unknown[]; nextCursor: string | null }>
+    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) => Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>
     getRun: (threadId: string, runId: string) => Promise<unknown | null>
     cancelRun: (threadId: string, runId?: string) => Promise<boolean>
     worktreeAction: (
@@ -1236,8 +1239,9 @@ interface CustomAPI {
     getAgentToolStream: (
       threadId: string,
       runId: string,
-      agentIndex: number
-    ) => Promise<unknown[] | null>
+      agentIndex: number,
+      runStartedAtMs?: number
+    ) => Promise<unknown[] | null | "superseded">
     hydrate: (threadId: string) => Promise<unknown>
     requestPendingNotification: (threadId: string) => Promise<void>
     suppressPendingNotification: (threadId: string, suppressed?: boolean) => Promise<void>
@@ -1323,6 +1327,7 @@ interface CustomAPI {
     ) => Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }>
     getHistory: (threadId: string) => Promise<unknown[]>
     getLatestCheckpoint: (threadId: string) => Promise<unknown | null>
+    getInterruptedTurnUserIds: (threadId: string) => Promise<string[]>
     getLatestCheckpointRuntimeState: (
       threadId: string,
       options?: { requestScope?: "foreground-hydration" }
@@ -1640,15 +1645,7 @@ interface CustomAPI {
       isGitRepo?: boolean
       taskId: string
       repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1663,6 +1660,7 @@ interface CustomAPI {
       error?: string
     }>
     listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
+    getManualCommitFiles: (threadId: string, options: ManualCommitScope) => Promise<ManualCommitFiles>
     getGitPanelMeta: (
       threadId: string,
       options?: GitPanelOperationOptions & {
@@ -1703,15 +1701,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }>
+      files: Array<GitPanelFileDiffSummary>
       changedFiles?: string[]
       changedFilesTotal?: number
       omittedFileCount?: number
@@ -1733,15 +1723,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      file?: {
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-        diff: string
-        diffLoaded?: boolean
-        additions: number
-        deletions: number
-      }
+      file?: GitPanelFileDiffSummary
       error?: string
     }>
     addGitignoreEntry: (
@@ -1760,11 +1742,7 @@ interface CustomAPI {
       isWorktree: boolean
       isGitRepo?: boolean
       taskId: string
-      files: Array<{
-        path: string
-        previousPath?: string
-        status?: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
-      }>
+      files: Array<GitPanelFileSummary>
       changedFilesTotal: number
       omittedFileCount: number
       hasPendingDiff: boolean
@@ -1816,12 +1794,8 @@ interface CustomAPI {
       threadId: string,
       message: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions & { agentInitiated?: boolean; commitBindingVersion?: string; commitPreviewRevision?: string }
-    ) => Promise<{
-      success: boolean
-      error?: string
-      warning?: string
-    }>
+      options?: GitPanelCommitOptions
+    ) => Promise<GitPanelCommitResult>
     pushWorktree: (
       threadId: string,
       options?: GitPanelPushOptions
@@ -1845,7 +1819,7 @@ interface CustomAPI {
     rejectWorktreeChanges: (
       threadId: string,
       filePaths?: string[],
-      options?: GitPanelOperationOptions
+      options?: GitPanelRejectOptions
     ) => Promise<{
       success: boolean
       revertedFileCount?: number

@@ -14,11 +14,18 @@ type Editor = Extract<TurnFileAction, { action: "open-in-ide" }>["editor"]
 const menuItem = "cursor-default select-none rounded px-2 py-1.5 text-xs outline-none data-[highlighted]:bg-background-interactive data-[disabled]:opacity-50"
 const menuDivider = "my-1 border-t border-border/70"
 
-export function TurnFileOpenButton({ threadId, path, currentPath, onOpen }: {
+export interface FileOpenMenuAction {
+  label: string
+  onSelect: () => void
+  disabled?: boolean
+}
+
+export function TurnFileOpenButton({ threadId, path, currentPath, onOpen, actions }: {
   threadId: string
   path: string
   currentPath?: string
   onOpen?: (trigger: HTMLButtonElement) => void
+  actions?: readonly FileOpenMenuAction[]
 }) {
   const pending = useRef(false)
   const menuTrigger = useRef<HTMLButtonElement>(null)
@@ -117,6 +124,14 @@ export function TurnFileOpenButton({ threadId, path, currentPath, onOpen }: {
           <DropdownMenu.Item className={menuItem} onSelect={() => void copy(path)}>
             复制相对路径
           </DropdownMenu.Item>
+          {!!actions?.length && <>
+            <DropdownMenu.Separator className={menuDivider} />
+            {actions.map(({ label, onSelect, disabled }) => (
+              <DropdownMenu.Item key={label} className={menuItem} disabled={disabled} onSelect={onSelect}>
+                {label}
+              </DropdownMenu.Item>
+            ))}
+          </>}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
       {ideTrigger && currentPath && (

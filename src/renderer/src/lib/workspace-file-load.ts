@@ -679,6 +679,10 @@ function getCachedResult(key: string): WorkspaceLoadResult | undefined {
   return cached.result
 }
 
+export function getCachedWorkspaceFileScan(workspacePath: string): WorkspaceLoadResult | undefined {
+  return getCachedResult(normalizeWorkspaceFileKey(workspacePath))
+}
+
 function normalizeWorkspaceVirtualPath(filePath: string): string {
   const relative = filePath.replace(/\\/g, "/").replace(/^\/+/, "")
   return relative ? `/${relative}` : "/"

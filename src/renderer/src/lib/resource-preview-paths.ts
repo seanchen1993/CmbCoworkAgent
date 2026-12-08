@@ -29,7 +29,7 @@ function isWindowsAbsolutePath(filePath: string): boolean {
   )
 }
 
-function normalizeLexicalPath(filePath: string, nativePosix = false): string {
+export function normalizeLexicalPath(filePath: string, nativePosix = false): string {
   const normalized = nativePosix ? filePath : filePath.replace(/\\/g, "/")
   let root = ""
   let remainder = normalized
@@ -236,4 +236,21 @@ export function selectResourcePreviewFileSource(
   // no trusted-source capability. Keep it on the external route so FileViewer
   // rejects it before issuing any disk request.
   return { filePath: resolved.fullPath, externalFullPath: resolved.fullPath }
+}
+
+export function compactWorkspaceRequestPath(
+  filePath: string, workspacePath: string | null | undefined, platform: NodeJS.Platform, pathKind?: "absolute"
+) {
+  const windows = platform === "win32"
+  if (!workspacePath || filePath.includes("\0") ||
+      filePath.split(windows ? /[/\\]/ : "/").includes("..")) return undefined
+  const isAbsolute = pathKind === "absolute" || (windows
+    ? inferWorkspacePreviewPathKind(filePath, platform) === "absolute"
+    : filePath.startsWith("/"))
+  const separator = workspacePath.endsWith("/") || (windows && workspacePath.endsWith("\\")) ? "" : "/"
+  // Appending before resolving preserves spaces and literal POSIX backslashes in old tool input.
+  const absolutePath = isAbsolute ? filePath : `${workspacePath}${separator}${filePath}`
+  const absolute = resolveResourcePreviewPaths(absolutePath, workspacePath, platform, "absolute")
+  if (!absolute.inWorkspace || !canPreviewRecordedWorkspacePath(absolute.fullPath, platform)) return undefined
+  return absolute
 }

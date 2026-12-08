@@ -5,6 +5,8 @@ import { build } from "esbuild"
 import { chromium } from "playwright"
 
 // Run with npx tsx tests/git-panel-workspace-rebind-browser.spec.ts.
+// Set CMB_GIT_PANEL_STATUS_PERF=1 for the 200-row benchmark and point
+// CMB_GIT_PANEL_BENCH_CSS at the production renderer's index stylesheet.
 async function main(): Promise<void> {
   const { outputFiles } = await build({
     stdin: {
@@ -45,6 +47,8 @@ window.addEventListener("keydown", event => {
 })
 let metaReads = 0
 let diffReads = 0
+let fileDiffReads = 0
+let benchmarkFiles
 let holdCatalog = false
 let failWorkspaceDiff = false
 let finishCatalog
@@ -104,13 +108,17 @@ window.api = {
       return {
         ...base,
         ...(options?.panelRepository ? externalSnapshot : {}),
-        changedFilesTotal: 1,
+        changedFilesTotal: benchmarkFiles?.length ?? 1,
         repositories: options?.panelRepository
           ? [{ path: options.worktreePath, displayPath: ".", gitRoot: options.worktreePath }]
           : [{ path: workspacePath, displayPath: ".", gitRoot: gitRoot() }],
-        files: [{ path: file, status: "modified", additions: 1, deletions: 0 }],
-        totals: { fileCount: 1, additions: 1, deletions: 0 }
+        files: benchmarkFiles ?? [{ path: file, status: "modified", additions: 1, deletions: 0 }],
+        totals: { fileCount: benchmarkFiles?.length ?? 1, additions: 1, deletions: 0 }
       }
+    },
+    getGitPanelFileDiff: async (_thread, path) => {
+      fileDiffReads++
+      return { ...base, file: { path, diff: "@@ -0,0 +1 @@\\n+opened file" } }
     },
     pushWorktree: (_thread, options) => {
       if (options?.worktreePath === "/background") {
@@ -179,6 +187,15 @@ window.fixture = {
   hasPendingNewMeta: () => Boolean(finishNewMeta),
   finishNewMeta: () => finishNewMeta(),
   readCounts: () => [metaReads, diffReads],
+  fileDiffReads: () => fileDiffReads,
+  startListBenchmark: () => {
+    benchmarkFiles = Array.from({ length: 200 }, (_, i) => ({
+      path: "bulk-" + i + ".txt", status: "modified", xy: i % 2 ? " M" : "MM",
+      additions: 1, deletions: 0, diffLoaded: false
+    }))
+  },
+  mount: render,
+  unmount: () => root.render(null),
   changeWorkspace: () => {
     workspacePath = newWorkspace
     branch = "new-main"
@@ -225,6 +242,58 @@ render()
     const oldFile = page.getByRole("button", { name: "查看 old.txt 的 diff" })
     const newFile = page.getByRole("button", { name: "查看 new.txt 的 diff" })
     await oldFile.waitFor()
+    if (process.env.CMB_GIT_PANEL_STATUS_PERF === "1") {
+      if (process.env.CMB_GIT_PANEL_BENCH_CSS) {
+        await page.addStyleTag({ path: process.env.CMB_GIT_PANEL_BENCH_CSS })
+      }
+      await page.evaluate("window.fixture.startListBenchmark()")
+      const samples = []
+      for (let round = 0; round < 12; round++) {
+        await page.evaluate("window.fixture.unmount()")
+        await page.waitForFunction(() => !document.querySelector('button[aria-label^="查看 "]'))
+        const sample = await page.evaluate(async () => {
+          const { fixture } = window as Window & {
+            fixture: { mount(): void; readCounts(): number[]; fileDiffReads(): number }
+          }
+          const before = fixture.readCounts()
+          const start = performance.now()
+          fixture.mount()
+          const rows = await new Promise<NodeListOf<HTMLElement>>((resolveRows, reject) => {
+            const timeout = setTimeout(() => {
+              observer.disconnect()
+              reject(new Error("200 Git rows did not render within five seconds"))
+            }, 5000)
+            const observer = new MutationObserver(() => {
+              const files = document.querySelectorAll<HTMLElement>('button[aria-label^="查看 bulk-"]')
+              if (files.length !== 200) return
+              clearTimeout(timeout)
+              observer.disconnect()
+              resolveRows(files)
+            })
+            observer.observe(document.body, { childList: true, subtree: true })
+          })
+          // Include style calculation and layout for the complete list.
+          const height = rows[rows.length - 1].getBoundingClientRect().height
+          return {
+            ms: Math.round(performance.now() - start), height,
+            requests: fixture.readCounts().map((count, index) => count - before[index]),
+            details: fixture.fileDiffReads()
+          }
+        })
+        assert.ok(sample.height > 0)
+        assert.deepEqual(sample.requests, [1, 1])
+        assert.equal(sample.details, 0)
+        samples.push(sample.ms)
+      }
+      console.log("GIT_PANEL_RENDER_PERF", JSON.stringify(samples))
+      return
+    }
+    assert.deepEqual(await page.evaluate("window.fixture.readCounts()"), [1, 1])
+    assert.equal(await page.evaluate("window.fixture.fileDiffReads()"), 0)
+    await oldFile.click()
+    await page.getByText("opened file", { exact: true }).waitFor()
+    assert.equal(await page.evaluate("window.fixture.fileDiffReads()"), 1)
+    await oldFile.click()
     const pushTrigger = page.getByRole("button", { name: "Push 推送", exact: true })
     const dialog = page.getByRole("dialog", { name: "Git 推送" })
     const push = dialog.getByRole("button", { name: "Push 推送" })

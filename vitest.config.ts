@@ -36,6 +36,7 @@ export default defineConfig({
       "src/renderer/src/components/chat/chat-message-virtual-list-initial-position.test.ts",
       "src/renderer/src/components/chat/chat-scroll-regressions.test.ts",
       "src/renderer/src/components/chat/chat-scroll-runtime-harness.test.ts",
+      "src/renderer/src/components/chat/chat-scroll-width-anchor.test.ts",
       "src/renderer/src/components/chat/chat-scroll-navigator.test.ts",
       "src/renderer/src/components/chat/chat-search-overlay.test.ts",
       "src/renderer/src/components/chat/reasoning-expansion-context.test.ts",

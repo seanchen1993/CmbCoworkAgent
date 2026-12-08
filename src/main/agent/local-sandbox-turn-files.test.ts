@@ -11,14 +11,14 @@ import fs, {
   stat,
   writeFile
 } from "node:fs/promises"
-import { constants, existsSync, lstatSync } from "node:fs"
+import { constants, existsSync, lstatSync, renameSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
 import { fileURLToPath } from "node:url"
 import { DatabaseSync } from "node:sqlite"
-import { Worker } from "node:worker_threads"
+import { Worker, type MessagePort } from "node:worker_threads"
 import { parsePatch } from "diff"
 import * as iconv from "iconv-lite"
 import type { IpcMain, IpcMainInvokeEvent } from "electron"
@@ -30,10 +30,20 @@ import {
   createFileObserver,
   fallbackIncompleteTurns,
   getTurnPatch,
+  setCompactEditCaptureEnabled,
   waitForTurnCaptures
 } from "../services/turn-file-client"
 import { prepareTurnFileCaptureCleanup } from "../services/turn-file-sidecars"
-import { MAX_IMAGE_BYTES, MAX_TURN_EVENTS, TURN_FILES_SCHEMA } from "../services/turn-file-schema"
+import {
+  evidenceIdentity,
+  MAX_IMAGE_BYTES,
+  MAX_TURN_EVENTS,
+  TURN_FILE_CHECKOUT_TIMEOUT_MS,
+  TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS,
+  TURN_FILE_PATCH_TIMEOUT_MS,
+  TURN_FILE_REQUEST_TIMEOUT_MS,
+  TURN_FILES_SCHEMA
+} from "../services/turn-file-schema"
 import * as historyStore from "../services/turn-file-store"
 import { LocalSandbox } from "./local-sandbox"
 
@@ -43,10 +53,19 @@ let sqlite: DatabaseSync
 let database: NativeSqliteAdapter
 const workers: Worker[] = []
 let auditWorkerGit: { git: string; fifo: string } | undefined
+let auditDeniedGitPath: string | undefined
+let auditWorkerFile: string | undefined
+let auditWindowsWrite: { file: string; identityGate: string; marketGate?: string } | undefined
+let workerStartupDelayMs = 0
 const auditGitWorkers: string[] = []
 const auditFs = vi.hoisted(() => ({
-  git: "", fifo: "", started: 0, stallWrittenPath: false
+  git: "", fifo: "", started: 0, stallWrittenPath: false,
+  delayedWindowsPath: "", delayedWindowsLstats: 0
 }))
+vi.mock("electron", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("electron")>()
+  return { ...actual, shell: { ...actual.shell, trashItem: (file: string) => rm(file) } }
+})
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>()
   return { ...actual, existsSync: vi.fn(actual.existsSync), lstatSync: vi.fn(actual.lstatSync) }
@@ -58,6 +77,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     access: vi.fn(actual.access),
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
       const [file] = args
+      if (file === auditFs.delayedWindowsPath && args[1]?.bigint) auditFs.delayedWindowsLstats++
       if ((!auditFs.stallWrittenPath && file === auditFs.git) || (auditFs.stallWrittenPath && typeof file === "string" &&
         file.startsWith(auditFs.git + path.sep) && file.endsWith(".txt") &&
         args[1]?.bigint && existsSync(file))) {
@@ -81,22 +101,56 @@ vi.mock("../storage", async (importOriginal) => ({
 vi.mock("../services/turn-file-worker?nodeWorker", () => ({
   default: (options: ConstructorParameters<typeof Worker>[1]) => {
     const target = fileURLToPath(new URL("../services/turn-file-worker.ts", import.meta.url))
-    const auditHook = auditWorkerGit ? `
+    const auditHook = auditWorkerGit || auditWorkerFile || auditWindowsWrite || auditDeniedGitPath ? `
       const audit = ${JSON.stringify(auditWorkerGit)};
+      const deniedGit = ${JSON.stringify(auditDeniedGitPath)};
+      const auditFile = ${JSON.stringify(auditWorkerFile)};
+      const auditWrite = ${JSON.stringify(auditWindowsWrite)};
       const files = require('node:fs/promises');
+      const exists = require('node:fs').existsSync;
+      const path = require('node:path');
       const original = files.lstat.bind(files);
       const { parentPort } = require('node:worker_threads');
+      async function waitForRelease(path) {
+        while (!exists(path)) await new Promise(resolve => setTimeout(resolve, 1));
+      }
+      let checked = false;
       files.lstat = async function(file, opts) {
-        if (['objects', 'config', 'reftable', 'HEAD'].some(name => file === require('node:path').join(audit.git, name))) {
+        if (file === deniedGit) {
+          parentPort.postMessage({ auditSlowGit: file });
+          throw Object.assign(new Error('access denied'), { code: 'EACCES' });
+        } else if (auditWrite && file === auditWrite.file && !checked) {
+          checked = true;
+          parentPort.postMessage({ auditSlowGit: file });
+          await waitForRelease(auditWrite.identityGate);
+        } else if (auditFile && file === auditFile) {
+          parentPort.postMessage({ auditSlowGit: file });
+          await new Promise(resolve => setTimeout(resolve, 1800));
+        } else if (audit && ['objects', 'config', 'reftable', 'HEAD'].some(name => file === require('node:path').join(audit.git, name))) {
           parentPort.postMessage({ auditSlowGit: file });
           const fd = await files.open(audit.fifo, 'r');
           await fd.close();
         }
         return original(file, opts);
       }
+      if (auditWrite && auditWrite.marketGate) {
+        const access = files.access.bind(files);
+        const marker = path.join(auditWrite.file, ${JSON.stringify(MARKET_CONTENT_MARKER)});
+        files.access = async function(file, mode) {
+          if (file === marker) {
+            parentPort.postMessage({ auditSlowGit: marker });
+            await waitForRelease(auditWrite.marketGate);
+          }
+          return access(file, mode);
+        }
+      }
       require('node:module').syncBuiltinESMExports();
     ` : ""
-    const worker = new Worker(`${auditHook}require('tsx/cjs'); require(${JSON.stringify(target)})`, {
+    const startupDeadline = Date.now() + workerStartupDelayMs
+    const delayStartup = workerStartupDelayMs
+      ? `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${startupDeadline} - Date.now()));`
+      : ""
+    const worker = new Worker(`${auditHook}require('tsx/cjs'); ${delayStartup} require(${JSON.stringify(target)});`, {
       ...options,
       eval: true
     })
@@ -250,7 +304,7 @@ it.each([
     await waitForTurnCaptures("main", [turn])
     const stored = row("main", turn, "note.txt")!
     if (replace) {
-      expect(stored).toMatchObject({ guard: null, result: null })
+      expect(stored).toMatchObject({ guard: null, result: null, note: "无法验证实际写入的文件身份" })
       expect(await readFile(target, "utf8")).toBe("after\n")
     } else {
       expect(stored).toMatchObject({ note: "", added: 1 })
@@ -301,8 +355,10 @@ it.each([
       await close()
       if (change === "external-save") await writeFile(target, "after with user's edit\n")
       if (change === "replacement") await rename(replacement, target)
-      const afterClose = new Date(Date.now() + 1000)
-      await fs.utimes(target, afterClose, afterClose)
+      const closedTime = new Date(Date.now() + 1000)
+      await fs.utimes(target, closedTime, closedTime)
+      auditFs.delayedWindowsPath = target
+      auditFs.delayedWindowsLstats = 0
       closed.resolve()
     })
     return handle
@@ -317,6 +373,17 @@ it.each([
     release.resolve()
     await closed.promise
     await waitForTurnCaptures("main", [turn])
+    expect(auditFs.delayedWindowsLstats).toBe(0)
+
+    const saved = row("main", turn, "notes.txt")!
+    if (change === "unchanged") {
+      expect(saved).toMatchObject({ note: "", added: 1 })
+      await expect(getTurnPatch("main", turn, Number(saved.id))).resolves.toContain("+after")
+    } else {
+      expect(saved).toMatchObject({
+        note: "无法验证实际写入的文件身份", result: null, guard: null
+      })
+    }
 
     const next = await tools.edit("notes.txt", "after", "again")
     if (change === "unchanged") {
@@ -328,10 +395,364 @@ it.each([
     }
   } finally {
     release.resolve()
+    auditFs.delayedWindowsPath = ""
     Object.defineProperty(process, "platform", platform)
     open.mockRestore()
   }
 })
+
+it.each([false, true])("uses the Windows edit boundary when Git discovery is pending (marker changed=%s)", async (markerChanged) => {
+  const turn = `windows-edit-pending-git-${markerChanged}`
+  const { folder } = await sandbox("main", turn)
+  const file = path.join(folder, "note.txt")
+  const git = path.join(folder, ".git")
+  const before = Buffer.from("before\n")
+  const after = Buffer.from("after\n")
+  await writeFile(file, before)
+  const staleTime = new Date(Date.now() - 60_000)
+  await fs.utimes(file, staleTime, staleTime)
+  const beforeIdentity = evidenceIdentity(await stat(file, { bigint: true }))
+  const discovery = Promise.withResolvers<undefined>()
+  const discover = vi.spyOn(historyStore, "findFileGitRoot").mockImplementation(async (_root, _path, onMissing) => {
+    onMissing?.(folder)
+    return discovery.promise
+  })
+  const allowSnapshot = vi.spyOn(historyStore, "canKeepTurnFileSnapshot").mockResolvedValue(true)
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+  const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='main'")
+  const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>()
+  const event = {} as IpcMainInvokeEvent
+  registerTurnFileHandlers(
+    { handle: (channel, handler) => { handlers.set(channel, handler) } } as IpcMain,
+    (sender, thread) => sender === event && thread === "main",
+    () => false
+  )
+  metadata.run(JSON.stringify({ workspacePath: folder }))
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+  try {
+    const observer = createFileObserver("main", turn, folder, () => "edit")
+    const write = await observer.begin(file)
+    expect(write?.canSnapshot).toBe(true)
+    // Separate the initial directory timestamp from the write's millisecond boundary.
+    await new Promise(resolve => setTimeout(resolve, 10))
+    write?.beforeWrite?.()
+    if (markerChanged) await mkdir(git)
+    await writeFile(file, after)
+    const written = evidenceIdentity(await stat(file, { bigint: true }))
+    if (markerChanged) await rm(git, { recursive: true })
+    await write?.complete(before, after, [written[0], written[1], written[2], beforeIdentity[3]], beforeIdentity)
+    await waitForTurnCaptures("main", [turn])
+
+    expect(row("main", turn, "note.txt")).toMatchObject({ note: "", added: 1 })
+    const preview = await handlers.get("turnFiles:preview")!(event, "main", turn)
+    expect(preview, JSON.stringify(preview)).toMatchObject({ canApply: !markerChanged })
+    if (!markerChanged) {
+      await handlers.get("turnFiles:rewind")!(event, "main", turn)
+      expect(await readFile(file)).toEqual(before)
+    }
+  } finally {
+    discovery.resolve(undefined)
+    metadata.run("{}")
+    Object.defineProperty(process, "platform", platform)
+    discover.mockRestore()
+    allowSnapshot.mockRestore()
+  }
+})
+
+it.each(["steady", "added", "removed", "replaced", "nested removed", "branch switched", "access denied", "indirect replaced"])(
+  "verifies a pending Windows edit checkout only from unchanged evidence: %s",
+  async (scenario) => {
+    const turn = `pending-windows-checkout-${scenario}`
+    const { folder, tools } = await sandbox("main", turn)
+    const child = path.join(folder, "child")
+    const relative = path.join("child", "note.txt")
+    const file = path.join(folder, relative)
+    const marker = path.join(folder, ".git")
+    const spare = path.join(root, `${turn}-spare`)
+    const moved = path.join(root, `${turn}-moved`)
+    const externalGitDir = path.join(root, `${turn}-git-dir`)
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" })
+    function init(cwd: string, ...args: string[]) {
+      git(cwd, "init", "-qb", "original", ...args)
+      git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "commit", "--allow-empty", "-qm", "initial")
+    }
+    await mkdir(child)
+    await writeFile(file, "before\n")
+    if (scenario === "indirect replaced") init(folder, "--separate-git-dir", externalGitDir)
+    else if (scenario !== "added") init(folder)
+    if (scenario === "nested removed") init(child)
+    if (scenario === "replaced" || scenario === "indirect replaced") {
+      await mkdir(spare)
+      init(spare)
+      git(spare, "branch", "-m", "replacement")
+    }
+    if (scenario === "branch switched") git(folder, "branch", "other")
+    if (scenario === "access denied") {
+      await Promise.all(workers.map((worker) => worker.terminate()))
+      auditDeniedGitPath = marker
+    }
+    // Directory timestamps must precede the millisecond write cutoff.
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const discovery = Promise.withResolvers<undefined>()
+    const discover = vi.spyOn(historyStore, "findFileGitRoot").mockImplementation(() => discovery.promise)
+    const send = Worker.prototype.postMessage
+    const post = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function(this: Worker, message, transfer) {
+      if (message.change?.turn === turn) {
+        if (scenario === "added") init(folder)
+        if (scenario === "removed" || scenario === "replaced") renameSync(marker, moved)
+        if (scenario === "replaced") renameSync(path.join(spare, ".git"), marker)
+        if (scenario === "indirect replaced") {
+          renameSync(externalGitDir, moved)
+          renameSync(path.join(spare, ".git"), externalGitDir)
+        }
+        if (scenario === "nested removed") renameSync(path.join(child, ".git"), moved)
+        if (scenario === "branch switched") git(folder, "symbolic-ref", "HEAD", "refs/heads/other")
+      }
+      return send.call(this, message, transfer)
+    })
+    const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>()
+    const event = {} as IpcMainInvokeEvent
+    registerTurnFileHandlers(
+      { handle: (channel, handler) => { handlers.set(channel, handler) } } as IpcMain,
+      (sender, thread) => sender === event && thread === "main",
+      () => false
+    )
+    const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='main'")
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    metadata.run(JSON.stringify({ workspacePath: folder }))
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    try {
+      expect((await tools.edit(relative, "before", "after")).error).toBeUndefined()
+      await waitForTurnCaptures("main", [turn])
+      const observation = post.mock.calls.find(([message]) => message.change?.turn === turn)?.[0].change
+      expect(observation).toMatchObject({ path: relative, windowsEditStartedAt: expect.any(Number) })
+      expect(observation.checkoutAt).toBeUndefined()
+      const canApply = scenario === "steady"
+      expect(row("main", turn, relative)).toMatchObject({
+        note: "", added: 1, guard: canApply ? expect.any(String) : null
+      })
+      if (scenario === "access denied") expect(auditGitWorkers).toContain(marker)
+      expect(await handlers.get("turnFiles:preview")!(event, "main", turn)).toMatchObject({ canApply })
+      if (canApply) {
+        await handlers.get("turnFiles:rewind")!(event, "main", turn)
+        expect(await readFile(file, "utf8")).toBe("before\n")
+      }
+    } finally {
+      discovery.resolve(undefined)
+      auditDeniedGitPath = undefined
+      metadata.run("{}")
+      Object.defineProperty(process, "platform", platform)
+      discover.mockRestore()
+      post.mockRestore()
+    }
+  }
+)
+
+it.for(["same file", "cold worker", "external replacement", "cancelled", "case alias", "distinct case"])(
+  "coordinates a second Windows edit with deferred identity evidence: %s",
+  { timeout: 10000 },
+  async (scenario, { skip }) => {
+    const coldWorker = scenario === "cold worker"
+    const caseAlias = scenario === "case alias"
+    const distinctCase = scenario === "distinct case"
+    const turn = `windows-write-handoff-${scenario}`
+    const folder = path.join(root, turn)
+    const file = path.join(folder, "note.txt")
+    const alternate = "NOTE.txt"
+    const alternatePath = path.join(folder, alternate)
+    const replacement = path.join(folder, "replacement.txt")
+    const separate = path.join(folder, "separate.txt")
+    const identityGate = path.join(root, `${turn}.identity`)
+    const marketGate = path.join(root, `${turn}.market`)
+    const abort = new AbortController()
+    await mkdir(folder)
+    await writeFile(file, "before\n")
+    if (caseAlias && !existsSync(alternatePath)) skip("Fixture volume distinguishes filename case")
+    if (distinctCase && existsSync(alternatePath)) skip("Fixture volume folds filename case")
+    if (distinctCase) await writeFile(alternatePath, "independent\n", { flag: "wx" })
+    await writeFile(replacement, "after\n")
+    await writeFile(separate, "independent\n")
+    const originalInode = (await stat(file, { bigint: true })).ino
+    execFileSync("git", ["init", "-q"], { cwd: folder })
+    await Promise.all(workers.map((worker) => worker.terminate()))
+    if (coldWorker) workerStartupDelayMs = 650
+    auditWindowsWrite = { file, identityGate, marketGate: scenario === "same file" ? marketGate : undefined }
+    const observer = createFileObserver("main", turn, folder, () => "edit")
+    const waited = vi.fn(observer.waitForPendingWrite!)
+    observer.waitForPendingWrite = waited
+    const tools = new LocalSandbox({
+      rootDir: folder, runId: "main", windowsSandbox: "none", abortSignal: abort.signal,
+      turnFileObserver: observer
+    })
+    const separateTurn = `${turn}-separate`
+    const otherObserver = createFileObserver("main", separateTurn, folder, () => "edit")
+    const otherTools = new LocalSandbox({
+      rootDir: folder, runId: "main", windowsSandbox: "none",
+      turnFileObserver: otherObserver
+    })
+    const releaseStat = Promise.withResolvers<void>()
+    const closed = Promise.withResolvers<void>()
+    const openFile = fs.open.bind(fs)
+    let firstWriter = true
+    const open = vi.spyOn(fs, "open").mockImplementation(async (target, flags, mode) => {
+      const handle = await openFile(target, flags, mode)
+      if (target !== file || typeof flags !== "number" || !(flags & constants.O_WRONLY) || !firstWriter) return handle
+      firstWriter = false
+      const statHandle = handle.stat.bind(handle)
+      const write = handle.writeFile.bind(handle)
+      const close = handle.close.bind(handle)
+      let written = false
+      vi.spyOn(handle, "writeFile").mockImplementation(async (...args) => {
+        await write(...args)
+        written = true
+      })
+      vi.spyOn(handle, "stat").mockImplementation(async (options) => {
+        if (written) await releaseStat.promise
+        return statHandle(options)
+      })
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        await releaseStat.promise
+        await close()
+        const finalTime = new Date(Date.now() + 1000)
+        await fs.utimes(file, finalTime, finalTime)
+        closed.resolve()
+      })
+      return handle
+    })
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    let next: ReturnType<LocalSandbox["edit"]> | undefined
+    try {
+      expect((await tools.edit("note.txt", "before", "after")).error).toBeUndefined()
+      if (caseAlias) {
+        next = tools.edit(alternate, "after", "again")
+        await vi.waitFor(() => expect(waited.mock.results.at(-1)?.value).toBeInstanceOf(Promise), { interval: 5 })
+        const proof = waited.mock.results.at(-1)!.value!
+        const handoffPending = await Promise.race([
+          proof.then(() => false), new Promise<boolean>((resolve) => setTimeout(resolve, 75, true))
+        ])
+        expect(handoffPending).toBe(true)
+      }
+      if (distinctCase) {
+        const otherWaited = vi.spyOn(otherObserver, "waitForPendingWrite")
+        expect((await otherTools.edit(alternate, "independent", "separate")).error).toBeUndefined()
+        expect(otherWaited).toHaveReturnedWith(undefined)
+      }
+      releaseStat.resolve()
+      await closed.promise
+      const waitForIdentityProbe = () => vi.waitFor(
+        () => expect(auditGitWorkers).toContain(file), { timeout: 5000, interval: 5 }
+      )
+      if (!coldWorker) await waitForIdentityProbe()
+      if (scenario === "external replacement") {
+        await rename(replacement, file)
+        expect(await tools.read("note.txt")).toContain("after")
+      }
+      waited.mockClear()
+      let nextFinished = false
+      if (!distinctCase) {
+        next = (next ?? tools.edit("note.txt", "after", "again")).finally(() => { nextFinished = true })
+        if (!caseAlias) {
+          await vi.waitFor(() => expect(waited.mock.results.at(-1)?.value).toBeInstanceOf(Promise), { interval: 5 })
+        }
+      }
+      if (scenario === "cancelled") {
+        abort.abort()
+        expect((await next!).error).toBe("文件编辑已取消。")
+        await writeFile(identityGate, "")
+      } else if (!distinctCase) {
+        expect((await otherTools.edit("separate.txt", "independent", "separate")).error).toBeUndefined()
+        if (coldWorker) await waitForIdentityProbe()
+        expect(await readFile(file, "utf8")).toBe("after\n")
+        expect(nextFinished).toBe(false)
+        await writeFile(identityGate, "")
+        await vi.waitFor(() => expect(nextFinished).toBe(true), { timeout: 350, interval: 5 })
+        expect((await next!).error).toBeUndefined()
+        if (scenario === "same file") {
+          expect(auditGitWorkers).toContain(path.join(file, MARKET_CONTENT_MARKER))
+          expect(row("main", turn, "note.txt")).toBeUndefined()
+        }
+      } else {
+        await writeFile(identityGate, "")
+      }
+      await writeFile(marketGate, "")
+      await waitForTurnCaptures("main", [turn, separateTurn])
+      const saved = row("main", turn, "note.txt")
+      expect((await stat(file, { bigint: true })).ino === originalInode).toBe(scenario !== "external replacement")
+      if (scenario === "external replacement") {
+        expect(saved).toMatchObject({ note: expect.any(String), result: null, guard: null })
+        expect(saved?.note).not.toBe("")
+      } else {
+        expect(saved).toMatchObject({ note: "", guard: expect.any(String) })
+        expect(Buffer.from(saved?.original as Uint8Array).toString()).toBe("before\n")
+        expect(Buffer.from(saved?.result as Uint8Array).toString()).toBe(
+          scenario === "cancelled" || distinctCase ? "after\n" : "again\n"
+        )
+      }
+      expect(await readFile(file, "utf8")).toBe(scenario === "cancelled" || distinctCase ? "after\n" : "again\n")
+      if (scenario === "same file" || coldWorker || caseAlias || distinctCase) {
+        const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='main'")
+        metadata.run(JSON.stringify({ workspacePath: folder }))
+        const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>()
+        const event = {} as IpcMainInvokeEvent
+        registerTurnFileHandlers(
+          { handle: (channel, handler) => { handlers.set(channel, handler) } } as IpcMain,
+          (sender, thread) => sender === event && thread === "main",
+          () => false
+        )
+        try {
+          await handlers.get("turnFiles:rewind")!(event, "main", turn)
+          expect(await readFile(file, "utf8")).toBe("before\n")
+          expect(await readFile(distinctCase ? alternatePath : separate, "utf8")).toBe("separate\n")
+        } finally {
+          metadata.run("{}")
+        }
+      }
+    } finally {
+      releaseStat.resolve()
+      await Promise.all([writeFile(identityGate, ""), writeFile(marketGate, "")])
+      await next
+      await waitForTurnCaptures("main", [turn, separateTurn])
+      auditWindowsWrite = undefined
+      workerStartupDelayMs = 0
+      Object.defineProperty(process, "platform", platform)
+      open.mockRestore()
+    }
+  }
+)
+
+it("keeps another workspace undoable during a delayed Windows proof", async () => {
+  const turn = "delayed-worker-proof"
+  const otherTurn = "healthy-during-delayed-worker-proof"
+  const { folder } = await sandbox("main", turn)
+  const { folder: otherFolder, tools: other } = await sandbox("side", otherTurn)
+  const file = path.join(folder, "delayed.txt")
+  await writeFile(path.join(otherFolder, "healthy.txt"), "before\n")
+  execFileSync("git", ["init", "-q"], { cwd: otherFolder })
+  await Promise.all(workers.map((worker) => worker.terminate()))
+  auditWorkerFile = file
+  try {
+    const observer = createFileObserver("main", turn, folder, () => "delayed-proof")
+    const write = await observer.begin(file)
+    expect(write?.canSnapshot).toBe(true)
+    write?.beforeWrite?.()
+    const written = Buffer.from("saved\n")
+    await writeFile(file, written)
+    const identity = evidenceIdentity(await stat(file, { bigint: true }))
+    await write?.complete(null, written, Promise.resolve(identity))
+    await vi.waitFor(() => expect(auditGitWorkers).toContain(file), { timeout: 12_000 })
+
+    expect((await other.edit("healthy.txt", "before", "after")).error).toBeUndefined()
+    await waitForTurnCaptures("side", [otherTurn])
+    expect(row("side", otherTurn, "healthy.txt")).toMatchObject({ note: "", added: 1, guard: expect.any(String) })
+    expect(row("main", turn, "delayed.txt")).toMatchObject({ result: null, guard: null })
+  } finally {
+    auditWorkerFile = undefined
+    await waitForTurnCaptures("main", [turn])
+    await waitForTurnCaptures("side", [otherTurn])
+  }
+}, 20_000)
 
 it("does not take history fingerprints for an allowed edit outside the workspace", async () => {
   const turn = "external-edit"
@@ -489,6 +910,76 @@ it("preserves a real second edit sharing the provider id and drops mingled bytes
     result: null
   })
   expect(row("side", "sequence", "same.txt")).toMatchObject({ added: 1, removed: 1 })
+})
+
+it("archives individual edits only while compact capture is enabled", async () => {
+  const turn = "compact-edit-capture-toggle"
+  const name = "notes.txt"
+  const { folder, tools } = await sandbox("main", turn)
+  execFileSync("git", ["init", "-q"], { cwd: folder })
+  execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-qm", "initial"
+  ], { cwd: folder })
+  const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>()
+  registerTurnFileHandlers({
+    handle: (channel, handler) => { handlers.set(channel, handler) }
+  } as IpcMain, () => true, () => false)
+  const event = {} as IpcMainInvokeEvent
+  const invoke = (channel: string, ...args: unknown[]) => handlers.get(`turnFiles:${channel}`)!(event, "main", ...args)
+  const captures = sqlite.prepare(`
+    SELECT event,state,edit_counts FROM turn_file_capture_events WHERE thread='main' AND turn=? ORDER BY event
+  `)
+  const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='main'")
+  const previous = sqlite.prepare("SELECT metadata FROM threads WHERE thread_id='main'").get()?.metadata
+  metadata.run(JSON.stringify({ workspacePath: folder }))
+  try {
+    expect((await tools.write(name, "initial\nkeep\n")).error).toBeUndefined()
+    await waitForTurnCaptures("main", [turn])
+    expect(captures.all(turn)).toMatchObject([{ state: "recorded", edit_counts: null }])
+    expect(row("main", turn, name)?.edit_patches).toBeNull()
+
+    setCompactEditCaptureEnabled(true)
+    expect((await tools.edit(name, "initial", "intermediate\nextra")).error).toBeUndefined()
+    expect((await tools.edit(name, "intermediate", "later")).error).toBeUndefined()
+    await waitForTurnCaptures("main", [turn])
+    const savedEdits = captures.all(turn).filter(({ edit_counts }) => edit_counts !== null)
+    const storedPatches = row("main", turn, name)?.edit_patches
+    expect(savedEdits).toHaveLength(2)
+    expect(storedPatches).toEqual(expect.any(String))
+    const patches = JSON.parse(String(storedPatches)) as Record<string, unknown>
+    expect(savedEdits.map(({ event, edit_counts }) => ({
+      counts: JSON.parse(String(edit_counts)),
+      hunks: patches[String(event)]
+    }))).toEqual(expect.arrayContaining([
+      {
+        counts: expect.objectContaining({ added: 2, removed: 1 }),
+        hunks: [expect.objectContaining({ lines: expect.arrayContaining(["-initial", "+intermediate", "+extra"]) })]
+      },
+      {
+        counts: expect.objectContaining({ added: 1, removed: 1 }),
+        hunks: [expect.objectContaining({ lines: expect.arrayContaining(["-intermediate", "+later"]) })]
+      }
+    ]))
+
+    setCompactEditCaptureEnabled(false)
+    expect((await tools.edit(name, "later\nextra", "final")).error).toBeUndefined()
+    await waitForTurnCaptures("main", [turn])
+    const finalCaptures = captures.all(turn)
+    expect(finalCaptures).toHaveLength(4)
+    expect(finalCaptures.every(({ state }) => state === "recorded")).toBe(true)
+    expect(finalCaptures.filter(({ edit_counts }) => edit_counts !== null)).toEqual(savedEdits)
+    const change = row("main", turn, name)
+    expect(change).toMatchObject({ edit_patches: storedPatches, guard: expect.any(String) })
+    await expect(invoke("summaries", [turn])).resolves.toMatchObject([{ files: 1, added: 2, removed: 0 }])
+    await expect(invoke("patch", turn, Number(change?.id))).resolves.toContain("+final\n+keep\n")
+    await expect(invoke("preview", turn)).resolves.toMatchObject({ canApply: true })
+    await invoke("rewind", turn)
+    await expect(access(path.join(folder, name))).rejects.toMatchObject({ code: "ENOENT" })
+  } finally {
+    setCompactEditCaptureEnabled(false)
+    metadata.run(previous ?? "{}")
+  }
 })
 
 it("uses the physical file spelling for net edits and rewind without folding distinct files", async () => {
@@ -958,6 +1449,59 @@ it("keeps the history worker available after a single review request times out",
   }
 })
 
+it("saves and reviews an observation when the worker is slow to start", async () => {
+  await Promise.all(workers.map((worker) => worker.terminate()))
+  const turn = "slow-history-startup"
+  const { tools } = await sandbox("main", turn)
+  workerStartupDelayMs = TURN_FILE_REQUEST_TIMEOUT_MS + TURN_FILE_CHECKOUT_TIMEOUT_MS + 150
+  try {
+    expect((await tools.write("first.txt", "first saved file\n")).error).toBeUndefined()
+    expect(sqlite.prepare("SELECT state FROM turn_file_capture_events WHERE turn=?").get(turn))
+      .toEqual({ state: "pending" })
+    await waitForTurnCaptures("main", [turn])
+    const saved = row("main", turn, "first.txt")
+    expect(saved).toMatchObject({ note: "", added: 1, removed: 0 })
+    await workers.at(-1)!.terminate()
+    await expect(getTurnPatch("main", turn, Number(saved?.id))).resolves.toContain("+first saved file")
+  } finally {
+    workerStartupDelayMs = 0
+  }
+}, 12_000)
+
+it("does not start abandoned history workers after a slow worker exit", async () => {
+  const turn = "slow-history-exit"
+  const { tools } = await sandbox("main", turn)
+  expect((await tools.write("first.txt", "saved before exit\n")).error).toBeUndefined()
+  await waitForTurnCaptures("main", [turn])
+  const id = Number(row("main", turn, "first.txt")?.id)
+  const worker = workers.at(-1)!
+  const terminate = worker.terminate.bind(worker)
+  const release = Promise.withResolvers<void>()
+  const exit = vi.spyOn(worker, "terminate").mockImplementation(() => release.promise.then(terminate))
+  const workerCount = workers.length
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    expect(await getTurnPatch("main", turn, id)).toContain("+saved before exit")
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(exit).toHaveBeenCalledTimes(1)
+    for (let wave = 0; wave < 3; wave++) {
+      const review = expect(getTurnPatch("main", turn, id)).rejects.toThrow(/超时/)
+      await vi.advanceTimersByTimeAsync(5000)
+      await review
+    }
+    expect(workers).toHaveLength(workerCount)
+    release.resolve()
+    await exit.mock.results[0]?.value
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await expect(getTurnPatch("main", turn, id)).resolves.toContain("+saved before exit")
+    expect(workers).toHaveLength(workerCount + 1)
+  } finally {
+    release.resolve()
+    exit.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
 it.each([true, false])("recovers a stalled save worker only without further progress (%s)", async (
   progress
 ) => {
@@ -977,7 +1521,7 @@ it.each([true, false])("recovers a stalled save worker only without further prog
   try {
     const write = tools.write("stalled.txt", "stalled observation\n")
     await dropped.promise
-    await vi.advanceTimersByTimeAsync(2001)
+    await vi.advanceTimersByTimeAsync(TURN_FILE_REQUEST_TIMEOUT_MS + TURN_FILE_CHECKOUT_TIMEOUT_MS + 1)
     expect((await write).error).toBeUndefined()
     expect(await getTurnPatch("main", turn, id)).toContain("+first")
     if (progress) {
@@ -985,7 +1529,7 @@ it.each([true, false])("recovers a stalled save worker only without further prog
       await waitForTurnCaptures("main", [turn])
     }
     const exit = progress ? undefined : once(worker, "exit")
-    await vi.advanceTimersByTimeAsync(2001)
+    await vi.advanceTimersByTimeAsync(TURN_FILE_REQUEST_TIMEOUT_MS + 1)
     await exit
     expect(await getTurnPatch("main", turn, id)).toContain("+first")
     expect(workers.at(-1) === worker).toBe(progress)
@@ -1013,7 +1557,7 @@ it("lets a queued save finish after a stalled save times out", async () => {
     expect((await tools.write("first.txt", "first")).error).toBeUndefined()
     expect((await tools.write("second.txt", "second")).error).toBeUndefined()
     const deliver = await queued.promise
-    await vi.advanceTimersByTimeAsync(2001)
+    await vi.advanceTimersByTimeAsync(TURN_FILE_REQUEST_TIMEOUT_MS + TURN_FILE_CHECKOUT_TIMEOUT_MS + 1)
     deliver()
     await waitForTurnCaptures("main", [turn])
     expect(row("main", turn, "second.txt")?.added).toBe(1)
@@ -1022,6 +1566,74 @@ it("lets a queued save finish after a stalled save times out", async () => {
   } finally {
     vi.useRealTimers()
     post.mockRestore()
+  }
+})
+
+it("allows a delayed Windows save and its FIFO successors one shared evidence budget", async () => {
+  const turn = "delayed-windows-save-budget"
+  const { folder, tools } = await sandbox("main", turn)
+  // An earlier observation can finish while its stalled identity read still holds the worker lane.
+  await workers.at(-1)?.terminate()
+  await tools.write("warm.txt", "ready")
+  await waitForTurnCaptures("main", [turn])
+
+  const observer = createFileObserver("main", turn, folder, () => "save-budget")
+  const worker = workers.at(-1)!
+  const send = worker.postMessage.bind(worker)
+  type HeldObservation = { budget: number; deliver(): void }
+  const submissions = new Map<string, PromiseWithResolvers<HeldObservation>>()
+  const heldPorts = new Set<MessagePort>()
+  const post = vi.spyOn(worker, "postMessage").mockImplementation((message, transfer) => {
+    const submission = submissions.get(message.change?.path)
+    if (!submission) return send(message, transfer)
+    const port: MessagePort = message.port
+    heldPorts.add(port)
+    submission.resolve({ budget: message.deadline - Date.now(), deliver() {
+      send(message, transfer)
+      heldPorts.delete(port)
+    } })
+  })
+  const content = Buffer.from("saved contents\n")
+  async function capture(name: string, delayed: boolean) {
+    const submission = Promise.withResolvers<HeldObservation>()
+    submissions.set(name, submission)
+    const file = path.join(folder, name)
+    const observation = await observer.begin(file, true, undefined, { marketChecked: true })
+    expect(observation?.canSnapshot).toBe(true)
+    await writeFile(file, content)
+    const identity = evidenceIdentity(await stat(file, { bigint: true }))
+    await observation!.complete(null, content, delayed ? Promise.resolve(identity) : identity)
+    return submission.promise
+  }
+
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+  try {
+    const first = await capture("first.txt", true)
+    const second = await capture("second.txt", true)
+    const following = await capture("following.txt", false)
+    const saveMs = TURN_FILE_REQUEST_TIMEOUT_MS + TURN_FILE_CHECKOUT_TIMEOUT_MS
+    const evidenceMs = TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS + historyStore.HISTORY_DISK_TIMEOUT_MS
+    expect([first.budget, second.budget, following.budget]).toEqual([
+      saveMs + evidenceMs,
+      saveMs + evidenceMs + TURN_FILE_PATCH_TIMEOUT_MS,
+      saveMs + evidenceMs + 2 * TURN_FILE_PATCH_TIMEOUT_MS
+    ])
+
+    await vi.advanceTimersByTimeAsync(saveMs + 2 * TURN_FILE_PATCH_TIMEOUT_MS + 1)
+    for (const observation of [first, second, following]) observation.deliver()
+    await waitForTurnCaptures("main", [turn])
+    for (const name of ["first.txt", "second.txt", "following.txt"]) {
+      expect(row("main", turn, name)).toMatchObject({ note: "", result: new Uint8Array(content) })
+    }
+
+    const later = await capture("later.txt", false)
+    expect(later.budget).toBe(saveMs)
+    later.deliver()
+  } finally {
+    for (const port of heldPorts) port.close()
+    post.mockRestore()
+    vi.useRealTimers()
+    await waitForTurnCaptures("main", [turn])
   }
 })
 
@@ -1113,12 +1725,22 @@ it.each(["present", "unreadable"])("does not store file bytes when market protec
       return actual.access(target, mode)
     })
   }
+  const post = vi.spyOn(Worker.prototype, "postMessage")
   try {
     expect((await tools.edit("notes.txt", "preimage", "result")).error).toBeUndefined()
     await waitForTurnCaptures("main", [turn])
-    expect(row("main", turn, "notes.txt")).toMatchObject({ original: null, result: null, guard: null })
+    expect(row("main", turn, "notes.txt")).toMatchObject({
+      original: null,
+      result: null,
+      guard: null,
+      note: markerState === "present" ? "文件受市场资源保护" : "无法验证文件的市场资源保护状态"
+    })
+    const postedChange = post.mock.calls.map(([message]) => message.change)
+      .find((change) => change?.turn === turn)
+    expect(postedChange).toMatchObject({ before: undefined, after: undefined, target: null })
     expect(await readFile(file, "utf8")).toBe("private result")
   } finally {
+    post.mockRestore()
     open.mockRestore()
     vi.mocked(access).mockImplementation(actual.access)
   }
@@ -1968,7 +2590,8 @@ it.runIf(hasSpareFilesystemThreads)(
     auditWorkerGit = { git: path.join(folder, ".git"), fifo }
     try {
       expect((await tools.write("tracked.txt", "from history\n")).error).toBeUndefined()
-      await vi.waitFor(() => expect(auditGitWorkers).toHaveLength(1))
+      // This worker was just restarted. Measure isolation after its Git read begins.
+      await vi.waitFor(() => expect(auditGitWorkers).toHaveLength(1), { timeout: 5000 })
       const previous = await Promise.race([
         Promise.all([
           plain.write("baseline-after.txt", "baseline after"),
@@ -2009,11 +2632,183 @@ it.runIf(hasSpareFilesystemThreads)(
   }
 )
 
+it.each([
+  { nextReadMs: 80, outcome: { status: "fulfilled", value: "available" } },
+  {
+    nextReadMs: 200,
+    outcome: { status: "rejected", reason: expect.any(historyStore.TurnFileVerificationTimeoutError) }
+  }
+])("settles queued captures after the total budget while a read takes $nextReadMs ms", async ({ nextReadMs, outcome }) => {
+  const { folder } = await sandbox("main", "compound-evidence-timeout")
+  const readAfter = (ms: number) => () => new Promise<void>((resolve) => setTimeout(resolve, ms))
+  const finishedQueuedCheck = vi.fn()
+  vi.useFakeTimers()
+  try {
+    const checks = Promise.allSettled([
+      historyStore.verifyTurnFileCapture(folder, async ({ read }) => {
+        await read(readAfter(80))
+        await read(readAfter(nextReadMs))
+      }),
+      historyStore.verifyTurnFileCapture(folder, ({ read }) => read(async () => "available"))
+        .finally(finishedQueuedCheck)
+    ])
+    await vi.advanceTimersByTimeAsync(150)
+    expect(finishedQueuedCheck).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(80 + nextReadMs - 150)
+    const [expired, queued] = await checks
+    expect(expired).toEqual({ status: "rejected", reason: expect.any(historyStore.TurnFileVerificationTimeoutError) })
+    expect(queued).toEqual(outcome)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it("allows the post-write market lookup to finish within its background budget", async () => {
+  const { folder } = await sandbox("main", "slow-market-recheck")
+  await writeFile(path.join(folder, "tracked.txt"), "recorded contents")
+  const target = await historyStore.filePathGuard(folder, "tracked.txt")
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
+  const marker = path.join(folder, MARKET_CONTENT_MARKER)
+  const entered = Promise.withResolvers<void>()
+  vi.mocked(access).mockImplementation(async (file, mode) => {
+    if (file === marker) {
+      entered.resolve()
+      await new Promise<void>((resolve) => setTimeout(resolve, 200))
+    }
+    return actual.access(file, mode)
+  })
+  vi.useFakeTimers()
+  try {
+    const result = historyStore.canKeepTurnFileSnapshot(folder, "tracked.txt", target)
+    await entered.promise
+    await vi.advanceTimersByTimeAsync(200)
+    await expect(result).resolves.toBe(true)
+  } finally {
+    vi.useRealTimers()
+    vi.mocked(access).mockImplementation(actual.access)
+  }
+})
+
+it("can review and rewind an edit when several ancestor marker reads complete slowly", async () => {
+  const turn = "slow-ancestor-markers"
+  const { folder, tools } = await sandbox("main", turn)
+  const relative = path.join("a", "b", "c", "d", "sample.txt")
+  const file = path.join(folder, relative)
+  await mkdir(path.dirname(file), { recursive: true })
+  await writeFile(file, "original\nkeep\n")
+  execFileSync("git", ["init", "-q"], { cwd: path.dirname(file) })
+  execFileSync("git", ["add", "sample.txt"], { cwd: path.dirname(file) })
+  execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "initial"
+  ], { cwd: path.dirname(file) })
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
+  const markers = new Set([file, path.dirname(file), path.dirname(path.dirname(file))].map(
+    (ancestor) => path.join(ancestor, MARKET_CONTENT_MARKER)
+  ))
+  const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='main'")
+  const previous = sqlite.prepare("SELECT metadata FROM threads WHERE thread_id='main'").get()?.metadata
+  metadata.run(JSON.stringify({ workspacePath: folder }))
+  const event = {} as IpcMainInvokeEvent
+  const handlers = new Map<string, (sender: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>()
+  registerTurnFileHandlers(
+    { handle: (channel, handler) => { handlers.set(channel, handler) } } as IpcMain,
+    (sender, thread) => sender === event && thread === "main",
+    () => false
+  )
+  try {
+    vi.mocked(access).mockImplementation(async (name, mode) => {
+      if (typeof name === "string" && markers.delete(name)) {
+        await new Promise((resolve) => setTimeout(resolve, 185))
+      }
+      return actual.access(name, mode)
+    })
+    expect((await tools.edit(relative, "original", "edited")).error).toBeUndefined()
+    await waitForTurnCaptures("main", [turn])
+    expect(markers.size).toBe(0)
+    const saved = row("main", turn, relative)!
+    expect(saved).toMatchObject({ added: 1, removed: 1, note: "", guard: expect.any(String) })
+    await expect(getTurnPatch("main", turn, Number(saved.id))).resolves.toContain("-original\n+edited")
+    await handlers.get("turnFiles:rewind")!(event, "main", turn)
+    expect(await readFile(file, "utf8")).toBe("original\nkeep\n")
+  } finally {
+    metadata.run(previous ?? "{}")
+    vi.mocked(access).mockImplementation(actual.access)
+  }
+})
+
+it.runIf(hasSpareFilesystemThreads)("verifies queued captures after a transient post-write market stall", async () => {
+  const turn = "transient-market-stall"
+  const { folder } = await sandbox("main", turn)
+  const warm = await sandbox("main", "warm-transient-market", folder)
+  expect((await warm.tools.write("warm.txt", "worker ready")).error).toBeUndefined()
+  await waitForTurnCaptures("main", ["warm-transient-market"])
+
+  const observer = createFileObserver("main", turn, folder, () => "concurrent-writes")
+  const files = ["stalled.txt", "healthy.txt"].map((name) => path.join(folder, name))
+  const captures = await Promise.all(files.map((file) => observer.begin(file, true, undefined, { marketChecked: true })))
+  expect(captures.map((capture) => capture?.canSnapshot)).toEqual([true, true])
+  const content = Buffer.from("written text\n")
+  const identities = await Promise.all(files.map(async (file) => {
+    await writeFile(file, content, { flag: "wx" })
+    return evidenceIdentity(await stat(file, { bigint: true }))
+  }))
+
+  const fifo = path.join(root, "transient-market-marker")
+  execFileSync("mkfifo", [fifo])
+  const [stalledMarker, healthyMarker] = files.map((file) => path.join(file, MARKET_CONTENT_MARKER))
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
+  const entered = Promise.withResolvers<void>()
+  const healthyLookup = vi.fn()
+  let blocked = false
+  vi.mocked(access).mockImplementation(async (file, mode) => {
+    if (file === stalledMarker) {
+      blocked = true
+      entered.resolve()
+      const handle = await actual.open(fifo, "r")
+      await handle.close()
+    }
+    if (file === healthyMarker) healthyLookup()
+    return actual.access(file, mode)
+  })
+  try {
+    await Promise.all(captures.map((capture, index) => capture!.complete(null, content, identities[index])))
+    await entered.promise
+    await vi.waitFor(() => expect(row("main", turn, "stalled.txt")).toMatchObject({
+      added: null, result: null, note: "无法验证文件的市场资源保护状态"
+    }))
+    expect(healthyLookup).not.toHaveBeenCalled()
+    expect(sqlite.prepare("SELECT count(*) n FROM turn_file_capture_events WHERE turn=? AND state='pending'").get(turn))
+      .toEqual({ n: 1 })
+    await releaseBlockedFilesystem(fifo)
+    blocked = false
+
+    await waitForTurnCaptures("main", [turn])
+    expect(healthyLookup).toHaveBeenCalledTimes(1)
+    expect(row("main", turn, "healthy.txt")).toMatchObject({
+      added: 1, removed: 0, result: new Uint8Array(content), note: ""
+    })
+  } finally {
+    vi.mocked(access).mockImplementation(actual.access)
+    if (blocked) await releaseBlockedFilesystem(fifo)
+    await waitForTurnCaptures("main", [turn])
+  }
+})
+
 it.runIf(hasSpareFilesystemThreads)(
   "bounds post-write market checks and drops snapshots when protection cannot be verified",
   async () => {
     const turn = "stalled-market-recheck"
     const { folder, tools } = await sandbox("main", turn)
+    const otherTurn = "healthy-workspace-during-market-stall"
+    const { folder: otherFolder, tools: other } = await sandbox("side", otherTurn)
+    const otherFile = path.join(otherFolder, "other.txt")
+    await writeFile(otherFile, "original\n")
+    execFileSync("git", ["init", "-q"], { cwd: otherFolder })
+    execFileSync("git", ["add", "--", "other.txt"], { cwd: otherFolder })
+    execFileSync("git", [
+      "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
+      "commit", "-qm", "initial"
+    ], { cwd: otherFolder })
     const plain = new LocalSandbox({ rootDir: folder, runId: "no-summary", windowsSandbox: "none" })
     const fifo = path.join(root, "post-write-marker-stall")
     execFileSync("mkfifo", [fifo])
@@ -2028,28 +2823,57 @@ it.runIf(hasSpareFilesystemThreads)(
       }
       return actual.access(file, mode)
     })
+    const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='side'")
+    metadata.run(JSON.stringify({ workspacePath: otherFolder }))
     const writes = Promise.all(Array.from({ length: 8 }, (_, index) =>
       tools.write(`tracked-${index}.txt`, "sensitive contents")))
     try {
       await vi.waitFor(() => expect(entered).toHaveBeenCalledTimes(1))
       const previous = await Promise.race([
-        plain.write("plain.txt", "ordinary write"),
+        Promise.all([
+          plain.write("plain.txt", "ordinary write"),
+          other.edit("other.txt", "original", "healthy history")
+        ]),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 500))
       ])
-      expect(previous).toMatchObject({ path: "plain.txt" })
+      expect(previous).toMatchObject([{ path: "plain.txt" }, { path: "other.txt" }])
       const finished = await Promise.race([
         writes,
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 250))
       ])
       expect(finished?.every((result) => !result.error)).toBe(true)
-      await waitForTurnCaptures("main", [turn])
+      await Promise.all([waitForTurnCaptures("main", [turn]), waitForTurnCaptures("side", [otherTurn])])
       expect(entered).toHaveBeenCalledTimes(1)
-      expect(sqlite.prepare(
-        "SELECT count(*) AS n FROM turn_file_changes WHERE thread=? AND turn=? AND result IS NULL"
-      ).get("main", turn)).toEqual({ n: 8 })
+      const rows = sqlite.prepare(
+        "SELECT note, result FROM turn_file_changes WHERE thread=? AND turn=?"
+      ).all("main", turn)
+      expect(rows).toHaveLength(8)
+      expect(rows.every(({ result }) => result === null)).toBe(true)
+      expect(rows).toContainEqual({ result: null, note: "无法验证文件的市场资源保护状态" })
+      const followup = await Promise.race([
+        tools.write("follow-up.txt", "follow-up write"),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 150))
+      ])
+      expect(followup).toMatchObject({ path: "follow-up.txt" })
+      const saved = row("side", otherTurn, "other.txt")
+      expect(saved).toMatchObject({ note: "", added: 1, guard: expect.any(String) })
+      await expect(getTurnPatch("side", otherTurn, Number(saved?.id))).resolves.toContain("+healthy history")
+
+      const event = {} as IpcMainInvokeEvent
+      const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>>()
+      registerTurnFileHandlers(
+        { handle: (channel, handler) => { handlers.set(channel, handler) } } as IpcMain,
+        (sender, thread) => sender === event && thread === "side",
+        () => false
+      )
+      await handlers.get("turnFiles:rewind")!(event, "side", otherTurn)
+      expect(await readFile(otherFile, "utf8")).toBe("original\n")
     } finally {
+      metadata.run("{}")
       vi.mocked(access).mockImplementation(actual.access)
       await releaseBlockedFilesystem(fifo)
+      await writes
+      await Promise.all([waitForTurnCaptures("main", [turn]), waitForTurnCaptures("side", [otherTurn])])
     }
   }
 )

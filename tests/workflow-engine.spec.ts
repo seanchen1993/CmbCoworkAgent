@@ -216,6 +216,13 @@ function testReconcileHydratedRun(): void {
     startedAtMs: 0
   })
   const live = mk("running")
+  const entered = { ...live, phaseHistory: { startedAtMs: 0, fromStart: true, entered: ["phase A"] } }
+  assert(reconcileHydratedWorkflowRun(entered, mk("completed")).phaseHistory === entered.phaseHistory,
+    "a terminal snapshot of this attempt keeps observed phase markers")
+  assert(!reconcileHydratedWorkflowRun(entered, { ...mk("completed"), startedAtMs: 1 }).phaseHistory,
+    "a later attempt sharing the run id must not inherit its predecessor's phase markers")
+  assert(reconcileHydratedWorkflowRun(entered, { ...mk("aborted"), startedAtMs: -1 }) === entered,
+    "a late snapshot of an older attempt cannot stop the active attempt on screen")
   assert(
     reconcileHydratedWorkflowRun(live, mk("running")) === live,
     "both running keeps the live state (may hold fresher progress)"

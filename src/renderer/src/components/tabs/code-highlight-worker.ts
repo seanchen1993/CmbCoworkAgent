@@ -1,4 +1,4 @@
-import { createCssVariablesTheme, createHighlighterCore, type HighlighterCore } from "shiki/core"
+import { createCssVariablesTheme, createHighlighterCore, type DecorationItem, type HighlighterCore, type LanguageRegistration } from "shiki/core"
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript"
 import langTypescript from "shiki/langs/typescript.mjs"
 import langTsx from "shiki/langs/tsx.mjs"
@@ -13,11 +13,17 @@ import langYaml from "shiki/langs/yaml.mjs"
 import langBash from "shiki/langs/bash.mjs"
 import langSql from "shiki/langs/sql.mjs"
 
+export interface HighlightSection {
+  code: string
+  decorations?: DecorationItem[]
+}
+
 interface HighlightRequest {
   type: "highlight"
   requestId: number
-  content: string
+  content: string | HighlightSection[]
   language: string
+  grammar?: LanguageRegistration[]
 }
 
 interface CancelRequest {
@@ -67,15 +73,18 @@ self.onmessage = (event: MessageEvent<HighlightRequest | CancelRequest>): void =
   void (async () => {
     try {
       const highlighter = await getHighlighter()
-      if (cancelled.delete(request.requestId)) return
-      const html = highlighter.codeToHtml(request.content, {
-        lang: request.language,
-        theme: "cmbdevclaw"
-      })
-      if (cancelled.delete(request.requestId)) return
-      if (html.length > MAX_HIGHLIGHT_HTML_CHARS) {
-        throw new Error("Highlighted preview exceeded its response budget")
+      // A cancelled first request can still carry a grammar needed by later requests.
+      if (request.grammar && !highlighter.getLoadedLanguages().includes(request.language)) {
+        highlighter.loadLanguageSync(request.grammar)
       }
+      if (cancelled.delete(request.requestId)) return
+      const sections = typeof request.content === "string" ? [{ code: request.content }] : request.content
+      let html = ""
+      for (const { code, decorations } of sections) {
+        html += highlighter.codeToHtml(code, { lang: request.language, theme: "cmbdevclaw", decorations })
+        if (html.length > MAX_HIGHLIGHT_HTML_CHARS) throw new Error("Highlighted preview exceeded its response budget")
+      }
+      if (cancelled.delete(request.requestId)) return
       self.postMessage({ type: "result", requestId: request.requestId, ok: true, html })
     } catch (error) {
       self.postMessage({

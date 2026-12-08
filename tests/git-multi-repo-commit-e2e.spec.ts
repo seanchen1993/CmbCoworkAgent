@@ -313,7 +313,33 @@ async function verifyAuthorizedPanel(
     page.getByRole("button", { name: `查看 ${path} 的 diff`, exact: true })
   await mainOption.click()
   await file("workspace-only.txt").waitFor()
+  await file("workspace-only.txt").getByText("未跟踪", { exact: true }).first().waitFor()
+  await file("tracked.txt").getByText("修改", { exact: true }).first().waitFor()
   await file("external-only.txt").waitFor({ state: "hidden" })
+  await page.getByRole("button", { name: "全部回退", exact: true }).click()
+  const reject = page.getByRole("dialog").filter({ hasText: "选择要回退的文件" })
+  await reject.getByRole("checkbox", { name: "全选", exact: true, checked: true }).uncheck()
+  const nestedCopy = reject.locator("label").filter({
+    has: page.locator('[title="main/workspace-only.txt"]')
+  })
+  await nestedCopy.getByRole("checkbox").check()
+  await reject.getByRole("button", { name: "确认回退", exact: true }).click()
+  await reject.waitFor({ state: "hidden" })
+  assert(!existsSync(join(mainRepository, "main", "workspace-only.txt")),
+    "子仓库批量回退保留文件路径中与仓库同名的首段")
+  assert(readFileSync(join(mainRepository, "workspace-only.txt"), "utf8") === "workspace only\n",
+    "子仓库批量回退保留仓库根目录的同名未选文件")
+  mkdirSync(join(mainRepository, "main"), { recursive: true })
+  writeFileSync(join(mainRepository, "main", "workspace-only.txt"), "nested again\n")
+  await page.getByRole("button", { name: "刷新", exact: true }).click()
+  await file("main/workspace-only.txt").click()
+  await page.getByText("nested again", { exact: true }).waitFor()
+  await page.getByRole("button", { name: "回退文件", exact: true }).click()
+  await page.getByRole("button", { name: "确认回退", exact: true }).click()
+  await file("main/workspace-only.txt").waitFor({ state: "hidden" })
+  assert(!existsSync(join(mainRepository, "main", "workspace-only.txt")) &&
+    readFileSync(join(mainRepository, "workspace-only.txt"), "utf8") === "workspace only\n",
+    "子仓库单文件回退只删除详情中展示的嵌套路径")
   await file("tracked.txt").click()
   const workspaceLine = page.getByText("pending in main checkout", { exact: true })
   await workspaceLine.waitFor()
@@ -321,6 +347,43 @@ async function verifyAuthorizedPanel(
   await picker.click()
   await externalOption.click()
   await file("external-only.txt").waitFor()
+  const compound = file("external-only.txt")
+  const compactLabel = compound.getByText("AM", { exact: true })
+  const fullLabel = compound.getByText("新增/修改", { exact: true })
+  await compactLabel.waitFor()
+  await fullLabel.waitFor({ state: "hidden" })
+  const description = await compound.getAttribute("aria-description")
+  assert(description?.includes("暂存区新增"),
+    "复合状态在打开 diff 前显示暂存区信息")
+  assert(description?.includes("工作区修改"),
+    "复合状态在打开 diff 前显示工作区信息")
+  const divider = page.getByRole("separator", { name: "调整面板宽度" }).last()
+  const initial = await divider.boundingBox()
+  if (!initial) throw new Error("Git 面板宽度调节器不可见")
+  const resize = async (targetX: number) => {
+    const box = await divider.boundingBox()
+    if (!box) throw new Error("Git 面板宽度调节器不可见")
+    const y = box.y + box.height / 2
+    await page.mouse.move(box.x + box.width / 2, y)
+    await page.mouse.down()
+    try {
+      await page.mouse.move(targetX, y, { steps: 10 })
+    } finally {
+      await page.mouse.up()
+    }
+  }
+  await resize(initial.x - 350)
+  await fullLabel.waitFor()
+  await compactLabel.waitFor({ state: "hidden" })
+  assert(await compound.getAttribute("aria-description") === description,
+    "调宽面板后显示中文复合标签，保留完整无障碍说明")
+  await compound.click()
+  await page.getByText("新增/修改", { exact: true }).filter({ visible: true }).last().waitFor()
+  await page.getByText("updated external only", { exact: true }).waitFor()
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "git-panel-file-change-types.png") })
+  await resize(initial.x + initial.width / 2)
+  await compactLabel.waitFor()
+  await fullLabel.waitFor({ state: "hidden" })
   await page.getByRole("button", { name: "Pull 远端代码", exact: true }).waitFor()
   await page.getByRole("button", { name: "Push 推送", exact: true }).waitFor()
   await file("workspace-only.txt").waitFor({ state: "hidden" })
@@ -402,9 +465,14 @@ async function verifyExternalTaskBinding(
   remote: string
 ): Promise<void> {
   writeFileSync(join(mainRepository, "workspace-only.txt"), "workspace only\n")
+  mkdirSync(join(mainRepository, "main"), { recursive: true })
+  writeFileSync(join(mainRepository, "main", "workspace-only.txt"), "nested only\n")
   writeFileSync(join(linkedWorktree, "linked-only.txt"), "linked only\n")
   writeFileSync(join(external, "external-only.txt"), "external only\n")
+  git(external, ["add", "--", "external-only.txt"])
+  writeFileSync(join(external, "external-only.txt"), "updated external only\n")
   writeFileSync(join(external, "tracked.txt"), "reviewed external change\n")
+  await page.getByRole("button", { name: "查看 tracked.txt 的 diff", exact: true }).first().waitFor()
   const repositories = page.getByRole("button", { name: /^操作仓库/ })
   await repositories.click()
   const repositoryMenu = page.getByRole("dialog")
@@ -423,6 +491,7 @@ async function verifyExternalTaskBinding(
     console.error(`[git-e2e] 授权仓库面板快照：\n${await page.locator("body").innerText()}`)
     throw error
   }
+  git(external, ["reset", "-q", "HEAD", "--", "external-only.txt"])
   unlinkSync(join(external, "external-only.txt"))
 
   const hooks = join(external, ".git", "task-hooks")
@@ -608,9 +677,38 @@ async function verifyAuthorizedPanelWrites(
   )
 
   const incomingFile = join(external, "incoming.txt")
-  writeFileSync(incomingFile, "discard from selected checkout\n")
+  git(external, ["config", "status.renames", "copies"])
+  const copied = join(external, "copied.txt")
+  const dialogCopy = join(external, "dialog-copy.txt")
+  writeFileSync(copied, readFileSync(incomingFile))
+  writeFileSync(dialogCopy, readFileSync(incomingFile))
+  writeFileSync(incomingFile, "independent staged edit\n")
+  git(external, ["add", "--", "incoming.txt", "copied.txt", "dialog-copy.txt"])
+  writeFileSync(incomingFile, "independent working tree edit\n")
+  const sourceEditsPreserved = () =>
+    git(external, ["show", ":incoming.txt"]) === "independent staged edit" &&
+    readFileSync(incomingFile, "utf8").trim() === "independent working tree edit"
   writeFileSync(join(external, "panel-local.tmp"), "ignore this file\n")
   await page.getByRole("button", { name: "刷新", exact: true }).click()
+  const copiedDiff = page.getByRole("button", { name: "查看 copied.txt 的 diff", exact: true })
+  await copiedDiff.getByText("复制", { exact: true }).first().waitFor()
+  await copiedDiff.click()
+  await page.getByRole("button", { name: "回退文件", exact: true }).click()
+  await page.getByRole("button", { name: "确认回退", exact: true }).click()
+  await copiedDiff.waitFor({ state: "hidden" })
+  assert(!existsSync(copied), "单独回退移除复制目标")
+  assert(sourceEditsPreserved(), "单独回退复制目标保留来源工作区和暂存区修改")
+  const dialogCopyDiff = page.getByRole("button", { name: "查看 dialog-copy.txt 的 diff", exact: true })
+  await dialogCopyDiff.getByText("复制", { exact: true }).first().waitFor()
+  await page.getByRole("button", { name: "全部回退", exact: true }).click()
+  await reject.getByRole("checkbox", { name: "全选", exact: true, checked: true }).uncheck()
+  await reject.getByRole("checkbox", { name: /dialog-copy\.txt/ }).check()
+  await reject.getByRole("button", { name: "确认回退", exact: true }).click()
+  await reject.waitFor({ state: "hidden" })
+  await dialogCopyDiff.waitFor({ state: "hidden" })
+  assert(!existsSync(dialogCopy) && existsSync(join(external, "panel-local.tmp")),
+    "回退弹窗仅移除勾选的复制目标")
+  assert(sourceEditsPreserved(), "回退弹窗保留复制来源的独立工作区与暂存区修改")
   const incomingDiff = page.getByRole("button", { name: "查看 incoming.txt 的 diff", exact: true })
   await incomingDiff.click()
   await page.getByRole("button", { name: "回退文件", exact: true }).click()
@@ -622,6 +720,73 @@ async function verifyAuthorizedPanelWrites(
   await localDiff.waitFor({ state: "hidden" })
   assert(git(external, ["check-ignore", "panel-local.tmp"]) === "panel-local.tmp" &&
     existsSync(join(external, "panel-local.tmp")), "忽略规则在授权仓库生效并保留本地文件")
+}
+
+async function verifyBatchManualCommit(
+  page: Page, workspace: string, external: string, linkedWorktree: string
+): Promise<void> {
+  const sameName = "batch-shared.txt"
+  const linkedHead = git(linkedWorktree, ["rev-parse", "HEAD"])
+  const externalHead = git(external, ["rev-parse", "HEAD"])
+  writeFileSync(join(workspace, sameName), "workspace selection\n")
+  writeFileSync(join(external, sameName), "authorized selection\n")
+  // A real failing hook makes only the external checkout fail the first attempt.
+  const hooks = join(external, ".git", "batch-hooks")
+  mkdirSync(hooks)
+  const rejectHook = join(hooks, "pre-commit")
+  writeFileSync(rejectHook, "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+  git(external, ["config", "core.hooksPath", hooks])
+
+  await page.getByRole("button", { name: "任务提交设置", exact: true }).click()
+  await saveExternalAuthorization(page, external, "QA-EXTERNAL")
+  await page.getByRole("button", { name: /^操作仓库/ }).click()
+  await page.getByRole("dialog").getByRole("button").filter({ hasText: external }).click()
+  await page.getByRole("button", { name: `查看 ${sameName} 的 diff`, exact: true }).waitFor()
+  await page.getByRole("button", { name: "Commit 提交", exact: true }).click()
+  const dialog = page.getByRole("dialog").filter({ hasText: "Git Commit" })
+  await dialog.locator("#git-commit-repository").click()
+  await page.getByRole("option", { name: "全部仓库", exact: true }).click()
+  const workspaceGroup = dialog.getByRole("group", { name: `仓库 ${workspace}`, exact: true })
+  const externalGroup = dialog.getByRole("group", { name: `仓库 ${external}`, exact: true })
+  const checkbox = (group: typeof workspaceGroup) =>
+    group.getByRole("checkbox", { name: `选择文件 ${sameName}`, exact: true })
+  await checkbox(workspaceGroup).waitFor()
+  await checkbox(externalGroup).waitFor()
+  const selectAll = dialog.getByRole("checkbox", { name: "选择全部仓库的文件" })
+  await selectAll.check()
+  assert(await checkbox(workspaceGroup).isChecked() && await checkbox(externalGroup).isChecked(),
+    "全选覆盖两个同名仓库的文件")
+  await selectAll.uncheck()
+  await checkbox(workspaceGroup).check()
+  assert(!await checkbox(externalGroup).isChecked(), "同名文件按仓库独立选择")
+  await checkbox(externalGroup).check()
+  await dialog.locator("#git-message").fill("manual multi checkout")
+  await page.screenshot({ path: join(SCREENSHOT_DIR, "git-panel-multi-commit.png") })
+  await dialog.locator("#git-commit-button").click()
+  const reload = externalGroup.getByRole("button", { name: "重新加载此仓库" })
+  await reload.waitFor({ timeout: 60_000 })
+  const workspaceHead = git(workspace, ["rev-parse", "HEAD"])
+  assert(git(workspace, ["diff-tree", "--no-commit-id", "--name-only", "-r", workspaceHead]) === sameName &&
+    git(workspace, ["show", `HEAD:${sameName}`]) === "workspace selection", "工作区仅提交勾选文件")
+  assert(git(external, ["rev-parse", "HEAD"]) === externalHead &&
+    readFileSync(join(external, sameName), "utf8") === "authorized selection\n", "失败仓库保留待提交文件")
+  unlinkSync(rejectHook)
+  await reload.click()
+  await checkbox(externalGroup).check()
+  await dialog.locator("#git-commit-button").click()
+  await externalGroup.getByText(/已提交/).first().waitFor({ timeout: 60_000 })
+  assert(git(external, ["rev-parse", "HEAD^"]) === externalHead &&
+    git(external, ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"]) === sameName &&
+    git(external, ["show", `HEAD:${sameName}`]) === "authorized selection", "失败仓库重试只生成一个选定文件的提交")
+  assert(git(workspace, ["rev-parse", "HEAD"]) === workspaceHead &&
+    git(linkedWorktree, ["rev-parse", "HEAD"]) === linkedHead, "重试保留已成功仓库和未选工作树")
+  await page.keyboard.press("Escape")
+  await dialog.waitFor({ state: "hidden" })
+  await page.getByRole("button", { name: "QA-EXTERNAL", exact: true }).click()
+  const settings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
+  await settings.getByRole("button", { name: "撤销授权", exact: true }).click()
+  await settings.waitFor({ state: "hidden" })
+  log("PASS 全部仓库逐文件提交、部分失败与重试")
 }
 
 async function deleteWorkspaceThread(page: Page, threadId: string): Promise<void> {
@@ -742,6 +907,7 @@ async function main(): Promise<void> {
       existsSync(join(mainRepository, "workspace-only.txt")) && existsSync(join(linkedWorktree, "linked-only.txt")),
       "授权仓库操作保留会话内主仓库和独立工作树的 HEAD 与待提交文件")
     await page.keyboard.press("Escape")
+    await verifyBatchManualCommit(page, mainRepository, external, linkedWorktree)
     await page.getByRole("tab", { name: "对话模式", exact: true }).click()
     await openChatSettings(page)
     const chatSettings = page.getByRole("dialog", { name: "本任务的 Git 提交" })

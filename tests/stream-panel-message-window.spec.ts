@@ -7,12 +7,14 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   buildStreamPanelMessageWindow,
+  extendWindowForToolResults,
   createStreamPanelMessageProjector,
   shiftStreamPanelMessageWindowEnd,
   STREAM_PANEL_MESSAGE_WINDOW_SHIFT,
   STREAM_PANEL_MESSAGE_WINDOW_SIZE
 } from "../src/renderer/src/lib/stream-panel-message-window"
-import { createSubagentPanelTranscriptProjector } from "../src/renderer/src/lib/subagent-panel-transcript"
+import { createSubagentPanelTranscriptProjector, createSubagentWindowReconciler } from "../src/renderer/src/lib/subagent-panel-transcript"
+import { buildToolResultAssociations, getWorkerToolUiKey } from "../src/renderer/src/lib/worker-tool-result-key"
 import type { Message } from "../src/renderer/src/types"
 
 function message(index: number, content = `content-${index}`): Message {
@@ -44,6 +46,30 @@ assert.equal(latestWindow.start, 9_760)
 assert.equal(latestWindow.end, 10_000)
 assert.equal(latestWindow.messages.length, STREAM_PANEL_MESSAGE_WINDOW_SIZE)
 assert.equal(detachedWindowReads, 0, "the default panel window must not read detached history")
+
+const boundaryCall: Message = { ...message(240), role: "assistant", content: "",
+  tool_calls: [
+    { id: "placeholder", name: "execute", args: {} },
+    { id: "exact", name: "read_file", args: {} }
+  ] }
+const localPage: Message[] = [
+  ...history.slice(0, 240), boundaryCall,
+  { ...message(241), role: "tool", name: "execute", tool_call_id: "actual", content: "failed", is_error: true },
+  { ...message(242), role: "assistant" },
+  { ...message(243), role: "tool", name: "read_file", tool_call_id: "exact", content: "output" },
+  { ...message(244), role: "user" }
+]
+const shown = buildStreamPanelMessageWindow(localPage, 241)
+const source = extendWindowForToolResults(localPage, shown)
+const repaired = createSubagentWindowReconciler()(source.messages)
+const visible = repaired.slice(shown.start - source.start, shown.end - source.start)
+const shownCall = visible.at(-1)!
+assert.equal(visible.length, shown.messages.length)
+assert.deepEqual(shownCall.tool_calls?.map(call => call.id), ["actual", "exact"])
+assert.equal(boundaryCall.tool_calls?.[0].id, "placeholder")
+const results = buildToolResultAssociations(repaired)
+assert.equal(results.get(getWorkerToolUiKey(shownCall.id, "actual", 0))?.is_error, true)
+assert.equal(results.get(getWorkerToolUiKey(shownCall.id, "exact", 1))?.content, "output")
 
 const olderEnd = shiftStreamPanelMessageWindowEnd(
   latestWindow.end,
@@ -263,19 +289,25 @@ for (const panelName of ["SubagentStreamPanel", "WorkflowAgentStreamPanel"]) {
     "utf8"
   )
   assert.match(panelSource, /buildStreamPanelMessageWindow\(fullMessages, messageWindowEnd\)/)
-  assert.match(panelSource, /messages\.map\(\(message, index\) =>/)
+  assert.match(panelSource, /\(compactProjection\?\.visibleMessageIndexes \?\? visibleIndexes\)\.map\([\s(]*index\)? => \{\s*const message = messages\[index\]/)
   assert.doesNotMatch(
     panelSource,
     /fullMessages\.map\(/,
     `${panelName} must not mount or derive rows by mapping the full transcript`
   )
-  assert.match(panelSource, /buildToolResultAssociations\(messages\)/)
+  assert.match(panelSource, /useAgentStreamPresentation\(\{\s*compact, messages(?:\s*:\s*reconciledMessages)?,/)
   assert.match(panelSource, /buildMessageBubbleTimingMeta\(messages\)/)
-  assert.match(panelSource, /buildVisibleMessageLayout\(messages,/)
   assert.match(panelSource, /前一页/)
   assert.match(panelSource, /后一页/)
   assert.match(panelSource, /最新/)
 }
+
+const presentationSource = readFileSync(
+  join(process.cwd(), "src/renderer/src/components/chat/useAgentStreamPresentation.tsx"),
+  "utf8"
+)
+assert.match(presentationSource, /buildToolResultAssociations\(resultSource\)/)
+assert.match(presentationSource, /buildVisibleMessageLayout\(layoutMessages,/)
 
 const subagentPanelSource = readFileSync(
   join(process.cwd(), "src/renderer/src/components/chat/SubagentStreamPanel.tsx"),

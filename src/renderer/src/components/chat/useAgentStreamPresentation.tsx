@@ -1,0 +1,165 @@
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from "react"
+import type { Message, ToolCallState } from "@/types"
+import { workflowAgentLayoutMessages } from "@/lib/workflow-agent-message-projection"
+import { createCompactToolProjector, type CompactGroup } from "@/lib/compact-tool-projection"
+import { buildToolResultAssociations, getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
+import { buildVisibleMessageLayout, messageRendersNothing } from "@/lib/message-display-visibility"
+import { getCompactToolResultStatus } from "@/lib/tool-call-display-state"
+import type { CompactBubblePresentation } from "./MessageBubble"
+
+const plainCompactReply: CompactBubblePresentation = { hideAssistantHead: true }
+
+const CompactToolGroup = lazy(() =>
+  import("./CompactToolGroup").then((module) => ({ default: module.CompactToolGroup }))
+)
+const CompactWorkedHeader = lazy(() =>
+  import("./CompactToolGroup").then((module) => ({ default: module.CompactWorkedHeader }))
+)
+
+export function useAgentStreamPresentation({
+  compact, messages, scope, threadId, workspacePath, isRunning, isTailWindow,
+  durationMs, useRecordedDuration, nextMessageRole, toolResultMessages, transcriptFilePreview, openAgentFile, hasExtraRow
+}: {
+  compact: boolean
+  messages: Message[]
+  scope: string
+  threadId: string
+  workspacePath?: string | null
+  isRunning: boolean
+  isTailWindow: boolean
+  durationMs?: number
+  useRecordedDuration?: boolean
+  nextMessageRole?: Message["role"]
+  toolResultMessages?: Message[]
+  transcriptFilePreview?: "workspace" | "tool"
+  openAgentFile?: (path: string, trigger: HTMLButtonElement | null) => void
+  hasExtraRow?: (message: Message) => boolean
+}) {
+  const previousLayout = useRef<Message[] | undefined>(undefined)
+  const liveCompact = compact && isRunning
+  const layoutMessages = liveCompact ? workflowAgentLayoutMessages(previousLayout.current, messages, isTailWindow) : messages
+  useLayoutEffect(() => {
+    previousLayout.current = liveCompact ? layoutMessages : undefined
+  }, [liveCompact, layoutMessages])
+  const resultSource = toolResultMessages ?? layoutMessages
+  const toolResults = useMemo(() => buildToolResultAssociations(resultSource), [resultSource])
+  const { visibleMessageLayout, visibleIndexes } = useMemo(() => {
+    const visibleIndexes: number[] = []
+    const visibleMessageLayout = buildVisibleMessageLayout(layoutMessages, (message, index) => {
+      if (messageRendersNothing(message) && !hasExtraRow?.(message)) return false
+      visibleIndexes.push(index)
+      return true
+    })
+    return { visibleIndexes, visibleMessageLayout }
+  }, [layoutMessages, hasExtraRow])
+  const compactToolStates = useMemo(() => {
+    if (!compact) return undefined
+    const activeBatch = isRunning && isTailWindow ? layoutMessages[visibleMessageLayout.lastVisibleMessageIndex] : undefined
+    if (!toolResults.size && !activeBatch?.tool_calls?.length) return undefined
+    let states: Map<string, ToolCallState> | undefined
+    for (const message of toolResults.size ? layoutMessages : [activeBatch!]) {
+      message.tool_calls?.forEach((call, slot) => {
+        const key = getWorkerToolUiKey(message.id, call.id, slot)
+        const result = toolResults.get(key)
+        // An independent tool closes the preceding group even while siblings await receipts.
+        const status = result ? getCompactToolResultStatus(call, result) : message === activeBatch ? "running" : undefined
+        if (status) {
+          (states ??= new Map()).set(key, { id: call.id, status, updatedAt: message.created_at })
+        }
+      })
+    }
+    return states
+  }, [compact, isRunning, isTailWindow, layoutMessages, toolResults, visibleMessageLayout.lastVisibleMessageIndex])
+  const [closedHistory, setClosedHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
+  const closedHistoryKeys = closedHistory?.scope === scope ? closedHistory.keys : undefined
+  const projectTools = useMemo(
+    () => compact ? createCompactToolProjector() : undefined,
+    [compact, scope]
+  )
+  const compactProjection = useMemo(() => projectTools?.({
+    enabled: true,
+    threadId,
+    messages: layoutMessages,
+    visibleMessageIndexes: visibleIndexes,
+    changedMessages: [],
+    workspacePath,
+    structureVersion: 0,
+    isLoading: isRunning && isTailWindow,
+    agentStream: { closedHistoryKeys }
+  }), [closedHistoryKeys, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
+  const compactBubbles = useMemo(() => {
+    if (!compactProjection) return undefined
+    const toggleHistory = (key: string): void => {
+      const keys = new Set(closedHistoryKeys)
+      if (keys.has(key)) keys.delete(key)
+      else keys.add(key)
+      setClosedHistory({ scope, keys })
+    }
+    const renderGroup = (group: CompactGroup) => (
+      <Suspense key={JSON.stringify([scope, group.key])} fallback={null}>
+        <CompactToolGroup
+          group={group}
+          messages={layoutMessages}
+          threadId={threadId}
+          toolStates={compactToolStates}
+          toolResults={toolResults}
+          onOpenAgentFile={openAgentFile}
+          transcriptFilePreview={transcriptFilePreview}
+        />
+      </Suspense>
+    )
+    const bubbles = new Map<number, CompactBubblePresentation>()
+    // A user row just beyond the page confirms its last turn is complete.
+    // Otherwise only turns before the last resident user have a known end.
+    const incompleteTurnStart = useRecordedDuration && !isTailWindow && nextMessageRole !== "user"
+      ? layoutMessages.findLastIndex(message => message.role === "user")
+      : layoutMessages.length
+    for (const index of compactProjection.visibleMessageIndexes) {
+      const layout = compactProjection.rows.get(index)
+      if (!layout) {
+        const message = layoutMessages[index]
+        if (message.role === "assistant") {
+          const firstReply = index > 0 && layoutMessages[index - 1].role === "user"
+          bubbles.set(index, firstReply && durationMs !== undefined ? {
+            hideAssistantHead: true,
+            beforeContent: <Suspense fallback={null}><CompactWorkedHeader expanded durationMs={durationMs} /></Suspense>
+          } : plainCompactReply)
+        }
+        continue
+      }
+      const slots = new Map<number, React.ReactNode>()
+      const toolOrder = layout.afterBody.map((block) => {
+        if (block.kind === "original") return block.slot
+        const slot = block.items[0].slot
+        slots.set(slot, renderGroup(block))
+        return slot
+      })
+      const { history } = layout
+      bubbles.set(index, {
+        finalBody: layout.finalBody,
+        hideBody: !layout.showBody,
+        hideReasoning: layout.hideReasoning,
+        hideAssistantHead: true,
+        tools: toolOrder.length ? slots : "hide",
+        toolOrder,
+        beforeContent: (
+          <>
+            {history && (
+              <Suspense fallback={null}>
+                <CompactWorkedHeader
+                  expanded={history.open}
+                  durationMs={durationMs ?? (useRecordedDuration && index < incompleteTurnStart ? history.durationMs : undefined)}
+                  onToggle={history.collapsible ? () => toggleHistory(history.key) : undefined}
+                />
+              </Suspense>
+            )}
+            {layout.beforeBody.map(renderGroup)}
+          </>
+        )
+      })
+    }
+    return bubbles
+  }, [closedHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults])
+
+  return { compactProjection, compactBubbles, toolResults, visibleMessageLayout, visibleIndexes }
+}

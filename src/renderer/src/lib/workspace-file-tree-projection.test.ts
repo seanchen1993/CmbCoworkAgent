@@ -5,10 +5,20 @@ import {
   createWorkspaceFileTreeProjectionBuilder,
   finalizeWorkspaceFileTreeProjection,
   getWorkspaceFileTreeProjection,
-  patchWorkspaceFileTreeProjection
+  patchWorkspaceFileTreeProjection,
+  searchWorkspacePreviewPaths
 } from "./workspace-file-tree-projection"
 
 describe("workspace file tree projection", () => {
+  it("keeps the exact file first among duplicate names, including files beyond the first batch", async () => {
+    const files = Array.from({ length: 2300 }, (_, index) => ({ path: `/folder-${index}/notes.pdf` }))
+    files.push({ path: "/Notes.pdf" }, { path: "/notes.pdf" })
+    const matches = await searchWorkspacePreviewPaths(files, "notes.pdf", new AbortController().signal)
+    expect(matches).toHaveLength(10)
+    expect(matches.slice(0, 2)).toEqual(["notes.pdf", "Notes.pdf"])
+    expect(matches[2]).toBe("folder-0/notes.pdf")
+  })
+
   it("projects all 50k root files in bounded batches while the event loop keeps ticking", async () => {
     const files = Array.from({ length: 50_000 }, (_, index) => ({
       path: `/file-${String(index).padStart(5, "0")}.ts`,
