@@ -1,7 +1,7 @@
 import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { randomUUID } from "crypto"
 import { execFile, spawn } from "child_process"
-import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile, rm, stat } from "fs/promises"
+import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile, rm, stat, unlink } from "fs/promises"
 import * as path from "path"
 import { promisify } from "util"
 import { getThreadCore } from "../db"
@@ -1097,65 +1097,20 @@ async function restorePathsToHead(
 }
 
 async function removeRejectFiles(
-  root: string, files: string[], beforeWrite: CheckRejectTarget, exact = false
+  root: string, files: string[], beforeWrite: CheckRejectTarget
 ): Promise<void> {
   for (let i = 0; i < files.length; i += GIT_PANEL_REJECT_FS_CONCURRENCY) {
     const batch = files.slice(i, i + GIT_PANEL_REJECT_FS_CONCURRENCY)
-    if (exact) await Promise.all(batch.map(file => assertExactRejectTarget(root, file)))
+    await Promise.all(batch.map(file => assertExactRejectTarget(root, file)))
     await beforeWrite()
-    const removed = await Promise.allSettled(batch.map(file => rm(path.join(root, file), { force: true })))
-    for (const result of removed) if (result.status === "rejected") throw result.reason
-  }
-}
-
-async function cleanUntrackedPaths(
-  worktreePath: string,
-  targetPaths: string[],
-  options: { skipNormalize?: boolean; beforeWrite: CheckRejectTarget }
-): Promise<void> {
-  const paths = options?.skipNormalize
-    ? normalizeGitPathspecList(targetPaths)
-    : await normalizeExecutablePathspecs(worktreePath, targetPaths)
-  if (paths.length === 0) return
-  let gitCleanError: unknown = null
-  const args = ["clean", "-f"]
-  for (const chunk of chunkGitPathspecs(args, paths)) {
-    await options.beforeWrite()
-    try {
-      await runGit(worktreePath, ["--literal-pathspecs", ...args, "--", ...chunk], { silent: true })
-    } catch (error) {
-      if (!isPathspecNoMatchError(error)) gitCleanError = error
-      break
-    }
-  }
-
-  const remainingPaths: string[] = []
-  for (const targetPath of paths) {
-    try {
-      await stat(path.join(worktreePath, targetPath))
-      remainingPaths.push(targetPath)
-    } catch {
-      // Already removed by git clean.
-    }
-  }
-
-  try {
-    await removeRejectFiles(worktreePath, remainingPaths, options.beforeWrite)
-  } catch (error) {
-    throw gitCleanError || error
-  }
-
-  if (gitCleanError && remainingPaths.length > 0) {
-    const stillExisting: string[] = []
-    for (const targetPath of remainingPaths) {
-      try {
-        await stat(path.join(worktreePath, targetPath))
-        stillExisting.push(targetPath)
-      } catch {
-        // Removed by fs.rm fallback.
+    // A selected file may have become a directory since status or an index hook.
+    // unlink cannot recurse into its replacement.
+    const removed = await Promise.allSettled(batch.map(file => unlink(path.join(root, file))))
+    for (const result of removed) {
+      if (result.status === "rejected" && (result.reason as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw result.reason
       }
     }
-    if (stillExisting.length > 0) throw gitCleanError
   }
 }
 
@@ -1637,11 +1592,7 @@ async function rejectWorktreePaths(params: {
       filesToDelete = filesToDelete.filter(file => !candidates.has(file) || untracked.has(file))
     }
     if (filesToDelete.length) await assertReviewed()
-    if (external) {
-      await removeRejectFiles(gitRoot, filesToDelete, assertReviewed, true)
-    } else {
-      await cleanUntrackedPaths(gitRoot, filesToDelete, { skipNormalize: true, beforeWrite: assertReviewed })
-    }
+    await removeRejectFiles(gitRoot, filesToDelete, assertReviewed)
     logGitStep(
       threadId,
       "reject_all",

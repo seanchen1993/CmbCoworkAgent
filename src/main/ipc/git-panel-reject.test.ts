@@ -391,6 +391,42 @@ describe("git panel reject handlers", () => {
     expect(gitIn(repo, ["ls-files", "--stage"])).toBe(index)
   })
 
+  it("preserves a directory created at the selected path by the unstage hook", async () => {
+    const repo = createRepo("gitpanel-discard-hook-directory-")
+    commitFile(repo, "base", "base\n")
+    writeFileSync(join(repo, "draft"), "selected\n")
+    gitIn(repo, ["add", "draft"])
+    writeFileSync(join(repo, ".git", "hooks", "post-index-change"), [
+      "#!/bin/sh",
+      "if test -f draft && ! git ls-files --error-unmatch -- draft >/dev/null 2>&1; then",
+      "  mv draft .git/original-draft && mkdir draft && echo keep > draft/unselected",
+      "fi", ""
+    ].join("\n"), { mode: 0o755 })
+
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["draft"], repositoryRelativePaths: true
+    })
+    expect(result.success).toBe(false)
+    expect(readFileSync(join(repo, ".git", "original-draft"), "utf8")).toBe("selected\n")
+    expect(readFileSync(join(repo, "draft", "unselected"), "utf8").trim()).toBe("keep")
+  }, 30_000)
+
+  it("discards a selected forced addition while preserving other ignored files", async () => {
+    const repo = createRepo("gitpanel-discard-ignored-addition-")
+    commitFile(repo, ".gitignore", "*.local\n")
+    writeFileSync(join(repo, "selected.local"), "forced addition\n")
+    writeFileSync(join(repo, "other.local"), "private\n")
+    gitIn(repo, ["add", "-f", "--", "selected.local"])
+
+    const result = await rejectChanges({
+      workspacePath: repo, filePaths: ["selected.local"], repositoryRelativePaths: true
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(existsSync(join(repo, "selected.local"))).toBe(false)
+    expect(readFileSync(join(repo, "other.local"), "utf8")).toBe("private\n")
+    expect(gitIn(repo, ["ls-files", "--", "selected.local"])).toBe("")
+  })
+
   it("keeps a repeated checkout prefix in a panel-relative file selection", async () => {
     const { workspace, repo } = createNestedRepo("gitpanel-reject-prefix-", "app")
     commitFile(repo, "app/doc.txt", "nested base\n")
@@ -563,7 +599,6 @@ describe("git panel reject handlers", () => {
         line.includes(" restore --source HEAD --staged --worktree") || line.includes(" checkout HEAD")
       )).toBe(true)
       expect(execLogs.some((line) => line.includes(" rm --cached -f --ignore-unmatch"))).toBe(true)
-      expect(execLogs.some((line) => line.includes(" clean -f"))).toBe(true)
       expect(execLogs.some((line) => line.includes("[GitPanel][exec][ok]"))).toBe(true)
     } finally {
       logSpy.mockRestore()
