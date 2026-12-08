@@ -12,8 +12,21 @@ import {
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
+import { getRequirementSettings } from "@/lib/requirement-product-store"
 import type { HarnessDeployUnitSearchItem } from "../../../../shared/harness-board-types"
 import { displayRequirementSystemName, useRequirementStore } from "./requirement-store"
+
+function readDeployUnitHistory(): { deployUnit: string; deployUnitName: string }[] {
+  const { deployUnits = [], selectedDeployUnit } = getRequirementSettings()
+  return Array.from(
+    new Map(
+      [...deployUnits, ...(selectedDeployUnit ? [selectedDeployUnit] : [])].map((unit) => [
+        unit.deployUnit,
+        unit
+      ])
+    ).values()
+  )
+}
 
 export function SystemSelectionDialog({
   initialSystemId,
@@ -31,6 +44,9 @@ export function SystemSelectionDialog({
   confirmLabel?: string
 }): React.JSX.Element {
   const [query, setQuery] = useState("")
+  const [submittedKeyword, setSubmittedKeyword] = useState("")
+  const [searchAttempt, setSearchAttempt] = useState(0)
+  const [history, setHistory] = useState(readDeployUnitHistory)
   const [selectOpen, setSelectOpen] = useState(false)
   const [selectedSystemId, setSelectedSystemId] = useState(() => {
     const system = useRequirementStore
@@ -57,7 +73,7 @@ export function SystemSelectionDialog({
   )
 
   useEffect(() => {
-    const keyword = query.trim()
+    const keyword = submittedKeyword
     if (keyword.length < 3) {
       setResults([])
       setHasMore(false)
@@ -66,31 +82,43 @@ export function SystemSelectionDialog({
       return
     }
     let cancelled = false
-    const timer = window.setTimeout(() => {
-      setLoading(true)
-      setSearchFailed(false)
-      void window.api.harnessBoard
-        .searchDeployUnits({ keyword })
-        .then((result) => {
-          if (cancelled) return
-          setResults(result.deployUnits)
-          setHasMore(result.hasMore)
-        })
-        .catch(() => {
-          if (cancelled) return
-          setResults([])
-          setHasMore(false)
-          setSearchFailed(true)
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false)
-        })
-    }, 300)
+    setLoading(true)
+    setSearchFailed(false)
+    void window.api.harnessBoard
+      .searchDeployUnits({ keyword })
+      .then((result) => {
+        if (cancelled) return
+        setResults(result.deployUnits)
+        setHasMore(result.hasMore)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setResults([])
+        setHasMore(false)
+        setSearchFailed(true)
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
     return () => {
       cancelled = true
-      window.clearTimeout(timer)
     }
-  }, [query])
+  }, [submittedKeyword, searchAttempt])
+
+  const selectUnit = (
+    unit: { deployUnit: string; deployUnitName: string },
+    fromSearch = false
+  ): void => {
+    if (fromSearch) {
+      upsertDeployUnit(unit as HarnessDeployUnitSearchItem)
+      setHistory(readDeployUnitHistory())
+    }
+    setSelectedSystemId(unit.deployUnit)
+    setAlias(systemList.find((item) => item.id === unit.deployUnit)?.alias ?? "")
+    setSelectOpen(false)
+    setQuery("")
+    setSubmittedKeyword("")
+  }
 
   return (
     <Dialog open onOpenChange={(open) => !open && onCancel()}>
@@ -107,7 +135,10 @@ export function SystemSelectionDialog({
             open={selectOpen}
             onOpenChange={(open) => {
               setSelectOpen(open)
-              if (!open) setQuery("")
+              if (!open) {
+                setQuery("")
+                setSubmittedKeyword("")
+              }
             }}
           >
             <PopoverTrigger asChild>
@@ -140,12 +171,35 @@ export function SystemSelectionDialog({
                 <Search className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="输入至少 3 个字符搜索发布单元 ID"
+                  onChange={(event) => {
+                    setQuery(event.target.value)
+                    setSubmittedKeyword("")
+                    setResults([])
+                    setHasMore(false)
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault()
+                      if (query.trim().length >= 3) {
+                        setSubmittedKeyword(query.trim())
+                        setSearchAttempt((attempt) => attempt + 1)
+                      }
+                    }
+                  }}
+                  placeholder="输入至少 3 个字符，按 Enter 搜索"
                   aria-label="搜索发布单元"
                   className="h-9 bg-background-elevated pl-8"
                   autoFocus
                 />
+              </div>
+              <div className="space-y-1.5 px-3 py-2 text-xs text-muted-foreground">
+                <div>发布单元示例：LQ13.11_MONITOR</div>
+                <div>对应的服务单元示例：LQ13.11@MONITOR_PRD_PRD</div>
+                <div>
+                  输入至少 3 个字符后按{" "}
+                  <span className="font-semibold text-foreground">Enter 查询</span>
+                </div>
+                <div className="font-semibold text-foreground">搜索发布单元 ID 时区分大小写</div>
               </div>
               <div role="listbox" className="max-h-64 overscroll-contain overflow-y-auto p-1.5">
                 {loading ? (
@@ -153,13 +207,49 @@ export function SystemSelectionDialog({
                     <Loader2 className="size-4 animate-spin" />
                     正在搜索...
                   </div>
-                ) : query.trim().length < 3 ? (
+                ) : !submittedKeyword && history.length > 0 ? (
+                  <>
+                    <div className="px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
+                      你选择过的发布单元
+                    </div>
+                    {[...history]
+                      .reverse()
+                      .filter((unit) => unit.deployUnit.includes(query.trim()))
+                      .map((unit) => (
+                        <button
+                          key={unit.deployUnit}
+                          type="button"
+                          role="option"
+                          aria-selected={selectedSystemId === unit.deployUnit}
+                          onClick={() => selectUnit(unit)}
+                          className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                        >
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-medium">
+                              {unit.deployUnit}
+                            </span>
+                            <span className="block truncate text-xs text-muted-foreground">
+                              {unit.deployUnitName}
+                            </span>
+                          </span>
+                          {selectedSystemId === unit.deployUnit && (
+                            <Check className="size-4 shrink-0 text-primary" />
+                          )}
+                        </button>
+                      ))}
+                  </>
+                ) : !submittedKeyword ? (
                   <div className="px-3 py-8 text-center text-sm text-muted-foreground">
-                    输入至少 3 个字符搜索
+                    {query.trim().length >= 3 ? "按 " : "输入至少 3 个字符后按 "}
+                    <span className="font-semibold text-foreground">Enter 查询</span>
+                    <br />
+                    <span className="font-semibold text-foreground">
+                      搜索发布单元 ID 时区分大小写
+                    </span>
                   </div>
                 ) : searchFailed ? (
                   <div className="px-3 py-8 text-center text-sm text-muted-foreground">
-                    搜索失败，请修改关键词后重试
+                    搜索失败，请按 Enter 重试
                   </div>
                 ) : results.length === 0 ? (
                   <div className="px-3 py-8 text-center text-sm text-muted-foreground">
@@ -172,15 +262,7 @@ export function SystemSelectionDialog({
                       type="button"
                       role="option"
                       aria-selected={selectedSystemId === unit.deployUnit}
-                      onClick={() => {
-                        upsertDeployUnit(unit)
-                        setSelectedSystemId(unit.deployUnit)
-                        setAlias(
-                          systemList.find((item) => item.id === unit.deployUnit)?.alias ?? ""
-                        )
-                        setSelectOpen(false)
-                        setQuery("")
-                      }}
+                      onClick={() => selectUnit(unit, true)}
                       className={cn(
                         "flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:outline-none",
                         selectedSystemId === unit.deployUnit && "bg-muted/70"
