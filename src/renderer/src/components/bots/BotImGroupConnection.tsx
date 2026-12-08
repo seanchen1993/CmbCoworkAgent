@@ -1,5 +1,6 @@
 import { useId, useState } from "react"
 import { ArrowRight, RefreshCw } from "lucide-react"
+import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import { usesBotMainThread, type BotImBinding, type BotImConversation, type BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 
@@ -26,7 +27,7 @@ export function BotImGroupConnection({
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState("")
   const publicationId = useId()
-  const mode = group.publicationMode ?? "key_updates"
+  const mode = configurablePublicationMode(group, !!saveMode)
   const changeMode = async (value: BotGroupPublicationMode) => {
     if (!saveMode || saving || mode === value) return
     setSaving(true)
@@ -83,13 +84,14 @@ export function BotImGroupConnection({
       </div>
     </div>
     <p>{message}</p>
-    {!revoked && !legacy && !group.spaceProjectId && saveMode && <fieldset className="bot-group-publication-options" disabled={saving || busy}>
+    {!revoked && mode && <fieldset className="bot-group-publication-options" disabled={saving || busy}>
       <legend>App 里的哪些消息会发到本群？</legend>
       {([
-        ["key_updates", "关键更新", "群里交办的事，Bot 只报重点，比如有了结果、需要大家确认，或预计完成时间变了。"],
-        ["sync_conversation", "同步工作交流", `除了关键更新，群里还能看到${appChatMessages}和 Bot 的回复。`],
-        ["manual", "手动汇报", "你来决定哪些进展发到群里。群里交办的事，需要确认时 Bot 会来问，有了结果也会告诉大家。"]
-      ] as const).map(([value, title, description]) => {
+        ["key_updates", "群里交办的事，Bot 只报重点，比如有了结果、需要大家确认，或预计完成时间变了。"],
+        ["sync_conversation", `除了关键更新，群里还能看到${appChatMessages}和 Bot 的回复。`],
+        ["manual", "你来决定哪些进展发到群里。群里交办的事，需要确认时 Bot 会来问，有了结果也会告诉大家。"]
+      ] as const).map(([value, description]) => {
+        const title = publicationModeLabels[value]
         const descriptionId = `${publicationId}-${value}`
         return <label key={value}>
           <input type="radio" name={`group-publication-${group.id}`} aria-label={title}
@@ -100,7 +102,7 @@ export function BotImGroupConnection({
       {saveError && <p role="alert">{saveError}</p>}
     </fieldset>}
     {!revoked && !group.spaceProjectId && group.contextMode === "connect_current" && <p>
-      {mode === "sync_conversation"
+      {group.publicationMode === "sync_conversation"
         ? "开启同步前的聊天记录不会补发。"
         : "你和 Bot 在 App 聊的原话不会自动发群。"}
       有人在群里提问时，Bot 可能提到你们在 App 聊过的事。

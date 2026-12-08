@@ -4357,3 +4357,25 @@ button.bot-inline-mention:focus-visible {
 .bot-share-work-result button:hover { background: var(--muted); }
 .bot-share-work-result p { color: var(--muted-foreground); }
 .bot-share-work-result .bot-share-body { max-height: 9em; overflow: auto; overflow-wrap: anywhere; white-space: pre-line; }
+
+.bot-share-dialog[data-slot="dialog-content"], .bot-share-dialog[role="dialog"] {
+  width: min(460px, calc(100vw - 32px)); max-height: calc(100dvh - 48px);
+  display: flex; flex-direction: column; gap: 16px; overflow: auto;
+  padding: 22px; border-radius: 16px;
+}
+.bot-share-dialog .bot-share-work-result { margin: 0; min-height: 0; }
+.bot-share-work-result .bot-share-scroll { overflow: auto; max-height: min(54dvh, 440px); }
+.bot-share-caption { margin: 14px 0 6px; font-size: 12px; color: var(--muted-foreground); }
+.bot-share-caption:first-child { margin-top: 0; }
+.bot-share-recipient { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bot-share-recipient svg, .bot-share-search svg { flex-shrink: 0; }
+.bot-share-recipient strong, .bot-share-list label { overflow-wrap: anywhere; }
+.bot-share-work-result label.bot-share-search { display: flex; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.bot-share-search input { min-width: 0; flex: 1; }
+.bot-share-list { max-height: 118px; overflow: auto; }
+.bot-share-list label { padding: 3px 8px; cursor: pointer; }
+.bot-share-work-result p.bot-share-body { padding: 12px 14px; margin: 0; max-height: none; border-radius: 9px; background: color-mix(in srgb, currentColor 5%, transparent); color: var(--foreground); font-size: 14px; line-height: 1.65; white-space: pre-wrap; }
+.bot-share-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.bot-share-actions button { padding: 7px 15px; border-radius: 8px; }
+.bot-share-actions .bot-share-submit, .bot-share-actions .bot-share-submit:hover { background: var(--foreground); color: var(--background); }
+.bot-share-submit:disabled { opacity: .45; }

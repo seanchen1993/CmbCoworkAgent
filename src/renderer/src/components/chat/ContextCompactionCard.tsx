@@ -6,13 +6,28 @@ import { ProcessingDuration } from "./ProcessingDuration"
 
 interface ContextCompactionCardProps {
   compaction: ContextCompactionLifecycleEvent
+  surface?: "chat" | "bot"
 }
 
 export function ContextCompactionCard({
-  compaction
+  compaction,
+  surface = "chat"
 }: ContextCompactionCardProps): React.JSX.Element {
   const isRunning = compaction.phase === "started"
   const isComplete = compaction.phase === "completed"
+  if (surface === "bot") {
+    const text = {
+      started: "正在整理较早的对话…",
+      completed: "已整理较早的对话",
+      failed: "这次未能整理对话上下文"
+    }[compaction.phase]
+    return (
+      <p role="status" aria-atomic="true" data-context-compaction-phase={compaction.phase}
+        className="text-center text-xs leading-5 text-[var(--bot-muted,var(--muted-foreground))]">
+        {text}
+      </p>
+    )
+  }
   const title = isRunning ? "正在压缩上下文" : isComplete ? "上下文压缩完成" : "上下文压缩未完成"
   const description = isRunning
     ? "正在整理较早的对话，完成后会自动继续。"

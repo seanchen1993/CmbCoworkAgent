@@ -43,6 +43,22 @@ describe("durable group drafts", () => {
     expect(useBotGroupDrafts.getState().drafts[group].text).toBe("明确发群")
   })
 
+  it("retries a one-off public post to the original audience, then resumes App discussion", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("回执丢失")).mockResolvedValue(undefined)
+    const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    const draftKey = imDraftKey("local", "room", "app")
+    useBotGroupDrafts.getState().edit(draftKey, { text: "请补充账单" })
+    await sendImGroupDraft(client, "bot", "room", "app", true)
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(draftKey)
+    await sendImGroupDraft(client, "bot", "room", "app")
+    expect(send.mock.calls[0]).toHaveLength(4)
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
+    useBotGroupDrafts.getState().edit(draftKey, { text: "继续核对" })
+    await sendImGroupDraft(client, "bot", "room", "app")
+    expect(send).toHaveBeenLastCalledWith("bot", "room", expect.any(String), "继续核对", "app")
+  })
+
   it("retries the same App post after a lost receipt without changing the other group's draft", async () => {
     const send = vi.fn().mockRejectedValueOnce(new Error("回执未收到")).mockResolvedValue(undefined)
     const client = {hostId:"local", im:{sendConversation:send}} as unknown as BotClient

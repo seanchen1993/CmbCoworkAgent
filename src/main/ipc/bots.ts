@@ -388,9 +388,9 @@ export function registerBotHandlers(
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().history(botId, botImExternalId(id), historyCursor(before))
   })
-  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent) =>
+  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds) =>
     desktopHost(event, hostId).sendImConversation(
-      botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent
+      botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent, inputFileIds
     )
   )
   ipcMain.handle("bots:im:publication-mode", (event, hostId, botId, id, mode) => {

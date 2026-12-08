@@ -1,3 +1,4 @@
+import { app } from "electron"
 import { ImDeliveryOrder } from "./delivery-order"
 import { BotImChannelService } from "./bot-channel-service"
 import type { LocalBotHost } from "../../bots/host"
@@ -44,8 +45,24 @@ function environmentGatewayUrl(): string | null {
   return env?.VITE_UNIFIED_IM_GATEWAY_WS_URL?.trim() || null
 }
 
+// The dev server owns both the loopback socket and the disposable login.
+function localSimulator() {
+  if (!import.meta.env.DEV || !process.env.ELECTRON_RENDERER_URL || app.isPackaged) return null
+  const port = process.env.CMB_DEV_ZHAOHU_PORT
+  const token = process.env.CMB_DEV_ZHAOHU_TOKEN
+  const page = process.env.CMB_DEV_ZHAOHU_PAGE
+  if (!port || !/^\d{1,5}$/.test(port) || !token || !page?.startsWith(`http://127.0.0.1:${port}/`)) return null
+  return { url: `ws://127.0.0.1:${port}/ws`, token, page }
+}
+
 function configuredGatewayUrl(): string | null {
+  const simulator = localSimulator()
+  if (simulator) return simulator.url
   return getBuiltinRobotSettings().gatewayUrl ?? environmentGatewayUrl()
+}
+
+function botGatewayIdentity(): string {
+  return localSimulator() ? "local-dev-zhaohu" : configuredGatewayUrl() ?? ""
 }
 
 function diagnosticGatewayUrl(): string | null {
@@ -64,6 +81,8 @@ function diagnosticGatewayUrl(): string | null {
 }
 
 function currentIdentity(): { token: string | null; error: string | null } {
+  const simulator = localSimulator()
+  if (simulator) return { token: simulator.token, error: null }
   try {
     const user = getUserInfo()
     return {
@@ -86,11 +105,12 @@ export class BuiltinRobotManager {
   setBotHostResolver(resolver: () => LocalBotHost): void {
     this.getBotHost = resolver
   }
-  botChannelStatus(): { connected: boolean; available: boolean; scope?: string } {
+  botChannelStatus(): Awaited<ReturnType<import("../../../shared/bots/im-channel").BotImClient["status"]>> {
     return {
       connected: this.client?.isAuthenticated() ?? false,
       available: this.client?.supportsBotChannel() ?? false,
-      scope: botImScopeId(configuredGatewayUrl() ?? "", this.gatewayStatus.principalId ?? "")
+      scope: botImScopeId(botGatewayIdentity(), this.gatewayStatus.principalId ?? ""),
+      simulatorUrl: localSimulator()?.page
     }
   }
   requireBotChannel(): BotImChannelService {
@@ -167,7 +187,7 @@ export class BuiltinRobotManager {
       const identity = currentIdentity()
       if (!getBuiltinRobotSettings().enabled) {
         this.emitStatus()
-      } else if (!this.service || identity.token !== this.activeIdentityToken) {
+      } else if (!this.client || identity.token !== this.activeIdentityToken) {
         await this.stopNow()
         await this.startNow()
       } else {
@@ -191,7 +211,7 @@ export class BuiltinRobotManager {
       } else if (!previous.enabled || previous.gatewayUrl !== settings.gatewayUrl) {
         await this.stopNow()
         await this.startNow()
-      } else if (!this.service) {
+      } else if (!this.client) {
         await this.startNow()
       } else {
         this.emitStatus()
@@ -388,7 +408,7 @@ export class BuiltinRobotManager {
 
   private async startNow(): Promise<void> {
     const settings = getBuiltinRobotSettings()
-    if (!settings.enabled || this.service) {
+    if (!settings.enabled || this.client) {
       this.emitStatus()
       return
     }
@@ -404,6 +424,7 @@ export class BuiltinRobotManager {
       token: () => currentIdentity().token,
       appVersion: this.appVersion,
       onAuthenticationRequired: async (rejectedToken) => {
+        if (localSimulator()) return false
         const latestStoredToken = currentIdentity().token
         if (latestStoredToken && latestStoredToken !== rejectedToken) {
           this.activeIdentityToken = latestStoredToken
@@ -452,6 +473,7 @@ export class BuiltinRobotManager {
         await imCardReceiptRouter.handle(receipt)
       },
       onRoutesSynchronized: async (routes, principalId, defaultConversationKey) => {
+        if (localSimulator()) return
         // The session is authoritative again, so re-send any terminal card whose
         // outcome was never confirmed. Left unsent, a decided request keeps live
         // buttons and the next press can only mark the card dead.
@@ -512,30 +534,31 @@ export class BuiltinRobotManager {
         }
       }
     })
-    const service = new ImUnifiedBotService(client, {
+    // Only Bot channels are simulated. Leave the real unified robot's recovery queue at rest.
+    const service = localSimulator() ? null : new ImUnifiedBotService(client, {
       getAgentRunDelivery: this.getAgentRunDelivery
     })
     // Cards travel outside the durable reply outbox: they are an enhancement
     // over a notice that is already queued, so they follow the live transport
     // and are simply skipped while it is down.
-    imCardPublisher.setGateway(client)
+    if (service) imCardPublisher.setGateway(client)
     this.client = client
     this.service = service
     if (this.getBotHost) {
       this.botChannel = new BotImChannelService(
         client,
-        botImScopeId(configuredGatewayUrl() ?? ""),
+        botImScopeId(botGatewayIdentity()),
         this.getBotHost
       )
       this.botChannel.start()
     }
     this.activeIdentityToken = identity.token
     try {
-      await service.recoverAndStart()
+      await service?.recoverAndStart()
       client.start()
     } catch (error) {
       console.error("[IM] Builtin robot local state recovery failed:", error)
-      await service.stop().catch(() => undefined)
+      await service?.stop().catch(() => undefined)
       client.stop()
       this.botChannel?.stop()
       this.botChannel = null

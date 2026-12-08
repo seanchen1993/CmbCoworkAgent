@@ -549,16 +549,24 @@ export class LocalBotHost {
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
-    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group") {
+    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[]) {
     this.requireRunning()
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds)
     this.changed()
     this.wake()
+  }
+  imAttachmentContext(botId: string, bindingId: string) {
+    this.requireRunning()
+    return this.store.imAttachmentContext(botId, bindingId)
+  }
+  retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
+    this.requireRunning()
+    return this.store.retainImSelection(botId, bindingId, scope, inputs)
   }
   imConversationHistory(botId: string, id: string, before?: string) {
     return this.store.imConversationHistory(botId, id, before)
@@ -979,6 +987,12 @@ export class LocalBotHost {
     const active = this.active.get(taskId)
     if (!active || active.controller.signal.aborted) throw new BotError("CONFLICT", "图片所属任务已停止")
     const task = this.store.getTask(taskId)
+    if (task.mockSource?.transport === "im" && task.mockSource.desktopMessageId && task.origin.kind === "user" && !task.workId) {
+      this.store.im.execution(task)
+      const scope = this.imAttachmentContext(task.botId, task.mockSource.bindingId).scope
+      const approved = new Set(task.origin.allowedInputFileIds)
+      return this.store.desktopInputFiles(task.botId, task.origin.inputFileIds ?? [], undefined, scope).filter(file => approved.has(file.id))
+    }
     if (task.mockSource) throw new BotError("CONFLICT", "此来源不支持桌面图片")
     if (task.origin.kind === "group") return this.store.groupImagesForTask(task)
     this.workToolSource(taskId)

@@ -108,8 +108,10 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:files:export-im-delivery", LOCAL_BOT_HOST_ID, botId, bindingId, receiptId, snapshot),
     exportFile: (botId, id, fileId, workId, suggestedName) =>
       ipcRenderer.invoke("bots:files:export-im", LOCAL_BOT_HOST_ID, botId, id, fileId, workId, suggestedName),
-    sendConversation: (botId, id, requestId, text, intent) =>
-      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent),
+    attachFiles: (botId, id, count, chars) =>
+      ipcRenderer.invoke("bots:im:attach-files", LOCAL_BOT_HOST_ID, botId, id, count, chars),
+    sendConversation: (botId, id, requestId, text, intent, inputFileIds) =>
+      ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
     stageDetails: (botId, source) => ipcRenderer.invoke("bots:im:stage-details", LOCAL_BOT_HOST_ID, botId, source),

@@ -28,6 +28,8 @@ interface GroupDraft {
     id: string
     text: string
     targets: string
+    inputFileIds?: string[]
+    imIntent?: BotGroupComposerIntent
     inputImageIds?: string[]
     mentions?: string
     replyToId?: string
@@ -226,16 +228,20 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup): Promis
 export const imDraftKey = (hostId: string, bindingId: string, intent: BotGroupComposerIntent) =>
   groupDraftKey(hostId, intent === "group" ? bindingId : bindingId + ":" + intent)
 
-export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group"): Promise<void> {
+export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group", directOnce = false): Promise<void> {
   const send = client.im?.sendConversation
   const key = imDraftKey(client.hostId, bindingId, intent)
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   const text = draft.text.trim()
-  if (!send || !text || draft.sending) return
+  if (!send || (!text && !draft.attachments.length) || draft.sending) return
   const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
-    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision
+    ...(draft.attachments.length ? { inputFileIds: draft.attachments.map(file => file.botInputId!) } : {}),
+    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: directOnce ? "group" as const : intent
   }
-  return deliverGroupDraft(key, draft, request, () => intent === "group" ? send(botId, bindingId, request.id, request.text) : send(botId, bindingId, request.id, request.text, intent))
+  const destination = request.imIntent ?? intent
+  return deliverGroupDraft(key, draft, request, () => request.inputFileIds?.length
+    ? send(botId, bindingId, request.id, request.text, destination, request.inputFileIds)
+    : destination === "group" ? send(botId, bindingId, request.id, request.text) : send(botId, bindingId, request.id, request.text, destination))
 }
 
 async function deliverGroupDraft(

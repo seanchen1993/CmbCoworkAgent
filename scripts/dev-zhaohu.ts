@@ -1,0 +1,429 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { createServer } from "node:http"
+import { mkdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { WebSocketServer, type WebSocket } from "ws"
+import { MockImGateway } from "../src/main/services/im/mock-gateway"
+import { assertRemoteImReplyV1 } from "../src/shared/im-gateway-contract"
+import { BOT_IM_FILE_EXTENSION, BOT_IM_FILE_MAX_BYTES, BOT_IM_FILE_CHUNK_BYTES, type BotImFileCommand } from "../src/shared/bots/im-file"
+import type { BotImBinding, BotImCommand } from "../src/shared/bots/im-channel"
+import { getCmbCoworkAgentDataRoot } from "../src/main/app-data-root"
+
+const principal = "zhaohu-dev-owner"
+const rooms = new Map([
+  ["dm", "本人私聊"],
+  ["payments", "支付协作群 · 模拟"],
+  ["operations", "运营协作群 · 模拟"]
+])
+
+/** Development process only. The Electron desktop still speaks its normal gateway protocol. */
+export async function startDevZhaohu(root: string) {
+  mkdirSync(root, { recursive: true })
+  const db = new DatabaseSync(join(root, "simulated-zhaohu.sqlite"))
+  db.exec(`CREATE TABLE IF NOT EXISTS bindings(seq INTEGER PRIMARY KEY, operation TEXT UNIQUE, id TEXT UNIQUE, bot TEXT, data TEXT);
+    CREATE INDEX IF NOT EXISTS bindings_bot ON bindings(bot,seq);
+    CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, room TEXT, sender TEXT, text TEXT, receipt TEXT UNIQUE);
+    CREATE TABLE IF NOT EXISTS files(receipt TEXT PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL, bytes BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS messages_room ON messages(room,seq);`)
+  const key = randomBytes(24).toString("hex")
+  const token = randomBytes(24).toString("hex")
+  const leases = new MockImGateway()
+  const routes = new Map<string, BotImBinding>()
+  const redeliveries = new Map<string, ReturnType<typeof setTimeout>>()
+  let active: { peer: WebSocket; sessionId: string } | undefined
+  const connections = new WebSocketServer({ noServer: true, maxPayload: 65536 })
+  const decode = (row: { data?: unknown } | undefined): BotImBinding | undefined =>
+    row && JSON.parse(String(row.data))
+  const lookup = (id: string) => decode(db.prepare("SELECT data FROM bindings WHERE id=?").get(id))
+  const byRoom = (room: string) =>
+    decode(
+      db
+        .prepare(
+          "SELECT data FROM bindings WHERE json_extract(data,'$.conversationKey')=? AND json_extract(data,'$.state')='active'"
+        )
+        .get(room)
+    )
+  const save = (b: BotImBinding) =>
+    db.prepare("UPDATE bindings SET data=? WHERE id=?").run(JSON.stringify(b), b.id)
+  function bindingCommand(c: BotImCommand, op: string) {
+    if (c.action === "list") {
+      const rows = db
+        .prepare("SELECT seq,data FROM bindings WHERE bot=? AND seq<? ORDER BY seq DESC LIMIT 41")
+        .all(c.botId, c.before ? Number(c.before) : Number.MAX_SAFE_INTEGER)
+      return {
+        items: rows.slice(0, 40).map((r) => decode(r)),
+        before: rows.length > 40 ? String(rows[39].seq) : null
+      }
+    }
+    if (c.action === "create") {
+      const prior = decode(db.prepare("SELECT data FROM bindings WHERE operation=?").get(op))
+      if (prior) return prior
+      const b: BotImBinding = {
+        id: randomUUID(),
+        kind: c.kind,
+        botId: c.botId,
+        label: c.label,
+        version: 1,
+        state: "pending",
+        conversationKey: null,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 600000).toISOString(),
+        instruction: "/绑定Bot " + randomBytes(18).toString("base64url")
+      }
+      db.prepare("INSERT INTO bindings(operation,id,bot,data) VALUES(?,?,?,?)").run(
+        op,
+        b.id,
+        b.botId,
+        JSON.stringify(b)
+      )
+      return b
+    }
+    const b = lookup(c.bindingId)
+    if (c.action !== "revoke" || !b) throw new Error("绑定不存在")
+    if (b.state === "revoked" && b.version === c.expectedVersion + 1) return b
+    if (b.version !== c.expectedVersion) throw new Error("绑定已变更")
+    delete b.instruction
+    b.state = "revoked"
+    b.version++
+    save(b)
+    return b
+  }
+  function send(peer: WebSocket, type: string, payload: unknown, commandId?: string) {
+    peer.send(
+      JSON.stringify({
+        schemaVersion: 1,
+        type,
+        messageId: randomUUID(),
+        commandId,
+        sentAt: new Date().toISOString(),
+        payload
+      })
+    )
+  }
+  function flushInbound() {
+    if (!active) return
+    for (const event of leases.takeDeliveries(active.sessionId)) {
+      const b = routes.get(event.eventId)
+      if (!b || byRoom(event.conversationKey)?.id !== b.id) {
+        routes.delete(event.eventId)
+        leases.acknowledge(active.sessionId, {
+          eventId: event.eventId,
+          leaseId: event.lease.id,
+          type: "received"
+        })
+        continue
+      }
+      send(active.peer, "BOT_EVENT", {
+        event,
+        route: {
+          bindingId: b.id,
+          kind: b.kind,
+          botId: b.botId,
+          label: b.label,
+          version: b.version,
+          senderId: principal
+        }
+      })
+    }
+  }
+  function fromMember(room: string, text: string) {
+    if (!active) throw new Error("请先打开开发版 App 并连接招乎")
+    if (text.startsWith("/绑定Bot ")) {
+      const b = decode(
+        db.prepare("SELECT data FROM bindings WHERE json_extract(data,'$.instruction')=?").get(text)
+      )
+      if (!b || b.state !== "pending" || Date.parse(b.expiresAt) <= Date.now())
+        throw new Error("指令已失效，请在 App 重新生成")
+      if ((room === "dm") !== (b.kind === "dm")) throw new Error("请选择指令对应的私聊或群聊")
+      const previous = byRoom(room)
+      const notice = previous
+        ? `已从「${previous.label}」切换为「${b.label}」。`
+        : `已接入「${b.label}」。`
+      db.exec("BEGIN")
+      try {
+        if (previous) save({ ...previous, state: "revoked", version: previous.version + 1 })
+        delete b.instruction
+        save({
+          ...b,
+          conversationKey: room,
+          peerLabel: rooms.get(room),
+          state: "active"
+        })
+        db.prepare("INSERT INTO messages(room,sender,text) VALUES(?,?,?)").run(room, "招乎", notice)
+        db.exec("COMMIT")
+      } catch (e) {
+        db.exec("ROLLBACK")
+        throw e
+      }
+      return
+    }
+    const b = byRoom(room)
+    if (!b) throw new Error("请先粘贴 App 的接入指令")
+    const incoming = leases.ingestText({
+      platformMessageId: randomUUID(),
+      principalId: principal,
+      conversationKey: room,
+      text
+    })
+    if (!incoming.event) throw new Error("App 尚未连接")
+    routes.set(incoming.event.eventId, b)
+    db.prepare("INSERT INTO messages(room,sender,text) VALUES(?,?,?)").run(
+      room,
+      room === "dm" ? "本人" : "群成员",
+      text
+    )
+    flushInbound()
+  }
+  connections.on("connection", (peer) => {
+    if (active) active.peer.terminate()
+    const { session } = leases.connectSession({ principalId: principal })
+    active = { peer, sessionId: session.sessionId }
+    // The desktop negotiates sequential chunks. Drop unfinished transfers on disconnect.
+    const uploads = new Map<string, { begin: Extract<BotImFileCommand, {action:"begin"}>; bindingId: string; chunks: Buffer[]; size: number }>()
+    function fileCommand(c: BotImFileCommand) {
+      if (c.action === "begin") {
+        const binding = byRoom(c.conversationKey)
+        if (!binding || !Number.isSafeInteger(c.size) || c.size < 0 || c.size > BOT_IM_FILE_MAX_BYTES ||
+            !/^[a-f0-9]{64}$/.test(c.sha256) || !c.name || c.name.length > 512) throw Error("文件信息无效")
+        if (db.prepare("SELECT 1 FROM files WHERE room=? AND receipt=?").get(c.conversationKey, c.deliveryId))
+          return { state: "accepted" }
+        if (uploads.size >= 4) throw Error("同时发送的文件过多")
+        const uploadId = randomUUID()
+        uploads.set(uploadId, {begin:c, bindingId:binding.id, chunks:[], size:0})
+        return { state:"uploading", uploadId, offset:0 }
+      }
+      if (c.action === "status") throw Error("未启用文件状态查询")
+      const upload = uploads.get(c.uploadId)
+      if (!upload) throw Error("文件上传已过期")
+      const {begin} = upload
+      if (c.action === "abort") { uploads.delete(c.uploadId); return {state:"aborted"} }
+      if (byRoom(begin.conversationKey)?.id !== upload.bindingId) throw Error("群连接已变化")
+      if (c.action === "chunk") {
+        const chunk = Buffer.from(c.data, "base64")
+        if (c.offset !== upload.size || !chunk.length || chunk.length > BOT_IM_FILE_CHUNK_BYTES ||
+            upload.size + chunk.length > begin.size) throw Error("文件分块无效")
+        upload.chunks.push(chunk)
+        upload.size += chunk.length
+        return {state:"uploading", uploadId:c.uploadId, offset:upload.size}
+      }
+      uploads.delete(c.uploadId)
+      const bytes = Buffer.concat(upload.chunks)
+      if (bytes.length !== begin.size || createHash("sha256").update(bytes).digest("hex") !== begin.sha256)
+        throw Error("文件校验失败")
+      db.exec("BEGIN")
+      try {
+        db.prepare("INSERT OR IGNORE INTO files VALUES(?,?,?,?)").run(begin.deliveryId, begin.conversationKey, begin.name, bytes)
+        db.prepare("INSERT OR IGNORE INTO messages(room,sender,text,receipt) VALUES(?,?,?,?)").run(begin.conversationKey, "Bot", begin.name, begin.deliveryId)
+        db.exec("COMMIT")
+      } catch (e) { db.exec("ROLLBACK"); throw e }
+      return {state:"accepted"}
+    }
+    peer.on("close", () => {
+      uploads.clear()
+      leases.disconnectSession(session.sessionId)
+      if (active?.peer === peer) active = undefined
+    })
+    peer.on("message", (raw) => {
+      if (active?.peer !== peer) return
+      let commandId: string | undefined
+      try {
+        const frame = JSON.parse(String(raw)),
+          p = frame.payload
+        commandId = frame.commandId
+        const result = (type: string, body: unknown) => send(peer, type, body, commandId)
+        switch (frame.type) {
+          case "HELLO":
+            return result("WELCOME", {
+              sessionId: session.sessionId,
+              principalId: principal,
+              serverTime: new Date().toISOString(),
+              heartbeatIntervalSeconds: 30,
+              protocolExtensions: ["bot-channel-v1", "markdown-reply-v1", BOT_IM_FILE_EXTENSION]
+            })
+          case "SYNC_REQUEST":
+            result("SYNC_STATE", { routes: [] })
+            return flushInbound()
+          case "BOT_BINDING_COMMAND":
+            return result("BOT_BINDING_RESULT", bindingCommand(p, frame.commandId))
+          case "BOT_FILE_COMMAND": return result("BOT_FILE_RESULT", fileCommand(p))
+          case "EVENT_ACK":
+            leases.acknowledge(session.sessionId, p)
+            clearTimeout(redeliveries.get(p.eventId))
+            redeliveries.delete(p.eventId)
+            if (p.type === "busy" && routes.has(p.eventId)) {
+              const id: string = p.eventId
+              const retry = setTimeout(() => {
+                redeliveries.delete(id)
+                if (active?.peer !== peer || !routes.has(id)) return
+                leases.redeliver(id)
+                flushInbound()
+              }, 1000)
+              redeliveries.set(id, retry)
+            }
+            if (["completed", "failed", "rejected"].includes(p.type)) routes.delete(p.eventId)
+            return flushInbound()
+          case "EXECUTION_PERMIT_ACQUIRE":
+          case "EXECUTION_PERMIT_RENEW": {
+            const args = {
+              eventId: p.eventId,
+              sessionId: session.sessionId,
+              leaseId: p.lastLeaseId
+            }
+            const permit =
+              frame.type === "EXECUTION_PERMIT_ACQUIRE"
+                ? leases.acquirePermit(args)
+                : leases.renewPermit(args)
+            if (permit.status === "granted") {
+              clearTimeout(redeliveries.get(p.eventId))
+              redeliveries.delete(p.eventId)
+            }
+            return result("PERMIT_RESULT", { ...permit, status: permit.status.toUpperCase() })
+          }
+          case "REMOTE_REPLY": {
+            assertRemoteImReplyV1(p)
+            if (!byRoom(p.conversationKey)) throw new Error("这个会话尚未绑定 Bot")
+            db.prepare(
+              "INSERT OR IGNORE INTO messages(room,sender,text,receipt) VALUES(?,?,?,?)"
+            ).run(p.conversationKey, "Bot", p.message.content, p.idempotencyKey)
+            return result("REPLY_ACCEPTED", {
+              deliveryId: p.deliveryId,
+              idempotencyKey: p.idempotencyKey,
+              segmentIndex: p.segment.index,
+              state: "ACCEPTED"
+            })
+          }
+        }
+      } catch (e) {
+        send(
+          peer,
+          "ERROR",
+          { reasonCode: "INVALID_PAYLOAD", message: e instanceof Error ? e.message : "无效请求" },
+          commandId
+        )
+      }
+    })
+  })
+  const page = readFileSync(join(process.cwd(), "scripts/dev-zhaohu.html"))
+  let origin = ""
+  const server = createServer(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store")
+    res.setHeader("Referrer-Policy", "no-referrer")
+    res.setHeader("X-Content-Type-Options", "nosniff")
+    res.setHeader("X-Frame-Options", "DENY")
+    if (!origin || req.headers.host !== new URL(origin).host) {
+      res.writeHead(403).end()
+      return
+    }
+    const url = new URL(req.url || "/", origin),
+      base = "/" + key + "/"
+    if (!url.pathname.startsWith(base)) {
+      res.writeHead(404).end()
+      return
+    }
+    if (req.method === "GET" && url.pathname === base) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(page)
+      return
+    }
+    const room = url.searchParams.get("room") || ""
+    if (req.method === "GET" && rooms.has(room) && url.pathname === base + "file") {
+      const file = db.prepare("SELECT name,bytes FROM files WHERE room=? AND receipt=?").get(room, url.searchParams.get("id"))
+      if (!(file?.bytes instanceof Uint8Array)) { res.writeHead(404).end(); return }
+      res.writeHead(200, { "Content-Type":"application/octet-stream",
+        "Content-Disposition":"attachment; filename*=UTF-8''" + encodeURIComponent(String(file.name)).replace(/'/g, "%27") }).end(file.bytes)
+      return
+    }
+    if (!rooms.has(room) || url.pathname !== base + "messages") {
+      res.writeHead(404).end()
+      return
+    }
+    try {
+      if (req.method === "POST") {
+        if (
+          req.headers.origin !== origin ||
+          req.headers["content-type"] !== "text/plain;charset=UTF-8"
+        ) {
+          res.writeHead(403).end()
+          return
+        }
+        let bytes = 0
+        const chunks: Buffer[] = []
+        for await (const chunk of req) {
+          bytes += chunk.length
+          if (bytes > 16000) throw new Error("消息过长")
+          chunks.push(chunk)
+        }
+        const body = Buffer.concat(chunks).toString().trim()
+        if (!body) throw new Error("请输入消息")
+        fromMember(room, body)
+      } else if (req.method !== "GET") {
+        res.writeHead(405).end()
+        return
+      }
+      const messages = db
+        .prepare("SELECT m.sender,m.text,f.receipt AS fileId FROM messages m LEFT JOIN files f ON f.receipt=m.receipt AND f.room=m.room WHERE m.room=? ORDER BY m.seq DESC LIMIT 100")
+        .all(room)
+        .map(({fileId,...message}) => fileId ? {...message,fileId} : message)
+        .reverse()
+      res
+        .writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ connected: !!active, bot: byRoom(room)?.label, messages }))
+    } catch (e) {
+      res.writeHead(400).end(e instanceof Error ? e.message : "发送失败")
+    }
+  })
+  server.on("upgrade", (req, socket, head) => {
+    if (
+      req.url !== "/ws" ||
+      req.headers.origin ||
+      req.headers.authorization !== "Bearer " + token
+    ) {
+      socket.destroy()
+      return
+    }
+    connections.handleUpgrade(req, socket, head, (peer) => connections.emit("connection", peer))
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", (error) => {
+      db.close()
+      reject(error)
+    })
+    server.listen(0, "127.0.0.1", resolve)
+  })
+  const address = server.address()
+  if (!address || typeof address !== "object") throw new Error("模拟招乎启动失败")
+  origin = "http://127.0.0.1:" + address.port
+  return {
+    port: address.port,
+    token,
+    url: origin + "/" + key + "/",
+    close() {
+      for (const timer of redeliveries.values()) clearTimeout(timer)
+      for (const peer of connections.clients) peer.terminate()
+      connections.close()
+      server.close()
+      db.close()
+    }
+  }
+}
+
+export async function configureDevZhaohu(vite: import("vite").ViteDevServer) {
+  const root = getCmbCoworkAgentDataRoot() + "-zhaohu-dev"
+  const mock = await startDevZhaohu(root)
+  const environment = {
+    CMB_DEV_ZHAOHU_PORT: String(mock.port),
+    CMB_DEV_ZHAOHU_TOKEN: mock.token,
+    CMB_DEV_ZHAOHU_PAGE: mock.url
+  }
+  const previous = Object.keys(environment).map((key) => [key, process.env[key]] as const)
+  Object.assign(process.env, environment)
+  vite.config.logger.info("模拟招乎已启动，可从 Bot 的「招乎接入」打开。")
+  vite.httpServer?.once("close", () => {
+    mock.close()
+    if (process.env.CMB_DEV_ZHAOHU_PORT !== String(mock.port)) return
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+}

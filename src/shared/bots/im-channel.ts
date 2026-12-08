@@ -249,7 +249,8 @@ export interface BotImClient {
   exportDeliveredFile?(botId: string, bindingId: string, receiptId: string, snapshot: string): Promise<boolean>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
-  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent): Promise<void>
+  attachFiles?(botId: string, bindingId: string, count: number, chars: number): Promise<import("../file-attachment").FileAttachment[]>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[]): Promise<void>
   setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
   dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
   stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>
@@ -274,7 +275,7 @@ export interface BotImClient {
     bindingId: string,
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
-  status(): Promise<{ connected: boolean; available: boolean; scope?: string }>
+  status(): Promise<{ connected: boolean; available: boolean; scope?: string; simulatorUrl?: string }>
   /** The local conversation identifies the original group and account, including for a reconnect receipt. */
   conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>

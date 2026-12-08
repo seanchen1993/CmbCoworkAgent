@@ -37,6 +37,8 @@ const savedDraft = botDraftContentSchema.extend({
       id: identifier,
       text: z.string().max(30_000),
       targets: z.string().max(4096),
+      inputFileIds: z.array(identifier).max(3).optional(),
+      imIntent: z.enum(["app", "sync", "group"]).optional(),
       inputImageIds: z.array(identifier).max(3).optional(),
       mentions: z.string().max(64_000).optional(),
       replyToId: identifier.optional(),

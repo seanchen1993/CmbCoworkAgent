@@ -20,6 +20,7 @@ vi.mock("../components/bots/BotAvatar", () => ({ BotAvatar: () => null }))
 import { BotGroupEditor } from "../components/bots/BotGroupEditor"
 import { BotImGroupConnection } from "../components/bots/BotImGroupConnection"
 import { ImGroupComposer } from "../components/bots/ImGroupComposer"
+import { configurablePublicationMode } from "./bot-group-publication"
 
 afterEach(() => vi.unstubAllGlobals())
 const group = {
@@ -74,6 +75,19 @@ const connection = (group: BotImConversation) => renderToStaticMarkup(createElem
   onReconnect: vi.fn(), saveMode: vi.fn()
 }))
 
+it("uses the saved group mode outside settings only when the current binding supports it", () => {
+  expect(configurablePublicationMode(room, true)).toBe("key_updates")
+  for (const publicationMode of ["key_updates", "sync_conversation", "manual"] as const) {
+    expect(configurablePublicationMode({ ...room, connected: false, publicationMode }, true)).toBe(publicationMode)
+  }
+  expect(configurablePublicationMode(room, false)).toBeUndefined()
+  for (const values of [{ state: "revoked" }, { spaceProjectId: "board" }, { contextMode: "reuse_bot_thread" }] as const) {
+    const group = { ...room, ...values }
+    expect(configurablePublicationMode(group, true)).toBeUndefined()
+    expect(connection(group)).not.toContain('type="radio"')
+  }
+})
+
 it("defaults existing groups to key updates and shows which messages the Bot can reference", () => {
   const html = connection(room)
   expect(html).toContain("<legend>App 里的哪些消息会发到本群？</legend>")
@@ -99,13 +113,25 @@ it("describes what group members receive when syncing, without implying access t
 })
 
 it.each([
-  ["app", "在 App 中和「小 R」讨论", "Bot 回答群成员时，仍可能参考这里聊过的内容"],
-  ["sync", "当前交流同步到「支付群」", "群成员会看到你的原话和 Bot 的回复"],
-  ["group", "发到「支付群」", "发到「支付群」 · 群成员可见"]
-] as const)("labels the %s composer with the audience before sending", (intent, label, hint) => {
+  ["app", "给 小 R 发消息…"],
+  ["sync", "发到「支付群」"],
+  ["group", "发到「支付群」"]
+] as const)("shows the %s destination in one composer", (intent, label) => {
   const html = renderToStaticMarkup(createElement(ImGroupComposer, {
-    client: { hostId: "local" } as BotClient, conversation: room, botName: bot.name, intent
+    client: { hostId: "local", im: { setPublicationMode: vi.fn(), attachFiles: vi.fn() } } as unknown as BotClient,
+    conversation: room, botName: bot.name, intent
   }))
   expect(html).toContain(`placeholder="${label}"`)
-  if (hint) expect(html).toContain(hint)
+  expect(html.includes('aria-label="发群方式"')).toBe(intent !== "group")
+  expect(html).toContain('aria-label="添加文件"')
+  expect(html).not.toContain("<select")
+})
+
+it("lets users draft offline with one cue in the empty group composer", () => {
+  const html = renderToStaticMarkup(createElement(ImGroupComposer, {
+    client: { hostId: "local" } as BotClient, conversation: { ...room, connected: false }
+  }))
+  expect(html).toContain('placeholder="招乎离线，可以先写草稿"')
+  expect(html).toMatch(/<button[^>]*disabled/)
+  expect(html).not.toMatch(/<textarea[^>]*disabled|<p\b/)
 })

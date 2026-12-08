@@ -9655,7 +9655,7 @@ export function ChatContainer({
       data-chat-message-footer
       className="space-y-4 pt-4 pb-4"
     >
-      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
+      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} surface={surface === "bot" ? "bot" : "chat"} />}
       {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
           <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />

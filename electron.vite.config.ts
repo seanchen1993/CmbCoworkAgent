@@ -148,7 +148,13 @@ export default defineConfig({
         "@renderer": resolve("src/renderer/src")
       }
     },
-    plugins: [optionalMmjModule(), virtuosoResizeAnchor(), react(), tailwindcss()],
+    plugins: [
+      { name: "dev-zhaohu", apply: "serve", async configureServer(server) {
+        if (process.env.NODE_ENV_ELECTRON_VITE === "development" && process.env.npm_lifecycle_event !== "dev:real-im" && process.env.CMB_DEV_ZHAOHU !== "real")
+          await (await import("./scripts/dev-zhaohu")).configureDevZhaohu(server)
+      } },
+      optionalMmjModule(), virtuosoResizeAnchor(), react(), tailwindcss()
+    ],
     server: {
       host: "127.0.0.1",
       fs: {

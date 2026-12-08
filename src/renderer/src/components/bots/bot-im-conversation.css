@@ -160,6 +160,8 @@
 }
 .bot-im-context {
   display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
   align-items: center;
   justify-content: space-between;
   padding: 0 30px 12px;
@@ -173,6 +175,8 @@
 }
 .bot-im-context > button {
   display: flex;
+  align-items: center;
+  gap: 3px;
   padding: 5px;
   border-radius: 8px;
 }
@@ -407,18 +411,30 @@
 
 .bot-im-compose {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
   gap: 6px 12px;
   flex-shrink: 0;
   width: calc(100% - 32px);
   max-width: 780px;
-  background: var(--bot-panel);
+  background: var(--bot-canvas);
 }
 .bot-im-compose textarea {
+  grid-column: 2;
   field-sizing: content;
   align-self: center;
   min-height: 24px;
+}
+.bot-im-compose textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bot-group-composer.bot-im-compose {
+  padding: 7px 8px;
+}
+.bot-im-compose:focus-within {
+  border-color: var(--bot-muted);
 }
 .bot-im-compose p {
   grid-column: 1 / -1;
@@ -440,3 +456,15 @@
 .bot-im-message[data-from-app="true"] .bot-group-bubble {
   background: var(--bot-user-bubble);
 }
+
+.bot-im-compose .bot-group-send { grid-column: 4; }
+.bot-im-audience { display: inline-flex; align-items: center; gap: 4px; border-radius: 16px; padding: 5px 8px; color: var(--bot-muted); font-size: 12px; white-space: nowrap; }
+.bot-im-audience:is(:hover, [data-state="open"]) { background: var(--bot-hover); color: var(--bot-text); }
+.bot-im-audience-menu [role="menuitem"] { padding: 7px 10px; }
+.bot-im-audience-menu [role="menuitem"] > span { flex: 1; }
+.bot-im-audience-menu strong, .bot-im-audience-menu small { display: block; }
+.bot-im-audience-menu small { color: var(--muted-foreground); margin-top: 2px; }
+.bot-im-compose-files { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 6px; }
+.bot-im-compose-files > span { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; background: var(--bot-hover); border-radius: 10px; padding: 5px 8px; font-size: 12px; }
+.bot-im-compose-files span > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-im-compose-files svg { flex: none; }
