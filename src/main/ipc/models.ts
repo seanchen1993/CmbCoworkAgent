@@ -118,7 +118,7 @@ import {
   gitForCommitPathspecFile
 } from "../services/task-bound-git-commit"
 import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex } from "../services/task-commit-recovery"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
+import type { GitPanelDiffRepository, GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
 import { readCurrentTaskCommitBinding, readTaskCommitBinding } from "../services/task-commit-binding"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import {
@@ -356,7 +356,7 @@ interface GitPanelDiffStatePayload extends GitPanelSnapshot {
   isWorktree: boolean
   isGitRepo?: boolean
   taskId: string
-  repositories?: Array<{ path: string; displayPath: string; gitRoot: string }>
+  repositories?: GitPanelDiffRepository[]
   files: GitPanelFileDiff[]
   changedFiles?: string[]
   changedFilesTotal?: number
@@ -1960,7 +1960,7 @@ async function resetSelectedIndex(
 
 async function prepareCaseRenameIndex(
   root: string, worktreePath: string, files: string[], index: string, temporary: string
-): Promise<string> {
+): Promise<{ index: string; expectedPaths: string }> {
   // Git normally refuses a partial commit during a merge or cherry-pick.
   // Preserve that rule before publishing from the selection-only index.
   for (const state of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
@@ -1988,7 +1988,7 @@ async function prepareCaseRenameIndex(
   if (staged.split("\0").some(file => file && !selected.has(file))) {
     throw new Error("已选文件的提交范围已变化，请刷新后重新选择")
   }
-  return selectionIndex
+  return { index: selectionIndex, expectedPaths: staged }
 }
 
 /** Run native Git and its commit hooks against a private index. Reserve the real
@@ -2041,13 +2041,14 @@ async function commitSelectedPanelFiles(
     let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
     let executable: string | undefined
     const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
-    const config = await prepareManualCommitHooks(hooks, temporary)
+    let expectedPaths: string | undefined
     let commitEnv: NodeJS.ProcessEnv = {
       ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks
     }
     if (caseRenameSources.size) {
-      const selectionIndex = await prepareCaseRenameIndex(root, worktreePath, files, workingIndex, temporary)
-      commitEnv = { ...commitEnv, GIT_INDEX_FILE: selectionIndex }
+      const selection = await prepareCaseRenameIndex(root, worktreePath, files, workingIndex, temporary)
+      commitEnv = { ...commitEnv, GIT_INDEX_FILE: selection.index }
+      expectedPaths = selection.expectedPaths
       commitArgs = ["commit", "-m", message]
     } else if (exceedsGitPathspecBudget(files)) {
       const pathspecGit = await gitForCommitPathspecFile(root)
@@ -2060,6 +2061,7 @@ async function commitSelectedPanelFiles(
         legacyPathspecArgv = true
       }
     }
+    const config = await prepareManualCommitHooks(hooks, temporary, expectedPaths)
     commitArgs = [...config, ...commitArgs]
     await assertCurrent()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
@@ -4179,28 +4181,30 @@ async function buildMultiRepositoryGitPanelDiffState(
     includeChangedFiles?: boolean
     statusUntrackedMode?: GitStatusUntrackedMode
     visibleFileLimit?: number
+    includePanelRevision?: boolean
   }
 ): Promise<GitPanelDiffStatePayload> {
   const visibleFileLimit = Math.max(0, options?.visibleFileLimit ?? GIT_PANEL_MAX_VISIBLE_FILES)
   const repoStates: Array<{
     repo: DiscoveredGitRepository
-    state: Awaited<ReturnType<typeof buildGitPanelState>>
+    state: Awaited<ReturnType<typeof buildGitPanelState>> & GitPanelSnapshot
   }> = new Array(repos.length)
   await runWithConcurrency(
     repos.map((repo, index) => ({ repo, index })),
     GIT_PANEL_MULTI_REPO_SCAN_CONCURRENCY,
     async ({ repo, index }) => {
-      repoStates[index] = {
-        repo,
-        state: await buildGitPanelState(repo.repoPath, [], {
-          silent: true,
-          includeAllWhenNoTracked: true,
-          includeDiffs: options?.includeDiffs ?? true,
-          includeChangedFiles: options?.includeChangedFiles ?? true,
-          statusUntrackedMode: options?.statusUntrackedMode,
-          visibleFileLimit
-        })
-      }
+      const read = () => buildGitPanelState(repo.repoPath, [], {
+        silent: true,
+        includeAllWhenNoTracked: true,
+        includeDiffs: options?.includeDiffs ?? true,
+        includeChangedFiles: options?.includeChangedFiles ?? true,
+        statusUntrackedMode: options?.statusUntrackedMode,
+        visibleFileLimit
+      })
+      const state = options?.includePanelRevision
+        ? await readPanelSnapshot(repo.repoPath, undefined, {}, read)
+        : await read()
+      repoStates[index] = { repo, state }
     }
   )
 
@@ -4237,10 +4241,12 @@ async function buildMultiRepositoryGitPanelDiffState(
     isWorktree: context.isWorktree,
     isGitRepo: true,
     taskId: threadId,
-    repositories: repos.map((repo) => ({
+    repositories: repoStates.map(({ repo, state }) => ({
       path: repo.repoPath,
       displayPath: repo.displayPath,
-      gitRoot: repo.gitRoot
+      gitRoot: repo.gitRoot,
+      panelRevision: state.panelRevision,
+      branch: state.panelRevision ? describeCommitPreviewBranch(state.panelRevision) : undefined
     })),
     files,
     changedFiles,
@@ -4271,6 +4277,7 @@ export async function buildGitPanelDiffState(
     worktreePath?: string
     commitBindingVersion?: string
     includeCommitTarget?: boolean
+    includePanelRevision?: boolean
     panelRepository?: boolean
   }
 ): Promise<GitPanelDiffStatePayload> {
@@ -4306,8 +4313,9 @@ export async function buildGitPanelDiffState(
   }
 
   const tracked = target.external ? [] : getTrackedLlmFiles(context.metadata)
+  const commitPreview = options?.commitBindingVersion || options?.includeCommitTarget
   const revision =
-    options?.commitBindingVersion || options?.includeCommitTarget
+    commitPreview || options?.includePanelRevision
       ? await readCommitPreviewRevision(target.worktreePath)
       : undefined
   const [state, isWorktree] = await Promise.all([
@@ -4365,7 +4373,8 @@ export async function buildGitPanelDiffState(
 
   return {
     success: true,
-    commitPreviewRevision: previewToken ?? revision,
+    panelRevision: options?.includePanelRevision ? revision : undefined,
+    commitPreviewRevision: commitPreview ? previewToken ?? revision : undefined,
     commitPreviewTarget: revision
       ? {
           root: target.gitRoot,
@@ -6282,6 +6291,7 @@ export function registerModelHandlers(
           visibleFileLimit?: number
           commitBindingVersion?: string
           includeCommitTarget?: boolean
+          includePanelRevision?: boolean
         }
       }
     ) => {
@@ -6659,7 +6669,13 @@ export function registerModelHandlers(
           if (manualSelection) await assertManualCurrent()
         }
         const checkReviewedCommit = async (): Promise<void> => {
-          if (!preview) return
+          if (!preview) {
+            if (explicitPanelSelection && !authorized && !manualSelection && options?.panelRevision !== undefined &&
+                options.panelRevision !== await readCommitPreviewRevision(worktreePath)) {
+              throw new Error("当前仓库分支或提交已变更，请刷新后重新确认")
+            }
+            return
+          }
           const current = await resolveTarget()
           if ("error" in current) throw new Error(current.error)
           if (

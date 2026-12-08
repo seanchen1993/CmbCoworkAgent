@@ -12,6 +12,14 @@ export interface GitPanelSnapshot {
   panelRevision?: string
 }
 
+export interface GitPanelDiffRepository {
+  path: string
+  displayPath: string
+  gitRoot: string
+  panelRevision?: string
+  branch?: string
+}
+
 export interface GitPanelOperationOptions extends GitPanelSnapshot {
   worktreePath?: string
   panelRepository?: boolean

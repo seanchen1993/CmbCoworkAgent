@@ -31,7 +31,8 @@ export async function findSelectedCaseRenameSources(
   // Keep only selected aliases while reading NUL-delimited status. Wide selections and
   // Unicode case pairs cannot always be expressed with Git's case-insensitive pathspecs.
   const specs = [...selected].map(file => ":(icase,literal)" + file)
-  const narrow = specs.every(file => /^[\x20-\x7e]+$/.test(file)) &&
+  const inheritedPathspecMode = Object.keys(env).some(name => /^GIT_\w+_PATHSPECS$/i.test(name))
+  const narrow = !inheritedPathspecMode && specs.every(file => /^[\x20-\x7e]+$/.test(file)) &&
     specs.reduce((size, file) => size + file.length * 2 + 3, 0) <= 16_000
   const decoder = new StringDecoder("utf8")
   let pending = ""

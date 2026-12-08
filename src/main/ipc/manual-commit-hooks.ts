@@ -6,7 +6,9 @@ import * as path from "node:path"
  * partial-commit index. Compare that index's actual path list before and after
  * all pre-publication hooks, including on Git 2.21 and unborn branches.
  */
-export async function prepareManualCommitHooks(hooksDir: string, temporary: string) {
+export async function prepareManualCommitHooks(
+  hooksDir: string, temporary: string, expectedPaths?: string
+) {
   const names = new Set(
     await fs.readdir(hooksDir).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return []
@@ -16,6 +18,11 @@ export async function prepareManualCommitHooks(hooksDir: string, temporary: stri
   if (!["pre-commit", "prepare-commit-msg", "commit-msg"].some((name) => names.has(name))) return []
   const guard = path.join(temporary, "hooks")
   await fs.mkdir(guard)
+  // A full commit using a selection-only index may run post-index-change before
+  // pre-commit and then reload the index. Keep its already verified path list.
+  if (expectedPaths !== undefined) {
+    await fs.writeFile(path.join(temporary, "before"), expectedPaths, { flag: "wx" })
+  }
   const readPaths =
     "git diff --cached --no-renames --name-only -z --no-ext-diff --ignore-submodules=none --"
   const hookNames = new Set(["pre-commit", "commit-msg", ...names])
@@ -32,12 +39,16 @@ export async function prepareManualCommitHooks(hooksDir: string, temporary: stri
   ]
   for (const name of forwarded.filter((name) => hookNames.has(name))) {
     const script = ["#!/bin/sh", "set -e"]
-    if (name === "pre-commit") script.push(readPaths + ' > "$CMB_MANUAL_COMMIT_TMP/before"')
+    if (name === "pre-commit" && expectedPaths === undefined) {
+      script.push(readPaths + ' > "$CMB_MANUAL_COMMIT_TMP/before"')
+    }
     script.push(
       `original="$CMB_MANUAL_COMMIT_HOOKS/${name}"`,
       'if test -x "$original"; then "$original" "$@"; fi'
     )
-    if (name === "commit-msg") {
+    // Git reads the commit tree after pre-commit. A later message hook can
+    // restore the on-disk index without undoing what Git will publish.
+    if (name === "pre-commit" || name === "commit-msg") {
       script.push(
         readPaths + ' > "$CMB_MANUAL_COMMIT_TMP/after"',
         'if ! git diff --quiet --no-index -- "$CMB_MANUAL_COMMIT_TMP/before" "$CMB_MANUAL_COMMIT_TMP/after"; then',

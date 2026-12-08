@@ -232,6 +232,41 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     }
   })
 
+  it.each([false, true])("rejects a local panel selection after checkout at the same HEAD (nested: %s)", async nested => {
+    const folder = mkdtempSync(path.join(container, "local-panel-revision-"))
+    const repo = path.join(folder, "main")
+    mkdirSync(repo)
+    if (nested) {
+      const child = path.join(folder, "other")
+      mkdirSync(child)
+      git(child, "init", "-q")
+    }
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    writeFileSync(path.join(repo, "selected"), "base\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    const initial = git(repo, "rev-parse", "HEAD")
+    writeFileSync(path.join(repo, "selected"), "working\n")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: nested ? folder : repo } })
+    const preview = await invoke("getGitPanelDiffs", { options: {
+      includeDiffs: false, includePanelRevision: true
+    } })
+    const revision = nested
+      ? preview.repositories?.find((item: { path: string }) => item.path === repo)?.panelRevision
+      : preview.panelRevision
+    expect(revision, preview.error).toBeTruthy()
+    git(repo, "checkout", "-qb", "other-at-same-head")
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment fix:local checkout #CMBDevClaw", filePaths: ["selected"],
+      options: { worktreePath: repo, panelRevision: revision }
+    })
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("变更") })
+    expect(git(repo, "rev-parse", "HEAD")).toBe(initial)
+    expect(git(repo, "show", ":selected")).toBe("base")
+  })
+
   it.each(["multi", "workspace", "authorized"])(
     "rejects a successful hook that stages an unselected path for the %s panel",
     async mode => {
@@ -444,6 +479,54 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(readFileSync(path.join(repo, "other"), "utf8")).toBe("unstaged\n")
     expect(git(repo, "status", "--porcelain")).toBe("MM other")
   }, 60_000)
+
+  it.for(["post-index-change", "commit-msg"])(
+    "rejects unchecked paths when pre-commit runs together with %s",
+    { timeout: 60_000 },
+    async (companion, { skip }) => {
+      const repo = mkdtempSync(path.join(container, "hook-combination-"))
+      git(repo, "init", "-q")
+      git(repo, "config", "user.name", "test")
+      git(repo, "config", "user.email", "test@invalid.example")
+      for (const file of ["chosen", "other"]) writeFileSync(path.join(repo, file), "base\n")
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "base")
+      const head = git(repo, "rev-parse", "HEAD")
+      const files = ["chosen"]
+      const hook = (name: string, script: string) => writeFileSync(
+        path.join(repo, ".git", "hooks", name), "#!/bin/sh\n" + script + "\n", { mode: 0o755 }
+      )
+      if (companion === "post-index-change") {
+        git(repo, "mv", "chosen", "middle")
+        git(repo, "mv", "middle", "CHOSEN")
+        if (!existsSync(path.join(repo, "chosen"))) return skip()
+        files.push("CHOSEN")
+      }
+      writeFileSync(path.join(repo, files.at(-1)!), "chosen\n")
+      writeFileSync(path.join(repo, "other"), "staged\n")
+      git(repo, "add", "other")
+      writeFileSync(path.join(repo, "other"), "working\n")
+      if (companion === "post-index-change") {
+        // Git can refresh the selection-only index before running pre-commit.
+        hook(companion, "if ! test -f .git/ran; then touch .git/ran; git add -- other; fi")
+        hook("pre-commit", "exit 0")
+      } else {
+        // A late hook can undo the staging after Git has already read the commit tree.
+        hook("pre-commit", "git add -- other")
+        hook(companion, "git reset -q HEAD -- other")
+      }
+      const index = readFileSync(path.join(repo, ".git", "index"))
+      mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+      const result = await invoke("commitWorktree", {
+        message: "C-1 #comment fix:hook combination #CMBDevClaw", filePaths: files,
+        options: { worktreePath: repo }
+      })
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("选定文件范围") })
+      expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+      expect(readFileSync(path.join(repo, ".git", "index"))).toEqual(index)
+      expect(readFileSync(path.join(repo, "other"), "utf8")).toBe("working\n")
+    }
+  )
 
   it.runIf(process.platform === "win32")("commits a manual selection with a long Git index directory", async () => {
     const repo = mkdtempSync(path.join(container, "manual-deep-"))

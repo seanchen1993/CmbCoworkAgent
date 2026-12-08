@@ -55,6 +55,7 @@ let finishCatalog
 let cancelCatalog
 let canceledCatalog = false
 const externalWrites = []
+const localCommitRevisions = []
 const externalSnapshot = { panelBindingVersion: "auth-v1", panelRevision: "list-head" }
 const gitRoot = () => workspacePath === newWorkspace ? "/new-repo" : oldWorkspace
 const base = { success: true, isGitRepo: true, isWorktree: false, taskId: threadId, hasPendingDiff: true }
@@ -62,14 +63,18 @@ window.api = {
   ide: { getSettings: async () => ({}) },
   gitPanel: { getCommitHistory: async () => ({ success: true, records: [] }) },
   taskCards: { list: async () => ({ success: true, cards: [] }) },
-  autoCommit: { getWorkspaceCard: async () => ({ cardNumber: "" }) },
+  autoCommit: { getWorkspaceCard: async () => ({ cardNumber: "" }), saveWorkspaceCard: async () => {} },
   workspace: {
     getManualCommitFiles: async (_thread, options) => ({
       success: true, files: [{ path: file, status: "modified" }],
       panelRevision: "revision", panelBindingVersion: options.panelRepository ? "auth-v1" : undefined,
       panelCardNumber: "CARD"
     }),
-    commitWorktree: async () => {
+    commitWorktree: async (_thread, _message, _files, options) => {
+      if (!options.manualCommitSelection) {
+        localCommitRevisions.push(options.panelRevision)
+        return { success: true, commitSha: "local" }
+      }
       file = "after-multi-commit.txt"
       return { success: true, commitSha: "abc123" }
     },
@@ -118,6 +123,7 @@ window.api = {
       }
       return {
         ...base,
+        ...(options?.includePanelRevision ? { panelRevision: "workspace-" + branch } : {}),
         ...(options?.panelRepository ? externalSnapshot : {}),
         changedFilesTotal: benchmarkFiles?.length ?? 1,
         repositories: options?.panelRepository
@@ -171,7 +177,7 @@ function render() {
   </>)
 }
 window.fixture = {
-  externalWrites, cancelledPushes, backgroundAttempts,
+  externalWrites, cancelledPushes, backgroundAttempts, localCommitRevisions,
   autoApprovedPush: () => runInteractiveGitPush(
     { threadId, label: "/background", target: { worktreePath: "/background" } },
     { canPrompt: () => false }
@@ -413,6 +419,15 @@ render()
     await page.getByText("分支 new-topic", { exact: true }).waitFor()
     await page.getByRole("button", { name: "查看 topic.txt 的 diff" }).waitFor()
     assert.equal(await newFile.count(), 0)
+    await page.getByRole("checkbox", { name: "选择文件 topic.txt", exact: true }).check()
+    await page.getByRole("button", { name: "Commit 提交", exact: true }).click()
+    await page.getByRole("button", { name: "选择任务卡片" }).click()
+    await page.getByPlaceholder("手动输入卡号").fill("CARD")
+    await page.keyboard.press("Escape")
+    await page.locator("#git-message").fill("verify checkout")
+    await page.locator("#git-commit-button").click()
+    await page.waitForFunction("window.fixture.localCommitRevisions.length === 1")
+    assert.deepEqual(await page.evaluate("window.fixture.localCommitRevisions"), ["workspace-new-topic"])
     await page.evaluate("window.fixture.holdCatalog()")
     await page.getByRole("button", { name: /^操作仓库/ }).click()
     await page.getByTitle("/external", { exact: true }).click()

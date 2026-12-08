@@ -3,7 +3,7 @@ import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, Ma
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type { GitPanelDiffRepository, GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -1693,9 +1693,11 @@ interface CustomAPI {
         visibleFileLimit?: number
         commitBindingVersion?: string
         includeCommitTarget?: boolean
+        includePanelRevision?: boolean
       }
     ) => Promise<GitPanelSnapshot & {
       commitPreviewRevision?: string
+      repositories?: GitPanelDiffRepository[]
       unavailableFileCount?: number
       commitPreviewTarget?: { root: string; scope: string; branch: string }
       success: boolean

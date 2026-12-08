@@ -38,7 +38,9 @@ import { GitCommitDialog } from "./GitCommitDialog"
 import { GitMultiRepositoryCommitDialog, type MultiRepositoryCommitDraft } from "./GitMultiRepositoryCommitDialog"
 import type { CommitType } from "./GitCommitDialog"
 import { GitPanelRepositoryPicker } from "./GitPanelRepositoryPicker"
-import type { GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot } from "../../../../shared/git-panel-repository"
+import type {
+  GitPanelDiffRepository as GitRepositoryInfo, GitPanelOperationOptions, GitPanelRepository, GitPanelSnapshot
+} from "../../../../shared/git-panel-repository"
 import { runInteractiveGitPush } from "@/lib/git-push-interaction"
 import { GitPushDialog } from "./GitPushDialog"
 import { GitRejectDialog, type GitRejectFile } from "./GitRejectDialog"
@@ -101,12 +103,6 @@ type GitPanelMetaState = GitPanelSnapshot & {
   error?: string
 }
 
-type GitRepositoryInfo = {
-  path: string
-  displayPath: string
-  gitRoot: string
-}
-
 type CheckoutRoot = string | null
 
 function createOperationScope() {
@@ -127,6 +123,7 @@ function hasCheckoutRefresh(
 }
 
 type GitPanelDiffState = GitPanelSnapshot & {
+  commitPreviewTarget?: { branch: string }
   success: boolean
   isWorktree: boolean
   isGitRepo?: boolean
@@ -452,7 +449,8 @@ function GitPanelWorkspaceView({
     }
     return { ...target, panelBindingVersion: state.panelBindingVersion, panelRevision: state.panelRevision }
   }, [authorizedPath, readTarget])
-  const commitSnapshot = useRef<GitPanelSnapshot>({})
+  const commitSnapshot = useRef<GitPanelSnapshot & { branch?: string }>({})
+  const commitRepositorySnapshots = useRef(new Map<string, GitRepositoryInfo>())
   const rejectSnapshot = useRef<GitPanelSnapshot>({})
   const rejectRepositoryPath = useRef<string | null>(null)
   const showCustomizeView = useAppStore((state) => state.showCustomizeView)
@@ -660,6 +658,7 @@ function GitPanelWorkspaceView({
             try {
               const nextDiff = await window.api.workspace.getGitPanelDiffs(threadId, {
                 ...readTarget(),
+                includePanelRevision: !authorizedPath,
                 includeDiffs: false,
                 includeChangedFiles: false,
                 statusUntrackedMode: "normal"
@@ -1029,7 +1028,8 @@ function GitPanelWorkspaceView({
     if (hasCheckoutRefresh(operationScope.current.diffPendingRoots, inferredRepository)) return
     commitMetaRequestIdRef.current += 1
     resetCommitForm()
-    commitSnapshot.current = panelWriteSnapshot(diffState)
+    commitSnapshot.current = { ...panelWriteSnapshot(diffState), branch: diffState?.commitPreviewTarget?.branch }
+    commitRepositorySnapshots.current = new Map(diffState?.repositories?.map(repo => [repo.path, repo]))
     if (authorizedPath && metaState?.panelCardNumber) setCommitCardNumber(metaState.panelCardNumber)
     setCommitRepositoryPath(inferredRepository?.path ?? null)
     setCommitMetaState(null)
@@ -1496,11 +1496,16 @@ function GitPanelWorkspaceView({
       setError(null)
       try {
         if (action === "commit") {
+          const snapshot = commitSnapshot.current
+          const panelRevision = actionRepository && !authorizedPath
+            ? commitRepositorySnapshots.current.get(actionRepository.path)?.panelRevision
+            : snapshot.panelRevision
+          if (!panelRevision) throw new Error("请刷新 Git 面板并重新确认提交分支")
           const result = await window.api.workspace.commitWorktree(
             threadId,
             finalMessage ?? "",
             requestSelectedPaths,
-            writeTarget(actionRepository, commitSnapshot.current)
+            { ...writeTarget(actionRepository, snapshot), panelRevision }
           )
           if (!result.success) throw new Error(result.error || "提交失败")
           if (!operation.finishedInCurrentCheckout(result.warning || "提交成功", true)) return
@@ -1551,6 +1556,7 @@ function GitPanelWorkspaceView({
       threadId,
       workspacePath,
       commitCardNumber,
+      authorizedPath,
       pushMetaState,
       writeTarget,
       commitType,
@@ -2770,8 +2776,9 @@ function GitPanelWorkspaceView({
         submitDisabled={commitRepositoryCheckoutPending}
         branch={
           hasMultipleRepositories
-            ? commitMetaState?.worktreeBranch || "-"
-            : metaState?.worktreeBranch || "-"
+            ? (commitRepository && commitRepositorySnapshots.current.get(commitRepository.path)?.branch) ||
+              commitMetaState?.worktreeBranch || "-"
+            : commitSnapshot.current.branch || metaState?.worktreeBranch || "-"
         }
         fileCount={commitSelectedTotals.fileCount}
         additions={commitSelectedTotals.additions}
