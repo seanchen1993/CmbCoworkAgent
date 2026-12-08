@@ -23,6 +23,11 @@ interface AgentReport {
 
 interface AgentFixture {
   create: () => Promise<string>
+  verifyBriefRevision: () => Promise<{
+    startRevision: number
+    savedRevision?: number
+    stale: string
+  }>
   start: (id: string, mode: "text" | "vision" | "cancel") => void
   releaseManual: () => void
   stopBeforeCommit: (id: string) => void
@@ -55,11 +60,11 @@ try {
     stdin: { resolveDir: process.cwd(), contents: `
       const { app, BrowserWindow, protocol } = require("electron");
       const { DatabaseSync } = require("node:sqlite");
-      const { AIMessage } = require("@langchain/core/messages");
+      const { AIMessage, AIMessageChunk } = require("@langchain/core/messages");
       const { NativeSqliteAdapter } = require("./src/main/db/native-sqlite-adapter");
       const { DesignSessionStore } = require("./src/main/services/design/session-store");
       const { DesignRunManager } = require("./src/main/services/design/run-manager");
-      const { CanvasDocumentService } = require("./src/main/services/design/canvas/document-service");
+      const { CanvasDocumentService, EMPTY_CANVAS_SCENE } = require("./src/main/services/design/canvas/document-service");
       const { DesignCanvasController } = require("./src/main/ipc/design-canvas");
       const { DesignCanvasEditorHost } = require("./src/main/services/design/canvas/editor-host");
       const { CanvasExecutionHost } = require("./src/main/services/design/canvas/execution-host");
@@ -83,6 +88,10 @@ try {
           finalize: () => { throw Error("Unexpected HTML finalization"); },
           publish: () => {},
           execute: async (request, runId, emit) => {
+            if (request.kind === "questions") {
+              emit({ type:"done", questions:[{ id:"scope", label:"Scope", type:"text" }] });
+              return;
+            }
             const abort = new AbortController();
             controllers.set(runId, abort);
             try {
@@ -116,8 +125,27 @@ try {
                   const read = await call("canvas_get_state");
                   if (mode === "text") {
                     const space = await call("canvas_locate_space", { width:320, height:200 });
-                    const scaffold = await batch("scaffold", read.revision, [{ type:"create_frame", parentId:space.pageId,
-                      binding:"artboard", properties:{ name:"运营看板", x:space.x, y:space.y, width:320, height:200, layoutMode:"VERTICAL", itemSpacing:12 } }]);
+                    const edit = { type:"tool_call", id:"scaffold-call", name:"canvas_batch_edit", args:{
+                      commandId:"scaffold", baseRevision:read.revision,
+                      operations:[{ type:"create_frame", parentId:space.pageId, binding:"artboard",
+                        properties:{ name:"运营看板", x:space.x, y:space.y, width:320, height:200, layoutMode:"VERTICAL", itemSpacing:12 } }]
+                    }};
+                    const editMessage = new AIMessage({ id:"scaffold-ai", content:"正在绘制画板", tool_calls:[edit] });
+                    const args = JSON.stringify(edit.args);
+                    yield ["messages", [new AIMessageChunk({ id:editMessage.id, content:"正在绘制画板",
+                      additional_kwargs:{ reasoning_content:"先规划结构" }, tool_call_chunks:[
+                        { type:"tool_call_chunk", id:edit.id, name:edit.name, index:0, args:args.slice(0, 30) }
+                      ] }), {}]];
+                    activeGate = Promise.withResolvers();
+                    fixture.phase = "streaming-arguments";
+                    await activeGate.promise;
+                    yield ["messages", [new AIMessageChunk({ id:editMessage.id, content:"", tool_call_chunks:[
+                      { type:"tool_call_chunk", index:0, args:args.slice(30) }
+                    ] }), {}]];
+                    yield ["values", { messages:[editMessage] }];
+                    const scaffoldResult = await tools.find(tool => tool.name === edit.name).invoke(edit, { signal });
+                    const scaffold = JSON.parse(scaffoldResult.content);
+                    yield ["values", { messages:[editMessage, scaffoldResult] }];
                     fixture.report.scaffold = scaffold;
                     if (scaffold.status !== "committed") throw Error(JSON.stringify(scaffold));
                     fixture.nodeId = scaffold.bindings.artboard;
@@ -179,6 +207,26 @@ try {
         const canvas = new DesignCanvasController(documents, host);
         const fixture = globalThis.agentFixture = {
           host, phase:"ready", report:{ captureCalls:0 }, snapshot:(id) => manager.get(id),
+          verifyBriefRevision: async () => {
+            const snapshot = await documents.create({ requestId:"clarification", workspace:${JSON.stringify(work)} });
+            const id = snapshot.id;
+            const bounds = { x:0,y:0,width:1024,height:650 };
+            const attached = await canvas.attach(window, id, bounds, 0);
+            if (attached.status !== "ready") throw Error(JSON.stringify(attached));
+            const startRevision = await canvas.prepareBriefRun(id, (target) => target.startRevision, window);
+            const brief = { id:"brief", revision:0, status:"pending", canvasRevision:startRevision, prompt:"运营看板", userPrompt:"运营看板" };
+            manager.start({ requestId:"brief", kind:"questions", designSessionId:id, prompt:brief.prompt }, true, { brief });
+            await documents.commitCandidate(id, "manual", 0, JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision:1 }));
+            let stale = "";
+            try {
+              await canvas.prepareBriefRun(id, (target) => {
+                if (target.startRevision !== startRevision) throw Error("画布已变更");
+                manager.checkBriefConfirmation({ sessionId:id, requestId:"stale", expectedBriefId:"brief", expectedBriefRevision:0, expectedCanvasRevision:startRevision, skip:true });
+              }, window);
+            } catch (error) { stale = String(error); }
+            await canvas.detach(window, { sessionId:id, attachmentId:attached.attachmentId });
+            return { startRevision, savedRevision:manager.get(id).state.canvas?.revision, stale };
+          },
           create: async () => {
             const created = await documents.create({ requestId:"agent-fixture", workspace:${JSON.stringify(work)} });
             const bounds = { x:0,y:0,width:1024,height:650 };
@@ -268,6 +316,10 @@ try {
   }
   await until(() => app!.evaluate(() => Boolean(globalThis.agentFixture)))
   assert.match(await app.evaluate(() => process.versions.electron), /^39\./)
+  const briefRevision = await app.evaluate(() => globalThis.agentFixture.verifyBriefRevision())
+  assert.equal(briefRevision.startRevision, 0)
+  assert.equal(briefRevision.savedRevision, 1)
+  assert.match(briefRevision.stale, /画布已变更|画布已更新/)
   const id = await app.evaluate(() => globalThis.agentFixture.create())
   const snapshot = (): Promise<DesignSessionSnapshot> => app!.evaluate((_e, session) => globalThis.agentFixture.snapshot(session), id)
   const report = (): Promise<AgentReport> => app!.evaluate(() => globalThis.agentFixture.report)
@@ -277,6 +329,15 @@ try {
   const done = (): Promise<void> => until(async () => (await snapshot()).state.generationState === "done")
 
   await start("text")
+  await reached("streaming-arguments")
+  await until(async () => (await snapshot()).state.liveOutput?.canvasToolProgress?.stage === "generating")
+  const streaming = (await snapshot()).state
+  assert.equal(streaming.liveOutput?.toolName, "canvas_batch_edit")
+  assert.deepEqual(streaming.liveOutput?.canvasToolProgress, { stage: "generating", argumentChars: 30 })
+  assert.equal(streaming.liveOutput?.text, "正在绘制画板")
+  assert.equal(streaming.liveOutput?.reasoning, "先规划结构")
+  assert.equal(typeof streaming.generationMetrics?.firstModelChunkAt, "number")
+  await app.evaluate(() => globalThis.agentFixture.releaseManual())
   await reached("manual")
   const progress = await snapshot()
   assert.equal(progress.state.canvas?.revision, 2)
@@ -302,6 +363,10 @@ try {
   await until(async () => (await snapshot()).state.canvas?.revision === 3)
   await app.evaluate(() => globalThis.agentFixture.releaseManual())
   await done()
+  const completed = (await snapshot()).state
+  assert.equal(completed.liveOutput, null)
+  assert.equal(completed.messages.at(-1)?.content, "画布检查完成")
+  assert.deepEqual(completed.messages.at(-1)?.executionEvents?.map(({ kind }) => kind), ["tool_call", "tool_result"])
   const drawing = await report()
   assert.deepEqual(drawing.conflict, { status: "conflict", revision: 3 })
   assert.equal(drawing.repaired?.status, "committed")

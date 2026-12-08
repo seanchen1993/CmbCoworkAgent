@@ -1,4 +1,4 @@
-import { HumanMessage } from "@langchain/core/messages"
+import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { MemorySaver, type Checkpoint } from "@langchain/langgraph"
 import { ChatOpenAI } from "@langchain/openai"
 import { StateBackend } from "deepagents"
@@ -6,6 +6,7 @@ import { getEncoding } from "js-tiktoken"
 import { createAgent } from "langchain"
 import sharp from "sharp"
 import { describe, expect, it } from "vitest"
+import { configureContextCompactionModel } from "../../../agent/context-compaction"
 import { createCmbSummarizationMiddleware } from "../../../agent/context-summarization-middleware"
 import { calculateContextCompactionBudget } from "../../../../shared/model-token-budget"
 import type {
@@ -15,6 +16,8 @@ import type {
   CanvasRunProgress
 } from "../../../../shared/design-canvas"
 import type { DesignRunEvent } from "../../../../shared/managed-design-session"
+import { CONTEXT_COMPACTION_MODEL_TAG } from "../../../../shared/context-compaction-events"
+import { STREAM_MESSAGE_REASONING_MODE_KEY, STREAM_TOOL_CALL_ARGS_MODE_KEY } from "../../../../shared/stream-message-wire-mode"
 import { createDesignContextMeter, measureDesignRequest } from "../context-meter"
 import type { CanvasAgentAccess } from "./agent-tools"
 import { executeCanvasAgent } from "./agent-run"
@@ -215,7 +218,7 @@ async function run(options: {
     stream: async ({ allowedToolNames, systemPrompt, tools, vision }) => {
       const model = options.provider.model
       const compaction = createCmbSummarizationMiddleware({
-        model,
+        model: configureContextCompactionModel(model) as ChatOpenAI,
         backend: (config) => new StateBackend(config),
         trigger: options.forceSummary
           ? { type: "messages", value: 6 }
@@ -265,7 +268,7 @@ async function run(options: {
       })
       return agent.stream(
         { messages: [initial] },
-        { ...config, streamMode: "values", recursionLimit: 400 }
+        { ...config, streamMode: options.legacy ? "values" : ["messages", "values"], recursionLimit: 400 }
       )
     }
   })
@@ -285,6 +288,68 @@ const done = { text: "已完成画布。" } as const
 const layout = { name: "canvas_check_layout" } as const
 
 describe("Canvas mock provider wire budgets", () => {
+  it("streams scoped activity and bounded tool metadata while values settle the run", async () => {
+    const { access } = canvas()
+    const events: DesignRunEvent[] = []
+    const secret = "base64sentinel".repeat(5000)
+    const streamedArgs = '{"operations":[{"imageBase64":"' + secret
+    const call = {
+      id: "edit", name: "canvas_batch_edit",
+      args: { operations: [{ type: "image_fill", imageBase64: secret }] }
+    }
+    const editChunk = {
+      type: "tool_call_chunk" as const, index: 0, id: call.id, name: call.name, args: streamedArgs,
+      [STREAM_TOOL_CALL_ARGS_MODE_KEY]: "snapshot"
+    }
+    const toolRequest = new AIMessage({
+      id: "persisted", content: "", tool_calls: [call],
+      additional_kwargs: { reasoning_content: "先规划，再绘制" }
+    })
+    const toolResult = new ToolMessage({ content: secret, tool_call_id: "edit", name: call.name })
+    await executeCanvasAgent({
+      runId: "stream", access, signal: access.signal, vision: false, prompt: "绘制",
+      emit: (event) => events.push(event),
+      stream: async function* () {
+        yield ["messages", [new AIMessageChunk({ content: "内部摘要" }), { tags: [CONTEXT_COMPACTION_MODEL_TAG] }]]
+        yield ["messages", [new AIMessageChunk({
+          content: "", additional_kwargs: { reasoning_content: "先规划" }
+        }), { langgraph_step: 1 }]]
+        yield ["messages", [new AIMessageChunk({
+          id: "streamed", content: "", additional_kwargs: { reasoning_content: "先规划，再绘制" },
+          tool_call_chunks: [editChunk]
+        }), { langgraph_step: 1, [STREAM_MESSAGE_REASONING_MODE_KEY]: "snapshot" }]]
+        yield ["values", { messages: [toolRequest] }]
+        yield ["values", { messages: [toolRequest, toolResult] }]
+        yield ["messages", [new AIMessageChunk({ content: "画布已" }), { langgraph_step: 3 }]]
+        yield ["values", { messages: [toolRequest, toolResult] }]
+        yield ["messages", [new AIMessageChunk({ content: "完成。" }), { langgraph_step: 3 }]]
+        yield { messages: [toolRequest, toolResult, new AIMessage({
+          content: "<think>已检查</think>画布已完成。<|DSML|tool_calls>不显示</|DSML|tool_calls>"
+        })] }
+      }
+    })
+    expect(events[0]).toMatchObject({ type: "metrics", metrics: { firstModelChunkAt: expect.any(Number) } })
+    expect(events.filter(({ type }) => type === "metrics")).toHaveLength(1)
+    const activities = events.flatMap(({ activity }) => activity ? [activity] : [])
+    expect(activities.slice(0, 3)).toMatchObject([
+      { reasoning: "先规划", reasoningMode: "delta" },
+      { reasoning: "先规划，再绘制", reasoningMode: "snapshot", canvasToolCallChunks: [{
+        id: "edit", index: 0, name: call.name, argumentChars: streamedArgs.length, argumentMode: "snapshot"
+      }] },
+      { reasoning: "先规划，再绘制", reasoningMode: "snapshot", completed: true }
+    ])
+    expect(activities.slice(0, 3).map(({ scope }) => scope)).toEqual(Array(3).fill(activities[0].scope))
+    expect(activities[3].scope).not.toBe(activities[0].scope)
+    expect(activities.slice(3).map(({ scope }) => scope)).toEqual(Array(3).fill(activities[3].scope))
+    expect(events.filter(({ type }) => type === "token").map(({ token }) => token)).toEqual(["画布已", "完成。"])
+    expect(events.filter(({ type }) => type === "execution")).toMatchObject([
+      { event: { kind: "tool_call", args: { operationCount: 1 } } },
+      { event: { kind: "tool_result", status: "success" } }
+    ])
+    expect(JSON.stringify(events)).not.toMatch(/base64sentinel|内部摘要/)
+    expect(events.at(-1)).toMatchObject({ type: "done", canvasSummary: "画布已完成。" })
+  })
+
   it("builds a blank canvas using native edits", async () => {
     const model = createProvider(
       [
@@ -298,6 +363,9 @@ describe("Canvas mock provider wire budgets", () => {
     const page = canvas()
     const result = await run({ access: page.access, provider: model })
     expect(page.applied()).toBe(4)
+    expect(result.events.some(({ activity }) =>
+      activity?.canvasToolCallChunks?.some(({ name }) => name === "canvas_batch_edit")
+    )).toBe(true)
     expect(result.events.at(-1)).toMatchObject({ type: "done", canvasOutcome: "completed" })
     expect(model.statistics[0].toolSchemas).toBeLessThanOrEqual(8192)
     expect(JSON.stringify(model.requests[0].tools)).not.toMatch(
@@ -368,7 +436,8 @@ describe("Canvas mock provider wire budgets", () => {
       [...reads, batch("main", 0, 1), layout, done],
       budget.inputBudgetTokens
     )
-    await run({ access: canvas().access, provider: model, documents: docs, forceSummary: true })
+    const { events } = await run({ access: canvas().access, provider: model, documents: docs, forceSummary: true })
+    expect(events.filter(({ type }) => type === "token").map(({ token }) => token).join("")).toBe(done.text)
     const start = tokens(model.requests[0])
     expect(start).toBeLessThanOrEqual(8000)
     expect(model.requests.some((request) => !request.tools?.length)).toBe(true)

@@ -26,6 +26,7 @@ type CreateRequirementSession = (
     initialInputValue?: string
     initialAttachedFiles?: FileAttachment[]
     workspacePath?: string
+    htmlOutputOnly?: boolean
   }
 ) => string
 
@@ -163,6 +164,7 @@ export function useRequirementDesignEntry({
                 designSystemId: entry.designSystemId ?? null,
                 initialInputValue: entry.prompt,
                 initialAttachedFiles: requirementAttachments,
+                htmlOutputOnly: true,
                 // 空字符串用于阻止 DesignView 回退到其他会话或全局工作区。
                 workspacePath: entry.workspacePath || ""
               }

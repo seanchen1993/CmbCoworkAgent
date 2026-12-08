@@ -10,6 +10,7 @@ import { DesignRunManager } from "../run-manager"
 import { DesignSessionStore } from "../session-store"
 import { CanvasDocumentService, EMPTY_CANVAS_SCENE } from "./document-service"
 import { canvasHash } from "./document-store"
+import { createDesignState } from "../../../../shared/managed-design-session"
 
 const candidate = (revision: number, pageId = "page") =>
   JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision, pageId })
@@ -19,12 +20,13 @@ describe("canvas durable revisions", () => {
   let db: NativeSqliteAdapter
   let store: DesignSessionStore
   let service: CanvasDocumentService
+  let manager: DesignRunManager
   let id: string
 
   function connect() {
     db = new NativeSqliteAdapter(new DatabaseSync(join(workspace, "design.sqlite")))
     store = new DesignSessionStore(db)
-    const manager = new DesignRunManager(store, {
+    manager = new DesignRunManager(store, {
       execute: async () => undefined,
       abort: () => undefined,
       finalize: (event) => event,
@@ -37,6 +39,86 @@ describe("canvas durable revisions", () => {
     workspace = await mkdtemp(join(tmpdir(), "cmb-canvas-service-"))
     connect()
     id = (await service.create({ requestId: "unit", workspace })).id
+  })
+
+  it("atomically promotes a prompt session with its canonical workspace and one first run", async () => {
+    const id = "ds_promote"
+    manager.create({
+      id,
+      meta: { id, title: "设计", kind: "prompt", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), outputMode: "vector" },
+      workspacePath: null
+    })
+    const file = join(workspace, ".cmb-design", id, "revisions", "0.json")
+    const link = join(workspace, "link")
+    await symlink(workspace, link)
+    const promote = () =>
+      service.promote(id, link, (workspacePath, canvasCommit) =>
+        manager.start(
+          {
+            requestId: "first-run",
+            designSessionId: id,
+            kind: "canvas",
+            prompt: "绘制首页"
+          },
+          true,
+          { workspacePath, canvasCommit }
+        )
+      )
+    vi.spyOn(store, "save").mockImplementationOnce(() => {
+      throw new Error("database busy")
+    })
+    await expect(promote()).rejects.toThrow("database busy")
+    await expect(access(file)).rejects.toThrow()
+    expect(store.canvasHead(id)).toBeNull()
+    expect(store.get(id)?.workspacePath).toBeNull()
+    const [first, second] = await Promise.all([promote(), promote()])
+    expect(second.id).toBe(first.id)
+    expect(store.findRequest("first-run")?.runId).toBe(first.activeRunId)
+    expect(store.get(id)).toMatchObject({
+      meta: { kind: "canvas" },
+      workspacePath: await realpath(workspace)
+    })
+    expect(store.canvasHead(id)).toMatchObject({ source: "blank", revision: 0 })
+    expect(store.findRequest("first-run")?.sessionId).toBe(id)
+  })
+
+  it("invalidates a blank canvas questionnaire when drawing commits, even after undo", async () => {
+    const brief = {
+      id: "brief",
+      revision: 0,
+      status: "pending",
+      canvasRevision: 0,
+      prompt: "首页",
+      userPrompt: "首页"
+    } as const
+    manager.start(
+      { requestId: "brief", designSessionId: id, kind: "questions", prompt: "首页" },
+      true,
+      { brief: { ...brief } }
+    )
+    const png = await sharp({
+      create: { width: 1, height: 1, channels: 3, background: "#fff" }
+    })
+      .png()
+      .toBuffer()
+    await service.savePreview(id, 0, png)
+    expect(store.get(id)?.state.brief?.status).toBe("pending")
+    await service.commitCandidate(id, "drawing", 0, candidate(1))
+    await service.history(id, "undo", "undo-drawing", 1)
+    expect(store.get(id)?.state.brief?.status).toBe("invalidated")
+    expect(manager.isUntouchedCanvas(manager.get(id))).toBe(false)
+    expect(() =>
+      manager.checkBriefConfirmation({
+        sessionId: id,
+        requestId: "stale",
+        expectedBriefId: "brief",
+        expectedBriefRevision: 0,
+        expectedCanvasRevision: 0,
+        skip: true
+      })
+    ).toThrow("画布已更新")
+    expect(store.findRequest("stale")).toBeNull()
   })
   afterEach(async () => {
     db.close()

@@ -1,4 +1,5 @@
 import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
+import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
 import type { FileAttachment as BaseFileAttachment } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
@@ -74,6 +75,7 @@ export type AnswerValue = string | string[]
 /** Structured selection values emitted by the standalone design creation page. */
 export interface DesignCreationSelection {
   method: DesignSessionKind
+  outputMode?: DesignOutputMode
   workspacePath: string | null
   template: {
     mode: "select" | "upload" | "none"
@@ -350,6 +352,9 @@ export interface DesignApprovalRequest {
 }
 
 export interface TabState {
+  outputMode?: DesignOutputMode
+  htmlOutputOnly?: boolean
+  brief?: DesignBrief
   canvas?: CanvasSessionMeta
   canvasRun?: CanvasRunProgress
   canvasPreferences?: string[]

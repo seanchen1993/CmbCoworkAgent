@@ -1,6 +1,7 @@
 import { CanvasImageAssets, type inspectCanvasImage } from "./image-assets"
 import type { DesignSystemInfo } from "../../../../shared/design-system"
 import { realpath, stat } from "node:fs/promises"
+import { isAbsolute } from "node:path"
 import type {
   CanvasBatchResult,
   CanvasDiagnostic,
@@ -9,16 +10,27 @@ import type {
   CanvasSourceKind,
   SerializedCanvasScene
 } from "../../../../shared/design-canvas"
-import { createDesignState } from "../../../../shared/managed-design-session"
+import {
+  createDesignState,
+  type DesignSessionSnapshot
+} from "../../../../shared/managed-design-session"
 import type { DesignRunManager } from "../run-manager"
 import type { CanvasCommit, CanvasHead, DesignSessionStore } from "../session-store"
-import { CanvasDocumentStore, canvasHash, parseCanvasScene } from "./document-store"
+import { CanvasDocumentStore, canvasHash, checkCanvasId, parseCanvasScene } from "./document-store"
 
 export const EMPTY_CANVAS_SCENE: SerializedCanvasScene = {
   version: 1,
   revision: 0,
   pageId: "",
   graph: {}
+}
+
+async function resolveCanvasWorkspace(workspace: string): Promise<string> {
+  if (!isAbsolute(workspace)) throw new Error("请选择绝对工作区路径")
+  const resolved = await realpath(workspace).catch(() => null)
+  if (!resolved || !(await stat(resolved).catch(() => null))?.isDirectory())
+    throw new Error("画布工作区不可用，请重新选择工作区")
+  return resolved
 }
 
 type CanvasSessionRegistry = Pick<DesignRunManager, "get" | "create" | "commitCanvas" | "remove">
@@ -145,8 +157,7 @@ export class CanvasDocumentService {
     return this.enqueue(id, async () => {
       options.signal?.throwIfAborted()
       if (this.sessions.wasDeleted(id)) throw new Error("设计会话已删除")
-      const workspace = await realpath(options.workspace)
-      if (!(await stat(workspace)).isDirectory()) throw new Error("画布工作区不可用")
+      const workspace = await resolveCanvasWorkspace(options.workspace)
       const existing = this.sessions.canvasHead(id)
       if (existing) {
         const session = this.manager.get(id)
@@ -203,6 +214,38 @@ export class CanvasDocumentService {
       )
       await this.project(id)
       return snapshot
+    })
+  }
+
+  promote(
+    id: string,
+    workspace: string,
+    start: (workspace: string, commit?: CanvasCommit) => DesignSessionSnapshot
+  ) {
+    checkCanvasId(id)
+    return this.enqueue(id, async () => {
+      if (this.sessions.wasDeleted(id)) throw new Error("设计会话已删除")
+      const resolved = await resolveCanvasWorkspace(workspace)
+      if (this.sessions.canvasHead(id)) return start(resolved)
+      let result: DesignSessionSnapshot
+      try {
+        const { sha256 } = await this.files.publish(resolved, id, 0, EMPTY_CANVAS_SCENE)
+        result = start(resolved, {
+          baseRevision: null,
+          revision: 0,
+          sha256,
+          source: "blank",
+          cursor: 0,
+          tip: 0,
+          previewRevision: null
+        })
+      } catch (error) {
+        if (!this.sessions.canvasHead(id))
+          await this.files.discardRevision(resolved, id, 0).catch(() => undefined)
+        throw error
+      }
+      await this.project(id)
+      return result
     })
   }
 

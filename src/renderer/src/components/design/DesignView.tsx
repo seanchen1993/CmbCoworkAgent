@@ -41,6 +41,7 @@ import {
   CommentIcon,
   ContextPill,
   DesignApprovalBar,
+  DesignOutputSelector,
   DesignStartActions,
   DrawIcon,
   EditIcon,
@@ -88,9 +89,10 @@ import {
 } from "../../../../shared/design-model-selection"
 import { isChatImagePath } from "../../../../shared/file-attachment"
 import {
-  buildNewDesignPrompt,
-  shouldSkipDesignQuestions,
+  designVectorConstraint,
+  firstDesignRunKind,
   type DesignRunRequest,
+  type DesignOutputMode,
   type DesignSessionSeed,
   type DesignSessionSnapshot
 } from "../../../../shared/managed-design-session"
@@ -334,6 +336,16 @@ function getCurrentDesignHtml(state: TabState | undefined): string {
 
 function hasExistingDesignArtifact(state: TabState | undefined): boolean {
   return Boolean(state?.draftPreview?.html.trim() || state?.html?.trim())
+}
+
+function needsDesignBrief(state: TabState): boolean {
+  if (state.canvas)
+    return state.canvas.source === "blank" && state.canvas.revision === 0 && !state.canvasRun
+  return (
+    !hasExistingDesignArtifact(state) &&
+    state.brief?.status !== "confirmed" &&
+    (!state.retryPrompt || state.rightTab === "questions" || state.brief?.status === "pending")
+  )
 }
 
 function canChangePageTemplate(state: TabState | undefined): boolean {
@@ -1314,6 +1326,15 @@ export function DesignView({
   const [sessionReady, setSessionReady] = useState(false)
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
+  const [confirmingBrief, setConfirmingBrief] = useState<string | null>(null)
+  const briefConfirmation = useRef<{
+    sessionId: string
+    briefId?: string
+    revision?: number
+    skip: boolean
+    requestId: string
+    sending: boolean
+  } | null>(null)
   const [canvasBusy, setCanvasBusy] = useState(false)
   const canvasCreation = useRef<string | null>(null)
   const [defaultModelId, setDefaultModelId] = useState("")
@@ -1520,7 +1541,8 @@ export function DesignView({
   const hasPreviewContent = Boolean(visibleHtml.trim())
   const isVectorCanvas = Boolean(ts.canvas)
   const showCanvasPanel = isVectorCanvas || hasPreviewContent || Boolean(currentSessionId && getDesignSessionClient().get(currentSessionId)?.state.html.trim()) || ts.generationState === "generating"
-  const questionsInConversation = !showCanvasPanel && ts.rightTab === "questions"
+  const questionsInConversation =
+    ts.generationState === "asking" || ts.generationState === "questions_ready"
   const isWelcome = !isVectorCanvas && !hasPreviewContent && !questionsInConversation && ts.messages.length === 0 &&
     !["asking", "generating", "questions_ready"].includes(ts.generationState)
   const tweakEditor = useDesignTweaks(currentSessionId, visibleDraft ? visibleDraft.tweaks : ts.tweaks, visibleDraft?.runId)
@@ -2246,6 +2268,7 @@ export function DesignView({
         /** 从需求入口创建设计时预填需求描述。 */
         initialInputValue?: string
         initialAttachedFiles?: FileAttachment[]
+        htmlOutputOnly?: boolean
         /** 从需求入口创建设计时绑定需求工作区。 */
         workspacePath?: string
       }
@@ -2262,6 +2285,8 @@ export function DesignView({
         ...session.tabStates[SINGLE_DESIGN_TAB_ID],
         selectedDesignSystemId: selectedForSession?.id ?? null,
         creationSelection: options?.creationSelection ?? null,
+        outputMode: options?.creationSelection?.outputMode ?? "html",
+        htmlOutputOnly: options?.htmlOutputOnly,
         attachedFiles:
           options?.initialAttachedFiles ??
           (options?.creationSelection?.requirement.attachment
@@ -4399,6 +4424,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       return
     }
     const draft = tabStatesRef.current[activeTabId]
+    if (
+      !draft ||
+      ["asking", "questions_ready", "generating"].includes(draft.generationState) ||
+      (briefConfirmation.current?.sessionId === origin.sessionId &&
+        briefConfirmation.current.sending)
+    )
+      return
     const composerRevision = composerRevisionRef.current
     const submission = { sessionId: origin.sessionId, requestId: uuid(), inputRevision: inputRevisionRef.current }
     const isCurrent = () => origin.isCurrent() && pendingSendRef.current === submission &&
@@ -4425,7 +4457,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       try {
         await getDesignSessionClient().flushCanvas()
         if (!isCurrent()) return
-        await startManagedRun({ kind: "canvas", prompt, modelId }, {
+        const firstTurn = needsDesignBrief(draft)
+        await startManagedRun(
+          {
+            kind: firstTurn
+              ? firstDesignRunKind("vector", prompt, { image: !!draft.attachedImage })
+              : "canvas",
+            prompt,
+            modelId,
+            firstTurn
+          },
+          {
           ...origin,
           isCurrent,
           composerRequest: { requestId: submission.requestId, submittedUserMessage: { role: "user", content: prompt, attachments, imageUrl: draft.attachedImage?.previewUrl } }
@@ -4444,7 +4486,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const selectedModelId = normalizeDesignModelId(draft?.selectedModelId) ?? undefined
     const selectedSkill = draft?.selectedSkill ?? null
     const codeContext = draft?.codeContext ?? null
-    const attachedFiles = draft?.attachedFiles ?? null
+    const attachedFiles =
+      draft.attachedFiles ??
+      (draft.brief?.status === "pending" ? (draft.brief.files ?? null) : null)
     const prompt = (draft?.inputValue ?? "").trim() ||
       (attachedPageAssets.length ? "请将所附页面图片放到合适位置。" : attachedFiles?.some((file) => file.sourceUrl) ? "请参考链接页面，直接生成可编辑设计。" : "")
     if (!prompt && !attachedImage) return
@@ -4612,7 +4656,25 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         ? makeIterationRollbackSnapshot(stateBeforeSend, getDesignSessionClient().get(origin.sessionId)?.state)
         : undefined
 
-      if (attachedImage) {
+      if (stateBeforeSend && needsDesignBrief(stateBeforeSend)) {
+        const kind = firstDesignRunKind(stateBeforeSend.outputMode ?? "html", userContent, {
+          image: !!attachedImage,
+          skill: !!selectedSkill
+        })
+        await startManagedRun(
+          {
+            kind,
+            firstTurn: true,
+            prompt: userContent + contextSuffix,
+            cleanUserMsg: userContent,
+            modelId: selectedModelId,
+            skill: skillReference,
+            imageData: attachedImage?.base64,
+            mimeType: attachedImage?.mimeType
+          },
+          runOrigin
+        )
+      } else if (attachedImage) {
         if (selectedSkill || hasExistingDesign) {
           await startGeneration(
             userContent + contextSuffix, activeTabId, hasExistingDesign, selectedModelId, userContent,
@@ -4630,20 +4692,20 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           }, runOrigin)
         }
       } else if (!hasExistingDesign) {
-        if (selectedSkill || shouldSkipDesignQuestions(prompt)) {
-          const generationPrompt = selectedSkill
-            ? prompt + contextSuffix
-            : buildNewDesignPrompt(prompt + contextSuffix, {
-                designSystemId: draft?.selectedDesignSystemId ?? null,
-                singleVariant: isSingleDesignVariant(stateBeforeSend)
-              })
-          await startGeneration(
-            generationPrompt, activeTabId, false, selectedModelId, prompt, undefined, skillReference,
-            undefined, false, undefined, undefined, runOrigin
-          )
-        } else {
-          await startManagedRun({ kind: "questions", prompt: prompt + contextSuffix, modelId: selectedModelId }, runOrigin)
-        }
+        await startGeneration(
+          prompt + contextSuffix,
+          activeTabId,
+          false,
+          selectedModelId,
+          prompt,
+          undefined,
+          skillReference,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          runOrigin
+        )
       } else {
         const activeVarId = stateBeforeSend?.activeVariationId
         const variantNote = activeVarId ? `\n[Iterating on Variation ${activeVarId.toUpperCase()} specifically.]` : ""
@@ -4665,59 +4727,57 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
   // ── Continue (submit answers) ─────────────────────────────
 
-  const handleContinue = useCallback(() => {
-    const tabId = activeTabId
-    const state = tabStates[tabId]
+  const handleContinue = useCallback(
+    async (skip = false) => {
+      const origin = captureRunOrigin()
+      if (
+        !origin ||
+        (briefConfirmation.current?.sending &&
+          briefConfirmation.current.sessionId === origin.sessionId)
+      )
+        return
+      const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
     if (!state) return
-
-    const { originalPrompt, answers, questions } = state
-
-    // Build enriched prompt with answers
-    const answerLines = questions
-      .map((q) => {
-        const val = answers[q.id]
-        if (!val || (Array.isArray(val) && val.length === 0)) return null
-        const formatted = Array.isArray(val) ? val.join("、") : val
-        return `- ${q.label}: ${formatted}`
+      const briefId = state.brief?.id
+      const revision = state.brief?.revision
+      const previous = briefConfirmation.current
+      const requestId =
+        previous?.sessionId === origin.sessionId &&
+        previous.briefId === briefId &&
+        previous.revision === revision &&
+        previous.skip === skip
+          ? previous.requestId
+          : uuid()
+      const attempt = {
+        sessionId: origin.sessionId,
+        briefId,
+        revision,
+        skip,
+        requestId,
+        sending: true
+      }
+      briefConfirmation.current = attempt
+      setConfirmingBrief(origin.sessionId)
+      try {
+        await getDesignSessionClient().confirmBrief({
+          sessionId: origin.sessionId,
+          requestId,
+          skip,
+          expectedBriefId: briefId,
+          expectedBriefRevision: revision,
+          expectedCanvasRevision: state.brief?.canvasRevision
       })
-      .filter(Boolean)
-      .join("\n")
-
-    const enrichedPrompt = answerLines
-      ? buildNewDesignPrompt(
-          `${originalPrompt}\n\n---\nUser's answers to clarifying questions:\n${answerLines}`,
-          { designSystemId: state.selectedDesignSystemId, singleVariant: isSingleDesignVariant(state) }
-        )
-      : buildNewDesignPrompt(`${originalPrompt}\n\n---\nNo clarifying answers were provided.`, {
-          designSystemId: state.selectedDesignSystemId,
-          singleVariant: isSingleDesignVariant(state)
-        })
-
-    // Build pill tags for the user message update
-    const tags = questions
-      .map((q) => {
-        const val = answers[q.id]
-        if (!val || (Array.isArray(val) && val.length === 0)) return null
-        return Array.isArray(val) ? val.slice(0, 2).join("、") : val
-      })
-      .filter((v): v is string => Boolean(v))
-      .slice(0, 4)
-
-    // Update the first user message to show answer tags
-    updateTs(tabId, (prev) => ({
-      messages: prev.messages.map((m, i) => (i === 0 && m.role === "user" ? { ...m, tags } : m)),
-      answers
-    }))
-
-    // Pass originalPrompt as cleanUserMsg so it's recorded in apiHistory after generation
-    startGeneration(
-      enrichedPrompt,
-      tabId,
-      false,
-      state.selectedModelId ?? undefined,
-      originalPrompt
-    )
-  }, [activeTabId, tabStates, updateTs, startGeneration])
+      } catch (error) {
+        if (origin.isCurrent()) showToast(error instanceof Error ? error.message : String(error))
+      } finally {
+        if (briefConfirmation.current === attempt) {
+          attempt.sending = false
+          setConfirmingBrief(null)
+        }
+      }
+    },
+    [captureRunOrigin, showToast]
+  )
 
   const handleCancel = useCallback(() => {
     const id = currentSessionIdRef.current
@@ -4748,7 +4808,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   // ── Slash-command skill picker ────────────────────────────
   // Triggered when the input value is just "/" optionally followed by a filter word
   const slashMatch = inputValue.match(/^\/(\S*)$/)
-  const isSlashMode = !isVectorCanvas && !!slashMatch
+  const isSlashMode = !isVectorCanvas && ts.outputMode !== "vector" && !!slashMatch
   const slashQuery = (slashMatch?.[1] ?? "").toLowerCase()
   const filteredSkills = isSlashMode
     ? allSkills.filter(
@@ -4841,11 +4901,31 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   }
 
   const setAnswer = useCallback(
-    (qId: string, value: AnswerValue) => {
-      updateTs(activeTabId, (prev) => ({ answers: { ...prev.answers, [qId]: value } }))
+    (questionId: string, value: AnswerValue) => {
+      const id = currentSessionIdRef.current
+      if (!id) return
+      const state = tabStatesRef.current[activeTabId]
+      const next = {
+        ...tabStatesRef.current,
+        [activeTabId]: { ...state, answers: { ...state.answers, [questionId]: value } }
+      }
+      tabStatesRef.current = next
+      setTabStates(next)
+      void getDesignSessionClient()
+        .saveBriefAnswer({ sessionId: id, briefId: state.brief?.id, questionId, value })
+        .catch((error) => {
+          if (currentSessionIdRef.current === id) showToast(String(error))
+        })
     },
-    [activeTabId, updateTs]
+    [activeTabId, showToast]
   )
+
+  const changeOutputMode = (mode: DesignOutputMode) => {
+    if (!currentSessionId) return
+    void getDesignSessionClient()
+      .setOutputMode(currentSessionId, mode)
+      .catch((error) => showToast(error instanceof Error ? error.message : String(error)))
+  }
 
   const isGenerating = ts.generationState === "generating"
   const requirementHtml =
@@ -4853,10 +4933,20 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       ? getCurrentDesignHtml(getDesignSessionClient().get(currentSessionId)?.state ?? ts)
       : ""
   const isAsking = ts.generationState === "asking"
-  const isBlocked = isGenerating || isAsking || ts.generationState === "questions_ready"
+  const isConfirmingBrief = confirmingBrief === currentSessionId && currentSessionId !== null
+  const isBlocked = isGenerating || questionsInConversation || isConfirmingBrief
+  const firstTurn = needsDesignBrief(ts)
+  const unsuccessfulBrief =
+    ts.brief?.status === "pending" &&
+    ["error", "cancelled", "interrupted"].includes(ts.generationState)
+  const vectorConstraint = requirementEntry ? "此需求原型需要回写 HTML" : designVectorConstraint(ts)
   const canSend = Boolean(isVectorCanvas ? canvasComposerPrompt({ ...ts, inputValue }) :
     inputValue.trim() || ts.attachedImage || ts.attachedPageAssets?.length || ts.attachedFiles?.some((file) => file.sourceUrl))
-  const showPageTemplate = !isVectorCanvas && !hasExistingDesignArtifact(ts) && !ts.draftPreview
+  const showPageTemplate =
+    !isVectorCanvas &&
+    ts.outputMode !== "vector" &&
+    !hasExistingDesignArtifact(ts) &&
+    !ts.draftPreview
   const pageTemplate = ts.creationSelection?.template
   const hasPageTemplate =
     pageTemplate?.mode !== "none" && Boolean(pageTemplate?.html || pageTemplate?.package)
@@ -5577,6 +5667,16 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       <DesignWorkspaceLayout showPreview={showCanvasPanel} canvasMode={isVectorCanvas}>
         {/* ── Left Chat Panel ── */}
         <div className="design-conversation" data-welcome={isWelcome}>
+          {!isVectorCanvas && firstTurn && (
+            <div className="px-4 py-2">
+              <DesignOutputSelector
+                mode={ts.outputMode ?? "html"}
+                onChange={changeOutputMode}
+                vectorConstraint={vectorConstraint}
+                disabled={isConfirmingBrief || sessionOpening}
+              />
+            </div>
+          )}
           {/* Chat Body */}
           <div className="design-conversation-body" style={{ ...S.chatBody, flex: isWelcome ? "0 0 auto" : 1 }}>
             {questionsInConversation ? (
@@ -5585,8 +5685,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 answers={ts.answers}
                 isLoading={isAsking}
                 onAnswer={setAnswer}
-                onContinue={handleContinue}
-                onSkip={handleContinue}
+                submitting={isConfirmingBrief}
+                onContinue={() => void handleContinue()}
+                onSkip={() => void handleContinue(true)}
               />
             ) : isWelcome ? (
               <EmptyState />
@@ -5916,7 +6017,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 onChange={(e) => setInputValue(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  isVectorCanvas ? "AI 起稿：描述要绘制的页面，或选中图层后描述局部修改…" : ts.attachedImage
+                  firstTurn && !ts.attachedImage
+                    ? "描述你想创建的页面…"
+                    : isVectorCanvas
+                      ? "描述需要调整的地方，或选中图层后描述局部修改…"
+                      : ts.attachedImage
                     ? "补充说明，如「还原这个页面」或「修改颜色为蓝色」…（可选）"
                     : ts.draftPreview?.html.trim()
                       ? "补充修改要求，或点击继续生成…"
@@ -5948,7 +6053,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     onImportPrototypeZip={() => void handleImportPrototypeZip("session")}
                     onImportUrl={() => void openWebpageImport()}
                     onImportHtml={() => void handleImportHtmlFile("session")}
-                    onAttachCode={() => setCodeModalOpen(true)}
+                    onAttachCode={() =>
+                      ts.outputMode === "vector"
+                        ? showToast("请切换到 HTML 后关联代码")
+                        : setCodeModalOpen(true)
+                    }
                   />
                   <ModelSelector
                     models={availableModels}
@@ -5976,7 +6085,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 </div>
                 {isGenerating || isAsking ? (
                   <button onClick={handleCancel} style={S.cancelBtn}>
-                    ■ 停止
+                    {isAsking ? "停止提问" : "■ 停止"}
                   </button>
                 ) : (["error", "interrupted", "cancelled"].includes(ts.generationState)) &&
                   ts.retryPrompt ? (
@@ -5990,8 +6099,34 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         border: "1px solid var(--status-warning)"
                       }}
                     >
-                      {ts.draftPreview?.html.trim() ? "继续生成" : "🔄 重试"}
+                      {unsuccessfulBrief
+                        ? "重试提问"
+                        : ts.draftPreview?.html.trim()
+                          ? "继续生成"
+                          : "🔄 重试"}
                     </button>
+                    {unsuccessfulBrief && (
+                      <>
+                        <button
+                          type="button"
+                          style={S.cancelBtn}
+                          onClick={() => {
+                            setInputValue(ts.brief?.userPrompt ?? "")
+                            requestAnimationFrame(() => composerRef.current?.focus())
+                          }}
+                        >
+                          修改描述
+                        </button>
+                        <button
+                          type="button"
+                          style={S.cancelBtn}
+                          disabled={isConfirmingBrief}
+                          onClick={() => void handleContinue(true)}
+                        >
+                          跳过并生成
+                        </button>
+                      </>
+                    )}
                     <button
                       onClick={handleSend}
                       disabled={!canSend}
@@ -6001,7 +6136,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         cursor: canSend ? "pointer" : "default"
                       }}
                     >
-                      {isVectorCanvas && ts.messages.length === 0 ? "AI 起稿" : "▶ 发送"}
+                      ▶ 发送
                     </button>
                   </div>
                 ) : (
@@ -6017,7 +6152,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                           : "default"
                     }}
                   >
-                    {isVectorCanvas && ts.messages.length === 0 ? "AI 起稿" : "▶ 发送"}
+                    ▶ 发送
                   </button>
                 )}
               </div>
@@ -6025,10 +6160,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           </div>
           {isWelcome && (
             <DesignStartActions
-              onSelectTemplate={() => setTemplatePickerSessionId(currentSessionId)}
+              onSelectTemplate={() =>
+                ts.outputMode === "vector"
+                  ? showToast("请切换到 HTML 后选择模板")
+                  : setTemplatePickerSessionId(currentSessionId)
+              }
               templateSelected={hasPageTemplate}
               templateDisabled={templateDisabled}
-              onAttachCode={() => setCodeModalOpen(true)}
+              onAttachCode={() =>
+                ts.outputMode === "vector"
+                  ? showToast("请切换到 HTML 后关联代码")
+                  : setCodeModalOpen(true)
+              }
               onImportUrl={() => void openWebpageImport()}
               onImportHtml={() => void handleImportHtmlFile("session")}
             />
@@ -6083,17 +6226,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     ? (ts.variations.find((v) => v.id === ts.activeVariationId)?.label ?? "设计")
                     : "设计"
                 }
-                active={ts.rightTab === "design"}
+                  active
                 onClick={() => updateTs(activeTabId, { rightTab: "design" })}
               />
-              {(ts.generationState === "asking" || ts.generationState === "questions_ready") && (
-                <RightTabBtn
-                  label="问题"
-                  active={ts.rightTab === "questions"}
-                  onClick={() => updateTs(activeTabId, { rightTab: "questions" })}
-                  closable
-                />
-              )}
             </div>
 
             <div style={{ flex: 1 }} />
@@ -6240,19 +6375,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           )}
           {/* Canvas Content */}
           <div style={S.canvas}>
-            {ts.rightTab === "questions" && !isGenerating ? (
-              /* ── Questions Form ── */
-              <QuestionsPanel
-                questions={ts.questions}
-                answers={ts.answers}
-                isLoading={ts.generationState === "asking"}
-                onAnswer={setAnswer}
-                onContinue={handleContinue}
-                onSkip={handleContinue}
-              />
-            ) : (
-              /* ── Design Preview ── */
-              <>
                 {isGenerating && !hasPreviewContent ? (
                   <DesignGenerationWaiting
                     key={`${currentSessionId}:${ts.generationMetrics?.startedAt ?? ""}`}
@@ -6903,8 +7025,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     <p style={S.canvasEmptyText}>生成的设计将在此展示</p>
                   </div>
                 )}
-              </>
-            )}
           </div>
         </div>}
       </DesignWorkspaceLayout>

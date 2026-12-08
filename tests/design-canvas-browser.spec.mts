@@ -65,7 +65,7 @@ const fixture = await build({
         const [menu, setMenu] = useState(false)
         return <div style={{display:"flex",flexDirection:"column",height:650}}>
           {screen === "create" && <DesignCreationPage
-            onBack={() => setScreen("gallery")} onEnterDesign={() => {}}
+            onBack={() => setScreen("gallery")} onEnterDesign={(selection) => { window.creationSelection = selection }}
             workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
             designSystemGroups={[]} selectedDesignSystemId={null} onDesignSystemChange={() => {}}
             onOpenSystemLibrary={() => {}} importingSource={null}
@@ -124,6 +124,23 @@ async function verifyCanvas(page: Page): Promise<void> {
         })
   })
   await page.goto(origin)
+  const output = page.getByRole("group", { name: "输出格式" })
+  await output.getByRole("button", { name: "矢量图" }).click()
+  assert.equal(
+    await output.getByRole("button", { name: "矢量图" }).getAttribute("aria-pressed"),
+    "true"
+  )
+  await page.getByRole("button", { name: "进入设计", exact: true }).click()
+  assert.equal(
+    await page.evaluate(() => Reflect.get(window, "creationSelection").outputMode),
+    "vector"
+  )
+  await output.getByRole("button", { name: "HTML" }).click()
+  await page.getByRole("button", { name: "进入设计", exact: true }).click()
+  assert.equal(
+    await page.evaluate(() => Reflect.get(window, "creationSelection").outputMode),
+    "html"
+  )
   await page.getByRole("button", { name: /导入 .fig 到画布/ }).click()
   await page.getByRole("dialog").waitFor()
   await page.getByRole("button", { name: "关闭对话框" }).click()

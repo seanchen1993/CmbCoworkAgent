@@ -15,6 +15,11 @@ import {
   buildNewDesignPrompt,
   buildDesignDraftResumePrompt,
   createDesignState,
+  designVectorConstraint,
+  type DesignBrief,
+  type DesignBriefAnswer,
+  type DesignBriefConfirmation,
+  type DesignOutputMode,
   type DesignRunRequest,
   type DesignRunEvent,
   type DesignSessionSnapshot,
@@ -87,6 +92,7 @@ export interface DesignRunDependencies {
   resolvePageAssets?: (snapshot: DesignSessionSnapshot, assetIds: readonly string[]) => Promise<ReadonlyMap<string, ResolvedDesignPageAsset>>
   recoverDraft?: (snapshot: DesignSessionSnapshot) => DesignDraftPreview | null
   validateRequest?: (request: DesignRunRequest) => void
+  continueBrief?: (confirmation: DesignBriefConfirmation) => Promise<DesignSessionSnapshot>
   prepareCanvasDocuments?: (request: DesignRunRequest, snapshot: DesignSessionSnapshot) => DesignRunRequest["canvasDocuments"]
   loadDirectEdit?: () => Promise<DirectEditRuntime>
   assertSessionAvailable?: (id: string) => void
@@ -122,6 +128,13 @@ class DesignRunValidationError extends DesignContextError {
   constructor(cause: unknown) {
     super("entry_validation", cause instanceof Error ? cause.message : String(cause), { cause })
   }
+}
+
+interface BriefTransition {
+  brief?: DesignBrief
+  confirmation?: DesignBriefConfirmation
+  workspacePath?: string
+  canvasCommit?: CanvasCommit
 }
 
 /** Owns runs even with zero subscribers. All mutations are serialized on the main event loop. */
@@ -511,6 +524,11 @@ export class DesignRunManager {
       revision: canvasCommit.revision,
       previewRevision: canvasCommit.previewRevision ?? undefined
     }
+    const invalidatesBrief =
+      next.state.brief?.status === "pending" &&
+      next.state.brief.canvasRevision !== undefined &&
+      next.state.brief.canvasRevision !== canvas.revision
+    const questionsRun = invalidatesBrief ? this.active.get(id) : undefined
     next.state.canvas = next.meta.canvas = canvas
     if (canvasCommit.runId) {
       const progress = next.state.canvasRun
@@ -523,8 +541,137 @@ export class DesignRunManager {
         ])] }) }
     }
     if (workspace) next.workspacePath = workspace
-    return this.commit(next, [{ type: "edited", fields: ["canvas"] }], undefined, undefined,
-      undefined, undefined, undefined, canvasCommit)
+    if (invalidatesBrief && next.state.brief) {
+      next.state.brief.status = "invalidated"
+      next.state.generationState = "idle"
+      next.state.rightTab = "design"
+      next.state.retryPrompt = null
+      next.state.liveOutput = null
+      next.activeRunId = null
+      const last = next.state.messages.at(-1)
+      if (last) last.isStreaming = false
+      next.state.messages.push({
+        id: randomUUID(),
+        role: "assistant",
+        content: "画布已更新，可在当前画布上继续编辑。"
+      })
+    }
+    const result = this.commit(
+      next,
+      [{ type: "edited", fields: ["canvas"] }],
+      undefined,
+      questionsRun && { id: questionsRun.id, status: "cancelled" },
+      undefined,
+      undefined,
+      undefined,
+      canvasCommit
+    )
+    if (questionsRun) this.discardQuestions(id, questionsRun)
+    return result
+  }
+
+  private discardQuestions(id: string, run: ActiveRun) {
+    if (run.timer) clearTimeout(run.timer)
+    this.active.delete(id)
+    this.deps.abort(run.id)
+  }
+
+  isUntouchedCanvas(snapshot: DesignSessionSnapshot): boolean {
+    if (snapshot.meta.kind !== "canvas" || snapshot.state.canvasRun) return false
+    const head = this.store.canvasHead(snapshot.id)
+    return (
+      head?.source === "blank" &&
+      head.revision === 0 &&
+      head.cursor === 0 &&
+      head.tip === 0 &&
+      !this.store.hasRunKind(snapshot.id, "canvas")
+    )
+  }
+
+  setOutputMode(id: string, mode: DesignOutputMode): DesignSessionSnapshot {
+    const next = this.get(id)
+    const state = next.state
+    if (mode !== "html" && mode !== "vector") throw new Error("无效的设计输出格式")
+    const latest = this.store.latestRequest(id)
+    if (
+      state.canvas ||
+      state.html ||
+      state.draftPreview ||
+      state.generationState === "generating" ||
+      state.brief?.status === "confirmed" ||
+      (latest && latest.kind !== "questions")
+    )
+      throw new Error("当前会话的输出格式已确定")
+    if (mode === "vector") {
+      const constraint = designVectorConstraint(state)
+      if (constraint) throw new Error(constraint)
+    }
+    if ((state.outputMode ?? "html") === mode) return next
+    state.outputMode = mode
+    if (state.brief) state.brief.revision++
+    return this.commit(next, [{ type: "edited", fields: ["outputMode"] }])
+  }
+
+  saveBriefAnswer(command: DesignBriefAnswer): DesignSessionSnapshot {
+    const next = this.get(command.sessionId)
+    if (
+      next.state.brief?.id !== command.briefId ||
+      (next.state.brief && next.state.brief.status !== "pending") ||
+      !["asking", "questions_ready"].includes(next.state.generationState) ||
+      (next.state.canvas && !this.isUntouchedCanvas(next))
+    )
+      throw new Error("澄清已更新，请重新打开问卷")
+    const question = next.state.questions.find(({ id }) => id === command.questionId)
+    const answer = command.value
+    const values = Array.isArray(answer) ? answer : [answer]
+    if (
+      !question ||
+      values.some((value) => typeof value !== "string" || value.length > 8_000) ||
+      (Array.isArray(answer) &&
+        (!question.multi ||
+          values.length > (question.maxSelections ?? question.options?.length ?? 20))) ||
+      (question.options?.length &&
+        values.some((value) => value !== "" && !question.options?.includes(value))) ||
+      (question.cards?.length &&
+        values.some((value) => value !== "" && !question.cards?.some((card) => card.id === value)))
+    )
+      throw new Error("无效的澄清答案")
+    next.state.answers = { ...next.state.answers, [question.id]: answer }
+    return this.commit(next, [{ type: "edited", fields: ["answers"] }])
+  }
+
+  checkBriefConfirmation(command: DesignBriefConfirmation, next = this.get(command.sessionId)) {
+    const { state } = next
+    const brief = state.brief
+    if (
+      state.canvas &&
+      (!this.isUntouchedCanvas(next) || command.expectedCanvasRevision !== state.canvas.revision)
+    )
+      throw new Error("画布已更新，可在当前画布上继续编辑。")
+    if (
+      brief?.id !== command.expectedBriefId ||
+      brief?.revision !== command.expectedBriefRevision ||
+      (brief && brief.status !== "pending")
+    )
+      throw new Error("澄清已更新，请重新确认")
+    const maySkip =
+      command.skip === true &&
+      Boolean(brief) &&
+      ["asking", "error", "cancelled", "interrupted"].includes(state.generationState)
+    if (state.generationState !== "questions_ready" && !maySkip)
+      throw new Error("当前没有可确认的澄清")
+    if (
+      !command.skip &&
+      state.questions.some((question) => {
+        const answer = state.answers[question.id]
+        return (
+          question.required &&
+          !(Array.isArray(answer) ? answer.some((value) => value.trim()) : answer?.trim())
+        )
+      })
+    )
+      throw new Error("请先填写必答问题")
+    return next
   }
 
   setCanvasDesignSystem(id: string, system: { id: string; name: string; category?: SessionMeta["designSystemCategory"] } | null) {
@@ -819,7 +966,11 @@ export class DesignRunManager {
     return { request, recoveredDraft, resumeDraft }
   }
 
-  start(request: DesignRunRequest, userInitiated = true): DesignSessionSnapshot {
+  start(
+    request: DesignRunRequest,
+    userInitiated = true,
+    transition?: BriefTransition
+  ): DesignSessionSnapshot {
     if (this.editing.has(request.designSessionId))
       throw new Error("直接编辑尚未保存，请稍后开始生成")
     const previous = this.store.findRequest(request.requestId)
@@ -829,10 +980,61 @@ export class DesignRunManager {
       return this.get(previous.sessionId)
     }
     const next = this.get(request.designSessionId)
+    const confirmation = transition?.confirmation
+    const replaced =
+      confirmation?.skip && this.active.get(next.id)?.request.kind === "questions"
+        ? this.active.get(next.id)
+        : undefined
+    if (confirmation) this.checkBriefConfirmation(confirmation, next)
     next.state.singleVariant = isSingleDesignVariant(next.state, next.meta)
-    if (next.activeRunId || this.settlingCanvas.has(next.id)) throw new Error("当前设计仍在运行，请先停止或等待完成")
-    const canvas = next.meta.kind === "canvas"
-    if (canvas !== (request.kind === "canvas")) throw new Error("设计运行和会话类型不匹配")
+    if ((next.activeRunId && !replaced) || this.settlingCanvas.has(next.id))
+      throw new Error("当前设计仍在运行，请先停止或等待完成")
+    if (transition?.brief) next.state.brief = transition.brief
+    if (confirmation) {
+      if (next.state.brief) next.state.brief.status = "confirmed"
+      const userMessage = next.state.messages.find(
+        ({ id, role }) => role === "user" && (!next.state.brief || id === next.state.brief.id)
+      )
+      if (userMessage) {
+        userMessage.tags = next.state.questions
+          .flatMap(({ id }) => {
+            const value = next.state.answers[id]
+            return value?.length
+              ? [Array.isArray(value) ? value.slice(0, 2).join("、") : value]
+              : []
+          })
+          .slice(0, 4)
+      }
+    }
+    if (transition?.canvasCommit) {
+      if (
+        next.state.canvas ||
+        next.state.html ||
+        next.state.draftPreview ||
+        !transition.workspacePath
+      )
+        throw new Error("当前会话已有设计内容")
+      next.workspacePath = transition.workspacePath
+      next.meta.kind = "canvas"
+      next.meta.canvas = next.state.canvas = { source: "blank", revision: 0 }
+      next.state.outputMode = "vector"
+      next.state.selectedModelId = request.modelId ?? next.state.selectedModelId
+    }
+    const canvas = request.kind === "canvas"
+    const canvasSession = next.meta.kind === "canvas"
+    const canvasClarification =
+      canvasSession && request.kind === "questions" && this.isUntouchedCanvas(next)
+    if (canvasSession !== canvas && !canvasClarification)
+      throw new Error("设计运行和会话类型不匹配")
+    if (next.state.brief?.status === "pending" && request.kind !== "questions")
+      throw new Error("请先确认需求或选择跳过澄清")
+    if (replaced) {
+      const last = next.state.messages.at(-1)
+      if (last) {
+        last.isStreaming = false
+        last.content = "已跳过剩余问题。"
+      }
+    }
     let recoveredDraft: DesignDraftPreview | null = null
     let resumeDraft: DesignDraftPreview | null = null
     if (canvas) {
@@ -857,7 +1059,7 @@ export class DesignRunManager {
         resumeOnly: request.resumeOnly, submittedUserMessage: request.submittedUserMessage,
         clearComposerOnStart: request.clearComposerOnStart
       }
-    } else {
+    } else if (!transition && !(request.kind === "questions" && next.state.brief)) {
       const normalized = this.normalizeHtmlRun(request, next)
       request = normalized.request
       recoveredDraft = normalized.recoveredDraft
@@ -872,11 +1074,12 @@ export class DesignRunManager {
     }
 
     const { submittedUserMessage, clearComposerOnStart, ...persistedRequest } = request
+    delete persistedRequest.firstTurn
     const run: ActiveRun = {
       id: randomUUID(),
       request: clone(persistedRequest),
       normalize: createDesignProgressNormalizer(),
-      output: new DesignLiveOutputTracker(),
+      output: new DesignLiveOutputTracker(Date.now, request.kind === "canvas"),
       pending: []
     }
     if (request.kind !== "questions" && request.kind !== "canvas") {
@@ -970,7 +1173,19 @@ export class DesignRunManager {
     next.state.rightTab = run.request.kind === "questions" ? "questions" : "design"
     next.state.originalPrompt =
       run.request.kind === "questions" ? run.request.prompt : next.state.originalPrompt
-    if (run.request.kind === "questions" && !run.request.resumeOnly) {
+    if (run.request.kind === "questions" && run.request.resumeOnly && next.state.brief) {
+      next.state.brief.revision++
+      const previous = new Map(
+        next.state.brief.priorAnswers?.map((item) => [item.question.id, item])
+      )
+      for (const question of next.state.questions) {
+        const answer = next.state.answers[question.id]
+        if (answer !== undefined) previous.set(question.id, { question, answer })
+      }
+      next.state.brief.priorAnswers = [...previous.values()]
+      next.state.questions = []
+      next.state.answers = {}
+    } else if (run.request.kind === "questions" && !run.request.resumeOnly) {
       next.state.questions = []
       next.state.answers = {}
     }
@@ -996,16 +1211,31 @@ export class DesignRunManager {
       next,
       events,
       run.request,
+      replaced && { id: replaced.id, status: "cancelled" },
       undefined,
       undefined,
-      undefined,
-      next.id
+      next.id,
+      transition?.canvasCommit
     )
     run.snapshot = clone(result)
+    if (replaced) this.discardQuestions(next.id, replaced)
     this.active.set(next.id, run)
     this.queue.push(() => this.execute(run))
     this.drain()
     return result
+  }
+
+  private appendQuestion(state: TabState, raw: unknown) {
+    const question = normalizeQuestionDef(raw)
+    if (!question || state.questions.some((current) => current.id === question.id)) return false
+    state.questions.push(question)
+    const prior = state.brief?.priorAnswers?.find(
+      (item) =>
+        item.question.id === question.id &&
+        JSON.stringify(item.question) === JSON.stringify(question)
+    )
+    if (prior) state.answers[question.id] = prior.answer
+    return true
   }
 
   private drain(): void {
@@ -1065,10 +1295,16 @@ export class DesignRunManager {
       if (event.activity) run.output.activity(event.activity)
       // Partial arguments are transient. Persist only the bounded, decoded output snapshot.
       event = { type: "model_activity" }
-    } else if (event.type === "token" && event.token) run.output.text(event.token, run.request.kind !== "questions" && event.displayText !== false)
-    else if (event.type === "execution" && event.event) {
+    } else if (event.type === "token" && event.token) {
+      run.output.text(event.token, run.request.kind !== "questions" && event.displayText !== false)
+      if (run.request.kind === "canvas") event = { type: "token" }
+    } else if (event.type === "execution" && event.event) {
       const activity = event.event as NonNullable<TabState["messages"][number]["executionEvents"]>[number]
-      if (activity.kind === "tool_call" && Object.keys(activity.args ?? {}).length)
+      if (run.request.kind === "canvas" && activity.kind === "tool_call")
+        run.output.canvasToolStarted(activity.toolCallId ?? activity.id ?? activity.name ?? "", activity.name, activity.args)
+      else if (run.request.kind === "canvas" && activity.kind === "tool_result")
+        run.output.canvasToolFinished(activity.toolCallId ?? activity.id ?? activity.name ?? "")
+      else if (activity.kind === "tool_call" && Object.keys(activity.args ?? {}).length)
         run.output.phase("tool", activity.name)
       else if (activity.kind === "tool_result") run.output.phase("waiting")
       else if (activity.kind === "validation")
@@ -1181,10 +1417,12 @@ export class DesignRunManager {
         state.patchMetrics = event.patchMetrics
       } else if (event.type === "metrics") {
         state.generationMetrics = { ...state.generationMetrics, ...event.metrics }
-      } else if (event.type === "token" && event.token) {
+      } else if (event.type === "token" && (event.token || run.request.kind === "canvas")) {
         if (!state.generationMetrics?.firstTokenAt)
           state.generationMetrics = { ...state.generationMetrics, firstTokenAt: Date.now() }
-        const text = run.request.kind === "questions" || event.displayText === false ? "" : run.normalize(event.token)
+        const text = run.request.kind === "canvas" || run.request.kind === "questions" || event.displayText === false
+          ? ""
+          : run.normalize(event.token ?? "")
         if (text)
           assistant.executionEvents = appendDesignExecutionEvent(assistant.executionEvents ?? [], {
             kind: "assistant_text",
@@ -1199,9 +1437,7 @@ export class DesignRunManager {
           event.event as NonNullable<typeof assistant.executionEvents>[number]
         )
       } else if (event.type === "question" && run.request.kind === "questions") {
-        const question = normalizeQuestionDef(event.question)
-        if (question && !state.questions.some((q) => q.id === question.id)) {
-          state.questions.push(question)
+        if (this.appendQuestion(state, event.question)) {
           state.generationMetrics = {
             ...state.generationMetrics,
             firstQuestionAt: state.generationMetrics?.firstQuestionAt ?? Date.now()
@@ -1232,19 +1468,19 @@ export class DesignRunManager {
         } else if (run.request.kind === "questions") {
           // Streamed definitions stay stable so later snapshots cannot reset an
           // input's options or overwrite an answer entered while streaming.
-          for (const raw of event.questions ?? []) {
-            const question = normalizeQuestionDef(raw)
-            if (question && !state.questions.some((q) => q.id === question.id))
-              state.questions.push(question)
-          }
+          for (const raw of event.questions ?? []) this.appendQuestion(state, raw)
+          if (state.brief) delete state.brief.priorAnswers
           state.generationMetrics = { ...state.generationMetrics, questionsReadyAt: Date.now() }
           state.generationState = "questions_ready"
           assistant.role = "questions-prompt"
           assistant.content = "请补充相关问题 →"
-          continueGenerating = !!state.selectedDesignSystemId && state.questions.length === 0
+          continueGenerating =
+            !!state.selectedDesignSystemId &&
+            state.questions.length === 0 &&
+            event.validEmptyQuestionnaire === true
           if (continueGenerating) {
             assistant.role = "assistant"
-            assistant.content = "需求已整理，正在生成设计。"
+            assistant.content = "需求已整理，准备生成设计。"
             state.questions = []
           }
         } else {
@@ -1423,7 +1659,38 @@ export class DesignRunManager {
     run.pending.splice(0, events.length)
     if (terminal) {
       this.active.delete(next.id)
-      if (continueGenerating) {
+      if (continueGenerating && state.brief && this.deps.continueBrief) {
+        const brief = state.brief
+        void this.deps
+          .continueBrief({
+            sessionId: next.id,
+            requestId: `${run.request.requestId}:generate`,
+            expectedBriefId: brief.id,
+            expectedBriefRevision: brief.revision,
+            expectedCanvasRevision: brief.canvasRevision,
+            skip: true
+          })
+          .catch((error: unknown) => {
+            if (!this.summaries.has(next.id)) return
+            const failed = this.get(next.id)
+            if (
+              failed.activeRunId ||
+              failed.state.brief?.id !== brief.id ||
+              failed.state.brief.revision !== brief.revision ||
+              failed.state.brief.status !== "pending"
+            )
+              return
+            const message = error instanceof Error ? error.message : String(error)
+            failed.state.generationState = "error"
+            failed.state.messages.push({
+              id: randomUUID(),
+              role: "assistant",
+              content: `启动设计失败：${message}`
+            })
+            this.commit(failed, [{ type: "run_failed", error: message }])
+          })
+        this.trimCache()
+      } else if (continueGenerating && !state.brief) {
         try {
           this.start({
             ...run.request,
@@ -1572,6 +1839,11 @@ export class DesignRunManager {
     const request = this.store.latestRequest(id)
     if (!request) throw new Error("没有可重试的生成任务")
     const selectedModelId = this.get(id).state.selectedModelId
+    const state = this.get(id).state
+    if (state.brief?.status === "invalidated" && request.kind === "questions")
+      throw new Error("画布已更新，可在当前画布上继续编辑。")
+    if (state.brief?.status === "pending" && request.kind !== "questions")
+      throw new Error("请先确认需求或选择跳过澄清")
     return this.start({
       ...request,
       ...(selectedModelId ? { modelId: selectedModelId } : {}),
@@ -1684,6 +1956,8 @@ export class DesignRunManager {
     next.state = {
       ...next.state,
       ...composerDraft,
+      brief: undefined,
+      outputMode: "html",
       attachedPageAssets: [],
       assetBackedPreview: options.artifactMetadata.assetBackedPreview,
       messages,

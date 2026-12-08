@@ -7,6 +7,9 @@ import { createDesignContextMeter, DesignContextError } from "../services/design
 import type { CanvasContextDocument, CanvasScenario } from "../../shared/design-canvas"
 import { registerDesignCanvasHandlers } from "./design-canvas"
 import { CanvasDocumentService } from "../services/design/canvas/document-service"
+import { checkCanvasId } from "../services/design/canvas/document-store"
+import { decodeInlineChatImage } from "../chat-image-decoder"
+import { designRequirementSummary } from "../../shared/design-requirement-context"
 import { sourceHash } from "../services/design/document-index"
 import type { DesignPageAssetRef, DesignPageAssetRole } from "../../shared/design-assets"
 import { validateDesignPageAssetReferences } from "../services/design/page-asset-references"
@@ -113,7 +116,7 @@ import {
   buildDesignContinuationPrompt, hasDesignContinuationProgress, describeIncompleteDesignArtifact,
   DESIGN_ARTIFACT_CONTINUATION_MAX_ATTEMPTS, DESIGN_ARTIFACT_CONTINUATION_STALL_ATTEMPTS
 } from "../services/design/generation-prompt"
-import { DesignQuestionStream } from "../services/design/question-stream"
+import { DesignQuestionStream, parseDesignQuestionnaire } from "../services/design/question-stream"
 import { createDesignModel } from "../services/design/model"
 import { getCanvasDesignModelConfig, getDesignModelConfig, resolveCanvasDefaultModel } from "../services/design/model-config"
 import { createDesignReferenceImageMiddleware } from "../services/design/reference-image-middleware"
@@ -134,7 +137,23 @@ import { createDesignModelActivity, extractDesignPublicText } from "../../shared
 import { readStreamMessageWireMode, STREAM_MESSAGE_REASONING_MODE_KEY } from "../../shared/stream-message-wire-mode"
 import { materializeTweaks, readTweakDeclaration, reconcileTweaks, tweakSourceDiagnostics, type DesignTweakCommand, type DesignTweaksState } from "../../shared/design-tweaks"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
-import { asDesignApprovalRequest, type DesignRunEvent, type DesignSessionChange, type DesignSessionSeed, type DesignSessionSnapshot, type DesignRunRequest, type TabState, type SessionMeta } from "../../shared/managed-design-session"
+import {
+  asDesignApprovalRequest,
+  buildNewDesignPrompt,
+  designVectorConstraint,
+  firstDesignRunKind,
+  type DesignBrief,
+  type DesignBriefAnswer,
+  type DesignBriefConfirmation,
+  type DesignOutputMode,
+  type DesignRunEvent,
+  type DesignSessionChange,
+  type DesignSessionSeed,
+  type DesignSessionSnapshot,
+  type DesignRunRequest,
+  type TabState,
+  type SessionMeta
+} from "../../shared/managed-design-session"
 
 const designExecutors = new Map<string, (params: Record<string, unknown>) => Promise<void>>()
 const managedDesignSinks = new Map<string, (event: DesignRunEvent) => void>()
@@ -173,6 +192,13 @@ const DESIGN_BROWSER_AUTO_FIX_ATTEMPTS = 1
 const DESIGN_ARTIFACT_WRITE_RECOVERY_ATTEMPTS = 2
 const DESIGN_DRAFT_FRESHNESS_SKEW_MS = 5000
 const DESIGN_ARTIFACT_VERSION_MIN_INTERVAL_MS = 2000
+const CANVAS_SCENARIOS: readonly CanvasScenario[] = [
+  "web",
+  "dashboard",
+  "mobile",
+  "poster",
+  "slide"
+]
 const designArtifactLastBackupAt = new Map<string, number>()
 const DESIGN_CHINESE_RESPONSE_INSTRUCTION = `\n\n## Response language\n\n- 始终使用中文输出所有面向用户可见的文本，包括执行过程说明、技能使用说明、工具前后的简短说明、错误解释和最终摘要。\n- 即使读取到的 Skill、参考文件或系统上下文是英文，也要把面向用户展示的过程和总结翻译成中文。\n- 代码、HTML/CSS/JS 标识符、文件路径、工具名和必须保持原样的业务文案不需要翻译。`
 
@@ -189,7 +215,7 @@ function buildQuestionsSystemPrompt(designSystemId: string | undefined): string 
 
 ## Active DESIGN.md
 
-The user selected "${selected.info.name}" as the active design system. Treat brand, visual direction, palette, type, spacing, component styling, and motion as already answered by that DESIGN.md. Your question form must not include direction-cards or any style/brand/color/font/tone question.`
+The user selected "${selected.info.name}" as the active design system. Treat brand, visual direction, palette, type, spacing, component styling, and motion as already answered by that DESIGN.md. Your question form must not include direction-cards or any style/brand/color/font/tone question. If the request has no material remaining gaps, return a complete form with {"questions":[]}.`
 }
 
 function filterActiveDesignSystemQuestions(questions: unknown[], designSystemId: string | undefined): unknown[] {
@@ -431,6 +457,30 @@ function validateCanvasReferences(patch: Partial<Pick<TabState, "attachedFiles" 
     })),
     image: image ? { base64: image.base64, mimeType: "image/webp" as const } : undefined
   }
+}
+
+async function normalizeBriefImage(image?: DesignBrief["image"]) {
+  if (!image || image.mimeType === "image/webp") return image
+  const extension =
+    image.mimeType === "image/png" ? ".png" : image.mimeType === "image/jpeg" ? ".jpg" : null
+  if (
+    !extension ||
+    typeof image.base64 !== "string" ||
+    image.base64.length > Math.ceil(MAX_ATTACHMENT_FILE_BYTES / 3) * 4
+  )
+    throw new Error("请选择符合大小限制的 PNG、JPEG 或 WebP 参考图")
+  const bytes = Buffer.from(image.base64, "base64")
+  if (
+    !bytes.length ||
+    bytes.length > MAX_ATTACHMENT_FILE_BYTES ||
+    bytes.toString("base64") !== image.base64
+  )
+    throw new Error("参考图编码无效或大小超限，请重新上传")
+  checkCanvasImagePixels(bytes)
+  const decoded = await decodeInlineChatImage("设计参考" + extension, Uint8Array.from(bytes).buffer)
+  if (!decoded.data?.length) throw new Error("参考图无法转换为 WebP，请重新上传")
+  const base64 = Buffer.from(decoded.data).toString("base64")
+  return { base64, mimeType: "image/webp", previewUrl: `data:image/webp;base64,${base64}` }
 }
 
 function buildCanvasDocuments(
@@ -2387,6 +2437,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   }
   const sessionStore = new DesignSessionStore(getDb())
   const manager = new DesignRunManager(sessionStore, {
+    continueBrief: (confirmation) => confirmBrief(confirmation),
     prepareCanvasDocuments: (request, snapshot) =>
       buildCanvasDocuments(snapshot.state.selectedDesignSystemId ?? undefined, request),
     canvasSettled: (id) => { void canvasController.refreshSession(id) },
@@ -2530,7 +2581,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
               const message = new HumanMessage(prompt)
               return agent.stream({ messages: [message] }, {
                 configurable: { thread_id: threadId }, signal,
-                streamMode: "values", recursionLimit: getAgentGraphRecursionLimit()
+                streamMode: ["messages", "values"], recursionLimit: getAgentGraphRecursionLimit()
               })
             }
           }))
@@ -2843,14 +2894,15 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     }
     ids.add(id)
   }
+  const defaultCanvasWorkspace = () => {
+    const workspace = designAgentStore.get("workspacePath", null)
+    return typeof workspace === "string" && workspace.trim() ? workspace : app.getPath("userData")
+  }
   const canvasController = registerDesignCanvasHandlers({
     documents: canvasDocuments,
     isOwner: isCanvasOwner,
     resolveDesignSystem: (id) => getDesignSystemById(id).info,
-    workspace: () => {
-      const path = designAgentStore.get("workspacePath", null)
-      return typeof path === "string" && path ? path : app.getPath("userData")
-    },
+    workspace: defaultCanvasWorkspace,
     canOpen: (senderId, id) => subscribers.get(senderId)?.has(id) === true,
     canPreview: (senderId) => galleryOwners.has(senderId),
     watch: subscribeSession,
@@ -2920,6 +2972,12 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   }
   ipcMain.handle("design:session-create", (_event, seed: DesignSessionSeed) => {
     if (seed.meta.kind === "canvas") throw new Error("请通过画布入口创建会话")
+    if (seed.state.brief) throw new Error("澄清状态由设计会话维护")
+    if (seed.state.outputMode === "vector") {
+      checkCanvasId(seed.id)
+      const constraint = designVectorConstraint(seed.state)
+      if (constraint) throw new Error(constraint)
+    }
     const prepared = prepareSeed(seed)
     if (!prepared.state.html && !prepared.state.draftPreview) validateSelection(prepared.state)
     return manager.create(prepared)
@@ -2949,6 +3007,13 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     ) => {
       designPackageService.assertSessionAvailable(id)
       const current = manager.get(id).state
+      if (
+        "brief" in patch ||
+        "outputMode" in patch ||
+        "htmlOutputOnly" in patch ||
+        (current.brief && "answers" in patch)
+      )
+        throw new Error("请通过设计澄清接口更新状态")
       if (current.canvas && Object.keys(patch).length === 1 &&
         (patch.selectedDesignSystemId === null || typeof patch.selectedDesignSystemId === "string") && !meta) {
         requireCanvasAttachment(_event, id)
@@ -3025,18 +3090,319 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
     return access.attachmentId
   }
 
+  function replaySubmission(id: string, requestId: string) {
+    const previous = sessionStore.findRequest(requestId)
+    if (!previous) return null
+    if (previous.sessionId !== id) throw new Error("请求已属于另一个设计会话")
+    return manager.get(id)
+  }
+
+  const briefSubmissions = new Map<string, { id: string; result: Promise<DesignSessionSnapshot> }>()
+
+  function submitBrief(
+    id: string,
+    requestId: string,
+    start: () => DesignSessionSnapshot | Promise<DesignSessionSnapshot>
+  ) {
+    const previous = replaySubmission(id, requestId)
+    if (previous) return previous
+    const pending = briefSubmissions.get(requestId)
+    if (pending) {
+      if (pending.id !== id) throw new Error("请求已属于另一个设计会话")
+      return pending.result
+    }
+    const result = Promise.resolve().then(start)
+    briefSubmissions.set(requestId, { id, result })
+    const clear = () => briefSubmissions.delete(requestId)
+    void result.then(clear, clear)
+    return result
+  }
+
+  async function startFromBrief(
+    snapshot: DesignSessionSnapshot,
+    brief: DesignBrief,
+    request: DesignRunRequest,
+    owner?: BrowserWindow,
+    confirmation?: DesignBriefConfirmation
+  ) {
+    const { id, state } = snapshot
+    const firstSubmission = confirmation ? undefined : { ...brief, status: "confirmed" as const }
+    const answers = confirmation
+      ? state.questions.flatMap(({ id, label }) => {
+          const answer = state.answers[id]
+          return answer?.length
+            ? [`- ${label}：${Array.isArray(answer) ? answer.join("、") : answer}`]
+            : []
+        })
+      : []
+    if (confirmation?.skip) {
+      for (const { question, answer } of brief.priorAnswers ?? []) {
+        if (answer.length && !state.questions.some(({ id }) => id === question.id))
+          answers.push(`- ${question.label}：${Array.isArray(answer) ? answer.join("、") : answer}`)
+      }
+    }
+    const details = answers.length ? `\n\n[已确认的补充要求]\n${answers.join("\n")}` : ""
+    const modelId = request.modelId ?? brief.modelId
+    const userInitiated = Boolean(owner || request.submittedUserMessage)
+    const submission = {
+      requestId: request.requestId,
+      designSessionId: id,
+      cleanUserMsg: brief.userPrompt,
+      submittedUserMessage: request.submittedUserMessage,
+      clearComposerOnStart: request.clearComposerOnStart
+    }
+    if (!state.canvas && state.outputMode !== "vector") {
+      const image = brief.image
+      const skill = request.skill
+      return manager.start(
+        {
+          ...submission,
+          kind: image && !skill ? "image" : "agent",
+          modelId,
+          skill,
+          imageData: image?.base64,
+          mimeType: image?.mimeType,
+          prompt:
+            skill || image
+              ? brief.prompt + details
+              : buildNewDesignPrompt(brief.prompt + details, {
+                  designSystemId: state.selectedDesignSystemId,
+                  singleVariant: isSingleDesignVariant(state, snapshot.meta)
+                })
+        },
+        userInitiated,
+        { brief: firstSubmission, confirmation }
+      )
+    }
+
+    const constraint = designVectorConstraint(state)
+    if (constraint) throw new Error(constraint)
+    const image = await normalizeBriefImage(brief.image)
+    const references = validateCanvasReferences({
+      attachedFiles: brief.files,
+      attachedImage: image
+    })
+    if (brief.requirementSummary) {
+      const documents = references.documents ?? []
+      const combinedLength = documents.reduce(
+        (sum, doc) => sum + doc.text.length,
+        brief.requirementSummary.length
+      )
+      if (combinedLength > MAX_ATTACHMENT_TOTAL_CHARS) throw new Error("画布需求参考正文超限")
+      references.documents = [
+        ...documents,
+        { filename: "需求摘要.md", text: brief.requirementSummary }
+      ]
+    }
+    const images = state.canvas
+      ? await canvasDocuments.imageReferences(id, brief.canvasImages ?? [])
+      : []
+    const canvasRequest: DesignRunRequest = {
+      ...submission,
+      kind: "canvas",
+      prompt: brief.userPrompt + details,
+      modelId: modelId ?? resolveCanvasDefaultModel() ?? undefined,
+      canvasScenario: brief.canvasScenario,
+      canvasReferences: references,
+      canvasImages: images
+    }
+    const model = getCanvasDesignModelConfig(canvasRequest.modelId)
+    if (image && !model.inputModalities?.includes("image"))
+      throw new Error(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+    function verifyCurrent() {
+      const current = manager.get(id)
+      designPackageService.assertSessionAvailable(id)
+      if (
+        current.state.outputMode !== state.outputMode ||
+        current.workspacePath !== snapshot.workspacePath ||
+        current.state.selectedDesignSystemId !== state.selectedDesignSystemId
+      )
+        throw new Error("设计配置已更新，请重新提交")
+      if (
+        !confirmation &&
+        (current.state.brief?.id !== state.brief?.id ||
+          current.state.brief?.revision !== state.brief?.revision ||
+          (!state.canvas &&
+            (current.state.canvas || current.state.html || current.state.draftPreview)))
+      )
+        throw new Error("设计会话已更新，请重新提交")
+      if (
+        state.canvas &&
+        (!manager.isUntouchedCanvas(current) ||
+          current.state.canvas?.revision !== brief.canvasRevision)
+      )
+        throw new Error("画布已更新，可在当前画布上继续编辑。")
+      if (confirmation) {
+        manager.checkBriefConfirmation(confirmation, current)
+        if (JSON.stringify(current.state.answers) !== JSON.stringify(state.answers))
+          throw new Error("澄清答案已更新，请重新确认")
+      }
+    }
+    if (state.canvas)
+      return canvasController.prepareBriefRun(
+        id,
+        (canvasTarget) => {
+          const previous = replaySubmission(id, request.requestId)
+          if (previous) return previous
+          verifyCurrent()
+          if (canvasTarget && canvasTarget.startRevision !== brief.canvasRevision)
+            throw new Error("画布已更新，可在当前画布上继续编辑。")
+          return manager.start({ ...canvasRequest, canvasTarget }, userInitiated, {
+            brief: firstSubmission,
+            confirmation
+          })
+        },
+        owner
+      )
+
+    return canvasDocuments.promote(
+      id,
+      snapshot.workspacePath?.trim() ? snapshot.workspacePath : defaultCanvasWorkspace(),
+      (workspacePath, canvasCommit) => {
+        const previous = replaySubmission(id, request.requestId)
+        if (previous) return previous
+        verifyCurrent()
+        if (!canvasCommit) throw new Error("画布会话已存在")
+        return manager.start(canvasRequest, userInitiated, {
+          brief: firstSubmission,
+          confirmation,
+          workspacePath,
+          canvasCommit
+        })
+      }
+    )
+  }
+
+  async function confirmBrief(command: DesignBriefConfirmation, event?: IpcMainInvokeEvent) {
+    const id = command.sessionId
+    designPackageService.assertSessionAvailable(id)
+    const owner = event ? requireCanvasSubscriber(event, id) : undefined
+    return submitBrief(id, command.requestId, () => {
+      const snapshot = manager.checkBriefConfirmation(command)
+      const brief = snapshot.state.brief ?? {
+        id: command.requestId,
+        revision: 0,
+        status: "pending",
+        prompt: snapshot.state.originalPrompt ?? "",
+        userPrompt: snapshot.state.originalPrompt ?? ""
+      }
+      if (!brief.prompt.trim()) throw new Error("请先提供设计要求")
+      return startFromBrief(
+        snapshot,
+        brief,
+        {
+          requestId: command.requestId,
+          designSessionId: id,
+          kind: "agent",
+          prompt: brief.prompt,
+          modelId: snapshot.state.selectedModelId ?? brief.modelId
+        },
+        owner,
+        command
+      )
+    })
+  }
+
+  function startFirstTurn(request: DesignRunRequest, owner: BrowserWindow) {
+    const snapshot = manager.get(request.designSessionId)
+    const { state } = snapshot
+    if (
+      state.canvas
+        ? !manager.isUntouchedCanvas(snapshot)
+        : state.html || state.draftPreview || state.brief?.status === "confirmed"
+    )
+      throw new Error("当前会话已有设计基线，请继续编辑")
+    if (!state.canvas) validateSelection(state)
+    const userPrompt =
+      request.submittedUserMessage?.content ?? request.cleanUserMsg ?? request.prompt
+    const uploaded = state.creationSelection?.requirement.attachment
+    const pending = state.brief?.status === "pending" ? state.brief : undefined
+    const files = state.attachedFiles ?? pending?.files ?? []
+    const includesUpload = uploaded && files.some((file) => file.filePath === uploaded.filePath)
+    const brief: DesignBrief = {
+      id: request.requestId,
+      revision: 0,
+      status: "pending",
+      prompt: request.prompt,
+      userPrompt,
+      modelId: request.modelId,
+      files: (uploaded && !includesUpload ? [...files, uploaded] : files).map((file) => {
+        if (!file.sourceUrl) return file
+        const content = file.content.slice(0, MAX_ATTACHMENT_TOTAL_CHARS)
+        return {
+          ...file,
+          content,
+          size: Buffer.byteLength(content),
+          truncated: file.truncated || content.length < file.content.length
+        }
+      }),
+      requirementSummary: designRequirementSummary(state.creationSelection),
+      image: state.attachedImage ?? undefined,
+      canvasImages: state.attachedCanvasImages?.length
+        ? state.attachedCanvasImages
+        : pending?.canvasImages,
+      canvasRevision: state.canvas?.revision,
+      canvasScenario: request.canvasScenario
+    }
+    if (state.canvas || state.outputMode === "vector") {
+      const constraint = designVectorConstraint(state)
+      if (constraint) throw new Error(constraint)
+    }
+    const mode = state.canvas ? "vector" : (state.outputMode ?? "html")
+    if (
+      firstDesignRunKind(mode, userPrompt, { image: !!brief.image, skill: !!request.skill }) !==
+      "questions"
+    )
+      return startFromBrief(snapshot, brief, request, owner)
+    const references =
+      state.canvas && brief.files?.length
+        ? brief.files.map(({ filename, content }) => `### ${filename}\n${content}`).join("\n\n")
+        : ""
+    const prompt = references
+      ? `${request.prompt}\n\n[需求参考]\n${canvasTextPrefix(references, MAX_ATTACHMENT_TOTAL_CHARS)}`
+      : request.prompt
+    return manager.start({ ...request, kind: "questions", prompt }, true, { brief })
+  }
+
+  ipcMain.handle(
+    "design:session-output-mode",
+    (event, { id, mode }: { id: string; mode: DesignOutputMode }) => {
+      requireCanvasSubscriber(event, id)
+      designPackageService.assertSessionAvailable(id)
+      if (mode === "vector") checkCanvasId(id)
+      return manager.setOutputMode(id, mode)
+    }
+  )
+  ipcMain.handle("design:session-brief-answer", (event, answer: DesignBriefAnswer) => {
+    requireCanvasSubscriber(event, answer.sessionId)
+    return manager.saveBriefAnswer(answer)
+  })
+  ipcMain.handle("design:session-confirm-brief", (event, command: DesignBriefConfirmation) =>
+    confirmBrief(command, event)
+  )
+
   ipcMain.handle("design:session-start", (event, request: DesignRunRequest) => {
     designPackageService.assertSessionAvailable(request.designSessionId)
-    const state = manager.get(request.designSessionId).state
+    if (request.canvasScenario && !CANVAS_SCENARIOS.includes(request.canvasScenario))
+      throw new Error("无效的画布场景")
+    const snapshot = manager.get(request.designSessionId)
+    const { state } = snapshot
+    const firstHtmlOrVectorPrompt =
+      !state.canvas &&
+      !state.html &&
+      !state.draftPreview &&
+      state.brief?.status !== "confirmed" &&
+      !sessionStore.hasGeneration(snapshot.id)
+    if (request.firstTurn || firstHtmlOrVectorPrompt || manager.isUntouchedCanvas(snapshot)) {
+      const owner = requireCanvasSubscriber(event, snapshot.id)
+      return submitBrief(snapshot.id, request.requestId, () => startFirstTurn(request, owner))
+    }
     if (state.canvas) {
-      if (request.kind !== "canvas") throw new Error("请选择画布设计模式")
-      const scenarios: CanvasScenario[] = ["web", "dashboard", "mobile", "poster", "slide"]
-      if (request.canvasScenario && !scenarios.includes(request.canvasScenario))
-        throw new Error("无效的画布场景")
       const id = request.designSessionId
       const owner = requireCanvasSubscriber(event, id)
-      const previous = sessionStore.findRequest(request.requestId)
-      if (previous) return manager.start(request)
+      const previous = replaySubmission(id, request.requestId)
+      if (previous) return previous
+      if (request.kind !== "canvas") throw new Error("请选择画布设计模式")
       return canvasController.prepareRun(owner, id, async (canvasTarget) => {
         const current = manager.get(id).state
         const canvasReferences = validateCanvasReferences(current)
@@ -3148,6 +3514,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
       designPackageService.assertSessionAvailable(id)
       if (!manager.get(id).state.canvas) return manager.retry(id, requestId)
       const owner = requireCanvasSubscriber(event, id)
+      if (sessionStore.latestRequest(id)?.kind === "questions") return manager.retry(id, requestId)
       if (sessionStore.findRequest(requestId)) return manager.retry(id, requestId)
       return canvasController.prepareRun(owner, id, (target) => {
         requireCanvasSubscriber(event, id)
@@ -3707,12 +4074,9 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
           send({ type: "cancelled" })
           return
         }
-        // Keep streamed objects when a provider ends with malformed closing JSON.
-        const parsed = parseQuestionsJson(fullText)
-        const questions = filterActiveDesignSystemQuestions(
-          parsed.length ? parsed : questionStream.questions, designSystemId
-        )
-        send({ type: "done", questions })
+        const result = parseDesignQuestionnaire(fullText)
+        const questions = filterActiveDesignSystemQuestions(result.questions, designSystemId)
+        send({ type: "done", questions, validEmptyQuestionnaire: result.validEmpty })
       } catch (err) {
         if (controller.signal.aborted) {
           send({ type: "cancelled" })
@@ -5343,111 +5707,4 @@ function isCompleteHtmlDocument(html: string): boolean {
     (html.includes("<!DOCTYPE") || /<html[\s>]/i.test(html)) &&
     /<\/html>\s*$/i.test(html.trim())
   )
-}
-
-function parseQuestionsJson(text: string): unknown[] {
-  // Strip <think> blocks (some models emit reasoning inside these before the answer)
-  let cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
-  const formMatch = cleaned.match(/<question-form\b[^>]*>([\s\S]*?)<\/question-form>/i)
-  if (formMatch) {
-    let body = formMatch[1].trim()
-    body = body.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim()
-    try {
-      const parsed = JSON.parse(body) as unknown
-      if (parsed && typeof parsed === "object" && Array.isArray((parsed as { questions?: unknown }).questions)) {
-        return (parsed as { questions: unknown[] }).questions
-      }
-    } catch (err) {
-      console.error("[Design] parseQuestionsJson: failed to parse question-form body:", err)
-    }
-    cleaned = body
-  }
-  // Strip markdown code fences
-  const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/)
-  if (fenced) cleaned = fenced[1].trim()
-
-  // Use bracket-balancing to find the JSON array — avoids the greedy regex problem
-  // where /\[[\s\S]*\]/ can match from the first '[' to the LAST ']' in the document,
-  // swallowing any trailing text (e.g. "See [these] examples.") and breaking JSON.parse.
-  const start = cleaned.indexOf("[")
-  if (start === -1) {
-    console.error("[Design] parseQuestionsJson: no '[' found in model output:", cleaned.slice(0, 200))
-    return []
-  }
-
-  let depth = 0
-  let inString = false
-  let escape = false
-  let end = -1
-
-  for (let i = start; i < cleaned.length; i++) {
-    const c = cleaned[i]
-    if (escape) { escape = false; continue }
-    if (c === "\\" && inString) { escape = true; continue }
-    if (c === '"') { inString = !inString; continue }
-    if (inString) continue
-    if (c === "[" || c === "{") depth++
-    else if (c === "]" || c === "}") {
-      depth--
-      if (depth === 0 && c === "]") { end = i; break }
-    }
-  }
-
-  if (end === -1) {
-    console.error("[Design] parseQuestionsJson: unmatched brackets in model output:", cleaned.slice(0, 200))
-    return []
-  }
-
-  const jsonSlice = cleaned.slice(start, end + 1)
-
-  // Attempt 1: parse as-is
-  try {
-    const parsed = JSON.parse(jsonSlice) as unknown[]
-    if (Array.isArray(parsed)) {
-      console.log(`[Design] parseQuestionsJson: parsed ${parsed.length} questions`)
-      return parsed
-    }
-  } catch {
-    // fall through to repair attempts
-  }
-
-  // Attempt 2: strip trailing commas — the most common model mistake
-  // Matches a comma immediately before a closing ] or } (optionally with whitespace in between)
-  const repaired = jsonSlice.replace(/,(\s*[}\]])/g, "$1")
-  try {
-    const parsed = JSON.parse(repaired) as unknown[]
-    if (Array.isArray(parsed)) {
-      console.log(`[Design] parseQuestionsJson: parsed ${parsed.length} questions (after trailing-comma repair)`)
-      return parsed
-    }
-  } catch {
-    // fall through
-  }
-
-  // Attempt 3: also escape unescaped literal newlines/tabs inside string values.
-  // Walk the string character-by-character so we only escape inside JSON strings.
-  let repaired2 = ""
-  let inStr = false
-  let esc = false
-  for (let i = 0; i < repaired.length; i++) {
-    const ch = repaired[i]
-    if (esc) { repaired2 += ch; esc = false; continue }
-    if (ch === "\\" && inStr) { repaired2 += ch; esc = true; continue }
-    if (ch === '"') { inStr = !inStr; repaired2 += ch; continue }
-    if (inStr && ch === "\n") { repaired2 += "\\n"; continue }
-    if (inStr && ch === "\r") { repaired2 += "\\r"; continue }
-    if (inStr && ch === "\t") { repaired2 += "\\t"; continue }
-    repaired2 += ch
-  }
-  try {
-    const parsed = JSON.parse(repaired2) as unknown[]
-    if (Array.isArray(parsed)) {
-      console.log(`[Design] parseQuestionsJson: parsed ${parsed.length} questions (after full repair)`)
-      return parsed
-    }
-  } catch (err) {
-    console.error("[Design] parseQuestionsJson: all parse attempts failed:", err, "\nSlice:", jsonSlice.slice(0, 500))
-  }
-
-  return []
 }

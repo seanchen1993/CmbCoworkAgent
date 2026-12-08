@@ -1,4 +1,5 @@
 import React from "react"
+import type { DesignOutputMode } from "../../../../shared/managed-design-session"
 import {
   Check,
   ChevronDown,
@@ -14,6 +15,37 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { findDesignCatalogModel } from "../../../../shared/design-model-selection"
 import { S } from "./styles"
 import type { DesignApprovalDecision, DesignApprovalRequest, ModelOption } from "./types"
+
+export function DesignOutputSelector({
+  mode,
+  onChange,
+  vectorConstraint,
+  disabled
+}: {
+  mode: DesignOutputMode
+  onChange: (mode: DesignOutputMode) => void
+  vectorConstraint?: string | null
+  disabled?: boolean
+}) {
+  return (
+    <div role="group" aria-label="输出格式" className="flex flex-wrap items-center gap-2 text-xs">
+      <span className="text-muted-foreground">输出格式</span>
+      {(["html", "vector"] as const).map((value) => (
+        <button
+          key={value}
+          type="button"
+          aria-pressed={mode === value}
+          disabled={disabled || (value === "vector" && Boolean(vectorConstraint))}
+          className="rounded-md border border-border px-3 py-1.5 aria-pressed:border-primary aria-pressed:bg-primary/10 disabled:opacity-50"
+          onClick={() => onChange(value)}
+        >
+          {value === "html" ? "HTML" : "矢量图"}
+        </button>
+      ))}
+      {vectorConstraint && <span className="text-muted-foreground">{vectorConstraint}</span>}
+    </div>
+  )
+}
 
 export function EmptyState() {
   return (

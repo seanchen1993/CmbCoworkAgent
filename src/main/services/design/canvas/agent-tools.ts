@@ -81,6 +81,15 @@ const wireOperation = z.object({
 }).strict()
 const wireBatch = z.object({ ...batchFields, operations: z.array(wireOperation).min(1).max(CANVAS_SECTION_BATCH_LIMIT) })
 const variableTypes = new Set<string>(variableOperations.map((variant) => variant.shape.type.value))
+
+export function canvasToolProgressArgs(name: string, args: Record<string, unknown>) {
+  if ((name === "canvas_batch_edit" || name === "canvas_apply_variables") && Array.isArray(args.operations))
+    return { operationCount: args.operations.length }
+  if (name === "canvas_plan_sections" && Array.isArray(args.sections))
+    return { sectionCount: args.sections.length }
+  return undefined
+}
+
 const query = z.object({ nodeIds: z.array(identifier).min(1).max(100).optional(),
   parentId: identifier.optional(), namePattern: z.string().min(1).max(120).optional(),
   depth: z.number().int().min(0).max(20).optional(), limit: z.number().int().min(1).max(100).default(12),

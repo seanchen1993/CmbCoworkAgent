@@ -21,6 +21,9 @@ import {
 } from "../src/main/services/design/artifact-validator"
 import {
   createDesignState,
+  type DesignBriefAnswer,
+  type DesignBriefConfirmation,
+  type DesignOutputMode,
   type DesignRunEvent,
   type DesignRunRequest,
   type DesignSessionChange,
@@ -191,6 +194,7 @@ const subscriptions = new Set<string>()
 const browserValidatedEdits: string[] = []
 let rejectComposerFlush = false
 let interceptStart: ((request: DesignRunRequest) => Promise<DesignSessionSnapshot>) | undefined
+let briefConfirmationGate: Promise<void> | undefined
 const manager = new DesignRunManager(new DesignSessionStore(db), {
   validateDirectEdit: async (candidate) => { browserValidatedEdits.push(...candidate.targetIds) },
   execute: (_request, _id, emit) => {
@@ -227,7 +231,7 @@ try {
     if (message.type() === "error") console.log("BROWSER", message.text())
   })
   page.on("pageerror", (error) => { errors.push(error.message); console.log("PAGE ERROR", error.stack) })
-  await page.exposeFunction("designRpc", (method: string, ...args: unknown[]) => {
+  await page.exposeFunction("designRpc", async (method: string, ...args: unknown[]) => {
     const id = String(args[0])
     if (method === "list") return manager.list()
     if (method === "migrate") return manager.migrate(args[0] as never)
@@ -261,9 +265,39 @@ try {
       return manager.patchHistory(id, args[1] as "undo" | "redo", Number(args[2]))
     if (method === "previewVisible")
       return manager.previewVisible(id, String(args[1]), Number(args[2]))
+    if (method === "setOutputMode") return manager.setOutputMode(id, args[1] as DesignOutputMode)
+    if (method === "saveBriefAnswer") return manager.saveBriefAnswer(args[0] as DesignBriefAnswer)
+    if (method === "confirmBrief") {
+      if (briefConfirmationGate) await briefConfirmationGate
+      const confirmation = args[0] as DesignBriefConfirmation
+      const current = manager.checkBriefConfirmation(confirmation)
+      return manager.start(
+        {
+          requestId: confirmation.requestId,
+          designSessionId: current.id,
+          kind: current.state.canvas ? "canvas" : "agent",
+          prompt: [current.state.originalPrompt, ...Object.values(current.state.answers)].join("\n")
+        },
+        false,
+        { confirmation }
+      )
+    }
     if (method === "start") {
       const request = args[0] as DesignRunRequest
-      return interceptStart ? interceptStart(request) : manager.start(request)
+      if (interceptStart) return interceptStart(request)
+      if (!request.firstTurn || request.kind !== "questions") return manager.start(request)
+      const current = manager.get(request.designSessionId)
+      return manager.start(request, true, {
+        brief: {
+          id: request.requestId,
+          status: "pending",
+          revision: 0,
+          prompt: request.prompt,
+          userPrompt: request.cleanUserMsg ?? request.prompt,
+          canvasRevision: current.state.canvas?.revision,
+          files: current.state.attachedFiles ?? undefined
+        }
+      })
     }
     if (method === "setWorkspace") return manager.setWorkspace(id, String(args[1]))
     if (method === "stop") return manager.stop(id)
@@ -378,6 +412,9 @@ try {
         "patch",
         "patchUi",
         "start",
+        "setOutputMode",
+        "saveBriefAnswer",
+        "confirmBrief",
         "stop",
         "retry",
         "delete",
@@ -868,6 +905,210 @@ try {
     await applyAnnotation(drawIndex, "绘制已应用")
     console.log("PASS: nested capture supports text edit, moving, undo/redo, reload, comment and draw")
   }
+  const verifyPromptClarification = async () => {
+    const id = "ds_stream_questions"
+    manager.create({
+      id,
+      meta: { id, title: "逐题刷新", createdAt: 1, updatedAt: 1 },
+      state: {
+        ...createDesignState(),
+        selectedModelId: "custom:test",
+        selectedDesignSystemId: "neutral-modern"
+      },
+      workspacePath: "/workspace"
+    })
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
+    await page.reload()
+
+    const chat = page.getByRole("region", { name: "设计对话", exact: true })
+    const canvas = page.getByRole("region", { name: "设计页面", exact: true })
+    const workspace = page.getByTestId("design-workspace")
+    const waiting = page.getByTestId("design-generation-waiting")
+    const input = chat.locator(".design-composer-box textarea")
+    const output = chat.getByRole("group", { name: "输出格式" })
+    const selectOutput = async (name: string) => {
+      await output.getByRole("button", { name, exact: true }).click()
+      await output.getByRole("button", { name, exact: true, pressed: true }).waitFor()
+    }
+    const confirm = chat.getByRole("button", { name: "确认并生成", exact: true })
+    const skip = chat.getByRole("button", { name: "跳过并生成", exact: true })
+    const answer = chat.getByPlaceholder("输入你的回答...", { exact: true })
+
+    await input.fill("创建销售看板")
+    await selectOutput("矢量图")
+    await selectOutput("HTML")
+    assert.equal(await input.inputValue(), "创建销售看板")
+    await chat.getByRole("button", { name: "▶ 发送", exact: true }).click()
+    await chat.getByText("正在补充问题，可以先填写已显示的问题", { exact: true }).waitFor()
+    assert.equal(await waiting.count(), 0, "questions remain visible without the waiting card")
+    assert.equal(await skip.isEnabled(), true)
+    assert.equal(await skip.evaluate((button) => getComputedStyle(button).cursor), "pointer")
+    assert.equal(await confirm.isDisabled(), true)
+
+    const questionEmit = emitters.at(-1)!
+    const questionFinish = completions.at(-1)!
+    assert.equal(requests.at(-1)?.kind, "questions")
+    const progress = page.getByTestId("design-live-output")
+    const responseStatus = progress.getByLabel("模型响应状态")
+    const questionCount = progress.getByLabel("问题生成进度")
+    await responseStatus.filter({ hasText: "等待模型响应" }).waitFor()
+    assert.equal(await questionCount.innerText(), "已生成 0 个问题")
+    questionEmit({
+      type: "model_activity",
+      activity: { scope: "questions", reasoning: "先确认看板的信息范围" }
+    })
+    await responseStatus.filter({ hasText: "已收到响应" }).waitFor()
+    await progress.getByLabel("模型思考内容").filter({ hasText: "先确认看板的信息范围" }).waitFor()
+
+    const nameQuestion = { id: "product_name", type: "text", label: "看板名称" }
+    const scopeQuestion = {
+      id: "scope",
+      type: "chips",
+      label: "主要指标",
+      options: ["收入", "客户"]
+    }
+    questionEmit({ type: "question", question: nameQuestion })
+    await chat.getByText("看板名称", { exact: true }).waitFor()
+    await questionCount.filter({ hasText: "已生成 1 个问题" }).waitFor()
+    await answer.fill("华东销售中心")
+    await selectOutput("矢量图")
+    await selectOutput("HTML")
+    assert.equal(manager.get(id).state.answers.product_name, "华东销售中心")
+
+    await page.reload()
+    await chat.getByText("看板名称", { exact: true }).waitFor()
+    assert.equal(await responseStatus.innerText(), "已收到响应")
+    assert.equal(await questionCount.innerText(), "已生成 1 个问题")
+    assert.equal(await canvas.count(), 0, "requirement questions stay in the conversation")
+    assert.equal(await answer.inputValue(), "华东销售中心")
+
+    questionEmit({ type: "question", question: scopeQuestion })
+    await questionCount.filter({ hasText: "已生成 2 个问题" }).waitFor()
+    await chat.getByRole("button", { name: "收入", exact: true }).click()
+    questionEmit({ type: "done", questions: [nameQuestion, scopeQuestion] })
+    questionFinish()
+
+    const gate = Promise.withResolvers<void>()
+    briefConfirmationGate = gate.promise
+    try {
+      await confirm.click()
+      await confirm.and(page.locator("button:disabled")).waitFor()
+      assert.equal(await skip.isDisabled(), true)
+      assert.equal(await confirm.evaluate((button) => getComputedStyle(button).cursor), "default")
+      assert.equal(await skip.evaluate((button) => getComputedStyle(button).cursor), "default")
+    } finally {
+      gate.resolve()
+      briefConfirmationGate = undefined
+    }
+
+    await canvas.getByTestId("design-generation-waiting").waitFor()
+    assert.equal(requests.at(-1)?.kind, "agent")
+    assert.match(requests.at(-1)!.prompt, /华东销售中心/)
+    assert.equal(await workspace.getAttribute("data-layout"), "split")
+    await waiting.getByRole("button", { name: "停止生成", exact: true }).click()
+    await waiting.waitFor({ state: "detached" })
+    assert.equal(await workspace.getAttribute("data-layout"), "conversation")
+    assert.equal(manager.get(id).activeRunId, null)
+    completions.at(-1)!()
+    console.log("PASS prompt clarification preserves answers across output switches and reload")
+  }
+  const verifyCanvasClarification = async () => {
+    const id = "ds_canvas_clarification"
+    const canvas = { source: "blank" as const, revision: 0 }
+    manager.create(
+      {
+        id,
+        meta: { id, title: "画布问卷回归", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
+        state: { ...createDesignState(), selectedModelId: "builtin:test", canvas },
+        workspacePath: "/workspace"
+      },
+      false,
+      { ...canvas, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null }
+    )
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
+    await page.reload()
+    const chat = page.getByRole("region", { name: "设计对话" })
+    const host = page.getByTestId("design-canvas-host")
+    await host.waitFor()
+    const input = chat.locator(".design-composer-box textarea")
+    await input.fill("绘制运营看板")
+    await input.press("Enter")
+    await chat.getByRole("button", { name: "跳过并生成" }).waitFor()
+    assert.equal(requests.at(-1)?.kind, "questions")
+    const finishQuestions = completions.at(-1)!
+    emitters.at(-1)!({
+      type: "question",
+      question: { id: "scope", label: "看板范围", type: "text" }
+    })
+    await chat.getByText("看板范围", { exact: true }).waitFor()
+    assert.equal(
+      await page.getByRole("region", { name: "矢量画布" }).getByText("看板范围").count(),
+      0
+    )
+    await page.setViewportSize({ width: 680, height: 940 })
+    try {
+      await chat.getByText("看板范围", { exact: true }).waitFor()
+      await host.waitFor()
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 1000 })
+    }
+    await chat.getByPlaceholder("输入你的回答...").fill("日报")
+    await chat.getByRole("button", { name: "跳过并生成" }).click()
+    await chat.getByRole("button", { name: "■ 停止" }).waitFor()
+    assert.equal(requests.at(-1)?.kind, "canvas")
+    assert.match(requests.at(-1)!.prompt, /日报/)
+    finishQuestions()
+    manager.stop(id)
+    completions.at(-1)!()
+    console.log("PASS blank canvas questions stay in the conversation and skip starts Canvas")
+  }
+  const verifyCanvasLiveOutput = async () => {
+    const id = "ds_canvas_live_output"
+    const canvas = { source: "blank" as const, revision: 0 }
+    manager.create({
+      id, meta: { id, title: "画布实时输出", createdAt: 1, updatedAt: 1, kind: "canvas", canvas },
+      state: { ...createDesignState(), selectedModelId: "builtin:test", canvas }, workspacePath: "/workspace"
+    }, false, { ...canvas, baseRevision: null, sha256: "start", cursor: 0, tip: 0, previewRevision: null })
+    await page.evaluate((id) => localStorage.setItem("design_last_session", id), id)
+    await page.reload()
+    const chat = page.getByRole("region", { name: "设计对话" })
+    await page.getByTestId("design-canvas-host").waitFor()
+    const input = chat.locator(".design-composer-box textarea")
+    await input.fill("直接生成运营看板")
+    await input.press("Enter")
+    const card = chat.getByTestId("design-live-output")
+    await card.getByText("等待模型继续输出", { exact: true }).waitFor()
+    assert.equal(requests.at(-1)?.kind, "canvas")
+    const emit = emitters.at(-1)!
+    emit({ type: "model_activity", activity: { scope: "draw", reasoning: "先安排画板结构" } })
+    await card.getByText("模型正在思考", { exact: true }).waitFor()
+    emit({ type: "token", token: "正在绘制概览" })
+    emit({ type: "model_activity", activity: { scope: "draw", canvasToolCallChunks: [
+      { index: 0, id: "draw-call", name: "canvas_batch_edit", argumentChars: 12 }
+    ] } })
+    await card.getByText("正在准备批量编辑", { exact: true }).waitFor()
+    await card.getByText(/已接收 12 个参数字符/).waitFor()
+    await card.getByLabel("模型实时输出").filter({ hasText: "正在绘制概览" }).waitFor()
+    emit({ type: "execution", event: {
+      kind: "tool_call", toolCallId: "draw-call", name: "canvas_batch_edit",
+      args: { operationCount: 2 }, status: "running", timestamp: Date.now()
+    } })
+    await card.getByText("正在执行工具 · 批量编辑画布", { exact: true }).waitFor()
+    await card.getByText(/2 项操作/).waitFor()
+    emit({ type: "execution", event: {
+      kind: "tool_result", toolCallId: "draw-call", name: "canvas_batch_edit", status: "success", timestamp: Date.now()
+    } })
+    await card.getByText("等待模型继续输出", { exact: true }).waitFor()
+    emit({ type: "model_activity", activity: { scope: "summary" } })
+    emit({ type: "token", token: "画布已完成" })
+    await card.getByLabel("模型实时输出").filter({ hasText: "画布已完成" }).waitFor()
+    emit({ type: "done", canvasSummary: "画布已完成", canvasOutcome: "completed" })
+    completions.at(-1)!()
+    await card.waitFor({ state: "detached" })
+    assert.equal(await chat.getByText("画布已完成", { exact: true }).count(), 1)
+    assert.equal(await chat.getByText("正在绘制概览", { exact: true }).count(), 0)
+    console.log("PASS canvas live reasoning, tool arguments, execution and final summary")
+  }
   const verifyManagedComposer = async () => {
     const canvasId = "ds_composer_canvas"
     const htmlId = "ds_composer_html"
@@ -902,7 +1143,7 @@ try {
       await page.waitForFunction(() => !document.querySelector('[title="选择模型"]'))
       assert.equal(manager.get(canvasId).state.selectedModelId, "builtin:test")
       assert.equal(await page.getByText(/保存设计失败/).count(), 0, "opening a vector canvas session must not trigger session-patch errors")
-      const prompt = "绘制报表"
+      const prompt = "直接生成报表"
       await input.fill(prompt)
       interceptStart = async () => { throw new Error("模拟启动被拒绝") }
       await send.click()
@@ -1140,10 +1381,15 @@ try {
     assert.equal(finished.progressListeners, 0)
     console.log("PASS direct browser, restricted retry, local import, Canvas insertion and HTML conversion")
   }
-  if (process.env.DESIGN_CANVAS_DOM_IMPORT_ONLY === "1") {
+  if (process.env.DESIGN_CLARIFICATION_ONLY === "1") {
+    await verifyPromptClarification()
+    await verifyCanvasClarification()
+  } else if (process.env.DESIGN_CANVAS_DOM_IMPORT_ONLY === "1") {
     await verifyCanvasDomImport()
   } else if (process.env.DESIGN_MANAGED_COMPOSER_ONLY === "1") {
     await verifyManagedComposer()
+  } else if (process.env.DESIGN_CANVAS_LIVE_ONLY === "1") {
+    await verifyCanvasLiveOutput()
   } else if (process.env.DESIGN_SCREENSHOT_COMPOSER_ONLY === "1") {
     await verifyScreenshotComposer()
   } else if (process.env.DESIGN_CAPTURE_FRAME_ONLY === "1") {
@@ -2725,67 +2971,7 @@ try {
   assert.equal(manager.get("ds_resume_draft").state.draftPreview, null)
   console.log("PASS: stopped/error drafts resume after reload and repeated failures through Continue and follow-ups, retaining completed content and latest progress")
 
-  manager.create({
-    id: "ds_stream_questions",
-    meta: { id: "ds_stream_questions", title: "逐题刷新", createdAt: 1, updatedAt: 1 },
-    state: { ...createDesignState(), selectedModelId: "custom:test", selectedDesignSystemId: "neutral-modern" },
-    workspacePath: "/workspace"
-  })
-  await page.evaluate(() => localStorage.setItem("design_last_session", "ds_stream_questions"))
-  await page.reload()
-  await page.locator("textarea").first().waitFor()
-  manager.start({ requestId: "stream-questions", designSessionId: "ds_stream_questions", kind: "questions", prompt: "创建销售看板" })
-  await page.getByText("正在生成问题...", { exact: true }).waitFor()
-  assert.equal(await waiting.count(), 0, "questions remain visible without the waiting card")
-  const questionEmit = emitters.at(-1)!
-  const questionFinish = completions.at(-1)!
-  const questionProgress = page.getByTestId("design-live-output")
-  await questionProgress.getByLabel("模型响应状态").filter({ hasText: "等待模型响应" }).waitFor()
-  assert.equal(await questionProgress.getByLabel("问题生成进度").innerText(), "已生成 0 个问题")
-  questionEmit({ type: "model_activity", activity: { scope: "questions", reasoning: "先确认看板的信息范围" } })
-  await questionProgress.getByLabel("模型响应状态").filter({ hasText: "已收到响应" }).waitFor()
-  await questionProgress.getByLabel("模型思考内容").filter({ hasText: "先确认看板的信息范围" }).waitFor()
-  const nameQuestion = { id: "product_name", type: "text", label: "看板名称" }
-  const scopeQuestion = { id: "scope", type: "chips", label: "主要指标", options: ["收入", "客户"] }
-  questionEmit({ type: "question", question: nameQuestion })
-  await page.getByText("看板名称", { exact: true }).waitFor()
-  await questionProgress.getByLabel("问题生成进度").filter({ hasText: "已生成 1 个问题" }).waitFor()
-  await page.getByPlaceholder("输入你的回答...", { exact: true }).fill("华东销售中心")
-  assert.equal(await page.getByRole("button", { name: "继续 →", exact: true }).isDisabled(), true)
-  await page.waitForFunction(async () => {
-    const snapshot = await (window as unknown as { designRpc: (method: string, id: string) => Promise<{ state: { answers: Record<string, string> } }> }).designRpc("open", "ds_stream_questions")
-    return snapshot.state.answers.product_name === "华东销售中心"
-  })
-  // Reopening mid-stream must restore editable questions and their saved answers.
-  await page.reload()
-  await page.getByText("看板名称", { exact: true }).waitFor()
-  assert.equal(await questionProgress.getByLabel("模型响应状态").innerText(), "已收到响应")
-  assert.equal(await questionProgress.getByLabel("问题生成进度").innerText(), "已生成 1 个问题")
-  assert.equal(await canvas.count(), 0, "requirement questions stay in the wide conversation")
-  assert.equal(await page.getByPlaceholder("输入你的回答...", { exact: true }).inputValue(), "华东销售中心")
-  questionEmit({ type: "question", question: scopeQuestion })
-  await questionProgress.getByLabel("问题生成进度").filter({ hasText: "已生成 2 个问题" }).waitFor()
-  await page.getByRole("button", { name: "收入", exact: true }).click()
-  questionEmit({ type: "done", questions: [nameQuestion, scopeQuestion] })
-  questionFinish()
-  await page.waitForFunction(() => {
-    const button = [...document.querySelectorAll("button")].find((el) => el.textContent?.includes("继续 →"))
-    return button && !button.disabled
-  })
-  assert.equal(await page.getByPlaceholder("输入你的回答...", { exact: true }).inputValue(), "华东销售中心")
-  await page.getByRole("button", { name: "继续 →", exact: true }).click()
-  await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
-  assert.equal(requests.at(-1)!.kind, "agent")
-  assert.match(requests.at(-1)!.prompt, /华东销售中心/)
-  await waiting.waitFor()
-  await canvas.getByTestId("design-generation-waiting").waitFor()
-  assert.equal(await workspace.getAttribute("data-layout"), "split", "submitting answers opens the generation pane")
-  await waiting.getByRole("button", { name: "停止生成", exact: true }).click()
-  await waiting.waitFor({ state: "detached" })
-  assert.equal(await workspace.getAttribute("data-layout"), "conversation", "stopping before any preview returns to the conversation")
-  assert.equal(manager.get("ds_stream_questions").activeRunId, null)
-  completions.at(-1)!()
-  console.log("PASS: questions appear before completion, accept answers while streaming, and preserve them across refresh and submission")
+        await verifyPromptClarification()
 
   await verifyCapturedFrames()
   assert.deepEqual(errors, [])
@@ -2854,7 +3040,9 @@ try {
   }
   if (process.env.DESIGN_PARALLEL_ORDER_ONLY !== "1" && process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
     await verifyManagedComposer()
+    await verifyCanvasLiveOutput()
     await verifyCanvasDomImport()
+      await verifyCanvasClarification()
   }
   }
   assert.deepEqual(errors, [])

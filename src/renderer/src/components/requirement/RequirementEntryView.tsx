@@ -684,6 +684,7 @@ export function RequirementEntryView({
       const designSessionId = await createPromptDesignSession({
         title: prepared.title,
         prompt,
+        htmlOutputOnly: Boolean(onDesignCreated),
         ...(prepared.url
           ? {}
           : {

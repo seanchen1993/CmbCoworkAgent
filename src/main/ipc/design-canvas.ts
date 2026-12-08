@@ -327,6 +327,23 @@ export class DesignCanvasController {
     })
   }
 
+  async prepareBriefRun<T>(
+    id: string,
+    start: (target?: CanvasRunTarget) => T,
+    owner?: BrowserWindow
+  ): Promise<T> {
+    if (owner) return this.prepareRun(owner, id, start)
+    const lease = this.lease
+    if (lease?.sessionId === id && lease.ready) return this.prepareRun(lease.window, id, start)
+    await this.documents.flush(id)
+    const finish = this.documents.beginRunSubmission(id)
+    try {
+      return start()
+    } finally {
+      finish()
+    }
+  }
+
   async setExecutionTarget(target: CanvasRunTarget) {
     await this.host.command({ type: "set_target", pageId: target.pageId, selectedNodeIds: target.selectedNodeIds })
   }

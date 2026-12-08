@@ -1,13 +1,19 @@
-import { AIMessage, ToolMessage } from "@langchain/core/messages"
+import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type {
   CanvasContextDocument, CanvasRunProgress, CanvasScenario
 } from "../../../../shared/design-canvas"
-import { extractDesignPublicText } from "../../../../shared/design-live-output"
-import type { DesignRunEvent } from "../../../../shared/managed-design-session"
+import { isContextCompactionStreamPayload } from "../../../../shared/context-compaction-events"
+import {
+  extractDesignModelReasoning, extractDesignPublicText, DESIGN_LIVE_TOOL_CALL_LIMIT, type CanvasToolCallProgress
+} from "../../../../shared/design-live-output"
+import { createDesignProgressNormalizer, type DesignRunEvent } from "../../../../shared/managed-design-session"
+import {
+  readStreamMessageWireMode, STREAM_MESSAGE_REASONING_MODE_KEY, STREAM_TOOL_CALL_ARGS_MODE_KEY, type StreamMessageWireMode
+} from "../../../../shared/stream-message-wire-mode"
 import { DesignContextError } from "../context-meter"
 import {
-  canvasModelToolNames, createCanvasAgentTools, type CanvasAgentAccess
+  canvasModelToolNames, canvasToolProgressArgs, createCanvasAgentTools, type CanvasAgentAccess
 } from "./agent-tools"
 import { buildCanvasPrompt, inferCanvasScenario } from "./canvas-prompt"
 import { createCanvasDocumentStore } from "./context-documents"
@@ -36,7 +42,37 @@ interface CanvasExecutionOptions {
     allowedToolNames: string[]
     vision?: ReturnType<typeof createCanvasVisionContext>
     signal: AbortSignal
-  }) => Promise<AsyncIterable<unknown>>
+  }) => AsyncIterable<unknown> | Promise<AsyncIterable<unknown>>
+}
+
+interface CanvasModelRound {
+  scope: string
+  messageId?: string
+  step?: number
+  started?: boolean
+  receivedText?: boolean
+  completed?: boolean
+}
+
+function projectCanvasToolChunks(chunks: unknown, toolNames: ReadonlySet<string>): CanvasToolCallProgress[] {
+  if (!Array.isArray(chunks)) return []
+  return chunks.slice(0, DESIGN_LIVE_TOOL_CALL_LIMIT).flatMap((chunk, index) => {
+    if (!chunk || typeof chunk !== "object") return []
+    if (chunk.name && !toolNames.has(chunk.name)) return []
+    return [{
+      index: Number.isSafeInteger(chunk.index) && chunk.index >= 0 ? chunk.index : undefined,
+      position: index,
+      id: typeof chunk.id === "string" && chunk.id.length <= 256 ? chunk.id : undefined,
+      name: typeof chunk.name === "string" && chunk.name ? chunk.name : undefined,
+      argumentChars: typeof chunk.args === "string" ? chunk.args.length : undefined,
+      argumentMode: readStreamMessageWireMode(chunk[STREAM_TOOL_CALL_ARGS_MODE_KEY]) ?? "delta"
+    }]
+  })
+}
+
+function isInternalCanvasMessage(message: AIMessage): boolean {
+  const source = message.additional_kwargs?.lc_source
+  return typeof source === "string" && source.startsWith("summarization")
 }
 
 export async function executeCanvasAgent(options: CanvasExecutionOptions) {
@@ -112,24 +148,107 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
     })
     const seenCalls = new Set<string>()
     const seenResults = new Set<string>()
+    const seenValues = new Set<string>()
+    const roundsById = new Map<string, CanvasModelRound>()
+    const progressToolNames = new Set(tools.map(({ name }) => name))
+    let liveRound: CanvasModelRound | undefined
+    let roundNumber = 0
+    let recordedFirstModelChunk = false
     let summary = ""
     let terminalOutputTruncated = false
+
+    const createRound = (messageId?: string, step?: number): CanvasModelRound => {
+      const scope = `${options.runId}:${++roundNumber}${messageId ? `:${messageId}` : ""}`
+      return { scope, messageId, step }
+    }
+    const emitModelActivity = (message: AIMessage, round: CanvasModelRound, mode: StreamMessageWireMode, completed = false, chunks?: unknown) => {
+      if (!recordedFirstModelChunk) {
+        recordedFirstModelChunk = true
+        options.emit({ type: "metrics", metrics: { firstModelChunkAt: Date.now() } })
+      }
+      if (!completed) round.started = true
+      const reasoning = extractDesignModelReasoning(message, completed, true)
+      options.emit({ type: "model_activity", activity: {
+        scope: round.scope,
+        ...(reasoning ? { reasoning, reasoningMode: mode } : {}),
+        ...(completed ? { completed: true } : {}),
+        ...(chunks ? { canvasToolCallChunks: projectCanvasToolChunks(chunks, progressToolNames) } : {})
+      } })
+    }
+    const emitToken = (message: AIMessage, round: CanvasModelRound) => {
+      const token = extractDesignPublicText(message.content)
+      if (token) {
+        round.receivedText = true
+        options.emit({ type: "token", token })
+      }
+    }
     const stream = await options.stream({ systemPrompt, tools, allowedToolNames, vision, signal })
     for await (const chunk of stream) {
       signal.throwIfAborted()
-      // The runtime returns latest graph values; filter repeated accumulated tool events.
-      const messages = (chunk as { messages?: unknown[] }).messages ?? []
-      for (const message of messages) {
+      const [mode, payload] = Array.isArray(chunk) ? chunk : ["values", chunk]
+      if (mode === "messages") {
+        if (!Array.isArray(payload) || isContextCompactionStreamPayload(mode, payload)) continue
+        const [message, metadata] = payload as [unknown, Record<string, unknown> | undefined]
+        if (!AIMessage.isInstance(message) || isInternalCanvasMessage(message)) continue
+        const knownRound = message.id ? roundsById.get(message.id) : undefined
+        if (knownRound?.completed || (knownRound && knownRound !== liveRound)) continue
+        const step = typeof metadata?.langgraph_step === "number" ? metadata.langgraph_step : undefined
+        if (!liveRound || liveRound.completed ||
+            (message.id && liveRound.messageId && message.id !== liveRound.messageId) ||
+            (step !== undefined && liveRound.step !== undefined && step !== liveRound.step))
+          liveRound = createRound(message.id, step)
+        liveRound.messageId ??= message.id
+        liveRound.step ??= step
+        if (message.id) roundsById.set(message.id, liveRound)
+        if (AIMessageChunk.isInstance(message)) {
+          const reasoningMode = readStreamMessageWireMode(metadata?.[STREAM_MESSAGE_REASONING_MODE_KEY]) ?? "delta"
+          emitModelActivity(message, liveRound, reasoningMode, false, message.tool_call_chunks)
+          emitToken(message, liveRound)
+        } else if (!liveRound.started) {
+          emitModelActivity(message, liveRound, "snapshot")
+          emitToken(message, liveRound)
+        }
+        continue
+      }
+      if (mode !== "values" || !payload || typeof payload !== "object") continue
+      const { messages } = payload as { messages?: unknown[] }
+      if (!Array.isArray(messages)) continue
+      // Values hold complete messages, including providers that use AIMessageChunk
+      // for the aggregated node result. Skip earlier turns and repeated snapshots.
+      const start = messages.findLastIndex(HumanMessage.isInstance) + 1
+      const lastAssistant = messages.findLastIndex((message) => AIMessage.isInstance(message) && !isInternalCanvasMessage(message))
+      for (let index = start; index < messages.length; index++) {
+        const message = messages[index]
         if (AIMessage.isInstance(message)) {
+          if (isInternalCanvasMessage(message)) continue
+          const key = message.id ? `id:${message.id}` : `index:${index}`
+          if (seenValues.has(key)) continue
+          seenValues.add(key)
+          const round = (message.id ? roundsById.get(message.id) : undefined) ??
+            (index === lastAssistant && !liveRound?.completed ? liveRound : undefined) ?? createRound(message.id)
+          if (message.id) roundsById.set(message.id, round)
+          if (!round.completed) {
+            // An older completed message can reconcile its transcript without
+            // replacing the scope of a newer response already on screen.
+            if (!round.started && (!liveRound || liveRound.completed || liveRound === round)) {
+              liveRound = round
+              emitModelActivity(message, round, "snapshot")
+            }
+            if (liveRound === round && !round.receivedText) emitToken(message, round)
+            emitModelActivity(message, round, "snapshot", true)
+            round.completed = true
+          }
           terminalOutputTruncated = message.response_metadata?.finish_reason === "length"
           if (!message.tool_calls?.length) {
-            summary = extractDesignPublicText(message.content).slice(0, 4000) || summary
+            const normalize = createDesignProgressNormalizer({ includeCode: true, filterToolMarkup: true })
+            summary = normalize(extractDesignPublicText(message.content)).trim().slice(0, 4000) || summary
           }
           for (const call of message.tool_calls ?? []) {
             if (!call.id || seenCalls.has(call.id)) continue
             seenCalls.add(call.id)
             options.emit({ type: "execution", event: {
               kind: "tool_call", id: call.id, toolCallId: call.id, name: call.name,
+              args: canvasToolProgressArgs(call.name, call.args),
               timestamp: Date.now(), status: "running"
             } })
           }

@@ -4,6 +4,8 @@ import type { DesignUiPatch } from "./design-ui-patch"
 import type {
   TabState,
   Message,
+  AnswerValue,
+  FileAttachment,
   SessionMeta,
   QuestionDef,
   DesignExecutionEvent,
@@ -27,6 +29,49 @@ import type { DesignEditCommand, DesignEditableDocument } from "./design-edit"
 import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
 
 export type { TabState, Message, SessionMeta }
+export type DesignOutputMode = "html" | "vector"
+export interface DesignBrief {
+  id: string
+  revision: number
+  prompt: string
+  userPrompt: string
+  modelId?: string
+  files?: FileAttachment[]
+  requirementSummary?: string
+  image?: NonNullable<TabState["attachedImage"]>
+  canvasImages?: CanvasImageInput[]
+  canvasRevision?: number
+  canvasScenario?: CanvasScenario
+  priorAnswers?: Array<{ question: QuestionDef; answer: AnswerValue }>
+  status: "pending" | "confirmed" | "invalidated"
+}
+export interface DesignBriefConfirmation {
+  sessionId: string
+  requestId: string
+  expectedBriefRevision?: number
+  expectedBriefId?: string
+  expectedCanvasRevision?: number
+  skip?: boolean
+}
+export interface DesignBriefAnswer {
+  sessionId: string
+  briefId?: string
+  questionId: string
+  value: AnswerValue
+}
+
+export function designVectorConstraint(
+  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext" | "htmlOutputOnly">
+) {
+  if (state.htmlOutputOnly) return "此需求原型需要回写 HTML"
+  const template = state.creationSelection?.template
+  if (template?.mode !== "none" && (template?.html || template?.package))
+    return "页面模板仅支持 HTML"
+  if (state.selectedSkill) return "当前技能仅支持 HTML"
+  if (state.codeContext?.length) return "关联代码仅支持 HTML"
+  return null
+}
+
 export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas"
 export interface DesignRunRequest {
   requestId: string
@@ -66,6 +111,7 @@ export interface DesignRunRequest {
   patch?: DesignPatchRequest
   submittedUserMessage?: Message
   clearComposerOnStart?: boolean
+  firstTurn?: boolean
 }
 
 export function buildDesignDraftResumePrompt(
@@ -104,6 +150,7 @@ export interface DesignRunEvent {
   activity?: DesignModelActivity
   html?: string
   questions?: unknown[]
+  validEmptyQuestionnaire?: boolean
   question?: unknown
   error?: string
   event?: unknown
@@ -152,6 +199,9 @@ export interface DesignSessionSeed {
   workspacePath: string | null
 }
 export interface DesignSessionApi {
+  setOutputMode?: (id: string, mode: DesignOutputMode) => Promise<DesignSessionSnapshot>
+  saveBriefAnswer?: (answer: DesignBriefAnswer) => Promise<DesignSessionSnapshot>
+  confirmBrief?: (confirmation: DesignBriefConfirmation) => Promise<DesignSessionSnapshot>
   patchUi?: (id: string, patch: DesignUiPatch) => Promise<DesignSessionChange>
   inspectEditable?: (id: string) => Promise<DesignEditableDocument>
   edit?: (id: string, command: DesignEditCommand) => Promise<DesignSessionSnapshot>
@@ -232,6 +282,16 @@ export function shouldSkipDesignQuestions(prompt: string): boolean {
   return DIRECT_DESIGN_REQUEST_PATTERN.test(prompt)
 }
 
+export function firstDesignRunKind(
+  mode: DesignOutputMode,
+  prompt: string,
+  options: { image?: boolean; skill?: boolean } = {}
+): "questions" | "canvas" | "image" | "agent" {
+  if (!options.image && !options.skill && !shouldSkipDesignQuestions(prompt)) return "questions"
+  if (mode === "vector") return "canvas"
+  return options.image && !options.skill ? "image" : "agent"
+}
+
 const MULTI_VARIATION_INSTRUCTION =
   "Generate 2 distinct variations (A / B) within one HTML file for exploration. " +
   "Variation A should be conventional and safe; Variation B should be more distinctive. " +
@@ -255,17 +315,69 @@ export function clampDesignProgressText(content: string): string {
   return content
 }
 
+const CANVAS_TOOL_TAG = /<(\/?)(?:[|｜]dsml[|｜][ \t]{0,8})?(tool_calls|tool_call|invoke|parameter|function)(?=[\s>=])/i
+const CANVAS_TOOL_TAG_PREFIXES = ["<", "</", "<|dsml|", "</|dsml|"].flatMap((prefix) =>
+  ["tool_calls", "tool_call", "invoke", "parameter", "function"].map((tag) => prefix + tag)
+)
+
+function createCanvasToolMarkupFilter(): (token: string) => string {
+  let pendingTag = ""
+  let insideTag = false
+  let toolBlock: string | undefined
+
+  return (token) => {
+    let input = pendingTag + token
+    let visible = ""
+    pendingTag = ""
+    while (input) {
+      if (insideTag) {
+        const end = input.indexOf(">")
+        if (end < 0) break
+        insideTag = false
+        input = input.slice(end + 1)
+      }
+      const tag = CANVAS_TOOL_TAG.exec(input)
+      if (!tag) {
+        const lastOpen = input.lastIndexOf("<")
+        if (lastOpen >= 0 && input.length - lastOpen <= 32) {
+          const tail = input.slice(lastOpen)
+          const prefix = tail.toLowerCase().replace(/｜/g, "|").replace(/(\|dsml\|)[ \t]{0,8}/, "$1")
+          if (CANVAS_TOOL_TAG_PREFIXES.some((candidate) => candidate.startsWith(prefix))) {
+            pendingTag = tail
+            input = input.slice(0, lastOpen)
+          }
+        }
+        if (!toolBlock) visible += input
+        break
+      }
+      if (!toolBlock) visible += input.slice(0, tag.index)
+      const name = tag[2].toLowerCase()
+      if (!tag[1]) toolBlock ??= name
+      else if (toolBlock === name) toolBlock = undefined
+      insideTag = true
+      input = input.slice(tag.index + tag[0].length)
+    }
+    return visible
+  }
+}
+
 export function createDesignProgressNormalizer(options: {
   includeCode?: boolean
+  filterToolMarkup?: boolean
   onReasoning?: (text: string) => void
 } = {}): (token: string) => string {
   let insideThinkBlock = false
   let insideHtmlArtifact = false
   let htmlProgressEmitted = false
   let pendingThinkTagFragment = ""
+  const filterToolMarkup = options.filterToolMarkup ? createCanvasToolMarkupFilter() : undefined
 
   return (token: string): string => {
     if (!token || insideHtmlArtifact) return ""
+    if (filterToolMarkup) {
+      token = filterToolMarkup(token)
+      if (!token) return ""
+    }
 
     let visible = ""
     let remaining = `${pendingThinkTagFragment}${token}`
@@ -293,7 +405,7 @@ export function createDesignProgressNormalizer(options: {
         const partialOpen = remaining.match(THINK_PARTIAL_OPEN_PATTERN)
         if (partialOpen?.index !== undefined) {
           visible += remaining.slice(0, partialOpen.index)
-          pendingThinkTagFragment = partialOpen[0]
+          pendingThinkTagFragment = filterToolMarkup ? partialOpen[0].slice(0, 128) : partialOpen[0]
           break
         }
         visible += remaining

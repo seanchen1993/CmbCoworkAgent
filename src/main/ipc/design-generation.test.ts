@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import sharp from "sharp"
 import { AIMessage, HumanMessage, SystemMessage, type BaseMessage } from "@langchain/core/messages"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DesignRunDependencies } from "../services/design/run-manager"
@@ -33,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   fromWebContents: vi.fn(),
   showOpenDialog: vi.fn(),
   commitImportedDesign: vi.fn(),
+  start: vi.fn(),
   workspaceSetting: null as string | null,
   deps: null as DesignRunDependencies | null,
   snapshot: null as DesignSessionSnapshot | null
@@ -74,6 +76,11 @@ vi.mock("../agent/runtime", async (original) => {
 })
 vi.mock("../services/design/model-config", () => ({
   resolveCanvasDefaultModel: () => null,
+  getCanvasDesignModelConfig: (ref: string) => ({
+    ...modelConfig,
+    ref,
+    inputModalities: ["text", "image"]
+  }),
   getDesignModelConfig: (modelId?: string) => ({ ...modelConfig,
     ref: modelId === "custom:vision-alias" ? "custom:vision-id" : modelId,
     inputModalities: modelId === "custom:vision-alias" ? ["text", "image"] : ["text"]
@@ -85,6 +92,18 @@ vi.mock("../agent/approval-decision-broker", () => ({
 vi.mock("../services/design/session-store", () => ({
   DesignSessionStore: class {
     canvasOutbox() { return [] }
+    canvasHead() {
+      return null
+    }
+    wasDeleted() {
+      return false
+    }
+    findRequest() {
+      return null
+    }
+    hasGeneration() {
+      return false
+    }
   }
 }))
 vi.mock("../services/design/run-manager", () => ({
@@ -98,7 +117,14 @@ vi.mock("../services/design/run-manager", () => ({
     syncArtifacts = vi.fn()
     assertNoPendingEdit = vi.fn()
     commitImportedDesign = mocks.commitImportedDesign
+    start = mocks.start
+    checkBriefConfirmation = () => mocks.snapshot
   }
+}))
+vi.mock("../chat-image-decoder", () => ({
+  decodeInlineChatImage: async (_name: string, input: ArrayBuffer) => ({
+    data: await sharp(Buffer.from(input)).webp().toBuffer()
+  })
 }))
 vi.mock("./design-url-import", () => ({ registerDesignUrlImportHandlers: vi.fn() }))
 vi.mock("./design-system-library", () => ({ registerDesignSystemLibraryHandlers: vi.fn() }))
@@ -177,6 +203,240 @@ describe("local design import workspace", () => {
     }
     return id
   }
+
+  it("clarifies an open-ended first HTML prompt even if the caller requests direct generation", async () => {
+    const event = openWindow()
+    const id = setSnapshot(null)
+    mocks.start.mockReturnValue(mocks.snapshot)
+    mocks.handlers.get("design:session-open")!(event, id)
+    await mocks.handlers.get("design:session-start")!(event, {
+      designSessionId: id,
+      requestId: "open-ended",
+      kind: "agent",
+      prompt: "制作销售报表"
+    })
+    expect(mocks.start).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "questions" }),
+      true,
+      expect.objectContaining({ brief: expect.objectContaining({ status: "pending" }) })
+    )
+  })
+
+  it("passes the Skill reference through a first-turn HTML bypass", async () => {
+    const event = openWindow()
+    const id = setSnapshot(null)
+    const skill = { name: "销售报表", path: path.join(mocks.root, "sales-report", "SKILL.md") }
+    const prompt = "制作销售简报"
+    mocks.snapshot!.state.outputMode = "html"
+    mocks.start.mockReturnValue(mocks.snapshot)
+    mocks.handlers.get("design:session-open")!(event, id)
+
+    await mocks.handlers.get("design:session-start")!(event, {
+      designSessionId: id,
+      requestId: "first-html-skill",
+      kind: "agent",
+      firstTurn: true,
+      prompt,
+      skill
+    })
+
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: "agent", prompt, skill }),
+      true,
+      expect.objectContaining({ brief: expect.objectContaining({ status: "confirmed" }) })
+    )
+  })
+
+  it.each(["html", "vector"] as const)(
+    "bypasses clarification for screenshot restoration in %s",
+    async (outputMode) => {
+      const event = openWindow()
+      const id = setSnapshot(null)
+      const image = await sharp({
+        create: { width: 4, height: 3, channels: 3, background: "#fff" }
+      })
+        .jpeg()
+        .toBuffer()
+      const state = mocks.snapshot!.state
+      state.outputMode = outputMode
+      state.attachedImage = {
+        base64: image.toString("base64"),
+        mimeType: "image/jpeg",
+        previewUrl: ""
+      }
+      mocks.start.mockReturnValue(mocks.snapshot)
+      mocks.handlers.get("design:session-open")!(event, id)
+      await mocks.handlers.get("design:session-start")!(event, {
+        designSessionId: id,
+        requestId: "screenshot",
+        kind: "questions",
+        firstTurn: true,
+        prompt: "参考这张图"
+      })
+      const [request, , transition] = mocks.start.mock.lastCall!
+      if (outputMode === "html") {
+        expect(request).toMatchObject({ kind: "image", mimeType: "image/jpeg" })
+      } else {
+        expect(request).toMatchObject({
+          kind: "canvas",
+          canvasReferences: { image: { mimeType: "image/webp" } }
+        })
+        expect(
+          await sharp(Buffer.from(request.canvasReferences.image.base64, "base64")).metadata()
+        ).toMatchObject({ format: "webp", width: 4, height: 3 })
+        expect(transition).toMatchObject({
+          workspacePath: fs.realpathSync(mocks.root),
+          canvasCommit: { baseRevision: null }
+        })
+      }
+    }
+  )
+
+  it.each([
+    ["html", "manual"],
+    ["vector", "manual"],
+    ["html", "automatic"],
+    ["vector", "automatic"]
+  ] as const)("hands a %s brief off via %s confirmation", async (outputMode, trigger) => {
+    const event = openWindow()
+    const id = setSnapshot(null)
+    const state = mocks.snapshot!.state
+    state.outputMode = outputMode
+    state.brief = {
+      id: "brief",
+      revision: 1,
+      status: "pending",
+      prompt: "创建报表",
+      userPrompt: "创建报表",
+      files: [
+        {
+          filename: "需求.md",
+          filePath: "/reference/需求.md",
+          mimeType: "text/markdown",
+          content: "支持导出 CSV",
+          size: 20,
+          truncated: false
+        }
+      ]
+    }
+    state.questions = [{ id: "scope", label: "范围", type: "text" }]
+    state.answers = { scope: "日报" }
+    mocks.start.mockReturnValue(mocks.snapshot)
+    mocks.handlers.get("design:session-open")!(event, id)
+    const command = {
+      sessionId: id,
+      requestId: "confirm",
+      expectedBriefId: "brief",
+      expectedBriefRevision: 1,
+      skip: true
+    }
+    if (trigger === "manual") {
+      const confirm = mocks.handlers.get("design:session-confirm-brief")!
+      await Promise.all([confirm(event, command), confirm(event, command)])
+    } else {
+      await mocks.deps?.continueBrief?.(command)
+    }
+    expect(mocks.start).toHaveBeenCalledOnce()
+    const [request, userInitiated, transition] = mocks.start.mock.lastCall!
+    expect(userInitiated).toBe(trigger === "manual")
+    expect(request.prompt).toContain("范围：日报")
+    expect(transition.confirmation).toEqual(command)
+    if (outputMode === "vector") {
+      expect(request).toMatchObject({
+        kind: "canvas",
+        canvasReferences: { documents: [{ filename: "需求.md", text: "支持导出 CSV" }] }
+      })
+      expect(transition.canvasCommit).toMatchObject({ baseRevision: null, revision: 0 })
+    } else {
+      expect(request.kind).toBe("agent")
+      expect(transition.canvasCommit).toBeUndefined()
+    }
+  })
+
+  it("snapshots an uploaded requirement once for the vector handoff", async () => {
+    const event = openWindow()
+    const id = setSnapshot(null)
+    const state = mocks.snapshot!.state
+    state.outputMode = "vector"
+    const attachment = {
+      filename: "需求.md",
+      filePath: "/reference/需求.md",
+      mimeType: "text/markdown",
+      content: "保留报表筛选",
+      size: 18,
+      truncated: false
+    }
+    state.attachedFiles = [attachment]
+    state.creationSelection = {
+      method: "prompt",
+      workspacePath: null,
+      template: { mode: "none", name: null, path: null, html: null },
+      requirement: {
+        mode: "upload",
+        namespaceId: null,
+        pathName: null,
+        requirement: null,
+        implementationDetails: [],
+        path: attachment.filePath,
+        attachment
+      },
+      designSystemId: null
+    }
+    mocks.start.mockReturnValue(mocks.snapshot)
+    mocks.handlers.get("design:session-open")!(event, id)
+    await mocks.handlers.get("design:session-start")!(event, {
+      designSessionId: id,
+      requestId: "uploaded-brief",
+      kind: "questions",
+      firstTurn: true,
+      prompt: "直接生成报表"
+    })
+    expect(mocks.start.mock.lastCall?.[0].canvasReferences.documents).toEqual([
+      { filename: "需求.md", text: "保留报表筛选" }
+    ])
+  })
+
+  it.each([null, ""])(
+    "uses the app workspace and preserves selected requirement context for vector bypass with %j",
+    async (workspace) => {
+      const event = openWindow()
+      const id = setSnapshot(workspace)
+      mocks.workspaceSetting = fs.mkdtempSync(path.join(os.tmpdir(), "design-brief-workspace-"))
+      temporary.push(mocks.workspaceSetting)
+      const state = mocks.snapshot!.state
+      state.outputMode = "vector"
+      state.creationSelection = {
+        method: "prompt",
+        outputMode: "vector",
+        workspacePath: workspace,
+        template: { mode: "none", name: null, path: null, html: null },
+        requirement: {
+          mode: "select",
+          namespaceId: "team",
+          pathName: "团队",
+          requirement: { code: "R1", title: "报表" },
+          implementationDetails: [{ code: "T1", title: "支持筛选" }],
+          path: null
+        },
+        designSystemId: null
+      }
+      mocks.start.mockReturnValue(mocks.snapshot)
+      mocks.handlers.get("design:session-open")!(event, id)
+      await mocks.handlers.get("design:session-start")!(event, {
+        designSessionId: id,
+        requestId: "direct",
+        kind: "questions",
+        firstTurn: true,
+        prompt: "直接生成报表"
+      })
+      const [request, , transition] = mocks.start.mock.lastCall!
+      expect(request.kind).toBe("canvas")
+      expect(request.canvasReferences.documents).toEqual([
+        { filename: "需求摘要.md", text: expect.stringContaining("支持筛选（T1）") }
+      ])
+      expect(transition.workspacePath).toBe(fs.realpathSync(mocks.workspaceSetting))
+    }
+  )
 
   it.each([null, ""])("can stage and commit to an open session with workspace %j after selection", async (workspacePath) => {
     const event = openWindow()

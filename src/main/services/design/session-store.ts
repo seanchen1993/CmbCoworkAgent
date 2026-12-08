@@ -475,6 +475,24 @@ export class DesignSessionStore {
     return row ? JSON.parse(String(row.request)) : null
   }
 
+  hasRunKind(id: string, kind: DesignRunRequest["kind"]): boolean {
+    return (
+      this.rows(
+        "SELECT 1 FROM design_runs WHERE session_id = ? AND json_extract(request, '$.kind') = ? LIMIT 1",
+        [id, kind]
+      ).length > 0
+    )
+  }
+
+  hasGeneration(id: string): boolean {
+    return (
+      this.rows(
+        "SELECT 1 FROM design_runs WHERE session_id = ? AND json_extract(request, '$.kind') IN ('agent', 'image', 'canvas', 'patch') LIMIT 1",
+        [id]
+      ).length > 0
+    )
+  }
+
   findRequest(requestId: string): { sessionId: string; runId: string } | null {
     const row = this.rows("SELECT id, session_id FROM design_runs WHERE request_id = ?", [
       requestId

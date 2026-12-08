@@ -12,6 +12,8 @@ import {
   X
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { DesignOutputSelector } from "./DesignControls"
+import type { DesignOutputMode } from "../../../../shared/managed-design-session"
 import { cn } from "@/lib/utils"
 import { DesignTemplateSelector } from "./DesignTemplateSelector"
 import { useDesignTemplateSelection } from "./use-design-template-selection"
@@ -25,6 +27,12 @@ import { getDetailCode } from "@/api/leanstar-requirements"
 import { NamespaceTreeSelector, type NamespaceTreeSelection } from "./RequirementCascadeSelector"
 
 type SelectionMode = "select" | "upload" | "none"
+const NO_TEMPLATE: DesignCreationSelection["template"] = {
+  mode: "none",
+  name: null,
+  html: null,
+  path: null
+}
 
 type UploadedFile = {
   name: string
@@ -48,11 +56,14 @@ const CREATION_METHODS: Array<{
   {
     id: "prompt",
     label: "从描述开始",
-    description: "输入目标和页面要求，进入问答生成流程。",
+    description: "选择 HTML 或矢量图，描述你想创建的页面。",
     icon: PencilLine
   },
   {
-    id: "canvas", label: "新建空白画布", description: "打开可编辑的矢量画布，也可在工作区发起 AI 起稿。", icon: PencilLine
+    id: "canvas",
+    label: "新建空白画布",
+    description: "打开空白矢量画布，开始绘制。",
+    icon: PencilLine
   },
   {
     id: "fig", label: "导入 .fig 到画布", description: "选择本地 Figma 文件和需要导入的页面或画板。", icon: FileCode2
@@ -120,12 +131,16 @@ export function DesignCreationPage({
     .flatMap((group) => group.items)
     .find((system) => system.id === selectedDesignSystemId)
   const templatePicker = useDesignTemplateSelection(
-    undefined,
+    NO_TEMPLATE,
     selectedDesignSystem,
     designSystemGroups.flatMap((group) => group.items),
     catalogRevision
   )
   const { templateMode, selectedTemplate, uploadedTemplate } = templatePicker
+  const [preferredOutputMode, setOutputMode] = useState<DesignOutputMode>("html")
+  const vectorConstraint =
+    templatePicker.selection.html || templatePicker.selection.package ? "页面模板仅支持 HTML" : null
+  const outputMode = vectorConstraint ? "html" : preferredOutputMode
   const [requirementMode, setRequirementMode] = useState<SelectionMode>("select")
   const [requirementSelection, setRequirementSelection] = useState<NamespaceTreeSelection | null>(
     null
@@ -179,6 +194,7 @@ export function DesignCreationPage({
     if (!canStart) return
     onEnterDesign({
       method: "prompt",
+      outputMode,
       workspacePath,
       template: templatePicker.selection,
       requirement: {
@@ -349,6 +365,14 @@ export function DesignCreationPage({
                   </button>
                 )
               })}
+            </div>
+            <div className="mt-3">
+              <DesignOutputSelector
+                mode={outputMode}
+                disabled={busy}
+                vectorConstraint={vectorConstraint}
+                onChange={setOutputMode}
+              />
             </div>
           </section>
 

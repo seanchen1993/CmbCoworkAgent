@@ -1,5 +1,30 @@
 import { normalizeQuestionDef } from "../../../shared/managed-design-session"
 
+export function parseDesignQuestionnaire(text: string): {
+  questions: unknown[]
+  validEmpty: boolean
+} {
+  let body = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "").trim()
+  const form = /^<question-form\b[^>]*>([\s\S]*)<\/question-form>$/i.exec(body)
+  if (form) body = form[1].trim()
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(body)
+  if (fenced) body = fenced[1].trim()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    throw new Error("未能解析澄清问卷，可以重试或跳过并生成。")
+  }
+  const questions = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && "questions" in parsed
+      ? parsed.questions
+      : null
+  if (!Array.isArray(questions) || questions.some((question) => !normalizeQuestionDef(question)))
+    throw new Error("澄清问卷格式无效，可以重试或跳过并生成。")
+  return { questions, validEmpty: !Array.isArray(parsed) && questions.length === 0 }
+}
+
 /** Read only closed top-level question objects; partial JSON never reaches the UI. */
 export function readCompleteDesignQuestions(text: string): unknown[] {
   let body = text.replace(/<think\b[^>]*>[\s\S]*?(?:<\/think>|$)/gi, "").trim()

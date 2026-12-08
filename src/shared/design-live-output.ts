@@ -4,6 +4,21 @@ import { mergeTranscriptReasoningUpdates, normalizeTranscriptReasoning, TRANSCRI
 import type { StreamMessageWireMode } from "./stream-message-wire-mode"
 
 export const DESIGN_LIVE_OUTPUT_LIMIT = 1600
+export const DESIGN_LIVE_TOOL_CALL_LIMIT = 32
+interface CanvasToolCounts {
+  operationCount?: number
+  sectionCount?: number
+}
+
+export interface CanvasToolCallProgress {
+  index?: number
+  position?: number
+  id?: string
+  name?: string
+  argumentChars?: number
+  argumentMode?: StreamMessageWireMode
+}
+
 export interface DesignLiveOutput {
   phase: "waiting" | "thinking" | "model" | "file" | "tool" | "validation" | "retry" | "approval"
   text: string
@@ -16,10 +31,12 @@ export interface DesignLiveOutput {
   responseReceivedAt?: number
   outputAt?: number
   toolName?: string
+  canvasToolProgress?: { stage: "generating"; argumentChars: number } | ({ stage: "running" } & CanvasToolCounts)
 }
 export interface DesignModelActivity {
   scope: string
   toolCallChunks?: unknown
+  canvasToolCallChunks?: readonly CanvasToolCallProgress[]
   reasoning?: string
   reasoningMode?: StreamMessageWireMode
   completed?: boolean
@@ -39,7 +56,7 @@ export function extractDesignPublicText(content: unknown): string {
 }
 
 /** Read only reasoning the provider exposed, using the same fields as ordinary chat. */
-export function extractDesignModelReasoning(message: unknown, includeInline = false): string {
+export function extractDesignModelReasoning(message: unknown, includeInline = false, filterToolMarkup = false): string {
   const explicit = extractVisibleReasoning(message)
   if (explicit) return explicit
   if (!message || typeof message !== "object") return ""
@@ -56,7 +73,9 @@ export function extractDesignModelReasoning(message: unknown, includeInline = fa
   }
   if (!includeInline) return ""
   let reasoning = ""
-  createDesignProgressNormalizer({ includeCode: true, onReasoning: (text) => { reasoning += text } })(extractDesignPublicText(content))
+  createDesignProgressNormalizer({
+    includeCode: true, filterToolMarkup, onReasoning: (text) => { reasoning += text }
+  })(extractDesignPublicText(content))
   return reasoning
 }
 
@@ -126,18 +145,25 @@ export class DesignLiveOutputTracker {
   private state: DesignLiveOutput
   private scope = ""
   private tools = new Map<string, { name: string; reader: FileArgumentReader }>()
+  private canvasChunks: Array<{
+    id?: string; index?: number; position: number; name?: string; argumentChars: number
+  }> = []
+  private runningCanvasTools = new Map<string, { name?: string } & CanvasToolCounts>()
   private reasoningByScope = new Map<string, { text: string; provider: boolean }>()
-  private publicText = this.createTextNormalizer()
+  private publicText: (token: string) => string
 
-  constructor(private readonly now: () => number = Date.now) {
+  constructor(private readonly now: () => number = Date.now, private readonly canvas = false) {
     this.state = { phase: "waiting", text: "", chars: 0, startedAt: now(), updatedAt: now() }
+    this.publicText = this.createTextNormalizer()
   }
   snapshot(): DesignLiveOutput { return { ...this.state } }
   get reasoning(): string {
     return normalizeTranscriptReasoning([...this.reasoningByScope.values()].map((part) => part.text).join("\n\n")) ?? ""
   }
   private createTextNormalizer(): (token: string) => string {
-    return createDesignProgressNormalizer({ includeCode: true, onReasoning: (text) => this.appendReasoning(text) })
+    return createDesignProgressNormalizer({
+      includeCode: true, filterToolMarkup: this.canvas, onReasoning: (text) => this.appendReasoning(text)
+    })
   }
   private appendReasoning(text: string, mode: StreamMessageWireMode = "delta", provider = false, scope = this.scope, completed = false): void {
     const previous = this.reasoningByScope.get(scope)
@@ -157,12 +183,68 @@ export class DesignLiveOutputTracker {
     this.state.reasoningChars = append ? (this.state.reasoningChars ?? 0) + text.length : text.length
     this.state.reasoningScope = scope
     if (text && !completed) {
-      this.phase("thinking")
+      if (!this.state.canvasToolProgress) this.phase("thinking")
       this.state.outputAt = this.now()
     }
   }
   phase(phase: DesignLiveOutput["phase"], toolName?: string): void {
-    this.state = { ...this.state, phase, toolName, updatedAt: this.now() }
+    this.state = { ...this.state, phase, toolName, canvasToolProgress: undefined, updatedAt: this.now() }
+  }
+  canvasToolStarted(id: string, name?: string, args?: Record<string, unknown>): void {
+    const operationCount = typeof args?.operationCount === "number" ? args.operationCount : undefined
+    const sectionCount = typeof args?.sectionCount === "number" ? args.sectionCount : undefined
+    this.runningCanvasTools.set(id, { name, operationCount, sectionCount })
+    this.updateRunningCanvasTool()
+  }
+  canvasToolFinished(id: string): void {
+    this.runningCanvasTools.delete(id)
+    this.updateRunningCanvasTool()
+  }
+  private updateRunningCanvasTool(): void {
+    const current = this.runningCanvasTools.values().next().value
+    if (!current) {
+      this.phase("waiting")
+      return
+    }
+    const { name, ...counts } = current
+    this.phase("tool", name)
+    this.state.canvasToolProgress = { stage: "running", ...counts }
+  }
+  private updateCanvasToolChunks(chunks: readonly CanvasToolCallProgress[]): void {
+    if (this.runningCanvasTools.size) return
+    for (const [position, chunk] of chunks.entries()) {
+      const fallback = chunk.position ?? position
+      let tool = chunk.id ? this.canvasChunks.find((call) => call.id === chunk.id) : undefined
+      if (!tool && chunk.index !== undefined) {
+        tool = this.canvasChunks.find((call) =>
+          call.index === chunk.index && (!chunk.id || !call.id || call.id === chunk.id))
+        if (!tool && !chunk.id && !chunk.name) {
+          const candidates = this.canvasChunks.filter((call) => call.index === undefined && call.position === fallback)
+          if (candidates.length === 1) tool = candidates[0]
+        }
+      }
+      if (!tool && chunk.index === undefined && !chunk.id) {
+        tool = this.canvasChunks.findLast((call) => call.position === fallback)
+      }
+      if (!tool) {
+        if (this.canvasChunks.length >= DESIGN_LIVE_TOOL_CALL_LIMIT) continue
+        tool = { position: fallback, argumentChars: 0 }
+        this.canvasChunks.push(tool)
+      }
+      tool.id ??= chunk.id
+      tool.index ??= chunk.index
+      tool.name ??= chunk.name
+      if (chunk.argumentChars !== undefined) {
+        tool.argumentChars = chunk.argumentMode === "snapshot"
+          ? chunk.argumentChars
+          : Math.min(Number.MAX_SAFE_INTEGER, tool.argumentChars + chunk.argumentChars)
+      }
+      if (tool.name) {
+        this.phase("tool", tool.name)
+        this.state.canvasToolProgress = { stage: "generating", argumentChars: tool.argumentChars }
+        this.state.outputAt = this.now()
+      }
+    }
   }
   private append(text: string): void {
     if (!text) return
@@ -174,7 +256,7 @@ export class DesignLiveOutputTracker {
     if (token) this.state.responseReceivedAt ??= this.now()
     const text = this.publicText(token)
     if (text) {
-      if (text.trim()) this.phase("model")
+      if (text.trim() && !this.state.canvasToolProgress) this.phase("model")
       if (includePublicText) this.append(text)
     }
   }
@@ -187,15 +269,18 @@ export class DesignLiveOutputTracker {
     if (activity.scope !== this.scope) {
       this.scope = activity.scope
       this.tools.clear()
+      this.canvasChunks.length = 0
       this.publicText = this.createTextNormalizer()
       this.state.reasoning = this.reasoningByScope.get(this.scope)?.text.slice(-DESIGN_LIVE_OUTPUT_LIMIT)
       this.state.reasoningChars = this.reasoningByScope.get(this.scope)?.text.length ?? 0
       this.state.reasoningScope = this.scope
-      this.phase("model")
+      if (!this.runningCanvasTools.size) this.phase("model")
     }
-    this.phase(this.state.phase === "thinking" ? "thinking" : "model")
+    if (this.state.canvasToolProgress) this.state.updatedAt = this.now()
+    else this.phase(this.state.phase === "thinking" ? "thinking" : "model")
     if (activity.reasoning !== undefined) this.appendReasoning(activity.reasoning, activity.reasoningMode, true)
-    if (!Array.isArray(activity.toolCallChunks)) return
+    if (activity.canvasToolCallChunks) this.updateCanvasToolChunks(activity.canvasToolCallChunks)
+    if (this.canvas || !Array.isArray(activity.toolCallChunks)) return
     activity.toolCallChunks.forEach((raw, index) => {
       if (!raw || typeof raw !== "object") return
       const item = raw as { index?: number; id?: string; name?: string; args?: unknown }
@@ -203,7 +288,7 @@ export class DesignLiveOutputTracker {
       const key = String(item.index ?? index)
       let tool = this.tools.get(key)
       if (!tool) {
-        if (this.tools.size >= 32) return
+        if (this.tools.size >= DESIGN_LIVE_TOOL_CALL_LIMIT) return
         tool = { name: "", reader: new FileArgumentReader() }
         this.tools.set(key, tool)
       }

@@ -6,6 +6,7 @@ export function QuestionsPanel({
   questions,
   answers,
   isLoading,
+  submitting,
   onAnswer,
   onContinue,
   onSkip,
@@ -13,6 +14,7 @@ export function QuestionsPanel({
   questions: QuestionDef[]
   answers: Record<string, AnswerValue>
   isLoading: boolean
+  submitting?: boolean
   onAnswer: (id: string, value: AnswerValue) => void
   onContinue: () => void
   onSkip: () => void
@@ -26,9 +28,8 @@ export function QuestionsPanel({
 
   const answeredCount = questions.filter(isAnswered).length
   const requiredQuestions = questions.filter((q) => q.required)
-  const allAnswered = requiredQuestions.length > 0
-    ? requiredQuestions.every(isAnswered)
-    : questions.length > 0
+  const allAnswered = requiredQuestions.length > 0 ? requiredQuestions.every(isAnswered) : true
+  const canContinue = !submitting && !isLoading && allAnswered
 
   function toggleChip(qId: string, opt: string, multi: boolean) {
     if (!multi) {
@@ -49,33 +50,12 @@ export function QuestionsPanel({
     return v === opt
   }
 
-  if (isLoading && questions.length === 0) {
-    return (
-      <div style={{ ...S.canvasEmpty, flexDirection: "column", gap: 12 }}>
-        <PulsingDot />
-        <span style={{ fontSize: 14, color: "var(--muted-foreground)" }}>正在生成问题...</span>
-      </div>
-    )
-  }
-
-  if (questions.length === 0) {
-    return (
-      <div style={{ ...S.canvasEmpty, flexDirection: "column", gap: 12 }}>
-        <span style={{ fontSize: 14, color: "var(--muted-foreground)" }}>没有生成可用的问题，可以跳过并直接生成。</span>
-        <button
-          onClick={onSkip}
-          style={{ ...S.continueBtn, background: "var(--foreground)", color: "var(--background)" }}
-        >
-          跳过并生成
-        </button>
-      </div>
-    )
-  }
-
   return (
     <div style={S.questionsContainer}>
-      <div style={S.questionsInner}>
-        <h2 style={S.questionsTitle}>告诉我更多关于这个设计</h2>
+      <fieldset disabled={submitting} style={{ ...S.questionsInner, border: 0, minWidth: 0 }}>
+        <h2 style={S.questionsTitle}>
+          {!isLoading && questions.length === 0 ? "确认设计需求" : "告诉我更多关于这个设计"}
+        </h2>
 
         {questions.map((q) => {
           const answered = isAnswered(q)
@@ -196,26 +176,41 @@ export function QuestionsPanel({
             <PulsingDot /> 正在补充问题，可以先填写已显示的问题
           </div>
         )}
-      </div>
+      </fieldset>
 
-      <div style={S.questionsFooter}>
+      <div style={{ ...S.questionsFooter, flexWrap: "wrap", gap: 12 }}>
         <span style={{ fontSize: 13, color: "var(--muted-foreground)" }}>
           {isLoading ? `已回答 ${answeredCount} 题，正在补充问题` : allAnswered
             ? "可以生成"
             : `已回答 ${answeredCount} / ${questions.length}`}
         </span>
-        <button
-          onClick={onContinue}
-          disabled={isLoading || !allAnswered}
-          style={{
-            ...S.continueBtn,
-            background: !isLoading && allAnswered ? "var(--foreground)" : "var(--border)",
-            color: !isLoading && allAnswered ? "var(--background)" : "var(--muted-foreground)",
-            cursor: !isLoading && allAnswered ? "pointer" : "default",
-          }}
-        >
-          继续 →
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginInlineStart: "auto" }}>
+          <button
+            type="button"
+            onClick={onSkip}
+            disabled={submitting}
+            style={{
+              ...S.cancelBtn,
+              color: submitting ? "var(--muted-foreground)" : "var(--foreground)",
+              cursor: submitting ? "default" : "pointer"
+            }}
+          >
+            跳过并生成
+          </button>
+          <button
+            type="button"
+            onClick={onContinue}
+            disabled={!canContinue}
+            style={{
+              ...S.continueBtn,
+              background: canContinue ? "var(--foreground)" : "var(--border)",
+              color: canContinue ? "var(--background)" : "var(--muted-foreground)",
+              cursor: canContinue ? "pointer" : "default"
+            }}
+          >
+            确认并生成
+          </button>
+        </div>
       </div>
     </div>
   )

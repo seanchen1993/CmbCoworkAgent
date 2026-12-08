@@ -8,6 +8,9 @@ import {
   type DesignSessionSnapshot,
   type DesignSessionSeed,
   type DesignRunRequest,
+  type DesignBriefAnswer,
+  type DesignBriefConfirmation,
+  type DesignOutputMode,
   type SessionMeta,
   type TabState
 } from "../../../../shared/managed-design-session"
@@ -324,6 +327,30 @@ export class DesignSessionClient {
       return undefined
     })
   }
+  setOutputMode(id: string, mode: DesignOutputMode) {
+    return this.enqueue(id, async () => {
+      if (!this.api.setOutputMode) throw new Error("当前应用不支持切换输出格式")
+      return this.apply(await this.api.setOutputMode(id, mode))
+    })
+  }
+  saveBriefAnswer(answer: DesignBriefAnswer) {
+    return this.enqueue(answer.sessionId, async () => {
+      if (!this.api.saveBriefAnswer)
+        return this.sendPatch(answer.sessionId, {
+          answers: {
+            ...this.get(answer.sessionId)?.state.answers,
+            [answer.questionId]: answer.value
+          }
+        })
+      return this.apply(await this.api.saveBriefAnswer(answer))
+    })
+  }
+  confirmBrief(command: DesignBriefConfirmation) {
+    return this.enqueue(command.sessionId, async () => {
+      if (!this.api.confirmBrief) throw new Error("当前应用不支持确认澄清")
+      return this.apply(await this.api.confirmBrief(command))
+    })
+  }
   async open(id: string, refresh = false): Promise<DesignSessionSnapshot> {
     const cached = !refresh && this.opened.has(id) ? this.get(id) : undefined
     if (cached) return cached
@@ -373,12 +400,14 @@ export async function createPromptDesignSession(input: {
   title: string
   prompt: string
   attachment?: FileAttachment
+  htmlOutputOnly?: boolean
 }): Promise<string> {
   const id = `ds_${crypto.randomUUID().slice(0, 8)}`
   const now = Date.now()
   const state = createDesignState()
   state.inputValue = input.prompt
   state.attachedFiles = input.attachment ? [input.attachment] : null
+  state.htmlOutputOnly = input.htmlOutputOnly
   await getDesignSessionClient().create({
     id,
     meta: {
