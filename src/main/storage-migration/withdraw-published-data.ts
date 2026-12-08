@@ -22,8 +22,12 @@ export async function withdrawPublishedStorage(
       throw new Error("撤回期间目标卷发生变化")
     }
   }
-  if (!stagedPayload && !(await exists(dirname(j.target)))) return j.target
-  await assertParent()
+  if (stagedPayload) {
+    await assertParent()
+  } else if (await directoryIdentity(dirname(j.target)).catch(() => undefined) !== j.parentId) {
+    // The original volume may be offline while a different disk occupies its drive letter.
+    return j.target
+  }
   const visible = await exists(j.target).catch(() => true)
   // A replacement file, junction or inaccessible directory belongs to its current owner.
   const published =
