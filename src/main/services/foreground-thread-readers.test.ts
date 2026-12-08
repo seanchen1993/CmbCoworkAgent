@@ -116,4 +116,3 @@ it("closes both retained readers immediately during workbench shutdown", async (
   expect(metadata.terminate).toHaveBeenCalledOnce()
   expect(messages.terminate).toHaveBeenCalledOnce()
 })
-
