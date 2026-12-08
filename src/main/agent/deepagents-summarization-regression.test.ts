@@ -376,14 +376,16 @@ describe("CmbCowork context compaction middleware", () => {
   })
 
   it("compacts available history after a real overflow below the local keep budget", async () => {
+    const budget = calculateContextCompactionBudget(896_000, 128_000)
     const summary = vi.fn(async () => new AIMessage(validSummary("keep the current image")))
     const reports: CompactionDiagnosticReport[] = []
     const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>()
       .mockRejectedValueOnce(new ContextOverflowError("real provider context overflow"))
       .mockResolvedValue(new AIMessage("image accepted"))
     const middleware = createTestMiddleware(summary, {
-      trigger: { type: "tokens", value: 672_000 }, maxInputTokens: 896_000,
-      keepTokens: 89_600,
+      trigger: { type: "tokens", value: budget.triggerTokens }, maxInputTokens: 896_000,
+      keepTokens: budget.keepTokens,
+      postCompactionInputBudgetTokens: budget.inputBudgetTokens,
       onDiagnostic: report => { reports.push(report) },
       chatImageMessageScope: { source: "desktop", messageId: "current" },
       getImageTokenEstimates: messages => messages.map(message =>
@@ -402,7 +404,75 @@ describe("CmbCowork context compaction middleware", () => {
       details: { reason: "provider_overflow_within_keep_budget", cutoffIndex: 2 }
     }))
     expect(reports[0].events.some(event => event.event === "force_whole_conversation")).toBe(false)
+    // Reuse both the middleware instance and its state, as a continuing tool loop does.
+    const nextMessages = [...messages, new AIMessage("image accepted"), new HumanMessage("continue")]
+    await middleware.wrapModelCall({
+      messages: nextMessages, state: (result as Command).update as Record<string, unknown>, tools: []
+    }, handler)
+    expect(summary).toHaveBeenCalledTimes(1)
+    expect(handler).toHaveBeenCalledTimes(3)
+    expect(handler.mock.calls[2][0].messages).toContain(current)
   })
+
+  it.each(["overflow", "image", "auth"] as const)(
+    "stops the bounded image recovery when its real retry fails with %s",
+    async kind => {
+      const budget = calculateContextCompactionBudget(896_000, 128_000)
+      const summary = vi.fn(async () => new AIMessage(validSummary("preserve image")))
+      const failure = kind === "overflow"
+        ? new ContextOverflowError("still too many tokens")
+        : Object.assign(new Error(kind === "image" ? "Input image exceeds pixel limit" : "Unauthorized"),
+          { status: kind === "image" ? 400 : 401 })
+      const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>()
+        .mockRejectedValueOnce(new ContextOverflowError("initial provider overflow"))
+        .mockRejectedValue(failure)
+      const middleware = createTestMiddleware(summary, {
+        trigger: { type: "tokens", value: budget.triggerTokens }, maxInputTokens: 896_000,
+        keepTokens: budget.keepTokens, postCompactionInputBudgetTokens: budget.inputBudgetTokens,
+        chatImageMessageScope: { source: "desktop", messageId: "current" },
+        getImageTokenEstimates: messages => messages.map(message => message.id === "current" ? 4096 : 0)
+      })
+      const current = new HumanMessage({ id: "current", content: "image marker" })
+      const messages = [new HumanMessage("old goal"), new AIMessage("old answer"), current]
+      const invoke = middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+      if (kind === "overflow") await expect(invoke).rejects.toThrow("当前图片轮次超出模型上下文")
+      else await expect(invoke).rejects.toBe(failure)
+      expect(summary).toHaveBeenCalledTimes(1)
+      expect(handler).toHaveBeenCalledTimes(2)
+      expect(handler.mock.calls[1][0].messages).toContain(current)
+      handler.mockResolvedValueOnce(new AIMessage("accepted after retrying"))
+      await middleware.wrapModelCall({ messages, state: {}, tools: [] }, handler)
+      expect(summary).toHaveBeenCalledTimes(1)
+      expect(handler).toHaveBeenCalledTimes(3)
+    }
+  )
+
+  it.each([false, true])(
+    "calibrates text estimates only for rejected text-only requests (history image=%s)",
+    async historyImage => {
+      const budget = calculateContextCompactionBudget(896_000, 128_000)
+      const reports: CompactionDiagnosticReport[] = []
+      const summary = vi.fn(async () => new AIMessage(validSummary("compact history")))
+      const handler = vi.fn<(request: SummaryRequest) => Promise<AIMessage>>()
+        .mockRejectedValueOnce(new ContextOverflowError("initial provider overflow"))
+        .mockResolvedValue(new AIMessage("accepted"))
+      const middleware = createTestMiddleware(summary, {
+        trigger: { type: "tokens", value: budget.triggerTokens }, maxInputTokens: 896_000,
+        keepTokens: budget.keepTokens, postCompactionInputBudgetTokens: budget.inputBudgetTokens,
+        chatImageMessageScope: { source: "desktop" },
+        getImageTokenEstimates: messages => messages.map(message =>
+          historyImage && message.id === "old" ? 4096 : 0),
+        onDiagnostic: report => { reports.push(report) }
+      })
+      await middleware.wrapModelCall({
+        messages: [new HumanMessage({ id: "old", content: "old goal ".repeat(2000) }),
+          new AIMessage("old answer"), new HumanMessage("continue")], state: {}, tools: []
+      }, handler)
+      expect(handler).toHaveBeenCalledTimes(2)
+      if (historyImage) expect(reports[0].context.tokenEstimationMultiplier).toBe(1)
+      else expect(reports[0].context.tokenEstimationMultiplier).toBeGreaterThan(1)
+    }
+  )
 
   it.each([false, true])(
     "fails without looping when the image has no evictable raw history (prior summary=%s)",

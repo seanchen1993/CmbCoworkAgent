@@ -1355,6 +1355,25 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
     return options.getImageTokenEstimates?.(messages) ?? messages.map(() => 0)
   }
 
+  function calibrateTextEstimateAfterOverflow(
+    messages: BaseMessage[],
+    estimatedTokens: number,
+    contextWindow: number | undefined
+  ): void {
+    // A rejected image request cannot reveal the text/token ratio: its pixel
+    // cost is provider-specific. Scaling the entire prompt from that rejection
+    // can block the bounded recovery attempt and poison subsequent turns.
+    if (
+      !contextWindow ||
+      estimatedTokens <= 0 ||
+      imageTokenEstimates(messages).some((tokens) => tokens > 0)
+    ) return
+    const observedRatio = contextWindow / estimatedTokens
+    if (observedRatio > tokenEstimationMultiplier) {
+      tokenEstimationMultiplier = observedRatio * 1.1
+    }
+  }
+
   function countTotalTokens(
     messages: BaseMessage[],
     systemMessage?: SystemMessage | unknown,
@@ -2375,12 +2394,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
       } catch (error) {
         if (!isCmbContextOverflow(error)) throw error
         needsWholeConversationRetry = true
-        if (maxInputTokens && modifiedTokens > 0) {
-          const observedRatio = maxInputTokens / modifiedTokens
-          if (observedRatio > tokenEstimationMultiplier) {
-            tokenEstimationMultiplier = observedRatio * 1.1
-          }
-        }
+        calibrateTextEstimateAfterOverflow(modifiedMessages, modifiedTokens, maxInputTokens)
       }
     } else {
       console.warn(
@@ -2582,12 +2596,7 @@ export function createCmbSummarizationMiddleware(options: CmbSummarizationMiddle
         } catch (error) {
           if (!isCmbContextOverflow(error)) throw error
           rejectedRequest = { error }
-          if (maxInputTokens && totalTokens > 0) {
-            const observedRatio = maxInputTokens / totalTokens
-            if (observedRatio > tokenEstimationMultiplier) {
-              tokenEstimationMultiplier = observedRatio * 1.1
-            }
-          }
+          calibrateTextEstimateAfterOverflow(truncatedMessages, totalTokens, maxInputTokens)
         }
       }
 
