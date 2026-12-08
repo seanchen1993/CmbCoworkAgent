@@ -5,6 +5,7 @@ import {
   isWorkflowPlumbingTranscriptContent
 } from "../../shared/checkpoint-transcript"
 import {
+  DEFAULT_MAX_COMPLETION_RETRIES,
   clearTurnCompletionGateState,
   collectUnfinishedTodos,
   createTurnCompletionGateMiddleware,
@@ -103,7 +104,7 @@ describe("opt-in transport delivery check", () => {
     const options = {
       checkFinalDelivery: () => "Send the actual result through the provided tool."
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < DEFAULT_MAX_COMPLETION_RETRIES; attempt++) {
       const result = await runGate(state, options)
       expect(jumpedToModel(result)).toBe(true)
       const reminder = injectedHumanText(result)
@@ -113,7 +114,7 @@ describe("opt-in transport delivery check", () => {
     }
     expect(await runGate(state, options)).toBeUndefined()
     expect(readTurnCompletionGateReport(THREAD, RUN)).toMatchObject({
-      retriesUsed: 2,
+      retriesUsed: DEFAULT_MAX_COMPLETION_RETRIES,
       unresolved: { defect: "missing_delivery" }
     })
   })
@@ -443,9 +444,9 @@ describe("gate: bounded retries", () => {
   })
 
   it("clears the defect as soon as the model recovers", async () => {
-    await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
-    await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
-    await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
+    for (let attempt = 0; attempt <= DEFAULT_MAX_COMPLETION_RETRIES; attempt++) {
+      await runGate({ messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) })
+    }
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved).not.toBeNull()
 
     const recovered = await runGate({
@@ -497,7 +498,7 @@ describe("gate: bounded retries", () => {
       { messages: toolResultThen(aiMessage("", { finish_reason: "stop" })) },
       { onRecovery: (input) => seen.push(`${input.kind}:${input.attempt}/${input.maxAttempts}`) }
     )
-    expect(seen).toEqual(["defect:1/2"])
+    expect(seen).toEqual(["defect:1/5"])
   })
 })
 
