@@ -754,13 +754,15 @@ async function removeCancelledManifest(j: Journal): Promise<void> {
 async function finishCancellation(j: Journal): Promise<void> {
   await assertSource(j)
   await finishStorageGitBarrier(j.source)
-  if (await exists(stagePath(j))) {
-    await assertStage(j)
-    const retained = await withdrawPublishedStorage(j, payloadPath(j))
-    if (retained) {
-      j.retainedCancelledTarget = retained
-      await save(j)
-    }
+  const hasStage = await exists(stagePath(j))
+  if (hasStage) await assertStage(j)
+  // A published tree can outlive its empty staging directory.
+  const retained = await withdrawPublishedStorage(j, hasStage ? payloadPath(j) : undefined)
+  if (retained) {
+    j.retainedCancelledTarget = retained
+    await save(j)
+  }
+  if (hasStage) {
     await discardUnpublishedPayload(j)
     await cleanStagingFiles(j, true)
   }

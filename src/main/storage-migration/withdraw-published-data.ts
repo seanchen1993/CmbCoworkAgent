@@ -13,7 +13,7 @@ interface PublishedStorage {
 /** A writer can still hold a published file open. Preserve the whole tree across withdrawal. */
 export async function withdrawPublishedStorage(
   j: PublishedStorage,
-  stagedPayload: string
+  stagedPayload?: string
 ): Promise<string | undefined> {
   if (!j.payloadId) return
   const detached = j.target + ".withdrawn-" + j.id
@@ -22,6 +22,7 @@ export async function withdrawPublishedStorage(
       throw new Error("撤回期间目标卷发生变化")
     }
   }
+  if (!stagedPayload && !(await exists(dirname(j.target)))) return j.target
   await assertParent()
   const visible = await exists(j.target).catch(() => true)
   // A replacement file, junction or inaccessible directory belongs to its current owner.
@@ -40,7 +41,7 @@ export async function withdrawPublishedStorage(
       throw error
     }
   } else if (
-    j.publishedHash &&
+    stagedPayload && j.publishedHash &&
     (await exists(stagedPayload)) &&
     (await directoryIdentity(stagedPayload)) === j.payloadId
   ) {

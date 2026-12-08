@@ -819,6 +819,20 @@ describe("offline storage migration", () => {
     expect(state.active).toBe(state.source)
   }, 60_000)
 
+  it("reports the published copy even if its empty staging directory was removed", async () => {
+    await prepareStorageMigration(parent)
+    await expect(runPendingStorageMigration(undefined, (message) => {
+      if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+    })).rejects.toThrow("pause after publication")
+    const journal = JSON.parse(await readFile(join(state.control, "migration.json"), "utf8"))
+    await rm(join(parent, ".cmb-migration-" + journal.id), { recursive: true })
+    const status = await cancelStorageMigration()
+    const [retained] = await readdir(parent)
+    expect(status.phase).toBe("cancelled")
+    expect(status.warning).toContain(join(parent, retained))
+    expect(await readFile(join(parent, retained, "private-note.txt"), "utf8")).toBe("user content")
+  }, 60_000)
+
   it("retains a published copy when the source manifest is unavailable at withdrawal", async () => {
     await prepareStorageMigration(parent)
     await expect(
