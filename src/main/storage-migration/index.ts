@@ -78,6 +78,7 @@ interface Journal {
   payloadId?: string
   publishedHash?: string
   retainedCancelledTarget?: string
+  retainedTargetVerified?: boolean
   replayHash?: string
   gitCaptureWarning?: string
   preservedHooksWarning?: string
@@ -162,7 +163,10 @@ export function getStorageMigrationStatus(): StorageMigrationStatus {
     warning: [
       j.gitCaptureWarning,
       j.preservedHooksWarning,
-      j.retainedCancelledTarget && "迁移已撤回。请确认已连接本次迁移使用的原目标盘，再核对保留位置：" + j.retainedCancelledTarget
+      j.retainedCancelledTarget && (j.retainedTargetVerified
+        ? "迁移已撤回，已保留当时发布的目标副本："
+        : "迁移已撤回。无法核实副本当前位置。以下是原目标路径，请核对原目标盘或自行归档的位置：") +
+        j.retainedCancelledTarget
     ].filter(Boolean).join("\n") || undefined,
     remainingFiles: j.remainingFiles
   }
@@ -759,7 +763,8 @@ async function finishCancellation(j: Journal): Promise<void> {
   // A published tree can outlive its empty staging directory.
   const retained = await withdrawPublishedStorage(j, hasStage ? payloadPath(j) : undefined)
   if (retained) {
-    j.retainedCancelledTarget = retained
+    j.retainedCancelledTarget = retained.path
+    j.retainedTargetVerified = retained.verified
     await save(j)
   }
   if (hasStage) {

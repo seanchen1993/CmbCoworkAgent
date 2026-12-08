@@ -14,7 +14,7 @@ interface PublishedStorage {
 export async function withdrawPublishedStorage(
   j: PublishedStorage,
   stagedPayload?: string
-): Promise<string | undefined> {
+): Promise<{ path: string; verified: boolean } | undefined> {
   if (!j.payloadId) return
   const detached = j.target + ".withdrawn-" + j.id
   const assertParent = async () => {
@@ -26,22 +26,22 @@ export async function withdrawPublishedStorage(
     await assertParent()
   } else if (await directoryIdentity(dirname(j.target)).catch(() => undefined) !== j.parentId) {
     // The original volume may be offline while a different disk occupies its drive letter.
-    return j.target
+    return { path: j.target, verified: false }
   }
   const visible = await exists(j.target).catch(() => true)
   // A replacement file, junction or inaccessible directory belongs to its current owner.
   const published =
     visible && (await directoryIdentity(j.target).catch(() => undefined)) === j.payloadId
-  const replacement = visible && !published ? j.target : undefined
+  const replacement = visible && !published ? { path: j.target, verified: false } : undefined
   if (published) {
-    if (await exists(detached)) return j.target
+    if (await exists(detached)) return { path: j.target, verified: true }
     try {
       await rename(j.target, detached)
     } catch (error) {
       // A user may still have a document open in the visible tree. In that case
       // withdrawing the route does not require ownership of the locked copy.
       await assertParent()
-      if ((await directoryIdentity(j.target)) === j.payloadId) return j.target
+      if ((await directoryIdentity(j.target)) === j.payloadId) return { path: j.target, verified: true }
       throw error
     }
   } else if (
@@ -55,6 +55,8 @@ export async function withdrawPublishedStorage(
     await rename(stagedPayload, detached)
   }
   if (!(await exists(detached))) return replacement
-  if ((await directoryIdentity(detached).catch(() => undefined)) === j.payloadId) return detached
+  if ((await directoryIdentity(detached).catch(() => undefined)) === j.payloadId) {
+    return { path: detached, verified: true }
+  }
   return replacement
 }
