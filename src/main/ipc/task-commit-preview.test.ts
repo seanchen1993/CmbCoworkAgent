@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events"
 import { execFileSync } from "node:child_process"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
@@ -266,6 +266,38 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
       options: { worktreePath: repo, panelRevision: preview.panelRevision, manualCommitSelection: true }
     })).toMatchObject({ success: true })
     expect(readFileSync(path.join(repo, ".git", "hook-order"), "utf8").trim().split(/\r?\n/)).toEqual(order)
+  })
+
+  it.runIf(process.platform === "win32")("commits a manual selection with a long Git index directory", async () => {
+    const parent = mkdtempSync(path.join(container, "metadata-"))
+    const seed = path.join(parent, "seed")
+    mkdirSync(seed)
+    git(seed, "init", "-q")
+    git(seed, "config", "core.longpaths", "true")
+    git(seed, "config", "user.name", "test")
+    git(seed, "config", "user.email", "test@invalid.example")
+    // Keep Git 2.21's checkout argument below MAX_PATH while the scratch path exceeds it.
+    const repo = path.join(parent, "r".repeat(Math.max(1, 238 - parent.length)))
+    renameSync(seed, repo)
+    const gitDir = path.join(repo, ".git")
+    const hooks = path.join(repo, "custom hooks")
+    mkdirSync(hooks)
+    git(repo, "config", "core.hooksPath", hooks)
+    writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\necho ran > hook-result\n", { mode: 0o755 })
+    writeFileSync(path.join(repo, "selected.txt"), "selected")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    await invoke("listGitPanelRepositories")
+    const preview = await invoke("getManualCommitFiles", { options: { worktreePath: repo } })
+    const result = await invoke("commitWorktree", {
+      message: "C-1 #comment fix:long index #CMBDevClaw", filePaths: ["selected.txt"],
+      options: { worktreePath: repo, manualCommitSelection: true, panelRevision: preview.panelRevision }
+    })
+    expect(result.success, result.error).toBe(true)
+    expect(git(repo, "show", "HEAD:selected.txt")).toBe("selected")
+    expect(readFileSync(path.join(repo, "hook-result"), "utf8").trim()).toBe("ran")
+    expect(readdirSync(gitDir).filter(name =>
+      name.startsWith("manual-commit-") || name.startsWith("index.panel-") || name === "index.lock"
+    )).toEqual([])
   })
 
   it.each(["host Git", "legacy POSIX argv"])("publishes a long explicit selection as one manual commit with %s", async transport => {

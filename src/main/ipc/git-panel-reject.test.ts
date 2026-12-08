@@ -207,6 +207,91 @@ describe("git panel reject handlers", () => {
     expect(gitIn(repo, ["ls-files", "--stage"])).toBe(before)
   }, 30_000)
 
+  it.each([false, true])(
+    "preserves a recreated rename source across status batches (ignored: %s)",
+    async (ignored) => {
+      const repo = createRepo("gitpanel-reject-batch-rename-")
+      const otherFiles = Array.from({ length: 99 }, (_, index) => `a-${index}.txt`)
+      for (const file of otherFiles) writeFileSync(join(repo, file), "original\n")
+      commitFile(repo, "old.txt", "base\n")
+      if (ignored) commitFile(repo, ".gitignore", "old.txt\n")
+      gitIn(repo, ["mv", "old.txt", "z-new.txt"])
+      for (const file of otherFiles) writeFileSync(join(repo, file), "modified\n")
+      writeFileSync(join(repo, "old.txt"), "independent\n")
+      const before = gitIn(repo, ["ls-files", "--stage"])
+
+      const result = await rejectChanges({
+        workspacePath: repo,
+        filePaths: [...otherFiles, "old.txt", "z-new.txt"],
+        repositoryRelativePaths: true
+      })
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain("已有新文件")
+      expect(readFileSync(join(repo, "old.txt"), "utf8")).toBe("independent\n")
+      expect(readFileSync(join(repo, "z-new.txt"), "utf8")).toBe("base\n")
+      expect(readFileSync(join(repo, otherFiles[0]), "utf8")).toBe("modified\n")
+      expect(gitIn(repo, ["ls-files", "--stage"])).toBe(before)
+    }, 30_000
+  )
+
+  it("protects the recreated source when identical renames pair differently inside a batch", async () => {
+    const repo = createRepo("gitpanel-reject-ambiguous-rename-")
+    writeFileSync(join(repo, "a-old"), "same\n")
+    commitFile(repo, "b-old", "same\n")
+    gitIn(repo, ["mv", "a-old", "x-new"])
+    gitIn(repo, ["mv", "b-old", "y-new"])
+    writeFileSync(join(repo, "b-old"), "independent\n")
+    const filler = Array.from({ length: 97 }, (_, index) => `filler-${index}`)
+    for (const file of filler) writeFileSync(join(repo, file), "keep\n")
+    const firstBatch = [...filler, "b-old", "y-new", "a-old"]
+    expect(gitIn(repo, ["status", "--porcelain", "-z", "--", ...firstBatch])).toContain(
+      "R  y-new\0a-old\0"
+    )
+    expect(gitIn(repo, ["status", "--porcelain", "-z"])).toContain("R  y-new\0b-old\0")
+    const index = gitIn(repo, ["ls-files", "--stage"])
+    const result = await rejectChanges({
+      workspacePath: repo,
+      filePaths: [...firstBatch, "x-new"],
+      repositoryRelativePaths: true
+    })
+
+    expect(result.success).toBe(false)
+    expect(result.error).toContain("已有新文件")
+    expect(readFileSync(join(repo, "b-old"), "utf8")).toBe("independent\n")
+    expect(existsSync(join(repo, "a-old"))).toBe(false)
+    expect(readFileSync(join(repo, "x-new"), "utf8")).toBe("same\n")
+    expect(readFileSync(join(repo, "y-new"), "utf8")).toBe("same\n")
+    expect(readFileSync(join(repo, filler[0]), "utf8")).toBe("keep\n")
+    expect(gitIn(repo, ["ls-files", "--stage"])).toBe(index)
+  }, 30_000)
+
+  it("restores a rename across batches without expanding a second, one-sided selection", async () => {
+    const repo = createRepo("gitpanel-reject-batch-selection-")
+    writeFileSync(join(repo, "other-source.txt"), "second rename\n")
+    commitFile(repo, "source.txt", "first rename\n")
+    gitIn(repo, ["mv", "source.txt", "destination.txt"])
+    gitIn(repo, ["mv", "other-source.txt", "other-destination.txt"])
+    writeFileSync(join(repo, "other-source.txt"), "unselected replacement\n")
+    const otherFiles = Array.from({ length: 98 }, (_, index) => `untracked-${index}`)
+    for (const file of otherFiles) writeFileSync(join(repo, file), "discard\n")
+
+    const result = await rejectChanges({
+      workspacePath: repo,
+      filePaths: [...otherFiles, "other-destination.txt", "source.txt", "destination.txt"],
+      repositoryRelativePaths: true
+    })
+
+    expect(result.success, result.error).toBe(true)
+    expect(readFileSync(join(repo, "source.txt"), "utf8")).toBe("first rename\n")
+    expect(existsSync(join(repo, "destination.txt"))).toBe(false)
+    expect(existsSync(join(repo, "other-destination.txt"))).toBe(false)
+    expect(readFileSync(join(repo, "other-source.txt"), "utf8")).toBe("unselected replacement\n")
+    expect(gitIn(repo, ["status", "--porcelain", "-z"])).toBe(
+      "D  other-source.txt\0?? other-source.txt\0"
+    )
+  }, 30_000)
+
   it("preserves an ignored directory occupying the source of a staged rename", async () => {
     const repo = createRepo("gitpanel-reject-directory-")
     writeFileSync(join(repo, ".gitignore"), "keep.local\n")

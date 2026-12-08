@@ -825,11 +825,15 @@ async function runStatusPorcelainForPathspecs(
     "--untracked-files=all",
     "-z"
   ]
+  const batches = chunkGitPathspecs([...baseArgs, "--no-renames"], paths)
+  // Git can pair identical blobs differently for each pathspec subset. Use
+  // per-path index states in batches and let one repository scan identify pairs.
+  const renameFlags = batches.length > 1 ? ["--no-renames"] : []
 
   try {
-    for (const chunk of chunkGitPathspecs(baseArgs, paths)) {
+    for (const chunk of batches) {
       outputs.push(
-        await runGit(worktreePath, [...baseArgs, "--", ...chunk], {
+        await runGit(worktreePath, [...baseArgs, ...renameFlags, "--", ...chunk], {
           silent: true,
           timeoutMs: 15_000
         })
@@ -845,9 +849,9 @@ async function runStatusPorcelainForPathspecs(
       "--untracked-files=all"
     ]
     outputs.length = 0
-    for (const chunk of chunkGitPathspecs(fallbackArgs, paths)) {
+    for (const chunk of batches) {
       outputs.push(
-        await runGit(worktreePath, [...fallbackArgs, "--", ...chunk], {
+        await runGit(worktreePath, [...fallbackArgs, ...renameFlags, "--", ...chunk], {
           silent: true,
           timeoutMs: 15_000
         })
@@ -855,7 +859,33 @@ async function runStatusPorcelainForPathspecs(
     }
   }
 
-  return uniqueChangedEntries(outputs.flatMap(parsePorcelainPathEntries))
+  const entries = uniqueChangedEntries(outputs.flatMap(parsePorcelainPathEntries))
+  if (outputs.length < 2) return entries
+
+  // A pathspec boundary can split one staged rename into a deletion and an
+  // addition. Recover selected pairs before planning writes to either name.
+  const deletions = new Map<string, GitPanelChangedFile>()
+  const additions = new Map<string, GitPanelChangedFile>()
+  for (const entry of entries) {
+    if (entry.xy[0] === "D") deletions.set(entry.path, entry)
+    if (entry.xy[0] === "A") additions.set(entry.path, entry)
+  }
+  if (!deletions.size || !additions.size) return entries
+  const trackedStatus = await runGit(
+    worktreePath, ["status", "--porcelain", "--untracked-files=no", "-z", "--", "."],
+    { silent: true, timeoutMs: 15_000 }
+  )
+  const selected = new Set(entries)
+  for (const rename of parsePorcelainPathEntries(trackedStatus)) {
+    if (rename.xy[0] !== "R" || !rename.previousPath) continue
+    const source = deletions.get(rename.previousPath)
+    const destination = additions.get(rename.path)
+    if (!source || !destination) continue
+    selected.delete(source)
+    selected.delete(destination)
+    selected.add(rename)
+  }
+  return [...selected]
 }
 
 function changedEntryMatchesPathspec(entry: GitPanelChangedFile, pathspec: string): boolean {
