@@ -162,7 +162,7 @@ export function getStorageMigrationStatus(): StorageMigrationStatus {
     warning: [
       j.gitCaptureWarning,
       j.preservedHooksWarning,
-      j.retainedCancelledTarget && "迁移已撤回，目标副本保留在以下位置，核对后可手动处理：" + j.retainedCancelledTarget
+      j.retainedCancelledTarget && "迁移已撤回。请确认已连接本次迁移使用的原目标盘，再核对保留位置：" + j.retainedCancelledTarget
     ].filter(Boolean).join("\n") || undefined,
     remainingFiles: j.remainingFiles
   }
