@@ -1276,7 +1276,7 @@ export function readCheckpointInterruptedTurnUserIds(
     : databasePath
   if (!sourcePath || !existsSync(sourcePath)) return []
   throwIfCancelled(cancellation)
-  const database = new DatabaseSync(sourcePath, { readOnly: true, timeout: 0 })
+  const database = openSqliteFile(sourcePath, { readOnly: true, timeout: 0 })
   try {
     // Older databases have no persisted marker index. Runtime hydration can
     // continue to use its ordinary legacy read; this optional read never migrates it.
@@ -1330,7 +1330,7 @@ export function readCheckpointInterruptedTurnUserIds(
       return interruptions.map(({ userId }) => userId)
     }
     throwIfCancelled(cancellation)
-    const messages = new DatabaseSync(messageDatabasePath, { readOnly: true, timeout: 0 })
+    const messages = openSqliteFile(messageDatabasePath, { readOnly: true, timeout: 0 })
     try {
       // The fork boundary belongs to the original turn. Find which committed
       // guide actually precedes the marked reply, even if a newer guide is unanswered.
