@@ -86,6 +86,16 @@ describe("friendly knowledge synchronization errors", () => {
     ).toContain("仓库认证失败")
   })
 
+  it.runIf(process.platform === "win32")(
+    "explains how to recover from Git's directory length limit",
+    () => {
+      const error = Object.assign(new Error("Command failed"), { stderr: "fatal: '$GIT_DIR' too big" })
+      const message = formatKnowledgeSyncError(error)
+      expect(message).toContain("本地文件路径过长")
+      expect(message).toContain("同一磁盘上层级较浅的目录")
+    }
+  )
+
   it("uses the first error for nested aggregate failures", () => {
     expect(
       formatKnowledgeSyncError(
