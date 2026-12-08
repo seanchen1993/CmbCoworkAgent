@@ -4,6 +4,21 @@ import type { BotConversationTransitionRequest } from "../shared/bots/conversati
 
 /** Narrow named operations only; no generic IPC invocation is exposed to renderer code. */
 export const localBotsApi: BotClient = {
+  templates: {
+    choices: (id) => ipcRenderer.invoke("bots:templates:choices", LOCAL_BOT_HOST_ID, id),
+    catalog: (id) => ipcRenderer.invoke("bots:templates:catalog", LOCAL_BOT_HOST_ID, id),
+    chooseAssets: () => ipcRenderer.invoke("bots:templates:chooseAssets", LOCAL_BOT_HOST_ID),
+    reviewExport: (input) => ipcRenderer.invoke("bots:templates:reviewExport", LOCAL_BOT_HOST_ID, input),
+    exportZip: (input) => ipcRenderer.invoke("bots:templates:exportZip", LOCAL_BOT_HOST_ID, input),
+    chooseZip: () => ipcRenderer.invoke("bots:templates:chooseZip", LOCAL_BOT_HOST_ID),
+    pending: () => ipcRenderer.invoke("bots:templates:pending", LOCAL_BOT_HOST_ID),
+    discard: (id) => ipcRenderer.invoke("bots:templates:discard", LOCAL_BOT_HOST_ID, id),
+    install: (id, connections, changes) => ipcRenderer.invoke("bots:templates:install", LOCAL_BOT_HOST_ID, id, connections, changes),
+    list: () => ipcRenderer.invoke("bots:templates:list", LOCAL_BOT_HOST_ID),
+    download: (item) => ipcRenderer.invoke("bots:templates:download", LOCAL_BOT_HOST_ID, item),
+    publish: (input, update) => ipcRenderer.invoke("bots:templates:publish", LOCAL_BOT_HOST_ID, input, update),
+    remove: (item) => ipcRenderer.invoke("bots:templates:remove", LOCAL_BOT_HOST_ID, item),
+  },
   projectConfig: {
     get: (id) => ipcRenderer.invoke("bots:projectConfig:get", LOCAL_BOT_HOST_ID, id),
     list: () => ipcRenderer.invoke("bots:projectConfig:list", LOCAL_BOT_HOST_ID),

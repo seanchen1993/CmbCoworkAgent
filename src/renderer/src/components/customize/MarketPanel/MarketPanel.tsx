@@ -1,3 +1,4 @@
+import { BotTemplateLibrary } from "../../bots/BotTemplates"
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { revalidateSkillCatalog, subscribeSkillCatalogInvalidation } from "@/lib/app-catalog-cache"
@@ -6,6 +7,7 @@ import { canManageMarketItem } from "@/lib/market-plugin-identity"
 import {
   Search,
   ShoppingBag,
+  Bot,
   Sparkles,
   Plug,
   Puzzle,
@@ -795,6 +797,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       pluginVersion: state.pluginVersion
     }))
   )
+  const [botMarket, setBotMarket] = useState(false)
   const [activeTab, setActiveTab] = useState<MarketItemType>("skill")
   const [searchQueries, setSearchQueries] = useState<Record<MarketItemType, string>>({
     skill: "",
@@ -2690,12 +2693,12 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
         />
       ) : (
         <Tabs
-          value={activeTab}
-          onValueChange={(value) => setActiveTab(value as MarketItemType)}
+          value={botMarket ? "bot" : activeTab}
+          onValueChange={(value) => { setBotMarket(value === "bot"); if(value !== "bot") setActiveTab(value as MarketItemType) }}
           className="flex-1 flex flex-col overflow-hidden"
         >
           <div className="px-5 pt-3 pb-0 bg-background border-b border-border">
-            <TabsList className="grid w-full grid-cols-4 bg-background-interactive border border-border rounded-xl h-9 p-0.5">
+            <TabsList className="grid w-full grid-cols-5 bg-background-interactive border border-border rounded-xl h-9 p-0.5">
               <TabsTrigger
                 value="skill"
                 className="rounded-lg text-xs text-muted-foreground transition-all data-[state=active]:bg-background-elevated data-[state=active]:font-medium data-[state=active]:text-foreground data-[state=active]:shadow-sm"
@@ -2718,8 +2721,14 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                 <Puzzle className="size-3 mr-1.5" />
                 Plugins
               </TabsTrigger>
+              {window.api.bots?.templates && (
+                <TabsTrigger value="bot" className="rounded-lg text-xs text-muted-foreground data-[state=active]:bg-background-elevated data-[state=active]:text-foreground data-[state=active]:shadow-sm">
+                  <Bot className="size-3 mr-1.5" />
+                  Bots
+                </TabsTrigger>
+              )}
             </TabsList>
-            <div className="mt-3 mb-3 rounded-xl border border-border bg-background-elevated px-3.5 py-3">
+            {!botMarket && <div className="mt-3 mb-3 rounded-xl border border-border bg-background-elevated px-3.5 py-3">
               <div className="flex items-start gap-2.5">
                 {activeTab === "skill" ? (
                   <Sparkles className="mt-0.5 size-4 shrink-0 text-primary" />
@@ -2754,10 +2763,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                   </p>
                 </div>
               </div>
-            </div>
+            </div>}
           </div>
 
-          <div className="flex-1 overflow-hidden bg-background">
+          {botMarket && window.api.bots?.templates && <TabsContent value="bot" className="mt-0 flex-1 overflow-auto p-5"><BotTemplateLibrary api={window.api.bots.templates} market/></TabsContent>}
+          {!botMarket && <div className="flex-1 overflow-hidden bg-background">
             <TabsContent value={activeTab} className="mt-0 h-full">
               <ScrollArea className="h-full" ref={listScrollAreaRef}>
                 <div className="p-4 space-y-3">
@@ -3064,7 +3074,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                 </div>
               </ScrollArea>
             </TabsContent>
-          </div>
+          </div>}
         </Tabs>
       )}
 

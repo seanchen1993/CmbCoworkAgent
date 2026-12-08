@@ -188,7 +188,24 @@ export function BotConversation({
       ),
     [client, bot.id, queue, work?.id, sendMessage]
   )
+  const [templateCatalog, setTemplateCatalog] = useState<BotSkillSelection[]>([])
+  useEffect(() => {
+    let live = true
+    setTemplateCatalog(old => old.length ? [] : old)
+    if (bot.templateSource && client.templates) {
+      void client.templates.catalog(bot.id).then(
+        list => { if (live) setTemplateCatalog(list) },
+        () => { /* The Host validates the selection again when sending. */ }
+      )
+    }
+    return () => { live = false }
+  }, [bot.id, bot.templateSource?.digest, client.templates])
   const validateSkill = useCallback(async (selection: BotSkillSelection): Promise<boolean> => {
+    if (bot.templateSource && client.templates) {
+      const own = await client.templates.catalog(bot.id)
+      if (own.some(s => s.path === selection.path && s.name === selection.name))
+        return bot.allowedSkillNames == null || bot.allowedSkillNames.includes(selection.name)
+    }
     const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion).catch(() => {
       throw new Error("暂时无法核对原技能，草稿已保留，请重试。")
     })
@@ -199,7 +216,7 @@ export function BotConversation({
     if (!findEnabledSkillSelection(selection, skills, disabledSkillIds))
       throw new Error("原技能已不可用，草稿已保留。")
     return true
-  }, [])
+  }, [bot.id, bot.templateSource, bot.allowedSkillNames, client.templates])
   const dispatchSkill = useCallback(async (draft: QueuedMessage) => {
     const target = draft.botSkillTarget
     if (!target || target.kind === "main") return sender.send(draft, validateSkill)
@@ -500,6 +517,7 @@ export function BotConversation({
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
       independentWork: Boolean(work),
+      templateSkills: projectId ? undefined : templateCatalog,
       allowedSkillNames: projectId ? [] : bot.allowedSkillNames,
       ...(projectId ? { textOnlyReason: "项目主会话目前仅支持文字消息。" }
         : work?.source && work.source.transport !== "im"
@@ -572,6 +590,7 @@ export function BotConversation({
       work,
       bot.hostId,
       bot.allowedSkillNames,
+      templateCatalog,
       reconcileDrafts,
       work?.source,
       work?.conversation?.state,

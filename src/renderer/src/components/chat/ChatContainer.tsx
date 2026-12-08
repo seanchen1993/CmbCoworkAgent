@@ -1002,6 +1002,7 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
 export interface ManagedChatTurn {
   independentWork?: boolean
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
+  templateSkills?: Array<{name:string;path:string}>
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
@@ -1996,10 +1997,13 @@ export function ChatContainer({
   )
   const skills = useMemo(() => {
     const allowed = managedTurn?.allowedSkillNames
-    if (allowed == null) return catalogSkills
+    const scoped = managedTurn?.templateSkills?.length
+      ? [...catalogSkills.filter(s=>!managedTurn.templateSkills!.some(t=>t.name===s.name)),...managedTurn.templateSkills.map(s=>({...s,description:"Bot 模板技能",version:"",source:"user" as const}))]
+      : catalogSkills
+    if (allowed == null) return scoped
     const names = new Set(allowed)
-    return catalogSkills.filter((skill) => names.has(skill.name))
-  }, [catalogSkills, managedTurn?.allowedSkillNames])
+    return scoped.filter((skill) => names.has(skill.name))
+  }, [catalogSkills, managedTurn?.allowedSkillNames, managedTurn?.templateSkills])
   const [skillsLoading, setSkillsLoading] = useState(initialSkillCatalogState.loading)
   const [skillsHarnessProjectId, setSkillsHarnessProjectId] = useState<string | null>(
     initialSkillCatalogState.resolvedProjectId

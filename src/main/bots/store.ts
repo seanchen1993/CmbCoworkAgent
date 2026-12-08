@@ -657,6 +657,8 @@ export class BotStore {
         db.run("ALTER TABLE bots ADD COLUMN shape TEXT NOT NULL DEFAULT 'drop'")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "deleting"))
         db.run("ALTER TABLE bots ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0")
+      if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "template_source_json"))
+        db.run("ALTER TABLE bots ADD COLUMN template_source_json TEXT /* 本机模板安装来源、版本及专属资源 */")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "label"))
         db.run("ALTER TABLE bots ADD COLUMN label TEXT NOT NULL DEFAULT ''")
       if (
@@ -2378,6 +2380,7 @@ export class BotStore {
     return {
       id: String(row.id),
       hostId: LOCAL_BOT_HOST_ID,
+      ...(row.template_source_json ? { templateSource: JSON.parse(String(row.template_source_json)) } : {}),
       threadContext: this.contexts.get(String(row.id), String(row.thread_id)),
       threadId: String(row.thread_id),
       name: String(row.name),
@@ -4410,6 +4413,21 @@ export class BotStore {
 
   create(input: CreateBotInput): BotDefinition {
     return this.insertBot(input, randomUUID())
+  }
+
+  installTemplate(id: string, input: CreateBotInput, source: NonNullable<BotDefinition["templateSource"]>, routines: BotScheduleInput[]) {
+    return this.transaction(() => {
+      if (this.rows("SELECT 1 FROM bots WHERE id=?", [id]).length) {
+        const existing = this.getBot(id)
+        if (existing.templateSource?.digest !== source.digest || existing.deleting)
+          throw new BotError("CONFLICT", "这次安装已改变，请重新打开模板")
+        return existing
+      }
+      this.insertBot(parseCreateBot(input), id)
+      this.db.run("UPDATE bots SET template_source_json=? WHERE id=?", [JSON.stringify(source), id])
+      for (const routine of routines) this.saveSchedule(id, parseSchedule({ ...routine, enabled: false }), null)
+      return this.getBot(id)
+    })
   }
 
   private insertBot(input: CreateBotInput, id: string): BotDefinition {
@@ -11496,6 +11514,10 @@ export class BotStore {
     })
   }
 
+  templateRoutines(botId:string): BotSchedule[] {
+    return this.rows("SELECT payload FROM bot_schedules WHERE bot_id=? ORDER BY id", [botId])
+      .map(row=>JSON.parse(String(row.payload)) as BotSchedule)
+  }
   schedules(): BotSchedule[] {
     return this.rows("SELECT payload FROM bot_schedules ORDER BY rowid").map((row) =>
       JSON.parse(String(row.payload))

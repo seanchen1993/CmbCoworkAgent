@@ -325,7 +325,7 @@ it("validates a selected skill workspace without creating work, only from the de
       goal: "Check the sample", explicitSkill: { name: "review", path: "/skills/review/SKILL.md" },
       workspace: target }
     const original = await call("bots:work:create", "local", input) as Awaited<ReturnType<LocalBotHost["createWork"]>>
-    expect(validateSkillSelection).toHaveBeenCalledExactlyOnceWith(input.explicitSkill)
+    expect(validateSkillSelection).toHaveBeenCalledExactlyOnceWith(input.explicitSkill, expect.objectContaining({ id: bot.id }))
     validateSkillSelection.mockRejectedValue(new Error("原技能已不可用"))
     await expect(call("bots:work:create", "local", input)).resolves.toEqual(original)
     expect(validateSkillSelection).toHaveBeenCalledTimes(1)

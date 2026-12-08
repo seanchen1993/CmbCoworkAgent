@@ -345,9 +345,10 @@ export function getLocalBotHost(): LocalBotHost {
           prepareBotThread(bot, { threadId: config.mainThreadId!, origin: { kind: "user" } },
             undefined, undefined, false, { spaceId: config.spaceId, workspacePath: workspace.path })
         },
-        validateSkillSelection: async (selection) => {
+        validateSkillSelection: async (selection, bot) => {
           const { validateExplicitSkillReference } = await import("../agent/standard-thread-turn")
-          const error = await validateExplicitSkillReference(selection, undefined, undefined, true)
+          const { withBotTemplate } = await import("./template-scope")
+          const error = await withBotTemplate(bot, () => validateExplicitSkillReference(selection, undefined, bot.allowedSkillNames ?? undefined, true))
           if (error) throw new BotError("CONFLICT", error)
         },
         subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,

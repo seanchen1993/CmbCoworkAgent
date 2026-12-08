@@ -1,3 +1,4 @@
+import { templateSkills, templateSkillFilter } from "../bots/template-scope"
 import type { TraceConversation } from "./trace/types"
 import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
@@ -404,12 +405,12 @@ async function buildSkillLifecycleRegistryForHooks(
   allowedSkillNames?: readonly string[]
 ): Promise<SkillLifecycleRegistry | null> {
   if (allowedSkillNames?.length === 0) return null
-  const rootSources = await getEnabledSkillsSources()
+  const rootSources = [...await getEnabledSkillsSources(), ...templateSkills()]
   const pluginSources = getEnabledPluginSkillSourceMetadata().filter(
     (source) => !visibilityScope || isSkillVisibleForProjectMode(source, visibilityScope)
   )
   const sources = [...rootSources, ...pluginSources]
-  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames) : null
+  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames, templateSkillFilter()) : null
 }
 
 export async function validateExplicitSkillReference(

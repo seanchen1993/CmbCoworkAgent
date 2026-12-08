@@ -61,6 +61,7 @@ export interface BotHostInfo {
 }
 
 export interface BotDefinition {
+  templateSource?: import("./templates").BotTemplateSource
   id: string
   hostId: string
   threadId: string
@@ -641,6 +642,7 @@ export interface WriteBotMemoryInput {
 export type BotGroupHistoryCursor = number | { targetMessageId: string }
 
 export interface BotClient {
+  templates?: import("./templates").BotTemplateClient
   im?: BotImClient
   readonly hostId: string
   readonly filePreview: BotFilePreviewTransport

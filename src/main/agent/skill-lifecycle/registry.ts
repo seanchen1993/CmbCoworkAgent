@@ -58,13 +58,13 @@ function collectSkillEntriesFromSource(
 export class SkillLifecycleRegistry {
   private readonly entries: SkillLifecycleEntry[]
 
-  constructor(sources: Array<string | SkillLifecycleSource>, allowedSkillNames?: readonly string[]) {
+  constructor(sources: Array<string | SkillLifecycleSource>, allowedSkillNames?: readonly string[], include?: (skill: SkillLifecycleMatch) => boolean) {
     const allowedNames = allowedSkillNames === undefined ? undefined : new Set(allowedSkillNames)
     const seen = new Set<string>()
     const entries: SkillLifecycleEntry[] = []
     for (const source of sources) {
       for (const entry of collectSkillEntriesFromSource(source)) {
-        if (allowedNames && !allowedNames.has(entry.name)) continue
+        if ((include && !include(entry)) || (allowedNames && !allowedNames.has(entry.name))) continue
         const key = entry.normalizedRootDir
         if (seen.has(key)) continue
         seen.add(key)

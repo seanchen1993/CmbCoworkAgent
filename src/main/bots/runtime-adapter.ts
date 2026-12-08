@@ -1944,7 +1944,8 @@ export function createLocalBotRunPort(
           } : undefined
           // Input preparation may yield while a project gets reassigned.
           for (const projectId of projectIds) checkKnowledgeGrant(projectId)
-          const handle = await AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
+          const { withBotTemplate } = await import("./template-scope")
+          const handle = await withBotTemplate(bot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
             foregroundCommandEvidence.run(capture, () =>
             startAgentRun(
               {
@@ -2521,7 +2522,7 @@ export function createLocalBotRunPort(
                 }
               }
             ))
-          )
+          ))
           try {
             await handle.completion
           } catch (error) {
