@@ -8,6 +8,7 @@ import {
 const requirements: RequirementRecord[] = [
   {
     id: "req-001",
+    origin: "local",
     threadId: "thread-001",
     systemId: "brand-tesla",
     title: "Tesla checkout refresh",
@@ -35,6 +36,7 @@ const requirements: RequirementRecord[] = [
   },
   {
     id: "req-002",
+    origin: "local",
     threadId: "thread-002",
     systemId: "brand-vercel",
     title: "Vercel dashboard refresh",
@@ -88,7 +90,7 @@ const statusMatches = filterRequirements(requirements, {
   currentUser: null,
   mineOnly: false,
   query: "已生成 v1",
-  sourceFilter: "all",
+  sourceFilter: "local",
   systemId: null
 })
 assert.deepEqual(

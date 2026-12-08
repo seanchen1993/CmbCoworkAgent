@@ -1,4 +1,5 @@
 import { waitForAbort } from "../utils/wait-for-abort"
+import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import type { SubmittedChatImage } from "../../shared/file-attachment"
@@ -8021,6 +8022,16 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
               console.warn("[Agent] Failed to parse thread metadata, using empty object")
           })
           metadata = parsedThreadMetadata.metadata
+          // 需求会话在创建时把允许使用的技能（含所选技能的子技能）写入线程 metadata。
+          // 这里仅为需求会话读取该名单；旧会话没有保存名单时使用需求模块定义的默认技能，
+          // 旧会话保存的空数组也使用默认技能；格式无效的名单会报错。
+          // 写入现有 remotePolicy 后，后续的用户消息技能校验和 Agent 运行时都会复用同一份
+          // allowedSkillNames，避免在通用执行流程中另建一套技能加载规则。
+          const allowedSkillNames = getRequirementAllowedSkillNames(metadata)
+          if (allowedSkillNames) runExecutionContext.remotePolicy = {
+            ...runExecutionContext.remotePolicy,
+            allowedSkillNames
+          }
           assertBotMockThreadEntry(metadata, runExecutionContext)
           console.log("[Agent] Thread metadata:", metadata)
 

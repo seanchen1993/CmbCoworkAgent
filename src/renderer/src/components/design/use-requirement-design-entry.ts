@@ -110,7 +110,14 @@ export function useRequirementDesignEntry({
     if (navigation?.target !== "design") return
     const entries = navigation.entries
     setRequirementNavigation(null)
-    if (entries.length === 0) return
+    if (entries.length === 0) {
+      if (navigation.sessionId) {
+        void openSession(navigation.sessionId).catch((error) =>
+          showToast(error instanceof Error ? error.message : "打开设计会话失败")
+        )
+      }
+      return
+    }
     void (async () => {
       const readyEntries: ActiveRequirementDesignEntry[] = []
       try {

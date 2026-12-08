@@ -47,7 +47,7 @@ const personas: Array<{
     title: "业务人员",
     description: "从 0 到 1 梳理并创建新的业务需求",
     image: businessRoleImage,
-    featureColorLight: "var(--status-warning)",
+    featureColorLight: "#e8b49e",
     tagClassName: "bg-status-warning text-primary-foreground shadow-sm"
   },
   {
@@ -63,7 +63,7 @@ const personas: Array<{
     title: "设计人员",
     description: "基于已有特性 需求澄清，UI设计",
     image: designerRoleImage,
-    featureColorLight: "var(--primary)",
+    featureColorLight: "#beb2e8",
     tagClassName: "bg-primary text-primary-foreground shadow-sm"
   }
 ]

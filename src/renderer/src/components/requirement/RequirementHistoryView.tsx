@@ -1,17 +1,19 @@
-import { useDeferredValue, useEffect, useState } from "react"
-import { Command, Plus, Search } from "lucide-react"
+import { useDeferredValue, useEffect, useMemo, useState } from "react"
+import { Plus, Search } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import type { NamespaceTreeNode } from "@/api/leanstar-requirements"
 import { RequirementHistoryList } from "./RequirementHistoryList"
+import { RequirementSpaceList } from "./RequirementSpaceList"
+import { RequirementSpaceTreeSelect } from "./RequirementSpaceTreeSelect"
 import type { RequirementRecord, RequirementUser } from "./requirement-data"
 import { useRequirementStore } from "./requirement-store"
 import { filterRequirements, type RequirementSourceFilter } from "./requirement-history-filter"
 import { REQUIREMENT_SPACE_LIST_QUERY_KEY } from "./requirement-navigation"
 
 const sourceFilters: Array<{ value: RequirementSourceFilter; label: string }> = [
-  { value: "all", label: "全部" },
   { value: "local", label: "本地" },
   { value: "space", label: "需求空间3.0" }
 ]
@@ -27,9 +29,19 @@ export function RequirementHistoryView({
   currentUser,
   sourceFilter,
   requirementSpaceLoading,
+  requirementSpaceError,
+  onSearchQueryChange,
+  spaceOrgLocked,
+  spaceNamespaces,
+  selectedSpaceOrgId,
+  onSelectSpaceOrgId,
   requirementSpaceTotal,
   requirementSpacePage,
   activeRequirementId,
+  activeLocalRequirementId,
+  activeSpaceRequirementId,
+  initialLocalPage,
+  onActivateRequirement,
   pageSize,
   onPageSizeChange,
   onRequirementSpacePageChange,
@@ -43,9 +55,19 @@ export function RequirementHistoryView({
   currentUser: RequirementUser | null
   sourceFilter: RequirementSourceFilter
   requirementSpaceLoading: boolean
+  requirementSpaceError: string | null
+  onSearchQueryChange: (keywords: string) => void
+  spaceOrgLocked: boolean
+  spaceNamespaces: NamespaceTreeNode[]
+  selectedSpaceOrgId: string
+  onSelectSpaceOrgId: (id: string) => void
   requirementSpaceTotal: number
   requirementSpacePage: number
   activeRequirementId?: string | null
+  activeLocalRequirementId: string | null
+  activeSpaceRequirementId: string | null
+  initialLocalPage: number
+  onActivateRequirement: (requirement: RequirementRecord, page: number) => void
   pageSize: number
   onPageSizeChange: (size: number) => void
   onRequirementSpacePageChange: (page: number) => void
@@ -54,13 +76,28 @@ export function RequirementHistoryView({
   onOpenRequirement: (requirement: RequirementRecord) => void
   onDeleteRequirement: (requirement: RequirementRecord) => Promise<void>
   onChangeRequirementSystem: (requirement: RequirementRecord) => void
+  onCreateRemote: (feature: import("./remote-feature").RemoteFeature) => Promise<void>
+  onRemoteAction: (
+    feature: import("./remote-feature").RemoteFeature,
+    target: "design" | "development"
+  ) => Promise<void>
+  onResetRemote: (
+    feature: import("./remote-feature").RemoteFeature,
+    target: import("./remote-feature").RemoteResetTarget
+  ) => Promise<void>
+  activeRemoteFeatureId: string | null
+  onActivateRemoteFeature: (id: string) => void
+  remotePage: number
+  onRemotePageChange: (page: number) => void
 }): React.JSX.Element {
   const [initialQuery] = useState(takeSpaceListQuery)
   const [searchInput, setSearchInput] = useState(initialQuery)
   const [query, setQuery] = useState(initialQuery)
   const [mineOnly, setMineOnly] = useState(false)
+  const [localPage, setLocalPage] = useState(initialLocalPage)
   const deferredQuery = useDeferredValue(query)
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
+  const systemList = useRequirementStore((state) => state.systemList)
   const setRequirementSystemOptions = useRequirementStore(
     (state) => state.setRequirementSystemOptions
   )
@@ -70,12 +107,16 @@ export function RequirementHistoryView({
     for (const requirement of requirements) {
       if (!systems.has(requirement.systemId)) systems.set(requirement.systemId, requirement.system)
     }
+    if (![...systems.values()].some((name) => name.toLocaleLowerCase() === "市场w+")) {
+      const marketSystem = systemList.find((system) => system.name.toLocaleLowerCase() === "市场w+")
+      systems.set(marketSystem?.id ?? "remote:market-w-plus", "市场W+")
+    }
     setRequirementSystemOptions(
       Array.from(systems, ([id, name]) => ({ id, name })).sort((a, b) =>
         a.name.localeCompare(b.name, "zh-CN")
       )
     )
-  }, [requirements, setRequirementSystemOptions])
+  }, [requirements, systemList, setRequirementSystemOptions])
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent): void => {
@@ -88,13 +129,17 @@ export function RequirementHistoryView({
     return () => window.removeEventListener("keydown", handleShortcut)
   }, [])
 
-  const visibleCount = filterRequirements(requirements, {
-    currentUser,
-    mineOnly,
-    query: deferredQuery,
-    sourceFilter,
-    systemId: listSystemFilterId
-  }).length
+  const visibleRequirements = useMemo(
+    () =>
+      filterRequirements(requirements, {
+        currentUser,
+        mineOnly,
+        query: sourceFilter === "space" ? "" : deferredQuery,
+        sourceFilter,
+        systemId: listSystemFilterId
+      }),
+    [requirements, currentUser, mineOnly, deferredQuery, sourceFilter, listSystemFilterId]
+  )
 
   return (
     <TooltipProvider delayDuration={180}>
@@ -107,9 +152,9 @@ export function RequirementHistoryView({
                   全部需求/特性
                 </h1>
                 <span className="rounded-md bg-muted px-2 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
-                  {sourceFilter === "space" && !query.trim() && !mineOnly
+                  {sourceFilter === "space" && !mineOnly
                     ? requirementSpaceTotal
-                    : visibleCount}
+                    : visibleRequirements.length}
                 </span>
               </div>
               <div
@@ -135,6 +180,14 @@ export function RequirementHistoryView({
                   )
                 })}
               </div>
+              {sourceFilter === "space" && !spaceOrgLocked && (
+                <RequirementSpaceTreeSelect
+                  namespaces={spaceNamespaces}
+                  selectedOrgId={selectedSpaceOrgId}
+                  loading={requirementSpaceLoading}
+                  onSelect={onSelectSpaceOrgId}
+                />
+              )}
               <div
                 className="flex h-9 items-center rounded-lg bg-background-interactive p-1"
                 aria-label="需求归属筛选"
@@ -171,6 +224,7 @@ export function RequirementHistoryView({
                 onSubmit={(event) => {
                   event.preventDefault()
                   setQuery(searchInput)
+                  onSearchQueryChange(searchInput.trim())
                 }}
               >
                 <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -180,61 +234,80 @@ export function RequirementHistoryView({
                   value={searchInput}
                   onChange={(event) => {
                     setSearchInput(event.target.value)
-                    setQuery(event.target.value)
                   }}
-                  placeholder="搜索 系统 / 需求 / 用户"
-                  aria-label="搜索系统、需求或用户"
+                  placeholder="输入关键词后按 Enter 搜索"
+                  aria-label="输入关键词后按 Enter 搜索系统、需求或用户"
                   className="h-9 rounded-lg border-0 bg-background-interactive pl-9 pr-12 text-xs shadow-none"
                 />
                 <span className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-[11px] text-muted-foreground">
-                  <Command className="size-3" />K
+                  Enter
                 </span>
               </form>
-              <div className="ml-auto flex items-center gap-2">
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={onNew}
-                      className="h-9 rounded-lg px-3.5 text-xs"
-                    >
-                      <Plus className="size-4" />
-                      新增需求
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">
-                    新增/导入需求，快速分析、澄清并拆解。
-                  </TooltipContent>
-                </Tooltip>
-              </div>
+              {sourceFilter === "local" && (
+                <div className="ml-auto flex items-center gap-2">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={onNew}
+                        className="h-9 rounded-lg px-3.5 text-xs"
+                      >
+                        <Plus className="size-4" />
+                        新增需求
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      新增/导入需求，快速分析、澄清并拆解。
+                    </TooltipContent>
+                  </Tooltip>
+                </div>
+              )}
             </header>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <RequirementHistoryList
-                requirements={requirements}
-                currentUser={currentUser}
-                query={deferredQuery}
-                sourceFilter={sourceFilter}
-                loading={sourceFilter === "space" && requirementSpaceLoading}
-                serverTotal={
-                  sourceFilter === "space" && !deferredQuery.trim() && !mineOnly
-                    ? requirementSpaceTotal
-                    : undefined
-                }
-                serverPage={sourceFilter === "space" ? requirementSpacePage : undefined}
-                activeRequirementId={sourceFilter === "space" ? activeRequirementId : null}
-                pageSize={pageSize}
-                onPageSizeChange={onPageSizeChange}
-                onServerPageChange={
-                  sourceFilter === "space" ? onRequirementSpacePageChange : undefined
-                }
-                mineOnly={mineOnly}
-                systemId={listSystemFilterId}
-                onCreate={onNew}
-                onOpen={onOpenRequirement}
-                onDelete={onDeleteRequirement}
-                onChangeSystem={onChangeRequirementSystem}
-              />
+              {sourceFilter === "space" ? (
+                <RequirementSpaceList
+                  requirements={requirements}
+                  visibleItems={visibleRequirements}
+                  currentUser={currentUser}
+                  query={deferredQuery}
+                  loading={requirementSpaceLoading}
+                  errorMessage={requirementSpaceError}
+                  total={!mineOnly ? requirementSpaceTotal : undefined}
+                  page={requirementSpacePage}
+                  activeRequirementId={activeSpaceRequirementId || activeRequirementId}
+                  onActivate={onActivateRequirement}
+                  pageSize={pageSize}
+                  onPageSizeChange={onPageSizeChange}
+                  onPageChange={onRequirementSpacePageChange}
+                  mineOnly={mineOnly}
+                  onCreate={onNew}
+                  onOpen={onOpenRequirement}
+                  onDelete={onDeleteRequirement}
+                  onChangeSystem={onChangeRequirementSystem}
+                />
+              ) : (
+                <RequirementHistoryList
+                  requirements={requirements}
+                  visibleItems={visibleRequirements}
+                  currentUser={currentUser}
+                  query={deferredQuery}
+                  sourceFilter={sourceFilter}
+                  loading={false}
+                  activeRequirementId={activeLocalRequirementId}
+                  initialLocalPage={localPage}
+                  onLocalPageChange={setLocalPage}
+                  onActivate={onActivateRequirement}
+                  pageSize={pageSize}
+                  onPageSizeChange={onPageSizeChange}
+                  mineOnly={mineOnly}
+                  systemId={listSystemFilterId}
+                  onCreate={onNew}
+                  onOpen={onOpenRequirement}
+                  onDelete={onDeleteRequirement}
+                  onChangeSystem={onChangeRequirementSystem}
+                />
+              )}
             </div>
           </div>
         </div>

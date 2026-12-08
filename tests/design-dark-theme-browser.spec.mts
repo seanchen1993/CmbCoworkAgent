@@ -28,11 +28,16 @@ const bundle = await build({
       import { useState } from "react"
       import { createRoot } from "react-dom/client"
       import { CodeModal } from "@/components/design/CodeModal"
+      import { RequirementDesignContextBar } from "@/components/design/RequirementDesignContextBar"
       import { ImportPackageEntryModal } from "@/components/design/DesignModals"
       import { BatchPrototypeDesignDialog } from "@/components/requirement/BatchPrototypeDesignDialog"
       import { applyThemePreference } from "@/lib/theme-preference"
 
       window.applyFixtureTheme = applyThemePreference
+      window.openedRequirementDocuments = []
+      window.electron = {
+        openExternal: async (url) => window.openedRequirementDocuments.push(url)
+      }
       applyThemePreference("cmbdevclaw-white")
       const prototypeStatuses = [{
         functionInfo: {
@@ -44,11 +49,33 @@ const bundle = await build({
         const [batchOpen, setBatchOpen] = useState(false)
         const [codeOpen, setCodeOpen] = useState(false)
         const [importOpen, setImportOpen] = useState(false)
+        const [validDocument, setValidDocument] = useState(true)
         return (
           <>
             <button onClick={() => setBatchOpen(true)}>打开批量设计</button>
             <button onClick={() => setCodeOpen(true)}>打开关联代码</button>
             <button onClick={() => setImportOpen(true)}>打开画板导入</button>
+            <button onClick={() => setValidDocument(false)}>使用无效需求文档</button>
+            <RequirementDesignContextBar
+              entry={{
+                source: "remote",
+                scope: "full-prd",
+                requirementId: "remote:fixture",
+                requirementName: "远端需求",
+                requirementFilePath: validDocument
+                  ? "https://requirements.test/spec"
+                  : "file:///private/spec",
+                htmlId: "remote-fixture",
+                bindingReady: true
+              }}
+              html=""
+              htmlId="remote-fixture"
+              disabledReason="尚未生成原型"
+              onEntryChange={() => {}}
+              onOpenSession={() => {}}
+              sessions={[]}
+              showToast={() => {}}
+            />
             <ImportPackageEntryModal open={importOpen} insert confirming={false}
               stage={{ stageId: "fixture", pages: ["one.html", "two.html"] }}
               onConfirm={() => setImportOpen(false)} onClose={() => setImportOpen(false)} />
@@ -229,6 +256,34 @@ try {
     assert.equal(await confirm.evaluate((button) => getComputedStyle(button).height), "32px")
     await dialog.getByRole("button", { name: "取消" }).click()
   }
+
+  const remoteLink = page.getByRole("link", { name: "打开需求文档" })
+  const remoteName = page.getByText("远端需求", { exact: true })
+  const color = (element: Element): string => getComputedStyle(element).color
+  const expectedUrl = "https://requirements.test/spec"
+  await remoteLink.click()
+  for (const theme of ["codex-light", "codex-dark"]) {
+    await setTheme(theme)
+    await remoteLink.hover()
+    assert.equal(await remoteLink.evaluate(color), await remoteName.evaluate(color), theme)
+    await page.getByRole("button", { name: "使用无效需求文档" }).focus()
+    await page.keyboard.press("Tab")
+    assert.equal(await remoteLink.evaluate((link) => link.matches(":focus-visible")), true, theme)
+    assert.notEqual(
+      await remoteLink.evaluate((link) => getComputedStyle(link).boxShadow),
+      "none",
+      theme
+    )
+    await page.keyboard.press("Enter")
+  }
+  assert.deepEqual(
+    await page.evaluate(
+      () => (window as Window & { openedRequirementDocuments: string[] }).openedRequirementDocuments
+    ),
+    [expectedUrl, expectedUrl, expectedUrl]
+  )
+  await page.getByRole("button", { name: "使用无效需求文档" }).click()
+  await remoteLink.waitFor({ state: "detached" })
 
   const editorPage = await browser.newPage()
   editorPage.setDefaultTimeout(5000)

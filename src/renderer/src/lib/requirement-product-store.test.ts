@@ -5,7 +5,10 @@ import {
   REQUIREMENT_SETTINGS_STORAGE_KEY,
   initializeRequirementProductState,
   commitRequirementRelations,
+  linkRemoteFeatureToRequirement,
+  removeRequirementRelations,
   resetRequirementProductStoreForTests,
+  updateRequirementSettings,
   useRequirementProductStore
 } from "./requirement-product-store"
 
@@ -74,5 +77,53 @@ describe("requirement product lazy hydration", () => {
 
     expect(storage.reads).toEqual(readsBeforeUpdate)
     expect(setItem.mock.calls.length - writesBeforeUpdate).toBe(1)
+  })
+
+  it("keeps only the latest selected requirement skills in user settings", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+
+    updateRequirementSettings((current) => ({ ...current, lastSelectedSkillNames: ["first"] }))
+    updateRequirementSettings((current) => ({ ...current, lastSelectedSkillNames: ["second"] }))
+
+    expect(JSON.parse(storage.getItem(REQUIREMENT_SETTINGS_STORAGE_KEY) || "{}").lastSelectedSkillNames)
+      .toEqual(["second"])
+    resetRequirementProductStoreForTests()
+    initializeRequirementProductState()
+    expect(useRequirementProductStore.getState().settings.lastSelectedSkillNames).toEqual(["second"])
+  })
+
+  it("restores deploy unit aliases from user settings", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+    updateRequirementSettings((current) => ({
+      ...current,
+      deployUnitAliases: { "unit-1": "市场系统" }
+    }))
+
+    resetRequirementProductStoreForTests()
+    initializeRequirementProductState()
+
+    expect(useRequirementProductStore.getState().settings.deployUnitAliases).toEqual({
+      "unit-1": "市场系统"
+    })
+  })
+
+  it("persists a remote origin on a local requirement until that requirement is deleted", () => {
+    const storage = createStorage()
+    vi.stubGlobal("localStorage", storage)
+    initializeRequirementProductState()
+
+    linkRemoteFeatureToRequirement("req-1", "feature-1")
+
+    expect(useRequirementProductStore.getState().relations.requirements["req-1"]?.remoteFeatureId)
+      .toBe("feature-1")
+    expect(storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)).toContain('"remoteFeatureId":"feature-1"')
+
+    removeRequirementRelations("req-1")
+
+    expect(useRequirementProductStore.getState().relations.requirements["req-1"]).toBeUndefined()
   })
 })

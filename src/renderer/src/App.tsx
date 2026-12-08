@@ -40,8 +40,8 @@ import { useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
 import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
-import { ProductModeNavigation } from "@/components/requirement/ProductModeNavigation"
-import { useProductModeController } from "@/components/requirement/useProductModeController"
+import { ProductModeView } from "@/components/requirement/ProductModeView"
+import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
 const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
@@ -70,16 +70,6 @@ const DesignMarketPanel = lazy(() =>
 )
 const DashboardView = lazy(() =>
   import("@/components/dashboard/DashboardView").then((m) => ({ default: m.DashboardView }))
-)
-const DesignModeEntryView = lazy(() =>
-  import("@/components/design/DesignModeEntryView").then((m) => ({
-    default: m.DesignModeEntryView
-  }))
-)
-const RequirementEntryView = lazy(() =>
-  import("@/components/requirement/RequirementEntryView").then((m) => ({
-    default: m.RequirementEntryView
-  }))
 )
 import { ResizeHandle } from "@/components/ui/resizable"
 import { ResourcePanelOverlay } from "@/components/panels/ResourcePanelOverlay"
@@ -401,15 +391,6 @@ function App(): React.JSX.Element {
   const sidebarToggleText = sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
   const rightPanelToggleText = rightPanelCollapsed ? "显示右侧面板" : "隐藏右侧面板"
   const projectModeEnabled = true
-  const {
-    activeModeTab,
-    productEntryKey,
-    openDesignGallery,
-    productNavigationVisible,
-    setProductNavigationVisible,
-    selectRequirementHistory,
-    selectProductModeTab
-  } = useProductModeController()
   const selectDesignProjectMode = useCallback(() => {
     if (!projectModeEnabled) return
     setMainView("harness")
@@ -1170,7 +1151,7 @@ function App(): React.JSX.Element {
                 type="button"
                 role="tab"
                 aria-selected={mainView === "design"}
-                onClick={selectRequirementHistory}
+                onClick={openProductRequirementHistory}
                 className={`${panelToggleBaseClass} ${
                   mainView === "design" ? moduleActiveClass : moduleInactiveClass
                 }`}
@@ -1463,37 +1444,7 @@ function App(): React.JSX.Element {
               </div>
             ) : null}
 
-            {renderedMainView === "design" && (
-              <div className="relative flex flex-1 overflow-hidden bg-grid-subtle">
-                <main className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
-                  {productNavigationVisible ? (
-                    <ProductModeNavigation
-                      activeTab={activeModeTab}
-                      onTabChange={selectProductModeTab}
-                    />
-                  ) : null}
-                  <Suspense
-                    fallback={
-                      <div className="flex flex-1 items-center justify-center">
-                        <Loader2 className="size-6 animate-spin text-muted-foreground" />
-                      </div>
-                    }
-                  >
-                    {activeModeTab === "requirements" ? (
-                      <RequirementEntryView
-                        key={productEntryKey}
-                        onListVisibilityChange={setProductNavigationVisible}
-                      />
-                    ) : (
-                      <DesignModeEntryView
-                        initialScreen={openDesignGallery ? "gallery" : "restore"}
-                        onListVisibilityChange={setProductNavigationVisible}
-                      />
-                    )}
-                  </Suspense>
-                </main>
-              </div>
-            )}
+            {renderedMainView === "design" && <ProductModeView />}
 
             {/* Dashboard 面板 */}
             {renderedMainView === "dashboard" && dashboardAllowed === true && (

@@ -15,6 +15,15 @@ import { openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
 import type { SessionMeta } from "./types"
 import { getDesignSessionClient } from "./session-client"
 
+function getRemoteDocumentUrl(filePath: string): string | undefined {
+  try {
+    const url = new URL(filePath)
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function RequirementDesignContextBar({
   entry,
   html,
@@ -42,6 +51,8 @@ export function RequirementDesignContextBar({
   const savingRef = useRef(false)
   const sessionListRef = useRef<HTMLDivElement>(null)
   const requirementName = entry.requirementName?.trim() || "未命名需求"
+  const isRemote = entry.source === "remote"
+  const remoteDocumentUrl = isRemote ? getRemoteDocumentUrl(entry.requirementFilePath) : undefined
   const isFullPrd = entry.scope === "full-prd"
   const designEntries = useMemo(
     () =>
@@ -113,24 +124,28 @@ export function RequirementDesignContextBar({
       if (!htmlId) throw new Error("设计会话尚未就绪")
 
       const artifactId = `${htmlId}_design-main`
+      const client = getDesignSessionClient()
+      const artifactWorkspace = isRemote
+        ? client.get(htmlId)?.workspacePath || entry.workspacePath
+        : entry.workspacePath
       let result = artifactPath
         ? await window.api.design.saveArtifactFile(
             artifactPath,
             html,
-            entry.workspacePath,
+            artifactWorkspace,
             artifactMetadata ?? undefined
           )
         : await window.api.design.saveArtifact(
             artifactId,
             html,
-            entry.workspacePath,
+            artifactWorkspace,
             artifactMetadata ?? undefined
           )
       if (!result.success && artifactPath) {
         result = await window.api.design.saveArtifact(
           artifactId,
           html,
-          entry.workspacePath,
+          artifactWorkspace,
           artifactMetadata ?? undefined
         )
       }
@@ -138,9 +153,9 @@ export function RequirementDesignContextBar({
       if (!result.success || !htmlFile) throw new Error(result.error || "保存设计文件失败")
 
       await window.api.design.storeHtml(artifactId, html)
-      await getDesignSessionClient().patch(htmlId, { artifactPath: htmlFile })
-      const sessionWorkspacePath = getDesignSessionClient().get(htmlId)?.workspacePath || undefined
-      if (entry.source !== "space") {
+      await client.patch(htmlId, { artifactPath: htmlFile })
+      const sessionWorkspacePath = client.get(htmlId)?.workspacePath || undefined
+      if (entry.source !== "space" && !isRemote) {
         const requirementFilePaths = getRequirementDesignFilePaths(entry)
         const synced = await window.api.requirements.updateFunctionHtml({
           reqId: entry.requirementId,
@@ -160,7 +175,7 @@ export function RequirementDesignContextBar({
         htmlFile,
         bindingReady: true
       })
-      showToast(entry.scope === "full-prd" ? "整个需求原型已保存" : "功能原型已保存")
+      showToast(isRemote ? "原型已保存" : entry.scope === "full-prd" ? "整个需求原型已保存" : "功能原型已保存")
     } catch (error) {
       showToast(error instanceof Error ? error.message : "保存需求设计失败")
     } finally {
@@ -185,10 +200,29 @@ export function RequirementDesignContextBar({
           >
             {isFullPrd ? "整个需求设计" : "功能设计"}
           </span>
-          {previewButton(
-            isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath,
-            isFullPrd ? "完整 PRD" : "需求文件"
+          {remoteDocumentUrl && (
+            <a
+              href={remoteDocumentUrl}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(event) => {
+                event.preventDefault()
+                void window.electron.openExternal(remoteDocumentUrl).catch(() => {
+                  showToast("打开需求文档失败")
+                })
+              }}
+              aria-label="打开需求文档"
+              title="打开需求文档"
+              className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-primary/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <FileText className="size-3" />
+            </a>
           )}
+          {!isRemote &&
+            previewButton(
+              isFullPrd ? entry.requirementFilePath : entry.requirementOverviewFilePath,
+              isFullPrd ? "完整 PRD" : "需求文件"
+            )}
         </div>
         <div className="mt-0.5 flex w-full items-center text-[10px]">
           <TooltipProvider delayDuration={200}>
@@ -293,7 +327,7 @@ export function RequirementDesignContextBar({
                   </span>
                 </button>
                 <span className="ml-1.5 flex shrink-0 items-center gap-1 pr-2">
-                  {requirementPreviewButtons(designEntry)}
+                  {isRemote ? null : requirementPreviewButtons(designEntry)}
                   <span
                     className={`text-[10px] font-medium ${
                       completed || generating ? "text-foreground" : "text-muted-foreground"
@@ -337,7 +371,7 @@ export function RequirementDesignContextBar({
                   ) : (
                     <RefreshCw className="size-3" />
                   )}
-                  {saving ? "同步中..." : "同步到需求"}
+                  {saving ? "保存中..." : isRemote ? "保存原型" : "同步到需求"}
                 </button>
               </span>
             </TooltipTrigger>
@@ -352,7 +386,7 @@ export function RequirementDesignContextBar({
           className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-border bg-background-elevated px-2.5 text-[11px] font-medium text-foreground shadow-sm transition-colors hover:bg-muted"
         >
           <ArrowLeft className="size-3" />
-          返回需求
+          {isRemote ? "返回需求列表" : "返回需求"}
         </button>
       </div>
     </div>

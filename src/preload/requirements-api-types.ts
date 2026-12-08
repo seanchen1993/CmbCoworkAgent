@@ -18,6 +18,7 @@ export interface RequirementsApi {
     systemId: string
     title: string
     workDir: string
+    allowedSkillNames?: string[]
     source: {
       type: "file" | "text" | "link"
       fileName: string
