@@ -1,3 +1,4 @@
+import { shouldKeepForegroundThreadReaders } from "../services/foreground-thread-readers"
 import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { ResourceLimits, Worker } from "node:worker_threads"
 import { getDbPath, peekThreadCheckpointDir } from "../storage"
@@ -97,7 +98,8 @@ export class ThreadMessageHydrationClient {
   constructor(
     private readonly workerFactory: HydrationWorkerFactory = createBundledWorker,
     private readonly databasePath: () => string = getDbPath,
-    private readonly checkpointDirectory?: () => string
+    private readonly checkpointDirectory?: () => string,
+    private readonly keepWarm?: () => boolean
   ) {}
 
   private handleResponse = (response: ThreadMessageHydrationWorkerResponse): void => {
@@ -168,7 +170,7 @@ export class ThreadMessageHydrationClient {
     }
     this.worker = worker
     this.idle.watch(worker, () => {
-      if (this.worker !== worker || this.closing || this.activeRequestCount > 0) {
+      if (this.worker !== worker || this.closing || this.activeRequestCount > 0 || this.keepWarm?.()) {
         return false
       }
       this.worker = null
@@ -377,7 +379,9 @@ function closeDefaultClientAtProcessExit(): void {
 }
 
 function getDefaultClient(): ThreadMessageHydrationClient {
-  defaultClient ??= new ThreadMessageHydrationClient(createBundledWorker, getDbPath, peekThreadCheckpointDir)
+  defaultClient ??= new ThreadMessageHydrationClient(
+    createBundledWorker, getDbPath, peekThreadCheckpointDir, shouldKeepForegroundThreadReaders
+  )
   if (!defaultShutdownHookRegistered) {
     defaultShutdownHookRegistered = true
     process.once("beforeExit", closeDefaultClientAtProcessExit)

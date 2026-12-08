@@ -456,7 +456,8 @@ import { closeThreadMessageHydrationWorker } from "./thread-message-hydration/cl
 import { closeCheckpointRuntimeProjectionWorker } from "./checkpointer/runtime-projection-client"
 import { closeThreadMetadataHydrationWorker } from "./thread-metadata-hydration/client"
 import { closeAllWorkspaceFileScans } from "./workspace-file-scan/manager"
-import { stopAllWatching } from "./services/workspace-watcher"
+import { hasActiveWorkspaceWatcher, stopAllWatching } from "./services/workspace-watcher"
+import { configureForegroundThreadReaders } from "./services/foreground-thread-readers"
 import { closeLegacySubagentTranscriptMigrations } from "./legacy-subagent-migration/coordinator"
 import { closeSubagentTranscriptStartupWorker } from "./subagent-transcript-startup/client"
 import {
@@ -1073,6 +1074,7 @@ if (browserNativeMessagingHostLaunch) {
   })
 
   app.whenReady().then(async () => {
+    configureForegroundThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())

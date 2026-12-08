@@ -871,3 +871,7 @@ export function isWatching(threadId: string): boolean {
   const workspaceKey = watcherPathByThread.get(threadId)
   return Boolean(workspaceKey && activeWatchersByPath.has(workspaceKey))
 }
+
+export function hasActiveWorkspaceWatcher(): boolean {
+  return activeThreadId !== null && isWatching(activeThreadId)
+}

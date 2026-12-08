@@ -178,6 +178,26 @@ describe("shared workspace watcher", () => {
     watcherMocks.watch.mockClear()
   })
 
+  it("recognizes a watched workspace only while its subscribed thread is selected", async () => {
+    const watcher = await import("./services/workspace-watcher")
+    try {
+      watcher.setActiveWatchedThread("selected")
+      expect(watcher.hasActiveWorkspaceWatcher()).toBe(false)
+      await watcher.startWatching("other", "C:/other")
+      expect(watcher.hasActiveWorkspaceWatcher()).toBe(false)
+      await watcher.startWatching("selected", "C:/selected")
+      expect(watcher.hasActiveWorkspaceWatcher()).toBe(true)
+      watcher.stopWatching("selected")
+      expect(watcher.hasActiveWorkspaceWatcher()).toBe(false)
+      watcher.setActiveWatchedThread("other")
+      expect(watcher.hasActiveWorkspaceWatcher()).toBe(true)
+      watcher.setActiveWatchedThread(null)
+      expect(watcher.hasActiveWorkspaceWatcher()).toBe(false)
+    } finally {
+      watcher.stopAllWatching()
+    }
+  })
+
   it("uses one physical watcher and sends one batched change per window", async () => {
     const watcher = await import("./services/workspace-watcher")
     const workspacePath = path.resolve("shared-workspace")
