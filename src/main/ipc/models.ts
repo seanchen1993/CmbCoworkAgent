@@ -2663,14 +2663,14 @@ async function readPanelSnapshot<T>(
   worktreePath: string,
   version: string | undefined,
   expected: GitPanelSnapshot,
-  read: () => Promise<T>
+  read: (revision: string) => Promise<T>
 ): Promise<T & { panelRevision: string; panelBindingVersion?: string }> {
   const revision = await readCommitPreviewRevision(worktreePath)
   if ((expected.panelRevision !== undefined && expected.panelRevision !== revision) ||
       (expected.panelBindingVersion !== undefined && expected.panelBindingVersion !== version)) {
     throw new Error("当前仓库或授权已变化，请刷新 Git 面板")
   }
-  const result = await read()
+  const result = await read(revision)
   if (revision !== await readCommitPreviewRevision(worktreePath)) {
     throw new Error("读取期间仓库分支或提交已变更，请刷新 Git 面板")
   }
@@ -4287,7 +4287,8 @@ export async function buildGitPanelDiffState(
     includeCommitTarget?: boolean
     includePanelRevision?: boolean
     panelRepository?: boolean
-  }
+  },
+  authorizedSnapshotRevision?: string
 ): Promise<GitPanelDiffStatePayload> {
   if (!context.workspacePath) {
     return createEmptyGitPanelDiffState(threadId, { error: "未配置工作区" })
@@ -4322,10 +4323,11 @@ export async function buildGitPanelDiffState(
 
   const tracked = target.external ? [] : getTrackedLlmFiles(context.metadata)
   const commitPreview = options?.commitBindingVersion || options?.includeCommitTarget
-  const revision =
+  const revision = authorizedSnapshotRevision ?? (
     commitPreview || options?.includePanelRevision
       ? await readCommitPreviewRevision(target.worktreePath)
       : undefined
+  )
   const [state, isWorktree] = await Promise.all([
     buildGitPanelState(target.worktreePath, tracked, {
       silent: true,
@@ -4365,7 +4367,10 @@ export async function buildGitPanelDiffState(
       if (reviewedTaskCommits.size > 64) reviewedTaskCommits.delete(reviewedTaskCommits.keys().next().value!)
     }
   }
-  if (revision && revision !== (await readCommitPreviewRevision(target.worktreePath))) {
+  if (
+    !authorizedSnapshotRevision && revision &&
+    revision !== (await readCommitPreviewRevision(target.worktreePath))
+  ) {
     return createEmptyGitPanelDiffState(threadId, { error: "预览期间工作树已变化，请刷新后重试" })
   }
   if (options?.commitBindingVersion) {
@@ -6315,12 +6320,14 @@ export function registerModelHandlers(
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
             return await withAuthorizedGitPanelRead(
               threadId, options.worktreePath, (scope, repository, version) =>
-                readPanelSnapshot(repository, version, options, () => buildGitPanelDiffState(threadId, scope, {
-                  ...options,
-                  worktreePath: repository,
-                  commitBindingVersion: undefined,
-                  includeCommitTarget: false
-                }))
+                readPanelSnapshot(repository, version, options, (revision) =>
+                  buildGitPanelDiffState(threadId, scope, {
+                    ...options,
+                    worktreePath: repository,
+                    commitBindingVersion: undefined,
+                    includeCommitTarget: false
+                  }, revision)
+                )
             )
           }
           context = await resolveThreadWorkspaceContext(threadId, {

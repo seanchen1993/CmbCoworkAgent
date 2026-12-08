@@ -56,7 +56,9 @@ let cancelCatalog
 let canceledCatalog = false
 const externalWrites = []
 const localCommitRevisions = []
+const authorizedCommitFiles = []
 const externalSnapshot = { panelBindingVersion: "auth-v1", panelRevision: "list-head" }
+let externalDiffBranch = "ext-reviewed"
 const gitRoot = () => workspacePath === newWorkspace ? "/new-repo" : oldWorkspace
 const base = { success: true, isGitRepo: true, isWorktree: false, taskId: threadId, hasPendingDiff: true }
 window.api = {
@@ -73,6 +75,10 @@ window.api = {
     commitWorktree: async (_thread, _message, _files, options) => {
       if (!options.manualCommitSelection) {
         localCommitRevisions.push(options.panelRevision)
+        if (options.panelRepository) authorizedCommitFiles.push(_files)
+        if (options.panelRepository && options.panelRevision !== externalSnapshot.panelRevision) {
+          return { success: false, error: "当前仓库分支或提交已变更" }
+        }
         return { success: true, commitSha: "local" }
       }
       file = "after-multi-commit.txt"
@@ -123,13 +129,21 @@ window.api = {
       }
       return {
         ...base,
-        ...(options?.includePanelRevision ? { panelRevision: "workspace-" + branch } : {}),
-        ...(options?.panelRepository ? externalSnapshot : {}),
+        ...(options?.includePanelRevision ? {
+          panelRevision: "workspace-" + branch, commitPreviewTarget: { branch }
+        } : {}),
+        ...(options?.panelRepository ? {
+          ...externalSnapshot, commitPreviewTarget: { branch: externalDiffBranch }
+        } : {}),
         changedFilesTotal: benchmarkFiles?.length ?? 1,
         repositories: options?.panelRepository
           ? [{ path: options.worktreePath, displayPath: ".", gitRoot: options.worktreePath }]
           : [{ path: workspacePath, displayPath: ".", gitRoot: gitRoot() }],
-        files: benchmarkFiles ?? [{ path: file, status: "modified", additions: 1, deletions: 0 }],
+        files: benchmarkFiles ?? [{
+          path: file, status: "modified", additions: 1, deletions: 0,
+          ...(options?.panelRepository && externalDiffBranch === "ext-later"
+            ? { status: "renamed", previousPath: "later-source.txt", additions: 9 } : {})
+        }],
         totals: { fileCount: benchmarkFiles?.length ?? 1, additions: 1, deletions: 0 }
       }
     },
@@ -177,7 +191,7 @@ function render() {
   </>)
 }
 window.fixture = {
-  externalWrites, cancelledPushes, backgroundAttempts, localCommitRevisions,
+  externalWrites, cancelledPushes, backgroundAttempts, localCommitRevisions, authorizedCommitFiles,
   autoApprovedPush: () => runInteractiveGitPush(
     { threadId, label: "/background", target: { worktreePath: "/background" } },
     { canPrompt: () => false }
@@ -186,6 +200,10 @@ window.fixture = {
   finishCatalog: () => finishCatalog(),
   catalogWasCanceled: () => canceledCatalog,
   changeExternalFile: () => { file = "after-commit.txt" },
+  updateExternalDiff: () => {
+    externalDiffBranch = "ext-later"
+    externalSnapshot.panelRevision = "later-head"
+  },
   failWorkspaceDiff: () => { failWorkspaceDiff = true },
   finishPush: () => finishPush(),
   backgroundEscapes: () => backgroundEscapes,
@@ -438,6 +456,25 @@ render()
     await page.evaluate("window.fixture.changeExternalFile(); window.fixture.filesChanged('/external')")
     await page.getByRole("button", { name: "查看 after-commit.txt 的 diff" }).waitFor()
     assert.equal(await page.getByRole("button", { name: "查看 topic.txt 的 diff" }).count(), 0)
+    await page.getByRole("checkbox", { name: "选择文件 after-commit.txt", exact: true }).check()
+    await page.getByRole("button", { name: "Commit 提交", exact: true }).click()
+    const reviewedBranch = page.getByRole("dialog").getByTitle("ext-reviewed", { exact: true })
+    await reviewedBranch.waitFor()
+    const beforeDialogRefresh = await page.evaluate<number[]>("window.fixture.readCounts()")
+    await page.evaluate("window.fixture.updateExternalDiff(); window.fixture.filesChanged('/external')")
+    await waitForFileRefresh(beforeDialogRefresh)
+    assert.ok(await reviewedBranch.isVisible())
+    assert.ok(await page.getByRole("dialog").getByText("+1", { exact: true }).isVisible())
+    await page.getByRole("button", { name: "选择任务卡片" }).click()
+    await page.getByPlaceholder("手动输入卡号").fill("CARD")
+    await page.keyboard.press("Escape")
+    await page.locator("#git-message").fill("verify authorized branch")
+    await page.locator("#git-commit-button").click()
+    await page.waitForFunction("window.fixture.localCommitRevisions.length === 2")
+    assert.deepEqual(await page.evaluate("window.fixture.localCommitRevisions"), ["workspace-new-topic", "list-head"])
+    assert.deepEqual(await page.evaluate("window.fixture.authorizedCommitFiles"), [["after-commit.txt"]])
+    await page.getByText("当前仓库分支或提交已变更", { exact: true }).first().waitFor()
+    await page.keyboard.press("Escape")
     // An external repo has no task-workspace watcher to report a completed commit.
     await page.getByRole("button", { name: "Commit 提交" }).click()
     await page.locator("#git-commit-repository").click()

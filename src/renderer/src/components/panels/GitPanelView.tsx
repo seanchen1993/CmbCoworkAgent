@@ -451,6 +451,7 @@ function GitPanelWorkspaceView({
   }, [authorizedPath, readTarget])
   const commitSnapshot = useRef<GitPanelSnapshot & { branch?: string }>({})
   const commitRepositorySnapshots = useRef(new Map<string, GitRepositoryInfo>())
+  const [reviewedCommitFiles, setReviewedCommitFiles] = useState<GitPanelDiffFile[]>([])
   const rejectSnapshot = useRef<GitPanelSnapshot>({})
   const rejectRepositoryPath = useRef<string | null>(null)
   const showCustomizeView = useAppStore((state) => state.showCustomizeView)
@@ -757,12 +758,9 @@ function GitPanelWorkspaceView({
     if (!activeRepository) return files
     return files.filter((file) => isFileInRepository(file.path, activeRepository))
   }, [activeRepository, diffState?.files])
-  const getSelectedOperationPaths = useCallback(
-    (): string[] =>
-      (diffState?.files ?? []).flatMap((file) =>
-        selectedFilePaths.has(file.path) ? getGitPanelFileOperationPaths(file) : []
-      ),
-    [diffState?.files, selectedFilePaths]
+  const selectedFiles = useMemo(
+    () => visibleDiffFiles.filter((file) => selectedFilePaths.has(file.path)),
+    [selectedFilePaths, visibleDiffFiles]
   )
 
   const selectActiveRepository = useCallback((repositoryPath: string): void => {
@@ -1023,11 +1021,12 @@ function GitPanelWorkspaceView({
   }, [])
 
   const openCommitDialog = useCallback(() => {
-    const selectedOperationPaths = getSelectedOperationPaths()
+    const selectedOperationPaths = selectedFiles.flatMap(getGitPanelFileOperationPaths)
     const inferredRepository = resolveActionRepository(selectedOperationPaths)
     if (hasCheckoutRefresh(operationScope.current.diffPendingRoots, inferredRepository)) return
     commitMetaRequestIdRef.current += 1
     resetCommitForm()
+    setReviewedCommitFiles(selectedFiles)
     commitSnapshot.current = { ...panelWriteSnapshot(diffState), branch: diffState?.commitPreviewTarget?.branch }
     commitRepositorySnapshots.current = new Map(diffState?.repositories?.map(repo => [repo.path, repo]))
     if (authorizedPath && metaState?.panelCardNumber) setCommitCardNumber(metaState.panelCardNumber)
@@ -1035,7 +1034,7 @@ function GitPanelWorkspaceView({
     setCommitMetaState(null)
     setCommitMetaLoading(Boolean(inferredRepository))
     setSubmitAction("commit")
-  }, [authorizedPath, diffState, getSelectedOperationPaths, metaState?.panelCardNumber, resetCommitForm, resolveActionRepository])
+  }, [authorizedPath, diffState, selectedFiles, metaState?.panelCardNumber, resetCommitForm, resolveActionRepository])
 
   const selectCommitRepository = useCallback((repositoryPath: string): void => {
     commitMetaRequestIdRef.current += 1
@@ -1455,7 +1454,7 @@ function GitPanelWorkspaceView({
         )
         return
       }
-      const selectedOperationPaths = getSelectedOperationPaths()
+      const selectedOperationPaths = reviewedCommitFiles.flatMap(getGitPanelFileOperationPaths)
       const selectedPaths = actionRepository
         ? selectedOperationPaths.filter((filePath) =>
             isFileInRepository(filePath, actionRepository)
@@ -1564,7 +1563,7 @@ function GitPanelWorkspaceView({
       diffState?.hasPendingDiff,
       activeRepository,
       commitRepository,
-      getSelectedOperationPaths,
+      reviewedCommitFiles,
       hasMultipleRepositories,
       allowGitWrite,
       refresh,
@@ -1718,10 +1717,6 @@ function GitPanelWorkspaceView({
     [hasMultipleRepositories, repositories, skippedDirs]
   )
   const visibleFilesCount = diffState?.totals.fileCount ?? 0
-  const selectedFiles = useMemo(
-    () => visibleDiffFiles.filter((file) => selectedFilePaths.has(file.path)),
-    [selectedFilePaths, visibleDiffFiles]
-  )
   const selectedTotals = useMemo(
     () =>
       selectedFiles.reduce(
@@ -1735,10 +1730,10 @@ function GitPanelWorkspaceView({
     [selectedFiles]
   )
   const commitSelectedFiles = useMemo(() => {
-    if (!hasMultipleRepositories) return selectedFiles
+    if (!hasMultipleRepositories) return reviewedCommitFiles
     if (!commitRepository) return []
-    return selectedFiles.filter((file) => isFileInRepository(file.path, commitRepository))
-  }, [commitRepository, hasMultipleRepositories, selectedFiles])
+    return reviewedCommitFiles.filter((file) => isFileInRepository(file.path, commitRepository))
+  }, [commitRepository, hasMultipleRepositories, reviewedCommitFiles])
   const commitSelectedTotals = useMemo(
     () =>
       commitSelectedFiles.reduce(
@@ -2776,9 +2771,8 @@ function GitPanelWorkspaceView({
         submitDisabled={commitRepositoryCheckoutPending}
         branch={
           hasMultipleRepositories
-            ? (commitRepository && commitRepositorySnapshots.current.get(commitRepository.path)?.branch) ||
-              commitMetaState?.worktreeBranch || "-"
-            : commitSnapshot.current.branch || metaState?.worktreeBranch || "-"
+            ? (commitRepository && commitRepositorySnapshots.current.get(commitRepository.path)?.branch) || "-"
+            : commitSnapshot.current.branch || "-"
         }
         fileCount={commitSelectedTotals.fileCount}
         additions={commitSelectedTotals.additions}

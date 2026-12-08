@@ -909,7 +909,10 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
       options: { ...scope, includePushability: false }
     })).toMatchObject({ success: true, changedFilesTotal: 2 })
     const list = await invoke("getGitPanelDiffs", { options: { ...scope, includeDiffs: false } })
-    expect(list).toMatchObject({ success: true, changedFilesTotal: 2 })
+    expect(list).toMatchObject({
+      success: true, changedFilesTotal: 2,
+      commitPreviewTarget: { branch: git(repo, "symbolic-ref", "--short", "HEAD") }
+    })
     expect(list.files).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: "old.txt", status: "deleted", xy: " D" }),
       expect.objectContaining({ path: "new.txt", status: "untracked", xy: "??" })
