@@ -205,15 +205,22 @@ function buildRequirementInitializationMessage(
 ): string {
   const source =
     requirement.sourceType === "text"
-      ? `文本需求\n需求信息：${requirement.initialDescription.trim() || "未提供"}`
+      ? `文本需求`
       : requirement.sourceType === "link"
-        ? `链接需求\n需求链接：${requirement.link}`
-        : `文件需求\n需求文件：${requirement.sourceName || "未命名文件"}`
+        ? `链接需求`
+        : `文件需求`
+
+  const sourceDetail =
+    requirement.sourceType === "text"
+      ? `需求信息：${requirement.initialDescription.trim() || "未提供"}`
+      : requirement.sourceType === "link"
+        ? `需求链接：${requirement.link}`
+        : `需求文件：${requirement.sourceName || "未命名文件"}`
 
   const decisionInstruction = decideWithoutQuestions
-    ? "\n请由 AI 帮我做决定"
+    ? "\n决策方式：请由 AI 帮我做决定"
     : ""
-  return `需求名称：${requirement.title}\n需求来源：${source}${decisionInstruction}`
+  return `需求名称：${requirement.title}\n需求来源：${source}${decisionInstruction}\n${sourceDetail}`
 }
 
 function RequirementConversationSession({
