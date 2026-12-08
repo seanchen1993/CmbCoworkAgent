@@ -908,8 +908,9 @@ function App(): React.JSX.Element {
 
     const checkOptimizedSkillUpdates = async (): Promise<void> => {
       try {
-        const installedSkills = (await revalidateSkillCatalog(pluginVersion)).localSkills
-        const updates = await evolutionApi.listAvailableUpdates(installedSkills)
+        const updates = await evolutionApi.listAvailableUpdates(async () =>
+          cancelled ? [] : (await revalidateSkillCatalog(pluginVersion)).localSkills
+        )
         if (cancelled) return
 
         setCloudEvolutionUpdates(updates)

@@ -435,7 +435,7 @@ async function installPluginFromDir(
 
     upsertPlugin(meta)
     invalidateEnabledSkillsCache()
-    await invalidateGlobalMcpCapabilityService("plugin:update")
+    await invalidateGlobalMcpCapabilityService("plugin:update", source => source.pluginId === meta.id)
     notifyHooksChanged("plugin-installed")
 
     return { success: true, pluginName: parsed.name }
@@ -916,7 +916,7 @@ export function registerPluginHandlers(ipcMain: IpcMain): void {
           }
           deletePluginStorage(id)
           invalidateEnabledSkillsCache()
-          await invalidateGlobalMcpCapabilityService("plugin:delete")
+          await invalidateGlobalMcpCapabilityService("plugin:delete", source => source.pluginId === id)
           notifyHooksChanged("plugin-deleted")
           return { success: true }
         } catch (e) {
@@ -939,7 +939,7 @@ export function registerPluginHandlers(ipcMain: IpcMain): void {
         const { id, enabled } = payload
         setPluginEnabled(id, enabled)
         invalidateEnabledSkillsCache()
-        await invalidateGlobalMcpCapabilityService("plugin:setEnabled")
+        await invalidateGlobalMcpCapabilityService("plugin:setEnabled", source => source.pluginId === id)
         notifyHooksChanged("plugin-enabled-changed")
         return { success: true }
       } catch (e) {

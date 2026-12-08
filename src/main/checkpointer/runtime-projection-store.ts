@@ -35,7 +35,7 @@ import {
 import { isLosslessTranscriptPayload } from "../../shared/transcript-recovery-integrity"
 import { LEGACY_STRUCTURED_TRANSCRIPT_NOTICE, normalizeFragmentedThreadMessageContent, normalizeMessageContent,
   parseJsonValue } from "../../shared/thread-message-content"
-import { isCompletedRouteValuePrefix } from "../../shared/message-role-collision"
+import { isCompletedRouteValuePrefix } from "../../shared/message-role-identity"
 import { createHash, randomUUID, type Hash } from "node:crypto"
 import {
   formatDisplayMessageIdHash,
@@ -68,7 +68,7 @@ import {
   MESSAGE_PROVIDER_OCCURRENCE_METADATA_KEY,
   MESSAGE_PROVIDER_SOURCE_ID_METADATA_KEY,
   normalizeCompleteMessageIds
-} from "../../shared/message-role-collision"
+} from "../../shared/message-role-identity"
 import {
   isInternalNotificationMessage,
   isRestorableConversationTranscriptMessage,

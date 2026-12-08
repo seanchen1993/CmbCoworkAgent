@@ -467,15 +467,22 @@ export const evolutionApi = {
     }
   },
 
-  async listAvailableUpdates(installedSkills: InstalledSkillLike[]): Promise<EvolutionCandidate[]> {
+  async listAvailableUpdates(
+    installedSkills: InstalledSkillLike[] | (() => Promise<InstalledSkillLike[]>)
+  ): Promise<EvolutionCandidate[]> {
+    let published: EvolutionCandidate[]
     try {
-      const published = await this.listCandidates("published")
-      return filterAvailableUpdates(published, installedSkills)
+      published = await this.listCandidates("published")
     } catch (error) {
       const adopted = [...getAdoptedEvolutionCandidates().values()].map(candidateFromAdoptionRecord)
       if (adopted.length > 0) return adopted.sort((a, b) => a.skill_name.localeCompare(b.skill_name))
       throw error
     }
+    // Offline and empty feeds need only the locally saved adoption notices.
+    const local = typeof installedSkills === "function"
+      ? published.length ? await installedSkills() : []
+      : installedSkills
+    return filterAvailableUpdates(published, local)
   },
 
   ignoreCandidateUpdate(candidateId: string): void {

@@ -30,10 +30,15 @@ const h = vi.hoisted(() => {
   const { tmpdir } = require("os")
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { join } = require("path")
-  return { tempDir: mkdtempSync(join(tmpdir(), "adoption-index-test-")) as string }
+  return { rootUnavailable: false, tempDir: mkdtempSync(join(tmpdir(), "adoption-index-test-")) as string }
 })
 
-vi.mock("../storage", () => ({ getOpenworkDir: () => h.tempDir }))
+vi.mock("../storage", () => ({
+  getOpenworkDir: () => {
+    if (h.rootUnavailable) throw new Error("Storage root unavailable")
+    return h.tempDir
+  }
+}))
 vi.mock("fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("fs")>()
   return { ...fs, renameSync: vi.fn(fs.renameSync) }
@@ -41,8 +46,16 @@ vi.mock("fs", async (importOriginal) => {
 
 import {
   closeAdoptionIndex,
+  deleteOlderThan,
+  deleteMeasuredOlderThan,
+  deleteAdoptLineDetailsOlderThan,
+  deleteThreadActiveSkillsOlderThan,
+  cleanupAdoptionDeliveryRecords,
+  vacuumAdoptionIndex,
   commitAdoptionMeasurements,
+  enqueueCommitJob,
   enqueueEventOutbox,
+  enqueueEventOutboxBatch,
   finalizeGenMeasurement,
   findPendingGensForFile,
   flushAdoptionIndex,
@@ -50,6 +63,11 @@ import {
   getGenRowByEventId,
   getOutboxEvent,
   initializeAdoptionIndex,
+  pendingAdoptionIndexOpen,
+  settleDeferredAdoptionWrites,
+  prepareDeferredAdoptionIndex,
+  upsertThreadActiveSkills,
+  getThreadActiveSkillsRow,
   insertGenEvent,
   insertGenEventWithOutbox,
   markOutboxDeferred,
@@ -525,6 +543,185 @@ describe.sequential("adoption-index atomic snapshot persistence", () => {
     expect(existsSync(primaryPath)).toBe(true)
     expect(readFileSync(primaryPath).subarray(0, 16).toString("utf8")).toBe("SQLite format 3\0")
     expect(existsSync(primaryTempPath)).toBe(false)
+  })
+
+  it("defers a fresh index through idle flushes and persists the first concurrent writes", async () => {
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    expect(pendingAdoptionIndexOpen()).toBeUndefined()
+    expect(flushAdoptionIndex()).toBe(true)
+    expect(existsSync(primaryPath)).toBe(false)
+    upsertThreadActiveSkills("fresh-thread", ["a"], ["declared"])
+    upsertThreadActiveSkills("fresh-thread", ["b"], ["read"])
+    expect(getThreadActiveSkillsRow("fresh-thread")).toEqual({ skills: ["b"], skillSource: ["read"] })
+    const opening = prepareDeferredAdoptionIndex()
+    expect(pendingAdoptionIndexOpen()).toBe(opening)
+    expect(await opening).toBe(true)
+    expect(insertGenEvent(makeRow())).toBe(true)
+    expect(closeAdoptionIndex()).toBe(true)
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    expect(getThreadActiveSkillsRow("fresh-thread")).toEqual({ skills: ["b"], skillSource: ["read"] })
+    expect(getGenRowByEventId("g_test")).not.toBeNull()
+  })
+
+  it.each(["next write", "shutdown"])("replays pending skills after an open failure on %s", async (retry) => {
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    mkdirSync(primaryPath)
+    upsertThreadActiveSkills("first", ["alpha"], ["declared"])
+    expect(await pendingAdoptionIndexOpen()).toBe(false)
+    expect(getThreadActiveSkillsRow("first")?.skills).toEqual(["alpha"])
+    rmSync(primaryPath, { recursive: true })
+    if (retry === "next write") {
+      upsertThreadActiveSkills("next", ["beta"], ["read"])
+      expect(await pendingAdoptionIndexOpen()).toBe(true)
+    } else {
+      await settleDeferredAdoptionWrites()
+    }
+    expect(closeAdoptionIndex()).toBe(true)
+    expect(await initializeAdoptionIndex()).toBe(true)
+    expect(getThreadActiveSkillsRow("first")?.skills).toEqual(["alpha"])
+    if (retry === "next write") expect(getThreadActiveSkillsRow("next")?.skills).toEqual(["beta"])
+  })
+
+  it("retries a deferred write after the application data root becomes available", async () => {
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    try {
+      h.rootUnavailable = true
+      upsertThreadActiveSkills("offline", ["skill"], ["read"])
+      expect(await pendingAdoptionIndexOpen()).toBe(false)
+    } finally {
+      h.rootUnavailable = false
+    }
+    expect(await prepareDeferredAdoptionIndex()).toBe(true)
+    expect(closeAdoptionIndex()).toBe(true)
+    expect(await initializeAdoptionIndex()).toBe(true)
+    expect(getThreadActiveSkillsRow("offline")?.skills).toEqual(["skill"])
+  })
+
+  it("keeps an unused deferred index absent at shutdown and fences an obsolete opener", async () => {
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    expect(closeAdoptionIndex()).toBe(true)
+    expect(existsSync(primaryPath)).toBe(false)
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    const opening = prepareDeferredAdoptionIndex()
+    expect(closeAdoptionIndex()).toBe(false)
+    expect(await opening).toBe(false)
+    expect(existsSync(primaryPath)).toBe(false)
+  })
+
+  it("bounds repeated open failures and the pending attribution cache until shutdown recovery", async () => {
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      h.rootUnavailable = true
+      upsertThreadActiveSkills("first", ["old"], ["read"])
+      expect(await pendingAdoptionIndexOpen()).toBe(false)
+      expect(await prepareDeferredAdoptionIndex()).toBe(false)
+      expect(warn).toHaveBeenCalledTimes(1)
+      for (let i = 1; i <= 205; i++) {
+        upsertThreadActiveSkills(String(i), ["skill"], ["read"])
+        expect(pendingAdoptionIndexOpen()).toBeUndefined()
+      }
+      expect(warn).toHaveBeenCalledTimes(2)
+      expect(getThreadActiveSkillsRow("5")).toBeNull()
+      expect(getThreadActiveSkillsRow("6")?.skills).toEqual(["skill"])
+      upsertThreadActiveSkills("6", ["latest"], ["declared"])
+      h.rootUnavailable = false
+      expect(await prepareDeferredAdoptionIndex()).toBe(false)
+      await settleDeferredAdoptionWrites()
+      expect(closeAdoptionIndex()).toBe(true)
+      expect(await initializeAdoptionIndex()).toBe(true)
+      expect(getThreadActiveSkillsRow("first")).toBeNull()
+      expect(getThreadActiveSkillsRow("6")?.skills).toEqual(["latest"])
+      expect(getThreadActiveSkillsRow("205")?.skills).toEqual(["skill"])
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("recovered"), {
+        dropped: 6, replayed: 200
+      })
+    } finally {
+      h.rootUnavailable = false
+      warn.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it("retries repeated open failures on demand with capped backoff", async () => {
+    expect(await initializeAdoptionIndex(true)).toBe(true)
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      h.rootUnavailable = true
+      expect(await prepareDeferredAdoptionIndex()).toBe(false)
+      expect(await prepareDeferredAdoptionIndex()).toBe(false)
+      for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+        await vi.advanceTimersByTimeAsync(delay - 1)
+        const early = prepareDeferredAdoptionIndex()
+        expect(pendingAdoptionIndexOpen()).toBeUndefined()
+        expect(await early).toBe(false)
+        await vi.advanceTimersByTimeAsync(1)
+        const ready = prepareDeferredAdoptionIndex()
+        expect(pendingAdoptionIndexOpen()).toBe(ready)
+        expect(await ready).toBe(false)
+      }
+      expect(warn).toHaveBeenCalledTimes(4)
+      h.rootUnavailable = false
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(existsSync(primaryPath)).toBe(false)
+      expect(await prepareDeferredAdoptionIndex()).toBe(true)
+    } finally {
+      warn.mockRestore()
+      vi.useRealTimers()
+      h.rootUnavailable = false
+    }
+  })
+
+  it("keeps a healthy primary unchanged across reopen and an idle retention sweep", async () => {
+    expect(await initializeAdoptionIndex()).toBe(true)
+    expect(insertGenEvent(makeRow({ thread_id: null, root_thread_id: null }))).toBe(true)
+    expect(closeAdoptionIndex()).toBe(true)
+    const replace = vi.fn(renameSync)
+    setAdoptionIndexSnapshotReplaceForTest(replace)
+    expect(await initializeAdoptionIndex()).toBe(true)
+    deleteOlderThan(0)
+    deleteMeasuredOlderThan(0)
+    deleteAdoptLineDetailsOlderThan(0)
+    deleteThreadActiveSkillsOlderThan(0)
+    cleanupAdoptionDeliveryRecords(0)
+    expect(flushAdoptionIndex()).toBe(true)
+    expect(replace).not.toHaveBeenCalled()
+    vacuumAdoptionIndex()
+    expect(flushAdoptionIndex()).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(1)
+    replace.mockClear()
+    vacuumAdoptionIndex()
+    expect(flushAdoptionIndex()).toBe(true)
+    expect(replace).not.toHaveBeenCalled()
+    expect(insertGenEvent(makeRow({ event_id: "first-change-after-reopen" }))).toBe(true)
+    expect(closeAdoptionIndex()).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(1)
+  })
+
+  it("acknowledges idempotent retries without replacing a durable snapshot", async () => {
+    expect(await initializeAdoptionIndex()).toBe(true)
+    const event = { eventId: "retry", eventName: "code_adopt", payloadJson: "{}", createdAt: 1 }
+    const job = { jobId: "job", repoPath: "/repo", commitSha: "abcd", createdAt: 1 }
+    expect(enqueueEventOutbox(event)).toBe(true)
+    expect(enqueueCommitJob(job)?.status).toBe("pending")
+    expect(commitAdoptionMeasurements([], job.jobId).success).toBe(true)
+    const replace = vi.fn(renameSync)
+    setAdoptionIndexSnapshotReplaceForTest(replace)
+    expect(enqueueEventOutboxBatch([event, event])).toBe(true)
+    expect(enqueueCommitJob({ ...job, createdAt: 2 })?.status).toBe("completed")
+    expect(replace).not.toHaveBeenCalled()
+    expect(enqueueEventOutboxBatch([event, { ...event, eventId: "second" }])).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(1)
+    expect(enqueueCommitJob({ ...job, commitTimeMs: 3 })?.commit_time_ms).toBe(3)
+    expect(replace).toHaveBeenCalledTimes(2)
+    rmSync(primaryPath)
+    expect(enqueueEventOutbox(event)).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(3)
+    expect(closeAdoptionIndex()).toBe(true)
+    expect(await initializeAdoptionIndex()).toBe(true)
+    expect(getOutboxEvent("second")).not.toBeNull()
   })
 
   it("defers fsync for debounced saves until an explicit flush", async () => {

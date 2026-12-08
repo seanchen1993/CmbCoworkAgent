@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { parse, serialize, type DefaultTreeAdapterMap } from "parse5"
-import * as cssTree from "css-tree"
+import type { CssNode, StringNode, Url } from "css-tree"
 import type { DesignImportWarning } from "../../../shared/design-url-import"
 
 type HtmlNode = DefaultTreeAdapterMap["node"]
@@ -136,6 +136,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
     }
     return Buffer.concat(chunks)
   }
+  let syntax: typeof import("css-tree") | undefined
   const rewriteCss = async (
     css: string,
     base: string,
@@ -144,7 +145,8 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
     inline = false,
     owner = "main"
   ): Promise<string> => {
-    let ast: cssTree.CssNode
+    const cssTree = (syntax ??= await import("css-tree/dist/csstree.esm"))
+    let ast: CssNode
     try {
       ast = cssTree.parse(css, {
         parseCustomProperty: true,
@@ -154,7 +156,7 @@ export async function localizeCaptureAssets(options: CaptureAssetOptions): Promi
       warn("css_parse", "部分样式无法解析，已省略以避免残留远程引用。")
       return ""
     }
-    const urls: Array<{ node: cssTree.Url | cssTree.StringNode; imported: boolean }> = []
+    const urls: Array<{ node: Url | StringNode; imported: boolean }> = []
     cssTree.walk(ast, {
       visit: "Atrule",
       enter(node) {

@@ -8,11 +8,16 @@ import remarkRehype from "remark-rehype"
 import { unified } from "unified"
 
 export const CHAT_MARKDOWN_REMARK_PLUGINS = [remarkGfm]
-const markdownProcessor = unified()
-  .use(remarkParse)
-  .use(CHAT_MARKDOWN_REMARK_PLUGINS)
-  .use(remarkRehype, { allowDangerousHtml: true })
-  .freeze()
+function createMarkdownProcessor() {
+  return unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .freeze()
+}
+
+type MarkdownProcessor = ReturnType<typeof createMarkdownProcessor>
+let markdownProcessor: MarkdownProcessor | undefined
 
 const MAX_MARKDOWN_CHARACTERS = 256 * 1024
 const MAX_MARKDOWN_SYNTAX = 2048
@@ -41,7 +46,7 @@ function isSearchNavigation(properties: Record<string, unknown>): boolean {
 
 /** Keep generated footnote navigation out of both the DOM and saved body search. */
 export function markChatMarkdownSearchNavigation() {
-  return (tree: ReturnType<typeof markdownProcessor.runSync>) => {
+  return (tree: ReturnType<MarkdownProcessor["runSync"]>) => {
     const nodes = [...tree.children]
     while (nodes.length) {
       const node = nodes.pop()!
@@ -193,8 +198,9 @@ export function projectMarkdownVisibleText(
   }
   if (admission === "truncated") return { text: "", truncated: true }
 
-  let tree: ReturnType<typeof markdownProcessor.runSync>
+  let tree: ReturnType<MarkdownProcessor["runSync"]>
   try {
+    markdownProcessor ??= createMarkdownProcessor()
     tree = markdownProcessor.runSync(markdownProcessor.parse(markdown))
   } catch (error) {
     if (error instanceof RangeError) return { text: "", truncated: true }

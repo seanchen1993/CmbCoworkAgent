@@ -353,6 +353,7 @@ import { onTurnFileCapturesRecovered } from "./services/turn-file-sidecars"
 import { ownsSideHistory } from "./ipc/btw-chat"
 import { registerWorkspaceFilePreviewHandlers } from "./ipc/file-preview"
 import { trackChatDocumentNavigation, trustedChatDocumentWindow } from "./ipc/chat-attachment-window"
+import { closeBrowserProfileImportWorker } from "./browser/chrome/browser-profile-import-worker-client"
 import { closeWorkspaceFilePreviewWorker } from "./workspace-file-preview/client"
 import { closeFileAttachmentParserWorker } from "./file-attachment-parser/client"
 import {
@@ -371,7 +372,7 @@ import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
 import { registerScheduledTaskHandlers } from "./ipc/scheduled-tasks"
 import { registerBotHandlers } from "./ipc/bots"
-import { hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
+import { shouldRestoreLocalBotHost, hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
 import { registerHeartbeatHandlers } from "./ipc/heartbeat"
 import { registerMemoryHandlers } from "./ipc/memory"
 import { closeMemoryCatalogWorker } from "./memory-catalog/client"
@@ -1203,7 +1204,7 @@ if (browserNativeMessagingHostLaunch) {
 
     // Initialize adoption tracker (side-effect only; never blocks startup)
     try {
-      await initializeAdoptionTracker()
+      await initializeAdoptionTracker(true)
     } catch (err) {
       console.warn("[Main] AdoptionTracker init failed (disabled):", err)
     }
@@ -1232,7 +1233,8 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
     const deleteThread = registerThreadHandlers(ipcMain, canReadThreadHistory)
-    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)
+    registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow,
+      await shouldRestoreLocalBotHost())
     registerThreadSearchHandlers(ipcMain)
     registerTurnFileHandlers(
       ipcMain,
@@ -1869,6 +1871,9 @@ if (browserNativeMessagingHostLaunch) {
         .catch((err) => console.warn("[Main] stop built-in robot error:", err)),
       stopAllLsp().catch((err) => console.warn("[Main] stopAllLsp error:", err)),
       closeRuntime().catch((err) => console.warn("[Main] closeRuntime error:", err)),
+      closeBrowserProfileImportWorker().catch((err) =>
+        console.warn("[Main] close browser profile import worker error:", err)
+      ),
       closeThreadSearchWorker(),
       closeDurableMessageSearchWorker(),
       closeThreadMessageHydrationWorker().catch((err) =>

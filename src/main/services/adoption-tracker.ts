@@ -136,6 +136,8 @@ import {
   getCommitJob,
   getGenRowByEventId,
   initializeAdoptionIndex,
+  settleDeferredAdoptionWrites,
+  prepareDeferredAdoptionIndex,
   insertGenEventWithOutbox,
   listDueCommitJobs,
   listDueOutboxIds,
@@ -1329,6 +1331,7 @@ export const waitForAdoptionRecordGenIdleForTest = waitForPendingGenerationWrite
 /** Join the existing bounded Electron quit cleanup without delaying individual writes. */
 export async function shutdownAdoptionTrackerAfterWrites(): Promise<void> {
   await waitForPendingGenerationWrites()
+  await settleDeferredAdoptionWrites()
   shutdownAdoptionTracker()
 }
 
@@ -1456,6 +1459,8 @@ async function doRecordGen(
       return
     }
 
+    const opening = prepareDeferredAdoptionIndex()
+    if (opening && !(await opening)) return
     const relPath = input.workspacePath
       ? relative(input.workspacePath, absPath).replace(/\\/g, "/")
       : absPath.replace(/\\/g, "/")
@@ -3349,6 +3354,8 @@ export async function measureForCommit(
     console.warn("[AdoptionTracker] measureForCommit skipped — commit identity unavailable")
     return false
   }
+  const opening = prepareDeferredAdoptionIndex()
+  if (opening && !(await opening)) return false
   const job = enqueueCommitJob({
     jobId: identity.jobId,
     repoPath: identity.repoPath,
@@ -4108,11 +4115,11 @@ async function sweep(): Promise<void> {
 // Lifecycle
 // ─────────────────────────────────────────────────────────
 
-export async function initializeAdoptionTracker(): Promise<boolean> {
+export async function initializeAdoptionTracker(deferMissingIndex = false): Promise<boolean> {
   if (initialized) return true
   try {
     getAdoptionDir() // ensure dir exists
-    if (!(await initializeAdoptionIndex())) {
+    if (!(await initializeAdoptionIndex(deferMissingIndex))) {
       console.warn("[AdoptionTracker] index unavailable — tracker disabled")
       return false
     }

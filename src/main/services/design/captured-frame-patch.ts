@@ -2,7 +2,7 @@ import type { DesignPatchMetrics, DesignPatchTarget } from "../../../shared/desi
 import { decorateDesignNodes } from "../../../shared/design-node-ids"
 import { frameNodeId, splitFrameNodeId } from "../../../shared/design-captured-frame"
 import { readCapturedFrames, updateCapturedFrames } from "./captured-frame-source"
-import { sourceHash } from "./document-index"
+import { sourceHash } from "./document-source"
 import { DesignPatchTargetError } from "./patch-context"
 import { executeDesignPatch, type PatchExecutorOptions } from "./patch-executor"
 import type { AppliedDesignCandidate } from "./patch-applier"

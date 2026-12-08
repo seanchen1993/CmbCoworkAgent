@@ -2,7 +2,7 @@ import { BrowserWindow, type IpcMain, dialog, shell } from "electron"
 import * as fs from "fs/promises"
 import path from "path"
 import { randomUUID } from "crypto"
-import mammoth from "mammoth"
+import type mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import {
@@ -866,6 +866,7 @@ async function convertRequirementSourceToMarkdown(sourcePath: string): Promise<s
     return preview
   }
 
+  const { default: mammoth } = await import("mammoth")
   const result = await (mammoth as MammothMarkdownConverter).convertToMarkdown(
     { path: sourcePath },
     {

@@ -1,13 +1,15 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   DEPLOY_UNIT_V2_FILE,
   FEATURE_V2_FILE,
   initializeHarnessConfigV2,
   parseFeatureV2
 } from "./config-v2"
+
+import * as codec from "./json-codec-client"
 
 const roots: string[] = []
 afterEach(async () => {
@@ -41,6 +43,19 @@ async function read(root: string, name: string) {
 }
 
 describe("independent v2 configuration initialization", () => {
+  it("publishes both fresh stores atomically without opening a codec worker", async () => {
+    const writeInWorker = vi.spyOn(codec, "writeHarnessJsonInWorker")
+    const root = await mkdtemp(join(tmpdir(), "empty-feature-config-"))
+    roots.push(root)
+    try {
+      await Promise.all([initializeHarnessConfigV2(root), initializeHarnessConfigV2(root)])
+      expect(await read(root, FEATURE_V2_FILE)).toEqual({ version: 2, bindings: [] })
+      expect(await read(root, DEPLOY_UNIT_V2_FILE)).toEqual({ version: 2, mappings: [] })
+      expect(writeInWorker).not.toHaveBeenCalled()
+    } finally {
+      writeInWorker.mockRestore()
+    }
+  })
   it("preserves v1 bytes, stable mapping IDs, feature snapshots and missing workspace", async () => {
     const { root, feature, globalText, featureText } = await fixture()
     await initializeHarnessConfigV2(root)

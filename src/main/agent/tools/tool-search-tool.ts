@@ -32,6 +32,8 @@ import {
 } from "../../mcp/result-projection"
 import { renderToolHints } from "../../mcp/type-hints"
 import { getStoredToolExample } from "../../mcp/tool-example-store"
+import { waitForAbort } from "../../utils/wait-for-abort"
+import { prepareChineseTokenizer } from "./tool-search/chinese-tokenizer"
 import {
   buildMcpToolSearchDoc,
   buildSavedToolSearchDoc,
@@ -167,30 +169,30 @@ function buildSavedToolSearchSnapshot(tools: SavedCodeExecTool[]): string {
 
 function getCachedMcpSearchDocs(
   cache: SearchDocCacheEntry,
+  snapshot: string,
   tools: McpCapabilityTool[],
   options: ToolSearchOptions
 ): ToolSearchDoc[] {
-  const snapshot = buildMcpSearchSnapshot(tools)
   if (cache.snapshot === snapshot) return cache.docs
 
-  cache.snapshot = snapshot
   cache.docs = tools.map((tool) =>
     buildMcpToolSearchDoc(tool, {
       allowCallers: getMcpToolAllowCallers(tool, options)
     })
   )
+  cache.snapshot = snapshot
   return cache.docs
 }
 
 function getCachedSavedToolSearchDocs(
   cache: SearchDocCacheEntry,
+  snapshot: string,
   tools: SavedCodeExecTool[]
 ): ToolSearchDoc[] {
-  const snapshot = buildSavedToolSearchSnapshot(tools)
   if (cache.snapshot === snapshot) return cache.docs
 
-  cache.snapshot = snapshot
   cache.docs = tools.map((tool) => buildSavedToolSearchDoc(tool))
+  cache.snapshot = snapshot
   return cache.docs
 }
 
@@ -312,7 +314,7 @@ export function createSearchTool(service: McpCapabilityService, options: ToolSea
   const savedToolDocCache: SearchDocCacheEntry = { snapshot: "", docs: [] }
 
   return tool(
-    async (input) => {
+    async (input, config) => {
       const caller = String(input.caller ?? "invoke_deferred_tool")
       const isCodeExecCaller = options.codeExecRouteEnabled && caller === "code_exec"
       const allMcpTools = await service.listTools()
@@ -344,13 +346,20 @@ export function createSearchTool(service: McpCapabilityService, options: ToolSea
         )
       }
 
-      const mcpDocs = getCachedMcpSearchDocs(
-        isCodeExecCaller ? allMcpDocCache : lazyMcpDocCache,
-        searchableMcpTools,
-        options
+      const mcpCache = isCodeExecCaller ? allMcpDocCache : lazyMcpDocCache
+      const mcpSnapshot = buildMcpSearchSnapshot(searchableMcpTools)
+      const savedSnapshot = savedTools.length ? buildSavedToolSearchSnapshot(savedTools) : ""
+      config?.signal?.throwIfAborted()
+      const preparing = prepareChineseTokenizer(
+        input.query,
+        mcpCache.snapshot === mcpSnapshot ? "" : mcpSnapshot,
+        savedToolDocCache.snapshot === savedSnapshot ? "" : savedSnapshot
       )
-      const savedDocs =
-        savedTools.length > 0 ? getCachedSavedToolSearchDocs(savedToolDocCache, savedTools) : []
+      if (preparing) await waitForAbort(preparing, config?.signal)
+      const mcpDocs = getCachedMcpSearchDocs(mcpCache, mcpSnapshot, searchableMcpTools, options)
+      const savedDocs = savedTools.length
+        ? getCachedSavedToolSearchDocs(savedToolDocCache, savedSnapshot, savedTools)
+        : []
 
       const tools: SearchToolEntry[] = searchToolDocs(
         [...mcpDocs, ...savedDocs],

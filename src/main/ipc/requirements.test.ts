@@ -18,10 +18,16 @@ import {
   readAuthorizedRendererFile
 } from "../services/renderer-file-read-auth"
 
-const { openDialog, openPath } = vi.hoisted(() => ({
+const { openDialog, openPath, mammothLoaded } = vi.hoisted(() => ({
+  mammothLoaded: vi.fn(),
   openDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })),
   openPath: vi.fn(async () => "")
 }))
+
+vi.mock("mammoth", async importOriginal => {
+  mammothLoaded()
+  return importOriginal<typeof import("mammoth")>()
+})
 
 vi.mock("electron", () => ({
   app: {
@@ -52,6 +58,7 @@ beforeAll(async () => {
   process.env.USERPROFILE = tempHome
   requirements = await import("./requirements")
   requirements.registerRequirementHandlers(fakeIpcMain as never)
+  expect(mammothLoaded).not.toHaveBeenCalled()
 })
 
 afterAll(() => {

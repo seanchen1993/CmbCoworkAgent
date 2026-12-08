@@ -10,8 +10,8 @@ import {
   normalizeMessageRoleCollisionIds,
   orderMessagesByIncomingAnchors,
   orderMessagesByProviderOccurrence
-} from "./message-role-collision"
-import type { RoleCollisionMessage } from "./message-role-collision"
+} from "./message-role-identity"
+import type { RoleCollisionMessage } from "./message-role-identity"
 import { buildSubagentTaskInvocationIdentity } from "./subagent-invocation-identity"
 import { resolveToolResultOwnership, type ToolOwnershipMessage } from "./tool-result-ownership"
 import { extractVisibleReasoning } from "./model-reasoning"

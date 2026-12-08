@@ -1,17 +1,12 @@
-import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { parse } from "parse5"
-import * as css from "css-tree"
+import * as css from "css-tree/dist/csstree.esm"
 import { elements, attribute } from "../../../shared/design-tweaks"
-import {
-  designSourceNodes,
-  designAttr,
-  type DesignSourceNode
-} from "../../../shared/design-node-ids"
+import { designSourceNodes, type DesignSourceNode } from "../../../shared/design-node-ids"
+import { sourceHash } from "./document-source"
+export { nodeText, nodeTokens, sourceHash, verifyDesignPatchDependencies } from "./document-source"
 
-export const sourceHash = (text: string): string =>
-  `sha256:${createHash("sha256").update(text).digest("hex")}`
 export interface IndexedCssRule {
   id: string
   text: string
@@ -174,33 +169,4 @@ export function indexDesignDocument(
     cache.set(key, result)
   }
   return result
-}
-
-export function nodeText(node: DesignSourceNode): string {
-  const text = (n: typeof node.element | (typeof node.element.childNodes)[number]): string =>
-    "tagName" in n && ["script", "style", "template", "noscript"].includes(n.tagName)
-      ? ""
-      : "value" in n
-        ? n.value
-        : "childNodes" in n
-          ? n.childNodes.map((c) => text(c)).join(" ")
-          : ""
-  return text(node.element).replace(/\s+/g, " ").trim()
-}
-export function verifyDesignPatchDependencies(files: Record<string, string>): void {
-  for (const [file, hash] of Object.entries(files)) {
-    if (!fs.existsSync(file) || sourceHash(fs.readFileSync(file, "utf8")) !== hash)
-      throw new Error("引用的样式文件已变化，请重新提交修改")
-  }
-}
-export function nodeTokens(node: DesignSourceNode): string[] {
-  return [
-    node.element.tagName,
-    ...node.element.attrs.map((a) => `[${a.name}]`),
-    ...(designAttr(node.element, "class") || "")
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((c) => `.${c}`),
-    ...(designAttr(node.element, "id") ? [`#${designAttr(node.element, "id")}`] : [])
-  ]
 }

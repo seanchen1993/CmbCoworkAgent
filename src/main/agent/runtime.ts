@@ -94,7 +94,7 @@ import { createCompactionDiagnosticSink } from "../services/context-compaction-d
 import { runWithTrustedToolFilePreviewContext } from "../services/trusted-tool-file-preview"
 
 import { ChatOpenAI, ChatOpenAICompletions } from "@langchain/openai"
-import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { createRequire } from "node:module"
 import {
   DynamicStructuredTool,
   ToolInputParsingException,
@@ -1422,12 +1422,18 @@ export function isRetryableMcpTransportError(error: unknown): boolean {
   const status =
     typeof record?.status === "number"
       ? record.status
-      : typeof record?.statusCode === "number"
-        ? record.statusCode
-        : error instanceof StreamableHTTPError
-          ? error.code
-          : undefined
+      : typeof record?.statusCode === "number" ? record.statusCode : undefined
   if (status === 502 || status === 503 || status === 504) return true
+  if (status === undefined && error instanceof Error &&
+      (record?.code === 502 || record?.code === 503 || record?.code === 504)) {
+    // Resolve the same CommonJS SDK instance as the MCP adapter.
+    const sdk = typeof require === "function"
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      ? require("@modelcontextprotocol/sdk/client/streamableHttp.js")
+      : createRequire(import.meta.url)("@modelcontextprotocol/sdk/client/streamableHttp.js")
+    const { StreamableHTTPError } = sdk as typeof import("@modelcontextprotocol/sdk/client/streamableHttp.js")
+    if (error instanceof StreamableHTTPError) return true
+  }
 
   const message = error instanceof Error ? error.message : ""
   return (

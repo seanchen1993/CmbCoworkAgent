@@ -8,7 +8,8 @@ import {
   elements,
   type DesignTweaksState
 } from "../../../shared/design-tweaks"
-import { nodeText, nodeTokens, sourceHash, type DesignDocumentIndex } from "./document-index"
+import type { DesignDocumentIndex } from "./document-index"
+import { nodeText, nodeTokens, sourceHash } from "./document-source"
 
 export interface DesignPatchContext {
   protocol: "design-patch/1"

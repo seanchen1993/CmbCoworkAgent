@@ -17,7 +17,7 @@ import { getThemePreference, subscribeThemePreference } from "@/lib/theme-prefer
 import { cn } from "@/lib/utils"
 import { Terminal, type ITheme } from "@xterm/xterm"
 import { FitAddon } from "@xterm/addon-fit"
-import { WebglAddon } from "@xterm/addon-webgl"
+import { TerminalWebglRenderer } from "@/lib/terminal-webgl-renderer"
 import "@xterm/xterm/css/xterm.css"
 
 interface Session {
@@ -25,6 +25,7 @@ interface Session {
   termId: string | null
   xterm: Terminal
   fitAddon: FitAddon
+  webgl?: TerminalWebglRenderer
   container: HTMLDivElement
   running: boolean
   workDir: string
@@ -280,17 +281,10 @@ export function ClaudeCodePanel({ visible }: { visible?: boolean }): React.JSX.E
             }
             session.fitAddon.fit()
 
-            // 加载 WebGL，完成后刷新维度
-            try {
-              const webgl = new WebglAddon()
-              session.xterm.loadAddon(webgl)
-              webgl.onContextLoss(() => {
-                console.warn("[ClaudeCode] WebGL context lost, falling back to canvas")
-                webgl.dispose()
-              })
-            } catch (e) {
-              console.warn("[ClaudeCode] WebGL addon failed, using canvas renderer:", e)
-            }
+            const webgl = new TerminalWebglRenderer(session.xterm)
+            session.webgl = webgl
+            session.domCleanups.push(() => webgl.dispose())
+            webgl.setVisible(!document.hidden && activeSessionIdRef.current === session.id && isVisible())
 
             // #18 fix: 合并为一次延迟 fit
             setTimeout(() => {
@@ -722,6 +716,18 @@ export function ClaudeCodePanel({ visible }: { visible?: boolean }): React.JSX.E
       sessionsRef.current.clear()
     }
   }, [])
+
+  useEffect(() => {
+    const update = () => {
+      const panelVisible = visible !== false && !document.hidden
+      for (const session of sessionsRef.current.values()) {
+        session.webgl?.setVisible(panelVisible && session.id === activeSessionId)
+      }
+    }
+    update()
+    document.addEventListener("visibilitychange", update)
+    return () => document.removeEventListener("visibilitychange", update)
+  }, [visible, activeSessionId])
 
   // 面板从隐藏变为可见时，flush 积攒的 resize
   useEffect(() => {

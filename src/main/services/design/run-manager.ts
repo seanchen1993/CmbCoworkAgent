@@ -34,7 +34,7 @@ import {
   type DesignEditCommand,
   type DesignEditableDocument
 } from "../../../shared/design-edit"
-import { sourceHash, verifyDesignPatchDependencies } from "./document-index"
+import { sourceHash, verifyDesignPatchDependencies } from "./document-source"
 import { CAPTURE_FRAME_ATTRIBUTE, frameNodeId, splitFrameNodeId } from "../../../shared/design-captured-frame"
 import { editableCapturePath, readCapturedFrames, updateCapturedFrames } from "./captured-frame-source"
 import { inspectDesignDocument, type DesignDraftPreview } from "../../../shared/design-progressive"

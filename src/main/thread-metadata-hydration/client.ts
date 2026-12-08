@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { ResourceLimits, Worker } from "node:worker_threads"
 import { getDbPath } from "../storage"
 import type {
@@ -91,6 +92,7 @@ async function createBundledWorker(): Promise<Worker> {
 }
 
 export class ThreadMetadataHydrationClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -177,15 +179,23 @@ export class ThreadMetadataHydrationClient {
   private async getWorker(): Promise<Worker> {
     if (this.worker) return this.worker
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
-      .then((worker) => {
+    this.workerPromise = this.idle.open(this.workerFactory)
+      .then(async (worker) => {
         if (this.closing) {
-          void worker.terminate()
+          await worker.terminate()
           throw new ThreadMetadataHydrationWorkerUnavailableError(
             "Thread metadata hydration client is closing"
           )
         }
         this.worker = worker
+        this.idle.watch(worker, () => {
+          if (this.worker !== worker || this.closing || this.activeRequestCount > 0) {
+            return false
+          }
+          this.worker = null
+          this.workerPromise = null
+          return true
+        })
         worker.on("message", this.handleResponse)
         worker.on("error", (error) => this.handleWorkerFailure(worker, error))
         worker.on("exit", (code) => {
@@ -532,6 +542,7 @@ export class ThreadMetadataHydrationClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     for (const request of this.pending.values()) {
       Atomics.store(request.cancellation, 0, 1)
       request.reject(
@@ -546,10 +557,10 @@ export class ThreadMetadataHydrationClient {
     this.workspacePathRequests.clear()
     this.gitContextRequests.clear()
     this.firstPageFlights.clear()
-    const worker = this.worker
+    const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {

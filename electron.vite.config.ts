@@ -97,10 +97,16 @@ function optionalMmjModule() {
   }
 }
 
-export default defineConfig({
+// Some page scripts and workers run serialized functions in a second JavaScript realm.
+// Preserve their identifiers and expressions when reducing production bundle size.
+const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minifySyntax: false }
+
+export default defineConfig(({ command }) => ({
   main: {
+    esbuild: command === "build" ? compactOutput : undefined,
     // Bundle all dependencies into the main process
     build: {
+      minify: command === "build" ? "esbuild" : false,
       externalizeDeps: {
         exclude: [
           "decode-named-character-reference", "micromark-util-decode-numeric-character-reference",
@@ -130,8 +136,10 @@ export default defineConfig({
       }
     }
   },
-  preload: {},
+  preload: { esbuild: command === "build" ? compactOutput : undefined, build: { minify: command === "build" ? "esbuild" : false } },
   renderer: {
+    esbuild: command === "build" ? compactOutput : undefined,
+    build: { minify: command === "build" ? "esbuild" : false },
     cacheDir: resolve("node_modules/.vite/renderer"),
     // Run the same Virtuoso transform in dev instead of pre-bundling past it.
     optimizeDeps: { exclude: ["react-virtuoso"] },
@@ -170,4 +178,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

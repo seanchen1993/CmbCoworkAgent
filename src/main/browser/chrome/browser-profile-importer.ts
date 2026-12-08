@@ -1,7 +1,7 @@
 import { execFile } from "child_process"
 import { createDecipheriv, createHash, pbkdf2Sync } from "crypto"
-import { access, copyFile, mkdtemp, readFile, readdir, rm, stat } from "fs/promises"
-import { homedir, tmpdir } from "os"
+import { access, readFile, readdir, stat } from "fs/promises"
+import { homedir } from "os"
 import { join, resolve } from "path"
 import { promisify } from "util"
 import initSqlJs, { Database as SqlJsDatabase } from "sql.js"
@@ -457,20 +457,15 @@ async function readChromeCookies(
   localState: Record<string, unknown> | null,
   options: BrowserProfileImportReadOptions
 ): Promise<ChromeCookieReadResult> {
-  const tempDirectory = await mkdtemp(join(tmpdir(), "cmb-browser-profile-import-"))
+  // sql.js already opens a private in-memory image. A terminated worker must leave
+  // no copy of the profile in the system temp directory.
+  const databaseBytes = await readFile(cookieStorePath)
+  const SQL = await loadSqlJs()
+  const database = new SQL.Database(databaseBytes)
   try {
-    const copiedStorePath = join(tempDirectory, "Cookies")
-    await copyFile(cookieStorePath, copiedStorePath)
-    const databaseBytes = await readFile(copiedStorePath)
-    const SQL = await loadSqlJs()
-    const database = new SQL.Database(databaseBytes)
-    try {
-      return await readChromeCookiesFromDatabase(database, localState, options)
-    } finally {
-      database.close()
-    }
+    return await readChromeCookiesFromDatabase(database, localState, options)
   } finally {
-    await rm(tempDirectory, { recursive: true, force: true })
+    database.close()
   }
 }
 

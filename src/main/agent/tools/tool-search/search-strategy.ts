@@ -1,15 +1,6 @@
-import { createRequire } from "module"
 import type { SavedCodeExecTool } from "../../../code-exec/saved-tool-store"
 import type { McpCapabilityTool } from "../../../mcp/capability-types"
-
-const require = createRequire(import.meta.url)
-const Segment = require("segment") as new () => {
-  useDefault(): void
-  doSegment(text: string, options?: { simple?: boolean; stripPunctuation?: boolean }): string[]
-}
-
-const segmenter = new Segment()
-segmenter.useDefault()
+import { tokenizeChinese } from "./chinese-tokenizer"
 
 type ToolSearchSource = "mcp" | "saved_tool"
 export type ToolSearchCaller = "invoke_deferred_tool" | "code_exec"
@@ -61,7 +52,7 @@ function tokenizeBase(value: string): string[] {
     if (!segment.trim()) continue
 
     if (chineseRegex.test(segment)) {
-      const chineseTokens = segmenter.doSegment(segment, { simple: true, stripPunctuation: true })
+      const chineseTokens = tokenizeChinese(segment)
       for (const token of chineseTokens) {
         const normalized = normalizeLiteral(token)
         if (normalized) tokens.push(normalized)
@@ -138,8 +129,8 @@ interface RequiredSearchTerm {
   tokenGroups: QueryTokenGroup[]
 }
 
-function buildQueryTokenGroups(query: string): QueryTokenGroup[] {
-  return tokenizeBase(query).map((token) => {
+function buildQueryTokenGroups(tokens: string[]): QueryTokenGroup[] {
+  return tokens.map((token) => {
     const variant = deriveEnglishTokenVariant(token)
     return {
       primary: token,
@@ -164,7 +155,7 @@ function buildRequiredSearchTerms(query: string): RequiredSearchTerm[] {
     .map((term) => ({
       literal: normalizeLiteral(term),
       phrase: normalizePhrase(term),
-      tokenGroups: buildQueryTokenGroups(term)
+      tokenGroups: buildQueryTokenGroups(tokenizeBase(term))
     }))
 }
 
@@ -439,7 +430,7 @@ export function searchToolDocs(
   const queryLiteral = normalizeLiteral(query)
   const queryPhrase = normalizePhrase(query)
   const queryTokens = tokenizeBase(query)
-  const queryTokenGroups = buildQueryTokenGroups(query)
+  const queryTokenGroups = buildQueryTokenGroups(queryTokens)
   const requiredTerms = buildRequiredSearchTerms(query)
 
   if (!queryLiteral && queryTokens.length === 0) return []

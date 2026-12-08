@@ -1,5 +1,5 @@
 import { parse, type DefaultTreeAdapterTypes as Tree } from "parse5"
-import * as css from "css-tree"
+import * as css from "css-tree/dist/csstree.esm"
 import { designAttr } from "../../../shared/design-node-ids"
 import {
   parseDesignEditCommand,
@@ -20,7 +20,7 @@ import {
   type DesignTweakDeclaration
 } from "../../../shared/design-tweaks"
 import { inspectDesignDocument } from "../../../shared/design-progressive"
-import { sourceHash } from "./document-index"
+import { sourceHash } from "./document-source"
 import {
   indexEditableSource,
   stabilizeEditableSource,

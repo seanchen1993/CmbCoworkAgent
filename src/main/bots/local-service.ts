@@ -8,6 +8,7 @@ import { existsSync, realpathSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import { openNativeSqliteDatabase, NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { isSqliteRecoveryFamilyAbsent } from "../db/sqlite-recovery-family"
 import { BotStore } from "./store"
 import { BotTelemetryReporter } from "./telemetry-reporter"
 import { buildEventContext, getEventReporter } from "../services/event-reporter"
@@ -35,6 +36,7 @@ import { readForkInputProjections } from "./fork-input-projection"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
 
 let host: LocalBotHost | undefined
+let onHostReady: ((localHost: LocalBotHost) => void) | undefined
 let telemetry: BotTelemetryReporter | undefined
 let database: NativeSqliteAdapter | undefined
 let memory: BotMemoryService | undefined
@@ -127,7 +129,31 @@ export function getBotMemoryService(): BotMemoryService {
   }))
 }
 
-export function initializeBotNotificationDispatch(): void {
+function botDatabasePath(): string {
+  return join(getCmbCoworkAgentDataRoot(), "bots", "control.sqlite")
+}
+
+export async function shouldRestoreLocalBotHost(): Promise<boolean> {
+  try {
+    return !await isSqliteRecoveryFamilyAbsent(botDatabasePath())
+  } catch (error) {
+    // A probe failure must not skip recovery of existing jobs or schedules.
+    console.warn("[Bots] Could not inspect the local store at startup", error)
+    return true
+  }
+}
+
+export function initializeBotNotificationDispatch(onReady?: (localHost: LocalBotHost) => void): void {
+  onHostReady = onReady
+  if (host) onHostReady?.(host)
+  else {
+    // Fork input decisions are stored with the messages in the main database.
+    setBotHistoryInputSource({
+      forkInputs: readForkInputProjections,
+      works: () => [],
+      inputs: () => new Map()
+    })
+  }
   const dispatch = createBotNotificationDispatcher(getThreadCore, getLocalBotHost)
   pendingNotificationScheduler.setManagedDispatcher((notice) =>
     shutdown ? Promise.resolve(true) : dispatch(notice)
@@ -137,10 +163,7 @@ export function initializeBotNotificationDispatch(): void {
 export function getLocalBotHost(): LocalBotHost {
   if (shutdown) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
   if (host) return host
-  database = openNativeSqliteDatabase(
-    join(getCmbCoworkAgentDataRoot(), "bots", "control.sqlite"),
-    "Bots"
-  ).database
+  database = openNativeSqliteDatabase(botDatabasePath(), "Bots").database
   try {
     summaries ??= createBotMemoryMaintainer(
       getBotMemoryService(),
@@ -400,6 +423,7 @@ export function getLocalBotHost(): LocalBotHost {
       works: threadId => host?.desktopDeliveryWorks(threadId) ?? [],
       inputs: (botId, threadId, ids, workIds, purpose) => host?.inputProjections(botId, threadId, ids, workIds, purpose) ?? new Map()
     })
+    onHostReady?.(host)
     return host
   } catch (error) {
     database.close()
@@ -422,7 +446,7 @@ export function removeLocalBotMessageReactionsForThreads(threadIds: readonly str
     host.removeMessageReactionsForThreads(ids)
     return
   }
-  const path = join(getCmbCoworkAgentDataRoot(), "bots", "control.sqlite")
+  const path = botDatabasePath()
   if (!existsSync(path)) return
   // The normal opener performs recovery/migrations. Orphan cleanup only opens this existing DB.
   const cleanup = new NativeSqliteAdapter(new DatabaseSync(path, { timeout: 0 }))
@@ -465,6 +489,7 @@ export function removeLocalBotMessageReactionsForThreads(threadIds: readonly str
 export function stopLocalBotHost(): Promise<void> {
   if (shutdown) return shutdown
   stopFollowingCatalog?.()
+  onHostReady = undefined
   shutdown = Promise.resolve().then(async () => {
     const results: PromiseSettledResult<unknown>[] = []
     results.push(...(await Promise.allSettled([host?.stop()])))

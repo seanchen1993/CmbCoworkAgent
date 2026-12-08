@@ -5,8 +5,7 @@ import type {
 } from "../../../shared/design-patch"
 import { shouldUseDesignPatch } from "../../../shared/design-patch"
 import type { DesignTweaksState } from "../../../shared/design-tweaks"
-import { indexDesignDocument } from "./document-index"
-import { applyDesignPatch, type AppliedDesignCandidate } from "./patch-applier"
+import type { AppliedDesignCandidate } from "./patch-applier"
 import { preparePatchContext, expandPatchContext, DesignPatchScopeError } from "./patch-context"
 
 export interface PatchModelMessage {
@@ -224,6 +223,11 @@ export async function executeDesignPatch(
   }
   abort()
   options.status({ phase: "locating", message: "正在定位目标并提取样式依赖" })
+  const [{ indexDesignDocument }, { applyDesignPatch }] = await Promise.all([
+    import("./document-index"),
+    import("./patch-applier")
+  ])
+  abort()
   const index = indexDesignDocument(options.html, options.artifactPath, options.workspacePath)
   let prepared = preparePatchContext(
     index,

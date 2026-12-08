@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { Worker } from "node:worker_threads"
 import type { ParsedDocument } from "../file-parser"
 import {
@@ -38,6 +39,7 @@ function cancelledError(message = "File attachment parsing was cancelled"): Erro
 }
 
 export class FileAttachmentParserClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -88,13 +90,21 @@ export class FileAttachmentParserClient {
     if (this.closing) throw cancelledError("File attachment parser is closing")
     if (this.worker) return this.worker
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
-      .then((worker) => {
+    this.workerPromise = this.idle.open(this.workerFactory)
+      .then(async (worker) => {
         if (this.closing) {
-          void worker.terminate()
+          await worker.terminate()
           throw cancelledError("File attachment parser is closing")
         }
         this.worker = worker
+        this.idle.watch(worker, () => {
+          if (this.worker !== worker || this.closing || this.latestRequests.size > 0) {
+            return false
+          }
+          this.worker = null
+          this.workerPromise = null
+          return true
+        })
         worker.on("message", this.handleMessage)
         worker.on("error", (error) => this.failWorker(worker, error))
         worker.on("exit", (code) => {
@@ -184,11 +194,12 @@ export class FileAttachmentParserClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     for (const latestKey of [...this.latestRequests.keys()]) this.cancelLatest(latestKey)
     const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     worker.postMessage({ type: "shutdown" })
     await worker.terminate()
   }

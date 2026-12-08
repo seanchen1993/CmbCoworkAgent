@@ -81,19 +81,17 @@ export function registerBotHandlers(
   deleteThread?: ThreadDeletionService,
   im?: Pick<BuiltinRobotManager, "setBotHostResolver" | "botChannelStatus" | "requireBotChannel">,
   getFeatureWindow?: () => BrowserWindow | null,
-  getChatWindow = getFeatureWindow
+  getChatWindow = getFeatureWindow,
+  restoreLocalHost = true
 ): void {
   if (getFeatureWindow) configureBotFeatureWindow(getFeatureWindow)
   setBotConversationDeletionService(deleteThread)
-  initializeBotNotificationDispatch()
-  im?.setBotHostResolver(getLocalBotHost)
   const imChannel = () => {
     if (!im) throw new BotError("CONFLICT", "IM 接入尚未初始化")
     return im.requireBotChannel()
   }
   let subscribedHost: ReturnType<typeof getLocalBotHost> | undefined
-  const hostFor = (id: unknown) => {
-    const host = localHost(id)
+  const subscribeHost = (host: ReturnType<typeof getLocalBotHost>) => {
     if (!subscribedHost) {
       host.subscribe((event) => {
         for (const window of BrowserWindow.getAllWindows()) {
@@ -103,10 +101,16 @@ export function registerBotHandlers(
       })
       subscribedHost = host
     }
+  }
+  initializeBotNotificationDispatch(subscribeHost)
+  const hostFor = (id: unknown) => {
+    const host = localHost(id)
+    subscribeHost(host)
     return host
   }
+  im?.setBotHostResolver(() => hostFor(LOCAL_BOT_HOST_ID))
   // Optional workspace initialization must not prevent the existing workbench from opening.
-  try {
+  const restoreFeatureHost = () => {
     const featureHost = hostFor(LOCAL_BOT_HOST_ID)
     const projects = featureHost.featureStore.followedProjects()
     if (projects.length) {
@@ -121,8 +125,13 @@ export function registerBotHandlers(
         })
         .catch((error) => console.warn("[BotFeatures] 项目交办恢复失败", error))
     }
-  } catch (error) {
-    console.error("[Bots] Local host unavailable", error)
+  }
+  if (restoreLocalHost) {
+    try {
+      restoreFeatureHost()
+    } catch (error) {
+      console.error("[Bots] Local host unavailable", error)
+    }
   }
 
   registerBotFileHandlers(ipcMain, hostFor, getChatWindow)
@@ -640,7 +649,12 @@ export function registerBotHandlers(
     return { threadId: work?.threadId ?? bot.threadId }
   })
   ipcMain.handle("bots:snapshot", (_event, hostId: unknown) => hostFor(hostId).snapshot())
-  ipcMain.handle("bots:has-unread", (_event, hostId: unknown) => hostFor(hostId).hasUnread())
+  ipcMain.handle("bots:has-unread", (_event, hostId: unknown) => {
+    // The sidebar asks before the Bot panel opens. Keep a new installation free of a
+    // control DB until a desktop, IM, or background action actually uses the host.
+    if (hostId === LOCAL_BOT_HOST_ID && !restoreLocalHost && !subscribedHost) return false
+    return hostFor(hostId).hasUnread()
+  })
   ipcMain.handle(
     "bots:exchange",
     (_event, hostId: unknown, botId: unknown, taskId: unknown, groupId: unknown, workId: unknown, imConversationId: unknown) =>

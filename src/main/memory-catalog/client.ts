@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import { dirname, join } from "node:path"
 import type { ResourceLimits, Worker } from "node:worker_threads"
 import { GLOBAL_MEMORY_DIR, MEMORY_ROOT_DIR, PROJECTS_MEMORY_DIR } from "../memory/paths"
@@ -78,6 +79,7 @@ function defaultSource(): MemoryCatalogSource {
 }
 
 export class MemoryCatalogClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -135,13 +137,21 @@ export class MemoryCatalogClient {
     }
     if (this.worker) return this.worker
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
-      .then((worker) => {
+    this.workerPromise = this.idle.open(this.workerFactory)
+      .then(async (worker) => {
         if (this.closing) {
-          void worker.terminate()
+          await worker.terminate()
           throw new MemoryCatalogWorkerUnavailableError("Memory catalog client is closing")
         }
         this.worker = worker
+        this.idle.watch(worker, () => {
+          if (this.worker !== worker || this.closing || this.generations.size > 0 || this.pendingById.size > 0) {
+            return false
+          }
+          this.worker = null
+          this.workerPromise = null
+          return true
+        })
         worker.on("message", this.handleResponse)
         worker.on("error", (error) => this.handleWorkerFailure(worker, error))
         worker.on("exit", (code) => {
@@ -234,14 +244,16 @@ export class MemoryCatalogClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     for (const scope of [...this.latestByScope.keys()]) this.cancelScope(scope)
     // Invalidate requests that are still waiting for Worker startup and have
     // not yet been attached to latestByScope.
     this.generations.clear()
-    const worker = this.worker
+    const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (worker) await worker.terminate()
+    if (!worker) return this.idle.waitForRetirement()
+    await worker.terminate()
   }
 }
 

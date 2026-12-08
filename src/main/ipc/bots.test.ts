@@ -135,7 +135,8 @@ function register(
   deleteThread?: Parameters<typeof registerBotHandlers>[1],
   event: unknown = {},
   im?: Parameters<typeof registerBotHandlers>[2],
-  getMainWindow?: Parameters<typeof registerBotHandlers>[3]
+  getMainWindow?: Parameters<typeof registerBotHandlers>[3],
+  restoreLocalHost = true
 ) {
   const handlers = new Map<string, (...args: unknown[]) => unknown>()
   registerBotHandlers(
@@ -144,7 +145,9 @@ function register(
     } as unknown as IpcMain,
     deleteThread,
     im,
-    getMainWindow
+    getMainWindow,
+    undefined,
+    restoreLocalHost
   )
   return (channel: string, ...args: unknown[]) => handlers.get(channel)!(event, ...args)
 }
@@ -1281,6 +1284,20 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.exchangeHistory).toHaveBeenCalledWith("a", "task", "group", "cursor", undefined, undefined)
     call("bots:exchange-history", "local", "a", "task", undefined, "cursor", undefined, "im-one")
     expect(fixture.exchangeHistory).toHaveBeenLastCalledWith("a", "task", undefined, "cursor", undefined, "im-one")
+  })
+
+  it("keeps the empty sidebar cold and subscribes to the first IM-created host", () => {
+    const manager = {
+      setBotHostResolver: vi.fn(), botChannelStatus: vi.fn(), requireBotChannel: vi.fn()
+    }
+    const call = register(undefined, {}, manager, undefined, false)
+    expect(call("bots:has-unread", "local")).toBe(false)
+    expect(() => call("bots:has-unread", "remote")).toThrow("仅支持本机")
+    expect(fixture.getHost).not.toHaveBeenCalled()
+    fixture.getHost.mockReturnValue({ ...fixture, hasUnread: () => true })
+    manager.setBotHostResolver.mock.calls[0][0]()
+    expect(call("bots:has-unread", "local")).toBe(true)
+    expect(fixture.subscribe).toHaveBeenCalledTimes(1)
   })
 
   it("returns a local unread boolean from existing activity without loading or marking conversations", () => {
