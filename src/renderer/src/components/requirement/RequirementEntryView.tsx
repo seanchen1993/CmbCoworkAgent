@@ -218,6 +218,7 @@ export function RequirementEntryView({
   )
   const openRequirementRequestRef = useRef(0)
   const [autoGeneratePrd, setAutoGeneratePrd] = useState(false)
+  const [decideWithoutQuestions, setDecideWithoutQuestions] = useState(false)
   const [requirements, setRequirements] = useState<RequirementRecord[]>([])
   const [requirementsLoaded, setRequirementsLoaded] = useState(false)
   const [requirementSpaceLoading, setRequirementSpaceLoading] = useState(false)
@@ -1255,6 +1256,7 @@ export function RequirementEntryView({
           onBack={() => setScreen("history")}
           onNew={() => startNewRequirement()}
           autoGeneratePrd={autoGeneratePrd}
+          decideWithoutQuestions={decideWithoutQuestions}
         />
       )}
 
@@ -1387,6 +1389,7 @@ export function RequirementEntryView({
             setSelectedRequirement(nextRequirement)
             setSelectedRequirementThreadId(nextThreadId)
             setAutoGeneratePrd(options?.autoGeneratePrd ?? true)
+            setDecideWithoutQuestions(options?.decideWithoutQuestions ?? false)
             setScreen("conversation")
           }}
         />

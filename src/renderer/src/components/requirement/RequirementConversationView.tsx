@@ -199,7 +199,10 @@ function isRequirementPrdGenerationCompleted(
   )
 }
 
-function buildRequirementInitializationMessage(requirement: RequirementRecord): string {
+function buildRequirementInitializationMessage(
+  requirement: RequirementRecord,
+  decideWithoutQuestions: boolean
+): string {
   const source =
     requirement.sourceType === "text"
       ? `文本需求\n需求信息：${requirement.initialDescription.trim() || "未提供"}`
@@ -207,7 +210,10 @@ function buildRequirementInitializationMessage(requirement: RequirementRecord): 
         ? `链接需求\n需求链接：${requirement.link}`
         : `文件需求\n需求文件：${requirement.sourceName || "未命名文件"}`
 
-  return `需求名称：${requirement.title}\n需求来源：${source}`
+  const decisionInstruction = decideWithoutQuestions
+    ? "\n请由 AI 帮我做决定"
+    : ""
+  return `需求名称：${requirement.title}\n需求来源：${source}${decisionInstruction}`
 }
 
 function RequirementConversationSession({
@@ -221,7 +227,8 @@ function RequirementConversationSession({
   onDeleteRequirement,
   onBack,
   onNew,
-  autoGeneratePrd
+  autoGeneratePrd,
+  decideWithoutQuestions
 }: {
   requirement: RequirementRecord
   selectedThreadId: string | null
@@ -234,6 +241,7 @@ function RequirementConversationSession({
   onBack: () => void
   onNew: () => void
   autoGeneratePrd: boolean
+  decideWithoutQuestions: boolean
 }): React.JSX.Element {
   const selectThread = useAppStore((state) => state.selectThread)
   const createThread = useAppStore((state) => state.createThread)
@@ -1279,7 +1287,7 @@ function RequirementConversationSession({
         const now = new Date()
         threadActions.addQueuedMessage({
           id: crypto.randomUUID(),
-          text: buildRequirementInitializationMessage(requirement),
+          text: buildRequirementInitializationMessage(requirement, decideWithoutQuestions),
           contextLabel: "requirement-workbench",
           skillBlock: formatRequirementWorkbenchSlashSkill(skill),
           skillName: skill.name,
@@ -1295,6 +1303,7 @@ function RequirementConversationSession({
       })
   }, [
     autoGeneratePrd,
+    decideWithoutQuestions,
     requirement,
     threadId,
     messageCount,
@@ -1512,7 +1521,8 @@ export function RequirementConversationView({
   onDeleteRequirement,
   onBack,
   onNew,
-  autoGeneratePrd = false
+  autoGeneratePrd = false,
+  decideWithoutQuestions = false
 }: {
   requirement: RequirementRecord
   selectedThreadId: string | null
@@ -1523,6 +1533,7 @@ export function RequirementConversationView({
   onBack: () => void
   onNew: () => void
   autoGeneratePrd?: boolean
+  decideWithoutQuestions?: boolean
 }): React.JSX.Element {
   // The session is intentionally keyed by thread so its thread-specific workspace state resets.
   // Keep list filtering one level above it so selecting a conversation does not clear the search.
@@ -1542,6 +1553,7 @@ export function RequirementConversationView({
       onBack={onBack}
       onNew={onNew}
       autoGeneratePrd={autoGeneratePrd}
+      decideWithoutQuestions={decideWithoutQuestions}
     />
   )
 }

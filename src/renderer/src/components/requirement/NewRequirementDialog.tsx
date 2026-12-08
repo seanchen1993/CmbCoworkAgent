@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowRight,
+  Brain,
   Building2,
   Check,
   ChevronsUpDown,
@@ -149,7 +150,7 @@ export function NewRequirementDialog({
   initialSource?: UploadSource
   onStartConversation: (
     requirement: RequirementRecord,
-    options?: { autoGeneratePrd?: boolean }
+    options?: { autoGeneratePrd?: boolean; decideWithoutQuestions?: boolean }
   ) => void | Promise<void>
 }): React.JSX.Element {
   const [source, setSource] = useState<UploadSource>(initialSource)
@@ -159,6 +160,7 @@ export function NewRequirementDialog({
   const [title, setTitle] = useState("")
   const [url, setUrl] = useState("")
   const [initialDescription, setInitialDescription] = useState("")
+  const [decideWithoutQuestions, setDecideWithoutQuestions] = useState(false)
   const [workDir, setWorkDir] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [preparingSkill, setPreparingSkill] = useState(false)
@@ -396,7 +398,7 @@ export function NewRequirementDialog({
       // Every new requirement starts with a visible workbench prompt. For a
       // text requirement, use the prompt to begin discovery from the user's
       // initial description; uploaded/link sources additionally point to `source/`.
-      await onStartConversation(requirement, { autoGeneratePrd: true })
+      await onStartConversation(requirement, { autoGeneratePrd: true, decideWithoutQuestions })
     } catch (error) {
       setPreparingSkill(false)
       setSkillStatuses((current) =>
@@ -630,6 +632,24 @@ export function NewRequirementDialog({
                 onUrlsChange={setBackgroundUrls}
               />
               <div className="space-y-4">
+                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-background-secondary p-4 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={decideWithoutQuestions}
+                    onChange={(event) => setDecideWithoutQuestions(event.target.checked)}
+                    disabled={saving}
+                    className="mt-0.5 size-4 accent-primary"
+                  />
+                  <span>
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                      由 AI 帮我做决定
+                      <Brain className="size-3.5 text-primary" aria-hidden="true" />
+                    </span>
+                    <span className="mt-1 block text-xs text-muted-foreground">
+                      AI 会根据现有信息判断需求细节并完成需求文档，不再就需求细节向你提问。
+                    </span>
+                  </span>
+                </label>
                 <section className="rounded-xl border-[1.5px] border-border bg-background-secondary p-4">
                   <div className="mb-3 flex items-center gap-2">
                     <Sparkles className="size-4 text-primary" />

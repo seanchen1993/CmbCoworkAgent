@@ -21,6 +21,10 @@ Turn the requirement information in the current message and workspace into an ac
 
 Keep discovery and clarification conversational. Do not generate a premature formal PRD merely because the workbench request asks for one.
 
+## AI decision mode
+
+If the user's requirement message says "请由 AI 帮我做决定", treat it as authorization to make product decisions during PRD preparation. Resolve missing details and scope choices using the available sources, record consequential assumptions in the PRD, and continue through the initial and formal PRD steps without asking the user to clarify or confirm the initial PRD. Do not call a user-input tool for initial PRD content confirmation, even if `requirement-to-prd` normally requests it. The user's choice to proceed with PRD drafting is not authorization to upload or publish the PRD; keep any separate publication authorization requirement.
+
 ## Linked requirement
 
 When the requirement source is a pasted online URL, use the built-in browser to navigate to it and retrieve all readable page content before using `requirement-to-prd`. Preserve its details and structure as source material; do not summarize, paraphrase, or selectively omit content. After reading, close the built-in browser. Do not interact with the page, such as clicking, typing, or executing JavaScript. If the content cannot be read, note the missing source and continue the main task without further browser exploration.
