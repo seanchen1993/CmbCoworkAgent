@@ -517,6 +517,57 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(git(repo, "status", "--porcelain")).toBe("MM other")
   }, 60_000)
 
+  it("preserves unrelated stash conflict stages when committing a case-only rename", async ({ skip }) => {
+    const repo = mkdtempSync(path.join(container, "case-rename-conflict-"))
+    const scope = path.join(repo, "scope")
+    mkdirSync(scope)
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    const conflict = path.join(scope, "conflict")
+    for (const file of [conflict, path.join(scope, "name"), path.join(repo, "native")]) {
+      writeFileSync(file, "base\n")
+    }
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    writeFileSync(conflict, "stashed\n")
+    git(repo, "stash", "push", "-qm", "conflict")
+    writeFileSync(conflict, "committed\n")
+    git(repo, "commit", "-qam", "conflicting change")
+    expect(() => git(repo, "stash", "pop")).toThrow()
+    const stages = git(repo, "ls-files", "--unmerged")
+    expect(stages.split("\n")).toHaveLength(3)
+    const conflictText = readFileSync(conflict)
+    // Native Git still permits a partial commit alongside this conflict.
+    writeFileSync(path.join(repo, "native"), "native\n")
+    git(repo, "commit", "-qm", "native partial", "--", "native")
+    expect(git(repo, "ls-files", "--unmerged")).toBe(stages)
+
+    git(scope, "mv", "name", "middle")
+    git(scope, "mv", "middle", "NAME")
+    if (!existsSync(path.join(scope, "name"))) return skip()
+    writeFileSync(path.join(scope, "NAME"), "renamed\n")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: scope } })
+    const commit = (filePaths: string[]) => invoke("commitWorktree", {
+      message: "C-1 #comment fix:case rename #CMBDevClaw", filePaths, options: { worktreePath: scope }
+    })
+    const head = git(repo, "rev-parse", "HEAD")
+    const index = readFileSync(path.join(repo, ".git", "index"))
+    expect(await commit(["name", "NAME", "conflict"])).toMatchObject({
+      success: false, error: expect.stringContaining("未解决的冲突")
+    })
+    expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+    expect(readFileSync(path.join(repo, ".git", "index"))).toEqual(index)
+    const result = await commit(["name", "NAME"])
+    expect(result.success, result.error).toBe(true)
+    expect(result.warning).toBeUndefined()
+    expect(git(repo, "diff", "--no-renames", "--name-only", head, "HEAD").split("\n").sort())
+      .toEqual(["scope/NAME", "scope/name"])
+    expect(git(repo, "show", "HEAD:scope/NAME")).toBe("renamed")
+    expect(git(repo, "ls-files", "--unmerged")).toBe(stages)
+    expect(readFileSync(conflict)).toEqual(conflictText)
+  }, 60_000)
+
   it.for(["post-index-change", "commit-msg"])(
     "rejects unchecked paths when pre-commit runs together with %s",
     { timeout: 60_000 },

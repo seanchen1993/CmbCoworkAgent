@@ -1959,7 +1959,8 @@ async function resetSelectedIndex(
 }
 
 async function prepareCaseRenameIndex(
-  root: string, worktreePath: string, files: string[], index: string, temporary: string
+  root: string, worktreePath: string, files: string[], sources: ReadonlySet<string>,
+  index: string, temporary: string
 ): Promise<{ index: string; expectedPaths: string }> {
   // Git normally refuses a partial commit during a merge or cherry-pick.
   // Preserve that rule before publishing from the selection-only index.
@@ -1968,8 +1969,27 @@ async function prepareCaseRenameIndex(
       throw new Error("当前 Git 操作尚未结束，无法提交部分文件")
     }
   }
+  const [physicalRoot, physicalWorktree] = await Promise.all([fs.realpath(root), fs.realpath(worktreePath)])
+  const selected = new Set(files.map(file =>
+    path.relative(physicalRoot, path.join(physicalWorktree, file)).split(path.sep).join("/")
+  ))
+  const env = { GIT_INDEX_FILE: index }
+  const unmerged = (await runGit(root, ["ls-files", "--unmerged", "-z"], { env, silent: true }))
+    .split("\0").filter(Boolean).map(entry => entry.slice(entry.indexOf("\t") + 1))
+  if (unmerged.some(file => selected.has(file))) {
+    throw new Error("已选文件存在未解决的冲突，请先解决后再提交")
+  }
+  for (const chunk of chunkGitPathspecs([...sources])) {
+    await runGitWithLiteralPathspecs(worktreePath, [
+      "-c", "core.hooksPath=" + temporary, "update-index", "--force-remove"
+    ], chunk, { env, silent: true })
+  }
+  await stageFilesForCommit(worktreePath, files.filter(file => !sources.has(file)), env, temporary)
+  // A stash conflict can exist without an active merge. Only the scratch tree
+  // needs stage-zero entries. The original index retains all conflict stages.
+  await resetSelectedIndex(root, "HEAD", [...new Set(unmerged)], index, temporary)
   const tree = (await runGit(worktreePath, ["-c", "core.hooksPath=" + temporary, "write-tree"], {
-    env: { GIT_INDEX_FILE: index }, silent: true
+    env, silent: true
   })).trim()
   const selectionIndex = path.join(temporary, "selected-index")
   const isolatedEnv = { GIT_INDEX_FILE: selectionIndex }
@@ -1981,10 +2001,6 @@ async function prepareCaseRenameIndex(
     "diff", "--cached", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
     "--name-only", "-z"
   ], { env: isolatedEnv, silent: true })
-  const [physicalRoot, physicalWorktree] = await Promise.all([fs.realpath(root), fs.realpath(worktreePath)])
-  const selected = new Set(files.map(file =>
-    path.relative(physicalRoot, path.join(physicalWorktree, file)).split(path.sep).join("/")
-  ))
   if (staged.split("\0").some(file => file && !selected.has(file))) {
     throw new Error("已选文件的提交范围已变化，请刷新后重新选择")
   }
@@ -2032,12 +2048,6 @@ async function commitSelectedPanelFiles(
       await fs.copyFile(candidate, workingIndex)
     }
     const caseRenameSources = await findSelectedCaseRenameSources(root, worktreePath, selectedPaths, GIT_BASE_ENV)
-    for (const chunk of chunkGitPathspecs([...caseRenameSources])) {
-      await runGitWithLiteralPathspecs(worktreePath, [
-        "-c", "core.hooksPath=" + temporary, "update-index", "--force-remove"
-      ], chunk, { env, silent: true })
-    }
-    await stageFilesForCommit(worktreePath, files.filter(file => !caseRenameSources.has(file)), env, temporary)
     let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
     let executable: string | undefined
     const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
@@ -2046,19 +2056,24 @@ async function commitSelectedPanelFiles(
       ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks
     }
     if (caseRenameSources.size) {
-      const selection = await prepareCaseRenameIndex(root, worktreePath, files, workingIndex, temporary)
+      const selection = await prepareCaseRenameIndex(
+        root, worktreePath, files, caseRenameSources, workingIndex, temporary
+      )
       commitEnv = { ...commitEnv, GIT_INDEX_FILE: selection.index }
       expectedPaths = selection.expectedPaths
       commitArgs = ["commit", "-m", message]
-    } else if (exceedsGitPathspecBudget(files)) {
-      const pathspecGit = await gitForCommitPathspecFile(root)
-      if (pathspecGit) {
-        executable = pathspecGit
-        const input = path.join(temporary, "selection")
-        await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
-        commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
-      } else {
-        legacyPathspecArgv = true
+    } else {
+      await stageFilesForCommit(worktreePath, files, env, temporary)
+      if (exceedsGitPathspecBudget(files)) {
+        const pathspecGit = await gitForCommitPathspecFile(root)
+        if (pathspecGit) {
+          executable = pathspecGit
+          const input = path.join(temporary, "selection")
+          await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
+          commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
+        } else {
+          legacyPathspecArgv = true
+        }
       }
     }
     const config = await prepareManualCommitHooks(hooks, temporary, expectedPaths)
