@@ -33,7 +33,7 @@ import {
 } from "../storage-migration/source-sqlite-release"
 import { WindowsStorageInspection } from "../storage-migration/windows-stream-inspection"
 import { withWindowsSharingRetry } from "../storage-migration/staged-file-rename"
-import { proveWithdrawalSource } from "./withdrawal-source-proof"
+import { matchesCheckpointFamily, proveWithdrawalSource } from "./withdrawal-source-proof"
 import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
 import {
   setThreadStorageRoutes,
@@ -984,12 +984,17 @@ async function releaseGroup(
       published.set(file.name, copy)
     }
     let checkOriginalFamily: (() => Promise<void>) | undefined
+    const targetFamilyMatches = async () =>
+      published.size === files.length &&
+      matchesCheckpointFamily(j.target, family, files, [...published.values()])
     const assertPublished = async () => {
       await assertRoot(primary, j.target, j.targetId)
       if (!source && j.owners.some((owner) => same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
         throw new Error("目标会话库已重新启用，请保留现有数据")
       }
-      if (!source) {
+      if (source) {
+        if (!(await targetFamilyMatches())) throw new Error("目标会话数据库的恢复候选已改变")
+      } else {
         checkOriginalFamily ??= await proveWithdrawalSource(
           group.source, join(root, family), files, assertOriginalRoot, family
         )
@@ -1002,7 +1007,7 @@ async function releaseGroup(
       j.transaction,
       family,
       source ? files : toRelease.map((file) => ({ ...file, id: j.publication![file.name] })),
-      !source || published.size === files.length,
+      !source || (await targetFamilyMatches()),
       inspector,
       {
         publishedRemoval: !source,

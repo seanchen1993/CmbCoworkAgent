@@ -833,14 +833,48 @@ describe("offline storage migration", () => {
     const offline = join(temp, "unplugged")
     await rename(parent, offline)
     await mkdir(parent)
+    const stage = (await readdir(offline)).find((name) => name.startsWith(".cmb-migration-"))!
+    const foreignPayload = join(parent, stage, "payload")
+    await mkdir(foreignPayload, { recursive: true })
+    await writeFile(join(foreignPayload, "note.txt"), "replacement staging")
     await writeFile(target!, "replacement volume")
     const status = await cancelStorageMigration()
     expect(status.phase).toBe("cancelled")
     expect(status.warning).toContain("无法核实副本当前位置")
     expect(status.warning).toContain(target)
     expect(await readFile(target!, "utf8")).toBe("replacement volume")
+    expect(await readFile(join(foreignPayload, "note.txt"), "utf8")).toBe("replacement staging")
     expect(await readFile(join(offline, basename(target!), "private-note.txt"), "utf8")).toBe("user content")
     expect(state.active).toBe(state.source)
+  }, 60_000)
+
+  it("withdraws without probing staging when the target volume is locked", async () => {
+    const { target } = await prepareStorageMigration(parent)
+    await expect(
+      runPendingStorageMigration(undefined, (message) => {
+        if (message.startsWith("正在复查源文件")) throw new Error("pause after publication")
+      })
+    ).rejects.toThrow("pause after publication")
+    const identify = filesystem.directoryIdentity
+    const probe = vi.spyOn(filesystem, "exists")
+    const locked = vi.spyOn(filesystem, "directoryIdentity").mockImplementation(async (path) => {
+      if (path === parent) throw Object.assign(new Error("volume is locked"), { code: "EACCES" })
+      return identify(path)
+    })
+    try {
+      const status = await cancelStorageMigration()
+      expect(status.phase).toBe("cancelled")
+      expect(status.warning).toContain("无法核实副本当前位置")
+      expect(status.warning).toContain(target)
+      expect(
+        probe.mock.calls.some(([path]) => path.startsWith(join(parent, ".cmb-migration-")))
+      ).toBe(false)
+      expect(await readFile(join(target!, "private-note.txt"), "utf8")).toBe("user content")
+      expect(state.active).toBe(state.source)
+    } finally {
+      locked.mockRestore()
+      probe.mockRestore()
+    }
   }, 60_000)
 
   it("reports the published copy even if its empty staging directory was removed", async () => {

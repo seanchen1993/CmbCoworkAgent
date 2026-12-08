@@ -721,6 +721,10 @@ export async function runPendingStorageMigration(
   })
 }
 
+async function originalTargetParentAvailable(j: Journal): Promise<boolean> {
+  return (await directoryIdentity(dirname(j.target)).catch(() => undefined)) === j.parentId
+}
+
 export async function cancelStorageMigration(): Promise<StorageMigrationStatus> {
   return exclusive(async () => {
     const j = readJournal()
@@ -733,7 +737,12 @@ export async function cancelStorageMigration(): Promise<StorageMigrationStatus> 
       // A validated tree still in private staging has not been published by this
       // cancellation. Otherwise keep the commit evidence across a restart even
       // if the user has already moved the public directory to an unknown name.
-      if (j.publishedHash && (await exists(payloadPath(j)).catch(() => false)))
+      if (
+        j.publishedHash &&
+        j.payloadId &&
+        (await originalTargetParentAvailable(j)) &&
+        (await directoryIdentity(payloadPath(j)).catch(() => undefined)) === j.payloadId
+      )
         delete j.publishedHash
       j.phase = "cancelling"
       await save(j)
@@ -760,10 +769,14 @@ async function removeCancelledManifest(j: Journal): Promise<void> {
 async function finishCancellation(j: Journal): Promise<void> {
   await assertSource(j)
   await finishStorageGitBarrier(j.source)
-  const hasStage = await exists(stagePath(j))
+  // A replacement volume can contain a clone of the entire transaction staging tree.
+  const originalParent = await originalTargetParentAvailable(j)
+  const hasStage = originalParent && (await exists(stagePath(j)))
   if (hasStage) await assertStage(j)
   // A published tree can outlive its empty staging directory.
-  const retained = await withdrawPublishedStorage(j, hasStage ? payloadPath(j) : undefined)
+  const retained = originalParent
+    ? await withdrawPublishedStorage(j, hasStage ? payloadPath(j) : undefined)
+    : j.payloadId && { path: j.target, verified: false }
   if (retained) {
     j.retainedCancelledTarget = retained.path
     j.retainedTargetVerified = retained.verified

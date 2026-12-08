@@ -1,7 +1,15 @@
 import { spawnSync } from "node:child_process"
 import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  renameSync,
+  rmdirSync,
+  utimesSync,
+  writeFileSync
+} from "node:fs"
 import {
   chmod,
   link,
@@ -245,6 +253,53 @@ describe("selective thread transfer", () => {
     expect(await listAbandonedThreadTransfers(source)).toEqual([])
     expect(existsSync(join(source, history))).toBe(false)
   }, 60_000)
+
+  it.each([".tmp", ".tmp-shm", ".flush.tmp"])(
+    "keeps the source checkpoint when %s changes recovery priority on the committed target",
+    async (variant) => {
+      await mkdir(join(source, "threads"))
+      const old = new Date("2020-01-01")
+      const live = new Date("2021-01-01")
+      const latest = new Date("2022-01-01")
+      for (const [suffix, value] of [
+        ["", "current"],
+        [".tmp", "stale"]
+      ]) {
+        const file = join(source, db + suffix)
+        const database = new DatabaseSync(file)
+        try {
+          database.exec("CREATE TABLE messages(value TEXT)")
+          database.prepare("INSERT INTO messages VALUES (?)").run(value)
+        } finally {
+          database.close()
+        }
+        await utimes(file, old, suffix ? old : live)
+      }
+      if (variant === ".tmp-shm") {
+        await put(source, db + variant, "")
+        await utimes(join(source, db + variant), old, old)
+      }
+      await prepareThreadTransfer(source, [owner], target)
+      const path = join(target, db + variant)
+      await runPendingThreadTransfer(source, (message) => {
+        if (!message.includes("释放")) return
+        if (variant === ".flush.tmp") copyFileSync(join(target, db + ".tmp"), path)
+        utimesSync(path, latest, latest)
+      })
+      expect(registry.mappings.get(owner.id)).toBe(target)
+      const [receipt] = await listAbandonedThreadTransfers(source)
+      expect(receipt?.kind).toBe("source")
+      await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+      for (const name of [db, db + ".tmp"])
+        expect(await readFile(join(source, name))).toEqual(await readFile(join(target, name)))
+      if (variant === ".flush.tmp") await rm(path)
+      else await utimes(path, old, old)
+      await cleanAbandonedThreadTransfer(source, receipt.id)
+      expect(await listAbandonedThreadTransfers(source)).toEqual([])
+      expect(existsSync(join(source, db))).toBe(false)
+    },
+    60_000
+  )
 
   it("cancels after publish and preserves newly introduced target files", async () => {
     await put(source, history, "bytes")
