@@ -696,6 +696,40 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     }
   )
 
+  it.each([false, true])("checks final selected paths before publishing (unborn: %s)", async unborn => {
+    const repo = mkdtempSync(path.join(container, "final-selection-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    if (!unborn) git(repo, "commit", "--allow-empty", "-qm", "base")
+    const original = unborn ? "" : git(repo, "rev-parse", "HEAD")
+    const chosen = path.join(repo, "chosen")
+    const literal = process.platform === "win32" ? "é [abc] ' file" : "é [abc]*?\n\t' file"
+    writeFileSync(chosen, "original selection")
+    writeFileSync(path.join(repo, literal), "literal")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    // Replace the file after its type check, immediately before Git starts staging it.
+    const log = vi.spyOn(console, "log").mockImplementation(line => {
+      if (String(line).startsWith("[GitPanel][exec] ") && String(line).endsWith(" add -- chosen")) {
+        rmSync(chosen)
+        mkdirSync(chosen)
+        writeFileSync(path.join(chosen, "child"), "unselected")
+      }
+    })
+    onTestFinished(() => log.mockRestore())
+    const commit = (file: string) => invoke("commitWorktree", {
+      options: { worktreePath: repo }, message: "C-1 #comment fix:selected files #CMBDevClaw", filePaths: [file]
+    })
+    const result = await commit("chosen")
+    expect(result, result.error).toMatchObject({ success: false, error: expect.stringContaining("选定文件范围") })
+    expect(git(repo, "ls-files")).toBe("")
+    expect(git(repo, "log", "--all", "--format=%H")).toBe(original)
+    expect(readFileSync(path.join(chosen, "child"), "utf8")).toBe("unselected")
+    const retry = await commit(literal)
+    expect(retry.success, retry.error).toBe(true)
+    expect(git(repo, "show", "HEAD:" + literal)).toBe("literal")
+  })
+
   it.runIf(process.platform === "win32")("commits a manual selection with a long Git index directory", async () => {
     const repo = mkdtempSync(path.join(container, "manual-deep-"))
     const parent = mkdtempSync(path.join(container, "metadata-"))

@@ -2059,6 +2059,7 @@ async function commitSelectedPanelFiles(
     let expectedPaths: string | undefined
     let commitEnv: NodeJS.ProcessEnv = {
       ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks,
+      CMB_MANUAL_COMMIT_ROOT: root, CMB_MANUAL_COMMIT_NODE: process.execPath,
       CMB_MANUAL_COMMIT_REF: expectedRef || "HEAD", CMB_MANUAL_COMMIT_PARENT: parent
     }
     if (caseRenameSources.size) {
@@ -2082,7 +2083,12 @@ async function commitSelectedPanelFiles(
         }
       }
     }
-    const config = await prepareManualCommitHooks(hooks, temporary, expectedPaths)
+    const scope = await fs.realpath(worktreePath)
+    const physicalRoot = await fs.realpath(root)
+    const selected = [...selectedPaths].map(file =>
+      path.relative(physicalRoot, path.join(scope, file)).split(path.sep).join("/")
+    )
+    const config = await prepareManualCommitHooks(hooks, temporary, selected, expectedPaths)
     commitArgs = [...config, ...commitArgs]
     await assertCurrent()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
