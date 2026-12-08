@@ -9,7 +9,9 @@ import {
 } from "../storage-migration/filesystem"
 import { SQLITE_FAMILY_SUFFIXES } from "../utils/sqlite-durable-file"
 
-function recoveryOrder(family: string, files: FileEntry[]) {
+type RecoveryMember = Pick<FileEntry, "name" | "modified" | "size">
+
+function recoveryOrder(family: string, files: RecoveryMember[]) {
   const members = new Map(files.map((file) => [file.name, file]))
   const candidates: { name: string; modified: number }[] = []
   for (const suffix of SQLITE_RECOVERY_SUFFIXES) {
@@ -27,16 +29,23 @@ function recoveryOrder(family: string, files: FileEntry[]) {
   return candidates.sort((a, b) => b.modified - a.modified).map((entry) => entry.name)
 }
 
+export function sameCheckpointRecoveryOrder(
+  family: string,
+  files: RecoveryMember[],
+  copies: RecoveryMember[]
+) {
+  return (
+    JSON.stringify(recoveryOrder(family, files)) === JSON.stringify(recoveryOrder(family, copies))
+  )
+}
+
 export async function matchesCheckpointFamily(
   root: string,
   family: string,
   files: FileEntry[],
   copies: FileEntry[]
 ): Promise<boolean> {
-  if (
-    JSON.stringify(recoveryOrder(family, files)) !== JSON.stringify(recoveryOrder(family, copies))
-  )
-    return false
+  if (!sameCheckpointRecoveryOrder(family, files, copies)) return false
   const expected = new Set(files.map((file) => file.name))
   const unexpected = SQLITE_FAMILY_SUFFIXES.map((suffix) => family + suffix).filter(
     (name) => !expected.has(name)

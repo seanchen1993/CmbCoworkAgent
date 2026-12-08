@@ -33,7 +33,11 @@ import {
 } from "../storage-migration/source-sqlite-release"
 import { WindowsStorageInspection } from "../storage-migration/windows-stream-inspection"
 import { withWindowsSharingRetry } from "../storage-migration/staged-file-rename"
-import { matchesCheckpointFamily, proveWithdrawalSource } from "./withdrawal-source-proof"
+import {
+  matchesCheckpointFamily,
+  proveWithdrawalSource,
+  sameCheckpointRecoveryOrder
+} from "./withdrawal-source-proof"
 import { sqliteDurableVariantBase, sqliteQuarantineVariantBase } from "../utils/sqlite-durable-file"
 import {
   setThreadStorageRoutes,
@@ -830,7 +834,41 @@ async function publish(primary: string, j: Journal, signal?: AbortSignal) {
       throw new Error("发布的会话文件校验失败")
     }
   }
-  const units = j.groups!.flatMap((g) => g.units).sort()
+}
+
+async function checkPublishedCheckpoints(j: Journal, signal?: AbortSignal) {
+  const groups = j.groups!
+  const families = new Map<string, FileEntry[]>()
+  for (const group of groups) {
+    for (const file of group.snapshot.tree.files) {
+      const family = dirname(file.name) === "threads" && sqliteFamilyName(file.name)
+      if (!family) continue
+      const members = families.get(family)
+      if (members) members.push(file)
+      else families.set(family, [file])
+    }
+  }
+  // Read the times after the source checks. Content hashes alone cannot tell which
+  // valid checkpoint the native reader will choose when the route becomes active.
+  for (const [family, files] of families) {
+    signal?.throwIfAborted()
+    const copies = await Promise.all(
+      files.map(async (file) => {
+        const st = await lstat(join(j.target, file.name), { bigint: true })
+        if (
+          !st.isFile() ||
+          st.nlink !== 1n ||
+          Number(st.size) !== file.size ||
+          [st.dev, st.ino].join(":") !== j.publication![file.name]
+        )
+          throw new Error("发布的会话数据库文件已改变")
+        return { name: file.name, size: Number(st.size), modified: Number(st.mtimeNs) / 1e9 }
+      })
+    )
+    if (!sameCheckpointRecoveryOrder(family, files, copies))
+      throw new Error("目标会话数据库的恢复候选已改变")
+  }
+  const units = groups.flatMap((group) => group.units).sort()
   if (JSON.stringify(await unitsFor(j.target, j.owners)) !== JSON.stringify(units)) {
     throw new Error("目标库出现未登记的会话数据")
   }
@@ -1180,6 +1218,7 @@ export function runPendingThreadTransfer(
         const { assertThreadTransferOwnership } = await import("./owners")
         await assertThreadTransferOwnership(primary, j.owners, j.target)
         await assertRoot(primary, j.target, j.targetId)
+        await checkPublishedCheckpoints(j, signal)
         signal?.throwIfAborted()
         await setThreadStorageRoutes(
           primary,

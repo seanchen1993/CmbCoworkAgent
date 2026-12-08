@@ -848,6 +848,36 @@ describe("offline storage migration", () => {
     expect(state.active).toBe(state.source)
   }, 60_000)
 
+  it.each([
+    ["正在复制文件", false],
+    ["正在提交已校验", true]
+  ] as const)(
+    "reports private staging on an offline volume after %s",
+    async (stopAt, mayBePublic) => {
+      const { target } = await prepareStorageMigration(parent)
+      await expect(
+        runPendingStorageMigration(undefined, (message, fraction) => {
+          if (message.startsWith(stopAt) && (fraction === undefined || fraction === 1))
+            throw new Error("before publication")
+        })
+      ).rejects.toThrow("before publication")
+      const [stage] = await readdir(parent)
+      const offline = join(temp, "offline")
+      await rename(parent, offline)
+      await mkdir(parent)
+      const status = await cancelStorageMigration()
+      expect(status.phase).toBe("cancelled")
+      expect(status.warning).toContain(join(parent, stage, "payload"))
+      expect(status.warning!.includes(target!)).toBe(mayBePublic)
+      expect(await readdir(parent)).toEqual([])
+      expect(await readFile(join(offline, stage, "payload", "private-note.txt"), "utf8")).toBe(
+        "user content"
+      )
+      expect(state.active).toBe(state.source)
+    },
+    60_000
+  )
+
   it("withdraws without probing staging when the target volume is locked", async () => {
     const { target } = await prepareStorageMigration(parent)
     await expect(

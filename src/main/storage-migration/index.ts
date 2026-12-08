@@ -152,6 +152,21 @@ export function hasPendingStorageMigration(): boolean {
   return !!j && openPhases.has(j.phase)
 }
 
+function cancelledCopyWarning(j: Journal): string | undefined {
+  const retained = j.retainedCancelledTarget
+  if (!retained) return
+  if (j.retainedTargetVerified) return "迁移已撤回，已保留当时发布的目标副本：" + retained
+  if (retained === stagePath(j)) {
+    const warning = "迁移已撤回。请接回原目标盘，核对并清理未发布的迁移暂存目录：" + retained
+    return j.payloadId ? warning + "\n暂存数据目录：" + payloadPath(j) : warning
+  }
+  const warning =
+    "迁移已撤回。无法核实副本当前位置，请核对原目标盘记录的路径或自行归档的位置：" + retained
+  return j.publishedHash && j.payloadId && retained === j.target
+    ? warning + "\n如果尚未发布，请同时核对原目标盘的迁移暂存目录：" + payloadPath(j)
+    : warning
+}
+
 export function getStorageMigrationStatus(): StorageMigrationStatus {
   const j = readJournal()
   if (!j) return { phase: "idle" }
@@ -160,14 +175,10 @@ export function getStorageMigrationStatus(): StorageMigrationStatus {
     source: j.source,
     target: j.target,
     error: j.error,
-    warning: [
-      j.gitCaptureWarning,
-      j.preservedHooksWarning,
-      j.retainedCancelledTarget && (j.retainedTargetVerified
-        ? "迁移已撤回，已保留当时发布的目标副本："
-        : "迁移已撤回。无法核实副本当前位置。以下是原目标路径，请核对原目标盘或自行归档的位置：") +
-        j.retainedCancelledTarget
-    ].filter(Boolean).join("\n") || undefined,
+    warning:
+      [j.gitCaptureWarning, j.preservedHooksWarning, cancelledCopyWarning(j)]
+        .filter(Boolean)
+        .join("\n") || undefined,
     remainingFiles: j.remainingFiles
   }
 }
@@ -738,10 +749,11 @@ export async function cancelStorageMigration(): Promise<StorageMigrationStatus> 
       // cancellation. Otherwise keep the commit evidence across a restart even
       // if the user has already moved the public directory to an unknown name.
       if (
-        j.publishedHash &&
-        j.payloadId &&
-        (await originalTargetParentAvailable(j)) &&
-        (await directoryIdentity(payloadPath(j)).catch(() => undefined)) === j.payloadId
+        j.phase !== "committing" ||
+        (j.publishedHash &&
+          j.payloadId &&
+          (await originalTargetParentAvailable(j)) &&
+          (await directoryIdentity(payloadPath(j)).catch(() => undefined)) === j.payloadId)
       )
         delete j.publishedHash
       j.phase = "cancelling"
@@ -776,7 +788,10 @@ async function finishCancellation(j: Journal): Promise<void> {
   // A published tree can outlive its empty staging directory.
   const retained = originalParent
     ? await withdrawPublishedStorage(j, hasStage ? payloadPath(j) : undefined)
-    : j.payloadId && { path: j.target, verified: false }
+    : {
+        path: j.retainedCancelledTarget ?? (j.publishedHash ? j.target : stagePath(j)),
+        verified: false
+      }
   if (retained) {
     j.retainedCancelledTarget = retained.path
     j.retainedTargetVerified = retained.verified

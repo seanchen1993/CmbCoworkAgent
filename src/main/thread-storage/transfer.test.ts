@@ -254,6 +254,45 @@ describe("selective thread transfer", () => {
     expect(existsSync(join(source, history))).toBe(false)
   }, 60_000)
 
+  it("preserves the source route when checkpoint recovery priority changes before a commit retry", async () => {
+    await mkdir(join(source, "threads"))
+    const older = new Date("2020-01-01")
+    const newer = new Date("2021-01-01")
+    for (const [name, text] of [
+      [db, "current"],
+      [db + ".tmp", "old"]
+    ]) {
+      const path = join(source, name)
+      const database = new DatabaseSync(path)
+      try {
+        database.exec("CREATE TABLE messages(value TEXT)")
+        database.prepare("INSERT INTO messages VALUES (?)").run(text)
+      } finally {
+        database.close()
+      }
+      await utimes(path, older, name === db ? newer : older)
+    }
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => {
+      throw new Error("route write failed")
+    })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("route write failed")
+    const temp = join(target, db + ".tmp")
+    await utimes(temp, older, new Date("2022-01-01"))
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("恢复候选")
+    expect(registry.mappings.has(owner.id)).toBe(false)
+    const original = new DatabaseSync(join(source, db), { readOnly: true })
+    try {
+      expect(original.prepare("SELECT value FROM messages").get()?.value).toBe("current")
+    } finally {
+      original.close()
+    }
+    await utimes(temp, older, older)
+    await runPendingThreadTransfer(source)
+    expect(registry.mappings.get(owner.id)).toBe(target)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+  }, 60_000)
+
   it.each([".tmp", ".tmp-shm", ".flush.tmp"])(
     "keeps the source checkpoint when %s changes recovery priority on the committed target",
     async (variant) => {
