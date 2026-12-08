@@ -188,6 +188,80 @@ describe("git panel reject handlers", () => {
     }, 30_000
   )
 
+  it.runIf(process.platform === "win32")("stops before the next restore when an index hook changes branches", async () => {
+    const repo = createRepo("gitpanel-reject-restore-batches-")
+    commitFile(repo, "regular", "reviewed regular\n")
+    commitFile(repo, "name", "reviewed name\n")
+    const ref = gitIn(repo, ["symbolic-ref", "HEAD"]).trim()
+    const head = gitIn(repo, ["rev-parse", "HEAD"]).trim()
+    gitIn(repo, ["checkout", "-qb", "other"])
+    commitFile(repo, "name", "other name\n")
+    gitIn(repo, ["checkout", "-q", ref.slice("refs/heads/".length)])
+    gitIn(repo, ["mv", "name", "middle"])
+    gitIn(repo, ["mv", "middle", "NAME"])
+    writeFileSync(join(repo, "NAME"), "unpublished rename\n")
+    writeFileSync(join(repo, "regular"), "edited regular\n")
+    gitIn(repo, ["add", "--", "regular"])
+    writeFileSync(join(repo, ".git", "hooks", "post-index-change"), [
+      "#!/bin/sh",
+      'if test "$(git show :regular)" = "reviewed regular"; then',
+      "  git symbolic-ref HEAD refs/heads/other",
+      "fi", ""
+    ].join("\n"), { mode: 0o755 })
+    dbMock.setMetadata({ workspacePath: repo })
+    const result = await createRejectHandler()(null, {
+      threadId: "thread-test",
+      filePaths: ["regular", "name", "NAME"],
+      options: {
+        repositoryRelativePaths: true,
+        panelRevision: JSON.stringify([realpathSync(repo), JSON.stringify([realpathSync(join(repo, ".git")), ref, head])])
+      }
+    })
+    expect(gitIn(repo, ["symbolic-ref", "HEAD"]).trim()).toBe("refs/heads/other")
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("重新确认回退") })
+    expect(readFileSync(join(repo, "regular"), "utf8")).toBe("reviewed regular\n")
+    expect(readFileSync(join(repo, "NAME"), "utf8")).toBe("unpublished rename\n")
+    expect(readdirSync(repo)).toContain("NAME")
+  }, 30_000)
+
+  it("restores from the reviewed commit and stops a wide discard between Git batches", async () => {
+    const repo = createRepo("gitpanel-reject-wide-branch-")
+    const files = Array.from({ length: 101 }, (_, i) => "file-" + String(i).padStart(3, "0"))
+    for (const file of files) writeFileSync(join(repo, file), "reviewed\n")
+    gitIn(repo, ["add", "."])
+    gitIn(repo, ["commit", "-qm", "reviewed"])
+    const ref = gitIn(repo, ["symbolic-ref", "HEAD"]).trim()
+    const head = gitIn(repo, ["rev-parse", "HEAD"]).trim()
+    gitIn(repo, ["branch", "other"])
+    for (const file of files) writeFileSync(join(repo, file), "user edit\n")
+    gitIn(repo, ["add", "."])
+    writeFileSync(join(repo, ".git", "hooks", "post-index-change"), [
+      "#!/bin/sh",
+      'if test "$(git show :file-000)" = reviewed; then git symbolic-ref HEAD refs/heads/other; fi', ""
+    ].join("\n"), { mode: 0o755 })
+    dbMock.setMetadata({ workspacePath: repo })
+    const logs = vi.spyOn(console, "log").mockImplementation(() => {})
+    try {
+      const result = await createRejectHandler()(null, {
+        threadId: "thread-test", filePaths: files,
+        options: {
+          repositoryRelativePaths: true,
+          panelRevision: JSON.stringify([realpathSync(repo), JSON.stringify([realpathSync(join(repo, ".git")), ref, head])])
+        }
+      })
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("重新确认回退") })
+      expect(gitIn(repo, ["symbolic-ref", "HEAD"]).trim()).toBe("refs/heads/other")
+      expect(readFileSync(join(repo, "file-000"), "utf8")).toBe("reviewed\n")
+      expect(readFileSync(join(repo, "file-100"), "utf8")).toBe("user edit\n")
+      expect(gitIn(repo, ["show", ":file-100"])).toBe("user edit\n")
+      expect(logs.mock.calls.some(([line]) =>
+        String(line).includes("restore --source " + head) || String(line).includes("checkout " + head)
+      )).toBe(true)
+    } finally {
+      logs.mockRestore()
+    }
+  }, 60_000)
+
   it.runIf(process.platform === "win32")("requires both names for an unstaged physical case rename", async () => {
     const repo = createRepo("gitpanel-reject-working-case-")
     commitFile(repo, "readme.txt", "original\n")

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import { openSqliteFile } from "../db/sqlite-file"
 import { expect, it, vi } from "vitest"
 import { stageThreadPublication } from "../ipc/thread-publication"
 import { getStorageLocation, registerFirstStorageRoot } from "../storage-management/location"
@@ -65,7 +65,7 @@ it.skipIf(process.platform !== "win32")("moves the primary dataset while keeping
     const receipt = { kind: "bot-file-delivery", receiptThread, receiptWorkId: "work1", files: [{
       name: "report.txt", size: content.length, filePath: join(workspace, "deleted-report.txt"), attachmentPath, attachmentRoot
     }] }
-    const main = new DatabaseSync(join(primary, "cmbcoworkagent.sqlite"))
+    const main = openSqliteFile(join(primary, "cmbcoworkagent.sqlite"))
     try {
       const insert = main.prepare("INSERT INTO threads(thread_id,created_at,updated_at,metadata) VALUES(?,1,1,?)")
       insert.run(id, JSON.stringify({ workspacePath: workspace }))
@@ -75,7 +75,7 @@ it.skipIf(process.platform !== "win32")("moves the primary dataset while keeping
     } finally { main.close() }
     const checkpoint = join(library, "threads", side + ".sqlite")
     mkdirSync(dirname(checkpoint))
-    const db = new DatabaseSync(checkpoint)
+    const db = openSqliteFile(checkpoint)
     db.exec("CREATE TABLE history(value TEXT); INSERT INTO history VALUES ('existing')")
     db.close()
 
@@ -94,7 +94,7 @@ it.skipIf(process.platform !== "win32")("moves the primary dataset while keeping
     await releasePreviousStorage()
     expect(existsSync(join(primary, "cmbcoworkagent.sqlite"))).toBe(false)
     const workspaceNow = join(target, wsName)
-    const moved = new DatabaseSync(join(target, "cmbcoworkagent.sqlite"))
+    const moved = openSqliteFile(join(target, "cmbcoworkagent.sqlite"))
     try {
       expect(JSON.parse(String(moved.prepare("SELECT metadata FROM threads WHERE thread_id=?").get(id)?.metadata)).workspacePath).toBe(workspaceNow)
       const delivered = JSON.parse(JSON.parse(String(moved.prepare("SELECT content_json FROM thread_messages").get()?.content_json))).files[0]
@@ -111,7 +111,7 @@ it.skipIf(process.platform !== "win32")("moves the primary dataset while keeping
     expect(readFileSync(archive.readAlias(oldArchive), "utf8")).toBe("archived summary")
     expect(threadStorageRoot(target, orphan)).toBe(library)
     expect(reserveNewThreadStorage(target, randomUUID())).toBe(library)
-    const reopened = new DatabaseSync(join(threadStorageRoot(target, side), "threads", side + ".sqlite"))
+    const reopened = openSqliteFile(join(threadStorageRoot(target, side), "threads", side + ".sqlite"))
     try {
       expect(reopened.prepare("SELECT value FROM history").get()?.value).toBe("existing")
       reopened.exec("INSERT INTO history VALUES ('after-move')")

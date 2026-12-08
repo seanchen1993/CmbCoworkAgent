@@ -1,7 +1,7 @@
 import { BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { randomUUID } from "crypto"
 import { execFile, spawn } from "child_process"
-import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile, rm, stat, unlink } from "fs/promises"
+import { appendFile, lstat, mkdir, readFile, realpath, rename, writeFile, rm, stat } from "fs/promises"
 import * as path from "path"
 import { promisify } from "util"
 import { getThreadCore } from "../db"
@@ -772,15 +772,18 @@ function createPathspecNoMatchError(operation: string, paths: string[], cause: u
   )
 }
 
+type CheckRejectTarget = () => Promise<unknown>
+
 async function runGitWithChunkedLiteralPathspecs(
   worktreePath: string,
   args: string[],
   pathspecs: string[],
-  options?: { silent?: boolean; timeoutMs?: number; maxBufferBytes?: number }
+  options?: { silent?: boolean; timeoutMs?: number; maxBufferBytes?: number; beforeWrite?: CheckRejectTarget }
 ): Promise<string[]> {
   const normalizedPathspecs = normalizeGitPathspecList(pathspecs)
   const results: string[] = []
   for (const chunk of chunkGitPathspecs(args, normalizedPathspecs)) {
+    await options?.beforeWrite?.()
     results.push(
       await runGit(worktreePath, ["--literal-pathspecs", ...args, "--", ...chunk], options)
     )
@@ -788,10 +791,18 @@ async function runGitWithChunkedLiteralPathspecs(
   return results
 }
 
+interface RestoreOptions {
+  threadId?: string
+  skipNormalize?: boolean
+  caseRename?: boolean
+  source: string
+  beforeWrite: CheckRejectTarget
+}
+
 async function checkoutPathsFromHead(
   worktreePath: string,
   paths: string[],
-  options?: { threadId?: string; skipNormalize?: boolean; caseRename?: boolean }
+  options: RestoreOptions
 ): Promise<void> {
   let executablePaths: string[]
   if (options?.skipNormalize) {
@@ -806,8 +817,8 @@ async function checkoutPathsFromHead(
   if (executablePaths.length === 0) return
   if (options?.threadId) logGitTimestamp(options.threadId, "checkout fallback 执行开始")
   const config = options?.caseRename ? ["-c", "core.ignorecase=true"] : []
-  await runGitWithChunkedLiteralPathspecs(worktreePath, [...config, "checkout", "HEAD"], executablePaths, {
-    silent: true
+  await runGitWithChunkedLiteralPathspecs(worktreePath, [...config, "checkout", options.source], executablePaths, {
+    silent: true, beforeWrite: options.beforeWrite
   })
   if (options?.threadId) logGitTimestamp(options.threadId, "checkout fallback 执行完成")
 }
@@ -1026,7 +1037,7 @@ async function normalizeExecutablePathspecs(
 async function restorePathsToHead(
   worktreePath: string,
   targetPaths: string[],
-  options?: { threadId?: string; skipNormalize?: boolean; caseRename?: boolean }
+  options: RestoreOptions
 ): Promise<void> {
   let paths: string[]
   if (options?.skipNormalize) {
@@ -1053,9 +1064,9 @@ async function restorePathsToHead(
     const config = options?.caseRename ? ["-c", "core.ignorecase=true"] : []
     await runGitWithChunkedLiteralPathspecs(
       worktreePath,
-      [...config, "restore", "--source", "HEAD", "--staged", "--worktree"],
+      [...config, "restore", "--source", options.source, "--staged", "--worktree"],
       paths,
-      { silent: true }
+      { silent: true, beforeWrite: options.beforeWrite }
     )
     if (options?.threadId) logGitTimestamp(options.threadId, "restore 执行完成")
     return
@@ -1085,40 +1096,38 @@ async function restorePathsToHead(
   if (options?.threadId) logGitTimestamp(options.threadId, "进入 checkout fallback 完成")
 }
 
-async function runWithConcurrency<T>(
-  items: T[],
-  limit: number,
-  worker: (item: T) => Promise<void>
+async function removeRejectFiles(
+  root: string, files: string[], beforeWrite: CheckRejectTarget, exact = false
 ): Promise<void> {
-  let index = 0
-  const workerCount = Math.min(Math.max(1, limit), items.length)
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (index < items.length) {
-        const currentIndex = index
-        index += 1
-        await worker(items[currentIndex])
-      }
-    })
-  )
+  for (let i = 0; i < files.length; i += GIT_PANEL_REJECT_FS_CONCURRENCY) {
+    const batch = files.slice(i, i + GIT_PANEL_REJECT_FS_CONCURRENCY)
+    if (exact) await Promise.all(batch.map(file => assertExactRejectTarget(root, file)))
+    await beforeWrite()
+    const removed = await Promise.allSettled(batch.map(file => rm(path.join(root, file), { force: true })))
+    for (const result of removed) if (result.status === "rejected") throw result.reason
+  }
 }
 
 async function cleanUntrackedPaths(
   worktreePath: string,
   targetPaths: string[],
-  options?: { skipNormalize?: boolean }
+  options: { skipNormalize?: boolean; beforeWrite: CheckRejectTarget }
 ): Promise<void> {
   const paths = options?.skipNormalize
     ? normalizeGitPathspecList(targetPaths)
     : await normalizeExecutablePathspecs(worktreePath, targetPaths)
   if (paths.length === 0) return
   let gitCleanError: unknown = null
-  await runGitWithChunkedLiteralPathspecs(worktreePath, ["clean", "-f"], paths, {
-    silent: true
-  }).catch((error) => {
-    if (isPathspecNoMatchError(error)) return
-    gitCleanError = error
-  })
+  const args = ["clean", "-f"]
+  for (const chunk of chunkGitPathspecs(args, paths)) {
+    await options.beforeWrite()
+    try {
+      await runGit(worktreePath, ["--literal-pathspecs", ...args, "--", ...chunk], { silent: true })
+    } catch (error) {
+      if (!isPathspecNoMatchError(error)) gitCleanError = error
+      break
+    }
+  }
 
   const remainingPaths: string[] = []
   for (const targetPath of paths) {
@@ -1131,13 +1140,7 @@ async function cleanUntrackedPaths(
   }
 
   try {
-    await runWithConcurrency(
-      remainingPaths,
-      GIT_PANEL_REJECT_FS_CONCURRENCY,
-      async (targetPath) => {
-        await rm(path.join(worktreePath, targetPath), { force: true })
-      }
-    )
+    await removeRejectFiles(worktreePath, remainingPaths, options.beforeWrite)
   } catch (error) {
     throw gitCleanError || error
   }
@@ -1190,7 +1193,8 @@ interface GitPanelRejectPlan {
 
 async function buildRejectPlan(
   gitRoot: string,
-  entries: GitPanelChangedFile[]
+  entries: GitPanelChangedFile[],
+  source: string
 ): Promise<GitPanelRejectPlan> {
   const restoreTargets = new Set<string>()
   const cleanTargets = new Set<string>()
@@ -1198,7 +1202,7 @@ async function buildRejectPlan(
   const conflictPaths = entries
     .filter((entry) => isGitPanelConflictXY(entry.xy))
     .map((entry) => entry.path)
-  const trackedConflicts = await getHeadBlobPaths(gitRoot, "HEAD", conflictPaths)
+  const trackedConflicts = await getHeadBlobPaths(gitRoot, source, conflictPaths)
 
   for (const entry of entries) {
     const currentPath = normalizeGitRelativePath(entry.path)
@@ -1392,8 +1396,8 @@ async function getHeadBlobPaths(
 
 // These paths are new to HEAD (including rename destinations). Unstage them before
 // deleting any file. This also works on an unborn branch and propagates index lock failures.
-async function unstageNewPaths(root: string, files: string[]): Promise<void> {
-  await runGitWithChunkedLiteralPathspecs(root, ["rm", "--cached", "-f", "--ignore-unmatch"], files)
+async function unstageNewPaths(root: string, files: string[], beforeWrite: CheckRejectTarget): Promise<void> {
+  await runGitWithChunkedLiteralPathspecs(root, ["rm", "--cached", "-f", "--ignore-unmatch"], files, { beforeWrite })
 }
 
 async function findCaseRenameDestinations(root: string, plan: GitPanelRejectPlan): Promise<string[]> {
@@ -1418,17 +1422,6 @@ async function findCaseRenameDestinations(root: string, plan: GitPanelRejectPlan
     candidates.push(file)
   }
   return candidates
-}
-
-async function discardAuthorizedNewFiles(root: string, files: string[]): Promise<void> {
-  await runWithConcurrency(files, GIT_PANEL_REJECT_FS_CONCURRENCY, async (file) => {
-    await assertExactRejectTarget(root, file)
-    try {
-      await unlink(path.join(root, file))
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-    }
-  })
 }
 
 async function rejectWorktreePaths(params: {
@@ -1469,20 +1462,25 @@ async function rejectWorktreePaths(params: {
     if (exactPaths) assertExactPanelFiles(worktreePath, filePaths)
     releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
     const assertReviewed = async () => {
-      if (external) return target.assertCurrent?.()
+      if (external) {
+        await target.assertCurrent?.()
+        return target.head
+      }
       if (options?.panelRevision === undefined) return
       const live = await getThreadWorkspaceContext(threadId)
       const current = live.workspacePath &&
         await resolveGitOperationPath(live.workspacePath, options.worktreePath)
+      const revision = await readGitPanelRevision(worktreePath, runGit)
       if (!matchesThreadIncarnation(getThreadCore(threadId), expectedThreadIncarnation) ||
           !current || "error" in current || path.relative(current.worktreePath, worktreePath) ||
           options.panelRevision !== workspacePanelRevision(
-            await realpath(worktreePath), await readGitPanelRevision(worktreePath, runGit)
+            await realpath(worktreePath), revision
           )) {
         throw new Error("当前工作区目录、分支或提交已变更，请刷新后重新确认回退")
       }
+      return JSON.parse(revision)[2] as string
     }
-    await assertReviewed()
+    const reviewedHead = await assertReviewed()
     const explicitSelections = hasExplicitSelection
       ? (filePaths || [])
           .map((rawPath) => {
@@ -1572,7 +1570,7 @@ async function rejectWorktreePaths(params: {
 
     const plan = external
       ? await buildAuthorizedRejectPlan(target, changedEntries, targetPaths)
-      : await buildRejectPlan(gitRoot, changedEntries)
+      : await buildRejectPlan(gitRoot, changedEntries, reviewedHead ?? "HEAD")
     logGitStep(
       threadId,
       "reject_all",
@@ -1610,7 +1608,9 @@ async function rejectWorktreePaths(params: {
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
     await assertReviewed()
-    const restoreOptions = { threadId, skipNormalize: true }
+    const restoreOptions = {
+      threadId, skipNormalize: true, source: reviewedHead ?? "HEAD", beforeWrite: assertReviewed
+    }
     await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => !caseSources.has(file)), restoreOptions)
     await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => caseSources.has(file)), {
       ...restoreOptions, caseRename: true
@@ -1622,7 +1622,7 @@ async function rejectWorktreePaths(params: {
     )
     const cleanStartedAt = Date.now()
     if (plan.cleanTargets.length) await assertReviewed()
-    await unstageNewPaths(gitRoot, plan.cleanTargets)
+    await unstageNewPaths(gitRoot, plan.cleanTargets, assertReviewed)
     let filesToDelete = plan.cleanTargets
     if (caseRenames.length) {
       // On a case-insensitive volume the restored name and the cleanup name can
@@ -1638,9 +1638,9 @@ async function rejectWorktreePaths(params: {
     }
     if (filesToDelete.length) await assertReviewed()
     if (external) {
-      await discardAuthorizedNewFiles(gitRoot, filesToDelete)
+      await removeRejectFiles(gitRoot, filesToDelete, assertReviewed, true)
     } else {
-      await cleanUntrackedPaths(gitRoot, filesToDelete, { skipNormalize: true })
+      await cleanUntrackedPaths(gitRoot, filesToDelete, { skipNormalize: true, beforeWrite: assertReviewed })
     }
     logGitStep(
       threadId,
@@ -1648,6 +1648,7 @@ async function rejectWorktreePaths(params: {
       `clean 完成：${plan.cleanTargets.length} 个文件，耗时 ${formatDurationMs(cleanStartedAt)}`
     )
 
+    await assertReviewed()
     const touchedTargets = plan.touchedTargets.length > 0 ? plan.touchedTargets : targetPaths
     const convertedTouchedTargets =
       path.resolve(gitRoot) === path.resolve(worktreePath)
