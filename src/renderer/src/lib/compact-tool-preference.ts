@@ -59,9 +59,9 @@ export function forgetCompactStopBeforeGuideReply(threadId: string, submissionId
 
 export function isCompactToolDisplayEnabled(): boolean {
   try {
-    return window.localStorage.getItem(key) === "true"
+    return window.localStorage.getItem(key) !== "false"
   } catch {
-    return false
+    return true
   }
 }
 

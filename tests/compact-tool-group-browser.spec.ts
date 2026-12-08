@@ -329,7 +329,9 @@ async function main() {
         messages.push(
           {id:"r7",role:"assistant",content:"",reasoning:"reasoning body"},
           ...["successful", "rejected"].map((outcome,i)=>({id:"r"+(8+i),role:"assistant",content:"",
-            tool_calls:[{name:"execute",id:"cmd-"+outcome,args:{command:"terminal-"+outcome}}]}))
+            tool_calls:[{name:"execute",id:"cmd-"+outcome,args:{command:i===0 && commandFailure
+              ? "rg -n export " + "src/renderer/components/".repeat(24) + "index.ts"
+              : "terminal-"+outcome}}]}))
         )
         const items=messages.map((m,i)=>({key:m.id,messageIndex:i,slot:i===7?-1:0,category:i===7?"reasoning":i>7?"run":"explore"}))
         const group={key:"reference",kind:"group",items,running:false,statistics:"已查阅 7 项，已执行 2 命令",representative:items[0]}
@@ -1271,6 +1273,19 @@ async function main() {
     const failedOutput = Array.from({ length: 40 }, (_, i) => `output-${i + 1}`).join("\n")
     const failedRawResult = `${failedOutput}\n[stderr] test error\n[Command failed with exit code 7]\n${truncated}`
     await page.evaluate((result) => window.sampleReferenceRows(true, result), failedRawResult)
+    const failure = reference(8).getByRole("button", { name: "执行失败", exact: true })
+    const previousViewport = page.viewportSize()!
+    await page.setViewportSize({ width: 320, height: previousViewport.height })
+    assert.ok(await reference(8).locator(".compact-target > span").evaluate(
+      (command) => command.scrollWidth > command.clientWidth
+    ), "the long command should truncate")
+    assert.ok(await failure.evaluate((button) => {
+      const range = document.createRange()
+      range.selectNodeContents(button)
+      const text = range.getBoundingClientRect()
+      return text.right <= Math.min(button.getBoundingClientRect().right, button.parentElement!.getBoundingClientRect().right)
+    }), "the failure label should fit inside the compact row")
+    await page.setViewportSize(previousViewport)
     await reference(8).getByRole("button", { name: /查看详情/ }).press("Enter")
     const terminalOutput = reference(8).getByLabel("命令输出")
     assert.equal(
@@ -1659,6 +1674,10 @@ async function main() {
       contentType: "text/html", body: '<main id="root"></main>'
     }))
     await page.goto("http://compact-tools.test/")
+    await page.addScriptTag({ content: result.outputFiles[0].text })
+    await page.evaluate(() => window.samplePreferenceChange())
+    await page.getByRole("button", { name: "compact", exact: true }).click()
+    await page.reload()
     await page.addScriptTag({ content: result.outputFiles[0].text })
     await page.evaluate(() => window.samplePreferenceChange())
     await page.getByRole("button", { name: "classic", exact: true }).click()
