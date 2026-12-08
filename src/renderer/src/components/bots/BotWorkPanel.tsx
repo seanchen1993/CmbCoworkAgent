@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from "react"
-import { Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePause, CircleCheck, CircleAlert, CircleStop, CircleDot, CircleDashed } from "lucide-react"
+import { Plus, Search, ChevronDown, ChevronRight, X, Loader2, Clock3, CirclePause, CircleCheck, CircleAlert, CircleStop, CircleDot, CircleDashed, FolderOpen } from "lucide-react"
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
-import type { BotClient } from "../../../../shared/bots/contracts"
+import { LOCAL_BOT_HOST_ID, type BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
 import type { useBotWorks } from "./use-bot-works"
 import { botErrorMessage } from "@/lib/bot-error-message"
@@ -79,6 +79,7 @@ export function BotWorkPanel({
   const [searching, setSearching] = useState(false)
   const searchButton = useRef<HTMLButtonElement>(null)
   const searchId = useId()
+  const directoryId = useId()
   const searchOpen = searching || Boolean(controller.query)
   const closeSearch = () => {
     controller.setQuery("")
@@ -96,6 +97,14 @@ export function BotWorkPanel({
   const isCurrentAudience = () =>
     controller.current.current.botId === botId &&
     controller.current.current.audience === (groupId ?? "desktop")
+  const chooseDirectory = async (trigger: HTMLButtonElement) => {
+    try {
+      const path = await window.api.terminal.selectDir()
+      if (path && trigger.isConnected && isCurrentAudience()) setDirectoryPath(path)
+    } catch (cause) {
+      if (trigger.isConnected && isCurrentAudience()) setError(botErrorMessage(cause, "无法打开文件夹选择框"))
+    }
+  }
   const operation = useRef<{ fingerprint: string; id: string } | null>(null)
   const command = (fingerprint: string) => {
     if (operation.current?.fingerprint !== fingerprint)
@@ -213,15 +222,23 @@ export function BotWorkPanel({
               rows={3}
             />
           </label>
-          <label>
-            工作目录（可选）
+          <section className="bot-work-directory">
+            <div>
+              <label htmlFor={directoryId}>工作目录（可选）</label>
+              {client.hostId === LOCAL_BOT_HOST_ID && (
+                <button type="button" disabled={saving} onClick={event => void chooseDirectory(event.currentTarget)}>
+                  <FolderOpen size={14} aria-hidden="true" />选择文件夹
+                </button>
+              )}
+            </div>
             <input
+              id={directoryId}
               value={directoryPath}
               maxLength={4096}
               onChange={(e) => setDirectoryPath(e.target.value)}
               placeholder={groupId ? "留空使用本群默认目录" : "留空使用 Bot 默认目录"}
             />
-          </label>
+          </section>
           <div>
             <button type="button" disabled={saving} onClick={closeCreate}>
               取消

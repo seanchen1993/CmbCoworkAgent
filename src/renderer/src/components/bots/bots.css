@@ -4059,6 +4059,25 @@ button.bot-inline-mention:focus-visible {
   gap: 6px;
   font-size: 12px;
 }
+.bot-work-directory > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.bot-work-directory button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--bot-text);
+}
+.bot-work-directory button:hover:not(:disabled) {
+  background: var(--accent);
+}
 .bot-work-create input,
 .bot-work-create textarea,
 .bot-work-search {
