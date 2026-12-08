@@ -3736,6 +3736,12 @@ function describeCommitPreviewBranch(revision: string): string {
   return ref ? ref.replace(/^refs\/heads\//, "") : `HEAD @ ${head.slice(0, 12)}`
 }
 
+// Workspace rows use paths relative to the reviewed directory. Two directories
+// in the same checkout have identical Git revisions but different file selections.
+function workspacePanelRevision(scope: string, revision: string): string {
+  return JSON.stringify([scope, revision])
+}
+
 interface TaskCommitPreview {
   threadId: string
   version: string
@@ -4188,12 +4194,14 @@ async function buildMultiRepositoryGitPanelDiffState(
   const repoStates: Array<{
     repo: DiscoveredGitRepository
     state: Awaited<ReturnType<typeof buildGitPanelState>> & GitPanelSnapshot
+    scope: string
   }> = new Array(repos.length)
   await runWithConcurrency(
     repos.map((repo, index) => ({ repo, index })),
     GIT_PANEL_MULTI_REPO_SCAN_CONCURRENCY,
     async ({ repo, index }) => {
-      const read = () => buildGitPanelState(repo.repoPath, [], {
+      const scope = options?.includePanelRevision ? await fs.realpath(repo.repoPath) : repo.repoPath
+      const read = () => buildGitPanelState(scope, [], {
         silent: true,
         includeAllWhenNoTracked: true,
         includeDiffs: options?.includeDiffs ?? true,
@@ -4202,9 +4210,9 @@ async function buildMultiRepositoryGitPanelDiffState(
         visibleFileLimit
       })
       const state = options?.includePanelRevision
-        ? await readPanelSnapshot(repo.repoPath, undefined, {}, read)
+        ? await readPanelSnapshot(scope, undefined, {}, read)
         : await read()
-      repoStates[index] = { repo, state }
+      repoStates[index] = { repo, state, scope }
     }
   )
 
@@ -4241,11 +4249,11 @@ async function buildMultiRepositoryGitPanelDiffState(
     isWorktree: context.isWorktree,
     isGitRepo: true,
     taskId: threadId,
-    repositories: repoStates.map(({ repo, state }) => ({
+    repositories: repoStates.map(({ repo, state, scope }) => ({
       path: repo.repoPath,
       displayPath: repo.displayPath,
       gitRoot: repo.gitRoot,
-      panelRevision: state.panelRevision,
+      panelRevision: state.panelRevision ? workspacePanelRevision(scope, state.panelRevision) : undefined,
       branch: state.panelRevision ? describeCommitPreviewBranch(state.panelRevision) : undefined
     })),
     files,
@@ -4373,7 +4381,8 @@ export async function buildGitPanelDiffState(
 
   return {
     success: true,
-    panelRevision: options?.includePanelRevision ? revision : undefined,
+    panelRevision: options?.includePanelRevision && revision
+      ? workspacePanelRevision(await fs.realpath(target.worktreePath), revision) : undefined,
     commitPreviewRevision: commitPreview ? previewToken ?? revision : undefined,
     commitPreviewTarget: revision
       ? {
@@ -6670,9 +6679,14 @@ export function registerModelHandlers(
         }
         const checkReviewedCommit = async (): Promise<void> => {
           if (!preview) {
-            if (explicitPanelSelection && !authorized && !manualSelection && options?.panelRevision !== undefined &&
-                options.panelRevision !== await readCommitPreviewRevision(worktreePath)) {
-              throw new Error("当前仓库分支或提交已变更，请刷新后重新确认")
+            if (explicitPanelSelection && !authorized && !manualSelection && options?.panelRevision !== undefined) {
+              const current = await resolveTarget()
+              if ("error" in current || path.relative(current.worktreePath, worktreePath) ||
+                  options.panelRevision !== workspacePanelRevision(
+                    await fs.realpath(worktreePath), await readCommitPreviewRevision(worktreePath)
+                  )) {
+                throw new Error("当前工作区目录、分支或提交已变更，请刷新后重新确认")
+              }
             }
             return
           }

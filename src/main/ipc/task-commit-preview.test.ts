@@ -267,6 +267,41 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(git(repo, "show", ":selected")).toBe("base")
   })
 
+  it("rejects a workspace junction redirected to another directory in the same checkout", async () => {
+    const repo = mkdtempSync(path.join(container, "panel-scope-"))
+    const junction = path.join(container, "panel-workspace-link")
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    for (const dir of ["a", "b"]) {
+      mkdirSync(path.join(repo, dir))
+      writeFileSync(path.join(repo, dir, "selected"), "base\n")
+    }
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    const head = git(repo, "rev-parse", "HEAD")
+    for (const dir of ["a", "b"]) writeFileSync(path.join(repo, dir, "selected"), dir + "\n")
+    const linkType = process.platform === "win32" ? "junction" : "dir"
+    symlinkSync(path.join(repo, "a"), junction, linkType)
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: junction } })
+    const preview = await invoke("getGitPanelDiffs", { options: { includePanelRevision: true } })
+    expect(preview.success, preview.error).toBe(true)
+    expect(preview.files).toEqual([expect.objectContaining({ path: "selected" })])
+    const commit = () => invoke("commitWorktree", {
+      message: "C-1 #comment fix:workspace scope #CMBDevClaw", filePaths: ["selected"],
+      options: { panelRevision: preview.panelRevision }
+    })
+    rmSync(junction)
+    symlinkSync(path.join(repo, "b"), junction, linkType)
+    expect(await commit()).toMatchObject({ success: false, error: expect.stringContaining("变更") })
+    expect(git(repo, "rev-parse", "HEAD")).toBe(head)
+    expect(git(repo, "show", ":b/selected")).toBe("base")
+    rmSync(junction)
+    symlinkSync(path.join(repo, "a"), junction, linkType)
+    expect(await commit()).toMatchObject({ success: true })
+    expect(git(repo, "show", "--format=", "--name-only", "HEAD")).toBe("a/selected")
+  })
+
   it.each(["multi", "workspace", "authorized"])(
     "rejects a successful hook that stages an unselected path for the %s panel",
     async mode => {
@@ -305,8 +340,10 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
       expect(git(repo, "rev-parse", "HEAD")).toBe(head)
       expect(readFileSync(path.join(repo, ".git", "index"))).toEqual(index)
       const order = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]
+      writeFileSync(path.join(hooks, "record.sh"), 'echo "$1" >> .git/hook-order\n')
       for (const hook of order) {
-        writeFileSync(path.join(hooks, hook), `#!/bin/sh\necho ${hook} >> .git/hook-order\n`, { mode: 0o755 })
+        writeFileSync(path.join(hooks, hook),
+          `#!/bin/sh\nsh "$(git rev-parse --git-path hooks)/record.sh" ${hook}\n`, { mode: 0o755 })
       }
       expect(await invoke("commitWorktree", {
         message: "C-1 #comment fix:valid hooks #CMBDevClaw", filePaths: ["tracked"],

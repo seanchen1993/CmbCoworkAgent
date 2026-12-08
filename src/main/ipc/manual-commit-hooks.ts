@@ -44,7 +44,11 @@ export async function prepareManualCommitHooks(
     }
     script.push(
       `original="$CMB_MANUAL_COMMIT_HOOKS/${name}"`,
-      'if test -x "$original"; then "$original" "$@"; fi'
+      // The commit's only -c option redirects hooks to this guard. Restore the
+      // repository setting for child Git commands that locate sibling hook helpers.
+      'if test -x "$original"; then',
+      '  (unset GIT_CONFIG_PARAMETERS; exec "$original" "$@")',
+      "fi"
     )
     // Git reads the commit tree after pre-commit. A later message hook can
     // restore the on-disk index without undoing what Git will publish.
