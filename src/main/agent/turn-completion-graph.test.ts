@@ -168,12 +168,12 @@ describe("turn completion gate inside the real agent graph", () => {
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved).toBeNull()
   })
 
-  it("records persistent DSML leakage as incomplete after two recovery attempts", async () => {
+  it("records persistent DSML leakage as incomplete after five recovery attempts", async () => {
     const leaked = "</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
     const { model } = await runGraph(
-      Array.from({ length: 3 }, () => scriptedAi(leaked, { finish_reason: "stop" }))
+      Array.from({ length: 6 }, () => scriptedAi(leaked, { finish_reason: "stop" }))
     )
-    expect(model.calls).toHaveLength(3)
+    expect(model.calls).toHaveLength(6)
     expect(readTurnCompletionGateReport(THREAD, RUN)?.unresolved?.defect).toBe("textual_tool_call")
   })
 
@@ -202,16 +202,14 @@ describe("turn completion gate inside the real agent graph", () => {
   })
 
   it("gives up after the retry budget and leaves the defect on record", async () => {
-    const { model } = await runGraph([
-      scriptedAi("", { finish_reason: "stop" }),
-      scriptedAi("", { finish_reason: "stop" }),
-      scriptedAi("", { finish_reason: "stop" })
-    ])
+    const { model } = await runGraph(
+      Array.from({ length: 6 }, () => scriptedAi("", { finish_reason: "stop" }))
+    )
 
-    // 1 original + 2 retries, then the graph is allowed to end.
-    expect(model.calls).toHaveLength(3)
+    // One initial reply followed by at most five recovery attempts.
+    expect(model.calls).toHaveLength(6)
     const report = readTurnCompletionGateReport(THREAD, RUN)!
-    expect(report.retriesUsed).toBe(2)
+    expect(report.retriesUsed).toBe(5)
     expect(report.unresolved?.defect).toBe("empty_response")
   })
 

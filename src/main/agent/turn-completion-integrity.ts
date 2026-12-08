@@ -67,10 +67,8 @@ export interface TurnCompletionTodo {
   status: "pending" | "in_progress" | "completed" | (string & {})
 }
 
-/** Defaults chosen to bound the worst case at 2 extra model calls per defect
- * class: enough for a transient truncation to recover, small enough that a
- * genuinely broken provider fails fast instead of burning the user's budget. */
-export const DEFAULT_MAX_COMPLETION_RETRIES = 2
+/** Extra model calls allowed for invalid replies before the turn is marked incomplete. */
+export const DEFAULT_MAX_COMPLETION_RETRIES = 5
 export const DEFAULT_MAX_TODO_NUDGES = 2
 
 const TRUNCATION_FINISH_REASONS = new Set([
