@@ -7602,7 +7602,10 @@ export function registerAgentHandlers(ipcMain: IpcMain, getChatWindow: () => Bro
             // mode without applying a workspace default retroactively.
             if (!harnessFeatureBinding && !Object.hasOwn(bindingMetadata, "chatProject")) {
               const mode = chatGenerationMode(threadId, bindingMetadata)
-              if (mode) saveChatBinding(getDb(), threadId, mode, null, true)
+              // Bot work inherits at creation. Reopening older work must not reclassify its history.
+              if (mode && (mode === "project" || !bindingMetadata.botWorkId)) {
+                saveChatBinding(getDb(), threadId, mode, null, true)
+              }
             }
           }
         } catch {

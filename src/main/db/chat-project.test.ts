@@ -111,6 +111,65 @@ it("stores the chosen default with the first conversation and rolls both back on
   expect(workspaceProject(db, path)).toEqual(project)
 })
 
+const botWork = { botId: "bot", botHostId: "local", botWorkId: "work", botAudienceKey: "desktop" }
+const workProject = { code: "PAY", fromLean: true }
+
+it.each([
+  ["desktop", {}],
+  ["im", { botAudienceKey: "im:group", botMockBindingId: "group", botMockTransport: "im" }]
+])("attributes a new %s work thread to its exact workspace and uses the same root for child events", async (kind, channel) => {
+  const id = `work-${kind}`
+  const workspacePath = `/work/${kind}`
+  const metadata = { ...botWork, ...channel, workspacePath }
+  const options = { inheritWorkspaceProject: true }
+  saveWorkspaceProject(getDb(), workspacePath, workProject)
+  const thread = createThread(id, metadata, options)
+  expect(JSON.parse(thread.metadata!).chatProject).toEqual(workProject)
+  const nested = createThread(id + "-nested", { ...metadata, workspacePath: workspacePath + "/api" }, options)
+  expect(JSON.parse(nested.metadata!).chatProject).toBeNull()
+
+  const { buildEvent } = await vi.importActual<typeof import("../services/event-reporter")>("../services/event-reporter")
+  const child = { threadId: id + "-child", rootThreadId: id }
+  for (const name of ["code_gen", "code_adopt"]) {
+    expect(buildEvent(name, "code_adoption", child).properties).toMatchObject({
+      generationMode: "chat", projectCode: "PAY"
+    })
+    expect(buildEvent(name, "code_adoption", { ...child, harnessProjectId: "feature-owner" }).properties)
+      .not.toHaveProperty("generationMode")
+  }
+})
+
+it.each([
+  ["feature", { harnessFeature: { projectId: "p", slug: "f" } }, "project"],
+  ["project-session", { harnessProjectSession: { projectId: "p", kind: "discussion" } }, "project"],
+  ["space-work", { botSpaceId: "space", botAudienceKey: "space:space" }, null],
+  ["space-with-desktop-entry", { botSpaceId: "space" }, null],
+  ["main-bot", { botWorkId: undefined }, null],
+  ["mock", { botAudienceKey: "mock:group", botMockBindingId: "group" }, null]
+])("keeps %s out of chat project statistics even in a bound workspace", (kind, extra, mode) => {
+  const workspacePath = "/work/exclusions"
+  const id = `excluded-${kind}`
+  const db = getDb()
+  saveWorkspaceProject(db, workspacePath, workProject)
+  const row = createThread(id, { ...botWork, ...extra, workspacePath }, { inheritWorkspaceProject: true })
+  expect(JSON.parse(row.metadata!)).not.toHaveProperty("chatProject")
+  expect(() => setThreadChatProject(id, workProject)).toThrow("仅普通会话")
+  expect(db.exec("SELECT mode,code FROM chat_project_bindings WHERE thread_id=?", [id])[0].values)
+    .toEqual(mode ? [[mode, null]] : [])
+})
+
+it.each([workProject, null])("keeps an existing conversation's project choice when attached to a Bot", (choice) => {
+  const workspacePath = "/work/takeover"
+  const id = choice ? "linked-override" : "linked-unbound"
+  saveWorkspaceProject(getDb(), workspacePath, { code: "OTHER", fromLean: false })
+  createThread(id, { workspacePath }, { inheritWorkspaceProject: true })
+  setThreadChatProject(id, choice)
+  updateThread(id, { metadata: JSON.stringify({ workspacePath, ...botWork, botLocalConversation: true, botWorkOrigin: "existing" }) })
+  expect(JSON.parse(getThreadCore(id)!.metadata!).chatProject).toEqual(choice)
+  expect(getDb().exec("SELECT mode,code FROM chat_project_bindings WHERE thread_id=?", [id])[0].values)
+    .toEqual([["chat", choice?.code ?? null]])
+})
+
 it("tags generation and commit events with the current project and shares the lookup across files", async () => {
   const { buildEvent } = await vi.importActual<typeof import("../services/event-reporter")>(
     "../services/event-reporter"

@@ -1,5 +1,5 @@
 import { isBtwThreadId } from "./btw-chat"
-import { isHarnessProjectModeThread } from "./thread-search-scope"
+import { isHarnessProjectModeThread, isLocalWorkConversation } from "./thread-search-scope"
 
 export interface ChatProject {
   code: string
@@ -42,9 +42,8 @@ export function chatGenerationMode(threadId: string, metadata: Record<string, un
   if (
     metadata.harnessFeature ||
     metadata.harnessProjectSession ||
+    metadata.botSpaceId ||
     metadata.threadType ||
-    metadata.botId ||
-    metadata.botHostId ||
     metadata.targetKind ||
     metadata.imDeliveryContext ||
     metadata.remoteThread ||
@@ -55,6 +54,11 @@ export function chatGenerationMode(threadId: string, metadata: Record<string, un
     metadata.partnerInputOnly
   )
     return null
+  if (metadata.botId || metadata.botHostId || metadata.botWorkId) {
+    return isLocalWorkConversation({ metadata }) && !metadata.remoteState && !metadata.remoteReadOnly
+      ? "chat"
+      : null
+  }
   return "chat"
 }
 

@@ -461,7 +461,7 @@ export function prepareBotThread(
       model,
       workspacePath,
       memoryEnabled: false
-    })
+    }, { inheritWorkspaceProject: Boolean(work && !spaceId) })
     // Publish new local work once, even when it starts from IM without opening BotsWorkspace.
     if (work) notifyRemoteThreadChanged()
   }

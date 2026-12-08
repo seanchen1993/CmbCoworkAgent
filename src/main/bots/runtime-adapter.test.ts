@@ -3835,7 +3835,8 @@ describe("Bot Runtime integration", () => {
       ).toBe("/chosen/project")
       expect(fixture.create).toHaveBeenCalledWith(
         "work-thread",
-        expect.objectContaining({ workspacePath: "/chosen/project" })
+        expect.objectContaining({ workspacePath: "/chosen/project" }),
+        { inheritWorkspaceProject: true }
       )
       expect(fixture.threadsChanged).toHaveBeenCalledTimes(1)
       const original = {
@@ -4815,7 +4816,8 @@ describe("Bot Runtime integration", () => {
     prepareBotThread({ ...bot, modelRef: null })
     expect(fixture.create).toHaveBeenCalledWith(
       bot.threadId,
-      expect.objectContaining({ model: "custom:available-default" })
+      expect.objectContaining({ model: "custom:available-default" }),
+      { inheritWorkspaceProject: false }
     )
     fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata()) })
     await port()
