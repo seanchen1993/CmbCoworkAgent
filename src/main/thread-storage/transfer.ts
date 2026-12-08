@@ -649,10 +649,10 @@ async function readJournal(primary: string, file = journalName): Promise<Journal
 
 // Check each component before creating the next one. No recursive mkdir through a
 // removable volume that disappeared or a substituted directory junction.
-async function ensureParent(root: string, name: string) {
+async function ensureDirectory(root: string, directory: string) {
   let path = root
   await directoryIdentity(path)
-  for (const part of dirname(name).split(sep)) {
+  for (const part of directory.split(sep)) {
     if (part === ".") continue
     path = join(path, part)
     await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
@@ -715,7 +715,7 @@ async function checkStage(primary: string, j: Journal) {
 async function retainFile(primary: string, j: Journal, path: string, name: string, id: string) {
   await checkStage(primary, j)
   const archive = join(stagePath(j), retainedDir)
-  await ensureParent(stagePath(j), join(retainedDir, name))
+  await ensureDirectory(stagePath(j), join(retainedDir, dirname(name)))
   const saved = join(archive, name)
   if ((await exists(saved)) || (await identity(path)) !== id)
     throw new Error("保留副本路径冲突，请核对后重试：" + saved)
@@ -761,7 +761,7 @@ async function copy(
   await save(primary, j)
   const publication: Record<string, string> = Object.create(null)
   for (const group of groups) {
-    for (const unit of group.units) await ensureParent(payload, unit)
+    for (const unit of group.units) await ensureDirectory(payload, dirname(unit))
     await copyManifest(
       group.source,
       payload,
@@ -788,7 +788,7 @@ async function publish(primary: string, j: Journal, signal?: AbortSignal) {
         staged = join(payloadPath(j), unit)
       const expected = j.publication![unit]
       await checkStage(primary, j)
-      await ensureParent(j.target, unit)
+      await ensureDirectory(j.target, dirname(unit))
       if ((await directoryIdentity(payloadPath(j))) !== j.payloadId)
         throw new Error("会话暂存文件夹已变化")
       if (await exists(dest)) {
@@ -1030,6 +1030,15 @@ async function releaseGroup(
       if (source) continue
       throw new Error("已保留含新增文件属性或数据流的目标目录：" + path)
     }
+    if (!source) {
+      // An empty user directory may have disappeared at the source since publication.
+      // Recreate its recorded name in the archive before releasing the public name.
+      if ((await readdir(path)).length) continue
+      await checkStage(primary, j)
+      await ensureDirectory(stagePath(j), join(retainedDir, dir))
+      await assertLocation(dir)
+      if ((await directoryIdentity(path)) !== id) continue
+    }
     await rmdir(path).catch((e: NodeJS.ErrnoException) => {
       if (e.code !== "ENOTEMPTY" && e.code !== "EEXIST") throw e
     })
@@ -1229,9 +1238,11 @@ async function discardDestination(primary: string, j: Journal) {
       const checkpoints: FileEntry[] = []
       const stagedOnly = new Set<string>()
       for (const file of group.snapshot.tree.files) {
-        const family = dirname(file.name) === "threads" && sqliteFamilyName(file.name)
-        if (!j.publication?.[file.name] || !family) continue
-        checkpoints.push(file)
+        // Every top-level thread file is published by hard link, including quarantine
+        // archives which are reclaimed individually instead of as a database family.
+        if (dirname(file.name) !== "threads" || !j.publication?.[file.name]) continue
+        const family = sqliteFamilyName(file.name)
+        if (family) checkpoints.push(file)
         const staged = join(payloadPath(j), file.name)
         if (await exists(staged)) {
           await checkStage(primary, j)
@@ -1246,13 +1257,13 @@ async function discardDestination(primary: string, j: Journal) {
           // only when its exact published sibling exists; an unpublished file stays in staging.
           const dest = join(j.target, file.name)
           if (!(await exists(dest))) {
-            stagedOnly.add(file.name)
+            if (family) stagedOnly.add(file.name)
             continue
           }
           if ((await identity(dest)) !== j.publication[file.name]) throw new Error("目标文件已改变")
           await unlink(staged)
         }
-        publicFamilies.add(family)
+        if (family) publicFamilies.add(family)
       }
       if (checkpoints.length) {
         const inspector = new WindowsStorageInspection()

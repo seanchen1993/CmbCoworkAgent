@@ -266,6 +266,48 @@ describe("selective thread transfer", () => {
     expect(await listAbandonedThreadTransfers(source)).toEqual([])
   }, 60_000)
 
+  it("retains the published empty directory structure when its source is gone", async () => {
+    const empty = join(owner.projectDirs[0], "notes", "empty")
+    await mkdir(join(source, empty), { recursive: true })
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => { throw new Error("before route switch") })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("before route switch")
+    await rmdir(join(source, empty))
+    await cancelPendingThreadTransfer(source)
+    const [retained] = await listRetainedThreadCopies([target])
+    expect(retained).toBeDefined()
+    expect((await lstat(join(retained, empty))).isDirectory()).toBe(true)
+    expect(existsSync(join(target, owner.projectDirs[0]))).toBe(false)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+    await prepareThreadTransfer(source, [owner], target)
+    await runPendingThreadTransfer(source)
+    expect(registry.mappings.get(owner.id)).toBe(target)
+    expect((await lstat(join(retained, empty))).isDirectory()).toBe(true)
+  }, 60_000)
+
+  it("withdraws both publication links for an interrupted quarantine archive", async () => {
+    const name = db + ".corrupt.35"
+    await put(source, name, "quarantined checkpoint")
+    await prepareThreadTransfer(source, [owner], target)
+    const { transaction } = JSON.parse(await get(source, ".cmb-thread-transfer.json"))
+    const stage = join(target, ".cmb-thread-stage-" + transaction)
+    const staged = join(stage, "payload", name)
+    const visible = join(target, name)
+    io.onExists = (path) => {
+      if (path === staged && existsSync(visible)) throw new Error("interrupted after link")
+    }
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("interrupted after link")
+    io.onExists = undefined
+    expect((await lstat(staged)).nlink).toBe(2)
+    await cancelPendingThreadTransfer(source)
+    const [retained] = await listRetainedThreadCopies([target])
+    expect(await get(retained, name)).toBe("quarantined checkpoint")
+    expect((await lstat(join(retained, name))).nlink).toBe(1)
+    expect(existsSync(join(stage, "payload"))).toBe(false)
+    expect(existsSync(visible)).toBe(false)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
+  }, 60_000)
+
   it.each([history, db + "-wal"])(
     "retains the published copy when the source loses %s before withdrawal", async (lost) => {
       await put(source, lost, "only copy")
