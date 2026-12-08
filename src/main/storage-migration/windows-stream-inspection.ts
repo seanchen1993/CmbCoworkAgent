@@ -90,13 +90,22 @@ public static class StorageInspection {
     return tree ? "L" + String.Join(",", readOnly) : "0";
   }
   public static void Run() {
+    var held = new List<FileStream>();
     string line;
-    while ((line = Console.ReadLine()) != null) {
-      try {
-        string path = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(1)));
-        Console.WriteLine(Inspect(@"\\?\" + path, line[0] == 'T'));
-      } catch { Console.WriteLine("E"); }
-    }
+    try {
+      while ((line = Console.ReadLine()) != null) {
+        try {
+          string value = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(1)));
+          if (line[0] == 'H') {
+            foreach (string path in value.Split('\0'))
+              held.Add(File.Open(@"\\?\" + path, FileMode.Open, FileAccess.Read, FileShare.Read));
+            Console.WriteLine("0");
+          } else {
+            Console.WriteLine(Inspect(@"\\?\" + value, line[0] == 'T'));
+          }
+        } catch { Console.WriteLine("E"); }
+      }
+    } finally { foreach (var handle in held) handle.Dispose(); }
   }
 }
 '@
@@ -110,6 +119,7 @@ const failed = () => new Error("无法核对 Windows 文件属性和 NTFS 命名
  * order on the pipe. Closing the pipe also exits the inspector if the desktop dies. */
 export class WindowsStorageInspection {
   private process?: ChildProcessWithoutNullStreams
+  private exited?: Promise<void>
   private readonly pending: Check[] = []
   private closed = false
 
@@ -135,6 +145,7 @@ export class WindowsStorageInspection {
       }
     )
     this.process = child
+    this.exited = new Promise((done) => child.once("close", () => done()))
     child.stderr.resume()
     child.on("error", () => this.close())
     child.stdin.on("error", () => this.close())
@@ -145,9 +156,13 @@ export class WindowsStorageInspection {
     return child
   }
 
-  private async request(path: string, tree: boolean, signal?: AbortSignal): Promise<string> {
+  private async request(
+    value: string,
+    operation: "T" | "F" | "H",
+    signal?: AbortSignal
+  ): Promise<string> {
     signal?.throwIfAborted()
-    if (process.platform !== "win32") return tree ? "L" : "0"
+    if (process.platform !== "win32") return operation === "T" ? "L" : "0"
     const child = this.start()
     const cancel = () => this.close()
     const timeout = setTimeout(cancel, 300_000)
@@ -155,7 +170,7 @@ export class WindowsStorageInspection {
     try {
       return await new Promise<string>((resolveAnswer, reject) => {
         this.pending.push({ resolve: resolveAnswer, reject })
-        child.stdin.write((tree ? "T" : "F") + Buffer.from(path).toString("base64") + "\n")
+        child.stdin.write(operation + Buffer.from(value).toString("base64") + "\n")
       })
     } finally {
       clearTimeout(timeout)
@@ -176,7 +191,7 @@ export class WindowsStorageInspection {
   }
 
   async assertTree(root: string, signal?: AbortSignal): Promise<string[]> {
-    const answer = await this.request(root, true, signal)
+    const answer = await this.request(root, "T", signal)
     if (!answer.startsWith("L"))
       throw new Error("已保留原数据并暂停迁移，文件或目录含 " + this.issue(answer))
     if (answer.length === 1) return []
@@ -187,11 +202,33 @@ export class WindowsStorageInspection {
   }
 
   async mustPreserve(path: string, signal?: AbortSignal): Promise<boolean> {
-    const answer = await this.request(path, false, signal)
+    const answer = await this.request(path, "F", signal)
     return answer !== "0" && Boolean(this.issue(answer))
   }
 
+  // Share-read denies both existing and new writers and prevents name replacement.
+  // All batches stay open together until the routing transaction finishes.
+  async holdFiles(root: string, files: ReadonlyArray<{ name: string }>, signal?: AbortSignal) {
+    if (process.platform !== "win32") return
+    for (let i = 0; i < files.length; i += 128) {
+      const paths = files.slice(i, i + 128).map((file) => join(root, file.name))
+      if ((await this.request(paths.join("\0"), "H", signal)) !== "0")
+        throw new Error("无法锁定所选会话文件，请关闭正在写入这些文件的程序后重试")
+    }
+  }
+
+  assertActive(): void {
+    if (this.closed || this.process?.exitCode != null || this.process?.signalCode != null)
+      throw failed()
+  }
+
+  async closeAndWait(): Promise<void> {
+    this.close()
+    await this.exited
+  }
+
   close(): void {
+    if (this.closed) return
     this.closed = true
     this.process?.stdin.end()
     this.process?.kill()

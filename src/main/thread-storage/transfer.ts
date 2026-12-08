@@ -258,11 +258,12 @@ async function collect(
   owners: Owner[],
   hash: boolean,
   signal?: AbortSignal,
-  prior?: Group[]
+  prior?: Group[],
+  sharedInspector?: WindowsStorageInspection
 ) {
   const groups: Group[] = []
   const used = new Set<string>()
-  const inspector = hash ? new WindowsStorageInspection() : undefined
+  const inspector = sharedInspector ?? (hash ? new WindowsStorageInspection() : undefined)
   try {
     for (const source of new Set(owners.map((owner) => owner.source))) {
       const local = owners.filter((owner) => owner.source === source)
@@ -294,7 +295,7 @@ async function collect(
       })
     }
   } finally {
-    inspector?.close()
+    if (!sharedInspector) inspector?.close()
   }
   return groups
 }
@@ -691,8 +692,13 @@ function sameContents(a: TreeManifest, b: TreeManifest) {
   )
 }
 
-async function checkSource(primary: string, j: Journal, signal?: AbortSignal) {
-  const actual = await collect(primary, j.owners, true, signal, j.groups)
+async function checkSource(
+  primary: string,
+  j: Journal,
+  inspector: WindowsStorageInspection,
+  signal?: AbortSignal
+) {
+  const actual = await collect(primary, j.owners, true, signal, j.groups, inspector)
   for (const [i, group] of (j.groups ?? []).entries()) {
     const next = actual[i]
     if (
@@ -925,6 +931,7 @@ async function switchVerifiedRoutes(
   signal?: AbortSignal
 ) {
   const scope = new AbortController()
+  const inspector = new WindowsStorageInspection()
   try {
     const groups = j.groups!
     const guards = [watchSelectedData(j.target, j.owners, scope.signal)]
@@ -932,12 +939,14 @@ async function switchVerifiedRoutes(
       const owners = j.owners.filter((owner) => owner.source === group.source)
       guards.push(watchSelectedData(group.source, owners, scope.signal))
     }
-    await checkSource(primary, j, signal)
+    await checkSource(primary, j, inspector, signal)
     const { assertThreadTransferOwnership } = await import("./owners")
     await assertThreadTransferOwnership(primary, j.owners, j.target)
     for (const [i, group] of groups.entries()) {
       const owners = j.owners.filter((owner) => owner.source === group.source)
       await assertRoot(primary, group.source, owners[0].rootId)
+      await inspector.holdFiles(group.source, group.snapshot.tree.files, signal)
+      await inspector.holdFiles(j.target, targets[i].tree.files, signal)
       if (JSON.stringify(await unitsFor(group.source, owners)) !== JSON.stringify(group.units))
         throw new Error("切换前源会话文件已改变")
       await checkVerifiedTree(group.source, group.units, group.snapshot, signal)
@@ -950,6 +959,7 @@ async function switchVerifiedRoutes(
     await assertRoot(primary, j.target, j.targetId)
     signal?.throwIfAborted()
     for (const guard of guards) guard()
+    inspector.assertActive()
     setThreadStorageRoutes(
       primary,
       j.owners.map((owner) => owner.id),
@@ -957,6 +967,7 @@ async function switchVerifiedRoutes(
     )
   } finally {
     scope.abort()
+    await inspector.closeAndWait()
   }
 }
 

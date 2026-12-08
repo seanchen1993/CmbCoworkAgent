@@ -2,12 +2,15 @@ import { spawnSync } from "node:child_process"
 import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  openSync,
   renameSync,
   rmdirSync,
   utimesSync,
+  writeSync,
   writeFileSync
 } from "node:fs"
 import {
@@ -287,21 +290,133 @@ describe("selective thread transfer", () => {
       await put(source, history, "before")
       await prepareThreadTransfer(source, [owner], target)
       const { assertThreadTransferOwnership } = await import("./owners")
-      await expect(
-        runPendingThreadTransfer(source, (message) => {
-          if (!message.includes("切换")) return
-          vi.mocked(assertThreadTransferOwnership).mockImplementationOnce(async () => {
-            io.onExists = (path) => {
-              if (path !== join(target, "threads")) return
-              io.onExists = undefined
+      let denied = false
+      const transfer = runPendingThreadTransfer(source, (message) => {
+        if (!message.includes("切换")) return
+        vi.mocked(assertThreadTransferOwnership).mockImplementationOnce(async () => {
+          io.onExists = (path) => {
+            if (path !== join(target, "threads")) return
+            io.onExists = undefined
+            try {
               writeFileSync(join(side === "source" ? source : target, history), "edited")
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error
+              denied = true
             }
-          })
+          }
         })
-      ).rejects.toThrow("改变")
+      })
+      if (process.platform === "win32") {
+        await transfer
+        expect(denied).toBe(true)
+        expect(registry.mappings.get(owner.id)).toBe(target)
+        expect(await get(target, history)).toBe("before")
+        return
+      }
+      await expect(transfer).rejects.toThrow("改变")
       expect(registry.mappings.has(owner.id)).toBe(false)
       expect(await get(source, history)).toBe(side === "source" ? "edited" : "before")
       expect(await get(target, history)).toBe(side === "target" ? "edited" : "before")
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32").each(["source", "target"])(
+    "keeps the old route while a %s history writer remains open and releases partial locks",
+    async (side) => {
+      const { assertThreadTransferOwnership } = await import("./owners")
+      await put(source, history, "before")
+      await put(source, db, "checkpoint")
+      await prepareThreadTransfer(source, [owner], target)
+      const file = join(side === "source" ? source : target, history)
+      let writer: number | undefined
+      try {
+        await expect(
+          runPendingThreadTransfer(source, (message) => {
+            if (!message.includes("切换")) return
+            vi.mocked(assertThreadTransferOwnership).mockImplementationOnce(async () => {
+              writer = openSync(file, "r+")
+              // NTFS can delay change notifications until this handle closes.
+              io.onExists = (name) => {
+                if (name === join(target, "threads"))
+                  writeSync(writer!, Buffer.from("edited"), 0, 6, 0)
+              }
+            })
+          })
+        ).rejects.toThrow("无法锁定")
+        expect(registry.mappings.has(owner.id)).toBe(false)
+        expect(await get(source, history)).toBe("before")
+        expect(await get(target, history)).toBe("before")
+        writeSync(writer!, Buffer.from("edited"), 0, 6, 0)
+        expect(await readFile(file, "utf8")).toBe("edited")
+        for (const root of [source, target]) {
+          const checkpoint = await open(join(root, db), "r+")
+          await checkpoint.close()
+        }
+      } finally {
+        if (writer !== undefined) closeSync(writer)
+      }
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "defers routing a checkpoint while SQLite has its database open for writing",
+    async () => {
+      await mkdir(join(source, "threads"))
+      const initial = new DatabaseSync(join(source, db))
+      try {
+        initial.exec("CREATE TABLE history(value TEXT); INSERT INTO history VALUES ('before')")
+      } finally {
+        initial.close()
+      }
+      await prepareThreadTransfer(source, [owner], target)
+      const { assertThreadTransferOwnership } = await import("./owners")
+      let writer: DatabaseSync | undefined
+      try {
+        await expect(
+          runPendingThreadTransfer(source, (message) => {
+            if (message.includes("切换")) {
+              vi.mocked(assertThreadTransferOwnership).mockImplementationOnce(async () => {
+                writer = new DatabaseSync(join(target, db))
+              })
+            }
+          })
+        ).rejects.toThrow("无法锁定")
+        expect(registry.mappings.has(owner.id)).toBe(false)
+        expect(writer!.prepare("SELECT value FROM history").get()?.value).toBe("before")
+      } finally {
+        writer?.close()
+      }
+      await runPendingThreadTransfer(source)
+      expect(registry.mappings.get(owner.id)).toBe(target)
+    },
+    60_000
+  )
+
+  it.runIf(process.platform === "win32")(
+    "holds selected checkpoint files through route publication while another session stays writable",
+    async () => {
+      const others = join("threads", "other.sqlite")
+      for (const root of [source, target]) await put(root, others, "unselected")
+      for (const name of [db, db + "-wal", history]) await put(source, name, "selected")
+      await prepareThreadTransfer(source, [owner], target)
+      registry.set.mockImplementationOnce((_primary, ids, destination) => {
+        for (const root of [source, target]) {
+          for (const name of [db, db + "-wal", history])
+            expect(() => writeFileSync(join(root, name), "modified")).toThrow(/EBUSY/)
+          writeFileSync(join(root, others), "updated")
+        }
+        for (const id of ids) registry.mappings.set(id, destination)
+      })
+      await runPendingThreadTransfer(source)
+      expect(registry.mappings.get(owner.id)).toBe(target)
+      for (const root of [source, target]) expect(await get(root, others)).toBe("updated")
+      for (const name of [db, db + "-wal", history]) {
+        expect(await get(target, name)).toBe("selected")
+        expect(existsSync(join(source, name))).toBe(false)
+        await put(target, name, "writable")
+      }
     },
     60_000
   )
@@ -807,11 +922,9 @@ describe("selective thread transfer", () => {
     }
     await prepareThreadTransfer(source, [owner], target)
     const detached = join(home, "detached")
-    registry.set.mockImplementationOnce((_p, ids, dest) => {
-      for (const id of ids) registry.mappings.set(id, dest)
-      renameSync(oldLibrary, detached)
+    await runPendingThreadTransfer(source, (message) => {
+      if (message.includes("释放")) renameSync(oldLibrary, detached)
     })
-    await runPendingThreadTransfer(source)
     await rename(detached, oldLibrary)
     const [receipt] = await listAbandonedThreadTransfers(source)
     await leaveLateWal(path)
@@ -836,11 +949,9 @@ describe("selective thread transfer", () => {
       await put(oldLibrary, db, "checkpoint")
       await prepareThreadTransfer(source, [owner], target)
       const detached = join(home, "detached")
-      registry.set.mockImplementationOnce((_p, ids, dest) => {
-        for (const id of ids) registry.mappings.set(id, dest)
-        renameSync(oldLibrary, detached)
+      await runPendingThreadTransfer(source, (message) => {
+        if (message.includes("释放")) renameSync(oldLibrary, detached)
       })
-      await runPendingThreadTransfer(source)
       const [receipt] = await listAbandonedThreadTransfers(source)
       await rename(detached, oldLibrary)
       const staged = sqliteFamilyReleasePaths(oldLibrary, receipt.id, db)[phase]
@@ -872,11 +983,9 @@ describe("selective thread transfer", () => {
       // Create a real second transfer for which source cleanup loses the volume just after commit.
       await put(target, db, "second")
       await prepareThreadTransfer(source, [owner], oldLibrary)
-      registry.set.mockImplementationOnce((_p, ids, dest) => {
-        for (const id of ids) registry.mappings.set(id, dest)
-        renameSync(target, detached)
+      await runPendingThreadTransfer(source, (message) => {
+        if (message.includes("释放")) renameSync(target, detached)
       })
-      await runPendingThreadTransfer(source)
       const [receipt] = await listAbandonedThreadTransfers(source)
       expect(receipt.kind).toBe("source")
       registry.mappings.delete(owner.id)
