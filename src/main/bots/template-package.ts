@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { z } from "zod"
 import { parseCreateBot, parseSchedule } from "../../shared/bots/validation"
 import type { BotSchedule } from "../../shared/bots/contracts"
-import type { TemplateRoutine } from "../../shared/bots/templates"
+import { templateSelectionLimits, type TemplateRoutine } from "../../shared/bots/templates"
 import { parseSkillFrontmatter } from "../skills/frontmatter"
 import { assertOriginalUpload } from "../services/market-content"
 import { extractZipStreaming } from "../services/design/streaming-zip"
@@ -94,6 +94,27 @@ export const manifestSchema = z
           .default([])
       })
       .strict()
+      .optional(),
+    memories: z
+      .array(
+        z
+          .object({
+            name: z
+              .string()
+              .trim()
+              .min(1)
+              .max(120)
+              .regex(/^[^\x00\r\n]+$/),
+            content: z
+              .string()
+              .trim()
+              .min(1)
+              .max(12_000)
+              .regex(/^[^\x00]+$/)
+          })
+          .strict()
+      )
+      .max(templateSelectionLimits.memories)
       .optional(),
     routines: z.array(recipe).max(100).default([])
   })

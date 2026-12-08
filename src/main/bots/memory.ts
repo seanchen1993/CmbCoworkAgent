@@ -224,7 +224,14 @@ export class BotMemoryService {
     }
   }
 
-  private persist(botId: string, input: WriteBotMemoryInput): BotMemory {
+  /** The installer owns this new Bot ID until its database row is committed. */
+  initializeShared(botId: string, entries: readonly Pick<BotMemory, "name" | "content">[]): void {
+    const count = this.list(botId).length
+    if (count || entries.length > 200) throw new BotError("CONFLICT", "无法初始化模板记忆")
+    entries.forEach((entry, index) => this.persist(botId, { ...entry, scope: { kind: "shared" } }, index))
+  }
+
+  private persist(botId: string, input: WriteBotMemoryInput, existingCount?: number): BotMemory {
     if (this.stopping) throw new BotError("STOPPING", "记忆服务正在退出")
     const id = input.id ?? randomUUID(),
       file = this.file(botId, id)
@@ -235,7 +242,7 @@ export class BotMemoryService {
     if (input.id) {
       if (digest(this.readFile(file)) !== input.expectedVersion)
         throw new BotError("CONFLICT", "记忆已被更新，请刷新后修改")
-    } else if (this.list(botId).length >= 200)
+    } else if ((existingCount ?? this.list(botId).length) >= 200)
       throw new BotError("CONFLICT", "记忆数量已达上限，请先整理")
     const name = input.name.trim(),
       content = input.content.trim()

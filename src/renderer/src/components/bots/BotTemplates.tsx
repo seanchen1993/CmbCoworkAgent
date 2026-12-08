@@ -13,6 +13,7 @@ import type {
   BotMarketItem,
   BotPackagePreview,
   BotTemplateClient,
+  TemplateMemory,
   TemplateChoice,
   TemplateConnectionChoice
 } from "../../../../shared/bots/templates"
@@ -60,6 +61,28 @@ function Status({ error, busy }: { error: string; busy: boolean }) {
   )
 }
 
+function SharedMemories({ items, disabled }: { items?: TemplateMemory[]; disabled: boolean }) {
+  if (!items?.length) return null
+  return (
+    <details className="rounded-lg border p-3">
+      <summary className="cursor-pointer font-medium">随附记忆 · {items.length} 条</summary>
+      <ul className="mt-2 max-h-56 divide-y overflow-auto [overflow-wrap:anywhere]">
+        {items.map((item, index) => (
+          <li key={index} className="py-2">
+            <strong>{item.name}</strong>
+            <p className="whitespace-pre-wrap text-muted-foreground">{item.content}</p>
+          </li>
+        ))}
+      </ul>
+      {disabled && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          长期记忆已关闭，安装后开启才会使用这些记忆。
+        </p>
+      )}
+    </details>
+  )
+}
+
 export function BotTemplateShare({
   api,
   bot,
@@ -75,6 +98,7 @@ export function BotTemplateShare({
   const { busy, error, run } = useAction()
   const [skills, setSkills] = useState<TemplateChoice[]>([]),
     [routines, setRoutines] = useState<TemplateChoice[]>([]),
+    [memories, setMemories] = useState<TemplateChoice[]>([]),
     [assets, setAssets] = useState<TemplateChoice[]>([])
   const [review, setReview] = useState<{ digest: string; files: string[] } | null>(null)
   const [connectionChoices, setConnectionChoices] = useState<TemplateConnectionChoice[]>([])
@@ -97,6 +121,7 @@ export function BotTemplateShare({
       setSkills(choices.skills)
       setRoutines(choices.routines)
       setAssets(choices.assets)
+      setMemories(choices.memories ?? [])
       setKey((current) => current || choices.suggestedKey || "")
       setDescription(choices.suggestedDescription || bot.label?.trim() || bot.name)
       setConnectionChoices(
@@ -143,7 +168,7 @@ export function BotTemplateShare({
           <DialogDescription className="pt-1">
             {review
               ? "同事用这份模板创建 Bot 后，可以使用以下内容。"
-              : "选择同事可以使用的技能、例行任务和资料。"}
+              : "选择同事可以使用的技能、例行任务、资料和记忆。"}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -165,6 +190,7 @@ export function BotTemplateShare({
                 description,
                 skillIds: selected(skills),
                 routineIds: selected(routines),
+                memoryIds: selected(memories),
                 connections,
                 assetIds: selected(assets)
               }
@@ -174,13 +200,14 @@ export function BotTemplateShare({
                 return
               }
               const reviewed = { ...input, expectedDigest: review.digest }
-              setReview(null)
               if (marketMode === "local") {
-                if (await api.exportZip(reviewed)) setNotice("模板 ZIP 已保存。")
+                if (!(await api.exportZip(reviewed))) return
+                setNotice("模板 ZIP 已保存。")
               } else {
                 const receipt = await api.publish(reviewed, marketMode === "update")
                 setNotice("已发布 " + receipt.name + " · " + receipt.version)
               }
+              setReview(null)
             })
           }}
         >
@@ -191,8 +218,13 @@ export function BotTemplateShare({
               className="min-w-0 space-y-4"
             >
               <BotTemplateContents
-                choices={{ skills, routines, assets }}
-                onChange={{ skills: setSkills, routines: setRoutines, assets: setAssets }}
+                choices={{ skills, routines, assets, memories }}
+                onChange={{
+                  skills: setSkills,
+                  routines: setRoutines,
+                  assets: setAssets,
+                  memories: setMemories
+                }}
                 onAdd={() =>
                   void run(async () => {
                     const add = await api.chooseAssets()
@@ -206,6 +238,11 @@ export function BotTemplateShare({
                   })
                 }
               />
+              {bot.memoryMode === "disabled" && selected(memories).length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  长期记忆已关闭，安装后开启才会使用这些记忆。
+                </p>
+              )}
               <details className="group/settings rounded-lg border-t pt-3">
                 <summary className="flex cursor-pointer list-none items-center gap-2 rounded py-1 text-sm text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
                   <SlidersHorizontal aria-hidden className="size-4" />
@@ -351,6 +388,12 @@ export function BotTemplateShare({
                     </ul>
                   </details>
                 </div>
+                <SharedMemories
+                  items={memories
+                    .filter((m) => m.selected)
+                    .map((m) => ({ name: m.name, content: m.content ?? "" }))}
+                  disabled={bot.memoryMode === "disabled"}
+                />
                 <label className="bot-field">
                   分享方式
                   <select
@@ -375,7 +418,7 @@ export function BotTemplateShare({
           </div>
           <div className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3 sm:px-6">
             <p className="min-w-0 text-xs text-muted-foreground">
-              聊天记录、记忆和项目只留在你这里。
+              聊天记录、仅私聊和群内的记忆都留在你这里。
             </p>
             <div className="flex shrink-0 gap-2">
               {review && (
@@ -421,8 +464,13 @@ export function BotTemplateLibrary({
     [confirmRemove, setConfirmRemove] = useState<BotMarketItem | null>(null)
   const refresh = () =>
     run(async () => {
-      setDrafts(await api.pending())
-      if (market) setRows(await api.list())
+      const [catalog, local] = await Promise.allSettled([
+        market ? api.list().then(setRows) : Promise.resolve(),
+        api.pending().then(setDrafts)
+      ])
+      if (catalog.status === "rejected") throw catalog.reason
+      if (local.status === "rejected")
+        throw new Error("未能读取本机待安装的模板。" + botErrorMessage(local.reason))
     })
   useEffect(() => {
     void refresh()
@@ -475,6 +523,7 @@ export function BotTemplateLibrary({
           </p>
         </div>
         <p className="whitespace-pre-wrap">{preview.instructions}</p>
+        <SharedMemories items={preview.memories} disabled={preview.memoryMode === "disabled"} />
         {!!preview.skills.length && (
           <div>
             <b>可用技能</b>

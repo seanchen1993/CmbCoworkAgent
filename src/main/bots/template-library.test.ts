@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto"
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest"
 import AdmZip from "adm-zip"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import { BotMemoryService } from "./memory"
 import { BotStore } from "./store"
 import type { LocalBotHost } from "./host"
 import {
@@ -48,6 +49,7 @@ import type { BotMarketItem } from "../../shared/bots/templates"
 const fixtures = vi.hoisted(() => ({
   root: "",
   token: "test-only",
+  ystId: "test-author",
   global: [] as string[],
   connections: [] as (McpConnectorUpsert & { id: string; enabled: boolean })[]
 }))
@@ -70,7 +72,7 @@ vi.mock("../storage", async (original) => ({
   deleteMcpConnector: (id: string) => {
     fixtures.connections = fixtures.connections.filter((c) => c.id !== id)
   },
-  getUserInfo: () => ({ sapId: "synthetic", ystIdToken: fixtures.token })
+  getUserInfo: () => ({ sapId: "synthetic", ystId: fixtures.ystId, ystIdToken: fixtures.token })
 }))
 const sample = resolve("docs/examples/bot-templates/java-reviewer-1.0.0.zip")
 let root: string, db: NativeSqliteAdapter, store: BotStore, host: LocalBotHost
@@ -104,6 +106,7 @@ vi.mock("../models/registry", async (original) => ({
 }))
 beforeEach(async () => {
   fixtures.token = "test-only"
+  fixtures.ystId = "test-author"
   root = await fs.mkdtemp(join(tmpdir(), "bot-template-test-"))
   fixtures.global = []
   fixtures.connections = []
@@ -116,6 +119,84 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true })
 })
 describe("Bot template lifecycle", () => {
+  it("publishes only reviewed shared memories and installs independent, editable copies", async () => {
+    const author = store.create({
+      name: "作者",
+      instructions: "",
+      color: "#111111",
+      modelRef: null,
+      memoryMode: "disabled"
+    })
+    const service = new BotMemoryService(join(fixtures.root, "bots"))
+    const entry = { name: "对账报告", content: "按差异金额排序" }
+    const shared = service.write(author.id, { ...entry, scope: { kind: "shared" } })
+    const privateEntry = service.write(author.id, { name: "偏好", content: "仅本人" })
+    service.write(author.id, {
+      name: "群信息",
+      content: "仅本群",
+      scope: { kind: "group", groupId: "g" }
+    })
+    const picks = (await choices(host, author.id)).memories
+    expect(picks).toEqual([{ ...entry, id: expect.any(String), selected: false }])
+    const input = {
+      botId: author.id,
+      key: "accounting",
+      version: "1.0.0",
+      description: "",
+      skillIds: [],
+      assetIds: [],
+      routineIds: []
+    }
+    expect((await makePackage(host, input, new Map())).manifest.memories).toBeUndefined()
+    await expect(
+      makePackage(
+        host,
+        { ...input, memoryIds: [privateEntry.id + ":" + privateEntry.version] },
+        new Map()
+      )
+    ).rejects.toThrow("所选记忆已变化")
+    const selected = { ...input, memoryIds: [picks[0].id] }
+    const pkg = await makePackage(host, selected, new Map())
+    expect(pkg.manifest.memories).toEqual([entry])
+    service.write(author.id, {
+      ...entry,
+      id: shared.id,
+      expectedVersion: shared.version,
+      scope: { kind: "private" }
+    })
+    await expect(
+      makePackage(host, { ...selected, expectedDigest: pkg.digest }, new Map())
+    ).rejects.toThrow("所选记忆已变化")
+    const path = join(root, "memories.zip")
+    await fs.writeFile(path, pkg.bytes)
+    db.close()
+    await account("recipient")
+    const draft = await stageLocal(path)
+    expect(draft.memories).toEqual([entry])
+    expect(draft.memoryMode).toBe("disabled")
+    // Simulate a crash before the new Bot and its schedules were committed.
+    const recipient = new BotMemoryService(join(fixtures.root, "bots"))
+    recipient.initializeShared(draft.installationId, [entry])
+    const bot = await install(host, draft.installationId)
+    expect(bot.memoryMode).toBe("disabled")
+    const entries = recipient.list(bot.id)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ name: entry.name, scope: { kind: "shared" } })
+    expect(entries[0].content.trim()).toBe(entry.content)
+    expect(entries[0].id).not.toBe(shared.id)
+    const edited = recipient.write(bot.id, {
+      ...entry,
+      id: entries[0].id,
+      expectedVersion: entries[0].version,
+      content: "本地调整"
+    })
+    await install(host, draft.installationId)
+    expect(recipient.list(bot.id)[0].content.trim()).toBe("本地调整")
+    recipient.remove(bot.id, edited.id, edited.version)
+    await install(host, draft.installationId)
+    expect(recipient.list(bot.id)).toEqual([])
+  })
+
   it("shares only selected resources, installs private schedules atomically, and activates the same skill inside an independent worker", async () => {
     const original = await stageLocal(sample)
     expect(store.listBots()).toHaveLength(0)
@@ -658,13 +739,14 @@ describe("Bot template lifecycle", () => {
         expect(author).toBe(true)
         const form = init.body as FormData
         expect(form.get("resource_type")).toBe("bot")
+        expect(form.get("user_id")).toBe("synthetic")
         const bytes = new Uint8Array(await (form.get("file") as Blob).arrayBuffer())
         const version = String(form.get("version")),
           name = String(form.get("name"))
         const item: BotMarketItem = {
           type: "bot",
           id: "one",
-          user_id: "author",
+          user_id: "test-author",
           name,
           version,
           sha256: digest(Buffer.from(bytes)),
@@ -700,7 +782,12 @@ describe("Bot template lifecycle", () => {
         advanced: { headers: { Authorization: "Bearer author-personal-token" } }
       }
     ]
+    const sharedMemory = { name: "评审顺序", content: "先核对交付条件" }
+    const authorMemory = new BotMemoryService(join(fixtures.root, "bots"))
+    authorMemory.write(bot.id, { ...sharedMemory, scope: { kind: "shared" } })
+    authorMemory.write(bot.id, { name: "作者私聊", content: "private-memory-marker" })
     const form = {
+      memoryIds: (await choices(host, bot.id)).memories.map((item) => item.id),
       botId: bot.id,
       key: "reviewer",
       version: "1.0.0",
@@ -723,17 +810,26 @@ describe("Bot template lifecycle", () => {
       .getEntries()
       .map((e) => e.getData().toString())
       .join("")
-    for (const secret of [fixtures.token, "author-local", "author-personal", "issues.example.test"])
+    for (const secret of [
+      "private-memory-marker",
+      fixtures.token,
+      "author-local",
+      "author-personal",
+      "issues.example.test"
+    ])
       expect(publishedContents).not.toContain(secret)
     db.close()
     fixtures.connections = []
     await account("recipient")
     fixtures.token = "recipient"
     const downloaded = await stageMarket(first)
+    expect(downloaded.memories).toEqual([sharedMemory])
     expect(downloaded.connections?.[0].action).toBe("add")
     const received = await install(host, downloaded.installationId, {}, [
       downloaded.connections![0].approval!
     ])
+    const recipientMemory = new BotMemoryService(join(fixtures.root, "bots"))
+    expect(recipientMemory.forPrompt(received.id)[0]?.content.trim()).toBe(sharedMemory.content)
     expect(received.templateSource?.connections?.Reports).toBe(fixtures.connections[0]?.id)
     expect(received.templateSource).toMatchObject({
       marketId: "one",
@@ -746,6 +842,103 @@ describe("Bot template lifecycle", () => {
     await expect(stageMarket(first)).rejects.toThrow("404")
     expect(host.getBot(received.id).id).toBe(received.id)
   })
+  it("allows only the author and existing market admins to delist, subject to current server permission", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
+    vi.stubEnv("VITE_ADMIN_YST_IDS", "first, test-moderator")
+    const item = {
+      type: "bot",
+      name: "one",
+      id: "one",
+      version: "1.0.0",
+      user_id: "test-author / Author / Team",
+      bytes: 1,
+      sha256: "1".repeat(64)
+    }
+    let canDelete: boolean | undefined
+    const request = vi.fn(async (url: URL, init: RequestInit) => {
+      const row = { ...item, canDelete }
+      if (url.pathname.endsWith("/list/bot")) return Response.json({ type: "bot", items: [row] })
+      return Response.json(init.method === "DELETE" ? { message: "已下架" } : row)
+    })
+    vi.stubGlobal("fetch", request)
+    for (const account of ["test-author", "test-moderator"]) {
+      fixtures.ystId = account
+      expect((await listMarket())[0].canDelete).toBe(true)
+      await removeMarket(item)
+    }
+    canDelete = true
+    fixtures.ystId = "moderator"
+    expect((await listMarket())[0].canDelete).toBe(false)
+    request.mockClear()
+    await expect(removeMarket({ ...item, user_id: "moderator", canDelete: true })).rejects.toThrow(
+      "下架权限"
+    )
+    fixtures.ystId = "test-moderator"
+    canDelete = false
+    expect((await listMarket())[0].canDelete).toBe(false)
+    await expect(removeMarket(item)).rejects.toThrow("下架权限")
+    vi.stubEnv("VITE_ADMIN_YST_IDS", "")
+    canDelete = true
+    await expect(removeMarket(item)).rejects.toThrow("下架权限")
+    expect(request.mock.calls.some(([, init]) => init.method === "DELETE")).toBe(false)
+    fixtures.ystId = "test-author"
+    await removeMarket(item)
+    expect(request.mock.calls.filter(([, init]) => init.method === "DELETE")).toHaveLength(1)
+  })
+
+  it("reports which market request rejected a template and preserves the server's explanation", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
+    const bot = await install(host, (await stageLocal(sample)).installationId)
+    const form = {
+      botId: bot.id,
+      key: "reviewer",
+      version: "1.0.0",
+      description: "",
+      skillIds: [],
+      routineIds: [],
+      assetIds: []
+    }
+    let rejectUpload = true
+    const remote = vi.fn(async (url: URL, init: RequestInit) => {
+      if (init.method === "POST") {
+        if (rejectUpload)
+          return Response.json(
+            { detail: "unsupported resource_type bot test-only" },
+            { status: 400 }
+          )
+        const file = (init.body as FormData).get("file") as Blob
+        const bytes = Buffer.from(await file.arrayBuffer())
+        return Response.json({
+          type: "bot",
+          id: "one",
+          name: form.key,
+          version: form.version,
+          user_id: "test-author",
+          bytes: bytes.length,
+          sha256: digest(bytes)
+        })
+      }
+      expect(url.searchParams.get("version")).toBe(form.version)
+      return Response.json(
+        {
+          detail: [
+            { loc: ["query", "version"], msg: "unsupported version", input: "private-input" }
+          ]
+        },
+        { status: 400 }
+      )
+    })
+    vi.stubGlobal("fetch", remote)
+    await expect(publishPackage(host, form, new Map(), false)).rejects.toThrow(
+      /POST .*upload，HTTP 400.*unsupported resource_type bot \[REDACTED\]$/
+    )
+    rejectUpload = false
+    await expect(publishPackage(host, form, new Map(), false)).rejects.toThrow(
+      /市场已接收模板.*GET .*bot\/reviewer，HTTP 400.*query.version：unsupported version$/
+    )
+    expect(remote).toHaveBeenCalledTimes(3)
+  })
+
   it("pins marketplace bytes and version, requires auth for each read, and refuses a false publication receipt", async () => {
     vi.stubEnv("VITE_API_BASE_URL", "https://market.example")
     const bytes = await fs.readFile(sample)

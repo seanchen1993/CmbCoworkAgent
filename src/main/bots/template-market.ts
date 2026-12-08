@@ -1,7 +1,9 @@
 import { z } from "zod"
-import { marketplaceApiUrl } from "../../shared/marketplace-api"
+import { isMarketAdmin, marketplaceApiUrl } from "../../shared/marketplace-api"
+import { getMarketSourceAccess } from "../../shared/market-source-access"
 import { getUserInfo } from "../storage"
 import { readBoundedResponse } from "../services/market-source-access"
+import { readMarketplaceFailure } from "../services/marketplace-error"
 import { digest, key, limits, version, type TemplateManifest } from "./template-package"
 
 export const marketItem = z.object({
@@ -27,8 +29,13 @@ export function sameArtifact(a: Receipt, b: Receipt) {
     a.bytes === b.bytes
   )
 }
+function mayDelist(item: Receipt, user: ReturnType<typeof getUserInfo>, admin: boolean) {
+  return item.canDelete !== false && (admin || getMarketSourceAccess(item, user) === "owner")
+}
+
 export function marketSession() {
-  const credential = getUserInfo()?.ystIdToken?.trim()
+  const user = getUserInfo()
+  const credential = user?.ystIdToken?.trim()
   if (!credential) throw new Error("请先登录，再使用在线市场")
   const base = marketplaceApiUrl(import.meta.env.VITE_API_BASE_URL)
   const check = () => {
@@ -44,18 +51,20 @@ export function marketSession() {
     const url = new URL(root + route)
     if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1"))
       throw new Error("市场连接需要 HTTPS")
+    const operation = (options?.method ?? "GET") + " " + url.pathname
+    if (!org) console.info("[BotsMarket]", operation)
     const response = await fetch(url, {
       ...options,
       redirect: "error",
       signal: AbortSignal.timeout(60000),
       headers: { Authorization: credential! }
     })
+    if (!org) console.info("[BotsMarket]", operation, response.status)
     if (!response.ok) {
-      await response.body?.cancel()
+      const reason = await readMarketplaceFailure(response, credential!)
+      const message = response.status === 409 ? "模板名称或版本已存在" : "市场请求失败"
       throw new Error(
-        response.status === 409
-          ? "模板名称或版本已存在，请核对后重试"
-          : "市场请求失败（HTTP " + response.status + "），请检查登录和服务状态"
+        `${message}（${operation}，HTTP ${response.status}）${reason ? "：" + reason : ""}`
       )
     }
     const bytes = await readBoundedResponse(response, max)
@@ -74,11 +83,14 @@ export function marketSession() {
         ).toString()
       )
     )
-  return { request, check, detail }
+  return { request, check, detail, user }
 }
 export async function listMarket() {
-  const value = JSON.parse((await marketSession().request("/list/bot", 4 << 20)).toString())
-  return z.object({ type: z.literal("bot"), items: z.array(marketItem) }).parse(value).items
+  const session = marketSession()
+  const value = JSON.parse((await session.request("/list/bot", 4 << 20)).toString())
+  const items = z.object({ type: z.literal("bot"), items: z.array(marketItem) }).parse(value).items
+  const admin = isMarketAdmin(session.user?.ystId)
+  return items.map((item) => ({ ...item, canDelete: mayDelist(item, session.user, admin) }))
 }
 export async function downloadMarket(raw: unknown) {
   const item = marketItem.parse(raw)
@@ -106,6 +118,8 @@ export async function publishMarket(bytes: Buffer, manifest: TemplateManifest, u
     category: "Bot"
   }))
     form.set(k, v)
+  const authorId = session.user?.sapId?.trim() || session.user?.ystId?.trim()
+  if (authorId) form.set("user_id", authorId)
   form.set(
     "file",
     new Blob([new Uint8Array(bytes)], { type: "application/zip" }),
@@ -125,10 +139,19 @@ export async function publishMarket(bytes: Buffer, manifest: TemplateManifest, u
     result.name !== name ||
     result.version !== version ||
     result.sha256 !== digest(bytes) ||
-    result.bytes !== bytes.length ||
-    !sameArtifact(result, await session.detail(name, version))
+    result.bytes !== bytes.length
   )
     throw new Error("市场已响应，尚未核实发布版本，请刷新确认")
+  let published: Receipt
+  try {
+    published = await session.detail(name, version)
+  } catch (error) {
+    throw new Error(
+      "市场已接收模板，但未能核实版本。请先刷新 Bots 市场查看。" +
+        (error instanceof Error ? " " + error.message : "")
+    )
+  }
+  if (!sameArtifact(result, published)) throw new Error("市场已响应，尚未核实发布版本，请刷新确认")
   return result
 }
 export async function removeMarket(raw: unknown) {
@@ -137,7 +160,8 @@ export async function removeMarket(raw: unknown) {
   const current = marketItem.parse(
     JSON.parse((await session.request("/bot/" + item.name, 1 << 20)).toString())
   )
-  if (!current.canDelete || !sameArtifact(item, current))
-    throw new Error("请刷新后确认可下架的版本")
+  if (!mayDelist(current, session.user, isMarketAdmin(session.user?.ystId)))
+    throw new Error("当前账号没有此模板的下架权限")
+  if (!sameArtifact(item, current)) throw new Error("请刷新后确认可下架的版本")
   await session.request("/bot/" + item.name, 1 << 20, { method: "DELETE" })
 }

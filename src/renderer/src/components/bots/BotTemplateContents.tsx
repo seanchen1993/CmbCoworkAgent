@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react"
 import {
+  Brain,
   CalendarClock,
   ChevronLeft,
   ChevronRight,
@@ -13,6 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { templateSelectionLimits, type TemplateChoice } from "../../../../shared/bots/templates"
 
 const sections = {
+  memories: { title: "记忆", icon: Brain, empty: "这只 Bot 还没有可分享的「Bot 共享」记忆。" },
   skills: { title: "技能", icon: Sparkles, empty: "这只 Bot 暂无可分享的技能。" },
   routines: { title: "例行任务", icon: CalendarClock, empty: "这只 Bot 还没有例行任务。" },
   connections: {
@@ -23,7 +25,7 @@ const sections = {
   assets: { title: "资料", icon: FileText, empty: "还没有随附资料，可从本机添加文件。" }
 } as const
 type Section = keyof typeof sections
-const sectionKeys = ["skills", "routines", "assets"] as const
+const sectionKeys = ["skills", "routines", "assets", "memories"] as const
 type ContentSection = (typeof sectionKeys)[number]
 const pageSize = 12
 
@@ -53,7 +55,8 @@ export function TemplateChoiceList<T extends TemplateChoice>({
     const term = query.trim().toLowerCase()
     return items.filter(
       (item) =>
-        (!onlySelected || (item.selected && !item.reason)) && item.name.toLowerCase().includes(term)
+        (!onlySelected || (item.selected && !item.reason)) &&
+        (item.name.toLowerCase().includes(term) || !!item.content?.toLowerCase().includes(term))
     )
   }, [items, onlySelected, query])
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
@@ -68,7 +71,7 @@ export function TemplateChoiceList<T extends TemplateChoice>({
             type="search"
             value={query}
             aria-label={"搜索" + title}
-            placeholder={"搜索" + title + "名称"}
+            placeholder={section === "memories" ? "搜索记忆名称或内容" : "搜索" + title + "名称"}
             className="w-full min-w-0 bg-transparent text-sm outline-none"
             onKeyDown={(event) => {
               if (event.key === "Enter") event.preventDefault()
@@ -106,6 +109,11 @@ export function TemplateChoiceList<T extends TemplateChoice>({
                   )}
                   <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
                     {item.name}
+                    {item.content && (
+                      <span className="mt-1 block whitespace-pre-wrap text-xs text-muted-foreground">
+                        {item.content}
+                      </span>
+                    )}
                     {item.reason && (
                       <small className="block text-muted-foreground">{item.reason}</small>
                     )}
@@ -201,7 +209,7 @@ export function BotTemplateContents({
     <Tabs defaultValue="skills">
       <TabsList
         aria-label="分享内容"
-        className="grid h-auto w-full grid-cols-3 rounded-xl bg-[var(--bot-panel)]"
+        className="grid h-auto w-full grid-cols-4 rounded-xl bg-[var(--bot-panel)]"
       >
         {sectionKeys.map((key) => (
           <TabsTrigger key={key} value={key} className="min-w-0 gap-1.5 px-1 py-1.5">
@@ -218,6 +226,11 @@ export function BotTemplateContents({
       </TabsList>
       {sectionKeys.map((key) => (
         <TabsContent key={key} value={key} className="mt-3">
+          {key === "memories" && (
+            <p className="mb-2 text-xs text-muted-foreground">
+              勾选想教给同事的经验。这里只显示「Bot 共享」记忆。
+            </p>
+          )}
           <TemplateChoiceList
             section={key}
             items={choices[key]}

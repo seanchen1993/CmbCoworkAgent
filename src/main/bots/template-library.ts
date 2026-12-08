@@ -1,5 +1,5 @@
 import * as fs from "node:fs/promises"
-import { constants } from "node:fs"
+import { constants, existsSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { getAvailableModelConfigOrDefault } from "../models/registry"
@@ -63,6 +63,9 @@ import {
   previewConnections
 } from "./template-connections"
 import { invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
+import { BotMemoryService } from "./memory"
+import { getCmbCoworkAgentDataRoot } from "../app-data-root"
+import { botDirectory } from "./paths"
 import { makeUniqueName } from "../mcp/config-import"
 
 type Skill = TemplateManifest["skills"][number]
@@ -187,6 +190,25 @@ async function skillChoices(bot: BotDefinition): Promise<CatalogSkill[]> {
       s.reason = "有多个同名技能，请先确认唯一来源"
   return all
 }
+const botDataRoot = () => join(getCmbCoworkAgentDataRoot(), "bots")
+
+async function clearUninstalledMemories(id: string) {
+  if (existsSync(join(botDataRoot(), "memories", id)))
+    await fs.rm(botDirectory(botDataRoot(), "memories", id), { recursive: true, force: true })
+}
+
+function sharedMemoryChoices(botId: string) {
+  return new BotMemoryService(botDataRoot())
+    .list(botId)
+    .filter((entry) => entry.scope?.kind === "shared")
+    .map(({ id, version, name, content }) => ({
+      id: id + ":" + version,
+      name,
+      content: content.trim(),
+      selected: false
+    }))
+}
+
 export async function choices(host: LocalBotHost, botId: string) {
   const bot = host.getBot(botId)
   const skills = (await skillChoices(bot)).map(({ id, name, selected, reason }) => ({
@@ -208,6 +230,7 @@ export async function choices(host: LocalBotHost, botId: string) {
     skills,
     routines,
     assets,
+    memories: sharedMemoryChoices(botId),
     suggestedKey: previous?.template.key ?? "bot-" + digest(bot.id).slice(0, 12),
     suggestedDescription: previous?.template.description.trim() || bot.label?.trim() || bot.name,
     connections: previous?.setup?.connections ?? [],
@@ -283,6 +306,7 @@ const selectionSchema = z
     key: manifestSchema.shape.template.shape.key,
     version: manifestSchema.shape.template.shape.version,
     description: z.string().max(2000),
+    memoryIds: z.array(z.string().max(256)).max(templateSelectionLimits.memories).optional(),
     skillIds: z.array(z.string()).max(templateSelectionLimits.skills),
     routineIds: z.array(z.string()).max(templateSelectionLimits.routines),
     assetIds: z.array(z.string()).max(templateSelectionLimits.assets),
@@ -328,6 +352,16 @@ export async function makePackage(
     const skill = skills.find((s) => s.id === id)
     if (!skill || skill.reason) throw new Error(skill?.reason ?? "所选技能已不可用")
     return skill
+  })
+  const memoryIds = selection.memoryIds ?? []
+  const available = new Map(
+    (memoryIds.length ? sharedMemoryChoices(bot.id) : []).map((m) => [m.id, m])
+  )
+  const memories = memoryIds.map((id) => {
+    const entry = available.get(id)
+    if (!entry) throw new Error("所选记忆已变化，请重新打开分享窗口并选择")
+    available.delete(id)
+    return { name: entry.name, content: entry.content }
   })
   const routines = selection.routineIds.map((id, i) => {
     const s = schedules.find((r) => r.id === id)
@@ -409,6 +443,7 @@ export async function makePackage(
       },
       skills: selected.map((s) => ({ key: s.name, source: s.source, required: true })),
       assets: included,
+      ...(memories.length ? { memories } : {}),
       pluginDependencies: [
         ...new Map(
           selected.flatMap((s) => (s.plugin ? [[s.plugin.id, s.plugin] as const] : []))
@@ -463,6 +498,8 @@ function preview(id: string, result: Inspected): BotPackagePreview {
     name: profile.name,
     description: m.template.description,
     instructions: profile.instructions,
+    memories: m.memories,
+    memoryMode: profile.memoryMode,
     skills: m.skills.map((s) => s.key),
     routines: m.routines,
     files: m.assets.map((a) => a.path),
@@ -553,7 +590,7 @@ export const publishPackage = async (
 }
 async function readDraft(id: string): Promise<Draft> {
   const draft = JSON.parse(
-    (await readBounded(join(templateDirectory(id, "drafts"), "draft.json"), 1 << 20)).toString()
+    (await readBounded(join(templateDirectory(id, "drafts"), "draft.json"), 4 << 20)).toString()
   ) as Draft
   if (draft.id !== id || !/^[a-f0-9]{64}$/.test(draft.digest))
     throw new Error("安装记录已损坏，请重新打开模板")
@@ -600,7 +637,14 @@ export async function discard(host: LocalBotHost, id: string) {
       if ((e as { code?: string }).code !== "NOT_FOUND") throw e
       exists = false
     }
-    if (!exists) await fs.rm(templateDirectory(id, "resources"), { recursive: true, force: true })
+    if (!exists) {
+      await fs.rm(templateDirectory(id, "resources"), { recursive: true, force: true })
+      if (
+        existsSync(join(templateDirectory(id, "drafts"), "draft.json")) &&
+        (await readDraft(id)).preview.memories?.length
+      )
+        await clearUninstalledMemories(id)
+    }
     await fs.rm(templateDirectory(id, "drafts"), { recursive: true, force: true })
   } finally {
     discarding.delete(id)
@@ -760,6 +804,12 @@ async function apply(
     await fs.rm(dest, { recursive: true, force: true })
     await fs.rename(scratch, dest)
     session?.check()
+    // The draft owns this new Bot ID until the DB commit. Rebuild any files left by an interrupted install.
+    if (m.memories?.length) {
+      await clearUninstalledMemories(id)
+      new BotMemoryService(botDataRoot()).initializeShared(id, m.memories)
+      session?.check()
+    }
     resolved.checkSession?.()
     // Resolve again after all async work. Concurrent installations can now reuse the first
     // connection. Keep registration and the Bot commit synchronous for scoped rollback.

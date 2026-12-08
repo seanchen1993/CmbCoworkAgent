@@ -1,3 +1,4 @@
+import { isMarketAdmin } from "../../../../../shared/marketplace-api"
 import { BotTemplateLibrary } from "../../bots/BotTemplates"
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -308,21 +309,6 @@ function formatMarketListDateTime(value?: string): string {
   const day = String(date.getDate()).padStart(2, "0")
   return `${year}/${month}/${day}`
 }
-
-function splitEnvIds(value: string | undefined): Set<string> {
-  return new Set(
-    String(value || "")
-      .split(/[,\n;\s]+/)
-      .map((id) => id.trim())
-      .filter(Boolean)
-  )
-}
-
-function getMarketAdminYstIds(): Set<string> {
-  return splitEnvIds(import.meta.env.VITE_ADMIN_YST_IDS)
-}
-
-const MARKET_ADMIN_YST_IDS = getMarketAdminYstIds()
 
 type UploadFilterMode = "mine" | "installed" | "featured" | "certified"
 
@@ -1117,8 +1103,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       const userInfo = await window.api.models.getUserInfo()
       setCurrentUserSapId(userInfo?.sapId?.trim() || null)
       setCurrentUserPathName(userInfo?.pathName?.trim() || null)
-      const currentYstId = userInfo?.ystId?.trim() || ""
-      const isAdmin = Boolean(currentYstId && MARKET_ADMIN_YST_IDS.has(currentYstId))
+      const isAdmin = isMarketAdmin(userInfo?.ystId)
       setIsCurrentUserMarketAdmin(isAdmin)
       if (!isAdmin) setAdminModeEnabled(false)
       setCurrentUserUploadCandidates(getMarketViewerIdCandidates(userInfo))

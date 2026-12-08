@@ -15,6 +15,10 @@ export interface BotTemplateSource {
 export interface TemplateRoutine extends Omit<BotScheduleInput, "enabled"> {
   key: string
 }
+export interface TemplateMemory {
+  name: string
+  content: string
+}
 export interface BotMarketItem {
   type: "bot"
   name: string
@@ -47,6 +51,8 @@ export interface BotPackagePreview {
   name: string
   description: string
   instructions: string
+  memories?: TemplateMemory[]
+  memoryMode?: BotDefinition["memoryMode"]
   skills: string[]
   files: string[]
   routines: TemplateRoutine[]
@@ -60,6 +66,7 @@ export const templateSelectionLimits = {
   skills: 128,
   routines: 100,
   assets: 200,
+  memories: 200,
   connections: 32
 } as const
 
@@ -67,6 +74,7 @@ export interface TemplateChoice {
   id: string
   name: string
   selected: boolean
+  content?: string
   reason?: string
 }
 export interface TemplateConnectionChoice extends TemplateChoice {
@@ -80,6 +88,7 @@ export interface BotPackageExport {
   key: string
   version: string
   description: string
+  memoryIds?: string[]
   skillIds: string[]
   routineIds: string[]
   assetIds: string[]
@@ -88,6 +97,7 @@ export interface BotPackageExport {
 }
 export interface BotTemplateClient {
   choices(botId: string): Promise<{
+    memories?: TemplateChoice[]
     skills: TemplateChoice[]
     routines: TemplateChoice[]
     assets: TemplateChoice[]
