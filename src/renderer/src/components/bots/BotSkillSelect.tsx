@@ -12,11 +12,15 @@ export function BotSkillSelect({
   value,
   onChange,
   disabled,
-  hostId
+  hostId,
+  templateBot,
+  templates
 }: {
   value: string[] | null | undefined
   onChange(value: string[] | null): void
   disabled?: boolean
+  templateBot?: import("../../../../shared/bots/contracts").BotDefinition
+  templates?: import("../../../../shared/bots/templates").BotTemplateClient
   hostId: string
 }) {
   const id = useId()
@@ -45,6 +49,18 @@ export function BotSkillSelect({
       current = false
     }
   }, [hostId, selecting, pluginVersion, revision])
+  const [bundled, setBundled] = useState<string[]>([])
+  useEffect(() => {
+    let live = true
+    setBundled(old => old.length ? [] : old)
+    if (templateBot?.templateSource && templates) {
+      void templates.catalog(templateBot.id).then(
+        rows => { if (live) setBundled(rows.map(row => row.name)) },
+        () => { if (live) setError("无法读取模板技能") }
+      )
+    }
+    return () => { live = false }
+  }, [templateBot?.id, templateBot?.templateSource?.digest, templates, pluginVersion])
   const options = useMemo(() => {
     const names = new Map<string, { available: boolean; description: string }>()
     for (const skill of catalog?.rightPanelSkills ?? []) {
@@ -52,11 +68,12 @@ export function BotSkillSelect({
       if (!names.get(skill.name)?.available)
         names.set(skill.name, { available, description: skill.description ?? "" })
     }
+    for (const name of bundled) names.set(name, {available:true, description:"此 Bot 的模板技能"})
     for (const name of value ?? []) {
       if (!names.has(name)) names.set(name, { available: false, description: "" })
     }
     return [...names].sort(([a], [b]) => a.localeCompare(b))
-  }, [catalog, value])
+  }, [catalog, value, bundled])
   const selected = new Set(value ?? [])
   return (
     <fieldset className="space-y-2" disabled={disabled}>

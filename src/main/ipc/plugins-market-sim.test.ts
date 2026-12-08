@@ -15,6 +15,7 @@ import { readContentFileSync, MARKET_CONTENT_PREFIX } from "../services/market-c
  */
 
 import AdmZip from "adm-zip"
+import { createHash } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
@@ -125,6 +126,7 @@ describe("market download → install → detail (e2e)", () => {
       buffer: zipBuffer,
       fileName: `${PLUGIN_NAME}.zip`,
       origin: "market",
+      marketplace: {id:"example-plugin",name:PLUGIN_NAME},
       version: MARKET_VERSION
     })) as { success: boolean; pluginName?: string; error?: string }
     expect(res.success, res.error).toBe(true)
@@ -157,6 +159,20 @@ describe("market download → install → detail (e2e)", () => {
       version?: string
     }
     expect(manifest.version).toBe(NORMALIZED_MARKET_VERSION)
+  })
+
+  it("reuses a matching template dependency without a download and requires consent to enable it", async () => {
+    const dep={id:"example-plugin",name:PLUGIN_NAME,version:NORMALIZED_MARKET_VERSION,sha256:createHash("sha256").update(new Uint8Array(zipBuffer)).digest("hex"),required:true}
+    const consent={install:false,enable:false}
+    await plugins.ensureTemplatePlugin(dep,undefined,()=>{},consent)
+    await expect(plugins.ensureTemplatePlugin({...dep,version:"9.0.0"},undefined,()=>{},consent)).rejects.toThrow("不匹配")
+    const [saved]=(await handlers.get("plugins:list")!(null) as {id:string}[])
+    const {setPluginEnabled,getPlugins}=await import("../storage")
+    setPluginEnabled(saved.id,false)
+    await expect(plugins.ensureTemplatePlugin(dep,undefined,()=>{},consent)).rejects.toThrow("重新确认")
+    expect(getPlugins().find(p=>p.id===saved.id)?.enabled).toBe(false)
+    await plugins.ensureTemplatePlugin(dep,undefined,()=>{},{...consent,enable:true})
+    expect(getPlugins().find(p=>p.id===saved.id)?.enabled).toBe(true)
   })
 
   it("getDetail AFTER install matches the pre-install inspect counts", async () => {

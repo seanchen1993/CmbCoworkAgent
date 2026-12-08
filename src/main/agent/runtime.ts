@@ -1,3 +1,5 @@
+import { getMcpConnectors } from "../storage"
+import { templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
@@ -6226,10 +6228,11 @@ ${subagentShellGuidance}
 - edit_file: edit a file in the filesystem
 - glob: find files matching a pattern (e.g., "**/*.py")
 - grep: search for literal text within files (NOT regex). Do NOT use "|", ".*" or other regex syntax — call grep once per term instead.
-The workspace root is: ${fileRoot}`
+The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
 
-  const skillLifecycleRootSources = await getEnabledSkillsSources()
-  const skillsSources = await getEnabledSkillMiddlewareSources()
+  const bundledRoots = templateSkills()
+  const skillLifecycleRootSources = [...await getEnabledSkillsSources(), ...bundledRoots]
+  const skillsSources = [...await getEnabledSkillMiddlewareSources(), ...bundledRoots]
   console.log(
     "[Runtime] Raw skills sources from getEnabledSkillsSources():",
     skillLifecycleRootSources
@@ -6253,15 +6256,16 @@ The workspace root is: ${fileRoot}`
 
   const allSkillsSources = combineSkillMiddlewareSources(skillsSources, pluginSkillsSources)
   const sessionAllowedSkillNames = allowedSkillNames
+  const includeTemplateSkill = templateSkillFilter()
   const allowedSkillRootDirs =
-    sessionAllowedSkillNames === undefined
+    sessionAllowedSkillNames === undefined && !includeTemplateSkill
       ? undefined
-      : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames)
+      : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames, includeTemplateSkill)
   const skillLifecycleSources = [...skillLifecycleRootSources, ...pluginSkillSourceMetadata]
   backend.setHiddenSkillDirs(getDisabledSkillDirs())
   backend.setAllowedSkillNames(sessionAllowedSkillNames)
   backend.setSkillLifecycleRegistry(
-    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources) : undefined
+    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources, undefined, includeTemplateSkill) : undefined
   )
   console.log("[Runtime] All skills sources combined:", allSkillsSources)
   console.log("[Runtime] All skills sources count:", allSkillsSources.length)

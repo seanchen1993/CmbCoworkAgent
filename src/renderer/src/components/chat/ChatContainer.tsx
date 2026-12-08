@@ -1002,6 +1002,7 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
 export interface ManagedChatTurn {
   independentWork?: boolean
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
+  templateSkills?: Array<{name:string;path:string}>
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
@@ -1996,10 +1997,13 @@ export function ChatContainer({
   )
   const skills = useMemo(() => {
     const allowed = managedTurn?.allowedSkillNames
-    if (allowed == null) return catalogSkills
+    const scoped = managedTurn?.templateSkills?.length
+      ? [...catalogSkills.filter(s=>!managedTurn.templateSkills!.some(t=>t.name===s.name)),...managedTurn.templateSkills.map(s=>({...s,description:"Bot 模板技能",version:"",source:"user" as const}))]
+      : catalogSkills
+    if (allowed == null) return scoped
     const names = new Set(allowed)
-    return catalogSkills.filter((skill) => names.has(skill.name))
-  }, [catalogSkills, managedTurn?.allowedSkillNames])
+    return scoped.filter((skill) => names.has(skill.name))
+  }, [catalogSkills, managedTurn?.allowedSkillNames, managedTurn?.templateSkills])
   const [skillsLoading, setSkillsLoading] = useState(initialSkillCatalogState.loading)
   const [skillsHarnessProjectId, setSkillsHarnessProjectId] = useState<string | null>(
     initialSkillCatalogState.resolvedProjectId
@@ -9651,7 +9655,7 @@ export function ChatContainer({
       data-chat-message-footer
       className="space-y-4 pt-4 pb-4"
     >
-      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
+      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} surface={surface === "bot" ? "bot" : "chat"} />}
       {modelRetry && (modelRetry.retryKind === "completion_gate" ? (
         <div className="flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning-foreground">
           <span className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent" />

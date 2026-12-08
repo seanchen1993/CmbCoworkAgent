@@ -298,6 +298,30 @@ it.each([false, true])("leaves no version after a zero-budget text-only @documen
   expect(retainInputFile).not.toHaveBeenCalled()
 })
 
+it("retains the selected Zhaohu file version inside the bound group workspace", async () => {
+  const selected = join(fixtures.root, "zhaohu-picker.txt")
+  await writeFile(selected, "selected bytes")
+  const group = {scope: "current binding", workspaceId: "mock-test-picker"}
+  const retainImSelection = vi.fn<LocalBotHost["retainImSelection"]>((_bot, _binding, _scope, inputs) =>
+    inputs.map(({attachment}) => ({...attachment, botInputId:"input-test"})))
+  const host = { getBot: () => ({id:"bot", archived:false}), imAttachmentContext: () => group,
+    retainImSelection } as unknown as LocalBotHost
+  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
+  registerBotFileHandlers({handle:(key: string, fn: Parameters<IpcMain["handle"]>[1]) => handlers.set(key, fn)} as unknown as IpcMain, () => host)
+  const frame = {}, sender = {id:12345, mainFrame:frame, once:vi.fn()}
+  const event = {sender, senderFrame:frame} as unknown as IpcMainInvokeEvent
+  fixtures.pickedBatch = [selected]
+  try {
+    const [file] = await handlers.get("bots:im:attach-files")!(event, "local", "bot", "group", 1, 2000)
+    expect(file.content).toContain("selected bytes")
+    const [bot, binding, scope, inputs] = retainImSelection.mock.calls[0]
+    expect([bot,binding,scope]).toEqual(["bot","group",group.scope])
+    expect(inputs[0].path).toContain(join(group.workspaceId, ".bot-deliveries"))
+    await writeFile(selected, "changed")
+    expect(await readFile(inputs[0].path, "utf8")).toBe("selected bytes")
+  } finally { fixtures.pickedBatch = [] }
+})
+
 it.each(["attach", "attach-bytes"] as const)("keeps a failed %s batch private and reuses a formal version after success", async (mode) => {
   fixtures.workspace = join(fixtures.root, mode)
   const picks = join(fixtures.root, `${mode}-picks`)

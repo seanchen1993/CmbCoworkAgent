@@ -745,6 +745,7 @@ export const marketApi = {
           const uploadResult = await window.api.skills.upload(arrayBuffer, filename, {
             ...options,
             origin: "market",
+            templateDependency: type === "orgSkill" ? { skillId:item?.orgSkillId, versionId:item?.orgSkillVersionId } : { version:item?.version },
             ...(type === "skill" ? { marketplace: { name, id: item?.id } } : {})
           })
           return {

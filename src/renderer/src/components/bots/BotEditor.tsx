@@ -1,3 +1,4 @@
+import { BotTemplateLibrary } from "./BotTemplates"
 import { useId, useRef, useState } from "react"
 import { ChevronRight, Loader2 } from "lucide-react"
 import { useAppStore } from "@/lib/store"
@@ -57,6 +58,7 @@ export function BotEditor({
   )
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false)
   const [advanced, setAdvanced] = useState(false)
+  const [templatesOpen, setTemplatesOpen] = useState(false)
   const creating = !bot && !nameOnly
   const settingsId = useId()
   const [saving, setSaving] = useState(false)
@@ -84,6 +86,19 @@ export function BotEditor({
       lock.current = false
       setSaving(false)
     }
+  }
+  if (templatesOpen && client.templates) {
+    return (
+      <Dialog open onOpenChange={open => { if (!open) setTemplatesOpen(false) }}>
+        <DialogContent data-bot-settings className="bot-editor max-h-[85dvh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>从模板创建 Bot</DialogTitle>
+            <DialogDescription>选择一份模板，查看职责、技能和例行任务。</DialogDescription>
+          </DialogHeader>
+          <BotTemplateLibrary api={client.templates} onSaved={onSaved} />
+        </DialogContent>
+      </Dialog>
+    )
   }
   return (
     <>
@@ -215,6 +230,8 @@ export function BotEditor({
                   </label>
                   <BotSkillSelect
                     hostId={client.hostId}
+                    templateBot={bot ?? undefined}
+                    templates={client.templates}
                     value={input.allowedSkillNames}
                     disabled={saving}
                     onChange={(allowedSkillNames) =>
@@ -231,12 +248,23 @@ export function BotEditor({
                   </button>
                 </div>
               )}
+              {bot?.templateSource && (
+                <p className="text-xs text-muted-foreground">
+                  来自模板 {bot.templateSource.key} · {bot.templateSource.version}
+                  {!!bot.templateSource.unavailable?.length && <span className="block">暂不可用的可选能力 · {bot.templateSource.unavailable.join("、")}</span>}
+                </p>
+              )}
               {error && (
                 <p role="alert" className="text-sm text-destructive">
                   {error}
                 </p>
               )}
             </div>
+            {creating && client.templates && (
+              <button type="button" className="mx-auto mb-2 text-sm text-muted-foreground hover:text-foreground" onClick={() => setTemplatesOpen(true)}>
+                从模板创建
+              </button>
+            )}
             <DialogFooter className={creating ? "bot-create-footer" : undefined}>
               <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>
                 取消

@@ -2002,7 +2002,7 @@ interface CustomAPI {
     upload: (
       buffer: ArrayBuffer,
       fileName: string,
-      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; marketplace?: { name: string; id?: string } }
+      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; templateDependency?: { version?: string; skillId?: number; versionId?: number }; marketplace?: { name: string; id?: string } }
     ) => Promise<{
       success: boolean
       skillName?: string

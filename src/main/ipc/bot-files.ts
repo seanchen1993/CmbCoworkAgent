@@ -417,7 +417,8 @@ export function registerBotFileHandlers(
     maxFiles: unknown,
     asAttachments: boolean,
     maxChars: unknown = 24_000,
-    workId?: unknown
+    workId?: unknown,
+    imBindingId?: string
   ): Promise<string[] | FileAttachment[]> => {
     const limit = maxFiles === undefined ? 20 : maxFiles
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 20)
@@ -429,7 +430,17 @@ export function registerBotFileHandlers(
       maxChars > 24_000
     )
       throw new BotError("INVALID_INPUT", "附件字符预算无效")
-    const { host, bot, workspace, group, work, validate } = context(hostId, botId, groupId, workId)
+    const host = hostFor(hostId), id = botIdentifier(botId)
+    const im = imBindingId ? host.imAttachmentContext(id, imBindingId) : undefined
+    const { bot, workspace, group, work, validate } = im && imBindingId ? {
+      bot: host.getBot(id), group: undefined, work: undefined,
+      workspace: botDirectory(join(getCmbCoworkAgentDataRoot(), "bots"), "workspaces", im.workspaceId),
+      validate: () => {
+        if (host.imAttachmentContext(id, imBindingId).scope !== im.scope)
+          throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
+        return host.getBot(id)
+      }
+    } : context(hostId, botId, groupId, workId)
     if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
     const window = BrowserWindow.fromWebContents(event.sender)
     if (!window) throw new Error("操作窗口已关闭")
@@ -473,7 +484,7 @@ export function registerBotFileHandlers(
           assertCurrent()
           const item = await stageSelectedAttachment({
             batch, index, name: source, maxChars: remainingChars, visualOnly: maxChars === 0,
-            owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(work && retain),
+            owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(im || work && retain),
             assertCurrent, assertVisualInput: work?.source ? undefined : () => imageWindow(event),
             source: { path: source }
           })
@@ -483,11 +494,18 @@ export function registerBotFileHandlers(
         return publishSelection(batch, staged, images, validate, inputs => {
           if (inputs.some(({ attachment }) => attachment.embeddedImageCount ||
               botImageMime(attachment.filename, attachment.size))) imageWindow(event)
-          return host.retainImageSelection(bot.id, group, work?.id, inputs)
+          return im && imBindingId ? host.retainImSelection(id, imBindingId, im.scope, inputs)
+            : host.retainImageSelection(bot.id, group, work?.id, inputs)
         })
       })
     } finally { await images.close() }
   }
+  ipcMain.handle("bots:im:attach-files", (event, hostId, botId, bindingId, count, chars) => {
+    desktopWindow(event)
+    if (!Number.isInteger(count) || count < 1 || count > MAX_ATTACHMENT_PICKER_FILES)
+      throw new BotError("INVALID_INPUT", "每条消息最多添加 3 个文件。")
+    return importFiles(event, hostId, botId, undefined, count, true, chars, undefined, botIdentifier(bindingId))
+  })
   ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId) =>
     importFiles(event, hostId, botId, groupId, maxFiles, false, 24_000, workId)
   )

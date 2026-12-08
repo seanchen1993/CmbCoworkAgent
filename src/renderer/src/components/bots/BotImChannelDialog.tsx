@@ -93,6 +93,7 @@ export function BotImChannelDialog({
     connected: boolean
     available: boolean
     scope?: string
+    simulatorUrl?: string
   } | null>(null)
   const [targets, setTargets] = useState<BotImBinding[]>([])
   const [targetId, setTargetId] = useState("")
@@ -506,6 +507,19 @@ export function BotImChannelDialog({
     if (chosen?.instruction) setSelected(null)
     setSwitchNotice(null)
   }
+  function openSimulator(binding?: BotImBinding) {
+    if (!status?.simulatorUrl) return
+    const page = new URL(status.simulatorUrl)
+    if (page.protocol !== "http:" || page.hostname !== "127.0.0.1") return
+    const options = new URLSearchParams()
+    if (groupBinding?.conversationKey) options.set("room", groupBinding.conversationKey)
+    if (binding?.instruction) {
+      options.set("kind", binding.kind)
+      options.set("command", binding.instruction)
+    }
+    page.hash = options.toString()
+    void window.electron.openExternal(page.href).catch(error => setError(botErrorMessage(error)))
+  }
   function bindingInstruction(binding: BotImBinding) {
     if (binding.state !== "pending" || !binding.instruction || binding.localError) return null
     return (
@@ -515,6 +529,9 @@ export function BotImChannelDialog({
             ? `在${group ? `「${group.title}」` : "目标招乎群"} ${zhaohuBotMention}，粘贴并发送这条指令。`
             : `在招乎打开与 ${zhaohuBotMention} 的私聊，粘贴并发送这条指令。`}
         </p>
+        {status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator(binding)}>
+          在模拟招乎中发送指令 <ArrowUpRight size={14} aria-hidden="true" />
+        </button>}
         <div className="bot-im-connect-code">
           <code>{binding.instruction}</code>
           <button
@@ -678,6 +695,9 @@ export function BotImChannelDialog({
           </DialogDescription>
         </header>
         <div className="bot-im-connect-body">
+          {group && status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator()}>
+            打开模拟招乎 <ArrowUpRight size={14} aria-hidden="true" />
+          </button>}
           {group && <BotImGroupConnection group={group} bot={bot} status={status}
             saveMode={api.setPublicationMode && (mode => api.setPublicationMode!(bot.id, group.id, mode))}
             binding={groupBinding} busy={busy} refreshing={refreshing} waitingReceipt={!!followingGroupId && !!groupBinding && !!status?.available}
@@ -694,11 +714,14 @@ export function BotImChannelDialog({
                 {status === null
                   ? "正在检查连接…"
                   : status.available
-                    ? "招乎服务已连接"
+                    ? (status.simulatorUrl ? "已连接本地模拟招乎" : "招乎服务已连接")
                     : status.connected
                       ? "需要启用 Bot 接入"
                       : "尚未连接招乎"}
               </strong>
+              {status?.simulatorUrl && <button type="button" className="bot-im-connect-link" onClick={() => openSimulator()}>
+                打开模拟招乎 <ArrowUpRight size={14} aria-hidden="true" />
+              </button>}
               {!status?.available && status !== null && (
                 <p>
                   {status.connected

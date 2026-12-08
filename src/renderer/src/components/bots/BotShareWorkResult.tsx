@@ -1,16 +1,19 @@
 import { useState } from "react"
-import { ArrowUpRight } from "lucide-react"
+import { ArrowUpRight, UsersRound, Search } from "lucide-react"
+import { toast } from "sonner"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupDeliveryState, BotGroupStageSource, BotStageShareDetails } from "../../../../shared/bots/im-channel"
 import type { BotWorkSummary } from "../../../../shared/bots/work"
 
-const deliveryLabels: Record<BotGroupDeliveryState, string> = {
-  queued: "已加入发送队列，可在群对话查看送达状态。",
-  accepted: "网关已接收。",
-  unknown: "未能确认送达，请查看原群。",
-  failed: "有内容发送失败，请在目标群对话查看详情。",
-  blocked: "原群无法接收这份结果，结果已保存在 App。"
+function deliveryNotice(status: BotGroupDeliveryState, group: string): string {
+  switch (status) {
+    case "queued": return `已加入「${group}」的发送队列`
+    case "accepted": return `招乎已接收发往「${group}」的消息`
+    case "unknown": return `送达状态未知，请到「${group}」确认是否收到。`
+    case "failed": return `有内容发送失败，请到「${group}」查看详情。`
+    case "blocked": return `「${group}」暂时无法接收，内容已保存在 App。`
+  }
 }
 
 type ShareableWork = Pick<BotWorkSummary,
@@ -30,6 +33,7 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
     groupScopeId?: string
     replyBinding?: { id: string; version: number }
   } | undefined>(stage ? { ...stage.details, files: [] } : undefined)
+  const [query, setQuery] = useState("")
   const [files, setFiles] = useState<number[]>([])
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState("")
@@ -50,6 +54,7 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
   const [target, setTarget] = useState<Pick<BotImConversation, "id" | "bindingVersion"> | undefined>(
     stage && targets.length === 1 ? targets[0] : undefined
   )
+  const matches = targets.filter(group => group.title.toLowerCase().includes(query.trim().toLowerCase()))
   const message = work?.resultPublicationId
   const api = client.im
   if (
@@ -61,12 +66,13 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
   if (!targets.length) {
     return scope && (packet || groups.some(group => scope === (group.groupScopeId ?? group.id))) ? <p className="bot-share-work-result" role="status">原群连接已变化，这份结果保留在 App 中。</p> : null
   }
-  const selectedGroup = targets.find(
+  const selectedGroup = matches.find(
     (group) => group.id === target?.id && group.bindingVersion === target.bindingVersion
   )
   const open = async () => {
     if (!work || !message) return
     setBusy(true)
+    setQuery("")
     setNotice("")
     try {
       const result = await api.shareDetails!(work.botId, work.id, message)
@@ -90,6 +96,7 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
   const send = async () => {
     if (!selectedGroup) return
     setBusy(true)
+    setNotice("")
     try {
       let status: BotGroupDeliveryState
       if (stage) {
@@ -100,12 +107,22 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
         if (!message) return
         status = await api.shareWorkResult!(work.botId, work.id, message, selectedGroup.id, files, selectedGroup.bindingVersion)
       }
-      setNotice(deliveryLabels[status])
-      setPacket(undefined)
+      const feedback = deliveryNotice(status, selectedGroup.title)
+      if (stage) {
+        onClose()
+        if (status === "failed" || status === "blocked") toast.error(feedback)
+        else if (status === "unknown") toast.warning(feedback)
+        else toast(feedback)
+      } else {
+        setNotice(feedback)
+        setPacket(undefined)
+      }
     } catch (error) {
       setNotice(botErrorMessage(error, "发送未完成，请核对群连接。"))
-      setPacket(undefined)
-      setTarget(undefined)
+      if (!stage) {
+        setPacket(undefined)
+        setTarget(undefined)
+      }
     } finally {
       setBusy(false)
     }
@@ -114,24 +131,22 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
     <section className="bot-share-work-result" aria-label="分享任务结果">
       {packet ? (
         <>
-          <label>
-            发到群
-            <select
-              value={selectedGroup?.id ?? ""}
-              onChange={(e) => setTarget(targets.find((group) => group.id === e.target.value))}
-              disabled={busy}
-            >
-              <option value="" disabled>
-                选择招乎群
-              </option>
-              {targets.map((group) => (
-                <option key={group.id} value={group.id}>
-                  {group.title}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="bot-share-scroll">
+          <div className="bot-share-caption">接收群</div>
+          {targets.length === 1 && selectedGroup
+            ? <div className="bot-share-recipient"><UsersRound size={17} /><strong>{selectedGroup.title}</strong></div>
+            : <div className="bot-share-picker">
+                <label className="bot-share-search"><Search size={15} /><input type="search" aria-label="搜索群名称" placeholder="搜索群名称" value={query} onChange={e => setQuery(e.target.value)} /></label>
+                <div className="bot-share-list" role="radiogroup" aria-label="选择接收群">
+                  {matches.map(group =>
+                    <label key={group.id}><input type="radio" checked={group.id === selectedGroup?.id} disabled={busy}
+                      onChange={() => setTarget(group)} />{group.title}</label>)}
+                  {!matches.length && <small>没有找到匹配的群</small>}
+                </div>
+              </div>}
+          <div className="bot-share-caption">消息预览</div>
           <p className="bot-share-body">{packet.summary}</p>
+          {packet.files.length > 0 && <div className="bot-share-caption">随附文件</div>}
           {packet.files.map((name, i) => (
             <label key={i}>
               <input
@@ -147,18 +162,17 @@ export function BotShareWorkResult({ client, work, stage, groups, onClose }: Sha
               {name}
             </label>
           ))}
-          <div>
+          </div>
+          <div className="bot-share-actions">
             <button type="button" disabled={busy} onClick={onClose ?? (() => setPacket(undefined))}>
               取消
             </button>
-            <button type="button" disabled={busy || !selectedGroup} onClick={() => void send()}>
-              {selectedGroup ? `发到「${selectedGroup.title}」` : "发送结果"}
+            <button className="bot-share-submit" type="button" aria-label={selectedGroup ? `发送到「${selectedGroup.title}」` : "发送到群"} disabled={busy || !selectedGroup} onClick={() => void send()}>
+              {busy ? "发送中…" : "发送到群"}
             </button>
           </div>
         </>
-      ) : stage ? (
-        <button type="button" onClick={onClose}>关闭</button>
-      ) : (
+      ) : !stage && (
         <button type="button" disabled={busy} onClick={() => void open()}>
           <ArrowUpRight size={14} /> 发到群
         </button>

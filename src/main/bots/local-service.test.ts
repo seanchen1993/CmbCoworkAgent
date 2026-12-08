@@ -132,13 +132,14 @@ describe("Bot local service shutdown", () => {
   it("wires exact installed skill validation into the production Bot Host", async () => {
     const service = await import("./local-service")
     service.getLocalBotHost()
+    const bot = { id: "test", allowedSkillNames: ["review"] } as import("../../shared/bots/contracts").BotDefinition
     const selection = { name: "review", path: "/registered/review/SKILL.md" }
     fixture.validateExplicitSkillReference.mockResolvedValueOnce(null).mockResolvedValueOnce("原技能不可用")
     try {
-      await expect(fixture.validateSkillSelection!(selection)).resolves.toBeUndefined()
-      await expect(fixture.validateSkillSelection!(selection)).rejects.toThrow("原技能不可用")
+      await expect(fixture.validateSkillSelection!(selection, bot)).resolves.toBeUndefined()
+      await expect(fixture.validateSkillSelection!(selection, bot)).rejects.toThrow("原技能不可用")
       expect(fixture.validateExplicitSkillReference.mock.calls).toEqual([
-        [selection, undefined, undefined, true], [selection, undefined, undefined, true]
+        [selection, undefined, ["review"], true], [selection, undefined, ["review"], true]
       ])
     } finally { await service.stopLocalBotHost() }
   })

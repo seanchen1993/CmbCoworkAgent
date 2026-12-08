@@ -224,7 +224,7 @@ export interface BotRunPort {
   workspaces?: BotWorkWorkspacePort
   boardProjects?(ids?: readonly string[]): Promise<readonly BotBoardProject[]>
   prepareProjectMainThread?(bot: BotDefinition, config: BotProjectConfig, workspace: BotWorkWorkspace): void
-  validateSkillSelection?(selection: BotSkillSelection): Promise<void>
+  validateSkillSelection?(selection: BotSkillSelection, bot: BotDefinition): Promise<void>
   /** Existing workflow/coordinator managers remain authoritative, including durable pending results. */
   hasPendingWork?(threadIds: readonly string[], options?: { allowPendingCoordinatorNotifications?: boolean }): Promise<boolean>
   /** Synchronous archive fence for existing Team conversations; no worker lifecycle changes. */
@@ -549,16 +549,24 @@ export class LocalBotHost {
     return this.store.shareWorkResult(botId, workId, messageId, bindingId, attachmentIndexes, expectedVersion)
   }
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
-    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group") {
+    intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[]) {
     this.requireRunning()
     if (intent === "app" || intent === "sync") {
-      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent))
+      this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds))
       return
     }
     if (intent !== "group") throw new BotError("INVALID_INPUT", "请选择消息的发送位置。")
-    this.store.sendImConversation(botId, bindingId, requestId, text)
+    this.store.sendImConversation(botId, bindingId, requestId, text, inputFileIds)
     this.changed()
     this.wake()
+  }
+  imAttachmentContext(botId: string, bindingId: string) {
+    this.requireRunning()
+    return this.store.imAttachmentContext(botId, bindingId)
+  }
+  retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
+    this.requireRunning()
+    return this.store.retainImSelection(botId, bindingId, scope, inputs)
   }
   imConversationHistory(botId: string, id: string, before?: string) {
     return this.store.imConversationHistory(botId, id, before)
@@ -979,6 +987,12 @@ export class LocalBotHost {
     const active = this.active.get(taskId)
     if (!active || active.controller.signal.aborted) throw new BotError("CONFLICT", "图片所属任务已停止")
     const task = this.store.getTask(taskId)
+    if (task.mockSource?.transport === "im" && task.mockSource.desktopMessageId && task.origin.kind === "user" && !task.workId) {
+      this.store.im.execution(task)
+      const scope = this.imAttachmentContext(task.botId, task.mockSource.bindingId).scope
+      const approved = new Set(task.origin.allowedInputFileIds)
+      return this.store.desktopInputFiles(task.botId, task.origin.inputFileIds ?? [], undefined, scope).filter(file => approved.has(file.id))
+    }
     if (task.mockSource) throw new BotError("CONFLICT", "此来源不支持桌面图片")
     if (task.origin.kind === "group") return this.store.groupImagesForTask(task)
     this.workToolSource(taskId)
@@ -1005,17 +1019,19 @@ export class LocalBotHost {
   }
   async skillDispatchSource(taskId: string, callId: string, name?: string): Promise<BotWorkDispatchSource> {
     const task = this.workToolSource(taskId)
-    const allowed = this.getBot(task.botId).allowedSkillNames ?? undefined
+    const bot = this.getBot(task.botId)
+    const { withBotTemplate } = await import("./template-scope")
+    const allowed = bot.allowedSkillNames ?? undefined
     const skills = await import("../agent/standard-thread-turn")
     const picked = selectedMainBotSkill(task)
     if (picked) {
       if (name && name !== picked.name) throw new BotError("CONFLICT", "交办的技能与本次选择不一致")
-      const problem = await skills.validateExplicitSkillReference(picked, undefined, allowed, true)
+      const problem = await withBotTemplate(bot, () => skills.validateExplicitSkillReference(picked, undefined, allowed, true))
       if (problem) throw new BotError("CONFLICT", problem)
       return { taskId, callId, key: `skill:${task.requestId}` }
     }
     const input = this.store.namedSkillRequest(task)
-    const skill = await skills.resolveNamedBotSkill({ ...input, name }, allowed)
+    const skill = await withBotTemplate(bot, () => skills.resolveNamedBotSkill({ ...input, name }, allowed))
     if (this.store.namedSkillRequest(this.workToolSource(taskId)).requestId !== input.requestId)
       throw new BotError("CONFLICT", "用户请求已更新，请按最新要求处理")
     return { taskId, callId, key: `skill:${input.requestId}`, namedSkill: { ...skill, requestId: input.requestId } }
@@ -2161,7 +2177,7 @@ export class LocalBotHost {
       this.requireRunning()
     }
     if (!source && input.explicitSkill && this.runtime.validateSkillSelection) {
-      await this.runtime.validateSkillSelection(input.explicitSkill)
+      await this.runtime.validateSkillSelection(input.explicitSkill, this.getBot(input.botId))
       this.requireRunning()
     }
     if (!source) {
@@ -3197,6 +3213,17 @@ export class LocalBotHost {
     this.scheduleTimer.unref?.()
   }
 
+  installTemplate(...args: Parameters<BotStore["installTemplate"]>) {
+    this.requireRunning()
+    const bot = this.store.installTemplate(...args)
+    this.changed()
+    return bot
+  }
+
+  templateRoutines(botId: string) {
+    return this.store.templateRoutines(botId)
+  }
+
   create(input: CreateBotInput): BotDefinition {
     this.requireRunning()
     const bot = this.store.create(input)
@@ -3287,6 +3314,12 @@ export class LocalBotHost {
         // conversations. Only those uninitialized native works need this sweep.
         for (const work of this.store.uninitializedDesktopWorks(id)) {
           await withThreadRunMutationLock(work.threadId, () => removeUninitializedWorkInputPins(work))
+        }
+        if (this.store.getBot(id).templateSource) {
+          const { rm } = await import("node:fs/promises")
+          const { templateDirectory } = await import("./template-scope")
+          await rm(templateDirectory(id, "drafts"), { recursive: true, force: true })
+          await rm(templateDirectory(id, "resources"), { recursive: true, force: true })
         }
         this.store.finishDeletion(id, threads)
         this.changed()

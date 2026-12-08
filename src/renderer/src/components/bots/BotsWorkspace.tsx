@@ -24,6 +24,7 @@ import {
   Plus,
   Search,
   Settings2,
+  Share2,
   Trash2,
   UsersRound,
   X
@@ -39,6 +40,7 @@ import {
   DialogTitle
 } from "@/components/ui/dialog"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { Close as PopoverClose } from "@radix-ui/react-popover"
 import {
   Select,
   SelectContent,
@@ -147,6 +149,7 @@ import {
 import "./bots.css"
 
 const BotEditor = lazy(() => import("./BotEditor").then(m => ({ default: m.BotEditor })))
+const BotTemplateShare = lazy(() => import("./BotTemplates").then(m => ({ default: m.BotTemplateShare })))
 const BotImChannelDialog = lazy(() => import("./BotImChannelDialog").then(m => ({ default: m.BotImChannelDialog })))
 const openingDialog = <span role="status" className="sr-only">正在打开设置…</span>
 
@@ -588,6 +591,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
   const [renamingGroup, setRenamingGroup] = useState<BotGroup | null>(null)
   const [renaming, setRenaming] = useState<BotDefinition | null>(null)
   const [editor, setEditor] = useState<BotDefinition | "new" | null>(null)
+  const [shareTarget, setShareTarget] = useState<{ bot: BotDefinition; trigger: HTMLElement | null } | null>(null)
   const [newBotName, setNewBotName] = useState("")
   const [imEntry, setImEntry] = useState<{ botId: string; groupId?: string } | null>(null)
   const imBot = imEntry && snapshot?.bots.find(bot => bot.id === imEntry.botId)
@@ -1459,6 +1463,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
       editorTrigger.current = trigger
       setRenaming(bot)
     },
+    onShareTemplate: client.templates ? (trigger: HTMLElement | null) => setShareTarget({ bot, trigger }) : undefined,
     onArchive: () => {
       void archive(bot)
     },
@@ -2751,6 +2756,7 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                     data-bot-popup
                     align="end"
                     className="bot-workspace-menu rounded-xl p-1.5"
+                    onCloseAutoFocus={event => { if (shareTarget) event.preventDefault() }}
                   >
                     {!selected.archived && (
                       <button
@@ -2780,6 +2786,19 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
                         <MessageCircle className="mr-2 size-4" aria-hidden="true" />
                         招乎接入
                       </button>
+                    )}
+                    {client.templates && (
+                      <PopoverClose asChild>
+                        <button
+                          type="button"
+                          className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent disabled:opacity-50"
+                          disabled={selected.deleting}
+                          onClick={() => setShareTarget({ bot: selected, trigger: profileMenuTrigger.current })}
+                        >
+                          <Share2 className="mr-2 size-4" />
+                          分享到Bots市场
+                        </button>
+                      </PopoverClose>
                     )}
                     <button
                       className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
@@ -3082,6 +3101,10 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             }}
           />
         )}
+        {shareTarget && client.templates && <Suspense fallback={openingDialog}>
+          <BotTemplateShare key={shareTarget.bot.id} bot={shareTarget.bot} api={client.templates}
+            returnFocusTo={shareTarget.trigger} onClose={() => setShareTarget(null)} />
+        </Suspense>}
         {renaming && <Suspense fallback={openingDialog}>
           <BotEditor
             key={renaming.id}

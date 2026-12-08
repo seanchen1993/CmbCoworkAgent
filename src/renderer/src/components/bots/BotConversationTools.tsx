@@ -822,10 +822,11 @@ export function BotConversationTools({
       </ChatShareBotReplyContext.Provider>
       {stageShare?.botId === botId && stageShare.source.threadId === threadId && publicationGroups && (
         <Dialog open onOpenChange={(open) => { if (!open) setStageShare(null) }}>
-          <DialogContent className="bot-dialog" data-bot-popup>
-            <DialogTitle>分享这条回复</DialogTitle>
-            <DialogDescription>群成员会收到下方正文。</DialogDescription>
-            <BotShareWorkResult client={client} stage={stageShare} groups={publicationGroups} onClose={() => setStageShare(null)} />
+          <DialogContent className="bot-dialog bot-share-dialog" data-bot-popup>
+            <DialogTitle>发送到群</DialogTitle>
+            <DialogDescription className="sr-only">确认接收群和要发送的内容。</DialogDescription>
+            <BotShareWorkResult client={client} stage={stageShare} groups={publicationGroups}
+              onClose={() => setStageShare(current => current === stageShare ? null : current)} />
           </DialogContent>
         </Dialog>
       )}

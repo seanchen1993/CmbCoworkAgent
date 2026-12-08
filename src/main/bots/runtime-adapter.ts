@@ -904,7 +904,7 @@ export function createLocalBotRunPort(
           // The same audience can steer at a graph boundary. An unrelated peer or routine cannot.
           if (!canSteerBotTask(task, message)) return false
           // A message with pixels needs its own model-routing/capability decision.
-          if (!message.mockSource && message.message.includes('input_id="input-') &&
+          if ((!message.mockSource || message.mockSource.desktopMessageId) && message.message.includes('input_id="input-') &&
             getHost().inputFilesForTask(message.id).some(hasBotInputImages)) return false
           if (workImageReference(message, message.message)) return false
           const revision = isWorkUserRevision(message)
@@ -1752,7 +1752,7 @@ export function createLocalBotRunPort(
             if (admittedImageFileIds.some(id => !allowed.has(id)))
               throw new BotError("CONFLICT", "图片授权已发生变化")
           }
-          const localImages = !task.mockSource && !work?.source &&
+          const localImages = (!task.mockSource || (task.mockSource.transport === "im" && task.mockSource.desktopMessageId && task.origin.kind === "user")) && !work?.source &&
             files.some(hasBotInputImages)
           if (hasInputFiles)
             await verifyInputFiles(task.origin.kind === "work" ? files : files.filter(file => file.blockHash), signal)
@@ -1944,7 +1944,8 @@ export function createLocalBotRunPort(
           } : undefined
           // Input preparation may yield while a project gets reassigned.
           for (const projectId of projectIds) checkKnowledgeGrant(projectId)
-          const handle = await AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
+          const { withBotTemplate } = await import("./template-scope")
+          const handle = await withBotTemplate(bot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
             foregroundCommandEvidence.run(capture, () =>
             startAgentRun(
               {
@@ -2521,7 +2522,7 @@ export function createLocalBotRunPort(
                 }
               }
             ))
-          )
+          ))
           try {
             await handle.completion
           } catch (error) {

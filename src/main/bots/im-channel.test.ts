@@ -5357,6 +5357,34 @@ it("cancels unsent browser notices on return and blocks revoked audiences", asyn
 })
 
 describe("desktop messages to a Zhaohu group", () => {
+  it.each(["app", "sync", "group"] as const)("keeps the selected input local or posts the exact file once for %s", async intent => {
+    const f = fixture(undefined, undefined, () => false)
+    const binding = await f.binding(), other = await f.binding()
+    const id = botImScopeId("realm", "owner", binding.id)
+    const otherId = botImScopeId("realm", "owner", other.id)
+    const scope = f.host.imAttachmentContext(f.bot.id, id).scope
+    const path = "/fixture/.bot-deliveries/" + "a".repeat(64) + "/report.txt"
+    const [file] = f.host.retainImSelection(f.bot.id, id, scope, [{path, attachment: {
+      filename:"report.txt", filePath:"report.txt", size:9, content:"摘录仅供模型读取", truncated:false, mimeType:"text/plain"
+    }}])
+    const ids = [file.botInputId!]
+    expect(() => f.store.desktopInputFiles(f.bot.id, ids)).toThrow()
+    expect(() => f.host.sendImConversation(f.bot.id, otherId, "wrong", "测试", "group", ids)).toThrow()
+    f.host.setGroupPublicationMode(f.bot.id, id, intent === "sync" ? "sync_conversation" : "manual")
+    for (let i=0; i<2; i++) f.host.sendImConversation(f.bot.id, id, "with-file", "", intent, ids)
+    const tasks = f.store.recentTasks().filter(t => t.message.includes("摘录仅供模型读取"))
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0].origin).toMatchObject({kind:"user",inputFileIds:ids})
+    const rows = f.db.exec("SELECT text,files_json FROM bot_im_outbox WHERE source_task_id=?", [tasks[0].id])[0]?.values ?? []
+    expect(rows).toHaveLength(intent === "app" ? 0 : 2)
+    if (intent !== "app") {
+      expect(rows.map(r=>r[0]).join("")).not.toContain("摘录")
+      expect(rows.map(r=>r[0]).join("")).not.toContain(path)
+      const files = rows.find(r=>r[1])!
+      expect(JSON.parse(String(files[1])).files).toEqual([{filePath:path,attachmentPath:path,name:"report.txt",size:9}])
+    }
+  })
+
   it.each(["key_updates", "sync_conversation", "manual"] as const)(
     "publishes ten App main turns according to %s without extra executions",
     async (mode) => {

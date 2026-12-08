@@ -26,6 +26,7 @@ import type { BotInputHistoryResolver } from "./attachment-storage"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
+import { BOT_IM_FILE_MAX_BYTES } from "../../shared/bots/im-file"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import {
   inputAttachmentHash,
@@ -657,6 +658,8 @@ export class BotStore {
         db.run("ALTER TABLE bots ADD COLUMN shape TEXT NOT NULL DEFAULT 'drop'")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "deleting"))
         db.run("ALTER TABLE bots ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0")
+      if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "template_source_json"))
+        db.run("ALTER TABLE bots ADD COLUMN template_source_json TEXT /* 本机模板安装来源、版本及专属资源 */")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "label"))
         db.run("ALTER TABLE bots ADD COLUMN label TEXT NOT NULL DEFAULT ''")
       if (
@@ -2378,6 +2381,7 @@ export class BotStore {
     return {
       id: String(row.id),
       hostId: LOCAL_BOT_HOST_ID,
+      ...(row.template_source_json ? { templateSource: JSON.parse(String(row.template_source_json)) } : {}),
       threadContext: this.contexts.get(String(row.id), String(row.thread_id)),
       threadId: String(row.thread_id),
       name: String(row.name),
@@ -4412,6 +4416,21 @@ export class BotStore {
     return this.insertBot(input, randomUUID())
   }
 
+  installTemplate(id: string, input: CreateBotInput, source: NonNullable<BotDefinition["templateSource"]>, routines: BotScheduleInput[]) {
+    return this.transaction(() => {
+      if (this.rows("SELECT 1 FROM bots WHERE id=?", [id]).length) {
+        const existing = this.getBot(id)
+        if (existing.templateSource?.digest !== source.digest || existing.deleting)
+          throw new BotError("CONFLICT", "这次安装已改变，请重新打开模板")
+        return existing
+      }
+      this.insertBot(parseCreateBot(input), id)
+      this.db.run("UPDATE bots SET template_source_json=? WHERE id=?", [JSON.stringify(source), id])
+      for (const routine of routines) this.saveSchedule(id, parseSchedule({ ...routine, enabled: false }), null)
+      return this.getBot(id)
+    })
+  }
+
   private insertBot(input: CreateBotInput, id: string): BotDefinition {
     return this.transaction(() => {
       if (Number(this.rows("SELECT COUNT(*) AS n FROM bots")[0].n) >= 200) {
@@ -5470,7 +5489,7 @@ export class BotStore {
   }
 
   /** Called only after the main-process picker/drop handler has retained the selected bytes. */
-  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string): FileAttachment {
+  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, imScope?: string): FileAttachment {
     return this.transaction(() => {
       const bot = this.getBot(botId)
       if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "Bot 已不可用")
@@ -5485,7 +5504,7 @@ export class BotStore {
       const { filename, mimeType, size } = attachment
       this.db.run("INSERT INTO bot_input_files(id,bot_id,payload) VALUES(?,?,?)",
         [id, botId, JSON.stringify({ filename, filePath: snapshotPath, mimeType, size,
-          attachment: retained, blockHash: inputAttachmentHash(retained), ...(workId ? { workId } : {}) })])
+          attachment: retained, blockHash: inputAttachmentHash(retained), ...(workId ? { workId } : {}), ...(imScope ? { imScope } : {}) })])
       return retained
     })
   }
@@ -5560,7 +5579,9 @@ export class BotStore {
 
   /** Only the desktop draft send path may look up the previous owner of a picker ID. */
   desktopDraftInputFiles(ids: readonly string[]): BotInputFile[] {
-    return this.readInputFiles(ids)
+    const files = this.readInputFiles(ids)
+    if (files.some(file => file.imScope)) throw new BotError("CONFLICT", "请选择当前会话的附件。")
+    return files
   }
 
   private readInputFiles(ids: readonly string[], botId?: string): BotInputFile[] {
@@ -5569,8 +5590,8 @@ export class BotStore {
         ? this.rows("SELECT bot_id,payload FROM bot_input_files WHERE id=?", [id])[0]
         : this.rows("SELECT bot_id,payload FROM bot_input_files WHERE id=? AND bot_id=?", [id, botId])[0]
       if (!row) throw new BotError("INVALID_INPUT", "附件不属于当前 Bot，或原附件已不可用")
-      const { attachment, blockHash, workId, ...file } = JSON.parse(String(row.payload))
-      return { id, botId: String(row.bot_id), file, ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
+      const { attachment, blockHash, workId, imScope, ...file } = JSON.parse(String(row.payload))
+      return { id, botId: String(row.bot_id), file, ...(imScope ? { imScope } : {}), ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
     })
   }
 
@@ -5590,9 +5611,9 @@ export class BotStore {
     return file
   }
 
-  desktopInputFiles(botId: string, ids: readonly string[], workId?: string): BotInputFile[] {
+  desktopInputFiles(botId: string, ids: readonly string[], workId?: string, imScope?: string): BotInputFile[] {
     const files = this.inputFiles(botId, ids)
-    if (files.some(file => file.workId !== workId))
+    if (files.some(file => file.workId !== workId || file.imScope !== imScope))
       throw new BotError("INVALID_INPUT", "附件不属于此会话的本机输入。")
     return files
   }
@@ -6140,11 +6161,15 @@ export class BotStore {
         throw new BotError("CONFLICT", "后台任务不能改变原交办的受众")
       const mentions = parseBotMessageMentions(input.message, input.mentions)
       const inputFileIds = parseBotInputFileIds(input.inputFileIds)
-      if (inputFileIds.length && (origin.kind !== "user" || mockSource ||
+      const attachmentBinding = origin.kind === "user" && !targetWork
+        ? origin.appGroupBindingId ?? (mockSource?.transport === "im" && mockSource.desktopMessageId ? mockSource.bindingId : undefined)
+        : undefined
+      if (inputFileIds.length && (origin.kind !== "user" || (mockSource && !attachmentBinding) ||
           (targetWork && !isDesktopOrSpaceWork(targetWork))))
         throw new BotError("INVALID_INPUT", "此附件引用只属于原私聊请求")
       const files = inputFileIds.length
-        ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId) : []
+        ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId,
+            attachmentBinding ? this.imAttachmentContext(input.botId, attachmentBinding).scope : undefined) : []
       if (files.reduce((total, file) => total + botInputImageCount(file), 0) > 3)
         throw new BotError("INVALID_INPUT", "每条消息最多发送 3 张图片，含文档内嵌图片")
       if (origin.kind === "user" && files.some(hasBotInputImages) &&
@@ -11496,6 +11521,10 @@ export class BotStore {
     })
   }
 
+  templateRoutines(botId:string): BotSchedule[] {
+    return this.rows("SELECT payload FROM bot_schedules WHERE bot_id=? ORDER BY id", [botId])
+      .map(row=>JSON.parse(String(row.payload)) as BotSchedule)
+  }
   schedules(): BotSchedule[] {
     return this.rows("SELECT payload FROM bot_schedules ORDER BY rowid").map((row) =>
       JSON.parse(String(row.payload))
@@ -12899,33 +12928,57 @@ export class BotStore {
     })
   }
 
-  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync") {
-    if (typeof text !== "string" || !text.trim() || text.length > 30000)
+  retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
+    if (this.imAttachmentContext(botId, bindingId).scope !== scope) throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
+    return this.transaction(() => inputs.map(({attachment, path}) => this.retainInputFile(botId, attachment, path, undefined, scope)))
+  }
+  imAttachmentContext(botId: string, bindingId: string) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    const context = this.contexts.forBinding(botId, bindingId)
+    if (bot.archived || bot.deleting || context?.mode === "reuse_bot_thread" ||
+        (group.threadId === bot.threadId && context?.mode !== "connect_current"))
+      throw new BotError("CONFLICT", "当前群连接不能添加附件。")
+    return { scope: JSON.stringify([bindingId, group.scope.grantVersion]), workspaceId:
+      group.threadId === bot.threadId ? botId : `mock-${context?.groupScopeId ?? bindingId}` }
+  }
+
+  private imMessageInput(botId: string, bindingId: string, text: string, ids: string[]) {
+    const files = this.desktopInputFiles(botId, ids, undefined, this.imAttachmentContext(botId, bindingId).scope)
+    const message = text.trim() + buildAttachmentMessageParts(files.map(file => file.attachment!), true).attachmentModelBlocks
+    if (message.length > 30000) throw new BotError("INVALID_INPUT", "消息和附件内容过长，请减少附件或缩短正文。")
+    return { message, files }
+  }
+
+  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = []) {
+    ids = parseBotInputFileIds(ids)
+    if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
     return this.transaction(() => {
       const group = this.appGroup(botId, bindingId)
       if (intent === "app")
-        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: text.trim() },
+        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: ids.length ? this.imMessageInput(botId, bindingId, text, ids).message : text.trim(), inputFileIds: ids },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true)
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids)
       return this.getTask(receipt.targetTaskId)
     })
   }
-  sendImConversation(botId: string, bindingId: string, requestId: string, text: string) {
-    if (typeof text !== "string" || !text.trim() || text.length > 30_000)
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = []) {
+    ids = parseBotInputFileIds(ids)
+    if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30_000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
     return this.transaction(() => {
       this.requireImGroup(botId, bindingId)
       return this.queueDesktopGroupMessage(
-        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids
       )
     })
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false) {
+  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = []) {
     const fingerprint = createHash("sha256")
-      .update(JSON.stringify([groupId, text]))
+      .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : [])]))
       .digest("hex")
     const previous = this.rows(
       "SELECT * FROM bot_im_handoffs WHERE source_task_id=? AND call_id=?",
@@ -12974,8 +13027,11 @@ export class BotStore {
       [id, taskId, callId, fingerprint, JSON.stringify(source)]
     )
     const message = direct ? text.trim() : `来自「${sender.name}」的交办：\n${text.trim()}`
+    const input = ids.length ? this.imMessageInput(sender.id, groupId, message, ids) : undefined
+    if (input?.files.some(({ file }) => file.size > BOT_IM_FILE_MAX_BYTES))
+      throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发群。")
     const task = this.enqueue(
-      { botId: target.id, requestId: `im-handoff-${id}`, message },
+      { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids },
       sync ? { kind: "user", appGroupBindingId: groupId, groupReplySource: source }
         : { kind: "user", ...(direct ? {} : { traceSourceTaskId: taskId }) },
       sync ? undefined : source
@@ -12994,7 +13050,10 @@ export class BotStore {
       JSON.stringify(receipt),
       id
     ])
-    this.im.publishDesktopMessage(task, message, sync ? "app_sync" : direct ? "app_message" : "handoff")
+    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff")
+    if (input) this.im.publishFiles(task, "desktop-input", input.files.map(({file}) => ({
+      filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
+    })))
     return receipt
   }
 

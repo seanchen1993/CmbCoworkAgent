@@ -1,4 +1,5 @@
 import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
+import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
 import { BotDeliveredFile } from "./BotDeliveredFile"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
@@ -7,6 +8,7 @@ import {
   ArrowDown,
   ArrowUpRight,
   Brain,
+  ChevronDown,
   MessageCircle,
   Loader2,
   Square,
@@ -121,9 +123,10 @@ export function BotImConversation({
   )
   const writableGroup = !!client.im?.sendConversation && conversation.state === "active" &&
     !bot.archived && !bot.deleting && conversation.contextMode !== "reuse_bot_thread" && (conversation.threadId !== bot.threadId || conversation.contextMode === "connect_current")
-  const [appViewId, setAppViewId] = useState<string | null>(null)
-  const appView = appViewId === conversation.id && writableGroup && !conversation.spaceProjectId
-  const executionThreadId = showExecutionDetails || appView ? conversation.threadId : undefined
+  const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
+  const appView = writableGroup && !!publicationMode
+  const headerMode = !appView && !detailOpen && publicationMode ? publicationModeLabels[publicationMode] : undefined
+  const executionThreadId = (showExecutionDetails || appView) ? conversation.threadId : undefined
   const executionReady = useThreadStateSelector(
     executionThreadId ?? null,
     (state) =>
@@ -348,12 +351,10 @@ export function BotImConversation({
           />
           {imConversationStatus(conversation)}
         </span>
-        {writableGroup && !conversation.spaceProjectId && conversation.threadId &&
-          <button type="button" aria-pressed={appView} onClick={() => setAppViewId(appView ? null : conversation.id)}>
-            {appView ? "返回群聊" : "在 App 和 Bot 聊"}
-          </button>}
-        <button onClick={onManage} aria-label="管理群接入">
-          <MoreHorizontal size={17} />
+        <button onClick={onManage} aria-haspopup="dialog" aria-label={headerMode ? `发群方式：${headerMode}，管理群接入` : "管理群接入"}>
+          {headerMode
+            ? <>发群方式 · {headerMode}<ChevronDown size={13} aria-hidden="true" /></>
+            : <MoreHorizontal size={17} aria-hidden="true" />}
         </button>
       </div>
       {appView && <BotGroupPublicationNotice key={conversation.id} client={client} group={conversation} />}
@@ -582,7 +583,11 @@ export function BotImConversation({
           </button>
         </div>
       )}
-      {writableGroup ? <ImGroupComposer client={client} conversation={conversation} botName={bot.name} intent={appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"} /> : (
+      {writableGroup ? <ImGroupComposer
+        key={JSON.stringify([client.hostId, conversation.id, conversation.bindingVersion, appView && conversation.publicationMode])}
+        client={client} conversation={conversation} botName={bot.name}
+        intent={appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"}
+      /> : (
       <footer className="bot-im-composer-note">
         <UsersRound size={17} strokeWidth={1.5} />
         <span>
@@ -637,6 +642,10 @@ export function BotImConversationDetails({
     requestAnimationFrame(() => memoryTriggerRef.current?.focus())
   }
   const mainLabel = workOpen ? "返回群主对话" : bot.threadContext?.groupScopeId ? "前往 Bot 主对话" : "前往私人主对话"
+  const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
+  const connectionSummary = publicationMode
+    ? `${conversation.connected ? "已连接招乎" : "离线"} · ${publicationModeLabels[publicationMode]}`
+    : imConversationStatus(conversation)
   return (
     <>
       <div className="bot-detail-actions">
@@ -669,7 +678,7 @@ export function BotImConversationDetails({
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
                 <BotDetailRow label="本群招乎连接" icon={<MessageCircle size={16} aria-hidden="true" />}
-                  description={imConversationStatus(conversation)} onClick={onManage} />
+                  description={connectionSummary} aria-haspopup="dialog" onClick={onManage} />
               </BotDetailCard>
               <BotWorkPanel
                 key={conversation.id}
