@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process"
 import { DatabaseSync } from "node:sqlite"
 import { randomUUID } from "node:crypto"
-import { existsSync, renameSync } from "node:fs"
+import { existsSync, renameSync, writeFileSync } from "node:fs"
 import {
   chmod,
   link,
@@ -218,6 +218,31 @@ describe("selective thread transfer", () => {
     expect(registry.mappings.has(owner.id)).toBe(false)
     await runPendingThreadTransfer(source)
     expect(registry.mappings.get(owner.id)).toBe(target)
+    expect(existsSync(join(source, history))).toBe(false)
+  }, 60_000)
+
+  it("keeps the old history when its committed target is truncated during release", async () => {
+    await put(source, history, "original")
+    await prepareThreadTransfer(source, [owner], target)
+    await runPendingThreadTransfer(source, (message) => {
+      if (!message.includes("释放")) return
+      const first = io.hashes.length
+      const published = join(target, history)
+      io.onRoot = (path) => {
+        if (path !== source || !io.hashes.slice(first).includes(published)) return
+        io.onRoot = undefined
+        writeFileSync(published, "")
+      }
+    })
+    expect(registry.mappings.get(owner.id)).toBe(target)
+    expect(await get(target, history)).toBe("")
+    expect(await get(source, history)).toBe("original")
+    const [receipt] = await listAbandonedThreadTransfers(source)
+    expect(receipt.kind).toBe("source")
+    await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow()
+    await put(target, history, "original")
+    await cleanAbandonedThreadTransfer(source, receipt.id)
+    expect(await listAbandonedThreadTransfers(source)).toEqual([])
     expect(existsSync(join(source, history))).toBe(false)
   }, 60_000)
 

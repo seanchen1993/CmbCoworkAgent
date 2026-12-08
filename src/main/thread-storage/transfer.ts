@@ -865,6 +865,16 @@ async function releaseGroup(
     await verifyRoot()
     return false
   }
+  async function assertPublishedVersion(copy: FileEntry) {
+    const path = join(j.target, copy.name)
+    await directoryIdentity(dirname(path))
+    const st = await lstat(path, { bigint: true })
+    if (
+      !st.isFile() || st.nlink !== 1n || [st.dev, st.ino].join(":") !== copy.id ||
+      String(st.ctimeNs) !== copy.changed || Number(st.size) !== copy.size ||
+      Number(st.mtimeNs) / 1e9 !== copy.modified
+    ) throw new Error("目标会话文件在清理期间已改变：" + path)
+  }
   async function releaseVerified(
     path: string, actual: FileEntry, check: () => Promise<void>, retainedName?: string
   ) {
@@ -920,6 +930,7 @@ async function releaseGroup(
         : actual.id !== j.publication?.[file.name])
     )
       continue
+    let checkCopy: () => Promise<void>
     if (source) {
       await assertRoot(primary, j.target, j.targetId)
       if (!(await exists(join(j.target, file.name)))) {
@@ -930,17 +941,20 @@ async function releaseGroup(
       }
       const target = await hashStableFile(j.target, file.name, undefined, true)
       if (target.hash !== file.hash || target.id !== j.publication?.[file.name]) continue
+      checkCopy = async () => {
+        await assertRoot(primary, j.target, j.targetId)
+        await assertPublishedVersion(target)
+      }
+    } else {
+      checkCopy = await proveWithdrawalSource(group.source, path, [file], assertOriginalRoot)
     }
     if ((!source && actual.readOnly && !file.readOnly) || (await inspector.mustPreserve(path))) {
       if (source) continue
       throw new Error("已保留含新增文件属性或数据流的目标文件：" + path)
     }
-    const checkCopy = source ? undefined : await proveWithdrawalSource(
-      group.source, path, [file], assertOriginalRoot
-    )
     await releaseVerified(path, actual, async () => {
       await assertLocation(file.name)
-      await checkCopy?.()
+      await checkCopy()
     }, source ? undefined : file.name)
   }
   for (const [family, files] of families) {
@@ -981,17 +995,7 @@ async function releaseGroup(
         )
         await checkOriginalFamily()
       }
-      for (const [name, copy] of published) {
-        const path = join(j.target, name)
-        const st = await lstat(path, { bigint: true })
-        if (
-          st.nlink !== 1n ||
-          String(st.ctimeNs) !== copy.changed ||
-          (await identity(path)) !== copy.id
-        ) {
-          throw new Error("目标会话数据库在清理期间已改变")
-        }
-      }
+      for (const copy of published.values()) await assertPublishedVersion(copy)
     }
     const result = await releaseSourceSqliteFamily(
       root,
