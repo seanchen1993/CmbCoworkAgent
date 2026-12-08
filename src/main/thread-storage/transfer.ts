@@ -1,7 +1,7 @@
 import { getStorageControlDir } from "../storage-management/location"
 export { verifyThreadStorageRegistry } from "./routes"
 import { randomUUID } from "node:crypto"
-import { lstatSync } from "node:fs"
+import { lstatSync, watch } from "node:fs"
 import {
   link,
   lstat,
@@ -188,6 +188,15 @@ async function unitsFor(source: string, owners: Owner[]) {
   return units.sort()
 }
 
+function sameFileVersion(left: FileEntry, right: FileEntry) {
+  return (
+    left.id === right.id &&
+    left.changed === right.changed &&
+    left.size === right.size &&
+    left.modified === right.modified
+  )
+}
+
 // Capture only owned subtrees, and never traverse a directory through an alias. Preview
 // needs sizes, not file bytes. The offline pass also checks ADS, fingerprints every file
 // and records source identities for selective release.
@@ -231,13 +240,7 @@ async function snapshot(
         hash: ""
       }
       const prior = proofs.get(name)
-      const reusable =
-        prior &&
-        st.ino !== 0n &&
-        prior.id === metadata.id &&
-        prior.changed === metadata.changed &&
-        prior.size === metadata.size &&
-        prior.modified === metadata.modified
+      const reusable = prior && st.ino !== 0n && sameFileVersion(prior, metadata)
       const file = !hash ? metadata : reusable ? prior : await hashStableFile(root, name, signal)
       tree.files.push(file)
       if (st.nlink === 1n) reclaimable += file.size
@@ -785,6 +788,7 @@ async function copy(
 
 async function publish(primary: string, j: Journal, signal?: AbortSignal) {
   await checkStage(primary, j)
+  const verified: Snapshot[] = []
   for (const group of j.groups!) {
     for (const unit of group.units) {
       signal?.throwIfAborted()
@@ -820,25 +824,79 @@ async function publish(primary: string, j: Journal, signal?: AbortSignal) {
         await unlink(staged)
       }
     }
+    const readOnly = group.snapshot.tree.files.filter((file) => file.readOnly)
+    for (const file of readOnly) {
+      if ((await identity(join(j.target, file.name))) !== j.publication![file.name])
+        throw new Error("发布的会话资料身份已变化")
+    }
+    // chmod changes ctime. Hash after our final metadata write to keep the proof usable.
+    await restoreReadOnlyFiles(j.target, readOnly.map((file) => file.name), signal)
     const target = await snapshot(j.target, group.units, true, undefined, signal)
     if (
       Object.entries(target.ids).some(([name, id]) => j.publication![name] !== id) ||
       target.tree.files.some((f) => j.publication![f.name] !== f.id)
     )
       throw new Error("发布的会话资料身份已变化")
-    await restoreReadOnlyFiles(
-      j.target,
-      group.snapshot.tree.files.filter((file) => file.readOnly).map((file) => file.name)
-    )
     if (!sameContents(group.snapshot.tree, target.tree)) {
       throw new Error("发布的会话文件校验失败")
     }
+    verified.push(target)
+  }
+  return verified
+}
+
+async function checkVerifiedTree(
+  root: string,
+  units: string[],
+  verified: Snapshot,
+  signal?: AbortSignal
+) {
+  const current = await snapshot(root, units, false, undefined, signal)
+  const files = verified.tree.files
+  if (
+    JSON.stringify(current.ids) !== JSON.stringify(verified.ids) ||
+    current.tree.files.length !== files.length ||
+    current.tree.files.some(
+      (file, i) => file.name !== files[i].name || !sameFileVersion(file, files[i])
+    )
+  )
+    throw new Error("切换前会话文件已改变，请核对后重试")
+}
+
+// An early entry can change while later entries in a large manifest are still being verified.
+function watchSelectedData(root: string, owners: Owner[], signal: AbortSignal) {
+  const directories = ownedDirNames(owners).map(key)
+  let changed = false
+  const observer = watch(root, { recursive: true, signal }, (_event, name) => {
+    if (!name) {
+      changed = true
+      return
+    }
+    const file = key(normalize(name))
+    if (
+      file === "threads" ||
+      (dirname(file) === "threads" && checkpointMatches(basename(name), owners)) ||
+      directories.some(
+        (dir) => file === dir || file.startsWith(dir + sep) || dir.startsWith(file + sep)
+      )
+    ) {
+      changed = true
+    }
+  })
+  observer.on("error", () => {
+    changed = true
+  })
+  return () => {
+    if (changed) throw new Error("切换前会话文件已改变，请关闭外部写入后重试")
   }
 }
 
-async function checkPublishedCheckpoints(j: Journal, signal?: AbortSignal) {
+function checkPublishedCheckpoints(j: Journal, targets: Snapshot[]) {
   const groups = j.groups!
   const families = new Map<string, FileEntry[]>()
+  const copies = new Map(
+    targets.flatMap((target) => target.tree.files.map((file) => [file.name, file] as const))
+  )
   for (const group of groups) {
     for (const file of group.snapshot.tree.files) {
       const family = dirname(file.name) === "threads" && sqliteFamilyName(file.name)
@@ -848,29 +906,57 @@ async function checkPublishedCheckpoints(j: Journal, signal?: AbortSignal) {
       else families.set(family, [file])
     }
   }
-  // Read the times after the source checks. Content hashes alone cannot tell which
-  // valid checkpoint the native reader will choose when the route becomes active.
   for (const [family, files] of families) {
-    signal?.throwIfAborted()
-    const copies = await Promise.all(
-      files.map(async (file) => {
-        const st = await lstat(join(j.target, file.name), { bigint: true })
-        if (
-          !st.isFile() ||
-          st.nlink !== 1n ||
-          Number(st.size) !== file.size ||
-          [st.dev, st.ino].join(":") !== j.publication![file.name]
-        )
-          throw new Error("发布的会话数据库文件已改变")
-        return { name: file.name, size: Number(st.size), modified: Number(st.mtimeNs) / 1e9 }
-      })
+    if (
+      !sameCheckpointRecoveryOrder(
+        family,
+        files,
+        files.map((file) => copies.get(file.name)!)
+      )
     )
-    if (!sameCheckpointRecoveryOrder(family, files, copies))
       throw new Error("目标会话数据库的恢复候选已改变")
   }
-  const units = groups.flatMap((group) => group.units).sort()
-  if (JSON.stringify(await unitsFor(j.target, j.owners)) !== JSON.stringify(units)) {
-    throw new Error("目标库出现未登记的会话数据")
+}
+
+async function switchVerifiedRoutes(
+  primary: string,
+  j: Journal,
+  targets: Snapshot[],
+  signal?: AbortSignal
+) {
+  const scope = new AbortController()
+  try {
+    const groups = j.groups!
+    const guards = [watchSelectedData(j.target, j.owners, scope.signal)]
+    for (const group of groups) {
+      const owners = j.owners.filter((owner) => owner.source === group.source)
+      guards.push(watchSelectedData(group.source, owners, scope.signal))
+    }
+    await checkSource(primary, j, signal)
+    const { assertThreadTransferOwnership } = await import("./owners")
+    await assertThreadTransferOwnership(primary, j.owners, j.target)
+    for (const [i, group] of groups.entries()) {
+      const owners = j.owners.filter((owner) => owner.source === group.source)
+      await assertRoot(primary, group.source, owners[0].rootId)
+      if (JSON.stringify(await unitsFor(group.source, owners)) !== JSON.stringify(group.units))
+        throw new Error("切换前源会话文件已改变")
+      await checkVerifiedTree(group.source, group.units, group.snapshot, signal)
+      await checkVerifiedTree(j.target, group.units, targets[i], signal)
+    }
+    const units = groups.flatMap((group) => group.units).sort()
+    if (JSON.stringify(await unitsFor(j.target, j.owners)) !== JSON.stringify(units))
+      throw new Error("目标库出现未登记的会话数据")
+    checkPublishedCheckpoints(j, targets)
+    await assertRoot(primary, j.target, j.targetId)
+    signal?.throwIfAborted()
+    for (const guard of guards) guard()
+    setThreadStorageRoutes(
+      primary,
+      j.owners.map((owner) => owner.id),
+      j.target
+    )
+  } finally {
+    scope.abort()
   }
 }
 
@@ -1213,18 +1299,8 @@ export function runPendingThreadTransfer(
         if (!locations.every((root, i) => same(root, j.owners[i].source)))
           throw new Error("所选会话存储位置已变化")
         progress("正在核对并切换所选会话的数据位置")
-        await publish(primary, j, signal)
-        await checkSource(primary, j, signal)
-        const { assertThreadTransferOwnership } = await import("./owners")
-        await assertThreadTransferOwnership(primary, j.owners, j.target)
-        await assertRoot(primary, j.target, j.targetId)
-        await checkPublishedCheckpoints(j, signal)
-        signal?.throwIfAborted()
-        await setThreadStorageRoutes(
-          primary,
-          j.owners.map((o) => o.id),
-          j.target
-        )
+        const targets = await publish(primary, j, signal)
+        await switchVerifiedRoutes(primary, j, targets, signal)
       }
       j.phase = "committed"
       await save(primary, j)

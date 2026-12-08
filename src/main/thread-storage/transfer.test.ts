@@ -79,7 +79,7 @@ vi.mock("../storage-migration/filesystem", async (importOriginal) => {
   }
 })
 
-vi.mock("./owners", () => ({ assertThreadTransferOwnership: () => undefined }))
+vi.mock("./owners", () => ({ assertThreadTransferOwnership: vi.fn() }))
 
 const registry = vi.hoisted(() => ({
   mappings: new Map<string, string>(),
@@ -253,6 +253,58 @@ describe("selective thread transfer", () => {
     expect(await listAbandonedThreadTransfers(source)).toEqual([])
     expect(existsSync(join(source, history))).toBe(false)
   }, 60_000)
+
+  it.each([
+    ["source", db],
+    ["target", db],
+    ["source", history],
+    ["target", history]
+  ])(
+    "keeps the old route after a same-size edit to %s %s during ownership verification",
+    async (side, name) => {
+      const { assertThreadTransferOwnership } = await import("./owners")
+      await put(source, name, "before")
+      await prepareThreadTransfer(source, [owner], target)
+      await expect(
+        runPendingThreadTransfer(source, (message) => {
+          if (message.includes("切换")) {
+            vi.mocked(assertThreadTransferOwnership).mockImplementationOnce(async () => {
+              await put(side === "source" ? source : target, name, "edited")
+            })
+          }
+        })
+      ).rejects.toThrow("改变")
+      expect(registry.mappings.has(owner.id)).toBe(false)
+      expect(await get(source, name)).toBe(side === "source" ? "edited" : "before")
+      expect(await get(target, name)).toBe(side === "target" ? "edited" : "before")
+    },
+    60_000
+  )
+
+  it.each(["source", "target"])(
+    "detects a late edit to an already checked %s history",
+    async (side) => {
+      await put(source, history, "before")
+      await prepareThreadTransfer(source, [owner], target)
+      const { assertThreadTransferOwnership } = await import("./owners")
+      await expect(
+        runPendingThreadTransfer(source, (message) => {
+          if (!message.includes("切换")) return
+          vi.mocked(assertThreadTransferOwnership).mockImplementationOnce(async () => {
+            io.onExists = (path) => {
+              if (path !== join(target, "threads")) return
+              io.onExists = undefined
+              writeFileSync(join(side === "source" ? source : target, history), "edited")
+            }
+          })
+        })
+      ).rejects.toThrow("改变")
+      expect(registry.mappings.has(owner.id)).toBe(false)
+      expect(await get(source, history)).toBe(side === "source" ? "edited" : "before")
+      expect(await get(target, history)).toBe(side === "target" ? "edited" : "before")
+    },
+    60_000
+  )
 
   it("preserves the source route when checkpoint recovery priority changes before a commit retry", async () => {
     await mkdir(join(source, "threads"))
