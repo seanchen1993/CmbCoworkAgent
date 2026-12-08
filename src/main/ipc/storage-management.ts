@@ -130,10 +130,14 @@ export function registerStorageManagement(
     owner(event)
     const primary = selectedPrimary()
     const { threadStorageLibraryState } = await import("../thread-storage/routes")
-    const { listAbandonedThreadTransfers } = await import("../thread-storage/transfer")
+    const { listAbandonedThreadTransfers, listRetainedThreadCopies } =
+      await import("../thread-storage/transfer")
+    const state = threadStorageLibraryState(primary)
+    const roots = [primary, ...state.libraries.filter((lib) => lib.online).map((lib) => lib.root)]
     return {
-      ...threadStorageLibraryState(primary),
-      abandoned: await listAbandonedThreadTransfers(primary)
+      ...state,
+      abandoned: await listAbandonedThreadTransfers(primary),
+      retainedCopies: await listRetainedThreadCopies(roots)
     }
   })
   ipc.handle("storage:registerLibrary", (event) =>

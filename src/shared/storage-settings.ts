@@ -24,6 +24,7 @@ export interface StorageSettingsState {
 export interface ThreadLibraryState {
   defaultRoot: string
   libraries: { root: string; online: boolean }[]
+  retainedCopies: string[]
   abandoned: { id: string; target: string; kind: "source" | "destination"; sources: string[] }[]
 }
 

@@ -8,6 +8,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   realpath,
   rename,
@@ -26,6 +27,7 @@ import {
   keepTransferredSourceCopies,
   cleanAbandonedThreadTransfer,
   listAbandonedThreadTransfers,
+  listRetainedThreadCopies,
   hasPendingThreadTransfer,
   prepareThreadTransfer,
   previewThreadTransfer,
@@ -260,6 +262,85 @@ describe("selective thread transfer", () => {
       expect(existsSync(join(target, lost))).toBe(false)
     }, 60_000
   )
+
+  it.each(["intact source", "restored backup", "manually archived main"])(
+    "withdraws a partly published checkpoint family with %s",
+    async (recovery) => {
+      const backup = db + ".bak"
+      await put(source, db, "checkpoint")
+      await put(source, backup, "backup")
+      await prepareThreadTransfer(source, [owner], target)
+      await expect(runPendingThreadTransfer(source, (message) => {
+        if (!message.includes("切换")) return
+        io.onExists = (path) => {
+          if (path === join(target, backup)) throw new Error("publication interrupted")
+        }
+      })).rejects.toThrow("publication interrupted")
+      io.onExists = undefined
+      expect(await get(target, db)).toBe("checkpoint")
+      expect(existsSync(join(target, backup))).toBe(false)
+      const loseBackup = recovery !== "intact source"
+      if (loseBackup) await rename(join(source, backup), join(home, "old-backup"))
+
+      await cancelPendingThreadTransfer(source)
+      if (loseBackup) {
+        const [receipt] = await listAbandonedThreadTransfers(source)
+        expect(await get(target, db)).toBe("checkpoint")
+        expect(await get(join(target, ".cmb-thread-stage-" + receipt.id, "payload"), backup))
+          .toBe("backup")
+        await expect(cleanAbandonedThreadTransfer(source, receipt.id)).rejects.toThrow("归档目标副本")
+        if (recovery === "restored backup") {
+          await rename(join(home, "old-backup"), join(source, backup))
+        } else {
+          await rename(join(target, db), join(home, "archived-main.sqlite"))
+        }
+        await cleanAbandonedThreadTransfer(source, receipt.id)
+      }
+      expect(await listAbandonedThreadTransfers(source)).toEqual([])
+      expect(existsSync(join(target, db))).toBe(false)
+      const [retained] = await listRetainedThreadCopies([source, target])
+      if (recovery === "manually archived main") {
+        expect(await get(home, "archived-main.sqlite")).toBe("checkpoint")
+      } else {
+        expect(await get(retained, db)).toBe("checkpoint")
+      }
+      expect(await get(retained, backup)).toBe("backup")
+      await prepareThreadTransfer(source, [owner], target)
+      await runPendingThreadTransfer(source)
+      expect(await get(target, db)).toBe("checkpoint")
+      if (recovery !== "manually archived main") expect(await get(target, backup)).toBe("backup")
+    }, 60_000
+  )
+
+  it.each([db, history])("keeps late writes to a withdrawn public handle for %s", async (name) => {
+    await put(source, name, "original")
+    await prepareThreadTransfer(source, [owner], target)
+    registry.set.mockImplementationOnce(() => { throw new Error("before commit") })
+    await expect(runPendingThreadTransfer(source)).rejects.toThrow("before commit")
+    const writer = await open(join(target, name), "a")
+    try {
+      await cancelPendingThreadTransfer(source)
+      const [retained] = await listRetainedThreadCopies([source, target])
+      const pending = await listAbandonedThreadTransfers(source)
+      if (name === history) expect(pending).toEqual([])
+      // Windows can deny the SQLite family's directory rename while a member
+      // is open. The receipt then points to the still-visible target family.
+      if (pending.length) {
+        expect(pending).toEqual([
+          { id: expect.any(String), kind: "destination", sources: [source], target }
+        ])
+        expect(existsSync(join(target, name))).toBe(true)
+      } else {
+        expect(retained).toBeDefined()
+        expect(existsSync(join(target, name))).toBe(false)
+      }
+      await writer.writeFile(" and late edit")
+      expect(await get(pending.length ? target : retained, name)).toBe("original and late edit")
+      expect(await get(source, name)).toBe("original")
+    } finally {
+      await writer.close()
+    }
+  }, 60_000)
 
   it("retains published files while their original library is offline", async () => {
     const library = join(home, "old-library")

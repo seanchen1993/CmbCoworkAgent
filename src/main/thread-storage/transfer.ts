@@ -73,6 +73,7 @@ const validIdentity = /^\d+:\d+$/
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const stagePath = (j: Journal) => join(j.target, ".cmb-thread-stage-" + j.transaction)
 const payloadPath = (j: Journal) => join(stagePath(j), "payload")
+const retainedDir = "withdrawn"
 const key = (name: string) => (process.platform === "win32" ? name.toLowerCase() : name)
 const same = (a: string, b: string) => relative(a, b) === ""
 const enoent = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT"
@@ -404,6 +405,28 @@ export async function listAbandonedThreadTransfers(primary: string) {
   }))
 }
 
+export async function listRetainedThreadCopies(roots: string[]) {
+  const retained: string[] = []
+  const prefix = ".cmb-thread-stage-"
+  for (const root of roots) {
+    const entries = await readdir(root, { withFileTypes: true }).catch((error: unknown) => {
+      if (enoent(error)) return []
+      throw error
+    })
+    for (const item of entries) {
+      if (
+        !item.isDirectory() ||
+        !item.name.startsWith(prefix) ||
+        !uuid.test(item.name.slice(prefix.length))
+      )
+        continue
+      const path = join(root, item.name, retainedDir)
+      if (await directoryIdentity(path).catch(() => undefined)) retained.push(path)
+    }
+  }
+  return retained.sort()
+}
+
 async function assertNoStagedSourceFamilies(primary: string, j: Journal, group: Group) {
   const families = new Set<string>()
   for (const unit of group.units) {
@@ -687,6 +710,18 @@ async function checkStage(primary: string, j: Journal) {
     throw new Error("会话暂存目录身份已变化")
 }
 
+// These files have had public names. A writer can keep appending through an
+// existing handle after withdrawal, so move the inode into the original transaction.
+async function retainFile(primary: string, j: Journal, path: string, name: string, id: string) {
+  await checkStage(primary, j)
+  const archive = join(stagePath(j), retainedDir)
+  await ensureParent(stagePath(j), join(retainedDir, name))
+  const saved = join(archive, name)
+  if ((await exists(saved)) || (await identity(path)) !== id)
+    throw new Error("保留副本路径冲突，请核对后重试：" + saved)
+  await rename(path, saved)
+}
+
 async function copy(
   primary: string,
   j: Journal,
@@ -809,7 +844,8 @@ async function releaseGroup(
   group: Group,
   source: boolean,
   j: Journal,
-  inspector: WindowsStorageInspection
+  inspector: WindowsStorageInspection,
+  stagedOnlyCheckpoints?: ReadonlySet<string>
 ) {
   const rootId = source ? j.owners.find((o) => o.source === root)!.rootId : j.targetId
   const sourceId = j.owners.find((o) => o.source === group.source)!.rootId
@@ -829,7 +865,9 @@ async function releaseGroup(
     await verifyRoot()
     return false
   }
-  async function unlinkVerified(path: string, actual: FileEntry, check: () => Promise<void>) {
+  async function releaseVerified(
+    path: string, actual: FileEntry, check: () => Promise<void>, retainedName?: string
+  ) {
     await withWindowsSharingRetry(async () => {
       await check()
       const handle = await open(path, "r")
@@ -841,6 +879,10 @@ async function releaseGroup(
           (await identity(path)) !== actual.id
         )
           throw new Error("待清理文件的身份或内容已改变")
+        if (retainedName) {
+          await retainFile(primary, j, path, retainedName, actual.id)
+          return
+        }
         const readOnly = process.platform === "win32" && !(stat.mode & 0o200n)
         if (readOnly && stat.nlink !== 1n) throw new Error("待清理的只读文件含多个硬链接")
         if (readOnly) await handle.chmod(0o600)
@@ -896,12 +938,18 @@ async function releaseGroup(
     const checkCopy = source ? undefined : await proveWithdrawalSource(
       group.source, path, [file], assertOriginalRoot
     )
-    await unlinkVerified(path, actual, async () => {
+    await releaseVerified(path, actual, async () => {
       await assertLocation(file.name)
       await checkCopy?.()
-    })
+    }, source ? undefined : file.name)
   }
   for (const [family, files] of families) {
+    // A crash can publish only the first members. Verify the full source family
+    // before releasing its public subset, including when cleanup resumes later.
+    const toRelease = stagedOnlyCheckpoints
+      ? files.filter((file) => !stagedOnlyCheckpoints.has(file.name))
+      : files
+    if (!toRelease.length) continue
     // Even if the original names disappeared, an interrupted release may still own
     // a pending or ready family in this directory.
     const parent = join(root, dirname(family))
@@ -949,17 +997,17 @@ async function releaseGroup(
       root,
       j.transaction,
       family,
-      source ? files : files.map((file) => ({ ...file, id: j.publication![file.name] })),
+      source ? files : toRelease.map((file) => ({ ...file, id: j.publication![file.name] })),
       !source || published.size === files.length,
       inspector,
       {
         publishedRemoval: !source,
         assertSource,
         assertPublished,
-        unlinkVerified: (path, file) => unlinkVerified(path, file, async () => {
+        unlinkVerified: (path, file) => releaseVerified(path, file, async () => {
           await assertSource()
           await assertPublished()
-        })
+        }, source ? undefined : join(dirname(family), basename(path)))
       }
     )
     await assertSource()
@@ -991,7 +1039,7 @@ async function releaseGroup(
   await verifyRoot()
 }
 
-async function removeStage(primary: string, j: Journal) {
+async function removeStage(primary: string, j: Journal, publicFamilies?: ReadonlySet<string>) {
   if (!j.stageId || !(await exists(stagePath(j)))) return
   await checkStage(primary, j)
   const payload = payloadPath(j)
@@ -1033,6 +1081,16 @@ async function removeStage(primary: string, j: Journal) {
         if (!partial && !entry) continue
         await assertAncestry()
         const st = await lstat(child, { bigint: true })
+        const family = entry && dirname(entry.name) === "threads" && sqliteFamilyName(entry.name)
+        // A private sibling may be the only backup after the user archives the
+        // public main. Preserve its current bytes even if the private copy changed.
+        if (entry && family && publicFamilies?.has(family)) {
+          const expected = j.publication?.[entry.name]
+          if (!expected || !st.isFile() || [st.dev, st.ino].join(":") !== expected)
+            throw new Error("暂存数据库成员身份已改变，请核对后归档：" + child)
+          await retainFile(primary, j, child, entry.name, expected)
+          continue
+        }
         if (!st.isFile() || st.nlink !== 1n) continue
         if (entry) {
           const verified = await hashStableFile(payload, entry.name, undefined, true)
@@ -1159,17 +1217,17 @@ async function discardDestination(primary: string, j: Journal) {
   if (!j.stageId) return
   await assertRoot(primary, j.target, j.targetId)
   if (await exists(stagePath(j))) await checkStage(primary, j)
+  const publicFamilies = new Set<string>()
   // A receipt from an offline cancellation may be replayed much later. Recorded
   // publication identities and current assignments protect replacement sessions.
   if (j.owners.every((owner) => !same(threadStorageAssignedRoot(primary, owner.id), j.target))) {
     for (const group of j.groups ?? []) {
       const checkpoints: FileEntry[] = []
+      const stagedOnly = new Set<string>()
       for (const file of group.snapshot.tree.files) {
-        if (
-          !j.publication?.[file.name] ||
-          dirname(file.name) !== "threads" ||
-          !sqliteFamilyName(file.name)
-        ) continue
+        const family = dirname(file.name) === "threads" && sqliteFamilyName(file.name)
+        if (!j.publication?.[file.name] || !family) continue
+        checkpoints.push(file)
         const staged = join(payloadPath(j), file.name)
         if (await exists(staged)) {
           await checkStage(primary, j)
@@ -1183,11 +1241,14 @@ async function discardDestination(primary: string, j: Journal) {
           // A crash can leave both links from publication. Remove the known private link
           // only when its exact published sibling exists; an unpublished file stays in staging.
           const dest = join(j.target, file.name)
-          if (!(await exists(dest))) continue
+          if (!(await exists(dest))) {
+            stagedOnly.add(file.name)
+            continue
+          }
           if ((await identity(dest)) !== j.publication[file.name]) throw new Error("目标文件已改变")
           await unlink(staged)
         }
-        checkpoints.push(file)
+        publicFamilies.add(family)
       }
       if (checkpoints.length) {
         const inspector = new WindowsStorageInspection()
@@ -1195,7 +1256,7 @@ async function discardDestination(primary: string, j: Journal) {
           await releaseGroup(primary, j.target, {
             ...group,
             snapshot: { ...group.snapshot, tree: { files: checkpoints, directories: [], directoryTimes: {} } }
-          }, false, j, inspector)
+          }, false, j, inspector, stagedOnly)
         } finally {
           inspector.close()
         }
@@ -1228,7 +1289,7 @@ async function discardDestination(primary: string, j: Journal) {
       }
     }
   }
-  await removeStage(primary, j)
+  await removeStage(primary, j, publicFamilies)
 }
 
 async function cancel(primary: string, j: Journal) {

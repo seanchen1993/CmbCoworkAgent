@@ -93,6 +93,11 @@ export function ThreadStoragePanel({ primary, busy, perform, size }: Props) {
               {choices}
             </select>
           </label>
+          {state.retainedCopies.map((path) => (
+            <p key={path} className="break-all text-sm">
+              已撤回的会话副本保存在 <span className="select-text">{path}</span>。核对后可手动归档或删除。
+            </p>
+          ))}
           {state.abandoned.map((receipt) => (
             <div key={receipt.id} className="break-all text-sm">
               {receipt.kind === "source"

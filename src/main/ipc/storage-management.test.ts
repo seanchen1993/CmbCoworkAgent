@@ -9,6 +9,7 @@ import { registerStorageManagement } from "./storage-management"
 
 const fixture = vi.hoisted(() => ({
   owners: vi.fn(), previewThreads: vi.fn(), prepareThreads: vi.fn(), cancelThreads: vi.fn(),
+  libraryState: vi.fn(), retainedCopies: vi.fn(),
   scan: vi.fn(),
   prepare: vi.fn(),
   placement: vi.fn(),
@@ -30,7 +31,9 @@ vi.mock("../storage-management/location", () => ({
   getStorageControlDir: () => "control"
 }))
 vi.mock("../thread-storage/owners", () => ({ listThreadStorageOwners: fixture.owners }))
+vi.mock("../thread-storage/routes", () => ({ threadStorageLibraryState: fixture.libraryState }))
 vi.mock("../thread-storage/transfer", () => ({
+  listAbandonedThreadTransfers: () => [], listRetainedThreadCopies: fixture.retainedCopies,
   hasPendingThreadTransfer: () => false, previewThreadTransfer: fixture.previewThreads,
   prepareThreadTransfer: fixture.prepareThreads, cancelPendingThreadTransfer: fixture.cancelThreads
 }))
@@ -96,6 +99,19 @@ beforeEach(() => {
 })
 
 describe("storage settings desktop IPC", () => {
+  it.runIf(process.platform === "win32")("reports retained copies on online thread libraries", async () => {
+    const primary = fixture.location.root
+    const online = "D:\\library"
+    const libraries = [{ root: online, online: true }, { root: "E:\\offline", online: false }]
+    const retained = [join(online, ".cmb-thread-stage-test", "withdrawn")]
+    fixture.libraryState.mockReturnValue({ defaultRoot: primary, libraries })
+    fixture.retainedCopies.mockResolvedValue(retained)
+    expect(await setup().invoke("threadLibraries")).toEqual({
+      defaultRoot: primary, libraries, abandoned: [], retainedCopies: retained
+    })
+    expect(fixture.retainedCopies).toHaveBeenCalledWith([primary, online])
+  })
+
   it.runIf(process.platform === "win32")("moves only confirmed IDs after a fresh ownership check", async () => {
     const eligible = { id: "selected", title: "A", projectDirs: [] }
     const blocked = { id: "shared", blocker: "目录共用" }
