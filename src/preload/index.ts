@@ -283,6 +283,11 @@ import type {
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
 import type {
+  FeatureDeliveryFilters,
+  FeatureDeliveryOrgOptions,
+  FeatureDeliveryPage
+} from "../shared/feature-delivery"
+import type {
   HarnessBoardCatalogPageInput,
   HarnessBoardCatalogPageResult
 } from "../shared/harness-board-types"
@@ -4219,6 +4224,20 @@ const api = {
       filters: ProjectMetricGroupOptions
     ): Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectMetricGroupOptions", filters),
+    featureDeliveryOrgOptions: (
+      filters: FeatureDeliveryFilters
+    ): Promise<{ success: boolean; data?: FeatureDeliveryOrgOptions; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDeliveryOrgOptions", filters),
+    featureDelivery: (
+      filters: FeatureDeliveryFilters,
+      page: number,
+      pageSize: number
+    ): Promise<{ success: boolean; data?: FeatureDeliveryPage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDelivery", filters, page, pageSize),
+    featureDeliveryExport: (
+      filters: FeatureDeliveryFilters
+    ): Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }> =>
+      ipcRenderer.invoke("dashboard:featureDeliveryExport", filters),
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
       sapId?: string

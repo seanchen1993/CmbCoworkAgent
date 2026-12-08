@@ -364,7 +364,16 @@ import {
 } from "./project-metric-group-scope"
 import { projectMetricIndicatorSheets } from "./project-metric-indicator-export"
 import { buildDashboardExcelBuffer, type DashboardExcelSheet } from "./dashboard-excel-workbook"
-import { formatProjectDate } from "../../shared/project-metric-calendar"
+import { formatProjectDate, projectDateMillis } from "../../shared/project-metric-calendar"
+import {
+  DEFAULT_FEATURE_IMPL_INDEX,
+  type FeatureDeliveryFilters
+} from "../../shared/feature-delivery"
+import {
+  exportFeatureDelivery,
+  featureDeliveryOrgOptions,
+  fetchFeatureDelivery
+} from "./dashboard-feature-delivery"
 import {
   fetchProjectMetricTelemetryScope,
   fetchProjectMetricOverview,
@@ -1667,6 +1676,15 @@ function projectMetricAllowedRoomNames(access: DashboardAccessContext): string[]
   return roomName ? [roomName] : []
 }
 
+function featureDeliveryDependencies(access: DashboardAccessContext) {
+  return {
+    query: esQuery,
+    factIndex: getEsIndex("projectFact"),
+    featureIndex: import.meta.env.VITE_ES_INDEX_FEATURE_IMPL || DEFAULT_FEATURE_IMPL_INDEX,
+    allowedRoomNames: projectMetricAllowedRoomNames(access)
+  }
+}
+
 function projectMetricHarnessFilter(field: string, ids: string[]): Record<string, unknown> {
   const clauses: Record<string, unknown>[] = []
   for (let i = 0; i < ids.length; i += 1000)
@@ -1729,7 +1747,7 @@ function projectMetricDependencies(access: DashboardAccessContext): ProjectMetri
     eventIndex: getEsIndex("event"),
     traceIndex: getEsIndex("trace"),
     factIndex,
-    featureIndex: (import.meta.env.VITE_ES_INDEX_FEATURE_INFO as string) || "devclaw_feature_info",
+    featureIndex: import.meta.env.VITE_ES_INDEX_FEATURE_IMPL || DEFAULT_FEATURE_IMPL_INDEX,
     monthlyIndex:
       (import.meta.env.VITE_ES_INDEX_GITEE_PUSH_INFO as string) || "devclaw_gitee_push_info",
     allowedRoomNames: projectMetricAllowedRoomNames(access),
@@ -1970,15 +1988,18 @@ function escapeWildcard(value: string): string {
 
 async function saveDashboardWorkbook(
   sheets: DashboardExcelSheet[],
-  options?: { fileName?: string }
+  options?: { fileName?: string; includeExportDate?: boolean }
 ): Promise<{ success: boolean; canceled?: boolean; filePath?: string }> {
   const buffer = await buildDashboardExcelBuffer(sheets)
   if (getDashboardRequestSignal()?.aborted) throw new DashboardRequestCancelledError()
   const win = BrowserWindow.getFocusedWindow()
   const exportName = safeExportFileName(options?.fileName || "运营面板数据")
+  const exportDate = options?.includeExportDate === false
+    ? ""
+    : `_${formatProjectDate(Date.now()).slice(0, 10)}`
   const result = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0], {
     title: "导出运营面板数据",
-    defaultPath: `${exportName}_${formatProjectDate(Date.now()).slice(0, 10)}.xlsx`,
+    defaultPath: `${exportName}${exportDate}.xlsx`,
     filters: [{ name: "Excel", extensions: ["xlsx"] }]
   })
   if (result.canceled || !result.filePath) return { success: false, canceled: true }
@@ -16663,6 +16684,54 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
         }
       } catch (e) {
         logDashboardRequestError("projectMetricGroupOptions", e)
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:featureDeliveryOrgOptions",
+    async (_, filters: FeatureDeliveryFilters) => {
+      try {
+        const deps = featureDeliveryDependencies(requireDashboardProjectModeAccess())
+        return { success: true, data: await featureDeliveryOrgOptions(filters, deps) }
+      } catch (e) {
+        logDashboardRequestError("featureDeliveryOrgOptions", e)
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:featureDelivery",
+    async (_, filters: FeatureDeliveryFilters, page: number, pageSize: number) => {
+      try {
+        const deps = featureDeliveryDependencies(requireDashboardProjectModeAccess())
+        return { success: true, data: await fetchFeatureDelivery(filters, deps, page, pageSize) }
+      } catch (e) {
+        logDashboardRequestError("featureDelivery", e)
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:featureDeliveryExport",
+    async (_, filters: FeatureDeliveryFilters) => {
+      try {
+        const deps = featureDeliveryDependencies(requireDashboardProjectModeAccess())
+        const sheets = await exportFeatureDelivery(filters, deps)
+        const monthDay = (value: string) =>
+          formatProjectDate(projectDateMillis(value)!).slice(5, 10).replace("-", "")
+        return await saveDashboardWorkbook(sheets, {
+          fileName: `特性交付-${monthDay(filters.range.from)}-${monthDay(filters.range.to)}`,
+          includeExportDate: false
+        })
+      } catch (e) {
+        logDashboardRequestError("featureDeliveryExport", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
     }

@@ -245,6 +245,11 @@ import type {
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
 import type {
+  FeatureDeliveryFilters,
+  FeatureDeliveryOrgOptions,
+  FeatureDeliveryPage
+} from "../shared/feature-delivery"
+import type {
   FeatureGateCheckOptions,
   FeatureGateCheckResult,
   FeatureGateKey
@@ -3084,6 +3089,17 @@ interface CustomAPI {
     projectMetricGroupOptions: (
       filters: ProjectMetricGroupOptions
     ) => Promise<{ success: boolean; data?: ProjectMetricGroup[]; error?: string }>
+    featureDeliveryOrgOptions: (
+      filters: FeatureDeliveryFilters
+    ) => Promise<{ success: boolean; data?: FeatureDeliveryOrgOptions; error?: string }>
+    featureDelivery: (
+      filters: FeatureDeliveryFilters,
+      page: number,
+      pageSize: number
+    ) => Promise<{ success: boolean; data?: FeatureDeliveryPage; error?: string }>
+    featureDeliveryExport: (
+      filters: FeatureDeliveryFilters
+    ) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>
     personalEfficiency: (
       filters: PersonalEfficiencyFilters,
       sapId?: string

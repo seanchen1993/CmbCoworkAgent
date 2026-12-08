@@ -37,8 +37,11 @@ import type {
 import { ProjectMetricsSection } from "./ProjectMetricsSection"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PersonalEfficiencySection } from "./PersonalEfficiencySection"
+import { FeatureDeliverySection } from "./FeatureDeliverySection"
 import { ProjectMetricDateBasisSelect } from "./ProjectMetricDateBasisSelect"
 import type { ProjectMetricFilters } from "../../../../../shared/project-metrics"
+
+export type EfficiencyView = "organization" | "feature" | "personal"
 
 // ─────────────────────────────────────────────────────────
 // 目标线
@@ -835,6 +838,8 @@ function ComputeSection({
 // ─────────────────────────────────────────────────────────
 
 export function EfficiencyPanel({
+  view,
+  onViewChange,
   data,
   loading,
   error,
@@ -847,6 +852,8 @@ export function EfficiencyPanel({
   onDateBasisChange,
   projectMetricRefreshKey
 }: {
+  view: EfficiencyView
+  onViewChange: (view: EfficiencyView) => void
   data: DashboardEfficiencyData | null
   loading: boolean
   error: string | null
@@ -859,15 +866,18 @@ export function EfficiencyPanel({
   onDateBasisChange: (value: NonNullable<ProjectMetricFilters["dateBasis"]>) => void
   projectMetricRefreshKey: number
 }): React.JSX.Element {
-  const [view, setView] = useState<"organization" | "personal">("organization")
   const [personalVisited, setPersonalVisited] = useState(false)
+  const featureFilters = useMemo(
+    () => ({ range, upperOrgLv1, selectedGroups, factRefreshKey: projectMetricRefreshKey }),
+    [range, upperOrgLv1, selectedGroups, projectMetricRefreshKey]
+  )
   return (
     <div className="px-6 py-4">
       <Tabs
-        value={view}
+        value={view === "feature" ? "organization" : view}
         onValueChange={(value) => {
           if (value !== "organization" && value !== "personal") return
-          setView(value)
+          onViewChange(value)
           if (value === "personal") setPersonalVisited(true)
         }}
       >
@@ -876,23 +886,49 @@ export function EfficiencyPanel({
             <TabsTrigger value="organization">组织效能</TabsTrigger>
             <TabsTrigger value="personal">个人效能</TabsTrigger>
           </TabsList>
-          <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
+          <div className="flex flex-wrap items-center gap-3">
+            {view !== "personal" ? (
+              <div role="group" aria-label="组织效能视角" className="flex rounded-md bg-muted p-1">
+                {(["organization", "feature"] as const).map((value) => (
+                  <Button
+                    key={value}
+                    size="sm"
+                    variant="ghost"
+                    className={cn("h-7 px-3 text-xs", view === value && "bg-background shadow-sm")}
+                    aria-pressed={view === value}
+                    onClick={() => onViewChange(value)}
+                  >
+                    {value === "feature" ? "特性视角" : "项目视角"}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
+            {view === "feature" ? (
+              <span className="text-xs text-muted-foreground">按特性审批通过日期</span>
+            ) : (
+              <ProjectMetricDateBasisSelect value={dateBasis} onChange={onDateBasisChange} />
+            )}
+          </div>
         </div>
         <TabsContent
           value="organization"
           forceMount
-          hidden={view !== "organization"}
+          hidden={view === "personal"}
           className="space-y-4"
         >
-          <ProjectMetricsSection
-            range={range}
-            upperOrgLv1={upperOrgLv1}
-            selectedGroups={selectedGroups}
-            refreshKey={projectMetricRefreshKey}
-            dateBasis={dateBasis}
-          />
+          {view === "feature" ? (
+            <FeatureDeliverySection filters={featureFilters} />
+          ) : (
+            <ProjectMetricsSection
+              range={range}
+              upperOrgLv1={upperOrgLv1}
+              selectedGroups={selectedGroups}
+              refreshKey={projectMetricRefreshKey}
+              dateBasis={dateBasis}
+            />
+          )}
 
-          {loading && !data ? (
+          {view === "feature" ? null : loading && !data ? (
             <div className="flex min-h-40 items-center justify-center rounded-lg border border-border text-sm text-muted-foreground">
               <Loader2 className="mr-2 size-4 animate-spin" />
               加载现有研发效能指标
