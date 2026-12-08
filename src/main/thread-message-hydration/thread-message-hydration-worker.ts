@@ -1,5 +1,3 @@
-import { dirname, join, relative } from "node:path"
-import { threadStorageRoot } from "../thread-storage/routes"
 import { parentPort } from "node:worker_threads"
 import type {
   ThreadMessageHydrationWorkerRequest,
@@ -65,18 +63,7 @@ workerPort.on("message", (request: ThreadMessageHydrationWorkerRequest) => {
   }
 
   try {
-    const primary = dirname(request.databasePath)
-    const directory = request.checkpointDirectory
-    const external = directory !== undefined && relative(join(primary, "threads"), directory) !== ""
-    const verifyExternal = () => {
-      if (external && relative(join(threadStorageRoot(primary, request.threadId), "threads"), directory)) {
-        throw new Error("会话存储库已变更，请重新打开会话")
-      }
-    }
-    // A volume may disappear while the request waits behind another page in this worker.
-    verifyExternal()
     const result = readThreadMessagesPage(getDatabase(request.databasePath), request)
-    verifyExternal()
     workerPort.postMessage({
       type: "read-page-result",
       requestId: request.requestId,

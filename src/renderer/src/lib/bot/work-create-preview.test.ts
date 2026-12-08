@@ -2,11 +2,10 @@ import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import type { BotWorkApproval } from "../../../../shared/bots/work"
-import type { BotClient } from "../../../../shared/bots/contracts"
+import type { SendBotMessageInput } from "../../../../shared/bots/contracts"
 import type { QueuedMessage } from "../../types"
 import type { ThreadActions } from "../thread-context"
 import { BotDraftSender } from "../bot-draft-sender"
-import { botErrorMessage } from "../bot-error-message"
 import { botWorkClient } from "../bot-work-client"
 import { getQueuedBotWorkCreationInput } from "../queued-message-content"
 
@@ -175,22 +174,14 @@ async function skillFixture(target: NonNullable<QueuedMessage["botSkillTarget"]>
     await release.pending
     return { work: destination, task: { workId: destination.id, origin: { kind: "user", explicitSkill: skill } } }
   })
-  const send = vi.fn<BotClient["send"]>(async input => {
+  const send = vi.fn(async (input: SendBotMessageInput) => {
     await release.pending
-    return {
-      ...input, id: "skill-task", threadId: destination.threadId, state: "queued", error: null,
-      createdAt: 1, updatedAt: 1, origin: { kind: "user", explicitSkill: input.explicitSkill }
-    }
+    return { ...input, threadId: destination.threadId, origin: { kind: "user", explicitSkill: input.explicitSkill } }
   })
-  const client = {
-    hostId: "local", works: { create, get: async () => destination }, send,
-    requestReceipts: vi.fn<BotClient["requestReceipts"]>()
-  }
-  const setError = vi.fn(), setSendingRevision = vi.fn()
-  const sender = new BotDraftSender(client, destination.botId, queue, setError, setSendingRevision)
   const dispatchSkill = handler("BotConversation.tsx", "BotConversation", "dispatchSkill", {
     useCallback: (fn: unknown) => fn, mounted: { current: true }, bot: { id: destination.botId, threadId: "main" },
-    client, queue, sender, setSendingRevision, setError, botErrorMessage, validateSkill: async () => true,
+    client: { works: { create, get: async () => destination }, send }, queue, sender: { sending: new Set() },
+    setSendingRevision: vi.fn(), setError: vi.fn(), validateSkill: async () => true,
     BotDraftSender, botWorkClient, getQueuedBotWorkCreationInput, captureWorkNavigation, onOpenWork
   })
   const sending = dispatchSkill(draft)

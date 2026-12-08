@@ -133,10 +133,6 @@ export class DesignUrlImportService {
     }
   ) {}
 
-  hasActiveOperations(): boolean {
-    return this.jobs.size > 0 || this.pending.size > 0
-  }
-
   cancel(owner: number, requestId: string): boolean {
     const job = this.jobs.get(requestId)
     if (!job) {

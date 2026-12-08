@@ -42,7 +42,6 @@ interface BrowserScriptRecordingResultDialogProps {
   isTestPlaybackRunning: boolean
   onTestPlayback: () => void
   onConfirmSave: () => void
-  onDiscard: () => void
 }
 
 function describeScriptRecordedAction(action: BrowserRecordedAction): string {
@@ -191,8 +190,7 @@ export function BrowserScriptRecordingResultDialog({
   hasUnnamedVariableActions,
   isTestPlaybackRunning,
   onTestPlayback,
-  onConfirmSave,
-  onDiscard
+  onConfirmSave
 }: BrowserScriptRecordingResultDialogProps): React.JSX.Element {
   const actionCount = scriptRecording.actions.length
   const scriptReady = draftScript.trim().length > 0
@@ -406,17 +404,6 @@ export function BrowserScriptRecordingResultDialog({
                   </div>
                 </div>
 
-                {scriptRecording.hasUnsavedResult ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={isSaveSubmitting}
-                    onClick={onDiscard}
-                  >
-                    放弃草稿
-                  </Button>
-                ) : null}
                 {showExistingLibraryUpdateControls ? (
                   <div className="flex flex-1 items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 p-3 xl:max-w-[540px]">
                     <div className="min-w-0">

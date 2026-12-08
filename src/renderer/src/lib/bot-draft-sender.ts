@@ -7,7 +7,7 @@ import {
 } from "../../../shared/bots/contracts"
 import type { QueuedMessage } from "../types"
 import type { ThreadActions } from "./thread-context"
-import { getQueuedBotMessageInput, getQueuedModelContent, localBotStoragePatch } from "./queued-message-content"
+import { getQueuedBotMessageInput, getQueuedModelContent } from "./queued-message-content"
 import { canonicalBotMessageInput } from "../../../shared/bots/message-mentions"
 import { botErrorMessage } from "./bot-error-message"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
@@ -106,7 +106,7 @@ export class BotDraftSender {
   private failedDraftId: string | undefined
   constructor(
     private readonly client: Pick<BotClient, "send" | "requestReceipts"> &
-      Partial<Pick<BotClient, "hostId" | "messageReply" | "cancelQueuedImageInput">>,
+      Partial<Pick<BotClient, "messageReply" | "cancelQueuedImageInput">>,
     private readonly botId: string,
     private readonly queue: Queue,
     private readonly report: (message: string | null) => void,
@@ -118,23 +118,6 @@ export class BotDraftSender {
 
   stopPreparing(): void {
     this.dispatchEpoch++
-  }
-
-  prepareUnsentDraft(draft: QueuedMessage): QueuedMessage {
-    if (this.queue.getQueuedMessage(draft.id) !== draft)
-      throw new Error("这条草稿已变化，请重新核对。")
-    // The Host may have accepted the original payload even when its ACK was lost.
-    if (draft.handoffRequestedAt || draft.botHandoffTarget) return draft
-    const patch = localBotStoragePatch(draft, this.client.hostId)
-    if (!patch) return draft
-    let error: string | null = "迁盘后的草稿未能保存。"
-    this.queue.updateQueuedMessage(draft.id, patch, (cause) => {
-      error = cause
-    })
-    if (error) throw new Error(error)
-    const updated = this.queue.getQueuedMessage(draft.id)
-    if (!updated) throw new Error("这条草稿已移除。")
-    return updated
   }
 
   private clearSettledError(): void {
@@ -287,7 +270,7 @@ export class BotDraftSender {
 
   /** The composer used to store its selection only in this separate field. */
   async restoreLegacySkill(expected: QueuedMessage): Promise<QueuedMessage | undefined> {
-    let draft = this.queue.getQueuedMessage(expected.id)
+    const draft = this.queue.getQueuedMessage(expected.id)
     if (draft !== expected || this.sending.has(expected.id)) return
     if (hasOrdinaryImageDelivery(draft)) {
       this.reportDraftError(draft, ordinaryImageDraftError)
@@ -298,7 +281,6 @@ export class BotDraftSender {
     this.changed()
     try {
       this.assertTarget(draft)
-      draft = this.prepareUnsentDraft(draft)
       // A previous send hashed the original marker-bearing payload. Settle it
       // before changing the wire representation, keeping the original queue ID.
       if (!await this.canRetry(draft) || epoch !== this.dispatchEpoch ||
@@ -306,9 +288,6 @@ export class BotDraftSender {
       const selection = parseSkillUseBlock(draft.skillBlock ?? "")
       if (!selection || selection.rest.trim())
         throw new Error("原技能选择无法核对，草稿已保留。请重新选择技能。")
-      if ((draft.handoffRequestedAt || draft.botHandoffTarget) &&
-          localBotStoragePatch(draft, this.client.hostId)?.skillBlock)
-        throw new Error("原技能草稿曾交接到迁盘前的位置，请核对原任务后重新选择技能。")
       let persistenceError: string | null = "未能保存原技能选择。"
       this.queue.updateQueuedMessage(draft.id, {
         botExplicitSkill: { name: selection.skillName, path: selection.skillPath }
@@ -327,9 +306,8 @@ export class BotDraftSender {
     quoteClient: Partial<Pick<BotClient, "messageReply">> = this.client
   ): Promise<void> {
     if (this.sending.has(expected.id) || this.withdrawing.has(expected.id)) return
-    const current = this.queue.getQueuedMessage(expected.id)
-    if (!current || current.updated_at.getTime() !== expected.updated_at.getTime()) return
-    let draft = current
+    const draft = this.queue.getQueuedMessage(expected.id)
+    if (!draft || draft.updated_at.getTime() !== expected.updated_at.getTime()) return
     this.sending.add(draft.id)
     const epoch = this.dispatchEpoch
     this.changed()
@@ -337,7 +315,6 @@ export class BotDraftSender {
     this.report(null)
     try {
       this.assertTarget(draft)
-      draft = this.prepareUnsentDraft(draft)
       const { message, mentions, inputFileIds, explicitSkill } = getQueuedBotMessageInput(draft)
       const skillWork = explicitSkill && draft.botSkillTarget?.kind === "work" ? draft.botSkillTarget : undefined
       if (skillWork && skillWork.workId !== this.target?.workId)

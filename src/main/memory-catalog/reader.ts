@@ -9,8 +9,7 @@ import {
   type Dirent
 } from "node:fs"
 import { basename, isAbsolute, join, relative, resolve } from "node:path"
-import type { DatabaseSync } from "node:sqlite"
-import { openSqliteFile } from "../db/sqlite-file"
+import { DatabaseSync } from "node:sqlite"
 import { parseFrontmatter, type MemoryType } from "../memory/manifest"
 import type {
   MemoryCatalogFile,
@@ -431,7 +430,7 @@ function readRecallMap(
   checkCancelled(context)
   let database: DatabaseSync | null = null
   try {
-    database = openSqliteFile(indexPath, { readOnly: true, timeout: 100 })
+    database = new DatabaseSync(indexPath, { readOnly: true, timeout: 100 })
     const rows = database
       .prepare(
         `SELECT path, SUM(COALESCE(recall_count, 0)) AS total

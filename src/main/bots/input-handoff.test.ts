@@ -13,8 +13,7 @@ import { buildAttachmentMessageParts } from "../../shared/attachment-message-par
 import { createBotWorkTools } from "./work-tools"
 import { createBotBrowserTools, createBotDeliveryTools } from "./tools"
 import { deleteProjectThreadDataDirectory, getProjectThreadDataDirectory } from "../agent/context-history-path"
-import * as routes from "../thread-storage/routes"
-import { botSnapshotSourceRoot, createBotInputHistoryResolver, workAttachmentStorage, workInputPinStorage } from "./attachment-storage"
+import { createBotInputHistoryResolver, workAttachmentStorage, workInputPinStorage } from "./attachment-storage"
 import { parseBotFileDelivery } from "../../shared/bots/file-delivery"
 import { captureBotWorkDeletionTarget, removeBotWork } from "./work-deletion"
 import { captureThreadIncarnation } from "../services/thread-incarnation"
@@ -89,40 +88,6 @@ async function fixture(
   }
   return { root, project, db, store, bot, host, pick, finishes }
 }
-
-it("writes new task documents to the selected library and reads only an issued snapshot layout", async () => {
-  const f = await fixture()
-  const primary = await realpath(f.root)
-  const library = join(primary, "separate-library")
-  vi.stubEnv("CMB_COWORK_AGENT_HOME", primary)
-  await mkdir(library)
-  const work = {
-    id: "test-documents", botId: f.bot.id, audienceKey: "desktop", threadId: "bot-work-test-documents",
-    workspace: { kind: "directory", path: f.project }
-  } as BotWorkItem
-  const reserve = vi.spyOn(routes, "reserveNewThreadStorage").mockReturnValue(library)
-  const route = vi.spyOn(routes, "threadStorageRoot").mockReturnValue(library)
-  const online = vi.spyOn(routes, "threadStorageRoots").mockReturnValue([primary, library])
-  try {
-    const pins = workInputPinStorage(work)
-    const attachmentRoot = join(dirname(pins), "thread-" + "f".repeat(64))
-    await mkdir(attachmentRoot)
-    const original = join(f.project, "report.txt")
-    await writeFile(original, "delivered bytes")
-    const receipt = await snapshotBotDeliveryFile(attachmentRoot, original, new AbortController().signal, f.project)
-    const file = { attachmentRoot, attachmentPath: receipt.attachmentPath }
-    expect(botSnapshotSourceRoot(file)).toBe(attachmentRoot)
-    expect(await readFile(receipt.attachmentPath, "utf8")).toBe("delivered bytes")
-    await expect(stat(join(primary, "projects"))).rejects.toMatchObject({ code: "ENOENT" })
-    expect(() => botSnapshotSourceRoot({ ...file, attachmentPath: original })).toThrow()
-    online.mockReturnValue([primary])
-    expect(() => botSnapshotSourceRoot(file)).toThrow()
-  } finally {
-    reserve.mockRestore()
-    route.mockRestore()
-    online.mockRestore()
-  }
-})
 
 it("hands only hook-approved picker files to both new and continued slash-skill work", async () => {
   const f = await fixture()
@@ -758,8 +723,8 @@ it.each([false, true])("retains exact bytes through multi-hop cleanup without cr
   const [retained] = f.host.inputFilesForTask(sent.id)
   expect(retained.id).not.toBe(f.picker.botInputId)
   expect(retained.file.filePath).toContain(workInputPinStorage(target.work))
-  expect(retained.attachment?.content).toContain(JSON.stringify(retained.file.filePath))
-  expect(retained.attachment?.content).not.toContain(JSON.stringify(f.snapshot.attachmentPath))
+  expect(retained.attachment?.content).toContain(retained.file.filePath)
+  expect(retained.attachment?.content).not.toContain(f.snapshot.attachmentPath)
   const before = await stat(retained.file.filePath)
   expect(before.ino).not.toBe((await stat(f.snapshot.attachmentPath)).ino)
   const again = (await submit("other-repeat", target.work.id, "different-operation")).receipt

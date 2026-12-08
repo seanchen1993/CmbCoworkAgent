@@ -623,27 +623,7 @@ async function invokeProjectAgent<T>(
   }
 }
 
-// Storage authority changes only across a full desktop relaunch.
-let currentManagedMoves: import("../shared/managed-storage-path").ManagedStorageMove[] | undefined
 const api = {
-  storageManagement: {
-    threadLibraries: () => ipcRenderer.invoke("storage:threadLibraries"),
-    registerLibrary: () => ipcRenderer.invoke("storage:registerLibrary"),
-    defaultLibrary: (root: string) => ipcRenderer.invoke("storage:defaultLibrary", root),
-    listThreadStorage: () => ipcRenderer.invoke("storage:listThreadStorage"),
-    moveThreads: (ids: string[], target: string) => ipcRenderer.invoke("storage:moveThreads", ids, target),
-    keepThreadCopies: (id: string) => ipcRenderer.invoke("storage:keepThreadCopies", id),
-    cleanThreadReceipt: (id: string) => ipcRenderer.invoke("storage:cleanThreadReceipt", id),
-    managedMoves: () => currentManagedMoves ??= ipcRenderer.sendSync("storage:managedMoves"),
-    state: () => ipcRenderer.invoke("storage:state"),
-    scan: () => ipcRenderer.invoke("storage:scan"),
-    cancelScan: () => ipcRenderer.invoke("storage:cancelScan"),
-    previewCleanup: () => ipcRenderer.invoke("storage:previewCleanup"),
-    clean: (token: string) => ipcRenderer.invoke("storage:clean", token),
-    move: () => ipcRenderer.invoke("storage:move"),
-    cancelMove: () => ipcRenderer.invoke("storage:cancelMove"),
-    release: (id: string) => ipcRenderer.invoke("storage:release", id)
-  } satisfies import("../shared/storage-settings").StorageSettingsApi,
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>
@@ -4918,7 +4898,6 @@ const api = {
     }
   },
   design: {
-    getPreferredWorkspace: (): Promise<string | null> => ipcRenderer.invoke("design:preferred-workspace"),
     importTemplate: ((source, designSystemKey) =>
       ipcRenderer.invoke(
         "design:import-template",

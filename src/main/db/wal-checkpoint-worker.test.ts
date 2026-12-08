@@ -1,9 +1,8 @@
-import { build } from "esbuild"
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs"
+import { transformSync } from "esbuild"
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { expect, it } from "vitest"
 
@@ -19,14 +18,11 @@ it("checkpoints committed WAL pages from a real worker while the owner connectio
     const insert = database.prepare("INSERT INTO messages VALUES (?, ?)")
     for (let id = 0; id < 1000; id++) insert.run(id, "x".repeat(2048))
     database.exec("DELETE FROM messages WHERE id = 0; COMMIT")
-    const bundle = await build({
-      entryPoints: [fileURLToPath(new URL("./wal-checkpoint-worker.ts", import.meta.url))],
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      write: false
-    })
-    const worker = new Worker(bundle.outputFiles[0].text, { eval: true, workerData: databasePath })
+    const code = transformSync(
+      readFileSync(new URL("./wal-checkpoint-worker.ts", import.meta.url), "utf8"),
+      { loader: "ts", format: "cjs" }
+    ).code
+    const worker = new Worker(code, { eval: true, workerData: databasePath })
     try {
       await new Promise<void>((resolve, reject) => {
         worker.once("error", reject)

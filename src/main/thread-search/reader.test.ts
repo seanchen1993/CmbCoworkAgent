@@ -1,20 +1,18 @@
 import { ThreadSearchSession } from "./session"
 import { DatabaseSync } from "node:sqlite"
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { once } from "node:events"
 import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { build } from "esbuild"
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { iterateChatSearchLocations, projectChatSearchPlan } from "../../shared/chat-search-index"
 import { matchesOrdinaryThreadScope } from "../../shared/thread-search-scope"
 import { createThreadSearchMessagePlan } from "../../shared/thread-search-projection"
 import { THREAD_SEARCH_GOAL_EVENT_SQL } from "./goal-event"
 import * as threadDb from "../db"
-import { registerFirstStorageRoot } from "../storage-management/location"
-import { closeThreadStorageRegistry, registerThreadLibrary, setThreadStorageRoutes } from "../thread-storage/routes"
 import { sqliteRecoveryFamilyKey } from "../db/sqlite-recovery-family"
 import { threadIncarnationKey } from "../../shared/thread-incarnation"
 import { REMOTE_INBOX_WORKSPACE_NAME } from "../../shared/remote-inbox-workspace"
@@ -207,33 +205,10 @@ describe("isolated thread search read path", () => {
     expect(reader.checkpointOverlapChanged("restored")).toBe(true)
   })
 
-  it.each(process.platform === "win32" ? ["primary", "assigned"] : ["primary"])(
-    "rechecks the %s library's checkpoint WAL between Worker pages", async (library) => {
-    const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), "cmb-search-wal-audit-")))
-    onTestFinished(() => {
-      if (library === "assigned") {
-        closeThreadStorageRegistry()
-        vi.unstubAllEnvs()
-      }
-      rmSync(fixture, { recursive: true, force: true })
-    })
-    const directory = join(fixture, "main")
-    mkdirSync(directory)
-    const databasePath = join(directory, "cmbcoworkagent.sqlite")
-    let root = directory
-    if (library === "assigned") {
-      vi.stubEnv("LOCALAPPDATA", join(fixture, "control"))
-      vi.stubEnv("CMB_COWORK_AGENT_HOME", "")
-      vi.stubEnv("CMB_STORAGE_RECOVERY_SESSION", "")
-      registerFirstStorageRoot(directory)
-      const parent = join(fixture, "libraries")
-      mkdirSync(parent)
-      root = await registerThreadLibrary(directory, parent)
-      setThreadStorageRoutes(directory, ["record"], root)
-    }
-    const checkpointDirectory = join(root, "threads")
-    mkdirSync(checkpointDirectory)
-    const checkpointPath = join(checkpointDirectory, "record.sqlite")
+  it("rechecks a newly written checkpoint WAL between Worker pages", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "cmb-search-wal-audit-"))
+    const databasePath = join(directory, "messages.db")
+    const checkpointPath = join(directory, "record.sqlite")
     const workerPath = join(directory, "search.cjs")
     const durable = new DatabaseSync(databasePath)
     const checkpoint = new DatabaseSync(checkpointPath)
@@ -259,7 +234,7 @@ describe("isolated thread search read path", () => {
         platform: "node",
         format: "cjs"
       })
-      worker = new Worker(workerPath, { workerData: { databasePath } })
+      worker = new Worker(workerPath, { workerData: { databasePath, checkpointDirectory: directory } })
       const backfill: SearchBackfillCandidate[] = []
       const failed = once(worker, "error").then(([error]) => { throw error })
       const request = async (command: SearchCommand) => {
@@ -381,33 +356,11 @@ describe("isolated thread search read path", () => {
         completeness: "partial", reasons: ["legacy-unverified"], pendingThreads: 0, failedThreads: 0
       } })
       expect(backfill).toHaveLength(3)
-      if (library === "assigned") {
-        // Keep durable local history searchable while the other conversation's disk is gone.
-        durable.exec("INSERT INTO threads(thread_id, title, created_at, updated_at) VALUES ('local', 'checkpoint-only', 1, 2)")
-        durable.exec("UPDATE threads SET updated_at = 10 WHERE thread_id = 'record'")
-        const scanId = "earlier-library-changed"
-        let mixed = await request({ type: "start", id: scanId, request: { query: "published", limit: 1 },
-          cancellation: new SharedArrayBuffer(4) })
-        while ("nextCursor" in mixed && mixed.nextCursor && !mixed.results.length) {
-          mixed = await request({ type: "continue", id: scanId, cursor: mixed.nextCursor })
-        }
-        expect(mixed).toMatchObject({ results: [{ threadId: "record" }], scanStatus: "running" })
-        writeFileSync(join(checkpointDirectory, "new-other.sqlite"), "")
-        while ("nextCursor" in mixed && mixed.nextCursor) {
-          mixed = await request({ type: "continue", id: scanId, cursor: mixed.nextCursor })
-        }
-        expect(mixed).toMatchObject({ coverage: { reasons: expect.arrayContaining(["changed-during-search"]) } })
-        renameSync(root, root + "-disconnected")
-        const offline = await scan("volume-offline")
-        expect(offline).toMatchObject({ coverage: { failedThreads: 1, reasons: ["unavailable-source"] } })
-        renameSync(root + "-disconnected", root)
-        const restored = await scan("volume-restored")
-        expect(restored).toMatchObject({ coverage: { failedThreads: 0, reasons: ["legacy-unverified"] } })
-      }
     } finally {
       await worker?.terminate()
       if (!checkpointClosed) checkpoint.close()
       durable.close()
+      rmSync(directory, { recursive: true, force: true })
     }
   }, 30_000)
 

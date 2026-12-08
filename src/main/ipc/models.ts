@@ -7736,7 +7736,6 @@ export function registerModelHandlers(
     const openworkDir = getOpenworkDir()
     const fixedRoots = [
       path.join(app.getPath("userData"), ".cmb-design"),
-      path.join(openworkDir, "design-workspace", ".cmb-design"),
       path.join(openworkDir, "design-template-packages"),
       path.join(openworkDir, "design-system-library"),
       path.join(openworkDir, "design-market-local"),

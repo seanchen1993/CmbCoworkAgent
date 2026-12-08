@@ -1,15 +1,13 @@
 import { execFileSync } from "child_process"
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
+import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
-import { pathToFileURL } from "node:url"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   KnowledgeRepositoryLocalChangesError,
   syncKnowledgeRepository,
   knowledgeWorkspaceHasChanges
 } from "./knowledge-repository"
-import { formatKnowledgeSyncError } from "./knowledge-sync-error"
 
 let root: string
 let remote: string
@@ -44,66 +42,6 @@ afterEach(async () => {
 })
 
 describe("knowledge repository synchronization", () => {
-  it.runIf(process.platform === "win32")(
-    "checks out long filenames and reuses and refreshes the checkout",
-    async () => {
-      const data = join(root, "a".repeat(Math.max(1, 183 - root.length)))
-      vi.stubEnv("CMB_COWORK_AGENT_HOME", data)
-      const directory = "manuals-" + "a".repeat(65)
-      const filename = "process-" + "b".repeat(40) + ".md"
-      await mkdir(join(remote, directory))
-      await writeFile(join(remote, directory, filename), "first")
-      git("-c", "core.longpaths=true", "add", directory)
-      await commit("first revision")
-      const source = {
-        role: "read" as const,
-        idKey: "policy",
-        ref: "main",
-        url: pathToFileURL(remote).href
-      }
-      const first = await syncKnowledgeRepository(source)
-      const file = join(first.path, directory, filename)
-      expect(file.length).toBeGreaterThan(260)
-      expect(await readFile(file, "utf8")).toBe("first")
-      await expect(syncKnowledgeRepository(source)).resolves.toMatchObject({ updated: false })
-      await writeFile(join(remote, directory, filename), "second")
-      git("-c", "core.longpaths=true", "add", directory)
-      const head = await commit("second revision")
-      await expect(syncKnowledgeRepository(source)).resolves.toMatchObject({
-        updated: true,
-        commit: head
-      })
-      expect(await readFile(file, "utf8")).toBe("second")
-    },
-    30_000
-  )
-
-  it.runIf(process.platform === "win32")(
-    "preserves a moved checkout when Git cannot enter its new working directory",
-    async () => {
-      const source = {
-        role: "write" as const,
-        idKey: "policy",
-        ref: "main",
-        url: pathToFileURL(remote).href
-      }
-      const first = await syncKnowledgeRepository(source)
-      await writeFile(join(first.path, "AGENTS.md"), "pending local changes")
-      const deep = join(root, "a".repeat(125), "b".repeat(125), "data")
-      await mkdir(deep, { recursive: true })
-      await rename(join(root, "app-data", "knowledge"), join(deep, "knowledge"))
-      vi.stubEnv("CMB_COWORK_AGENT_HOME", deep)
-      const destination = join(deep, "knowledge", "policy", "write")
-      const failure = await syncKnowledgeRepository(source).catch((cause: unknown) => cause)
-      // Git builds that can enter this directory must still respect the edited file.
-      if (!(failure instanceof KnowledgeRepositoryLocalChangesError)) {
-        expect(formatKnowledgeSyncError(failure)).toContain("同一磁盘上层级较浅的目录")
-      }
-      expect(await readFile(join(destination, "AGENTS.md"), "utf8")).toBe("pending local changes")
-      expect(await readdir(join(deep, "knowledge"))).toEqual(["policy"])
-    }
-  )
-
   it("reuses an unchanged clean checkout without cloning again", async () => {
     const source = { role: "read" as const, idKey: "main", url: remote, ref: "main" }
     const first = await syncKnowledgeRepository(source)

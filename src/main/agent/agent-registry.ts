@@ -27,7 +27,7 @@ import {
   opendir,
   realpath as realpathAsync
 } from "fs/promises"
-import { getHistoricallyHomeStore } from "../storage-management/historical-stores"
+import { homedir } from "os"
 import { basename, dirname, extname, isAbsolute, join } from "path"
 import { parseYamlFrontmatter } from "../utils/skill-identifiers"
 import type { ExpertAgentAccess } from "../../shared/expert-agent-types"
@@ -898,7 +898,7 @@ export function loadAgentProfiles(
   } else {
     for (const p of BUILT_IN_AGENT_PROFILES) put(p)
     for (const p of loadEnabledLibraryProfiles()) put(p)
-    for (const p of loadUserAgents(getHistoricallyHomeStore("agents"))) put(p)
+    for (const p of loadUserAgents(join(homedir(), ".cmbcoworkagent", "agents"))) put(p)
     if (workspacePath) {
       for (const p of loadUserAgents(join(workspacePath, ".cmbcoworkagent", "agents"))) put(p)
     }
@@ -952,7 +952,7 @@ export async function loadAgentProfilesAsync(
   } else {
     for (const profile of BUILT_IN_AGENT_PROFILES) put(profile)
     for (const profile of loadEnabledLibraryProfiles()) put(profile)
-    for (const profile of await loadUserAgentsAsync(getHistoricallyHomeStore("agents"))) {
+    for (const profile of await loadUserAgentsAsync(join(homedir(), ".cmbcoworkagent", "agents"))) {
       put(profile)
     }
     if (workspacePath) {

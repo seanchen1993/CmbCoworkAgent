@@ -1,23 +1,19 @@
 import { createPackage } from "@electron/asar"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
+import { mkdtempSync, writeFileSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
 const require = createRequire(import.meta.url)
-const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cmb-thread-search-probe-")))
-const dataset = join(root, "main")
+const root = mkdtempSync(join(tmpdir(), "cmb-thread-search-probe-"))
 const bundle = join(root, "bundle")
 const archive = join(root, "probe.asar")
 const env = {
   ...process.env,
   CMB_THREAD_SEARCH_PROBE_BUNDLE: bundle,
-  CMB_THREAD_SEARCH_PROBE_DB: join(dataset, "fixture.db"),
-  LOCALAPPDATA: join(root, "control"),
-  CMB_STORAGE_RECOVERY_SESSION: "",
-  CMB_COWORK_AGENT_HOME: ""
+  CMB_THREAD_SEARCH_PROBE_DB: join(root, "fixture.db")
 }
 
 function run(command, args, processEnv) {
@@ -27,7 +23,6 @@ function run(command, args, processEnv) {
 }
 
 try {
-  mkdirSync(dataset)
   const cli = join(
     dirname(require.resolve("electron-vite/package.json")),
     "bin",

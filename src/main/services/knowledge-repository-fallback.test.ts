@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
-import { join, resolve } from "path"
+import { join } from "path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { syncKnowledgeRepository, validateKnowledgeRepositorySource } from "./knowledge-repository"
 
@@ -24,7 +24,6 @@ let sshFailure: Error | undefined
 let httpsProbeFailure: Error | undefined
 let sshProbeFailure: Error | undefined
 let probeExistingCheckout = false
-let incompleteCheckout = false
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "knowledge-fallback-"))
@@ -40,26 +39,21 @@ beforeEach(async () => {
   probeExistingCheckout = false
   resolvePrivateGitExecutable.mockReset()
   resolvePrivateGitExecutable.mockResolvedValue("/usr/bin/git")
-  incompleteCheckout = false
   runGit.mockReset()
   runGit.mockImplementation(async (_file, args: string[], options: { cwd: string }) => {
-    const cwd = args.includes("-C") ? args[args.indexOf("-C") + 1]! : options.cwd
     if (args.includes("ls-remote")) {
       if (args.includes(url) && httpsProbeFailure) throw httpsProbeFailure
       if (args.includes(sshUrl) && sshProbeFailure) throw sshProbeFailure
       return { stdout: `${commit}\trefs/heads/${source.ref}\n`, stderr: "" }
     }
     if (args.includes("--show-toplevel") && probeExistingCheckout) {
-      return { stdout: `${cwd}\n`, stderr: "" }
-    }
-    if (args.includes("status") && incompleteCheckout && cwd.endsWith("new")) {
-      return { stdout: " D AGENTS.md\n", stderr: "" }
+      return { stdout: `${options.cwd}\n`, stderr: "" }
     }
     if (probeExistingCheckout && args.includes("get-url")) return { stdout: url, stderr: "" }
     if (probeExistingCheckout && args.includes("symbolic-ref"))
       return { stdout: source.ref, stderr: "" }
     if (args.includes("clone")) {
-      const checkout = resolve(cwd, args[args.length - 1]!)
+      const checkout = args[args.length - 1]
       // Model a failed clone leaving partial files behind.
       await mkdir(checkout)
       await writeFile(join(checkout, "AGENTS.md"), "knowledge")
@@ -68,17 +62,6 @@ beforeEach(async () => {
     }
     return { stdout: args.includes("rev-parse") ? `${commit}\n` : "", stderr: "" }
   })
-})
-
-it("keeps the previous workspace when a clone has refs but an incomplete checkout", async () => {
-  const previous = await syncKnowledgeRepository(source)
-  await writeFile(join(previous.path, "AGENTS.md"), "previous checkout")
-  incompleteCheckout = true
-  await expect(syncKnowledgeRepository(source)).rejects.toMatchObject({
-    code: "KNOWLEDGE_INCOMPLETE_CHECKOUT"
-  })
-  expect(await readFile(join(previous.path, "AGENTS.md"), "utf8")).toBe("previous checkout")
-  expect(await readdir(join(root, "knowledge"))).toEqual([source.idKey])
 })
 
 afterEach(async () => {

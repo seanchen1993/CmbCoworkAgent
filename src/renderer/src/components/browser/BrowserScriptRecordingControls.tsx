@@ -94,6 +94,7 @@ export function BrowserScriptRecordingControls({
   const showCustomizeView = useAppStore((state) => state.showCustomizeView)
   const [scriptRecording, setScriptRecording] =
     useState<BrowserRecordingSession>(EMPTY_SCRIPT_RECORDING)
+  const [hasPendingUnsaved, setHasPendingUnsaved] = useState(false)
   const [draftScript, setDraftScript] = useState("")
   const [isDraftScriptDirty, setIsDraftScriptDirty] = useState(false)
   const [isRecordingEdited, setIsRecordingEdited] = useState(false)
@@ -186,7 +187,6 @@ export function BrowserScriptRecordingControls({
       setScriptRecording((current) =>
         current.id === nextSession.id &&
         current.status === nextSession.status &&
-        current.hasUnsavedResult === nextSession.hasUnsavedResult &&
         current.script === nextSession.script &&
         current.actions.length === nextSession.actions.length
           ? current
@@ -352,6 +352,7 @@ export function BrowserScriptRecordingControls({
       })
       setScriptRecording(nextSession)
       setIsRecordingEdited(false)
+      setHasPendingUnsaved(false)
     } catch (error) {
       console.error(
         `[BrowserScriptRecordingControls] Failed to start script recording: ${formatError(error)}`
@@ -402,6 +403,7 @@ export function BrowserScriptRecordingControls({
         deviceViewport: getDeviceViewport?.()
       })
       setScriptRecording(nextSession)
+      setHasPendingUnsaved(true)
       setRecordingDialogOpen(true)
     } catch (error) {
       console.error(
@@ -553,7 +555,6 @@ export function BrowserScriptRecordingControls({
       if (currentRecordingLibraryTarget) {
         const hasVariables = extractScriptRecordingVariables(draftScript).length > 0
         await window.api.browser.updateScriptLibraryEntry({
-          recordingSessionId: scriptRecording.id,
           fileName: currentRecordingLibraryTarget.fileName,
           script: draftScript,
           isEdited: isRecordingEdited || hasVariables
@@ -573,7 +574,6 @@ export function BrowserScriptRecordingControls({
       } else {
         const hasVariables = extractScriptRecordingVariables(draftScript).length > 0
         const savedEntry = await window.api.browser.saveScriptLibraryEntry({
-          recordingSessionId: scriptRecording.id,
           displayName,
           isEdited: isRecordingEdited || hasVariables,
           recordingSource: "script",
@@ -598,7 +598,7 @@ export function BrowserScriptRecordingControls({
         setScriptLibraryInitialFileName(savedEntry.fileName)
         toast.success("已保存为可复用操作")
       }
-      await refreshScriptRecording()
+      setHasPendingUnsaved(false)
       setRecordingDialogOpen(false)
       resetSaveForm()
       if (!currentRecordingLibraryTarget) {
@@ -624,8 +624,6 @@ export function BrowserScriptRecordingControls({
     loadScriptLibraryEntries,
     resetSaveForm,
     saveDisplayName,
-    refreshScriptRecording,
-    scriptRecording.id,
     threadId,
     workspacePath
   ])
@@ -948,6 +946,7 @@ export function BrowserScriptRecordingControls({
         })
         setScriptRecording(nextSession)
         setIsRecordingEdited(false)
+        setHasPendingUnsaved(false)
         setScriptLibraryOpen(false)
         setRecordingDialogOpen(false)
       } catch (error) {
@@ -1104,7 +1103,7 @@ export function BrowserScriptRecordingControls({
             browserCreated={browserCreated}
             scriptRecording={scriptRecording}
             isBusy={isBusy}
-            hasPendingUnsaved={Boolean(scriptRecording.hasUnsavedResult)}
+            hasPendingUnsaved={hasPendingUnsaved}
             onOpenRecordingDialog={openRecordingDialog}
             onOpenScriptLibrary={openScriptLibrary}
             onStartScriptRecording={() => void startScriptRecordingSession()}
@@ -1149,16 +1148,6 @@ export function BrowserScriptRecordingControls({
         isTestPlaybackRunning={isPlaybackBusy}
         onTestPlayback={() => void testCurrentRecordingScript()}
         onConfirmSave={() => void confirmSaveToLibrary()}
-        onDiscard={async () => {
-          if (!scriptRecording.id) return
-          try {
-            setScriptRecording(await window.api.browser.discardScriptRecording(scriptRecording.id))
-            resetSaveForm()
-            setRecordingDialogOpen(false)
-          } catch (error) {
-            toast.error(formatError(error) || "放弃录制草稿失败")
-          }
-        }}
       />
 
       <BrowserRecordingListDialog

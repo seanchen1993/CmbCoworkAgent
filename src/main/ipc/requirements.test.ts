@@ -1177,17 +1177,17 @@ describe("requirement source preview", () => {
     })
 
     const grants = await getDurableRendererFileGrants()
-    expect(grants.files.map((item) => item.path)).toContain(realpathSync.native(pickedHtml))
+    expect(grants.files.map((item) => item.path)).toContain(realpathSync(pickedHtml))
     expect(
       grants.directories.some(
         (item) =>
-          item.path === realpathSync.native(pickedWorkDir) && item.subpath === "requirements"
+          item.path === realpathSync(pickedWorkDir) && item.subpath === "requirements"
       )
     ).toBe(true)
-    expect(grants.files.map((item) => item.path)).not.toContain(realpathSync.native(unpickedSecret))
-    expect(grants.directories.map((item) => item.path)).not.toContain(realpathSync.native(unpickedDir))
+    expect(grants.files.map((item) => item.path)).not.toContain(realpathSync(unpickedSecret))
+    expect(grants.directories.map((item) => item.path)).not.toContain(realpathSync(unpickedDir))
     expect(grants.directories.map((item) => item.path)).not.toContain(
-      realpathSync.native(created.requirement.requirementPath)
+      realpathSync(created.requirement.requirementPath)
     )
 
     // Fresh senderId with no in-memory session grant can still read natively imported HTML.

@@ -95,22 +95,7 @@ export function registerDesignMarketHandlers(deps: {
   onLocalAssetsChanged?: () => void
   transport?: DesignMarketBackendTransport
   getActor?: () => DesignMarketActor | null
-}): () => boolean {
-  let activeDownloads = 0
-  async function download(
-    start: () => Promise<DesignMarketDownloadResult>
-  ): Promise<DesignMarketDownloadResult> {
-    activeDownloads++
-    try {
-      const result = await start()
-      if (result.success) deps.onLocalAssetsChanged?.()
-      return result
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : "下载失败" }
-    } finally {
-      activeDownloads--
-    }
-  }
+}): void {
   const getLocalStore = (): DesignMarketLocalStore =>
     typeof deps.localStore === "function" ? deps.localStore() : deps.localStore
   const transport = deps.transport ?? new DesignMarketplaceTransport(
@@ -430,28 +415,33 @@ export function registerDesignMarketHandlers(deps: {
 
   ipcMain.handle(
     "design-market:download-system",
-    (_event, systemId: string, versionId?: string) =>
-      download(() =>
-        getLocalStore().downloadSystemVersion({
+    async (_event, systemId: string, versionId?: string): Promise<DesignMarketDownloadResult> => {
+      try {
+        const result = await getLocalStore().downloadSystemVersion({
           transport,
           actor: getActor(),
           systemId,
           versionId,
           onProgress: broadcastProgress
         })
-      )
+        if (result.success) deps.onLocalAssetsChanged?.()
+        return result
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : "下载失败" }
+      }
+    }
   )
 
   ipcMain.handle(
     "design-market:download-template",
-    (
+    async (
       _event,
       templateId: string,
       versionId?: string,
       selectedLocalSystemId?: string | null
-    ) =>
-      download(() =>
-        getLocalStore().downloadTemplateVersion({
+    ): Promise<DesignMarketDownloadResult> => {
+      try {
+        const result = await getLocalStore().downloadTemplateVersion({
           transport,
           actor: getActor(),
           templateId,
@@ -459,7 +449,12 @@ export function registerDesignMarketHandlers(deps: {
           selectedLocalSystemId,
           onProgress: broadcastProgress
         })
-      )
+        if (result.success) deps.onLocalAssetsChanged?.()
+        return result
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : "下载失败" }
+      }
+    }
   )
 
   ipcMain.handle("design-market:cancel-download", (_event, downloadKey: string) =>
@@ -543,5 +538,4 @@ export function registerDesignMarketHandlers(deps: {
         return { previewUrl, pages: pkg.pages, entryPath: pkg.entryPath }
       })
   )
-  return () => activeDownloads > 0
 }

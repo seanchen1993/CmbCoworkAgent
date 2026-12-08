@@ -693,7 +693,7 @@ export function HooksPanel(): React.JSX.Element {
         }
         await loadHooks()
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "切换 Hook 状态失败")
+        console.error("[HooksPanel] Failed to toggle hook:", error)
       }
     },
     [bumpPluginVersion, loadHooks]

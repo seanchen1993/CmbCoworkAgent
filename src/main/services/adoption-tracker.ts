@@ -41,7 +41,7 @@ import {
   resolve as resolvePath,
   sep
 } from "path"
-import { randomUUID } from "crypto"
+import { createHash, randomUUID } from "crypto"
 import { execFile } from "child_process"
 import { promisify } from "util"
 import { gzipSync, gunzipSync } from "zlib"
@@ -86,7 +86,6 @@ import {
   type OwnershipLine
 } from "./adoption-line-transfer"
 import { AdoptionWorktrees } from "./adoption-worktree"
-import { adoptionRootKey as rootKey, commitJobKey } from "./adoption-path-identity"
 import { getGitRootForPath } from "./git-repository-discovery"
 import {
   loadHarnessDeployUnitSnapshot,
@@ -2594,6 +2593,8 @@ interface WorktreeLayout {
   linked: boolean
 }
 const layouts = new Map<string, WorktreeLayout>()
+const rootKey = (p: string) =>
+  process.platform === "win32" ? resolvePath(p).toLowerCase() : resolvePath(p)
 
 async function readLayout(cwd: string, originalRoot?: string): Promise<string> {
   // The fallback may be a bare common directory with no --show-toplevel.
@@ -2614,6 +2615,12 @@ async function readLayout(cwd: string, originalRoot?: string): Promise<string> {
     layouts.set(key, { common, linked: !!originalRoot || rootKey(gitDir) !== common })
   } else if (root) layouts.delete(rootKey(root))
   return root
+}
+
+function commitJobKey(root: string, sha: string): string {
+  return createHash("sha256")
+    .update(`${resolvePath(root).replace(/\\/g, "/")}\0${sha.toLowerCase()}`)
+    .digest("hex")
 }
 
 export function wasEmptyTransferProbe(root: string, sha: string): boolean {

@@ -1107,7 +1107,6 @@ interface DashboardPluginAggregate {
 }
 
 interface CustomAPI {
-  storageManagement: import("../shared/storage-settings").StorageSettingsApi
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>
@@ -2355,7 +2354,6 @@ interface CustomAPI {
     cancelByThread: (threadId: string) => Promise<boolean>
   }
   design: {
-    getPreferredWorkspace: () => Promise<string | null>
     importTemplate: DesignTemplateApi["importTemplate"]
     updateTemplateAssociation: DesignTemplateApi["updateTemplateAssociation"]
     listImportedTemplates: DesignTemplateApi["listImportedTemplates"]

@@ -375,7 +375,7 @@ function getIgnoredEvolutionCandidateIds(): Set<string> {
   }
 }
 
-function readStoredAdoptions(): Map<string, EvolutionAdoptionRecord> {
+function getAdoptedEvolutionCandidates(): Map<string, EvolutionAdoptionRecord> {
   try {
     const parsed = JSON.parse(localStorage.getItem(ADOPTED_EVOLUTION_UPDATES_KEY) || "[]") as unknown
     const records = Array.isArray(parsed) ? parsed.filter(isEvolutionAdoptionRecord) : []
@@ -383,24 +383,6 @@ function readStoredAdoptions(): Map<string, EvolutionAdoptionRecord> {
   } catch {
     return new Map()
   }
-}
-
-function getAdoptedEvolutionCandidates(): Map<string, EvolutionAdoptionRecord> {
-  const records = readStoredAdoptions()
-  if (!records.size || typeof window === "undefined") return records
-  const moves = window.api?.storageManagement?.managedMoves?.()
-  if (!moves?.length) return records
-  for (const [id, record] of records) {
-    if (typeof record.backup_path !== "string" || !/^[^\\/:]+$/.test(record.backup_id) ||
-        /[. ]$/.test(record.backup_id)) continue
-    const suffix = "/skill-backups/cloud-evolution/" + record.backup_id
-    const path = record.backup_path.replace(/\\/g, "/").toLowerCase()
-    const move = moves.find(({ source }) =>
-      (source.replace(/\\/g, "/") + suffix).toLowerCase() === path
-    )
-    if (move) records.set(id, { ...record, backup_path: move.target + suffix.replace(/\//g, "\\") })
-  }
-  return records
 }
 
 function isEvolutionAdoptionRecord(value: unknown): value is EvolutionAdoptionRecord {
@@ -415,13 +397,13 @@ function isEvolutionAdoptionRecord(value: unknown): value is EvolutionAdoptionRe
 }
 
 function setAdoptedEvolutionCandidate(record: EvolutionAdoptionRecord): void {
-  const adopted = readStoredAdoptions()
+  const adopted = getAdoptedEvolutionCandidates()
   adopted.set(record.candidate_id, record)
   localStorage.setItem(ADOPTED_EVOLUTION_UPDATES_KEY, JSON.stringify([...adopted.values()]))
 }
 
 function clearAdoptedEvolutionCandidate(candidateId: string): void {
-  const adopted = readStoredAdoptions()
+  const adopted = getAdoptedEvolutionCandidates()
   adopted.delete(candidateId)
   localStorage.setItem(ADOPTED_EVOLUTION_UPDATES_KEY, JSON.stringify([...adopted.values()]))
 }

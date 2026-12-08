@@ -6,7 +6,6 @@ import { getBtwParentId } from "../../shared/btw-chat"
 import { assertThreadDeletionWorkspace, isThreadDeletionBusy } from "./thread-deletion-busy"
 
 const source = readFileSync(new URL("./threads.ts", import.meta.url), "utf8")
-const deletionCall = /performThreadDeletion\(\s*event,\s*threadId,\s*metadata,\s*options,\s*assertOwnership,/
 
 function compactHistoryHandler(
   read: (path: string, id: string, messagePath: string, owner: string, signal: AbortSignal) => Promise<string[]>,
@@ -115,8 +114,6 @@ function loadThreadDeletionHandler({
   const hasActiveBackgroundTasks = vi.fn(() => backgroundShell)
   const dependencies = {
     getBtwParentId,
-    getCmbCoworkAgentDataRoot: () => "/fixture",
-    threadStorageRoot: (primary: string) => primary,
     normalizeThreadDeleteOptions: (options?: ThreadDeleteOptions) => options,
     requireThreadMutationLease: (threadId: string) => threadId,
     withThreadMutationLeaseLock: (_lease: string, run: (row: { metadata: string }) => unknown) =>
@@ -272,7 +269,9 @@ describe("threads:get hydration contract", () => {
     )
     expect(handler).toContain("if (options?.requireIdle)")
     expect(handler.indexOf("isThreadDeletionBusy(")).toBeLessThan(
-      handler.search(deletionCall)
+      handler.indexOf(
+        "performThreadDeletion(event, threadId, metadata, options, assertOwnership,"
+      )
     )
     expect(handler).toContain("isThreadDeletionBusy(threadId, runtime)")
     expect(source).toContain("isExternallyManagedThreadRunBusy(id, metadata)")
@@ -293,7 +292,9 @@ describe("threads:get hydration contract", () => {
     const handler = deletionHandlerSource()
     const lockIndex = handler.indexOf("withThreadMutationLeaseLock(lease")
     const selectionIndex = handler.indexOf("assertThreadDeletionGroup(threadRow, metadata")
-    const deletionIndex = handler.search(deletionCall)
+    const deletionIndex = handler.indexOf(
+      "performThreadDeletion(event, threadId, metadata, options, assertOwnership,"
+    )
     const groupCheck = source.slice(
       source.indexOf("function assertThreadDeletionGroup("),
       source.indexOf("function threadDeletionRuntime(")

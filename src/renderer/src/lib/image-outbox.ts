@@ -1,7 +1,6 @@
+import type { ThreadState } from "./thread-context"
 import type { QueuedMessage } from "../types"
-import type { ChatImageSubmissionStatus, FileAttachment } from "../../../shared/file-attachment"
-import { relocateManagedStoragePath, type ManagedStorageMove } from "../../../shared/managed-storage-path"
-import { isSameGitWorkspacePath, normalizeWorkspacePathKey } from "../../../shared/workspace-path"
+import type { ChatImageSubmissionStatus } from "../../../shared/file-attachment"
 
 const preparing = new Set<string>()
 
@@ -65,14 +64,8 @@ export async function runFrozenImageOutbox(entry: QueuedMessage, operations: {
   return status
 }
 
-interface ImageComposer {
-  draftInput: string
-  draftAttachments: readonly FileAttachment[]
-  draftMentionedWorkspaceFiles: readonly { workspaceKey: string; workspaceFilePath: string }[]
-  draftSkill?: { path: string } | null
-  draftBuiltinBrowser: boolean
-  draftBotReplyTo?: { id: string } | null
-}
+type ImageComposer = Pick<ThreadState, "draftInput" | "draftAttachments" | "draftMentionedWorkspaceFiles" |
+  "draftSkill" | "draftBuiltinBrowser" | "draftBotReplyTo">
 
 /** Compare the original composer across a restart between parking and clearing it. */
 export function imageComposerSource(draft: ImageComposer): string {
@@ -83,46 +76,10 @@ export function imageComposerSource(draft: ImageComposer): string {
     draft.draftSkill?.path ?? null, draft.draftBuiltinBrowser, draft.draftBotReplyTo?.id ?? null])
 }
 
-/** Remap only the path positions in imageComposerSource. The frozen wire request and
- * message ID are authenticated by the main process and must survive a retry byte for byte. */
-export function relocateQueuedImageDelivery(
-  delivery: NonNullable<QueuedMessage["imageDelivery"]>,
-  moves: readonly ManagedStorageMove[]
-): NonNullable<QueuedMessage["imageDelivery"]> {
-  if (!moves.length) return delivery
-  const relocate = (path: string) => relocateManagedStoragePath(path, moves)
-  const workspacePath = relocate(delivery.workspacePath)
-  let source = delivery.source
-  try {
-    const value = JSON.parse(source)
-    if (
-      Array.isArray(value) &&
-      value.length === 6 &&
-      Array.isArray(value[1]) &&
-      Array.isArray(value[2])
-    ) {
-      // An image has only its opaque ID. A document starts with [filename, filePath, size, content].
-      for (const file of value[1])
-        if (Array.isArray(file) && file.length >= 4 && typeof file[1] === "string")
-          file[1] = relocate(file[1])
-      for (const mention of value[2])
-        if (Array.isArray(mention) && mention.length === 2 && typeof mention[0] === "string")
-          mention[0] = normalizeWorkspacePathKey(relocate(mention[0]))
-      if (typeof value[3] === "string") value[3] = relocate(value[3])
-      source = JSON.stringify(value)
-    }
-  } catch {
-    // Early outbox entries may have no composer identity to reconcile.
-  }
-  return workspacePath === delivery.workspacePath && source === delivery.source
-    ? delivery
-    : { ...delivery, workspacePath, source }
-}
-
 export function ownsParkedImageComposer(draft: ImageComposer, queue: QueuedMessage[],
   workspacePath: string | null, incarnation: string): boolean {
   const source = imageComposerSource(draft)
-  return queue.some(item => item.imageDelivery && isSameGitWorkspacePath(item.imageDelivery.workspacePath, workspacePath) &&
+  return queue.some(item => item.imageDelivery?.workspacePath === workspacePath &&
     item.imageDelivery.incarnation === incarnation && item.imageDelivery.source === source)
 }
 

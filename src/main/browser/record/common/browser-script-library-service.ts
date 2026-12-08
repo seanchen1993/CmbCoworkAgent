@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { getHistoricallyHomeStore } from "../../../storage-management/historical-stores"
+import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import {
   extractScriptRecordingDeviceViewport,
@@ -31,14 +31,9 @@ interface BrowserScriptLibraryManifest {
 
 let browserScriptLibraryRootOverride: string | null = null
 let browserScriptLibraryMutationQueue: Promise<void> = Promise.resolve()
-let pendingLibraryWrites = 0
-
-export function hasPendingBrowserScriptLibraryWrites(): boolean {
-  return pendingLibraryWrites > 0
-}
 
 function getBrowserScriptLibraryRoot(): string {
-  return browserScriptLibraryRootOverride ?? getHistoricallyHomeStore(BROWSER_LIBRARY_DIR)
+  return browserScriptLibraryRootOverride ?? join(homedir(), ".cmbcoworkagent", BROWSER_LIBRARY_DIR)
 }
 
 function getBrowserScriptLibraryIndexPath(): string {
@@ -164,10 +159,7 @@ function getScriptPath(fileName: string): string {
 }
 
 function runSerializedMutation<T>(operation: () => Promise<T>): Promise<T> {
-  pendingLibraryWrites++
-  const task = browserScriptLibraryMutationQueue.then(operation, operation).finally(() => {
-    pendingLibraryWrites--
-  })
+  const task = browserScriptLibraryMutationQueue.then(operation, operation)
   browserScriptLibraryMutationQueue = task.then(
     () => undefined,
     () => undefined

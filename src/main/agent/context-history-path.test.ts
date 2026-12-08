@@ -12,8 +12,7 @@ import {
 } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
-import * as routes from "../thread-storage/routes"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import {
   canonicalizeWorkspacePathSync,
   dedupePathsByRealLocation,
@@ -30,41 +29,6 @@ import {
 } from "./context-history-path"
 
 describe("conversation history paths", () => {
-  it("resumes history on the assigned disk without falling back when that disk is offline", async () => {
-    const home = await mkdtemp(join(tmpdir(), "selective-history-"))
-    const primary = await realpath(home)
-    const library = join(primary, "library")
-    let online = true
-    const resolve = (): string => {
-      if (!online) throw new Error("offline")
-      return library
-    }
-    const syncRoot = vi.spyOn(routes, "threadStorageRoot").mockImplementation(resolve)
-    const asyncRoot = vi.spyOn(routes, "threadStorageRootAsync").mockImplementation(async () => resolve())
-    vi.stubEnv("CMB_COWORK_AGENT_HOME", primary)
-    try {
-      const id = "selected"
-      const project = await getProjectThreadDataDirectory(primary, id)
-      expect(project).toBe(getProjectThreadDataDirectorySync(primary, id))
-      expect(getProjectThreadDataDirectoryReadCandidatesSync(primary, id)).toEqual([project])
-      const history = await getConversationHistoryDirectory(primary, id)
-      await mkdir(history, { recursive: true })
-      const archive = join(history, "session_1234abcd.md")
-      await writeFile(archive, "old archive")
-      online = false
-      expect(() => getProjectThreadDataDirectorySync(primary, id)).toThrow("offline")
-      await expect(getConversationHistoryDirectory(primary, id)).rejects.toThrow("offline")
-      online = true
-      expect(await readFile(join(await getConversationHistoryDirectory(primary, id), "session_1234abcd.md"), "utf8")).toBe("old archive")
-      await expect(access(join(primary, "projects"))).rejects.toMatchObject({ code: "ENOENT" })
-    } finally {
-      syncRoot.mockRestore()
-      asyncRoot.mockRestore()
-      vi.unstubAllEnvs()
-      await rm(primary, { recursive: true, force: true })
-    }
-  })
-
   it("canonical-dedupes alias roots even when the thread leaf does not exist", async () => {
     const root = await mkdtemp(join(tmpdir(), "cmb-history-alias-root-"))
     const physicalRoot = join(root, "physical")

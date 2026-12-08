@@ -306,10 +306,6 @@ export class DesignPackageService {
 
   constructor(private readonly options: DesignPackageServiceOptions = {}) {}
 
-  hasActiveOperations(): boolean {
-    return this.sessionFileOperations.size > 0 || this.staged.size > 0
-  }
-
   assertSessionAvailable(id: string): void {
     const operation = this.sessionFileOperations.get(id)
     if (operation === "migration") throw new Error("该设计正在迁移工作区，请稍候")

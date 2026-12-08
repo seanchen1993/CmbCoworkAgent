@@ -5,7 +5,7 @@ import { checkForUpdate, type UpdateCheckResult } from "./checker"
 import { isSameStagingPayload } from "./gray-release"
 import { downloadUpdate, type DownloadProgress } from "./downloader"
 import { installAsarUpdate, installFullUpdate } from "./installer"
-import { assertRollbackAllowsMigration, rollbackToPrevious, isRollbackAvailable } from "./rollback"
+import { rollbackToPrevious, isRollbackAvailable } from "./rollback"
 import { notifyAlways } from "../services/notify"
 import {
   isSelfTestUpdateSource,
@@ -22,31 +22,6 @@ let downloadedFilePath: string | null = null
 let updateStatus: "idle" | "available" | "downloading" | "downloaded" | "error" = "idle"
 let lastDownloadProgress: DownloadProgress | null = null
 let lastErrorMessage: string | null = null
-let activeDownloads = 0
-let replacingInstallation = false
-
-export function storageUpdatePending(): boolean {
-  return activeDownloads > 0 || replacingInstallation ||
-    updateStatus === "downloading" || updateStatus === "downloaded"
-}
-
-export async function assertUpdateAllowsStorageMigration(): Promise<void> {
-  if (storageUpdatePending()) throw new Error("请先完成正在进行的更新或回滚")
-  await assertRollbackAllowsMigration()
-  if (storageUpdatePending()) throw new Error("更新或回滚已开始，请稍后重试迁移")
-}
-
-async function replaceInstallation(action: () => Promise<void>): Promise<void> {
-  if (replacingInstallation) throw new Error("已有更新或回滚正在进行")
-  replacingInstallation = true
-  try {
-    await action()
-    // The detached installer owns this operation until the Electron process exits.
-  } catch (error) {
-    replacingInstallation = false
-    throw error
-  }
-}
 
 function getUpdateServerUrl(): string {
   const url = (import.meta.env.VITE_UPDATE_SERVER_URL as string) || ""
@@ -93,7 +68,6 @@ async function performDownload(silent: boolean): Promise<void> {
   lastUpdateSource = source
   if (!source.baseUrl) return
 
-  activeDownloads++
   updateStatus = "downloading"
   lastDownloadProgress = null
   lastErrorMessage = null
@@ -132,8 +106,6 @@ async function performDownload(silent: boolean): Promise<void> {
     lastErrorMessage = message
     updaterLog.error("[Updater] Download failed:", err)
     broadcast("update:error", { message, silent })
-  } finally {
-    activeDownloads--
   }
 }
 
@@ -316,11 +288,18 @@ export function registerUpdaterHandlers(): void {
         updateType: lastCheckResult.updateType,
         downloadedFilePath
       })
-      const path = downloadedFilePath
-      const { updateType, version, targetVersion, channel, minVersion, downloadSha256 } = lastCheckResult
-      await replaceInstallation(() => updateType === "asar"
-        ? installAsarUpdate(path, version)
-        : installFullUpdate(path, version, targetVersion, channel, minVersion, downloadSha256))
+      if (lastCheckResult.updateType === "asar") {
+        installAsarUpdate(downloadedFilePath, lastCheckResult.version)
+      } else {
+        await installFullUpdate(
+          downloadedFilePath,
+          lastCheckResult.version,
+          lastCheckResult.targetVersion,
+          lastCheckResult.channel,
+          lastCheckResult.minVersion,
+          lastCheckResult.downloadSha256
+        )
+      }
     } catch (err) {
       updaterLog.error("[Updater] Install failed:", err)
       const message = err instanceof Error ? err.message : "安装失败"
@@ -349,7 +328,7 @@ export function registerUpdaterHandlers(): void {
   // Rollback to previous version
   ipcMain.handle("update:rollback", async () => {
     const source = lastUpdateSource ?? getActiveUpdateSource()
-    await replaceInstallation(() => rollbackToPrevious(source.baseUrl))
+    await rollbackToPrevious(source.baseUrl)
     // App will quit after this
   })
 

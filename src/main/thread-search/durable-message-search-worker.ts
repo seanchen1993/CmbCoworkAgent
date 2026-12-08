@@ -1,4 +1,4 @@
-import { openSqliteFile } from "../db/sqlite-file"
+import { DatabaseSync } from "node:sqlite"
 import { parentPort, workerData } from "node:worker_threads"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { searchDurableThreadMessages } from "./durable-message-search"
@@ -6,7 +6,7 @@ import type { DurableSearchRequest, DurableSearchReply } from "./durable-message
 
 const port = parentPort
 if (!port) throw new Error("Durable search Worker requires a parent port")
-const database = openSqliteFile(workerData.databasePath, { readOnly: true, timeout: 250 })
+const database = new DatabaseSync(workerData.databasePath, { readOnly: true, timeout: 250 })
 const adapter = new NativeSqliteAdapter(database)
 
 port.on("message", (request: DurableSearchRequest) => {

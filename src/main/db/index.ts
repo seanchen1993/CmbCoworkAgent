@@ -1,5 +1,3 @@
-import { dirname } from "node:path"
-import { reserveNewThreadStorage, threadStorageRoot } from "../thread-storage/routes"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
 import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
@@ -19,8 +17,7 @@ import {
   getMemorySessionOptInMigrationState,
   markMemorySessionOptInMigrated
 } from "../storage"
-import { INITIAL_THREADS_SCHEMA, type NativeSqliteAdapter, type NativeSqliteExecResult, type NativeSqliteValue, openNativeSqliteDatabase } from "./native-sqlite-adapter"
-import { migratedMainTransaction } from "../storage-management/runtime-location"
+import { type NativeSqliteAdapter, type NativeSqliteExecResult, type NativeSqliteValue, openNativeSqliteDatabase } from "./native-sqlite-adapter"
 import { readPriorToolReplayIds } from "../thread-message-hydration/tool-replay-evidence"
 import { ensureLegacyTranscriptSlots, ensureThreadGraphTranscriptBoundaries } from "./legacy-transcript-slots"
 import { mergeThreadValueObjects } from "../../shared/thread-values"
@@ -438,16 +435,26 @@ function migrateLegacyMemorySessionOptIn(database: NativeSqliteAdapter): void {
 export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   if (db) return db
   const dbPath = getDbPath()
+  void initializeTurnFileCaptureSidecars(dbPath)
   console.log("Initializing database at:", dbPath)
   threadMessageIdAliases.clear()
-  const opened = openNativeSqliteDatabase(dbPath, "DB", migratedMainTransaction(dbPath))
+  const opened = openNativeSqliteDatabase(dbPath, "DB")
   db = opened.database
-  void initializeTurnFileCaptureSidecars(dbPath)
 
   initializeChatProjectTables(db)
 
   // Create tables if they don't exist
-  db.run(INITIAL_THREADS_SCHEMA)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS threads (
+      thread_id TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      metadata TEXT,
+      status TEXT DEFAULT 'idle',
+      thread_values TEXT,
+      title TEXT
+    )
+  `)
 
   db.run(TURN_FILES_SCHEMA)
   db.run(`
@@ -1097,14 +1104,14 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
   return database
 }
 
-export async function closeDatabase(options?: { alreadyFlushed?: boolean }): Promise<void> {
-  if (!options?.alreadyFlushed) await flush()
+export async function closeDatabase(): Promise<void> {
+  await flush()
   threadMessageIdAliases.clear()
   if (!db) return
   const closingDatabase = db
   db = null
   closeChatProjectSnapshots()
-  closingDatabase.close({ checkpoint: !options?.alreadyFlushed })
+  closingDatabase.close()
 }
 
 // Helper functions for common operations
@@ -6570,7 +6577,7 @@ export function getThread(threadId: string): ThreadRow | null {
 export function createThread(
   threadId: string,
   metadata?: Record<string, unknown>,
-  options?: { newDurableTranscript?: boolean; inheritWorkspaceProject?: boolean; newWorkspaceProject?: ChatProject; storageAlreadyReserved?: boolean }
+  options?: { newDurableTranscript?: boolean; inheritWorkspaceProject?: boolean; newWorkspaceProject?: ChatProject }
 ): ThreadRow {
   const database = getDb()
   const now = Date.now()
@@ -6585,10 +6592,6 @@ export function createThread(
   if (mode === "chat") storedMetadata.chatProject = project
   const title = (storedMetadata.title as string) || null
   const serializedMetadata = JSON.stringify(storedMetadata)
-
-  const primary = dirname(getDbPath())
-  if (options?.storageAlreadyReserved) threadStorageRoot(primary, threadId)
-  else reserveNewThreadStorage(primary, threadId, () => Boolean(getThreadCore(threadId)))
 
   const insertThread = () => database.run(
     `INSERT INTO threads (thread_id, created_at, updated_at, metadata, status, title)

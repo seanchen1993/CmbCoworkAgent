@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it } from "vitest"
 import type { WebFrameMain } from "electron"
 import type { BrowserLocatorMetadata } from "../../../../src/shared/browser-types"
 import { buildPlaywrightLocator } from "../../../../src/main/browser/record/common/playwright-codegen/projectLocatorAdapter"
@@ -14,7 +14,6 @@ import {
 } from "../../../../src/main/browser/record/script-record/script-recorder-playwright-adapter"
 import {
   getScriptRecording,
-  getScriptRecordingMigrationBlocker,
   installScriptRecorder,
   markNextScriptNavigationExplicit,
   installScriptRecorderForSubtree,
@@ -1127,11 +1126,9 @@ test("recorded script flow", async ({ page }) => {
       url: "https://example.com/payment",
       executeJavaScriptInIsolatedWorld: async () => {
         isolatedExecutions += 1
-        if (isolatedExecutions === 1) {
-          await new Promise<void>((resolve) => {
-            releaseExecution = resolve
-          })
-        }
+        await new Promise<void>((resolve) => {
+          releaseExecution = resolve
+        })
         return true
       }
     })
@@ -1142,33 +1139,8 @@ test("recorded script flow", async ({ page }) => {
     ])
     await Promise.resolve()
     expect(isolatedExecutions).toBe(1)
-    expect((await stopScriptRecording()).hasUnsavedResult).toBe(false)
-    expect(getScriptRecordingMigrationBlocker()).toContain("收尾")
     releaseExecution?.()
     await pendingInjection
-    await vi.waitFor(() => expect(getScriptRecordingMigrationBlocker()).toBeUndefined())
-  })
-
-  it("unblocks migration after stopped recording cleanup times out", async () => {
-    const injection = Promise.withResolvers<boolean>()
-    vi.useFakeTimers()
-    try {
-      startScriptRecording({ threadId: "thread-1" })
-      const frame = createFrame({
-        url: "https://example.com/recording",
-        executeJavaScriptInIsolatedWorld: () => injection.promise
-      })
-      const pending = installScriptRecorder(frame)
-      await stopScriptRecording()
-      expect(getScriptRecordingMigrationBlocker()).toContain("收尾")
-      await vi.runAllTimersAsync()
-      expect(getScriptRecordingMigrationBlocker()).toBeUndefined()
-      injection.resolve(true)
-      await pending
-    } finally {
-      injection.resolve(true)
-      vi.useRealTimers()
-    }
   })
 
   it("marks the frame only after the recorder is initialized", async () => {

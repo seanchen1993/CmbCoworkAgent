@@ -125,8 +125,6 @@ describe("managed run reservations", () => {
     )
     scheduler.initialize(callbacks, now)
     const row = scheduler.create(input, now)
-    expect(scheduler.hasStartDue(now)).toBe(false)
-    expect(scheduler.hasStartDue(due)).toBe(true)
     await scheduler.tick(due)
     expect(callbacks.start).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ scheduleId: row.scheduleId, status: "starting" })
@@ -134,7 +132,6 @@ describe("managed run reservations", () => {
     await scheduler.tick(due)
     expect(callbacks.start).toHaveBeenCalledTimes(1)
     expect(scheduler.listActive()).toEqual([expect.objectContaining({ status: "starting" })])
-    expect(scheduler.hasStartDue(now)).toBe(true)
     expect(() => scheduler.cancel(row)).toThrow("托管正在启动")
     expect(() => scheduler.reschedule({ ...row, scheduledAt: "2026-10-28 23:00:00" }, now)).toThrow(
       "托管正在启动"
@@ -145,7 +142,6 @@ describe("managed run reservations", () => {
     )
     finish(success)
     await vi.waitFor(() => expect(scheduler.get("project", "feature")).toBeNull())
-    expect(scheduler.hasStartDue(due)).toBe(false)
   })
 
   it("can cancel and change the time without executing at the previous time", async () => {

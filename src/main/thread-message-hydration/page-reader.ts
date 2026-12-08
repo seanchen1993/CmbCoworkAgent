@@ -1,6 +1,5 @@
 import { join } from "node:path"
-import type { DatabaseSync } from "node:sqlite"
-import { openSqliteFile } from "../db/sqlite-file"
+import { DatabaseSync } from "node:sqlite"
 import { decodeTranscriptRecoveryIntegrity } from "../../shared/transcript-recovery-integrity"
 import { hasPendingLegacyMessageTimes } from "../checkpointer/legacy-message-times"
 import { readLegacyReplayCheckpoint, readLegacyReplayCheckpointAncestors } from "../checkpointer/runtime-projection-store"
@@ -961,7 +960,7 @@ function legacySourceNeedsVerification(
 }
 
 export function openThreadMessageHydrationDatabase(databasePath: string): DatabaseSync {
-  const database = openSqliteFile(databasePath, {
+  const database = new DatabaseSync(databasePath, {
     readOnly: true,
     enableForeignKeyConstraints: false,
     timeout: 1_000

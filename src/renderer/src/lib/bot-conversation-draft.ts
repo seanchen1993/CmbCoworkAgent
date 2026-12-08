@@ -4,12 +4,11 @@ import type { BotWorkConversationResolution } from "../../../shared/bots/convers
 import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { isBotMessageReply } from "../../../shared/bots/message-reply"
-import { attachmentImages, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGES, type FileAttachment } from "../../../shared/file-attachment"
+import { attachmentImages, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGES } from "../../../shared/file-attachment"
 import type { useThreadContext } from "./thread-context"
 import { isThreadRetired } from "./store"
 import type { Thread } from "../types"
 import { normalizeGitWorkspacePathKey } from "../../../shared/workspace-path"
-import { relocateManagedStoragePath, type ManagedStorageMove } from "../../../shared/managed-storage-path"
 import { threadIncarnationKey } from "../../../shared/thread-incarnation"
 import { ownsParkedImageComposer } from "./image-outbox"
 import {
@@ -72,87 +71,6 @@ const ordinaryImageDraft = draftFields.extend({
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 
-function currentStorageMoves(): ManagedStorageMove[] {
-  return typeof window === "undefined" ? [] : window.api?.storageManagement?.managedMoves?.() ?? []
-}
-
-function relocateLocalComposer(
-  draft: Pick<z.infer<typeof draftFields>, "skill" | "workspaceFiles"> & { attachments: FileAttachment[] },
-  moves: readonly ManagedStorageMove[]
-): void {
-  if (!moves.length) return
-  const relocate = (value: string) => relocateManagedStoragePath(value, moves)
-  for (const file of draft.attachments) {
-    // The original picker block is part of the Bot's immutable input grant. The host
-    // separately maps the retained snapshot, using the same input ID after a move.
-    if (!file.botInputId && !file.originalUnavailable) file.filePath = relocate(file.filePath)
-  }
-  for (const file of draft.workspaceFiles ?? []) {
-    const path = relocate(file.absolutePath)
-    if (path !== file.absolutePath) file.absolutePath = path.replace(/\\/g, "/")
-    const workspace = relocate(file.workspaceKey)
-    if (workspace !== file.workspaceKey) file.workspaceKey = normalizeGitWorkspacePathKey(workspace)
-  }
-  if (draft.skill) draft.skill.path = relocate(draft.skill.path)
-}
-
-function loadOrdinaryImageDraft(
-  id: string, incarnation: string, root: string, key: string, moves: ManagedStorageMove[]
-): ReturnType<typeof loadBotDraftRecord<z.infer<typeof ordinaryImageDraft>>> {
-  if (!moves.length) return loadBotDraftRecord(key, ordinaryImageDraft)
-  const relocate = (value: string) => relocateManagedStoragePath(value, moves)
-  const keyFor = (value: string) => normalizeGitWorkspacePathKey(relocate(value))
-  const origins = new Set<string>([key])
-  // The target and incarnation are supplied by the current thread, never by an old draft.
-  for (const move of moves) {
-    const target = normalizeGitWorkspacePathKey(move.target) + "/"
-    if (!root.startsWith(target)) continue
-    const tail = root.slice(target.length)
-    const old = normalizeGitWorkspacePathKey(move.source) + "/" + tail
-    if (keyFor(old) === root) {
-      origins.add(ORDINARY_IMAGE_DRAFT_PREFIX + JSON.stringify([id, incarnation, old]))
-    }
-  }
-  const oldKeys: string[] = []
-  let chosenContent: string | undefined
-  let chosen: z.infer<typeof ordinaryImageDraft> | undefined
-  let modified = false
-  for (const candidate of origins) {
-    const record = loadBotDraftRecord(candidate, ordinaryImageDraft)
-    if (record.error) return record
-    if (!record.draft) continue
-    const draft = record.draft
-    const previous = JSON.stringify(draft)
-    relocateLocalComposer(draft, moves)
-    for (const file of draft.attachments) {
-      for (const image of attachmentImages(file)) {
-        if (keyFor(image.draftWorkspace ?? "") !== root) {
-          return { error: "图片草稿的工作区身份不一致，已保留原记录。" }
-        }
-        image.draftWorkspace = root
-      }
-    }
-    const converted = JSON.stringify(draft)
-    if (chosenContent !== undefined && converted !== chosenContent) {
-      return { error: "在两个数据位置发现不同的会话草稿，已保留两份记录。" }
-    }
-    chosenContent = converted
-    chosen = draft
-    modified ||= converted !== previous
-    if (candidate !== key) oldKeys.push(candidate)
-  }
-  if (chosen && (modified || oldKeys.length)) {
-    const error = saveBotDraftRecord(key, chosen, ordinaryImageDraft, false)
-    if (error) return { error }
-    try {
-      for (const old of oldKeys) globalThis.localStorage.removeItem(old)
-    } catch {
-      return { error: "草稿已复制，旧草稿尚未清理，请重试。" }
-    }
-  }
-  return { draft: chosen }
-}
-
 /** Restore only user-selected image descriptors for this incarnation and workspace. */
 export function bindOrdinaryImageDraft(context: DraftContext,
   row: Pick<Thread, "thread_id" | "created_at" | "metadata">, workspace: string | null,
@@ -170,7 +88,7 @@ export function bindOrdinaryImageDraft(context: DraftContext,
   return bindDraft(context, id, () => {
     let fromStorage = false
     const error = restoreDraft(context, id, () => {
-      const record = loadOrdinaryImageDraft(id, incarnation, root, key, currentStorageMoves())
+      const record = loadBotDraftRecord(key, ordinaryImageDraft)
       saved = Boolean(record.draft)
       fromStorage = saved
       return record
@@ -324,9 +242,7 @@ export function preserveLinkComposerDraft(context: DraftContext, ref: BotOrdinar
 }
 
 export function loadBotConversationDraft(hostId: string, botId: string, workId?: string) {
-  const stored = loadBotDraftRecord(botConversationDraftKey(hostId, botId, workId), schema)
-  if (stored.draft && hostId === LOCAL_BOT_HOST_ID) relocateLocalComposer(stored.draft, currentStorageMoves())
-  return stored
+  return loadBotDraftRecord(botConversationDraftKey(hostId, botId, workId), schema)
 }
 
 export function restoreBotConversationDraft(
@@ -478,9 +394,8 @@ function bindThreadDraft(context: DraftContext, ref: BotOrdinaryThreadRef,
   return bindDraft(context, ref.threadId, () => restoreDraft(context, ref.threadId, () => {
     const stored = loadBotDraftRecord(key, threadSchema)
     if (stored.error) return { error: stored.error }
-    if (!stored.draft || !sameIncarnation(stored.draft.incarnation, ref.incarnation)) return {}
-    relocateLocalComposer(stored.draft.draft, currentStorageMoves())
-    return { draft: stored.draft.draft }
+    return { draft: stored.draft && sameIncarnation(stored.draft.incarnation, ref.incarnation)
+      ? stored.draft.draft : undefined }
   }), () => {
     if (consumed || isThreadRetired(ref.threadId)) return null
     const { draft, empty } = composerDraft(context, ref.threadId)

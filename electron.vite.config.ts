@@ -112,9 +112,6 @@ export default defineConfig({
         entry: {
           index: "src/main/bootstrap.ts",
           application: "src/main/index.ts",
-          "thread-transfer": "src/main/thread-storage/transfer.ts",
-          "storage-maintenance": "src/main/storage-migration/index.ts",
-          "windows-storage-startup": "src/main/storage-management/startup.ts",
           "bot-browser-host": "src/main/bots/browser-host-entry.ts",
           "bot-browser-toolbar-preload": "src/main/bots/browser-toolbar-preload.ts",
           "git-push-terminal-preload": "src/main/services/git-push-terminal-preload.ts",

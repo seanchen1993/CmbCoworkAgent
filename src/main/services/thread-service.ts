@@ -1,6 +1,5 @@
 import Store from "electron-store"
 import type { ChatProject } from "../../shared/chat-project"
-import { snapshotHarnessFeaturePolicy } from "../../shared/harness-board-types"
 import { v4 as uuid } from "uuid"
 import { createThread as dbCreateThread } from "../db"
 import { getAgentModeFromMetadata } from "../agent/coordinator-mode"
@@ -40,9 +39,11 @@ export async function createThreadService(
       typeof projectId === "string" && typeof slug === "string"
         ? await resolveHarnessFeatureCurrentStage(projectId, slug)
         : null
-    nextMetadata.harnessFeature = snapshotHarnessFeaturePolicy(
-      harnessFeatureMetadata, DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG, launchStage?.name
-    )
+    nextMetadata.harnessFeature = {
+      ...harnessFeatureMetadata,
+      ...(launchStage?.name ? { launchStageName: launchStage.name } : {}),
+      requestUserInputConfig: { ...DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG }
+    }
   }
 
   if (harnessFeatureMetadata && !options.managedWorkspace) {
@@ -80,10 +81,10 @@ export async function createThreadService(
       requestUserInputConfigSource: "plugin"
     })
     if (harnessFeatureMetadata && harnessContext?.agentConfig?.toolConfig?.requestUserInput) {
-      nextMetadata.harnessFeature = snapshotHarnessFeaturePolicy(
-        nextMetadata.harnessFeature as Record<string, unknown>,
-        harnessContext.agentConfig.toolConfig.requestUserInput
-      )
+      nextMetadata.harnessFeature = {
+        ...(nextMetadata.harnessFeature as Record<string, unknown>),
+        requestUserInputConfig: harnessContext.agentConfig.toolConfig.requestUserInput
+      }
     }
   } catch (error) {
     console.warn("[Threads] Failed to resolve Harness request_user_input policy:", error)

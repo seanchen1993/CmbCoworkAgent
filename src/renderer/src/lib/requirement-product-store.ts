@@ -1,7 +1,4 @@
 import { create } from "zustand"
-import type { ManagedStorageMove } from "../../../shared/managed-storage-path"
-import { buildRequirementDevelopmentPrompt } from "./requirement-development-prompt"
-import { rebindDesignEntry, rebindDevelopmentFiles, rebindRequirementRelations } from "./requirement-relation-paths"
 
 import type { RequirementDesignEntry } from "./requirement-design-entry"
 import type {
@@ -74,22 +71,6 @@ export const useRequirementProductStore = create<RequirementProductState>(() => 
 }))
 
 let initializing = false
-let activeMoves: ManagedStorageMove[] = []
-
-function rebindNavigation(navigation: RequirementNavigation | null): RequirementNavigation | null {
-  if (!activeMoves.length) return navigation
-  if (navigation?.target === "design")
-    return { ...navigation, entries: navigation.entries.map(entry => rebindDesignEntry(entry, activeMoves)) }
-  if (navigation?.target === "development" && navigation.intent.action === "create-development") {
-    const old = navigation.intent
-    const intent = rebindDevelopmentFiles(old, activeMoves)
-    if (intent === old) return navigation
-    const prompt = (entry: typeof intent) =>
-      buildRequirementDevelopmentPrompt({ ...entry, title: entry.requirementTitle })
-    return { ...navigation, intent: old.prompt === prompt(old) ? { ...intent, prompt: prompt(intent) } : intent }
-  }
-  return navigation
-}
 
 function getDefaultLocalStorage(): Storage | null {
   try {
@@ -165,11 +146,7 @@ function validRelations(value: Record<string, unknown> | null): RequirementRelat
 
 function readRelations(storage: Storage): RequirementRelations {
   const current = validRelations(parseObject(storage.getItem(REQUIREMENT_RELATIONS_STORAGE_KEY)))
-  if (current) {
-    const next = rebindRequirementRelations(current, activeMoves)
-    if (next !== current) storage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
-    return next
-  }
+  if (current) return current
 
   const migrated = defaultRelations()
   const design = parseObject(storage.getItem(LEGACY_DESIGN_RELATIONS_KEY)) ?? {}
@@ -192,11 +169,10 @@ function readRelations(storage: Storage): RequirementRelations {
     })
     node.developmentThreads[threadId] = entry
   }
-  const next = rebindRequirementRelations(migrated, activeMoves)
-  storage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
+  storage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(migrated))
   storage.removeItem(LEGACY_DESIGN_RELATIONS_KEY)
   storage.removeItem(LEGACY_DEVELOPMENT_RELATIONS_KEY)
-  return next
+  return migrated
 }
 
 /** Lazily hydrate once, immediately before the product mode is first shown. */
@@ -206,8 +182,6 @@ export function initializeRequirementProductState(storage?: Storage): void {
   if (!targetStorage) return
   initializing = true
   try {
-    activeMoves = typeof window !== "undefined"
-      ? window.api?.storageManagement?.managedMoves?.() ?? [] : []
     const settings = readSettings(targetStorage)
     const relations = readRelations(targetStorage)
     let navigation: RequirementNavigation | null = null
@@ -233,7 +207,7 @@ export function initializeRequirementProductState(storage?: Storage): void {
       LEGACY_REQUIREMENT_NAVIGATION_KEY,
       LEGACY_DEVELOPMENT_NAVIGATION_KEY
     ]) targetStorage.removeItem(key)
-    useRequirementProductStore.setState({ settings, relations, navigation: rebindNavigation(navigation), hydrated: true })
+    useRequirementProductStore.setState({ settings, relations, navigation, hydrated: true })
   } finally {
     initializing = false
   }
@@ -273,8 +247,7 @@ export function getRequirementRelations(
 }
 
 export function setRequirementNavigation(navigation: RequirementNavigation | null): void {
-  if (navigation) initializeRequirementProductState()
-  useRequirementProductStore.setState({ navigation: rebindNavigation(navigation) })
+  useRequirementProductStore.setState({ navigation })
 }
 
 export function removeRequirementRelations(requirementId: string): void {
@@ -305,15 +278,14 @@ export function commitRequirementRelations(
   }
   initializeRequirementProductState()
   const current = useRequirementProductStore.getState().relations
-  const next = rebindRequirementRelations(updater(current), activeMoves, current)
+  const next = updater(current)
   if (next === current) return
-  targetStorage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
   useRequirementProductStore.setState({ relations: next })
+  targetStorage.setItem(REQUIREMENT_RELATIONS_STORAGE_KEY, JSON.stringify(next))
 }
 
 export function resetRequirementProductStoreForTests(): void {
   initializing = false
-  activeMoves = []
   useRequirementProductStore.setState({
     hydrated: false,
     settings: defaultSettings(),

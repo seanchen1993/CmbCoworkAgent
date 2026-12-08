@@ -19,7 +19,7 @@ import type { IpcMain } from "electron"
 import { getDb, getThreadRowLifetime } from "../db"
 import { onThreadDirectoryIdentityChanged } from "../db/thread-directory-lifecycle"
 import { readThreadSearchHydrationInWorker } from "../thread-metadata-hydration/client"
-import { getDbPath } from "../storage"
+import { getDbPath, getThreadCheckpointDir } from "../storage"
 import { readThreadMessagesPageInWorker } from "../thread-message-hydration/client"
 import {
   THREAD_SEARCH_QUERY_LIMIT,
@@ -124,7 +124,7 @@ function getWorker() {
       const instance = spawn({
         name: "thread-search",
         resourceLimits: { maxOldGenerationSizeMb: 256 },
-        workerData: { databasePath: getDbPath() }
+        workerData: { databasePath: getDbPath(), checkpointDirectory: getThreadCheckpointDir() }
       })
       instance.on(
         "message",

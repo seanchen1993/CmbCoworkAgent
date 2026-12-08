@@ -213,7 +213,6 @@ vi.mock("../models/registry", () => ({
   toModelRef: (model: { ref: string }) => model.ref
 }))
 vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => "/synthetic" }))
-vi.mock("../storage-migration/managed-paths", () => ({ activeManagedStorageMoves: () => [] }))
 vi.mock("./attachment-storage", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./attachment-storage")>()
   return {

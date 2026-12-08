@@ -65,23 +65,6 @@ async function setup() {
 }
 
 describe("shared Bot/workbench Chrome import", () => {
-  it("protects overlapping automatic and manual imports only while they are running", async () => {
-    const { module, invoke } = await setup()
-    let releaseManual!: () => void
-    f.importData.mockImplementationOnce(() => new Promise((resolve) => {
-      releaseManual = () => resolve({ importedCookies: 1, skippedCookies: 0 })
-    }))
-    const manual = invoke(7, false)
-    await vi.waitFor(() => expect(f.importData).toHaveBeenCalledOnce())
-    expect(module.hasRunningBrowserProfileImport()).toBe(true)
-    await invoke()
-    expect(module.hasRunningBrowserProfileImport()).toBe(true)
-    releaseManual()
-    await manual
-    expect(module.hasRunningBrowserProfileImport()).toBe(false)
-    await invoke()
-    expect(module.hasRunningBrowserProfileImport()).toBe(false)
-  })
   it("coalesces headless Bot startup and workbench auto-import into one extension request", async () => {
     const { module, service, invoke } = await setup()
     const results = await Promise.all([

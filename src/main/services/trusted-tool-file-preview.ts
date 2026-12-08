@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
 import path from "node:path"
-import { normalizeNativePathKey as filePathKey } from "../utils/native-path-key"
 import { getDb } from "../db"
 import { TRUSTED_TOOL_FILE_PREVIEW_MAX_PATH_LENGTH, TRUSTED_TOOL_FILE_PREVIEW_MAX_SOURCES } from "./turn-file-schema"
 import type { NativeSqliteAdapter, NativeSqliteValue } from "../db/native-sqlite-adapter"
@@ -97,6 +96,11 @@ function replaceThreadGeneration(threadId: string): number {
 
 function invalidateThreadGeneration(threadId: string): void {
   replaceThreadGeneration(threadId)
+}
+
+function filePathKey(filePath: string): string {
+  const normalized = path.resolve(filePath)
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized
 }
 
 function isPathInside(parent: string, child: string): boolean {

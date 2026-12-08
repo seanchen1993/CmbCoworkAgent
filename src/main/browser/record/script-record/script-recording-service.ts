@@ -902,7 +902,6 @@ export async function stopScriptRecording(
     }
   }
   activeSession.status = "completed"
-  activeSession.hasUnsavedResult = Boolean(activeSession.actions.length || activeSession.scriptPrefix)
   activeSession.stoppedAt = now()
   pendingExplicitNavigation = null
   lastSession = activeSession
@@ -935,22 +934,6 @@ export async function stopScriptRecording(
   // on Windows where a destroyed frame can leave executeJavaScript pending.
   void cleanupPromise
   return stoppedSession
-}
-
-export function getScriptRecordingMigrationBlocker(): string | undefined {
-  if (activeSession) return "请先在浏览器工作台终止录制，再保存或放弃草稿。"
-  if (lastSession?.hasUnsavedResult) return "请在浏览器工作台打开「查看录制」，保存或放弃草稿后再迁移。"
-  if (stopRecordingCleanupPromise) return "浏览器录制正在收尾，请稍后再迁移。"
-  return undefined
-}
-
-export function markScriptRecordingSaved(id?: string): void {
-  if (id && lastSession?.id === id) lastSession.hasUnsavedResult = false
-}
-
-export function discardScriptRecording(id: string): BrowserRecordingSession {
-  if (id && lastSession?.id === id && lastSession.hasUnsavedResult) lastSession = null
-  return getScriptRecording()
 }
 
 export function getScriptRecording(): BrowserRecordingSession {

@@ -190,8 +190,6 @@ export type BotTaskOrigin =
       /** Host receipt from this submission's actual prompt preparation. */
       allowedInputFileIds?: string[]
       imageAdmission?: "pending" | "accepted" | "withdrawn"
-      /** Original desktop request spelling retained for its immutable message hash. */
-      requestSkillPath?: string
       explicitSkill?: import("./skill-selection").BotSkillSelection
     }
   | { kind: "introduction" }

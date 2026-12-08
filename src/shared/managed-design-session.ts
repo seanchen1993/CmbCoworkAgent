@@ -26,10 +26,6 @@ import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
 
 export type { TabState, Message, SessionMeta }
 export type DesignRunKind = "questions" | "agent" | "image" | "patch"
-export const DESIGN_SYNCED_CONTEXT_HEADER =
-  "\n\n---\n[Workspace-synced context files]\n" +
-  "These files were copied into the current design workspace before this request. " +
-  "If you need to inspect or search the uploaded files, use these workspace paths instead of assuming the originals are present.\n"
 export interface DesignRunRequest {
   requestId: string
   designSessionId: string

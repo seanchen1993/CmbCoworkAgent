@@ -1,4 +1,4 @@
-import { openSqliteFile } from "../db/sqlite-file"
+import { DatabaseSync } from "node:sqlite"
 import { parentPort } from "node:worker_threads"
 import {
   SUBAGENT_TRANSCRIPT_STARTUP_BUCKET_LIMIT,
@@ -44,7 +44,7 @@ function readStartupProjection(request: SubagentTranscriptStartupRequest): {
   sourceBytes: number
 } {
   const cancellation = new Int32Array(request.cancellationBuffer)
-  const database = openSqliteFile(request.databasePath, {
+  const database = new DatabaseSync(request.databasePath, {
     readOnly: true,
     enableForeignKeyConstraints: false,
     timeout: 1_000
