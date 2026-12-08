@@ -267,6 +267,86 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     expect(git(repo, "show", ":selected")).toBe("base")
   })
 
+  it.each(["branch", "detached", "unborn"])("refuses a hook checkout during a %s commit", async mode => {
+    const repo = mkdtempSync(path.join(container, "hook-checkout-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    git(repo, "symbolic-ref", "HEAD", "refs/heads/reviewed")
+    writeFileSync(path.join(repo, "selected"), "base\n")
+    let parent = ""
+    if (mode !== "unborn") {
+      git(repo, "add", ".")
+      git(repo, "commit", "-qm", "base")
+      parent = git(repo, "rev-parse", "HEAD")
+      git(repo, "branch", "other")
+      if (mode === "detached") git(repo, "checkout", "--detach", "-q")
+    }
+    writeFileSync(path.join(repo, "selected"), "working\n")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    const preview = await invoke("getGitPanelDiffs", { options: { includePanelRevision: true } })
+    const hook = path.join(repo, ".git", "hooks", "pre-commit")
+    const checkout = mode === "unborn" ? "git symbolic-ref HEAD refs/heads/other" : "git checkout -q other"
+    writeFileSync(hook, "#!/bin/sh\n" + checkout + "\n", { mode: 0o755 })
+    const confirm = (panelRevision: string) => invoke("commitWorktree", {
+      message: "C-1 #comment fix:selected #CMBDevClaw", filePaths: ["selected"],
+      options: { worktreePath: repo, panelRevision }
+    })
+    const result = await confirm(preview.panelRevision)
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("变更") })
+    expect(git(repo, "symbolic-ref", "HEAD")).toBe("refs/heads/other")
+    if (parent) {
+      expect(git(repo, "rev-parse", "reviewed")).toBe(parent)
+      expect(git(repo, "rev-parse", "other")).toBe(parent)
+    } else {
+      expect(git(repo, "for-each-ref", "refs/heads")).toBe("")
+    }
+    rmSync(hook)
+    if (mode === "detached") git(repo, "checkout", "-q", "--detach", parent)
+    const fresh = await invoke("getGitPanelDiffs", { options: { includePanelRevision: true } })
+    const accepted = await confirm(fresh.panelRevision)
+    expect(accepted.success, accepted.error).toBe(true)
+    expect(git(repo, "show", "HEAD:selected")).toBe("working")
+  }, 90_000)
+
+  it("forwards the native reference transaction and records its SHA before post-commit", async () => {
+    const repo = mkdtempSync(path.join(container, "panel-reference-hooks-"))
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@invalid.example")
+    git(repo, "symbolic-ref", "HEAD", "refs/heads/reviewed")
+    writeFileSync(path.join(repo, "selected"), "base")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    const base = git(repo, "rev-parse", "HEAD")
+    git(repo, "branch", "other")
+    writeFileSync(path.join(repo, "selected"), "working")
+    const hookDir = path.join(repo, ".git", "hooks")
+    writeFileSync(path.join(hookDir, "reference-transaction"), [
+      "#!/bin/sh", 'cat >> ".git/log-$1"', 'if test "$1" = prepared && test -f .git/veto; then exit 1; fi', ""
+    ].join("\n"), { mode: 0o755 })
+    writeFileSync(path.join(hookDir, "post-commit"), "#!/bin/sh\ngit checkout -q other\n", { mode: 0o755 })
+    writeFileSync(path.join(repo, ".git", "veto"), "")
+    mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
+    const preview = await invoke("getGitPanelDiffs", { options: { includePanelRevision: true } })
+    const confirm = () => invoke("commitWorktree", {
+      message: "C-1 #comment fix:published sha #CMBDevClaw", filePaths: ["selected"],
+      options: { worktreePath: repo, panelRevision: preview.panelRevision }
+    })
+    expect((await confirm()).success).toBe(false)
+    expect(git(repo, "rev-parse", "reviewed")).toBe(base)
+    rmSync(path.join(repo, ".git", "veto"))
+    const result = await confirm()
+    const published = git(repo, "rev-parse", "reviewed")
+    expect(result.success, result.error).toBe(true)
+    expect(result.commitSha).toBe(published)
+    expect(result.warning).toBeTruthy()
+    expect(git(repo, "rev-parse", "HEAD")).toBe(base)
+    const transaction = base + " " + published + " refs/heads/reviewed"
+    expect(readFileSync(path.join(repo, ".git", "log-prepared"), "utf8")).toContain(transaction)
+    expect(readFileSync(path.join(repo, ".git", "log-committed"), "utf8")).toContain(transaction)
+  }, 90_000)
+
   it("rejects a workspace junction redirected to another directory in the same checkout", async () => {
     const repo = mkdtempSync(path.join(container, "panel-scope-"))
     const junction = path.join(container, "panel-workspace-link")

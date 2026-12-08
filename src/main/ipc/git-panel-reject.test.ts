@@ -1,5 +1,5 @@
 import { execFileSync } from "child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join, toNamespacedPath } from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -153,6 +153,41 @@ afterEach(() => {
 })
 
 describe("git panel reject handlers", () => {
+  it.each(["same commit on another branch", "sibling directory", "current checkout"])(
+    "binds a confirmed workspace discard to its physical directory and branch: %s",
+    async (change) => {
+      const repo = createRepo("gitpanel-discard-scope-")
+      for (const dir of ["left", "right"]) commitFile(repo, dir + "/tracked.txt", "base\n")
+      const reviewed = realpathSync(join(repo, "left"))
+      const revision = JSON.stringify([
+        realpathSync(join(repo, ".git")), gitIn(repo, ["symbolic-ref", "HEAD"]).trim(),
+        gitIn(repo, ["rev-parse", "HEAD"]).trim()
+      ])
+      if (change === "same commit on another branch") gitIn(repo, ["checkout", "-qb", "same-tip"])
+      const current = change === "sibling directory" ? join(repo, "right") : reviewed
+      writeFileSync(join(current, "tracked.txt"), "staged work\n")
+      gitIn(current, ["add", "tracked.txt"])
+      writeFileSync(join(current, "tracked.txt"), "unstaged work\n")
+      writeFileSync(join(current, "untracked.txt"), "only copy\n")
+      dbMock.setMetadata({ workspacePath: current })
+      const result = await createRejectHandler()(null, {
+        threadId: "thread-test",
+        filePaths: ["tracked.txt", "untracked.txt"],
+        options: { repositoryRelativePaths: true, panelRevision: JSON.stringify([reviewed, revision]) }
+      })
+      if (change === "current checkout") {
+        expect(result).toMatchObject({ success: true })
+        expect(readFileSync(join(current, "tracked.txt"), "utf8")).toBe("base\n")
+        expect(existsSync(join(current, "untracked.txt"))).toBe(false)
+      } else {
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining("重新确认回退") })
+        expect(readFileSync(join(current, "tracked.txt"), "utf8")).toBe("unstaged work\n")
+        expect(gitIn(current, ["show", ":./tracked.txt"])).toBe("staged work\n")
+        expect(readFileSync(join(current, "untracked.txt"), "utf8")).toBe("only copy\n")
+      }
+    }, 30_000
+  )
+
   it.runIf(process.platform === "win32")("requires both names for an unstaged physical case rename", async () => {
     const repo = createRepo("gitpanel-reject-working-case-")
     commitFile(repo, "readme.txt", "original\n")

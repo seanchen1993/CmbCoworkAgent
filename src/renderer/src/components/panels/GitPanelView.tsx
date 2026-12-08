@@ -141,6 +141,19 @@ type GitPanelDiffState = GitPanelSnapshot & {
 
 type GitPanelDiffFile = GitPanelDiffState["files"][number]
 type GitPanelTreeDiffFile = GitPanelDiffFile & GitPanelTreeFile
+type RejectSnapshot = GitPanelSnapshot & { repositories?: GitRepositoryInfo[] }
+type ReviewedRejectFile = GitPanelDiffFile & GitPanelSnapshot & { repository: GitRepositoryInfo | null }
+
+function reviewedRejectSnapshot(state: RejectSnapshot | null, repo: GitRepositoryInfo | null) {
+  const selected = state?.panelRevision ? state : state?.repositories?.find(item => item.path === repo?.path)
+  return panelWriteSnapshot(selected)
+}
+
+function rejectListRevision(state: RejectSnapshot | null, repo: GitRepositoryInfo | null) {
+  const snapshot = reviewedRejectSnapshot(state, repo)
+  if (snapshot.panelRevision) return JSON.stringify(snapshot)
+  return JSON.stringify(state?.repositories?.map(item => [item.path, item.panelRevision]))
+}
 
 const GIT_REJECT_DIALOG_FILE_LIMIT = 10_000
 const ALL_REPOSITORIES_VALUE = "__all__"
@@ -449,10 +462,18 @@ function GitPanelWorkspaceView({
     }
     return { ...target, panelBindingVersion: state.panelBindingVersion, panelRevision: state.panelRevision }
   }, [authorizedPath, readTarget])
+  const rejectTarget = useCallback((repo: GitRepositoryInfo | null, snapshot: GitPanelSnapshot) => {
+    if (!snapshot.panelRevision) throw new Error("请刷新 Git 面板并重新确认回退文件")
+    return {
+      ...writeTarget(repo, snapshot),
+      panelRevision: snapshot.panelRevision,
+      repositoryRelativePaths: true
+    }
+  }, [writeTarget])
   const commitSnapshot = useRef<GitPanelSnapshot & { branch?: string }>({})
   const commitRepositorySnapshots = useRef(new Map<string, GitRepositoryInfo>())
   const [reviewedCommitFiles, setReviewedCommitFiles] = useState<GitPanelDiffFile[]>([])
-  const rejectSnapshot = useRef<GitPanelSnapshot>({})
+  const rejectSnapshot = useRef<RejectSnapshot | null>(null)
   const rejectRepositoryPath = useRef<string | null>(null)
   const showCustomizeView = useAppStore((state) => state.showCustomizeView)
   const metaRequestIdRef = useRef(0)
@@ -503,7 +524,7 @@ function GitPanelWorkspaceView({
   const [diffReloadVersion, setDiffReloadVersion] = useState(0)
   const [revertingFilePath, setRevertingFilePath] = useState<string | null>(null)
   const [ignoringPath, setIgnoringPath] = useState<string | null>(null)
-  const [pendingRevertFile, setPendingRevertFile] = useState<(GitPanelDiffFile & GitPanelSnapshot) | null>(null)
+  const [pendingRevertFile, setPendingRevertFile] = useState<ReviewedRejectFile | null>(null)
   const [pulling, setPulling] = useState(false)
   const selectionScopeRef = useRef(ALL_REPOSITORIES_VALUE)
   const initialMetaState = useMemo(
@@ -1328,8 +1349,12 @@ function GitPanelWorkspaceView({
         showToast("请至少选择 1 个文件", "error")
         return
       }
-      const actionRepository = resolveActionRepository(filePaths)
-      if (hasMultipleRepositories && !actionRepository) {
+      const reviewed = rejectSnapshot.current
+      const reviewedRepos = reviewed?.repositories ?? []
+      const selectedRepos = new Set(filePaths.map((file) => getFileRepository(file, reviewedRepos)))
+      const actionRepository = activeRepository ??
+        (reviewedRepos.length > 1 && selectedRepos.size === 1 ? [...selectedRepos][0] : null)
+      if (reviewedRepos.length > 1 && !actionRepository) {
         showToast("请先在“操作仓库”中选择一个子仓库再回退", "error")
         return
       }
@@ -1350,7 +1375,7 @@ function GitPanelWorkspaceView({
         const result = await window.api.workspace.rejectWorktreeChanges(
           threadId,
           requestFilePaths,
-          { ...writeTarget(actionRepository, rejectSnapshot.current), repositoryRelativePaths: true }
+          rejectTarget(actionRepository, reviewedRejectSnapshot(reviewed, actionRepository))
         )
         if (!result.success) throw new Error(result.error || "回滚失败")
         if (!operation.finishedInCurrentCheckout("文件已回退", false)) return
@@ -1371,11 +1396,9 @@ function GitPanelWorkspaceView({
     [
       activeRepository,
       captureOperation,
-      writeTarget,
+      rejectTarget,
       threadId,
-      hasMultipleRepositories,
       refresh,
-      resolveActionRepository,
       allowGitWrite,
       showToast,
       toRepositoryRelativePaths
@@ -1386,7 +1409,8 @@ function GitPanelWorkspaceView({
     if (!threadId || hasCheckoutRefresh(operationScope.current.diffPendingRoots, activeRepository)) return
     const requestId = ++rejectDialogRequestIdRef.current
     rejectRepositoryPath.current = activeRepository?.path ?? null
-    rejectSnapshot.current = panelWriteSnapshot(diffState)
+    const initialReview = { ...panelWriteSnapshot(diffState), repositories: diffState?.repositories }
+    rejectSnapshot.current = initialReview
     const initialFiles = workspaceFilesForRejectDialog(visibleDiffFiles)
     setRejectDialogFiles(initialFiles)
     setRejectDialogOmittedFileCount(activeRepository ? 0 : (diffState?.omittedFileCount ?? 0))
@@ -1400,6 +1424,7 @@ function GitPanelWorkspaceView({
         includeChangedFiles: false,
         statusUntrackedMode: "all",
         visibleFileLimit: GIT_REJECT_DIALOG_FILE_LIMIT,
+        includePanelRevision: !authorizedPath,
         ...readTarget(activeRepository)
       })
       .then((result) => {
@@ -1413,7 +1438,13 @@ function GitPanelWorkspaceView({
           setRejectDialogLoading(false)
           return
         }
-        rejectSnapshot.current = panelWriteSnapshot(result)
+        if (rejectListRevision(initialReview, activeRepository) !== rejectListRevision(result, activeRepository)) {
+          setRejectDialogOpen(false)
+          setRejectDialogLoading(false)
+          showToast("仓库已变化，请刷新 Git 面板后重新确认回退", "error")
+          return
+        }
+        rejectSnapshot.current = { ...panelWriteSnapshot(result), repositories: result.repositories }
         setRejectDialogOmittedFileCount(result.omittedFileCount ?? 0)
         setRejectDialogFiles(result.files ?? [])
         setRejectDialogSelectionSeed((seed) => seed + 1)
@@ -1427,6 +1458,7 @@ function GitPanelWorkspaceView({
   }, [
     threadId,
     activeRepository,
+    authorizedPath,
     diffState,
     readTarget,
     workspaceFilesForRejectDialog,
@@ -1575,10 +1607,10 @@ function GitPanelWorkspaceView({
   )
 
   const handleRevertFile = useCallback(
-    async (file: GitPanelDiffFile & GitPanelSnapshot) => {
+    async (file: ReviewedRejectFile) => {
       if (!threadId) return
       const filePath = file.path
-      const actionRepository = getFileRepository(filePath, repositories)
+      const actionRepository = file.repository
       if (hasCheckoutRefresh(operationScope.current.diffPendingRoots, actionRepository) ||
           !allowGitWrite(actionRepository)) return
       const operation = captureOperation(actionRepository)
@@ -1590,7 +1622,7 @@ function GitPanelWorkspaceView({
         const result = await window.api.workspace.rejectWorktreeChanges(
           threadId,
           requestFilePaths,
-          { ...writeTarget(actionRepository, file), repositoryRelativePaths: true }
+          rejectTarget(actionRepository, file)
         )
         if (!result.success) throw new Error(result.error || "文件回退失败")
         if (!operation.finishedInCurrentCheckout(`已回退文件：${filePath}`, false)) return
@@ -1602,7 +1634,7 @@ function GitPanelWorkspaceView({
         if (operation.inPanel()) setRevertingFilePath(null)
       }
     },
-    [allowGitWrite, captureOperation, threadId, refresh, repositories, showToast, toRepositoryRelativePaths, writeTarget]
+    [allowGitWrite, captureOperation, threadId, refresh, showToast, toRepositoryRelativePaths, rejectTarget]
   )
 
   const handleAddGitignoreEntry = useCallback(
@@ -1873,6 +1905,7 @@ function GitPanelWorkspaceView({
 
     const file = selectedFile
     const repo = getFileRepository(file.path, repositories)
+    const reviewedFile = { ...file, repository: repo, ...reviewedRejectSnapshot(diffState, repo) }
     const diffLoaded = loadedDiffPathRef.current === file.path
     const diff = diffLoaded ? currentFileDiff : null
     const isFileDiffLoading = diffLoadingPath === file.path || (!diffLoaded && !diffFileError)
@@ -1951,7 +1984,7 @@ function GitPanelWorkspaceView({
                 open={pendingRevertFile?.path === file.path}
                 onOpenChange={(open) => {
                   if (revertingFilePath) return
-                  setPendingRevertFile(open ? { ...file, ...panelWriteSnapshot(diffState) } : null)
+                  setPendingRevertFile(open ? reviewedFile : null)
                 }}
               >
                 <PopoverAnchor asChild>
@@ -1976,7 +2009,7 @@ function GitPanelWorkspaceView({
                           revertingFilePath !== file.path &&
                           "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted-foreground"
                       )}
-                      onClick={() => setPendingRevertFile({ ...file, ...panelWriteSnapshot(diffState) })}
+                      onClick={() => setPendingRevertFile(reviewedFile)}
                     />
                   </span>
                 </PopoverAnchor>

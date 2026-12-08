@@ -56,6 +56,7 @@ let cancelCatalog
 let canceledCatalog = false
 const externalWrites = []
 const localCommitRevisions = []
+const localDiscards = []
 const authorizedCommitFiles = []
 const externalSnapshot = { panelBindingVersion: "auth-v1", panelRevision: "list-head" }
 let externalDiffBranch = "ext-reviewed"
@@ -67,6 +68,12 @@ window.api = {
   taskCards: { list: async () => ({ success: true, cards: [] }) },
   autoCommit: { getWorkspaceCard: async () => ({ cardNumber: "" }), saveWorkspaceCard: async () => {} },
   workspace: {
+    rejectWorktreeChanges: async (_thread, files, options) => {
+      localDiscards.push([files, options?.panelRevision])
+      return options?.panelRevision === "workspace-" + branch
+        ? { success: true }
+        : { success: false, error: "当前分支已变更，请重新确认回退" }
+    },
     getManualCommitFiles: async (_thread, options) => ({
       success: true, files: [{ path: file, status: "modified" }],
       panelRevision: "revision", panelBindingVersion: options.panelRepository ? "auth-v1" : undefined,
@@ -192,6 +199,7 @@ function render() {
 }
 window.fixture = {
   externalWrites, cancelledPushes, backgroundAttempts, localCommitRevisions, authorizedCommitFiles,
+  localDiscards, switchExternally: (next) => { branch = next },
   autoApprovedPush: () => runInteractiveGitPush(
     { threadId, label: "/background", target: { worktreePath: "/background" } },
     { canPrompt: () => false }
@@ -446,6 +454,25 @@ render()
     await page.locator("#git-commit-button").click()
     await page.waitForFunction("window.fixture.localCommitRevisions.length === 1")
     assert.deepEqual(await page.evaluate("window.fixture.localCommitRevisions"), ["workspace-new-topic"])
+    // External Git clients do not dispatch the app's checkout event.
+    const topic = page.getByRole("button", { name: "查看 topic.txt 的 diff" })
+    await topic.click()
+    await page.getByRole("button", { name: "回退文件", exact: true }).click()
+    await page.evaluate("window.fixture.switchExternally('other-at-same-tip')")
+    await page.getByRole("button", { name: "确认回退", exact: true }).click()
+    await page.waitForFunction("window.fixture.localDiscards.length === 1")
+    await page.evaluate("window.fixture.switchExternally('new-topic')")
+    await page.locator("#git-reject-all-button").click()
+    const discard = page.getByRole("dialog").getByRole("button", { name: "确认回退" })
+    await discard.click({ trial: true })
+    await page.evaluate("window.fixture.switchExternally('other-at-same-tip')")
+    await discard.click()
+    await page.waitForFunction("window.fixture.localDiscards.length === 2")
+    assert.deepEqual(await page.evaluate("window.fixture.localDiscards"), [
+      [["topic.txt"], "workspace-new-topic"], [["topic.txt"], "workspace-new-topic"]
+    ])
+    await page.keyboard.press("Escape")
+    await page.evaluate("window.fixture.switchExternally('new-topic')")
     await page.evaluate("window.fixture.holdCatalog()")
     await page.getByRole("button", { name: /^操作仓库/ }).click()
     await page.getByTitle("/external", { exact: true }).click()

@@ -143,7 +143,7 @@ async function gitPath(cwd: string, ...args: string[]): Promise<string> {
   return path.resolve(cwd, value)
 }
 
-type GitOperation = "update-ref" | "hook" | "commit-pathspec-file"
+type GitOperation = "update-ref" | "hook" | "commit-pathspec-file" | "reference-transaction"
 let nativeGitVersion: Promise<string> | undefined
 
 export function supportsTaskGitOperation(version: string, operation: GitOperation): boolean {
@@ -153,6 +153,7 @@ export function supportsTaskGitOperation(version: string, operation: GitOperatio
   const minor = Number(match[2])
   if (major !== 2) return major > 2
   if (operation === "hook") return minor >= 36
+  if (operation === "reference-transaction") return minor >= 28
   if (operation === "commit-pathspec-file") return minor >= 25
   // 2.33.1 backported the interactive update-ref stdout flush.
   return minor > 33 || (minor === 33 && Number(match[3] ?? 0) >= 1)
@@ -189,6 +190,12 @@ async function transactionGit(root: string, operation: "update-ref" | "hook"): P
     return "git"
   }
   return bundledTransactionGit()
+}
+
+export async function gitForPanelRefTransaction(root: string): Promise<string> {
+  if (supportsTaskGitOperation(await readNativeGitVersion(root), "reference-transaction")) return "git"
+  if (process.platform === "win32") return bundledTransactionGit()
+  throw new Error("当前 Git 无法在发布时核验提交分支。请使用 Git 2.28 或更高版本。")
 }
 
 export function selectCommitPathspecTransport(

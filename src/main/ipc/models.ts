@@ -12,6 +12,7 @@ import type { GitPanelCommitOptions, ManualCommitFiles, ManualCommitScope } from
 import { createTemporaryDirectory } from "../utils/temporary-directory"
 import { prepareManualCommitHooks } from "./manual-commit-hooks"
 import { findSelectedCaseRenameSources } from "./git-panel-case-rename"
+import { readGitPanelRevision, workspacePanelRevision } from "./git-panel-revision"
 import {
   getGitPanelFileOperationPaths,
   type GitPanelChangeMetadata,
@@ -115,7 +116,8 @@ import {
   type TaskCommitCandidate,
   captureEligibleTaskCommitPreview,
   executeTaskBoundGitCommit,
-  gitForCommitPathspecFile
+  gitForCommitPathspecFile,
+  gitForPanelRefTransaction
 } from "../services/task-bound-git-commit"
 import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex } from "../services/task-commit-recovery"
 import type { GitPanelDiffRepository, GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
@@ -2015,7 +2017,8 @@ async function commitSelectedPanelFiles(
   files: string[],
   message: string,
   assertCurrent: () => Promise<void>,
-  selectedPaths: ReadonlySet<string>
+  selectedPaths: ReadonlySet<string>,
+  reviewedRevision?: string
 ): Promise<{ sha: string; warning?: string }> {
   const gitIndex = (await runGit(worktreePath, ["rev-parse", "--git-path", "index"], { silent: true }))
     .replace(/\r?\n$/, "")
@@ -2040,6 +2043,8 @@ async function commitSelectedPanelFiles(
   try {
     const root = await getGitRootForPath(worktreePath)
     if (!root) throw new Error("目标仓库已不可用")
+    const revision = reviewedRevision ?? await readCommitPreviewRevision(worktreePath)
+    const [, expectedRef, parent] = JSON.parse(revision) as [string, string, string]
     temporary = await createTemporaryDirectory(path.dirname(index), "manual-commit-")
     const workingIndex = path.join(temporary, "working-index")
     const env = { GIT_INDEX_FILE: workingIndex }
@@ -2049,11 +2054,12 @@ async function commitSelectedPanelFiles(
     }
     const caseRenameSources = await findSelectedCaseRenameSources(root, worktreePath, selectedPaths, GIT_BASE_ENV)
     let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
-    let executable: string | undefined
+    let executable = await gitForPanelRefTransaction(root)
     const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
     let expectedPaths: string | undefined
     let commitEnv: NodeJS.ProcessEnv = {
-      ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks
+      ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks,
+      CMB_MANUAL_COMMIT_REF: expectedRef || "HEAD", CMB_MANUAL_COMMIT_PARENT: parent
     }
     if (caseRenameSources.size) {
       const selection = await prepareCaseRenameIndex(
@@ -2067,7 +2073,7 @@ async function commitSelectedPanelFiles(
       if (exceedsGitPathspecBudget(files)) {
         const pathspecGit = await gitForCommitPathspecFile(root)
         if (pathspecGit) {
-          executable = pathspecGit
+          if (pathspecGit !== "git") executable = pathspecGit
           const input = path.join(temporary, "selection")
           await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
           commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
@@ -2082,12 +2088,16 @@ async function commitSelectedPanelFiles(
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
     await runGit(worktreePath, commitArgs, { env: commitEnv, executable })
     committed = true
-    sha = (await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")).trim()
+    sha = (await fs.readFile(path.join(temporary, "published"), "utf8")).trim()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换")
     // Hooks run against Git's working index. Install only the committed paths in a
     // copy of the original index so hook updates cannot replace unrelated staging.
     if (!sha) throw new Error("无法读取已发布的提交")
     await resetSelectedIndex(worktreePath, sha, files, candidate, temporary)
+    // A post-commit hook can already have switched HEAD again. Keep the exact
+    // published SHA, and leave the current checkout's index to its owner.
+    const [, liveRef, liveHead] = JSON.parse(await readCommitPreviewRevision(worktreePath))
+    if (liveRef !== expectedRef || liveHead !== sha) throw new Error("提交后的工作树已切换")
     if (!(await ownsLock())) throw new Error("暂存区锁已更换")
     await fs.rename(candidate, index)
   } catch (error) {
@@ -3732,29 +3742,13 @@ async function getPostCommitChangedFilesForMetadata(
   return getChangedFilesFromEntries(changedEntries)
 }
 
-async function readCommitPreviewRevision(worktreePath: string): Promise<string> {
-  const missingRef = (error: unknown): string => {
-    if ((error as ExecFileError).code === 1) return ""
-    throw error
-  }
-  const [branch, head, gitDir] = await Promise.all([
-    runGit(worktreePath, ["symbolic-ref", "-q", "HEAD"], { silent: true }).catch(missingRef),
-    runGit(worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD"], { silent: true }).catch(missingRef),
-    runGit(worktreePath, ["rev-parse", "--absolute-git-dir"], { silent: true })
-  ])
-  if (!branch.trim() && !head.trim()) throw new Error("无法确认当前提交分支")
-  return JSON.stringify([await fs.realpath(gitDir.trimEnd()), branch.trimEnd(), head.trimEnd()])
+function readCommitPreviewRevision(worktreePath: string): Promise<string> {
+  return readGitPanelRevision(worktreePath, runGit)
 }
 
 function describeCommitPreviewBranch(revision: string): string {
   const [, ref, head] = JSON.parse(revision) as [string, string, string]
   return ref ? ref.replace(/^refs\/heads\//, "") : `HEAD @ ${head.slice(0, 12)}`
-}
-
-// Workspace rows use paths relative to the reviewed directory. Two directories
-// in the same checkout have identical Git revisions but different file selections.
-function workspacePanelRevision(scope: string, revision: string): string {
-  return JSON.stringify([scope, revision])
 }
 
 interface TaskCommitPreview {
@@ -6865,7 +6859,9 @@ export function registerModelHandlers(
           const result = await commitSelectedPanelFiles(
             worktreePath, filesToCommit, message,
             manualSelection ? assertManualCurrent : authorized?.assertCurrent ?? checkReviewedCommit,
-            new Set(filePaths!.flatMap(file => toWorktreeRelativePath(worktreePath, file)))
+            new Set(filePaths!.flatMap(file => toWorktreeRelativePath(worktreePath, file))),
+            options?.panelRevision && !manualSelection && !authorized
+              ? (JSON.parse(options.panelRevision) as [string, string])[1] : options?.panelRevision
           )
           commitSha = result.sha
           warning = result.warning

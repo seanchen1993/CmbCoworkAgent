@@ -173,6 +173,7 @@ TASK-123 #comment fix:修复 Git Panel diff 懒加载刷新问题 #CMBDevClaw
 注意：
 
 - 没有勾选文件时不能提交。
+- 面板在发布勾选文件的提交时会核对已确认的分支和原提交。Linux 和 macOS 需要 Git 2.28 或更高版本。Windows 上使用更早版本 Git 时，应用会调用随安装包提供的 MinGit 完成此次提交。
 
 ### 一次确认多个仓库的手动提交
 

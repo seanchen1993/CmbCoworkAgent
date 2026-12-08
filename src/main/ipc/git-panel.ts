@@ -21,6 +21,7 @@ import type { GitPanelOperationOptions, GitPanelRejectOptions } from "../../shar
 import { openStableWritableFileHandle } from "../services/stable-file-handle"
 import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/thread-incarnation"
 import { findSelectedCaseRenameSources } from "./git-panel-case-rename"
+import { readGitPanelRevision, workspacePanelRevision } from "./git-panel-revision"
 
 const execFileAsync = promisify(execFile)
 const GIT_COMMIT_HISTORY_LIMIT_PER_PROJECT = 80
@@ -1440,7 +1441,9 @@ async function rejectWorktreePaths(params: {
   const { threadId, filePaths, options } = params
   const startedAt = Date.now()
   const hasExplicitSelection = Array.isArray(filePaths)
-  const preparation = prepareGitPanelWrite(options?.panelRepository ? "exclusive-panel" : "panel")
+  const preparation = prepareGitPanelWrite(
+    options?.panelRepository || options?.panelRevision !== undefined ? "exclusive-panel" : "panel"
+  )
   let releaseWrite: (() => void) | undefined
   try {
     const entryThread = getThreadCore(threadId)
@@ -1465,6 +1468,21 @@ async function rejectWorktreePaths(params: {
     const exactPaths = external || options?.repositoryRelativePaths === true
     if (exactPaths) assertExactPanelFiles(worktreePath, filePaths)
     releaseWrite = await reserveGitPanelWrite(worktreePath, preparation)
+    const assertReviewed = async () => {
+      if (external) return target.assertCurrent?.()
+      if (options?.panelRevision === undefined) return
+      const live = await getThreadWorkspaceContext(threadId)
+      const current = live.workspacePath &&
+        await resolveGitOperationPath(live.workspacePath, options.worktreePath)
+      if (!matchesThreadIncarnation(getThreadCore(threadId), expectedThreadIncarnation) ||
+          !current || "error" in current || path.relative(current.worktreePath, worktreePath) ||
+          options.panelRevision !== workspacePanelRevision(
+            await realpath(worktreePath), await readGitPanelRevision(worktreePath, runGit)
+          )) {
+        throw new Error("当前工作区目录、分支或提交已变更，请刷新后重新确认回退")
+      }
+    }
+    await assertReviewed()
     const explicitSelections = hasExplicitSelection
       ? (filePaths || [])
           .map((rawPath) => {
@@ -1591,7 +1609,7 @@ async function rejectWorktreePaths(params: {
     }
     logGitTimestamp(threadId, "安全检查完成")
     const restoreStartedAt = Date.now()
-    await target.assertCurrent?.()
+    await assertReviewed()
     const restoreOptions = { threadId, skipNormalize: true }
     await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => !caseSources.has(file)), restoreOptions)
     await restorePathsToHead(gitRoot, plan.restoreTargets.filter(file => caseSources.has(file)), {
@@ -1603,6 +1621,7 @@ async function rejectWorktreePaths(params: {
       `restore 完成：${plan.restoreTargets.length} 个文件，耗时 ${formatDurationMs(restoreStartedAt)}`
     )
     const cleanStartedAt = Date.now()
+    if (plan.cleanTargets.length) await assertReviewed()
     await unstageNewPaths(gitRoot, plan.cleanTargets)
     let filesToDelete = plan.cleanTargets
     if (caseRenames.length) {
@@ -1617,6 +1636,7 @@ async function rejectWorktreePaths(params: {
       const candidates = new Set(caseRenames)
       filesToDelete = filesToDelete.filter(file => !candidates.has(file) || untracked.has(file))
     }
+    if (filesToDelete.length) await assertReviewed()
     if (external) {
       await discardAuthorizedNewFiles(gitRoot, filesToDelete)
     } else {

@@ -45,6 +45,12 @@ it.each(["linux", "darwin", "win32"] as const)("selects the long commit path tra
   expect(selectCommitPathspecTransport("git version 2.25.0", platform)).toBe("native-file")
 })
 
+it.each([["2.21.0", false], ["2.27.0", false], ["2.28.0", true], ["2.51.0", true]] as const)(
+  "checks native pre-publication reference hooks on Git %s", (version, supported) => {
+    expect(supportsTaskGitOperation("git version " + version, "reference-transaction")).toBe(supported)
+  }
+)
+
 let root: string
 let beforeCommit: string
 const file = (name: string): string => path.join(root, name)

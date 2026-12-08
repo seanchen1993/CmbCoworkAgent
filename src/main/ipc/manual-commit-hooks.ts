@@ -15,7 +15,7 @@ export async function prepareManualCommitHooks(
       throw error
     })
   )
-  if (!["pre-commit", "prepare-commit-msg", "commit-msg"].some((name) => names.has(name))) return []
+  const guardSelection = ["pre-commit", "prepare-commit-msg", "commit-msg"].some((name) => names.has(name))
   const guard = path.join(temporary, "hooks")
   await fs.mkdir(guard)
   // A full commit using a selection-only index may run post-index-change before
@@ -25,7 +25,8 @@ export async function prepareManualCommitHooks(
   }
   const readPaths =
     "git diff --cached --no-renames --name-only -z --no-ext-diff --ignore-submodules=none --"
-  const hookNames = new Set(["pre-commit", "commit-msg", ...names])
+  const hookNames = new Set(guardSelection ? ["pre-commit", "commit-msg", ...names] : names)
+  hookNames.add("reference-transaction")
   // Only forward Git's entry points, never user filenames as shell code.
   const forwarded = [
     "pre-commit",
@@ -39,6 +40,31 @@ export async function prepareManualCommitHooks(
   ]
   for (const name of forwarded.filter((name) => hookNames.has(name))) {
     const script = ["#!/bin/sh", "set -e"]
+    if (name === "reference-transaction") {
+      // Git has locked HEAD and its referent at "prepared". Checking the actual
+      // transaction also covers two different branches pointing to the same parent.
+      script.push(
+        'rows="$CMB_MANUAL_COMMIT_TMP/reference-rows"',
+        'cat > "$rows"',
+        'while read -r old new ref; do',
+        '  case "$ref" in HEAD|refs/heads/*|"$CMB_MANUAL_COMMIT_REF") ;; *) continue ;; esac',
+        '  if test "$1" = prepared; then',
+        '    branch=$(git symbolic-ref -q HEAD) || branch=HEAD',
+        '    parent=$old',
+        '    case "$old" in *[!0]*) ;; *) parent="" ;; esac',
+        '    if test "$branch" != "$CMB_MANUAL_COMMIT_REF" ||',
+        '       { test "$ref" != HEAD && test "$ref" != "$CMB_MANUAL_COMMIT_REF"; } ||',
+        '       test "$parent" != "$CMB_MANUAL_COMMIT_PARENT"; then',
+        '      echo "提交发布时目标分支或提交已变更，请刷新后重新确认" >&2',
+        '      exit 1',
+        '    fi',
+        '  elif test "$1" = committed; then',
+        '    printf "%s\\n" "$new" > "$CMB_MANUAL_COMMIT_TMP/published"',
+        '  fi',
+        'done < "$rows"',
+        'exec < "$rows"'
+      )
+    }
     if (name === "pre-commit" && expectedPaths === undefined) {
       script.push(readPaths + ' > "$CMB_MANUAL_COMMIT_TMP/before"')
     }
