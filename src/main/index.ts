@@ -74,6 +74,7 @@ import { createNativeClosePrompt } from "./native-close-prompt"
 import {
   enterpriseLoginPageUrl,
   isStartupLoginRetry,
+  isStartupLoginStatus,
   loadMainWindowStartupDocument
 } from "./main-window-startup"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
@@ -715,7 +716,12 @@ function requestNativeWindowCloseChoice(window: BrowserWindow): void {
 function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayPromptReason): void {
   if (window.isDestroyed()) return
   if (nativeClosePrompt.isOpen) return
-  if (window.webContents.isDestroyed() || window.webContents.isCrashed() || mainWindowUnresponsive) {
+  if (
+    window.webContents.isDestroyed() ||
+    window.webContents.isCrashed() ||
+    mainWindowUnresponsive ||
+    isStartupLoginStatus(window.webContents.getURL(), import.meta.env.VITE_LOGIN_PT)
+  ) {
     requestNativeWindowCloseChoice(window)
     return
   }

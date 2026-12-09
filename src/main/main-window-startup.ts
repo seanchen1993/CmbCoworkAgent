@@ -12,10 +12,25 @@ function loginStatusDocument(body: string): string {
 const loginWaitingDocument = loginStatusDocument(
   '<p role="status">正在连接企业登录服务…</p><p>若长时间未响应，请检查企业网络连接。</p>'
 )
+
 function loginOfflineDocument(loginUrl: string): string {
   const href = loginUrl.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")
   return loginStatusDocument(
     `<p>无法连接企业登录服务。请检查网络连接后<a href="${href}">重试登录</a>。</p>`
+  )
+}
+
+export function isStartupLoginStatus(
+  current: string,
+  loginEnvironment: string | undefined
+): boolean {
+  return (
+    current === loginWaitingDocument ||
+    Boolean(
+      loginEnvironment &&
+      current.startsWith("data:") &&
+      current === loginOfflineDocument(enterpriseLoginPageUrl(loginEnvironment))
+    )
   )
 }
 

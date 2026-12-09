@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import {
   enterpriseLoginPageUrl,
   isStartupLoginRetry,
+  isStartupLoginStatus,
   loadMainWindowStartupDocument
 } from "./main-window-startup"
 import type { UserInfoConfig } from "./storage"
@@ -39,6 +40,7 @@ describe("main window startup navigation", () => {
       expect(window.loadFile).not.toHaveBeenCalled()
       expect(window.loadURL).toHaveBeenCalledTimes(2)
       const status = decodeURIComponent(window.loadURL.mock.calls[0][0])
+      expect(isStartupLoginStatus(window.loadURL.mock.calls[0][0], "test")).toBe(true)
       expect(status).toContain("正在连接企业登录服务")
       expect(status).toContain("default-src 'none'")
       expect(status).not.toMatch(/<script|\bsrc=|\bhref=/i)
@@ -114,6 +116,9 @@ describe("main window startup navigation", () => {
     await loadMainWindowStartupDocument(window, options)
     expect(window.loadURL).toHaveBeenCalledWith(enterpriseLoginPageUrl("test"))
     const offline = window.loadURL.mock.calls[2][0]
+    expect(isStartupLoginStatus(offline, "test")).toBe(true)
+    expect(isStartupLoginStatus(enterpriseLoginPageUrl("test"), "test")).toBe(false)
+    expect(isStartupLoginStatus("data:text/html,another-page", "test")).toBe(false)
     const html = decodeURIComponent(offline)
     expect(html).toContain("无法连接企业登录服务")
     expect(html).toContain("default-src 'none'")
