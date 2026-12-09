@@ -16,7 +16,9 @@ import {
 } from "../../../../shared/git-panel-change-metadata"
 import type { GitPanelRepository } from "../../../../shared/git-panel-repository"
 import type { GitCommitHistoryRecord } from "../../../../shared/git-commit-history"
-import { GitPanelChangeBadge } from "./GitPanelChangeBadge"
+import { cn } from "@/lib/utils"
+import { GitPanelColumns, GitPanelEmptyPreview } from "./GitPanelColumns"
+import { GitPanelChangeBadge, GitPanelFilePreviewButton } from "./GitPanelChangeBadge"
 import { GitCommitDialog, type CommitType, type GitCommitDraft } from "./GitCommitDialog"
 import { DiffDisplay } from "@/components/chat/DiffDisplay"
 import { isBinaryFile } from "@/lib/file-types"
@@ -165,14 +167,14 @@ function RepositoryGroup({
   updateSelection,
   reload,
   onViewFile,
-  detail
+  viewedPath
 }: {
   group: CommitGroup
   running: boolean
   updateSelection: (selected: Set<string>) => void
   reload: () => void
   onViewFile?: (file: string) => void
-  detail?: ReactNode
+  viewedPath?: string
 }): React.JSX.Element {
   const { repo, preview, state, selected } = group
   const files = preview?.files ?? EMPTY_FILES
@@ -185,7 +187,6 @@ function RepositoryGroup({
   }, [files, filter])
   const branch = preview?.branch ?? repo.branch
   const Row = onViewFile ? "div" : "label"
-  const FileName = onViewFile ? "button" : "span"
   return (
     <section
       role="group"
@@ -211,7 +212,12 @@ function RepositoryGroup({
           ) : (
             <ChevronRight className="size-3.5 shrink-0" />
           )}
-          <span className="break-all font-mono">{repo.path}</span>
+          <span
+            title={repo.path}
+            className={cn("font-mono", onViewFile ? "truncate" : "break-all")}
+          >
+            {repo.path}
+          </span>
         </button>
         <span className="shrink-0 text-muted-foreground">
           {repo.source === "authorized" ? "任务授权" : "工作区"}
@@ -254,7 +260,7 @@ function RepositoryGroup({
           aria-label="筛选此仓库文件"
           placeholder="筛选文件路径"
           value={filter}
-          className="ml-5 mt-2 rounded border border-input bg-background px-2 py-1"
+          className="ml-5 mt-2 max-w-[calc(100%-1.25rem)] rounded border border-input bg-background px-2 py-1"
           onChange={(event) => {
             setFilter(event.target.value)
             setLimit(FILE_PAGE_SIZE)
@@ -264,7 +270,13 @@ function RepositoryGroup({
       {expanded &&
         state === "ready" &&
         visibleFiles.slice(0, limit).map((file) => (
-          <Row key={file.path} className="ml-5 mt-1 flex items-center gap-2 py-0.5">
+          <Row
+            key={file.path}
+            className={cn(
+              "mt-1 flex min-w-0 items-center gap-2 py-0.5",
+              !onViewFile && "ml-5"
+            )}
+          >
             <input
               type="checkbox"
               className="size-3.5 shrink-0 accent-blue-600"
@@ -278,21 +290,27 @@ function RepositoryGroup({
                 updateSelection(next)
               }}
             />
-            <FileName
-              {...(onViewFile
-                ? {
-                    type: "button" as const,
-                    onClick: () => onViewFile(file.path),
-                    "aria-label": `查看 ${file.path} 的 diff`
-                  }
-                : {})}
-              className="min-w-0 flex-1 truncate text-left font-mono"
-              title={file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
-            >
-              {file.previousPath && <>{file.previousPath} → </>}
-              {file.path}
-            </FileName>
-            <GitPanelChangeBadge change={getGitPanelChangePresentation(file)} />
+            {onViewFile ? (
+              <GitPanelFilePreviewButton
+                change={getGitPanelChangePresentation(file)}
+                path={file.path}
+                previousPath={file.previousPath}
+                name={file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
+                expanded={viewedPath === file.path}
+                onClick={() => onViewFile(file.path)}
+              />
+            ) : (
+              <>
+                <span
+                  className="min-w-0 flex-1 truncate text-left font-mono"
+                  title={file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
+                >
+                  {file.previousPath && <>{file.previousPath} → </>}
+                  {file.path}
+                </span>
+                <GitPanelChangeBadge change={getGitPanelChangePresentation(file)} />
+              </>
+            )}
           </Row>
         ))}
       {expanded && state === "ready" && visibleFiles.length > limit && (
@@ -304,7 +322,6 @@ function RepositoryGroup({
           显示更多文件（已显示 {limit}/{visibleFiles.length}）
         </button>
       )}
-      {expanded && state === "ready" && detail}
     </section>
   )
 }
@@ -633,7 +650,7 @@ export function GitMultiRepositoryCommitDialog({
   }
 
   const repositoryGroups = (
-    <div className="mx-4 space-y-2">
+    <div className={cn("space-y-2", panel && !confirming ? "mx-2" : "mx-4")}>
       <label className="flex items-center gap-2 text-xs font-medium">
         <CheckAll
           label="选择全部仓库的文件"
@@ -689,24 +706,7 @@ export function GitMultiRepositoryCommitDialog({
                     )
                 : undefined
             }
-            detail={
-              panel &&
-              !confirming &&
-              viewing?.repo === group.repo.path &&
-              group.preview?.files.some((file) => file.path === viewing.path) && (
-                <RepositoryFileDiff
-                  key={JSON.stringify([
-                    group.scope,
-                    group.preview.panelRevision,
-                    group.preview.panelBindingVersion,
-                    viewing.path
-                  ])}
-                  threadId={threadId}
-                  group={group}
-                  file={viewing.path}
-                />
-              )
-            }
+            viewedPath={viewing?.repo === group.repo.path ? viewing.path : undefined}
             running={running || complete || (loading && group.state !== "ready")}
             updateSelection={(selected) => patchGroup(group.repo.path, { selected })}
             reload={() => {
@@ -719,6 +719,40 @@ export function GitMultiRepositoryCommitDialog({
   )
 
   if (panel && !confirming) {
+    const group = ready.find((item) => item.repo.path === viewing?.repo)
+    const preview = group?.preview
+    const file = preview?.files.find((item) => item.path === viewing?.path)
+    const diffPane =
+      group && preview && file ? (
+        <>
+          <div className="flex min-w-0 shrink-0 items-center gap-2 border-b border-border/70 px-3 py-2 text-xs">
+            <GitPanelChangeBadge change={getGitPanelChangePresentation(file)} />
+            <div className="min-w-0">
+              <div className="truncate font-mono" title={file.path}>
+                {file.path}
+              </div>
+              <div className="truncate text-muted-foreground" title={group.repo.path}>
+                {group.repo.path}
+              </div>
+            </div>
+          </div>
+          <div className="right-panel-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-2 text-xs">
+            <RepositoryFileDiff
+              key={JSON.stringify([
+                group.scope,
+                preview.panelRevision,
+                preview.panelBindingVersion,
+                file.path
+              ])}
+              threadId={threadId}
+              group={group}
+              file={file.path}
+            />
+          </div>
+        </>
+      ) : (
+        <GitPanelEmptyPreview />
+      )
     return (
       <div className="flex h-full min-h-0 flex-col rounded-xl border border-border/70 bg-background-elevated">
         <div className="flex flex-wrap items-center gap-2 border-b p-2">
@@ -730,7 +764,11 @@ export function GitMultiRepositoryCommitDialog({
             刷新
           </Button>
         </div>
-        <div className="min-h-0 flex-1 overflow-auto py-2">{repositoryGroups}</div>
+        <GitPanelColumns preview={diffPane}>
+          <div className="right-panel-scroll min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-2">
+            {repositoryGroups}
+          </div>
+        </GitPanelColumns>
       </div>
     )
   }

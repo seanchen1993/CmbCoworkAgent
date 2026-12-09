@@ -21,7 +21,8 @@ import {
 import { cn } from "@/lib/utils"
 import { DiffDisplay } from "@/components/chat/DiffDisplay"
 import { getGitPanelChangePresentation } from "@/lib/git-panel-change-presentation"
-import { GitPanelChangeBadge } from "./GitPanelChangeBadge"
+import { GitPanelColumns, GitPanelEmptyPreview } from "./GitPanelColumns"
+import { GitPanelChangeBadge, GitPanelFilePreviewButton } from "./GitPanelChangeBadge"
 import {
   getGitPanelFileOperationPaths,
   type GitPanelFileDiffSummary,
@@ -213,26 +214,14 @@ function GitPanelFileButton({
   const previousPath = change.pathChange && file.previousPath
     ? getRepositoryFileDisplayPath(file.previousPath, repository)
     : undefined
-  const description = [change.label, change.detail, previousPath && `${previousPath} → ${path}`]
-    .filter(Boolean).join(" · ")
-  return (
-    <button
-      type="button"
-      aria-pressed={expanded}
-      aria-label={`查看 ${path} 的 diff`}
-      aria-description={description}
-      title={previousPath ? description : `${path} · ${description}`}
-      onClick={() => onToggle(file.path)}
-      className={cn(
-        "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
-        change.shortLabel && "@container/file",
-        expanded && "bg-blue-500/10"
-      )}
-    >
-      <span className="min-w-0 flex-1 truncate font-mono font-semibold">{name}</span>
-      <GitPanelChangeBadge change={change} compact />
-    </button>
-  )
+  return <GitPanelFilePreviewButton
+    change={change}
+    path={path}
+    previousPath={previousPath}
+    name={name}
+    expanded={expanded}
+    onClick={() => onToggle(file.path)}
+  />
 }
 
 function makeDirectoryCollapseKey(repositoryKey: string, directoryId: string): string {
@@ -1865,19 +1854,7 @@ function GitPanelWorkspaceView({
       : null
 
     if (!selectedFile) {
-      return (
-        <div className="flex h-full min-h-0 flex-col items-center justify-center gap-3 p-6 text-center">
-          <div className="flex size-10 items-center justify-center rounded-full border border-border/70 bg-muted/30">
-            <GitCompareArrows className="size-4.5 text-muted-foreground" />
-          </div>
-          <div>
-            <div className="text-sm font-medium text-foreground">查看文件变更</div>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              在左侧文件列表中选择一个变更文件，这里将展示它的 diff 内容。
-            </p>
-          </div>
-        </div>
-      )
+      return <GitPanelEmptyPreview />
     }
 
     const file = selectedFile
@@ -2441,16 +2418,11 @@ function GitPanelWorkspaceView({
           )}
         </div>
       </div>
-      <div className="flex min-h-0 flex-1" aria-busy={loading}>
-        {/* 左侧：变更文件 tree 列表 */}
-        <div
-          className={cn(
-            "flex min-h-0 flex-col bg-background-elevated",
-            shouldExpandEmptyDiffState
-              ? "min-w-0 flex-1"
-              : "w-[min(340px,42%)] shrink-0 border-r border-border/70"
-          )}
-        >
+      <GitPanelColumns
+        busy={loading}
+        listOnly={shouldExpandEmptyDiffState}
+        preview={!shouldExpandEmptyDiffState && isDiffReady && visibleDiffFiles.length > 0 && renderDiffPane()}
+      >
           <div className="shrink-0 border-b border-border/70 px-3 py-2">
             {combinedError && (
               <div className="flex min-w-0 items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
@@ -2767,13 +2739,7 @@ function GitPanelWorkspaceView({
               </>
             )}
           </div>
-        </div>
-        {!shouldExpandEmptyDiffState && (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background-elevated">
-            {isDiffReady && visibleDiffFiles.length > 0 && renderDiffPane()}
-          </div>
-        )}
-      </div>
+      </GitPanelColumns>
 
       <GitCommitDialog
         open={!hasCheckoutRefresh(checkoutRefreshRoots, commitRepository) && submitAction === "commit"}

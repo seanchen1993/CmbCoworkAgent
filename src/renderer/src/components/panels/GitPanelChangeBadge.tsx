@@ -33,3 +33,40 @@ export function GitPanelChangeBadge({
     </span>
   )
 }
+
+export function GitPanelFilePreviewButton({
+  change,
+  path,
+  previousPath,
+  name,
+  expanded,
+  onClick
+}: {
+  change: GitPanelChangePresentation
+  path: string
+  previousPath?: string
+  name: string
+  expanded: boolean
+  onClick: () => void
+}): React.JSX.Element {
+  const description = [change.label, change.detail, previousPath && `${previousPath} → ${path}`]
+    .filter(Boolean).join(" · ")
+  return (
+    <button
+      type="button"
+      aria-pressed={expanded}
+      aria-label={`查看 ${path} 的 diff`}
+      aria-description={description}
+      title={previousPath ? description : `${path} · ${description}`}
+      onClick={onClick}
+      className={cn(
+        "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+        change.shortLabel && "@container/file",
+        expanded && "bg-blue-500/10"
+      )}
+    >
+      <span className="min-w-0 flex-1 truncate font-mono font-semibold">{name}</span>
+      <GitPanelChangeBadge change={change} compact />
+    </button>
+  )
+}
