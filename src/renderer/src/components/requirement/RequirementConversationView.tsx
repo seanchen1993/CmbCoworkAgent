@@ -88,7 +88,6 @@ const selectWorkspaceFiles = (state: ThreadState): ThreadState["workspaceFiles"]
 const selectScheduledTaskLoading = (state: ThreadState): boolean => state.scheduledTaskLoading
 const selectQueueAutoDrainSuppressed = (state: ThreadState): boolean =>
   state.queueAutoDrainSuppressed
-const selectGoalStatus = (state: ThreadState): string | undefined => state.goalUi.goal?.status
 const selectHistoryLoading = (state: ThreadState): boolean => state.historyLoading
 const selectQueuedMessages = (state: ThreadState): ThreadState["queuedMessages"] =>
   state.queuedMessages
@@ -281,7 +280,6 @@ function RequirementConversationSession({
     useThreadStateSelector(threadId, selectScheduledTaskLoading) ?? false
   const queueAutoDrainSuppressed =
     useThreadStateSelector(threadId, selectQueueAutoDrainSuppressed) ?? false
-  const goalStatus = useThreadStateSelector(threadId, selectGoalStatus)
   const historyLoading = useThreadStateSelector(threadId, selectHistoryLoading) ?? false
   const queuedMessages =
     useThreadStateSelector(threadId, selectQueuedMessages) ?? EMPTY_QUEUED_MESSAGES
@@ -300,6 +298,7 @@ function RequirementConversationSession({
   // flip the PRD tabs without switching the conversation away and back.
   const reloadRequirementManifestRef = useRef<(() => Promise<RequirementPrdManifest | null>) | null>(null)
   const publishRequestQueuedRef = useRef(false)
+  const tokenLookupInFlightRef = useRef(false)
   // A requirement can own multiple conversations. Do not render a requirement-level PRD
   // cache before the selected conversation's manifest has been read and validated.
   const [prototypeRoute, setPrototypeRoute] = useState<PrototypeRoute>(null)
@@ -312,7 +311,6 @@ function RequirementConversationSession({
   const [manifestThreadId, setManifestThreadId] = useState<string | null>(null)
   const [manifestLoading, setManifestLoading] = useState(false)
   const [manifestError, setManifestError] = useState<string | null>(null)
-  const [publishRequestQueued, setPublishRequestQueued] = useState(false)
   const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
   const [tokenDraft, setTokenDraft] = useState("")
   const [tokenSaving, setTokenSaving] = useState(false)
@@ -837,7 +835,6 @@ function RequirementConversationSession({
     setPreviewTab("source")
     restoredManifestThreadRef.current = null
     publishRequestQueuedRef.current = false
-    setPublishRequestQueued(false)
   }, [requirement.id, threadId])
 
   useEffect(() => {
@@ -869,12 +866,9 @@ function RequirementConversationSession({
   }, [activeThreadId, requirement.id, requirement.threadIds])
 
   useEffect(() => {
-    const sessionPaused =
-      queueAutoDrainSuppressed || goalStatus === "paused"
-    if (!sessionPaused || !publishRequestQueuedRef.current) return
+    if (!queueAutoDrainSuppressed || !publishRequestQueuedRef.current) return
     publishRequestQueuedRef.current = false
-    setPublishRequestQueued(false)
-  }, [goalStatus, queueAutoDrainSuppressed])
+  }, [queueAutoDrainSuppressed])
 
   const attachConversation = useCallback(
     async (
@@ -1125,9 +1119,8 @@ function RequirementConversationSession({
         const syncedManifest = normalizeRequirementSpaceManifest(rawManifest)
         setRequirementSpaceManifest(syncedManifest)
         setManifestThreadId(requestThreadId)
-        if (isRequirementSpacePublished(syncedManifest)) {
+        if (syncedManifest.prd.prDetailUrl?.trim()) {
           publishRequestQueuedRef.current = false
-          setPublishRequestQueued(false)
         }
         return syncedManifest
       } catch (error) {
@@ -1154,34 +1147,50 @@ function RequirementConversationSession({
       if (
         !threadActions ||
         !normalizedToken ||
-        isRequirementSpacePublished(requirementSpaceManifest) ||
+        requirementSpaceManifest?.prd.prDetailUrl?.trim() ||
         publishRequestQueuedRef.current
       ) {
         return
       }
 
       publishRequestQueuedRef.current = true
-      setPublishRequestQueued(true)
       threadActions.addQueuedMessage({
         id: crypto.randomUUID(),
         text: `${REQUIREMENT_SPACE_PUBLISH_MESSAGE}\n\n${LEANSTAR_TOKEN_MESSAGE_PREFIX}${normalizedToken}`,
         created_at: new Date(),
         updated_at: new Date()
       })
+      threadActions.setQueueAutoDrainSuppressed(false)
       toast.success("已向对话发送发布到需求空间请求")
     },
     [requirementSpaceManifest, threadActions]
   )
 
   const handlePublishToRequirementSpace = useCallback(async (): Promise<void> => {
-    if (
-      !threadActions ||
-      isRequirementSpacePublished(requirementSpaceManifest) ||
-      publishRequestQueuedRef.current
-    ) {
+    if (!threadActions || requirementSpaceManifest?.prd.prDetailUrl?.trim()) {
       return
     }
 
+    if (
+      queuedMessages.some((message) => message.text.startsWith(REQUIREMENT_SPACE_PUBLISH_MESSAGE))
+    ) {
+      publishRequestQueuedRef.current = true
+      threadActions.setQueueAutoDrainSuppressed(false)
+      toast.info("发布请求已在对话队列中，正在继续发送")
+      return
+    }
+
+    if (publishRequestQueuedRef.current) {
+      toast.info("发布请求已发送，请在对话中查看进度")
+      return
+    }
+
+    if (tokenLookupInFlightRef.current) {
+      toast.info("正在读取身份令牌，请稍候")
+      return
+    }
+
+    tokenLookupInFlightRef.current = true
     setTokenSaving(true)
     try {
       const tokenResult = await window.api.requirements.getToken()
@@ -1196,9 +1205,10 @@ function RequirementConversationSession({
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "读取 Token 失败")
     } finally {
+      tokenLookupInFlightRef.current = false
       setTokenSaving(false)
     }
-  }, [queuePublishToRequirementSpace, requirementSpaceManifest, threadActions])
+  }, [queuePublishToRequirementSpace, queuedMessages, requirementSpaceManifest, threadActions])
 
   const handleConfirmLeanstarToken = useCallback(async (): Promise<void> => {
     const token = tokenDraft.trim()
@@ -1361,9 +1371,8 @@ function RequirementConversationSession({
         }
       }
       // Reset publish queue when the conversation ended without a successful publish
-      if (!isRequirementSpacePublished(manifest)) {
+      if (!manifest.prd.prDetailUrl?.trim()) {
         publishRequestQueuedRef.current = false
-        setPublishRequestQueued(false)
       }
     }
 
@@ -1474,8 +1483,6 @@ function RequirementConversationSession({
             manifestError={manifestError}
             statusRefreshing={statusRefreshing}
             conversationLoading={conversationLoading}
-            tokenSaving={tokenSaving}
-            publishRequestQueued={publishRequestQueued}
             prdGenerationCompleted={prdGenerationCompleted}
             prototypeCompleted={prototypeCompleted}
             fullPrdDesignEntry={fullPrdDesignEntry}

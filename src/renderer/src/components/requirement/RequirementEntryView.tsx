@@ -225,6 +225,7 @@ export function RequirementEntryView({
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
   const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
   const [requirementSpaceKeywords, setRequirementSpaceKeywords] = useState("")
+  const [mineOnly, setMineOnly] = useState(false)
   const [requirementListSelection, setRequirementListSelection] = useState(
     readRequirementListSelection
   )
@@ -505,6 +506,13 @@ export function RequirementEntryView({
       requirementSpaceLoadedRef.current = false
       return
     }
+    const currentUserId = currentUser?.id === "current-user" ? "" : (currentUser?.id?.trim() ?? "")
+    if (mineOnly && !currentUserId) {
+      setRequirementSpaceError("无法获取当前用户 ID，请重新登录后重试")
+      setRequirementSpaceTotal(0)
+      setRequirements((current) => current.filter((item) => item.origin !== "space"))
+      return
+    }
     let cancelled = false
     setRequirementSpaceLoading(true)
     setRequirementSpaceError(null)
@@ -513,7 +521,7 @@ export function RequirementEntryView({
         implementGroupDevopsOrgId,
         requirementSpacePage + 1,
         requirementSpacePageSize,
-        requirementSpaceKeywords
+        mineOnly ? currentUserId : requirementSpaceKeywords
       )
       .then((page) => {
         if (cancelled) return []
@@ -568,6 +576,8 @@ export function RequirementEntryView({
     }
   }, [
     currentUserOrgName,
+    currentUser,
+    mineOnly,
     selectedSpaceOrgId,
     spaceNamespaces,
     requirementSpaceRetryToken,
@@ -1176,6 +1186,18 @@ export function RequirementEntryView({
         <RequirementHistoryView
           requirements={requirements}
           currentUser={currentUser}
+          mineOnly={mineOnly}
+          onMineOnlyChange={(nextMineOnly) => {
+            if (nextMineOnly === mineOnly) return
+            if (sourceFilter === "space") {
+              requirementSpaceLoadedRef.current = false
+              setRequirementSpacePage(0)
+              setRequirementSpaceTotal(0)
+              setRequirementSpaceError(null)
+              setRequirements((current) => current.filter((item) => item.origin !== "space"))
+            }
+            setMineOnly(nextMineOnly)
+          }}
           sourceFilter={sourceFilter}
           requirementSpaceLoading={requirementSpaceLoading || spaceTreeLoading}
           requirementSpaceError={requirementSpaceError}

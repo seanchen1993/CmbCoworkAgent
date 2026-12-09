@@ -267,11 +267,12 @@ export const leanstarRequirementsApi = {
     if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
       const items = (
         implementGroupDevopsOrgId === "mock-org-001" ? REQUIREMENT_SPACE_MOCK_ITEMS : []
-      ).filter((item) =>
-        `${item.code} ${item.title} ${item.ownerName ?? ""}`
+      ).filter((item) => {
+        const ownerId = typeof item.owner === "string" ? item.owner : (item.owner?.id ?? "")
+        return `${item.code} ${item.title} ${item.ownerName ?? ""} ${item.ownerSapId ?? ""} ${ownerId}`
           .toLocaleLowerCase()
           .includes(keywords.trim().toLocaleLowerCase())
-      )
+      })
       return Promise.resolve({
         content: items.slice((page - 1) * size, page * size),
         total: items.length

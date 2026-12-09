@@ -818,15 +818,12 @@ export function BrowserPanel({
     setIsCapturing(true)
     try {
       const result = await window.api.browser.captureScreenshot()
-      if (!result.success || !result.dataUrl) {
+      if (!result.success) {
         reportBrowserError(result.error || "截图失败")
         return
       }
-      const link = document.createElement("a")
-      link.href = result.dataUrl
-      link.download = `cmbdevclaw-browser-${Date.now()}.png`
-      link.click()
-      toast.success("截图已生成")
+      if (result.copied) toast.success("截图已保存到下载目录，并已复制到剪贴板")
+      else toast.warning("截图已保存到下载目录，但复制到剪贴板失败")
     } catch (error) {
       console.error(`${BROWSER_PANEL_LOG_PREFIX} Screenshot failed: ${formatError(error)}`)
       reportBrowserError(formatError(error) || "截图失败")

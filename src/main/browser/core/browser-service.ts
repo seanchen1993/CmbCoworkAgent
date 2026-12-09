@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   shell,
   WebContentsView,
   type CookiesSetDetails,
@@ -9,6 +10,7 @@ import {
   type WebContents
 } from "electron"
 import { existsSync } from "fs"
+import { writeFile } from "node:fs/promises"
 import { basename, extname, isAbsolute, join, posix, relative, resolve, win32 } from "path"
 import { pathToFileURL } from "url"
 import {
@@ -953,7 +955,26 @@ export class BrowserService {
 
     try {
       const image = await session.view.webContents.capturePage()
-      return { success: true, dataUrl: image.toDataURL() }
+      if (image.isEmpty()) return { success: false, error: "截图为空" }
+      const fileName = `cmbdevclaw-browser-${Date.now()}.png`
+      const savePath = resolveAvailableBrowserDownloadPath(this.getDownloadDirectory(), fileName)
+      await writeFile(savePath, image.toPNG())
+      const now = new Date().toISOString()
+      this.updateDownload({
+        id: `browser-screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        fileName: basename(savePath),
+        savePath,
+        status: "completed",
+        startedAt: now,
+        endedAt: now
+      }, true)
+      try {
+        clipboard.writeImage(image)
+        return { success: true, filePath: savePath, copied: true }
+      } catch (error) {
+        return { success: true, filePath: savePath, copied: false,
+          error: error instanceof Error ? error.message : String(error) }
+      }
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) }
     }
