@@ -1,4 +1,4 @@
-import { shouldKeepForegroundThreadReaders } from "../services/foreground-thread-readers"
+import { retainIdleWorkspaceThreadReader } from "../services/workspace-thread-readers"
 import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { ResourceLimits, Worker } from "node:worker_threads"
 import { getDbPath } from "../storage"
@@ -110,7 +110,7 @@ export class ThreadMetadataHydrationClient {
   constructor(
     private readonly workerFactory: WorkerFactory = createBundledWorker,
     private readonly databasePath: () => string = getDbPath,
-    private readonly keepWarm?: () => boolean
+    private readonly retainWhenIdle?: (worker: Worker) => boolean
   ) {}
 
   private handleResponse = (response: ThreadMetadataHydrationWorkerResponse): void => {
@@ -191,7 +191,7 @@ export class ThreadMetadataHydrationClient {
         }
         this.worker = worker
         this.idle.watch(worker, () => {
-          if (this.worker !== worker || this.closing || this.activeRequestCount > 0 || this.keepWarm?.()) {
+          if (this.worker !== worker || this.closing || this.activeRequestCount > 0 || this.retainWhenIdle?.(worker)) {
             return false
           }
           this.worker = null
@@ -589,7 +589,7 @@ let defaultClient: ThreadMetadataHydrationClient | null = null
 
 function getDefaultClient(): ThreadMetadataHydrationClient {
   defaultClient ??= new ThreadMetadataHydrationClient(
-    createBundledWorker, getDbPath, shouldKeepForegroundThreadReaders
+    createBundledWorker, getDbPath, retainIdleWorkspaceThreadReader
   )
   return defaultClient
 }

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { DatabaseSync } from "node:sqlite"
 import { build } from "esbuild"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import {
   THREAD_METADATA_HYDRATION_MAX_ACTIVE_REQUESTS,
   THREAD_METADATA_HYDRATION_WORKER_RESOURCE_LIMITS,
@@ -95,6 +95,37 @@ function clientFor(path: string): ThreadMetadataHydrationClient {
 }
 
 describe("ThreadMetadataHydrationClient", () => {
+  it("releases its SQLite handle while idle and reads new commits and database paths on reuse", async () => {
+    const { path, database } = fixture()
+    const other = fixture()
+    let selectedPath = path
+    const worker = new Worker(workerPath)
+    const factory = vi.fn(async () => worker)
+    const client = new ThreadMetadataHydrationClient(factory, () => selectedPath)
+    clients.push(client)
+    try {
+      expect((await client.readListPage()).threads).toHaveLength(0)
+      database.exec("PRAGMA busy_timeout = 0")
+      expect(() => database.exec("PRAGMA journal_mode = DELETE")).toThrow(/locked|busy/i)
+      worker.postMessage({ type: "release-database" })
+      // SQLite can leave WAL mode only after the reader has released its connection.
+      await vi.waitFor(() => database.exec("PRAGMA journal_mode = DELETE"))
+      database.exec("PRAGMA journal_mode = WAL")
+      database.prepare(
+        "INSERT INTO threads (thread_id, created_at, updated_at, metadata, status, title) " +
+        "VALUES ('new', 1, 2, '{}', 'idle', 'new')"
+      ).run()
+      expect((await client.readListPage()).threads).toHaveLength(1)
+      worker.postMessage({ type: "release-database" })
+      selectedPath = other.path
+      expect((await client.readListPage()).threads).toHaveLength(0)
+      expect(factory).toHaveBeenCalledOnce()
+    } finally {
+      database.close()
+      other.database.close()
+    }
+  })
+
   it("bounds its heap and rejects a clean early exit before replacing the worker", async () => {
     expect(THREAD_METADATA_HYDRATION_WORKER_RESOURCE_LIMITS.maxOldGenerationSizeMb).toBe(256)
     const { database, path } = fixture()

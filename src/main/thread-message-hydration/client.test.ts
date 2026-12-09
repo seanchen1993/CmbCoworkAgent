@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { DatabaseSync } from "node:sqlite"
 import { build } from "esbuild"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import {
   THREAD_MESSAGE_HYDRATION_MAX_ACTIVE_REQUESTS,
   THREAD_MESSAGE_HYDRATION_WORKER_RESOURCE_LIMITS,
@@ -258,6 +258,34 @@ afterEach(async () => {
 })
 
 describe("thread message hydration worker", () => {
+  it("releases its SQLite handle while idle and reads new commits and database paths on reuse", async () => {
+    const { path, database } = createDatabase()
+    const other = createDatabase()
+    let selectedPath = path
+    const worker = new Worker(workerBundlePath)
+    const factory = vi.fn(async () => worker)
+    const client = new ThreadMessageHydrationClient(factory, () => selectedPath)
+    clients.push(client)
+    try {
+      expect((await client.readPage("shape")).messages).toHaveLength(0)
+      database.exec("PRAGMA busy_timeout = 0")
+      expect(() => database.exec("PRAGMA journal_mode = DELETE")).toThrow(/locked|busy/i)
+      worker.postMessage({ type: "release-database" })
+      // SQLite can leave WAL mode only after the reader has released its connection.
+      await vi.waitFor(() => database.exec("PRAGMA journal_mode = DELETE"))
+      database.exec("PRAGMA journal_mode = WAL")
+      insertShapeFixture(database)
+      expect((await client.readPage("shape")).messages).toHaveLength(3)
+      worker.postMessage({ type: "release-database" })
+      selectedPath = other.path
+      expect((await client.readPage("shape")).messages).toHaveLength(0)
+      expect(factory).toHaveBeenCalledOnce()
+    } finally {
+      database.close()
+      other.database.close()
+    }
+  })
+
   it("runs oversized-row parsing inside a bounded worker heap", () => {
     expect(THREAD_MESSAGE_HYDRATION_WORKER_RESOURCE_LIMITS).toEqual({
       maxOldGenerationSizeMb: 256,

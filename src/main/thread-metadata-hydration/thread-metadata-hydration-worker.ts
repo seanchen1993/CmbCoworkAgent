@@ -39,7 +39,7 @@ function getDatabase(path: string): ReturnType<typeof openThreadMessageHydration
 }
 
 function failure(
-  request: Exclude<ThreadMetadataHydrationWorkerRequest, { type: "shutdown" }>,
+  request: Exclude<ThreadMetadataHydrationWorkerRequest, { type: "shutdown" | "release-database" }>,
   error: unknown
 ): ThreadMetadataHydrationWorkerResponse {
   const normalized = error instanceof Error ? error : new Error(String(error))
@@ -70,6 +70,10 @@ function failure(
 }
 
 workerPort.on("message", (request: ThreadMetadataHydrationWorkerRequest) => {
+  if (request.type === "release-database") {
+    closeDatabase()
+    return
+  }
   if (request.type === "shutdown") {
     closeDatabase()
     workerPort.postMessage({

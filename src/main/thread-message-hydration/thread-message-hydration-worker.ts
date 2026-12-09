@@ -54,6 +54,10 @@ function errorResponse(
 }
 
 workerPort.on("message", (request: ThreadMessageHydrationWorkerRequest) => {
+  if (request.type === "release-database") {
+    closeDatabase()
+    return
+  }
   if (request.type === "shutdown") {
     closeDatabase()
     workerPort.postMessage({
