@@ -3592,7 +3592,7 @@ export function getSubagentTranscriptStartupSource(
   threadId: string
 ): "missing" | "check-legacy" | "buckets" | "empty" {
   const stmt = getDb().prepare(
-    `SELECT thread_values IS NULL AS no_values,
+    `SELECT octet_length(thread_values) AS value_bytes,
             CASE WHEN octet_length(thread_values) <= 4096 THEN thread_values END AS small_values,
             EXISTS (SELECT 1 FROM thread_subagent_buckets
                      WHERE thread_id = threads.thread_id) AS has_buckets
@@ -3602,7 +3602,7 @@ export function getSubagentTranscriptStartupSource(
     stmt.bind([threadId])
     if (!stmt.step()) return "missing"
     const row = stmt.getAsObject()
-    if (!row.no_values) {
+    if (row.value_bytes !== null) {
       if (typeof row.small_values !== "string") return "check-legacy"
       try {
         const values: unknown = JSON.parse(row.small_values)

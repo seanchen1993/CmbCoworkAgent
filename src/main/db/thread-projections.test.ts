@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "fs"
+import { execFileSync } from "node:child_process"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
@@ -88,6 +89,34 @@ describe("thread database narrow projections", () => {
     } finally {
       parse.mockRestore()
     }
+  })
+
+  it("looks up a large legacy value without materializing it in SQLite", () => {
+    const prepare = vi.spyOn(threadDb.getDb(), "prepare")
+    let sql: string
+    try {
+      expect(threadDb.getSubagentTranscriptStartupSource(TARGET_THREAD_ID)).toBe("check-legacy")
+      sql = prepare.mock.calls[0][0]
+    } finally {
+      prepare.mockRestore()
+    }
+
+    // SQLite's hard heap limit is process-wide. A separate reader can service
+    // this query with a small page cache, but cannot allocate the 16 MiB TEXT.
+    const probe = `
+      const { DatabaseSync } = require("node:sqlite")
+      const [file, sql] = process.argv.slice(1)
+      const seed = new DatabaseSync(file)
+      seed.exec("CREATE TABLE threads(thread_id TEXT PRIMARY KEY, thread_values TEXT);" +
+        "CREATE TABLE thread_subagent_buckets(thread_id TEXT, subagent_id TEXT, PRIMARY KEY(thread_id,subagent_id));" +
+        "INSERT INTO threads VALUES('large',cast(zeroblob(16777216) AS TEXT))")
+      seed.close()
+      const reader = new DatabaseSync(file, { readOnly: true })
+      reader.exec("PRAGMA cache_size=-128; PRAGMA hard_heap_limit=2097152")
+      require("node:assert/strict").equal(reader.prepare(sql).get("large").small_values, null)
+      reader.close()
+    `
+    execFileSync(process.execPath, ["-e", probe, join(temporaryDirectory, "bounded.sqlite"), sql])
   })
 
   it("keeps 20k-thread list, core reads, and metadata updates away from thread_values", () => {
