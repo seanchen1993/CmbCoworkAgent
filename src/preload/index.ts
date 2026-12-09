@@ -284,6 +284,8 @@ import type {
   ProjectMetricFilters,
   ProjectMetricGroup,
   ProjectMetricGroupOptions,
+  DashboardOrgScope,
+  DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricTrendFilters
 } from "../shared/project-metrics"
@@ -4113,6 +4115,7 @@ const api = {
       granularity: "day" | "week" | "month" | "custom",
       opts?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         fromLeanOnly?: boolean | null
         createdInRangeOnly?: boolean | null
         refreshProjects?: boolean
@@ -4125,6 +4128,7 @@ const api = {
       opts:
         | {
             upperOrgLv1?: string | string[] | null
+            selectedGroups?: ProjectMetricGroup[]
             fromLeanOnly?: boolean | null
             createdInRangeOnly?: boolean | null
           }
@@ -4153,16 +4157,14 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeOrgGroups", roomId, opts),
     knowledgeRoomPeople: (
       roomId: string,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeRoomPeople", roomId, opts),
-    knowledgeUserDetails: (opts?: {
-      upperOrgLv1?: string | string[] | null
-    }): Promise<{
+    knowledgeUserDetails: (opts?: DashboardOrgScope): Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
@@ -4176,9 +4178,7 @@ const api = {
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeActiveDetails", opts),
-    knowledgeReadDetails: (opts?: {
-      upperOrgLv1?: string | string[] | null
-    }): Promise<{
+    knowledgeReadDetails: (opts?: DashboardOrgScope): Promise<{
       success: boolean
       data?: KnowledgeReadDetails
       error?: string
@@ -4186,7 +4186,7 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeReadDetails", opts),
     knowledgeReadReaders: (
       file: KnowledgeReadFileRef,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{
       success: boolean
       data?: KnowledgeFileReaders
@@ -4195,16 +4195,14 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeReadReaders", file, opts),
     knowledgeProjectStats: (
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null; createdInRangeOnly?: boolean }
+      opts?: DashboardOrgScope & { createdInRangeOnly?: boolean }
     ): Promise<{
       success: boolean
       data?: KnowledgeProjectStats
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeProjectStats", range, opts),
-    knowledgeRecentConstraintFiles: (opts?: {
-      upperOrgLv1?: string | string[] | null
-    }): Promise<{
+    knowledgeRecentConstraintFiles: (opts?: DashboardOrgScope): Promise<{
       success: boolean
       data?: KnowledgeRecentConstraintFiles
       error?: string
@@ -4212,7 +4210,7 @@ const api = {
     }> => ipcRenderer.invoke("dashboard:knowledgeRecentConstraintFiles", opts),
     knowledgeCommitRate: (
       range: { from: string; to: string },
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:knowledgeCommitRate", range, opts),
     efficiency: (
@@ -4286,6 +4284,7 @@ const api = {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         status?: "active" | "archived" | null
         page?: number
         pageSize?: number
@@ -4300,6 +4299,7 @@ const api = {
       range: { from: string; to: string },
       opts?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         fromLeanOnly?: boolean | null
         createdInRangeOnly?: boolean | null
       }
@@ -4310,7 +4310,7 @@ const api = {
     projectModeTraces: (
       projectId: string,
       range: { from: string; to: string } | null,
-      options?: {
+      options?: DashboardOrgScope & {
         limit?: number
         page?: number
         pageSize?: number
@@ -4329,26 +4329,27 @@ const api = {
       projectId: string,
       featureSlug: string,
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeFeatureNodes", projectId, featureSlug, range, opts),
     projectModeOperationalDetails: (
       scope: { projectId: string; featureSlug?: string; nodeName?: string },
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeOperationalDetails", scope, range, opts),
     projectModeStageAnalysis: (
       projectId: string,
       range: { from: string; to: string } | null,
-      opts?: { upperOrgLv1?: string | string[] | null; featureSlug?: string }
+      opts?: DashboardOrgScope & { featureSlug?: string }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeStageAnalysis", projectId, range, opts),
     pluginAggregate: (
       adapterName: string,
-      range: { from: string; to: string }
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:pluginAggregate", adapterName, range),
+      ipcRenderer.invoke("dashboard:pluginAggregate", adapterName, range, scope),
     projectModeFeatureCommits: (
       projectId: string,
       featureSlug: string,
@@ -4360,6 +4361,7 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke(
@@ -4379,19 +4381,23 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:projectModeProjectCommits", projectId, range, options),
     botOverview: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
-    ): Promise<{ success: boolean; data?: import("../shared/bots/telemetry").BotOverviewData; error?: string }> =>
-      ipcRenderer.invoke("dashboard:botOverview", range, granularity, opts),
+      opts?: DashboardOrgScope
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/bots/telemetry").BotOverviewData
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:botOverview", range, granularity, opts),
     botActiveUsers: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null },
+      opts?: DashboardOrgScope,
       cursor?: string
     ): Promise<{
       success: boolean
@@ -4401,15 +4407,17 @@ const api = {
     overview: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:overview", range, granularity, opts),
     modelStats: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:modelStats", range, granularity, opts),
+    overviewGroupOptions: (rooms: string[], tab: DashboardOverviewTab) =>
+      ipcRenderer.invoke("dashboard:overviewGroupOptions", rooms, tab),
     orgOptions: (range: {
       from: string
       to: string
@@ -4418,13 +4426,14 @@ const api = {
     userStats: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:userStats", range, granularity, opts),
     userList: (
       range: { from: string; to: string },
       options?: {
         pageSize?: number
+        selectedGroups?: ProjectMetricGroup[]
         afterKey?: Record<string, string | number> | null
         keyword?: string | null
         upperOrgLv1?: string | null
@@ -4451,6 +4460,7 @@ const api = {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -4465,6 +4475,7 @@ const api = {
       range: { from: string; to: string },
       options?: {
         upperOrgLv1?: string | string[] | null
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null
@@ -4537,19 +4548,19 @@ const api = {
     productivity: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:productivity", range, granularity, opts),
     feedback: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:feedback", range, granularity, opts),
     advancedFeatures: (
       range: { from: string; to: string },
       granularity: "day" | "week" | "month" | "custom",
-      opts?: { upperOrgLv1?: string | string[] | null }
+      opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:advancedFeatures", range, granularity, opts),
     skillRecentTraces: (
@@ -4586,6 +4597,8 @@ const api = {
       options?:
         | number
         | {
+            upperOrgLv1?: string | string[] | null
+            selectedGroups?: ProjectMetricGroup[]
             projectMode?: boolean
             page?: number
             pageSize?: number
@@ -4605,6 +4618,7 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:commitDetails", range, options),
@@ -4616,6 +4630,7 @@ const api = {
         upperOrgLv1?: string | null
         userKeyword?: string | null
         orgLv1List?: string[]
+        selectedGroups?: ProjectMetricGroup[]
         projectMode?: boolean
         projectId?: string | null
         featureSlug?: string | null

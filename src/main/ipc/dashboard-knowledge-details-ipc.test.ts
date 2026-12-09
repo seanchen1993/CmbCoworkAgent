@@ -1,3 +1,10 @@
+import type { DashboardOrgScope } from "../../shared/project-metrics"
+import {
+  normalizeRoomName,
+  type KnowledgeOrgItem,
+  type KnowledgeUserDetail
+} from "../../shared/dashboard-knowledge-overview"
+import { validateProjectMetricGroups } from "./project-metric-group-scope"
 import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 import { createSourceFile, isFunctionDeclaration, ScriptTarget, transpileModule } from "typescript"
@@ -48,7 +55,7 @@ function fixture() {
   const access = { admin: true, upperOrgLv1: "甲室" }
   const requireAccess = vi.fn(() => access)
   const fetchUpdates = vi.fn(async () => [])
-  const fetchUserDetails = vi.fn(async () => [])
+  const fetchUserDetails = vi.fn(async (): Promise<Partial<KnowledgeUserDetail>[]> => [])
   const query = vi.fn(
     async (_index: string, body: Record<string, unknown>, options?: { operation: string }) => {
       if (options?.operation === "field_caps") {
@@ -122,6 +129,8 @@ function fixture() {
     recentConstraintDetailsCache: new ProjectModePageCache(),
     knowledgeFileReadersCache: new ProjectModePageCache(),
     resolveKnowledgeOverviewScope,
+    normalizeRoomName,
+    validateProjectMetricGroups,
     isDashboardProjectModeAdmin: (user: typeof access) => user.admin,
     normalizeUpperOrgLv1List: (rooms?: string[]) => rooms ?? [],
     DASHBOARD_UNCLASSIFIED_ORG: "__unclassified__",
@@ -132,11 +141,11 @@ function fixture() {
       ]),
     fetchKnowledgeActiveList: fetchUpdates,
     fetchKnowledgeUserDetailList: fetchUserDetails,
-    fetchKnowledgeOrgDistribution: vi.fn(async () => []),
+    fetchKnowledgeOrgDistribution: vi.fn(async (): Promise<KnowledgeOrgItem[]> => []),
     api: {} as {
       fetchKnowledgeOrgGroups: (id: string, opts?: { upperOrgLv1?: string[] }) => Promise<unknown>
       fetchKnowledgeRoomPeople: (id: string, opts?: { upperOrgLv1?: string[] }) => Promise<unknown>
-      fetchKnowledgeUserDetails: (opts?: { upperOrgLv1?: string[] }) => Promise<unknown>
+      fetchKnowledgeUserDetails: (opts?: DashboardOrgScope) => Promise<unknown>
       fetchKnowledgeActiveDetails: (opts?: { upperOrgLv1?: string[] }) => Promise<unknown>
       fetchKnowledgeRecentConstraintFiles: (opts?: { upperOrgLv1?: string[] }) => Promise<unknown>
       fetchKnowledgeRecentConstraintFileDetails: (opts?: {
@@ -153,6 +162,22 @@ function fixture() {
 }
 
 describe("knowledge detail scope and query reuse", () => {
+  it("matches knowledge members by room and resolves older records with only a group ID", async () => {
+    const f = fixture()
+    f.fetchUserDetails.mockResolvedValue([
+      { userName: "甲", roomId: "1", groupId: "g" },
+      { userName: "乙", roomId: "2", groupName: "开发组" },
+      { userName: "丙", roomId: "1", groupName: "其他组" }
+    ])
+    f.fetchKnowledgeOrgDistribution.mockResolvedValue([{ id: "g", name: "开发组", value: 1 }])
+    const result = await f.api.fetchKnowledgeUserDetails({
+      upperOrgLv1: ["甲室", "乙室"],
+      selectedGroups: [{ roomName: "甲室", groupName: "开发组" }]
+    })
+    expect(result).toMatchObject({
+      items: [{ userName: "甲", roomName: "甲室", groupName: "开发组" }]
+    })
+  })
   it("loads readers on demand with authorization on cached hits and rejects files outside the current catalogue", async () => {
     const f = fixture()
     const file = {
