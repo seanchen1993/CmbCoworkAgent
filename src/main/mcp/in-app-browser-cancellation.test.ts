@@ -29,7 +29,7 @@ vi.mock("./capability-provider-client", () => ({
       const client = await this.getClient()
       return { client, tools: (await client.listTools()).tools }
     }
-    async close(): Promise<void> {}
+    close = vi.fn(async () => undefined)
   }
 }))
 

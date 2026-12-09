@@ -13,6 +13,7 @@ function readIdentity(path: string): FileIdentity | undefined {
   } catch {
     // An unavailable identity still permits an ordinary, non-retained read.
   }
+  return undefined
 }
 
 function matches(left: FileIdentity | undefined, right: FileIdentity | undefined): boolean {
