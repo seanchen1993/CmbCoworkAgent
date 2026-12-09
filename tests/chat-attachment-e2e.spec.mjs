@@ -915,7 +915,9 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await page.getByText("Attachment smoke", { exact: true }).first().click()
   await waitForFixture(() => Boolean(globalThis.attachmentQueueFixture.releaseStatus))
   await composer.fill("Wait until the existing image settles")
-  await composer.press("Enter")
+  // Receipt recovery can start before the renderer stream is ready after reload.
+  // Click waits for the real submit control to become enabled; Enter does not.
+  await chat.getByRole("button", { name: "发送消息", exact: true }).click()
   await queue.getByText(/Wait until the existing image settles/).waitFor()
   assert.equal(await app.evaluate(() => globalThis.attachmentQueueFixture.runs.length), 1,
     "ordinary chat cannot preempt an in-flight image during receipt recovery")
