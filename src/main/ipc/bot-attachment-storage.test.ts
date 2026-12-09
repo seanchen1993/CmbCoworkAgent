@@ -40,7 +40,6 @@ vi.mock("../storage", () => ({
 }))
 vi.mock("../bots/runtime-adapter", () => ({ prepareBotThread: () => fixtures.workspace }))
 vi.mock("../bots/local-service", () => ({ getLocalBotHost: () => fixtures.mediaHost }))
-vi.mock("../file-parser", () => ({ isSupportedFile: (name: string) => /\.(txt|docx)$/.test(name) }))
 vi.mock("../file-attachment-parser/client", () => ({
   getFileAttachmentParserClient: () => ({
     cancelLatest: vi.fn(),

@@ -386,6 +386,42 @@ describe("compact tool display", () => {
     expect(allGroups(wider).map((item) => item.key)).toEqual([group.key])
   })
 
+  it("reveals successive source links to progress text and leaves visible answers alone", () => {
+    const messages = ["first", "second"].flatMap(id => [
+      user(id), assistant(id + "-start", [call("read_file")], "Starting"),
+      assistant(id + "-progress", [call("execute")], "Progress to cite"), assistant(id + "-answer", [], "Done")
+    ])
+    const reading = new CompactToolReadingStore()
+    const project = createCompactToolProjector()
+    const layout = () => project(input(messages, { reading, openHistoryKeys: reading.readHistories() }))!
+    expect(reading.revealMessageBody(layout(), "first-answer", 3)).toBe(false)
+    expect(reading.readHistories()).toBeUndefined()
+    for (const [index, shouldOpen] of [[2, true], [5, true], [6, false], [2, false]] as const) {
+      const id = messages[index].id
+      const before = layout()
+      expect(reading.revealMessageBody(before, id, index)).toBe(shouldOpen)
+      const after = layout()
+      expect(after.rows.get(index)?.showBody).toBe(true)
+      expect(after.visibleMessageIndexes).toContain(index)
+      expect(after.ownerByMessageId.get(id)).toBe(index)
+    }
+  })
+
+  it("does not treat a pre-gap older page as the live or interrupted tail when no visible rows follow the gap", () => {
+    const messages = [
+      user("old-user"),
+      assistant("old-work", [call("execute")], "Old progress"),
+      assistant("old-answer", [], "Old done")
+    ]
+    const project = createCompactToolProjector()
+    const loading = project(input(messages, { isLoading: true, gapIndex: messages.length }))!
+    expect(allGroups(loading).every((group) => !group.running)).toBe(true)
+    expect(loading.rows.get(1)?.history?.open).toBe(false)
+
+    const stopped = project(input(messages, { isLoading: false, interrupted: true, gapIndex: messages.length }))!
+    expect(stopped.rows.get(1)?.history?.interrupted).toBeFalsy()
+  })
+
   it("drops only reading choices belonging to discarded messages, including split keys", () => {
     const reading = new CompactToolReadingStore()
     const removedId = "retry::cmb-reasoning:split-source"

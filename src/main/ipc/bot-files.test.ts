@@ -283,6 +283,17 @@ it("keeps picker, mixed group selection and unreferenced original cleanup in the
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+it.skipIf(process.platform === "win32")("preserves literal backslashes when checking picked attachment names", async () => {
+  fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/报告\\.txt", "/selected/报告.txt\\"] })
+  const [text, other] = await register()("attach", "a", 2, 1000, "g") as FileAttachment[]
+  expect(fixture.parse).toHaveBeenCalledTimes(1)
+  expect(fixture.parse).toHaveBeenCalledWith(
+    expect.objectContaining({ fileName: "报告\\.txt" }), expect.any(Number), "bot-attachment:1"
+  )
+  expect(text.content).toContain("# parsed report")
+  expect(other.content).not.toContain("# parsed report")
+})
+
 it("retains group document images at zero text budget through the picker and drop", async () => {
   const png = await pngBytes()
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/report.docx"] })
