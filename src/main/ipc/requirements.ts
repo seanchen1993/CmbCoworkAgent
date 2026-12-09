@@ -233,7 +233,6 @@ type RequirementsIndexFile = {
       prdManifestSynced?: boolean
     }
   >
-  token?: string
   lastWorkDir?: string
 }
 
@@ -442,7 +441,6 @@ async function writeRequirementIndex(list: RequirementIndexItem[]): Promise<void
   const indexPath = path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME)
   const existing = await readJson<RequirementsIndexFile>(indexPath, {})
   await writeJson(indexPath, {
-    ...(existing.token ? { token: existing.token } : {}),
     ...(existing.lastWorkDir ? { lastWorkDir: existing.lastWorkDir } : {}),
     list
   })
@@ -607,32 +605,6 @@ async function updateRequirementFunctionHtml(
   }
   await commit(updatedRaw)
   return { htmlFile, htmlId }
-}
-
-async function readRequirementToken(): Promise<string> {
-  await ensureRequirementDirs()
-  const projectModeConfig = await readJson<{ leanToken?: unknown }>(
-    path.join(getOpenworkDir(), "leanstar-config.json"),
-    {}
-  )
-  const projectModeToken =
-    typeof projectModeConfig.leanToken === "string" ? projectModeConfig.leanToken.trim() : ""
-  if (projectModeToken) return projectModeToken
-
-  const data = await readJson<RequirementsIndexFile>(
-    path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME),
-    {}
-  )
-  return typeof data.token === "string" ? data.token.trim() : ""
-}
-
-async function saveRequirementToken(token: string): Promise<void> {
-  const normalized = token.trim()
-  if (!normalized) throw new Error("Token 不能为空")
-  await ensureRequirementDirs()
-  const indexPath = path.join(getRequirementsRoot(), REQUIREMENTS_INDEX_FILENAME)
-  const existing = await readJson<RequirementsIndexFile>(indexPath, {})
-  await writeJson(indexPath, { ...existing, token: normalized, list: existing.list ?? [] })
 }
 
 async function getLastRequirementWorkDir(): Promise<string | null> {
@@ -1569,25 +1541,6 @@ export function registerRequirementHandlers(
   getMainWindow?: () => BrowserWindow | null
 ): void {
   ipcMain.handle("requirements:list", async () => listRequirements())
-  ipcMain.handle("requirements:get-token", async () => {
-    try {
-      return { success: true, token: await readRequirementToken() }
-    } catch (error) {
-      return {
-        success: false,
-        token: "",
-        error: error instanceof Error ? error.message : "读取 Token 失败"
-      }
-    }
-  })
-  ipcMain.handle("requirements:save-token", async (_event, token: string) => {
-    try {
-      await saveRequirementToken(token)
-      return { success: true }
-    } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : "保存 Token 失败" }
-    }
-  })
   ipcMain.handle("requirements:get-work-dir", async () => getLastRequirementWorkDir())
   ipcMain.handle(
     "requirements:import-html",

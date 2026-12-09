@@ -12,8 +12,6 @@ type RequirementManifestResult = RequirementResult & {
 
 export interface RequirementsApi {
   list: () => Promise<RequirementRuntimeItem[]>
-  getToken: () => Promise<{ success: boolean; token: string; error?: string }>
-  saveToken: (token: string) => Promise<{ success: boolean; error?: string }>
   create: (payload: {
     systemId: string
     title: string

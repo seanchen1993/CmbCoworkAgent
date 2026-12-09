@@ -191,8 +191,6 @@ describe("requirement source preview", () => {
     const deleteRequirement = handlers.get("requirements:delete")
     const openWorkDir = handlers.get("requirements:open-work-dir")
     const syncManifest = handlers.get("requirements:sync-manifest")
-    const getToken = handlers.get("requirements:get-token")
-    const saveToken = handlers.get("requirements:save-token")
     expect(create).toBeTypeOf("function")
     expect(getWorkDir).toBeTypeOf("function")
     expect(list).toBeTypeOf("function")
@@ -200,8 +198,8 @@ describe("requirement source preview", () => {
     expect(deleteRequirement).toBeTypeOf("function")
     expect(openWorkDir).toBeTypeOf("function")
     expect(syncManifest).toBeTypeOf("function")
-    expect(getToken).toBeTypeOf("function")
-    expect(saveToken).toBeTypeOf("function")
+    expect(handlers.has("requirements:get-token")).toBe(false)
+    expect(handlers.has("requirements:save-token")).toBe(false)
 
     const created = (await create!(null, {
       systemId: "system-a",
@@ -392,26 +390,7 @@ describe("requirement source preview", () => {
     expect(index.list[0]).not.toHaveProperty("status")
     expect(index.list[0]).not.toHaveProperty("prdGenerated")
 
-    const emptyToken = (await getToken!(null)) as {
-      success: boolean
-      token: string
-      error?: string
-    }
-    expect(emptyToken.success, emptyToken.error).toBe(true)
-    expect(emptyToken.token).toBe("")
-    const tokenSaved = (await saveToken!(null, "  leanstar-token  ")) as {
-      success: boolean
-      error?: string
-    }
-    expect(tokenSaved.success, tokenSaved.error).toBe(true)
-    const configuredToken = (await getToken!(null)) as {
-      success: boolean
-      token: string
-      error?: string
-    }
-    expect(configuredToken.success, configuredToken.error).toBe(true)
-    expect(configuredToken.token).toBe("leanstar-token")
-    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).toMatchObject({ token: "leanstar-token" })
+    expect(JSON.parse(readFileSync(indexPath, "utf-8"))).not.toHaveProperty("token")
 
     writeFileSync(
       indexPath,

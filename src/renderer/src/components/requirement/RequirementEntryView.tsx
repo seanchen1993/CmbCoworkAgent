@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
-import { LeanstarTokenDialog } from "./LeanstarTokenDialog"
 import { NewRequirementDialog } from "./NewRequirementDialog"
 import type { UploadSource } from "./NewRequirementDialog"
 import {
@@ -243,16 +242,12 @@ export function RequirementEntryView({
   useEffect(() => {
     setSourceFilter("local")
   }, [setSourceFilter])
-  const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
-  const [tokenDraft, setTokenDraft] = useState("")
-  const [tokenSaving, setTokenSaving] = useState(false)
-  const [requirementSpaceRetryToken, setRequirementSpaceRetryToken] = useState(0)
   const [currentUser, setCurrentUser] = useState<CurrentRequirementUser | null>(null)
   const [currentUserOriginOrgId, setCurrentUserOriginOrgId] = useState("")
   const [userInfoLoaded, setUserInfoLoaded] = useState(false)
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
-  const spaceTreeAttemptRef = useRef<number | null>(null)
+  const spaceTreeAttemptRef = useRef(false)
   const [spaceNamespaces, setSpaceNamespaces] = useState<NamespaceTreeNode[]>([])
   const [selectedSpaceOrgId, setSelectedSpaceOrgId] = useState("")
   const [spaceTreeLoading, setSpaceTreeLoading] = useState(false)
@@ -429,10 +424,10 @@ export function RequirementEntryView({
       !userInfoLoaded ||
       sourceFilter !== "space" ||
       selectedSpaceOrgId ||
-      spaceTreeAttemptRef.current === requirementSpaceRetryToken
+      spaceTreeAttemptRef.current
     )
       return
-    spaceTreeAttemptRef.current = requirementSpaceRetryToken
+    spaceTreeAttemptRef.current = true
     let cancelled = false
     setSpaceTreeLoading(true)
     void leanstarRequirementsApi
@@ -460,12 +455,7 @@ export function RequirementEntryView({
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        if (error instanceof Error && error.message.includes("Leanstar Access Token")) {
-          setTokenDraft("")
-          setTokenDialogOpen(true)
-        } else {
-          toast.error(error instanceof Error ? error.message : "加载空间列表失败")
-        }
+        toast.error(error instanceof Error ? error.message : "加载空间列表失败")
       })
       .finally(() => {
         if (!cancelled) setSpaceTreeLoading(false)
@@ -473,9 +463,7 @@ export function RequirementEntryView({
     return () => {
       cancelled = true
       setSpaceTreeLoading(false)
-      if (spaceTreeAttemptRef.current === requirementSpaceRetryToken) {
-        spaceTreeAttemptRef.current = null
-      }
+      spaceTreeAttemptRef.current = false
     }
   }, [
     screen,
@@ -484,8 +472,7 @@ export function RequirementEntryView({
     currentUserOriginOrgId,
     currentUser,
     sourceFilter,
-    selectedSpaceOrgId,
-    requirementSpaceRetryToken
+    selectedSpaceOrgId
   ])
 
   useEffect(() => {
@@ -554,11 +541,6 @@ export function RequirementEntryView({
       .catch((error: unknown) => {
         if (cancelled) return
         requirementSpaceLoadedRef.current = false
-        if (error instanceof Error && error.message.includes("Leanstar Access Token")) {
-          setTokenDraft("")
-          setTokenDialogOpen(true)
-          return
-        }
         if (error instanceof Error && "code" in error && error.code === "LRDGH13") {
           setRequirementSpaceError(error.message)
           setRequirements((current) => current.filter((item) => item.origin !== "space"))
@@ -580,7 +562,6 @@ export function RequirementEntryView({
     mineOnly,
     selectedSpaceOrgId,
     spaceNamespaces,
-    requirementSpaceRetryToken,
     requirementSpacePage,
     requirementSpacePageSize,
     requirementSpaceKeywords,
@@ -588,29 +569,6 @@ export function RequirementEntryView({
     screen,
     sourceFilter
   ])
-
-  const saveLeanstarTokenAndRetry = async (): Promise<void> => {
-    const token = tokenDraft.trim()
-    if (!token) {
-      toast.error("请填写精益之星身份令牌-Token")
-      return
-    }
-    setTokenSaving(true)
-    try {
-      const result = await window.api.requirements.saveToken(token)
-      if (!result.success) throw new Error(result.error || "保存 Token 失败")
-      requirementSpaceLoadedRef.current = false
-      leanstarRequirementsApi.clearNamespaceTreeCache(currentUser?.id ?? "")
-      setSelectedSpaceOrgId("")
-      setTokenDialogOpen(false)
-      setRequirementSpaceRetryToken((value) => value + 1)
-      toast.success("Token 已保存，正在重新加载需求空间数据")
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "保存 Token 失败")
-    } finally {
-      setTokenSaving(false)
-    }
-  }
 
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
@@ -1329,17 +1287,6 @@ export function RequirementEntryView({
           if (!pendingDevelopmentRequirement) return
           await startSpaceRequirementDevelopment(pendingDevelopmentRequirement, workDir)
         }}
-      />
-
-      <LeanstarTokenDialog
-        open={tokenDialogOpen}
-        onOpenChange={setTokenDialogOpen}
-        value={tokenDraft}
-        onValueChange={setTokenDraft}
-        saving={tokenSaving}
-        onConfirm={saveLeanstarTokenAndRetry}
-        description="加载需求空间3.0需要身份令牌。保存后将自动重新加载当前列表。"
-        confirmLabel="保存并加载"
       />
 
       <RequirementQuickStartDialog

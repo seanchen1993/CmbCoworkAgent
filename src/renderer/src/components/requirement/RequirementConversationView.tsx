@@ -59,7 +59,6 @@ import {
 } from "./requirement-session-capabilities"
 import { RequirementDetailsPanel } from "./RequirementDetailsPanel"
 import { getSelectedRequirementSystem } from "./requirement-store"
-import { LeanstarTokenDialog } from "./LeanstarTokenDialog"
 import {
   buildRequirementDevelopmentPrompt,
   getRequirementDevelopmentMetadata,
@@ -70,7 +69,6 @@ import {
 } from "@/lib/requirement-development"
 
 const REQUIREMENT_SPACE_PUBLISH_MESSAGE = "发布到需求空间"
-const LEANSTAR_TOKEN_MESSAGE_PREFIX = "精益之星身份令牌-Token："
 const LEGACY_REQUIREMENT_WORKBENCH_SKILL_INSTRUCTION =
   "请使用 `requirement-workbench` 技能处理上述需求。"
 // RequirementConversationView is keyed by the selected thread and remounts when a
@@ -301,7 +299,6 @@ function RequirementConversationSession({
   // flip the PRD tabs without switching the conversation away and back.
   const reloadRequirementManifestRef = useRef<(() => Promise<RequirementPrdManifest | null>) | null>(null)
   const publishRequestQueuedRef = useRef(false)
-  const tokenLookupInFlightRef = useRef(false)
   // A requirement can own multiple conversations. Do not render a requirement-level PRD
   // cache before the selected conversation's manifest has been read and validated.
   const [prototypeRoute, setPrototypeRoute] = useState<PrototypeRoute>(null)
@@ -314,9 +311,6 @@ function RequirementConversationSession({
   const [manifestThreadId, setManifestThreadId] = useState<string | null>(null)
   const [manifestLoading, setManifestLoading] = useState(false)
   const [manifestError, setManifestError] = useState<string | null>(null)
-  const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
-  const [tokenDraft, setTokenDraft] = useState("")
-  const [tokenSaving, setTokenSaving] = useState(false)
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false)
   const [functionWorkspaceOpen, setFunctionWorkspaceOpen] = useState(false)
   const [statusRefreshing, setStatusRefreshing] = useState(false)
@@ -1145,11 +1139,9 @@ function RequirementConversationSession({
   }, [loadRequirementSpaceManifest, threadId])
 
   const queuePublishToRequirementSpace = useCallback(
-    (token: string): void => {
-      const normalizedToken = token.trim()
+    (): void => {
       if (
         !threadActions ||
-        !normalizedToken ||
         requirementSpaceManifest?.prd.prDetailUrl?.trim() ||
         publishRequestQueuedRef.current
       ) {
@@ -1159,7 +1151,7 @@ function RequirementConversationSession({
       publishRequestQueuedRef.current = true
       threadActions.addQueuedMessage({
         id: crypto.randomUUID(),
-        text: `${REQUIREMENT_SPACE_PUBLISH_MESSAGE}\n\n${LEANSTAR_TOKEN_MESSAGE_PREFIX}${normalizedToken}`,
+        text: REQUIREMENT_SPACE_PUBLISH_MESSAGE,
         created_at: new Date(),
         updated_at: new Date()
       })
@@ -1188,49 +1180,8 @@ function RequirementConversationSession({
       return
     }
 
-    if (tokenLookupInFlightRef.current) {
-      toast.info("正在读取身份令牌，请稍候")
-      return
-    }
-
-    tokenLookupInFlightRef.current = true
-    setTokenSaving(true)
-    try {
-      const tokenResult = await window.api.requirements.getToken()
-      if (!tokenResult.success) throw new Error(tokenResult.error || "读取 Token 失败")
-      const token = tokenResult.token.trim()
-      if (token) {
-        queuePublishToRequirementSpace(token)
-        return
-      }
-      setTokenDraft("")
-      setTokenDialogOpen(true)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "读取 Token 失败")
-    } finally {
-      tokenLookupInFlightRef.current = false
-      setTokenSaving(false)
-    }
+    queuePublishToRequirementSpace()
   }, [queuePublishToRequirementSpace, queuedMessages, requirementSpaceManifest, threadActions])
-
-  const handleConfirmLeanstarToken = useCallback(async (): Promise<void> => {
-    const token = tokenDraft.trim()
-    if (!token) {
-      toast.error("请填写精益之星身份令牌-Token")
-      return
-    }
-    setTokenSaving(true)
-    try {
-      const result = await window.api.requirements.saveToken(token)
-      if (!result.success) throw new Error(result.error || "保存 Token 失败")
-      setTokenDialogOpen(false)
-      queuePublishToRequirementSpace(token)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "保存 Token 失败")
-    } finally {
-      setTokenSaving(false)
-    }
-  }, [queuePublishToRequirementSpace, tokenDraft])
 
   useEffect(() => {
     if ((previewTab !== "prd" && previewTab !== "source") || !threadId) return
@@ -1515,16 +1466,6 @@ function RequirementConversationSession({
           />
         </div>
       </div>
-      <LeanstarTokenDialog
-        open={tokenDialogOpen}
-        onOpenChange={setTokenDialogOpen}
-        value={tokenDraft}
-        onValueChange={setTokenDraft}
-        saving={tokenSaving}
-        onConfirm={handleConfirmLeanstarToken}
-        description="发布到需求空间3.0需要身份令牌。Token 将保存在本地，并用于本次发布。"
-        confirmLabel="保存并发布"
-      />
     </div>
   )
 }

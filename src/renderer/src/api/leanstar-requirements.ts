@@ -197,11 +197,10 @@ function leanstarApiError(code: string, message?: string | null): Error & { code
 }
 
 async function getToken(): Promise<string> {
-  const result = await window.api.requirements.getToken()
-  if (!result.success || !result.token.trim()) {
-    throw new Error(result.error || "请先配置 Leanstar Access Token")
-  }
-  return result.token.trim()
+  const userInfo = await window.api.models.getUserInfo()
+  const token = userInfo?.ystIdToken?.trim()
+  if (!token) throw new Error("请先登录一事通")
+  return token
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -211,7 +210,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      "Ls-Access-Token": token,
+      Authorization: `Bearer ${token}`,
       ...(init.headers || {})
     }
   })
@@ -228,7 +227,7 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
   if (!LEANSTAR_GATEWAY_URL) throw new Error("未配置 Leanstar 网关地址")
   const response = await fetch(`${LEANSTAR_GATEWAY_URL}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Ls-Access-Token": token },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify(body)
   })
   if (!response.ok) throw new Error(`下载富文本资源失败（${response.status}）`)
