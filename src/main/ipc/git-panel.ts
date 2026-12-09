@@ -742,11 +742,15 @@ async function runStatusPorcelainForPathspecs(
     "--untracked-files=all",
     "-z"
   ]
+  const batches = chunkGitPathspecs([...baseArgs, "--no-renames"], paths)
+  // Git can pair identical blobs differently for each pathspec subset. Use
+  // per-path index states in batches and let one repository scan identify pairs.
+  const renameFlags = batches.length > 1 ? ["--no-renames"] : []
 
   try {
-    for (const chunk of chunkGitPathspecs(baseArgs, paths)) {
+    for (const chunk of batches) {
       outputs.push(
-        await runGit(worktreePath, [...baseArgs, "--", ...chunk], {
+        await runGit(worktreePath, [...baseArgs, ...renameFlags, "--", ...chunk], {
           silent: true,
           timeoutMs: 15_000
         })
@@ -762,9 +766,9 @@ async function runStatusPorcelainForPathspecs(
       "--untracked-files=all"
     ]
     outputs.length = 0
-    for (const chunk of chunkGitPathspecs(fallbackArgs, paths)) {
+    for (const chunk of batches) {
       outputs.push(
-        await runGit(worktreePath, [...fallbackArgs, "--", ...chunk], {
+        await runGit(worktreePath, [...fallbackArgs, ...renameFlags, "--", ...chunk], {
           silent: true,
           timeoutMs: 15_000
         })

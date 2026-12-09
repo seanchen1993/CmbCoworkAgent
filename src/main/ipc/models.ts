@@ -4610,9 +4610,9 @@ export async function buildGitPanelFileDiffState(
   }
 }
 
-async function readAuthorizedGitPanelFileDiff(
+async function readScopedGitPanelFileDiff(
   threadId: string,
-  scope: GitPanelContext,
+  isWorktree: boolean,
   repository: string,
   filePath: string
 ): Promise<GitPanelFileDiffPayload> {
@@ -4632,7 +4632,7 @@ async function readAuthorizedGitPanelFileDiff(
   return {
     success: true,
     isGitRepo: true,
-    isWorktree: scope.isWorktree,
+    isWorktree,
     taskId: threadId,
     file: {
       ...entry,
@@ -6395,8 +6395,18 @@ export function registerModelHandlers(
             return await withAuthorizedGitPanelRead(
               threadId, options.worktreePath, (scope, repository, version) =>
                 readPanelSnapshot(repository, version, options,
-                  () => readAuthorizedGitPanelFileDiff(threadId, scope, repository, filePath))
+                  () => readScopedGitPanelFileDiff(threadId, scope.isWorktree, repository, filePath))
             )
+          }
+          if (options?.panelRevision !== undefined && !options.commitBindingVersion) {
+            if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看仓库")
+            const { workspacePath } = await readThreadWorkspaceLocation(threadId)
+            const { worktreePath } = await assertManualCatalog(event, threadId, workspacePath, options.worktreePath)
+            const result = await readPanelSnapshot(worktreePath, undefined, options, async () =>
+              readScopedGitPanelFileDiff(threadId, await detectIsWorktreePath(worktreePath), worktreePath, filePath))
+            const live = await readThreadWorkspaceLocation(threadId)
+            await assertManualCatalog(event, threadId, live.workspacePath, worktreePath)
+            return result
           }
           context = await resolveThreadWorkspaceContext(threadId, {
             webContentsId: event.sender.id,

@@ -355,6 +355,7 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
   const [catalog, setCatalog] = useState<GitPanelRepository[]>([])
   const [catalogError, setCatalogError] = useState("")
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
+  const [allRepositoriesOpen, setAllRepositoriesOpen] = useState(false)
   const [bindingRevision, setBindingRevision] = useState(0)
   const [multiCommit, setMultiCommit] = useState<MultiRepositoryCommitDraft | null>(null)
   const [commitRevision, setCommitRevision] = useState(0)
@@ -394,7 +395,10 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
 
   const selected = catalog.find((repository) => repository.path === selectedPath) ??
     (catalog.length && catalog.every((repository) => repository.source === "authorized") ? catalog[0] : null)
-  const select = (repository: GitPanelRepository | null) => setSelectedPath(repository?.path ?? null)
+  const select = (repository: GitPanelRepository | null) => {
+    setAllRepositoriesOpen(false)
+    setSelectedPath(repository?.path ?? null)
+  }
   const authorized = selected?.source === "authorized" ? selected : undefined
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -404,7 +408,17 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
           <button type="button" onClick={reloadCatalog} className="underline">重试</button>
         </div>
       )}
-      <GitPanelWorkspaceView
+      {allRepositoriesOpen ? (
+        <GitMultiRepositoryCommitDialog
+          threadId={threadId} workspacePath={props.workspacePath} catalog={catalog}
+          bindingRevision={bindingRevision}
+          initialDraft={{ cardNumber: "", commitType: "", commitMessage: "", history: [] }}
+          onCommitted={reloadCatalog} onRefreshCatalog={reloadCatalog}
+          panelPicker={<GitPanelRepositoryPicker repositories={catalog} selected={null} allSelected
+            onSelect={select} onSelectAll={() => {}} onOpen={reloadCatalog} />}
+          onClose={() => setAllRepositoriesOpen(false)}
+        />
+      ) : <GitPanelWorkspaceView
         key={authorized ? JSON.stringify([authorized.path, authorized.branch, bindingRevision]) : "workspace"}
         {...props}
         workspacePath={authorized?.path ?? props.workspacePath}
@@ -412,10 +426,11 @@ function TaskGitPanel(props: GitPanelViewProps): React.JSX.Element {
         catalog={catalog}
         onOpenMultiCommit={setMultiCommit}
         commitRevision={commitRevision}
+        onSelectAll={() => setAllRepositoriesOpen(true)}
         onReloadCatalog={reloadCatalog}
         onSelectRepository={select}
         initialRepositoryPath={authorized ? undefined : selected?.path}
-      />
+      />}
       {multiCommit && <GitMultiRepositoryCommitDialog
         threadId={threadId} workspacePath={props.workspacePath} catalog={catalog}
         bindingRevision={bindingRevision} initialDraft={multiCommit}
@@ -438,6 +453,7 @@ function GitPanelWorkspaceView({
   onReloadCatalog,
   onOpenMultiCommit,
   commitRevision,
+  onSelectAll,
   onSelectRepository,
   initialRepositoryPath
 }: GitPanelViewProps & {
@@ -445,6 +461,7 @@ function GitPanelWorkspaceView({
   onReloadCatalog: () => void
   onOpenMultiCommit: (draft: MultiRepositoryCommitDraft) => void
   commitRevision: number
+  onSelectAll: () => void
   onSelectRepository: (repository: GitPanelRepository | null) => void
   initialRepositoryPath?: string
   authorizedRepository?: GitPanelRepository
@@ -2259,6 +2276,7 @@ function GitPanelWorkspaceView({
     (workspaceRepositories.length === 1 ? workspaceRepositories[0] : null)
   const repositoryPicker = pickerRepositories.length > 0 && (
     <GitPanelRepositoryPicker repositories={pickerRepositories} selected={authorizedRepository ?? pickedWorkspace}
+      onSelectAll={catalog.length ? onSelectAll : undefined}
       onOpen={onReloadCatalog} onSelect={(repository) => {
         onSelectRepository(repository)
         if (repository?.source !== "authorized") {
