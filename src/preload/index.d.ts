@@ -2932,6 +2932,14 @@ interface CustomAPI {
     ) => Promise<FeatureGateCheckResult>
   }
   dashboard: ProjectReportApi & {
+    productModeOperations: (
+      range: { from: string; to: string },
+      opts?: { upperOrgLv1?: string[] }
+    ) => Promise<{
+      success: boolean
+      data?: import("../shared/product-mode-operations").ProductOperationsData
+      error?: string
+    }>
     cancelRequests: (families?: string[]) => Promise<{ cancelled: number }>
     isAllowed: () => Promise<boolean>
     isProjectModeAllowed: () => Promise<boolean>

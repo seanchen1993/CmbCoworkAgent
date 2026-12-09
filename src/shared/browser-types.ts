@@ -133,6 +133,8 @@ export interface BrowserAttachOptions extends BrowserNavigateOptions {
 export interface BrowserScreenshotResult {
   success: boolean
   dataUrl?: string
+  filePath?: string
+  copied?: boolean
   error?: string
 }
 

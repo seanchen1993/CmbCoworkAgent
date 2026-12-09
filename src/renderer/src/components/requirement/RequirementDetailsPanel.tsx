@@ -44,7 +44,7 @@ import type {
   RequirementPrdManifest,
   RequirementRecord
 } from "./requirement-data"
-import { getRequirementPrototypeFunctionKey, isRequirementSpacePublished } from "./requirement-data"
+import { getRequirementPrototypeFunctionKey } from "./requirement-data"
 import {
   RequirementFunctionCard,
   RequirementPrototypeAction,
@@ -88,8 +88,6 @@ type RequirementDetailsPanelProps = {
   manifestError: string | null
   statusRefreshing: boolean
   conversationLoading: boolean
-  tokenSaving: boolean
-  publishRequestQueued: boolean
   prdGenerationCompleted: boolean
   prototypeCompleted: boolean
   fullPrdDesignEntry: RequirementDesignEntry | null
@@ -377,8 +375,6 @@ export function RequirementDetailsPanel({
   manifestError,
   statusRefreshing,
   conversationLoading,
-  tokenSaving,
-  publishRequestQueued,
   prdGenerationCompleted,
   prototypeCompleted,
   fullPrdDesignEntry,
@@ -1100,26 +1096,22 @@ export function RequirementDetailsPanel({
                       <span
                         className={cn(
                           "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                          isRequirementSpacePublished(requirementSpaceManifest)
+                          Boolean(requirementSpaceManifest.prd.prDetailUrl?.trim())
                             ? "bg-status-nominal/10 text-status-nominal"
                             : "bg-amber-500/10 text-status-warning"
                         )}
                       >
-                        {isRequirementSpacePublished(requirementSpaceManifest)
-                          ? "已发布"
-                          : publishRequestQueued
-                            ? "发布中"
-                            : "待发布"}
+                        {requirementSpaceManifest.prd.prDetailUrl?.trim() ? "已发布" : "待发布"}
                       </span>
                     </div>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      {isRequirementSpacePublished(requirementSpaceManifest)
+                      {requirementSpaceManifest.prd.prDetailUrl?.trim()
                         ? "需求已写入需求空间3.0，可进入详情页查看。"
                         : "发布之后，其他同事可在【需求空间3.0Tab】里选择到你的需求～"}
                     </p>
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                    {isRequirementSpacePublished(requirementSpaceManifest) ? (
+                    {requirementSpaceManifest.prd.prDetailUrl?.trim() ? (
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -1145,37 +1137,22 @@ export function RequirementDetailsPanel({
                         </Tooltip>
                       </TooltipProvider>
                     ) : null}
-                    {!isRequirementSpacePublished(requirementSpaceManifest) ? (
+                    {prdGenerationCompleted && !requirementSpaceManifest.prd.prDetailUrl?.trim() ? (
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <span className="inline-flex">
-                              <Button
-                                type="button"
-                                size="sm"
-                                disabled={tokenSaving || publishRequestQueued}
-                                className="h-7 gap-1 rounded-md px-2 text-[11px]"
-                                onClick={handlePublishToRequirementSpace}
-                              >
-                                {tokenSaving || publishRequestQueued ? (
-                                  <Loader2 className="size-3 animate-spin" />
-                                ) : (
-                                  <Send className="size-3" />
-                                )}
-                                {tokenSaving
-                                  ? "验证身份中"
-                                  : publishRequestQueued
-                                    ? "发布请求已发送"
-                                    : "发布到需求空间3.0"}
-                              </Button>
-                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="h-7 gap-1 rounded-md px-2 text-[11px]"
+                              onClick={handlePublishToRequirementSpace}
+                            >
+                              <Send className="size-3" />
+                              发布到需求空间3.0
+                            </Button>
                           </TooltipTrigger>
                           <TooltipContent side="top" className="max-w-64 text-xs leading-relaxed">
-                            {tokenSaving
-                              ? "正在验证身份令牌，请稍候。"
-                              : publishRequestQueued
-                                ? "发布请求已提交到当前会话，请等待处理完成。"
-                                : "发布规范化 PRD 到需求空间3.0。已有身份令牌时直接发布，未配置时将先引导填写。"}
+                            发布规范化 PRD 到需求空间3.0。进度请在对话中查看。
                           </TooltipContent>
                         </Tooltip>
                       </TooltipProvider>
@@ -1263,9 +1240,6 @@ export function RequirementDetailsPanel({
                                   reloadToken={prdPreviewReloadToken}
                                   workspacePath={workspacePath}
                                 />
-                                <div className="absolute left-1.5 top-1.5 z-10">
-                                  <PrototypeScopeBadge scope="function" />
-                                </div>
                                 <RequirementPrototypeMenu
                                   needDesign={functionInfo.needDesign}
                                   disabled={false}

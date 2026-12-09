@@ -197,11 +197,10 @@ function leanstarApiError(code: string, message?: string | null): Error & { code
 }
 
 async function getToken(): Promise<string> {
-  const result = await window.api.requirements.getToken()
-  if (!result.success || !result.token.trim()) {
-    throw new Error(result.error || "请先配置 Leanstar Access Token")
-  }
-  return result.token.trim()
+  const userInfo = await window.api.models.getUserInfo()
+  const token = userInfo?.ystIdToken?.trim()
+  if (!token) throw new Error("请先登录一事通")
+  return token
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -211,7 +210,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      "Ls-Access-Token": token,
+      Authorization: `Bearer ${token}`,
       ...(init.headers || {})
     }
   })
@@ -228,7 +227,7 @@ async function requestFile(path: string, body: unknown): Promise<Blob> {
   if (!LEANSTAR_GATEWAY_URL) throw new Error("未配置 Leanstar 网关地址")
   const response = await fetch(`${LEANSTAR_GATEWAY_URL}${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Ls-Access-Token": token },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify(body)
   })
   if (!response.ok) throw new Error(`下载富文本资源失败（${response.status}）`)
@@ -267,11 +266,12 @@ export const leanstarRequirementsApi = {
     if (REQUIREMENT_SPACE_MOCK_ENABLED && implementGroupDevopsOrgId.startsWith("mock-org-")) {
       const items = (
         implementGroupDevopsOrgId === "mock-org-001" ? REQUIREMENT_SPACE_MOCK_ITEMS : []
-      ).filter((item) =>
-        `${item.code} ${item.title} ${item.ownerName ?? ""}`
+      ).filter((item) => {
+        const ownerId = typeof item.owner === "string" ? item.owner : (item.owner?.id ?? "")
+        return `${item.code} ${item.title} ${item.ownerName ?? ""} ${item.ownerSapId ?? ""} ${ownerId}`
           .toLocaleLowerCase()
           .includes(keywords.trim().toLocaleLowerCase())
-      )
+      })
       return Promise.resolve({
         content: items.slice((page - 1) * size, page * size),
         total: items.length

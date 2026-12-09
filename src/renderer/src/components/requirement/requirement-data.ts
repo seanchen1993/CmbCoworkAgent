@@ -52,6 +52,7 @@ export type RequirementRecord = {
   sourceType: "file" | "text" | "link"
   sourceName: string
   initialDescription: string
+  skillInstructions?: string
   backgroundUrls?: string[]
   needDesign: NeedDesignChoice
   prdManifest: RequirementPrdManifest
@@ -134,6 +135,7 @@ export function fromPersistedRequirement(
     sourceType: item.source.type,
     sourceName: item.source.fileName,
     initialDescription: item.source.initialDescription ?? "",
+    skillInstructions: item.source.skillInstructions ?? "",
     backgroundUrls: item.source.backgroundUrls ?? [],
     needDesign: item.needDesign === "1" || item.needDesign === "0" ? item.needDesign : "",
     prdManifest: item.prdManifest,

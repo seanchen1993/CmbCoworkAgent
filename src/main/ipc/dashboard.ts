@@ -1,4 +1,5 @@
 import { fetchUserGenerationSplit } from "./user-generation-split"
+import { aggregateProductOperations, PRODUCT_EVENTS, type ProductEventFact } from "../../shared/product-mode-operations"
 import { projectAgentProgress } from "./project-agent-progress"
 import { runProjectAnalysisAgent } from "../services/project-analysis-agent"
 import { registerProjectReportHandlers } from "./project-report"
@@ -16479,6 +16480,82 @@ async function inReportRoomScope<T>(
   })
 }
 
+async function fetchProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
+  const pageSize = 2_000
+  const access = requireDashboardProjectModeAccess()
+  const orgFilter = buildProjectModeOrgFilter(opts, access)
+  const filter: Record<string, unknown>[] = [
+    { term: { eventCategory: "product" } },
+    { range: { eventTime: { gte: range.from, lte: range.to } } }
+  ]
+  if (orgFilter) filter.push(orgFilter)
+  const events: ProductEventFact[] = []
+  let after: unknown[] | undefined
+  for (;;) {
+    const raw = (await esQuery(getEsIndex("event"), {
+      size: pageSize,
+      query: { bool: { filter } },
+      sort: [{ eventTime: "asc" }, { eventId: "asc" }],
+      _source: [
+        "eventName", "eventTime", "userName", "sapId", "upperOrgLv1", "upperOrgLv2",
+        "properties.requirementId", "properties.requirementName", "properties.prototypeId",
+        "properties.entrySurface", "properties.systemId"
+      ],
+      ...(after ? { search_after: after } : {})
+    })) as {
+      timed_out?: boolean
+      _shards?: { failed?: number }
+      hits?: { hits?: Array<{ _source?: ProductEventFact; sort?: unknown[] }> }
+    }
+    assertProjectModeResultComplete(raw)
+    const hits = raw.hits?.hits ?? []
+    for (const hit of hits) if (hit._source) events.push(hit._source)
+    if (hits.length < pageSize) break
+    after = hits[hits.length - 1].sort
+    if (!after || events.length >= 100_000) {
+      throw new Error("产品模式事件过多，无法完整统计当前范围")
+    }
+  }
+  return aggregateProductOperations(events, range)
+}
+
+function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions) {
+  const selectedOrgs = normalizeUpperOrgLv1List(opts?.upperOrgLv1)
+  const orgs = makeMockOrgOptions()
+  const events: ProductEventFact[] = []
+  for (let index = 0; index < 96; index++) {
+    const org = orgs[index % orgs.length]
+    if (selectedOrgs.length && !selectedOrgs.includes(org)) continue
+    const requirementId = `mock-product-${index + 1}`
+    const eventTime = mockProjectCreatedAt(range, (index + 1) / 98)
+    const fact = (eventName: string, extra: Record<string, string> = {}): void => {
+      events.push({
+        eventName,
+        eventTime,
+        userName: `用户${(index % 12) + 1}`,
+        sapId: `mock-user-${(index % 12) + 1}`,
+        upperOrgLv1: org === DASHBOARD_UNCLASSIFIED_ORG ? "" : org,
+        properties: { requirementId, ...extra }
+      })
+    }
+    fact(PRODUCT_EVENTS.created)
+    if (index % 5 !== 0) fact(PRODUCT_EVENTS.prd)
+    if (index % 3 !== 0) fact(PRODUCT_EVENTS.published)
+    if (index % 4 !== 0) {
+      fact(PRODUCT_EVENTS.prototypeBound, { prototypeId: `${requirementId}:prototype` })
+    }
+    if (index % 2 === 0) fact(PRODUCT_EVENTS.designLinked, { entrySurface: "local_requirement" })
+    if (index % 3 === 0) fact(PRODUCT_EVENTS.developmentLinked, { entrySurface: "local_requirement" })
+    if (index % 6 === 0) {
+      fact(PRODUCT_EVENTS.designLinked, { entrySurface: "requirement_space" })
+    }
+    if (index % 8 === 0) {
+      fact(PRODUCT_EVENTS.developmentLinked, { entrySurface: "requirement_space" })
+    }
+  }
+  return aggregateProductOperations(events, range)
+}
+
 export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
   registerProjectReportHandlers({
     register: (channel, handler, latest) => {
@@ -16629,6 +16706,21 @@ export function registerDashboardHandlers(_ipcMain: typeof ipcMain): void {
       } catch (e) {
         logDashboardRequestError("projectMode", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:productModeOperations",
+    async (_, range: TimeRange, opts?: OrgFilterOptions) => {
+      if (import.meta.env.DEV) {
+        return { success: true, data: makeMockProductModeOperations(range, opts) }
+      }
+      try {
+        return { success: true, data: await fetchProductModeOperations(range, opts) }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
       }
     }
   )

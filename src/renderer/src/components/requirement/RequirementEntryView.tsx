@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
-import { LeanstarTokenDialog } from "./LeanstarTokenDialog"
 import { NewRequirementDialog } from "./NewRequirementDialog"
 import type { UploadSource } from "./NewRequirementDialog"
 import {
@@ -225,6 +224,7 @@ export function RequirementEntryView({
   const [requirementSpaceTotal, setRequirementSpaceTotal] = useState(0)
   const [requirementSpaceError, setRequirementSpaceError] = useState<string | null>(null)
   const [requirementSpaceKeywords, setRequirementSpaceKeywords] = useState("")
+  const [mineOnly, setMineOnly] = useState(false)
   const [requirementListSelection, setRequirementListSelection] = useState(
     readRequirementListSelection
   )
@@ -242,16 +242,12 @@ export function RequirementEntryView({
   useEffect(() => {
     setSourceFilter("local")
   }, [setSourceFilter])
-  const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
-  const [tokenDraft, setTokenDraft] = useState("")
-  const [tokenSaving, setTokenSaving] = useState(false)
-  const [requirementSpaceRetryToken, setRequirementSpaceRetryToken] = useState(0)
   const [currentUser, setCurrentUser] = useState<CurrentRequirementUser | null>(null)
   const [currentUserOriginOrgId, setCurrentUserOriginOrgId] = useState("")
   const [userInfoLoaded, setUserInfoLoaded] = useState(false)
   const [currentUserOrgName, setCurrentUserOrgName] = useState("")
   const requirementSpaceLoadedRef = useRef(false)
-  const spaceTreeAttemptRef = useRef<number | null>(null)
+  const spaceTreeAttemptRef = useRef(false)
   const [spaceNamespaces, setSpaceNamespaces] = useState<NamespaceTreeNode[]>([])
   const [selectedSpaceOrgId, setSelectedSpaceOrgId] = useState("")
   const [spaceTreeLoading, setSpaceTreeLoading] = useState(false)
@@ -428,10 +424,10 @@ export function RequirementEntryView({
       !userInfoLoaded ||
       sourceFilter !== "space" ||
       selectedSpaceOrgId ||
-      spaceTreeAttemptRef.current === requirementSpaceRetryToken
+      spaceTreeAttemptRef.current
     )
       return
-    spaceTreeAttemptRef.current = requirementSpaceRetryToken
+    spaceTreeAttemptRef.current = true
     let cancelled = false
     setSpaceTreeLoading(true)
     void leanstarRequirementsApi
@@ -459,12 +455,7 @@ export function RequirementEntryView({
       })
       .catch((error: unknown) => {
         if (cancelled) return
-        if (error instanceof Error && error.message.includes("Leanstar Access Token")) {
-          setTokenDraft("")
-          setTokenDialogOpen(true)
-        } else {
-          toast.error(error instanceof Error ? error.message : "加载空间列表失败")
-        }
+        toast.error(error instanceof Error ? error.message : "加载空间列表失败")
       })
       .finally(() => {
         if (!cancelled) setSpaceTreeLoading(false)
@@ -472,9 +463,7 @@ export function RequirementEntryView({
     return () => {
       cancelled = true
       setSpaceTreeLoading(false)
-      if (spaceTreeAttemptRef.current === requirementSpaceRetryToken) {
-        spaceTreeAttemptRef.current = null
-      }
+      spaceTreeAttemptRef.current = false
     }
   }, [
     screen,
@@ -483,8 +472,7 @@ export function RequirementEntryView({
     currentUserOriginOrgId,
     currentUser,
     sourceFilter,
-    selectedSpaceOrgId,
-    requirementSpaceRetryToken
+    selectedSpaceOrgId
   ])
 
   useEffect(() => {
@@ -505,6 +493,13 @@ export function RequirementEntryView({
       requirementSpaceLoadedRef.current = false
       return
     }
+    const currentUserId = currentUser?.id === "current-user" ? "" : (currentUser?.id?.trim() ?? "")
+    if (mineOnly && !currentUserId) {
+      setRequirementSpaceError("无法获取当前用户 ID，请重新登录后重试")
+      setRequirementSpaceTotal(0)
+      setRequirements((current) => current.filter((item) => item.origin !== "space"))
+      return
+    }
     let cancelled = false
     setRequirementSpaceLoading(true)
     setRequirementSpaceError(null)
@@ -513,7 +508,7 @@ export function RequirementEntryView({
         implementGroupDevopsOrgId,
         requirementSpacePage + 1,
         requirementSpacePageSize,
-        requirementSpaceKeywords
+        mineOnly ? currentUserId : requirementSpaceKeywords
       )
       .then((page) => {
         if (cancelled) return []
@@ -546,11 +541,6 @@ export function RequirementEntryView({
       .catch((error: unknown) => {
         if (cancelled) return
         requirementSpaceLoadedRef.current = false
-        if (error instanceof Error && error.message.includes("Leanstar Access Token")) {
-          setTokenDraft("")
-          setTokenDialogOpen(true)
-          return
-        }
         if (error instanceof Error && "code" in error && error.code === "LRDGH13") {
           setRequirementSpaceError(error.message)
           setRequirements((current) => current.filter((item) => item.origin !== "space"))
@@ -568,9 +558,10 @@ export function RequirementEntryView({
     }
   }, [
     currentUserOrgName,
+    currentUser,
+    mineOnly,
     selectedSpaceOrgId,
     spaceNamespaces,
-    requirementSpaceRetryToken,
     requirementSpacePage,
     requirementSpacePageSize,
     requirementSpaceKeywords,
@@ -579,33 +570,10 @@ export function RequirementEntryView({
     sourceFilter
   ])
 
-  const saveLeanstarTokenAndRetry = async (): Promise<void> => {
-    const token = tokenDraft.trim()
-    if (!token) {
-      toast.error("请填写精益之星身份令牌-Token")
-      return
-    }
-    setTokenSaving(true)
-    try {
-      const result = await window.api.requirements.saveToken(token)
-      if (!result.success) throw new Error(result.error || "保存 Token 失败")
-      requirementSpaceLoadedRef.current = false
-      leanstarRequirementsApi.clearNamespaceTreeCache(currentUser?.id ?? "")
-      setSelectedSpaceOrgId("")
-      setTokenDialogOpen(false)
-      setRequirementSpaceRetryToken((value) => value + 1)
-      toast.success("Token 已保存，正在重新加载需求空间数据")
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "保存 Token 失败")
-    } finally {
-      setTokenSaving(false)
-    }
-  }
-
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
     const selected = getSelectedRequirementSystem(selectedSystemId)
-    if (selected?.category === "发布单元") {
+    if (selected?.category === "发布单元" || selected?.category === "自定义") {
       setDraftSystemId(selectedSystemId)
       setRequirementDialogOpen(true)
     } else {
@@ -1176,6 +1144,18 @@ export function RequirementEntryView({
         <RequirementHistoryView
           requirements={requirements}
           currentUser={currentUser}
+          mineOnly={mineOnly}
+          onMineOnlyChange={(nextMineOnly) => {
+            if (nextMineOnly === mineOnly) return
+            if (sourceFilter === "space") {
+              requirementSpaceLoadedRef.current = false
+              setRequirementSpacePage(0)
+              setRequirementSpaceTotal(0)
+              setRequirementSpaceError(null)
+              setRequirements((current) => current.filter((item) => item.origin !== "space"))
+            }
+            setMineOnly(nextMineOnly)
+          }}
           sourceFilter={sourceFilter}
           requirementSpaceLoading={requirementSpaceLoading || spaceTreeLoading}
           requirementSpaceError={requirementSpaceError}
@@ -1309,17 +1289,6 @@ export function RequirementEntryView({
         }}
       />
 
-      <LeanstarTokenDialog
-        open={tokenDialogOpen}
-        onOpenChange={setTokenDialogOpen}
-        value={tokenDraft}
-        onValueChange={setTokenDraft}
-        saving={tokenSaving}
-        onConfirm={saveLeanstarTokenAndRetry}
-        description="加载需求空间3.0需要身份令牌。保存后将自动重新加载当前列表。"
-        confirmLabel="保存并加载"
-      />
-
       <RequirementQuickStartDialog
         open={quickStartDialogOpen}
         onOpenChange={setQuickStartDialogOpen}
@@ -1348,11 +1317,11 @@ export function RequirementEntryView({
             setSystemDialogOpen(false)
             setRequirementDialogOpen(true)
           }}
-          title={requirementDialogOpen ? "切换发布单元" : "新增需求 · 选择发布单元"}
+          title={requirementDialogOpen ? "切换系统" : "新增需求 · 选择系统"}
           description={
             requirementDialogOpen
-              ? "切换后，本次需求将关联新的发布单元；已填写的内容会保留。"
-              : "搜索并选择一个发布单元。"
+              ? "切换后，本次需求将关联新的系统；已填写的内容会保留。"
+              : "选择发布单元，或输入系统名称。"
           }
           confirmLabel={requirementDialogOpen ? "确认切换" : "确认并创建需求"}
         />
@@ -1367,8 +1336,8 @@ export function RequirementEntryView({
               toast.error(error instanceof Error ? error.message : "更换需求系统失败")
             )
           }}
-          title="更换发布单元"
-          description={`为「${systemChangeTarget.title}」选择新的发布单元。需求内容和关联会话会保留。`}
+          title="更换系统"
+          description={`为「${systemChangeTarget.title}」选择或输入新的系统。需求内容和关联会话会保留。`}
           confirmLabel="确认更换"
         />
       ) : null}

@@ -27,6 +27,8 @@ function takeSpaceListQuery(): string {
 export function RequirementHistoryView({
   requirements,
   currentUser,
+  mineOnly,
+  onMineOnlyChange,
   sourceFilter,
   requirementSpaceLoading,
   requirementSpaceError,
@@ -53,6 +55,8 @@ export function RequirementHistoryView({
 }: {
   requirements: RequirementRecord[]
   currentUser: RequirementUser | null
+  mineOnly: boolean
+  onMineOnlyChange: (mineOnly: boolean) => void
   sourceFilter: RequirementSourceFilter
   requirementSpaceLoading: boolean
   requirementSpaceError: string | null
@@ -93,8 +97,8 @@ export function RequirementHistoryView({
   const [initialQuery] = useState(takeSpaceListQuery)
   const [searchInput, setSearchInput] = useState(initialQuery)
   const [query, setQuery] = useState(initialQuery)
-  const [mineOnly, setMineOnly] = useState(false)
   const [localPage, setLocalPage] = useState(initialLocalPage)
+  const currentUserId = currentUser?.id === "current-user" ? "" : (currentUser?.id ?? "")
   const deferredQuery = useDeferredValue(query)
   const listSystemFilterId = useRequirementStore((state) => state.listSystemFilterId)
   const systemList = useRequirementStore((state) => state.systemList)
@@ -133,7 +137,7 @@ export function RequirementHistoryView({
     () =>
       filterRequirements(requirements, {
         currentUser,
-        mineOnly,
+        mineOnly: sourceFilter === "space" ? false : mineOnly,
         query: sourceFilter === "space" ? "" : deferredQuery,
         sourceFilter,
         systemId: listSystemFilterId
@@ -152,9 +156,7 @@ export function RequirementHistoryView({
                   全部需求/特性
                 </h1>
                 <span className="rounded-md bg-muted px-2 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
-                  {sourceFilter === "space" && !mineOnly
-                    ? requirementSpaceTotal
-                    : visibleRequirements.length}
+                  {sourceFilter === "space" ? requirementSpaceTotal : visibleRequirements.length}
                 </span>
               </div>
               <div
@@ -195,7 +197,7 @@ export function RequirementHistoryView({
                 <button
                   type="button"
                   aria-pressed={mineOnly}
-                  onClick={() => setMineOnly(true)}
+                  onClick={() => onMineOnlyChange(true)}
                   className={cn(
                     "h-7 rounded-md px-3 text-xs font-medium",
                     mineOnly
@@ -208,7 +210,7 @@ export function RequirementHistoryView({
                 <button
                   type="button"
                   aria-pressed={!mineOnly}
-                  onClick={() => setMineOnly(false)}
+                  onClick={() => onMineOnlyChange(false)}
                   className={cn(
                     "h-7 rounded-md px-3 text-xs font-medium",
                     !mineOnly
@@ -231,7 +233,8 @@ export function RequirementHistoryView({
                 <Input
                   id="requirement-search"
                   type="search"
-                  value={searchInput}
+                  value={sourceFilter === "space" && mineOnly ? currentUserId : searchInput}
+                  disabled={sourceFilter === "space" && mineOnly}
                   onChange={(event) => {
                     setSearchInput(event.target.value)
                   }}
@@ -239,9 +242,11 @@ export function RequirementHistoryView({
                   aria-label="输入关键词后按 Enter 搜索系统、需求或用户"
                   className="h-9 rounded-lg border-0 bg-background-interactive pl-9 pr-12 text-xs shadow-none"
                 />
-                <span className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-[11px] text-muted-foreground">
-                  Enter
-                </span>
+                {!(sourceFilter === "space" && mineOnly) && (
+                  <span className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-0.5 text-[11px] text-muted-foreground">
+                    Enter
+                  </span>
+                )}
               </form>
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
@@ -273,7 +278,7 @@ export function RequirementHistoryView({
                   query={deferredQuery}
                   loading={requirementSpaceLoading}
                   errorMessage={requirementSpaceError}
-                  total={!mineOnly ? requirementSpaceTotal : undefined}
+                  total={requirementSpaceTotal}
                   page={requirementSpacePage}
                   activeRequirementId={activeSpaceRequirementId || activeRequirementId}
                   onActivate={onActivateRequirement}
