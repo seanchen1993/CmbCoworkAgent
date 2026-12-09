@@ -265,11 +265,12 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     const docQuestion = "Compare the figures in this report."
     const docName = "illustrated-report.docx"
     const other = await sharp({ create: { width: 5, height: 8, channels: 3, background: "red" } }).png().toBuffer()
-    await submitImage(page, composer, composer, docName, visualDocx([bytes, other, bytes, other]), docQuestion,
-      docName + " · 图 4")
+    await submitDocumentImage(page, composer, composer, docName, visualDocx([bytes, other, bytes, other]), docQuestion, 4)
     const docMessage = chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: docQuestion })
-    await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 1")
-    await verifyQuestionImage(page, chat, 2, docMessage, docName + " · 图 4", [5, 8])
+    await verifyDocumentImageGroup(page, chat, 2, docMessage, 4, [
+      [docName + " · 图 1"],
+      [docName + " · 图 4", [5, 8]]
+    ])
 
     const botName = "Attachment Preview Bot"
     await chat.getByText(answer, { exact: true }).nth(1).waitFor({ timeout: 90_000 })
@@ -720,6 +721,31 @@ async function submitImage(page, drop, composer, filename, bytes, question, prev
   }
 }
 
+async function submitDocumentImage(page, drop, composer, filename, bytes, question, imageCount) {
+  const dataTransfer = await page.evaluateHandle(({ filename, bytes }) => {
+    const data = new DataTransfer()
+    data.items.add(new File([Uint8Array.from(bytes)], filename))
+    return data
+  }, { filename, bytes: Array.from(bytes) })
+  try {
+    await drop.dispatchEvent("drop", { dataTransfer })
+    await page.getByRole("button", { name: `含 ${imageCount} 张图`, exact: true }).waitFor()
+    await composer.fill(question)
+    await composer.press("Enter")
+  } finally {
+    await dataTransfer.dispose()
+  }
+}
+
+async function verifyDocumentImageGroup(page, chat, number, row, imageCount, samples) {
+  await chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true }).click()
+  const toggle = row.getByRole("button", { name: `含 ${imageCount} 张图`, exact: true })
+  await toggle.waitFor()
+  await toggle.click()
+  for (const [filename, dimensions] of samples)
+    await verifyInlineImage(page, row, filename, dimensions)
+}
+
 async function verifyQuestionImage(page, chat, number, row, filename, dimensions) {
   const marker = chat.getByRole("button", { name: `滚动到第 ${number} 次提问`, exact: true })
   await verifyInlineImage(page, row, filename, dimensions, marker)
@@ -868,6 +894,9 @@ async function verifyImageSendPresentation(app, page, threadId, workspacePath, b
   await preview.waitFor({ state: "detached" })
 
   await dropFile("draft-preview.docx", visualDocx([bytes, bytes]))
+  const docToggle = chat.getByRole("button", { name: "含 2 张图", exact: true })
+  await docToggle.waitFor()
+  await docToggle.click()
   await chat.getByRole("button", { name: /预览图片.*draft-preview\.docx/ }).nth(1).waitFor()
   await chat.getByRole("button", { name: "移除附件 draft-preview.docx" }).click()
 

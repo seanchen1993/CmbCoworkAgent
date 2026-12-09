@@ -64,6 +64,8 @@ export interface SubmittedChatImage {
   id: string
   filename: string
   slot: number
+  /** Parent document filename for images extracted from a document attachment. */
+  group?: string
 }
 
 export interface ChatImageRef {
@@ -77,6 +79,8 @@ export interface ChatImageRef {
 export interface DraftAttachmentImage {
   filename: string
   url: string
+  /** Parent document filename for images extracted from a document attachment. */
+  group?: string
 }
 
 export interface DraftChatImageRequest {
@@ -168,8 +172,10 @@ export function attachmentImages(file: FileAttachment): readonly ChatImageRef[] 
 }
 
 export function submittedAttachmentImages(files: readonly FileAttachment[]): SubmittedChatImage[] {
-  return files.flatMap(file => attachmentImages(file))
-    .map(({ id, filename }, slot) => ({ id, filename, slot }))
+  return files.flatMap(file => {
+    const group = file.embeddedImages?.length ? file.filename : undefined
+    return attachmentImages(file).map(({ id, filename }) => ({ id, filename, group }))
+  }).map((image, slot) => ({ ...image, slot }))
 }
 
 /** A pure visual turn already has a payload; the UI must preserve the user's empty text. */

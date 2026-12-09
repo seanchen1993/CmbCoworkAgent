@@ -25,11 +25,14 @@ function preview(count: number) {
     index, extension: ".png", bytes: new ArrayBuffer(1)
   })) })
   return readBotAttachmentImages({
+    id: "input-00000000-0000-0000-0000-000000000001",
     file: { filename: "report.docx", size: 1 }, attachment: { embeddedImageCount: count }
   } as never, "preview-test")
 }
 it("retains four document previews in order and closes the source descriptor", async () => {
-  expect((await preview(4)).map(image => image.filename)).toEqual([1, 2, 3, 4].map(i => `report.docx · 图片 ${i}`))
+  const images = await preview(4)
+  expect(images.map(image => image.filename)).toEqual([1, 2, 3, 4].map(i => `report.docx · 图片 ${i}`))
+  expect(images.every(image => image.group === "report.docx（input-00000000-0000-0000-0000-000000000001）")).toBe(true)
   expect(fixture.close).toHaveBeenCalledOnce()
 })
 it("bounds aggregate normalized preview bytes even when source bytes are small", async () => {

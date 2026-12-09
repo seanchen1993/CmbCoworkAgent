@@ -164,7 +164,7 @@ export async function readMessageChatImages(
       totalBytes += Buffer.byteLength(url.slice(url.indexOf(",") + 1), "base64")
       if (totalBytes > MAX_MODEL_REQUEST_IMAGE_BYTES)
         throw new Error("图片预览总大小超过客户端资源上限")
-      images.push({ filename: ref.filename, url })
+      images.push({ filename: ref.filename, url, group: ref.group })
     } catch (error) {
       if (totalBytes > MAX_MODEL_REQUEST_IMAGE_BYTES) throw error
       // Preserve existing partial-preview behavior for unavailable historical files.
@@ -195,7 +195,7 @@ export async function approveChatImages(threadId: string, initial: string, prepa
     if (initial.split(marker).length !== 2 || prepared.split(marker).length !== 2) continue
     if (!(await stat(join(root, image.id + ".webp"))).isFile()) throw new Error("图片已失效，请重新添加")
     assertImageInputOwner(threadId, image.id, messageId)
-    approved.push({ id: image.id, slot: image.slot, filename: image.filename })
+    approved.push({ id: image.id, slot: image.slot, filename: image.filename, group: image.group })
   }
   return approved
 }

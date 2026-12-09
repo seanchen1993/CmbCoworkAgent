@@ -139,6 +139,38 @@ describe("chat image input", () => {
     expect(replay && "replay" in replay).toBe(true)
   })
 
+  it("preserves the document group through approval and preview, and tolerates legacy receipts", async () => {
+    const threadId = "document-group-roundtrip"
+    db.createThread(threadId)
+    const pixels = await sharp({ create: { width: 6, height: 4, channels: 3, background: "red" } }).png().toBuffer()
+    const refs: Array<{ id: string; filename: string; slot: number; group?: string }> = []
+    for (let slot = 0; slot < 2; slot++) {
+      const file = await stageChatImage(threadId, "sample.png", Uint8Array.from(pixels).buffer,
+        { draftWorkspace: "" })
+      refs.push({ id: file.image!.id, filename: "report.docx · 图 " + (slot + 1), slot, group: "report.docx" })
+    }
+    const messageId = crypto.randomUUID()
+    const text = "Compare: " + refs.map(chatImageMarker).join("\n")
+    pinQueuedChatImages(threadId, null, messageId, refs.map(ref => ref.id))
+    for (const ref of refs) await discardChatDraftImage(threadId, null, ref.id)
+    const claim = beginChatImageSubmission({ threadId, userMessageId: messageId, message: text, chatImages: refs })
+    if (!claim || !("owner" in claim)) throw new Error("expected owner")
+    const approved = await approveChatImages(threadId, text, text, refs, messageId)
+    expect(approved.map(image => image.group)).toEqual(["report.docx", "report.docx"])
+    claim.owner.accept(text, approved)
+    claim.owner.start()
+    claim.owner.finish("success")
+    claim.owner.release()
+    const preview = await readMessageChatImages(threadId, messageId, () => {})
+    expect(preview.map(image => image.group)).toEqual(["report.docx", "report.docx"])
+
+    bindChatImages(threadId, "legacy-no-group", "original", refs,
+      refs.map(({ id, filename, slot }) => ({ id, filename, slot })))
+    const legacy = await readMessageChatImages(threadId, "legacy-no-group", () => {})
+    expect(legacy.map(image => image.filename)).toEqual(refs.map(ref => ref.filename))
+    expect(legacy.every(image => image.group === undefined)).toBe(true)
+  })
+
   it("previews only approved message images in slot order and rechecks their owner after reading", async () => {
     const threadId = "sent-image-preview"
     db.createThread(threadId)

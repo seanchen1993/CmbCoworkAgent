@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { ImageOff } from "lucide-react"
+import { ChevronDown, ChevronRight, ImageOff } from "lucide-react"
 import { AttachmentPreviewButton } from "./AttachmentPreviewButton"
 import {
   attachmentImages,
@@ -16,12 +16,15 @@ export function AttachmentImagePreview({
   attachment: FileAttachment
   read: ImageReader
 }) {
+  const documentImageCount = attachment.embeddedImages?.length ??
+    (attachment.botInputId && attachment.embeddedImageCount ? attachment.embeddedImageCount : 0)
   const visual =
     attachmentImages(attachment).length > 0 ||
     Boolean(
       attachment.botInputId &&
       (attachment.embeddedImageCount || /^image\/(png|jpeg|webp)$/.test(attachment.mimeType))
     )
+  const [expanded, setExpanded] = useState(false)
   const [result, setResult] = useState<{
     attachment: FileAttachment
     read: ImageReader
@@ -45,11 +48,24 @@ export function AttachmentImagePreview({
       <ImageOff className="size-4 shrink-0 text-muted-foreground" aria-label="图片预览不可用" />
     )
 
+  const thumbnails = result.images.map((image, index) => (
+    <AttachmentPreviewButton key={index} image={image} />
+  ))
+  if (!documentImageCount) return <span className="inline-flex shrink-0 gap-1">{thumbnails}</span>
+
   return (
-    <span className="inline-flex shrink-0 gap-1">
-      {result.images.map((image, index) => (
-        <AttachmentPreviewButton key={index} image={image} />
-      ))}
+    <span className="inline-flex shrink-0 items-center gap-1">
+      <button
+        type="button"
+        onClick={() => setExpanded(value => !value)}
+        aria-expanded={expanded}
+        title="展开/收起文档内嵌图片"
+        className="inline-flex items-center gap-0.5 rounded px-1 text-xs text-muted-foreground hover:text-foreground"
+      >
+        {expanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        含 {documentImageCount} 张图
+      </button>
+      {expanded && <span className="inline-flex shrink-0 gap-1">{thumbnails}</span>}
     </span>
   )
 }

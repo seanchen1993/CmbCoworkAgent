@@ -51,13 +51,13 @@ export async function readBotAttachmentImages(
   if (bytes.byteLength !== size || createHash("sha256").update(Buffer.from(bytes)).digest("hex") !== digest)
     throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
   const images: DraftAttachmentImage[] = []
-  const add = async (name: string, source: ArrayBuffer, label: string) => {
+  const add = async (name: string, source: ArrayBuffer, label: string, group?: string) => {
     if (budget.remainingBytes <= 0) throw new Error("图片预览合计超过客户端字节上限")
     const { data } = await decodePreviewImage(name, source)
     if (!data) throw new Error("图片预览不可用")
     if (data.byteLength > budget.remainingBytes) throw new Error("图片预览合计超过客户端字节上限")
     budget.remainingBytes -= data.byteLength
-    images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64") })
+    images.push({ filename: label, url: "data:image/webp;base64," + Buffer.from(data).toString("base64"), group })
   }
   if (direct) await add(filename, bytes, filename)
   else {
@@ -65,8 +65,9 @@ export async function readBotAttachmentImages(
     const parsed = await getFileAttachmentParserClient("preview").parse({ kind: "bytes", fileName: filename, bytes }, 1, lane, true)
     if (parsed.documentImages?.length !== file.attachment?.embeddedImageCount)
       throw new Error("文档内嵌图片读取不完整")
+    const group = filename + "（" + file.id + "）"
     for (const image of parsed.documentImages ?? [])
-      await add("embedded" + image.extension, image.bytes, filename + " · 图片 " + (image.index + 1))
+      await add("embedded" + image.extension, image.bytes, filename + " · 图片 " + (image.index + 1), group)
   }
   return images
 }
