@@ -1,8 +1,10 @@
 import { BrowserWindow, type IpcMain, dialog, shell } from "electron"
 import * as fs from "fs/promises"
 import path from "path"
-import { randomUUID } from "crypto"
+import { createHash, randomUUID } from "crypto"
 import { REQUIREMENT_DEFAULT_SKILL_NAMES } from "../../shared/requirement-skills"
+import { trackEvent } from "../services/event-reporter"
+import { PRODUCT_EVENTS } from "../../shared/product-mode-operations"
 import mammoth from "mammoth"
 import { getOpenworkDir } from "../storage"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
@@ -19,6 +21,59 @@ import {
 
 type RequirementSourceType = "file" | "text" | "link"
 type NeedDesignChoice = "" | "0" | "1"
+
+function reportRequirementEvent(
+  eventName: string,
+  item: RequirementIndexItem,
+  properties: Record<string, unknown> = {}
+): void {
+  trackEvent(eventName, "product", {
+    schemaVersion: 1,
+    requirementId: item.reqId,
+    requirementOrigin: "local",
+    systemId: item.systemId,
+    ...properties
+  })
+}
+
+function reportRequirementManifestChanges(
+  before: RequirementIndexItem,
+  after: RequirementIndexItem
+): void {
+  const previous = normalizePrdManifest(before.prdManifest)
+  const current = normalizePrdManifest(after.prdManifest)
+  const ready = (status: string): boolean => status === "generated" || status === "published"
+  if (!ready(previous.prd.status) && ready(current.prd.status)) {
+    reportRequirementEvent(PRODUCT_EVENTS.prd, after, { requirementName: current.prd.name })
+  }
+  if (!previous.prd.prDetailUrl?.trim() && current.prd.prDetailUrl?.trim()) {
+    reportRequirementEvent(PRODUCT_EVENTS.published, after)
+  }
+  const prototypes = (manifest: IndexedPrdManifest): Map<string, "full-prd" | "function"> => {
+    const result = new Map<string, "full-prd" | "function">()
+    const add = (htmlId: string, htmlFile: string, scope: "full-prd" | "function"): void => {
+      if (!htmlFile.trim()) return
+      const identity =
+        htmlId.trim() || createHash("sha256").update(htmlFile.trim()).digest("hex").slice(0, 16)
+      result.set(`${after.reqId}:${identity}`, scope)
+    }
+    add(manifest.prd.htmlId, manifest.prd.htmlFile, "full-prd")
+    for (const item of manifest.functions) add(item.htmlId, item.htmlFile, "function")
+    return result
+  }
+  const oldPrototypes = prototypes(previous)
+  const newPrototypes = prototypes(current)
+  for (const [prototypeId, prototypeScope] of newPrototypes) {
+    if (!oldPrototypes.has(prototypeId)) {
+      reportRequirementEvent(PRODUCT_EVENTS.prototypeBound, after, { prototypeId, prototypeScope })
+    }
+  }
+  for (const [prototypeId, prototypeScope] of oldPrototypes) {
+    if (!newPrototypes.has(prototypeId)) {
+      reportRequirementEvent(PRODUCT_EVENTS.prototypeUnbound, after, { prototypeId, prototypeScope })
+    }
+  }
+}
 
 export type RequirementSource = {
   type: RequirementSourceType
@@ -544,6 +599,7 @@ async function updateRequirementFunctionHtml(
         updatedAt: new Date().toISOString()
       }
       await writeRequirementIndex(list)
+      reportRequirementManifestChanges(item, list[index])
     } catch (error) {
       const current = await readJson<unknown>(manifestPath, null)
       if (JSON.stringify(current) === JSON.stringify(updatedRaw)) {
@@ -1085,6 +1141,7 @@ async function createRequirement(
   await saveLastRequirementWorkDir(workDir)
   const list = await readRequirementIndex()
   await writeRequirementIndex([item, ...list.filter((entry) => entry.reqId !== reqId)])
+  reportRequirementEvent(PRODUCT_EVENTS.created, item)
   return toRuntimeRequirement(item)
 }
 
@@ -1112,6 +1169,16 @@ async function attachRequirementThread(
   }
   list[index] = next
   await writeRequirementIndex(list)
+  if (
+    development &&
+    normalizedThreadId &&
+    !currentDevelopmentThreadIds.includes(normalizedThreadId)
+  ) {
+    reportRequirementEvent(PRODUCT_EVENTS.developmentLinked, next, {
+      developmentThreadId: normalizedThreadId,
+      entrySurface: "local_requirement"
+    })
+  }
   return toRuntimeRequirement(next)
 }
 
@@ -1127,6 +1194,9 @@ async function detachRequirementThread(
   if (index < 0) throw new Error(`需求不存在：${normalizedReqId}`)
   const currentThreadIds = getRequirementThreadIds(list[index])
   const threadIds = currentThreadIds.filter((value) => value !== normalizedThreadId)
+  const wasDevelopment = getRequirementDevelopmentThreadIds(list[index]).includes(
+    normalizedThreadId
+  )
   const next = {
     ...list[index],
     threadIds,
@@ -1136,6 +1206,12 @@ async function detachRequirementThread(
   }
   list[index] = next
   await writeRequirementIndex(list)
+  if (wasDevelopment) {
+    reportRequirementEvent(PRODUCT_EVENTS.developmentUnlinked, next, {
+      developmentThreadId: normalizedThreadId,
+      entrySurface: "local_requirement"
+    })
+  }
   return toRuntimeRequirement(next)
 }
 
@@ -1158,6 +1234,12 @@ async function resetRequirementDevelopment(
   }
   list[index] = next
   await writeRequirementIndex(list)
+  for (const developmentThreadId of developmentThreadIds) {
+    reportRequirementEvent(PRODUCT_EVENTS.developmentUnlinked, next, {
+      developmentThreadId,
+      entrySurface: "local_requirement"
+    })
+  }
   return { requirement: await toRuntimeRequirement(next), threadIds: developmentThreadIds }
 }
 
@@ -1257,8 +1339,10 @@ async function saveRequirementDesignState(
     needDesign: state.needDesign,
     prdManifest: indexedManifest
   }
+  const previous = list[index]
   list[index] = next
   await writeRequirementIndex(list)
+  reportRequirementManifestChanges(previous, next)
   return {
     requirement: await toRuntimeRequirement(next),
     manifestStatus,
@@ -1313,6 +1397,7 @@ async function clearRequirementDesign(
   }
   list[index] = next
   await writeRequirementIndex(list)
+  reportRequirementManifestChanges(item, next)
   return { requirement: await toRuntimeRequirement(next), manifest }
 }
 
@@ -1373,6 +1458,7 @@ async function saveRequirementPrd(payload: SavePrdPayload): Promise<RequirementR
   }
   list[index] = next
   await writeRequirementIndex(list)
+  reportRequirementManifestChanges(item, next)
   return toRuntimeRequirement(next)
 }
 
@@ -1470,8 +1556,10 @@ async function syncRequirementManifest(
       prdManifest: manifest
     }
     if (JSON.stringify(next) !== JSON.stringify(list[index])) {
+      const previous = list[index]
       list[index] = next
       await writeRequirementIndex(list)
+      reportRequirementManifestChanges(previous, next)
     }
     return toRuntimeRequirement(next)
   })
@@ -1509,6 +1597,7 @@ async function deleteRequirement(reqId: string): Promise<void> {
   // Keep the mapping until its files are gone so a failed deletion can be retried safely.
   await fs.rm(getRequirementDeletionRoot(item), { recursive: true, force: true, maxRetries: 2 })
   await writeRequirementIndex(list.filter((entry) => entry.reqId !== normalizedReqId))
+  reportRequirementEvent(PRODUCT_EVENTS.deleted, item)
 }
 
 async function openRequirementWorkDir(reqId: string): Promise<void> {

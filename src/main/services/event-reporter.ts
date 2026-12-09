@@ -96,6 +96,7 @@ export type EventCategory =
   | "hook"
   | "im"
   | "workspace"
+  | "product"
 
 /**
  * Wire format expected by the server.
