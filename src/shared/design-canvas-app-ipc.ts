@@ -12,6 +12,8 @@ export const CANVAS_API = {
   history: "design:canvas-history",
   stageImport: "design:canvas-stage-import",
   commitImport: "design:canvas-commit-import",
+  stagePixsoImport: "design:canvas-stage-pixso-import",
+  commitPixsoImport: "design:canvas-commit-pixso-import",
   cancelJob: "design:canvas-cancel-job",
   stageDomImport: "design:canvas-stage-dom-import",
   renderDomImport: "design:canvas-render-dom-import",

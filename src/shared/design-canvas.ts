@@ -1,3 +1,4 @@
+import type { CanvasPixsoImportCommit, CanvasPixsoImportRequest, CanvasPixsoImportStage } from "./design-canvas-pixso-ipc"
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
 import type { CanvasEditorThemeUpdate, CanvasThemeSnapshot, CanvasThemeUpdate } from "./design-canvas-theme"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
@@ -230,7 +231,7 @@ export function canvasBatchFingerprint(batch: CanvasBatchRequest): string {
   )
 }
 
-export type CanvasSourceKind = "blank" | "fig" | "html" | "url"
+export type CanvasSourceKind = "blank" | "fig" | "html" | "url" | "pixso_zip"
 
 export interface CanvasSessionMeta {
   source: CanvasSourceKind
@@ -412,6 +413,8 @@ export interface DesignCanvasApi<Session> {
     commandId: string
     preferredModelId?: string
   }): Promise<Session>
+  stagePixsoImport(request: CanvasPixsoImportRequest): Promise<CanvasPixsoImportStage | null>
+  commitPixsoImport(request: CanvasPixsoImportCommit): Promise<CanvasDomCommitResult<Session>>
   cancelJob(request: { jobId: string }): Promise<void>
   stageDomImport(request: CanvasDomImportRequest): Promise<CanvasDomImportStage>
   renderDomImport(request: { jobId: string; entry: string }): Promise<CanvasDomImportStage>

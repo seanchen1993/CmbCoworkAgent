@@ -268,31 +268,20 @@ describe("DesignPackageService & lifecycle", () => {
     expect(fs.readFileSync(source, "utf8")).toBe("<h1>Alias</h1>")
   })
 
-  it("saves Pixso prototype screenshots as independent image files instead of Base64", async () => {
-    const root = makeTempDir()
-    const workspace = path.join(root, "ws")
-    fs.mkdirSync(workspace, { recursive: true })
-    const pixsoZip = path.join(root, "proto.zip")
-
-    // Minimal valid 1x1 PNG header + body
-    const pngBytes = Buffer.from(
-      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-      "base64"
-    )
-    const zip = new AdmZip()
-    zip.addFile("frames/Home.png", pngBytes)
-    zip.addFile(
-      "meta.json",
-      Buffer.from(JSON.stringify([{ id: "home", name: "首页", image: "frames/Home.png", width: 390, height: 844 }]))
-    )
-    zip.writeZip(pixsoZip)
-
-    const svc = new DesignPackageService()
-    const result = await svc.stageAndBuildPixsoPackage(pixsoZip, "ds_pixso", workspace)
-    expect(result.imageCount).toBe(1)
-    expect(result.html).not.toContain("data:image/")
-    expect(result.html).toContain("./screens/screen-001.png")
-    expect(fs.existsSync(path.join(result.packageRoot, "screens/screen-001.png"))).toBe(true)
+  it("resolves a historical Pixso screenshot package from its saved metadata", () => {
+    const workspace = makeTempDir()
+    const artifact = path.join(workspace, ".cmb-design", "ds_pixso_design-main")
+    const packageRoot = path.join(artifact, "packages", "pkg_pixso", "files")
+    fs.mkdirSync(path.join(packageRoot, "screens"), { recursive: true })
+    const html = '<img src="./screens/screen-001.png" alt="历史截图">'
+    fs.writeFileSync(path.join(packageRoot, "index.html"), html)
+    fs.writeFileSync(path.join(packageRoot, "screens", "screen-001.png"), "saved image")
+    const artifactPackage = { version: "pkg_pixso", entryPath: "index.html", assetCount: 1, sourceKind: "prototype_zip" }
+    fs.writeFileSync(path.join(artifact, "artifact.json"), JSON.stringify({ artifactPackage }))
+    const resolved = resolveDesignArtifactLayout({ sessionId: "ds_pixso", workspacePath: workspace, fallbackRootDir: workspace })
+    expect(resolved.packageRef).toEqual(artifactPackage)
+    expect(fs.readFileSync(resolved.entryFilePath, "utf8")).toBe(html)
+    expect(fs.readFileSync(path.join(resolved.packageRoot, "screens/screen-001.png"), "utf8")).toBe("saved image")
   })
 })
 

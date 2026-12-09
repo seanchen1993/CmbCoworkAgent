@@ -155,7 +155,7 @@ export function DesignAttachmentMenu({
                 disabled={importDisabled}
                 onSelect={selectAfterClose(onImportPrototypeZip)}
               >
-                <span aria-hidden="true">📦</span>上传原型图压缩包
+                <span aria-hidden="true">📦</span>导入 Pixso 到新画布
               </DropdownMenuItem>
               {showContextActions && (
                 <>

@@ -2396,8 +2396,6 @@ const api = {
     },
     selectCode: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
       ipcRenderer.invoke("file:select-code"),
-    selectPrototypeZip: (): Promise<{ canceled: boolean; filePaths: string[] }> =>
-      ipcRenderer.invoke("file:select-prototype-zip"),
     reauthorizePath: (payload: {
       targetPath: string
       kind: "file" | "directory"
@@ -4956,6 +4954,8 @@ const api = {
       history: (request) => ipcRenderer.invoke(CANVAS_API.history, request),
       stageImport: (request) => ipcRenderer.invoke(CANVAS_API.stageImport, request),
       commitImport: (request) => ipcRenderer.invoke(CANVAS_API.commitImport, request),
+      stagePixsoImport: (request) => ipcRenderer.invoke(CANVAS_API.stagePixsoImport, request),
+      commitPixsoImport: (request) => ipcRenderer.invoke(CANVAS_API.commitPixsoImport, request),
       cancelJob: (request) => ipcRenderer.invoke(CANVAS_API.cancelJob, request),
       stageDomImport: (request) => ipcRenderer.invoke(CANVAS_API.stageDomImport, request),
       renderDomImport: (request) => ipcRenderer.invoke(CANVAS_API.renderDomImport, request),
@@ -5201,34 +5201,6 @@ const api = {
     }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId }),
     releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
       ipcRenderer.invoke("design:release-preview-url", { token }),
-    importPrototypeZip: (
-      filePath: string,
-      options?: {
-        workspacePath?: string
-        sessionId?: string | null
-        createNew?: boolean
-        designSystemId?: string | null
-      }
-    ): Promise<{
-      success: boolean
-      html?: string
-      title?: string
-      imageCount?: number
-      metadataCount?: number
-      snapshot?: DesignSessionSnapshot
-      artifactPackage?: DesignArtifactPackageRef | null
-      error?: string
-    }> =>
-      ipcRenderer.invoke("design:import-prototype-zip", { filePath, ...options }) as Promise<{
-        success: boolean
-        html?: string
-        title?: string
-        imageCount?: number
-        metadataCount?: number
-        snapshot?: DesignSessionSnapshot
-        artifactPackage?: DesignArtifactPackageRef | null
-        error?: string
-      }>,
     syncContextFiles: (params: {
       workspacePath?: string
       designSessionId?: string

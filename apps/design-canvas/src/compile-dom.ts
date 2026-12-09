@@ -2,6 +2,7 @@ import "@open-pencil/core/runtime-assets/install"
 import { headlessRenderNodes } from "@open-pencil/core/io/formats/raster"
 import {
   compileDomToScene,
+  mergeCanvasRoots,
   mergeDomArtboard
 } from "../../../src/main/services/design/canvas/dom-to-scene"
 import type {
@@ -28,6 +29,8 @@ window.canvasDomCompiler.run(
   async (request) => {
     if (request.type === "merge")
       return mergeDomArtboard(request.target, request.imported, request.commandId, domSceneEngine)
+    if (request.type === "merge-roots")
+      return mergeCanvasRoots(request.target, request.imported, request.commandId, domSceneEngine)
     const compiled = compileDomToScene(request.snapshot, request.assets, domSceneEngine)
     const { graph, pageId } = loadSceneJson(JSON.stringify(compiled.scene))
     const scale = Math.min(

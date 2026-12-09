@@ -410,19 +410,44 @@ export function mergeDomArtboard(
   commandId: string,
   engine: DomSceneEngine
 ): CompiledDomScene {
+  return mergeCanvasRoots(target, compiled, commandId, engine, compiled.artboardId)
+}
+
+export function mergeCanvasRoots(
+  target: SerializedCanvasScene,
+  imported: Pick<CompiledDomScene, "scene" | "diagnostics">,
+  commandId: string,
+  engine: DomSceneEngine,
+  domArtboardId?: string
+): CompiledDomScene {
   const base = target.graph.rootId ? target : engine.create("Page 1").serialize()
   engine.validate(base)
   const nodes = new Map(entries<Layer>(base.graph.nodes))
   const page = nodes.get(base.pageId)
-  const incoming = new Map(entries<Layer>(compiled.scene.graph.nodes))
-  const artboard = incoming.get(compiled.artboardId)
-  if (page?.type !== "CANVAS" || artboard?.type !== "FRAME")
+  const incoming = new Map(entries<Layer>(imported.scene.graph.nodes))
+  const sourcePage = incoming.get(imported.scene.pageId)
+  const artboard = domArtboardId ? incoming.get(domArtboardId) : undefined
+  const rootIds = domArtboardId ? [domArtboardId] : sourcePage?.childIds
+  if (page?.type !== "CANVAS" || sourcePage?.type !== "CANVAS" || !rootIds?.length ||
+      (domArtboardId && artboard?.type !== "FRAME"))
     throw new Error("画布页面或导入画板无效")
-  const at = locateCanvasSpace(engine.occupied(base), artboard.width, artboard.height)
+
+  // The DOM compiler imports one unrotated artboard. Pixso roots may be offset or rotated.
+  const occupied = artboard ? [artboard] : engine.occupied(imported.scene)
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+  for (const box of occupied) {
+    left = Math.min(left, box.x)
+    top = Math.min(top, box.y)
+    right = Math.max(right, box.x + box.width)
+    bottom = Math.max(bottom, box.y + box.height)
+  }
+  if (![left, top, right, bottom].every(Number.isFinite)) throw new Error("导入画板范围无效")
+  const at = locateCanvasSpace(engine.occupied(base), right - left, bottom - top)
   if (!at) throw new Error("当前页面没有可放置画板的位置")
+  const keepRoots = new Set(rootIds)
   const images = new Map(entries<EncodedBytes>(base.graph.images))
   const hashes = new Map<string, string>()
-  for (const [key, data] of entries<EncodedBytes>(compiled.scene.graph.images)) {
+  for (const [key, data] of entries<EncodedBytes>(imported.scene.graph.images)) {
     let id = key
     for (let suffix = 1; ; suffix++) {
       const stored = images.get(id)
@@ -448,12 +473,13 @@ export function mergeDomArtboard(
     for (const mode of collection.modes ?? []) taken.add(mode.modeId)
   }
   const ids = new Map<string, string>()
-  const pending = [artboard.id]
+  const pending = rootIds.slice().reverse()
+  const prefix = domArtboardId ? "dom_" : "pixso_"
   while (pending.length) {
     const source = pending.pop()!
     const node = incoming.get(source)
     if (!node || ids.has(source)) throw new Error("导入画板层级无效")
-    let id = "dom_" + commandId + "_" + ids.size
+    let id = prefix + commandId + "_" + ids.size
     while (taken.has(id)) id += "_"
     taken.add(id)
     ids.set(source, id)
@@ -467,16 +493,17 @@ export function mergeDomArtboard(
   }
   for (const [source, id] of ids) {
     const node = JSON.parse(JSON.stringify(incoming.get(source), rewrite)) as Layer
+    const isRoot = keepRoots.has(source)
     nodes.set(id, {
       ...node,
       id,
-      parentId: source === artboard.id ? page.id : ids.get(node.parentId!)!,
+      parentId: isRoot ? page.id : ids.get(node.parentId!)!,
       childIds: node.childIds.map((child) => ids.get(child)!),
-      ...(source === artboard.id ? at : {})
+      ...(isRoot ? { x: node.x + at.x - left, y: node.y + at.y - top } : {})
     })
   }
-  const artboardId = ids.get(artboard.id)!
-  nodes.set(page.id, { ...page, childIds: [...page.childIds, artboardId] })
+  const inserted = rootIds.map(id => ids.get(id)!)
+  nodes.set(page.id, { ...page, childIds: [...page.childIds, ...inserted] })
   const scene: SerializedCanvasScene = {
     version: 1,
     revision: target.revision + 1,
@@ -487,8 +514,8 @@ export function mergeDomArtboard(
   engine.validate(scene)
   return {
     scene,
-    artboardId,
-    diagnostics: compiled.diagnostics.map((item) => ({
+    artboardId: inserted[0],
+    diagnostics: imported.diagnostics.map((item) => ({
       ...item,
       nodeId: item.nodeId ? ids.get(item.nodeId) : undefined
     }))

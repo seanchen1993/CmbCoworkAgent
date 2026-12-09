@@ -167,51 +167,50 @@ export class CanvasDocumentService {
       }
       const scene = options.scene ? parseCanvasScene(options.scene) : EMPTY_CANVAS_SCENE
       options.signal?.throwIfAborted()
-      let sha256: string
+      await this.files.reserve(workspace, id)
+      let snapshot: DesignSessionSnapshot
       try {
-        const published = await this.files.publish(workspace, id, 0, scene)
-        sha256 = published.sha256
+        const { sha256 } = await this.files.publish(workspace, id, 0, scene)
         options.signal?.throwIfAborted()
         if (options.diagnostics)
           await this.files.writeDiagnostics(workspace, id, 0, options.diagnostics)
         if (options.preview) await this.files.writePreview(workspace, id, 0, options.preview)
         options.signal?.throwIfAborted()
+        const source = options.source ?? "blank"
+        const canvas = { source, revision: 0, previewRevision: options.preview ? 0 : undefined }
+        const now = Date.now()
+        snapshot = this.manager.create(
+          {
+            id,
+            workspacePath: workspace,
+            meta: {
+              id,
+              kind: "canvas",
+              title: options.title || "离线画布",
+              createdAt: now,
+              updatedAt: now,
+              canvas,
+              designSystemId: options.designSystem?.id,
+              designSystemName: options.designSystem?.name,
+              designSystemCategory: options.designSystem?.category
+            },
+            state: { ...createDesignState(), canvas, selectedModelId: this.defaultModel(options.preferredModelId), selectedDesignSystemId: options.designSystem?.id ?? null }
+          },
+          false,
+          {
+            baseRevision: null,
+            revision: 0,
+            sha256,
+            source,
+            cursor: 0,
+            tip: 0,
+            previewRevision: canvas.previewRevision ?? null
+          }
+        )
       } catch (error) {
-        if (options.signal?.aborted)
-          await this.files.remove(workspace, id).catch(() => undefined)
+        if (!this.sessions.canvasHead(id)) await this.files.remove(workspace, id).catch(() => undefined)
         throw error
       }
-      const source = options.source ?? "blank"
-      const canvas = { source, revision: 0, previewRevision: options.preview ? 0 : undefined }
-      const now = Date.now()
-      const snapshot = this.manager.create(
-        {
-          id,
-          workspacePath: workspace,
-          meta: {
-            id,
-            kind: "canvas",
-            title: options.title || "离线画布",
-            createdAt: now,
-            updatedAt: now,
-            canvas,
-            designSystemId: options.designSystem?.id,
-            designSystemName: options.designSystem?.name,
-            designSystemCategory: options.designSystem?.category
-          },
-          state: { ...createDesignState(), canvas, selectedModelId: this.defaultModel(options.preferredModelId), selectedDesignSystemId: options.designSystem?.id ?? null }
-        },
-        false,
-        {
-          baseRevision: null,
-          revision: 0,
-          sha256,
-          source,
-          cursor: 0,
-          tip: 0,
-          previewRevision: canvas.previewRevision ?? null
-        }
-      )
       await this.project(id)
       return snapshot
     })

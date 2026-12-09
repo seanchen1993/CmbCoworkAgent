@@ -1,0 +1,587 @@
+import {
+  SceneGraph,
+  type Effect,
+  type Fill,
+  type SceneNode,
+  type Stroke
+} from "@open-pencil/scene-graph"
+import { getNodeLocalMatrix, localTransformFromWorld } from "@open-pencil/scene-graph/coordinate"
+import Matrix, { type Mat3 } from "@open-pencil/scene-graph/matrix"
+import { parsePluginVectorPath } from "@open-pencil/scene-graph/parse-path"
+import { mergeVectorNetworks, validateVectorNetwork } from "@open-pencil/scene-graph/vector-network"
+import type { CanvasDiagnostic } from "../../../src/shared/design-canvas"
+import { PIXSO_LIMITS } from "../../../src/shared/design-canvas-pixso-ipc"
+
+type JsonRecord = Record<string, unknown>
+type Report = (code: string, message: string) => void
+const geometryLimit = 1_000_000
+const supportedNodes = [
+  "FRAME",
+  "GROUP",
+  "RECTANGLE",
+  "ELLIPSE",
+  "TEXT",
+  "VECTOR",
+  "LINE",
+  "POLYGON",
+  "STAR"
+] as const
+const blendModes = [
+  "NORMAL",
+  "PASS_THROUGH",
+  "DARKEN",
+  "MULTIPLY",
+  "LINEAR_BURN",
+  "COLOR_BURN",
+  "LIGHTEN",
+  "SCREEN",
+  "LINEAR_DODGE",
+  "COLOR_DODGE",
+  "OVERLAY",
+  "SOFT_LIGHT",
+  "HARD_LIGHT",
+  "DIFFERENCE",
+  "EXCLUSION",
+  "HUE",
+  "SATURATION",
+  "COLOR",
+  "LUMINOSITY"
+] as const
+const caps = [
+  "NONE",
+  "ROUND",
+  "SQUARE",
+  "ARROW_LINES",
+  "ARROW_EQUILATERAL",
+  "TRIANGLE_FILLED",
+  "DIAMOND_FILLED",
+  "CIRCLE_FILLED"
+] as const
+const joins = ["MITER", "BEVEL", "ROUND"] as const
+const textCases = ["ORIGINAL", "UPPER", "LOWER", "TITLE"] as const
+const textDecorations = ["NONE", "UNDERLINE", "STRIKETHROUGH"] as const
+const windingRules = ["NONZERO", "EVENODD"] as const
+const mirroringModes = ["NONE", "ANGLE", "ANGLE_AND_LENGTH"] as const
+
+function record(value: unknown): JsonRecord {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {}
+}
+
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+function choice<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+  return allowed.find((option) => option === value)
+}
+
+function finite(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= geometryLimit
+}
+
+function number(value: unknown, fallback = 0): number {
+  return finite(value) ? value : fallback
+}
+
+function positive(value: unknown, fallback = 0): number {
+  return Math.max(0, number(value, fallback))
+}
+
+function fraction(value: unknown, fallback = 1): number {
+  return Math.min(1, positive(value, fallback))
+}
+
+function color(value: unknown): Fill["color"] {
+  const rgba = record(value)
+  return {
+    r: fraction(rgba.r, 0),
+    g: fraction(rgba.g, 0),
+    b: fraction(rgba.b, 0),
+    a: fraction(rgba.a)
+  }
+}
+
+function point(value: unknown) {
+  const source = record(value)
+  return { x: number(source.x), y: number(source.y) }
+}
+
+function affine(value: unknown): [number, number, number, number, number, number] | undefined {
+  const rows = list(value)
+  const [top, bottom] = rows.map(list)
+  if (rows.length !== 2 || top?.length !== 3 || bottom?.length !== 3) return
+  const [a, b, x] = top
+  const [c, d, y] = bottom
+  if (finite(a) && finite(b) && finite(x) && finite(c) && finite(d) && finite(y))
+    return [a, b, x, c, d, y]
+}
+
+function matrix(value: unknown): Mat3 | undefined {
+  const terms = affine(value)
+  return terms ? [...terms, 0, 0, 1] : undefined
+}
+
+function paints(value: unknown, report: Report): Fill[] {
+  return list(value).flatMap<Fill>((raw) => {
+    const paint = record(raw)
+    const base = {
+      opacity: fraction(paint.opacity),
+      visible: paint.visible !== false,
+      blendMode: choice(paint.blendMode, blendModes)
+    }
+    if (paint.type === "IMAGE") {
+      report("pixso-image-placeholder", "外部图片资源未嵌入，已使用占位填充")
+      return [{ ...base, type: "SOLID", color: { r: 0.78, g: 0.81, b: 0.85, a: 1 } } satisfies Fill]
+    }
+    if (paint.type === "SOLID")
+      return [{ ...base, type: "SOLID", color: color(paint.color) } satisfies Fill]
+    const type = choice(paint.type, [
+      "GRADIENT_LINEAR",
+      "GRADIENT_RADIAL",
+      "GRADIENT_ANGULAR",
+      "GRADIENT_DIAMOND"
+    ])
+    const terms = affine(paint.gradientTransform)
+    if (type && terms && Array.isArray(paint.gradientStops) && paint.gradientStops.length >= 2) {
+      const [m00, m01, m02, m10, m11, m12] = terms
+      return [
+        {
+          ...base,
+          type,
+          color: color(null),
+          gradientTransform: { m00, m01, m02, m10, m11, m12 },
+          gradientStops: paint.gradientStops.map((rawStop) => {
+            const stop = record(rawStop)
+            return { position: fraction(stop.position, 0), color: color(stop.color) }
+          })
+        } satisfies Fill
+      ]
+    }
+    report("pixso-paint", "已跳过无法转换的绘制样式")
+    return []
+  })
+}
+
+function strokes(source: JsonRecord, report: Report): Partial<SceneNode> {
+  const strokeWeight = positive(source.strokeWeight, 1)
+  const strokeAlign =
+    choice(source.strokeAlign, ["INSIDE", "CENTER", "OUTSIDE"]) ??
+    (source.type === "TEXT" ? "OUTSIDE" : "INSIDE")
+  const strokeCap = choice(source.strokeCap, caps) ?? "NONE"
+  const strokeJoin = choice(source.strokeJoin, joins) ?? "MITER"
+  const dashPattern = list(source.dashPattern ?? source.dashPatterns)
+    .filter(finite)
+    .map((value) => Math.max(0, value))
+  const [top, right, bottom, left] = ["Top", "Right", "Bottom", "Left"].map(
+    (side) => source["stroke" + side + "Weight"]
+  )
+  const independentStrokeWeights = [top, right, bottom, left].some(
+    (value) => finite(value) && value > 0
+  )
+  const output: Stroke[] = list(source.strokes).flatMap((raw) => {
+    const stroke = record(raw)
+    return paints([stroke], report).map((paint) => ({
+      ...paint,
+      weight: positive(stroke.weight, strokeWeight),
+      align: choice(stroke.align, ["INSIDE", "CENTER", "OUTSIDE"]) ?? strokeAlign,
+      cap: choice(stroke.cap, caps) ?? strokeCap,
+      join: choice(stroke.join, joins) ?? strokeJoin,
+      dashPattern
+    }))
+  })
+  return {
+    strokes: output,
+    strokeWeight,
+    strokeAlign,
+    strokeCap,
+    strokeJoin,
+    dashPattern,
+    strokeMiterLimit: positive(source.strokeMiterLimit, 4),
+    independentStrokeWeights,
+    borderTopWeight: positive(top, strokeWeight),
+    borderRightWeight: positive(right, strokeWeight),
+    borderBottomWeight: positive(bottom, strokeWeight),
+    borderLeftWeight: positive(left, strokeWeight)
+  }
+}
+
+function effects(value: unknown, report: Report): Effect[] {
+  return list(value).flatMap((raw) => {
+    const effect = record(raw)
+    const type = choice(effect.type, [
+      "DROP_SHADOW",
+      "INNER_SHADOW",
+      "LAYER_BLUR",
+      "BACKGROUND_BLUR",
+      "FOREGROUND_BLUR"
+    ])
+    if (!type) {
+      report("pixso-effect", "已跳过无法转换的图层效果")
+      return []
+    }
+    return [
+      {
+        type,
+        visible: effect.visible !== false,
+        color: color(effect.color),
+        offset: point(effect.offset),
+        radius: positive(effect.radius),
+        spread: number(effect.spread),
+        blendMode: choice(effect.blendMode, blendModes),
+        showShadowBehindNode:
+          typeof effect.showShadowBehindNode === "boolean" ? effect.showShadowBehindNode : undefined
+      }
+    ]
+  })
+}
+
+function layout(source: JsonRecord, parent: SceneNode): Partial<SceneNode> {
+  const layoutMode = choice(source.layoutMode, ["NONE", "HORIZONTAL", "VERTICAL"]) ?? "NONE"
+  const vertical = layoutMode === "VERTICAL"
+  const primarySizing = vertical ? source.layoutSizingVertical : source.layoutSizingHorizontal
+  const counterSizing = vertical ? source.layoutSizingHorizontal : source.layoutSizingVertical
+  const parentVertical = parent.layoutMode === "VERTICAL"
+  return {
+    layoutMode,
+    layoutWrap: source.layoutWrap === "WRAP" ? "WRAP" : "NO_WRAP",
+    primaryAxisAlign:
+      choice(source.primaryAxisAlignItems, ["MIN", "CENTER", "MAX", "SPACE_BETWEEN"]) ?? "MIN",
+    counterAxisAlign:
+      choice(source.counterAxisAlignItems, ["MIN", "CENTER", "MAX", "STRETCH", "BASELINE"]) ??
+      "MIN",
+    counterAxisAlignContent:
+      source.counterAxisAlignContent === "SPACE_BETWEEN" ? "SPACE_BETWEEN" : "AUTO",
+    primaryAxisSizing:
+      source.primaryAxisSizingMode === "AUTO" || primarySizing === "HUG" ? "HUG" : "FIXED",
+    counterAxisSizing:
+      source.counterAxisSizingMode === "AUTO" || counterSizing === "HUG" ? "HUG" : "FIXED",
+    layoutGrow:
+      (parentVertical ? source.layoutSizingVertical : source.layoutSizingHorizontal) === "FILL"
+        ? 1
+        : positive(source.layoutGrow),
+    layoutAlignSelf:
+      (parentVertical ? source.layoutSizingHorizontal : source.layoutSizingVertical) === "FILL"
+        ? "STRETCH"
+        : (choice(source.layoutAlign, ["MIN", "CENTER", "MAX", "STRETCH", "BASELINE"]) ?? "AUTO"),
+    layoutPositioning: source.layoutPositioning === "ABSOLUTE" ? "ABSOLUTE" : "AUTO",
+    itemSpacing: number(source.itemSpacing),
+    counterAxisSpacing: finite(source.counterAxisSpacing) ? source.counterAxisSpacing : null,
+    paddingTop: positive(source.paddingTop),
+    paddingRight: positive(source.paddingRight),
+    paddingBottom: positive(source.paddingBottom),
+    paddingLeft: positive(source.paddingLeft),
+    minWidth: finite(source.minWidth) ? positive(source.minWidth) : null,
+    maxWidth: finite(source.maxWidth) ? positive(source.maxWidth) : null,
+    minHeight: finite(source.minHeight) ? positive(source.minHeight) : null,
+    maxHeight: finite(source.maxHeight) ? positive(source.maxHeight) : null,
+    itemReverseZIndex: source.itemReverseZIndex === true,
+    strokesIncludedInLayout: source.strokesIncludedInLayout === true
+  }
+}
+
+function font(value: unknown): SceneNode["styleRuns"][number]["style"] {
+  const data = record(value)
+  if (typeof data.family !== "string" || !data.family.trim()) return {}
+  const style = typeof data.style === "string" ? data.style.slice(0, 128) : ""
+  const italic = /italic|oblique/i.test(style)
+  const weights: [RegExp, number][] = [
+    [/thin/i, 100],
+    [/(extra|ultra)[ -]?light/i, 200],
+    [/light/i, 300],
+    [/medium/i, 500],
+    [/(semi|demi)[ -]?bold/i, 600],
+    [/(extra|ultra)[ -]?bold/i, 800],
+    [/bold/i, 700],
+    [/black|heavy/i, 900]
+  ]
+  return {
+    fontFamily: data.family.slice(0, 256),
+    fontStyle: style || null,
+    italic,
+    fontWeight: weights.find(([pattern]) => pattern.test(style))?.[1] ?? 400
+  }
+}
+
+function textLength(value: unknown): SceneNode["lineHeight"] {
+  const length = record(value)
+  const unit = choice(length.unit, ["PIXELS", "PERCENT"])
+  return unit && finite(length.value) ? { unit, value: length.value } : null
+}
+
+function textProperties(source: JsonRecord, report: Report): Partial<SceneNode> {
+  const text = typeof source.characters === "string" ? source.characters : ""
+  const styleRuns: SceneNode["styleRuns"] = []
+  let previousEnd = 0
+  const splitsSurrogate = (index: number) =>
+    index > 0 &&
+    index < text.length &&
+    /[\uD800-\uDBFF]/.test(text[index - 1]) &&
+    /[\uDC00-\uDFFF]/.test(text[index])
+  for (const raw of list(source.styledTextSegments)) {
+    const segment = record(raw)
+    const { start, end } = segment
+    if (
+      typeof start !== "number" ||
+      typeof end !== "number" ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < previousEnd ||
+      end <= start ||
+      end > text.length ||
+      splitsSurrogate(start) ||
+      splitsSurrogate(end)
+    ) {
+      report("pixso-text-range", "已跳过无效的文字样式区间")
+      continue
+    }
+    previousEnd = end
+    styleRuns.push({
+      start,
+      length: end - start,
+      style: {
+        ...font(segment.fontName),
+        fontSize: finite(segment.fontSize) && segment.fontSize > 0 ? segment.fontSize : undefined,
+        lineHeight: segment.lineHeight === undefined ? undefined : textLength(segment.lineHeight),
+        letterSpacing: textLength(segment.letterSpacing) ?? undefined,
+        textCase: choice(segment.textCase, textCases),
+        textDecoration: choice(segment.textDecoration, textDecorations),
+        fills: Array.isArray(segment.fills) ? paints(segment.fills, report) : undefined
+      }
+    })
+  }
+  return {
+    text,
+    styleRuns,
+    ...font(source.fontName),
+    fontSize: positive(source.fontSize, 14) || 14,
+    textAlignHorizontal:
+      choice(source.textAlignHorizontal, ["LEFT", "CENTER", "RIGHT", "JUSTIFIED"]) ?? "LEFT",
+    textAlignVertical: choice(source.textAlignVertical, ["TOP", "CENTER", "BOTTOM"]) ?? "TOP",
+    textAutoResize: choice(source.textAutoResize, ["NONE", "HEIGHT", "WIDTH_AND_HEIGHT"]) ?? "NONE",
+    textTruncation:
+      source.textTruncation === "ENDING" || source.textAutoResize === "TRUNCATE"
+        ? "ENDING"
+        : "DISABLED",
+    maxLines:
+      Number.isSafeInteger(source.maxLines) && positive(source.maxLines) > 0
+        ? positive(source.maxLines)
+        : null,
+    textCase: choice(source.textCase, textCases) ?? "ORIGINAL",
+    textDecoration: choice(source.textDecoration, textDecorations) ?? "NONE",
+    lineHeight: textLength(source.lineHeight),
+    letterSpacing: textLength(source.letterSpacing) ?? { unit: "PIXELS", value: 0 },
+    paragraphSpacing: positive(source.paragraphSpacing),
+    paragraphIndent: positive(source.paragraphIndent)
+  }
+}
+
+function vectorNetwork(source: JsonRecord, report: Report): SceneNode["vectorNetwork"] {
+  const raw = record(source.vectorNetwork)
+  if (Array.isArray(raw.vertices) && Array.isArray(raw.segments) && raw.segments.length) {
+    const vertices = raw.vertices.map((value) => {
+      const vertex = record(value)
+      if (vertex.handleMirroring === "RIGHT_ANGLE")
+        report("pixso-handle-mirroring", "直角控制柄保留曲线，使用独立控制柄")
+      return {
+        x: vertex.x,
+        y: vertex.y,
+        strokeCap: choice(vertex.strokeCap, caps),
+        strokeJoin: choice(vertex.strokeJoin, joins),
+        cornerRadius: finite(vertex.cornerRadius) ? positive(vertex.cornerRadius) : undefined,
+        handleMirroring: choice(vertex.handleMirroring, mirroringModes) ?? "NONE"
+      }
+    })
+    const segments = raw.segments.map((value) => {
+      const segment = record(value)
+      return {
+        start: segment.start,
+        end: segment.end,
+        tangentStart: point(segment.tangentStart),
+        tangentEnd: point(segment.tangentEnd)
+      }
+    })
+    const regions = list(raw.regions).map((value) => {
+      const region = record(value)
+      return {
+        windingRule: choice(region.windingRule, windingRules) ?? "NONZERO",
+        loops: region.loops,
+        fills: Array.isArray(region.fills) ? paints(region.fills, report) : undefined
+      }
+    })
+    const network = { vertices, segments, regions }
+    if (
+      vertices.every((vertex) => finite(vertex.x) && finite(vertex.y)) &&
+      validateVectorNetwork(network).length === 0
+    )
+      return network as NonNullable<SceneNode["vectorNetwork"]>
+    report("pixso-vector-network", "矢量网络无效，已尝试使用矢量路径")
+  }
+  const paths = list(source.vectorPaths).flatMap((value) => {
+    const path = record(value)
+    if (typeof path.data !== "string") return []
+    const parsed = parsePluginVectorPath(
+      path.data,
+      choice(path.windingRule, ["NONZERO", "EVENODD", "NONE"]) ?? "NONZERO"
+    )
+    if (
+      parsed.ok &&
+      parsed.network.vertices.every((vertex) => finite(vertex.x) && finite(vertex.y))
+    )
+      return [parsed.network]
+    report("pixso-vector-path", "已跳过无效的矢量路径")
+    return []
+  })
+  return paths.length ? mergeVectorNetworks(paths) : null
+}
+
+export function restorePixsoScene(json: string, title: string) {
+  if (new TextEncoder().encode(json).length > PIXSO_LIMITS.json)
+    throw new Error("Pixso JSON 超过 8 MiB")
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(json)
+  } catch {
+    throw new Error("Pixso JSON 格式无效")
+  }
+  if (!Array.isArray(parsed) || !parsed.length)
+    throw new Error("Pixso JSON 必须包含非空的根节点数组")
+  const graph = new SceneGraph()
+  const page = graph.getPages()[0]
+  graph.updateNode(page.id, { name: title })
+  const diagnostics: CanvasDiagnostic[] = []
+  const seen = new Set<string>()
+  let visited = 0
+
+  function add(
+    raw: unknown,
+    parent: SceneNode,
+    parentWorld: Mat3,
+    containerWorld: Mat3,
+    depth: number,
+    removed = false
+  ) {
+    if (++visited > PIXSO_LIMITS.nodes || depth > PIXSO_LIMITS.depth)
+      throw new Error("Pixso 节点数量或层级超过限制")
+    const source = record(raw)
+    if (
+      typeof source.id !== "string" ||
+      !source.id ||
+      typeof source.type !== "string" ||
+      seen.has(source.id) ||
+      (source.children !== undefined && !Array.isArray(source.children))
+    )
+      throw new Error("Pixso 节点树包含无效或重复节点")
+    seen.add(source.id)
+    const children = list(source.children)
+    if (removed || source.removed === true) {
+      for (const child of children) add(child, parent, parentWorld, containerWorld, depth + 1, true)
+      return
+    }
+    if (graph.nodes.size >= PIXSO_LIMITS.nodes) throw new Error("Pixso 画布节点超过 50,000 个")
+    const type = choice(source.type, supportedNodes) ?? "FRAME"
+    const node = graph.createNode(type, parent.id, {
+      name: (typeof source.name === "string" ? source.name : source.type).slice(0, 512),
+      width: positive(source.width),
+      height: positive(source.height),
+      visible: source.visible !== false,
+      locked: source.locked === true,
+      clipsContent: source.clipsContent === true,
+      opacity: fraction(source.opacity),
+      blendMode: choice(source.blendMode, blendModes) ?? "NORMAL",
+      isMask: source.isMask === true,
+      maskType:
+        choice(source.maskType, ["ALPHA", "VECTOR", "LUMINANCE"]) ??
+        (source.isMaskShape === true ? "VECTOR" : "ALPHA"),
+      maskIsOutline: source.maskIsOutline === true,
+      ...layout(source, parent)
+    })
+    const messages = new Set<string>()
+    const report: Report = (code, message) => {
+      if (diagnostics.length >= PIXSO_LIMITS.diagnostics || messages.has(code)) return
+      messages.add(code)
+      diagnostics.push({
+        code,
+        message: `${node.name}：${message}`,
+        severity: "warning",
+        nodeId: node.id
+      })
+    }
+    if (source.type === "INSTANCE") report("pixso-instance", "实例已还原为含可编辑子图层的画框")
+    else if (source.type !== type) report("pixso-node-type", "已使用画框保留此图层及其子图层")
+
+    const cornerRadius = positive(source.cornerRadius)
+    const topLeftRadius = positive(source.topLeftRadius, cornerRadius)
+    const topRightRadius = positive(source.topRightRadius, cornerRadius)
+    const bottomLeftRadius = positive(source.bottomLeftRadius, cornerRadius)
+    const bottomRightRadius = positive(source.bottomRightRadius, cornerRadius)
+    const individualRadii = [topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius]
+    const equalCorners = individualRadii.every((radius) => radius === topLeftRadius)
+    graph.updateNode(node.id, {
+      source: { ...node.source, id: source.id },
+      cornerRadius: equalCorners ? topLeftRadius : cornerRadius,
+      topLeftRadius,
+      topRightRadius,
+      bottomLeftRadius,
+      bottomRightRadius,
+      independentCorners: !equalCorners,
+      cornerSmoothing: fraction(source.cornerSmoothing, 0),
+      fills: Array.isArray(source.fills) ? paints(source.fills, report) : node.fills,
+      ...strokes(source, report),
+      effects: effects(source.effects, report),
+      ...(type === "TEXT" ? textProperties(source, report) : {}),
+      ...(type === "VECTOR" ? { vectorNetwork: vectorNetwork(source, report) } : {}),
+      ...(type === "ELLIPSE" && source.arcData
+        ? {
+            arcData: {
+              startingAngle: number(record(source.arcData).startingAngle),
+              endingAngle: number(record(source.arcData).endingAngle, 2 * Math.PI),
+              innerRadius: fraction(record(source.arcData).innerRadius, 0)
+            }
+          }
+        : {})
+    })
+
+    const relative = matrix(source.relativeTransform)
+    // Pixso can report the matrix in the enclosing frame's space while x/y
+    // are relative to the group. A matching origin identifies a local matrix.
+    const relativeParent =
+      relative &&
+      finite(source.x) &&
+      finite(source.y) &&
+      Math.abs(relative[2] - source.x) < 0.001 &&
+      Math.abs(relative[5] - source.y) < 0.001
+        ? parentWorld
+        : containerWorld
+    const fallback = Matrix.multiply(
+      Matrix.translated(number(source.x), number(source.y)),
+      Matrix.rotated((-number(source.rotation) * Math.PI) / 180)
+    )
+    const world =
+      matrix(source.absoluteTransform) ??
+      (relative
+        ? Matrix.multiply(relativeParent, relative)
+        : Matrix.multiply(parentWorld, fallback))
+    const placement = localTransformFromWorld(node, world, parentWorld)
+    if (placement) {
+      graph.updateNode(node.id, placement)
+      const resolved = Matrix.multiply(parentWorld, getNodeLocalMatrix(node))
+      if (resolved.some((entry, index) => Math.abs(entry - world[index]) > 0.001))
+        report("pixso-transform", "已近似还原画布无法直接表达的变换")
+    } else {
+      graph.updateNode(node.id, {
+        x: number(source.x),
+        y: number(source.y),
+        rotation: -number(source.rotation)
+      })
+      report("pixso-transform", "已使用父级相对坐标还原位置")
+    }
+    const nodeWorld = Matrix.multiply(parentWorld, getNodeLocalMatrix(node))
+    const childContainer = type === "GROUP" ? containerWorld : nodeWorld
+    for (const child of children) add(child, node, nodeWorld, childContainer, depth + 1)
+  }
+
+  const identity = Matrix.identity()
+  for (const root of parsed) add(root, page, identity, identity, 1)
+  if (!page.childIds.length) throw new Error("Pixso JSON 没有可导入的图层")
+  return { graph, page, diagnostics }
+}

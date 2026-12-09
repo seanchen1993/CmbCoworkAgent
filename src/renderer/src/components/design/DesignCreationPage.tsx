@@ -83,7 +83,7 @@ const CREATION_METHODS: Array<{
   {
     id: "prototype_zip",
     label: "原型压缩包",
-    description: "导入原型压缩包并生成可预览页面。",
+    description: "选择 Pixso ZIP 或 JSON，导入为可编辑的离线画布。",
     icon: Archive
   }
 ]

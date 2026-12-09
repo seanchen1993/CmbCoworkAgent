@@ -41,6 +41,21 @@ describe("canvas durable revisions", () => {
     id = (await service.create({ requestId: "unit", workspace })).id
   })
 
+  it("removes uncommitted create files after publish or SQLite failure and can retry", async () => {
+    const requestId = "create-with-error"
+    const expectedId = "ds_canvas_" + canvasHash(requestId).slice(0, 32)
+    const path = join(workspace, ".cmb-design", expectedId)
+    const options = { requestId, workspace, source: "pixso_zip" as const, diagnostics: [] }
+    vi.spyOn(service.files, "writeDiagnostics").mockRejectedValueOnce(new Error("publish failed"))
+    await expect(service.create(options)).rejects.toThrow("publish failed")
+    await expect(access(path)).rejects.toThrow()
+    vi.spyOn(store, "save").mockImplementationOnce(() => { throw new Error("database busy") })
+    await expect(service.create(options)).rejects.toThrow("database busy")
+    await expect(access(path)).rejects.toThrow()
+    expect(store.canvasHead(expectedId)).toBeNull()
+    await expect(service.create(options)).resolves.toMatchObject({ id: expectedId, state: { canvas: { source: "pixso_zip" } } })
+  })
+
   it("atomically promotes a prompt session with its canonical workspace and one first run", async () => {
     const id = "ds_promote"
     manager.create({

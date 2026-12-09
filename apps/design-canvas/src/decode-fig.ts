@@ -6,15 +6,7 @@ import type { CanvasDecodeResult } from "../../../src/shared/design-canvas"
 import { prepareOfflineFonts, diagnoseFonts } from "./offline-fonts"
 import { exportSceneJson } from "./scene-json"
 
-declare global {
-  interface Window {
-    canvasDecoder: {
-      run(epoch: string, decode: (bytes: Uint8Array) => Promise<CanvasDecodeResult>): void
-    }
-  }
-}
-
-window.canvasDecoder.run(new URL(location.href).searchParams.get("epoch") ?? "", async (bytes) => {
+export async function decodeFig(bytes: Uint8Array): Promise<CanvasDecodeResult> {
   const graph = await parseFigFile(Uint8Array.from(bytes).buffer, { populate: "all" })
   for (const image of graph.images.values()) checkCanvasImagePixels(image)
   if (graph.nodes.size > 50_000) throw new Error("设计稿超过 50,000 个节点")
@@ -72,4 +64,4 @@ window.canvasDecoder.run(new URL(location.href).searchParams.get("epoch") ?? "",
       })
     }))
   }
-})
+}

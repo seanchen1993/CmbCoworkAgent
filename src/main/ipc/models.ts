@@ -7264,23 +7264,6 @@ export function registerModelHandlers(
     return { canceled: false, filePaths: approvedPaths }
   })
 
-  ipcMain.handle("file:select-prototype-zip", async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender)
-    if (!win) return { canceled: true, filePaths: [] }
-    const result = await dialog.showOpenDialog(win, {
-      properties: ["openFile"],
-      title: "选择 Pixso 原型图压缩包",
-      filters: [
-        { name: "ZIP 压缩包", extensions: ["zip"] },
-        { name: "所有文件", extensions: ["*"] },
-      ]
-    })
-    if (result.canceled || result.filePaths.length === 0) {
-      return { canceled: true, filePaths: [] }
-    }
-    return { canceled: false, filePaths: result.filePaths }
-  })
-
   ipcMain.handle(
     "file:reauthorize-path",
     async (

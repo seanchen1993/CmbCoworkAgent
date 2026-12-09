@@ -16,6 +16,7 @@ const fixture = await build({
       import React, { useState } from "react"
       import { createRoot } from "react-dom/client"
       import { DesignCreationPage } from "./src/renderer/src/components/design/DesignCreationPage"
+      import { CanvasPixsoImportModal } from "./src/renderer/src/components/design/DesignModals"
       import { DesignGallery } from "./src/renderer/src/components/design/DesignGallery"
       import { DesignWorkspaceLayout } from "./src/renderer/src/components/design/DesignWorkspaceLayout"
       import { DesignCanvasHost } from "./src/renderer/src/components/design/DesignCanvasHost"
@@ -63,13 +64,14 @@ const fixture = await build({
         const [session, setSession] = useState(null)
         const [modal, setModal] = useState(false)
         const [menu, setMenu] = useState(false)
+        const [pixso, setPixso] = useState(false)
         return <div style={{display:"flex",flexDirection:"column",height:650}}>
           {screen === "create" && <DesignCreationPage
             onBack={() => setScreen("gallery")} onEnterDesign={(selection) => { window.creationSelection = selection }}
             workspacePath="/local" workspaceLoading={false} onSelectWorkspace={() => {}}
             designSystemGroups={[]} selectedDesignSystemId={null} onDesignSystemChange={() => {}}
             onOpenSystemLibrary={() => {}} importingSource={null}
-            onImportUrl={() => {}} onImportHtml={() => {}} onImportPrototypeZip={() => {}}
+            onImportUrl={() => {}} onImportHtml={() => {}} onImportPrototypeZip={() => setPixso(true)}
             onImportFig={() => setModal(true)}
             onCreateCanvas={() => {
               setSession({ id:"ds_canvas_fixture", kind:"canvas", title:"本地组件", createdAt:1, updatedAt:1,
@@ -92,6 +94,10 @@ const fixture = await build({
               <DesignCanvasHost active sessionId={session.id} previewRevision={session.canvas.previewRevision} />
             </DesignWorkspaceLayout>
           </>}
+          <CanvasPixsoImportModal
+            stage={pixso ? { jobId:"pixso", fileName:"fixture.json", rootCount:2, diagnostics:[] } : null}
+            progress={pixso ? "正在读取" : ""} error="" inserting={false} committing={false}
+            onCancel={() => setPixso(false)} onCommit={() => { window.pixsoConfirmed = true; setPixso(false); }} />
           {modal && <div role="dialog"><button onClick={() => setModal(false)}>关闭对话框</button></div>}
           {menu && <div role="menu" data-state="open">浮层菜单</div>}
         </div>
@@ -141,6 +147,12 @@ async function verifyCanvas(page: Page): Promise<void> {
     await page.evaluate(() => Reflect.get(window, "creationSelection").outputMode),
     "html"
   )
+  await page.getByRole("button", { name: /原型压缩包/ }).click()
+  const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
+  await pixso.getByText("fixture.json · 2 个顶层图层").waitFor()
+  await pixso.getByRole("button", { name: "创建画布" }).click()
+  assert.ok(await page.evaluate(() => Reflect.get(window, "pixsoConfirmed")))
+  await pixso.waitFor({ state: "hidden" })
   await page.getByRole("button", { name: /导入 .fig 到画布/ }).click()
   await page.getByRole("dialog").waitFor()
   await page.getByRole("button", { name: "关闭对话框" }).click()

@@ -305,10 +305,11 @@ try {
     if (method === "markRead") return manager.markRead(id, Number(args[1]))
     if (method === "delete") return manager.remove(id)
     if (method === "create") return manager.create(args[0] as never)
-    if (method === "createImportedCanvas") {
+    if (method === "createImportedCanvas" || method === "createPixsoCanvas") {
       const request = args[0] as Extract<CanvasDomImportCommit, { mode: "new" }>
       const input = args[1] as CanvasDomSource
-      const source = input.type === "url" || input.type === "current-browser" ? "url" as const : "html" as const
+      const source = method === "createPixsoCanvas" ? "pixso_zip" as const :
+        input.type === "url" || input.type === "current-browser" ? "url" as const : "html" as const
       const original = input.type === "html-session" ? manager.get(input.sessionId) : undefined
       const designSystemId = original?.state.selectedDesignSystemId ?? request.designSystemId ?? null
       const id = `ds_canvas_${request.jobId}`
@@ -321,9 +322,11 @@ try {
       }, false, { source, revision: 0, baseRevision: null, sha256: "fixture", cursor: 0, tip: 0, previewRevision: null })
     }
     if (method === "commitLocalHtml") {
-      const input = args[0] as { stageId: string; entryPath: string; workspacePath: string }
+      const input = args[0] as { stageId: string; entryPath: string; workspacePath: string; designSystemId?: string }
       const id = `ds_${input.stageId}`
-      const html = `<div id="runtime-page"></div><div data-design-host-runtime="editor">HOST EDITOR</div>
+      const html = input.entryPath === "index.html"
+        ? "<style>h1{color:rgb(12,34,56)}</style><h1>HTML 导入页面</h1>"
+        : `<div id="runtime-page"></div><div data-design-host-runtime="editor">HOST EDITOR</div>
         <p data-design-node="author-id" data-design-bind="copy-title" data-design-preview-theme="violet">用户内容</p>
         <script>
           document.getElementById("runtime-page").textContent=${JSON.stringify(input.entryPath)};
@@ -335,7 +338,8 @@ try {
       const snapshot = manager.create({
         id, workspacePath: input.workspacePath,
         meta: { id, title: input.entryPath, kind: "import_html", createdAt: 1, updatedAt: 1 },
-        state: { ...createDesignState(), html, generationState: "done" }
+        state: { ...createDesignState(), html, generationState: "done", tweaksOn: true,
+          selectedDesignSystemId: input.designSystemId ?? null }
       })
       return { success: true, snapshot }
     }
@@ -452,6 +456,15 @@ try {
           flush: async () => {},
           setViewport: async () => ({ applied: true }),
           onStatus: () => () => {},
+          onJobProgress: () => () => {},
+          cancelJob: async () => {},
+          stagePixsoImport: async ({ requestId }: { requestId: string }) => ({
+            jobId: requestId, fileName: "测试 Pixso.zip", rootCount: 2,
+            diagnostics: [{ code: "pixso-image-placeholder", severity: "warning", message: "外部图片资源未嵌入" }]
+          }),
+          commitPixsoImport: async (request: CanvasDomImportCommit) => request.mode === "new"
+            ? { status: "created", session: await rpc("createPixsoCanvas", request, { type: "local" }, captureWorkspace) }
+            : { status: "inserted", revision: request.baseRevision + 1 },
           onDomImportProgress: (listener: (event: { jobId: string; message: string }) => void) => {
             domListeners.add(listener)
             canvasImport.progressListeners = domListeners.size
@@ -575,12 +588,6 @@ try {
           html: "<h1>链接页面</h1>"
           }
         },
-        importPrototypeZip: async () => ({
-          success: true,
-          title: "原型导入",
-          html: "<h1>原型页面</h1>",
-          imageCount: 2
-        }),
         syncContextFiles: async (input: { workspacePath: string; designSessionId: string; kind: string; files: Array<{ filename: string; sourcePath?: string; content?: string }> }) => {
           if ((window as any).designSyncFailure) return { success: false, error: "模拟上下文同步失败" }
           if ((window as any).pauseDesignSync) await new Promise<void>((resolve) => { (window as any).releaseDesignSync = resolve })
@@ -631,10 +638,6 @@ try {
           }
         }),
         selectCode: async () => ({ canceled: false, filePaths: ["/workspace/import.html"] }),
-        selectPrototypeZip: async () => ({
-          canceled: false,
-          filePaths: ["/workspace/prototype.zip"]
-        }),
         select: async () => ({
           canceled: false,
           files: (window as unknown as { designAttachmentBatch?: Array<{ filePath: string; grant: string }> }).designAttachmentBatch ?? [
@@ -1330,14 +1333,14 @@ try {
     assert.equal(manager.get(htmlId).state.html, original.state.html)
     assert.equal(await page.getByRole("button", { name: "Share", exact: true }).count(), 0)
     const header = page.locator(".design-chrome-titlebar")
-    const toolbarActions = header.getByRole("button", { name: /^(插入本地图片|替换图片填充|插入网页画板|插入 HTML \/ ZIP 画板)$/ })
+    const toolbarActions = header.getByRole("button", { name: /^(插入本地图片|替换图片填充|插入网页画板|插入 Pixso 设计|插入 HTML \/ ZIP 画板)$/ })
     for (const theme of ["codex-light", "codex-dark", "catppuccin-light", "ayu-dark"]) {
       await page.evaluate((id) => Reflect.get(window, "applyDesignTheme")(id), theme)
       const styles = await toolbarActions.evaluateAll((buttons) => buttons.map((button) => {
         const style = getComputedStyle(button)
         return [style.height, style.borderRadius, style.backgroundColor, style.color]
       }))
-      assert.equal(styles.length, 4)
+      assert.equal(styles.length, 5)
       assert.ok(styles.every((style) => style[0] === "32px" && style[1] === "8px"))
       assert.equal(new Set(styles.map((style) => style.slice(2).join("/"))).size, 1)
     }
@@ -1444,7 +1447,7 @@ try {
   assert.equal(await attachmentMenu.getByRole("menuitem").count(), 1)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "关联页面模板", exact: true }).count(), 0,
     "the welcome template shortcut has no duplicate entry in More")
-  await attachmentMenu.getByRole("menuitem", { name: "上传原型图压缩包", exact: true }).waitFor()
+  await attachmentMenu.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).waitFor()
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "通过链接关联设计图", exact: true }).count(), 0)
   assert.equal(await page.getByText("legacy-design-reference.example.com", { exact: true }).count(), 0,
@@ -1541,7 +1544,7 @@ try {
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).count(), 1,
       "context actions stay available after the welcome actions disappear")
   }
-  for (const label of ["从网页导入", "导入 HTML / ZIP", "上传原型图压缩包"]) {
+  for (const label of ["从网页导入", "导入 HTML / ZIP", "导入 Pixso 到新画布"]) {
     assert.equal(await page.getByRole("menuitem", { name: label, exact: true }).getAttribute("aria-disabled"), "true",
       "imports cannot replace a design while it is generating")
   }
@@ -2564,38 +2567,46 @@ try {
   console.log("PASS local and space requirements survive webpage adoption/reload, keep the original design, sync the new artifact and return to the correct requirement")
 
   if (process.env.DESIGN_URL_IMPORT_ONLY !== "1") {
-  for (const entry of [
-    { button: "导入 HTML", heading: "HTML 导入页面", kind: "import_html" },
-    { button: "原型压缩包", heading: "原型页面", kind: "prototype_zip" }
-  ]) {
-    await page.getByTitle("返回历史记录").click()
-    await page.getByRole("button", { name: "新建设计" }).first().click()
-    await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
-    await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
-    await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
-    await page.getByRole("button", { name: entry.button, exact: false }).click()
-    await page.frameLocator('iframe[title="Design Preview"]').getByText(entry.heading, { exact: true }).waitFor()
-    const id = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
-    await page.waitForFunction(async (sessionId) => {
-      const snapshot = await (
-        window as unknown as { designRpc: (...args: unknown[]) => Promise<any> }
-      ).designRpc("open", sessionId)
-      return Boolean(snapshot.state.artifactPath)
-    }, id)
-    assert.equal(manager.get(id).meta.kind, entry.kind)
-    assert.equal(manager.get(id).state.tweaksOn, true)
-    assert.equal(manager.get(id).state.selectedDesignSystemId, "wealth")
-    if (entry.kind === "import_html") {
-      assert.equal(
-        await page
-          .frameLocator("iframe")
-          .locator("h1")
-          .evaluate((element) => getComputedStyle(element).color),
-        "rgb(12, 34, 56)",
-        "local CSS survives imports"
-      )
-    }
-  }
+  await page.getByTitle("返回历史记录").click()
+  await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("button", { name: "更换设计系统", exact: true }).click()
+  await page.getByRole("dialog", { name: "选择设计系统", exact: true }).getByRole("button", { name: /财富管理/ }).click()
+  await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
+  await page.getByRole("button", { name: /导入 HTML/ }).click()
+  const htmlImport = page.getByRole("dialog", { name: "确认导入 HTML / ZIP" })
+  await htmlImport.getByRole("button", { name: "确认导入", exact: true }).click()
+  const htmlHeading = page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "HTML 导入页面" })
+  await htmlHeading.waitFor()
+  const originalHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  const originalHtml = manager.get(originalHtmlId)
+  assert.equal(originalHtml.meta.kind, "import_html")
+  assert.equal(originalHtml.state.tweaksOn, true)
+  assert.equal(originalHtml.state.selectedDesignSystemId, "wealth")
+  assert.equal(await htmlHeading.evaluate(element => getComputedStyle(element).color), "rgb(12, 34, 56)")
+
+  await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
+  await page.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).click()
+  await page.getByRole("dialog", { name: "导入 Pixso 到新画布" }).getByRole("button", { name: "创建画布" }).click()
+  await page.getByTestId("design-canvas-host").waitFor()
+  const pixsoFromHtmlId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  assert.notEqual(pixsoFromHtmlId, originalHtmlId)
+  assert.equal(manager.get(pixsoFromHtmlId).state.canvas?.source, "pixso_zip")
+  assert.equal(manager.get(pixsoFromHtmlId).state.selectedDesignSystemId, "wealth")
+  assert.equal(manager.get(originalHtmlId).state.html, originalHtml.state.html)
+  await page.getByTitle("返回历史记录").click()
+  await page.getByRole("button", { name: "新建设计" }).first().click()
+  await page.getByRole("button", { name: "原型压缩包", exact: false }).click()
+  const pixso = page.getByRole("dialog", { name: "导入 Pixso 到新画布" })
+  await pixso.getByText("外部图片资源未嵌入").waitFor()
+  await pixso.getByRole("button", { name: "创建画布", exact: true }).click()
+  await page.getByTestId("design-canvas-host").waitFor()
+  const pixsoId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
+  assert.equal(manager.get(pixsoId).state.canvas?.source, "pixso_zip")
+  assert.equal(manager.get(pixsoId).meta.kind, "canvas")
+  await page.getByRole("button", { name: "插入 Pixso 设计", exact: true }).click()
+  const insertPixso = page.getByRole("dialog", { name: "插入 Pixso 设计" })
+  await insertPixso.getByRole("button", { name: "确认插入" }).click()
+  await insertPixso.waitFor({ state: "hidden" })
   await page.getByTitle("返回历史记录").click()
   await page.getByRole("button", { name: "新建设计" }).first().click()
   await page.getByRole("button", { name: "返回设计历史", exact: true }).click()

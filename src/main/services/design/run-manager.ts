@@ -735,7 +735,7 @@ export class DesignRunManager {
     const next = this.get(id)
     const updates = clone(patch)
     const importingPage =
-      ["import_url", "import_html", "prototype_zip"].includes(updates.sourceInfo?.kind ?? "") &&
+      ["import_url", "import_html"].includes(updates.sourceInfo?.kind ?? "") &&
       updates.generationState === "done" &&
       typeof updates.html === "string"
     if (importingPage && next.activeRunId) throw new Error("请先停止当前设计生成，再导入页面")

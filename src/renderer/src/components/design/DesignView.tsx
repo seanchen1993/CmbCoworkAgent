@@ -1,7 +1,8 @@
+import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
 import { DesignCanvasHost } from "./DesignCanvasHost"
 import { blockDesignCanvas } from "@/lib/design-canvas-visibility"
 import { canvasComposerPrompt } from "../../../../shared/canvas-composer"
-import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasDiagnostic } from "../../../../shared/design-canvas"
+import { DESIGN_CONVERSION_HTML_MAX_BYTES, type CanvasImportStageSummary, type CanvasDiagnostic, type CanvasAttachment } from "../../../../shared/design-canvas"
 import { DESIGN_PAGE_ASSET_MAX_FILES, type DesignPageAssetRef } from "../../../../shared/design-assets"
 import { DesignPageAssetChips } from "./DesignPageAssetChips"
 import { designPageAssetRequest } from "./session-client"
@@ -61,7 +62,7 @@ import {
 } from "./DesignDraw"
 import { DesignGallery } from "./DesignGallery"
 import { DesignAttachmentMenu } from "./DesignAttachmentMenu"
-import { CanvasFigImportModal, ExportDesignModal, ImportPackageEntryModal, type LocalImportTarget } from "./DesignModals"
+import { CanvasFigImportModal, CanvasPixsoImportModal, ExportDesignModal, ImportPackageEntryModal, type LocalImportTarget } from "./DesignModals"
 import { DesignCreationPage } from "./DesignCreationPage"
 import {
   insertImportedDom, useDesignBrowserImport, type CanvasDomInsertAttempt, type DesignBrowserImportOrigin,
@@ -1338,6 +1339,22 @@ export function DesignView({
   const [canvasBusy, setCanvasBusy] = useState(false)
   const canvasCreation = useRef<string | null>(null)
   const [defaultModelId, setDefaultModelId] = useState("")
+  const [pixsoStage, setPixsoStage] = useState<CanvasPixsoImportStage | null>(null)
+  const [pixsoProgress, setPixsoProgress] = useState("")
+  const [pixsoError, setPixsoError] = useState("")
+  const [pixsoCommitting, setPixsoCommitting] = useState(false)
+  type PixsoImportOperation = {
+    id: string
+    source: "gallery" | "session" | "insert"
+    epoch: number
+    startingWorkspace: string | null
+    workspace?: string
+    attachment?: CanvasAttachment
+    designSystemId: string | null
+    committing: boolean
+    revision?: number
+  }
+  const pixsoImportRef = useRef<PixsoImportOperation | null>(null)
   const [figStage, setFigStage] = useState<CanvasImportStageSummary | null>(null)
   const [figJob, setFigJob] = useState<string | null>(null)
   const figJobRef = useRef<string | null>(null)
@@ -1390,7 +1407,7 @@ export function DesignView({
   }, [creationPageOpen, currentSessionId, onListVisibilityChange, sessionOpening, sessionReady])
   const [codeModalOpen, setCodeModalOpen] = useState(false)
   const [templatePickerSessionId, setTemplatePickerSessionId] = useState<string | null>(null)
-  const [importingSource, setImportingSource] = useState<null | "url" | "html" | "prototype_zip">(
+  const [importingSource, setImportingSource] = useState<null | "url" | "html">(
     null
   )
   const [pendingPackageImport, setPendingPackageImport] = useState<DesignPackageStageResult | null>(null)
@@ -1479,24 +1496,40 @@ export function DesignView({
     void window.api.design.canvas.cancelDomImport({ jobId: operation.id }).catch(() => undefined)
     setConversionProgress("")
   }, [])
+  const cancelPixsoImport = useCallback(() => {
+    const operation = pixsoImportRef.current
+    if (!operation) return
+    pixsoImportRef.current = null
+    void window.api.design.canvas.cancelJob({ jobId: operation.id }).catch(() => undefined)
+    setPixsoStage(null)
+    setPixsoProgress("")
+    setPixsoError("")
+    setPixsoCommitting(false)
+  }, [])
   useLayoutEffect(() => {
     const local = localImportRef.current
     if (local && (local.epoch !== sessionEpochRef.current ||
       (local.workspace && workspacePath !== local.startWorkspace && workspacePath !== local.workspace) ||
       creationPageOpen !== (local.source === "gallery"))) cancelLocalImport()
+    const pixso = pixsoImportRef.current
+    if (pixso && (pixso.epoch !== sessionEpochRef.current ||
+      (pixso.workspace && workspacePath !== pixso.startingWorkspace && workspacePath !== pixso.workspace) ||
+      creationPageOpen !== (pixso.source === "gallery"))) cancelPixsoImport()
     const conversion = conversionRef.current
     if (conversion && (conversion.epoch !== sessionEpochRef.current || conversion.workspace !== workspacePath))
       cancelConversion()
-  }, [workspacePath, currentSessionId, creationPageOpen, cancelLocalImport, cancelConversion])
+  }, [workspacePath, currentSessionId, creationPageOpen, cancelLocalImport, cancelConversion, cancelPixsoImport])
   useLayoutEffect(() => () => {
     cancelLocalImport()
     cancelConversion()
-  }, [cancelLocalImport, cancelConversion])
+    cancelPixsoImport()
+  }, [cancelLocalImport, cancelConversion, cancelPixsoImport])
   const cancelImports = useCallback(() => {
     cancelBrowserImport()
     cancelLocalImport()
     cancelConversion()
-  }, [cancelBrowserImport, cancelLocalImport, cancelConversion])
+    cancelPixsoImport()
+  }, [cancelBrowserImport, cancelLocalImport, cancelConversion, cancelPixsoImport])
   const attachmentOpIdRef = useRef(0)
   const attachmentLoadingRef = useRef(false)
   const [attachmentLoading, setAttachmentLoading] = useState(false)
@@ -2597,7 +2630,7 @@ export function DesignView({
   }, [setCurrentSessionId])
 
   const handleImportHtmlFile = async (source: "gallery" | "session" | "insert") => {
-    if (localImportRef.current || conversionRef.current || browserImport.busy || importingSource) return
+    if (localImportRef.current || conversionRef.current || pixsoImportRef.current || browserImport.busy || importingSource) return
     const client = getDesignSessionClient()
     const sessionId = currentSessionIdRef.current
     const operation: LocalPackageImport = {
@@ -2635,96 +2668,6 @@ export function DesignView({
       }
     }
   }
-
-  const handleImportPrototypeZip = useCallback(
-    async (source: "gallery" | "session") => {
-      const ready = await ensureWorkspaceSelected("导入原型图压缩包")
-      if (!ready) return
-
-      setImportingSource("prototype_zip")
-      try {
-        const picked = await window.api.file.selectPrototypeZip()
-        if (picked.canceled || picked.filePaths.length === 0) return
-
-        const zipPath = picked.filePaths.find((filePath) => /\.zip$/i.test(filePath))
-        if (!zipPath) {
-          showToast("请选择 .zip 压缩包")
-          return
-        }
-
-        const createNew = source === "gallery" || !currentSessionId
-        const designSystemId =
-          source === "gallery"
-            ? createDesignSystemId
-            : (tabStatesRef.current[SINGLE_DESIGN_TAB_ID]?.selectedDesignSystemId ?? null)
-
-        const imported = await window.api.design.importPrototypeZip(zipPath, {
-          workspacePath: workspacePath ?? undefined,
-          sessionId: createNew ? null : currentSessionId,
-          createNew,
-          designSystemId
-        })
-        if (!imported.success || !imported.html) {
-          throw new Error(imported.error || "解析原型图压缩包失败")
-        }
-
-        if (imported.snapshot) {
-          applyServerImportedSnapshot(imported.snapshot)
-          showToast(`已导入原型：${imported.imageCount ?? 0} 个画板（独立文件保存）`)
-          return
-        }
-
-        const label = imported.title || getPathName(zipPath) || "Pixso 原型"
-        const sessionId =
-          source === "gallery"
-            ? createSession(
-                {
-                  title: label,
-                  kind: "prototype_zip",
-                  sourceLabel: label
-                },
-                { designSystemId: createDesignSystemId }
-              )
-            : (currentSessionId ??
-              createSession(
-                {
-                  title: label,
-                  kind: "prototype_zip",
-                  sourceLabel: label
-                },
-                { designSystemId: createDesignSystemId }
-              ))
-
-        await applyImportedDesign({
-          sessionId,
-          html: imported.html,
-          sourceInfo: {
-            kind: "prototype_zip",
-            label,
-            detail: `${zipPath}${imported.imageCount ? ` · ${imported.imageCount} 张图片` : ""}`
-          },
-          userMessage: `导入 Pixso 原型图压缩包：${label}`,
-          designSystemId
-        })
-        setCreationPageOpen(false)
-        showToast(`已生成原型 HTML：${imported.imageCount ?? 0} 张图片`)
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "导入原型图压缩包失败")
-      } finally {
-        setImportingSource(null)
-      }
-    },
-    [
-      applyImportedDesign,
-      applyServerImportedSnapshot,
-      createDesignSystemId,
-      createSession,
-      currentSessionId,
-      ensureWorkspaceSelected,
-      showToast,
-      workspacePath
-    ]
-  )
 
   const handleImportUrl: DesignBrowserImportStrategies["importHtml"] = async ({
     document, workspace, origin, purpose, allowRestrictedPage, isCurrent, onProgress, setCancel
@@ -5188,8 +5131,107 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
   }
 
+  const handleImportPixso = async (source: "gallery" | "session" | "insert") => {
+    if (localImportRef.current || conversionRef.current || pixsoImportRef.current ||
+      canvasCreation.current || figJobRef.current || figStage || browserImport.busy || importingSource) return
+    const client = getDesignSessionClient()
+    const api = window.api.design.canvas
+    const sessionId = currentSessionIdRef.current
+    const attachment = source === "insert" && sessionId ? client.getCanvasAttachment(sessionId) : undefined
+    if (source === "insert" && !attachment) {
+      showToast("当前画布视图不可用")
+      return
+    }
+    const operation: PixsoImportOperation = {
+      id: crypto.randomUUID(), source, attachment: attachment ?? undefined,
+      epoch: sessionEpochRef.current, startingWorkspace: workspacePath, committing: false,
+      designSystemId: source === "gallery" ? createDesignSystemId : ts.selectedDesignSystemId ?? null
+    }
+    pixsoImportRef.current = operation
+    const isCurrent = () => pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
+    setPixsoProgress("选择 Pixso 设计文件…")
+    const release = blockDesignCanvas()
+    const off = api.onJobProgress(event => {
+      if (event.jobId === operation.id && isCurrent() && event.phase === "decoding") setPixsoProgress("正在读取 Pixso 图层…")
+    })
+    try {
+      const workspace = (source !== "gallery" && sessionId ? client.get(sessionId)?.workspacePath : null)
+        ?? await ensureWorkspaceSelected("导入 Pixso")
+      if (!isCurrent()) return
+      if (!workspace) { cancelPixsoImport(); return }
+      operation.workspace = workspace
+      const stage = await api.stagePixsoImport(attachment
+        ? { ...attachment, requestId: operation.id, mode: "insert" }
+        : { requestId: operation.id, mode: "new", workspacePath: workspace })
+      if (!isCurrent()) return
+      if (!stage) { cancelPixsoImport(); return }
+      setPixsoStage(stage)
+    } catch (error) {
+      if (isCurrent()) {
+        cancelPixsoImport()
+        showToast(formatBrowserPageConfirmationError(error, "导入 Pixso 失败"))
+      }
+    } finally {
+      off()
+      release()
+    }
+  }
+
+  const confirmPixsoImport = async () => {
+    const operation = pixsoImportRef.current
+    if (!operation || operation.committing || pixsoStage?.jobId !== operation.id) return
+    const isCurrent = () => pixsoImportRef.current === operation && sessionEpochRef.current === operation.epoch
+    operation.committing = true
+    setPixsoCommitting(true)
+    setPixsoError("")
+    try {
+      const client = getDesignSessionClient()
+      const api = window.api.design.canvas
+      const { id, attachment } = operation
+      if (attachment) {
+        await client.flushCanvas()
+        if (!isCurrent()) return
+        const latest = client.getCanvasAttachment(attachment.sessionId)
+        if (latest?.attachmentId !== attachment.attachmentId) throw new Error("画布视图已切换，请重新导入")
+      }
+      const result = await api.commitPixsoImport(attachment ? {
+        ...attachment, jobId: id, commandId: id, mode: "insert",
+        baseRevision: operation.revision ?? client.get(attachment.sessionId)?.state.canvas?.revision ?? 0
+      } : {
+        jobId: id, commandId: id, mode: "new", designSystemId: operation.designSystemId,
+        preferredModelId: getLastModelId() ?? undefined
+      })
+      if (!isCurrent()) {
+        if (result.status === "created") client.ingest(result.session)
+        return
+      }
+      if (result.status === "busy" || result.status === "conflict") {
+        operation.revision = result.revision
+        setPixsoError(result.status === "busy" ? "请先结束画布编辑，再插入 Pixso 设计。" : "画布已更新，请再次确认插入。")
+        return
+      }
+      cancelPixsoImport()
+      showToast(result.status === "created" ? "已导入 Pixso 设计" : "已插入 Pixso 设计")
+      if (result.status === "created")
+        await openDomImportedSession(result.session, () => sessionEpochRef.current === operation.epoch)
+    } catch (error) {
+      if (isCurrent()) setPixsoError(formatBrowserPageConfirmationError(error, "保存 Pixso 画布失败"))
+    } finally {
+      if (isCurrent()) {
+        operation.committing = false
+        setPixsoCommitting(false)
+      }
+    }
+  }
+
+  const pixsoImportModal = (
+    <CanvasPixsoImportModal stage={pixsoStage} progress={pixsoProgress} error={pixsoError}
+      inserting={pixsoImportRef.current?.source === "insert"} committing={pixsoCommitting}
+      onCancel={cancelPixsoImport} onCommit={() => void confirmPixsoImport()} />
+  )
+
   const openWebpageImport = () => {
-    if (localImportRef.current || conversionRef.current || importingSource) return
+    if (localImportRef.current || conversionRef.current || pixsoImportRef.current || importingSource) return
     const sessionId = currentSessionIdRef.current
     const origin: DesignBrowserImportOrigin = creationPageOpen || !sessionId
       ? { kind: "creation", designSystemId: createDesignSystemId, preferredModelId: getLastModelId() ?? undefined }
@@ -5376,7 +5418,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             setMarketOverlay({ open: true, initialSystemId: systemId ?? null })
           }
           catalogRevision={catalogRevision}
-          importingSource={importingSource}
+          importingSource={pixsoProgress ? "prototype_zip" : importingSource}
           onEnterDesign={(selection) => {
             createSession(undefined, {
               designSystemId: selection.designSystemId,
@@ -5386,7 +5428,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           }}
           onImportUrl={() => void openWebpageImport()}
           onImportHtml={() => void handleImportHtmlFile("gallery")}
-          onImportPrototypeZip={() => void handleImportPrototypeZip("gallery")}
+          onImportPrototypeZip={() => void handleImportPixso("gallery")}
           onCreateCanvas={() => void createOfflineCanvas()}
           onImportFig={() => void stageOfflineFig()}
           canvasBusy={canvasBusy || Boolean(figJob) || browserImport.busy}
@@ -5405,6 +5447,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {systemLibraryDialog}
         {marketOverlayDialog}
         {importPackageModal}
+        {pixsoImportModal}
         {toast && (
           <div
             role="status"
@@ -5436,6 +5479,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {systemLibraryDialog}
         {marketOverlayDialog}
         {importPackageModal}
+        {pixsoImportModal}
         {toast && (
           <div
             role="status"
@@ -5479,6 +5523,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         />
       )}
       {importPackageModal}
+      {pixsoImportModal}
       <ExportDesignModal
         key={
           exportChoice
@@ -5581,6 +5626,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               <div role="group" aria-label="插入画板" className="design-chrome-group">
                 <button type="button" className="design-chrome-control" disabled={templateDisabled}
                   onClick={() => void openWebpageImport()}>插入网页画板</button>
+                <button type="button" className="design-chrome-control"
+                  disabled={templateDisabled || Boolean(pixsoProgress) || readyCanvasSession !== currentSessionId}
+                  onClick={() => void handleImportPixso("insert")}>插入 Pixso 设计</button>
                 <button type="button" className="design-chrome-control" disabled={templateDisabled}
                   onClick={() => void handleImportHtmlFile("insert")}>插入 HTML / ZIP 画板</button>
               </div>
@@ -6039,7 +6087,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   <DesignAttachmentMenu
                     onCanvasImages={isVectorCanvas ? () => void pickCanvasImages("attach") : undefined}
                     attachmentLoading={attachmentLoading || (isVectorCanvas && isBlocked)}
-                    importDisabled={Boolean(importingSource) || isBlocked}
+                    importDisabled={Boolean(importingSource || pixsoProgress) || isBlocked}
                     showContextActions={ts.messages.length > 0}
                     onAssociateTemplate={
                       showPageTemplate && !hasPageTemplate && !isWelcome
@@ -6050,7 +6098,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     pageAssetsDisabled={!ts.artifactPath || !ts.html}
                     onPageAssets={() => void importPageAssets()}
                     onReferenceImage={() => void handleDocAttach(true)}
-                    onImportPrototypeZip={() => void handleImportPrototypeZip("session")}
+                    onImportPrototypeZip={() => void handleImportPixso("session")}
                     onImportUrl={() => void openWebpageImport()}
                     onImportHtml={() => void handleImportHtmlFile("session")}
                     onAttachCode={() =>

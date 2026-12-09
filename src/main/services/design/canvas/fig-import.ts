@@ -1,21 +1,18 @@
 import { checkCanvasImagePixels } from "../../../../shared/design-canvas-image"
-import { randomUUID } from "node:crypto"
 import { lstat, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { Readable } from "node:stream"
 import { createInflateRaw, createZstdDecompress, constants } from "node:zlib"
-import { BrowserWindow, dialog, ipcMain, type IpcMainEvent } from "electron"
+import { dialog, type BrowserWindow } from "electron"
 import {
-  CANVAS_DECODER_CHANNELS,
-  DESIGN_CANVAS_ORIGIN,
   type CanvasDecodeResult,
   type CanvasImportStageSummary
 } from "../../../../shared/design-canvas"
 import { visitZipStreaming } from "../streaming-zip"
 import { parseCanvasScene } from "./document-store"
 import type { CanvasDocumentService } from "./document-service"
-import { installCanvasEditorProtocol } from "./editor-protocol"
+import { decodeCanvasInView, type CanvasDecoderOptions } from "./decoder-host"
 
 const MiB = 1024 * 1024
 export const FIG_LIMITS = {
@@ -163,77 +160,12 @@ export async function preflightFig(path: string, signal: AbortSignal): Promise<B
   }
 }
 
-export async function decodeFigInView(
+export function decodeFigInView(
   bytes: Buffer,
   signal: AbortSignal,
-  options: {
-    resourcesDir?: string
-    preloadPath?: string
-  } = {}
+  options: CanvasDecoderOptions = {}
 ): Promise<CanvasDecodeResult> {
-  signal.throwIfAborted()
-  const epoch = randomUUID()
-  const protocol = installCanvasEditorProtocol(
-    options.resourcesDir,
-    "design-canvas-decoder-" + epoch
-  )
-  const window = new BrowserWindow({
-    show: false,
-    webPreferences: {
-      session: protocol.session,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      preload: options.preloadPath ?? join(__dirname, "../preload/design-canvas-import.js")
-    }
-  })
-  const contents = window.webContents
-  const url = DESIGN_CANVAS_ORIGIN + "/decoder.html?epoch=" + epoch
-  const pending = Promise.withResolvers<CanvasDecodeResult>()
-  const accept = (event: IpcMainEvent, claimed: string) =>
-    claimed === epoch &&
-    event.sender === contents &&
-    event.senderFrame === contents.mainFrame &&
-    event.senderFrame?.url === url
-  const ready = (event: IpcMainEvent, payload: { epoch: string }) => {
-    if (accept(event, payload?.epoch))
-      contents.send(CANVAS_DECODER_CHANNELS.decode, Uint8Array.from(bytes))
-  }
-  const result = (
-    event: IpcMainEvent,
-    payload: { epoch: string; result?: CanvasDecodeResult; error?: string }
-  ) => {
-    if (!accept(event, payload?.epoch)) return
-    if (payload.error || !payload.result) pending.reject(new Error(payload.error || "解码无结果"))
-    else pending.resolve(payload.result)
-  }
-  const abort = () => pending.reject(signal.reason ?? new Error("导入已取消"))
-  const gone = () => pending.reject(new Error("设计文件解码器已退出"))
-  ipcMain.on(CANVAS_DECODER_CHANNELS.ready, ready)
-  ipcMain.on(CANVAS_DECODER_CHANNELS.result, result)
-  signal.addEventListener("abort", abort, { once: true })
-  contents.once("render-process-gone", gone)
-  contents.once("destroyed", gone)
-  contents.setWindowOpenHandler(() => ({ action: "deny" }))
-  contents.on("will-frame-navigate", (event) => event.preventDefault())
-  try {
-    signal.throwIfAborted()
-    void contents.loadURL(url).catch(pending.reject)
-    const decoded = await pending.promise
-    const scene = parseCanvasScene(decoded.scene)
-    const images = scene.graph.images as { entries?: Array<[string, { entries: number[] }]> }
-    for (const [, { entries }] of images?.entries ?? [])
-      checkCanvasImagePixels(Uint8Array.from(entries), FIG_LIMITS.pixels)
-    if (protocol.attemptedExternalUrls.length) throw new Error("设计文件包含外部请求")
-    return decoded
-  } finally {
-    ipcMain.removeListener(CANVAS_DECODER_CHANNELS.ready, ready)
-    ipcMain.removeListener(CANVAS_DECODER_CHANNELS.result, result)
-    signal.removeEventListener("abort", abort)
-    if (!window.isDestroyed()) window.destroy()
-    protocol.dispose()
-  }
+  return decodeCanvasInView({ kind: "fig", bytes: Uint8Array.from(bytes) }, signal, options)
 }
 
 interface ImportJob {

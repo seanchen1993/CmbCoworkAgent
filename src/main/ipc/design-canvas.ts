@@ -31,7 +31,7 @@ import {
 import { inspectCanvasImage } from "../services/design/canvas/image-assets"
 import { locateCanvasSpace } from "../services/design/canvas/canvas-space"
 import { DESIGN_PAGE_ASSET_MAX_FILES } from "../../shared/design-assets"
-import { canvasHash } from "../services/design/canvas/document-store"
+import { canvasHash, parseCanvasScene } from "../services/design/canvas/document-store"
 import type { CanvasDocumentService } from "../services/design/canvas/document-service"
 import {
   getDesignCanvasEditorHost,
@@ -39,6 +39,8 @@ import {
 } from "../services/design/canvas/editor-host"
 import { CanvasFigImporter, type decodeFigInView } from "../services/design/canvas/fig-import"
 
+import { CanvasPixsoImporter } from "../services/design/canvas/pixso-import"
+import type { CanvasPixsoImportRequest, CanvasPixsoImportCommit } from "../../shared/design-canvas-pixso-ipc"
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
 import { runDomCompiler } from "../services/design/canvas/dom-compiler-host"
 import type { HtmlSessionSource } from "../services/design/canvas/html-session-input"
@@ -549,8 +551,8 @@ export class DesignCanvasController {
     })
   }
 
-  async insertDomArtboard(window: BrowserWindow, request: Extract<CanvasDomImportCommit, { mode: "insert" }>,
-    compiled: CompiledDomScene, signal: AbortSignal, compilerOptions?: Parameters<typeof runDomCompiler>[2]
+  async insertImportedArtboards(window: BrowserWindow, request: Extract<CanvasDomImportCommit, { mode: "insert" }>,
+    compiled: Pick<CompiledDomScene, "scene" | "diagnostics"> & Partial<Pick<CompiledDomScene, "artboardId">>, signal: AbortSignal, compilerOptions?: Parameters<typeof runDomCompiler>[2]
   ): Promise<CanvasDomInsertResult> {
     const lease = this.valid(window, request)
     if (!lease?.ready || lease.closing) throw new Error("画布视图不可用")
@@ -567,12 +569,15 @@ export class DesignCanvasController {
       if (!("editing" in locked) || locked.editing || locked.saving)
         return { status: "busy", revision: this.revision(lease.sessionId) }
       try {
-        const fingerprint = canvasHash(JSON.stringify(["dom-insert", request.jobId, compiled.scene]))
+        const fingerprint = canvasHash(JSON.stringify([compiled.artboardId ? "dom-insert" : "pixso-insert", request.jobId, compiled.scene]))
         const result = await this.documents.insertArtboard(lease.sessionId, request.commandId, request.baseRevision,
-          fingerprint, combined, target => runDomCompiler({
-            type: "merge", target: target.graph.rootId && locked.pageId ? { ...target, pageId: locked.pageId } : target,
-            imported: compiled, commandId: request.commandId
-          }, combined, compilerOptions), request.expectedWorkspacePath)
+          fingerprint, combined, current => {
+            const target = current.graph.rootId && locked.pageId ? { ...current, pageId: locked.pageId } : current
+            return runDomCompiler(compiled.artboardId
+              ? { type: "merge", target, imported: { ...compiled, artboardId: compiled.artboardId }, commandId: request.commandId }
+              : { type: "merge-roots", target, imported: compiled, commandId: request.commandId },
+            combined, compilerOptions)
+          }, request.expectedWorkspacePath)
         if (result.status === "inserted" && lease.ready) {
           try {
             const viewport = lease.viewport ?? this.viewState?.read?.(lease.sessionId)
@@ -800,7 +805,22 @@ export function registerDesignCanvasHandlers(options: {
     read: options.readViewport
   })
   const importer = new CanvasFigImporter(options.documents, options.decoderOptions)
+  const pixsoImporter = new CanvasPixsoImporter(options.decoderOptions)
   const watchers = new WeakSet<Electron.WebContents>()
+  const watchImports = (sender: Electron.WebContents) => {
+    if (watchers.has(sender)) return
+    const id = sender.id
+    watchers.add(sender)
+    const cancel = () => {
+      importer.cancelOwner(id)
+      pixsoImporter.cancelOwner(id)
+    }
+    sender.once("destroyed", cancel)
+    sender.on("render-process-gone", cancel)
+    sender.on("did-start-navigation", (_event, _url, inPlace, main) => {
+      if (main && !inPlace) cancel()
+    })
+  }
   const requireOpen = (event: IpcMainInvokeEvent, id: string) => {
     const window = senderWindow(event, options.isOwner)
     if (!options.canOpen(event.sender.id, id)) throw new Error("此窗口未打开画布会话")
@@ -892,11 +912,7 @@ export function registerDesignCanvasHandlers(options: {
   })
   ipcMain.handle(CANVAS_API.stageImport, (event, request) => {
     const owner = senderWindow(event, options.isOwner)
-    if (!watchers.has(event.sender)) {
-      const id = event.sender.id
-      watchers.add(event.sender)
-      event.sender.once("destroyed", () => importer.cancelOwner(id))
-    }
+    watchImports(event.sender)
     return importer.stageFigImport(
       owner,
       request?.requestId,
@@ -919,9 +935,55 @@ export function registerDesignCanvasHandlers(options: {
     options.watch?.(event.sender, snapshot.id)
     return snapshot
   })
+  ipcMain.handle(CANVAS_API.stagePixsoImport, (event, request: CanvasPixsoImportRequest) => {
+    if (request?.mode !== "new" && request?.mode !== "insert") throw new Error("无效的 Pixso 导入方式")
+    const owner = request.mode === "insert" ? requireOpen(event, request.sessionId) : senderWindow(event, options.isOwner)
+    const workspace = request.mode === "insert"
+      ? options.documents.current(request.sessionId).workspace
+      : request.workspacePath ?? options.workspace()
+    const assertCurrent = () => {
+      if (request.mode !== "insert") return
+      if (!request.attachmentId || !controller.openAgentAccess(request.sessionId, owner, request.attachmentId) ||
+        options.documents.current(request.sessionId).workspace !== workspace) throw new Error("画布会话已切换")
+      options.documents.assertEditable(request.sessionId)
+    }
+    assertCurrent()
+    watchImports(event.sender)
+    const target = request.mode === "insert"
+      ? { mode: "insert" as const, sessionId: request.sessionId, attachmentId: request.attachmentId }
+      : { mode: "new" as const }
+    return pixsoImporter.stage(owner, request.requestId, workspace, target, phase => {
+      if (!event.sender.isDestroyed()) event.sender.send(CANVAS_API.jobProgress, { jobId: request.requestId, phase })
+    }, assertCurrent)
+  })
+  ipcMain.handle(CANVAS_API.commitPixsoImport, async (event, request: CanvasPixsoImportCommit) => {
+    if (request?.mode !== "new" && request?.mode !== "insert") throw new Error("无效的 Pixso 导入方式")
+    const owner = request.mode === "insert" ? requireOpen(event, request.sessionId) : senderWindow(event, options.isOwner)
+    const result = await pixsoImporter.commit(event.sender.id, request, async ({ workspace, title, decoded }, signal) => {
+      if (request.mode === "insert") {
+        if (options.documents.current(request.sessionId).workspace !== workspace) throw new Error("画布工作目录已切换，请重新导入")
+        return controller.insertImportedArtboards(owner, { ...request, expectedWorkspacePath: workspace }, {
+          scene: parseCanvasScene(decoded.scene), diagnostics: decoded.diagnostics
+        }, signal, options.decoderOptions)
+      }
+      const designSystem = typeof request.designSystemId === "string" && request.designSystemId
+        ? options.resolveDesignSystem?.(request.designSystemId) : undefined
+      if (request.designSystemId && !designSystem) throw new Error("设计系统不可用")
+      const session = await options.documents.create({
+        requestId: "pixso_" + canvasHash(request.jobId + ":" + request.commandId),
+        workspace, title, source: "pixso_zip", scene: decoded.scene,
+        diagnostics: decoded.diagnostics, preview: decoded.preview, signal, designSystem,
+        preferredModelId: typeof request.preferredModelId === "string" ? request.preferredModelId : undefined
+      })
+      return { status: "created", session }
+    })
+    if (result.status === "created" && !event.sender.isDestroyed()) options.watch?.(event.sender, result.session.id)
+    return result
+  })
   ipcMain.handle(CANVAS_API.cancelJob, (event, request) => {
     senderWindow(event, options.isOwner)
     importer.cancelJob(event.sender.id, request?.jobId)
+    pixsoImporter.cancel(event.sender.id, request?.jobId)
   })
   const domImporter = new CanvasDomImporter({
     compiler: options.decoderOptions, copyStagedEntry: options.copyStagedEntry
@@ -968,7 +1030,7 @@ export function registerDesignCanvasHandlers(options: {
         if (request.expectedWorkspacePath && await realpath(request.expectedWorkspacePath) !== workspace)
           throw new Error("画布工作目录已切换，请重新导入")
         signal.throwIfAborted()
-        return controller.insertDomArtboard(owner, { ...request, expectedWorkspacePath: workspace },
+        return controller.insertImportedArtboards(owner, { ...request, expectedWorkspacePath: workspace },
           data.compiled, signal, options.decoderOptions)
       })
     }
@@ -989,6 +1051,9 @@ export function registerDesignCanvasHandlers(options: {
       return { status: "created" as const, session: snapshot }
     })
   })
-  return Object.assign(controller, { shutdownDomImports: () => domImporter.shutdown() })
+  return Object.assign(controller, {
+    shutdownDomImports: () => domImporter.shutdown(),
+    shutdownPixsoImports: () => pixsoImporter.shutdown()
+  })
 }
 

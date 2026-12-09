@@ -1909,7 +1909,6 @@ interface CustomAPI {
     }) => Promise<{ canceled: boolean; filePaths: string[] }>
     supportedExtensions: () => Promise<string[]>
     selectCode: () => Promise<{ canceled: boolean; filePaths: string[] }>
-    selectPrototypeZip: () => Promise<{ canceled: boolean; filePaths: string[] }>
     reauthorizePath: (payload: {
       targetPath: string
       kind: "file" | "directory"
@@ -2457,24 +2456,6 @@ interface CustomAPI {
       error?: string
     }>
     releasePreviewUrl: (token: string) => Promise<{ released: boolean }>
-    importPrototypeZip: (
-      filePath: string,
-      options?: {
-        workspacePath?: string
-        sessionId?: string | null
-        createNew?: boolean
-        designSystemId?: string | null
-      }
-    ) => Promise<{
-      success: boolean
-      html?: string
-      title?: string
-      imageCount?: number
-      metadataCount?: number
-      snapshot?: DesignSessionSnapshot
-      artifactPackage?: DesignArtifactPackageRef | null
-      error?: string
-    }>
     syncContextFiles: (params: {
       workspacePath?: string
       designSessionId?: string

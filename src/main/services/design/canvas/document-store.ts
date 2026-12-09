@@ -93,6 +93,14 @@ export class CanvasDocumentStore {
     return root
   }
 
+  async reserve(workspace: string, id: string) {
+    checkCanvasId(id)
+    if (!isAbsolute(workspace)) throw new Error("请选择绝对工作区路径")
+    const base = join(workspace, ".cmb-design")
+    await ensureDirectory(base, true)
+    await mkdir(join(base, id), { mode: 0o700 })
+  }
+
   async assetsDirectory(workspace: string, id: string, create = false) {
     const directory = join(await this.root(workspace, id), "assets")
     await ensureDirectory(directory, create)
@@ -153,6 +161,7 @@ export class CanvasDocumentStore {
       }
     }
     const json = JSON.stringify(document)
+    if (Buffer.byteLength(json) > MAX_DOCUMENT) throw new Error("画布快照超过大小限制")
     await writeCanvasFile(path, json)
     return { sha256: canvasHash(json), document }
   }

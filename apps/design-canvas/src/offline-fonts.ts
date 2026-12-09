@@ -132,15 +132,23 @@ export async function diagnoseFonts(graph: SceneGraph): Promise<CanvasDiagnostic
     if (matched) needed.push(id)
   }
   await addShards(needed)
-  const families = [...new Set(nodes.map((node) => node.fontFamily))].slice(0, 64)
-  for (const family of families) {
+  const families = new Map<string, string>()
+  for (const node of nodes) {
+    if (!families.has(node.fontFamily)) families.set(node.fontFamily, node.id)
+    for (const run of node.styleRuns) {
+      const family = run.style.fontFamily
+      if (family && !families.has(family)) families.set(family, node.id)
+    }
+    if (families.size >= 64) break
+  }
+  for (const [family, nodeId] of [...families].slice(0, 64)) {
     if (fontManager.isLoaded(family) || (await fontManager.loadFont(family).catch(() => null)))
       continue
     missing.set(family, {
       code: "font-fallback",
       severity: "warning",
       message: "缺少字体，使用本地回退：" + family,
-      nodeId: nodes.find((node) => node.fontFamily === family)?.id
+      nodeId
     })
   }
   if (notCovered.size)

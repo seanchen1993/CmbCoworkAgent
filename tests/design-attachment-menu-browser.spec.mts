@@ -109,7 +109,7 @@ try {
   await page.keyboard.press("ArrowDown")
   await menu.waitFor()
   await page.waitForFunction(() =>
-    document.activeElement?.textContent?.includes("上传原型图压缩包")
+    document.activeElement?.textContent?.includes("导入 Pixso 到新画布")
   )
   await page.keyboard.press("Enter")
   await page.waitForFunction(() => document.activeElement?.id === "native-focus")
@@ -125,7 +125,7 @@ try {
 
   // Pointer selection and disabled items should keep the same semantics.
   await trigger.click()
-  await menu.getByRole("menuitem", { name: "上传原型图压缩包", exact: true }).click()
+  await menu.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).click()
   await menu.waitFor({ state: "detached" })
   await page.waitForFunction(() => document.activeElement?.id === "native-focus")
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
@@ -149,7 +149,7 @@ try {
   await trigger.click()
   assert.equal(
     await menu
-      .getByRole("menuitem", { name: "上传原型图压缩包", exact: true })
+      .getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true })
       .getAttribute("aria-disabled"),
     "true"
   )

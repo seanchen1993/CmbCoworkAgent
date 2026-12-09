@@ -2,305 +2,12 @@ import { useEffect, useRef } from "react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import type { CanvasImportStageSummary } from "../../../../shared/design-canvas"
 import { useState } from "react"
-import type { DesignSystemInfo } from "./types"
+import type { CanvasPixsoImportStage } from "../../../../shared/design-canvas-pixso-ipc"
 import type { DesignPackageStageResult } from "../../../../shared/design-package"
 
 import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 
 type ExportFormat = "html" | "package"
-
-export function CreateDesignModal({
-  open,
-  loadingKind,
-  workspacePath,
-  workspaceLoading,
-  designSystemGroups,
-  selectedDesignSystemId,
-  onSelectWorkspace,
-  onDesignSystemChange,
-  onCreateBlank,
-  onImportUrl,
-  onImportHtml,
-  onImportPrototypeZip,
-  onClose
-}: {
-  open: boolean
-  loadingKind: "url" | "html" | "prototype_zip" | null
-  workspacePath: string | null
-  workspaceLoading: boolean
-  designSystemGroups: Array<{ label: string; items: DesignSystemInfo[] }>
-  selectedDesignSystemId: string | null
-  onSelectWorkspace: () => void
-  onDesignSystemChange: (id: string | null) => void
-  onCreateBlank: () => void
-  onImportUrl: () => void
-  onImportHtml: () => void
-  onImportPrototypeZip: () => void
-  onClose: () => void
-}) {
-  if (!open) return null
-  const selectedDesignSystem =
-    designSystemGroups
-      .flatMap((group) => group.items)
-      .find((system) => system.id === selectedDesignSystemId) ?? null
-  return (
-    <div
-      data-cmb-modal-dialog="true"
-      className="bg-black/40"
-      style={{
-        position: "fixed",
-        inset: 0,
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        zIndex: 1000
-      }}
-      onClick={onClose}
-    >
-      <div
-        style={{
-          background: "var(--background-elevated)",
-          border: "1px solid var(--border)",
-          borderRadius: 16,
-          padding: 24,
-          width: 640,
-          maxWidth: "calc(100vw - 40px)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-          boxShadow: "0 8px 40px rgba(0,0,0,0.18)"
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--foreground)" }}>
-            选择新建设计方式
-          </h3>
-          <button
-            onClick={onClose}
-            style={{
-              background: "none",
-              border: "none",
-              fontSize: 18,
-              cursor: "pointer",
-              color: "var(--muted-foreground)",
-              lineHeight: 1
-            }}
-          >
-            ×
-          </button>
-        </div>
-        <p style={{ margin: 0, fontSize: 13, color: "var(--muted-foreground)", lineHeight: 1.7 }}>
-          新会话可以从空白需求开始，也可以直接导入已有页面。导入后会立即进入 design 的 Tweaks
-          编辑链路，并复用设计产物文件系统。
-        </p>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            padding: "10px 12px",
-            borderRadius: 12,
-            background: "var(--background)",
-            border: `1px solid ${workspacePath ? "var(--status-nominal)" : "var(--status-warning)"}`
-          }}
-        >
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--foreground)", marginBottom: 2 }}>
-              工作目录
-            </div>
-            <div
-              style={{
-                fontSize: 12,
-                color: "var(--foreground)",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                maxWidth: 300
-              }}
-            >
-              {workspaceLoading
-                ? "选择中..."
-                : workspacePath
-                  ? workspacePath
-                  : "导入链接 / HTML / 原型压缩包前需要先选择工作目录"}
-            </div>
-          </div>
-          <button
-            onClick={onSelectWorkspace}
-            disabled={workspaceLoading}
-            style={{
-              padding: "7px 12px",
-              borderRadius: 8,
-              border: "none",
-              background: "var(--foreground)",
-              color: "var(--background)",
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: workspaceLoading ? "default" : "pointer",
-              fontFamily: "inherit",
-              flexShrink: 0,
-              opacity: workspaceLoading ? 0.6 : 1
-            }}
-          >
-            {workspacePath ? "切换目录" : "选择目录"}
-          </button>
-        </div>
-        {designSystemGroups.length > 0 && (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "minmax(0, 1fr) 240px",
-              alignItems: "center",
-              gap: 14,
-              padding: "12px",
-              borderRadius: 12,
-              background: "var(--background-secondary)",
-              border: "1px solid var(--border)"
-            }}
-          >
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--foreground)", marginBottom: 3 }}>
-                设计系统
-              </div>
-              <div style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-                创建后会固定到本次设计里，进入编辑界面后不再切换。
-              </div>
-            </div>
-            <select
-              value={selectedDesignSystemId ?? ""}
-              onChange={(event) => onDesignSystemChange(event.target.value || null)}
-              title={
-                selectedDesignSystem ? `设计系统: ${selectedDesignSystem.path}` : "不注入设计系统"
-              }
-              style={{
-                width: "100%",
-                height: 34,
-                padding: "0 10px",
-                border: "1px solid var(--border-emphasis)",
-                borderRadius: 9,
-                background: "var(--background-elevated)",
-                color: "var(--foreground)",
-                fontSize: 12,
-                fontWeight: 600,
-                fontFamily: "inherit",
-                outline: "none"
-              }}
-            >
-              <option value="">无设计系统</option>
-              {designSystemGroups.map((group) => (
-                <optgroup key={group.label} label={group.label}>
-                  {group.items.map((system) => (
-                    <option key={system.id} value={system.id}>
-                      {system.name}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </div>
-        )}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 12 }}>
-          <button
-            onClick={onCreateBlank}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: 8,
-              padding: "16px 14px",
-              borderRadius: 14,
-              border: "1px solid var(--border)",
-              background: "var(--background)",
-              cursor: "pointer",
-              textAlign: "left",
-              fontFamily: "inherit"
-            }}
-          >
-            <span style={{ fontSize: 20 }}>✦</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>从描述开始</span>
-            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-              标准的新建设计流程，会先收集问题再生成。
-            </span>
-          </button>
-          <button
-            onClick={onImportUrl}
-            disabled={loadingKind !== null}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: 8,
-              padding: "16px 14px",
-              borderRadius: 14,
-              border: "1px solid var(--border)",
-              background: "color-mix(in srgb, var(--status-warning) 8%, var(--background-elevated))",
-              cursor: loadingKind ? "default" : "pointer",
-              textAlign: "left",
-              fontFamily: "inherit",
-              opacity: loadingKind && loadingKind !== "url" ? 0.6 : 1
-            }}
-          >
-            <span style={{ fontSize: 20 }}>{loadingKind === "url" ? "⏳" : "🌐"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>从网页导入</span>
-            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-              在内置浏览器中选择网页和导入目标。
-            </span>
-          </button>
-          <button
-            onClick={onImportHtml}
-            disabled={loadingKind !== null}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: 8,
-              padding: "16px 14px",
-              borderRadius: 14,
-              border: "1px solid var(--border)",
-              background: "color-mix(in srgb, var(--status-info) 8%, var(--background-elevated))",
-              cursor: loadingKind ? "default" : "pointer",
-              textAlign: "left",
-              fontFamily: "inherit",
-              opacity: loadingKind && loadingKind !== "html" ? 0.6 : 1
-            }}
-          >
-            <span style={{ fontSize: 20 }}>{loadingKind === "html" ? "⏳" : "📄"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>导入 HTML / ZIP</span>
-            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-              读取本地 HTML 或 ZIP 项目包，独立保留图片、字体与脚本资源。
-            </span>
-          </button>
-          <button
-            onClick={onImportPrototypeZip}
-            disabled={loadingKind !== null}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "flex-start",
-              gap: 8,
-              padding: "16px 14px",
-              borderRadius: 14,
-              border: "1px solid var(--border)",
-              background: "color-mix(in srgb, var(--status-nominal) 8%, var(--background-elevated))",
-              cursor: loadingKind ? "default" : "pointer",
-              textAlign: "left",
-              fontFamily: "inherit",
-              opacity: loadingKind && loadingKind !== "prototype_zip" ? 0.6 : 1
-            }}
-          >
-            <span style={{ fontSize: 20 }}>{loadingKind === "prototype_zip" ? "⏳" : "📦"}</span>
-            <span style={{ fontSize: 14, fontWeight: 700, color: "var(--foreground)" }}>原型压缩包</span>
-            <span style={{ fontSize: 12, color: "var(--muted-foreground)", lineHeight: 1.6 }}>
-              解析 Pixso 导出的图片与跳转信息，生成可预览 HTML。
-            </span>
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
 
 type ExportDesignModalProps = {
   open: boolean
@@ -780,5 +487,48 @@ function CanvasFigImportForm({
         </button>
       </div>
     </>
+  )
+}
+
+export function CanvasPixsoImportModal({ stage, progress, error, inserting, committing, onCancel, onCommit }: {
+  stage: CanvasPixsoImportStage | null
+  progress: string
+  error: string
+  inserting: boolean
+  committing: boolean
+  onCancel: () => void
+  onCommit: () => void
+}) {
+  useDesignCanvasOcclusion(Boolean(progress))
+  const preview = useRef<HTMLImageElement>(null)
+  const bytes = stage?.preview
+  useEffect(() => {
+    const image = preview.current
+    if (!image || !bytes) return
+    const url = URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type: "image/png" }))
+    image.src = url
+    return () => URL.revokeObjectURL(url)
+  }, [bytes])
+  return (
+    <Dialog open={Boolean(progress)} onOpenChange={open => { if (!open && !committing) onCancel() }}>
+      <DialogContent className="max-h-[82vh] overflow-y-auto">
+        <DialogTitle>{inserting ? "插入 Pixso 设计" : "导入 Pixso 到新画布"}</DialogTitle>
+        <DialogDescription>{stage ? `${stage.fileName} · ${stage.rootCount} 个顶层图层` : progress}</DialogDescription>
+        {bytes && <img ref={preview} alt="导入预览" className="max-h-48 w-full object-contain" />}
+        {stage?.diagnostics.length ? (
+          <ul aria-label="导入提示" className="max-h-40 space-y-1 overflow-auto rounded border p-2 text-sm">
+            {stage.diagnostics.map((diagnostic, index) => <li key={index}>{diagnostic.message}</li>)}
+          </ul>
+        ) : null}
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" disabled={committing} onClick={onCancel} className="rounded border px-3 py-2 text-sm">取消</button>
+          <button type="button" disabled={!stage || committing} onClick={onCommit}
+            className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50">
+            {committing ? "正在保存…" : inserting ? "确认插入" : "创建画布"}
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }

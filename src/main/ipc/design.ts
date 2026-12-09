@@ -64,27 +64,6 @@ import {
   type DesignPackageStageRequest,
   type DesignPackageStageResult
 } from "../../shared/design-package"
-import {
-  DESIGN_PROTOTYPE_ZIP_MAX_BYTES,
-  DESIGN_PROTOTYPE_ZIP_MAX_ENTRY_BYTES,
-  DESIGN_PROTOTYPE_ZIP_MAX_IMAGES,
-  DESIGN_PROTOTYPE_ZIP_MAX_JSON_BYTES,
-  DESIGN_PROTOTYPE_ZIP_MAX_JSON_FILES,
-  DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_IMAGE_BYTES,
-  DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_JSON_BYTES,
-  buildPrototypeHtml as buildSharedPrototypeHtml,
-  extractPrototypeMetadataScreens,
-  getDesignPrototypeMimeType,
-  isDesignPrototypeImagePath,
-  metadataMatchesImage,
-  naturalPrototypeSort,
-  normalizeZipEntryPath,
-  prototypeBaseName,
-  readPrototypeImageDimensions,
-  resolvePrototypeHotspotTarget,
-  type PrototypeImageScreen,
-  type PrototypeMetadataScreen
-} from "../services/design/pixso-prototype"
 import { runBoundedDesignValidation, validateDesignBrowserWithRetry, isDesignValidationRepairable } from "../services/design/browser-validation-runner"
 import { designGenerationBrowserProbe } from "../services/design/generation-browser-probe"
 import type { DesignTemplateReference, DesignTemplateImportResult, DesignTemplateInfo } from "../../shared/design-template"
@@ -170,7 +149,6 @@ function registerDesignExecutor<P extends { sessionId: string }>(channel: string
   ipcMain.on(channel, execute)
 }
 
-import AdmZip from "adm-zip"
 import type { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage, AIMessage } from "@langchain/core/messages"
 import { deleteThreadCheckpoint, getOpenworkDir } from "../storage"
@@ -716,25 +694,6 @@ interface DesignArtifactFileReadResult {
   filePath?: string
   html?: string
   metadata?: DesignArtifactMetadata | null
-  error?: string
-}
-
-interface DesignImportPrototypeZipParams {
-  filePath: string
-  workspacePath?: string
-  sessionId?: string | null
-  createNew?: boolean
-  designSystemId?: string | null
-}
-
-interface DesignImportPrototypeZipResult {
-  success: boolean
-  html?: string
-  title?: string
-  imageCount?: number
-  metadataCount?: number
-  snapshot?: DesignSessionSnapshot
-  artifactPackage?: DesignArtifactPackageRef | null
   error?: string
 }
 
@@ -1885,108 +1844,6 @@ function syncDesignContextFiles(params: DesignContextFilesSyncParams): {
     return { success: true, dirPath: resolvedDir.dirPath, files: copied }
   } catch (err) {
     return { success: false, dirPath: resolvedDir.dirPath, error: err instanceof Error ? err.message : String(err) }
-  }
-}
-
-// Pixso prototype parsing and HTML template builders live in ../services/design/pixso-prototype.ts.
-
-function importPrototypeZipLegacy(filePath: string | undefined): DesignImportPrototypeZipResult {
-  if (typeof filePath !== "string" || !filePath.trim()) {
-    return { success: false, error: "请选择 Pixso 原型图压缩包" }
-  }
-
-  try {
-    const resolvedPath = path.resolve(filePath)
-    if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-      return { success: false, error: `压缩包不存在：${resolvedPath}` }
-    }
-    const stat = fs.statSync(resolvedPath)
-    if (stat.size > DESIGN_PROTOTYPE_ZIP_MAX_BYTES) {
-      return { success: false, error: "压缩包超过 120 MB 限制" }
-    }
-    if (!/\.zip$/i.test(resolvedPath)) {
-      return { success: false, error: "目前仅支持 .zip 压缩包" }
-    }
-
-    const zip = new AdmZip(resolvedPath)
-    const entries = zip.getEntries().filter((entry) => !entry.isDirectory)
-    const metadataScreens: PrototypeMetadataScreen[] = []
-    let metadataCount = 0
-    let metadataFileCount = 0
-    let metadataBytes = 0
-
-    for (const entry of entries) {
-      const entryPath = normalizeZipEntryPath(entry.entryName)
-      if (!/\.json$/i.test(entryPath) || entry.header.size > DESIGN_PROTOTYPE_ZIP_MAX_JSON_BYTES) continue
-      if (metadataFileCount >= DESIGN_PROTOTYPE_ZIP_MAX_JSON_FILES) break
-      if (metadataBytes + entry.header.size > DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_JSON_BYTES) break
-      metadataFileCount++
-      metadataBytes += entry.header.size
-      try {
-        const raw = entry.getData().toString("utf-8")
-        const parsed = JSON.parse(raw) as unknown
-        metadataScreens.push(...extractPrototypeMetadataScreens(parsed))
-        metadataCount++
-      } catch {
-        // Ignore non-JSON or plugin sidecar files that are not part of the prototype graph.
-      }
-    }
-
-    const imageEntries = entries
-      .map((entry) => ({ entry, entryPath: normalizeZipEntryPath(entry.entryName) }))
-      .filter(({ entry, entryPath }) => isDesignPrototypeImagePath(entryPath) && entry.header.size <= DESIGN_PROTOTYPE_ZIP_MAX_ENTRY_BYTES)
-      .sort((left, right) => naturalPrototypeSort(left.entryPath, right.entryPath))
-      .slice(0, DESIGN_PROTOTYPE_ZIP_MAX_IMAGES)
-
-    if (imageEntries.length === 0) {
-      return { success: false, error: "压缩包内没有可识别的原型图片（png/jpg/webp/gif/svg 等）" }
-    }
-
-    let totalImageBytes = 0
-    const screens: PrototypeImageScreen[] = []
-    for (const { entry, entryPath } of imageEntries) {
-      const data = entry.getData()
-      totalImageBytes += data.byteLength
-      if (totalImageBytes > DESIGN_PROTOTYPE_ZIP_MAX_TOTAL_IMAGE_BYTES) break
-
-      const mimeType = getDesignPrototypeMimeType(entryPath)
-      const metadata = metadataScreens.find((item) => metadataMatchesImage(item, entryPath))
-      const dimensions = readPrototypeImageDimensions(data, mimeType)
-      screens.push({
-        id: `screen-${screens.length + 1}`,
-        metadataIds: metadata?.ids ?? [],
-        name: metadata?.name || prototypeBaseName(entryPath) || `画板 ${screens.length + 1}`,
-        zipPath: entryPath,
-        mimeType,
-        imageSrc: `data:${mimeType};base64,${data.toString("base64")}`,
-        size: data.byteLength,
-        width: metadata?.width || dimensions.width,
-        height: metadata?.height || dimensions.height,
-        hotspots: metadata?.hotspots ?? [],
-      })
-    }
-
-    for (const screen of screens) {
-      screen.hotspots = screen.hotspots.map((hotspot) => ({
-        ...hotspot,
-        targetIndex: resolvePrototypeHotspotTarget(hotspot, screens, metadataScreens),
-      }))
-    }
-
-    if (screens.length === 0) {
-      return { success: false, error: "原型图片超过导入大小限制，请减少图片数量或压缩后重试" }
-    }
-
-    const title = path.basename(resolvedPath, path.extname(resolvedPath)) || "Pixso 原型"
-    return {
-      success: true,
-      html: buildSharedPrototypeHtml(title, screens, metadataCount, path.basename(resolvedPath)),
-      title,
-      imageCount: screens.length,
-      metadataCount,
-    }
-  } catch (err) {
-    return { success: false, error: err instanceof Error ? err.message : String(err) }
   }
 }
 
@@ -3876,117 +3733,6 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   })
 
   ipcMain.handle(
-    "design:import-prototype-zip",
-    async (_event, params: DesignImportPrototypeZipParams): Promise<DesignImportPrototypeZipResult> => {
-      if (!params.workspacePath?.trim()) {
-        return importPrototypeZipLegacy(params.filePath)
-      }
-      let releaseSession: (() => void) | undefined
-      try {
-        const createNew = params.createNew || !params.sessionId
-        const targetSessionId = createNew
-          ? `ds_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
-          : params.sessionId!
-        const targetWorkspace = resolveWorkspaceForImport(params.workspacePath, createNew ? null : targetSessionId)
-
-        releaseSession = designPackageService.lockSession(targetSessionId, "import")
-        manager.assertNoPendingEdit(targetSessionId)
-        let oldPackageRoot: string | null = null
-        if (!createNew) {
-          const existing = manager.get(targetSessionId)
-          if (
-            existing.activeRunId ||
-            existing.state.generationState === "generating" ||
-            existing.state.generationState === "asking"
-          ) {
-            return { success: false, error: "请先停止当前设计生成，再导入新页面" }
-          }
-          if (existing.state.artifactPackage) {
-            try {
-              oldPackageRoot = resolveDesignLayout({
-                sessionId: existing.id,
-                workspacePath: existing.workspacePath,
-                artifactPath: existing.state.artifactPath,
-                artifactPackage: existing.state.artifactPackage,
-              }).packageRoot
-            } catch {
-              oldPackageRoot = null
-            }
-          }
-        }
-
-        const committed = await designPackageService.stageAndBuildPixsoPackage(
-          params.filePath,
-          targetSessionId,
-          targetWorkspace
-        )
-        try {
-          const dsInfo = params.designSystemId ? getDesignSystemById(params.designSystemId).info : null
-          const artifactId = `${targetSessionId}_design-main`
-          const tweaks = reconcileTweaks(readTweakDeclaration(committed.html), null)
-          const metadata = buildDesignArtifactMetadata(
-            committed.entryFilePath,
-            {
-              artifactId,
-              title: committed.title,
-              sourceKind: "prototype_zip",
-              sourceLabel: committed.title,
-              designSystemId: params.designSystemId ?? null,
-              designSystemName: dsInfo?.name ?? null,
-              designSystemCategory: dsInfo?.category ?? null,
-              artifactPackage: committed.packageRef,
-              tweaks,
-              preview: { thumbnailText: makeDesignThumbnailText(committed.html) },
-              variations: extractDesignVariationMetadata(committed.html),
-            },
-            resolveMetadataPathForHtml(committed.entryFilePath)
-          )
-          const snapshot = manager.commitImportedDesign(targetSessionId, {
-            createNew,
-            workspacePath: targetWorkspace,
-            html: committed.html,
-            artifactPath: committed.entryFilePath,
-            artifactPackage: committed.packageRef,
-            artifactMetadata: metadata,
-            sourceInfo: {
-              kind: "prototype_zip",
-              label: committed.title,
-              detail: `${committed.imageCount} 个画板 · ${committed.metadataCount} 个元数据`,
-            },
-            userMessage: `[导入 Pixso 原型：${committed.title}（${committed.imageCount} 个画板）]`,
-            assistantMessage: `已从 **${committed.title}** 导入 ${committed.imageCount} 个原型画板（截图已按独立文件保存）。请告诉我你希望如何参考、改版，或直接添加批注开始编辑。`,
-            designSystemId: params.designSystemId,
-            designSystemName: dsInfo?.name ?? null,
-            designSystemCategory: dsInfo?.category ?? null,
-          })
-
-          if (oldPackageRoot && oldPackageRoot !== committed.packageRoot) {
-            designPackageService.retirePackageRoot(oldPackageRoot)
-            designAssetRegistry.revokeSession(targetSessionId)
-          }
-
-          return {
-            success: true,
-            html: committed.html,
-            title: committed.title,
-            imageCount: committed.imageCount,
-            metadataCount: committed.metadataCount,
-            snapshot,
-            artifactPackage: committed.packageRef,
-          }
-        } catch (error) {
-          await committed.rollback()
-          throw error
-        }
-      } catch (error) {
-        return { success: false, error: error instanceof Error ? error.message : String(error) }
-      } finally {
-        releaseSession?.()
-      }
-    }
-  )
-
-  ipcMain.handle(
     "design:sync-context-files",
     async (_event, params: DesignContextFilesSyncParams): Promise<{
       success: boolean
@@ -5672,7 +5418,7 @@ export function registerDesignHandlers(isCanvasOwner?: (window: BrowserWindow) =
   )
   return { shutdownCanvas: async () => {
     manager.interruptAll()
-    await Promise.all([canvasController.shutdownDomImports(), canvasController.shutdown(),
+    await Promise.all([canvasController.shutdownDomImports(), canvasController.shutdownPixsoImports(), canvasController.shutdown(),
       ...manager.list().filter((session) => session.kind === "canvas").map((session) => manager.waitForCanvas(session.id))])
   } }
 }

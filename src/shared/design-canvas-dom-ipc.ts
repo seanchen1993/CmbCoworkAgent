@@ -14,4 +14,5 @@ export const CANVAS_DOM_COMPILER = {
 export type CanvasDomCompilerRequest =
   | { type: "compile"; snapshot: CanvasDomSnapshot; assets: Record<string, DomAsset> }
   | { type: "merge"; target: SerializedCanvasScene; imported: CompiledDomScene; commandId: string }
+  | { type: "merge-roots"; target: SerializedCanvasScene; imported: Pick<CompiledDomScene, "scene" | "diagnostics">; commandId: string }
 export type CanvasDomCompilerResult = CompiledDomScene & { preview?: Uint8Array }
