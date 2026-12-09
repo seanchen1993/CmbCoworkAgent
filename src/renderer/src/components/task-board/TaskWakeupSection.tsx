@@ -148,7 +148,7 @@ export function TaskWakeupSection({ client, work, onChanged, disabled }: {
   const showForm = (schedule?: BotSchedule) => <WakeupForm key={schedule?.id ?? "new"} schedule={schedule} workId={workId}
     disabled={locked} onCancel={() => setEditing(null)} onSave={input => void run(() => board.saveWakeup(input), true)} />
   return (
-    <section className="space-y-3 border-t border-border pt-4" aria-label="定时计划">
+    <section className="space-y-3 border-t border-border pt-4 first:border-t-0 first:pt-0" aria-label="定时计划">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">定时计划</h3>
         {canCheck && <Button type="button" size="sm" variant="outline" disabled={locked || work.dispatchStopped}

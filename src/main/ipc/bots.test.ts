@@ -74,7 +74,9 @@ const fixture = vi.hoisted(() => ({
   listWorks: vi.fn(),
   workSummaries: vi.fn(),
   batchComplete: vi.fn(),
+  boardDeleteWork: vi.fn(),
   commentBoardWork: vi.fn(),
+  controlFeatureWork: vi.fn(),
   listBoardWorkWakeups: vi.fn(),
   listImportableFeatures: vi.fn(),
   batchCreateFromFeatures: vi.fn(),
@@ -86,6 +88,8 @@ const fixture = vi.hoisted(() => ({
   checkBoardWorkNow: vi.fn(),
   boardPendingQuestion: vi.fn(),
   boardAnswerQuestion: vi.fn(),
+  boardPendingApproval: vi.fn(),
+  boardDecideApproval: vi.fn(),
   pendingWorkQuestions: vi.fn(),
   answerWorkQuestion: vi.fn(),
   getWork: vi.fn(),
@@ -194,6 +198,17 @@ it("forwards board comments only from the local desktop frame", () => {
   expect(call("bots:board:comment", "local", input)).toEqual(result)
   expect(fixture.commentBoardWork).toHaveBeenCalledExactlyOnceWith(input)
 })
+it("forwards board deletion only from the local desktop frame", () => {
+  const frame = {}
+  const deleteThread = vi.fn(async () => {})
+  const call = register(deleteThread, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workId: "work-a", operationId: "delete-1", expectedVersion: 3 }
+  fixture.boardDeleteWork.mockReturnValue(undefined)
+  expect(() => register(deleteThread)("bots:board:delete", "local", input)).toThrow("本机桌面")
+  expect(fixture.boardDeleteWork).not.toHaveBeenCalled()
+  call("bots:board:delete", "local", input)
+  expect(fixture.boardDeleteWork).toHaveBeenCalledExactlyOnceWith(input, expect.any(Function))
+})
 it("routes task wakeup reads and writes only from the local desktop frame", () => {
   const frame = {}
   const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
@@ -256,6 +271,47 @@ it("validates board question identifiers and replies in the local desktop frame"
   call("bots:board:answerQuestion", "local", "work", "task", response)
   expect(fixture.boardPendingQuestion).toHaveBeenCalledExactlyOnceWith("work")
   expect(fixture.boardAnswerQuestion).toHaveBeenCalledExactlyOnceWith("work", "task", response)
+
+  // Native Feature session question pass-through uses feature-thread:<threadId>
+  expect(() => call("bots:board:answerQuestion", "local", "work", "feature-thread:../bad", response)).toThrow("标识")
+  call("bots:board:answerQuestion", "local", "work", "feature-thread:native-thread-1", response)
+  expect(fixture.boardAnswerQuestion).toHaveBeenLastCalledWith("work", "feature-thread:native-thread-1", response)
+})
+it("routes bots:board:controlFeature only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workId: "work", operationId: "op-1", expectedVersion: 2, action: "manage", modelSelection: "ultra" }
+  const result = { id: "work", boardStatus: "in_progress" }
+  fixture.controlFeatureWork.mockReturnValue(result)
+  expect(() => register()("bots:board:controlFeature", "local", input)).toThrow("本机桌面")
+  expect(fixture.controlFeatureWork).not.toHaveBeenCalled()
+  expect(call("bots:board:controlFeature", "local", input)).toEqual(result)
+  expect(fixture.controlFeatureWork).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("validates board approval reads and decisions in the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame, id: 77 } })
+  const pending = {
+    requestId: "approval-1",
+    workId: "work",
+    threadId: "thread-1",
+    kind: "tool",
+    toolName: "execute",
+    summary: "npm test"
+  }
+  fixture.boardPendingApproval.mockReturnValue(pending)
+  expect(() => register()("bots:board:pendingApproval", "local", "work")).toThrow("本机桌面")
+  expect(() => register()("bots:board:decideApproval", "local", "work", "approval-1", "approve")).toThrow("本机桌面")
+  expect(() => call("bots:board:pendingApproval", "local", "../work")).toThrow("标识")
+  expect(() => call("bots:board:decideApproval", "local", "../work", "approval-1", "approve")).toThrow("标识")
+  expect(() => call("bots:board:decideApproval", "local", "work", "../bad", "approve")).toThrow("审批请求标识无效")
+  expect(() => call("bots:board:decideApproval", "local", "work", "approval-1", "approve_permanent")).toThrow("审批决策无效")
+  expect(fixture.boardPendingApproval).not.toHaveBeenCalled()
+  expect(fixture.boardDecideApproval).not.toHaveBeenCalled()
+  expect(call("bots:board:pendingApproval", "local", "work")).toEqual(pending)
+  call("bots:board:decideApproval", "local", "work", "approval-1", "approve")
+  expect(fixture.boardPendingApproval).toHaveBeenCalledExactlyOnceWith("work")
+  expect(fixture.boardDecideApproval).toHaveBeenCalledExactlyOnceWith("work", "approval-1", "approve", 77)
 })
 it("withdraws visual requests only from the desktop frame with a canonical request receipt", () => {
   const frame = {}

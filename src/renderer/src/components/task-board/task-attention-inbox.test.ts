@@ -1,0 +1,338 @@
+import { createElement, type ReactNode } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import type { BotClient } from "../../../../shared/bots/contracts"
+import type { BotBoardPage, BotBoardPendingApproval, BotBoardWorkItem, BotBoardWorkSummary } from "../../../../shared/bots/work"
+import { DEFAULT_BOT_VIEW, migrateBotViews, useBotViewStore } from "../bots/view-store"
+import { boardWork } from "./board-test-fixture"
+import { BotsHubView } from "./BotsHubView"
+import {
+  attentionPillForWork,
+  projectAttentionInboxItems,
+  resolveNextInboxSelection,
+  TaskAttentionInbox
+} from "./TaskAttentionInbox"
+
+const mocks = vi.hoisted(() => ({
+  inboxItems: [] as BotBoardWorkSummary[],
+  inboxLoaded: true,
+  approvalKinds: {} as Record<string, BotBoardPendingApproval["kind"]>,
+  detailWork: undefined as BotBoardWorkItem | undefined,
+  pendingApproval: undefined as BotBoardPendingApproval | null | undefined,
+  sidebar: {
+    allActiveCount: 3,
+    runningCount: 1,
+    attentionCount: 2,
+    unassignedCount: 0,
+    projects: [{ projectId: "proj-1", name: "测试项目", activeCount: 2, preview: [] }],
+    historyProjects: []
+  }
+}))
+
+vi.mock("../bots/view-store", async importOriginal => {
+  const actual = await importOriginal<typeof import("../bots/view-store")>()
+  const useBotViewStore = Object.assign(
+    <T,>(select: (state: ReturnType<typeof actual.useBotViewStore.getState>) => T) =>
+      select(actual.useBotViewStore.getState()),
+    actual.useBotViewStore
+  )
+  return { ...actual, useBotViewStore }
+})
+vi.mock("@/components/ui/popover", () => ({
+  Popover: ({ children }: { children: ReactNode }) => children,
+  PopoverTrigger: ({ children }: { children: ReactNode }) => children,
+  PopoverContent: ({ children }: { children: ReactNode }) => createElement("div", null, children)
+}))
+vi.mock("@/components/chat/AgentGitCommitDialog", () => ({
+  AgentGitCommitDialog: (props: Record<string, unknown>) =>
+    createElement("div", { "data-git-commit-dialog": String(props.requestId ?? "") }, "MockGitCommitDialog")
+}))
+vi.mock("../bots/use-bots", () => ({
+  useLocalBotsUnread: () => false
+}))
+vi.mock("./use-task-board", async importOriginal => {
+  const actual = await importOriginal<typeof import("./use-task-board")>()
+  return {
+    ...actual,
+    useBoardSidebar: () => ({ value: mocks.sidebar, refresh: vi.fn() }),
+    useBoardAttention: () => mocks.inboxItems.length > 0,
+    useBoardBots: () => ({ value: [], refresh: vi.fn() }),
+    useProjectBotConfig: () => ({ value: null, refresh: vi.fn() }),
+    useTaskBoard: () => ({
+      page: undefined,
+      error: undefined,
+      refresh: vi.fn(),
+      loadMore: vi.fn(),
+      loadingMore: null,
+      filtersPending: false,
+      detail: { value: undefined, refresh: vi.fn() },
+      appliedHideChatOrigin: false
+    }),
+    useBoardWork: (_client: unknown, workId: string | null) => ({
+      value: workId && mocks.detailWork?.id === workId ? mocks.detailWork : undefined,
+      error: undefined,
+      refresh: vi.fn()
+    }),
+    useBoardRead: (_client: unknown, _read: unknown, fallback: string) => {
+      if (fallback === "无法读取待处理事项。") {
+        return {
+          value: mocks.inboxLoaded ? { items: mocks.inboxItems, approvalKinds: mocks.approvalKinds } : undefined,
+          refresh: vi.fn()
+        }
+      }
+      if (fallback === "无法读取待审批操作。") {
+        return { value: mocks.pendingApproval, refresh: vi.fn() }
+      }
+      return { value: undefined, refresh: vi.fn() }
+    }
+  }
+})
+
+const client = {
+  hostId: "local",
+  subscribe: () => () => {},
+  board: {
+    query: vi.fn(),
+    get: vi.fn(),
+    sidebar: vi.fn(),
+    pendingApproval: vi.fn(),
+    decideApproval: vi.fn(),
+    delete: vi.fn(),
+    acceptReview: vi.fn(),
+    getFeatureDetail: vi.fn()
+  },
+  works: {
+    stop: vi.fn()
+  }
+} as unknown as BotClient
+
+function emptyPage(overrides: Partial<BotBoardPage> = {}): BotBoardPage {
+  return {
+    todo: { items: [], nextCursor: null },
+    in_progress: { items: [], nextCursor: null },
+    in_review: { items: [], nextCursor: null },
+    blocked: { items: [], nextCursor: null },
+    done: { items: [], nextCursor: null },
+    cancelled: { items: [], nextCursor: null },
+    ...overrides
+  }
+}
+
+afterEach(() => {
+  mocks.inboxItems = []
+  mocks.inboxLoaded = true
+  mocks.approvalKinds = {}
+  mocks.detailWork = undefined
+  mocks.pendingApproval = undefined
+  useBotViewStore.setState({ hosts: {} })
+})
+
+describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
+  it("view-store 默认与迁移后均使用收件箱模式，保留显式选择的看板模式", () => {
+    expect(DEFAULT_BOT_VIEW.attentionViewMode).toBe("inbox")
+    const migrated = migrateBotViews({
+      hosts: {
+        legacy: { surface: "board", boardScope: "attention" },
+        explicitBoard: { surface: "board", boardScope: "attention", attentionViewMode: "board" }
+      }
+    })
+    expect(migrated.hosts.legacy.attentionViewMode).toBe("inbox")
+    expect(migrated.hosts.explicitBoard.attentionViewMode).toBe("board")
+  })
+
+  it("BotsHubView 在 attention 视图展示 [收件箱 | 看板] 切换器，默认收件箱并支持切回看板", () => {
+    const item = boardWork({
+      id: "work-review",
+      taskKey: "PROJ-7",
+      projectId: "proj-1",
+      boardStatus: "in_review",
+      title: "审核发布方案",
+      reviewInfo: { kind: "delivery", summary: "已完成发布清单", sinceAt: 1000 }
+    })
+    mocks.inboxItems = [item]
+    mocks.detailWork = item
+
+    useBotViewStore.getState().update("local", { surface: "board", boardScope: "attention" })
+    const inboxHtml = renderToStaticMarkup(createElement(BotsHubView, {
+      client,
+      onReturnToHarness: vi.fn(),
+      onOpenWorkbench: vi.fn()
+    }))
+    expect(inboxHtml).toContain('aria-label="待我介入视图切换"')
+    expect(inboxHtml).toContain("收件箱")
+    expect(inboxHtml).toContain("看板")
+    expect(inboxHtml).toContain('aria-label="待处理收件箱"')
+    expect(inboxHtml).not.toContain('aria-label="任务看板"')
+
+    // Switch to board view
+    useBotViewStore.getState().update("local", { attentionViewMode: "board" })
+    const boardHtml = renderToStaticMarkup(createElement(BotsHubView, {
+      client,
+      onReturnToHarness: vi.fn(),
+      onOpenWorkbench: vi.fn()
+    }))
+    expect(boardHtml).toContain('aria-label="待我介入视图切换"')
+    expect(boardHtml).toContain('aria-label="任务看板"')
+    expect(boardHtml).not.toContain('aria-label="待处理收件箱"')
+  })
+
+  it("按等待时长排序并去重，且按卡点类型生成准确胶囊，选中项移除后自动前进", () => {
+    const olderBlocked = boardWork({
+      id: "w-old",
+      boardStatus: "blocked",
+      blockedInfo: { kind: "user_input", requestId: "q1", reason: "请确认范围", sinceAt: 100 },
+      updatedAt: 900
+    })
+    const newerReview = boardWork({
+      id: "w-mid",
+      boardStatus: "in_review",
+      reviewInfo: { kind: "delivery", summary: "初稿完成", sinceAt: 500 },
+      updatedAt: 1000
+    })
+    const newestApproval = boardWork({
+      id: "w-new",
+      boardStatus: "in_progress",
+      pendingApprovalRequestId: "app-1",
+      updatedAt: 800
+    })
+    const items = projectAttentionInboxItems(emptyPage({
+      in_progress: { items: [newestApproval], nextCursor: null },
+      in_review: { items: [newerReview], nextCursor: null },
+      blocked: { items: [olderBlocked, newestApproval], nextCursor: null }
+    }))
+    expect(items.map(work => work.id)).toEqual(["w-old", "w-mid", "w-new"])
+
+    expect(attentionPillForWork(newestApproval)).toEqual({ label: "待批准操作", tone: "warning" })
+    expect(attentionPillForWork(newestApproval, "git_commit")).toEqual({ label: "Git 提交确认", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      featureSnapshot: {
+        projectId: "proj-1",
+        slug: "s",
+        updatedAt: 1,
+        attentions: [{ kind: "human_gate", label: "发布门禁", notificationId: "n1" }]
+      }
+    }))).toEqual({ label: "待门禁", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      featureSnapshot: {
+        projectId: "proj-1",
+        slug: "s",
+        updatedAt: 1,
+        attentions: [{ kind: "question", label: "待回答", threadId: "ft-1" }]
+      }
+    }))).toEqual({ label: "待回答", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      featureSnapshot: {
+        projectId: "proj-1",
+        slug: "s",
+        updatedAt: 1,
+        attentions: [{ kind: "approval", label: "待审批", threadId: "ft-1" }]
+      }
+    }))).toEqual({ label: "待审批", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      featureSnapshot: {
+        projectId: "proj-1",
+        slug: "s",
+        updatedAt: 1,
+        attentions: [{ kind: "approval", label: "待审批", threadId: "ft-1" }]
+      }
+    }), "git_commit")).toEqual({ label: "Git 提交确认", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      featureSnapshot: {
+        projectId: "proj-1",
+        slug: "s",
+        updatedAt: 1,
+        attentions: [{ kind: "biz_retry", label: "待选择重试方式", notificationId: "n2" }]
+      }
+    }))).toEqual({ label: "待重试", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      featureSnapshot: {
+        projectId: "proj-1",
+        slug: "s",
+        updatedAt: 1,
+        attentions: [{ kind: "failed", label: "托管失败", detail: "超时" }]
+      }
+    }))).toEqual({ label: "托管失败", tone: "warning" })
+    expect(attentionPillForWork(boardWork({
+      boardStatus: "blocked",
+      blockedInfo: { kind: "browser", reason: "需要登录", sinceAt: 1 }
+    }))).toEqual({ label: "浏览器接管", tone: "warning" })
+    expect(attentionPillForWork(olderBlocked)).toEqual({ label: "待回答", tone: "warning" })
+    expect(attentionPillForWork(newerReview)).toEqual({ label: "待确认成果", tone: "primary" })
+    expect(attentionPillForWork(boardWork({
+      boardStatus: "blocked",
+      blockedInfo: { kind: "execution_failed", reason: "执行失败", sinceAt: 1 }
+    }))).toEqual({ label: "待处理", tone: "warning" })
+
+    // Auto-advance selection when resolved
+    expect(resolveNextInboxSelection([{ id: "a" }, { id: "c" }], "b", ["a", "b", "c"])).toBe("c")
+    expect(resolveNextInboxSelection([{ id: "a" }], "b", ["a", "b"])).toBe("a")
+    expect(resolveNextInboxSelection([], "a", ["a"])).toBeNull()
+  })
+
+  it("TaskAttentionInbox 左侧渲染 2 行清单与胶囊，右侧直接复用 TaskDetailContent，清空时展示空态", () => {
+    const gitWork = boardWork({
+      id: "work-git",
+      taskKey: "PROJ-12",
+      projectId: "proj-1",
+      title: "提交重构代码",
+      boardStatus: "in_progress",
+      pendingApprovalRequestId: "git-req-1",
+      updatedAt: Date.now() - 12 * 60_000
+    })
+    const reviewWork = boardWork({
+      id: "work-rev",
+      taskKey: "PROJ-13",
+      projectId: "proj-1",
+      title: "确认周报内容",
+      boardStatus: "in_review",
+      reviewInfo: { kind: "delivery", summary: "周报已生成", sinceAt: Date.now() - 2 * 60_000 }
+    })
+    mocks.inboxItems = [gitWork, reviewWork]
+    mocks.approvalKinds = { "work-git": "git_commit" }
+    mocks.detailWork = gitWork
+    mocks.pendingApproval = {
+      requestId: "git-req-1",
+      workId: "work-git",
+      threadId: "thread-1",
+      kind: "git_commit",
+      toolName: "execute",
+      summary: "refactor: clean task board",
+      gitCommit: {
+        workspacePath: "/workspace",
+        independentWork: true,
+        suggestedMessage: "refactor: clean task board"
+      }
+    }
+
+    const html = renderToStaticMarkup(createElement(TaskAttentionInbox, {
+      client,
+      projectNames: new Map([["proj-1", "测试项目"]]),
+      onOpenWorkThread: vi.fn(),
+      onOpenAllActive: vi.fn()
+    }))
+    // Left pane rows & pills
+    expect(html).toContain("提交重构代码")
+    expect(html).toContain("PROJ-12")
+    expect(html).toContain("测试项目")
+    expect(html).toContain("Git 提交确认")
+    expect(html).toContain("确认周报内容")
+    expect(html).toContain("待确认成果")
+    // Right pane reuses TaskDetailContent directly (inDialog=false)
+    expect(html).toContain("待你确认 Git 提交")
+    expect(html).toContain("查看提交并确认")
+    expect(html).toContain("暂不提交")
+    expect(html).toContain("进展与讨论")
+    expect(html).toContain("定时与同步")
+
+    // Empty state when all items cleared
+    mocks.inboxItems = []
+    mocks.detailWork = undefined
+    const emptyHtml = renderToStaticMarkup(createElement(TaskAttentionInbox, {
+      client,
+      onOpenWorkThread: vi.fn(),
+      onOpenAllActive: vi.fn()
+    }))
+    expect(emptyHtml).toContain("所有待处理事项已清空")
+    expect(emptyHtml).toContain("查看全部活跃")
+  })
+})

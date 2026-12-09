@@ -8,6 +8,7 @@ import {
 import { formatGmt8Timestamp } from "../../../../shared/gmt8-time"
 
 export const BOARD_COLUMNS = BOT_WORK_BOARD_STATUSES
+export const ACTIVE_BOARD_COLUMNS = ["todo", "in_progress", "in_review", "blocked"] as const
 export const BOARD_LABELS: Record<BotWorkBoardStatus, string> = {
   todo: "待办",
   in_progress: "进行中",
@@ -47,6 +48,18 @@ export function isAgedChatWork(work: Pick<BotBoardWorkSummary, "taskOriginKind" 
 
 export function isBoardWorkRunning(work: BotWorkSummary): boolean {
   if (work.pendingApprovalRequestId != null || work.boardStatus === "blocked") return false
+  if (work.projectId && work.featureSlug && work.featureSnapshot) {
+    const hasBlockingAttention = work.featureSnapshot.attentions.some(
+      attention =>
+        attention.kind === "approval" ||
+        attention.kind === "question" ||
+        attention.kind === "human_gate" ||
+        attention.kind === "biz_retry"
+    )
+    if (hasBlockingAttention) return false
+    if (work.featureSnapshot.managedRun?.status === "running") return true
+    if (work.featureSnapshot.sessions?.some(session => session.phase === "running")) return true
+  }
   return work.execution ? work.execution.phase === "running" : work.executionState === "running"
 }
 

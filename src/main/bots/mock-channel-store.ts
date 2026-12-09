@@ -1216,6 +1216,34 @@ export class BotMockChannelStore {
     )
     if (this.db.getRowsModified()) this.changed()
   }
+  featureSpaceNotice(
+    botId: string,
+    bindingId: string,
+    key: string,
+    text: string,
+    workId: string,
+    threadId?: string
+  ): void {
+    if (this.transport !== "im") return
+    const row = this.rows(
+      `SELECT b.grant_version, c.id AS conversation_id FROM bot_mock_bindings b
+       JOIN bot_mock_conversations c ON c.binding_id=b.id
+       WHERE b.id=? AND b.bot_id=? AND b.revoked=0 ORDER BY c.updated_at DESC LIMIT 1`,
+      [bindingId, botId]
+    )[0]
+    if (!row) return
+    const id = `im-feature-${createHash("sha256").update(`${bindingId}:${key}`).digest("hex")}`
+    this.enqueue(
+      `INSERT OR IGNORE INTO bot_mock_outbox
+        (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,thread_id)
+        VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?)`,
+      [
+        id, botId, bindingId, Number(row.grant_version), String(row.conversation_id),
+        `app-${key}`, `feature-${workId}`, workId, text, this.now(), `feature:${key}`, threadId ?? null
+      ]
+    )
+    if (this.db.getRowsModified()) this.changed()
+  }
   browserHelpNotice(task: BotTask, help: import("./browser").BotBrowserHelp, active: boolean): void {
     if (this.transport !== "im") return
     const id = `im-browser-help-${task.id}-${help.generation}`

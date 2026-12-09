@@ -77,4 +77,59 @@ describe("Bots 看板视图状态", () => {
       returnTarget: fromHarness, destination: { kind: "project", projectId: "A" }
     })
   })
+
+  it("支持默认启动视图偏好（记住上次 / 始终看板 / 始终 Bots）并平滑迁移旧版 boardEnabled=false", async () => {
+    vi.resetModules()
+    const legacyDisabled = {
+      selectedId: "mika",
+      surface: "board",
+      boardEnabled: false
+    }
+    const storage = storageWith(JSON.stringify({ state: { hosts: { local: legacyDisabled } }, version: 0 }))
+    vi.stubGlobal("window", { localStorage: storage })
+    const {
+      useBotViewStore,
+      switchBotSurface,
+      enterBotsHubPatch,
+      resolveEntryBotSurface,
+      boardWorkConversation,
+      boardReturnTarget
+    } = await import("./view-store")
+
+    // Legacy boardEnabled === false migrates cleanly to surface="bots" + preference="remember"
+    const migrated = useBotViewStore.getState().hosts.local
+    expect(migrated).toMatchObject({
+      surface: "bots",
+      lastTopLevelSurface: "bots",
+      boardEnabled: true,
+      defaultSurfacePreference: "remember"
+    })
+    expect(resolveEntryBotSurface(migrated)).toBe("bots")
+
+    // Switching flat top-level surface to board updates lastTopLevelSurface
+    useBotViewStore.getState().update("local", switchBotSurface("board"))
+    expect(resolveEntryBotSurface(useBotViewStore.getState().hosts.local)).toBe("board")
+
+    // Drilling down into a work execution thread must NOT change preference or lastTopLevelSurface
+    const current = useBotViewStore.getState().hosts.local
+    const work = boardWork({ id: "w-drill" })
+    useBotViewStore.getState().update("local", boardWorkConversation(work, "execution", current, boardReturnTarget(current)))
+    expect(useBotViewStore.getState().hosts.local.surface).toBe("bots")
+    expect(useBotViewStore.getState().hosts.local.lastTopLevelSurface).toBe("board")
+    expect(enterBotsHubPatch(useBotViewStore.getState().hosts.local)).toMatchObject({
+      surface: "board",
+      destination: null,
+      returnTarget: null
+    })
+
+    // Explicit default preferences override remembered surface
+    useBotViewStore.getState().update("local", { defaultSurfacePreference: "bots" })
+    expect(resolveEntryBotSurface(useBotViewStore.getState().hosts.local)).toBe("bots")
+    useBotViewStore.getState().update("local", switchBotSurface("board"))
+    expect(resolveEntryBotSurface(useBotViewStore.getState().hosts.local)).toBe("bots")
+
+    useBotViewStore.getState().update("local", { defaultSurfacePreference: "board" })
+    useBotViewStore.getState().update("local", switchBotSurface("bots"))
+    expect(resolveEntryBotSurface(useBotViewStore.getState().hosts.local)).toBe("board")
+  })
 })

@@ -47,16 +47,21 @@ export const localBotsApi: BotClient = {
     pendingQuestion: (workId) => ipcRenderer.invoke("bots:board:pendingQuestion", LOCAL_BOT_HOST_ID, workId),
     answerQuestion: (workId, taskId, response) =>
       ipcRenderer.invoke("bots:board:answerQuestion", LOCAL_BOT_HOST_ID, workId, taskId, response),
+    pendingApproval: (workId) => ipcRenderer.invoke("bots:board:pendingApproval", LOCAL_BOT_HOST_ID, workId),
+    decideApproval: (workId, requestId, decision) =>
+      ipcRenderer.invoke("bots:board:decideApproval", LOCAL_BOT_HOST_ID, workId, requestId, decision),
     createDraft: (input) => ipcRenderer.invoke("bots:board:createDraft", LOCAL_BOT_HOST_ID, input),
     start: (input) => ipcRenderer.invoke("bots:board:start", LOCAL_BOT_HOST_ID, input),
     comment: (input) => ipcRenderer.invoke("bots:board:comment", LOCAL_BOT_HOST_ID, input),
+    controlFeature: (input) => ipcRenderer.invoke("bots:board:controlFeature", LOCAL_BOT_HOST_ID, input),
     updateMeta: (input) => ipcRenderer.invoke("bots:board:updateMeta", LOCAL_BOT_HOST_ID, input),
     complete: (input) => ipcRenderer.invoke("bots:board:complete", LOCAL_BOT_HOST_ID, input),
     batchComplete: (input) => ipcRenderer.invoke("bots:board:batchComplete", LOCAL_BOT_HOST_ID, input),
     acceptReview: (input) => ipcRenderer.invoke("bots:board:acceptReview", LOCAL_BOT_HOST_ID, input),
     rejectReview: (input) => ipcRenderer.invoke("bots:board:rejectReview", LOCAL_BOT_HOST_ID, input),
     cancel: (input) => ipcRenderer.invoke("bots:board:cancel", LOCAL_BOT_HOST_ID, input),
-    reopen: (input) => ipcRenderer.invoke("bots:board:reopen", LOCAL_BOT_HOST_ID, input)
+    reopen: (input) => ipcRenderer.invoke("bots:board:reopen", LOCAL_BOT_HOST_ID, input),
+    delete: (input) => ipcRenderer.invoke("bots:board:delete", LOCAL_BOT_HOST_ID, input)
   },
   features: {
     projects: (botId, groupId, forGroupSetup, summaryIds) =>

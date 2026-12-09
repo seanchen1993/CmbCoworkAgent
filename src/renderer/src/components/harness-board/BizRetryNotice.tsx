@@ -46,12 +46,16 @@ export function BizRetryDecisionCard({
   message,
   onViewThread,
   humanGatePending,
+  onDecided,
+  primaryActionName,
   className
 }: {
   notificationId: string
   message: string
   onViewThread?: () => void
   humanGatePending: boolean
+  onDecided?: () => void
+  primaryActionName?: string
   className?: string
 }): React.JSX.Element {
   const [input, setInput] = useState("")
@@ -79,6 +83,7 @@ export function BizRetryDecisionCard({
         toast.success(result.message)
       }
       await refreshAppNotifications()
+      onDecided?.()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -135,6 +140,7 @@ export function BizRetryDecisionCard({
             <Button
               size="sm"
               className="rounded-r-none"
+              data-board-primary-action={primaryActionName}
               disabled={busy || humanGatePending}
               onClick={() => void decide("continue")}
             >

@@ -69,7 +69,7 @@ const multiQuestion: BotWorkQuestion = {
 }
 
 describe("任务看板交互", () => {
-  it("T05 在抽屉任务信息之后显示人类计划、Bot 预约和立即检查", () => {
+  it("T05 在抽屉定时与同步页签显示人类计划、Bot 预约和立即检查，并在概览显示最近核查", () => {
     const plan: BotSchedule = {
       id: "human-plan", botId: "bot-a", workId: "work-1", frequency: "weekdays", runAtTime: "09:00",
       name: "任务定时计划", message: "跟进财务", enabled: true, version: 1,
@@ -83,14 +83,20 @@ describe("任务看板交互", () => {
     try {
       const work = boardWork({ lastCheck: { status: "unchanged", checkedAt: 1000, summary: "此前没有变化" },
         nextWakeupAt: Date.parse(plan.nextRunAt!), nextWakeupMode: "remind_only" })
-      const markup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
+      const overviewMarkup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
         client, work, onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
       }))
-      expect(markup.indexOf('aria-label="任务信息"')).toBeLessThan(markup.indexOf('aria-label="定时计划"'))
-      expect(markup.indexOf('aria-label="定时计划"')).toBeLessThan(markup.indexOf(">最近核查进展<"))
+      expect(overviewMarkup).toContain('aria-label="任务要求"')
+      expect(overviewMarkup).toContain('aria-label="最近核查"')
+      expect(overviewMarkup).toContain("此前没有变化")
+
+      const scheduleMarkup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
+        client, work, initialTab: "schedule", onClose: vi.fn(), onChanged: vi.fn(), onOpenWorkThread: vi.fn()
+      }))
+      expect(scheduleMarkup).toContain('aria-label="定时计划"')
       for (const label of ["仅提醒我", "工作日 09:00", "跟进财务", "2026-12-03 09:00:00", "Bot 预约的下一次检查",
         "2026-12-03 10:00:00", "等待审批结果", "立即检查", "编辑", "删除", "改期", "取消预约", "添加定时计划"]) {
-        expect(markup).toContain(label)
+        expect(scheduleMarkup).toContain(label)
       }
       const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: vi.fn() }))
       expect(card).toContain("下次提醒 12-03 09:00")
@@ -184,15 +190,15 @@ describe("任务看板交互", () => {
     expect(markup).not.toContain("内部思考")
     expect(markup).not.toContain("仅列表预览")
     expect(markup).not.toContain("在执行对话中补充说明")
-    expect(markup.match(/查看执行对话/g)).toHaveLength(1)
+    expect(markup.match(/完整对话/g)).toHaveLength(1)
     expect(markup).toContain('aria-label="编辑标题"')
     expect(markup).toContain('aria-label="评论或补充指令"')
-    const info = markup.match(/aria-label="任务信息"[^>]*>(.*?)<\/section>/)?.[1]
+    const info = markup.match(/aria-label="任务要求"[^>]*>(.*?)<\/section>/)?.[1]
     expect(info).toContain(boardWork().goal)
     expect(info).not.toContain(">编辑</button>")
   })
 
-  it("长交付默认折叠，验收意见使用评论输入框", () => {
+  it("长交付默认折叠，验收意见使用底部输入栏", () => {
     const markup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
       client, work: boardWork({ boardStatus: "in_review", resultConclusion: {
         kind: "ready", summary: "部分摘要", detail: "报告正文\n".repeat(13) + "折叠之外的结论"
@@ -201,7 +207,9 @@ describe("任务看板交互", () => {
     }))
     expect(markup).toContain("展开全文")
     expect(markup).not.toContain("折叠之外的结论")
-    expect(markup).toContain("输入意见直接发给 Bot 返工…")
+    expect(markup).toContain("确认完成")
+    expect(markup).toContain("提修改意见")
+    expect(markup).toContain("输入修改意见，或直接补充说明…")
   })
 
   it("评论历史只展示公开的用户与 Bot 文本", () => {
@@ -301,8 +309,8 @@ describe("任务看板交互", () => {
     const markup = renderToStaticMarkup(createElement(TaskDetailDrawer, {
       work: draft, client, onChanged: vi.fn(), onClose: vi.fn(), onOpenWorkThread: fromBots
     }))
-    expect(markup).toContain("启动后可查看执行对话")
-    expect(markup).toMatch(/<button[^>]*disabled=""[^>]*>[^]*?查看执行对话<\/button>/)
+    expect(markup).toContain('title="启动后可查看"')
+    expect(markup).toMatch(/<button[^>]*disabled=""[^>]*>[^]*?完整对话<\/button>/)
     openBoardExecution(draft, fromBots)
     openBoardExecution(draft, fromHarness)
     expect(fromBots).not.toHaveBeenCalled()
@@ -313,5 +321,47 @@ describe("任务看板交互", () => {
     expect(fromHarness).not.toHaveBeenCalled()
     openBoardExecution(started, fromHarness)
     expect(fromHarness).toHaveBeenCalledExactlyOnceWith(started)
+  })
+
+  it("默认聚焦 4 个活跃列，打开显示已结单后展示已完成和已取消列", () => {
+    const defaultMarkup = renderToStaticMarkup(createElement(ProjectTaskBoard, {
+      client, scope: "all", onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(defaultMarkup).toContain("显示已结单")
+    for (const active of ["待办", "进行中", "审核中", "已阻塞"]) {
+      expect(defaultMarkup).toContain(`aria-label="${active}"`)
+    }
+    expect(defaultMarkup).not.toContain('aria-label="已完成"')
+    expect(defaultMarkup).not.toContain('aria-label="已取消"')
+
+    const expandedMarkup = renderToStaticMarkup(createElement(ProjectTaskBoard, {
+      client, scope: "all",
+      preferences: { search: "", hideChatOrigin: false, selectedWorkId: null, showClosedColumns: true },
+      onRequestBindBot: vi.fn(), onOpenWorkThread: vi.fn()
+    }))
+    expect(expandedMarkup).toContain('aria-label="已完成"')
+    expect(expandedMarkup).toContain('aria-label="已取消"')
+  })
+
+  it("待办卡片提供悬浮快捷开始按钮并带有状态语义左侧色条", () => {
+    const todo = boardWork({ boardStatus: "todo", title: "生成周报" })
+    const todoCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: todo, onOpen: vi.fn(), onQuickStart: vi.fn()
+    }))
+    expect(todoCard).toContain('aria-label="开始执行 生成周报"')
+    expect(todoCard).toContain(">开始</button>")
+
+    const runningCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({ boardStatus: "in_progress", executionState: "running" }),
+      onOpen: vi.fn(), onQuickStart: vi.fn()
+    }))
+    expect(runningCard).toContain("border-l-status-info")
+    expect(runningCard).not.toContain(">开始</button>")
+
+    const blockedCard = renderToStaticMarkup(createElement(TaskCard, {
+      work: boardWork({ boardStatus: "blocked", blockedInfo: { kind: "business", reason: "缺权限", sinceAt: 1 } }),
+      onOpen: vi.fn()
+    }))
+    expect(blockedCard).toContain("border-l-status-warning")
   })
 })

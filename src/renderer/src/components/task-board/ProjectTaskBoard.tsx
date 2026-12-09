@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardWorkSummary } from "../../../../shared/bots/work"
-import { BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
+import { ACTIVE_BOARD_COLUMNS, BOARD_COLUMNS, BOARD_LABELS } from "./board-format"
 import { FeatureBatchImportDialog } from "./FeatureBatchImportDialog"
 import { TaskCard } from "./TaskCard"
 import {
@@ -40,7 +40,7 @@ export function ProjectTaskBoard({
   deletedProject?: boolean
 }) {
   const [localPreferences, setLocalPreferences] = useState(preferences)
-  const { search, hideChatOrigin, selectedWorkId } = onPreferencesChange ? preferences : localPreferences
+  const { search, hideChatOrigin, selectedWorkId, showClosedColumns = false } = onPreferencesChange ? preferences : localPreferences
   const update = (patch: Partial<BoardPreferences>) => {
     if (onPreferencesChange) onPreferencesChange(patch)
     else setLocalPreferences(current => ({ ...current, ...patch }))
@@ -103,12 +103,16 @@ export function ProjectTaskBoard({
   const renderCard = (work: BotBoardWorkSummary) => (
     <TaskCard key={work.id} work={work} bot={botById.get(work.botId)}
       onOpen={() => update({ selectedWorkId: work.id })}
+      onQuickStart={work.boardStatus === "todo" && !deletedProject && !starting ? () => void start(work) : undefined}
       onDragStart={work.boardStatus === "todo" && !starting ? event => {
         event.dataTransfer.effectAllowed = "move"
         event.dataTransfer.setData("application/x-cmb-board-task", work.id)
         setDragged(work)
       } : undefined} onDragEnd={() => setDragged(null)} />
   )
+  const closedCount = (page?.done.items.length ?? 0) + (page?.cancelled.items.length ?? 0)
+  const closedHasMore = Boolean(page?.done.nextCursor || page?.cancelled.nextCursor)
+  const columns = showClosedColumns ? BOARD_COLUMNS : ACTIVE_BOARD_COLUMNS
 
   if (!board) return <p className="p-5 text-sm text-muted-foreground">当前 Bot 服务未提供任务看板。</p>
   return (
@@ -122,6 +126,13 @@ export function ProjectTaskBoard({
         <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
           <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
           隐藏聊天交办
+        </label>
+        <label className="inline-flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+          <Switch checked={showClosedColumns} onCheckedChange={checked => update({ showClosedColumns: checked })} />
+          <span>
+            显示已结单
+            {closedCount > 0 && <span className="ml-1 tabular-nums">({closedCount}{closedHasMore ? "+" : ""})</span>}
+          </span>
         </label>
         {projectId && !deletedProject && <Button className="ml-auto" size="sm" variant="outline"
           disabled={creation !== "ready" && creation !== "bind"} onClick={openImport}>从 Feature 导入</Button>}
@@ -154,13 +165,17 @@ export function ProjectTaskBoard({
       </div>}
       {!page && !error && <p role="status" className="px-4 pt-3 text-sm text-muted-foreground">正在读取任务…</p>}
       <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 py-3">
-        {BOARD_COLUMNS.map(status => {
+        {columns.map(status => {
           const column = page?.[status]
           const { visible, aged } = splitBoardColumn(column?.items ?? [], appliedHideChatOrigin)
           const acceptsDrag = status === "in_progress" && dragged !== null
           return (
             <section key={status} aria-label={BOARD_LABELS[status]}
-              className={cn("flex w-56 shrink-0 flex-col rounded-xl border border-border bg-muted/30", acceptsDrag && "border-primary bg-primary/5")}
+              className={cn(
+                "flex min-w-60 flex-1 flex-col rounded-xl border border-border bg-muted/30",
+                showClosedColumns && "min-w-56",
+                acceptsDrag && "border-primary bg-primary/5"
+              )}
               onDragOver={acceptsDrag ? event => {
                 event.preventDefault()
                 event.dataTransfer.dropEffect = "move"

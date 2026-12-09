@@ -1801,6 +1801,50 @@ export class BotStore {
     return this.getBoardWork(id)
   }
 
+  ensureActiveFeatureWork(
+    projectId: string,
+    slug: string,
+    title: string,
+    workspace?: BotWorkWorkspace,
+    projectCode?: string,
+    stopping = false
+  ): BotBoardWorkItem {
+    return this.transaction(() => {
+      const syncExisting = (existing: BotBoardWorkItem): BotBoardWorkItem => {
+        if (!stopping) {
+          if (existing.boardStatus === "todo") {
+            this.transitionBoardStatusWithCas(existing.id, existing.boardEpoch, "todo", "in_progress")
+          } else if (existing.boardStatus === "in_review" || existing.boardStatus === "blocked") {
+            this.transitionBoardStatusWithCas(existing.id, existing.boardEpoch, existing.boardStatus, "in_progress",
+              { bumpEpoch: true, clearDispatchStop: true })
+          } else if (existing.boardStatus === "in_progress" && existing.dispatchStopped) {
+            this.transitionBoardStatusWithCas(existing.id, existing.boardEpoch, "in_progress", "in_progress",
+              { clearDispatchStop: true })
+          }
+        }
+        return this.getBoardWork(existing.id)
+      }
+      const existing = this.activeFeatureWork(projectId, slug)
+      if (existing) return syncExisting(existing)
+      const project = this.requireProjectConfig(projectId)
+      const bot = this.requireBoardBot(project.defaultBotId)
+      if (!project.mainThreadId) throw new BotError("CONFLICT", "项目主会话尚未就绪")
+      const id = randomUUID()
+      const displayTitle = (title.trim() || slug).slice(0, 160)
+      try {
+        this.insertWorkItem(id, bot.id, project.mainThreadId, displayTitle,
+          `跟进并完成项目特性「${displayTitle}」（${slug}）`, undefined, workspace,
+          { spaceId: project.spaceId, projectId, projectCode, featureSlug: slug })
+        return this.getBoardWork(id)
+      } catch (error) {
+        if (!isActiveFeatureConstraint(error)) throw error
+        const raced = this.activeFeatureWork(projectId, slug)
+        if (!raced) throw error
+        return syncExisting(raced)
+      }
+    })
+  }
+
   updateBoardMetadata(work: BotBoardWorkItem, meta: BotBoardWorkMeta): BotBoardWorkItem {
     const fields = {
       title: meta.title, goal: meta.goal,
@@ -2020,6 +2064,15 @@ export class BotStore {
     this.db.run(`UPDATE bot_work_user_inputs SET state='revoked',resolved_at=? WHERE work_id=?
       AND state IN ('pending','answered_pending_resume') AND (? IS NULL OR request_id=?)`,
       [this.now(), workId, requestId ?? null, requestId ?? null])
+  }
+
+  cleanupBoardWorkBeforeDeletion(workId: string): void {
+    this.transaction(() => {
+      this.pauseBoardSchedules(workId, "cancelled")
+      this.revokeWorkUserInputs(workId)
+      this.revokeSpaceImPushes("work_id=?", [workId])
+      this.changed()
+    })
   }
 
   private pauseBoardSchedules(workId: string, scope: "done" | "cancelled" | "taskWakeup"): void {
@@ -3616,7 +3669,7 @@ export class BotStore {
         board?.projectId ? "harness_project" : null, board?.projectId ?? null, board?.status ?? "in_progress",
         board?.status === "todo" || board?.featureSlug ? "review_required" : "chat_continuous",
         board?.featureSlug ? "feature" : board?.status === "todo" ? "manual" : "chat",
-        Number(board?.syncToGroup ?? true), board?.featureSlug ?? null, Number(!!board?.featureSlug && board.status !== "todo")]
+        Number(board?.syncToGroup ?? true), board?.featureSlug ?? null, 0]
     )
     const prefix = board?.projectId ? board.projectCode?.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "PROJ" : "TASK"
     this.db.run("UPDATE bot_work_items SET task_key=?||'-'||ordinal WHERE id=?", [prefix, id])
@@ -11592,6 +11645,8 @@ export class BotStore {
     return this.transaction(() => {
       const work = this.getBoardWork(workId)
       this.assertWorkNotDeleting(work)
+      if (work.featureSlug)
+        throw new BotError("CONFLICT", "特性卡暂不支持定时计划")
       if (work.boardStatus === "done" || work.boardStatus === "cancelled")
         throw new BotError("CONFLICT", "已结束的任务不能安排唤醒")
       const prior = scheduleId ? this.boardWakeupSchedule(workId, scheduleId) : undefined

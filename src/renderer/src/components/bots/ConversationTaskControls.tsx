@@ -6,7 +6,7 @@ import { useAppStore } from "@/lib/store"
 import { useThreadContext } from "@/lib/thread-context"
 import { useBotViewStore } from "./view-store"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
-import { Check, ChevronRight, Link2, Monitor, Square, MoreHorizontal, Unlink, RotateCcw, Users } from "lucide-react"
+import { ArrowLeft, Check, Link2, Monitor, Square, MoreHorizontal, Unlink, RotateCcw, Users } from "lucide-react"
 import { resolveBotWorkStatus } from "@/lib/bot/work-status"
 import { BotAvatar } from "./BotAvatar"
 import { BotTaskWorkspaceButton } from "./BotTaskWorkspaceButton"
@@ -85,18 +85,25 @@ export function ConversationTaskTrail({ work, bot, group, originName, backLabel,
     <div className="workbench-task-trail">
       <button
         type="button"
-        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring @[17rem]:-ml-1 @[17rem]:max-w-[28%]"
+        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border/80 bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
         aria-label={backLabel}
         title={backLabel}
         onClick={onBack}
       >
-        {group
-          ? <Users className="size-4 shrink-0" aria-hidden="true" />
-          : <BotAvatar color={bot.color} shape={bot.shape} size={20} animated={false} />}
-        <span className="hidden truncate @[26rem]:block">{originName}</span>
+        <ArrowLeft className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="whitespace-nowrap">{backLabel}</span>
       </button>
-      <ChevronRight className="hidden size-3.5 shrink-0 text-muted-foreground/65 @[17rem]:block" aria-hidden="true" />
-      <h2 className="min-w-0 truncate text-sm font-semibold text-foreground" title={work.title}>
+      <span aria-hidden="true" className="h-4 w-px shrink-0 bg-border" />
+      <span className="hidden min-w-0 shrink items-center gap-1.5 text-xs text-muted-foreground @[22rem]:inline-flex @[22rem]:max-w-[26%]">
+        {group
+          ? <Users className="size-3.5 shrink-0" aria-hidden="true" />
+          : <BotAvatar color={bot.color} shape={bot.shape} size={18} animated={false} />}
+        {originName && <span className="truncate">{originName}</span>}
+      </span>
+      {originName && (
+        <span className="hidden shrink-0 text-xs text-muted-foreground/60 @[22rem]:inline" aria-hidden="true">/</span>
+      )}
+      <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground" title={work.title}>
         {work.title}
       </h2>
       <span role="status" title={status.label} className="inline-flex shrink-0 items-center justify-self-end gap-1.5 whitespace-nowrap px-1 text-xs">

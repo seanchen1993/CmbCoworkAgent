@@ -236,10 +236,12 @@ export class BotFeatureStore {
       [workFeatureOwnerId(workId)]).length > 0
   }
   deleteWorkFeatureData(workId: string) {
-    // Keep the exclusive claim on the native project thread after the Bot task is deleted.
-    this.db.run("DELETE FROM bot_feature_ops WHERE follow_id=?", [workFeatureOwnerId(workId)])
+    const ownerId = workFeatureOwnerId(workId)
+    this.db.run("DELETE FROM bot_feature_sessions WHERE follow_id=?", [ownerId])
+    this.db.run("DELETE FROM bot_feature_ops WHERE follow_id=?", [ownerId])
   }
   deleteBotFeatureData(botId: string) {
+    this.db.run("DELETE FROM bot_feature_sessions WHERE follow_id IN (SELECT 'work:'||id FROM bot_work_items WHERE bot_id=?)", [botId])
     this.db.run("DELETE FROM bot_feature_ops WHERE follow_id IN (SELECT 'work:'||id FROM bot_work_items WHERE bot_id=?)", [botId])
   }
 }

@@ -189,6 +189,8 @@ it("returns from a cancelled project task through the supplied board action", ()
   const html = renderToStaticMarkup(createElement(ConversationTaskTrail, props))
   expect(html).toContain('class="workbench-task-trail"')
   expect(html).toContain('aria-label="返回项目模式"')
+  expect(html).toContain(">返回项目模式</span>")
+  expect(html).toContain("lucide-arrow-left")
   expect(html).toContain(">已取消</span>")
   controlElement<{ "aria-label": string; onClick(): void }>(ConversationTaskTrail(props), element =>
     element.props["aria-label"] === props.backLabel).onClick()

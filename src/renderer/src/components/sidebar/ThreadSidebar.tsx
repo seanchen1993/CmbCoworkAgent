@@ -80,7 +80,7 @@ import type { Thread } from "@/types"
 import type { BotThreadOwner } from "../../../../shared/bots/conversation"
 import { useThreadBotOwners } from "../bots/use-thread-bot-owners"
 import { useLocalBotsUnread } from "../bots/use-bots"
-import { restoreBoardReturn, useBotViewStore } from "../bots/view-store"
+import { enterBotsHubPatch, useBotViewStore } from "../bots/view-store"
 import { useBoardAttention } from "../task-board/use-task-board"
 import { selectBoundedSidebarWindow } from "./thread-sidebar-window"
 import { revealSidebarThread } from "./sidebar-thread-anchor"
@@ -119,7 +119,10 @@ const BotWorkspaceEntry = memo(function BotWorkspaceEntry({
       aria-label="Bots 工作区"
       aria-description={description || undefined}
       onClick={() => {
-        if (botClient) useBotViewStore.getState().update(botClient.hostId, restoreBoardReturn(null))
+        if (botClient) {
+          const store = useBotViewStore.getState()
+          store.update(botClient.hostId, enterBotsHubPatch(store.hosts[botClient.hostId]))
+        }
         setMainView("bots")
       }}
     >

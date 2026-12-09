@@ -1,20 +1,19 @@
-import { useState } from "react"
-import { Archive, ArrowLeft, Bell, ChevronDown, ChevronRight, Circle, Folder, MessageSquare, Play, Plus } from "lucide-react"
+import { useState, type ReactNode } from "react"
+import { Archive, ArrowLeft, Bell, ChevronDown, ChevronRight, Circle, Folder, Play, Plus } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import type { BotBoardScope, BotBoardSidebar } from "../../../../shared/bots/work"
 import { BOARD_LABELS } from "./board-format"
 
-export function TaskBoardSidebar({ data, scope, projectId, expanded, unread, onSelect, onExpand, onPreview, onOpenBots, onCreateProject, onOpenWorkbench }: {
+export function TaskBoardSidebar({ data, scope, projectId, expanded, surfaceSwitcher, onSelect, onExpand, onPreview, onCreateProject, onOpenWorkbench }: {
   data?: BotBoardSidebar
   scope: BotBoardScope
   projectId: string | null
   expanded: string[]
-  unread: boolean
+  surfaceSwitcher?: ReactNode
   onSelect(scope: BotBoardScope, projectId?: string): void
   onExpand(projectId: string): void
   onPreview(projectId: string, workId: string): void
-  onOpenBots(): void
   onCreateProject?(): void
   onOpenWorkbench(): void
 }) {
@@ -28,9 +27,9 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, unread, onS
   return (
     <aside aria-label="任务看板导航" className="flex w-52 shrink-0 flex-col border-r border-border bg-background sm:w-60">
       <div className="app-drag-region h-10 shrink-0" />
-      <div className="flex items-center justify-between gap-2 px-3 pb-2">
-        <h1 className="text-base font-semibold">任务看板</h1>
-        <Button variant="ghost" size="icon" title="返回工作台" aria-label="返回工作台" onClick={onOpenWorkbench}><ArrowLeft className="size-4" /></Button>
+      <div className="flex items-center justify-between gap-1.5 px-3 pb-2">
+        {surfaceSwitcher ?? <h1 className="text-base font-semibold">任务看板</h1>}
+        <Button variant="ghost" size="icon" className="size-7 shrink-0" title="返回工作台" aria-label="返回工作台" onClick={onOpenWorkbench}><ArrowLeft className="size-4" /></Button>
       </div>
       <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {globalItems.map(({ scope: next, label, count, Icon }) => (
@@ -94,12 +93,6 @@ export function TaskBoardSidebar({ data, scope, projectId, expanded, unread, onS
           })}
         </details>}
       </nav>
-      <button type="button" onClick={onOpenBots}
-        className="flex shrink-0 items-center gap-2 border-t border-border px-3 py-3.5 text-left text-sm font-medium hover:bg-muted">
-        <MessageSquare className="size-4 text-muted-foreground" />Bot 会话与管理
-        {unread && <span className="ml-auto size-2 rounded-full bg-destructive" aria-label="有未读消息" />}
-        <ChevronRight className={cn("size-4 text-muted-foreground", !unread && "ml-auto")} />
-      </button>
     </aside>
   )
 }

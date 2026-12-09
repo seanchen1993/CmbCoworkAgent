@@ -11,10 +11,11 @@ import { botTaskAudience } from "../../shared/bots/contracts"
 import { botPublicationLease } from "./work-result-settlement"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
-  BatchCreateFromFeaturesResult, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
+  BatchCreateFromFeaturesResult, BotBoardPendingApproval, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
 } from "../../shared/bots/work"
 import {
-  BotWorkBoardLifecycle, parseBatchCreateFromFeatures, parseBoardBatchComplete, parseBoardComment, parseBoardDraft, parseBoardMeta, parseBoardOperation, parseBoardRejection,
+  BotWorkBoardLifecycle, parseBatchCreateFromFeatures, parseBoardBatchComplete, parseBoardComment, parseBoardControlFeature,
+  parseBoardDraft, parseBoardMeta, parseBoardOperation, parseBoardRejection, parseBoardStartWork,
   type BotBoardProject, type BotWorkCompletionVerifier
 } from "./work-board-lifecycle"
 import { TaskBoardService } from "./task-board-service"
@@ -108,7 +109,7 @@ import {
 import type { BotScheduleEdit, BotScheduleToolEdit, BotStore, BotWorkflowReference, BotWorkScheduleCreation } from "./store"
 import type { BotDesktopOperationQuery } from "./desktop-operation"
 import { BotFeatureTurns } from "./feature-turns"
-import type { FeatureScope } from "./feature-store"
+import { workFeatureOwnerId, type FeatureScope } from "./feature-store"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
 import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImWorkReply, isRetryableNotificationTerminal, needsPendingCommitToSteer } from "./continuation"
 import type { BotDeliveredFile } from "../../shared/bots/file-delivery"
@@ -207,9 +208,27 @@ export interface BotRunPort {
   ordinaryThreads?: BotOrdinaryThreadsPort
   conversationTools?: BotConversationToolsPort
   pendingUserInput?(task: BotTask): UserInputRequest | null
+  pendingThreadUserInput?(threadId: string): UserInputRequest | null
+  featureThreadIds?(projectId: string, slug: string): string[]
   answerUserInput?(response: UserInputResponse): boolean
   bindWorkUserInputResponse?(requestId: string, accept: (response: UserInputResponse) => boolean): void
   pendingApproval?(task: BotTask, requestIds: ReadonlySet<string>): string | undefined
+  pendingApprovalDetail?(task: BotTask, requestIds: ReadonlySet<string>, work: BotBoardWorkItem): BotBoardPendingApproval | null
+  decideApproval?(
+    task: BotTask,
+    requestIds: ReadonlySet<string>,
+    requestId: string,
+    decision: "approve" | "reject",
+    webContentsId: number
+  ): void
+  pendingFeatureApproval?(threadIds: readonly string[]): string | undefined
+  pendingFeatureApprovalDetail?(threadIds: readonly string[], work: BotBoardWorkItem): BotBoardPendingApproval | null
+  decideFeatureApproval?(
+    threadIds: readonly string[],
+    requestId: string,
+    decision: "approve" | "reject",
+    webContentsId: number
+  ): void
   subscribeWorkQuestionChanges?(listener: (threadId: string) => void): () => void
   subscribeApprovalChanges?(listener: (registeredId?: string) => void): () => void
   notifyTaskReminder?(reminder: BotTaskReminder): void
@@ -1306,10 +1325,51 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "问题已处理或已失效，请核对原任务。")
     return task
   }
+  private featureNativeThreadIds(work: Pick<BotBoardWorkItem, "projectId" | "featureSlug">): string[] {
+    if (!work.projectId || !work.featureSlug) return []
+    const ids: string[] = []
+    const seen = new Set<string>()
+    const add = (id?: string | null) => {
+      if (id && !seen.has(id)) {
+        seen.add(id)
+        ids.push(id)
+      }
+    }
+    const snapshot = this.featureBoardProjection?.(work.projectId, work.featureSlug)
+    const runtimeThreads = this.runtime.featureThreadIds?.(work.projectId, work.featureSlug) ?? []
+    const managedThreadId = snapshot?.managedRun?.currentThreadId
+    if (managedThreadId && (!runtimeThreads.length || runtimeThreads.includes(managedThreadId))) {
+      add(managedThreadId)
+    }
+    for (const threadId of runtimeThreads) add(threadId)
+    if (snapshot?.attentions) {
+      for (const attention of snapshot.attentions) add(attention.threadId)
+    }
+    return ids
+  }
   boardPendingQuestion(workId: string): BotWorkQuestion | null {
     this.requireRunning()
     const work = this.store.getBoardWork(workId)
     const bot = this.getBot(work.botId)
+    if (work.projectId && work.featureSlug) {
+      if (work.boardStatus === "done" || work.boardStatus === "cancelled" || work.deletionPending || work.deletionCommitted) {
+        return null
+      }
+      for (const threadId of this.featureNativeThreadIds(work)) {
+        const request = this.runtime.pendingThreadUserInput?.(threadId)
+        if (!request) continue
+        return {
+          kind: "question",
+          workId: work.id,
+          taskId: `feature-thread:${threadId}`,
+          workTitle: work.title,
+          askedBy: bot.name,
+          request,
+          ...(work.workspace?.kind === "project" ? { projectName: work.workspace.projectName } : {})
+        }
+      }
+      return null
+    }
     const blockedRequestId = work.blockedInfo?.requestId
     let pending: BotWorkQuestion | null = null
     for (const [taskId, run] of this.active) {
@@ -1331,6 +1391,25 @@ export class LocalBotHost {
   boardAnswerQuestion(workId: string, taskId: string, response: UserInputResponse): void {
     this.requireRunning()
     const work = this.store.getBoardWork(workId)
+    if (work.projectId && work.featureSlug) {
+      if (work.boardStatus === "done" || work.boardStatus === "cancelled" || work.deletionPending || work.deletionCommitted) {
+        throw new BotError("CONFLICT", "该任务已结单，无法回答问题。")
+      }
+      const prefix = "feature-thread:"
+      if (!taskId.startsWith(prefix)) {
+        throw new BotError("CONFLICT", "问题已处理或已失效，请核对原任务。")
+      }
+      const threadId = taskId.slice(prefix.length)
+      if (!threadId || !this.featureNativeThreadIds(work).includes(threadId)) {
+        throw new BotError("CONFLICT", "问题所属会话不属于当前特性，请刷新后核对。")
+      }
+      const pending = this.runtime.pendingThreadUserInput?.(threadId)
+      if (!pending || pending.requestId !== response.requestId || !this.runtime.answerUserInput?.(response)) {
+        throw new BotError("CONFLICT", "问题已处理或已失效，请核对原任务。")
+      }
+      this.featureBoardChanged()
+      return
+    }
     const context = this.workInteraction(this.getBot(work.botId), taskId, { threadId: work.parentThreadId, audience: work.audienceKey })
     const stored = this.store.getWorkUserInputByRequestId(response.requestId)
     if (stored && (stored.workId !== workId || stored.taskId !== taskId))
@@ -1346,6 +1425,65 @@ export class LocalBotHost {
     if (stored && !this.runtime.bindWorkUserInputResponse) this.store.resolveLiveWorkUserInput(response)
     this.refreshBoardWait(task)
     this.changed()
+  }
+  boardPendingApproval(workId: string): BotBoardPendingApproval | null {
+    this.requireRunning()
+    const work = this.store.getBoardWork(workId)
+    if (work.boardStatus === "done" || work.boardStatus === "cancelled" || work.deletionPending || work.deletionCommitted) {
+      return null
+    }
+    if (work.projectId && work.featureSlug) {
+      return this.runtime.pendingFeatureApprovalDetail?.(this.featureNativeThreadIds(work), work) ?? null
+    }
+    for (const { task, lease, controller } of this.active.values()) {
+      if (
+        botTaskWorkFamily(task) !== workId ||
+        controller.signal.aborted ||
+        task.mockSource ||
+        task.threadId !== work.threadId ||
+        !lease.approvalRequestIds?.size
+      ) continue
+      const detail = this.runtime.pendingApprovalDetail?.(task, lease.approvalRequestIds, work)
+      if (detail) return detail
+    }
+    return null
+  }
+  boardDecideApproval(
+    workId: string,
+    requestId: string,
+    decision: "approve" | "reject",
+    webContentsId = 0
+  ): void {
+    this.requireRunning()
+    const work = this.store.getBoardWork(workId)
+    if (work.boardStatus === "done" || work.boardStatus === "cancelled" || work.deletionPending || work.deletionCommitted) {
+      throw new BotError("CONFLICT", "该任务已结单或不可审批。")
+    }
+    if (work.projectId && work.featureSlug) {
+      if (!this.runtime.decideFeatureApproval) {
+        throw new BotError("CONFLICT", "当前环境不支持在看板直接审批，请打开完整对话处理。")
+      }
+      this.runtime.decideFeatureApproval(this.featureNativeThreadIds(work), requestId, decision, webContentsId)
+      this.featureBoardChanged()
+      return
+    }
+    for (const { task, lease, controller } of this.active.values()) {
+      if (
+        botTaskWorkFamily(task) !== workId ||
+        controller.signal.aborted ||
+        task.mockSource ||
+        task.threadId !== work.threadId ||
+        !lease.approvalRequestIds?.has(requestId)
+      ) continue
+      if (this.runtime.pendingApproval?.(task, lease.approvalRequestIds) !== requestId) continue
+      if (!this.runtime.decideApproval) {
+        throw new BotError("CONFLICT", "当前环境不支持在看板直接审批，请打开完整对话处理。")
+      }
+      this.runtime.decideApproval(task, lease.approvalRequestIds, requestId, decision, webContentsId)
+      this.changed()
+      return
+    }
+    throw new BotError("CONFLICT", "当前没有可处理的待审批操作，请刷新后核对。")
   }
   private async groupImportableIds(bot: BotDefinition, rows: ReturnType<BotStore["groupImportCandidates"]>,
     directoryChecks = new Map<string, Promise<boolean>>()) {
@@ -1567,11 +1705,15 @@ export class LocalBotHost {
   private historyTarget(taskId: string, workId: string) {
     const task = this.workToolSource(taskId)
     const work = this.getWork(task.botId, workId)
+    const audience = botTaskAudience(task)
     if (
       (task.mockSource && task.mockSource.transport !== "im") ||
-      work.audienceKey !== botTaskAudience(task)
-    )
-      throw new BotError("CONFLICT", "渠道会话不能读取本机私有历史")
+      work.audienceKey !== audience
+    ) {
+      if (Boolean(task.mockSource) || audience.startsWith("im:"))
+        throw new BotError("CONFLICT", "渠道会话不能读取本机私有历史")
+      throw new BotError("CONFLICT", "当前任务无权读取其他项目或对话的任务历史。")
+    }
     return work
   }
   async workHistory(taskId: string, input: BotWorkHistoryInput) {
@@ -1634,7 +1776,7 @@ export class LocalBotHost {
   dispatchFeatureCompletion(projectId: string, slug: string, completionEventId: string): void {
     if (this.stopping) return
     const work = this.activeFeatureWork(projectId, slug)
-    if (work?.boardStatus !== "in_progress" || !work.threadInitialized || work.dispatchStopped) return
+    if (work?.boardStatus !== "in_progress" || work.dispatchStopped) return
     const bot = this.getBot(work.botId)
     if (bot.archived || bot.deleting) return
     const eventKey = createHash("sha256").update(completionEventId).digest("hex")
@@ -1642,12 +1784,27 @@ export class LocalBotHost {
     const input = { workId: work.id, completionEventId }
     if (this.store.boardCommandReceipt(requestId, input)) return
     this.store.boardCommand(requestId, input, () => {
-      this.store.enqueue({ botId: bot.id, workId: work.id, requestId,
-        message: `项目特性「${slug}」的全部阶段已完成。请核对最新状态和本任务的剩余工作，再按任务结算规则汇报。` },
-      { kind: "notification", notificationKind: "workflow", key: requestId })
-      return { enqueued: true }
+      const latest = this.activeFeatureWork(projectId, slug)
+      if (!latest || latest.id !== work.id || latest.boardStatus !== "in_progress" || latest.dispatchStopped) {
+        return { transitioned: false }
+      }
+      const now = this.store.boardTimestamp()
+      const transitioned = this.store.transitionBoardStatusWithCas(
+        latest.id,
+        latest.boardEpoch,
+        "in_progress",
+        "in_review",
+        {
+          review: {
+            kind: "delivery",
+            summary: `项目特性「${latest.title || slug}」的全部阶段已完成，请确认验收。`,
+            sinceAt: now
+          }
+        }
+      )
+      return { transitioned }
     })
-    this.wake()
+    this.changed()
   }
 
   get featureStore() {
@@ -2152,14 +2309,10 @@ export class LocalBotHost {
       ? (task.workId ? this.store.getWork(task.botId, task.workId).projectId : null) ?? this.store.spaceProjectIds(task.spaceId)[0]
       : undefined
     if (input.featureSlug) {
-      if (!task?.spaceId || task.workId || !defaultProjectId ||
-          (input.workspace && (input.workspace.kind !== "project" || input.workspace.projectId !== defaultProjectId)))
-        throw new BotError("CONFLICT", "请在所属项目的主对话交办 Feature")
-      this.assertProjectWritable(scope, defaultProjectId)
-      const { desktopFeatureCatalog, imFeatureBindingService } = await import("../services/im/feature-binding-service")
-      const catalog = task.mockSource || task.threadContext?.groupScopeId ? imFeatureBindingService : desktopFeatureCatalog
-      const entry = await catalog.featureAccess(defaultProjectId, input.featureSlug)
-      if (!entry.valid) throw new BotError("CONFLICT", entry.message)
+      throw new BotError(
+        "CONFLICT",
+        "特性卡已直连原生项目模式，请直接调用 bot_feature_update 操控特性，无需通过 bot_work_create 创建中转任务"
+      )
     }
     const target = input.workspace ?? (defaultProjectId ? { kind: "project" as const, projectId: defaultProjectId } : undefined)
     const workspace = !target && (scope.audience.startsWith("im:") || (task?.mockSource && !task.mockSource.personal)) ? undefined
@@ -2487,21 +2640,97 @@ export class LocalBotHost {
     return schedule
   }
 
+  async ensureActiveFeatureWorkForDirectControl(
+    projectId: string,
+    slug: string,
+    title: string,
+    stopping = false
+  ): Promise<BotBoardWorkItem> {
+    this.requireRunning()
+    const existing = this.store.activeFeatureWork(projectId, slug)
+    if (existing) {
+      const updated = this.store.ensureActiveFeatureWork(projectId, slug, title, existing.workspace, undefined, stopping)
+      this.changed()
+      return updated
+    }
+    const project = await this.requireBoardProject(projectId)
+    const config = this.store.requireProjectConfig(projectId)
+    const bot = this.getBot(config.defaultBotId)
+    if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "负责 Bot 当前不可用")
+    const workspace = await this.runtime.workspaces?.resolve(config.defaultBotId, { kind: "project", projectId })
+    if (!workspace || !this.runtime.prepareProjectMainThread)
+      throw new BotError("CONFLICT", "项目主会话服务尚未就绪")
+    this.requireRunning()
+    this.ensureBoardProjectThread(config, workspace)
+    const created = this.store.ensureActiveFeatureWork(projectId, slug, title, workspace, project.projectCode, stopping)
+    void import("./feature-service").then(({ refreshFeatureStage }) =>
+      refreshFeatureStage(this, projectId, slug)).catch(this.reportError)
+    this.changed()
+    return created
+  }
+
   checkBoardWorkNow(input: unknown): Promise<BotBoardWorkItem> {
     const operation = parseBoardOperation(input)
-    return this.boardMutation("checkNow", operation, () => this.boardLifecycle.apply("checkNow", operation, work => {
-      this.store.enqueueBoardCheckNow(work, operation.operationId)
-    }))
+    return this.boardMutation("checkNow", operation, async work => {
+      if (work.projectId && work.featureSlug) {
+        const current = this.boardLifecycle.apply("checkNow", operation, () => {})
+        const { refreshFeatureStage } = await import("./feature-service")
+        await refreshFeatureStage(this, work.projectId, work.featureSlug, true)
+        return this.store.getBoardWork(current.id)
+      }
+      return this.boardLifecycle.apply("checkNow", operation, current => {
+        this.store.enqueueBoardCheckNow(current, operation.operationId)
+      })
+    })
   }
 
   startWork(input: unknown) {
-    const operation = parseBoardOperation(input)
-    return this.boardMutation("start", operation, () => this.boardLifecycle.startWork(operation))
+    const operation = parseBoardStartWork(input)
+    return this.boardMutation("start", operation, async () => {
+      const started = this.boardLifecycle.startWork(operation)
+      if (started.projectId && started.featureSlug) {
+        const { startBoardFeatureWork } = await import("./feature-command")
+        await startBoardFeatureWork(this, started, operation)
+        return this.store.getBoardWork(started.id)
+      }
+      return started
+    })
   }
 
   commentBoardWork(input: unknown) {
     const operation = parseBoardComment(input)
-    return this.boardMutation("comment", operation, () => this.boardLifecycle.commentWork(operation))
+    return this.boardMutation("comment", operation, async work => {
+      if (work.projectId && work.featureSlug) {
+        const { assertBoardFeatureCommentAllowed, commentBoardFeatureWork } = await import("./feature-command")
+        assertBoardFeatureCommentAllowed(work, operation.targetThreadId)
+        const updated = this.boardLifecycle.commentWork(operation)
+        await commentBoardFeatureWork(this, updated, operation)
+        return this.store.getBoardWork(updated.id)
+      }
+      return this.boardLifecycle.commentWork(operation)
+    })
+  }
+
+  controlFeatureWork(input: unknown) {
+    const operation = parseBoardControlFeature(input)
+    return this.boardMutation("controlFeature", operation, async work => {
+      if (!work.projectId || !work.featureSlug)
+        throw new BotError("CONFLICT", "仅特性卡支持此操作")
+      const { controlBoardFeatureWork } = await import("./feature-command")
+      if (operation.action === "stop" || operation.action === "interrupt") {
+        if (work.version !== operation.expectedVersion)
+          throw new BotError("CONFLICT", "工作状态已变化，请刷新")
+        if (work.deletionPending || work.deletionCommitted)
+          throw new BotError("CONFLICT", "任务正在删除或已删除")
+        await controlBoardFeatureWork(this, work, operation)
+        return this.store.boardCommand(`controlFeature:${operation.operationId}`, operation, () =>
+          this.store.getBoardWork(work.id)
+        )
+      }
+      const updated = this.boardLifecycle.prepareControlFeatureWork(operation)
+      await controlBoardFeatureWork(this, updated, operation)
+      return this.store.getBoardWork(updated.id)
+    })
   }
 
   updateBoardWorkMeta(input: unknown) {
@@ -2554,7 +2783,19 @@ export class LocalBotHost {
 
   rejectWorkReview(input: unknown) {
     const operation = parseBoardRejection(input)
-    return this.boardMutation("rejectReview", operation, () => this.boardLifecycle.rejectWorkReview(operation))
+    return this.boardMutation("rejectReview", operation, async work => {
+      if (work.projectId && work.featureSlug) {
+        const { assertBoardFeatureCommentAllowed, commentBoardFeatureWork } = await import("./feature-command")
+        assertBoardFeatureCommentAllowed(work)
+        const updated = this.boardLifecycle.rejectWorkReview(operation)
+        await commentBoardFeatureWork(this, updated, {
+          operationId: operation.operationId,
+          message: operation.feedback
+        })
+        return this.store.getBoardWork(updated.id)
+      }
+      return this.boardLifecycle.rejectWorkReview(operation)
+    })
   }
 
   reopenWork(input: unknown) {
@@ -2569,6 +2810,51 @@ export class LocalBotHost {
       this.stopWork(result.botId, result.id)
       return result
     })
+  }
+
+  private hasActiveBoardExecution(workId: string): boolean {
+    for (const run of this.active.values()) {
+      const activeWorkId = botTaskWorkFamily(run.task) ??
+        (run.task.origin.kind === "work_result" ? run.task.origin.workId : undefined)
+      if (activeWorkId === workId) return true
+    }
+    return this.pendingBotApprovalWorkIds().has(workId) || Boolean(this.store.getPendingWorkUserInput(workId))
+  }
+
+  async boardDeleteWork(
+    input: unknown,
+    deleteThread?: (threadId: string) => Promise<void>
+  ): Promise<void> {
+    this.requireRunning()
+    const operation = parseBoardOperation(input)
+    if (this.boardLifecycle.receipt<{ deleted: true }>("delete", operation)) return
+    const work = this.store.getBoardWork(operation.workId)
+    if (work.deletionCommitted) return
+    if (work.deletionPending) throw new BotError("CONFLICT", "原工作正在删除，请等待清理结果。")
+    if (work.version !== operation.expectedVersion)
+      throw new BotError("CONFLICT", "工作状态已变化，请刷新")
+    if (
+      this.hasActiveBoardExecution(work.id) ||
+      this.store.boardWorkPending(work) ||
+      await this.pendingWork(work.botId, work.id)
+    )
+      throw new BotError("CONFLICT", "请先停止当前执行后再删除此任务。")
+    const allowedStatuses = ["todo", "in_progress", "done", "cancelled"] as const
+    if (!allowedStatuses.includes(work.boardStatus as (typeof allowedStatuses)[number]))
+      throw new BotError("CONFLICT", "请先处理或取消此任务后再删除。")
+    const latest = this.store.getBoardWork(operation.workId)
+    if (latest.version !== operation.expectedVersion)
+      throw new BotError("CONFLICT", "工作状态已变化，请刷新")
+    if (this.hasActiveBoardExecution(latest.id) || this.store.boardWorkPending(latest))
+      throw new BotError("CONFLICT", "请先停止当前执行后再删除此任务。")
+    this.store.cleanupBoardWorkBeforeDeletion(latest.id)
+    this.armSchedules()
+    const { deleteBoardBotWork } = await import("./work-deletion")
+    const deletion = await deleteBoardBotWork(this, latest, deleteThread)
+    if (deletion.state !== "deleted")
+      throw new BotError("CONFLICT", deletion.error ?? "任务删除尚未完成，请重试。")
+    this.store.boardCommand(`delete:${operation.operationId}`, operation, () => ({ deleted: true as const }))
+    this.changed()
   }
 
   async sendProjectMessage(projectId: string, input: SendBotMessageInput): Promise<BotTask> {
@@ -2638,16 +2924,38 @@ export class LocalBotHost {
       const work = this.store.boardRunningIdentity(workId)
       if (work) works.set(workId, work)
     }
+    for (const work of this.store.listActiveFeatureWorks()) {
+      if (work.boardStatus !== "in_progress" || works.has(work.id) || !work.projectId || !work.featureSlug) continue
+      const snapshot = this.featureBoardProjection?.(work.projectId, work.featureSlug)
+      if (snapshot?.attentions.length) continue
+      const runningManaged = snapshot?.managedRun?.status === "running"
+      const runningTurn = this.featureTurns.activity(workFeatureOwnerId(work.id))?.phase === "running"
+      if (runningManaged || runningTurn) {
+        works.set(work.id, { id: work.id, projectId: work.projectId })
+      }
+    }
     return [...works.values()]
   }
 
-  pendingApprovalWorkIds(): ReadonlyMap<string, string> {
+  private pendingBotApprovalWorkIds(): Map<string, string> {
     const approvals = new Map<string, string>()
     for (const { task, lease, controller } of this.active.values()) {
       const workId = botTaskWorkFamily(task)
       if (!workId || controller.signal.aborted || task.mockSource || !lease.approvalRequestIds?.size) continue
       const requestId = this.runtime.pendingApproval?.(task, lease.approvalRequestIds)
       if (requestId) approvals.set(workId, requestId)
+    }
+    return approvals
+  }
+
+  pendingApprovalWorkIds(): ReadonlyMap<string, string> {
+    const approvals = this.pendingBotApprovalWorkIds()
+    if (this.runtime.pendingFeatureApproval) {
+      for (const work of this.store.listActiveFeatureWorks()) {
+        if (approvals.has(work.id)) continue
+        const requestId = this.runtime.pendingFeatureApproval(this.featureNativeThreadIds(work))
+        if (requestId) approvals.set(work.id, requestId)
+      }
     }
     return approvals
   }

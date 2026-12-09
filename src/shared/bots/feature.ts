@@ -15,6 +15,8 @@ export interface BotFeatureSession {
   activity?: string
   questions?: string[]
   nodeId?: string
+  updatedAt?: number
+  stageName?: string
 }
 
 export interface BotProjectChoice { id: string; name: string; projectCode?: string }

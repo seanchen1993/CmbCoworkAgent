@@ -8,8 +8,10 @@ import { BotProjectConversationRows } from "../bots/BotProjectConversationRows"
 import { DEFAULT_BOT_VIEW, useBotViewStore } from "../bots/view-store"
 import { ProjectDetailTabs } from "../harness-board/ProjectDetailTabs"
 import { BotsHubView } from "./BotsHubView"
+import { BotSurfaceSwitcher } from "./BotSurfaceSwitcher"
 import { ProjectBotBindingSection } from "./ProjectBotBindingSection"
 import { prepareCreatedProjectIm } from "./ProjectImBindingDialogs"
+import { ProjectZhaohuBadge } from "./ProjectZhaohuBadge"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
 import { boardWork } from "./board-test-fixture"
 
@@ -84,7 +86,8 @@ it("UX-② mounts project chat in both tab surfaces and preserves the return tab
   const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: config.projectId, boardProjectTab: "chat" as const }
   useBotViewStore.getState().update(client.hostId, view)
   const hub = renderToStaticMarkup(createElement(BotsHubView, { client, onOpenWorkbench: noop, onReturnToHarness: noop }))
-  for (const label of ["概览", "任务", "对话", "项目对话内容"]) expect(hub).toContain(label)
+  for (const label of ["概览", "任务", "对话", "项目对话内容", "看板", "Bots", 'aria-label="视图启动偏好"']) expect(hub).toContain(label)
+  for (const removed of ["切换到旧版 Bots", "Bot 会话与管理", "启用任务看板"]) expect(hub).not.toContain(removed)
   const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
     client, projectId: config.projectId, projectName: "审批项目", featureCount: 1, onOpenWork: noop, onBindBot: noop,
     initialBoard: { kind: "harness", projectId: config.projectId, tab: "chat",
@@ -126,12 +129,44 @@ it("UX shows the project binding choices and uses the existing dialog for a proj
 it("UX shows the work sync switch only for a configured project channel", () => {
   const drawer = (projectId: string | null, status: BotBoardWorkItemStatus = "todo") =>
     renderToStaticMarkup(createElement(TaskDetailDrawer, { client, work: boardWork({ projectId, boardStatus: status }),
-      onClose: noop, onChanged: noop, onOpenWorkThread: noop }))
+      initialTab: "schedule", onClose: noop, onChanged: noop, onOpenWorkThread: noop }))
   expect(drawer(config.projectId)).not.toContain("同步进展到招乎")
   data.value = { ...config, imChannels: [group] }
   expect(drawer(null)).not.toContain("同步进展到招乎")
-  expect(drawer(config.projectId)).toMatch(/同步进展到招乎<button[^>]+role="switch"[^>]+aria-checked="true"/)
-  expect(drawer(config.projectId, "done")).toMatch(/同步进展到招乎<button[^>]+disabled=""/)
+  expect(drawer(config.projectId)).toMatch(/同步进展到招乎.*<button[^>]+role="switch"[^>]+aria-checked="true"/)
+  expect(drawer(config.projectId, "done")).toMatch(/同步进展到招乎.*<button[^>]+disabled=""/)
+})
+
+it("UX renders flat [看板 | Bots] switcher and ProjectZhaohuBadge states", () => {
+  const switcher = renderToStaticMarkup(createElement(BotSurfaceSwitcher, {
+    surface: "board",
+    preference: "remember",
+    hasAttention: true,
+    hasUnread: true,
+    onSelectSurface: noop,
+    onChangePreference: noop
+  }))
+  expect(switcher).toContain("看板")
+  expect(switcher).toContain("Bots")
+  expect(switcher).toContain('aria-label="视图启动偏好"')
+  expect(switcher).toContain('aria-label="看板有待处理事项"')
+  expect(switcher).toContain('aria-label="Bots 有未读消息"')
+
+  // Unconfigured project with bound bot -> 接入招乎
+  data.value = { ...config, imChannels: [] }
+  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("接入招乎")
+  // Online active group -> 招乎群「审批群」
+  data.value = { ...config, imChannels: [group] }
+  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("招乎群「审批群」")
+  // Offline active group
+  data.value = { ...config, imChannels: [{ ...group, connected: false }] }
+  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("离线")
+  // DM sync only
+  data.value = {
+    ...config,
+    imChannels: [{ ...group, channelType: "dm", label: null, syncEnabled: true, state: "active" }]
+  }
+  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("私聊同步中")
 })
 
 it("UX saves an existing DM subscription directly and opens the remaining binding dialogs in order", async () => {

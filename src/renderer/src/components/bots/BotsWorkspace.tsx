@@ -7,7 +7,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { botCreateShortcut } from "@/lib/bot-create-shortcut"
 import { BotGroupAvatar } from "./BotGroupAvatar"
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react"
 import {
   Archive,
   ArrowLeft,
@@ -323,18 +323,19 @@ function GroupFiles({
   )
 }
 
-export function BotsWorkspace({ client = localBotClient(), returnLabel, onReturn, destination, onOpenWork }: {
+export function BotsWorkspace({ client = localBotClient(), returnLabel, onReturn, destination, onOpenWork, surfaceSwitcher }: {
   client?: BotClient
   returnLabel?: string
   onReturn?: () => void
   destination?: BotConversationDestination | null
   onOpenWork?: (destination: BotConversationDestination) => void
+  surfaceSwitcher?: ReactNode
 }) {
   const workspace = destination?.kind === "work" && onOpenWork
     ? <BoardBotConversation key={destination.workId}
         client={client} destination={destination} onOpenWork={onOpenWork}
         onReturn={destination.kind === "work" ? onReturn : undefined} returnLabel={returnLabel} />
-    : <BotWorkspaceForHost key={client.hostId} client={client} hasReturn={Boolean(onReturn)} />
+    : <BotWorkspaceForHost key={client.hostId} client={client} hasReturn={Boolean(onReturn)} surfaceSwitcher={surfaceSwitcher} />
   if (!onReturn || destination?.kind === "work") return workspace
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -346,7 +347,7 @@ export function BotsWorkspace({ client = localBotClient(), returnLabel, onReturn
   )
 }
 
-function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasReturn: boolean }) {
+function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: BotClient; hasReturn: boolean; surfaceSwitcher?: ReactNode }) {
   const { snapshot, error, retry } = useBots(client)
   const [profileName, setProfileName] = useState("")
   const [approvalReturn, setApprovalReturn] = useState<{ sourceBotId: string; targetThreadId: string } | null>(null)
@@ -1945,8 +1946,16 @@ function BotWorkspaceForHost({ client, hasReturn }: { client: BotClient; hasRetu
             if (target) dropSidebar(event, target)
           }}
         >
-          {!hasReturn && <div className="bot-sidebar-safe-area" aria-hidden="true" />}
-          <div className="bots-sidebar-toolbar">
+          {!hasReturn && !surfaceSwitcher && <div className="bot-sidebar-safe-area" aria-hidden="true" />}
+          {surfaceSwitcher && (
+            <>
+              <div className="app-drag-region h-10 shrink-0" />
+              <div className="flex shrink-0 items-center justify-between gap-1.5 px-3 pb-2 [-webkit-app-region:no-drag]">
+                {surfaceSwitcher}
+              </div>
+            </>
+          )}
+          <div className="bots-sidebar-toolbar" data-has-surface-switcher={surfaceSwitcher ? "true" : undefined}>
             <Tooltip>
               <TooltipTrigger asChild>
                 <button

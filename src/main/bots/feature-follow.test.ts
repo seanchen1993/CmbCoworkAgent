@@ -408,9 +408,9 @@ it("requires the bound work and rechecks responsible Bot rights before execution
     .rejects.toThrow("仅可操控")
   await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, projectId: "other", requestKey: "cross" }))
     .rejects.toThrow("仅可操控")
-  vi.spyOn(host, "featureToolTask").mockReturnValueOnce({ ...incoming, workId: undefined })
+  vi.spyOn(host, "featureToolTask").mockReturnValueOnce({ ...incoming, workId: undefined, spaceId: undefined })
   await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, requestKey: "main" }))
-    .rejects.toThrow("任务子会话")
+    .rejects.toThrow("项目的主对话")
   vi.spyOn(host, "assertProjectWritable").mockImplementation(() => { throw new Error("无权操作项目") })
   await expect(runBotFeatureCommand(host, "job", { action: "session", ...feature, requestKey: "revoked", message: "推进" }))
     .rejects.toThrow("无权操作项目")
@@ -503,7 +503,7 @@ it("discovers native sessions without a follow and reserves a session when the l
   await vi.waitFor(() => expect(host.featureTurns.activity(owner.id)).toBeUndefined())
   host.featureStore.deleteWorkFeatureData(owner.workId)
   expect((await featureDetail(host)).sessions.map((s) => s.threadId)).toEqual([
-    "foreign-managed", "new-review"
+    "foreign-managed", "new-review", "prior-review"
   ])
 })
 

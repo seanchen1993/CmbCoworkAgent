@@ -29,11 +29,11 @@ export function createBotWorkTools(
   signal: AbortSignal,
   onWaiting?: (waiting: boolean) => void,
   allowWorkOutcome = false,
-  work?: { projectId: string | null; featureSlug?: string | null }
+  _work?: { projectId: string | null; featureSlug?: string | null }
 ): DynamicStructuredTool[] {
   const taskId = task.id
   const canReadFeatures = canReadBotFeatures(task)
-  const canUpdateFeature = canReadFeatures && Boolean(task.workId && task.spaceId && work?.projectId && work.featureSlug)
+  const canUpdateFeature = canReadFeatures && Boolean(task.spaceId && !task.workId)
   const invalidFollowupTime = () => `预约跟进时间无效（${getHost().botWorkFollowupClockHint()}）`
   const retries = new BotToolRetries()
   // An introduction can receive a live user submission through steering. The
@@ -184,7 +184,7 @@ export function createBotWorkTools(
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                `Work ONLY on the Feature bound to this board task (projectId=${JSON.stringify(work!.projectId)}, slug=${JSON.stringify(work!.featureSlug)}). Other Features in this project are read-only via bot_feature_list/bot_feature_read; never claim you can control or advance another Feature. session opens a native project conversation for message; continue sends a correction to the existing threadId from bot_feature_read: it joins this conversation's owned running turn at a safe boundary, or starts the next turn when idle. manage starts native automated Feature stages ONLY when requested, optionally from an available idle project thread. stop(runId) stops automatic progression; interrupt(threadId) stops the current turn. Pick the unambiguous session or ask. Reuse requestKey for retries.`,
+                "Directly control a project-mode Feature in this project (the host atomically links or creates its active Feature proxy card without spawning a Bot subsession). manage starts native automated Feature stages (default modelSelection='default', optional 'ultra' or 'idle-ultra'). session opens a native project session and auto-injects the current stage slashSkill. continue steers a running native session at a safe boundary or continues an idle session. stop stops automatic progression; interrupt stops the current turn. Never make human decisions (request_user_input, human_gate, biz_retry, approval, git_commit) on the user's behalf; direct the user to Task Board「待我介入」/ Feature drawer or Zhaohu card. Reuse requestKey for retries.",
               schema: z.object({
                 action: z.enum(["session", "continue", "manage", "stop", "interrupt"]),
                 remainingRequest,
@@ -193,6 +193,7 @@ export function createBotWorkTools(
                 projectId: id,
                 slug: id,
                 requestKey: key,
+                modelSelection: z.enum(["default", "ultra", "idle-ultra"]).optional(),
                 message: z.string().trim().min(1).max(30000).optional(),
                 threadId: id.optional(),
                 runId: id.optional()
@@ -480,6 +481,11 @@ export function createBotWorkTools(
     tool(
       async ({ requestKey, title, goal, contextMessageIds, workspace, featureSlug, inputFileIds, delivery: requirements }, config) =>
         invoke("bot_work_create", config, async (host) => {
+          if (featureSlug) {
+            throw new Error(
+              "特性卡已直连原生项目模式，请直接调用 bot_feature_update 操控特性，无需通过 bot_work_create 创建中转任务。"
+            )
+          }
           const task = host.workToolSource(taskId)
           const receipt = await host.createWork(
             {
@@ -489,14 +495,13 @@ export function createBotWorkTools(
               goal: goal ?? title,
               contextMessageIds,
               workspace,
-              ...(featureSlug ? { featureSlug } : {}),
               inputFileIds
             },
             { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
           )
           const work = host.projectWorkForModel(receipt.work)
           // A replay may return the original admission after the target rejected or rewrote it.
-          return { work, ...(featureSlug ? { workId: work.id, reused: receipt.reused ?? false } : {}), task: work.goal ? receipt.task : { ...receipt.task, message: "" } }
+          return { work, task: work.goal ? receipt.task : { ...receipt.task, message: "" } }
         }),
       {
         name: "bot_work_create",
@@ -510,7 +515,7 @@ export function createBotWorkTools(
           confirmation,
           delivery,
           inputFileIds: inputFiles,
-          featureSlug: id.optional().describe("Exact slug when dispatching a Feature from its project main chat. The host reuses an active board task for that Feature."),
+          featureSlug: id.optional().describe("Do not use bot_work_create for project-mode Features; call bot_feature_update directly instead."),
           title: z.string().trim().min(1).max(160),
           goal: z
             .string()
