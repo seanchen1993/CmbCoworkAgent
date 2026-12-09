@@ -9,14 +9,20 @@ function loginStatusDocument(body: string): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
 }
 
-const loginWaitingDocument = loginStatusDocument(
-  '<p role="status">正在连接企业登录服务…</p><p>若长时间未响应，请检查企业网络连接。</p>'
-)
+function loginRetryLink(loginUrl: string): string {
+  const href = loginUrl.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")
+  return `<a href="${href}">重试登录</a>`
+}
+
+function loginWaitingDocument(loginUrl: string): string {
+  return loginStatusDocument(
+    `<p role="status">正在连接企业登录服务…</p><p>若长时间未响应，请检查网络后${loginRetryLink(loginUrl)}。</p>`
+  )
+}
 
 function loginOfflineDocument(loginUrl: string): string {
-  const href = loginUrl.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")
   return loginStatusDocument(
-    `<p>无法连接企业登录服务。请检查网络连接后<a href="${href}">重试登录</a>。</p>`
+    `<p>无法连接企业登录服务。请检查网络连接后${loginRetryLink(loginUrl)}。</p>`
   )
 }
 
@@ -24,14 +30,9 @@ export function isStartupLoginStatus(
   current: string,
   loginEnvironment: string | undefined
 ): boolean {
-  return (
-    current === loginWaitingDocument ||
-    Boolean(
-      loginEnvironment &&
-      current.startsWith("data:") &&
-      current === loginOfflineDocument(enterpriseLoginPageUrl(loginEnvironment))
-    )
-  )
+  if (!loginEnvironment || !current.startsWith("data:")) return false
+  const loginUrl = enterpriseLoginPageUrl(loginEnvironment)
+  return current === loginWaitingDocument(loginUrl) || current === loginOfflineDocument(loginUrl)
 }
 
 export function isStartupLoginRetry(
@@ -41,7 +42,7 @@ export function isStartupLoginRetry(
 ): boolean {
   if (!current.startsWith("data:") || !loginEnvironment) return false
   const loginUrl = enterpriseLoginPageUrl(loginEnvironment)
-  return destination === loginUrl && current === loginOfflineDocument(loginUrl)
+  return destination === loginUrl && isStartupLoginStatus(current, loginEnvironment)
 }
 
 export function enterpriseLoginPageUrl(loginEnvironment: string | undefined): string {
@@ -60,13 +61,10 @@ interface StartupDocumentOptions {
   loginEnvironment?: string
   bundledFile: string
   getUserInfo: () => UserInfoConfig | null
-  firstWindowPaint: Promise<void>
 }
 
-export async function loadMainWindowStartupDocument(
-  window: Pick<BrowserWindow, "loadURL" | "loadFile" | "isDestroyed"> & {
-    webContents: Pick<BrowserWindow["webContents"], "getURL" | "on" | "removeListener">
-  },
+export function loadMainWindowStartupDocument(
+  window: Pick<BrowserWindow, "loadURL" | "loadFile">,
   options: StartupDocumentOptions
 ): Promise<void> {
   const { packaged, devServerUrl, rendererUrl, loginEnvironment, bundledFile } = options
@@ -84,45 +82,57 @@ export async function loadMainWindowStartupDocument(
       // Preserve the normal renderer startup when the profile cannot be read.
     }
     if (signedOut) {
-      // Let the existing ready-to-show handler paint in this window while the
-      // first SSO response is pending. Neither status page loads the workbench.
-      let superseded = false
-      const observeNavigation = (event: {
-        isMainFrame: boolean
-        isSameDocument: boolean
-        url: string
-      }) => {
-        if (event.isMainFrame && !event.isSameDocument && event.url !== loginWaitingDocument) {
-          superseded = true
-        }
-      }
-      window.webContents.on("did-start-navigation", observeNavigation)
-      try {
-        await window.loadURL(loginWaitingDocument)
-        await options.firstWindowPaint
-      } finally {
-        if (!window.isDestroyed()) {
-          window.webContents.removeListener("did-start-navigation", observeNavigation)
-        }
-      }
-      if (
-        window.isDestroyed() ||
-        superseded ||
-        window.webContents.getURL() !== loginWaitingDocument
-      ) {
-        return
-      }
-      const loginUrl = enterpriseLoginPageUrl(loginEnvironment)
-      try {
-        return await window.loadURL(loginUrl)
-      } catch (error) {
-        // Login redirects and callbacks can supersede this navigation. Only
-        // recover a real navigation failure (e.g. offline) on the same window.
-        const failure = error as { code?: string; errno?: number } | null
-        if (window.isDestroyed() || failure?.code === "ERR_ABORTED" || failure?.errno === -3) return
-        return window.loadURL(loginOfflineDocument(loginUrl))
-      }
+      return window.loadURL(loginWaitingDocument(enterpriseLoginPageUrl(loginEnvironment)))
     }
   }
-  await window.loadFile(bundledFile)
+  return window.loadFile(bundledFile)
+}
+
+// A fresh waiting document gets its own attempt, including a manual reload or
+// the existing one-shot renderer crash recovery. The offline page waits for a click.
+export async function continueStartupLogin(
+  window: Pick<BrowserWindow, "loadURL" | "isDestroyed"> & {
+    webContents: Pick<
+      BrowserWindow["webContents"],
+      "getURL" | "on" | "removeListener" | "isCrashed" | "isDestroyed"
+    >
+  },
+  loginEnvironment: string | undefined,
+  firstWindowPaint: Promise<void>
+): Promise<void> {
+  if (!loginEnvironment || window.isDestroyed()) return
+  const contents = window.webContents
+  const unavailable = () => window.isDestroyed() || contents.isDestroyed() || contents.isCrashed()
+  if (unavailable()) return
+  const current = contents.getURL()
+  if (!current.startsWith("data:")) return
+  const loginUrl = enterpriseLoginPageUrl(loginEnvironment)
+  if (current !== loginWaitingDocument(loginUrl)) return
+  let superseded = false
+  let expectedNavigation: string | undefined
+  const observeNavigation = (event: {
+    isMainFrame: boolean
+    isSameDocument: boolean
+    url: string
+  }) => {
+    if (!event.isMainFrame || event.isSameDocument) return
+    if (event.url !== expectedNavigation) superseded = true
+    expectedNavigation = undefined
+  }
+  contents.on("did-start-navigation", observeNavigation)
+  try {
+    await firstWindowPaint
+    if (superseded || unavailable() || contents.getURL() !== current) return
+    expectedNavigation = loginUrl
+    await window.loadURL(loginUrl)
+  } catch (error) {
+    const failure = error as { code?: string; errno?: number } | null
+    if (superseded || unavailable() || failure?.code === "ERR_ABORTED" || failure?.errno === -3)
+      return
+    await window.loadURL(loginOfflineDocument(loginUrl))
+  } finally {
+    if (!contents.isDestroyed()) {
+      contents.removeListener("did-start-navigation", observeNavigation)
+    }
+  }
 }

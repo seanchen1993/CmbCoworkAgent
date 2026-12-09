@@ -72,6 +72,7 @@ import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
 import { createNativeClosePrompt } from "./native-close-prompt"
 import {
+  continueStartupLogin,
   enterpriseLoginPageUrl,
   isStartupLoginRetry,
   isStartupLoginStatus,
@@ -938,6 +939,10 @@ function createWindow(): void {
   })
 
   mainWindow.webContents.on("did-finish-load", () => {
+    if (app.isPackaged && !import.meta.env.VITE_RENDER_URL) {
+      void continueStartupLogin(startupWindow, import.meta.env.VITE_LOGIN_PT, firstWindowPaint)
+        .catch((error) => console.warn("[Main] Login navigation failed:", error))
+    }
     const version = app.getVersion()
     console.log("version---------------", version)
     console.log("getLocalIP", getLocalIP())
@@ -955,8 +960,7 @@ function createWindow(): void {
       rendererUrl: import.meta.env.VITE_RENDER_URL,
       loginEnvironment: import.meta.env.VITE_LOGIN_PT,
       bundledFile: join(__dirname, "../renderer/index.html"),
-      getUserInfo,
-      firstWindowPaint
+      getUserInfo
     }).catch((error) => console.warn("[Main] Initial navigation failed:", error))
   }
   startupWindow.webContents.on("will-navigate", (event) => {
