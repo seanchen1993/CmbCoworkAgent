@@ -24,14 +24,18 @@ vi.mock("../ipc/mcp", () => ({
   buildMcpServerConfig: (source: { command: string }) => ({ transport: "stdio", command: source.command })
 }))
 vi.mock("./tool-example-store", () => ({ recordSuccessfulToolExample: vi.fn() }))
-vi.mock("@langchain/mcp-adapters", () => ({
-  MultiServerMCPClient: class {
+vi.mock("./capability-provider-client", () => ({
+  McpToolDiscoveryError: class extends Error {},
+  CapabilityProviderClient: class {
     readonly key: string
-    constructor(options: { mcpServers: Record<string, unknown> }) {
-      this.key = Object.keys(options.mcpServers)[0]
+    constructor(config: { command: string }) {
+      this.key = config.command
       mocks.construct(this.key)
     }
-    async initializeConnections() { return undefined }
+    async discover() {
+      const client = await this.getClient()
+      return { client, tools: (await client.listTools()).tools }
+    }
     async getClient() {
       const server = {
         onclose: mocks.originalClose,
@@ -142,4 +146,28 @@ describe("MCP provider lifetime", () => {
     expect(mocks.construct).toHaveBeenCalledTimes(2)
     expect(mocks.close).toHaveBeenCalledOnce()
   })
+})
+
+it("closes before loading a discovery transport and rejects outstanding readers", async () => {
+  addProvider("never-opened")
+  const service = getGlobalMcpCapabilityService()
+  const first = expect(service.listTools()).rejects.toThrow("closed")
+  const second = expect(service.getSnapshot!()).rejects.toThrow("closed")
+  await Promise.all([service.close(), first, second])
+  expect(mocks.construct).not.toHaveBeenCalled()
+})
+
+it("closes without waiting for a late discovery and never publishes its result", async () => {
+  addProvider("late")
+  const service = getGlobalMcpCapabilityService()
+  const started = Promise.withResolvers<void>()
+  const result = Promise.withResolvers<{ tools: Array<{ name: string }> }>()
+  mocks.list.mockImplementationOnce(() => { started.resolve(); return result.promise })
+  const listing = expect(service.listTools()).rejects.toThrow("closed")
+  await started.promise
+  await Promise.all([service.close(), listing])
+  expect(mocks.close.mock.calls).toEqual([["late"]])
+  result.resolve({ tools: [{ name: "obsolete" }] })
+  await expect(service.getTool("connector:late:obsolete")).rejects.toThrow("closed")
+  expect(mocks.invoke).not.toHaveBeenCalled()
 })

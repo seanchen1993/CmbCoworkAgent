@@ -1,7 +1,8 @@
 import { createHash } from "crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { join } from "path"
-import type { Connection, MultiServerMCPClient } from "@langchain/mcp-adapters"
+import type { Connection } from "@langchain/mcp-adapters"
+import type { CapabilityProviderClient } from "./capability-provider-client"
 import { shouldSuppressInAppBrowserMcpTool } from "../browser/cdp/in-app-browser-mcp-tools"
 import { buildMcpServerConfig } from "../ipc/mcp"
 import { getEnabledMcpConnectors, getPlugins, getUserInfo, parseMcpJsonFile } from "../storage"
@@ -43,7 +44,7 @@ interface CapabilityCache {
 interface ProviderConnection {
   source: CapabilitySource
   fingerprint: string
-  client: MultiServerMCPClient
+  client: CapabilityProviderClient
   seeds: McpCapabilitySeed[]
   activeCalls: number
   retired: boolean
@@ -206,28 +207,6 @@ async function invokeToolWithRetry(
   }
 }
 
-async function listServerTools(
-  serverClient: NonNullable<Awaited<ReturnType<MultiServerMCPClient["getClient"]>>>
-): Promise<Array<Record<string, unknown>>> {
-  const tools: Array<Record<string, unknown>> = []
-  let cursor: string | undefined
-
-  do {
-    const response = await (
-      serverClient as {
-        listTools(input?: {
-          cursor?: string
-        }): Promise<{ tools?: Array<Record<string, unknown>>; nextCursor?: string }>
-      }
-    ).listTools(cursor ? { cursor } : undefined)
-
-    tools.push(...(response.tools ?? []))
-    cursor = response.nextCursor
-  } while (cursor)
-
-  return tools
-}
-
 class McpDiscoveryInvalidatedError extends Error {}
 
 class ManagedMcpCapabilityService implements McpCapabilityService {
@@ -235,6 +214,8 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   private initPromise: Promise<void> | null = null
   private readonly providers = new Map<string, ProviderConnection>()
   private readonly draining = new Set<ProviderConnection>()
+  private readonly opening = new Set<ProviderConnection>()
+  private readonly shutdown = new AbortController()
   private generation = 0
   private closed = false
 
@@ -276,7 +257,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     provider.activeCalls++
     let raw: unknown
     try {
-      const serverClient = await waitForAbort(provider.client.getClient(tool.providerKey), signal)
+      const serverClient = await waitForAbort(provider.client.getClient(), signal)
       if (!serverClient) {
         throw new Error(`MCP client is unavailable for provider ${tool.providerDisplayName}`)
       }
@@ -323,22 +304,25 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     if (reason) console.log(`[MCP] invalidate requested: ${reason}`)
     this.generation++
     this.cache = null
-    const retiring = [...this.providers.values()].filter(p => !affected || affected(p.source))
+    const retiring = [...this.providers.values(), ...this.opening].filter(p => !affected || affected(p.source))
     await Promise.all(retiring.map(p => this.retireProvider(p)))
   }
 
   async close(): Promise<void> {
     this.closed = true
+    this.shutdown.abort(new Error("MCP runtime is closed"))
     await this.invalidate("close")
     await Promise.all([...this.draining].map(p => this.closeProvider(p)))
-    await this.initPromise?.catch(() => {})
   }
 
   private closeProvider(provider: ProviderConnection): Promise<void> {
     provider.retired = true
     provider.closing ??= provider.client.close()
       .catch(error => console.warn("[MCP] failed to close provider", error))
-      .finally(() => this.draining.delete(provider))
+      .finally(() => {
+        this.draining.delete(provider)
+        this.opening.delete(provider)
+      })
     return provider.closing
   }
 
@@ -366,7 +350,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         continue
       }
       this.cache = null
-      const pending = this.rebuild(sources, fingerprint, this.generation)
+      const pending = waitForAbort(this.rebuild(sources, fingerprint, this.generation), this.shutdown.signal)
       this.initPromise = pending
       try {
         await pending
@@ -397,28 +381,28 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   }
 
   private async openProvider(
-    source: CapabilitySource, fingerprint: string
+    source: CapabilitySource, fingerprint: string, assertCurrent: () => void
   ): Promise<ProviderConnection | undefined> {
-    const { MultiServerMCPClient } = await import("./adapter")
-    const client = new MultiServerMCPClient({
-      throwOnLoadError: false,
-      onConnectionError: ({ serverName, error }) => {
-        console.error(`[MCP] failed to connect "${serverName}":`, error)
-      },
-      useStandardContentBlocks: true,
-      mcpServers: { [source.providerKey]: source.serverConfig as Connection }
-    })
+    const { CapabilityProviderClient, McpToolDiscoveryError } = await import("./capability-provider-client")
+    assertCurrent()
+    const client = new CapabilityProviderClient(source.serverConfig as Connection)
     const provider: ProviderConnection = {
       source, fingerprint, client, seeds: [], activeCalls: 0, retired: false
     }
+    this.opening.add(provider)
     try {
-      // getClient initializes the transport before returning its protocol client.
-      const serverClient = await client.getClient(source.providerKey)
-      if (!serverClient) {
-        console.warn(`[MCP] No connected client is available for provider "${source.providerKey}"`)
+      const discovery = await client.discover().catch(error => {
+        assertCurrent()
+        if (error instanceof McpToolDiscoveryError) throw error.cause
+        console.error(`[MCP] failed to connect "${source.providerKey}":`, error)
+        return undefined
+      })
+      assertCurrent()
+      if (!discovery) {
         await this.closeProvider(provider)
         return undefined
       }
+      const { client: serverClient, tools: serverTools } = discovery
       if (source.serverConfig.transport === "stdio") {
         const previousClose = serverClient.onclose
         serverClient.onclose = () => {
@@ -435,7 +419,6 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
           }
         }
       }
-      const serverTools = await listServerTools(serverClient)
       const schemaCache = new SchemaCache()
       for (const rawTool of serverTools) {
         const toolName = typeof rawTool.name === "string" ? rawTool.name : ""
@@ -497,12 +480,13 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         assertCurrent()
         let provider = this.providers.get(source.providerKey)
         if (!provider) {
-          provider = await this.openProvider(source, expected.get(source.providerKey)!)
+          provider = await this.openProvider(source, expected.get(source.providerKey)!, assertCurrent)
           if (!provider) continue
           opened.push(provider)
           assertCurrent()
           if (provider.retired) throw new McpDiscoveryInvalidatedError("MCP provider disconnected during discovery")
           this.providers.set(source.providerKey, provider)
+          this.opening.delete(provider)
         }
         for (const seed of provider.seeds) seeds.push(seed)
       }

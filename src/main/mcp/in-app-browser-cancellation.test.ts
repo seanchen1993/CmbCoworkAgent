@@ -20,10 +20,15 @@ const { getClient, providers, executeHttpHook, resolveStage } = vi.hoisted(() =>
   resolveStage: vi.fn()
 }))
 
-vi.mock("@langchain/mcp-adapters", () => ({
-  MultiServerMCPClient: class {
-    getClient = getClient
-    async initializeConnections(): Promise<void> {}
+vi.mock("./capability-provider-client", () => ({
+  McpToolDiscoveryError: class extends Error {},
+  CapabilityProviderClient: class {
+    constructor(private config: { command: string }) {}
+    getClient() { return getClient(this.config.command) }
+    async discover() {
+      const client = await this.getClient()
+      return { client, tools: (await client.listTools()).tools }
+    }
     async close(): Promise<void> {}
   }
 }))
@@ -31,7 +36,7 @@ vi.mock("@langchain/mcp-adapters", () => ({
 vi.mock("../storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../storage")>()),
   getEnabledMcpConnectors: () => [
-    { id: "connector", name: providers.connector, kind: "stdio", command: "unused" }
+    { id: "connector", name: providers.connector, kind: "stdio", command: "connector" }
   ],
   getPlugins: () => providers.plugin
     ? [{ id: "plugin", path: "/plugin", enabled: true, mcpServerCount: 1 }]
@@ -39,7 +44,7 @@ vi.mock("../storage", async (importOriginal) => ({
   getUserInfo: () => null,
   parseMcpJsonFile: () => ({
     [providers.plugin]: {
-      command: "unused",
+      command: "plugin:fixture",
       scope: "plugin-installed",
       fallback: { enabled: true, safeToRetry: true }
     }
