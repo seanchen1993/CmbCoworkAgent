@@ -42,8 +42,10 @@ export class DocumentImages {
     } catch {
       return this.omit("图片原件无法读取")
     }
-    if (!bytes.length || bytes.length + this.totalBytes > MAX_ATTACHMENT_FILE_BYTES)
-      return this.omit("内嵌图片大小超限或为空")
+    if (!bytes.length) return this.omit("内嵌图片为空")
+    // 防御：文档 ≤ 5 MiB 时内嵌压缩图合计不可能超 5 MiB；仅在放宽文档上限或新增可解压格式时触发。
+    if (bytes.length + this.totalBytes > MAX_ATTACHMENT_FILE_BYTES)
+      return this.omit("内嵌图片合计超过上限")
     const index = this.images.length
     this.totalBytes += bytes.length
     this.images.push({ index, extension, bytes: Uint8Array.from(bytes).buffer })
@@ -135,8 +137,7 @@ export function spreadsheetImageLabels(zip: AdmZip, images: DocumentImages) {
           const label = part?.startsWith("xl/media/") && mime
             ? images.add(mime, () => {
                 const entry = zip.getEntry(part)
-                if (!entry || entry.header.size > MAX_ATTACHMENT_FILE_BYTES)
-                  throw new Error("图片缺失或超限")
+                if (!entry) throw new Error("图片缺失")
                 return entry.getData()
               })
             : images.omit("表格图片格式或链接不支持")
