@@ -4029,6 +4029,14 @@ const api = {
       ipcRenderer.invoke("featureGates:isEnabled", name, options)
   },
   dashboard: {
+    productModeOperations: (
+      range: { from: string; to: string },
+      opts?: { upperOrgLv1?: string[] }
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/product-mode-operations").ProductOperationsData
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:productModeOperations", range, opts),
     projectReportWorkspace: (): ReturnType<ProjectReportApi["projectReportWorkspace"]> =>
       ipcRenderer.invoke("dashboard:projectReportWorkspace"),
     projectReportRead: (
