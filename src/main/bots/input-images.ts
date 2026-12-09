@@ -4,7 +4,8 @@ import { botInputImageCount, hasBotInputImages, isBotImageInput, type BotInputFi
 export { botImageMime, hasBotInputImages, isBotImageInput } from "../../shared/bots/input-files"
 import {
   MAX_ATTACHMENT_FILE_BYTES,
-  MAX_CHAT_IMAGES,
+  attachmentSourceBudgetError,
+  MAX_CHAT_IMAGE_REFERENCES,
   type SubmittedChatImage
 } from "../../shared/file-attachment"
 import { stageChatImage, holdBotImageStage, chatImageIdForKey } from "../chat-images"
@@ -38,8 +39,10 @@ export async function prepareBotInputImages(
   const candidates = authorizedFiles.filter(hasBotInputImages)
   const accepted = new Set(retainedInputFileIds(candidates, body, task))
   const files = candidates.filter(file => accepted.has(file.id))
-  if (files.reduce((sum, file) => sum + botInputImageCount(file), 0) > MAX_CHAT_IMAGES)
-    throw new Error("每条消息最多发送 3 张图片，含文档内嵌图片")
+  if (files.reduce((sum, file) => sum + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
+    throw new Error(`图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
+  const budgetError = attachmentSourceBudgetError(files.map(file => file.file))
+  if (budgetError) throw new Error(budgetError)
   const refs: SubmittedChatImage[] = []
   for (const file of files) {
     signal.throwIfAborted()

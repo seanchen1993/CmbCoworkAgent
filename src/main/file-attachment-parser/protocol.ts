@@ -1,5 +1,5 @@
 import type { ParsedDocument } from "../file-parser"
-import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGES } from "../../shared/file-attachment"
+import { MAX_ATTACHMENT_FILE_BYTES, MAX_CHAT_IMAGE_REFERENCES } from "../../shared/file-attachment"
 
 export const FILE_ATTACHMENT_PARSE_CANCELLED = "FILE_ATTACHMENT_PARSE_CANCELLED"
 export const FILE_ATTACHMENT_PARSE_TIMEOUT = "FILE_ATTACHMENT_PARSE_TIMEOUT"
@@ -10,7 +10,7 @@ export function isBoundedParseResponse(attachment: ParsedDocument): boolean {
   const { documentImages = [], ...metadata } = attachment
   return attachment.content.length <= 32_000 &&
     Buffer.byteLength(JSON.stringify(metadata), "utf8") <= FILE_ATTACHMENT_PARSE_MAX_RESPONSE_BYTES &&
-    documentImages.length <= MAX_CHAT_IMAGES &&
+    documentImages.length <= MAX_CHAT_IMAGE_REFERENCES &&
     documentImages.every(image => image.bytes instanceof ArrayBuffer) &&
     documentImages.reduce((total, image) => total + image.bytes.byteLength, 0) <= MAX_ATTACHMENT_FILE_BYTES
 }

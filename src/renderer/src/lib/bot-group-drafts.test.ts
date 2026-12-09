@@ -37,7 +37,7 @@ describe("durable group drafts", () => {
   it("restores the frozen ordered group image receipts and targets after ACK loss", async () => {
     const sendGroup = vi.fn().mockRejectedValueOnce(new Error("ACK lost")).mockResolvedValue(undefined)
     const client = { hostId: "local", sendGroup } as unknown as BotClient
-    const images = [1, 2].map(i => ({
+    const images = [1, 2, 3, 4].map(i => ({
       ...file, filename: "same.png", filePath: "", mimeType: "image/png",
       botInputId: `input-00000000-0000-0000-0000-00000000000${i}`
     }))

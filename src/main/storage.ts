@@ -1,3 +1,4 @@
+import { normalizeImageInputLimits, type ImageInputLimits } from "../shared/chat-image-budget"
 import { modelInputModalities, type ModelInputModality } from "../shared/model-catalog"
 import {
   readContentFileSync,
@@ -1614,6 +1615,7 @@ export async function syncSkillsToClaudeDir(workDir: string): Promise<void> {
 
 // Custom model configurations stored as JSON in ~/.cmbcoworkagent/custom-models.json
 export interface CustomModelConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id: string
   name: string
@@ -1691,6 +1693,7 @@ export type ThinkingEffort = "low" | "high" | "max"
 export const DEFAULT_THINKING_EFFORT: ThinkingEffort = "high"
 
 export interface CustomModelPublicConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id: string
   name: string
@@ -1710,6 +1713,7 @@ export interface CustomModelPublicConfig {
 }
 
 interface StoredCustomModelRecord {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id: string
   name: string
@@ -2346,6 +2350,7 @@ function toPublicConfig(
     baseUrl: config.baseUrl,
     model: config.model,
     inputModalities: modelInputModalities(config.inputModalities),
+    imageInputLimits: normalizeImageInputLimits(config.imageInputLimits),
     hasApiKey: !!getCustomModelApiKey(config.id, env),
     maxTokens: tokenBudget.maxTokens,
     maxOutputTokens: tokenBudget.maxOutputTokens,
@@ -2379,6 +2384,7 @@ export function getCustomModelConfigs(): CustomModelConfig[] {
       baseUrl: item.baseUrl,
       model: item.model,
       inputModalities: modelInputModalities(item.inputModalities),
+      imageInputLimits: normalizeImageInputLimits(item.imageInputLimits),
       apiKey: getCustomModelApiKey(item.id, env),
       maxTokens: tokenBudget.maxTokens,
       maxOutputTokens: tokenBudget.maxOutputTokens,
@@ -2413,6 +2419,7 @@ export function getCustomModelConfigById(id: string): CustomModelConfig | null {
     baseUrl: record.baseUrl,
     model: record.model,
     inputModalities: modelInputModalities(record.inputModalities),
+    imageInputLimits: normalizeImageInputLimits(record.imageInputLimits),
     apiKey: getCustomModelApiKey(record.id),
     maxTokens: tokenBudget.maxTokens,
     maxOutputTokens: tokenBudget.maxOutputTokens,
@@ -2489,6 +2496,7 @@ export function upsertCustomModelConfig(
     baseUrl: validatedBaseUrl,
     model: normalizedModel,
     inputModalities: modelInputModalities(config.inputModalities),
+    imageInputLimits: normalizeImageInputLimits(config.imageInputLimits),
     maxTokens: validatedMaxTokens,
     maxOutputTokens: validatedMaxOutputTokens,
     temperature: validatedTemperature,

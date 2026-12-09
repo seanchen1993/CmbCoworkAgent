@@ -10,7 +10,7 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
 import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
-import { attachmentFallbackText } from "../../shared/file-attachment"
+import { MAX_CHAT_IMAGE_REFERENCES, attachmentFallbackText } from "../../shared/file-attachment"
 import { botBoundImageIds, isBotImageInput, prepareBotInputImages } from "./input-images"
 import { inputAttachmentHash, projectWorkInputAttachment } from "./input-files"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
@@ -54,10 +54,10 @@ it("freezes group images by source group, request and selected member", () => {
       inputImageIds: [first.botInputId!] }
     const doc = store.retainGroupImage(group.id, { ...png, filename: "report.docx",
       mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      embeddedImageCount: 3 }, "/group-doc")
+      embeddedImageCount: MAX_CHAT_IMAGE_REFERENCES }, "/group-doc")
     const overBudget = buildAttachmentMessageParts([first, doc], true).attachmentModelBlocks
     expect(() => store.sendGroup({ ...req, text: overBudget, inputImageIds: [first.botInputId!, doc.botInputId!] }))
-      .toThrow("最多发送 3 张图片")
+      .toThrow("客户端处理上限")
     expect(store.groupMessages(group.id)).toHaveLength(0)
     expect(() => store.sendGroup({ ...req, inputImageIds: [second.botInputId!] })).toThrow()
     expect(() => store.sendGroup({ ...req, text: text + text })).toThrow()
@@ -245,7 +245,7 @@ it("extracts ordered pixels from the authorized immutable Word version and binds
   try {
     const store = new BotStore(db)
     const bot = store.create({ name: "Word Review", instructions: "", color: "#112233", modelRef: null })
-    const pixels = [Buffer.from("first"), Buffer.from("second")]
+    const pixels = ["first", "second", "third", "fourth"].map(value => Buffer.from(value))
     const data: Buffer = visualDocx(pixels)
     const digest = createHash("sha256").update(data).digest("hex")
     const dir = join(root, ".bot-deliveries", digest)

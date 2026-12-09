@@ -98,6 +98,7 @@ import {
   isVisualDocumentPath,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_ATTACHMENT_PICKER_FILES,
+  attachmentSourceBudgetError,
   type AttachmentBytesParseRequest,
   type AttachmentFileSelectionResult,
   type AttachmentGrantParseRequest,
@@ -4789,6 +4790,7 @@ function toRendererModelConfig(config: ReturnType<typeof getModelConfigs>[number
     model: config.model,
     description: config.baseUrl,
     inputModalities: config.inputModalities ?? ["text"],
+    imageInputLimits: config.imageInputLimits,
     available: isModelAvailable(config),
     selectable: isModelSelectable(config),
     notice: config.notice,
@@ -7584,6 +7586,21 @@ export function registerModelHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, files: [] }
     }
+    if (result.filePaths.length > MAX_ATTACHMENT_PICKER_FILES)
+      return { canceled: false, files: [], error: "所选附件超过客户端工作量上限" }
+    let selectedBytes = 0
+    for (const filePath of result.filePaths) {
+      try {
+        const info = await fs.stat(filePath)
+        const error = attachmentSourceBudgetError([{ size: info.size }], selectedBytes)
+        if (!info.isFile() || error)
+          return { canceled: false, files: [], error: error ?? "请选择普通文件" }
+        selectedBytes += info.size
+      } catch {
+        return { canceled: false, files: [], error: "附件无法读取，请重新选择" }
+      }
+    }
+    assertChatAttachmentWindow(event, getMainWindow)
     attachAttachmentParserCleanup(event)
     const files: AttachmentFileSelectionResult["files"] = []
     for (const filePath of result.filePaths.slice(0, MAX_ATTACHMENT_PICKER_FILES)) {

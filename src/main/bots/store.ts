@@ -1,3 +1,4 @@
+import { MAX_CHAT_IMAGE_REFERENCES, MAX_ATTACHMENT_TOTAL_BYTES } from "../../shared/file-attachment"
 import { admittedWorkDelivery } from "./work-result-settlement"
 import { isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import { BotWorkInvalidations } from "./work-invalidation"
@@ -4322,8 +4323,10 @@ export class BotStore {
         throw new BotError("INVALID_INPUT", "此附件引用只属于原私聊请求")
       const files = inputFileIds.length
         ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId) : []
-      if (files.reduce((total, file) => total + botInputImageCount(file), 0) > 3)
-        throw new BotError("INVALID_INPUT", "每条消息最多发送 3 张图片，含文档内嵌图片")
+      if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
+        throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
+      if (files.reduce((total, file) => total + file.file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
+        throw new BotError("INVALID_INPUT", "附件原始大小合计超过 32 MiB")
       if (origin.kind === "user" && files.some(hasBotInputImages) &&
           !selectedMainBotSkill({ workId: input.workId, origin: { ...origin, explicitSkill }, message: input.message }))
         origin = { ...origin, imageAdmission: "pending" }
@@ -11148,8 +11151,10 @@ export class BotStore {
       let visibleText = input.text
       if (images) {
         const files = this.groupImageInputs(group.id, input.inputImageIds!)
-        if (files.reduce((total, file) => total + botInputImageCount(file), 0) > 3)
-          throw new BotError("INVALID_INPUT", "每条消息最多发送 3 张图片，含文档内嵌图片")
+        if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
+          throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
+        if (files.reduce((total, file) => total + file.file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
+          throw new BotError("INVALID_INPUT", "附件原始大小合计超过 32 MiB")
         if (retainedInputFileIds(files, input.text).length !== files.length)
           throw new BotError("INVALID_INPUT", "群图片与提交的附件不一致，请重新选择")
         for (const file of files) {

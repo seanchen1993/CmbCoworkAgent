@@ -1,3 +1,4 @@
+import { normalizeImageInputLimits } from "../../shared/chat-image-budget"
 import { BrowserWindow, powerMonitor } from "electron"
 import {
   assertIdleModelServiceHours,
@@ -219,6 +220,7 @@ function normalizeDefinition(
     name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : model,
     baseUrl: requireUrl(item.baseUrl),
     inputModalities: modelInputModalities(item.inputModalities),
+    imageInputLimits: normalizeImageInputLimits(item.imageInputLimits),
     model,
     apiKey,
     maxTokens: optionalNumber(

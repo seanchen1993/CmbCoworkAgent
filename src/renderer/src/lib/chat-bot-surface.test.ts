@@ -1,3 +1,4 @@
+import { attachmentSourceBudgetError } from "../../../shared/file-attachment"
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
@@ -106,7 +107,7 @@ describe("replacing a text-only Bot draft attachment", () => {
       replacement: FileAttachment) => Promise<void>>(callback("addManagedAttachments"), chat, {
       managedAttachmentPendingRef: { current: false }, attachmentLoading: false, threadId: "thread",
       threadContext: { getThreadState: () => draft }, attachmentsRef: { current: draft.draftAttachments },
-      mentionedFilesRef: { current: draft.draftMentionedWorkspaceFiles }, MAX_ATTACHMENTS: 3, MAX_TOTAL_CHARS: 24_000,
+      attachmentSourceBudgetError, mentionedFilesRef: { current: draft.draftMentionedWorkspaceFiles }, MAX_ATTACHMENTS: 3, MAX_TOTAL_CHARS: 24_000,
       setError, setAttachmentLoading: vi.fn(), clearError: vi.fn(), chatViewMountedRef: { current: true },
       workspacePathRef: { current: "/work" }, normalizeWorkspacePathKey: (path: string) => path,
       currentThreadIdRef, managedTurnRef: { current: { attachFiles: vi.fn() } }, setAttachments

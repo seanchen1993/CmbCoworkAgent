@@ -1,19 +1,84 @@
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages"
-import { createMiddleware } from "langchain"
-import { MAX_CHAT_IMAGES } from "../../shared/file-attachment"
+import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
+import { countTokensApproximately, createMiddleware, SystemMessage } from "langchain"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
-import type { SubmittedChatImage } from "../../shared/file-attachment"
-import { boundChatImageReceipt, readChatImage } from "../chat-images"
+import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
+import { boundChatImageReceipt, getChatImageSize, readChatImage } from "../chat-images"
+import {
+  isDesktopChatImageScope,
+  planChatImages,
+  type ChatImageMessageScope
+} from "./chat-image-plan"
 
-type DesktopChatImageScope = "desktop" | { source: "desktop"; messageId?: string }
-export type ChatImageMessageScope =
-  | DesktopChatImageScope
-  | { source?: "bot"; messageId?: string; validateAccess?: () => void }
+export { isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-plan"
 
-export function isDesktopChatImageScope(
-  scope: ChatImageMessageScope | undefined
-): scope is DesktopChatImageScope {
-  return scope === "desktop" || scope?.source === "desktop"
+export interface ChatImageBudgetOptions {
+  inputBudgetTokens?: number
+  limits?: ImageInputLimits
+}
+
+export interface ChatImageRequestContext {
+  systemMessage?: unknown
+  tools?: unknown[]
+  omitHistoryImages?: boolean
+}
+
+/** Transient request metadata, never stored in checkpoint messages or receipts. */
+export const CHAT_IMAGE_REQUEST_CONTEXT = Symbol("chatImageRequestContext")
+
+function requestPlan(
+  threadId: string,
+  messages: BaseMessage[],
+  scope: ChatImageMessageScope | undefined,
+  options: ChatImageBudgetOptions,
+  context: ChatImageRequestContext,
+  strict: boolean
+) {
+  if (!scope) return []
+  const counted = SystemMessage.isInstance(context.systemMessage)
+    ? [context.systemMessage, ...messages]
+    : messages
+  const tools = context.tools?.length ? (context.tools as Record<string, unknown>[]) : null
+  const sizes = new Map<string, number | undefined>()
+  return planChatImages(messages, scope, (id) => boundChatImageReceipt(threadId, id), {
+    ...options,
+    strict,
+    omitHistoryImages: context.omitHistoryImages,
+    textTokens: countTokensApproximately(counted, tools),
+    // Message dictionaries include tool calls and text escaping. Reserve framing and
+    // provider fields as well; the fetch guard verifies the final serialized body.
+    requestBytes:
+      Buffer.byteLength(
+        JSON.stringify({
+          messages: counted.map((message) => message.toDict()),
+          tools: tools?.map((tool) => convertToOpenAITool(tool))
+        })
+      ) + 4096,
+    imageSize: (ref) => {
+      if (!sizes.has(ref.id)) sizes.set(ref.id, getChatImageSize(threadId, ref.id))
+      return sizes.get(ref.id)
+    }
+  })
+}
+
+export function estimateChatImageTokens(
+  threadId: string,
+  messages: BaseMessage[],
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {},
+  context: ChatImageRequestContext = {}
+): number[] {
+  const estimates = messages.map(() => 0)
+  const plan = requestPlan(threadId, messages, scope, options, context, false)
+  for (const entry of plan) {
+    if (entry.action !== "send") continue
+    const message = messages[entry.index]
+    const text = typeof message.content === "string" ? message.content : message.text
+    estimates[entry.index] =
+      entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).length *
+      resolveImageInputLimits(options.limits).estimatedTokensPerImage
+  }
+  return estimates
 }
 
 function unavailableHistory(text: string) {
@@ -27,46 +92,28 @@ function unavailableHistory(text: string) {
 export async function materializeChatImages(
   threadId: string,
   original: BaseMessage[],
-  scope?: ChatImageMessageScope
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {},
+  context: ChatImageRequestContext = {}
 ) {
   if (!scope) return original
   const desktop = isDesktopChatImageScope(scope)
   if (!desktop && !scope.messageId) return original
-  const expectedSource = desktop ? undefined : "bot"
   const messages = [...original]
-  let count = 0
-  for (let index = messages.length - 1; index >= 0; index--) {
+  const plan = requestPlan(threadId, original, scope, options, context, true)
+  for (const { index, refs, required, action } of plan) {
     const message = messages[index]
-    if (!HumanMessage.isInstance(message)) continue
-    if (desktop && message.additional_kwargs.cmb_chat_images_source === "bot") continue
-    if (!desktop && message.id !== scope.messageId) continue
-    const declared = message.additional_kwargs.cmb_chat_images as SubmittedChatImage[] | undefined
-    const exact = scope !== "desktop" && Boolean(scope.messageId && message.id === scope.messageId)
-    if (
-      !exact &&
-      !declared?.length &&
-      !(typeof message.content === "string" && message.content.includes('media="image"'))
-    )
-      continue
-    const receipt = message.id ? boundChatImageReceipt(threadId, message.id) : undefined
-    const refs = receipt?.source === expectedSource ? (receipt?.images ?? []) : []
-    const required = !desktop || scope === "desktop" || exact
     let text = typeof message.content === "string" ? message.content : message.text
-    if (!refs.length) {
-      if (exact || declared?.length) {
-        if (required) throw new Error("本会话无法读取该图片，请重新添加")
-        messages[index] = new HumanMessage({
-          id: message.id,
-          content: unavailableHistory(text),
-          name: message.name
-        })
-      }
+    if (action === "unavailable") {
+      messages[index] = new HumanMessage({
+        id: message.id,
+        content: unavailableHistory(text),
+        name: message.name
+      })
       continue
     }
     if (!desktop) scope.validateAccess?.()
-    if (count + refs.length > MAX_CHAT_IMAGES) {
-      if (required && (scope !== "desktop" || refs.length > MAX_CHAT_IMAGES))
-        throw new Error("图片数量超限")
+    if (action === "omit") {
       // Keep the document text and labels when older pixels no longer fit this request.
       for (const ref of refs)
         text = text.replace(
@@ -74,7 +121,6 @@ export async function materializeChatImages(
           () => ref.filename + "（历史图片未随本次请求发送）"
         )
       messages[index] = new HumanMessage({ id: message.id, content: text, name: message.name })
-      count = MAX_CHAT_IMAGES
       continue
     }
     const parts: Array<string | Awaited<ReturnType<typeof readChatImage>>> = []
@@ -102,7 +148,6 @@ export async function materializeChatImages(
     }
     if (text) parts.push(text)
     if (!desktop) scope.validateAccess?.()
-    count += imageCount
     const content = imageCount
       ? parts.map((part) =>
           typeof part === "string" ? { type: "text" as const, text: part } : part
@@ -113,13 +158,23 @@ export async function materializeChatImages(
   return messages
 }
 
-export function createChatImageMiddleware(threadId: string, scope?: ChatImageMessageScope) {
+export function createChatImageMiddleware(
+  threadId: string,
+  scope?: ChatImageMessageScope,
+  options: ChatImageBudgetOptions = {}
+) {
   return createMiddleware({
     name: "chatImageInput",
     wrapModelCall: async (request, handler) =>
       handler({
         ...request,
-        messages: await materializeChatImages(threadId, request.messages, scope)
+        messages: await materializeChatImages(threadId, request.messages, scope, options, {
+          ...(request as { [CHAT_IMAGE_REQUEST_CONTEXT]?: ChatImageRequestContext })[
+            CHAT_IMAGE_REQUEST_CONTEXT
+          ],
+          systemMessage: request.systemMessage,
+          tools: request.tools
+        })
       })
   })
 }

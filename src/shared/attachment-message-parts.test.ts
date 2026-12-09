@@ -1,4 +1,4 @@
-import { submittedAttachmentImages } from "./file-attachment"
+import { MAX_ATTACHMENT_PICKER_FILES, submittedAttachmentImages } from "./file-attachment"
 import { describe, expect, it } from "vitest"
 import { buildAttachmentMessageParts, chatAttachmentBudgetError } from "./attachment-message-parts"
 
@@ -13,8 +13,9 @@ describe("ordinary submission attachment budgets", () => {
       buildAttachmentMessageParts(sizes.map(document)).attachmentModelBlocks
     expect(chatAttachmentBudgetError(message([12_000, 12_000]), 1)).toBeUndefined()
     expect(chatAttachmentBudgetError(message([12_001, 12_000]), 1)).toContain("24,000")
-    expect(chatAttachmentBudgetError(message([3, 3]), 2)).toContain("3")
-    expect(chatAttachmentBudgetError(message([0, 0, 0, 0]))).toContain("3")
+    expect(chatAttachmentBudgetError(message([3, 3]), 2)).toBeUndefined()
+    expect(chatAttachmentBudgetError(message([0, 0, 0, 0]))).toBeUndefined()
+    expect(chatAttachmentBudgetError(message(Array(MAX_ATTACHMENT_PICKER_FILES + 1).fill(0)))).toContain("客户端处理上限")
     expect(chatAttachmentBudgetError("普通提问".repeat(10_000))).toBeUndefined()
   })
 })

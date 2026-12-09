@@ -75,4 +75,52 @@ describe("stored model token budgets", () => {
       maxOutputTokens: 27_799
     })
   })
+
+  it("round trips optional image limits through persisted and public model projections", async () => {
+    const storage = await import("./storage")
+    const imageInputLimits = {
+      maxImages: 8,
+      maxImageBytes: 1024,
+      maxRequestBytes: 8192,
+      estimatedTokensPerImage: 2048
+    }
+    const config = {
+      name: "Vision",
+      baseUrl: "https://example.com/v1",
+      model: "vision",
+      inputModalities: ["text", "image"] as ("text" | "image")[],
+      imageInputLimits
+    }
+    const id = storage.upsertCustomModelConfig(config)
+    vi.resetModules()
+    const reloaded = await import("./storage")
+    expect(
+      reloaded.getCustomModelConfigs().find((item) => item.id === id)?.imageInputLimits
+    ).toEqual(imageInputLimits)
+    expect(reloaded.getCustomModelConfigById(id)?.imageInputLimits).toEqual(imageInputLimits)
+    expect(reloaded.getCustomModelPublicConfigById(id)?.imageInputLimits).toEqual(imageInputLimits)
+    reloaded.upsertCustomModelConfig({ ...config, id, imageInputLimits: undefined })
+    expect(reloaded.getCustomModelConfigById(id)?.imageInputLimits).toBeUndefined()
+  })
+
+  it("normalizes invalid persisted image limits independently", async () => {
+    const storage = await import("./storage")
+    const id = storage.upsertCustomModelConfig({
+      name: "Malformed vision",
+      baseUrl: "https://example.com/v1",
+      model: "vision",
+      imageInputLimits: {
+        maxImages: -3,
+        maxImageBytes: 1.5,
+        maxRequestBytes: Infinity,
+        estimatedTokensPerImage: 8192
+      }
+    })
+    expect(storage.getCustomModelConfigById(id)?.imageInputLimits).toEqual({
+      estimatedTokensPerImage: 8192
+    })
+    expect(storage.getCustomModelPublicConfigById(id)?.imageInputLimits).toEqual({
+      estimatedTokensPerImage: 8192
+    })
+  })
 })

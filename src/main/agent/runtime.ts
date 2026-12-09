@@ -1,5 +1,13 @@
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
-import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
+import {
+  createChatImageMiddleware,
+  estimateChatImageTokens,
+  isDesktopChatImageScope,
+  type ChatImageMessageScope,
+  type ChatImageBudgetOptions,
+  type ChatImageRequestContext
+} from "./chat-image-middleware"
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
@@ -2627,6 +2635,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     openingReplyReminder = false,
     onBotDispatchFeedback,
     chatImageMessageScope,
+    chatImageBudget,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
@@ -2640,6 +2649,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
+    chatImageBudget?: ChatImageBudgetOptions
     onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
     openingReplyReminder?: boolean
     botResultReport?: boolean
@@ -2755,6 +2765,10 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   }
   const mainSummarizationOptions = {
     chatImageMessageScope,
+    ...(threadId && {
+      getImageTokenEstimates: (messages: BaseMessage[], context?: ChatImageRequestContext) =>
+        estimateChatImageTokens(threadId, messages, chatImageMessageScope, chatImageBudget, context)
+    }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -3495,7 +3509,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ),
       ...(onBotDispatchFeedback ? [createBotDispatchFeedbackMiddleware(onBotDispatchFeedback)] : []),
       createCmbSummarizationMiddleware(mainSummarizationOptions),
-      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope)] : []),
+      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope, chatImageBudget)] : []),
       anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
       // Recover from malformed/truncated tool-call JSON (deepseek et al.): promote
       // invalid_tool_calls into normalized tool_calls (the guard middleware above
@@ -4450,13 +4464,13 @@ function normalizeLailasInputOverflow(response: Response, rawBody: string): Resp
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
+  capture?: { threadId?: string; allowImages?: boolean; imageInputLimits?: ImageInputLimits; validateImageAccess?: () => void },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
   const totalAttempts = Math.max(1, maxAttempts)
   const maxRetries = totalAttempts - 1
   return async (input, init) => {
-    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
+    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
     if (imageRequest?.rejection) return imageRequest.rejection
     const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
     const parentSignal = (init?.signal ?? undefined) as AbortSignal | undefined
@@ -4836,6 +4850,7 @@ function configureLocalCompactionTokenEstimation(model: ChatOpenAI): ChatOpenAI 
 export function getModelInstance(
   customConfig: {
     inputModalities?: ("text" | "image")[]
+    imageInputLimits?: ImageInputLimits
     id: string
     model: string
     baseUrl: string
@@ -4886,7 +4901,7 @@ export function getModelInstance(
   const modelFetch = createRetryingFetch(
     retryHooks,
     maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, allowImages: purpose === "agent" &&
+    { threadId: captureThreadId, validateImageAccess, imageInputLimits: customConfig.imageInputLimits, allowImages: purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -7660,6 +7675,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
     chatImageMessageScope: options.chatImageMessageScope,
+    chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits },
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
     soloTaskTraceManager,
     actionStationarityTurnId,

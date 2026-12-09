@@ -8,13 +8,17 @@ import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { Worker, type WorkerOptions } from "node:worker_threads"
 import { transformSync } from "esbuild"
-import { HumanMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, type BaseMessage } from "@langchain/core/messages"
 import sharp from "sharp"
-import { buildAttachmentMessageParts } from "../shared/attachment-message-parts"
+import { buildAttachmentMessageParts, chatImageMarker } from "../shared/attachment-message-parts"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages,
   mergeCheckpointAuthorityTranscriptMessages } from "../shared/checkpoint-transcript"
 import { threadIncarnationKey } from "../shared/thread-incarnation"
-import { materializeChatImages } from "./agent/chat-image-middleware"
+import {
+  createChatImageMiddleware,
+  estimateChatImageTokens,
+  materializeChatImages
+} from "./agent/chat-image-middleware"
 import { captureThreadIncarnation } from "./services/thread-incarnation"
 import {
   abandonOldWorkspaceChatImages,
@@ -27,6 +31,7 @@ import {
   copyBoundChatImages,
   captureDesktopImageAccess,
   getChatImageHistoryProjections,
+  getChatImageSize,
   getChatImageSubmissionStatus,
   hasReadableDesktopChatImages,
   settleContinuedChatImageSubmission,
@@ -93,6 +98,46 @@ describe("chat image input", () => {
     if (!first || !("owner" in first)) throw new Error("missing original claim")
     return { input, owner: first.owner }
   }
+
+  it("sends and restores four images through queue, admission, receipt, preview and model planning", async () => {
+    const threadId = "four-image-lifecycle"
+    db.createThread(threadId)
+    const pixels = await sharp({ create: { width: 6, height: 4, channels: 3, background: "red" } }).png().toBuffer()
+    const refs: Array<{ id: string; filename: string; slot: number }> = []
+    for (let slot = 0; slot < 4; slot++) {
+      const file = await stageChatImage(threadId, "sample.png", Uint8Array.from(pixels).buffer,
+        { draftWorkspace: "" })
+      refs.push({ id: file.image!.id, filename: file.filename, slot })
+    }
+    const messageId = crypto.randomUUID()
+    const text = "Compare all four: " + refs.map(chatImageMarker).join("\n")
+    pinQueuedChatImages(threadId, null, messageId, refs.map(ref => ref.id))
+    for (const ref of refs) await discardChatDraftImage(threadId, null, ref.id)
+    const request = { threadId, userMessageId: messageId, message: text, chatImages: refs }
+    const claim = beginChatImageSubmission(request)
+    if (!claim || !("owner" in claim)) throw new Error("expected owner")
+    const approved = await approveChatImages(threadId, text, text, refs, messageId)
+    expect(approved).toEqual(refs)
+    claim.owner.accept(text, approved)
+    claim.owner.start()
+    claim.owner.finish("success")
+    claim.owner.release()
+    expect(boundChatImageReceipt(threadId, messageId)?.images).toEqual(refs)
+    expect(await readMessageChatImages(threadId, messageId, () => {})).toHaveLength(4)
+    for (const ref of refs) expect(getChatImageSize(threadId, ref.id)).toBeGreaterThan(0)
+    const scope = { source: "desktop" as const, messageId }
+    const messages = [new HumanMessage({ id: messageId, content: text })]
+    const before = JSON.stringify(messages)
+    const outbound = await materializeChatImages(threadId, messages, scope, { inputBudgetTokens: 100_000 })
+    expect(JSON.stringify(outbound).match(/"type":"image_url"/g)).toHaveLength(4)
+    expect(estimateChatImageTokens(threadId, messages, scope, { inputBudgetTokens: 100_000 })).toEqual([16384])
+    await expect(materializeChatImages(threadId, messages, scope, { limits: { maxImages: 3 } }))
+      .rejects.toThrow()
+    expect(JSON.stringify(messages)).toBe(before)
+    expect(boundChatImageReceipt(threadId, messageId)?.images).toEqual(refs)
+    const replay = beginChatImageSubmission(request)
+    expect(replay && "replay" in replay).toBe(true)
+  })
 
   it("previews only approved message images in slot order and rechecks their owner after reading", async () => {
     const threadId = "sent-image-preview"
@@ -514,7 +559,7 @@ describe("chat image input", () => {
       bindChatImages("parent", id, body, [ref], [ref])
       return new HumanMessage({ id, content: body })
     })
-    const result = await materializeChatImages("parent", messages, "desktop")
+    const result = await materializeChatImages("parent", messages, "desktop", { limits: { maxImages: 3 } })
     expect(result[0].content).toContain("历史图片未随本次请求发送")
     expect(result.slice(1).every(message => Array.isArray(message.content))).toBe(true)
   })
@@ -561,6 +606,13 @@ describe("chat image input", () => {
       const decoded = await sharp(Buffer.from(content[1].image_url.url.split(",")[1], "base64"))
         .raw().toBuffer()
       expect(decoded[2]).toBeGreaterThan(240)
+      await expect(getModelInstance({ ...config, inputModalities: ["text", "image"],
+        imageInputLimits: { maxImages: 3 } }, undefined, 1)
+        .invoke([...messages, ...messages, ...messages, ...messages])).rejects.toThrow("3 张")
+      await expect(getModelInstance({ ...config, inputModalities: ["text", "image"],
+        imageInputLimits: { maxImageBytes: 1 } }, undefined, 1)
+        .invoke(messages)).rejects.toThrow("单张图片")
+      expect(recorded).toHaveLength(1)
       simulateRetry = true
       const validate = vi.fn(() => {
         if (recorded.length > 1) throw new Error("task grant revoked")
@@ -575,9 +627,144 @@ describe("chat image input", () => {
     }
   }, 60_000)
 
+  it.each([4, 10])(
+    "keeps %i image turns intact at 100k of 896k context through the real middleware chain",
+    async (imageTurns) => {
+      const { getModelInstance } = await import("./agent/runtime")
+      const { createCmbSummarizationMiddleware } =
+        await import("./agent/context-summarization-middleware")
+      const threadId = "image-context-chain-" + imageTurns
+      db.createThread(threadId)
+      const received: Array<{ messages: Array<{ content: unknown }> }> = []
+      const server = createServer(async (request, response) => {
+        const chunks: Buffer[] = []
+        for await (const chunk of request) chunks.push(Buffer.from(chunk))
+        received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(
+          JSON.stringify({
+            id: "image-context-reply",
+            object: "chat.completion",
+            created: 1,
+            model: "fixture",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "received" },
+                finish_reason: "stop"
+              }
+            ]
+          })
+        )
+      })
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done))
+      try {
+        const pixels = await sharp({
+          create: { width: 8, height: 4, channels: 3, background: "blue" }
+        })
+          .png()
+          .toBuffer()
+        const asset = await stageChatImage(threadId, "history.png", Uint8Array.from(pixels).buffer)
+        const refs = [{ id: asset.image!.id, filename: asset.filename, slot: 0 }]
+        const marker = buildAttachmentMessageParts([asset]).attachmentModelBlocks
+        const messages: BaseMessage[] = []
+        for (let index = 0; index < imageTurns; index++) {
+          const id = "turn-" + index
+          const body = "Keep question " + index + marker
+          bindChatImages(threadId, id, body, refs, refs)
+          messages.push(
+            new HumanMessage({
+              id,
+              content: body,
+              // Legacy checkpoints can omit metadata; the durable receipt remains authoritative.
+              additional_kwargs: index % 2 ? { cmb_chat_images: refs } : {}
+            })
+          )
+          if (index < imageTurns - 1)
+            messages.push(
+              new AIMessage({
+                content: "Keep answer " + index,
+                usage_metadata: {
+                  input_tokens: 99_000,
+                  output_tokens: 1_000,
+                  total_tokens: 100_000
+                }
+              })
+            )
+        }
+        const original = JSON.stringify(messages)
+        const scope = { source: "desktop" as const, messageId: "turn-" + (imageTurns - 1) }
+        const summarize = vi.fn(async () => {
+          throw new Error("unexpected conversation compaction")
+        })
+        const archive = vi.fn(async (path: string) => ({ path }))
+        const diagnostic = vi.fn()
+        const summary = createCmbSummarizationMiddleware({
+          model: { profile: { maxInputTokens: 896_000 }, invoke: summarize } as never,
+          backend: { write: archive } as never,
+          chatImageMessageScope: scope,
+          getImageTokenEstimates: (input) => estimateChatImageTokens(threadId, input, scope),
+          maxInputTokens: 896_000,
+          trigger: { type: "tokens", value: 800_000 },
+          keep: { type: "tokens", value: 80_000 },
+          onDiagnostic: diagnostic
+        })
+        type Request = { messages: BaseMessage[]; state: Record<string, unknown>; tools: never[] }
+        type Wrap = (
+          request: Request,
+          handler: (request: Request) => Promise<AIMessage>
+        ) => Promise<unknown>
+        const wrapSummary = summary.wrapModelCall as unknown as Wrap
+        const wrapImages = createChatImageMiddleware(threadId, scope)
+          .wrapModelCall as unknown as Wrap
+        const address = server.address()
+        if (!address || typeof address === "string") throw new Error("unexpected server address")
+        const model = getModelInstance(
+          {
+            id: threadId,
+            model: "fixture",
+            apiKey: "fixture",
+            baseUrl: "http://127.0.0.1:" + address.port + "/v1",
+            inputModalities: ["text", "image"]
+          },
+          undefined,
+          1
+        )
+        await wrapSummary(
+          { messages, state: {}, tools: [] },
+          (request) =>
+            wrapImages(request, (request) => model.invoke(request.messages)) as Promise<AIMessage>
+        )
+        expect(summarize).not.toHaveBeenCalled()
+        expect(archive).not.toHaveBeenCalled()
+        expect(diagnostic).not.toHaveBeenCalled()
+        expect(received).toHaveLength(1)
+        expect(received[0].messages).toHaveLength(messages.length)
+        const content = JSON.stringify(received[0].messages)
+        expect(content.match(/"type":"image_url"/g)).toHaveLength(imageTurns)
+        for (let index = 0; index < imageTurns; index++) {
+          expect(content).toContain("Keep question " + index)
+          if (index < imageTurns - 1) expect(content).toContain("Keep answer " + index)
+        }
+        expect(content).not.toContain("历史图片未随本次请求发送")
+        expect(JSON.stringify(messages)).toBe(original)
+        expect(original).not.toContain("base64")
+        expect(boundChatImageReceipt(threadId, "turn-0")?.images).toEqual(refs)
+      } finally {
+        server.closeAllConnections()
+        await new Promise<void>((done) => server.close(() => done()))
+      }
+    },
+    60_000
+  )
+
   it.each([
     { status: 400, reason: "text only", overflow: false, dataUrl: false, textOnly: true },
     { status: 400, reason: "invalid image", overflow: false, dataUrl: false },
+    { status: 400, reason: "Input image exceeds pixel limit", overflow: false, dataUrl: true },
+    { status: 413, reason: "Request Entity Too Large", overflow: false, dataUrl: true },
+    { status: 413, reason: "image payload too large", overflow: false, dataUrl: false },
+    { status: 413, reason: "maximum context length is 4096 tokens", overflow: true, dataUrl: true },
     { status: 485, reason: "任务上下文超过最大限度", overflow: true, dataUrl: true },
     { status: 580, reason: "任务上下文超过最大限度", overflow: true, dataUrl: false },
     { status: 485, reason: "服务暂时不可用", overflow: false, dataUrl: false },
@@ -677,6 +864,41 @@ describe("chat image input", () => {
       .png().toBuffer()
     await expect(stageChatImage("parent", "wide.png", Uint8Array.from(wide).buffer)).rejects.toThrow()
   })
+
+  it("normalizes a 2300 by 2800 photo independently of the conversation context", async () => {
+    const pixels = await sharp({
+      create: {
+        width: 2300,
+        height: 2800,
+        channels: 3,
+        background: "blue"
+      }
+    })
+      .png()
+      .toBuffer()
+    const asset = await stageChatImage("parent", "large-photo.png", Uint8Array.from(pixels).buffer)
+    const normalized = await readChatImage("parent", asset.image!.id)
+    const output = Buffer.from(normalized.image_url.url.split(",")[1], "base64")
+    const metadata = await sharp(output).metadata()
+    expect(metadata).toMatchObject({ format: "webp", width: 1682, height: 2048 })
+    expect(output.byteLength).toBeLessThanOrEqual(2 * 1024 * 1024)
+  }, 30_000)
+
+  it("explains the safe pixel limit before decoding a photo larger than 16 megapixels", async () => {
+    const pixels = await sharp({
+      create: {
+        width: 4001,
+        height: 4000,
+        channels: 3,
+        background: "blue"
+      }
+    })
+      .png()
+      .toBuffer()
+    await expect(
+      stageChatImage("parent", "unsafe-photo.png", Uint8Array.from(pixels).buffer)
+    ).rejects.toThrow(/1600 万像素/)
+  }, 30_000)
 
   it("reclaims failed Bot stages on release or restart while retaining a second holder", async () => {
     const source = await sharp({ create: { width: 1, height: 1, channels: 3, background: "red" } }).png().toBuffer()

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
-import { copyFile, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises"
+import { lstatSync } from "node:fs"
+import { copyFile, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { decodeChatImage } from "./chat-image-decoder"
 import { createModelImageBlock } from "./models/image-request"
@@ -11,8 +12,9 @@ import type { AgentInvokeParams } from "./types"
 import { chatImageMarker } from "../shared/attachment-message-parts"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { threadIncarnationKey } from "../shared/thread-incarnation"
-import { MAX_CHAT_IMAGES, type DraftAttachmentImage, type SubmittedChatImage, type ChatImageRef,
+import { MAX_CHAT_IMAGE_REFERENCES, type DraftAttachmentImage, type SubmittedChatImage, type ChatImageRef,
   type FileAttachment } from "../shared/file-attachment"
+import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../shared/chat-image-budget"
 
 const validId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 const MAX_STAGED_CHAT_IMAGE_BYTES = 2 * 1024 * 1024
@@ -99,9 +101,18 @@ Promise<FileAttachment> {
 
 export async function readChatImage(threadId: string, id: string) {
   if (typeof id !== "string" || !validId.test(id)) throw new Error("图片引用无效")
-  const data = await readFile(join(scope(threadId), id + ".webp"))
-  if (!isStagedChatImage(data, data.length)) throw new Error("图片内容无效或超过预算")
-  return createModelImageBlock("data:image/webp;base64," + data.toString("base64"))
+  return createModelImageBlock(await readPreviewImage(threadId, id))
+}
+
+/** Read trusted local size, including legacy receipts without image metadata. */
+export function getChatImageSize(threadId: string, id: string): number | undefined {
+  if (typeof id !== "string" || !validId.test(id)) return undefined
+  try {
+    const info = lstatSync(join(scope(threadId), id + ".webp"))
+    if (info.isFile() && !info.isSymbolicLink() && info.size >= 12 &&
+        info.size <= MAX_STAGED_CHAT_IMAGE_BYTES) return info.size
+  } catch { /* A missing historical image is represented as unavailable by the planner. */ }
+  return undefined
 }
 
 export async function readDraftChatImage(threadId: string, id: string, assertCurrent: () => void): Promise<string> {
@@ -136,17 +147,30 @@ export async function readMessageChatImages(
     assertCurrent()
     const receipt = boundChatImageReceipt(threadId, messageId)
     if (!receipt || receipt.source === "bot") return []
-    if (receipt.images.length > MAX_CHAT_IMAGES) throw new Error("图片数量超限")
+    if (receipt.images.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
     return [...receipt.images].sort((left, right) => left.slot - right.slot)
   }
   const refs = manifest()
   if (!refs.length) return []
-  const results = await Promise.allSettled(refs.map(async ref => ({
-    filename: ref.filename,
-    url: await readPreviewImage(threadId, ref.id)
-  })))
+  const images: DraftAttachmentImage[] = []
+  let totalBytes = 0
+  for (const ref of refs) {
+    const size = getChatImageSize(threadId, ref.id)
+    if (size === undefined) continue
+    if (totalBytes + size > MAX_MODEL_REQUEST_IMAGE_BYTES)
+      throw new Error("图片预览总大小超过客户端资源上限")
+    try {
+      const url = await readPreviewImage(threadId, ref.id)
+      totalBytes += Buffer.byteLength(url.slice(url.indexOf(",") + 1), "base64")
+      if (totalBytes > MAX_MODEL_REQUEST_IMAGE_BYTES)
+        throw new Error("图片预览总大小超过客户端资源上限")
+      images.push({ filename: ref.filename, url })
+    } catch (error) {
+      if (totalBytes > MAX_MODEL_REQUEST_IMAGE_BYTES) throw error
+      // Preserve existing partial-preview behavior for unavailable historical files.
+    }
+  }
   if (JSON.stringify(refs) !== JSON.stringify(manifest())) throw new Error("图片消息已变更")
-  const images = results.flatMap(result => result.status === "fulfilled" ? [result.value] : [])
   if (!images.length) throw new Error("图片文件不可用")
   return images
 }
@@ -156,14 +180,14 @@ export async function readMessageChatImages(
 export async function approveChatImages(threadId: string, initial: string, prepared: string,
   images: SubmittedChatImage[] | undefined, messageId?: string): Promise<SubmittedChatImage[]> {
   if (!images?.length) return []
-  if (!Array.isArray(images) || images.length > 3) throw new Error("图片数量超限")
+  if (!Array.isArray(images) || images.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
   const ids = new Set<string>()
   const slots = new Set<number>()
   const approved: SubmittedChatImage[] = []
   const root = scope(threadId)
   for (const image of images) {
     if (!image || typeof image.id !== "string" || !validId.test(image.id) || ids.has(image.id) || slots.has(image.slot) ||
-      !Number.isInteger(image.slot) || image.slot < 0 || image.slot >= 3 ||
+      !Number.isInteger(image.slot) || image.slot < 0 || image.slot >= MAX_CHAT_IMAGE_REFERENCES ||
       typeof image.filename !== "string" || image.filename.length > 512) throw new Error("图片引用无效")
     ids.add(image.id)
     slots.add(image.slot)
@@ -288,7 +312,7 @@ function assertImageInputOwner(threadId: string, id: string, messageId?: string)
 }
 
 export function pinQueuedChatImages(threadId: string, workspace: string | null, messageId: string, ids: string[], previousMessageId = "") {
-  if (!validId.test(messageId) || !Array.isArray(ids) || !ids.length || ids.length > 3 ||
+  if (!validId.test(messageId) || !Array.isArray(ids) || !ids.length || ids.length > MAX_CHAT_IMAGE_REFERENCES ||
       new Set(ids).size !== ids.length || ids.some(id => typeof id !== "string" || !validId.test(id)))
     throw new Error("图片队列引用无效")
   const db = getDb(), key = normalizeGitWorkspacePathKey(workspace ?? "")
@@ -415,7 +439,7 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
   | { replay: Promise<ChatImageReceipt | undefined> }
   | undefined {
   const { threadId, userMessageId, message, chatImages = [] } = request
-  if (!Array.isArray(chatImages) || chatImages.length > 3) throw new Error("图片数量超限")
+  if (!Array.isArray(chatImages) || chatImages.length > MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用超过客户端工作量上限")
   if (!userMessageId?.trim()) {
     if (chatImages.length) throw new Error("图片消息缺少提交标识")
     return
@@ -427,7 +451,7 @@ export function beginChatImageSubmission(request: AgentInvokeParams):
   const refs = chatImages.map(ref => {
     if (!ref || typeof ref.id !== "string" || !validId.test(ref.id) ||
       typeof ref.filename !== "string" || ref.filename.length > 512 ||
-      !Number.isInteger(ref.slot) || ref.slot < 0 || ref.slot >= 3) throw new Error("图片引用无效")
+      !Number.isInteger(ref.slot) || ref.slot < 0 || ref.slot >= MAX_CHAT_IMAGE_REFERENCES) throw new Error("图片引用无效")
     return [ref.id, ref.slot, ref.filename]
   })
   const sourceScope = currentSubmissionScope(threadId)

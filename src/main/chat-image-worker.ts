@@ -7,7 +7,12 @@ async function normalizeImage() {
   const source = Buffer.from(bytes)
   sharp.concurrency(1)
   const decoder = sharp(source, { limitInputPixels: 16_000_000, failOn: "warning" })
-  const meta = await decoder.metadata()
+  const meta = await decoder.metadata().catch((error: unknown) => {
+    if (error instanceof Error && /input image exceeds pixel limit/i.test(error.message)) {
+      throw new Error("图片像素超过本地安全上限（1600 万像素），请缩小图片后重试")
+    }
+    throw error
+  })
   const expected = extension === ".jpg" || extension === ".jpeg" ? "jpeg" : extension.slice(1)
   if (meta.format !== expected || !meta.width || !meta.height ||
     Math.max(meta.width, meta.height) > 8192 || (meta.pages ?? 1) > 1)

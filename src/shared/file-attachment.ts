@@ -85,10 +85,13 @@ export interface DraftChatImageRequest {
   imageId: string
 }
 
-export const MAX_CHAT_IMAGES = 3
+/** Client metadata/decoding work guard, independent of model image capabilities. */
+export const MAX_CHAT_IMAGE_REFERENCES = 256
 export const MAX_ATTACHMENT_FILE_BYTES = 5 * 1024 * 1024
 export const MAX_ATTACHMENT_TOTAL_CHARS = 24_000
-export const MAX_ATTACHMENT_PICKER_FILES = 3
+/** Client attachment work guard; model admission uses the actual request budget. */
+export const MAX_ATTACHMENT_PICKER_FILES = 256
+export const MAX_ATTACHMENT_TOTAL_BYTES = 32 * 1024 * 1024
 export const MAX_ATTACHMENT_FILE_NAME_LENGTH = 512
 export const MAX_REQUIREMENT_BACKGROUND_FILE_BYTES = 10 * 1024 * 1024
 export const MAX_REQUIREMENT_BACKGROUND_FILES = 10
@@ -174,4 +177,17 @@ export function attachmentFallbackText(files: readonly FileAttachment[]): string
   const hasDocument = files.some(file => !file.image &&
     !(file.botInputId && ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)))
   return hasDocument ? "请分析以下文件内容。" : ""
+}
+
+/** Check the entire selection before allocating its ArrayBuffers. */
+export function attachmentSourceBudgetError(files: readonly { size: number }[], existingBytes = 0): string | undefined {
+  if (!Number.isSafeInteger(existingBytes) || existingBytes < 0) return "附件大小无效"
+  let total = existingBytes
+  if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 32 MiB"
+  for (const file of files) {
+    if (!Number.isSafeInteger(file.size) || file.size < 0) return "附件大小无效"
+    total += file.size
+    if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 32 MiB"
+  }
+  return undefined
 }

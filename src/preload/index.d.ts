@@ -1,5 +1,6 @@
 import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
 import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
+import type { ImageInputLimits } from "../shared/chat-image-budget"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
@@ -1431,6 +1432,8 @@ interface CustomAPI {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1449,6 +1452,8 @@ interface CustomAPI {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      imageInputLimits?: ImageInputLimits
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1470,6 +1475,8 @@ interface CustomAPI {
         name: string
         baseUrl: string
         model: string
+        inputModalities?: ("text" | "image")[]
+        imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1509,6 +1516,8 @@ interface CustomAPI {
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1523,11 +1532,12 @@ interface CustomAPI {
     }) => Promise<void>
     // Backward-compatible alias, prefer upsertCustomConfig in new code.
     upsertCustomConfig: (config: {
-      inputModalities?: ("text" | "image")[]
       id?: string
       name: string
       baseUrl: string
       model: string
+      inputModalities?: ("text" | "image")[]
+      imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number

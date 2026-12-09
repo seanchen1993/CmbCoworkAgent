@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "./chat-image-budget"
 import { IDLE_MODEL_OUTSIDE_HOURS_MESSAGE, IDLE_MODEL_SERVICE_HOURS } from "./idle-model-service-window"
 
 export type ModelInputModality = "text" | "image"
@@ -51,6 +52,7 @@ export function isModelSelectable(
  * client-side preset for that model.
  */
 export interface RemoteModelCatalogItem {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id?: string
   enabled?: boolean

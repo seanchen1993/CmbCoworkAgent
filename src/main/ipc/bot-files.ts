@@ -1,4 +1,4 @@
-import { BotImageImportBatch, readBotAttachmentImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
+import { BotImageImportBatch, readBotAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
 import { decodeChatImage } from "../chat-image-decoder"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { botImageMime } from "../../shared/bots/input-files"
@@ -8,6 +8,7 @@ import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import {
   MAX_ATTACHMENT_FILE_BYTES,
+  attachmentSourceBudgetError,
   isVisualDocumentPath,
   MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
@@ -418,8 +419,9 @@ export function registerBotFileHandlers(
     workId?: unknown
   ): Promise<string[] | FileAttachment[]> => {
     const limit = maxFiles === undefined ? 20 : maxFiles
-    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 20)
-      throw new BotError("INVALID_INPUT", "文件数量限制必须为 1 到 20")
+    const maxLimit = asAttachments ? MAX_ATTACHMENT_PICKER_FILES : 20
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > maxLimit)
+      throw new BotError("INVALID_INPUT", `文件数量限制必须为 1 到 ${maxLimit}`)
     if (
       typeof maxChars !== "number" ||
       !Number.isSafeInteger(maxChars) ||
@@ -455,6 +457,13 @@ export function registerBotFileHandlers(
         imported.push(target.id)
       }
       return imported
+    }
+    const sizes: { size: number }[] = []
+    for (const source of selected.filePaths) {
+      const opened = await openStableFileHandle(dirname(source), source)
+      try { sizes.push({ size: opened.size }) } finally { await opened.handle.close() }
+      const budgetError = attachmentSourceBudgetError(sizes)
+      if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
     }
     let remainingChars = maxChars
     const retain = group === undefined && !work?.source
@@ -607,6 +616,8 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "拖入文件无效或超过 5 MiB")
         return { fileName, bytes }
       })
+      const budgetError = attachmentSourceBudgetError(files.map(file => ({ size: file.bytes.byteLength })))
+      if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
       const { host, bot, workspace, group, work, validate } = context(hostId, botId, groupId, workId)
       if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
       assertCanAttachWithoutText(maxChars, files.map(file => file.fileName), !work?.source)
@@ -696,9 +707,7 @@ export function registerBotFileHandlers(
     const groupId = botIdentifier(group), messageId = botIdentifier(message)
     const lookup = () => host.groupMessageImageInputs(groupId, messageId)
     const files = lookup()
-    const images: DraftAttachmentImage[] = []
-    for (const file of files)
-      images.push(...await readBotAttachmentImages(file, "bot-group-preview:" + file.id))
+    const images = await readBotMessageImages(files)
     const current = lookup()
     if (current.length !== files.length || current.some((file, i) =>
       file.id !== files[i].id || file.file.filePath !== files[i].file.filePath))

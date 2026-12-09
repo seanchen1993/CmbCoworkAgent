@@ -4,7 +4,7 @@ import type { BotWorkConversationResolution } from "../../../shared/bots/convers
 import type { BotOrdinaryThreadRef } from "../../../shared/bots/thread-history"
 import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
 import { isBotMessageReply } from "../../../shared/bots/message-reply"
-import { attachmentImages, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGES } from "../../../shared/file-attachment"
+import { attachmentImages, MAX_ATTACHMENT_PICKER_FILES, MAX_CHAT_IMAGE_REFERENCES } from "../../../shared/file-attachment"
 import type { useThreadContext } from "./thread-context"
 import { isThreadRetired } from "./store"
 import type { Thread } from "../types"
@@ -67,7 +67,7 @@ const ordinaryImageFile = z.object({
 })
 const ordinaryImageDraft = draftFields.extend({
   attachments: z.array(z.union([ordinaryImageFile, botDraftContentSchema.shape.attachments.element
-    .safeExtend({ embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGES).optional() })]))
+    .safeExtend({ embeddedImages: z.array(draftImageRef).max(MAX_CHAT_IMAGE_REFERENCES).optional() })]))
     .max(MAX_ATTACHMENT_PICKER_FILES)
 })
 

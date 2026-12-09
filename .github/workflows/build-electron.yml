@@ -80,10 +80,23 @@ jobs:
           src/main/bots/history-input-projection.test.ts
           src/main/bots/input-files.test.ts
           src/main/bots/input-images.test.ts
+          src/main/bots/image-import.test.ts
           src/main/bots/delivery-receipt-path.test.ts
           src/main/file-parser.test.ts
           src/main/file-attachment-parser/client.test.ts
           src/main/chat-images.test.ts
+          src/main/agent/chat-image-plan.test.ts
+          src/main/agent/chat-image-middleware.test.ts
+          src/main/agent/deepagents-summarization-regression.test.ts
+          src/main/models/image-request.test.ts
+          src/main/models/registry.test.ts
+          src/main/storage-model-token-budget.test.ts
+          src/shared/chat-image-budget.test.ts
+          src/shared/file-attachment.test.ts
+          src/renderer/src/lib/image-input-limits-form.test.ts
+          src/renderer/src/lib/bot-conversation-draft.test.ts
+          src/renderer/src/lib/bot-group-drafts.test.ts
+          src/renderer/src/lib/bot-new-chat-files.test.ts
           src/main/workspace-chat-image.test.ts
           src/main/ipc/managed-background-cancellation.test.ts
           src/shared/attachment-message-parts.test.ts

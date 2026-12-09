@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
 // Re-export types from electron for use in renderer
 
 import type {
@@ -53,6 +54,7 @@ export interface Provider {
 }
 
 export interface ModelConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
   id: string
   name: string
