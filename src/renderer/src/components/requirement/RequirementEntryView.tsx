@@ -615,7 +615,7 @@ export function RequirementEntryView({
   const startNewRequirement = (source: UploadSource = "file"): void => {
     setNewRequirementSource(source)
     const selected = getSelectedRequirementSystem(selectedSystemId)
-    if (selected?.category === "发布单元") {
+    if (selected?.category === "发布单元" || selected?.category === "自定义") {
       setDraftSystemId(selectedSystemId)
       setRequirementDialogOpen(true)
     } else {
@@ -1370,11 +1370,11 @@ export function RequirementEntryView({
             setSystemDialogOpen(false)
             setRequirementDialogOpen(true)
           }}
-          title={requirementDialogOpen ? "切换发布单元" : "新增需求 · 选择发布单元"}
+          title={requirementDialogOpen ? "切换系统" : "新增需求 · 选择系统"}
           description={
             requirementDialogOpen
-              ? "切换后，本次需求将关联新的发布单元；已填写的内容会保留。"
-              : "搜索并选择一个发布单元。"
+              ? "切换后，本次需求将关联新的系统；已填写的内容会保留。"
+              : "选择发布单元，或输入系统名称。"
           }
           confirmLabel={requirementDialogOpen ? "确认切换" : "确认并创建需求"}
         />
@@ -1389,8 +1389,8 @@ export function RequirementEntryView({
               toast.error(error instanceof Error ? error.message : "更换需求系统失败")
             )
           }}
-          title="更换发布单元"
-          description={`为「${systemChangeTarget.title}」选择新的发布单元。需求内容和关联会话会保留。`}
+          title="更换系统"
+          description={`为「${systemChangeTarget.title}」选择或输入新的系统。需求内容和关联会话会保留。`}
           confirmLabel="确认更换"
         />
       ) : null}

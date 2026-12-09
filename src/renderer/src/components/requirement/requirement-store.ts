@@ -98,7 +98,7 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
   ],
   requirementSystemOptions: [],
   systemsLoaded: false,
-  selectedSystemId: savedDeployUnit?.deployUnit ?? null,
+  selectedSystemId: savedSettings.selectedSystemId ?? savedDeployUnit?.deployUnit ?? null,
   listSystemFilterId: null,
   listSourceFilter: "local",
   setSystemList: (systems) => {
@@ -155,7 +155,9 @@ export const useRequirementStore = create<RequirementStore>((set) => ({
     const existing = useRequirementStore
       .getState()
       .systemList.find(
-        (system) => system.name.toLocaleLowerCase() === trimmedName.toLocaleLowerCase()
+        (system) =>
+          system.category === "自定义" &&
+          system.name.toLocaleLowerCase() === trimmedName.toLocaleLowerCase()
       )
     if (existing) return existing
     const system: RequirementSystemInfo = {

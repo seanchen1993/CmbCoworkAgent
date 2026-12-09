@@ -27,6 +27,7 @@ export interface RequirementsApi {
       content?: string
       bytes?: ArrayBuffer
       initialDescription?: string
+      skillInstructions?: string
       attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
       backgroundUrls?: string[]
     }

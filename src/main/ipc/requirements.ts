@@ -27,6 +27,7 @@ export type RequirementSource = {
   backgroundUrls?: string[]
   url?: string | null
   initialDescription?: string
+  skillInstructions?: string
 }
 
 export type RequirementIndexItem = {
@@ -107,6 +108,7 @@ type CreateRequirementPayload = {
     content?: string
     bytes?: ArrayBuffer
     initialDescription?: string
+    skillInstructions?: string
     attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
     backgroundUrls?: string[]
   }
@@ -1053,6 +1055,9 @@ async function createRequirement(
       ...(source.type === "link" ? { url: source.url?.trim() || null } : {}),
       ...(source.type === "text"
         ? { initialDescription: source.initialDescription?.trim() || "" }
+        : {}),
+      ...(source.skillInstructions?.trim()
+        ? { skillInstructions: source.skillInstructions.trim() }
         : {})
     },
     createdAt: now,

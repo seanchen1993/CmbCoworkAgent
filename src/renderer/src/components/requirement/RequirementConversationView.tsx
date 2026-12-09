@@ -219,7 +219,10 @@ function buildRequirementInitializationMessage(
   const decisionInstruction = decideWithoutQuestions
     ? "\n决策方式：请由 AI 帮我做决定"
     : ""
-  return `需求名称：${requirement.title}\n需求来源：${source}${decisionInstruction}\n${sourceDetail}`
+  const skillInstructions = requirement.skillInstructions?.trim()
+    ? `\n额外技能使用说明：\n${requirement.skillInstructions.trim()}`
+    : ""
+  return `需求名称：${requirement.title}\n需求来源：${source}${decisionInstruction}\n${sourceDetail}${skillInstructions}`
 }
 
 function RequirementConversationSession({

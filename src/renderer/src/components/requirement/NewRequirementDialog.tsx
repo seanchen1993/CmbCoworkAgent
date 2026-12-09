@@ -167,12 +167,12 @@ export function NewRequirementDialog({
   const [skillStatuses, setSkillStatuses] = useState<Record<string, RequirementSkillStatus>>({})
   const [availableSkills, setAvailableSkills] = useState<SkillMetadata[]>([])
   const [selectedSkillPaths, setSelectedSkillPaths] = useState<string[]>([])
+  const [skillInstructions, setSkillInstructions] = useState("")
   const lastSelectedSkillNames = useRequirementProductStore(
     (state) => state.settings.lastSelectedSkillNames
   )
   const [skillSelectOpen, setSkillSelectOpen] = useState(false)
   const [skillQuery, setSkillQuery] = useState("")
-  const [dialogContent, setDialogContent] = useState<HTMLDivElement | null>(null)
   const [browserControlState, setBrowserControlState] = useState<BrowserControlState>("loading")
   const [restartingApp, setRestartingApp] = useState(false)
   const backgroundMaterialsRef = useRef<RequirementBackgroundMaterialsFieldHandle>(null)
@@ -196,6 +196,7 @@ export function NewRequirementDialog({
   useEffect(() => {
     if (!open) return
     setSelectedSkillPaths((current) => (current.length ? [] : current))
+    setSkillInstructions("")
     let cancelled = false
     void Promise.all([
       window.api.skills.list(),
@@ -376,7 +377,8 @@ export function NewRequirementDialog({
             workDir,
             source: {
               type: source,
-              ...sourcePayload
+              ...sourcePayload,
+              skillInstructions: skillInstructions.trim()
             }
           },
           {
@@ -432,10 +434,7 @@ export function NewRequirementDialog({
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !saving && onOpenChange(nextOpen)}>
-      <DialogContent
-        ref={setDialogContent}
-        className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0 sm:max-w-[1100px]"
-      >
+      <DialogContent className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0 sm:max-w-[1100px]">
         <DialogHeader>
           <div className="px-6 pt-5">
             <DialogTitle>
@@ -455,7 +454,7 @@ export function NewRequirementDialog({
                     <Building2 className="size-4" />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-muted-foreground">发布单元</div>
+                    <div className="text-xs font-medium text-muted-foreground">系统</div>
                     <div className="truncate text-sm font-semibold text-foreground">
                       {system.id} · {displayRequirementSystemName(system)}
                     </div>
@@ -644,9 +643,12 @@ export function NewRequirementDialog({
                     <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
                       由 AI 帮我做决定
                       <Brain className="size-3.5 text-primary" aria-hidden="true" />
+                      <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300">
+                        不建议
+                      </span>
                     </span>
                     <span className="mt-1 block text-xs text-muted-foreground">
-                      AI 会根据现有信息判断需求细节并完成需求文档，不再就需求细节向你提问。
+                      AI 会跳过提问，自己决定需求细节并生成文档。它可能理解错你的需求，写出错误的内容，请谨慎选择。
                     </span>
                   </span>
                 </label>
@@ -691,7 +693,7 @@ export function NewRequirementDialog({
                     </span>
                   </div>
                   <div className="mt-3 border-t border-border pt-3">
-                    <div className="mb-3 text-sm">选择要在当前需求中额外开启的技能</div>
+                    <div className="mb-3 text-sm">选择要在当前需求中额外开启的技能（选填）</div>
                     <Popover
                       open={skillSelectOpen}
                       onOpenChange={(nextOpen) => {
@@ -724,11 +726,10 @@ export function NewRequirementDialog({
                         </button>
                       </PopoverTrigger>
                       <PopoverContent
-                        portalContainer={dialogContent}
                         align="start"
                         sideOffset={6}
                         collisionPadding={12}
-                        className="z-[60] max-h-[var(--radix-popover-content-available-height)] w-[var(--radix-popover-trigger-width)] overflow-hidden p-0"
+                        className="z-[60] flex max-h-[var(--radix-popover-content-available-height)] w-[var(--radix-popover-trigger-width)] flex-col overflow-hidden p-0"
                       >
                         <div className="relative border-b border-border p-2">
                           <Search className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -741,10 +742,39 @@ export function NewRequirementDialog({
                             autoFocus
                           />
                         </div>
+                        {lastSelectedSkillNames.length ? (
+                          <div className="border-b border-border p-2">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => {
+                                setSelectedSkillPaths(
+                                  selectableSkills
+                                    .filter((skill) => lastSelectedSkillNames.includes(skill.name))
+                                    .map((skill) => skill.path)
+                                )
+                                setSkillSelectOpen(false)
+                              }}
+                              className="flex w-full cursor-pointer items-center gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-left text-sm text-primary transition-colors hover:border-primary/60 hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <History className="size-4 shrink-0" />
+                              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                <span className="font-semibold">使用上次选择</span>
+                                <span
+                                  className="truncate text-xs text-muted-foreground"
+                                  title={lastSelectedSkillSummary}
+                                >
+                                  {lastSelectedSkillSummary}
+                                </span>
+                              </span>
+                              <ArrowRight className="size-4 shrink-0" />
+                            </button>
+                          </div>
+                        ) : null}
                         <div
                           role="listbox"
                           aria-multiselectable="true"
-                          className="max-h-[min(16rem,calc(var(--radix-popover-content-available-height)-3.5rem))] overscroll-contain overflow-y-auto p-1.5"
+                          className="min-h-0 max-h-64 flex-1 overscroll-contain overflow-y-auto p-1.5"
                         >
                           {selectableSkills
                             .filter((skill) =>
@@ -811,33 +841,25 @@ export function NewRequirementDialog({
                         </div>
                       </PopoverContent>
                     </Popover>
-                    {lastSelectedSkillNames.length ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="mt-2 h-auto w-full justify-start rounded-lg bg-background-elevated px-3 py-2 text-left"
-                        disabled={saving}
-                        onClick={() =>
-                          setSelectedSkillPaths(
-                            selectableSkills
-                              .filter((skill) => lastSelectedSkillNames.includes(skill.name))
-                              .map((skill) => skill.path)
-                          )
-                        }
+                    <div className="mt-3 space-y-2">
+                      <label
+                        htmlFor="requirement-skill-instructions"
+                        className="text-sm font-medium"
                       >
-                        <History className="size-4" />
-                        <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-                          <span>使用上次选择</span>
-                          <span
-                            className="w-full truncate text-xs font-normal text-muted-foreground"
-                            title={lastSelectedSkillSummary}
-                          >
-                            {lastSelectedSkillSummary}
-                          </span>
-                        </span>
-                      </Button>
-                    ) : null}
+                        补充提示词（选填）
+                      </label>
+                      <textarea
+                        id="requirement-skill-instructions"
+                        value={skillInstructions}
+                        onChange={(event) => setSkillInstructions(event.target.value)}
+                        placeholder="说明希望 AI 如何使用所选技能"
+                        rows={3}
+                        className="flex w-full resize-y rounded-md border border-input bg-background-elevated px-3 py-2 text-sm shadow-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        例如：已选择「业务知识库」技能。请先使用该技能读取相关业务资料，将产品规则和术语作为本需求的背景，再开始分析需求。
+                      </p>
+                    </div>
                   </div>
                 </section>
               </div>
